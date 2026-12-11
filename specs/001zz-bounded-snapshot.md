@@ -1,6 +1,8 @@
 # Plan 1zz: a records snapshot that stops growing (#384 part 1)
 
-Status: plan, revision 1, 2026-12-11. Nothing here is built. Class A: records, replay, retention.
+Status: plan, revision 2, 2026-12-11. Nothing here is built. Review 1
+(`384-plan-codex-terra1.txt`) said BUILD AFTER S2's switch and rollback, complete pruning and
+recovery, and S1's rollback and fallback; revision 2 answers it (section 9). Class A: records, replay, retention.
 Code is read on `origin/main` ca583883. No time bound widens: `bucket_attempt` (1.875 s),
 `bucket_call` (3.75 s), `DECODE_BOUND` (2 s), `WEDGED` (5 s) and `START_BOUND` (60 s) stay.
 
@@ -16,11 +18,11 @@ Measured offline at today's size (2.09 M batches, section 2.3): encoding takes 6
 batch adds 7.7 ms to each because one consistency check is quadratic. The upload is the symptom
 seen first; encode time past `WEDGED` (5 s), decode past `DECODE_BOUND` (2 s) and memory on a 2 GB
 host are as close or closer. These numbers do not fit the pilot's object landing at 07:00:03, so
-the first step of S1 is the same measurement on a t3.small rig (section 8).
+the first step of S1 is the same measurement on a t3.small rig (S1, section 8).
 
 Order of work:
-- **S0 (days, no byte changes): the consistency check uses a set.** Same bytes, same answers; it
-  removes the 7.7 ms per finished order.
+- **S0 (days, no byte changes): the consistency checks use an index.** Same bytes, same refusals; it
+  removes the 7.7 ms per finished order. It ships with decision 1 (a), a retry at the next hour.
 - **S1 (this week, no journal change): compress the stored object.** The digest stays the digest of
   the encoding-4 bytes, so every journal record and every replay is unchanged. A stopgap: it fixes
   the upload for about two months, not memory or encode time. It is built only if the t3.small rig
@@ -61,7 +63,8 @@ calls the oracle's own encoders on one entry each). Evidence folder for every me
 | `engine.gone`: order id → [account, how, batch] | order filled, cancelled, expired or replaced by a modify | 35-39 |
 | `custody.client_ids`, `withdrawals`, `dispositions` | custody operation (none for testers on the pilot) | not measured |
 
-The range is the client id's width (7 to 2^41). A placed order that later finishes costs
+The range is the client id's width (7 to 2^41). These are encoded bytes; the heap behind each
+entry is larger (2.3 measures 80 B of heap per batch entry against 37 encoded). A placed order that later finishes costs
 `placed + answers + gone` = 127 to 147 bytes. A refused place costs 102 to 118 bytes.
 
 ### 2.2 Which part grows, checked against the pilot
@@ -71,7 +74,8 @@ The range is the client id's width (7 to 2^41). A placed order that later finish
 - Measured: (77.5 − 56.2) MB in 80 h = 266 kB an hour, 6.39 MB a day.
   `python3 -c 'print((77.5-56.2)*1e6/80, (77.5-56.2)*1e6/80*24)'`.
 - So `batches` explains the whole measured growth to within the measurement's three digits; orders
-  add a share below that resolution. The object holds about 77.5 MB / 37 B = 2.09 M batch entries,
+  add a share below that resolution. The object holds at most 77.5 MB / 37 B = 2.09 M batch entries
+  (an upper bound: the fixed part is 8 kB and the order part is not known),
   about 12.1 days of seals at 2 a second, and each seal brings two journal rows (seal, outcome):
   2 × 2.09 M = 4.19 M rows, the journal's measured 4.2 M rows.
 - The prior reading said orders are the growth. They are not, on the pilot today; they are the
@@ -123,8 +127,10 @@ and `Book::place` records its position (`book.rs:2215-2223`). Refusals by admiss
 (`too_many_open`, `book_full`) write nothing (`writer.rs:640-648`), but refusals by the engine
 (`collar`, `funds`, `zero_size`, `price_range`, `value_too_large`) are remembered. One account at
 its rate limit of 20 requests a second, each a fresh client id with a price outside the band:
-20 × 86,400 × (52 + 58) B = 190 MB a day, all in memory and in every hourly snapshot, with no
-funds needed. `python3 -c 'print(20*86400*(52+58))'` → 190,080,000. Open sign-up is closed (plan
+20 × 86,400 × (52 + 58) B = 190 MB a day of encoded snapshot, more in heap, with no funds needed.
+It is a ceiling: it assumes the account sustains its 20 a second (`crates/fbx-api/src/main.rs:38`)
+and the engine refuses each one after the writer's own range checks (`writer.rs:2511`), for
+example `no_reference` (`engine.rs:1173`) or `collar`. `python3 -c 'print(20*86400*(52+58))'` → 190,080,000. Open sign-up is closed (plan
 1zy decision 2), so today only the operator's bot and the four seats can do this.
 
 ### 2.5 When every try fails, and what happens then
@@ -140,27 +146,33 @@ The first try on the hour fails in three hours of four and the retry usually wor
 time is now about the attempt bound. Each further try needs the same bytes in the same time while
 the object grows 8% a day (6.2 / 77.5). If a try's time is linear in its size, every try fails once
 the object is 10% to 25% larger than today: 7.8 to 19 MB more, 1.3 to 3.1 days after 12-11 08:00Z,
-so **between 2026-12-12 and 2026-12-14**.
+so **between 2026-12-12 and 2026-12-14**. This is a scenario, not a measurement: the 10% to 25%
+margin is assumed (the spread of a try's time is not known), and the encode time before the put is
+left out.
 `python3 -c 'print(77.5*.1/6.2, 77.5*.25/6.2)'`. The owner can pin it from the pilot's
 `snapshot failed` log lines; the plan does not read the pilot.
 
-What breaks first, in order:
+What breaks first, in order (each item a scenario under its stated assumptions):
 1. **Locked orphans, from the first all-fail hour.** A timed-out try still lands its object (07:00,
    07:01, 07:02 all present). Each lands Compliance-locked for 2,557 days and is replicated: with
-   every try failing, the 60 s retry writes 60 × 77.5 MB × 2 = 9.3 GB an hour, 223 GB a day, none
+   every try failing, and assuming each failed try lands a whole object in both buckets (as the three
+   objects of 07:00-07:02 did in the primary), the 60 s retry writes 60 × 77.5 MB × 2 = 9.3 GB an hour, 223 GB a day, none
    of it deletable for seven years. At S3 Standard's US$0.023 a GB-month, each day of this adds
    US$5.1 a month for seven years; a week adds US$36 a month, a month US$154 a month, against the
    pilot's US$150 a month budget. `python3 -c 'd=60*77.5*2*24/1000;print(d, d*.023, 7*d*.023, 30*d*.023)'`.
 2. **Rollouts stop after about 83 minutes.** The journal grows 4.2 M rows in about 12.1 days, 14,400
-   rows an hour, so U5's 20,000-row bound is passed 83 minutes after the last good snapshot and
+   rows an hour (assumed steady; missed seals write fewer), so U5's 20,000-row bound is passed 83 minutes after the last good snapshot and
    `pilot-rollout.sh` refuses every rollout, including the one that would fix this.
    `python3 -c 'print(4.2e6/12.1/24, 20000/(4.2e6/12.1/24)*60)'`.
 3. **A restart replays the whole tail.** `START_BOUND` holds "up to an hour of replay"
    (`fbx-budget/src/lib.rs:43-47`). Each hour without a snapshot adds 14,400 rows. At the budget's
-   own replay pace (`REPLAY_CHUNK_BOUND` 1 s a 1,000 records) a day's tail is 346 s, six times the
-   start bound. The real pace on a t3.small is not measured here.
+   own replay bound (`REPLAY_CHUNK_BOUND` 1 s a 1,000 records, a ceiling, not a measured pace) a
+   day's tail may take up to 346 s, six times the start bound. The real pace on a t3.small is not
+   measured here.
 4. **A pause each hour, then each minute.** Every try stops the loop for the encode (2.3) and up to
-   `bucket_put` = 3.75 + 5.625 s for the put; at 500 ms seals that is 8 to 19 skipped seals a try.
+   `bucket_put` = 3.75 + 5.625 s for the put: 6 s + 3.75 s to 6 s + 9.4 s on 2.3's figures. The
+   service journals the seals it missed as `seal_skipped` on its next step (`service.rs:1180-1208`),
+   so up to about 20 to 30 seals a try are skipped.
    When every try fails this happens every minute.
 5. **Memory and the start.** By 2.3 the encode already needs about 2 GB on top of the 168 MB the
    map holds, and a restart's decode takes 9.8 s against `DECODE_BOUND` of 2 s, inside the 60 s
@@ -173,12 +185,13 @@ What breaks first, in order:
    growing with the square of the journal's age: the drill, the daily audit and any start with no
    usable snapshot pay it. `python3 -c 'print(290*3*1.045/60)'`.
 
-The orphans (1) and the rollout block (2) come first. S1 must be on the pilot before every try
-fails, or the owner must turn snapshots off (decision 1) until it is.
+The orphans (1) and the rollout block (2) come first. A release must reach the pilot before every
+try fails, or decision 1 applies.
 
 ### 2.6 What the stored objects already cost
 
-Every hourly object is locked for seven years in two buckets. Since launch (about 12.1 days, 6.39
+Every hourly object is locked for seven years in two buckets. Assuming growth from zero, one good
+object an hour, two full copies, no orphans and today's price: since launch (about 12.1 days, 6.39
 MB a day of growth) the hourly objects sum to 2 × 24 × 6.39 × 12.1² / 2 MB = 22 GB; after a year of
 this growth they would sum to 20 TB (US$470 a month, locked). Bounding the object is a cost
 question as much as a timing one. `python3 -c 'print(2*24*6.39*12.1**2/2/1e3, 2*24*6.39*365**2/2/1e6, 2*24*6.39*365**2/2/1e3*.023)'`.
@@ -194,12 +207,13 @@ question as much as a timing one. `python3 -c 'print(2*24*6.39*12.1**2/2/1e3, 2*
 | `answers` + `placed` | `Engine::place` (`engine.rs:663`), `Book::admit` (`book.rs:1942`), `Book::place` (`book.rs:2180`), `Writer::handle` (`writer.rs:656-664`) | a repeated client id returns the first answer and its record position and places nothing | every client id ever used, if a resend at any age must be safe. Forgetting one turns a late resend into a second order: money |
 | all four | replay (`replay.rs:743-763`) | re-encodes the whole state at every snapshot record and compares the digest | whatever the snapshot encoding of that record held at write time |
 | order history | `GET /v1/history` reads the journal by account (`crates/fbx-api/src/http.rs:7422-7460`), not the book | | pruning the book changes no history answer |
-| audit | `snapshot::check` (drill) decodes every named object (`snapshot.rs:179-215`); the daily audit replays the journal | | the drill must decode every encoding the journal names |
+| audit | `snapshot::check` (drill) checks every named object's digest and decodes encodings 3 and 4; any other format passes on its digest alone (`snapshot.rs:179-215`); the daily audit replays the journal | | the drill must decode every encoding the journal names, encoding 5 included (S2) |
+| lifecycle | `encoding4::state` builds encoding 4 from encoding 3's book bytes (`encoding4/state.rs:13-22`); `parts` restores through `encoding3::book_from_bytes` (`state.rs:94`); `snapshot::restore` picks the newest named object and passes over the rest by name (`snapshot.rs:55-110`); `SegmentStore::snapshots` lists keys of exactly 20 digits (`store.rs:177-192`, `:380`; used by tests only) | every path a snapshot travels | each must know encoding 5 (S2) and the compressed key (S1) |
 
 Answers that would change and whether that is acceptable:
 - Pruning `batches` to live orders' batches changes no answer and no journal record once encoding
   5 is the snapshot encoding (S2). Acceptable.
-- Pruning `gone` changes the reason on a cancel of an old order from `already_*` to
+- Pruning `gone` changes the reason and the returned batch on a cancel or a modify of an old order from `already_*` to
   `unknown_order`. Both refuse; nothing moves. Acceptable to a client, but it is a journal
   difference, so it needs a journaled horizon (S3).
 - Pruning `answers` / `placed` makes a resend of an old client id place a new order. Not
@@ -239,19 +253,29 @@ client ids (S3).
 
 ## 5. Slices
 
-### S0. The consistency checks look batches up in a set (same bytes)
+### S0. The consistency checks look batches up in an index (same bytes, same refusals)
 
-- `batches_named` and `sealed_consistent` (`encoding4.rs:1963-2057`) build a `BTreeSet` of the
-  batch keys once and look each named batch up in it, as `encoding3::Object::check` already does
-  (`encoding3.rs:751`). The bytes, the refusals and their texts are unchanged; only the time
-  changes.
-- Tests (fail on `main` by time, not by bytes): `a_snapshot_with_many_batches_and_many_finished_orders_encodes_in_linear_time`:
-  200,000 batches and 20,000 finished orders naming the newest; the encode and decode must take
-  under twice the time of the same state with no finished orders (on `main` it is about 150x by
-  the 7.7 ms an order of 2.3, scaled). The fixture byte tests (`fixture_bytes`,
-  `the_rust_encoder_refuses_every_state_the_oracle_refuses_for_the_same_reason`) must stay green
-  unchanged.
-- Wrong builds: a set built per lookup; a check removed instead of sped up.
+- `batches_named` (`encoding4.rs:1963-2004`) builds a `BTreeSet` of the batch keys once and looks
+  each named batch up in it; `sealed_consistent` (`:2007-2057`) builds a `BTreeMap` from key to
+  position once and reads the sealed batch's position from it. `encoding3::Object::check` already
+  uses a set (`encoding3.rs:751`). The named list is walked in the same order, so the first missing
+  batch, and so the error text, is the one the scan finds. Duplicate or unsorted keys never reach
+  these checks: `keyed_pairs` refuses them first (`encoding4.rs:391-409`), and both `encode_state`
+  and `decode` run `snapshot` before `consistent` (`:3545-3570`).
+- Tests (fail on `main` by time; equivalence pinned besides):
+  - `the_indexed_checks_accept_and_refuse_exactly_as_the_scans_did`: the old two functions kept as
+    the test's oracle; 5,000 generated states (pinned seed) from the fixture state, each with a
+    random named batch removed, a sealed position changed, or nothing changed; same `Ok` or the
+    same error text from both.
+  - `a_snapshot_with_many_batches_and_many_finished_orders_encodes_in_linear_time`: 200,000
+    batches and 20,000 finished orders naming the newest encode and decode in under twice the time
+    of the same state without them (on `main` about 150x, by 2.3's 7.7 ms an order, scaled).
+  - The fixture byte tests (`fixture_bytes`, `test_snapshot_keeps_its_existing_bytes`,
+    `the_rust_encoder_refuses_every_state_the_oracle_refuses_for_the_same_reason`) stay green
+    unchanged.
+- Wrong builds: an index built per lookup; a check removed instead of sped up; the named list
+  walked in another order.
+- Shipped with S0: decision 1 (a).
 
 ### S1. The stored object is compressed (no journal change)
 
@@ -261,16 +285,22 @@ client ids (S3).
   memory. This settles 2.3's conflict with the pilot before anything else is built.
 - `Writer::snapshot` encodes as today, takes the digest of the encoding-4 bytes as today, then
   stores `compress(bytes)` at `snapshots/<gen>/<seq>.z`. The journal record is unchanged.
-- `snapshot::load` and `snapshot::check` read `.z` first, then the old key. Decompression stops at
-  a fixed ceiling (a new `fbx_budget::SNAPSHOT_BYTES_MAX`, a size, not a time) and refuses past it.
-  The digest is checked on the decompressed bytes, as now.
+- `snapshot::load` and `snapshot::check` try the position's `.z` key, then its old key. A `.z`
+  object that is unreadable, past the ceiling, or not the named digest is passed over by name and
+  the old key at the same position is tried; only if both fail does the start move to the next
+  older snapshot record. Decompression stops at a fixed ceiling (a new
+  `fbx_budget::SNAPSHOT_BYTES_MAX`, a size, not a time). The digest is checked on the decompressed
+  bytes, as now. The put stays create-only with the same byte-equality and retention checks after a
+  412 (`store.rs:197-235`), on the compressed bytes. `parse_snapshot_key` learns the `.z` suffix.
 - The compressor and level are chosen on the rig: compression may add at most 0.5 s to the step at
   today's state (deflate level 1 took 0.42 s for 77 MB in Python's C zlib on gurjar); the smallest
   object that does wins. S1 does not shorten the encode itself; if the rig confirms an encode past
   `WEDGED`, S2 is the only fix and S1 is skipped.
 - Rollout in two steps, each its own release: S1a reads both keys and writes the old; S1b writes
-  `.z`. A rollback from S1b to S1a is safe. A rollback below S1a after S1b wrote snapshots finds
-  no snapshot it can read since S1b, and replays from the last uncompressed one.
+  `.z`. A rollback from S1b to S1a is safe. A rollback below S1a after S1b wrote a snapshot is not
+  supported: that release finds no snapshot it can read since S1b and replays from the last
+  uncompressed one, a tail that passes the start bound within hours. The rollout names S1a as the
+  only rollback target once S1b has run, and the rehearsal proves S1b → S1a.
 
 Tests (fail on `main`, where no `.z` path exists):
 - `a_compressed_snapshot_restores_to_the_state_the_uncompressed_one_restores`
@@ -279,59 +309,94 @@ Tests (fail on `main`, where no `.z` path exists):
 - `a_compressed_snapshots_journal_record_is_the_uncompressed_ones` : the record line is byte-equal.
 - `a_snapshot_whose_decompressed_bytes_pass_the_ceiling_is_passed_over_by_name`.
 - `a_start_that_finds_only_the_old_key_still_restores` (S1a against an S1b-less bucket).
+- `a_corrupt_compressed_object_falls_back_to_the_old_key_at_the_same_position`, and
+  `...then_to_the_older_snapshot` when both fail; the drill (`snapshot::check`) reports the bad `.z`
+  by name in both cases.
+- `a_retried_compressed_put_that_finds_its_own_bytes_is_accepted_and_other_bytes_are_a_breach`.
 - Wrong builds: digest over compressed bytes; no ceiling; `.z` not tried first; the old key no
-  longer read.
+  longer read; a bad `.z` that skips the old key at the same position.
 
 ### S2. Snapshot encoding 5: only the batches something live names (the fix for seals)
 
-- Encoding 5 is encoding 4 with one change of content: `book.batches` holds an entry only for a
-  batch named by a live order (`open.batch`), the sealed batch, a sealed order, or a rotation
-  number. `gone` and `answers` still carry their batch ids; `batches_named` no longer requires an
-  entry for them.
-- `Book` gains `pruned: bool`. While false it keeps every batch, as today. The first encoding-5
-  snapshot record sets it and drops the other entries; after that `Book::seal` drops the entry of
-  any batch nothing live names when an outcome removes its last order. The live writer sets it when
-  it writes that record; replay sets it when it writes the same record again; a restore from an
-  encoding-5 object starts with it set. So both sides prune at the same record.
-- `kinds.rs` accepts encoding 5 in a format-2 generation; after an encoding-5 record, an encoding-4
-  record is refused ("a snapshot encoding older than one already used").
-- Rollout: S2a decodes and replays encoding 5 and writes 4; S2b writes 5 (an environment setting,
-  default off in S2a, removed in S2b). A rollback from S2b to S2a is safe; below S2a, after an
-  encoding-5 record exists, is impossible (the older release refuses the journal), which the
-  rollout states.
-- Size after S2 on the pilot: the batches of live orders (at most `FBX_BOOK_OPEN_MAX` = 190) plus
-  one rotation batch per account, under 10 kB, plus the orders' share. Memory: the same.
+The keep-set. K(state) = the `open.batch` of every live order, the sealed batch and every sealed
+order's batch, and every value in `engine.rotation`. A pure function of the state.
 
-Tests (fail on `main`):
-- `replay_of_a_journal_that_switches_to_encoding_5_gives_the_writers_book`: a journal with
-  encoding-4 snapshots, then an encoding-5 one, then more batches; the live writer's book and a
-  full replay's book are equal, and so are the snapshots each writes after.
-- Differential: `a_restore_from_each_snapshot_equals_a_full_replay_to_the_same_record`: for every
-  snapshot record in a generated journal (pinned seed, 20,000 batches, orders that rest across
-  many batches, modifies, cancels, a recovery into a new generation), restore from its object and
-  replay the tail; compare with a replay from the launch, field by field and by the next snapshot's
-  digest.
-- `a_commitment_after_pruning_names_the_same_seal_positions` (an order resting since before the
-  switch).
-- `an_encoding_4_record_after_an_encoding_5_one_is_refused`.
-- The oracle (`check/snapshot_encoding_5.py`, from `snapshot_encoding_4.py`) and its selftest
-  publish fixed bytes, as encodings 3 and 4 do.
+- **Encoding 5** is encoding 4 with `book.batches` restricted to K: same fields, same order, same
+  checks, except that `batches_named` requires entries only for K's members; the batch ids inside
+  `gone` and `answers` stay as they are. Encoding 4's checks are untouched for encoding-4 objects.
+- **The switch is a journal record.** `Book` gains `pruned: bool`, false today. The first encoding-5
+  snapshot record switches the book:
+  - its digest is the digest of encoding 5 of the state at the record it covers, restricted to K
+    (a projection; the book is not changed to compute it);
+  - applying the record, live (after its commit) or in replay (in `again`), sets `pruned` and drops
+    every batch not in K. Applying it to a book that is already pruned changes nothing.
+  - So: a full replay meets the record and computes the same digest from the same unpruned state;
+    a restore from an encoding-4 object before the switch replays across the record and prunes at
+    it; a restore from an encoding-5 object starts pruned (encoding 5 implies it) and then replays
+    its tail, whose first record is that snapshot record itself (`snapshot.rs:140-158`: the tail
+    starts after the covered record); re-encoding the already-pruned state gives the same digest,
+    and applying the record again changes nothing.
+- **After the switch, a sweep after every outcome.** `Book::clear`'s end (where the outcome's
+  records are complete) drops every batch not in K. Empty batches, finished orders' batches and
+  rotation numbers that moved are all removed by the same sweep; a batch still named is never
+  removed, since K is recomputed from the whole state each time. The sweep reads the map, which is
+  small after the switch. Between the seal and its outcome the sealed batch is in K. Positions of
+  kept entries are never rewritten, so a resting order's seal position keeps its generation and
+  sequence and `commitment` (`book.rs:2296-2327`) is unchanged.
+- **Recovery.** `pruned` is book state: a region-loss recovery into a new generation keeps it, and
+  a recovery cut that drops the switch record replays to an unpruned book, as the chain says.
+- **Grammar.** `kinds.rs` accepts encoding 5 in a format-2 generation; once the chain holds an
+  encoding-5 record, an encoding-4 record is refused ("a snapshot encoding older than one already
+  used") in replay and by the writer. `fbx_append` checks no snapshot field, so no migration.
+- **Writers.** S2a reads and replays encoding 5 and the switch, and writes encoding 5 whenever its
+  book is pruned, encoding 4 otherwise; it never makes the switch itself. S2b makes the switch: its
+  first snapshot writes encoding 5. A rollback from S2b to S2a is safe (S2a keeps writing 5). A
+  rollback below S2a once the journal holds an encoding-5 record is impossible (the older release
+  refuses the journal); the rollout says so before S2b runs.
+- **Size after S2.** The batches map holds at most |K| ≤ live orders + 1 + accounts entries:
+  at the pilot's `FBX_BOOK_OPEN_MAX` = 190 and its handful of accounts, under 10 kB. Accounts grow
+  with sign-ups (one rotation number each). `gone`, `answers` and `placed` still grow: S2 bounds
+  time, not orders.
+
+Tests (fail on `main`, where encoding 5 does not exist):
+- `the_live_writers_book_and_a_full_replays_book_are_equal_across_the_switch`: a journal with
+  encoding-4 snapshots, the switch, empty batches, orders resting across the switch, fills, a
+  rotation tie, then more snapshots; field by field, and the next snapshot's digest.
+- Differential, pinned seed: `a_restore_from_each_snapshot_equals_a_full_replay_to_the_same_record`:
+  20,000 batches with orders resting across many batches, modifies, cancels, the switch, and a
+  region-loss recovery into a new generation after it; for every snapshot record, restore from its
+  object and replay the tail; equal to a replay from the launch.
+- `a_restore_whose_newest_object_is_missing_or_refused_replays_across_the_switch_from_encoding_4`.
+- `a_commitment_after_the_switch_names_the_same_seal_positions_as_before` (an order resting since
+  before the switch, in an older generation).
+- `the_sweep_keeps_every_batch_the_state_names_and_nothing_else` (property test over K).
+- `an_encoding_4_record_after_an_encoding_5_one_is_refused`; `s2a_writes_encoding_5_after_the_switch`.
+- `the_drill_decodes_encoding_5`.
+- The oracle `check/snapshot_encoding_5.py` (from `snapshot_encoding_4.py`) and its selftest publish
+  fixed bytes, as encodings 3 and 4 do.
 - Wrong builds: a live order's batch dropped; pruning before the switch record; the switch keyed to
-  wall time or the release instead of the record; gone/answers batch ids dropped.
+  wall time or the release; a sweep only when an order leaves; the digest of the switch record
+  taken after pruning in one path and before in another; gone/answers batch ids dropped.
 
 ### S3. Order history within a records horizon (before open sign-up)
 
-Not designed here past its rule; it needs decision 3.
-- Client ids: per account, a client id must be greater than every client id the account used more
-  than H batches ago (H a market limit, journaled by `limits_changed`). A lower one is refused
-  `client_id_stale` and never placed. The answers inside the horizon are kept as today, so a resend
-  inside H returns the first answer.
-- Finished orders: `gone` keeps an order for H batches after it finished; an older one answers
-  `unknown_order`. Order ids rise, so `order < floor` can answer a distinct `already_done`.
-- Both change journaled refusals: a new rule version, applied from the seal that carries it.
-- Size: bounded by H × the request rate. At H = 172,800 batches (a day at 500 ms) and one account at
-  20 requests a second: 190 MB, as 2.4; the horizon must also be bounded per account (a cap of
-  remembered ids, past which places are refused `too_many_ids`).
+Not designed here past its rule; it needs decision 3, and its own plan.
+- Order of checks for a place: (1) a remembered client id returns its first answer, as today;
+  (2) else a client id at or below the account's floor is refused `client_id_stale` and not
+  remembered; (3) else if the account's remembered ids are at the cap, the place is refused
+  `too_many_ids` and not remembered; (4) else as today. Steps 2 and 3 run before anything is
+  remembered, so refusals cannot fill the cap.
+- The floor: when an answer is forgotten (H batches after it was given, H a market limit journaled
+  by `limits_changed`), the floor rises to the larger of itself and that client id. It is book
+  state, in encoding 6 and replayed like any other. A client that used a high id once cannot later
+  use lower ones: clients must use rising client ids, as the API already asks of nonces. A retry
+  inside H always hits step 1.
+- Finished orders: `gone` keeps an order for H batches after it finished. A cancel or modify of an
+  older one answers `unknown_order` with no batch, or a new `already_done` (order ids rise, so a
+  per-book floor tells a pruned id from one never issued). Tests cover cancel and modify, reason
+  and batch.
+- Both change journaled refusals: a new rule version, in force from the seal that carries it.
+- Size: at most cap × accounts remembered answers plus H batches of finished orders.
 
 ### S3 runway: 100x order flow
 
@@ -348,8 +413,10 @@ With S2, growth is orders only. At pilot load orders are below the measurement's
 - Size and time at pilot shape: `measure_snapshot_growth` (2.3) becomes a committed `#[ignore]`d
   test run in the scheduled suite; the S1 rig measures upload time of the compressed object from a
   t3.small in us-east-1 to a scratch bucket with the same Object Lock settings (never the pilot's).
-  Done when: today's state (2.09 M batches) encodes, compresses and uploads inside one
-  `bucket_attempt`, and after S2 the object at pilot shape is under 1 MB.
+  Done when: for S1, today's state (2.09 M batches) compresses and uploads inside one
+  `bucket_attempt`; for S2, the batches map holds at most |K| entries at every outcome of the
+  differential journal and, at pilot shape (190 live orders, 10 accounts, 2.09 M batches before
+  the switch), the object after the switch is the fixed part plus 37 B × |K| plus the orders' share.
 - Upgrade rehearsal (`check/upgrade_rehearsal.py`): add U16, "the new exchange started from a
   snapshot the old one wrote (restored_from is set) and its next snapshot restores", and for S2,
   U17, "a journal holding the old release's encoding-4 snapshots replays in full under the new
@@ -385,3 +452,28 @@ With S2, growth is orders only. At pilot load orders are below the measurement's
 - The pilot's order count: inferred small from 2.2, not read.
 - Compression ratios are on a synthetic batches map with a random seal gap; the real map may
   compress better or worse.
+
+## 9. Review
+
+Review 1: Codex `gpt-6.1-terra`, medium, read-only, on revision 1 (commit ac63ea00). File:
+`~/claude/fbx-next/design-review-2026-11-18/real-money-pilot/384-plan-codex-terra1.txt`.
+Verdict: BUILD AFTER fixing the S2 switch and rollback semantics, defining complete pruning and
+recovery transitions, and specifying S1 rollback and object fallback tests.
+
+| # | Finding | Answer |
+| --- | --- | --- |
+| P1 | S2a writing 4 contradicts "4 refused after 5" on rollback | Fixed: S2a writes 5 whenever its book is pruned; only S2b makes the switch (S2, Writers) |
+| P1 | Pruning "when an outcome removes its last order" leaks empty batches and stale rotation numbers and could drop a named batch | Fixed: K defined over the whole state; a sweep after every outcome; positions never rewritten (S2) |
+| P1 | The switch record's digest against the pruning is underspecified; restore and full replay can disagree; recovery | Fixed: digest = encoding 5 of the projection of the covered state; applying the record prunes, idempotently; restore paths and recovery spelled out and tested, including a missing or refused newest object (S2) |
+| P1 | S1's rollback below S1a is not safe | Accepted: declared unsupported once S1b has written; S1a is the only rollback target; rehearsal S1b to S1a (S1) |
+| P1 | S3's floor rule can refuse a legitimate retry; refusals can fill the cap | Fixed: remembered answers first, floor from forgotten ids only, cap and floor before anything is remembered; rising client ids stated as the client's duty (S3) |
+| P2 | S0: `sealed_consistent` needs the position, not membership; refusal equivalence unproven | Fixed: a key-to-position map; same walk order; an oracle test against the old functions on 5,000 generated states (S0) |
+| P2 | 190 MB a day is encoded bytes under assumptions | Agreed: labelled a ceiling with its assumptions and the heap note (2.1, 2.4) |
+| P2 | S1 lacks a discovery and fallback contract; the drill passes unknown formats on digest alone | Fixed: per position `.z` then old key, then older; listing learns `.z`; put checks kept; the drill row corrected and encoding 5 added to it (S1, section 3) |
+| P2 | Timeline and cost figures are conditional | Agreed: each labelled a scenario with its assumptions; the replay figure called a ceiling (2.5, 2.6) |
+| P2 | S2 does not bound orders or accounts; "under 1 MB" does not follow | Agreed: S2 bounds time, not orders; acceptance restated as K's size and the orders' share; S3 bounds the rest (S2, section 6) |
+| P3 | 2.09 M is an upper bound; skipped seals omit encode and later journaling | Fixed: called an upper bound; skipped seals restated with the encode and `seal_skipped` (2.2, 2.5) |
+| P3 | Reader table misses lifecycle paths | Fixed: a lifecycle row (state build, restore through encoding 3, selection and pass-over, listing) (section 3) |
+
+No finding was rebutted. Revision 2 is not re-reviewed.
+
