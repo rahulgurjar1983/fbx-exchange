@@ -51,7 +51,7 @@ def limit_hours():
 def script(env, name, *args, timeout=5400):
     r = subprocess.run(["bash", str(STAGING / f"{name}.sh"), CHAIN, *args], env=env, capture_output=True, text=True,
                        timeout=timeout, check=False)
-    return r.returncode, (r.stdout + r.stderr)[-3000:]
+    return r.returncode, r.stdout + r.stderr[-3000:]
 
 
 def docker(*args, timeout=600):
@@ -107,15 +107,20 @@ def marker_labels():
 
 
 def timer_at():
-    r = subprocess.run(["systemctl", "--user", "show", TIMER, "--timestamp=unix", "-p", "ActiveState", "-p", "NextElapseUSecRealtime"],
+    r = subprocess.run(["systemctl", "--user", "show", TIMER, "-p", "ActiveState", "-p", "TimersCalendar"],
                        capture_output=True, text=True, timeout=60, check=False)
     if r.returncode != 0:
         raise Broken(f"systemctl --user show {TIMER} exited {r.returncode}: {r.stderr[-300:]}")
     props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
     if props.get("ActiveState") != "active":
         return None
-    at = props.get("NextElapseUSecRealtime", "")
-    return int(at[1:]) if at.startswith("@") else None
+    at = re.findall(r"next_elapse=@([0-9]+)", props.get("TimersCalendar", ""))
+    return int(at[0]) if len(at) == 1 else None
+
+
+def containers():
+    ids = docker("ps", "-aq", "--no-trunc", "--filter", f"label=com.docker.compose.project={PROJECT}").split()
+    return sorted(ids)
 
 
 def port(service, target):
@@ -202,6 +207,7 @@ def journey(env, state, limit):
         problems.append(f"the stop timer {TIMER} fires at {timer_at()}, not at the deadline {deadline}")
     check("2", "up_brings_the_regtest_stack_up_with_its_marker_and_stop_timer", problems)
     first = state_digests(state)
+    made = containers()
     check("3", "rails_equal_the_terms", rails_equal_terms(state))
     check("4", "the_real_custody_service_holds_the_lease", custody_holds_the_lease())
     check("5", "the_rpc_cookie_is_on_an_owner_only_tmpfs", cookie_on_tmpfs())
@@ -211,7 +217,9 @@ def journey(env, state, limit):
     problems += [f"{k} changed from {first[k]} to {again[k]}" for k in first if first[k] != again[k] or first[k] is None]
     if (marker_labels() or {}).get("fbx.staging.launched") != str(launched) or timer_at() != deadline:
         problems.append("the second up changed the marker or the stop timer")
-    check("6", "up_twice_keeps_the_journal_terms_keys_tls_marker_and_timer", problems)
+    if containers() != made:
+        problems.append(f"the second up made or replaced containers: {len(set(containers()) - set(made))} new")
+    check("6", "up_twice_keeps_the_journal_terms_keys_tls_marker_timer_and_every_container", problems)
     owner_before = exists("volume", "fbx-staging-marker")
     r = subprocess.run(["bash", str(STAGING / "wipe.sh"), "testnet4", "--abandon"], env=env, capture_output=True, text=True,
                        timeout=600, check=False)
