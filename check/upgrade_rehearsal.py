@@ -100,9 +100,11 @@ def versions(text):
 
 def judge(before, after, facts):
     out = {i: [] for i in CHECK_IDS}
-    want = sorted([f"{facts['project']}_minio", f"{facts['project']}_postgres"])
-    if sorted(facts["volumes"]) != want:
-        out["U2"].append(f"volumes {sorted(facts['volumes'])}, want {want}")
+    after_vols, before_vols = set(facts["volumes"]), set(facts["volumes_before"])
+    lost = sorted(before_vols - after_vols)
+    stray = sorted(after_vols - before_vols - set(facts["volumes_declared"]))
+    if not before_vols or lost or stray:
+        out["U2"].append(f"volumes {sorted(after_vols)}: the from release's {sorted(before_vols)} lost {lost}, new ones the to release does not declare {stray}")
     if facts["running_image_id"] != facts["to_image_id"]:
         out["U3"].append(f"the exchange runs {facts['running_image_id']}, not the to image {facts['to_image_id']}")
     if facts["restarts"] != "0":
@@ -507,12 +509,21 @@ class Rehearsal:
         bad = [ln for ln in (log.stdout + log.stderr).splitlines() if re.search(r"(?i)\b(error|panic|fatal)\b", ln)]
         return {"env": envs, "ports": ports, "published": published.strip(), "log_bad": bad}
 
+    def volumes(self):
+        return docker("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={self.project}").stdout.split()
+
+    def declared_volumes(self):
+        r = self.compose("config", "--volumes")
+        if r.returncode != 0:
+            die(f"compose config --volumes exited {r.returncode}: {r.stderr[-300:]}")
+        return [f"{self.project}_{name}" for name in r.stdout.split()]
+
     def facts(self, carried):
         info = docker("inspect", "-f", "{{.Image}}|{{.RestartCount}}", self.exchange).stdout.strip().split("|")
-        vols = docker("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={self.project}").stdout.split()
+        vols = self.volumes()
         st, ob = self.pil.signed_ready(self.stack.base, str(self.read_key), "GET", "/v1/balance")
         st2, tr = self.pil.signed_ready(self.stack.base, str(self.trade_key), "GET", "/v1/orders/open")
-        return {**carried, "project": self.project, "volumes": vols, "running_image_id": info[0], "restarts": info[1],
+        return {**carried, "project": self.project, "volumes": vols, "volumes_declared": self.declared_volumes(), "running_image_id": info[0], "restarts": info[1],
                 "read_key_status": st, "read_key_same": st == 200 and bare(ob) == self.old_key_balance,
                 "trade_key_status": st2, "trade_key_orders": len(bare(tr).get("orders", [])) if isinstance(tr, dict) else -1,
                 "probes_new": self.probes(), **self.environment(), "final_chain": self.psql("journal", CHAIN_SQL)}
@@ -543,6 +554,7 @@ class Rehearsal:
         before = self.measure()
         probes_old = self.probes()
         say("BEFORE chain", before["chain"], "journal versions", before["refinery_journal"], "identity", before["refinery_identity"])
+        volumes_before = self.volumes()
         r = self.compose("down", timeout=1800)
         if r.returncode != 0:
             die(f"compose down exited {r.returncode}: {r.stderr[-500:]}")
@@ -578,7 +590,7 @@ class Rehearsal:
                    "from_start_s": first_wall - epoch, "bound_s": bound,
                    "bob_orders_before": len(before["users"]["bob"]["orders"].get("orders", [])),
                    "new_order_status": st, "new_order_reply": ans.get("reply") if isinstance(ans, dict) else None,
-                   "probes_old": probes_old}
+                   "probes_old": probes_old, "volumes_before": volumes_before}
         say(f"served {first_wall - epoch:.1f} s after the process started, {first_wall - t_up_wall:.1f} s after compose up began")
         return before, after, self.facts(carried), carried
 
