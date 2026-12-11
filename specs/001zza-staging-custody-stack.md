@@ -173,3 +173,20 @@ so.
 | H2 | `house.sh` | exit 0; one house label = the journaled house = `rail_state`'s; house 85,000 | same |
 | H3 | `house.sh` again | exit 0; no new `house_address` or `house_funded` | same |
 | P1-P5 | the page round trip above | each step `PASS`, the house down by exactly the network fee | `check/staging_page.py` |
+
+**Found on the real path (regtest, server 1, `9b511baa`, 2026-12-12).**
+
+1. **The page knows only testnet4 and mainnet** (product, not patched here): `deploy/front/site/app.js:96`
+   names one test rail, `:115` picks `bitcoin-testnet4`, `:147` refuses any other test address. With
+   the rail `BTC/bitcoin-regtest` the Funds view says "Deposits and withdrawals are not open on this
+   exchange. BTC on bitcoin-regtest is not supported on this page." fbx-custody refuses a rail whose
+   network is not its node's chain (`fbx-custody-node/src/lib.rs:67`, `pass.rs:821`), so no page
+   round trip can run on regtest. Everything behind the page passed through the same browser
+   session: pending 1 to 5 confirmations, credited after 6, a withdrawal at AAL2 sent, confirmed
+   and completed with its txid, and the house down by exactly the network fee, equal to the fee on
+   chain.
+2. **A second house address is journaled but not shown** (low): on a test journal
+   `POST /operator/v1/house_address` with another address answers `first: true` and journals it
+   (`crates/fbx-server/src/book.rs:735-763`; `ledgers.rs:4877`, `:4890` keep several per rail), but
+   `GET rail_state` keeps showing the first (`internal_protocol.rs:1779`). `house.sh` never posts a
+   second one.
