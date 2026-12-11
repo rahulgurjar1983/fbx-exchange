@@ -122,8 +122,9 @@ def journey(state, ask, evidence, final):
     env = stack_env(state, ask, final, house_ready)
     compose(env, "up", "-d", "--no-deps", "--quiet-pull", "page-origin")
     compose(env, "build", "page-test")
-    browser = compose(env, "run", "--rm", "--no-deps", "-T", "--entrypoint", "python3", "page-test", "-I", "-u", "/test/staging_testnet4_browser.py",
-                      popen=True)
+    passed = [a for k in ("FBX_STAGING_HOUSE_READY", "FBX_STAGING_DEPOSIT_SATS", "FBX_STAGING_WITHDRAW_BTC", "FBX_STAGING_CHAIN_WAIT_S") for a in ("-e", k)]
+    browser = compose(env, "run", "--rm", "--no-deps", "-T", *passed, "--entrypoint", "python3", "page-test", "-I", "-u",
+                      "/test/staging_testnet4_browser.py", popen=True)
     served, started = 0, time.monotonic()
     while browser.poll() is None:
         if time.monotonic() - started > BROWSER_TIMEOUT_S:
