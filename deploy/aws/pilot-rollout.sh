@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | rollback | probe | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -354,6 +354,50 @@ w8r() {
   pass "W8's failed restart is recorded as recovered by hand (w8-recovery.txt), the outage budget as breached; the host runs W1's images and serves past RECORDS_OUTAGE ($outage_ms ms)"
 }
 
+superseded() {
+  local file="${3:?superseded needs the file that says what was done}" later="${4:?superseded needs the later rollout id}" later_input="${5:?superseded needs the input file of the later rollout}"
+  local later_record line pinned_commit pinned_sha down
+  roll_args "$1" "$2"
+  ! has superseded closed || refuse "rollout $id is already closed as superseded"
+  began W8 || refuse "W8 has not begun; there is nothing to close"
+  ! done_ok W8 || refuse "W8 passed; close the rollout with all, not superseded"
+  ! done_ok W8R || refuse "W8R recorded the recovery on this release's host; close the rollout with all"
+  ! done_ok U12 || refuse "U12 has closed this rollout"
+  restart_reached || refuse "W8's play did not reach the stack's restart; superseded closes only a W8 whose restart failed"
+  python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" || refuse "superseded closes only a W8 whose play changed the input's tasks and failed at the stack's restart; the owner decides"
+  [ -f "$file" ] && [ -s "$file" ] || refuse "$file is missing or empty; it says what was done to bring the stack back, with times"
+  [[ "$later" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] && [ "$later" != "$id" ] || refuse "the later rollout id $later is not another rollout's id"
+  later_record="$config/pilot-rollout-$later.jsonl"
+  [ -s "$later_record" ] || refuse "rollout $later has no journal at $later_record"
+  python3 -I "$here/rollout/input.py" "$later_input" >/dev/null || refuse "the later input file $later_input is not acceptable"
+  line="$(grep -m1 -F '"event":"pinned"' "$later_record" || true)"
+  pinned_commit="$(sed -nE 's/.*"commit":"([0-9a-f]{40})".*/\1/p' <<<"$line")"
+  pinned_sha="$(sed -nE 's/.*"input_sha256":"([0-9a-f]{64})".*/\1/p' <<<"$line")"
+  [ -n "$pinned_commit" ] && [ "$pinned_commit" != "$commit" ] || refuse "rollout $later is not pinned to another commit than $commit"
+  [ "$pinned_sha" = "$(sha256sum "$later_input" | cut -c1-64)" ] || refuse "rollout $later is pinned to input sha256 ${pinned_sha:-none}, not $later_input's"
+  [ "$(python3 -I "$here/rollout/input.py" "$later_input" from)" = "$commit" ] || refuse "rollout $later's input does not start from $commit"
+  grep -qE '"step":"U1","event":"end",.*"exit":0\}' "$later_record" || refuse "rollout $later's U1 has not passed, so nothing proved the host ran $commit"
+  grep -qE '"step":"(W8|W8R)","event":"end",.*"exit":0\}' "$later_record" || refuse "rollout $later's W8 has not passed and no W8R recorded it; the host has not moved on"
+  down="$(sed -nE 's/^([^ ]+) live=([0-9]+)$/\1 \2/p' "$rolldir/w8-outage.txt" 2>/dev/null | awk '$2 != "200" {print $1; exit}')"
+  cp "$file" "$rolldir/w8-recovery.txt"
+  chmod 600 "$rolldir/w8-recovery.txt"
+  echo "OUTAGE /v1/live budget breached: down from ${down:-unseen}, not back by the end of W8; back time not measured by the tool (superseded by $later)" | tee -a "$rolldir/w8-outage.txt"
+  {
+    echo "Rollout $id: the pilot moved from $from to $commit, then on to $pinned_commit (rollout $later). Closed as superseded by $later: not a pass."
+    echo "-- W8's restart failed and the stack was recovered by hand; the outage budget was breached. What was done:"
+    cat "$file"
+    grep -h 'PLAY RECAP' -A1 "$rolldir/w8.log" || true
+    echo "-- outage across W8, GET /v1/live from the operator box"; grep -h '^OUTAGE ' "$rolldir/w8-outage.txt" || true
+    echo "-- not run in this rollout: U7 (comparison), U8 (routes), U9 (smoke), U10 (feedback), F1 to F3 (follow-ups), U12 (release pull request)"
+    echo "-- what the later rollout proved: $later's U1 ended 0 at $(grep -F '"step":"U1","event":"end"' "$later_record" | grep -F '"exit":0}' | tail -1 | sed -nE 's/.*"time":"([^"]+)".*/\1/p'): the host ran $commit's images and pilot-release at $pinned_commit named $commit"
+    echo "-- deploy/aws/pilot-release on origin/main: $(git -C "$root" show origin/main:deploy/aws/pilot-release 2>/dev/null || echo unreadable)"
+  } > "$config/rollout-$id.txt"
+  chmod 600 "$config/rollout-$id.txt"
+  note superseded closed ",\"budget\":\"breached\",\"by\":\"$later\",\"by_commit\":\"$pinned_commit\",\"recovery_sha256\":\"$(sha256sum < "$file" | cut -c1-64)\""
+  echo "CLOSED superseded: rollout $id is closed as superseded by $later (exit 47), not a pass; the record is in $config/rollout-$id.txt" >&2
+  return 47
+}
+
 json_text() { python3 -I -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
 evidence() {
   local commit="$1" answer rc=0
@@ -377,7 +421,7 @@ run() {
   shift
   case "$step" in
     W1 | W8) extra=",\"commit\":\"$1\"$(evidence "${1:?$step needs the commit}")" || exit 1 ;;
-    U* | C* | F* | W8R) extra=",\"commit\":\"${1:?$step needs the commit}\",\"t\":$(date +%s)" ;;
+    U* | C* | F* | W8R | superseded) extra=",\"commit\":\"${1:?$step needs the commit}\",\"t\":$(date +%s)" ;;
     W2) extra=",\"resources\":[$(sed -nE 's/^resource "([a-z0-9_]+)" "([a-z0-9_]+)".*/"\1.\2"/p' "$here/terraform/pilot/stack.tf" | paste -sd, -)]" ;;
   esac
   if [ "$step" = W8 ]; then
@@ -869,7 +913,7 @@ u10() {
   pass "$smoke unread feedback rows, all the smoke's; none marked read: the owner marks them by hand (docs/pilot-runbook.md)"
 }
 follow() {
-  local minutes="$1" base now due out epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left
+  local minutes="$1" base now due out epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left code verdict failures first_at last_at works_at newest_at newest_epoch
   shift
   roll_args "$@"
   base="$(field U7 begin t)"
@@ -890,13 +934,25 @@ follow() {
     return 75
   fi
   out="$(host_script snapshots)"
+  if [ -f "$rolldir/snapshots-$minutes.txt" ]; then cp "$rolldir/snapshots-$minutes.txt" "$rolldir/snapshots-$minutes-$(date -u +%Y%m%dT%H%M%SZ).txt"; fi
   printf '%s\n' "$out" > "$rolldir/snapshots-$minutes.txt"
   [[ "$out" == *"restarts=0"* ]] || refuse "the exchange restarted after W8"
-  ! sed -n '/^SNAPSHOT_LOG_LINES:/,$p' <<<"$out" | grep -i 'snapshot failed' >/dev/null || refuse "the exchange logged a failed records snapshot"
+  before_epoch="$(sed -nE 's/^LEASE ([0-9]+)\|.*/\1/p' "$rolldir/before/settings.txt")"
+  [[ "$before_epoch" =~ ^[0-9]+$ ]] || refuse "the before-record names no lease epoch"
+  code=0
+  verdict="$(python3 -I "$here/rollout/snapshots.py" "$rolldir/snapshots-$minutes.txt" "$before_epoch")" || code=$?
+  if [ "$code" = 46 ]; then
+    printf '%s\n' "$verdict" | grep -v '^FIELDS ' > "$rolldir/snapshots-$minutes-verdict.txt"
+    read -r _ failures first_at last_at works_at newest_at newest_epoch <<<"$(grep '^FIELDS ' <<<"$verdict")"
+    note "$step" breach ",\"failures\":$failures,\"first_failed_at\":\"$first_at\",\"last_failed_at\":\"$last_at\",\"works_again_at\":\"$works_at\",\"newest_snapshot_at\":\"$newest_at\",\"newest_epoch\":$newest_epoch"
+    grep -v '^FIELDS ' <<<"$verdict" >&2
+    echo "BREACH $step: $minutes minutes after the restart a records snapshot failed and recovered, and a newer snapshot from the new process is in the journal; recorded as a breach (exit 46), not a pass" >&2
+    return 46
+  fi
+  [ "$code" = 0 ] || refuse "the exchange logged a failed records snapshot: $(tr '\n' ' ' <<<"$verdict" | cut -c1-400)"
   if [ "$minutes" = 70 ]; then
     epoch="$(sed -nE 's/^NEWEST_SNAPSHOT seq [0-9]+ time .* epoch ([0-9]+)$/\1/p' <<<"$out")"
-    before_epoch="$(sed -nE 's/^LEASE ([0-9]+)\|.*/\1/p' "$rolldir/before/settings.txt")"
-    [[ "$epoch" =~ ^[0-9]+$ && "$before_epoch" =~ ^[0-9]+$ ]] && [ "$epoch" -gt "$before_epoch" ] || refuse "the newest snapshot is from epoch ${epoch:-none}, not from the new process (after epoch $before_epoch)"
+    [[ "$epoch" =~ ^[0-9]+$ ]] && [ "$epoch" -gt "$before_epoch" ] || refuse "the newest snapshot is from epoch ${epoch:-none}, not from the new process (after epoch $before_epoch)"
   fi
   pass "$minutes minutes after the restart: no restart, no failed snapshot"
 }
@@ -904,8 +960,11 @@ f1() { follow 15 "$@"; }
 f2() { follow 40 "$@"; }
 f3() { follow 70 "$@"; }
 u12() {
-  local record_file="$config/rollout-$id.txt" branch url wt now lost new
+  local record_file="$config/rollout-$id.txt" branch url wt now lost new f n
   roll_args "$@"
+  for f in F1 F2 F3; do
+    done_ok "$f" || breached "$f" || refuse "$f has not passed or recorded a records snapshot breach (exit 46); nothing is closed"
+  done
   now="$(host_script sessions)"
   printf '%s\n' "$now" > "$rolldir/sessions-close.txt"
   python3 -I "$here/rollout/identities.py" "$rolldir/after/sessions.txt" "$rolldir/sessions-close.txt" > "$rolldir/identities-close.txt" || refuse "the after-record or the host gave no Kratos identity list that matches its count"
@@ -935,6 +994,13 @@ u12() {
     echo "-- smoke"; grep -E '^\[.*\] (PASS|FAIL|RESULT)' "$rolldir/smoke.txt" | sed -E 's/^\[[^]]*\] //' || true
     echo "-- feedback: the smoke's rows stay unread; the owner reads and marks them (docs/pilot-runbook.md)"
     echo "-- follow-ups"; for n in 15 40 70; do echo "$n min: $(grep -c 'restarts=0' "$rolldir/snapshots-$n.txt" || true) restarts-zero line"; done
+    for f in F1 F2 F3; do
+      if has "$f" breach; then
+        n="$(case "$f" in F1) echo 15 ;; F2) echo 40 ;; *) echo 70 ;; esac)"
+        echo "-- $f: a records snapshot failed and recovered: recorded as a breach (exit 46), not a pass"
+        cat "$rolldir/snapshots-$n-verdict.txt"
+      fi
+    done
     echo "-- unproven: whether a tester noticed the outage; the catch-up path for more than 50 rows; real tester feedback"
   } > "$record_file"
   chmod 600 "$record_file"
@@ -963,12 +1029,17 @@ u12() {
     fi
     printf 'What: records that the pilot now runs %s, so the next upgrade rehearsal starts from it.\nVerify: the nightly upgrade-rehearsal job rehearses from it; not visible on the pilot, which is already on it (rollout %s).\nExpect: one file changes, deploy/aws/pilot-release; class B, docs class for CI.\n' "$commit" "$id" > "$rolldir/release-pr-body.txt"
     if done_ok W8R; then printf "Note: W8's restart failed and the stack was recovered by hand (W8R); the outage budget was breached and U7 did not pass. The record file says what was done.\n" >> "$rolldir/release-pr-body.txt"; fi
+    for f in F1 F2 F3; do
+      if has "$f" breach; then printf 'Note: at %s a records snapshot failed (last at %s) and worked again at %s, with a newer snapshot at %s; recorded as a breach (exit 46), not a pass (issue #384).\n' "$f" "$(field "$f" breach last_failed_at)" "$(field "$f" breach works_again_at)" "$(field "$f" breach newest_snapshot_at)" >> "$rolldir/release-pr-body.txt"; fi
+    done
     url="$(cd "$root" && gh pr create --draft --base main --head "$branch" --title "pilot-release: the pilot runs ${commit:0:8}" --body-file "$rolldir/release-pr-body.txt")"
   fi
   echo "pilot-release PR #${url##*/}: $url (draft; merge it yourself)"
   pass "the record is in $record_file and the pilot-release PR is open as a draft; identities: none lost since U7, $new new"
 }
 done_ok() { grep -qE "\"step\":\"$1\",\"event\":\"end\",.*\"exit\":0\}" "$record"; }
+last_end() { grep -F "\"step\":\"$1\",\"event\":\"end\"" "$record" | tail -1 | sed -nE 's/.*"exit":([0-9]+)\}$/\1/p'; }
+breached() { has "$1" breach && [ "$(last_end "$1")" = 46 ]; }
 w1_with_retry() {
   local out sig rc=0
   out="$(mktemp)"
@@ -991,8 +1062,9 @@ all_stopped() {
   if [ "$rc" != 0 ] && began U6 && ! done_ok W8 && ! done_ok W8R; then stop_watcher; fi
 }
 all() {
-  local s rc wait_flag=""
+  local s rc wait_flag="" f closed=""
   roll_args "$@"
+  ! has superseded closed || refuse "rollout $id was closed as superseded by $(field superseded closed by); nothing more runs in it"
   [ "${3:-}" != --wait ] || wait_flag=--wait
   trap all_stopped EXIT
   trap 'exit 130' INT
@@ -1005,6 +1077,8 @@ all() {
         if done_ok W8; then echo "SKIP $s: finished"; continue; fi ;;
       U7) if done_ok W8R && ended_with U7 45; then echo "SKIP U7: compared after W8R; not a pass"; continue; fi
         if done_ok U7; then echo "SKIP $s: finished"; continue; fi ;;
+      F1 | F2 | F3) if done_ok "$s"; then echo "SKIP $s: finished"; continue; fi
+        if breached "$s"; then echo "SKIP $s: a records snapshot breach is recorded (exit 46); not a pass"; continue; fi ;;
       *) if done_ok "$s"; then echo "SKIP $s: finished"; continue; fi ;;
     esac
     rc=0
@@ -1017,11 +1091,20 @@ all() {
       echo "U7: not a pass (W8 recovered by hand); going on with the read-only checks and the smoke"
       continue
     fi
+    if [[ "$s" == F[123] ]] && [ "$rc" = 46 ] && breached "$s"; then
+      echo "$s: a records snapshot failed and recovered; recorded as a breach (exit 46), not a pass; going on"
+      continue
+    fi
     if [ "$rc" != 0 ]; then
       echo "STOP $s: exit $rc; the journal $record shows where; run the same command again to resume" >&2
       exit "$rc"
     fi
   done
+  for f in F1 F2 F3; do if has "$f" breach; then closed="$closed $f"; fi; done
+  if [ -n "$closed" ]; then
+    echo "CLOSED all: rollout $id is closed with a records snapshot breach at${closed} (exit 46); the record and the pilot-release pull request say so; not a pass" >&2
+    exit 46
+  fi
   echo "PASS all: rollout $id is done"
 }
 
@@ -1071,6 +1154,7 @@ case "$step" in
   W7) run w7 ;;
   W8) if [ "$#" -ge 2 ]; then extra_args none "$@"; pin_roll "$@"; else pin "${1:?W8 needs the commit}" ""; fi; w8_again; run w8 "$@" ;;
   W8R) [ "$#" = 3 ] || refuse "W8R takes the commit, the input file and the file that says what was done"; pin_roll "$1" "$2"; run w8r "$@" ;;
+  superseded) [ "$#" = 5 ] || refuse "superseded takes the commit, the input file, the file that says what was done, the later rollout id and its input file"; pin_roll "$1" "$2"; run superseded "$@" ;;
   W9) echo "W9 runs inside W8: Caddy asks for the certificate when the play starts it" >&2; exit 1 ;;
   rollback) rollback ;;
   probe) probe_host ;;
