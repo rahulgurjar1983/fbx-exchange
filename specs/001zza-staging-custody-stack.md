@@ -79,6 +79,29 @@ no pruning, and the custody rail is `BTC/bitcoin-regtest`.
 - `wipe`: `down -v` (journal, identities, mail), then remove the state folder. The chain volume
   is kept.
 
+**Review round 1 (Codex terra, 2026-12-12, all six accepted).**
+
+- **Ownership.** Two fixed projects: `fbx-staging` (testnet4, the owner's) and
+  `fbx-staging-check` (regtest, the check's); the chain picks the project, and any other
+  `COMPOSE_PROJECT_NAME` is refused. `up.sh` stamps a marker volume `<project>-marker` with the
+  labels `fbx.staging.owner`, `fbx.staging.chain` and `fbx.staging.launched` (Unix seconds) when
+  it makes the project, and refuses a project that has containers, volumes or state but no
+  marker. `wipe.sh` and `stop.sh` refuse before any Compose or removing call when the marker is
+  missing or names another project or chain.
+- **Wallets.** The chain volume keeps every wallet the stack made: the custody wallets (one a
+  journal, unencrypted test wallets) and the funder. Before it removes anything, `wipe.sh`
+  reports each wallet's balance and refuses a non-zero one unless it is given
+  `--sweep <address>` (it sends everything there with `sendall` and prints each txid) or
+  `--abandon`.
+- **The limit, enforced.** `journal_limit_hours` in `deploy/staging/lib.sh` is the one value.
+  `up.sh` prints the deadline (launch plus the limit), refuses a journal past it, and arms a
+  transient user timer (`systemd-run --user`) that runs `stop.sh` at the deadline; it fails if
+  the user manager is not there. Server 1's user `rahul` lingers (`loginctl show-user rahul -p
+  Linger`: `Linger=yes`, 2026-12-12), so the timer outlives a logout. `stop.sh` stops every
+  service and writes why; `up.sh` then refuses with that reason until a wipe.
+- **The RPC cookie** lives on a tmpfs volume, mode 0700, owned by the state's owner; the checks
+  read both the model and the running mount.
+
 **The 24 h limit.** A journal with custody terms (format 2) must not run longer than about 24 h.
 The records snapshot of a format-2 journal uses encoding 4, which takes too long past about
 200,000 batches (issue #384, plan 1zz). At 500 ms a seal, that is 172,800 batches a day. So the
