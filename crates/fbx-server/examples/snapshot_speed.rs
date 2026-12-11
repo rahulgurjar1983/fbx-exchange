@@ -25,6 +25,8 @@ use std::time::Duration;
 
 use fbx_server::SnapshotTimings;
 
+type Timer = fn(&[u8], u64, u64) -> Result<SnapshotTimings, String>;
+
 const PILOT_BATCHES: u64 = 2_090_000;
 const FORMAT_2_LIMIT: u64 = 350_000;
 const FINISHED: u64 = 1_000;
@@ -78,12 +80,11 @@ struct Check {
 }
 
 fn run(check: &Check) -> Result<bool, String> {
-    let (name, time): (&str, fn(&[u8], u64, u64) -> Result<SnapshotTimings, String>) =
-        if check.encoding == 3 {
-            ("snapshot_encoding_3.hex", fbx_server::snapshot_timings_3)
-        } else {
-            ("snapshot_encoding_4.hex", fbx_server::snapshot_timings)
-        };
+    let (name, time): (&str, Timer) = if check.encoding == 3 {
+        ("snapshot_encoding_3.hex", fbx_server::snapshot_timings_3)
+    } else {
+        ("snapshot_encoding_4.hex", fbx_server::snapshot_timings)
+    };
     let state = fixture(name)?;
     reset_peak()?;
     let t = time(&state, check.batches, FINISHED).map_err(|e| {
