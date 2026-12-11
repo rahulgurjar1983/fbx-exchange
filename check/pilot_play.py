@@ -53,6 +53,7 @@ WANT_ENV = {
     "production": {"FBX_ENVIRONMENT": "production", "FBX_RETENTION_DAYS": "2557", "FBX_BACKUP_POSITION": "verifier",
                    "FBX_RECORDS_BUCKET": PRIMARY_BUCKET},
 }
+SAFE_BOOK_OPEN_MAX = "190"
 results = []
 
 
@@ -287,6 +288,25 @@ def host_env_per_phase(hosts):
             problems.append(f"{phase}: host.env FBX_INVITES_DIR={env.get('FBX_INVITES_DIR')}")
         problems += phase_exchange_env(host, phase, env)
     check("3.5", "host_env_holds_1_day_in_certification_and_2557_in_production", problems)
+
+
+def book_limit(cert, prod):
+    problems = []
+    for phase, host in (("certification", cert), ("production", prod)):
+        env = host.env()
+        if env.get("FBX_BOOK_OPEN_MAX") != SAFE_BOOK_OPEN_MAX:
+            problems.append(f"{phase}: a play with no book_open_max wrote FBX_BOOK_OPEN_MAX={env.get('FBX_BOOK_OPEN_MAX')}, not {SAFE_BOOK_OPEN_MAX}")
+        if "FBX_ACCOUNT_OPEN_MAX" in env:
+            problems.append(f"{phase}: a play with no account_open_max wrote FBX_ACCOUNT_OPEN_MAX={env['FBX_ACCOUNT_OPEN_MAX']}")
+    rc, out = cert.play("certification", book_open_max="500", account_open_max="20")
+    env = cert.env()
+    if rc != 0 or env.get("FBX_BOOK_OPEN_MAX") != "500" or env.get("FBX_ACCOUNT_OPEN_MAX") != "20":
+        problems.append(f"book_open_max=500 account_open_max=20 exited {rc} and wrote {env.get('FBX_BOOK_OPEN_MAX')} and {env.get('FBX_ACCOUNT_OPEN_MAX')}: {out[-300:]}")
+    rc, out = cert.play("certification")
+    env = cert.env()
+    if rc != 0 or env.get("FBX_BOOK_OPEN_MAX") != SAFE_BOOK_OPEN_MAX or "FBX_ACCOUNT_OPEN_MAX" in env:
+        problems.append(f"the next play with neither put back {env.get('FBX_BOOK_OPEN_MAX')} and {env.get('FBX_ACCOUNT_OPEN_MAX')}, not {SAFE_BOOK_OPEN_MAX} and none: {out[-300:]}")
+    check("3.5b", "host_env_holds_book_open_max_190_unless_the_play_names_another", problems)
 
 
 def phase_exchange_env(host, phase, env):
@@ -528,7 +548,9 @@ class SystemdHost:
         up = sh(self.name, f"for i in $(seq 1 {BOUND_S}); do s=$(systemctl is-system-running 2>/dev/null || true); "
                 "case $s in running|degraded) echo $s; exit 0 ;; esac; sleep 1; done; systemctl list-jobs; exit 1", check=False, timeout=BOUND_S + 30)
         if up.returncode != 0:
-            fail(f"systemd did not come up in the Debian 13 host {self.name}: {(up.stdout + up.stderr)[-800:]}")
+            state = docker("inspect", "-f", "{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}", self.name, check=False)
+            logs = docker("logs", "--tail", "40", self.name, check=False)
+            fail(f"systemd did not come up in the Debian 13 host {self.name}: {(up.stdout + up.stderr)[-800:]}; container {(state.stdout + state.stderr).strip()}; its last lines: {(logs.stdout + logs.stderr)[-1500:]}")
 
     def invocations(self, *units):
         r = sh(self.name, " && ".join(f"systemctl show -p InvocationID --value {u}" for u in units), check=False)
@@ -772,7 +794,7 @@ RESTART_BOUND_S = 30
 
 def calls_of(host):
     r = sh(host.name, "cat /var/log/docker.calls 2>/dev/null || true", check=False)
-    return [json.loads(line) for line in r.stdout.splitlines() if line]
+    return [json.loads(line) for line in r.stdout.split("\n")[:-1] if line]
 
 
 def ups(calls):
@@ -1006,6 +1028,10 @@ def interrupted_first_play(run, image):
     check("L.9", "an_interrupted_first_play_reruns_with_its_terms", problems)
 
 
+LEFTOVER_CALLS = [["ps", "-aq", "--filter", "label=com.docker.compose.project=fbx"],
+                  ["network", "ls", "-q", "--filter", "label=com.docker.compose.project=fbx"]]
+
+
 def unit_calls(host):
     r = sh(host.name, "cat /var/log/docker.calls 2>/dev/null; rm -f /var/log/docker.calls", check=False)
     return [json.loads(line) for line in r.stdout.splitlines() if line]
@@ -1047,10 +1073,10 @@ def unit_follows_host_env(run, image, problems):
     custody_files = ["-f", "compose.pilot-custody.yaml"]
     terms_words = TERMS_FILES.split()
     for label, files in (("no terms", want_base), ("terms", want_base + terms_words), ("custody and terms", want_base + custody_files + terms_words)):
-        want = [["compose", "-p", "fbx", *files, "up", "-d", "--no-build", "--remove-orphans"], ["compose", "-p", "fbx", *files, "down"]]
+        want = [*LEFTOVER_CALLS, ["compose", "-p", "fbx", *files, "up", "-d", "--no-build", "--remove-orphans"], ["compose", "-p", "fbx", *files, "down"]]
         if calls.get(label) != want:
-            problems.append(f"with {label} the real unit ran docker {calls.get(label)}, not {want}")
-    return {label: [c[0][i + 1] for i, w in enumerate(c[0]) if w == "-f"] for label, c in calls.items() if c}
+            problems.append(f"with {label} the real unit ran docker {calls.get(label)}, not {want}: a start must first clear the networks a failed up left, only when no container of the project exists (issue #380)")
+    return {label: [u[i + 1] for i, w in enumerate(u) if w == "-f"] for label, c in calls.items() for u in [next((x for x in c if x[:1] == ["compose"]), [])] if c}
 
 
 def terms_follow_the_hosts_file(run, image, play_problems):
@@ -1126,6 +1152,7 @@ def main():
         prod.controller(secrets.token_hex(20))
         prod_first = prod.play("production")
         host_env_per_phase({"certification": (cert, cert_first), "production": (prod, prod_first)})
+        book_limit(cert, prod)
         production_refuses_certification(cert, prod)
         invite_replace(cert)
         unmarked_host_fails_closed(run, image)
@@ -1152,7 +1179,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 16:
+    if failed or len(results) != 17:
         sys.exit(1)
 
 

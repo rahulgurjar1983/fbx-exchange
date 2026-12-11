@@ -257,3 +257,149 @@ fn rehearsal_launch_takes_only_its_rail_sets() {
         "a rehearsal journal's terms take a faucet"
     );
 }
+
+const SOME_NOT_ALL: &str = "a limits map with deposit_day on some assets and not others";
+const DEPOSIT_DAY_RULE: &str =
+    "a deposit day that is null for a gas asset, or for BTC and USDT absent, or above the ceiling";
+const NOT_DECIMAL: &str = "not a decimal string";
+
+fn five_key_plants(record: &Value) -> Vec<(&'static str, Value, &'static str)> {
+    let planted = |change: &dyn Fn(&mut Value)| {
+        let mut r = record.clone();
+        change(&mut r["body"]["limits"]);
+        r
+    };
+    vec![
+        (
+            "a limits map with deposit_day on three assets of four",
+            planted(&|l| {
+                l["BTC"]
+                    .as_object_mut()
+                    .expect("asset")
+                    .remove("deposit_day");
+            }),
+            SOME_NOT_ALL,
+        ),
+        (
+            "a gas asset with a deposit_day",
+            planted(&|l| l["ETH"]["deposit_day"] = json!("1")),
+            DEPOSIT_DAY_RULE,
+        ),
+        (
+            "a null deposit_day for USDT",
+            planted(&|l| l["USDT"]["deposit_day"] = Value::Null),
+            DEPOSIT_DAY_RULE,
+        ),
+        (
+            "a deposit_day above its ceiling",
+            planted(&|l| l["BTC"]["deposit_day"] = json!("2100000000000001")),
+            DEPOSIT_DAY_RULE,
+        ),
+        (
+            "a negative deposit_day",
+            planted(&|l| l["BTC"]["deposit_day"] = json!("-1")),
+            NOT_DECIMAL,
+        ),
+        (
+            "a deposit_day with a leading zero",
+            planted(&|l| l["BTC"]["deposit_day"] = json!("0180000")),
+            NOT_DECIMAL,
+        ),
+        (
+            "a deposit_day in exponent form",
+            planted(&|l| l["BTC"]["deposit_day"] = json!("18e4")),
+            NOT_DECIMAL,
+        ),
+        (
+            "a deposit_day as a number",
+            planted(&|l| l["BTC"]["deposit_day"] = json!(180_000)),
+            "invalid type: integer",
+        ),
+    ]
+}
+
+#[test]
+fn a_five_key_limits_map_is_read_and_written_exactly() {
+    let launch = record_of("launch", 2);
+    assert!(
+        launch["body"]["limits"]["BTC"]["deposit_day"].is_string(),
+        "the deposit_day journal launches with five keys"
+    );
+    let line = round_trips(&launch).expect("the five-key launch control");
+    assert!(
+        line.contains(r#""day":"1800000","deposit_day":"180000","exchange_day""#),
+        "{line}"
+    );
+    assert!(
+        line.contains(r#""deposit_day":null"#),
+        "a gas asset's deposit_day is null: {line}"
+    );
+    let changed = record_of("limits_changed", 2);
+    round_trips(&changed).expect("the five-key limits_changed control");
+    for record in [&launch, &changed] {
+        for (what, planted, refusal) in five_key_plants(record) {
+            let text = serde_json::to_string(&planted).expect("JSON");
+            let refused = Record::parse_line(&text).expect_err(what).to_string();
+            assert!(refused.contains(refusal), "{what}: {refused}");
+        }
+    }
+    let four = record_of("launch", 0);
+    assert!(
+        four["body"]["limits"]["BTC"].get("deposit_day").is_none(),
+        "the mainnet vectors keep four keys until plan 1zs's slice 1"
+    );
+    round_trips(&four).expect("the four-key launch control");
+}
+
+fn without_deposit_day(record: &Value) -> Value {
+    let mut four = record.clone();
+    for asset in ["BTC", "ETH", "TRX", "USDT"] {
+        four["body"]["limits"][asset]
+            .as_object_mut()
+            .expect("asset")
+            .remove("deposit_day");
+    }
+    four
+}
+
+#[test]
+fn a_five_key_limits_map_exists_only_in_a_pilot_rules_journal() {
+    let launch = record_of("launch", 2);
+    round_trips(&launch).expect("the pilot-rules five-key control");
+    let mut test_journal = without_deposit_day(&launch);
+    test_journal["body"]
+        .as_object_mut()
+        .expect("body")
+        .remove("pilot_rules");
+    round_trips(&test_journal).expect("the four-key test journal launch control");
+    let mut five_in_a_test_journal = launch.clone();
+    five_in_a_test_journal["body"]
+        .as_object_mut()
+        .expect("body")
+        .remove("pilot_rules");
+    let refused = round_trips(&five_in_a_test_journal)
+        .expect_err("a launch without pilot_rules takes deposit_day");
+    assert!(
+        refused.contains("exists only in a pilot-rules journal"),
+        "{refused}"
+    );
+    let terms = |record: &Value| {
+        serde_json::to_vec(&json!({
+            "limits": record["body"]["limits"],
+            "markets": record["body"]["markets"],
+            "operators": record["body"]["operators"],
+            "rails": record["body"]["rails"],
+        }))
+        .expect("terms")
+    };
+    fbx_journal::Custody::from_launch_terms(&terms(&test_journal))
+        .expect("four-key launch terms control");
+    let refused = fbx_journal::Custody::from_launch_terms(&terms(&five_in_a_test_journal))
+        .expect_err("launch terms without pilot rules take deposit_day");
+    assert!(
+        refused
+            .to_string()
+            .contains("exists only in a pilot-rules journal"),
+        "{refused}"
+    );
+}

@@ -238,9 +238,16 @@ impl MarketLimits {
 
 /// The business limits in force (record format 2, sections 2 and 9): one entry per asset, and
 /// the market limits a `limits_changed` carries for the next batch to open.
+///
+/// `deposit_day` is plan 1zs's fifth limit key (plan 1zs section 3.2): the most one account may
+/// have credited in an asset per UTC day. It exists only in a pilot-rules journal's `limits`,
+/// between `day` and `exchange_day`. It is held here rather than in [`AssetLimits`] so that
+/// struct keeps its four-key form until plan 1zs's slice 1: `None` writes the four-key form every
+/// journal carries today, and `Some` writes the five-key pilot-rules form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     assets: [AssetLimits; 4],
+    deposit_day: Option<[Option<u128>; 4]>,
     markets: MarketLimits,
 }
 
@@ -252,6 +259,7 @@ impl Limits {
     pub const fn certification() -> Self {
         Self {
             markets: MarketLimits::certification(),
+            deposit_day: None,
             assets: [
                 AssetLimits {
                     ceiling: hard_maximum(Asset::Btc),
@@ -296,6 +304,21 @@ impl Limits {
         self.assets[Self::index(asset)]
     }
 
+    /// The `deposit_day` of each asset, in asset order, when this is a five-key pilot-rules
+    /// limits map (plan 1zs section 3.2): a number for BTC and USDT, a null for a gas asset;
+    /// `None` when the map carries the four-key form every journal has today.
+    #[must_use]
+    pub const fn deposit_days(&self) -> Option<[Option<u128>; 4]> {
+        self.deposit_day
+    }
+
+    /// Whether this limits map carries plan 1zs's five-key form (a `deposit_day` on every
+    /// asset). The writer refuses that form until plan 1zs's slice 1 books it.
+    #[must_use]
+    pub const fn has_deposit_day(&self) -> bool {
+        self.deposit_day.is_some()
+    }
+
     /// The market limits.
     #[must_use]
     pub const fn markets(&self) -> MarketLimits {
@@ -313,6 +336,14 @@ impl Limits {
     #[must_use]
     pub const fn with(mut self, asset: Asset, limits: AssetLimits) -> Self {
         self.assets[Self::index(asset)] = limits;
+        self
+    }
+
+    /// These limits with plan 1zs's `deposit_day` keys in the five-key form (plan 1zs section
+    /// 3.2): `Some` for BTC and USDT, `Some(None)` (a null) for a gas asset.
+    #[must_use]
+    pub const fn with_deposit_day(mut self, days: [Option<u128>; 4]) -> Self {
+        self.deposit_day = Some(days);
         self
     }
 
@@ -367,6 +398,19 @@ impl Limits {
                     id,
                 ));
             }
+            if let Some(days) = self.deposit_day {
+                let day = days[Self::index(asset)];
+                let fits = match asset {
+                    Asset::Btc | Asset::Usdt => day.is_some_and(|d| d <= ceiling),
+                    Asset::Eth | Asset::Trx => day.is_none(),
+                };
+                if !fits {
+                    return Err(JournalError::new(
+                        "a deposit day that is null for a gas asset, or for BTC and USDT absent, or above the ceiling (plan 1zs section 3.2)",
+                        id,
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -381,6 +425,9 @@ impl Limits {
                     LimitWire {
                         ceiling: l.ceiling.to_string(),
                         day: l.day.map(|d| d.to_string()),
+                        deposit_day: self
+                            .deposit_day
+                            .map(|days| DepositDay(days[Self::index(*a)].map(|n| n.to_string()))),
                         exchange_day: l.exchange_day.map(|d| d.to_string()),
                         net: l.net.map(|d| d.to_string()),
                     },
@@ -397,10 +444,20 @@ impl Limits {
             ));
         }
         let mut limits = Self::certification();
+        let mut any_deposit_day = false;
+        let mut all_deposit_day = true;
+        let mut days = [None; 4];
         for asset in ASSETS {
             let entry = wire.get(asset_id(asset)).ok_or_else(|| {
                 JournalError::new("a limits map without an asset", asset_id(asset))
             })?;
+            match &entry.deposit_day {
+                Some(day) => {
+                    any_deposit_day = true;
+                    days[Self::index(asset)] = day.0.as_deref().map(parse_decimal).transpose()?;
+                }
+                None => all_deposit_day = false,
+            }
             limits = limits.with(
                 asset,
                 AssetLimits {
@@ -414,6 +471,15 @@ impl Limits {
                     net: entry.net.as_deref().map(parse_decimal).transpose()?,
                 },
             );
+        }
+        if any_deposit_day && !all_deposit_day {
+            return Err(JournalError::new(
+                "a limits map with deposit_day on some assets and not others (plan 1zs section 3.2)",
+                "deposit_day",
+            ));
+        }
+        if all_deposit_day {
+            limits = limits.with_deposit_day(days);
         }
         Ok(limits)
     }
@@ -554,6 +620,22 @@ impl Custody {
             pilot_rules: true,
             ..self
         })
+    }
+
+    /// Checks that a `deposit_day` key exists only in a pilot-rules journal's limits (plan 1zs
+    /// section 3.2): a mainnet journal or a rehearsal journal.
+    ///
+    /// # Errors
+    ///
+    /// Fails when these terms are not pilot-rules terms and their limits carry `deposit_day`.
+    pub fn check_deposit_day_form(&self) -> Result<(), JournalError> {
+        if self.limits.has_deposit_day() && !self.is_pilot_rules() {
+            return Err(JournalError::new(
+                "a limits map with deposit_day exists only in a pilot-rules journal",
+                "limits",
+            ));
+        }
+        Ok(())
     }
 
     /// Whether these are a rehearsal journal's terms (plan 1zr section 3).
@@ -737,13 +819,15 @@ impl Custody {
                 token: r.token,
             })
             .collect();
-        Self::from_wire(
+        let terms = Self::from_wire(
             rails,
             &file.operators,
             &limits,
             &markets,
             file.faucet_assets.as_deref(),
-        )
+        )?;
+        terms.check_deposit_day_form()?;
+        Ok(terms)
     }
 
     /// The `limits` and `markets` fields these terms launch with, in the launch record's wire
@@ -789,6 +873,8 @@ struct LimitFile {
     ceiling: String,
     #[serde(deserialize_with = "nullable")]
     day: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    deposit_day: Option<DepositDay>,
     #[serde(deserialize_with = "nullable")]
     exchange_day: Option<String>,
     #[serde(deserialize_with = "nullable")]
@@ -823,6 +909,7 @@ impl LimitsFile {
                 LimitWire {
                     ceiling: l.ceiling,
                     day: l.day,
+                    deposit_day: l.deposit_day,
                     exchange_day: l.exchange_day,
                     net: l.net,
                 },
@@ -861,10 +948,20 @@ where
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct DepositDay(Option<String>);
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LimitWire {
     ceiling: String,
     day: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    deposit_day: Option<DepositDay>,
     exchange_day: Option<String>,
     net: Option<String>,
 }

@@ -281,6 +281,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>archive_audit_pending</code></td><td>409</td><td>The exchange has not finished checking its archive from the beginning, or holds an archive breach marker, so it takes no rail resume yet. Nothing was written.</td></tr>
 <tr><td><code>backup</code></td><td>503</td><td>No verified backup position is known yet. Ask again after Retry-After.</td></tr>
 <tr><td><code>body</code></td><td>400</td><td>The body is not JSON of the shape this route takes, a field is missing or of the wrong kind, or a query value is missing. A modify, cancel or cancel-all that sends an op field is refused too.</td></tr>
+<tr><td><code>book_full</code></td><td>409</td><td>The book already holds the most open orders the exchange takes. Nothing was written; cancel an order or try again later.</td></tr>
 <tr><td><code>changed_by_fill</code></td><td>409</td><td>The order&#x27;s remaining size is not the size your modify expected, because a fill changed it. Read the open orders and decide again.</td></tr>
 <tr><td><code>client_id</code></td><td>400, 409</td><td>400: client_id is missing or out of range on a withdrawal. 409: this client_id was used before for a different withdrawal.</td></tr>
 <tr><td><code>clock</code></td><td>503</td><td>The exchange cannot trust its clock right now and wrote nothing. Ask again after Retry-After.</td></tr>
@@ -320,6 +321,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>permissions</code></td><td>400</td><td>The key&#x27;s permissions or address ranges are not valid.</td></tr>
 <tr><td><code>price</code></td><td>503</td><td>No reference price is known. The public routes do not give this code today; it is listed because the 503 type is shared with the exchange&#x27;s internal routes.</td></tr>
 <tr><td><code>price_range</code></td><td>409</td><td>The price is outside the market&#x27;s allowed range.</td></tr>
+<tr><td><code>queue_full</code></td><td>409</td><td>Too many requests are already waiting for the sealed batch&#x27;s outcome. Nothing was written; send it again after the outcome.</td></tr>
 <tr><td><code>rail</code></td><td>400</td><td>No such deposit or withdrawal rail for this asset and network.</td></tr>
 <tr><td><code>rail_closing</code></td><td>409</td><td>The rail is closing, so this request is not taken.</td></tr>
 <tr><td><code>range</code></td><td>400</td><td>A number is outside its range (a whole number from 0 to 2^53 - 1), or from_gen is not the generation at that position.</td></tr>

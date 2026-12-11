@@ -310,6 +310,12 @@ class Rehearsal:
         finally:
             conn.close()
 
+    def serving(self):
+        try:
+            return self.raw("GET", "/v1/status")[0]
+        except (OSError, http.client.HTTPException):
+            return None
+
     def markets(self):
         try:
             status, _, body = self.raw("GET", "/v1/markets")
@@ -496,7 +502,7 @@ class Rehearsal:
             if r.returncode != 0:
                 die(f"recreating the exchange with open registration exited {r.returncode}: {r.stderr[-500:]}")
             deadline = time.monotonic() + 300
-            while self.markets()[0] != 200 and time.monotonic() < deadline:
+            while (self.markets()[0] != 200 or self.serving() != 200) and time.monotonic() < deadline:
                 time.sleep(0.5)
             time.sleep(3)
         elif name == "public_listener":

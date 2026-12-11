@@ -553,7 +553,8 @@ impl JournalDb {
     /// Fails with [`IoError::is_fenced`] if the lease is lost, and with
     /// [`IoError::is_chain_break`] unless each record follows the one before by number and
     /// hash, keeps its generation (a recovery starts a new one from the tail), and an empty
-    /// journal starts with the launch record.
+    /// journal starts with the launch record. A database transaction timeout ends the session
+    /// and fails with [`IoError::is_transaction_timeout`].
     pub async fn append(&mut self, records: &[Record]) -> Result<(), IoError> {
         self.statement();
         bounded(self.bounds.statement, async {
@@ -578,8 +579,7 @@ impl JournalDb {
     /// more than half of `margin`, leaving less than the other half for the append request's
     /// transmission, or the bound is under 1 ms (`0ms` would switch the timeout off), nothing is
     /// appended and `Ok(false)` comes back. A stall in transmission past that half is outside
-    /// any client-side bound (issue #121). A timeout ends
-    /// the session and is an unknown result.
+    /// any client-side bound (issue #121). A timeout ends the session and leaves the result unknown.
     ///
     /// # Errors
     ///
@@ -630,10 +630,15 @@ impl JournalDb {
                 .client
                 .execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
                 .await
+                .map(|_| true)
                 .map_err(IoError::from_database);
-            self.client.batch_execute(&restore).await?;
-            appended?;
-            Ok(true)
+            if !appended
+                .as_ref()
+                .is_err_and(IoError::is_transaction_timeout)
+            {
+                self.client.batch_execute(&restore).await?;
+            }
+            appended
         })
         .await
     }

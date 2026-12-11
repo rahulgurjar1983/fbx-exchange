@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import re
 import shutil
@@ -25,6 +26,9 @@ PHASES = {
 }
 DIGEST = "sha256:" + "0" * 64
 STACK = AWS / "terraform" / "pilot" / "stack.tf"
+DOCKER_POOLS = [ipaddress.ip_network(f"172.{n}.0.0/16") for n in range(17, 32)] + [ipaddress.ip_network("192.168.0.0/16")]
+VPC = ipaddress.ip_network("172.31.0.0/16")
+CHRONY = AWS / "chrony.host.conf"
 results = []
 
 
@@ -99,9 +103,9 @@ def host_env(secrets, invites, phase):
     }
 
 
-def model(deploy, env):
+def model(deploy, env, files=None):
     args = ["docker", "compose", "-p", "fbx"]
-    for name in ORDER:
+    for name in files or ORDER:
         args += ["-f", name]
     r = subprocess.run([*args, "config", "--format", "json"], cwd=deploy, env=env, capture_output=True, text=True,
                        timeout=120, check=False)
@@ -272,6 +276,78 @@ def unit_merges_in_order():
     return problems
 
 
+def file_list(words):
+    words = words.split()
+    return [words[i + 1] for i, w in enumerate(words) if w == "-f" and i + 1 < len(words)]
+
+
+def host_stacks():
+    pilot = unit_files().get("ExecStart", [])
+    unit = yaml.safe_load((AWS / "ansible" / "pilot-unit.yml").read_text())
+    custody = [t for t in unit if t.get("name") == "The custody overlay in the stack's unit"]
+    custody = file_list(custody[0]["vars"]["custody_files"]) if len(custody) == 1 else []
+    phase = (AWS / "ansible" / "pilot-phase.yml").read_text()
+    terms = re.findall(r"FBX_TERMS_COMPOSE=\{\{ '(-f [^']+)' if", phase)
+    terms = file_list(terms[0]) if len(terms) == 1 else []
+    tried = []
+    for line in (AWS / "fbx-try.service").read_text().splitlines():
+        key, _, value = line.partition("=")
+        if key == "ExecStart":
+            tried = file_list(value)
+    stacks = {"pilot": pilot, "pilot with custody": custody, "pilot with terms": pilot + terms,
+              "pilot with custody and terms": custody + terms, "try host": tried}
+    problems = [f"no file list for the {name} stack" for name, files in stacks.items() if not files]
+    if not terms:
+        problems.append("pilot-phase.yml names no terms overlay in FBX_TERMS_COMPOSE")
+    return stacks, problems
+
+
+def chrony_ranges():
+    return [ipaddress.ip_network(l.split()[1]) for l in CHRONY.read_text().splitlines() if l.startswith("cmdallow ") and len(l.split()) == 2]
+
+
+def own_subnets(name, m):
+    problems = []
+    nets = {}
+    for key, net in (m.get("networks") or {}).items():
+        subnets = [c.get("subnet") for c in (net.get("ipam") or {}).get("config") or [] if c.get("subnet")]
+        if len(subnets) != 1:
+            problems.append(f"{name}: network {key} has {subnets or 'no'} subnet, not one of its own")
+            continue
+        nets[key] = ipaddress.ip_network(subnets[0])
+    keys = sorted(nets)
+    for i, a in enumerate(keys):
+        for b in keys[i + 1:]:
+            if nets[a].overlaps(nets[b]):
+                problems.append(f"{name}: networks {a} {nets[a]} and {b} {nets[b]} overlap")
+        for pool in [*DOCKER_POOLS, VPC]:
+            if nets[a].overlaps(pool):
+                problems.append(f"{name}: network {a} {nets[a]} is inside {pool}, which Docker's default pools or the VPC hold, so another network can take it first")
+    net = (m.get("services") or {}).get("net")
+    if net is None:
+        problems.append(f"{name}: the stack has no net service, through which the exchange reads the host's chrony")
+        return problems
+    allowed = chrony_ranges()
+    for key in sorted(networks(net)):
+        if key in nets and not (m["networks"][key].get("internal")) and not any(nets[key].subnet_of(r) for r in allowed):
+            problems.append(f"{name}: net reaches the host through {key} {nets[key]}, from which {CHRONY.name} takes no commands, so the exchange cannot read the clock")
+    return problems
+
+
+def every_network_has_its_own_subnet(deploy, env):
+    stacks, problems = host_stacks()
+    custody_env = {**env, "FBX_PRIVATE_IP": "172.31.33.120", "FBX_CUSTODY_LEAF_KEYS": "0" * 64, "FBX_OPERATOR_LEAF_KEYS": "1" * 64}
+    for name, files in stacks.items():
+        if not files:
+            continue
+        m, error = model(deploy, custody_env if "custody" in name else env, files)
+        if error is not None:
+            problems.append(f"{name}: {files} do not merge: {error}")
+            continue
+        problems += own_subnets(name, m)
+    return problems
+
+
 def main():
     for tool in ("docker", "openssl"):
         if shutil.which(tool) is None:
@@ -300,6 +376,8 @@ def main():
         for phase in PHASES:
             if error is None:
                 models[phase], error = model(deploy, host_env(secrets, invites, phase))
+        check("1.8", "every_host_stack_network_has_its_own_subnet_outside_dockers_pools_and_chrony_takes_nets",
+              every_network_has_its_own_subnet(deploy, host_env(secrets, invites, "certification")) if not missing else [f"the play does not ship {missing}"])
     if error is not None:
         for number, name in (("1.1", "pilot_stack_runs_kratos_without_dev_or_mailpit"),
                              ("1.2", "pilot_exchange_keeps_identity_and_invite_settings"),

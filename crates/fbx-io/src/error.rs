@@ -12,6 +12,7 @@ pub struct IoError {
 enum Kind {
     Held(String),
     Fenced,
+    TransactionTimeout,
     ChainBreak(String),
     GenerationChanged(Generation),
     Journal(JournalError),
@@ -105,9 +106,9 @@ impl IoError {
         };
         let kind = match e.code().map(tokio_postgres::error::SqlState::code) {
             Some("FB001") => Kind::Held(message()),
-            Some("FB002" | "25P04") => Kind::Fenced,
+            Some("FB002") => Kind::Fenced,
             Some("FB003") => Kind::ChainBreak(message()),
-            _ => Kind::Database(e),
+            _ => return e.into(),
         };
         Self { kind }
     }
@@ -198,6 +199,12 @@ impl IoError {
         matches!(self.kind, Kind::Fenced)
     }
 
+    /// The database ended the writer's session at its transaction timeout.
+    #[must_use]
+    pub const fn is_transaction_timeout(&self) -> bool {
+        matches!(self.kind, Kind::TransactionTimeout)
+    }
+
     /// Records or a segment do not continue the journal where it ends.
     #[must_use]
     pub const fn is_chain_break(&self) -> bool {
@@ -210,6 +217,9 @@ impl fmt::Display for IoError {
         match &self.kind {
             Kind::Held(detail) => write!(f, "the writer lease is {detail}"),
             Kind::Fenced => f.write_str("this writer's lease has expired or been taken over"),
+            Kind::TransactionTimeout => {
+                f.write_str("the writer's transaction outlasted its transaction_timeout")
+            }
             Kind::ChainBreak(detail) => write!(f, "does not continue the journal: {detail}"),
             Kind::GenerationChanged(generation) => {
                 write!(f, "the active generation changed to {generation:?}")
@@ -241,9 +251,12 @@ impl std::error::Error for IoError {
 
 impl From<tokio_postgres::Error> for IoError {
     fn from(e: tokio_postgres::Error) -> Self {
-        Self {
-            kind: Kind::Database(e),
-        }
+        let kind = if e.code().is_some_and(|code| code.code() == "25P04") {
+            Kind::TransactionTimeout
+        } else {
+            Kind::Database(e)
+        };
+        Self { kind }
     }
 }
 

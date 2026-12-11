@@ -1625,6 +1625,7 @@
               "archive_audit_pending",
               "backup",
               "body",
+              "book_full",
               "changed_by_fill",
               "client_id",
               "clock",
@@ -1664,6 +1665,7 @@
               "permissions",
               "price",
               "price_range",
+              "queue_full",
               "rail",
               "rail_closing",
               "range",
@@ -2847,6 +2849,12 @@
       ],
       "meaning": "The body is not JSON of the shape this route takes, a field is missing or of the wrong kind, or a query value is missing. A modify, cancel or cancel-all that sends an op field is refused too."
     },
+    "book_full": {
+      "status": [
+        409
+      ],
+      "meaning": "The book already holds the most open orders the exchange takes. Nothing was written; cancel an order or try again later."
+    },
     "changed_by_fill": {
       "status": [
         409
@@ -3084,6 +3092,12 @@
         409
       ],
       "meaning": "The price is outside the market's allowed range."
+    },
+    "queue_full": {
+      "status": [
+        409
+      ],
+      "meaning": "Too many requests are already waiting for the sealed batch's outcome. Nothing was written; send it again after the outcome."
     },
     "rail": {
       "status": [

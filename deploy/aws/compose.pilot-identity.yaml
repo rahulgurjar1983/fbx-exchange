@@ -29,4 +29,15 @@ services:
     profiles: ["local-mail"]
 
 networks:
-  mail-out: {}
+  identity-admin:
+    ipam:
+      config:
+        - subnet: 10.231.2.0/24
+  identity-store:
+    ipam:
+      config:
+        - subnet: 10.231.3.0/24
+  mail-out:
+    ipam:
+      config:
+        - subnet: 10.231.4.0/24

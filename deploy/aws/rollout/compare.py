@@ -4,13 +4,15 @@ import sys
 from pathlib import Path
 
 CODES = {"restarts": 21, "serve": 22, "chain": 23, "identities": 24, "sessions": 25, "orders": 26, "signup": 27, "listeners": 28,
-         "images": 29, "migrations": 30, "settings": 31, "play": 32, "logs": 33}
+         "images": 29, "migrations": 30, "settings": 31, "play": 32, "logs": 33, "limits": 34}
 LISTENERS = "*:8000,*:8443,127.0.0.1:8080"
 EXCHANGE_LISTENING = "FBX_LISTEN 127.0.0.1:8080"
 RUNNING = {"fbx-exchange-1": "fbx-exchange", "fbx-front-1": "fbx-front", "fbx-net-1": "fbx-front"}
 FILES = ("Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
          "compose.pilot-identity.yaml", "kratos.yml", "invites")
-SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION")
+LIMITS = (("FBX_BOOK_OPEN_MAX", "book_open_max"), ("FBX_ACCOUNT_OPEN_MAX", "account_open_max"))
+PLAY_INPUTS = Path(__file__).resolve().parent.parent / "ansible" / "pilot-inputs.yml"
+SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION", "FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX")
 
 
 def read(directory, phase, name):
@@ -43,6 +45,13 @@ def budget_seconds(path):
     if len(found) != 1:
         sys.exit(f"FAIL: {path} does not define START_BOUND as ms(...) once")
     return int(found[0].replace("_", "")) / 1000
+
+
+def play_book_open_max():
+    found = re.findall(r'^    pilot_book_open_max: "\{\{ book_open_max \| default\(([0-9]+)\) \}\}"$', PLAY_INPUTS.read_text(), re.M)
+    if len(found) != 1:
+        sys.exit(f"FAIL: {PLAY_INPUTS} does not define pilot_book_open_max's default once")
+    return int(found[0])
 
 
 def changed_tasks(play):
@@ -218,6 +227,14 @@ def judge(directory, spec, budget):
         b, a = value(set_b, f"FILE_SHA {name}"), value(set_a, f"FILE_SHA {name}")
         if j.both("settings", f"FILE_SHA {name}", b, a) and b != a and name not in files:
             j.fail("settings", f"{name} changed ({b} -> {a}) and the input does not expect it")
+    for name, key in LIMITS:
+        want = spec.get(key, play_book_open_max() if key == "book_open_max" else None)
+        if want is None:
+            continue
+        got = (value(set_a, f"VALUE {name}") or "").split()
+        if got != [str(want), str(want)]:
+            host, exch = (got + ["unread", "unread"])[:2]
+            j.fail("limits", f"{name} after W8 is {host} in host.env and {exch} in the exchange, want {want} in both")
     b, a = value(set_b, "DROPINS"), value(set_a, "DROPINS")
     if j.both("settings", "DROPINS", b, a) and b != a:
         j.fail("settings", f"systemd drop-ins {b} -> {a}")

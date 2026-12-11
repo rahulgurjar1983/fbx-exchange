@@ -19,7 +19,7 @@ use fbx_journal::{
     Asset, Block, BroadcastResult, CustodyEvent, Generation, Identity, MAX_JSON_INT, MarketLimits,
     OperatorKey, Position, reject_name,
 };
-use fbx_server::{Handled, Markets, Request, Writer};
+use fbx_server::{AccountOpenMax, Handled, Markets, Request, Writer};
 use hmac::Mac;
 use ipnet::IpNet;
 use serde_json::{Value, json};
@@ -4837,14 +4837,23 @@ fn ccxt_limits(markets: Option<&MarketLimits>) -> Value {
     })
 }
 
+/// The open orders one account may hold under `limits` (or the format 1 limit), and under the
+/// live writer's cap, `FBX_ACCOUNT_OPEN_MAX`, when it is lower (spec 1zu section 10).
+fn max_open(limits: Option<&MarketLimits>, cap: Option<AccountOpenMax>) -> usize {
+    let in_force = limits.map_or(EngineConfig::spec1().max_open_per_account, |m| {
+        usize::try_from(m.max_open).unwrap_or(usize::MAX)
+    });
+    cap.map_or(in_force, |cap| in_force.min(cap.get()))
+}
+
 fn markets_json(markets: &Markets) -> Value {
     let in_force = markets.in_force.as_ref();
     json!({
         "max_lots": in_force.map_or(fbx_core::Order::MAX_LOTS.get(), |m| m.max_lots),
         "limits": ccxt_limits(in_force),
-        "max_open_orders": in_force.map_or(EngineConfig::spec1().max_open_per_account, |m| usize::try_from(m.max_open).unwrap_or(usize::MAX)),
+        "max_open_orders": max_open(in_force, markets.account_open_max),
         "limits_next": markets.next.as_ref().map(|m| ccxt_limits(Some(m))),
-        "max_open_orders_next": markets.next.map(|m| m.max_open),
+        "max_open_orders_next": markets.next.as_ref().map(|m| max_open(Some(m), markets.account_open_max)),
     })
 }
 
@@ -4984,6 +4993,9 @@ impl From<Refusal> for ApiError {
                     fbx_server::Reason::ArchiveAuditPending => {
                         (StatusCode::CONFLICT, "archive_audit_pending")
                     }
+                    fbx_server::Reason::BookFull => (StatusCode::CONFLICT, "book_full"),
+                    fbx_server::Reason::TooManyOpen => (StatusCode::CONFLICT, "too_many_open"),
+                    fbx_server::Reason::QueueFull => (StatusCode::CONFLICT, "queue_full"),
                 };
                 Self::new(status, code, code)
             }

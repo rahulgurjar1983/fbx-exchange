@@ -20,9 +20,22 @@ use crate::ledgers::{
 use crate::writer::{Markets, RULE_VERSION, Request};
 
 #[cfg(test)]
+mod outcome_size_tests;
+#[cfg(test)]
 mod place_tests;
 #[cfg(test)]
 mod tests;
+
+/// The live writer's limits on a new order (spec 1zu), checked by [`Book::admit`] when a request
+/// arrives and never on replay, so they never change what a journal replays to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Admission {
+    /// The most open orders the book may hold: [`fbx_budget::BOOK_OPEN_MAX`].
+    pub(crate) book_open_max: usize,
+    /// The most open orders one account may hold, `FBX_ACCOUNT_OPEN_MAX`; `None` for no cap
+    /// beyond the limit in force.
+    pub(crate) account_open_max: Option<usize>,
+}
 
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -613,6 +626,7 @@ impl Book {
             in_force: self.ledgers.as_ref().and_then(Ledgers::markets),
             next: self.ledgers.as_ref().and_then(Ledgers::markets_next),
             at: self.markets_at,
+            account_open_max: None,
         }
     }
 
@@ -1915,6 +1929,87 @@ impl Book {
             Kind::Credited(..) | Kind::Foreign | Kind::Quarantined(..) => {}
         }
         Ok(position)
+    }
+
+    /// Refuses a new order the live writer does not take, writing nothing (spec 1zu sections 4
+    /// and 10): typed [`Reason::TooManyOpen`] when the account holds `account_open_max` orders
+    /// and that is below the limit in force, then [`Reason::BookFull`] when the book holds
+    /// `book_open_max`. A repeated client order id, a mainnet refusal, and an account the engine
+    /// rejects for its state (not open, frozen, an outcome still draining) are answered first,
+    /// as they would be without the limits.
+    pub(crate) fn admit(&self, place: &Place, limits: Admission) -> Result<(), WriterError> {
+        if self
+            .engine
+            .remembered(place.account, place.client_id)
+            .is_some()
+        {
+            return Ok(());
+        }
+        if let Some(ledgers) = self.ledgers.as_ref().filter(|l| l.is_pilot_rules()) {
+            ledgers.order_accepted_check(place.account)?;
+        }
+        if !self.engine.takes_orders_from(place.account) {
+            return Ok(());
+        }
+        if let Some(max) = limits.account_open_max
+            && max < self.engine.config().max_open_per_account
+            && self.engine.open_count_of(place.account) >= max
+        {
+            return Err(WriterError::refused_as(
+                Reason::TooManyOpen,
+                "the account holds the most open orders the exchange takes from one account",
+            ));
+        }
+        if self.engine.open_count() >= limits.book_open_max {
+            return Err(WriterError::refused_as(
+                Reason::BookFull,
+                "the book holds the most open orders it takes",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses, typed [`Reason::QueueFull`] and writing nothing, a cancel, modify or cancel-all
+    /// that would queue when the requests already waiting for the sealed batch's outcome and the
+    /// ones it adds are more than `queued_max` (spec 1zu section 12). A cancel or modify adds one
+    /// when its order is the account's and sealed; a cancel-all adds one for each of the
+    /// account's sealed orders. The mainnet refusals of [`Book::request`] are answered first; a
+    /// request that would not queue is left to the engine.
+    pub(crate) fn admit_queued(
+        &self,
+        request: &Request,
+        queued_max: usize,
+    ) -> Result<(), WriterError> {
+        let adds = match *request {
+            Request::Modify { account, order, .. } => {
+                self.refuse_on_mainnet()?;
+                usize::from(self.open(account, order).is_some_and(|o| o.sealed))
+            }
+            Request::Cancel { account, order } => {
+                if let Some(ledgers) = self.ledgers.as_ref() {
+                    ledgers.require_enrolled(account)?;
+                }
+                usize::from(self.open(account, order).is_some_and(|o| o.sealed))
+            }
+            Request::CancelAll(account) => {
+                if let Some(ledgers) = self.ledgers.as_ref() {
+                    ledgers.require_enrolled(account)?;
+                }
+                self.engine
+                    .open_orders(account)
+                    .iter()
+                    .filter(|o| o.sealed)
+                    .count()
+            }
+            Request::OpenAccount(_) | Request::Faucet(..) | Request::Place(_) => 0,
+        };
+        if adds > 0 && self.engine.queued_len().saturating_add(adds) > queued_max {
+            return Err(WriterError::refused_as(
+                Reason::QueueFull,
+                "the requests waiting for the sealed batch's outcome are the most the exchange lets wait",
+            ));
+        }
+        Ok(())
     }
 
     /// Makes one request and writes its records, with the account's resulting balances.

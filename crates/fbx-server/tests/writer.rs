@@ -25,9 +25,9 @@ use fbx_journal::{
     ledger_id, walk,
 };
 use fbx_server::{
-    AddressAsk, AttemptView, ChainReading, Cut, DepositState, DepositView, Disposed, KeyView,
-    Landing, Markets, Reason, Request, Resume, SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer,
-    WriterError,
+    AccountOpenMax, AddressAsk, AttemptView, BookOpenMax, ChainReading, Cut, DepositState,
+    DepositView, Disposed, Final, KeyView, Landing, Markets, QueuedMax, Reason, Request, Resume,
+    SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer, WriterError,
 };
 use fbx_test_db::{
     Dropped, RowCounter, advance_lease_clock, freeze_lease_clock, journal_rows_read,
@@ -16523,13 +16523,107 @@ async fn a_writer_whose_transaction_bound_fires_stops() {
         .renew()
         .await
         .expect_err("the server ends the session at its transaction bound");
-    assert!(e.is_fenced(), "{e}");
+    assert!(
+        e.to_string()
+            .contains("the writer's transaction outlasted its transaction_timeout"),
+        "{e}"
+    );
+    assert!(!e.is_fenced(), "{e}");
     assert!(!e.is_refused(), "{e}");
     assert!(!e.to_string().contains("gave no answer"), "{e}");
     assert!(writer.is_stopped());
     txn.rollback()
         .await
         .expect("the admin session lets the row go");
+}
+
+#[tokio::test]
+async fn a_writer_whose_outcome_times_out_stops_and_says_timeout() {
+    let w = world().await;
+    let db = JournalDb::connect(&w.writer_url, "a", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    let now = UtcMicros::new(T0 + 60_000_000);
+    writer.seal(now, now, REF).await.expect("seal");
+    let mut admin = connect(&w.admin_url).await;
+    let txn = admin.transaction().await.expect("begin");
+    txn.execute("SELECT epoch FROM lease WHERE id = 1 FOR UPDATE", &[])
+        .await
+        .expect("the admin session holds the lease row");
+    let err = writer
+        .outcome(now, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect_err("the outcome times out");
+    assert!(
+        err.to_string()
+            .contains("the writer's transaction outlasted its transaction_timeout"),
+        "{err}"
+    );
+    assert!(!err.is_fenced() && !err.is_refused(), "{err}");
+    assert!(writer.is_stopped());
+    assert!(
+        writer
+            .outcome(now, TEST_CLOCK_ERROR_NS)
+            .await
+            .expect_err("the writer has stopped")
+            .is_stopped()
+    );
+    txn.rollback()
+        .await
+        .expect("the admin session lets the row go");
+    assert!(
+        admin
+            .query("SELECT seq FROM journal WHERE kind = 'outcome'", &[])
+            .await
+            .expect("journal")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_writer_whose_transaction_bound_fires_in_archive_work_stops() {
+    for defining_segment in [true, false] {
+        let w = world().await;
+        let mut writer = w.start("a").await;
+        handle(&mut writer, Request::OpenAccount(A)).await;
+        let mut admin = connect(&w.admin_url).await;
+        let txn = admin.transaction().await.expect("begin");
+        txn.query_one("SELECT epoch FROM lease WHERE id = 1 FOR UPDATE", &[])
+            .await
+            .expect("the admin session holds the lease row");
+        let err = if defining_segment {
+            writer
+                .archive()
+                .await
+                .expect_err("the segment definition times out")
+        } else {
+            let page = Archiver::walk_page(&reader(&w).await, &w.store, None, None, trusted_now())
+                .await
+                .expect("an empty walk page");
+            writer
+                .note_walk(&page)
+                .await
+                .expect_err("the walk mark times out")
+        };
+        assert_eq!(
+            err.to_string(),
+            "the writer's transaction outlasted its transaction_timeout"
+        );
+        assert!(!err.is_fenced(), "{err}");
+        assert!(writer.is_stopped(), "defining segment: {defining_segment}");
+        txn.rollback()
+            .await
+            .expect("the admin session lets the row go");
+    }
 }
 
 fn test_s3() -> S3 {
@@ -17688,4 +17782,543 @@ async fn a_signed_record_right_after_a_generation_change_is_taken_alike_by_the_w
         "it used the snapshot"
     );
     assert_eq!(operator_reads(&restored), reads, "a restore reads the same");
+}
+
+async fn funded(writer: &mut Writer, accounts: &[AccountId]) {
+    for account in accounts {
+        handle(writer, Request::OpenAccount(*account)).await;
+        handle(writer, Request::Faucet(*account, 0)).await;
+    }
+}
+
+async fn try_handle(writer: &mut Writer, request: Request) -> Result<Reply, WriterError> {
+    writer
+        .handle(request, UtcMicros::new(T0 + 1_000), REF)
+        .await
+        .map(|handled| handled.answer.reply)
+}
+
+#[tokio::test]
+async fn an_order_at_the_book_open_limit_is_refused_book_full_and_one_below_it_is_accepted() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A, B]).await;
+    writer.set_book_open_max(book_max(3));
+    let first = accepted(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1)).await;
+    accepted(&mut writer, place(A, 2, Side::Buy, 9_900_002, 1)).await;
+    let third = try_handle(&mut writer, place(B, 1, Side::Buy, 9_900_003, 1))
+        .await
+        .expect("one below the limit takes an order");
+    assert!(matches!(third, Reply::Accepted { .. }), "{third:?}");
+    assert_eq!(writer.engine().open_count(), 3);
+    let head = writer.head();
+    let refused = try_handle(&mut writer, place(B, 2, Side::Buy, 9_900_004, 1))
+        .await
+        .expect_err("the book holds the most open orders it takes");
+    assert!(refused.is_refused(), "{refused}");
+    assert_eq!(refused.reason(), Some(Reason::BookFull), "{refused}");
+    assert_eq!(writer.head(), head, "a refusal writes nothing");
+    assert_eq!(writer.engine().open_count(), 3);
+    assert_eq!(
+        try_handle(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1))
+            .await
+            .expect("a repeated client id answers the first answer at the limit"),
+        Reply::Accepted { order: first }
+    );
+    let replaced = try_handle(
+        &mut writer,
+        Request::Modify {
+            account: A,
+            order: first,
+            price: Price::new(9_900_010),
+            lots: Lots::new(1),
+            expected: Lots::new(1),
+        },
+    )
+    .await
+    .expect("a replacement swaps one order for one");
+    let Reply::Replaced { new, .. } = replaced else {
+        panic!("a replacement at the limit: {replaced:?}")
+    };
+    handle(
+        &mut writer,
+        Request::Cancel {
+            account: A,
+            order: new,
+        },
+    )
+    .await;
+    assert_eq!(writer.engine().open_count(), 2);
+    let retried = try_handle(&mut writer, place(B, 2, Side::Buy, 9_900_004, 1))
+        .await
+        .expect("a refused order was not remembered, so its client id may be sent again");
+    assert!(matches!(retried, Reply::Accepted { .. }), "{retried:?}");
+    assert_eq!(writer.engine().open_count(), 3);
+}
+
+#[tokio::test]
+async fn a_book_filled_to_the_limit_seals_clears_archives_and_restarts() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    let accounts = [AccountId::new(11), AccountId::new(12), AccountId::new(13)];
+    let fourth = AccountId::new(14);
+    funded(
+        &mut writer,
+        &[accounts[0], accounts[1], accounts[2], fourth],
+    )
+    .await;
+    writer.set_book_open_max(book_max(6));
+    for (n, account) in accounts.iter().enumerate() {
+        for client_id in 1..=2_u64 {
+            let price = 9_000_000 + u64::try_from(n).expect("a count") * 200 + client_id;
+            accepted(&mut writer, place(*account, client_id, Side::Buy, price, 1)).await;
+        }
+    }
+    assert_eq!(writer.engine().open_count(), 6);
+    let refused = try_handle(&mut writer, place(fourth, 1, Side::Buy, 9_800_000, 1)).await;
+    assert_eq!(
+        refused
+            .expect_err("the seventh open order is refused")
+            .reason(),
+        Some(Reason::BookFull)
+    );
+    next_batch(&mut writer, 1).await;
+    writer.archive().await.expect("archive").expect("records");
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    let again = w.start("b").await;
+    assert_eq!(again.records().await.expect("records").len(), count);
+    assert_eq!(again.engine().open_count(), 6);
+}
+
+fn book_max(n: usize) -> BookOpenMax {
+    BookOpenMax::new(n).expect("from 1 to BOOK_OPEN_MAX")
+}
+
+#[test]
+fn a_book_open_max_is_from_1_to_the_book_limit_and_an_account_open_max_from_1_to_200() {
+    assert_eq!(BookOpenMax::new(0), None, "0 would refuse every order");
+    assert_eq!(BookOpenMax::new(fbx_budget::BOOK_OPEN_MAX + 1), None);
+    assert_eq!(
+        BookOpenMax::new(fbx_budget::BOOK_OPEN_MAX).map(BookOpenMax::get),
+        Some(fbx_budget::BOOK_OPEN_MAX)
+    );
+    assert_eq!(AccountOpenMax::new(0), None);
+    assert_eq!(AccountOpenMax::new(201), None);
+    assert_eq!(AccountOpenMax::new(200).map(AccountOpenMax::get), Some(200));
+}
+
+fn queued_max(n: usize) -> QueuedMax {
+    QueuedMax::new(n).expect("from 1 to QUEUED_MAX")
+}
+
+async fn seal_the_batch(w: &mut Writer) {
+    w.seal(
+        UtcMicros::new(T0 + 60_000_000),
+        UtcMicros::new(T0 + 60_000_100),
+        REF,
+    )
+    .await
+    .expect("seal");
+}
+
+async fn at_most_three_records_each(writer: &Writer, answers: &[Final]) {
+    let records = writer.records().await.expect("records");
+    let end = records.last().expect("a record").position.seq() + 1;
+    let starts: Vec<u64> = answers.iter().map(|f| f.position.seq()).collect();
+    for (i, start) in starts.iter().enumerate() {
+        let next = starts.get(i + 1).copied().unwrap_or(end);
+        assert!(
+            next - start <= 3,
+            "a drained request writes its final answer and at most two balances; {} wrote {}",
+            start,
+            next - start
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_would_queue_past_the_queued_max_is_refused_queue_full_writing_nothing() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A, B]).await;
+    writer.set_queued_max(queued_max(3));
+    let first = accepted(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1)).await;
+    let second = accepted(&mut writer, place(A, 2, Side::Buy, 9_900_002, 2)).await;
+    let other = accepted(&mut writer, place(B, 1, Side::Buy, 9_900_003, 1)).await;
+    seal_the_batch(&mut writer).await;
+    let cancel_first = Request::Cancel {
+        account: A,
+        order: first,
+    };
+    let cancel_other = Request::Cancel {
+        account: B,
+        order: other,
+    };
+    assert_eq!(
+        handle(&mut writer, cancel_first).await,
+        Reply::Queued { order: first },
+        "a first cancel of a sealed order queues"
+    );
+    assert_eq!(
+        handle(
+            &mut writer,
+            Request::Modify {
+                account: A,
+                order: second,
+                price: Price::new(9_900_002),
+                lots: Lots::new(1),
+                expected: Lots::new(2),
+            },
+        )
+        .await,
+        Reply::Queued { order: second }
+    );
+    let head = writer.head();
+    assert_eq!(
+        refusal(try_handle(&mut writer, Request::CancelAll(A)).await),
+        Some(Reason::QueueFull),
+        "a cancel-all of two sealed orders would make 4 of 3"
+    );
+    assert_eq!(writer.head(), head, "a refusal writes nothing");
+    assert_eq!(writer.engine().queued_len(), 2);
+    assert_eq!(
+        handle(&mut writer, cancel_first).await,
+        Reply::Queued { order: first },
+        "a repeat queues up to the bound"
+    );
+    assert_eq!(writer.engine().queued_len(), 3);
+    let head = writer.head();
+    let funds = [writer.engine().funds(A), writer.engine().funds(B)];
+    assert_eq!(
+        refusal(try_handle(&mut writer, cancel_first).await),
+        Some(Reason::QueueFull)
+    );
+    assert_eq!(
+        refusal(try_handle(&mut writer, cancel_other).await),
+        Some(Reason::QueueFull),
+        "another account's first cancel meets the full queue"
+    );
+    assert_eq!(
+        refusal(try_handle(&mut writer, Request::CancelAll(B)).await),
+        Some(Reason::QueueFull)
+    );
+    assert_eq!(writer.head(), head, "a refusal writes nothing");
+    assert_eq!(writer.engine().queued_len(), 3);
+    assert_eq!([writer.engine().funds(A), writer.engine().funds(B)], funds);
+    assert_eq!(writer.engine().open_count(), 3);
+    let unsealed = accepted(&mut writer, place(B, 2, Side::Buy, 9_900_004, 1)).await;
+    assert!(
+        matches!(
+            handle(
+                &mut writer,
+                Request::Cancel {
+                    account: B,
+                    order: unsealed,
+                },
+            )
+            .await,
+            Reply::Cancelled { .. }
+        ),
+        "a new order and a cancel in the open batch do not queue"
+    );
+    let settled = writer
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+    assert_eq!(settled.answers.len(), 3);
+    at_most_three_records_each(&writer, &settled.answers).await;
+    assert_eq!(writer.engine().queued_len(), 0);
+    assert!(
+        matches!(
+            handle(&mut writer, cancel_other).await,
+            Reply::Cancelled { .. }
+        ),
+        "after the outcome the refused cancel is taken"
+    );
+}
+
+async fn queued_requests(w: &World) -> i64 {
+    let sql = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/aws/queued-requests.sql"
+    ))
+    .expect("the operator's queue check, deploy/aws/queued-requests.sql");
+    connect(&w.admin_url)
+        .await
+        .query_one(sql.as_str(), &[])
+        .await
+        .expect("the queue check runs on the journal")
+        .get(0)
+}
+
+#[tokio::test]
+async fn a_journal_with_a_longer_queue_than_the_queued_max_drains_it_at_start() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A]).await;
+    let order = accepted(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1)).await;
+    accepted(&mut writer, place(A, 2, Side::Buy, 9_900_002, 1)).await;
+    assert_eq!(queued_requests(&w).await, 0, "nothing is sealed yet");
+    seal_the_batch(&mut writer).await;
+    let cancel = Request::Cancel { account: A, order };
+    for _ in 0..4 {
+        assert_eq!(handle(&mut writer, cancel).await, Reply::Queued { order });
+    }
+    handle(&mut writer, Request::CancelAll(A)).await;
+    writer.set_queued_max(queued_max(1));
+    assert_eq!(
+        writer.engine().queued_len(),
+        6,
+        "a lower bound drops nothing queued"
+    );
+    assert_eq!(
+        queued_requests(&w).await,
+        6,
+        "the operator's check counts four cancels and the cancel-all's two"
+    );
+    writer.archive().await.expect("archive").expect("records");
+    writer.release().await.expect("a clean stop");
+    let again = w.start("b").await;
+    assert!(
+        !again.engine().is_sealed(),
+        "the start journals the outcome"
+    );
+    assert_eq!(again.engine().queued_len(), 0);
+    assert_eq!(
+        queued_requests(&w).await,
+        0,
+        "the outcome drained the queue"
+    );
+    assert_eq!(again.engine().open_count(), 0);
+    let records = again.records().await.expect("records");
+    let finals: Vec<&Body> = records
+        .iter()
+        .map(|r| &r.body)
+        .filter(|b| {
+            matches!(
+                b,
+                Body::OrderCancelled {
+                    queued_at: Some(_),
+                    ..
+                } | Body::RequestRefused {
+                    queued_at: Some(_),
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        finals.len(),
+        6,
+        "every queued request is drained: {finals:?}"
+    );
+}
+
+#[test]
+fn a_queued_max_is_from_1_to_the_queue_limit_one_accounts_most_open_orders() {
+    assert_eq!(
+        QueuedMax::new(0),
+        None,
+        "0 would refuse every request that queues"
+    );
+    assert_eq!(QueuedMax::new(fbx_budget::QUEUED_MAX + 1), None);
+    assert_eq!(
+        QueuedMax::new(fbx_budget::QUEUED_MAX).map(QueuedMax::get),
+        Some(fbx_budget::QUEUED_MAX)
+    );
+    assert_eq!(
+        fbx_budget::QUEUED_MAX,
+        AccountOpenMax::MOST,
+        "one account's cancel-all of all its sealed orders fits an empty queue"
+    );
+}
+
+fn open_max(n: usize) -> AccountOpenMax {
+    AccountOpenMax::new(n).expect("from 1 to 200")
+}
+
+fn refusal(result: Result<Reply, WriterError>) -> Option<Reason> {
+    let refused = result.expect_err("refused");
+    assert!(refused.is_refused(), "{refused}");
+    refused.reason()
+}
+
+#[tokio::test]
+async fn a_frozen_account_at_a_full_book_or_its_own_cap_is_answered_frozen() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let deposit = btc(ADDRESS_A, 50_000, 1);
+    credit(&mut writer, BTC_RAIL, deposit.clone(), block(210))
+        .await
+        .expect("a credit");
+    accepted(&mut writer, place(A, 1, Side::Sell, 10_000_000, 1)).await;
+    remove(&mut writer, &deposit, 1)
+        .await
+        .expect("the credit's block left the chain");
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    writer.set_book_open_max(book_max(writer.engine().open_count()));
+    assert_eq!(
+        handle(&mut writer, place(A, 2, Side::Sell, 10_000_000, 1)).await,
+        Reply::Rejected(Reject::Frozen),
+        "a full book does not hide the freeze"
+    );
+    let head = writer.head();
+    assert_eq!(
+        refusal(try_handle(&mut writer, place(B, 1, Side::Buy, 9_900_000, 1)).await),
+        Some(Reason::BookFull),
+        "an account that is not frozen meets the full book"
+    );
+    assert_eq!(writer.head(), head);
+    writer.set_book_open_max(book_max(fbx_budget::BOOK_OPEN_MAX));
+    writer.set_account_open_max(Some(open_max(1)));
+    assert_eq!(
+        handle(&mut writer, place(A, 3, Side::Sell, 10_000_000, 1)).await,
+        Reply::Rejected(Reject::Frozen),
+        "the account's own cap does not hide the freeze"
+    );
+}
+
+#[tokio::test]
+async fn an_account_at_its_open_max_is_refused_too_many_open_writing_nothing() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A, B]).await;
+    writer.set_account_open_max(Some(open_max(2)));
+    let first = accepted(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1)).await;
+    accepted(&mut writer, place(A, 2, Side::Buy, 9_900_002, 1)).await;
+    let head = writer.head();
+    assert_eq!(
+        refusal(try_handle(&mut writer, place(A, 3, Side::Buy, 9_900_003, 1)).await),
+        Some(Reason::TooManyOpen)
+    );
+    assert_eq!(writer.head(), head, "a refusal writes nothing");
+    assert_eq!(writer.engine().open_orders(A).len(), 2);
+    assert_eq!(
+        writer.engine().remembered(A, 3),
+        None,
+        "a refused client id is not remembered"
+    );
+    accepted(&mut writer, place(B, 1, Side::Buy, 9_900_004, 1)).await;
+    assert_eq!(
+        try_handle(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1))
+            .await
+            .expect("a repeat answers its first answer at the cap"),
+        Reply::Accepted { order: first }
+    );
+    let replaced = handle(
+        &mut writer,
+        Request::Modify {
+            account: A,
+            order: first,
+            price: Price::new(9_900_010),
+            lots: Lots::new(1),
+            expected: Lots::new(1),
+        },
+    )
+    .await;
+    assert!(
+        matches!(replaced, Reply::Replaced { .. }),
+        "a replacement at the cap: {replaced:?}"
+    );
+    let Reply::CancelAll { cancelled, .. } = handle(&mut writer, Request::CancelAll(A)).await
+    else {
+        panic!("a cancel-all at the cap")
+    };
+    assert_eq!(cancelled.len(), 2);
+    let retried = try_handle(&mut writer, place(A, 3, Side::Buy, 9_900_003, 1))
+        .await
+        .expect("the refused client id places once there is room");
+    assert!(matches!(retried, Reply::Accepted { .. }), "{retried:?}");
+}
+
+#[tokio::test]
+async fn a_journal_past_the_account_open_max_replays_unchanged_and_the_account_places_again_below_it()
+ {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A]).await;
+    let mut orders = Vec::new();
+    for client_id in 1..=3_u64 {
+        orders.push(
+            accepted(
+                &mut writer,
+                place(A, client_id, Side::Buy, 9_900_000 + client_id, 1),
+            )
+            .await,
+        );
+    }
+    writer.release().await.expect("a clean stop");
+    let mut capped = w.start("b").await;
+    capped.set_account_open_max(Some(open_max(2)));
+    assert_eq!(
+        capped
+            .engine()
+            .open_orders(A)
+            .iter()
+            .map(|o| o.id)
+            .collect::<Vec<_>>(),
+        orders,
+        "a journal past the cap replays unchanged"
+    );
+    let head = capped.head();
+    assert_eq!(
+        refusal(try_handle(&mut capped, place(A, 4, Side::Buy, 9_900_004, 1)).await),
+        Some(Reason::TooManyOpen)
+    );
+    assert_eq!(capped.head(), head);
+    let replaced = handle(
+        &mut capped,
+        Request::Modify {
+            account: A,
+            order: orders[0],
+            price: Price::new(9_900_010),
+            lots: Lots::new(1),
+            expected: Lots::new(1),
+        },
+    )
+    .await;
+    assert!(matches!(replaced, Reply::Replaced { .. }), "{replaced:?}");
+    assert!(matches!(
+        handle(
+            &mut capped,
+            Request::Cancel {
+                account: A,
+                order: orders[1],
+            }
+        )
+        .await,
+        Reply::Cancelled { .. }
+    ));
+    assert_eq!(
+        refusal(try_handle(&mut capped, place(A, 4, Side::Buy, 9_900_004, 1)).await),
+        Some(Reason::TooManyOpen),
+        "two open orders are still at the cap"
+    );
+    assert!(matches!(
+        handle(
+            &mut capped,
+            Request::Cancel {
+                account: A,
+                order: orders[2],
+            }
+        )
+        .await,
+        Reply::Cancelled { .. }
+    ));
+    accepted(&mut capped, place(A, 4, Side::Buy, 9_900_004, 1)).await;
+    let records = capped.records().await.expect("records");
+    let open = capped.engine().open_orders(A);
+    capped.release().await.expect("a clean stop");
+    let uncapped = w.start("c").await;
+    assert_eq!(
+        uncapped.records().await.expect("records"),
+        records,
+        "a restart without the setting reads the same journal"
+    );
+    assert_eq!(
+        uncapped.engine().open_orders(A),
+        open,
+        "and replays it to the same orders"
+    );
 }

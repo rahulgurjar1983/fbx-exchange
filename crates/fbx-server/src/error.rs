@@ -46,6 +46,14 @@ pub enum Reason {
     FaucetClosed,
     /// The exchange has yet to finish its startup archive audit for this generation.
     ArchiveAuditPending,
+    /// The book already holds the most open orders the live writer takes (spec 1zu).
+    BookFull,
+    /// The account already holds the most open orders the live writer takes from one account,
+    /// `FBX_ACCOUNT_OPEN_MAX` (spec 1zu section 10).
+    TooManyOpen,
+    /// The requests waiting for the sealed batch's outcome would pass the most the live writer
+    /// lets wait, [`fbx_budget::QUEUED_MAX`] (spec 1zu section 12).
+    QueueFull,
 }
 
 #[derive(Debug)]
@@ -235,6 +243,12 @@ impl WriterError {
     #[must_use]
     pub const fn is_fenced(&self) -> bool {
         matches!(&self.kind, Kind::Io(e) if e.is_fenced())
+    }
+
+    /// The database ended the writer's session at its transaction timeout.
+    #[must_use]
+    pub const fn is_transaction_timeout(&self) -> bool {
+        matches!(&self.kind, Kind::Io(e) if e.is_transaction_timeout())
     }
 
     /// The journal and the bucket do not form one chain: the archive's last two segments are

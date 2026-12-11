@@ -251,6 +251,8 @@ class Rig:
         shutil.copy(ROOT / "crates" / "fbx-budget" / "src" / "lib.rs", budget / "lib.rs")
         shutil.copy(AWS / "terraform" / "pilot" / "stack.tf", self.repo / "terraform" / "pilot" / "stack.tf")
         shutil.copy(AWS / "pilot-host-state.sh", self.repo / "pilot-host-state.sh")
+        (self.repo / "ansible").mkdir()
+        shutil.copy(AWS / "ansible" / "pilot-inputs.yml", self.repo / "ansible" / "pilot-inputs.yml")
         for name in ("pilot-tf.sh", "push-images.sh", "ses-smtp-key.sh", "pilot-iam-check.sh", "pilot-play.sh", "host-key.sh"):
             (self.repo / name).write_text(STUB)
         (self.bin / "aws").write_text(FAKE_AWS)
@@ -951,7 +953,8 @@ def canned(phase, commit):
                   "TESTER_ACCOUNTS_WITH_OPEN_ORDERS 1\nKRATOS_SESSIONS active 1\nJOURNAL_ACCOUNTS_OPENED 19 faucet_claims_total 3 faucet_claims_by_tester_accounts 3\n"
                   "EXCH x 2026-12-08T22:42:27Z 0\nUNIT active\nDONE\n",
         "settings": f"T x\nHOST_ENV_NAMES {settings}\nPHASE_ENV_NAMES FBX_PHASE_A\nEXCH_ENV_NAMES {settings},FBX_LISTEN\n"
-                    f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\n"
+                    f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\nSET FBX_BOOK_OPEN_MAX 2\n"
+                    "VALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\n"
                     + "".join(f"FILE_SHA {name} {sha}\n" for name, sha in files.items())
                     + f"DROPINS none\nLEASE {lease}|holder-{lease}|2026-12-08\nDONE\n",
         "pgstate": f"T x\nJ_HEAD {head}\nSNAPSHOT_SEQ {head - 14000}\nLEASE {lease}|holder-{lease}\nSTAT journal seq_scan 212\nPG_START x\nREFINERY {versions}\nEXCH x\nDONE\n",
@@ -1490,6 +1493,14 @@ def roll_w8_and_compare(rig):
         ("phase-setting-new", 31, "after", "settings", "PHASE_ENV_NAMES FBX_PHASE_A", "PHASE_ENV_NAMES FBX_PHASE_A,FBX_PHASE_B"),
         ("exchange-setting-new", 31, "after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN,FBX_SURPRISE"),
         ("setting-set-twice", 31, "after", "settings", "SET FBX_HOLDER 0", "SET FBX_HOLDER 1"),
+        ("account-open-max-set", 31, "after", "settings", "SET FBX_ACCOUNT_OPEN_MAX 0", "SET FBX_ACCOUNT_OPEN_MAX 1"),
+        ("book-open-max-set", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 2", "SET FBX_BOOK_OPEN_MAX 3"),
+        ("book-open-max-unread", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 2\n", ""),
+        ("book-open-max-value-changed-same-count", 34, "after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190", "VALUE FBX_BOOK_OPEN_MAX 10000 10000"),
+        ("book-open-max-exchange-differs", 34, "after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190", "VALUE FBX_BOOK_OPEN_MAX 190 10000"),
+        ("book-open-max-value-unread", 34, "after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190\n", ""),
+        ("book-open-max-absent-both-sides", 34, "both", "settings", "SET FBX_BOOK_OPEN_MAX 2\nVALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\n",
+         "SET FBX_BOOK_OPEN_MAX 0\nVALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX - -\n"),
         ("caddyfile-changed", 31, "after", "settings", "FILE_SHA Caddyfile.pilot 8653e4e9a0c3d2f1", "FILE_SHA Caddyfile.pilot deadbeefa0c3d2f1"),
         ("invites-changed", 31, "after", "settings", "FILE_SHA invites 6666666666666666", "FILE_SHA invites 7777777777777777"),
         ("file-gone", 31, "after", "settings", "FILE_SHA kratos.yml 5d3c82b8634158fd\n", ""),
@@ -1515,12 +1526,16 @@ def roll_w8_and_compare(rig):
         return text
 
     for n, (name, code, phase, file, old, new) in enumerate(plants):
-        target = p.fake / file if phase == "fake" else p.fake / "host" / phase / f"{file}.txt"
+        target = p.fake / file if phase == "fake" else p.fake / "host" / ("after" if phase == "both" else phase) / f"{file}.txt"
         kept = target.read_text() if target.exists() else None
+        taken = p.config / "pilot-rollout-r" / "before" / f"{file}.txt"
+        taken_kept = taken.read_text() if phase == "both" else None
         if phase == "fake":
             target.write_text(new + "\n")
         else:
-            p.host(phase, file, lambda t, o=filled(old), w=filled(new): swap(t, o, w))
+            p.host("after" if phase == "both" else phase, file, lambda t, o=filled(old), w=filled(new): swap(t, o, w))
+        if phase == "both":
+            taken.write_text(swap(taken_kept, filled(old), filled(new)))
         (p.config / "pilot-rollout-r" / "after" / "taken").unlink(missing_ok=True)
         rc, out, err = p.go() if n == 0 else p.go(step="U7")
         ended = [l for l in p.record("r") if l["step"] == "U7" and l["event"] == "end"]
@@ -1532,6 +1547,8 @@ def roll_w8_and_compare(rig):
             target.unlink()
         else:
             target.write_text(kept)
+        if taken_kept is not None:
+            taken.write_text(taken_kept)
     (p.config / "pilot-rollout-r" / "after" / "taken").unlink(missing_ok=True)
     rc, out, err = p.go(step="U7")
     if rc != 0:
@@ -2611,6 +2628,108 @@ def roll_u7_rerun_keeps_the_first_after_record(rig):
     check("R.22", "a_u7_rerun_retakes_facts_and_the_signup_probe_and_keeps_the_first_after_record", problems)
 
 
+FAILED_RESTART = """PLAY [The pilot site] ***
+TASK [The stack's settings] ***
+changed: [pilot]
+TASK [Remove the open registration overlay] ***
+changed: [pilot]
+RUNNING HANDLER [Restart the stack] ***
+fatal: [pilot]: FAILED! => {"msg": "Unable to restart service fbx-pilot: Job for fbx-pilot.service failed. failed to create network fbx_default: Error response from daemon: Pool overlaps with other one on this address space"}
+PLAY RECAP ***
+pilot : ok=50 changed=2 unreachable=0 failed=1 skipped=8 rescued=0 ignored=0
+"""
+RECOVERY = ("2026-12-10T20:27:37Z systemctl stop fbx-pilot; docker network rm fbx_identity-admin fbx_identity-store fbx_mail-out; "
+            "docker compose ... create --no-build databases; systemctl start fbx-pilot; 20:27:45Z exchange started\n")
+
+
+def failed_restart(r, play=FAILED_RESTART):
+    bad = run_to_w8(r)
+    (r.fake / "play-output").write_text(play)
+    (r.fake / "fail-play").touch()
+    (r.fake / "live-answers").write_text("200\n000\n000\n")
+    (r.fake / "play-waits-live").touch()
+    rc, out, err = r.go(step="W8")
+    (r.fake / "play-waits-live").unlink()
+    (r.fake / "fail-play").unlink()
+    (r.fake / "play-output").write_text(PLAY.replace("changed=3", "changed=0").replace("changed: [pilot]", "ok: [pilot]"))
+    return bad, rc, out + err
+
+
+def roll_w8_recovered_by_hand_is_closed(rig):
+    problems = []
+    r = RollRig(rig.tmp / "recovered")
+    bad = run_to_w8(r)
+    note = r.tmp / "recovery.txt"
+    note.write_text(RECOVERY)
+    rc, out, err = r.go(step="W8R", extra=(str(note),))
+    if rc == 0:
+        problems.append(f"W8R before any W8 should be refused: {rc} {(out + err)[-200:]}")
+    bad, rc, said = failed_restart(r)
+    if bad or rc == 0:
+        problems.append(f"the planted failed restart should fail W8: {bad} {rc} {said[-200:]}")
+    rolldir = r.config / "pilot-rollout-r"
+    kept = (text(rolldir / "w8.log"), text(rolldir / "w8-outage.txt"))
+    plays = len([l for l in r.log().splitlines() if l.startswith("pilot-play.sh ")])
+    rc, out, err = r.go()
+    if rc != 44 or "W8R" not in out + err or (text(rolldir / "w8.log"), text(rolldir / "w8-outage.txt")) != kept \
+            or [l for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]:
+        problems.append(f"all after a W8 whose play reached the restart and failed should stop with 44 naming W8R, run no play and keep w8.log and w8-outage.txt: "
+                        f"{rc} {plays} {(out + err)[-300:]}")
+    for label, extra, setup in (("no file", (), None), ("an empty file", (str(r.tmp / "empty.txt"),), lambda: (r.tmp / "empty.txt").write_text("")),
+                                ("a host not on W1's images", (str(note),),
+                                 lambda: r.host("after", "facts", lambda t: t.replace(digest("fbx-exchange", r.commit), digest("fbx-exchange", FROM_SHA)))),
+                                ("an exchange that does not answer", (str(note),), lambda: (r.fake / "exchange-down").touch())):
+        if setup:
+            setup()
+        rc, out, err = r.go(step="W8R", extra=extra)
+        if rc == 0 or [l for l in r.record("r") if l["step"] == "W8R" and l["event"] == "recovered"]:
+            problems.append(f"W8R with {label} should be refused and record no recovery: {rc} {(out + err)[-200:]}")
+        r.host("after", "facts", lambda t: t.replace(digest("fbx-exchange", FROM_SHA), digest("fbx-exchange", r.commit)))
+        (r.fake / "exchange-down").unlink(missing_ok=True)
+    rc, out, err = r.go(step="W8R", extra=(str(note),))
+    rec = [l for l in r.record("r") if l["step"] == "W8R" and l["event"] == "recovered"]
+    outage = text(rolldir / "w8-outage.txt")
+    if rc != 0 or len(rec) != 1 or rec[0].get("budget") != "breached" or text(rolldir / "w8-recovery.txt") != RECOVERY \
+            or not outage.startswith(kept[1]) or not re.search(r"^OUTAGE /v1/live budget breached: down from \S+, not back by the end of W8; back by \S+ \(W8R\)$", outage, re.M):
+        problems.append(f"W8R should keep W8's outage lines, add the breach, keep what was done and journal budget breached: {rc} {rec} {outage[-300:]} {(out + err)[-200:]}")
+    rc, out, err = r.go()
+    ends = {(l["step"], l["exit"]) for l in r.record("r") if l["event"] == "end"}
+    if rc != 75 or ("U7", 45) not in ends or ("U7", 0) in ends or not {("U8", 0), ("U9", 0), ("U10", 0)} <= ends \
+            or [l for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]:
+        problems.append(f"after W8R, all should skip W8, end U7 with 45 (not a pass), run U8 to U10 and wait for F1: {rc} {sorted(ends)} {(out + err)[-300:]}")
+    if "FAIL play" not in text(rolldir / "compare.txt"):
+        problems.append("U7's comparison after W8R should still name the failed play")
+    rc, out, err = through(r, ("5001000", "5003000", "5006000"))
+    body = text(r.config / "rollout-r.txt")
+    pr = text(rolldir / "release-pr-body.txt")
+    if rc != 0 or "budget breached" not in body or RECOVERY.strip() not in body or "U7 did not pass" not in body \
+            or "recovered by hand" not in pr or len([l for l in r.log().splitlines() if l.startswith("gh pr create")]) != 1:
+        problems.append(f"U12 should close the rollout with the breach, what was done and U7 not passed in the record and the release PR: {rc} {body[-400:]} {pr} {(out + err)[-200:]}")
+    u = RollRig(rig.tmp / "recovered-and-more")
+    failed_restart(u)
+    u.go(step="W8R", extra=(str(note),)) if note.exists() else None
+    u.host("after", "facts", lambda t: swap(t, "FACT exchange_restarts 0", "FACT exchange_restarts 1"))
+    rc, out, err = u.go()
+    if rc != 21 or any(l["step"] == "U8" for l in u.record("r")):
+        problems.append(f"after W8R a comparison that fails more than the play should stop U7 with its own code and run nothing after: {rc} {(out + err)[-200:]}")
+    v = RollRig(rig.tmp / "recovered-other-change")
+    failed_restart(v, FAILED_RESTART.replace("RUNNING HANDLER", "TASK [Something the input does not expect] ***\nchanged: [pilot]\nRUNNING HANDLER"))
+    rc, out, err = v.go(step="W8R", extra=(str(note),))
+    v.go()
+    if any(l["step"] == "U7" and l["event"] == "end" and l["exit"] in (0, 45) for l in v.record("r")) or any(l["step"] == "U8" for l in v.record("r")):
+        problems.append(f"after W8R a play that also changed a task the input does not expect must stop U7 with 32, not 45: {[(l['step'], l.get('exit')) for l in v.record('r') if l['event'] == 'end']}")
+    w = RollRig(rig.tmp / "restart-fine-serving-not")
+    run_to_w8(w)
+    (w.fake / "exchange-down").touch()
+    rc, out, err = w.go(step="W8")
+    (w.fake / "exchange-down").unlink()
+    rc2, out2, err2 = w.go(step="W8R", extra=(str(note),))
+    rc3, out3, err3 = w.go(step="U7")
+    if rc == 0 or rc2 == 0 or rc3 == 0:
+        problems.append(f"a W8 whose restart passed but whose front did not answer is not a restart recovered by hand: W8R must refuse it and U7 must not pass after it: W8 {rc}, W8R {rc2}, U7 {rc3} {(out3 + err3)[-200:]}")
+    check("R.31", "a_w8_whose_restart_failed_is_closed_by_w8r_which_records_the_breach_u7_does_not_pass_and_the_read_only_checks_still_run", problems)
+
+
 def host_watcher_is_bounded_and_stoppable(rig):
     problems = []
     import time
@@ -2713,10 +2832,16 @@ def roll_host_scripts_are_files(rig):
     check("R.15", "the_host_scripts_are_repo_files_with_no_comment_address_or_key_path", problems)
 
 
-BUILD5_INPUT = AWS / "rollout" / "inputs" / "p12-1zb-build5.json"
-BUILD5_CHANGED = ["The stack's unit", "The stack's files", "The script that makes the secrets", "The stack's settings", "Restart the stack"]
-BUILD5_SOURCES = {"The stack's unit": "fbx-pilot.service", "The script that makes the secrets": "make-secrets.sh",
-                  "The stack's files": "compose.pilot-terms.yaml"}
+P13_INPUT = AWS / "rollout" / "inputs" / "p13-20261211.json"
+P13_CHRONY = "The host's chrony takes the Amazon Time Sync endpoint alone"
+P13_CHANGED = [P13_CHRONY, "Restart chrony", "The stack's unit", "The stack's files", "The stack's settings", "Restart the stack"]
+P13_HANDLERS = ("Restart chrony", "Restart the stack")
+P13_SOURCES = {P13_CHRONY: ["chrony.host.conf"], "The stack's unit": ["fbx-pilot.service"],
+               "The stack's files": ["compose.cert.yaml", "compose.pilot-identity.yaml"]}
+P13_FILES = ["compose.cert.yaml", "compose.pilot-identity.yaml"]
+P13_ACCOUNT_OPEN_MAX = 20
+P13_LIVE_NAMES = "FBX_A,FBX_B,FBX_ACCOUNT_OPEN_MAX,FBX_BOOK_OPEN_MAX,FBX_TERMS_COMPOSE"
+P13_NAME = "p13s_input_starts_at_the_release_names_the_traced_tasks_and_files_and_passes_u7_on_a_host_changed_as_traced_while_p12s_and_one_without_chrony_stop"
 
 
 def play_names():
@@ -2732,67 +2857,90 @@ def play_names():
     return expand(play["tasks"]), play.get("handlers") or []
 
 
-def build5_after(text, name):
+def p13_host(phase, text, name):
     if name == "settings":
-        text = text.replace("HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_TERMS_COMPOSE")
-        text = text.replace("EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,", "EXCH_ENV_NAMES FBX_A,FBX_B,")
-        text = text.replace("SET FBX_OPEN_REGISTRATION 2", "SET FBX_OPEN_REGISTRATION 0")
-        return text.replace("FILE_SHA compose.pilot-identity.yaml 7e57ab1e55667788", f"FILE_SHA compose.pilot-identity.yaml {FILES['compose.pilot-identity.yaml']}")
+        text = re.sub(r"(?m)^HOST_ENV_NAMES .*$", f"HOST_ENV_NAMES {P13_LIVE_NAMES}", text)
+        text = re.sub(r"(?m)^EXCH_ENV_NAMES .*$", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_ACCOUNT_OPEN_MAX,FBX_BOOK_OPEN_MAX,FBX_LISTEN", text)
+        text = re.sub(r"(?m)^SET FBX_OPEN_REGISTRATION .*$", "SET FBX_OPEN_REGISTRATION 0", text)
+        text = swap(text, "SET FBX_ACCOUNT_OPEN_MAX 0", "SET FBX_ACCOUNT_OPEN_MAX 2")
+        text = swap(text, "VALUE FBX_ACCOUNT_OPEN_MAX - -", f"VALUE FBX_ACCOUNT_OPEN_MAX {P13_ACCOUNT_OPEN_MAX} {P13_ACCOUNT_OPEN_MAX}")
+        if phase == "after":
+            text = swap(text, f"FILE_SHA compose.cert.yaml {FILES['compose.cert.yaml']}", "FILE_SHA compose.cert.yaml c3c3c3c3c3c3c3c3")
+        return text
+    if phase == "before":
+        return text
     if name == "pgstate":
-        return text.replace("REFINERY 18,19,20,21", "REFINERY 18,19,20")
+        return swap(text, "REFINERY 18,19,20,21", "REFINERY 18,19,20")
     if name == "record":
-        return text.replace("REFINERY 21", "REFINERY 20")
+        return swap(text, "REFINERY 21", "REFINERY 20")
     if name == "facts":
-        return text.replace("FACT identity_migrations 1,9,10", "FACT identity_migrations 1,9")
+        return swap(text, "FACT identity_migrations 1,9,10", "FACT identity_migrations 1,9")
     return text
 
 
-def roll_build5_input(rig):
+def roll_p13_input(rig):
     problems = []
-    if not BUILD5_INPUT.is_file():
-        check("L.11", "build_5s_input_names_play_tasks_that_copy_the_changed_sources_and_p11s_input_stops_on_the_terms_setting",
-              [f"{BUILD5_INPUT.relative_to(ROOT)} does not exist: the first all rollout after build 5 has no input that expects FBX_TERMS_COMPOSE and the unit's tasks"])
+    if not P13_INPUT.is_file():
+        check("L.12", P13_NAME, [f"{P13_INPUT.relative_to(ROOT)} does not exist: rollout p13 from the live release has no reviewed input"])
         return
-    spec = json.loads(BUILD5_INPUT.read_text())
+    spec = json.loads(P13_INPUT.read_text())
+    release = (AWS / "pilot-release").read_text().strip()
+    if spec.get("from") != release:
+        problems.append(f"the input's from is {spec.get('from')}, not deploy/aws/pilot-release's {release}")
     tasks, handlers = play_names()
     names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
     for name in spec.get("expected_changed_tasks", []):
         if name not in names:
             problems.append(f"the input expects the task {name!r}, which pilot.yml does not have")
+    if sorted(spec.get("expected_changed_tasks", [])) != sorted(P13_CHANGED):
+        problems.append(f"the input expects the changed tasks {spec.get('expected_changed_tasks')}, not the traced {P13_CHANGED}")
     by_name = {t.get("name"): t for t in tasks}
-    for name, source in BUILD5_SOURCES.items():
+    for name, sources in P13_SOURCES.items():
         task = json.dumps(by_name.get(name) or {})
-        if source not in task:
-            problems.append(f"pilot.yml's {name!r} no longer copies {source}, so the input's reason to expect it is gone")
-        elif name not in spec.get("expected_changed_tasks", []):
-            problems.append(f"the input does not expect {name!r}, which copies {source}, changed by build 5")
-    settings = (by_name.get("The stack's settings") or {}).get("ansible.builtin.copy", {}).get("content", "")
-    if "FBX_TERMS_COMPOSE=" not in settings:
-        problems.append("the play's host.env no longer writes FBX_TERMS_COMPOSE")
-    if spec.get("expected_new_settings") != ["FBX_TERMS_COMPOSE"]:
-        problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not ['FBX_TERMS_COMPOSE']")
-    play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n == 'Restart the stack' else 'TASK'} [{n}] ***\nchanged: [pilot]\n"
-                                                    for n in BUILD5_CHANGED)
-    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=60 changed={len(BUILD5_CHANGED)} unreachable=0 failed=0 skipped=12 rescued=0 ignored=0\n"
-    p11 = json.loads((AWS / "rollout" / "inputs" / "p11-20261210.json").read_text())
-    for label, given, want_pass in (("p11's input", p11, False),):
+        for source in sources:
+            if source not in task:
+                problems.append(f"pilot.yml's {name!r} no longer copies {source}, so the input's reason to expect it is gone")
+    for path in [AWS / "chrony.host.conf", *(AWS / f for f in P13_FILES)]:
+        if "10.231." not in path.read_text():
+            problems.append(f"{path.relative_to(ROOT)} holds no 10.231 range, so the input's reason to expect it changed (issue #380) is gone")
+    if "ExecStartPre=" not in (AWS / "fbx-pilot.service").read_text():
+        problems.append("fbx-pilot.service has no ExecStartPre, so the input's reason to expect The stack's unit changed is gone")
+    if "Restart chrony" not in json.dumps(by_name.get(P13_CHRONY) or {}):
+        problems.append(f"{P13_CHRONY!r} no longer notifies Restart chrony")
+    if spec.get("expected_new_settings") != []:
+        problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not none")
+    if sorted(spec.get("expected_changed_files", [])) != P13_FILES:
+        problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not {P13_FILES}")
+    if spec.get("expected_migrations") != {"journal": [], "identity": []}:
+        problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not none")
+    if spec.get("account_open_max") != P13_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
+        problems.append(f"the input should keep account_open_max {P13_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
+    play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n in P13_HANDLERS else 'TASK'} [{n}] ***\nchanged: [pilot]\n" for n in P13_CHANGED)
+    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=60 changed={len(P13_CHANGED)} unreachable=0 failed=0 skipped=12 rescued=0 ignored=0\n"
+    p12 = json.loads((AWS / "rollout" / "inputs" / "p12-20261211.json").read_text())
+    no_chrony = {**spec, "expected_changed_tasks": [n for n in spec.get("expected_changed_tasks", []) if n not in (P13_CHRONY, "Restart chrony")]}
+    for label, given, want_pass, names_it in (("p13's input", spec, True, ""), ("p12's input", p12, False, "FBX_ACCOUNT_OPEN_MAX"),
+                                              ("an input without chrony", no_chrony, False, "Restart chrony")):
         r = RollRig(rig.tmp / label.split()[0].replace("'", ""))
         r.input.write_text(json.dumps({**given, "from": FROM_SHA}))
         (r.fake / "play-output").write_text(play)
-        for name, content in canned("after", r.commit).items():
-            (r.fake / "host" / "after" / f"{name}.txt").write_text(build5_after(content, name))
+        for phase in ("before", "after"):
+            for name, content in canned(phase, r.commit).items():
+                (r.fake / "host" / phase / f"{name}.txt").write_text(p13_host(phase, content, name))
         bad = run_to_w8(r)
         if bad:
             problems.append(f"{label}: {bad}")
             continue
-        rc, out, err = r.go()
-        u7 = [l for l in r.record("r") if l["step"] == "U7" and l["event"] == "end"]
+        r.go(step="W8")
+        plays = [l.split() for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]
+        rc, out, err = r.go(step="U7")
         compared = r.config / "pilot-rollout-r" / "compare.txt"
         said = text(compared) if compared.exists() else ""
-        if not want_pass and (not u7 or u7[-1].get("exit") == 0 or "FBX_TERMS_COMPOSE" not in out + err + said):
-            problems.append(f"{label}: U7 did not stop naming FBX_TERMS_COMPOSE, so the check does not show the input is what carries it: {rc} {u7[-1:]} {(out + err)[-300:]}")
-    check("L.11", "build_5s_input_names_play_tasks_that_copy_the_changed_sources_and_p11s_input_stops_on_the_terms_setting", problems)
-
+        if want_pass and (rc != 0 or not plays or f"account_open_max={P13_ACCOUNT_OPEN_MAX}" not in plays[0] or any("book_open_max" in a for a in plays[0])):
+            problems.append(f"{label}: W8 should pass account_open_max={P13_ACCOUNT_OPEN_MAX} and no book_open_max, and U7 should pass on a host changed as traced: {rc} {plays} {(out + err + said)[-400:]}")
+        if not want_pass and (rc == 0 or names_it not in out + err + said):
+            problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
+    check("L.12", P13_NAME, problems)
 
 def open_rig(tmp, name, sign_up="open"):
     r = RollRig(tmp / name)
@@ -2872,6 +3020,56 @@ def roll_open_sign_up_is_a_rollout_input(rig):
     if rc != 0 or "identities: 2 new since the before-record" not in out:
         problems.append(f"identities made by strangers must not fail an open rollout, and U7 reports how many: {rc} {(out + err)[-300:]}")
     check("R.25", "open_sign_up_is_a_reviewed_input_the_play_the_probe_and_the_comparison_follow", problems)
+
+
+def limit_rig(tmp, name, **keys):
+    r = RollRig(tmp / name)
+    spec = json.loads(r.input.read_text())
+    spec.update(keys)
+    r.input.write_text(json.dumps(spec))
+    return r
+
+
+def u7_of(r, phase_files=()):
+    for phase, file, old, new in phase_files:
+        r.host(phase, file, lambda t, o=old, w=new: swap(t, o, w))
+    run_to_w8(r)
+    r.go(step="W8")
+    plays = [l for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]
+    rc, out, err = r.go(step="U7")
+    return plays, rc, out + err
+
+
+def roll_book_and_account_limits_are_rollout_inputs(rig):
+    problems = []
+    plays, rc, out = u7_of(RollRig(rig.tmp / "limits-default"))
+    if rc != 0 or any("open_max" in p for p in plays):
+        problems.append(f"with no limit in the input W8 should pass none and U7 should want the play's 190: {rc} {plays} {out[-200:]}")
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "book-named", book_open_max=250))
+    if not plays or "book_open_max=250" not in plays[0].split() or rc != 34 or "FBX_BOOK_OPEN_MAX" not in out:
+        problems.append(f"book_open_max 250 should go to the play, and a host still on 190 should stop U7 with 34 naming it: {rc} {plays} {out[-200:]}")
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "book-kept", book_open_max=250),
+                           (("after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190", "VALUE FBX_BOOK_OPEN_MAX 250 250"),))
+    if rc != 0:
+        problems.append(f"a host that runs the input's book_open_max 250 should pass U7: {rc} {out[-200:]}")
+    held = (("before", "settings", "SET FBX_ACCOUNT_OPEN_MAX 0", "SET FBX_ACCOUNT_OPEN_MAX 2"),
+            ("after", "settings", "SET FBX_ACCOUNT_OPEN_MAX 0", "SET FBX_ACCOUNT_OPEN_MAX 2"))
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "account-named", account_open_max=20), held)
+    if not plays or "account_open_max=20" not in plays[0].split() or rc != 34 or "FBX_ACCOUNT_OPEN_MAX" not in out:
+        problems.append(f"account_open_max 20 should go to the play, and a host without it should stop U7 with 34 naming it: {rc} {plays} {out[-200:]}")
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "account-kept", account_open_max=20),
+                           held + (("after", "settings", "VALUE FBX_ACCOUNT_OPEN_MAX - -", "VALUE FBX_ACCOUNT_OPEN_MAX 20 20"),))
+    if rc != 0:
+        problems.append(f"a host that runs the input's account_open_max 20 should pass U7: {rc} {out[-200:]}")
+    for key, says, values in (("book_open_max", "a whole number from 1 to 10000", (0, 10001, "190", 1.5, True, None, -1)),
+                              ("account_open_max", "a whole number from 1 to 200", (0, 201, "20", 2.0, False, None))):
+        for v in values:
+            r = limit_rig(rig.tmp, f"bad-{key}-{abs(hash(repr(v)))}", **{key: v})
+            rc, out, err = r.go()
+            if rc == 0 or f"has a {key} of {json.dumps(v)}; it is {says}" not in out + err or r.record("r") \
+                    or any(l.startswith(("ssh ", "pilot-play.sh", "hostscript")) for l in r.log().splitlines()):
+                problems.append(f"{key} {v!r} should be refused before any step, naming {key}: {rc} {(out + err)[-200:]}")
+    check("R.30", "the_book_and_account_limits_are_reviewed_inputs_the_play_and_u7_follow", problems)
 
 
 def roll_open_sign_up_is_refused_before_anything_changes(rig):
@@ -3099,8 +3297,9 @@ def main():
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
-                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_build5_input,
+                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_p13_input,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
+                roll_book_and_account_limits_are_rollout_inputs,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
     for test in serial:
         run_one(test)

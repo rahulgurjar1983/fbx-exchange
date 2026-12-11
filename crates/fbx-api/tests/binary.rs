@@ -3579,6 +3579,7 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
              'pilot_account_enrolled', 'owner_wallet_added', 'owner_wallet_removed', \
              'owner_wallet_confirmed', 'attempt_authorized', 'attempt_resolved', \
              'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
+             DROP FUNCTION public.fbx_append_v21(bigint, text[]); \
              DROP FUNCTION IF EXISTS public.fbx_latch_archive_breach(bigint, bigint, bytea, text); \
              DROP FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text); \
              DROP TABLE public.archive_walk; \
@@ -3630,7 +3631,20 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
         .expect("a lookup")
         .get(0);
     assert!(
-        append.contains("a format-2 launch or an upgrade needs rails as an array of rail objects"),
+        append.contains("PERFORM public.fbx_append_v21(p_epoch, p_lines)"),
+        "the second install brought back the newest migration's set-based append"
+    );
+    let row_loop: String = admin
+        .query_one(
+            "SELECT pg_get_functiondef('public.fbx_append_v21(bigint, text[])'::regprocedure)",
+            &[],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert!(
+        row_loop
+            .contains("a format-2 launch or an upgrade needs rails as an array of rail objects"),
         "the second install brought back the newest migration's rails rule"
     );
     let writer =
@@ -6367,6 +6381,65 @@ async fn an_invite_file_that_cannot_work_refuses_the_start_naming_the_setting() 
         assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
         assert!(!stderr.contains("not-an-address"), "{stderr}");
     }
+}
+
+#[tokio::test]
+async fn an_account_open_max_outside_1_to_200_stops_the_start_naming_it() {
+    for (value, said) in [
+        ("0", "from 1 to 200"),
+        ("201", "from 1 to 200"),
+        ("-1", "not a number"),
+        ("twenty", "not a number"),
+        ("", "set but empty"),
+    ] {
+        let mut x = exchange_with(SYNCED, &[("FBX_ACCOUNT_OPEN_MAX", value)]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_ACCOUNT_OPEN_MAX") && stderr.contains(said),
+            "{value:?}: {stderr}"
+        );
+    }
+    let mut x = exchange_with(SYNCED, &[("FBX_ACCOUNT_OPEN_MAX", "20")]).await;
+    x.serving().await;
+}
+
+#[tokio::test]
+async fn a_book_open_max_outside_1_to_10000_stops_the_start_and_1_refuses_a_second_order() {
+    let range = format!("from 1 to {}", fbx_budget::BOOK_OPEN_MAX);
+    let past = (fbx_budget::BOOK_OPEN_MAX + 1).to_string();
+    for (value, said) in [
+        ("0", range.as_str()),
+        (past.as_str(), range.as_str()),
+        ("-1", "not a number"),
+        ("ten", "not a number"),
+        ("", "set but empty"),
+    ] {
+        let mut x = exchange_with(SYNCED, &[("FBX_BOOK_OPEN_MAX", value)]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_BOOK_OPEN_MAX") && stderr.contains(said),
+            "{value:?}: {stderr}"
+        );
+    }
+    let mut x = exchange_with(SYNCED, &[("FBX_BOOK_OPEN_MAX", "1")]).await;
+    x.serving().await;
+    let (key, _) = made_key(&x, &["create", "--account", "new", "--scope", "trade"]).await;
+    let addr = x.addr().await;
+    let (status, v) = signed(addr, &key, 1, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(status, 200, "the faucet: {v}");
+    let (status, v) = signed(addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("accepted")),
+        "the first order fills the book of 1: {v}"
+    );
+    let second = ORDER.replace(r#""client_id":1"#, r#""client_id":2"#);
+    let (status, v) = signed(addr, &key, 3, ("POST", "/v1/orders", &second)).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("book_full")),
+        "the order past FBX_BOOK_OPEN_MAX is refused: {v}"
+    );
 }
 
 #[tokio::test]

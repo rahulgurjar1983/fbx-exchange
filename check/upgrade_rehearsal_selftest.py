@@ -1,9 +1,11 @@
 import copy
+import json
 import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -214,6 +216,26 @@ def wiring():
     need(re.fullmatch(r"[0-9a-f]{40}\n", text) is not None, "deploy/aws/pilot-release holds one commit")
 
 
+def restart_plant_waits_for_status():
+    answers = {"/v1/status": [503, 503, 503, 200], "/v1/markets": [200]}
+    asked = {"/v1/status": 0, "/v1/markets": 0}
+
+    def raw(method, path):
+        seq = answers[path]
+        st = seq[min(asked[path], len(seq) - 1)]
+        asked[path] += 1
+        body = {"state": "serving", "generation": 1} if st == 200 else {"code": "resuming", "state": "resuming", "outcome": "not_applied"}
+        return st, {}, json.dumps(body).encode()
+
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.env, r.stack = {}, SimpleNamespace(env=None)
+    r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
+    r.raw = raw
+    r.plant_stage("sign_up_open")
+    need(asked["/v1/status"] >= len(answers["/v1/status"]),
+         f"the sign_up_open plant's restart returns while /v1/status still answers 503 resuming (asked /v1/status {asked['/v1/status']} times, it serves on ask {len(answers['/v1/status'])})")
+
+
 def main():
     before, after, facts = control()
     need(red(before, after, facts) == [], "the control, a clean upgrade, turns no check red")
@@ -252,6 +274,7 @@ def main():
          "the live rehearsal plants exactly the six named breaks")
     releases()
     wiring()
+    restart_plant_waits_for_status()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
     print(f"PASS: upgrade_rehearsal judges a clean upgrade green and turns exactly the named checks red for each planted break, takes only a tracked full commit that is an ancestor of the candidate, and is wired as a scheduled-only CI job ({total} cases)")
