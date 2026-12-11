@@ -10,13 +10,12 @@ DEPLOY = ROOT / "deploy"
 STAGING = DEPLOY / "staging"
 BASE = [DEPLOY / "compose.yaml", DEPLOY / "compose.identity.yaml", STAGING / "compose.staging.yaml"]
 VARIANTS = {
-    "testnet4": {"files": BASE, "rail": "BTC/bitcoin-testnet4", "rpc": "http://127.0.0.1:48332",
+    "testnet4": {"files": BASE, "project": "fbx-staging", "rail": "BTC/bitcoin-testnet4", "rpc": "http://127.0.0.1:48332",
                  "flags": ["-chain=testnet4", "-prune=30000", "-blockfilterindex=1"], "absent": ["-regtest"]},
-    "regtest": {"files": [*BASE, STAGING / "compose.staging-regtest.yaml"], "rail": "BTC/bitcoin-regtest",
+    "regtest": {"files": [*BASE, STAGING / "compose.staging-regtest.yaml"], "project": "fbx-staging-check", "rail": "BTC/bitcoin-regtest",
                 "rpc": "http://127.0.0.1:18443", "flags": ["-regtest", "-blockfilterindex=1"],
                 "absent": ["-chain=testnet4", "-testnet4"]},
 }
-PROJECT = "fbx-staging"
 LOOPBACK_RPC = ["-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1", "-listen=0"]
 JOURNAL = "d" * 64
 LISTENERS = {
@@ -38,14 +37,14 @@ def check(number, name, problems):
     results.append((number, name, problems))
 
 
-def host_env(tmp, chain):
+def host_env(tmp, chain, project):
     return {
         "PATH": "/usr/bin:/bin:/usr/local/bin",
         "HOME": str(tmp),
         "DOCKER_CONFIG": str(tmp / "docker"),
         "FBX_SECRETS": str(tmp / "state" / "secrets"),
         "FBX_STAGING_STATE": str(tmp / "state"),
-        "FBX_STAGING_CHAIN_VOLUME": f"{PROJECT}-{chain}-chain",
+        "FBX_STAGING_CHAIN_VOLUME": f"{project}-{chain}-chain",
         "FBX_STAGING_JOURNAL": JOURNAL,
         "FBX_STAGING_WALLET": f"fbx-staging-{JOURNAL[:16]}",
         "FBX_CUSTODY_IMAGE": "fbx-custody:staging-check",
@@ -75,8 +74,25 @@ def published(service):
     return [(p.get("host_ip", ""), str(p.get("published", "")), str(p.get("target"))) for p in service.get("ports") or []]
 
 
-def project_is_staging(m):
-    return [] if m.get("name") == PROJECT else [f"the merged project is named {m.get('name')!r}, not {PROJECT!r}"]
+def project_is_staging(m, want):
+    return [] if m.get("name") == want["project"] else [f"the merged project is named {m.get('name')!r}, not {want['project']!r}"]
+
+
+def cookie_on_tmpfs(m, env):
+    volume = (m.get("volumes") or {}).get("bitcoin-rpc") or {}
+    opts = volume.get("driver_opts") or {}
+    problems = []
+    if opts.get("type") != "tmpfs" or opts.get("device") != "tmpfs":
+        problems.append(f"the RPC cookie volume is {volume}, not a tmpfs, so the cookie reaches the disk")
+    words = set((opts.get("o") or "").split(","))
+    for want in (f"uid={env['FBX_UID']}", f"gid={env['FBX_GID']}", "mode=0700"):
+        if want not in words:
+            problems.append(f"the RPC cookie tmpfs lacks {want}: {opts.get('o')!r}")
+    for name in ("bitcoind", "custody"):
+        mounts = [v for v in (m["services"].get(name) or {}).get("volumes") or [] if v.get("target") == "/run/bitcoin"]
+        if len(mounts) != 1 or mounts[0].get("source") != "bitcoin-rpc":
+            problems.append(f"{name} does not mount the cookie volume at /run/bitcoin")
+    return problems
 
 
 def node_runs_the_chain(m, want, env):
@@ -183,18 +199,20 @@ def main():
         if made.returncode != 0:
             fail(f"make-secrets.sh exited {made.returncode}: {made.stderr[-400:]}")
         for n, (chain, want) in enumerate(VARIANTS.items(), start=1):
-            env = host_env(tmp, chain)
+            env = host_env(tmp, chain, want["project"])
             m, error = model(want["files"], env)
-            names = [("1", "project_is_fbx_staging"), ("2", "node_runs_the_chain_with_its_filter_index_and_keeps_it_on_an_external_volume"),
+            names = [("1", "project_is_the_fixed_staging_name"), ("2", "node_runs_the_chain_with_its_filter_index_and_keeps_it_on_an_external_volume"),
                      ("3", "custody_is_the_real_service_in_test_mode_in_the_nodes_namespace"),
                      ("4", "exchange_has_the_terms_both_listeners_and_the_pilots_seal_interval"),
-                     ("5", "nothing_is_published_off_loopback"), ("6", "node_and_custody_are_hardened")]
+                     ("5", "nothing_is_published_off_loopback"), ("6", "node_and_custody_are_hardened"),
+                     ("7", "the_rpc_cookie_lives_on_an_owner_only_tmpfs")]
             if error is not None:
                 for number, name in names:
                     check(f"{n}.{number}", f"{chain}_{name}", [f"the {chain} files do not merge: {error}"])
                 continue
-            found = [project_is_staging(m), node_runs_the_chain(m, want, env), custody_is_real_and_in_test_mode(m, want, env),
-                     exchange_has_terms_and_listeners(m), nothing_published_off_loopback(m), node_and_custody_hardened(m, env)]
+            found = [project_is_staging(m, want), node_runs_the_chain(m, want, env), custody_is_real_and_in_test_mode(m, want, env),
+                     exchange_has_terms_and_listeners(m), nothing_published_off_loopback(m), node_and_custody_hardened(m, env),
+                     cookie_on_tmpfs(m, env)]
             for (number, name), problems in zip(names, found):
                 check(f"{n}.{number}", f"{chain}_{name}", problems)
     failed = 0

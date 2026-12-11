@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,11 +16,20 @@ import fbx_request
 
 STAGING = ROOT / "deploy" / "staging"
 CHAIN = "regtest"
+PROJECT = "fbx-staging-check"
+MARKER = f"{PROJECT}-marker"
+CHAIN_VOLUME = f"{PROJECT}-{CHAIN}-chain"
+TIMER = f"fbx-staging-stop-{PROJECT}.timer"
 SATS = Decimal(100_000_000)
 KEPT = ["terms.json", "operator-1.pem", "operator-2.pem", "tls/ca.pem", "tls/server.pem", "tls/client.pem",
         "tls/operator.pem", "secrets/master_key"]
 LEASE_TRIES = 120
+NOT_OURS = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
 results = []
+
+
+class Broken(Exception):
+    pass
 
 
 def fail(message):
@@ -31,14 +41,53 @@ def check(number, name, problems):
     print(f"{'FAIL' if problems else 'PASS'} {number} {name}{': ' + '; '.join(problems) if problems else ''}", flush=True)
 
 
-def script(env, name, timeout=5400):
-    r = subprocess.run(["bash", str(STAGING / f"{name}.sh"), CHAIN], env=env, capture_output=True, text=True,
+def limit_hours():
+    found = re.findall(r"(?m)^journal_limit_hours=([0-9]+)$", (STAGING / "lib.sh").read_text())
+    if len(found) != 1:
+        fail("deploy/staging/lib.sh holds no single journal_limit_hours")
+    return int(found[0])
+
+
+def script(env, name, *args, timeout=5400):
+    r = subprocess.run(["bash", str(STAGING / f"{name}.sh"), CHAIN, *args], env=env, capture_output=True, text=True,
                        timeout=timeout, check=False)
     return r.returncode, (r.stdout + r.stderr)[-3000:]
 
 
 def docker(*args, timeout=600):
-    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False)
+    r = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False)
+    if r.returncode != 0:
+        raise Broken(f"docker {' '.join(args[:3])} exited {r.returncode}: {r.stderr.strip()[-400:]}")
+    return r.stdout
+
+
+def exists(kind, name):
+    r = subprocess.run(["docker", kind, "inspect", name], capture_output=True, text=True, timeout=120, check=False)
+    if r.returncode != 0 and "no such" not in r.stderr.lower():
+        raise Broken(f"docker {kind} inspect {name} exited {r.returncode}: {r.stderr.strip()[-300:]}")
+    return r.returncode == 0
+
+
+def project_volumes():
+    return sorted(docker("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}").split())
+
+
+def running():
+    return sorted(docker("ps", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}").split())
+
+
+def anything_left():
+    return docker("ps", "-aq", "--filter", f"label=com.docker.compose.project={PROJECT}").split() + project_volumes()
+
+
+def cli(*args):
+    return docker("exec", f"{PROJECT}-bitcoind-1", "bitcoin-cli", f"-{CHAIN}", "-datadir=/data", "-rpcconnect=127.0.0.1",
+                  "-rpccookiefile=/run/bitcoin/rpc.cookie", *args).strip()
+
+
+def not_ours_address():
+    info = json.loads(cli("getdescriptorinfo", f"wpkh({NOT_OURS})"))
+    return json.loads(cli("deriveaddresses", info["descriptor"]))[0]
 
 
 def state_digests(state):
@@ -51,27 +100,40 @@ def state_digests(state):
     return found
 
 
-def port(project, service, target):
-    r = docker("port", f"{project}-{service}-1", target)
-    if r.returncode != 0 or not r.stdout.strip():
+def marker_labels():
+    if not exists("volume", MARKER):
         return None
-    return r.stdout.splitlines()[0].rsplit(":", 1)[1]
+    return json.loads(docker("volume", "inspect", "-f", "{{json .Labels}}", MARKER))
 
 
-def rails_equal_terms(project, state):
+def timer_at():
+    r = subprocess.run(["systemctl", "--user", "show", TIMER, "--timestamp=unix", "-p", "ActiveState", "-p", "NextElapseUSecRealtime"],
+                       capture_output=True, text=True, timeout=60, check=False)
+    if r.returncode != 0:
+        raise Broken(f"systemctl --user show {TIMER} exited {r.returncode}: {r.stderr[-300:]}")
+    props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    if props.get("ActiveState") != "active":
+        return None
+    at = props.get("NextElapseUSecRealtime", "")
+    return int(at[1:]) if at.startswith("@") else None
+
+
+def port(service, target):
+    out = docker("port", f"{PROJECT}-{service}-1", target).strip()
+    if not out:
+        raise Broken(f"{service} publishes no port for {target}")
+    return out.splitlines()[0].rsplit(":", 1)[1]
+
+
+def rails_equal_terms(state):
     problems = []
     terms = json.loads((state / "terms.json").read_text())
-    r = docker("exec", f"{project}-exchange-1", "fbx-exchange", "key", "create", "--account", "new", "--scope", "read")
-    if r.returncode != 0:
-        return [f"key create exited {r.returncode}: {r.stderr[-400:]}"]
+    line = docker("exec", f"{PROJECT}-exchange-1", "fbx-exchange", "key", "create", "--account", "new", "--scope", "read")
     key = Path(state) / "check-read-key.json"
     fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        f.write(r.stdout.strip().splitlines()[-1])
-    page = port(project, "exchange", "8081")
-    if page is None:
-        return ["the exchange publishes no page port"]
-    status, answer = fbx_request.signed(f"http://127.0.0.1:{page}", str(key), "GET", "/v1/rails")
+        f.write(line.strip().splitlines()[-1])
+    status, answer = fbx_request.signed(f"http://127.0.0.1:{port('exchange', '8081')}", str(key), "GET", "/v1/rails")
     key.unlink()
     if status != 200:
         return [f"/v1/rails answered {status}: {answer}"]
@@ -84,86 +146,163 @@ def rails_equal_terms(project, state):
     return problems
 
 
-def custody_holds_the_lease(project):
-    name = f"{project}-custody-1"
+def custody_holds_the_lease():
+    name = f"{PROJECT}-custody-1"
     for _ in range(LEASE_TRIES):
-        r = docker("logs", name)
+        r = subprocess.run(["docker", "logs", name], capture_output=True, text=True, timeout=120, check=False)
         if r.returncode != 0:
             return [f"docker logs {name} exited {r.returncode}: {r.stderr[-300:]}"]
         if "lease held" in r.stdout.splitlines():
             pages = [l for l in r.stderr.splitlines() if l.startswith(f"page rail=BTC/bitcoin-{CHAIN} cause=node ")]
             return [f"custody met its node failing: {pages[:5]}"] if pages else []
-        state = docker("inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", name).stdout.strip()
+        state = docker("inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", name).strip()
         if not state.startswith("running"):
             return [f"custody is {state}: {r.stderr[-800:]}"]
         time.sleep(1)
-    return [f"custody printed no 'lease held' in {LEASE_TRIES} tries: {docker('logs', name).stderr[-800:]}"]
+    return [f"custody printed no 'lease held' in {LEASE_TRIES} tries"]
 
 
-def volumes(project):
-    r = docker("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}")
-    return sorted(r.stdout.split())
+def cookie_on_tmpfs():
+    name = f"{PROJECT}-bitcoind-1"
+    problems = []
+    mounts = [l.split() for l in docker("exec", name, "cat", "/proc/mounts").splitlines()]
+    at = [m for m in mounts if len(m) > 2 and m[1] == "/run/bitcoin"]
+    if len(at) != 1 or at[0][2] != "tmpfs":
+        problems.append(f"/run/bitcoin is mounted as {at}, not one tmpfs")
+    mode = docker("exec", name, "stat", "-c", "%a %u", "/run/bitcoin", "/run/bitcoin/rpc.cookie").split("\n")
+    want = [f"700 {os.getuid()}", f"600 {os.getuid()}"]
+    if [m.strip() for m in mode if m.strip()] != want:
+        problems.append(f"/run/bitcoin and its cookie have modes and owners {mode}, not {want}")
+    return problems
 
 
-def journey(env, state, project, chain_volume):
+def journey(env, state, limit):
+    old = int(time.time()) - limit * 3600 - 60
+    docker("volume", "create", "--label", f"fbx.staging.owner={PROJECT}", "--label", f"fbx.staging.chain={CHAIN}",
+           "--label", f"fbx.staging.launched={old}", MARKER)
+    rc, out = script(env, "up")
+    docker("volume", "rm", MARKER)
+    left = anything_left()
+    check("1", "up_refuses_a_journal_older_than_the_limit",
+          [] if rc == 2 and "older than" in out and not left else [f"up.sh exited {rc} with {left} made: {out}"])
+    before = int(time.time())
     rc, out = script(env, "up")
     if rc != 0:
-        check("1", "up_brings_the_regtest_stack_up", [f"up.sh exited {rc}: {out}"])
+        check("2", "up_brings_the_regtest_stack_up_with_its_marker_and_stop_timer", [f"up.sh exited {rc}: {out}"])
         return
-    check("1", "up_brings_the_regtest_stack_up", [])
+    labels = marker_labels() or {}
+    problems = []
+    launched = int(labels.get("fbx.staging.launched", "0"))
+    if labels.get("fbx.staging.owner") != PROJECT or labels.get("fbx.staging.chain") != CHAIN or not before <= launched <= time.time():
+        problems.append(f"the marker's labels are {labels}")
+    deadline = launched + limit * 3600
+    if f"deadline {deadline}" not in out:
+        problems.append(f"up.sh does not print the deadline {deadline}: {out[-600:]}")
+    if timer_at() != deadline:
+        problems.append(f"the stop timer {TIMER} fires at {timer_at()}, not at the deadline {deadline}")
+    check("2", "up_brings_the_regtest_stack_up_with_its_marker_and_stop_timer", problems)
     first = state_digests(state)
-    check("2", "rails_equal_the_terms", rails_equal_terms(project, state))
-    check("3", "the_real_custody_service_holds_the_lease", custody_holds_the_lease(project))
+    check("3", "rails_equal_the_terms", rails_equal_terms(state))
+    check("4", "the_real_custody_service_holds_the_lease", custody_holds_the_lease())
+    check("5", "the_rpc_cookie_is_on_an_owner_only_tmpfs", cookie_on_tmpfs())
     rc, out = script(env, "up")
     again = state_digests(state)
     problems = [f"the second up.sh exited {rc}: {out}"] if rc != 0 else []
     problems += [f"{k} changed from {first[k]} to {again[k]}" for k in first if first[k] != again[k] or first[k] is None]
-    check("4", "up_twice_keeps_the_journal_terms_keys_and_tls", problems)
+    if (marker_labels() or {}).get("fbx.staging.launched") != str(launched) or timer_at() != deadline:
+        problems.append("the second up changed the marker or the stop timer")
+    check("6", "up_twice_keeps_the_journal_terms_keys_tls_marker_and_timer", problems)
+    owner_before = exists("volume", "fbx-staging-marker")
+    r = subprocess.run(["bash", str(STAGING / "wipe.sh"), "testnet4", "--abandon"], env=env, capture_output=True, text=True,
+                       timeout=600, check=False)
+    problems = []
+    if owner_before:
+        problems.append("an owner stack's marker exists on this host, so the check cannot show the refusal")
+    elif r.returncode != 2 or "marker" not in r.stdout + r.stderr or len(running()) < 5 or not state.exists():
+        problems.append(f"wipe.sh testnet4 exited {r.returncode} and left {len(running())} containers running: {(r.stdout + r.stderr)[-600:]}")
+    check("7", "wipe_of_another_project_without_its_marker_touches_nothing", problems)
+    wallet = f"fbx-staging-{again['launch'][:16]}"
+    sink = not_ours_address()
+    cli("generatetoaddress", "1", cli(f"-rpcwallet={wallet}", "getnewaddress", "check", "bech32"))
+    cli("generatetoaddress", "100", sink)
     rc, out = script(env, "wipe")
-    problems = [f"wipe.sh exited {rc}: {out}"] if rc != 0 else []
-    left = volumes(project)
-    if left:
-        problems.append(f"the project's volumes {left} are still there")
-    if docker("volume", "inspect", chain_volume).returncode != 0:
-        problems.append(f"the chain volume {chain_volume} is gone")
-    if state.exists():
-        problems.append(f"the state folder {state} is still there")
+    problems = []
+    if rc != 2 or wallet not in out or "holds" not in out or not state.exists() or not project_volumes():
+        problems.append(f"wipe.sh with a funded wallet exited {rc}, state {'kept' if state.exists() else 'gone'}: {out}")
+    rc, out = script(env, "wipe", "--sweep", sink)
+    txids = re.findall(r"\b[0-9a-f]{64}\b", out)
+    if rc != 0 or not txids:
+        problems.append(f"wipe.sh --sweep exited {rc} with txids {txids}: {out}")
+    check("8", "wipe_refuses_a_funded_wallet_and_sweeps_it_with_a_txid", problems)
+    problems = []
+    if project_volumes():
+        problems.append(f"the project's volumes {project_volumes()} are still there")
+    if not exists("volume", CHAIN_VOLUME):
+        problems.append(f"the chain volume {CHAIN_VOLUME} is gone")
+    if state.exists() or exists("volume", MARKER) or timer_at() is not None:
+        problems.append("the state folder, the marker or the stop timer is still there")
+    if f"{CHAIN_VOLUME} kept" not in out:
+        problems.append(f"wipe.sh does not report the chain volume it kept: {out[-400:]}")
     rc, out = script(env, "up")
     if rc != 0:
         problems.append(f"up.sh after the wipe exited {rc}: {out}")
     elif state_digests(state)["launch"] in (None, first["launch"]):
         problems.append(f"the journal after the wipe has the launch {state_digests(state)['launch']}, not a new one")
-    check("5", "wipe_removes_journal_identities_and_state_and_keeps_the_chain", problems)
+    check("9", "wipe_removes_journal_identities_state_marker_and_timer_and_keeps_the_chain", problems)
+    rc, out = script(env, "stop")
+    problems = [] if rc == 0 and not running() else [f"stop.sh exited {rc} with {len(running())} containers running: {out}"]
+    rc, out = script(env, "up")
+    if rc != 2 or "stopped" not in out or running():
+        problems.append(f"up.sh after stop.sh exited {rc} with {len(running())} containers running: {out}")
+    check("10", "a_stopped_journal_stays_stopped_and_up_says_why", problems)
 
 
 def main():
-    for tool in ("docker", "openssl", "curl", "git", "bash"):
+    for tool in ("docker", "openssl", "curl", "git", "bash", "systemctl"):
         if shutil.which(tool) is None:
             fail(f"{tool} is required")
     src = os.environ.get("FBX_CUSTODY_SRC", "")
     if not src or not (Path(src) / "crates" / "fbx-custody-service").is_dir():
         fail("FBX_CUSTODY_SRC must name a clean fbx-custody checkout: the stack runs the real custody service")
-    for name in ("up", "wipe"):
+    for name in ("up", "wipe", "stop"):
         if not (STAGING / f"{name}.sh").is_file():
             fail(f"deploy/staging/{name}.sh is missing")
-    project = f"fbx-staging-check{os.getpid()}"
-    chain_volume = f"{project}-{CHAIN}-chain"
+    limit = limit_hours()
+    try:
+        if anything_left() or exists("volume", MARKER) or exists("volume", CHAIN_VOLUME):
+            fail(f"{PROJECT} has containers, volumes, a marker or a chain volume from an earlier run; remove them first")
+    except Broken as e:
+        fail(str(e))
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        state = tmp / project
-        env = {**os.environ, "COMPOSE_PROJECT_NAME": project, "FBX_STAGING_ROOT": str(tmp), "FBX_TAG": project,
-               "FBX_PORT": "", "FBX_MAIL_PORT": "", "FBX_STAGING_CUSTODY_PORT": "", "FBX_STAGING_OPERATOR_PORT": "",
-               "FBX_CUSTODY_SRC": src}
+        state = tmp / PROJECT
+        env = {k: v for k, v in os.environ.items() if k != "COMPOSE_PROJECT_NAME"}
+        env.update({"FBX_STAGING_ROOT": str(tmp), "FBX_TAG": PROJECT, "FBX_PORT": "", "FBX_MAIL_PORT": "",
+                    "FBX_STAGING_CUSTODY_PORT": "", "FBX_STAGING_OPERATOR_PORT": "", "FBX_CUSTODY_SRC": src})
         try:
-            journey(env, state, project, chain_volume)
+            journey(env, state, limit)
+        except Broken as e:
+            check("0", "every_docker_call_answers", [str(e)])
         finally:
-            script(env, "wipe")
-            docker("volume", "rm", chain_volume)
-            images = docker("images", "--format", "{{.Repository}}:{{.Tag}}").stdout.split()
-            gone = [i for i in images if i.endswith(f":{project}")]
-            if gone:
-                docker("image", "rm", *gone)
-    if any(problems for _, _, problems in results) or len(results) != 5:
+            problems = []
+            if exists("volume", MARKER):
+                rc, out = script(env, "wipe", "--abandon")
+                if rc != 0:
+                    problems.append(f"the final wipe.sh exited {rc}: {out}")
+            for args in (("volume", "rm", CHAIN_VOLUME),):
+                if exists("volume", CHAIN_VOLUME):
+                    r = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=120, check=False)
+                    if r.returncode != 0:
+                        problems.append(f"docker {' '.join(args)} exited {r.returncode}: {r.stderr[-300:]}")
+            images = [i for i in docker("images", "--format", "{{.Repository}}:{{.Tag}}").split() if i.endswith(f":{PROJECT}")]
+            if images:
+                r = subprocess.run(["docker", "image", "rm", *images], capture_output=True, text=True, timeout=600, check=False)
+                if r.returncode != 0:
+                    problems.append(f"docker image rm exited {r.returncode}: {r.stderr[-300:]}")
+            if anything_left():
+                problems.append(f"{PROJECT} still has {anything_left()}")
+            check("11", "the_check_leaves_nothing_behind", problems)
+    if any(problems for _, _, problems in results) or len(results) != 11:
         sys.exit(1)
 
 
