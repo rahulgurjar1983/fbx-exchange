@@ -514,6 +514,7 @@ python3 -I "$root/check/pilot_rollout_selftest.py"
 part_host() {
 python3 -I "$root/check/pilot_compose.py"
 python3 -I "$root/check/pilot_front.py"
+python3 -I "$root/check/pilot_play_selftest.py"
 python3 -I "$root/check/pilot_play.py"
 python3 -I "$root/check/pilot_networks.py"
 python3 -I "$root/check/pilot_smoke_selftest.py"
