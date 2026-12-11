@@ -398,17 +398,33 @@ If snapshots stop before release 1 ships:
   `true` is S1b: the writer writes `.z`. The journal record is byte-equal either way. So the
   plan's two releases are this image twice, and the rehearsed rollback from S1b to S1a is the
   setting removed and a restart.
-- **Rollout input, release 1 (S0 + S1a):** the new commit only; no new setting
-  (`expected_new_settings: []`) and no changed file beyond what the release itself changes.
-  Rollback below it is supported: it writes nothing new.
-- **Rollout input, release 2 (S1b):** the same commit, `FBX_COMPRESSED_SNAPSHOTS=true` in the
-  stack's settings: `expected_new_settings: ["FBX_COMPRESSED_SNAPSHOTS"]`,
-  `expected_changed_tasks` including "The stack's settings" and "Restart the stack", and
-  `expected_changed_files: ["compose.pilot.yaml"]` once the deploy passes the setting through.
-  Not built here: `deploy/aws/compose.pilot.yaml` has no `FBX_COMPRESSED_SNAPSHOTS:` line,
-  `deploy/aws/ansible/pilot-phase.yml` writes no value for it, and
-  `deploy/aws/rollout/host/settings.sh` and `rollout/compare.py` (`SET_NAMES`) do not read it;
-  each is one line plus its selftest case.
+- **The deploy carries the setting (built 2026-12-12).** The rollout input's
+  `compressed_snapshots` (JSON `true` or `false`, leaving it out means `false`; anything else is
+  refused before any step) is what W8 passes to the play as `compressed_snapshots=true`;
+  `pilot-play.sh` takes only `true` or `false`, `pilot-inputs.yml` refuses any other value, and
+  `pilot-phase.yml` writes `FBX_COMPRESSED_SNAPSHOTS=true` to host.env only for `true` (no line
+  otherwise, so a later play without it turns it off). `compose.pilot.yaml` passes it to the
+  exchange. `rollout/host/settings.sh` reports `SET` and `VALUE FBX_COMPRESSED_SNAPSHOTS`;
+  `compare.py` counts it in `SET_NAMES` and stops U7 with 34 unless host.env and the exchange both
+  hold `true` when the input says `true`, and neither holds it otherwise. Tests:
+  `check/pilot_rollout_selftest.py` R.34 and four plants, `check/pilot_compose.py` 1.9,
+  `check/pilot_play.py` 3.5c, and `check/pilot_deploy.sh`'s `pilot-play.sh` lists.
+- **Rollout 1 (S0 + S1a, readers): this branch's commit with the setting off.** Input keys:
+  `from`: the pilot's running release; `expected_changed_tasks`: the play tasks this commit's diff
+  from it changes, including "The stack's files" and "Restart the stack"; `expected_migrations`:
+  this commit's new versions since `from`; `expected_new_settings: []`;
+  `expected_changed_files`: `["compose.pilot.yaml"]` plus any other file the diff changes;
+  `sign_up` and `account_open_max` as the live pilot runs them (`"invited"`, `20`); no
+  `compressed_snapshots` key. Rollback below it is supported: it writes nothing new.
+- **Rollout 2 (S1b, the writer): the same commit, the setting on.** Input keys: `from`: rollout
+  1's commit (the same commit); `expected_changed_tasks: ["The stack's settings", "Restart the
+  stack"]`; `expected_migrations: {"journal": [], "identity": []}`;
+  `expected_new_settings: ["FBX_COMPRESSED_SNAPSHOTS"]`; `expected_changed_files: []`;
+  `sign_up: "invited"`; `account_open_max: 20`; `compressed_snapshots: true`. Its rollback is
+  the play run without `compressed_snapshots`: it removes the line and the exchange restarts
+  reading both keys. Through `pilot-rollout.sh` that rollback applies at W8 and then stops U7 with
+  31, since the input has no key for a removed setting (`compare.py` refuses any name host.env
+  loses); a key for it is not built.
 - **When:** run release 2 right after a good hourly snapshot (a `records snapshot works again`
   or a first try that did not fail, and U5's gap small), so the rollout's own gap check passes and
   a rollback to release 1 restarts from a snapshot at most an hour old. After release 2 has
