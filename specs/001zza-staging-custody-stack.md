@@ -215,3 +215,23 @@ so.
 |---|---|---|---|
 | T1 | the page's words for deposits and withdrawals | read as counts, credits, txids and end states | `check/staging_testnet4_selftest.py` |
 | T2-T7 | the journey above on testnet4 | each step `PASS`, screenshots and txids in the evidence folder | `check/staging_testnet4_journey.py` (server 1) |
+
+**Found on the real path (testnet4, server 1, 2026-12-12).**
+
+1. **The testnet4 exchange never launched** (tooling, fixed here). chrony on server 1 reaches
+   pool.ntp.org with a 15 ms root delay (`chronyc -h 127.0.0.1 -p 3230 tracking` in the chrony
+   container). The exchange's error bound is the offset plus the root dispersion plus half the
+   root delay (`crates/fbx-api/src/chrony.rs:129-140`), about 8 ms, above `CLOCK_BOUND` of 1 ms
+   (`crates/fbx-budget/src/lib.rs:28`, `crates/fbx-api/src/clock.rs:21-24`). So it logged
+   `launch_waits_for_trusted_clock` forever. Both staging chains now read
+   `check/fixtures/trusted-chronyc`, as every stack off AWS does (the page checks, the smoke, the
+   upgrade rehearsal). The staging journal's clock bound is therefore not measured.
+2. **fbx-custody does not act on a withdrawal's state** (product, medium, for mainnet). It keeps the
+   exchange's `state` as an opaque string (fbx-custody `crates/fbx-custody-service/src/lib.rs:1053`,
+   `:1092`) and never branches on it, so `ambiguous` parses but has no handling. The exchange makes
+   it only in a mainnet journal (`crates/fbx-server/src/book.rs:1683`), so testnet4 cannot meet it.
+3. **Claim faucet on a custody journal** (product, low, not clicked). The Funds view shows "Claim
+   faucet" on the testnet4 journal. With terms the faucet pays from the houses (plan 1zb fact 42),
+   and the staging stack has no USDT house.
+4. **Sync.** From an empty volume to the tip (166,025 blocks) in about 30 minutes, 20:40:39Z to
+   21:10:48Z; 13.7 GB of blocks, 14.84 GB on the volume, under the 30,000 MiB prune.
