@@ -446,6 +446,21 @@ impl Keys {
             .map_err(KeyError::Other)
     }
 
+    /// Installs the schema needed to reconcile and fence keys during recovery. The
+    /// daily-count and feedback migration can wait until the recovery gate opens.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::install`].
+    pub async fn install_for_recovery(admin: &mut Client) -> Result<fbx_io::Schema, KeyError> {
+        fbx_io::migrate(
+            admin,
+            embedded::migrations::runner().set_target(refinery::Target::Version(9)),
+        )
+        .await
+        .map_err(KeyError::Other)
+    }
+
     /// How the key store's schema stands against this release, read only (plan 1zn).
     ///
     /// # Errors
@@ -721,8 +736,9 @@ impl Keys {
         Ok(count)
     }
 
-    /// Clears pending revocations absent from the journal. Returns live journal keys whose rows
-    /// are missing or revoked without a pending revocation, ordered by id. Pending revocations
+    /// Clears pending revocations absent from the journal, and revokes a row the journal revoked
+    /// while the row, restored from an older backup, still holds it (plan 1zp). Returns live
+    /// journal keys whose rows are missing or revoked without a pending revocation, ordered by id. Pending revocations
     /// for keys present in the journal are left alone and omitted.
     ///
     /// # Errors
@@ -747,6 +763,15 @@ impl Keys {
             {
                 tx.execute("UPDATE api_key SET pending_kind = NULL, pending_generation = NULL, pending_seq = NULL WHERE id = $1", &[&id]).await?;
             }
+            if pending.is_none()
+                && row.get::<_, &str>(1) != "revoked"
+                && journal
+                    .iter()
+                    .any(|key| key.revoked && key.id.as_slice() == id)
+            {
+                tx.execute("UPDATE api_key SET state = 'revoked' WHERE id = $1", &[&id])
+                    .await?;
+            }
         }
         let mut result = Vec::new();
         for key in journal.iter().filter(|key| !key.revoked) {
@@ -761,6 +786,35 @@ impl Keys {
         result.sort_unstable_by_key(|entry| entry.0);
         self.finish(tx).await?;
         Ok(result)
+    }
+
+    /// Suspends every live key for `generation` at a recovery (plan 1zp): a key `active` or
+    /// already `suspended` becomes `suspended` for it, so it authenticates again only once its
+    /// owner, signed in with password and second factor, confirms it ([`Keys::confirm`]). The key
+    /// store is restored from a backup that may miss the last changes, a revocation among them, so
+    /// no key that existed at the backup is trusted. An unfinished creation stays unfinished
+    /// until replay confirms it, then becomes suspended. Returns the live keys suspended.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn suspend_for_recovery(&self, generation: u128) -> Result<u64, KeyError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let n = tx
+            .execute(
+                "UPDATE api_key SET state = 'suspended', suspended_for = $1 \
+                 WHERE state IN ('active', 'suspended')",
+                &[&generation.to_be_bytes().as_slice()],
+            )
+            .await?;
+        tx.execute(
+            "UPDATE api_key SET suspended_for = $1 WHERE state = 'creating'",
+            &[&generation.to_be_bytes().as_slice()],
+        )
+        .await?;
+        self.finish(tx).await?;
+        Ok(n)
     }
 
     /// Confirms a key `suspended` for `generation`: `active` again. `false` if the key is in any

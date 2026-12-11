@@ -1,0 +1,10 @@
+[Unit]
+Description=The fbx pilot's weekly full database backup
+
+[Timer]
+OnCalendar=Sun *-*-* 03:00:00 UTC
+Persistent=true
+Unit=fbx-database-backup@full.service
+
+[Install]
+WantedBy=timers.target

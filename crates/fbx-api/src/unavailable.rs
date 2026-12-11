@@ -34,6 +34,8 @@ pub enum Unavailable {
     Price,
     /// This process holds no lease: it waits to take over from the writer (plan 1zg slice 2).
     Standby,
+    /// A recovered exchange waits for a fresh signed pause per rail (plan 1zp sections 17 and 18).
+    Recovering,
 }
 
 /// What the sender of a refused request may assume (plan 1zg section 5.4, "Which answers mean
@@ -63,7 +65,7 @@ impl Unavailable {
     pub const STATUS: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
     /// Every reason, so a test can answer each.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Stopped,
         Self::Unavailable,
         Self::Clock,
@@ -76,6 +78,7 @@ impl Unavailable {
         Self::Backup,
         Self::Price,
         Self::Standby,
+        Self::Recovering,
     ];
 
     /// The answer's `code` field.
@@ -94,6 +97,7 @@ impl Unavailable {
             Self::Backup => "backup",
             Self::Price => "price",
             Self::Standby => "standby",
+            Self::Recovering => "recovering",
         }
     }
 
@@ -112,7 +116,7 @@ impl Unavailable {
             | Self::RecordsUnavailable
             | Self::RecordsUnavailablePending
             | Self::Records => fbx_budget::RETRY_AFTER_OUTAGE,
-            Self::Paused => fbx_budget::RETRY_AFTER_HELD,
+            Self::Paused | Self::Recovering => fbx_budget::RETRY_AFTER_HELD,
         }
     }
 
@@ -124,7 +128,8 @@ impl Unavailable {
             | Self::RecordsUnavailable
             | Self::Clock
             | Self::Paused
-            | Self::Standby => Outcome::NotApplied,
+            | Self::Standby
+            | Self::Recovering => Outcome::NotApplied,
             Self::Stopped
             | Self::Unavailable
             | Self::RecordsUnavailablePending
@@ -183,6 +188,9 @@ pub enum State {
     Stopped,
     /// This process waits for the lease another holds.
     Standby,
+    /// A restored exchange waits for every rail of its journal to be paused (plan 1zp section
+    /// 17).
+    Recovering,
 }
 
 impl State {
@@ -195,6 +203,7 @@ impl State {
             Self::Paused => "paused",
             Self::Stopped => "stopped",
             Self::Standby => "standby",
+            Self::Recovering => "recovering",
         }
     }
 
@@ -207,6 +216,7 @@ impl State {
             Self::Paused => "trading paused: records unavailable",
             Self::Stopped => "the writer has stopped",
             Self::Standby => "a standby: another process holds the writer lease",
+            Self::Recovering => "this exchange was restored: it serves after every rail is paused",
         }
     }
 
@@ -219,6 +229,7 @@ impl State {
             Self::Paused => Some(Unavailable::RecordsUnavailable),
             Self::Stopped => Some(Unavailable::Stopped),
             Self::Standby => Some(Unavailable::Standby),
+            Self::Recovering => Some(Unavailable::Recovering),
         }
     }
 }
@@ -233,27 +244,32 @@ pub fn live(state: State) -> Response {
         .into_response()
 }
 
+/// The typed 503 a request gets in `state`: `state`, `code`, `message` and `outcome`, with its
+/// `Retry-After`. A state that serves answers [`Unavailable::Unavailable`].
+#[must_use]
+pub fn refused(state: State) -> Response {
+    let why = state.refusal().unwrap_or(Unavailable::Unavailable);
+    let mut response = (
+        Unavailable::STATUS,
+        axum::Json(serde_json::json!({
+            "state": state.name(),
+            "code": why.code(),
+            "message": state.message(),
+            "outcome": why.outcome().name(),
+        })),
+    )
+        .into_response();
+    why.mark(&mut response);
+    response
+}
+
 /// What every listener of a process without the lease answers (plan 1zg rule 3).
 ///
 /// `GET /v1/live` is 200 with the state, and `HEAD /v1/live` the same with no body (RFC 9110
 /// section 9.3.2); every other request, any method on any path `/v1/status` and `/v1/live`
 /// included, gets the state's typed 503, never a 405.
 pub fn holding(state: State) -> axum::Router {
-    let refusal = move || {
-        let why = state.refusal().unwrap_or(Unavailable::Unavailable);
-        let mut response = (
-            Unavailable::STATUS,
-            axum::Json(serde_json::json!({
-                "state": state.name(),
-                "code": why.code(),
-                "message": state.message(),
-                "outcome": why.outcome().name(),
-            })),
-        )
-            .into_response();
-        why.mark(&mut response);
-        response
-    };
+    let refusal = move || refused(state);
     axum::Router::new()
         .route(
             "/v1/live",

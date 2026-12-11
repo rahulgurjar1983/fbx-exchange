@@ -37,12 +37,13 @@ aws ecr get-login-password --region "$region" | docker login --username AWS --pa
 labels="$work/labels.yaml"
 {
   echo "services:"
-  for built in minio chrony install front; do
+  for built in minio chrony install front postgres; do
     printf '  %s:\n    build:\n      labels:\n        org.opencontainers.image.revision: "%s"\n' "$built" "$commit"
   done
 } > "$labels"
 FBX_TAG="$commit" FBX_ENVIRONMENT=certification FBX_UID=65532 FBX_GID=65532 \
-  docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" -f "$labels" build minio chrony install front
+  FBX_DATABASE_BACKUP_BUCKET=unused FBX_DATABASE_BACKUP_REGION=unused FBX_DATABASE_BACKUP_ENDPOINT=unused \
+  docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" -f "$work/src/deploy/compose.backup.yaml" -f "$labels" build minio chrony install front postgres
 site="$work/Caddyfile"
 case "$region" in
   us-east-1) sed 's/{{ pilot_domain }}/pilot.fbatchex.com/g' "$work/src/deploy/aws/Caddyfile.pilot.j2" > "$site" ;;
@@ -59,6 +60,7 @@ runs_as_deployed() {
       ;;
     minio) script='minio --version && mc --version && test -x /usr/local/bin/fbx-storage-setup && cat /etc/fbx/journal-policy.json' ;;
     chrony) script='chronyd -p -f /etc/chrony/chrony.conf' ;;
+    postgres) script='pgbackrest version && age --version' ;;
     front)
       flags+=(--read-only --tmpfs /data --tmpfs /config -v "$site:/etc/caddy/Caddyfile:ro")
       script='caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile && ! find /srv/site ! -readable -o -type d ! -executable | grep . >&2'
@@ -67,7 +69,7 @@ runs_as_deployed() {
   docker run "${flags[@]}" --entrypoint sh "$2" -c "$script"
 }
 declare -A deploy
-for service in exchange minio chrony front; do
+for service in exchange minio chrony front postgres; do
   target="$registry/fbx-$service:$commit"
   if found="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" 2>&1 >/dev/null)"; then
     digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
@@ -83,7 +85,7 @@ for service in exchange minio chrony front; do
     exit 1
   fi
 done
-for service in exchange minio chrony front; do
+for service in exchange minio chrony front postgres; do
   if ! why="$(runs_as_deployed "$service" "${deploy[$service]}" 2>&1 >/dev/null)"; then
     why="${why//$'\n'/; }"
     if [ "${deploy[$service]}" = "fbx-$service:$commit" ]; then
@@ -94,7 +96,7 @@ for service in exchange minio chrony front; do
     exit 1
   fi
 done
-for service in exchange minio chrony front; do
+for service in exchange minio chrony front postgres; do
   if [ "${deploy[$service]}" = "fbx-$service:$commit" ]; then
     docker tag "fbx-$service:$commit" "$registry/fbx-$service:$commit"
     docker push -q "$registry/fbx-$service:$commit" >/dev/null

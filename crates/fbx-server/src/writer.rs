@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::time::Duration;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use fbx_budget::{Op, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
@@ -17,7 +20,7 @@ use fbx_journal::{
 };
 
 use crate::book::{Admission, Book, Confirmed, Final, Resume, Settled, Tx};
-use crate::error::WriterError;
+use crate::error::{Reason, WriterError};
 use crate::ledgers::{
     ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, RailState, Watch, WithdrawalState,
     WithdrawalView, rail_asset,
@@ -178,6 +181,8 @@ pub struct Writer {
     restored_from: Option<Position>,
     passed_over: Vec<(Position, String)>,
     stop: Stop,
+    startup_audit: StartupAudit,
+    archive_breach_marker: Option<PathBuf>,
     launched: bool,
     found: Position,
     asks: BTreeMap<String, BTreeSet<AccountId>>,
@@ -187,6 +192,46 @@ pub struct Writer {
     account_open_max: Option<AccountOpenMax>,
     queued_max: usize,
     compressed_snapshots: bool,
+}
+
+enum StartupAudit {
+    Pending(Option<Checkpoint>),
+    Clean(Generation),
+    BreachLatched,
+}
+
+fn archive_breach_present(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => path
+            .parent()
+            .expect("the marker has a data directory")
+            .metadata()
+            .map(|_| false),
+        Err(e) => Err(e),
+    }
+}
+
+fn latch_archive_breach(path: &Path, generation: Generation, key: SegmentKey) -> io::Result<()> {
+    let time = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let written = match File::create_new(path) {
+        Ok(mut file) => {
+            let written = writeln!(
+                file,
+                "generation={:032x}\nsegment={key}\ntime_unix_micros={}",
+                generation.get(),
+                time.as_micros()
+            );
+            file.sync_all()?;
+            written
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => return Err(e),
+    };
+    File::open(path.parent().expect("the marker has a data directory"))?.sync_all()?;
+    written
 }
 
 /// A trusted clock reading for a `segment_confirmed`: its time and error, or `None` while the
@@ -564,6 +609,8 @@ impl Writer {
             restored_from,
             passed_over,
             stop: Stop::running(),
+            startup_audit: StartupAudit::Pending(None),
+            archive_breach_marker: None,
             launched,
             found: Position::new(generation, 0),
             asks: BTreeMap::new(),
@@ -599,6 +646,29 @@ impl Writer {
     #[must_use]
     pub const fn compressed_snapshots(&self) -> bool {
         self.compressed_snapshots
+    }
+
+    /// Uses the exchange's persistent data directory for the archive breach marker.
+    /// A marker present at startup keeps rail resumes blocked for the life of this writer.
+    ///
+    /// # Errors
+    /// Fails if the marker's presence cannot be determined.
+    pub fn with_archive_breach_marker(mut self, data_dir: &Path) -> Result<Self, WriterError> {
+        let path = data_dir.join("archive-breach");
+        if archive_breach_present(&path).map_err(|e| {
+            WriterError::unexpected(format!(
+                "checking archive breach marker {}: {e}",
+                path.display()
+            ))
+        })? {
+            self.startup_audit = StartupAudit::BreachLatched;
+            eprintln!(
+                "The exchange will refuse rail resumes while the archive breach marker at {} is present. Follow the recovery steps in docs/pilot-runbook.md.",
+                path.display()
+            );
+        }
+        self.archive_breach_marker = Some(path);
+        Ok(self)
     }
 
     /// Lowers the most open orders the book may hold before the writer refuses a new order with
@@ -796,8 +866,10 @@ impl Writer {
 
     /// Records one page of the background archive walk under the lease (plan 1j section 4.2):
     /// how far the walk has compared the bucket with the rows, and any breach it found there. A
-    /// page with a breach is recorded first; then the writer stops, so it trades no more, and
-    /// every later start refuses on the recorded breach.
+    /// page with a breach writes the local marker before attempting the database record, and
+    /// stops the writer. The database breach refuses later starts and the marker independently
+    /// blocks rail resumes. A clean page also advances this writer's audit from genesis toward
+    /// letting operators resume a paused rail.
     ///
     /// # Errors
     ///
@@ -807,28 +879,88 @@ impl Writer {
     /// a timed-out transaction. These errors stop the writer. Other database errors recording
     /// a clean page leave the writer trading, so the walk tries the page again.
     pub async fn note_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
+        let marker_error =
+            if let (Some(breach), Some(path)) = (&page.breach, &self.archive_breach_marker) {
+                latch_archive_breach(path, self.head().generation(), breach.key)
+                    .err()
+                    .map(|e| format!("writing archive breach marker {}: {e}", path.display()))
+            } else {
+                None
+            };
         self.running()?;
         let latch = self.stop.latch();
         let noted = self.record_walk(page).await;
         match (&page.breach, noted) {
-            (Some(breach), Ok(())) => Err(breach.to_error().into()),
-            (Some(breach), Err(e)) => Err(breach.to_error().not_recorded(e).into()),
+            (Some(breach), noted) => {
+                let mut error = breach.to_error();
+                if let Err(e) = noted {
+                    error = error.not_recorded(e);
+                }
+                if let Some(e) = marker_error {
+                    error = error.not_recorded(e);
+                }
+                Err(error.into())
+            }
             (None, Err(e)) if e.is_fenced() || e.is_transaction_timeout() => Err(e),
             (None, noted) => {
                 self.stop.unlatch(latch);
-                noted
+                noted?;
+                self.note_cached_walk(page)
             }
         }
     }
 
+    /// Notes a clean walk page this process walked that the database's reporting mark already
+    /// covers: nothing is written to the database. The page advances this writer's startup audit
+    /// exactly as a recorded page does, when it continues the audit from where it stands and
+    /// reaches the end of the generation's archive. The database's mark alone never advances the
+    /// audit; only pages this process walks do.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a stopped writer or a page with a breach, which must go through [`Self::note_walk`].
+    pub fn note_cached_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
+        self.running()?;
+        if page.breach.is_some() {
+            return Err(WriterError::refused(
+                "a breach must be recorded by the writer",
+            ));
+        }
+        if let StartupAudit::Pending(through) = &mut self.startup_audit {
+            if page.from().is_none() {
+                *through = None;
+            }
+            if page.expired != 0 {
+                *through = None;
+            } else if page.from() == *through && page.checked > 0 {
+                *through = page.through;
+                if page.done
+                    && page.through == page.upto()
+                    && let Some(end) = page.through
+                    && end.position.generation() == self.head().generation()
+                {
+                    self.startup_audit = StartupAudit::Clean(end.position.generation());
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn record_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
         check(&mut self.db, Threshold::Unit).await?;
-        self.db
+        let noted = self
+            .db
             .note_walk(&WalkMark {
                 through: page.through,
                 breach: page.breach.clone(),
             })
-            .await?;
+            .await;
+        match (noted, &page.breach) {
+            (Err(e), Some(breach)) if e.is_chain_break() => {
+                self.db.latch_archive_breach(breach).await?;
+            }
+            (result, _) => result?,
+        }
         Ok(())
     }
 
@@ -2336,11 +2468,43 @@ impl Writer {
     /// # Errors
     ///
     /// Refuses invalid signatures, reused nonces, conflicts and invalid state transitions.
+    /// A rail resume also requires this writer's clean startup archive audit and no archive
+    /// breach marker.
     pub async fn pilot_inventory(
         &mut self,
         event: CustodyEvent,
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
+        self.running()?;
+        if let CustodyEvent::Pilot(pilot) = &event
+            && let PilotEvent::Kind(PilotKind::RailResumed { rail, .. }) = pilot.as_ref()
+        {
+            if let Some(path) = &self.archive_breach_marker
+                && archive_breach_present(path).unwrap_or(true)
+            {
+                self.startup_audit = StartupAudit::BreachLatched;
+            }
+            if matches!(self.startup_audit, StartupAudit::BreachLatched) {
+                return Err(WriterError::refused_as(
+                    Reason::ArchiveAuditPending,
+                    "the rail stays paused because the exchange has an archive breach marker",
+                ));
+            }
+            if !matches!(
+                self.startup_audit,
+                StartupAudit::Clean(generation) if generation == self.head().generation()
+            ) {
+                if let Some(ledgers) = &self.book.ledgers
+                    && ledgers.is_pilot_rules()
+                {
+                    ledgers.rail(rail)?;
+                }
+                return Err(WriterError::refused_as(
+                    Reason::ArchiveAuditPending,
+                    "the rail stays paused until this exchange finishes checking the archive from the beginning",
+                ));
+            }
+        }
         self.custody_call(now, |book, tx| book.pilot_inventory(tx, event))
             .await
     }

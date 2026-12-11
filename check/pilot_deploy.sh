@@ -132,6 +132,7 @@ case "$*" in
   *" output -raw verifier_host") echo false ;;
   *" output -raw registry") echo 688090942172.dkr.ecr.us-east-1.amazonaws.com ;;
   *" output -raw test_bucket") echo fbx-pilot-test-records-688090942172-us-east-1-an ;;
+  *" output -raw database_backup_bucket") echo fbx-pilot-database-backup-688090942172-us-west-2-an ;;
 esac
 FAKE
 cat > "$fake/bin/aws" <<'FAKE'
@@ -260,28 +261,28 @@ if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran 
 as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" > "$fake/out"
 registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
 ecr="$(grep '^aws ecr ' "$fake/log")"
-if [ "$(grep -c . <<<"$ecr")" != 4 ] || grep -qv -- '--region us-east-1\( \|$\)' <<<"$ecr"; then cat "$fake/log"; echo "FAIL: pilot-play.sh did not read the four image digests from us-east-1" >&2; exit 1; fi
+if [ "$(grep -c . <<<"$ecr")" != 5 ] || grep -qv -- '--region us-east-1\( \|$\)' <<<"$ecr"; then cat "$fake/log"; echo "FAIL: pilot-play.sh did not read the five image digests from us-east-1" >&2; exit 1; fi
 play="$(grep '^ansible-playbook ' "$fake/log")"
-for want in "\"registry\":\"$registry\"" "\"fbx-exchange\":\"$registry/fbx-exchange@sha256:" "\"aws_account_id\":\"688090942172\"" '"primary_bucket":"fbx-pilot-records-primary-688090942172-us-east-1-an"'; do
+for want in "\"registry\":\"$registry\"" "\"fbx-exchange\":\"$registry/fbx-exchange@sha256:" "\"fbx-postgres\":\"$registry/fbx-postgres@sha256:" '"database_backup_bucket":"fbx-pilot-database-backup-688090942172-us-west-2-an"' "\"aws_account_id\":\"688090942172\"" '"primary_bucket":"fbx-pilot-records-primary-688090942172-us-east-1-an"'; do
   grep -qF "$want" <<<"$play" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass $want" >&2; exit 1; }
 done
 for want in '"phase":"certification"' '"test_bucket":"fbx-pilot-test-records-688090942172-us-east-1-an"' "\"invites_file\":\"$fake/config/pilot-invites\"" "\"smtp_file\":\"$fake/config/pilot-ses-smtp.yml\"" "\"terms_file\":\"$fake/config/pilot-launch-terms.json\""; do
   grep -qF "$want" <<<"$play" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass $want" >&2; exit 1; }
 done
-for allowed in invites_enforced=false totp_enabled=false seal_interval_ms=600000 session_lifespan=2m account_open_max=20 book_open_max=10000 book_open_max=1 compressed_snapshots=true compressed_snapshots=false; do
+for allowed in invites_enforced=false totp_enabled=false seal_interval_ms=600000 session_lifespan=2m account_open_max=20 book_open_max=10000 book_open_max=1 compressed_snapshots=true compressed_snapshots=false stack_running=false; do
   : > "$fake/log"
   as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "$allowed" > "$fake/out" \
     || { cat "$fake/out"; echo "FAIL: pilot-play.sh refused the break variable $allowed" >&2; exit 1; }
   grep '^ansible-playbook ' "$fake/log" | grep -qF -- " -e $allowed" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass -e $allowed to the play" >&2; exit 1; }
 done
-for refused in phase=production smtp_file=/tmp/x invites_enforced account_open_max=0 account_open_max=201 account_open_max=20x book_open_max=0 book_open_max=10001 book_open_max=01 book_open_max=2x compressed_snapshots=yes compressed_snapshots=TRUE compressed_snapshots=; do
+for refused in phase=production smtp_file=/tmp/x invites_enforced account_open_max=0 account_open_max=201 account_open_max=20x book_open_max=0 book_open_max=10001 book_open_max=01 book_open_max=2x compressed_snapshots=yes compressed_snapshots=TRUE compressed_snapshots= stack_running=maybe; do
   : > "$fake/log"
   if as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "$refused" > "$fake/out" 2>&1; then
     echo "FAIL: pilot-play.sh accepted $refused" >&2; exit 1
   fi
   if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with $refused" >&2; exit 1; fi
 done
-echo "PASS: pilot-play.sh passes only the six break variables, invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max (1 to 200), book_open_max (1 to 10000) and compressed_snapshots (true or false), and refuses any other before the play"
+echo "PASS: pilot-play.sh passes only the six break variables, invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max (1 to 200), book_open_max (1 to 10000) and compressed_snapshots (true or false), and stack_running=false for a recovery (runbook R3), and refuses any other before the play"
 echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite, SMTP and launch-terms files"
 for missing in fbx-exchange fbx-front; do
   : > "$fake/log"
@@ -480,8 +481,8 @@ esac
 FAKE
 chmod +x "$fake/bin/aws"
 : > "$fake/log"
-as 688090942172 bash "$copy/pilot-iam-check.sh" > "$fake/out" || { cat "$fake/out" "$fake/log"; echo "FAIL: pilot-iam-check.sh did not pass when every cross write is denied and only the four repositories pull" >&2; exit 1; }
-[ "$(grep -c '^PASS ' "$fake/out")" = 12 ] || { cat "$fake/out"; echo "FAIL: pilot-iam-check.sh did not print twelve PASS lines" >&2; exit 1; }
+as 688090942172 bash "$copy/pilot-iam-check.sh" > "$fake/out" || { cat "$fake/out" "$fake/log"; echo "FAIL: pilot-iam-check.sh did not pass when every cross write is denied and only the five repositories pull" >&2; exit 1; }
+[ "$(grep -c '^PASS ' "$fake/out")" = 13 ] || { cat "$fake/out"; echo "FAIL: pilot-iam-check.sh did not print thirteen PASS lines" >&2; exit 1; }
 for pair in "fbx-pilot-cert-writer fbx-pilot-test-records-688090942172-us-east-1-an" "fbx-pilot-writer fbx-pilot-records-primary-688090942172-us-east-1-an"; do
   read -r role bucket <<<"$pair"
   for action in s3:PutObject s3:PutObjectRetention; do
@@ -504,7 +505,7 @@ grep -q '^FAIL 4.7 both_cross_writes_are_denied: fbx-pilot-cert-writer s3:PutObj
 if as 688090942172 env FAKE_OTHER_REPO_DECISION=allowed bash "$copy/pilot-iam-check.sh" > "$fake/out"; then echo "FAIL: pilot-iam-check.sh passed a pull from another repository" >&2; exit 1; fi
 grep -q '^FAIL 4.8 certification_role_pulls_only_the_pilot_repositories: .*fbx-other allowed' "$fake/out" || { cat "$fake/out"; echo "FAIL: pilot-iam-check.sh did not name the other repository" >&2; exit 1; }
 if as 361248982964 bash "$copy/pilot-iam-check.sh" > "$fake/out" 2>&1; then echo "FAIL: pilot-iam-check.sh ran with another account's credentials" >&2; exit 1; fi
-echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy, the certification role pulls the four repositories alone, each writer role may put and lock its own bucket's records with the keys the writer sends, and names what failed"
+echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy, the certification role pulls the five repositories alone, each writer role may put and lock its own bucket's records with the keys the writer sends, and names what failed"
 
 python3 -I "$root/check/iam_param_reads.py" "$module"
 python3 -I "$root/check/pilot_rollout_selftest.py"
@@ -521,13 +522,86 @@ python3 -I "$root/check/pilot_smoke_selftest.py"
 python3 -I "$root/check/pilot_secret_paths_selftest.py"
 python3 -I "$root/check/pilot_invite_switch.py"
 
-shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/launch-terms.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
+shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/launch-terms.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$aws/pilot-host-state.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
 shellcheck -s bash -e SC2012 "$aws"/rollout/host/*.sh
 for f in "$aws"/rollout/*.py "$root"/check/pilot_signup_closed.py "$root"/check/pilot_signup_open.py "$root"/check/pilot_rollout_smoke.py; do python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f"; done
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 python3 -I "$root/check/pilot_feedback_selftest.py"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh" "$aws/pilot-feedback.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh push_images_selftest.sh, the rollout command's host scripts and Python files parse, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
+python3 -I "$root/check/recovery/rehearsal_selftest.py" | grep -v '^\['
+echo "PASS: the rehearsal's stop lines stop on a planted failure at every step, and a failed step never reaches serving"
+bash "$root/check/recovery/restore_database_selftest.sh"
+shellcheck "$aws/database-backup-metrics.sh" "$root/deploy/database-backup.sh" "$root/deploy/recovery/seal-secrets.sh" "$root/deploy/recovery/unseal-secrets.sh" "$root/deploy/recovery/restore-database.sh" "$root/deploy/recovery/prove-accounts.sh" "$root/check/recovery/rehearse.sh" "$root/check/recovery/restore_database_selftest.sh"
+echo "PASS: shellcheck database-backup.sh and the recovery scripts seal-secrets.sh, unseal-secrets.sh, restore-database.sh, prove-accounts.sh, rehearse.sh and restore_database_selftest.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot-host-state.sh pilot_deploy.sh push_images_selftest.sh, the rollout command's host scripts and Python files parse, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
+
+python3 -I - "$root" <<'PY'
+import re, sys
+from pathlib import Path
+import yaml
+root = Path(sys.argv[1])
+aws = root / "deploy" / "aws"
+runbook = (root / "docs" / "pilot-runbook.md").read_text()
+section = runbook[runbook.index("## Recovery (plan 1zp)"):]
+named = sorted(set(re.findall(r"/opt/fbx/deploy/[A-Za-z0-9_./-]+[A-Za-z0-9_]", section)))
+relative = sorted(set(m for m in re.findall(r"(?<![/\w])deploy/(?:recovery/[\w.-]+|database-backup\.sh)", section)))
+problems = [f"the runbook runs {r} by a path relative to a checkout; on the host it is /opt/fbx/deploy/..." for r in relative]
+installed = set()
+play = yaml.safe_load((aws / "ansible" / "pilot.yml").read_text())
+for task in play[0]["tasks"]:
+    for module in ("ansible.builtin.copy", "ansible.builtin.template"):
+        body = task.get(module)
+        if not body:
+            continue
+        dest = str(body.get("dest", ""))
+        for item in task.get("loop") or [None]:
+            d = dest
+            if isinstance(item, dict):
+                d = d.replace("{{ item.dest }}", str(item.get("dest", "")))
+            installed.add(d)
+for path in named:
+    if path not in installed and not any(path.startswith(i.rstrip("/") + "/") for i in installed if i.endswith("/")):
+        problems.append(f"the runbook names {path} but deploy/aws/ansible/pilot.yml installs no such file")
+for want in ("/opt/fbx/deploy/recovery/restore-database.sh", "/opt/fbx/deploy/recovery/unseal-secrets.sh", "/opt/fbx/deploy/recovery/prove-accounts.sh",
+             "/opt/fbx/deploy/database-backup.sh", "/opt/fbx/deploy/compose.backup.yaml", "/opt/fbx/deploy/compose.pilot-backup.yaml"):
+    if want not in installed:
+        problems.append(f"the play does not install {want}")
+for unit in ("fbx-database-backup@.service", "fbx-database-backup-full.timer", "fbx-database-backup-diff.timer",
+             "fbx-database-backup-check.timer", "fbx-database-backup-check.service", "fbx-seal-secrets.service", "fbx-seal-secrets.timer"):
+    if f"/etc/systemd/system/{unit}" not in installed:
+        problems.append(f"the play does not install /etc/systemd/system/{unit}")
+service = (aws / "fbx-pilot.service").read_text()
+for line in service.splitlines():
+    if line.startswith(("ExecStart=", "ExecStop=")) and ("-f compose.backup.yaml -f compose.pilot-backup.yaml" not in line):
+        problems.append(f"the unit's {line.split('=')[0]} does not load compose.backup.yaml then compose.pilot-backup.yaml")
+phase = (aws / "ansible" / "pilot-phase.yml").read_text()
+for setting in ("FBX_POSTGRES_IMAGE={{ images['fbx-postgres'] }}", "FBX_DATABASE_BACKUP_BUCKET={{ database_backup_bucket }}",
+                "FBX_DATABASE_BACKUP_REGION={{ backup_region }}", "FBX_DATABASE_BACKUP_ENDPOINT=s3.{{ backup_region }}.amazonaws.com"):
+    if setting not in phase:
+        problems.append(f"host.env does not set {setting}")
+if "stack_running" not in (aws / "ansible" / "pilot.yml").read_text():
+    problems.append("the play has no stack_running switch to keep the stack stopped for a recovery (runbook R3)")
+if "stack_running=false" not in section:
+    problems.append("runbook R3 does not run the play with stack_running=false")
+tasks = play[0]["tasks"]
+names = [task.get("name", "") for task in tasks]
+started = next((i for i, n in enumerate(names) if n.startswith("The stack runs at boot")), None)
+stanza = [i for i, task in enumerate(tasks)
+          if (task.get("ansible.builtin.command") or {}).get("argv") == ["/opt/fbx/deploy/database-backup.sh", "stanza"]]
+if started is None or len(stanza) != 1 or stanza[0] < started:
+    problems.append("the play does not create the pgBackRest stanza once, with /opt/fbx/deploy/database-backup.sh stanza, after the stack starts")
+else:
+    task = tasks[stanza[0]]
+    if task.get("when") != "running" or any(k in task for k in ("ignore_errors", "failed_when")):
+        problems.append("the stanza task must run whenever the stack runs and fail the play if pgBackRest refuses")
+if "database-backup.sh stanza" not in runbook:
+    problems.append("the runbook does not say the play creates the stanza so a new host archives WAL from its first start")
+if problems:
+    for p in problems:
+        print(f"FAIL: {p}")
+    sys.exit(1)
+print(f"PASS: every host path the recovery runbook names ({len(named)}) is installed by the play, with the backup overlay in the unit, the backup and sealing timers, the postgres image and backup bucket in host.env, and R3's stack_running=false")
+PY
 }
 
 case "${1:-all}" in

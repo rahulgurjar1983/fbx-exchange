@@ -278,6 +278,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>already_expired</code></td><td>409</td><td>The order expired before this request was applied. An immediate-or-cancel order does not outlive its batch.</td></tr>
 <tr><td><code>already_filled</code></td><td>409</td><td>The order was filled before this request was applied.</td></tr>
 <tr><td><code>amount</code></td><td>400</td><td>The withdrawal amount is not a valid decimal for the asset, is too small, or is more than the asset allows.</td></tr>
+<tr><td><code>archive_audit_pending</code></td><td>409</td><td>The exchange has not finished checking its archive from the beginning, or holds an archive breach marker, so it takes no rail resume yet. Nothing was written.</td></tr>
 <tr><td><code>backup</code></td><td>503</td><td>No verified backup position is known yet. Ask again after Retry-After.</td></tr>
 <tr><td><code>body</code></td><td>400</td><td>The body is not JSON of the shape this route takes, a field is missing or of the wrong kind, or a query value is missing. A modify, cancel or cancel-all that sends an op field is refused too.</td></tr>
 <tr><td><code>book_full</code></td><td>409</td><td>The book already holds the most open orders the exchange takes. Nothing was written; cancel an order or try again later.</td></tr>
@@ -328,6 +329,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>records</code></td><td>503</td><td>The archive of records is unavailable, so a funds read or write is refused. Ask again after Retry-After.</td></tr>
 <tr><td><code>records_unavailable</code></td><td>503</td><td>The records are unavailable, so trading is paused and nothing was written. Ask again after Retry-After.</td></tr>
 <tr><td><code>records_unavailable_pending</code></td><td>503</td><td>The records became unavailable while the request waited; it may have been applied. For an order, resend with the same client_id; otherwise read open orders and history first.</td></tr>
+<tr><td><code>recovering</code></td><td>503</td><td>The exchange was restored from its records and keeps its public routes closed until the operator records fresh pauses for every rail. Trading and transfers are closed for now. Nothing was written. Ask again after Retry-After.</td></tr>
 <tr><td><code>resuming</code></td><td>503</td><td>The exchange is catching up on batches it missed. Only cancels are taken. Nothing was written. Ask again after Retry-After.</td></tr>
 <tr><td><code>revoked</code></td><td>409</td><td>The key is revoked.</td></tr>
 <tr><td><code>scope</code></td><td>403</td><td>The key lacks the permission this route needs, or a key was used on a route that takes a signed-in session.</td></tr>

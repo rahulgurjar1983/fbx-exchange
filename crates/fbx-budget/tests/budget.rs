@@ -10,11 +10,11 @@ use fbx_budget::{
     HISTORY_PAGE_MAX, INSTALL_BOUND, INSTALL_LEASE, KRATOS_BOUND, LAST_CLEAR_AGE,
     LEASE_ACQUIRE_BOUND, LEASE_CONNECT_BOUND, LOOKUP_BOUND, MAX_LEASE, MAX_SEAL_INTERVAL,
     MIN_LEASE, MIN_SEAL_INTERVAL, Op, PATHS, QUOTE_AGE, QUOTE_AHEAD, READING_MAX_AGE,
-    RECORDS_OUTAGE, REPLAY_CHUNK, REPLAY_CHUNK_BOUND, REQUEST_QUEUE, REQUESTS_PER_TURN,
-    SAMPLE_EVERY, SESSION_BOUND, SIGN_IN_BOUND, SIGNED_REQUEST_WINDOW, SKIPS_PER_STEP,
-    SNAPSHOT_BYTES_MAX, SNAPSHOT_EVERY, SNAPSHOT_RETRY, STATEMENT_BOUND, Step, TICK,
-    TRUST_WAIT_LOG, Threshold, WEDGED, WRITER_TRANSACTION_BOUND, bucket_attempt, bucket_call,
-    op_bound, threshold, worst_gap,
+    RECORDS_OUTAGE, RECOVERY_VERIFY_BOUND, REPLAY_CHUNK, REPLAY_CHUNK_BOUND, REQUEST_QUEUE,
+    REQUESTS_PER_TURN, RESTORE_RENEW_EVERY, SAMPLE_EVERY, SESSION_BOUND, SIGN_IN_BOUND,
+    SIGNED_REQUEST_WINDOW, SKIPS_PER_STEP, SNAPSHOT_BYTES_MAX, SNAPSHOT_EVERY, SNAPSHOT_RETRY,
+    STATEMENT_BOUND, Step, TICK, TRUST_WAIT_LOG, Threshold, WEDGED, WRITER_TRANSACTION_BOUND,
+    bucket_attempt, bucket_call, op_bound, threshold, worst_gap,
 };
 
 const fn ms(n: u64) -> Duration {
@@ -35,6 +35,8 @@ fn the_market_and_operational_timings_are_the_spec_values() {
     assert_eq!(SAMPLE_EVERY, ms(60_000), "Records 7");
     assert_eq!(SNAPSHOT_EVERY, ms(3_600_000), "Records 6");
     assert_eq!(SNAPSHOT_RETRY, ms(60_000), "Records 6");
+    assert_eq!(RECOVERY_VERIFY_BOUND, ms(1_200_000), "plan 1zp");
+    assert_eq!(RESTORE_RENEW_EVERY, ms(1_000), "plan 1zp");
     assert_eq!(TICK, ms(50), "server loop");
     assert_eq!(WEDGED, ms(5_000), "server loop");
     assert_eq!(ANSWER_WAIT, ms(6_000), "rule 15");

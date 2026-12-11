@@ -10,14 +10,15 @@
       - pilot_domain is defined and pilot_domain is string and pilot_domain | length > 0
       - registry is defined and registry is string and registry | length > 0
       - images is defined and images is mapping
-      - images is defined and images is mapping and (['fbx-exchange', 'fbx-minio', 'fbx-chrony', 'fbx-front'] | difference(images.keys() | list)) | length == 0
+      - images is defined and images is mapping and (['fbx-exchange', 'fbx-minio', 'fbx-chrony', 'fbx-front', 'fbx-postgres'] | difference(images.keys() | list)) | length == 0
       - primary_bucket is defined and primary_bucket is string and primary_bucket | length > 0
       - backup_bucket is defined and backup_bucket is string and backup_bucket | length > 0
       - test_bucket is defined and test_bucket is string and test_bucket | length > 0
+      - database_backup_bucket is defined and database_backup_bucket is string and database_backup_bucket | length > 0
       - primary_region is defined and primary_region is string and primary_region | length > 0
       - backup_region is defined and backup_region is string and backup_region | length > 0
       - aws_account_id is defined and aws_account_id is string and aws_account_id | length > 0
-    fail_msg: "the play needs pilot_domain, registry, images (fbx-exchange, fbx-minio, fbx-chrony, fbx-front), primary_bucket, backup_bucket, test_bucket, primary_region, backup_region and aws_account_id; deploy/aws/pilot-play.sh passes them"
+    fail_msg: "the play needs pilot_domain, registry, images (fbx-exchange, fbx-minio, fbx-chrony, fbx-front, fbx-postgres), primary_bucket, backup_bucket, test_bucket, database_backup_bucket, primary_region, backup_region and aws_account_id; deploy/aws/pilot-play.sh passes them"
     quiet: true
 
 - name: invites_enforced is exactly true or false, so a typo can never open registration

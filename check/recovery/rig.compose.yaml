@@ -1,0 +1,49 @@
+services:
+  minio:
+    profiles: !override ["local-store"]
+  storage:
+    profiles: !override ["local-store"]
+  postgres:
+    environment:
+      PGBACKREST_REPO1_S3_KEY_TYPE: shared
+      PGBACKREST_REPO1_S3_URI_STYLE: path
+      PGBACKREST_REPO1_STORAGE_PORT: "9000"
+      PGBACKREST_REPO1_STORAGE_VERIFY_TLS: "n"
+    env_file:
+      - ${FBX_RIG_HOST_BACKUP:?FBX_RIG_HOST_BACKUP must name this host's database backup credentials}
+    networks:
+      default: {}
+      identity-store: {}
+      backup: {}
+  install:
+    depends_on: !override
+      databases: { condition: service_completed_successfully }
+    networks:
+      default: {}
+      s3: {}
+  exchange:
+    environment:
+      AWS_ACCESS_KEY_ID: ${FBX_RIG_S3_USER:?FBX_RIG_S3_USER must name this host's records user}
+      FBX_RATE: ${FBX_RIG_RATE:-20}
+      FBX_PEER_RATE: ${FBX_RIG_PEER_RATE:-100}
+      FBX_KEY_MANAGEMENT_BURST: ${FBX_RIG_KEY_BURST:-5}
+      FBX_KEY_MANAGEMENT_PER_MINUTE: ${FBX_RIG_KEY_BURST:-5}
+    env_file:
+      - ${FBX_RIG_HOST_S3:?FBX_RIG_HOST_S3 must name this host's records credentials}
+    depends_on: !override
+      install: { condition: service_completed_successfully }
+      chrony: { condition: service_started }
+      kratos: { condition: service_started }
+    networks:
+      default: {}
+      clock: {}
+      identity-admin: {}
+      s3: {}
+
+networks:
+  s3:
+    external: true
+    name: ${FBX_RIG_NETWORK:?FBX_RIG_NETWORK must name the rig's shared S3 network}
+  backup:
+    external: true
+    name: ${FBX_RIG_BACKUP_NETWORK:?FBX_RIG_BACKUP_NETWORK must name the rig's backup network}

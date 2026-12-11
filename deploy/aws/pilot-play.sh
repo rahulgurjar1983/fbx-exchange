@@ -7,7 +7,7 @@ for variable in $(compgen -e); do
   esac
 done
 for tool in ansible-playbook aws cat date git mktemp ssh tee terraform wc; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan|account_open_max|book_open_max|compressed_snapshots=<value>]... [[overlay=custody] custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
+commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan|account_open_max|book_open_max|compressed_snapshots=<value>]... [stack_running=false] [[overlay=custody] custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
 shift
 breaks=()
 invites_off=false
@@ -35,13 +35,13 @@ for setting in "$@"; do
       continue
       ;;
     invites_enforced=false) invites_off=true ;;
-    invites_enforced=true | totp_enabled=true | totp_enabled=false) ;;
+    invites_enforced=true | totp_enabled=true | totp_enabled=false | stack_running=false) ;;
     seal_interval_ms=[1-9]*) [[ "$setting" =~ ^seal_interval_ms=[1-9][0-9]*$ ]] || { echo "seal_interval_ms takes a whole number" >&2; exit 1; } ;;
     session_lifespan=[1-9]*) [[ "$setting" =~ ^session_lifespan=[1-9][0-9]*[mh]$ ]] || { echo "session_lifespan takes minutes or hours, as 2m or 24h" >&2; exit 1; } ;;
     account_open_max=*) [[ "$setting" =~ ^account_open_max=([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$ ]] || { echo "account_open_max takes a whole number from 1 to 200" >&2; exit 1; } ;;
     book_open_max=*) [[ "$setting" =~ ^book_open_max=([1-9][0-9]{0,3}|10000)$ ]] || { echo "book_open_max takes a whole number from 1 to 10000" >&2; exit 1; } ;;
     compressed_snapshots=*) [[ "$setting" =~ ^compressed_snapshots=(true|false)$ ]] || { echo "compressed_snapshots takes true or false" >&2; exit 1; } ;;
-    *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max, book_open_max, compressed_snapshots, overlay=custody, custody_leaf_keys and operator_leaf_keys after the commit, not $setting" >&2; exit 1 ;;
+    *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max, book_open_max, compressed_snapshots, stack_running=false, overlay=custody, custody_leaf_keys and operator_leaf_keys after the commit, not $setting" >&2; exit 1 ;;
   esac
   breaks+=(-e "$setting")
 done
@@ -69,6 +69,7 @@ backup_region="$(output backup_region)"
 verifier_host="$(output verifier_host)"
 registry="$(output registry)"
 test_bucket="$(output test_bucket)"
+database_backup_bucket="$(output database_backup_bucket)"
 exchange="$(aws ec2 describe-instances --region "$primary_region" --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text)"
 [ "$(wc -w <<<"$exchange")" = 1 ] || { echo "not one running exchange host: $exchange" >&2; exit 1; }
 exchange_ip="$(aws ec2 describe-instances --region "$primary_region" --instance-ids "$exchange" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
@@ -99,7 +100,7 @@ case "$verifier_host" in
   *) echo "terraform output verifier_host is neither true nor false: $verifier_host" >&2; exit 1 ;;
 esac
 images="{"
-for service in exchange minio chrony front; do
+for service in exchange minio chrony front postgres; do
   digest="$(aws ecr describe-images --region "$primary_region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
   [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "refused: fbx-$service has no image $commit in ECR (describe-images gave '$digest'); run W1 for $commit first" >&2; exit 1; }
   images="$images\"fbx-$service\":\"$registry/fbx-$service@$digest\","
@@ -114,5 +115,5 @@ for variable in AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION AWS_CONFIG_FILE AWS_SH
   [ -z "${!variable+set}" ] || play+=("$variable=${!variable}")
 done
 "${play[@]}" ansible-playbook -i "$inventory" "$here/ansible/$playbook" "${breaks[@]}" "${custody[@]}" \
-  -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\",\"phase\":\"$phase\",\"test_bucket\":\"$test_bucket\",\"invites_file\":\"$config/pilot-invites\",\"smtp_file\":\"$config/pilot-ses-smtp.yml\",\"terms_file\":\"$config/pilot-launch-terms.json\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
+  -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\",\"phase\":\"$phase\",\"test_bucket\":\"$test_bucket\",\"database_backup_bucket\":\"$database_backup_bucket\",\"recipients_file\":\"$config/pilot-recovery-recipients\",\"invites_file\":\"$config/pilot-invites\",\"smtp_file\":\"$config/pilot-ses-smtp.yml\",\"terms_file\":\"$config/pilot-launch-terms.json\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
 exit "${PIPESTATUS[0]}"

@@ -375,6 +375,7 @@ async fn a_start_from_a_sealed_snapshot_checks_every_read_get_and_its_outcome_co
     for _ in 0..2 {
         expected.extend(segment);
     }
+    expected.push((U, Op::BucketList));
     expected.push((C, Op::Statement));
     assert_checked(&w.trace.events(), &["start", "reconcile"], &expected);
 }
@@ -475,7 +476,14 @@ async fn a_start_on_an_empty_journal_checks_its_read_and_its_launch() {
     assert_checked(
         &w.trace.events(),
         &["start", "reconcile"],
-        &[(U, Op::Statement); 5],
+        &[
+            (U, Op::Statement),
+            (U, Op::Statement),
+            (U, Op::Statement),
+            (U, Op::Statement),
+            (U, Op::Statement),
+            (U, Op::BucketList),
+        ],
     );
 }
 
@@ -508,6 +516,7 @@ async fn a_start_that_replays_with_no_snapshot_checks_the_replay_read() {
             (U, Op::Statement),
             (U, Op::Statement),
             (U, Op::BucketGet),
+            (U, Op::BucketList),
         ],
     );
 }
@@ -554,6 +563,7 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
         (U, Op::Statement),
         (U, Op::Statement),
         (U, Op::BucketGet),
+        (U, Op::BucketList),
     ]);
     assert_checked(&w.trace.events(), &["start", "reconcile"], &expected);
 }
@@ -747,6 +757,7 @@ async fn a_format_2_start_that_confirms_a_waiting_segment_checks_before_each_rea
             st,
             st,
             (U, Op::BucketGet),
+            (U, Op::BucketList),
             st,
             st,
             st,

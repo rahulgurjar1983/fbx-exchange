@@ -81,7 +81,7 @@ sql "SELECT pg_get_functiondef('public.fbx_append(bigint,text[])'::regprocedure)
 if [ -s "$d/fbx_append-current.sql" ]; then ok function_saved lines "$(wc -l < "$d/fbx_append-current.sql")"; else no function_saved empty; fi
 cp /opt/fbx/deploy/Caddyfile.pilot "$d/Caddyfile.pilot"
 cp /opt/fbx/deploy/kratos/kratos.yml "$d/kratos.yml"
-grep -E '^FBX_(EXCHANGE|MINIO|CHRONY|FRONT)_IMAGE=' /opt/fbx/host.env > "$d/host-image-lines.env"
+grep -E '^FBX_(EXCHANGE|MINIO|CHRONY|FRONT|POSTGRES)_IMAGE=' /opt/fbx/host.env > "$d/host-image-lines.env"
 docker ps -a --format '{{.Names}}' | sort | while read -r c; do echo "$c $(docker inspect -f '{{.Config.Image}} {{.Image}}' "$c")"; done > "$d/running-images.txt"
 if [ "$(lease)" = "$lease0" ]; then ok lease_unchanged; else no lease_unchanged; fi
 if [ "$(restarts)" = "$restarts0" ]; then ok restarts_unchanged; else no restarts_unchanged; fi

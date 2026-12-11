@@ -28,12 +28,14 @@ PASSING = {
     "a unique index on a table this file creates": "CREATE TABLE public.t (id int); CREATE UNIQUE INDEX x ON public.t (id);",
     "a comment and a grant": "COMMENT ON TABLE public.api_key IS 'keys; and more'; GRANT SELECT ON public.api_key TO fbx_keys;",
     "a function replaced with its own arguments and a reviewed reason, ; and DROP inside its body": "-- additive: the body keeps what the previous release relies on\n" + FUNCTION_BODY,
+    "a new function private by default": "CREATE FUNCTION public.fbx_private() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$; REVOKE ALL ON FUNCTION public.fbx_private() FROM PUBLIC;",
     "a new function": "CREATE FUNCTION public.fbx_new(a bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT a $$;",
     "a reviewed statement": "-- additive: the previous release never reads old_note\nALTER TABLE public.api_key DROP COLUMN old_note;",
     "a contract that raises the floor": "-- contract: drops secret, which releases before V901 read\nALTER TABLE public.api_key DROP COLUMN secret;\nCREATE TABLE IF NOT EXISTS public.schema_floor (release integer NOT NULL);\nINSERT INTO public.schema_floor (release) VALUES (901);",
     "a statement in a comment": "-- DROP TABLE x;\nCREATE TABLE y (id int);",
 }
 FAILING = {
+    "a revoke on an older function": "REVOKE ALL ON FUNCTION public.fbx_release(bigint) FROM PUBLIC;",
     "DROP TABLE": "DROP TABLE public.api_key;",
     "DROP COLUMN": "ALTER TABLE public.api_key DROP COLUMN secret;",
     "a column renamed": "ALTER TABLE public.api_key RENAME COLUMN state TO status;",
@@ -149,7 +151,7 @@ def main():
         print(f"FAIL: {f}")
     if fails:
         return 1
-    print(f"PASS migrations_additive_selftest: the repo passes with every existing migration grandfathered or reviewed (V21 by its file hash), a changed V21 and a new function redefinition fail; {len(PASSING)} additive files pass (the timer's V10 and V11 among them) and {len(FAILING)} planted ones fail, and a stale grandfathered name fails")
+    print(f"PASS migrations_additive_selftest: the repo passes with every migration grandfathered, reviewed (V21 by its file hash) or checked, a changed V21 and a new function redefinition fail; {len(PASSING)} additive files pass (the timer's V10 and V11 among them) and {len(FAILING)} planted ones fail, and a stale grandfathered name fails")
     return 0
 
 

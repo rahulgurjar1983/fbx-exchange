@@ -932,7 +932,7 @@ backup and W8, plus the rows written through W8 and U7 (p9: 11,511 from J_HEAD 3
    line `PASS`, both exit 0.
 2. **Read the plan.** `deploy/aws/pilot-tf.sh plan`. Gate: it adds the spec 1x resources, changes
    the exchange's instance profile, and destroys nothing.
-3. **W1.** `deploy/aws/pilot-rollout.sh <id> W1 <commit>`. Gate: `PASS W1: four digests`.
+3. **W1.** `deploy/aws/pilot-rollout.sh <id> W1 <commit>`. Gate: `PASS W1: five digests`.
 4. **W2.** `deploy/aws/pilot-rollout.sh <id> W2` applies the saved plan. Gate: `PASS W2: the plan
    is empty after the apply`.
 5. **W3.** `deploy/aws/pilot-rollout.sh <id> W3`. Gate: `PASS W3: the parent zone delegates
@@ -946,10 +946,10 @@ backup and W8, plus the rows written through W8 and U7 (p9: 11,511 from J_HEAD 3
    `~/.config/fbx/pilot-ses-smtp.yml` holds a key another rollout made: rotate or remove it first.
    It also stops, saying `ownership unclear`, if an earlier W6 died while making a key and IAM
    now holds a key nobody journaled: find out whose it is before you delete it.
-9. **W7.** `deploy/aws/pilot-rollout.sh <id> W7`. Gate: twelve `PASS` lines (4.7 three
+9. **W7.** `deploy/aws/pilot-rollout.sh <id> W7`. Gate: thirteen `PASS` lines (4.7 three
    `explicitDeny`; 4.9 four `allowed`, `s3:PutObject` and `s3:PutObjectRetention` for each writer role
-   on its own bucket; 4.8 four `allowed` and one `implicitDeny`), then `PASS W7`. `check/pilot_deploy.sh`
-   counts the twelve against `deploy/aws/pilot-iam-check.sh`.
+   on its own bucket; 4.8 five `allowed` and one `implicitDeny`), then `PASS W7`. `check/pilot_deploy.sh`
+   counts the thirteen against `deploy/aws/pilot-iam-check.sh`.
 10. **W8 and W9.** Start spike 3's memory log on the host, then
     `deploy/aws/pilot-rollout.sh <id> W8 <commit>`. Gate: `PASS W8: https://pilot.fbatchex.com/
     answers 200 with a verified certificate`. Then `FBX_PILOT_DOMAIN=pilot.fbatchex.com
@@ -1079,3 +1079,625 @@ private halves. One kind of key serves both the journal's signed records and rec
    not built yet), so keep the file.
 
 Add `--dry-run` to any command to see what it would do; it writes, signs and sends nothing.
+
+## Recovery (plan 1zp)
+
+Use this when the exchange host's disk, its database or its region is lost. It restores the
+journal, the key store and Kratos from the database backup (pgBackRest), the host secrets from
+the sealed copy (age), and proves the journal against the archive before anything serves.
+`fbx-recover-at` is a test fixture and is never part of it. Every step has a command, what it
+must print, and a stop line: on a stop line, stop, keep everything, and tell the owner.
+
+Two people (or a person and an agent) take part: the **operator**, who runs the steps, and the
+**witness**, who repeats the proofs of R8 from the evidence alone. Reopening needs both (R11).
+
+### Decide which disaster it is
+
+| Seen | Disaster | Fence (R1) | Restore | New generation |
+| --- | --- | --- | --- | --- |
+| The host is gone, its disk unreadable, or the instance terminated | D1 host or disk lost | stop or terminate, revoke sessions | R2–R13 onto a new host | no |
+| The host answers but PostgreSQL will not start, or its data fails its checks | D2 database corrupted, host alive | stop the host, revoke sessions; keep its volume, never restart its stack | R2–R13 onto a new host, never in place | no |
+| us-east-1 is down for hours, the primary bucket unreadable | D3 region lost | revoke sessions (instances unreachable) | **not covered by this procedure** (issue #324): see "Not yet true" | yes |
+
+Record the time you decided (`T_d`, UTC) and the disaster in the evidence file
+`recovery-<date>.txt`; write every command's output there.
+
+### The steps
+
+Where things come from: commands marked *operator* run on the operator's machine with
+`export AWS_PROFILE=fbx-pilot` (the pilot account, as in "Prerequisites"), from a clean checkout
+of the deployed commit; commands marked *new host* run there over SSH as `admin` with `sudo`, in
+`/opt/fbx/deploy`, where the play installs every script named below. On the new host AWS calls
+use its instance role (fresh credentials, issued after R1's fence), the records and database
+backup buckets come from `/opt/fbx/host.env` (`FBX_RECORDS_BUCKET`, `FBX_DATABASE_BACKUP_BUCKET`),
+and images are the digests in `host.env` (`FBX_EXCHANGE_IMAGE`, `FBX_POSTGRES_IMAGE`), pulled
+from the pilot's ECR by the host's credential helper.
+
+**R1 (operator). Fence the old host (stop line).** It must never write to the bucket again.
+First write down the old instance's id and host name, before anything replaces the instance;
+the later steps use both:
+
+```bash
+export AWS_PROFILE=fbx-pilot
+OLD_INSTANCE="$(bash deploy/aws/pilot-tf.sh output -raw exchange_instance_id)"
+OLD_HOST="$(aws ec2 describe-instances --region us-east-1 --instance-ids "$OLD_INSTANCE" --query 'Reservations[0].Instances[0].PrivateDnsName' --output text | cut -d. -f1)"
+echo "old instance $OLD_INSTANCE, old host $OLD_HOST"
+aws s3api list-objects-v2 --region us-west-2 --bucket "$(bash deploy/aws/pilot-tf.sh output -raw database_backup_bucket)" --prefix "secrets/$OLD_HOST-" --query 'Contents[].Key' --output text
+```
+
+The id is Terraform's `exchange_instance_id`; if the state is gone, take it from
+`aws ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=fbx-pilot-exchange --query 'Reservations[].Instances[].InstanceId' --output text`.
+The host name is the host's `hostname -s`, which on this AMI is the first label of its private DNS
+name (`ip-10-0-1-23`); the sealed secrets are named `secrets/<host name>-<time>.tar.age`, so the
+last command must print at least one key. **Stop if it prints none.** Then fence:
+
+```bash
+aws ec2 stop-instances --region us-east-1 --instance-ids "$OLD_INSTANCE"
+aws ec2 describe-iam-instance-profile-associations --region us-east-1 --filters Name=instance-id,Values="$OLD_INSTANCE" --query 'IamInstanceProfileAssociations[].AssociationId' --output text
+aws ec2 disassociate-iam-instance-profile --region us-east-1 --association-id <id>
+FENCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+OLD="arn:aws:ec2:us-east-1:688090942172:instance/$OLD_INSTANCE"
+for role in fbx-pilot-cert-writer fbx-pilot-writer; do
+  aws iam put-role-policy --role-name "$role" --policy-name recovery-fence --policy-document \
+    '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*","Condition":{"DateLessThan":{"aws:TokenIssueTime":"'"$FENCE"'"}}},{"Effect":"Deny","Action":"*","Resource":"*","Condition":{"StringEquals":{"ec2:SourceInstanceARN":"'"$OLD"'"}}}]}'
+done
+aws ec2 wait instance-stopped --region us-east-1 --instance-ids "$OLD_INSTANCE"
+```
+
+Expected: the instance `stopped`; no association left; both `put-role-policy` calls silent.
+**Stop if any call fails, or the instance does not reach `stopped` (D1, D2).** Instance
+credentials live up to 6 hours, so the session revocation is the fence, not the stop; the second
+statement also refuses fresh credentials the old instance might still obtain (D3, where it cannot
+be stopped). Never remove `recovery-fence` while the old instance exists. The rig disables the old
+host's separate records and database backup MinIO users.
+
+**R2 (operator, then new host). A new host, stack stopped.** Replace the instance in Terraform,
+keeping its Elastic IP, role and buckets (`pilot-tf.sh plan` passes `-replace` to Terraform;
+`exchange_ami` is the AMI named in "Apply"). Read the plan: it must show `aws_instance.exchange`
+replaced and nothing else destroyed.
+
+In D2 only, keep the old disk as evidence first (its volume is deleted with the instance):
+
+```bash
+VOLUME="$(aws ec2 describe-instances --region us-east-1 --instance-ids "$OLD_INSTANCE" --query 'Reservations[0].Instances[0].BlockDeviceMappings[0].Ebs.VolumeId' --output text)"
+aws ec2 create-snapshot --region us-east-1 --volume-id "$VOLUME" --description "recovery evidence $OLD_INSTANCE"
+```
+
+```bash
+bash deploy/aws/pilot-tf.sh plan -replace=aws_instance.exchange -var exchange_ami=ami-0aa74bed6520568b7
+bash deploy/aws/pilot-tf.sh show
+bash deploy/aws/pilot-tf.sh apply
+bash deploy/aws/pilot-tf.sh output -raw exchange_instance_id
+```
+
+Expected: `show` marks `aws_instance.exchange` as replaced (`-/+`); **stop** if it names a bucket,
+a role or the Elastic IP for destruction. `apply` ends `Apply complete!` and the last command
+prints an instance id that is not `$OLD_INSTANCE`. The old instance stays fenced until this apply
+replaces it. Then run the plays the old host was deployed with, with the stack and its backup
+timers left stopped and disabled. `PHASE` is the phase the old host ran: `production` for the
+real-money exchange, `certification` for the test one.
+
+```bash
+PHASE=production
+FBX_PILOT_DOMAIN=pilot.fbatchex.com FBX_PILOT_PHASE=$PHASE deploy/aws/pilot-play.sh <deployed commit> stack_running=false
+```
+
+A journal with rails (every real-money journal) is restored with its operator and custody
+listeners. R9 needs a fresh signed pause for every rail through the operator listener. The
+restored exchange refuses to start without that listener. Run the custody overlay too, with the same two leaf-key lists
+the old host had. Each digest is the SHA-256 of a client certificate's public key, so recompute
+the lists from the certificates. Use the custody service's client certificate (on the custody
+host) and each operator's `op.pem` (on their machines). For certification,
+`deploy/pilot-cert/evidence/cert-artifacts.json` keeps both lists.
+
+```bash
+spki() { openssl x509 -in "$1" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1; }
+CUSTODY_KEYS="$(spki custody-client.pem)"
+OPERATOR_KEYS="$(spki op1.pem),$(spki op2.pem)"
+FBX_PILOT_DOMAIN=pilot.fbatchex.com FBX_PILOT_PHASE=$PHASE deploy/aws/pilot-play.sh <deployed commit> stack_running=false overlay=custody custody_leaf_keys="$CUSTODY_KEYS" operator_leaf_keys="$OPERATOR_KEYS"
+```
+
+The plays write the stack files, the recovery scripts these steps run and a fresh
+secrets directory. On the new host, move that directory aside and check:
+
+```bash
+sudo mv /opt/fbx/state/secrets /opt/fbx/state/secrets.fresh
+systemctl is-enabled fbx-pilot; sudo docker volume ls -q --filter name=fbx_postgres
+grep -c compose.pilot-custody.yaml /etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf
+grep -E '^FBX_(CUSTODY|OPERATOR)_LEAF_KEYS=' /opt/fbx/custody.env
+```
+
+Expected: `disabled`, no `fbx_postgres`, and (with the overlay) `2` and the two lists you passed.
+**Stop if the unit is enabled, the volume exists, or a journal with rails has no overlay.**
+R4 to R8 run the restore steps through `FBX_COMPOSE` without the custody file: they open no
+listener. R9 starts the unit, whose drop-in carries the overlay.
+
+**R3 (operator, then new host). Unseal the host secrets.** The operator names the old host's
+newest seal (first command, with `$OLD_HOST` from R1); on the new host, with the owner's age identity file brought by the
+owner (it is never kept on a host), unseal it (second):
+
+```bash
+aws s3api list-objects-v2 --region us-west-2 --bucket fbx-pilot-database-backup-688090942172-us-west-2-an --prefix "secrets/$OLD_HOST-" --query 'sort_by(Contents,&LastModified)[-1].Key' --output text
+cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
+sudo env AWS_REGION="$FBX_DATABASE_BACKUP_REGION" FBX_POSTGRES_IMAGE="$FBX_POSTGRES_IMAGE" /opt/fbx/deploy/recovery/unseal-secrets.sh "$FBX_DATABASE_BACKUP_BUCKET" <that key> <identity file> /opt/fbx/state/secrets
+sudo chown -R fbx:fbx /opt/fbx/state/secrets
+```
+
+Name the old host's newest sealed file, never `newest` across hosts: after a key rotation or an
+earlier recovery, another host's seal can hold another wrapping key.
+
+Expected: `unsealed secrets/<host>-<time>.tar.age into /opt/fbx/state/secrets: <n> files`, and
+`master_key`, `kratos.env`, `pgbackrest.env` among them. Then shred the identity file copy.
+**Stop if no sealed file is found.**
+
+**R4 (new host). Restore the database cluster.** Journal, key store and Kratos come back at one point:
+
+```bash
+export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml"
+cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
+sudo -E /opt/fbx/deploy/recovery/restore-database.sh newest
+```
+
+Expected: pgBackRest's `restore command end: completed successfully` and `restored into
+fbx_postgres in <n> s`. Before pgBackRest changes anything, the script writes the recovery marker
+`recovery-pending` into the `exchange-data` volume (`fbx-exchange restore mark`, which prints
+`{"marked":"/var/lib/fbx/recovery-pending"}`); if it cannot, it stops with nothing restored. From
+here on, the restored exchange needs R9's fresh signed pauses. For a point in time instead of the newest WAL, pass
+`'YYYY-MM-DD HH:MM:SS+00'`; if the repository was tampered with, add the repository time from
+before the tampering as the second argument (`--repo-target-time`). **Stop on any error.**
+
+**R5 (new host). Start PostgreSQL alone and wait for it to finish recovery.**
+
+```bash
+sudo -E docker compose $FBX_COMPOSE up -d --wait postgres
+sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -c 'SELECT pg_is_in_recovery()'
+```
+
+```bash
+sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -d journal -c 'SELECT max(seq) FROM journal'
+```
+
+Expected: `f`, then a sequence number a minute or so of writes behind the archive's head. **Stop if it stays `t` for 10
+minutes, or if the second command fails (`database "journal" does not exist`): R4 restored
+nothing and PostgreSQL made a new, empty cluster.** (Rehearsal attempt 3: a broken R5 exited 0
+and R5 alone did not show it.)
+
+**R6 (new host). Bring the journal level with the archive.**
+
+```bash
+sudo -E docker compose $FBX_COMPOSE run --rm install
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore check
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore catch-up
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore check
+```
+
+Expected: `check` exits 3 (`"state":"behind"`, the archived segments after the restored
+database's last) or 0; `catch-up` exits 0 with `"state":"level"` and a `head` equal to
+the last `check`'s `head` (exit 0, `"state":"level"`). Write it down as `H_archive`.
+**Stop if any exit or head differs from these expectations.** Exit 4 (`ahead`) means the
+database still holds rows past the archive. Keep the stack stopped and investigate. A start
+refuses a database behind the archive, so skipping this step cannot fork the archive. Cost:
+one listing plus one get per segment archived after the database's cut, about a minute of
+writes (the backup's WAL interval), whatever the history's length.
+
+**R7 (new host). Verify from the archive checkpoint (the R2 timing gate).**
+
+```bash
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore verify
+```
+
+Expected exit 0. Record the JSON `checkpoint`, `head`, `records`, `segments` and `limit` and
+the wall time. Report the number of records checked after the checkpoint and the time. The
+head must equal R6's `H_archive`. The verifier checks the newest locked archive checkpoint
+against the database and the archived segment, then compares the suffix within 350,000 records
+and 20 minutes. A missing or mismatched checkpoint starts the bounded walk at genesis.
+**Stop on a nonzero exit or a different head.** If the bounded walk refuses for distance or time,
+keep trading and custody stopped. Audit the whole archive against the stopped journal, then
+repeat the bounded verification and check the same head:
+
+```bash
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore audit
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore verify
+```
+
+The offline audit must exit 0 and publish a checkpoint. A breach requires the recorded-breach
+procedure. Count offline audit time separately from the R2 timing gate.
+
+**R8 (new host). Suspend API keys, end sessions and prove accounts before serving.**
+Keep the exchange stopped through the offline checks below. A key revoked or a password changed after the database cut could work again. Suspend keys
+until their owners re-enable them and end all sessions:
+
+```bash
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore suspend-keys
+sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -v ON_ERROR_STOP=1 -U postgres -d kratos -c 'TRUNCATE sessions CASCADE; SELECT count(*) FROM sessions'
+```
+
+Expect the number of live keys suspended and `0` sessions. **Stop on error or an unexpected
+result.** The witness repeats the following proofs.
+
+1. Chain: R6's catch-up head equals the last `check`'s `H_archive`.
+2. Owners: every account the journal opened has exactly one open `account` row, and that row's
+   identity is a Kratos identity; each owner's balances at the head are listed:
+
+   ```bash
+   sudo -E /opt/fbx/deploy/recovery/prove-accounts.sh --cut <R5's journal head>
+   ```
+
+   Expected: one `account <id> identity <uuid> kratos yes balances BTC=<available>/<reserved>
+   USDT=...` line per account, a `lost-owner <id> opened at <seq> after the database cut <cut>`
+   line for each account opened after the backup's cut, and `PASS ...`. The witness compares
+   each line's balances with the archive's last `balance` record for that account at
+   `H_archive`, and the owners with the list kept before the disaster.
+
+   Each difference has exactly one answer:
+
+   | What R8 or R9 shows | Answer |
+   | --- | --- |
+   | `lost-owner`: an account opened after the cut has no owner (its registration was lost) | Go on. Write the account and its balances into the evidence; the owner is contacted after reopening and registers again; the account stays unreachable but its balance stays in the journal until a re-link exists (issue #330). |
+   | any `FAIL` line: an account opened before the cut without exactly one owner held by Kratos | **Stop.** |
+   | R9: a password changed after the cut is the old one again | Go on. Every session was ended in R8; the notice (R9) tells every user to change their password if they changed it in the hour before `T_d`. |
+   | R9: an API key made after the cut is unknown (401) | Go on. The owner makes it again. |
+   | R9: an API key revoked after the cut appears suspended | Go on. The notice tells owners to revoke the key again. |
+   | any other R8 or R9 answer than the expected one | **Stop.** |
+3. Balances: after R9's start, each account's `/v1/balance` equals the last `balance` record of
+   that account and asset in the archive.
+
+**Stop on any difference.**
+
+**R9 (new host). Keep custody stopped, start the stack, record a fresh pause for every rail,
+then check readiness.** Start R9 only after R6, R7 and the offline R8 checks have passed.
+First, on the custody host, stop the custody service and keep it from starting:
+
+```bash
+sudo systemctl disable --now fbx-custody
+systemctl is-active fbx-custody; systemctl is-enabled fbx-custody
+```
+
+Expected: `inactive` and `disabled`. **Stop if either differs.** Hold all manual sends. Custody
+starts again only in R13.
+
+R4 and R6 marked the exchange data volume. The exchange cannot verify that operators completed
+R6, R7 and R8. Both operators review the recorded heads, verification output, key suspension,
+session count and account proofs, then sign the decision to pause and open the recovery gate
+in the evidence file. Use the two evidence signatures shown in R11. This two-key pause sign-off
+is the operators' attestation that R6 through R8 passed. One operator uses one key for each
+on-wire pause. R13 separately requires both keys to resume a rail.
+
+The startup log gives the head for this process. The gate requires an operator pause in the
+same generation with a sequence strictly greater than that head, acknowledged by the archive,
+for every rail in the launch terms. Pause each rail again even if it was paused at backup.
+A restart with `recovery-pending` still present captures a new startup head. Repeat the entire
+round of fresh pauses after that restart. An unreadable, nonempty or invalid marker keeps the
+exchange closed.
+
+While the gate holds, `credit`, `authorize`, `broadcast`, `sent`, `withdrawals` and all
+other custody calls are refused. `GET /v1/live` answers 200 `{"state":"recovering"}` on
+each listener so a monitor can see that the process is alive. `GET /v1/status` answers 503
+`recovering` with `Retry-After`. Only the operator listener's `identity` and one-key
+`rail_paused` calls also reach their handlers.
+
+Use ONE operator key through the Session Manager forward. Use the pin kept under
+"Operator keys and signed records", step 4. Keep public trading closed until R11.
+From the start command, allow 2,400 seconds in total to start the stack, record the new
+pauses, and get HTTP 200 from markets in the recovered generation and HTTP 401 from
+anonymous who-am-I. The generation is the first field of `H_archive`. Rollout readiness
+(W8, `/v1/markets` 200) fails until the last pause is acknowledged. Run rollouts only after R9.
+
+On the new host, in the shell that will also run the readiness loop below:
+
+```bash
+deadline=$((SECONDS + 2400))
+timeout 2400s sudo systemctl enable --now fbx-pilot || exit 1
+```
+
+On the operator's machine, through the forward:
+
+```bash
+fbx-operator identity --server https://localhost:9444 --ca ca.pem --cert op.pem --key op-key.pem --out journal.now || exit 1
+cmp <(jq -S 'del(.generation)' journal.pin) <(jq -S 'del(.generation)' journal.now) || exit 1
+```
+
+Expect `identity` to answer and `cmp` to print nothing. Check that public `/v1/markets`,
+`/internal/v1/withdrawals?rail=BTC/bitcoin` from the custody host with its client certificate,
+and `HEAD /operator/v1/identity` through the forward with the operator client certificate each
+answer 503. The public and custody probes and the operator's `GET /v1/status` return the
+`recovering` code in their bodies. **Stop if a check differs.** Record the fresh pauses through
+the forward.
+
+```bash
+ssh-add -c -t 600 ~/.ssh/fbx-operator-1
+for rail in BTC/bitcoin USDT/ethereum; do
+  fbx-operator pause --rail "$rail" --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub --server https://localhost:9444 --ca ca.pem --cert op.pem --key op-key.pem || exit 1
+done
+ssh-add -d ~/.ssh/fbx-operator-1
+```
+
+Name every rail in the launch terms. Include `ETH/ethereum` if those terms list it. Require
+exit 0 and `journaled:` with `"first":true` for each pause. Keep each printed
+`position.generation` and `position.seq`. Compare each generation with the startup head and
+each sequence with that head's sequence. After the last pause is acknowledged, the next
+guarded request logs
+`fresh operator pauses are acknowledged on every rail: the recovered exchange opens its routes`.
+Repeat the three requests and expect HTTP 200 on each. Check that the markets
+`watermark.gen` is the recovered generation and `watermark.seq` is at least the largest fresh
+pause sequence. The exchange removes and flushes `/var/lib/fbx/recovery-pending` when it opens.
+
+**Stop if a check differs, a pause is refused, or readiness reaches its deadline.** If the
+archive never acknowledges a pause, the gate stays closed. Keep custody stopped and trading
+closed. Save the tool output and run `sudo -E docker compose $FBX_COMPOSE logs exchange`. Check
+for records-outage, clock, lease or marker errors. Compare the archive's `check-records` end
+using the recovered stack and archive settings from R12 with the latest printed pause
+position. Pass each known pause as a `generation:seq` argument to `check-records`. Require a
+matching `at <generation>:<seq>:` record for the right rail and `cause=operator`. Check the
+archive bucket, credentials and connectivity from the recovered host. An unacknowledged
+pause may already be in PostgreSQL. Keep the journal and the marker for reconciliation.
+
+If the logs report a marker error, stop the exchange and check the file as the exchange user
+on the same data volume:
+
+```bash
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps -T --entrypoint /bin/sh exchange \
+  -ec 'p=/var/lib/fbx/recovery-pending; test -f "$p" && test ! -L "$p" && test -r "$p" && test ! -s "$p"'
+```
+
+Expected exit 0. Repair access to the volume or marker. If the marker is damaged, move it
+to the recovery evidence with the exchange stopped, then recreate it on the same volume.
+Leave a valid marker in place.
+
+```bash
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps -T exchange restore mark
+```
+
+Require exit 0 and repeat the file check before restarting. After fixing the archive or
+marker, recheck R6 through R8 while stopped, update the two-key sign-off and restart R9
+with a fresh round. If the recovered host still cannot write to the archive, keep it closed
+and recover on a host with working access, starting at R1. On a successful round, finish
+readiness on the new host:
+
+```bash
+base=https://pilot.fbatchex.com
+generation=<H_archive-generation>
+for route in /v1/markets /auth/sessions/whoami; do
+  while (( SECONDS < deadline )); do
+    budget=$((deadline - SECONDS))
+    if (( budget > 2 )); then budget=2; fi
+    status=$(curl -sS --max-time "$budget" -o /tmp/fbx-recovery-readiness.json -w '%{http_code}' "$base$route") || status=000
+    case "$route:$status" in
+      /v1/markets:200)
+        jq -e --arg g "$generation" '.generation == $g' /tmp/fbx-recovery-readiness.json >/dev/null || exit 1
+        break ;;
+      /auth/sessions/whoami:401) break ;;
+      *:000|*:502|*:503) sleep 0.25 ;;
+      *) exit 1 ;;
+    esac
+  done
+  (( SECONDS < deadline )) || exit 1
+done
+```
+
+**Stop if readiness fails.** A known tester proves their old session and suspended key
+each answer 401, signs in with password and TOTP, re-enables a key, and reads their balance
+and resting orders with it. A revoked key answers 401. One new test order is accepted and
+the archive contains its acceptance record. **Stop on any difference.** Never set
+`FBX_LAUNCH_BESIDE` in this procedure.
+
+Recovery is ready only when that test order is accepted. Markets can answer 200 first. When
+the gate opens, the exchange journals every scheduled time it missed while down. Until it
+catches up, `GET /v1/status` and every order answer 503 `resuming`. Send the test order again
+every 2 seconds while it answers `resuming`, until the R9 deadline. Any other refusal stops
+R9. The catch-up writes one record per missed scheduled time: about 2 records for each
+second of outage at the 500 ms seal interval. The measured catch-up rate varies: about
+1,231 records a second in recovery attempt 18 (2026-12-11, server 1) and 328 to 860 in
+attempt 19, on faster hardware than the pilot host. Plan on the slow end:
+
+| Outage | Records owed | Wait at 328 records/s | Wait at 1,231 records/s |
+|---|---|---|---|
+| 1 hour | 7,200 | 22 s | 6 s |
+| 1 day | 172,800 | 9 min | 2 min 20 s |
+| 4.6 days | about 790,000 | 40 min | 11 min |
+
+The catch-up shares R9's 2,400-second budget with every other R9 step, so at the slow rate
+an outage longer than about 4 days cannot finish inside R9, and at the fastest measured rate
+the limit is about 17 days (issue #387). No rate has been measured on the pilot host.
+
+To tell slow progress from a hang, read `watermark.seq` in the 503 `resuming` body twice,
+10 seconds apart: it must rise. If it rises, the exchange is catching up; if the R9 deadline
+arrives first, stop, keep the gate result, and record the two readings and their times: the
+exchange stays closed to orders and no money moves. If it does not rise, treat it as a
+failed R9 and stop.
+
+At R11, send every account holder and the status page these words (fill `T_d`):
+
+> The exchange was restored from its records after an outage at `T_d` UTC. No order or trade
+> you were told was accepted is lost. For your safety we signed everyone out and suspended every
+> API key. Sign in with your password and authenticator code. Open Account → API keys and
+> choose Re-enable for each key you still use. If you revoked a key before the outage, revoke
+> it again. Revoke keys you no longer use or do not recognise. If you changed your password or registered in the hour
+> before `T_d`, that change may be lost: change your password again, or register again and
+> write to us so we can link your account.
+
+**R10 (new host). Backups again.** `sudo /opt/fbx/deploy/database-backup.sh full` (a new
+timeline in the same repository), then `sudo systemctl start fbx-seal-secrets.service` and
+`sudo journalctl -u fbx-seal-secrets.service -n 3`, and re-run the play without
+`stack_running=false` so the unit and the timers are enabled. Expected: `completed
+successfully`, `sealed s3://...`, and `systemctl list-timers 'fbx-*'` lists the four timers.
+**Stop on a failed backup, seal or timer check.**
+
+**R11. Two approvals, then reopen trading.** The operator and the witness each sign the evidence file:
+
+```bash
+ssh-keygen -Y sign -f <own key> -n fbx-recovery recovery-<date>.txt
+ssh-keygen -Y verify -f ~/.config/fbx/recovery-allowed-signers -I <signer> -n fbx-recovery -s recovery-<date>.txt.sig < recovery-<date>.txt
+```
+
+Two different listed keys must verify. **Today both keys would be the owner's**: a known
+weakness that the real-money plan lists as "second key holder before testers". The owner
+decides reopening for production; certification reopens after both signatures.
+
+**R12. Independently walk the whole archive before resuming money movement.**
+
+```bash
+sudo docker run --rm -e AWS_REGION="$FBX_PRIMARY_REGION" -e FBX_BUCKET="$FBX_RECORDS_BUCKET" "$FBX_EXCHANGE_IMAGE" check-records
+```
+
+Require exit 0, `stop: end`, zero objects off the chain and an end in the recovered
+generation at or beyond `H_archive`. If it ends exactly there, the end hash must match.
+Keep its output with the evidence. The exchange's startup audit also compares the archive
+with the restored database from genesis. A breach stops the writer and is latched across
+restarts. **Leave both rails paused on any failure.**
+
+Trading can resume within the bounded recovery path once its other stop lines pass. The
+R2 verification step is bounded at 20 minutes and 350,000 records. Money movement waits
+for the full independent walk. Attempt 10's R12 measured 348.3 s for 1,509,742 records,
+about 4,334 records/s. At the pilot planning rate of 350,000 records/day, the same rig rate
+gives `30 × 350,000 × 348.3 / 1,509,742 ≈ 2,422 s` (40.4 min) and
+`90 × 350,000 × 348.3 / 1,509,742 ≈ 7,267 s` (121.1 min), plus approvals. These are
+extrapolations from the rig measurement, and the AWS time remains unmeasured.
+
+**Trading and money reopen at different times, on purpose.** Trading reopens after the
+bounded R2, before the full audit finishes. Deposits and withdrawals do not: they stay
+behind the startup genesis audit and the two-key resume below. So until the full audit ends,
+orders may trade on a ledger whose early history is unverified; no money can leave; a breach
+latches the writer and stops trading.
+
+**Clear a local archive breach marker before R13, if present.** The exchange fsyncs
+`archive-breach` in its data directory before trying to record the breach in PostgreSQL.
+The Compose stack stores it at `/var/lib/fbx/archive-breach` in the persistent
+`exchange-data` volume. The startup log identifies the marker, and it keeps rail resumes
+blocked even after a clean startup audit.
+
+1. Stop the exchange. Keep a copy of the marker with the recovery evidence and have the owner
+   resolve the breach. If PostgreSQL recorded it, follow “A recorded archive breach” above.
+2. Run the independent R12 full walk again and keep its passing output. Require it to meet all
+   R12 stop lines for the recovered generation and head before clearing the marker.
+3. With the exchange still stopped, remove only the marker and flush the volume. Use the
+   recovered stack's Compose settings. Restart the exchange and wait for its own clean
+   startup audit (the line `archive walk: ... done in ... ms` in its log) before requesting
+   R13. The separate `recovery-pending` marker of R9 needs no step: the exchange removes it when it
+   opens.
+
+```bash
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps -T --entrypoint /bin/sh exchange \
+  -ec 'rm -- /var/lib/fbx/archive-breach && sync -f /var/lib/fbx'
+```
+
+**R13. Resume the rails with two keys.** Only after R12 passed, and after the archive breach
+marker (above) is cleared if one was present. For each paused rail in the launch terms,
+starting with `BTC/bitcoin`, the two operators make one request and each signs it on their
+own device. On the first operator's machine:
+
+```bash
+fbx-operator draft rail_resumed --pin journal.pin --set rail=BTC/bitcoin --out resume-btc.json
+fbx-operator show resume-btc.json
+ssh-add -c -t 600 ~/.ssh/fbx-operator-1
+fbx-operator sign resume-btc.json --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub
+ssh-add -d ~/.ssh/fbx-operator-1
+```
+
+`show` prints the record, the rail and the journal in words; `sign` prints the signing hash and
+asks for its last 6 characters. Send `resume-btc.json` to the second operator, who runs `show`
+again, then `ssh-add -c -t 600 ~/.ssh/fbx-operator-2`, the same `sign` with `fbx-operator-2` and
+`ssh-add -d`. Either operator then submits it through the Session Manager forward:
+
+```bash
+fbx-operator submit resume-btc.json --pin journal.pin --server https://localhost:9444 --ca ca.pem --cert op.pem --key op-key.pem
+```
+
+Expected: `journaled: {"first":true,...}`; the rail's `/v1/markets` state changes from `paused`.
+Then start custody again on the custody host (`sudo systemctl enable --now fbx-custody`, then
+`systemctl is-active fbx-custody` prints `active`) and release the corresponding custody holds. **The exchange itself refuses** a resume until
+this process has seen its startup audit complete cleanly (plan 1zp section 13): `submit` exits 1
+printing `409` and `the rail stays paused until this exchange finishes checking the archive from
+the beginning`, and a standing archive breach marker gives `the rail stays paused because the
+exchange has an archive breach marker`. Neither writes a record. Wait for `archive walk: ... done
+in ... ms` in `sudo -E docker compose $FBX_COMPOSE logs exchange` and try again. The rig's rails
+drill (`phase rails`) runs these same commands, with the tool binary, an `ssh-agent` holding two
+test keys and the real `/operator/v1/pilot/rail_resumed` route, for the early refusal, for the
+acceptance after R12, and for the breach marker's refusal and removal.
+
+**R14. The old host.** Never start its stack again. In D2 keep its volume for evidence, the
+unit disabled (`systemctl disable --now fbx-pilot`), and the fence policy in place until the
+host is terminated.
+
+
+**A `restore` subcommand run against a live exchange's volume.** Every `fbx-exchange restore`
+step (`mark`, `check`, `catch-up`, `verify`, `audit`, `suspend-keys`) writes `recovery-pending`
+into `FBX_DATA_DIR` before it reads anything, and needs `FBX_DATA_DIR` to be set. Run against
+the volume of an exchange that is serving, it changes nothing now, but the next start of a
+journal with rails waits for a fresh acknowledged one-key pause on each rail (R9) before
+serving traffic.
+Rails paused that way stay paused until a two-key resume (R13). Run restore steps only in a
+recovery.
+
+### What can be lost
+
+- Journal: nothing a client was told succeeded (a reply waits for its segment in the bucket).
+  Rows the database held that were never archived were never acknowledged.
+- Key store and Kratos: changes in the last WAL interval (about 60 s) before the disaster:
+  a registration, a password or TOTP change, a certification key made or revoked (certification
+  keys are not journaled, so their revocations have no second copy). Production keys are
+  journaled and reconciled at start.
+- A certification journal's archive expires after 2 days (until the operator change below), so
+  only the database backup can restore it; it cannot be rebuilt from the archive alone.
+
+### Unproven until AWS
+
+The rig uses per-host MinIO users and a fabricated old-disk copy. Repeat the fence with
+IAM's `aws:TokenIssueTime` and `ec2:SourceInstanceARN` evaluation, the six-hour instance
+credential lifetime, S3 Object Lock and cross-region replication. Prove real pgBackRest
+backup and restore to S3, DNS cutover and the status-page notice. Exercise independent
+operator and witness keys and the real custody pause and two-key resume.
+
+The rig's Object Lock is recorded and tested each rehearsal (`object-lock.json` in the
+evidence): the bucket's lock configuration, and whether an overwrite and a delete of an
+existing checkpoint object and of an archive segment are refused. MinIO's answer stands in
+for S3. The file records create-only and unconditional overwrites, deletion of the retained
+version, and deletion by key as the exchange role. Read `unproven_until_aws` for the cases
+the rig could not establish. Compliance retention protects the existing version, and the
+AWS bucket policy separately requires create-only writes and denies deletes.
+
+### Not yet true
+
+- **Region loss (D3) is outside this procedure** (issue #324). A client's success waits only for
+  the primary region's bucket, so losing us-east-1 loses every record after the backup bucket's
+  last verified contiguous segment, acknowledged orders included: normally seconds, 99.9% within
+  15 minutes under Replication Time Control, unbounded during a replication outage.
+  `restore new-generation` and its two signed approvals are not built.
+- The backup timers, the freshness metric, the sealing and the `fbx-postgres` image are built
+  (issues #325 and #326) but not yet applied to the pilot: the operator applies them (below).
+- **Archive checkpoints are not signed, so they are only as trustworthy as the bucket's write
+  role** (plan 1zp section 15). A principal able to add an object to the archive bucket — the
+  exchange host's archive write role — can add a self-consistent forged newer checkpoint that
+  makes the bounded R2 check nothing. Under the writer gate (section 13) and the two-stage
+  reopening that can only reopen trading early; it cannot release money. **Signed checkpoints,
+  written by the separate verifier of spec 1n, are required before any tester's money
+  (Scope T).** Not built here.
+
+### Operator changes still to apply (not done here)
+
+- `terraform apply` of `deploy/aws/terraform/pilot/recovery.tf` (database backup bucket, rights,
+  freshness alarms, daily disk snapshots).
+- The test bucket's expiry (`stack.tf` `test_expiry_days`, the exchange's
+  `FBX_ARCHIVE_EXPIRY_DAYS`): the owner decided (2026-12-04) that the next test journal keeps
+  its whole archive; a deploy setting change for the operator, not applied.
+- The pilot host: `fbx-postgres` image in ECR, `compose.backup.yaml` in the unit, the backup and
+  sealing timers, and the owner's age recipients file at `/opt/fbx/recovery-recipients`. Right
+  after it starts the stack, the play runs `/opt/fbx/deploy/database-backup.sh stanza`. A new
+  host then archives WAL from its first start, not only from its first backup at 03:00 UTC.
+  The stanza command is safe to repeat. If pgBackRest refuses it, the play fails.
+- The data directory: the unit sets `FBX_DATA_DIR=/var/lib/fbx` and mounts the `exchange-data`
+  volume there (`deploy/compose.yaml`, `deploy/aws/compose.pilot.yaml`, which open registration
+  uses too since it became `FBX_OPEN_REGISTRATION`), the image makes `/var/lib/fbx` owned by 65532
+  and group-writable, and the exchange runs as the host's fbx uid with `group_add: ["65532"]`.
+  Docker's named-volume copy-up gives the volume the image directory's owner and mode on its first
+  use. The rehearsal creates and removes a file there as that user (`R5.data_volume_writable`, and
+  `rails.stack`); the same two commands run once on the pilot host after the rollout:
+  `sudo docker compose -p fbx ... run --rm --no-deps -T --entrypoint /bin/sh exchange -ec 'touch /var/lib/fbx/probe && rm -- /var/lib/fbx/probe'`.
+  The volume is `fbx_exchange-data`: `pilot-play.sh` and a restart keep it, `pilot-wipe.sh` removes
+  it with `fbx_postgres`, and `pilot-rollout.sh` records it before W8 and refuses to wipe a host
+  that already held one.
+- The operator listener (`FBX_OPERATOR_LISTEN`, the custody overlay): a restored exchange on a
+  journal with rails refuses to start without it, because the recovery pause is made through it.
+- `FBX_DATA_DIR`: a pilot-rules journal (mainnet or rehearsal) refuses to start without it, and
+  every `restore` step refuses without it; only a certification journal's start falls back to the
+  master key's directory (plan 1zp section 18).

@@ -1,0 +1,36 @@
+x-pgbackrest: &pgbackrest
+  PGBACKREST_STANZA: fbx
+  PGBACKREST_PG1_PATH: /var/lib/postgresql/data
+  PGBACKREST_REPO1_TYPE: s3
+  PGBACKREST_REPO1_PATH: /pgbackrest
+  PGBACKREST_REPO1_S3_BUCKET: ${FBX_DATABASE_BACKUP_BUCKET:?FBX_DATABASE_BACKUP_BUCKET must name the database backup bucket}
+  PGBACKREST_REPO1_S3_REGION: ${FBX_DATABASE_BACKUP_REGION:?FBX_DATABASE_BACKUP_REGION must name the database backup bucket's region}
+  PGBACKREST_REPO1_S3_ENDPOINT: ${FBX_DATABASE_BACKUP_ENDPOINT:?FBX_DATABASE_BACKUP_ENDPOINT must name the database backup bucket's S3 endpoint}
+  PGBACKREST_REPO1_CIPHER_TYPE: aes-256-cbc
+  PGBACKREST_REPO1_RETENTION_FULL: "5"
+  PGBACKREST_COMPRESS_TYPE: zst
+  PGBACKREST_START_FAST: "y"
+  PGBACKREST_ARCHIVE_TIMEOUT: "120"
+  PGBACKREST_LOG_LEVEL_CONSOLE: info
+  PGBACKREST_LOG_LEVEL_FILE: "off"
+
+services:
+  postgres:
+    image: fbx-postgres:${FBX_TAG:-local}
+    build:
+      context: ./postgres
+      args:
+        DEBIAN_SNAPSHOT: "20261101T000000Z"
+      additional_contexts:
+        snapshot: ./snapshot
+    command:
+      - postgres
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=pgbackrest archive-push %p
+      - -c
+      - archive_timeout=60
+    environment: *pgbackrest
+    env_file:
+      - ${FBX_SECRETS:-./secrets}/pgbackrest.env

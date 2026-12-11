@@ -215,10 +215,10 @@ case "$*" in
   *"sudo -n tee"*) cat > /dev/null ;;
   *"nohup setsid"*) [ ! -e "$FAKE/fail-watch-start" ] || exit 1; touch "$FAKE/host-watcher" ;;
   *pilot-feedback.sh*) touch "$FAKE/feedback-run"; cat "$FAKE/host/feedback.txt" 2>/dev/null || echo "no new feedback" ;;
-  *"sh -s") cat > /dev/null; for f in phase state volume; do if [ -e "$FAKE/host-$f" ]; then echo "$f=true"; else echo "$f=false"; fi; done \
-              | sed -e 's|^phase=|/opt/fbx/phase=|' -e 's|^state=|/opt/fbx/state=|' -e 's|^volume=|fbx_postgres=|' ;;
-  *pilot-wipe.sh) rm -f "$FAKE/host-state" "$FAKE/host-volume"; echo wiped ;;
-  *"is-active"*) [ ! -e "$FAKE/host-state" ] && [ ! -e "$FAKE/host-volume" ] ;;
+  *"sh -s") cat > /dev/null; for f in phase state volume exchange; do if [ -e "$FAKE/host-$f" ]; then echo "$f=true"; else echo "$f=false"; fi; done \
+              | sed -e 's|^phase=|/opt/fbx/phase=|' -e 's|^state=|/opt/fbx/state=|' -e 's|^volume=|fbx_postgres=|' -e 's|^exchange=|fbx_exchange-data=|' ;;
+  *pilot-wipe.sh) rm -f "$FAKE/host-state" "$FAKE/host-volume" "$FAKE/host-exchange"; echo wiped ;;
+  *"is-active"*) [ ! -e "$FAKE/host-state" ] && [ ! -e "$FAKE/host-volume" ] && [ ! -e "$FAKE/host-exchange" ] ;;
 esac
 """,
 }
@@ -251,6 +251,7 @@ class Rig:
         budget.mkdir(parents=True)
         shutil.copy(ROOT / "crates" / "fbx-budget" / "src" / "lib.rs", budget / "lib.rs")
         shutil.copy(AWS / "terraform" / "pilot" / "stack.tf", self.repo / "terraform" / "pilot" / "stack.tf")
+        shutil.copy(AWS / "pilot-host-state.sh", self.repo / "pilot-host-state.sh")
         (self.repo / "ansible").mkdir()
         shutil.copy(AWS / "ansible" / "pilot-inputs.yml", self.repo / "ansible" / "pilot-inputs.yml")
         for name in ("pilot-tf.sh", "push-images.sh", "ses-smtp-key.sh", "pilot-iam-check.sh", "pilot-play.sh", "host-key.sh"):
@@ -351,13 +352,15 @@ def w8_records_the_host_first(rig):
         problems.append(f"W8 did not record the host's state before it began: {lines}")
     (rig.fake / "a-record").write_text("192.0.2.10\n")
     (rig.fake / "host-state").touch()
+    (rig.fake / "host-exchange").touch()
     rc, _, _ = rig.run("w8b", "W8", COMMIT)
     host = [l for l in rig.record("w8b") if l["event"] == "host"]
-    if rc != 0 or not host or host[0].get("state_dir") is not True or host[0].get("postgres_volume") is not False:
-        problems.append(f"W8 did not record state_dir true and postgres_volume false: {rc} {host}")
+    if rc != 0 or not host or host[0].get("state_dir") is not True or host[0].get("postgres_volume") is not False or host[0].get("exchange_data_volume") is not True:
+        problems.append(f"W8 did not record state_dir true, postgres_volume false and exchange_data_volume true: {rc} {host}")
     if f"pilot-play.sh {COMMIT} phase=certification domain=pilot.fbatchex.com" not in rig.log():
         problems.append("W8 did not run the certification play for pilot.fbatchex.com")
     (rig.fake / "host-state").unlink()
+    (rig.fake / "host-exchange").unlink()
     check("B.2", "w8_records_the_host_before_it_begins_and_waits_for_the_name", problems)
 
 
@@ -379,6 +382,13 @@ def rollback_follows_the_record(rig):
     (rig.config / "pilot-ses-smtp.yml").unlink(missing_ok=True)
     (rig.fake / "keys").unlink(missing_ok=True)
 
+    (rig.fake / "host-exchange").touch()
+    rig.run("kept2", "W8", COMMIT)
+    rc, out, err = rig.run("kept2", "rollback")
+    if rc != 1 or "R1: host state existed before rollout kept2; not wiped; the owner decides" not in err:
+        problems.append(f"R1 did not stop on an exchange data volume from before the rollout: {rc} {err[-300:]}")
+    (rig.fake / "host-exchange").unlink(missing_ok=True)
+
     (rig.fake / "images").touch()
     rig.run("full", "W1", COMMIT)
     rig.run("full", "W2")
@@ -387,6 +397,7 @@ def rollback_follows_the_record(rig):
     rig.run("full", "W8", COMMIT)
     (rig.fake / "host-state").touch()
     (rig.fake / "host-volume").touch()
+    (rig.fake / "host-exchange").touch()
     (rig.fake / "ruleset").write_text("fbx-pilot\n")
     rig.bucket(TEST_BUCKET, [("seg/1", "v1", "2020-01-01T00:00:00Z", "v"), ("seg/1", "m1", "None", "m")])
     rig.bucket(MAIL_BUCKET, [])
@@ -395,8 +406,8 @@ def rollback_follows_the_record(rig):
     log = rig.log()
     if rc != 1 or "R5: state still holds aws_s3_bucket.test aws_ses_email_identity.tester[\"a\"]" not in err or "aws_s3_bucket.primary" in err:
         problems.append(f"R5 did not stop naming the plan's resources still in state: {rc} {err[-400:]}")
-    if "pilot-wipe.sh" not in log:
-        problems.append("R1 did not wipe a host that held no state before the rollout")
+    if "pilot-wipe.sh" not in log or (rig.fake / "host-exchange").exists():
+        problems.append("R1 did not wipe a host that held no state before the rollout, the exchange data volume included")
     if text(rig.fake / "keys").strip() or log.count("iam update-access-key") != 1 or (rig.config / "pilot-ses-smtp.yml").exists():
         problems.append("R2 did not deactivate and delete the key W6 made and shred the local SMTP file")
     if (rig.fake / "ns").exists() or "aws profile=default route53 change-resource-record-sets" not in log:
@@ -409,8 +420,8 @@ def rollback_follows_the_record(rig):
     (rig.fake / f"bucket-{TEST_BUCKET}").unlink()
     (rig.fake / f"bucket-{MAIL_BUCKET}").unlink()
     rc, out, err = rig.run("full", "rollback")
-    if rc != 0 or rig.log().count("batch-delete-image") != 4 or len(list(rig.fake.glob("gone-fbx-*"))) != 4:
-        problems.append(f"after state was cleared the rerun did not finish with R6 deleting the commit in four repositories: {rc} {err[-300:]}")
+    if rc != 0 or rig.log().count("batch-delete-image") != 5 or len(list(rig.fake.glob("gone-fbx-*"))) != 5:
+        problems.append(f"after state was cleared the rerun did not finish with R6 deleting the commit in five repositories: {rc} {err[-300:]}")
     order = [l["step"] for l in rig.record("full") if l["event"] == "rollback"]
     if order[-6:] != ["R1", "R2", "R3", "R4", "R5", "R6"]:
         problems.append(f"the rerun's R steps ran in the order {order[-6:]}")
@@ -870,7 +881,7 @@ def rollout_needs_ci_evidence(rig):
 
 FROM_SHA = "1" * 40
 REGISTRY = "688090942172.dkr.ecr.us-east-1.amazonaws.com"
-REPO_VARS = {"fbx-exchange": "FBX_EXCHANGE_IMAGE", "fbx-minio": "FBX_MINIO_IMAGE", "fbx-chrony": "FBX_CHRONY_IMAGE", "fbx-front": "FBX_FRONT_IMAGE"}
+REPO_VARS = {"fbx-exchange": "FBX_EXCHANGE_IMAGE", "fbx-minio": "FBX_MINIO_IMAGE", "fbx-chrony": "FBX_CHRONY_IMAGE", "fbx-front": "FBX_FRONT_IMAGE", "fbx-postgres": "FBX_POSTGRES_IMAGE"}
 STEPS = ["U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8", "U7", "U8", "U9", "U10", "F1", "F2", "F3", "U12"]
 PLAY = """PLAY [The pilot site] ***
 TASK [The stack's settings] ***
@@ -1381,7 +1392,7 @@ def roll_prepull_gap_warm(rig):
     refs = [REGISTRY + "/" + r + "@" + digest(r, rig.commit) for r in REPO_VARS]
     log = rig.log()
     if not all(ref in log for ref in refs):
-        problems.append("U4 did not pass the four W1 digests to the host")
+        problems.append("U4 did not pass every W1 digest to the host")
     rig.host("before", "prepull", lambda t: t.replace("present=1", "present=0", 1))
     rc, out, err = rig.go(step="U4")
     if rc == 0:
@@ -2168,7 +2179,7 @@ def roll_host_script_arguments(rig):
         if name == "chain":
             ok = len(args) == 1 and args[0].isdigit()
         elif name == "prepull":
-            ok = len(args) == 4 and all("@sha256:" in a for a in args)
+            ok = len(args) == len(REPO_VARS) and all("@sha256:" in a for a in args)
         else:
             ok = args in want
         if not ok:

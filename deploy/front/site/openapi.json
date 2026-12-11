@@ -37,7 +37,7 @@
       "get": {
         "operationId": "getStatus",
         "summary": "Is this process serving?",
-        "description": "200 only while this process holds the exchange's writer lease and serves. Otherwise the 503 a trading request would get now, with its `state` (`resuming`, `paused`, `stopped` or `standby`). Poll this while you wait out a `Retry-After`.",
+        "description": "200 only while this process holds the exchange's writer lease and serves. Otherwise the 503 a trading request would get now, with its `state` (`resuming`, `paused`, `stopped`, `standby` or `recovering`). A restored exchange answers 503 `recovering` until the operator records fresh pauses for every rail. Poll this while you wait out a `Retry-After`.",
         "tags": [
           "Health"
         ],
@@ -64,7 +64,7 @@
       "get": {
         "operationId": "getLive",
         "summary": "Does this process answer?",
-        "description": "200 with the process's `state` in every state: it says only that the process answers. A process that holds no lease answers 503 to everything else.",
+        "description": "200 with the process's `state` in every state, `recovering` included: it says only that the process answers. A process that holds no lease answers 503 to everything else.",
         "tags": [
           "Health"
         ],
@@ -1622,6 +1622,7 @@
               "already_expired",
               "already_filled",
               "amount",
+              "archive_audit_pending",
               "backup",
               "body",
               "book_full",
@@ -1672,6 +1673,7 @@
               "records",
               "records_unavailable",
               "records_unavailable_pending",
+              "recovering",
               "resuming",
               "revoked",
               "scope",
@@ -1753,7 +1755,8 @@
               "resuming",
               "paused",
               "stopped",
-              "standby"
+              "standby",
+              "recovering"
             ]
           }
         },
@@ -2828,6 +2831,12 @@
       ],
       "meaning": "The withdrawal amount is not a valid decimal for the asset, is too small, or is more than the asset allows."
     },
+    "archive_audit_pending": {
+      "status": [
+        409
+      ],
+      "meaning": "The exchange has not finished checking its archive from the beginning, or holds an archive breach marker, so it takes no rail resume yet. Nothing was written."
+    },
     "backup": {
       "status": [
         503
@@ -3131,6 +3140,12 @@
         503
       ],
       "meaning": "The records became unavailable while the request waited; it may have been applied. For an order, resend with the same client_id; otherwise read open orders and history first."
+    },
+    "recovering": {
+      "status": [
+        503
+      ],
+      "meaning": "The exchange was restored from its records and keeps its public routes closed until the operator records fresh pauses for every rail. Trading and transfers are closed for now. Nothing was written. Ask again after Retry-After."
     },
     "resuming": {
       "status": [

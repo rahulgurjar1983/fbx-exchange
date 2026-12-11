@@ -108,6 +108,10 @@ async fn locked_bucket(s3: &S3) -> String {
 }
 
 async fn world() -> World {
+    world_with(None).await
+}
+
+async fn world_with(bucket: Option<String>) -> World {
     let tag: u64 = rand::rng().random();
     let base = env("FBX_TEST_DATABASE_URL");
     let root = connect(&base).await;
@@ -127,7 +131,10 @@ async fn world() -> World {
     let (scheme, rest) = admin_url.split_once("://").expect("a URL");
     let (_, host) = rest.split_once('@').expect("credentials");
     let s3 = s3();
-    let bucket = locked_bucket(&s3).await;
+    let bucket = match bucket {
+        Some(bucket) => bucket,
+        None => locked_bucket(&s3).await,
+    };
     World {
         writer_url: format!("{scheme}://{role}:{password}@{host}"),
         admin_url: admin_url.clone(),
@@ -1269,5 +1276,313 @@ async fn a_start_whose_last_row_names_another_generation_is_refused() {
     assert!(
         error.to_string().contains("no longer matches its rows"),
         "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_start_whose_database_is_behind_the_archive_is_refused_and_puts_nothing() {
+    let w = world().await;
+    let store = w.store();
+    let mut ahead = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut ahead, &store, 10, true).await;
+    let restored = world_with(Some(w.bucket.clone())).await;
+    let mut behind = restored.writer().await;
+    let mut copy = Journal::new();
+    copy.segments(&mut behind, &store, 10, true).await;
+    journal.segments(&mut ahead, &store, 2, true).await;
+    let (_, result, events, _) = traced_reconcile(behind, &store).await;
+    let error = result.expect_err("the bucket holds segments past the database's last one");
+    assert!(error.is_chain_break(), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains(&key(11).to_string()),
+        "names the first segment the database lacks: {message}"
+    );
+    assert!(
+        message.contains(&key(10).to_string()),
+        "names the database's last segment: {message}"
+    );
+    assert!(
+        message.contains("restore catch-up"),
+        "names the way out: {message}"
+    );
+    assert_eq!(count(&events, Op::BucketPut), 0, "{events:?}");
+    assert!(count(&events, Op::BucketGet) <= 2, "{events:?}");
+}
+
+#[tokio::test]
+async fn a_start_level_with_the_archive_still_serves_after_the_check() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 10, true).await;
+    let (_, result, events, _) = traced_reconcile(db, &store).await;
+    let archiver = result.expect("nothing in the bucket after the last defined segment");
+    assert_eq!(acknowledged_seq(&archiver), Some(end_of(10)));
+    assert_eq!(
+        count(&events, Op::BucketList),
+        1,
+        "one listing after the last key: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_journal_refuses_a_bucket_that_holds_another_journal() {
+    let w = world().await;
+    let store = w.store();
+    let mut old = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut old, &store, 3, true).await;
+    let fresh = world_with(Some(w.bucket.clone())).await;
+    let db = fresh.writer().await;
+    let (_, result, events, _) = traced_reconcile(db, &store).await;
+    let error = result.expect_err("empty volumes against a used bucket");
+    assert!(error.is_chain_break(), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains(&format!("{:032x}", G1.get())),
+        "names the generation found: {message}"
+    );
+    assert!(
+        message.contains("FBX_LAUNCH_BESIDE"),
+        "names the deliberate way: {message}"
+    );
+    assert_eq!(count(&events, Op::BucketPut), 0, "{events:?}");
+}
+
+#[tokio::test]
+async fn an_empty_journal_launches_beside_generations_it_was_told_of() {
+    let w = world().await;
+    let store = w.store();
+    let mut old = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut old, &store, 3, true).await;
+    let fresh = world_with(Some(w.bucket.clone())).await;
+    let db = fresh.writer().await;
+    let beside = store.clone().with_beside([G1].into_iter().collect());
+    let (_, result, _, _) = traced_reconcile(db, &beside).await;
+    let archiver = result.expect("the operator named the old generation");
+    assert_eq!(acknowledged_seq(&archiver), None);
+}
+
+#[tokio::test]
+async fn an_empty_journal_on_an_empty_bucket_starts_as_before() {
+    let w = world().await;
+    let db = w.writer().await;
+    let (_, result, _, _) = traced_reconcile(db, &w.store()).await;
+    let archiver = result.expect("nothing to refuse");
+    assert_eq!(acknowledged_seq(&archiver), None);
+}
+
+#[tokio::test]
+async fn catch_up_brings_a_database_behind_the_archive_level_and_the_start_then_serves() {
+    let w = world().await;
+    let store = w.store();
+    let mut ahead = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut ahead, &store, 10, true).await;
+    let restored = world_with(Some(w.bucket.clone())).await;
+    let mut behind = restored.writer().await;
+    Journal::new().segments(&mut behind, &store, 10, true).await;
+    journal.segments(&mut ahead, &store, 2, true).await;
+    let before = fbx_io::restore::compare(&behind, &store, None)
+        .await
+        .expect("compare");
+    assert_eq!(before.last_defined, Some(key(10)));
+    assert_eq!(before.archived_after, vec![key(11), key(12)]);
+    let added = fbx_io::restore::catch_up(&mut behind, &store, None)
+        .await
+        .expect("catch up");
+    assert_eq!(added, vec![key(11), key(12)]);
+    let after = fbx_io::restore::compare(&behind, &store, None)
+        .await
+        .expect("compare");
+    assert!(after.archived_after.is_empty(), "{after:?}");
+    assert_eq!(
+        behind.tail().await.expect("tail"),
+        ahead.tail().await.expect("tail"),
+        "the caught-up head is the archive's head, hash included"
+    );
+    let (_, result, _, _) = traced_reconcile(behind, &store).await;
+    let archiver = result.expect("level with the archive");
+    assert_eq!(acknowledged_seq(&archiver), Some(end_of(12)));
+}
+
+async fn archive_checkpoint(w: &World, segment: SegmentKey, hash: fbx_journal::RecordHash) {
+    let at = trusted_now().get().saturating_sub(1);
+    let key = format!("audit-checkpoints/{:032x}/{:020}", G1.get(), u64::MAX - at);
+    let body = serde_json::json!({
+        "version": 1,
+        "sequence": end_of(5),
+        "segment": segment.to_string(),
+        "hash": hash.to_string(),
+        "verified_at_micros": at,
+        "audit_run": format!("{:032x}:{at}", G1.get()),
+        "previous": null,
+    });
+    w.s3.put_object()
+        .bucket(&w.bucket)
+        .key(key)
+        .body(ByteStream::from(body.to_string().into_bytes()))
+        .object_lock_mode(ObjectLockMode::Compliance)
+        .object_lock_retain_until_date(DateTime::from_secs(4_102_444_800))
+        .send()
+        .await
+        .expect("a checkpoint in the locked archive");
+}
+
+#[tokio::test]
+async fn recovery_ignores_the_database_checkpoint_without_an_archive_checkpoint() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 5, true).await;
+    let from = acknowledged(&mut db, &store).await;
+    db.note_walk(&WalkMark {
+        through: from,
+        breach: None,
+    })
+    .await
+    .expect("database mark");
+    journal.segments(&mut db, &store, 5, true).await;
+    w.other_version(key(2), None).await;
+    let error = fbx_io::restore::verify(
+        &mut db,
+        &reader(&w).await,
+        &store,
+        trusted_now(),
+        10 * PER_SEGMENT,
+    )
+    .await
+    .expect_err("without an archive checkpoint the bad prefix must be walked");
+    assert!(error.is_integrity_breach(), "{error}");
+}
+
+#[tokio::test]
+async fn recovery_refuses_the_prefix_breach_when_the_archive_checkpoint_hash_is_forged() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 5, true).await;
+    let from = acknowledged(&mut db, &store).await;
+    db.note_walk(&WalkMark {
+        through: from,
+        breach: None,
+    })
+    .await
+    .expect("database mark");
+    archive_checkpoint(&w, key(5), fbx_journal::RecordHash::ZERO).await;
+    journal.segments(&mut db, &store, 5, true).await;
+    let reader = reader(&w).await;
+    let walked = fbx_io::restore::verify(&mut db, &reader, &store, trusted_now(), 10 * PER_SEGMENT)
+        .await
+        .expect("the intact archive can still be verified from genesis");
+    w.other_version(key(2), None).await;
+    let error = fbx_io::restore::verify(&mut db, &reader, &store, trusted_now(), 10 * PER_SEGMENT)
+        .await
+        .expect_err("the forged hash cannot hide a prefix breach");
+    assert!(error.is_integrity_breach(), "{error}");
+    assert_eq!(walked.from, None);
+    assert_eq!(walked.segments, 10);
+}
+
+#[tokio::test]
+async fn recovery_verifies_only_the_bounded_suffix_and_latches_a_breach() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 5, true).await;
+    let from = acknowledged(&mut db, &store).await;
+    archive_checkpoint(&w, key(5), from.expect("archived head").hash).await;
+    journal.segments(&mut db, &store, 5, true).await;
+    let admin = connect(&w.admin_url).await;
+    admin
+        .batch_execute(
+            "UPDATE archive_walk SET through = s.last, through_generation = s.generation, \
+         through_hash = s.end_hash FROM segment s WHERE s.last = 20",
+        )
+        .await
+        .expect("tamper with the cache to skip the whole suffix");
+    w.other_version(key(2), None).await;
+    let reader = reader(&w).await;
+    let bound = 5 * PER_SEGMENT;
+    let refused = fbx_io::restore::verify(&mut db, &reader, &store, trusted_now(), bound - 1)
+        .await
+        .expect_err("the suffix is beyond the record bound");
+    assert!(refused.to_string().contains("bound"), "{refused}");
+    let verified = fbx_io::restore::verify(&mut db, &reader, &store, trusted_now(), bound)
+        .await
+        .expect("only segments after the checkpoint are verified");
+    assert_eq!(verified.from, from);
+    assert_eq!(
+        verified.head,
+        db.tail().await.expect("head").expect("nonempty")
+    );
+    assert_eq!(verified.segments, 5);
+    w.other_version(key(7), None).await;
+    let refused = fbx_io::restore::verify(&mut db, &reader, &store, trusted_now(), bound)
+        .await
+        .expect_err("a breach in the suffix blocks recovery");
+    assert!(refused.is_integrity_breach(), "{refused}");
+    assert_eq!(
+        db.walk_mark()
+            .await
+            .expect("mark")
+            .breach
+            .expect("latched")
+            .key,
+        key(7)
+    );
+    let refused = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect_err("the latched breach blocks startup");
+    assert!(refused.is_integrity_breach(), "{refused}");
+}
+
+#[tokio::test]
+async fn catch_up_rebuilds_an_empty_journal_from_the_archive_alone() {
+    let w = world().await;
+    let store = w.store();
+    let mut old = w.writer().await;
+    Journal::new().segments(&mut old, &store, 5, true).await;
+    let fresh = world_with(Some(w.bucket.clone())).await;
+    let mut db = fresh.writer().await;
+    let refused = fbx_io::restore::catch_up(&mut db, &store, None).await;
+    assert!(
+        refused.is_err(),
+        "an empty journal needs the generation named"
+    );
+    let added = fbx_io::restore::catch_up(&mut db, &store, Some(G1))
+        .await
+        .expect("rebuild");
+    assert_eq!(added, (1..=5).map(key).collect::<Vec<_>>());
+    assert_eq!(
+        db.tail().await.expect("tail"),
+        old.tail().await.expect("tail")
+    );
+    let (_, result, _, _) = traced_reconcile(db, &store).await;
+    assert_eq!(acknowledged_seq(&result.expect("rebuilt")), Some(end_of(5)));
+}
+
+#[tokio::test]
+async fn catch_up_refuses_an_archived_object_that_is_not_the_next_segment_and_appends_nothing() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    Journal::new().segments(&mut db, &store, 10, true).await;
+    w.other_version(key(11), None).await;
+    let error = fbx_io::restore::catch_up(&mut db, &store, None)
+        .await
+        .expect_err("the object at the next key is not a segment of this chain");
+    assert!(error.to_string().contains(&key(11).to_string()), "{error}");
+    assert_eq!(
+        db.tail().await.expect("tail").map(|c| c.position.seq()),
+        Some(end_of(10)),
+        "nothing was appended"
     );
 }

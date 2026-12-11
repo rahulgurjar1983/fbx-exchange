@@ -1079,6 +1079,24 @@ fn an_unreadable_earlier_object_is_not_hidden_by_a_later_segment() {
     assert_eq!(w.stop, Stop::Mismatch(key(G1, 1)));
 }
 
+#[test]
+fn a_full_walk_does_not_rescan_the_parsed_prefix_at_each_segment() {
+    let (chain, records) = build(12_000);
+    let archive = store(&records, 1);
+    let started = std::time::Instant::now();
+    let checked = walk(&archive, Checkpoint::before_launch(G1));
+    let elapsed = started.elapsed();
+    assert_eq!(checked.stop, Stop::End);
+    assert_eq!(checked.end, chain.head());
+    assert_eq!(checked.records.len(), records.len());
+    assert_eq!(checked.active.len(), archive.len());
+    assert!(
+        elapsed < std::time::Duration::from_secs(25),
+        "walk took {elapsed:?} for {} segments",
+        archive.len()
+    );
+}
+
 fn engine_bodies(published: &[Record]) -> Vec<Body> {
     use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
     use fbx_core::{Lots, Side};

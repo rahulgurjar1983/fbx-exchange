@@ -26,6 +26,7 @@ REVIEWED = {
 MARKER = re.compile(r"^--[ \t]*(additive|contract):[ \t]*(\S.*)$")
 NAME = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?'
 FUNCTION = re.compile(rf"^CREATE\s+(OR\s+REPLACE\s+)?FUNCTION\s+({NAME})\s*\(([^)]*)\)", re.I | re.S)
+PRIVATE = re.compile(rf"^REVOKE ALL ON FUNCTION ({NAME})\s*\([^)]*\) FROM PUBLIC$", re.I)
 TABLE = re.compile(rf"^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?({NAME})", re.I)
 INDEX = re.compile(rf"^CREATE\s+(UNIQUE\s+)?INDEX\s.*?\sON\s+(?:ONLY\s+)?({NAME})", re.I | re.S)
 ALTER_ADD = re.compile(rf"^ALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?{NAME}\s+(.*)$", re.I | re.S)
@@ -124,7 +125,7 @@ def functions(sql):
     return found
 
 
-def judged(s, earlier, created):
+def judged(s, earlier, created, new_functions):
     m = TABLE.match(s)
     if m:
         created.add(bare(m.group(1)))
@@ -141,6 +142,10 @@ def judged(s, earlier, created):
         name, sig = bare(m.group(2)), signature(m.group(3))
         if name in earlier:
             return f"replaces {name} ({sig}; earlier {sorted(earlier[name])}), whose behaviour the previous release relies on"
+        new_functions.add(name)
+        return None
+    revoke = PRIVATE.match(s)
+    if revoke and bare(revoke.group(1)) in new_functions:
         return None
     m = ALTER_ADD.match(s)
     if m:
@@ -179,20 +184,20 @@ def reviewed_problems(sql, entry, earlier):
     if digest != entry["sha256"]:
         found.append(f"changed since it was reviewed: its hash is {digest}, the exception names {entry['sha256']}")
         return found
-    created = set()
+    created, new_functions = set(), set()
     for s, _ in statements(sql):
-        why = judged(s, earlier, created)
+        why = judged(s, earlier, created, new_functions)
         if why and kind_of(s) not in entry["statements"]:
             found.append(f"{s[:80]}: {why}, and it is not one of the statement kinds reviewed: {entry['statements']}")
     return found
 
 
 def problems_of(sql, earlier, version_number=None):
-    found, created = [], set()
+    found, created, new_functions = [], set(), set()
     parsed = statements(sql)
     floors = {int(f.group(1)) for f in (FLOOR.match(s) for s, _ in parsed) if f}
     for s, markers in parsed:
-        why = judged(s, earlier, created)
+        why = judged(s, earlier, created, new_functions)
         kinds = {k for k, _ in markers}
         if "contract" in kinds and version_number is not None and version_number not in floors:
             found.append(f"{s[:80]}: a contract must raise the floor: INSERT INTO public.schema_floor (release) VALUES ({version_number})")

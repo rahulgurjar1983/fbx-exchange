@@ -1,0 +1,7 @@
+services:
+  exchange:
+    image: fbx-exchange-held:${FBX_TAG:?FBX_TAG must name the rig}
+    environment:
+      FBX_TEST_PAUSE: archive_walk:/run/fbx-rails/audit
+    volumes:
+      - ${FBX_RAILS_DIR:?FBX_RAILS_DIR must name the rails drill's directory}/audit:/run/fbx-rails/audit:ro
