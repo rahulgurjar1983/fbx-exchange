@@ -36,6 +36,7 @@ if ! docker image inspect "$FBX_CUSTODY_IMAGE" >/dev/null 2>&1; then
     || fail "the custody image did not build from $src at $commit"
 fi
 
+user_manager
 if ! marker_read; then
   docker volume create --label "fbx.staging.owner=$project" --label "fbx.staging.chain=$chain" --label "fbx.staging.launched=$now" "$marker" >/dev/null \
     || fail "docker did not make the ownership marker $marker"

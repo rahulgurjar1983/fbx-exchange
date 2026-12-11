@@ -27,6 +27,7 @@ fail() {
   exit 1
 }
 own_marker
+user_manager
 stack_env
 
 compose stop --timeout 30 custody || fail "docker compose could not stop $project's custody service"
@@ -74,7 +75,9 @@ left="$(docker volume ls -q --filter "label=com.docker.compose.project=$project"
 [ -z "$left" ] || fail "the project's volumes are still there: $(tr '\n' ' ' <<<"$left")"
 rm -rf "$state"
 [ ! -e "$state" ] || fail "$state is still there"
-systemctl --user stop "$timer.timer" >/dev/null 2>&1 || true
+if systemctl --user is-active --quiet "$timer.timer"; then
+  systemctl --user stop "$timer.timer" || fail "systemctl could not stop the stop timer $timer.timer"
+fi
 systemctl --user reset-failed "$timer.timer" "$timer.service" >/dev/null 2>&1 || true
 ! systemctl --user is-active --quiet "$timer.timer" || fail "the stop timer $timer.timer is still active"
 docker volume rm "$marker" >/dev/null || fail "docker did not remove the ownership marker $marker"

@@ -53,6 +53,17 @@ own_marker() {
   deadline=$((marker_launched + journal_limit_hours * 3600))
 }
 
+user_manager() {
+  if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    local runtime="/run/user/$FBX_UID"
+    [ -d "$runtime" ] && [ "$(stat -c %u "$runtime")" = "$FBX_UID" ] \
+      || { echo "FAIL: XDG_RUNTIME_DIR is unset and $runtime is not this user's, so the stop timer has no user manager" >&2; exit 1; }
+    export XDG_RUNTIME_DIR="$runtime"
+  fi
+  systemctl --user show-environment >/dev/null \
+    || { echo "FAIL: the user's systemd manager does not answer (loginctl show-user $(id -un) -p Linger); the stack cannot be stopped at its deadline" >&2; exit 1; }
+}
+
 utc() {
   date -u -d "@$1" '+%Y-%m-%d %H:%M:%S UTC'
 }
