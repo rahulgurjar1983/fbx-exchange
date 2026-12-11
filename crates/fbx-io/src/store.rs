@@ -159,7 +159,26 @@ impl SegmentStore {
         Box::pin(self.put_once(&snapshot_key(position), bytes, last)).await
     }
 
-    /// The snapshot at a position, or `None` if there is none.
+    /// Creates a compressed snapshot at its own key, [`compressed_snapshot_key`] (plan 1zz S1),
+    /// or confirms its bytes and compliance retention, as [`SegmentStore::put_snapshot`] does at
+    /// the old key. `bytes` are the compressed object; the journal names the digest of the bytes
+    /// it decompresses to.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_integrity_breach`] if the key holds other bytes or insufficient retention, and on any
+    /// storage error.
+    pub async fn put_compressed_snapshot(
+        &self,
+        position: Position,
+        bytes: &[u8],
+        last: UtcMicros,
+    ) -> Result<Put, IoError> {
+        self.log(Op::BucketPut);
+        Box::pin(self.put_once(&compressed_snapshot_key(position), bytes, last)).await
+    }
+
+    /// The snapshot at a position's old key, or `None` if there is none.
     ///
     /// # Errors
     ///
@@ -169,7 +188,22 @@ impl SegmentStore {
         self.get_key(&snapshot_key(position)).await
     }
 
-    /// The positions of every snapshot in the bucket, in order.
+    /// The compressed snapshot at a position, as stored, or `None` if there is none (plan 1zz
+    /// S1).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a storage error.
+    pub async fn compressed_snapshot(
+        &self,
+        position: Position,
+    ) -> Result<Option<Vec<u8>>, IoError> {
+        self.log(Op::BucketGet);
+        self.get_key(&compressed_snapshot_key(position)).await
+    }
+
+    /// The positions of every snapshot in the bucket, in order, each once whether its old key,
+    /// its compressed key or both hold it.
     ///
     /// # Errors
     ///
@@ -191,6 +225,7 @@ impl SegmentStore {
             }
         }
         out.sort_by_key(|p| (p.seq(), p.generation()));
+        out.dedup();
         Ok(out)
     }
 
@@ -377,7 +412,16 @@ fn snapshot_key(position: Position) -> String {
     )
 }
 
+const COMPRESSED: &str = ".z";
+
+/// The key of a position's compressed snapshot: `snapshots/<generation>/<seq>.z` (plan 1zz S1).
+#[must_use]
+pub fn compressed_snapshot_key(position: Position) -> String {
+    format!("{}{COMPRESSED}", snapshot_key(position))
+}
+
 fn parse_snapshot_key(key: &str) -> Option<Position> {
+    let key = key.strip_suffix(COMPRESSED).unwrap_or(key);
     let (generation, seq) = key.strip_prefix(SNAPSHOTS)?.split_once('/')?;
     if generation.len() != 32 || seq.len() != 20 {
         return None;

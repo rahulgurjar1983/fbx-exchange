@@ -39,6 +39,47 @@ pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+/// The bytes a compressed snapshot object holds (plan 1zz S1): a zstd stream read until its
+/// end or until more than [`fbx_budget::SNAPSHOT_BYTES_MAX`] bytes came out, whichever is first.
+/// An object that is not a whole zstd stream is unreadable, and one that holds more than the
+/// ceiling is refused naming it; at most the ceiling and one byte more are ever held.
+pub(crate) fn decompress(packed: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let ceiling = fbx_budget::SNAPSHOT_BYTES_MAX;
+    let most = u64::try_from(ceiling)
+        .ok()
+        .and_then(|c| c.checked_add(1))
+        .ok_or_else(|| "the ceiling does not fit a read limit".to_owned())?;
+    let decoder = zstd::stream::read::Decoder::with_buffer(packed)
+        .map_err(|e| format!("unreadable as zstd: {e}"))?;
+    let mut out = Vec::new();
+    decoder
+        .take(most)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("unreadable as zstd: {e}"))?;
+    if out.len() > ceiling {
+        return Err(format!(
+            "it decompresses past the ceiling of {ceiling} bytes (SNAPSHOT_BYTES_MAX)"
+        ));
+    }
+    Ok(out)
+}
+
+/// The bytes the journal names, from a compressed object: decompressed under the ceiling, then
+/// checked against the named digest.
+fn unpacked(packed: &[u8], named: [u8; 32]) -> Result<Vec<u8>, String> {
+    let bytes = decompress(packed)?;
+    if digest(&bytes) != named {
+        return Err("the object's digest is not the one named".to_owned());
+    }
+    Ok(bytes)
+}
+
+/// Why a position's compressed object was passed over, naming its key.
+fn compressed_passed_over(covers: Position, why: &str) -> String {
+    format!("{}: {why}", fbx_io::compressed_snapshot_key(covers))
+}
+
 /// What a restart found: the snapshot it started from, if any, and the named snapshots it
 /// passed over, newest first, with the reason.
 pub(crate) struct Restored {
@@ -49,7 +90,10 @@ pub(crate) struct Restored {
 /// Rebuilds the writer from the newest snapshot the journal names whose bytes match its
 /// digest and whose position and hash lie on the journal, then writes the records after it
 /// again (spec 1 Records 6, "Restart"). A named snapshot that does not fit is passed over and
-/// reported, and an older one is tried; with none, the caller replays from the launch. Each
+/// reported, and an older one is tried; with none, the caller replays from the launch. At each
+/// position the compressed object is tried first and then the old key (plan 1zz S1): a
+/// compressed object that is unreadable, past the ceiling or not the named bytes is reported by
+/// its key and the old key at the same position is tried. Each
 /// snapshot record is read alone, newest first, when it is tried, so a start reads one record
 /// per snapshot tried, not every snapshot the journal names (plan 1zm).
 pub(crate) async fn restore(
@@ -93,7 +137,16 @@ pub(crate) async fn restore(
             continue;
         }
         db.renew().await?;
-        match Box::pin(load(db, store, covers, named_digest, format)).await? {
+        match Box::pin(load(
+            db,
+            store,
+            covers,
+            named_digest,
+            format,
+            &mut passed_over,
+        ))
+        .await?
+        {
             Ok(from) => {
                 return Ok(Restored {
                     from: Some(from),
@@ -109,13 +162,24 @@ pub(crate) async fn restore(
     })
 }
 
-async fn load(
+/// The named bytes of the snapshot at `covers`: its compressed object's if that is usable, else
+/// its old key's, each read after a lease check and decompressed or checked after another.
+async fn named_bytes(
     db: &mut JournalDb,
     store: &SegmentStore,
     covers: Position,
     named: [u8; 32],
-    format: u32,
-) -> Result<Result<(Position, Chain, Book), String>, WriterError> {
+    passed_over: &mut Vec<(Position, String)>,
+) -> Result<Result<Vec<u8>, String>, WriterError> {
+    crate::writer::check(db, Threshold::Unit).await?;
+    if let Some(packed) = store.compressed_snapshot(covers).await? {
+        crate::writer::check(db, Threshold::Unit).await?;
+        db.note(Op::Decode);
+        match unpacked(&packed, named) {
+            Ok(bytes) => return Ok(Ok(bytes)),
+            Err(why) => passed_over.push((covers, compressed_passed_over(covers, &why))),
+        }
+    }
     crate::writer::check(db, Threshold::Unit).await?;
     let Some(bytes) = store.snapshot(covers).await? else {
         return Ok(Err("the object is missing".to_owned()));
@@ -125,6 +189,21 @@ async fn load(
     if digest(&bytes) != named {
         return Ok(Err("the object's digest is not the one named".to_owned()));
     }
+    Ok(Ok(bytes))
+}
+
+async fn load(
+    db: &mut JournalDb,
+    store: &SegmentStore,
+    covers: Position,
+    named: [u8; 32],
+    format: u32,
+    passed_over: &mut Vec<(Position, String)>,
+) -> Result<Result<(Position, Chain, Book), String>, WriterError> {
+    let bytes = match Box::pin(named_bytes(db, store, covers, named, passed_over)).await? {
+        Ok(bytes) => bytes,
+        Err(why) => return Ok(Err(why)),
+    };
     let restored = if format == SNAPSHOT_FORMAT_2 {
         match encoding4::decode(&bytes) {
             Ok(state) => restore4::restore(db, &state).await?,
@@ -175,7 +254,21 @@ fn placed(head: Checkpoint, covers: Position, hash: fbx_journal::RecordHash) -> 
     Ok(())
 }
 
-/// Every journal-named snapshot whose object is missing, unreadable or not the named bytes.
+/// Why bytes the journal names do not decode in their encoding, if they do not; an encoding this
+/// writer has no decoder for passes on its digest alone.
+fn undecodable(format: u32, bytes: &[u8]) -> Option<String> {
+    if format == FORMAT {
+        encoding3::decode(bytes).err()
+    } else if format == encoding4::FORMAT {
+        encoding4::decode(bytes).err()
+    } else {
+        None
+    }
+}
+
+/// Every journal-named snapshot whose object is missing, unreadable or not the named bytes. A
+/// position's compressed object, if any, is read first and reported by its key when it is
+/// unusable (plan 1zz S1); the old key is then read as a start would read it.
 pub(crate) async fn check(
     db: &JournalDb,
     store: &SegmentStore,
@@ -190,6 +283,17 @@ pub(crate) async fn check(
         else {
             continue;
         };
+        if let Some(packed) = store.compressed_snapshot(covers).await? {
+            match unpacked(&packed, named_digest) {
+                Ok(bytes) => {
+                    if let Some(why) = undecodable(format, &bytes) {
+                        found.push((covers, compressed_passed_over(covers, &why)));
+                    }
+                    continue;
+                }
+                Err(why) => found.push((covers, compressed_passed_over(covers, &why))),
+            }
+        }
         match store.snapshot(covers).await? {
             None => found.push((covers, "the object is missing".to_owned())),
             Some(bytes) if digest(&bytes) != named_digest => {
@@ -198,17 +302,11 @@ pub(crate) async fn check(
                     "the object's digest is not the one named".to_owned(),
                 ));
             }
-            Some(bytes) if format == FORMAT => {
-                if let Err(why) = encoding3::decode(&bytes) {
+            Some(bytes) => {
+                if let Some(why) = undecodable(format, &bytes) {
                     found.push((covers, why));
                 }
             }
-            Some(bytes) if format == encoding4::FORMAT => {
-                if let Err(why) = encoding4::decode(&bytes) {
-                    found.push((covers, why));
-                }
-            }
-            Some(_) => {}
         }
     }
     Ok(found)
