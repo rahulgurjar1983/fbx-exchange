@@ -20,7 +20,7 @@ HOUSE_READY = os.environ["FBX_STAGING_HOUSE_READY"] == "1"
 DEPOSIT_SATS = int(os.environ["FBX_STAGING_DEPOSIT_SATS"])
 WITHDRAW_BTC = os.environ["FBX_STAGING_WITHDRAW_BTC"]
 CHAIN_WAIT_S = int(os.environ["FBX_STAGING_CHAIN_WAIT_S"])
-ADDRESS = re.compile(r"\btb1[02-9ac-hj-np-z]{20,90}\b")
+ADDRESS = re.compile(r"tb1[02-9ac-hj-np-z]{20,90}")
 QR_LABEL = "QR code of your deposit address"
 ANSWER_TRIES = 600
 POLL_S = 5
