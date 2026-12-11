@@ -1629,7 +1629,10 @@ AWS bucket policy separately requires create-only writes and denies deletes.
   `FBX_ARCHIVE_EXPIRY_DAYS`): the owner decided (2026-12-04) that the next test journal keeps
   its whole archive; a deploy setting change for the operator, not applied.
 - The pilot host: `fbx-postgres` image in ECR, `compose.backup.yaml` in the unit, the backup and
-  sealing timers, and the owner's age recipients file at `/opt/fbx/recovery-recipients`.
+  sealing timers, and the owner's age recipients file at `/opt/fbx/recovery-recipients`. Right
+  after it starts the stack, the play runs `/opt/fbx/deploy/database-backup.sh stanza`. A new
+  host then archives WAL from its first start, not only from its first backup at 03:00 UTC.
+  The stanza command is safe to repeat. If pgBackRest refuses it, the play fails.
 - The data directory: the unit sets `FBX_DATA_DIR=/var/lib/fbx` and mounts the `exchange-data`
   volume there (`deploy/compose.yaml`, `deploy/aws/compose.pilot.yaml`, which open registration
   uses too since it became `FBX_OPEN_REGISTRATION`), the image makes `/var/lib/fbx` owned by 65532
