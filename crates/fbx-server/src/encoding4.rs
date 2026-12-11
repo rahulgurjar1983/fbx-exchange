@@ -85,7 +85,7 @@ const FEED: &[&str] = &["deposits"];
 /// A value of the schema's JSON form: what `check/snapshot_encoding_4_state.json` holds. Byte
 /// strings are lower-case hex text, as there; a map's keys are unordered, since the encoder writes
 /// them in the schema's order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Value {
     Null,
     Bool(bool),
@@ -1959,12 +1959,12 @@ pub(crate) fn number(v: &Value) -> i128 {
     int(v).unwrap_or(0)
 }
 
-/// Every batch the book names has a `batches` entry.
+/// Every batch the book names has a `batches` entry, looked up in a set of the keys built once.
 fn batches_named(bk: &Value) -> Result<(), String> {
     let eng = get(bk, "engine");
-    let known: Vec<Value> = list(get(bk, "batches"))
+    let known: BTreeSet<&Value> = list(get(bk, "batches"))
         .iter()
-        .filter_map(|p| list(p).first().cloned())
+        .filter_map(|p| list(p).first())
         .collect();
     let mut named: Vec<Value> = Vec::new();
     for l in list(get(eng, "live")) {
@@ -2003,7 +2003,8 @@ fn batches_named(bk: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// The sealed batch agrees between the book and the engine and with its live orders.
+/// The sealed batch agrees between the book and the engine and with its live orders; its position
+/// is read from a map of the batch keys built once.
 fn sealed_consistent(bk: &Value) -> Result<(), String> {
     let eng = get(bk, "engine");
     let sealed = get(eng, "sealed");
@@ -2023,10 +2024,13 @@ fn sealed_consistent(bk: &Value) -> Result<(), String> {
             "a live order is sealed but no batch is".to_owned()
         })?;
     } else {
-        let at = list(get(bk, "batches"))
-            .iter()
-            .find(|p| list(p).first() == Some(get(sealed, "batch")))
-            .and_then(|p| list(p).get(1));
+        let mut positions: BTreeMap<&Value, Option<&Value>> = BTreeMap::new();
+        for p in list(get(bk, "batches")) {
+            if let Some(key) = list(p).first() {
+                positions.entry(key).or_insert_with(|| list(p).get(1));
+            }
+        }
+        let at = positions.get(get(sealed, "batch")).copied().flatten();
         need(Some(get(bk, "sealed")) == at, || {
             "book.sealed is not the sealed batch's position".to_owned()
         })?;
