@@ -957,7 +957,7 @@ def canned(phase, commit):
                  + (f"FACT serve_seconds 3.6\nFACT serve_started {STARTED_AFTER}\n" if after else "")
                  + "FACT listeners *:8000,*:8443,127.0.0.1:8080\nFACT listen_settings none\nFACT open_registration false\n"
                  + f"FACT lease {lease}|holder-{lease}\nFACT identity_migrations {'1,9,10' if after else '1,9'}\n"
-                 + "FACT exchange_listening FBX_LISTEN 127.0.0.1:8080\nFACT migrations_applied 1\nFACT sqlstate_25p04 0\n"
+                 + "FACT exchange_listening FBX_LISTEN 127.0.0.1:8080\nFACT migrations_applied 1\nFACT sqlstate_25p04 0\nFACT compressed_snapshots unset\n"
                  + image_lines(commit if after else FROM_SHA) + running_lines(commit if after else FROM_SHA) + "DONE\n",
         "backup": "T0 x\nBACKUP_PLAN previous /var/backups/fbx-p9/journal-rows-from-1481000.copy last 3020000 from 3020000 head 3030045 previous_matches yes\n"
                   "BACKUP_CHECK identity_dump ok tables 7\nBACKUP_CHECK kratos_dump ok tables 9\n"
@@ -3283,7 +3283,9 @@ def roll_compressed_snapshots_are_a_rollout_input(rig):
         problems.append(f"compressed_snapshots false should pass none to the play and want it unset: {rc} {plays} {out[-200:]}")
     on = (("after", "settings", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_COMPRESSED_SNAPSHOTS,FBX_OPEN_REGISTRATION"),
           ("after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_COMPRESSED_SNAPSHOTS,FBX_OPEN_REGISTRATION,FBX_LISTEN"),
-          ("after", "settings", "SET FBX_COMPRESSED_SNAPSHOTS 0", "SET FBX_COMPRESSED_SNAPSHOTS 2"))
+          ("after", "settings", "SET FBX_COMPRESSED_SNAPSHOTS 0", "SET FBX_COMPRESSED_SNAPSHOTS 2"),
+          ("before", "facts", "FACT compressed_snapshots unset", "FACT compressed_snapshots true"),
+          ("after", "facts", "FACT compressed_snapshots unset", "FACT compressed_snapshots true"))
     named = {"compressed_snapshots": True, "expected_new_settings": ["FBX_OPEN_REGISTRATION", "FBX_COMPRESSED_SNAPSHOTS"]}
     plays, rc, out = u7_of(limit_rig(rig.tmp, "compressed-named", **named), on)
     if not plays or "compressed_snapshots=true" not in plays[0].split() or rc != 34 or "FBX_COMPRESSED_SNAPSHOTS" not in out:
@@ -3302,6 +3304,50 @@ def roll_compressed_snapshots_are_a_rollout_input(rig):
                 or any(l.startswith(("ssh ", "pilot-play.sh", "hostscript")) for l in r.log().splitlines()):
             problems.append(f"compressed_snapshots {v!r} should be refused before any step, naming compressed_snapshots: {rc} {(out + err)[-200:]}")
     check("R.34", "compressed_snapshots_is_a_reviewed_input_the_play_and_u7_follow", problems)
+
+
+def settings_only_rig(tmp, name, released=True, **keys):
+    r = limit_rig(tmp, name, **keys)
+    spec = json.loads(r.input.read_text())
+    spec["from"] = r.commit
+    r.input.write_text(json.dumps(spec))
+    for repo in REPO_VARS:
+        r.host("before", "facts", lambda t, repo=repo: t.replace(digest(repo, FROM_SHA), digest(repo, r.commit)))
+    if released:
+        (r.repo / "pilot-release").write_text(r.commit + "\n")
+        r.git("commit", "-qam", "the release pointer names the running release")
+        r.git("push", "-q", "origin", "main")
+        r.git("checkout", "-q", r.commit)
+    return r
+
+
+def roll_compressed_snapshots_turn_on_only_in_a_settings_only_rollout(rig):
+    problems = []
+    touched = ("pilot-play.sh", "push-images.sh")
+    r = limit_rig(rig.tmp, "on-with-a-new-image", compressed_snapshots=True)
+    rc, out, err = r.go()
+    if rc == 0 or "turns compressed snapshots on while it changes the release" not in out + err or r.began("r", "U2") \
+            or any(t in r.log() for t in touched):
+        problems.append(f"an input that changes the image and turns compressed snapshots on should stop at U1 before anything is touched: {rc} {(out + err)[-300:]}")
+    r = limit_rig(rig.tmp, "kept-on-with-a-new-image", compressed_snapshots=True)
+    r.host("before", "facts", lambda t: swap(t, "FACT compressed_snapshots unset", "FACT compressed_snapshots true"))
+    rc, out, err = r.go(step="U1")
+    if rc != 0:
+        problems.append(f"an input that keeps compressed snapshots on may change the image: {rc} {(out + err)[-300:]}")
+    r = settings_only_rig(rig.tmp, "settings-only-on", compressed_snapshots=True)
+    rc, out, err = r.go(step="U1")
+    if rc != 0:
+        problems.append(f"a settings-only rollout of the running release may turn compressed snapshots on: {rc} {(out + err)[-300:]}")
+    r = settings_only_rig(rig.tmp, "settings-only-unreleased", released=False, compressed_snapshots=True)
+    rc, out, err = r.go(step="U1")
+    if rc == 0 or "settings-only" not in out + err or "pilot-release" not in out + err:
+        problems.append(f"a settings-only rollout needs origin/main's pilot-release to name the running release: {rc} {(out + err)[-300:]}")
+    r = limit_rig(rig.tmp, "on-fact-unread", compressed_snapshots=True)
+    r.host("before", "facts", lambda t: swap(t, "FACT compressed_snapshots unset\n", ""))
+    rc, out, err = r.go()
+    if rc == 0 or r.began("r", "U2") or any(t in r.log() for t in touched):
+        problems.append(f"a host that does not say whether it compresses should stop at U1: {rc} {(out + err)[-300:]}")
+    check("R.35", "compressed_snapshots_turn_on_only_in_a_settings_only_rollout_of_the_running_release", problems)
 
 
 def roll_open_sign_up_is_refused_before_anything_changes(rig):
@@ -3533,6 +3579,7 @@ def main():
                 roll_superseded_closes_a_recovered_w8, roll_p13_input,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
                 roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
+                roll_compressed_snapshots_turn_on_only_in_a_settings_only_rollout,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
     for test in serial:
         run_one(test)
