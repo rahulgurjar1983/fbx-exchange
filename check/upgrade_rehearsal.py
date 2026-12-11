@@ -45,14 +45,16 @@ SNAPSHOT_NAMES = {
     "U17": "with FBX_COMPRESSED_SNAPSHOTS unset (S1a) the new exchange started from the old release's snapshot at its old key",
     "U18": "set to true (S1b) it started from the same snapshot, and its next hourly snapshot is a .z object alone",
     "U19": "restarted, S1b started from that .z snapshot",
-    "U20": "rolled back to S1a (the setting unset) it started from the newest .z snapshot within START_BOUND",
+    "U20": "rolled back to S1a (the setting unset) after the largest tail the hour allows, it started from the newest .z snapshot within START_BOUND and wrote its next hourly snapshot at the old key",
     "U21": "every restart served within START_BOUND and kept each user's open orders and balance",
-    "U22": "the old release, rolled back below S1a, served from the old key within START_BOUND with each user's state",
+    "U22": "the old release, rolled back below S1a, started from S1a's old-key snapshot, reading fewer journal rows than it covers, and served within START_BOUND with each user's state",
 }
 SNAPSHOT_CHECK_IDS = list(SNAPSHOT_NAMES)
 STAGES = ("s1a", "s1b", "s1b_again", "rollback")
 BUCKET_SNAPSHOTS = "/data/fbx-journal/snapshots"
 SNAPSHOT_LEAD_S = 360
+ROLLBACK_LEAD_S = 120
+STATS_FLUSH_S = 15
 
 
 class Refusal(Exception):
@@ -195,6 +197,12 @@ def judge_snapshots(f):
         out["U20"].append(f"the start said {st['rollback']['line']!r}")
     if not st["rollback"]["served_s"] < bound:
         out["U20"].append(f"served {st['rollback']['served_s']:.1f} s after its process started, bound {bound:g} s")
+    tail = f["tail"]
+    if not tail["rows"] >= tail["seals"]:
+        out["U20"].append(f"its tail of {tail['rows']} records is shorter than the {tail['seals']} seals since the .z snapshot")
+    rolled_seq = f["rolled"].split(":")[1]
+    if f["keys_rolled"] != [rolled_seq]:
+        out["U20"].append(f"the rolled-back S1a's hourly snapshot {rolled_seq} is at {f['keys_rolled']}, not at its old key alone")
     for name in STAGES:
         if not st[name]["served_s"] < bound:
             out["U21"].append(f"{name} served {st[name]['served_s']:.1f} s after its process started, bound {bound:g} s")
@@ -205,6 +213,11 @@ def judge_snapshots(f):
         out["U22"].append(f"served {below['served_s']:.1f} s after its process started, bound {bound:g} s")
     if not below["state_same"]:
         out["U22"].append("it changed a user's open orders or balance")
+    read = below.get("rows_read")
+    if read is None:
+        out["U22"].append("the journal rows its start read were not measured")
+    elif not read < int(rolled_seq):
+        out["U22"].append(f"its start read {read} journal rows, not fewer than the {rolled_seq} its old-key snapshot covers: it replayed from the launch")
     return out
 
 
@@ -288,6 +301,10 @@ def snapshot_every_s():
 def hour_wait(now, every, lead):
     remaining = every - now % every
     return remaining - lead if remaining >= lead else remaining + every - lead
+
+
+def rollback_wait(now, snapshot_at, every, lead):
+    return max(0, snapshot_at + every - lead - now)
 
 
 def free_port():
@@ -613,7 +630,16 @@ class Rehearsal:
     def users_state(self):
         return {name: (u["orders_status"], u["orders"], u["balance_status"], u["balance"]) for name, u in self.measure()["users"].items()}
 
-    def restage(self, images, compressed, label):
+    def journal_rows_read(self):
+        return int(self.psql("journal", "SELECT coalesce(sum(seq_tup_read + coalesce(idx_tup_fetch, 0)), 0) FROM pg_stat_user_tables WHERE relname = 'journal'"))
+
+    def wait_for_the_tail(self, snapshot_at):
+        every = snapshot_every_s()
+        wait = rollback_wait(int(self.clock()), snapshot_at, every, ROLLBACK_LEAD_S)
+        self.say(f"the rollback to S1a takes the largest tail the hourly schedule allows: it waits {wait} s, to {ROLLBACK_LEAD_S} s before the next hourly snapshot")
+        self.sleep(wait)
+
+    def restage(self, images, compressed, label, count_reads=False):
         held = self.users_state()
         for name, ref in images.items():
             self.tag(name, ref)
@@ -622,6 +648,12 @@ class Rehearsal:
         else:
             self.env.pop("FBX_COMPRESSED_SNAPSHOTS", None)
         self.stack.env = self.env
+        read_before = None
+        if count_reads:
+            r = self.compose("stop", "exchange", "front", timeout=900)
+            if r.returncode != 0:
+                die(f"{label}: stopping the exchange exited {r.returncode}: {r.stderr[-500:]}")
+            read_before = self.journal_rows_read()
         r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", "front", timeout=900)
         if r.returncode != 0:
             die(f"{label}: recreating the exchange exited {r.returncode}: {r.stderr[-500:]}")
@@ -634,6 +666,10 @@ class Rehearsal:
         while self.serving() != 200 and time.monotonic() < deadline:
             time.sleep(0.5)
         stage = {"line": self.start_said(), "served_s": served, "state_same": self.users_state() == held}
+        if count_reads:
+            time.sleep(STATS_FLUSH_S)
+            stage["rows_read"] = self.journal_rows_read() - read_before
+            say(f"{label}: its start and first {STATS_FLUSH_S} s read {stage['rows_read']} journal rows")
         say(f"{label}: served {served:.1f} s after its process started; {stage['line']}")
         return stage
 
@@ -644,11 +680,20 @@ class Rehearsal:
              "stages": {"s1a": {"line": self.start_said(), "served_s": carried["from_start_s"], "state_same": same}}}
         f["stages"]["s1b"] = self.restage(to_images, True, "S1b")
         new_at, new_seq = self.wait_snapshot(old_seq)
+        seen = int(self.clock())
         say(f"S1b wrote its hourly snapshot of {new_at}")
         f["new"], f["keys_new"] = new_at, self.snapshot_keys(new_seq)
         f["stages"]["s1b_again"] = self.restage(to_images, True, "S1b restarted")
+        self.wait_for_the_tail(seen)
+        head = int(self.psql("journal", "SELECT max(seq) FROM journal"))
+        seals = int((self.clock() - seen) * 1000 // int(self.env["FBX_SEAL_INTERVAL_MS"]))
+        f["tail"] = {"rows": head - new_seq, "seals": seals}
+        say(f"the rollback's tail: {head - new_seq} records after the .z snapshot, {seals} seals since it was seen")
         f["stages"]["rollback"] = self.restage(to_images, False, "rolled back to S1a")
-        f["stages"]["below"] = self.restage(from_images, False, "rolled back below S1a")
+        rolled_at, rolled_seq = self.wait_snapshot(new_seq)
+        say(f"the rolled-back S1a wrote its hourly snapshot of {rolled_at}")
+        f["rolled"], f["keys_rolled"] = rolled_at, self.snapshot_keys(rolled_seq)
+        f["stages"]["below"] = self.restage(from_images, False, "rolled back below S1a", count_reads=True)
         return report_snapshots(judge_snapshots(f))
 
     def tag(self, name, ref):

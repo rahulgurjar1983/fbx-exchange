@@ -20,7 +20,7 @@ jobs:
   upgrade-snapshots:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, fbx-aux]
-    timeout-minutes: 240
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         timeout-minutes: 5
@@ -36,8 +36,8 @@ jobs:
       - name: the rehearsal's judge turns each planted break red after a green control (plan 1zv)
         timeout-minutes: 5
         run: python3 -I check/upgrade_rehearsal_selftest.py
-      - name: the snapshot forms across releases, started a lead before the hour, two hourly snapshots (plan 1zz S1, U17-U22)
-        timeout-minutes: 220
+      - name: the snapshot forms across releases, started a lead before the hour, three hourly snapshots and an hour's tail (plan 1zz S1, U17-U22)
+        timeout-minutes: 280
         run: python3 -I check/upgrade_rehearsal.py --snapshots
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
