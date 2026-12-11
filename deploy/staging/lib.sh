@@ -25,7 +25,7 @@ staging_args() {
   files=(-f "$deploy/compose.yaml" -f "$deploy/compose.identity.yaml" -f "$here/compose.staging.yaml")
   [ "$chain" != regtest ] || files+=(-f "$here/compose.staging-regtest.yaml")
   export FBX_STAGING_STATE="$state" FBX_SECRETS="$state/secrets" FBX_ENVIRONMENT=local
-  export FBX_STAGING_CHAIN_VOLUME="$project-$chain-chain"
+  export FBX_STAGING_CHAIN_VOLUME="$project-$chain-chain" FBX_TAG="$project"
   FBX_UID="$(id -u)"
   FBX_GID="$(id -g)"
   export FBX_UID FBX_GID

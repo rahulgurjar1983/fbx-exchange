@@ -104,7 +104,7 @@ docker volume inspect "$FBX_STAGING_CHAIN_VOLUME" >/dev/null 2>&1 \
 kept=""
 [ ! -f "$state/launch" ] || kept="$(cat "$state/launch")"
 export FBX_STAGING_JOURNAL="$kept" FBX_STAGING_WALLET="fbx-staging-${kept:0:16}"
-compose up -d --wait --build --quiet-pull exchange front mailpit bitcoind \
+compose up -d --wait --quiet-pull exchange front mailpit bitcoind \
   || { compose logs --no-color --tail 40 exchange bitcoind >&2 || true; fail "the stack did not come up"; }
 
 custody_port="$(compose port exchange 9443 | head -n 1)"

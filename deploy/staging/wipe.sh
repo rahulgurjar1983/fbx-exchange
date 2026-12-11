@@ -73,6 +73,12 @@ fi
 compose down -v --remove-orphans --timeout 10 || fail "docker compose down did not take $project down"
 left="$(docker volume ls -q --filter "label=com.docker.compose.project=$project")" || fail "docker could not list $project's volumes"
 [ -z "$left" ] || fail "the project's volumes are still there: $(tr '\n' ' ' <<<"$left")"
+listed="$(docker images --format '{{.Repository}}:{{.Tag}}')" || fail "docker could not list its images"
+images="$(grep -E "^fbx-[a-z]+:$project\$" <<<"$listed" || [ "$?" = 1 ])"
+if [ -n "$images" ]; then
+  mapfile -t gone <<<"$images"
+  docker image rm "${gone[@]}" >/dev/null || fail "docker did not remove the stack's images: ${gone[*]}"
+fi
 rm -rf "$state"
 [ ! -e "$state" ] || fail "$state is still there"
 if systemctl --user is-active --quiet "$timer.timer"; then
