@@ -107,7 +107,7 @@ def marker_labels():
 
 
 def timer_at():
-    r = subprocess.run(["systemctl", "--user", "show", TIMER, "-p", "ActiveState", "-p", "TimersCalendar"],
+    r = subprocess.run(["systemctl", "--user", "show", TIMER, "--timestamp=unix", "-p", "ActiveState", "-p", "TimersCalendar"],
                        capture_output=True, text=True, timeout=60, check=False)
     if r.returncode != 0:
         raise Broken(f"systemctl --user show {TIMER} exited {r.returncode}: {r.stderr[-300:]}")
