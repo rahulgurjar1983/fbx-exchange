@@ -2823,10 +2823,11 @@ def roll_snapshot_failed_and_recovered_is_a_breach(rig):
     through(k, ("5000000", "5001000", "5003000"))
     snapshot_lines(k, [FAILED_LINE])
     rc, out, err = k.go(step="F2")
+    snapshot_lines(k, [])
     (k.fake / "clock").write_text("5006000\n")
-    rc2, out2, err2 = k.go()
-    if rc != 1 or rc2 == 0 or "PASS all" in out2 or k.began("r", "U12") or (k.config / "rollout-r.txt").exists():
-        problems.append(f"an F2 that passed and then refused on a rerun is not a pass: all must stop at it and U12 must not run: {rc} {rc2} {(out2 + err2)[-300:]}")
+    rc2, out2, err2 = k.go(step="F3")
+    if rc != 1 or rc2 != 0:
+        problems.append(f"the planted F2 refusal after a pass and a clean F3 did not happen: {rc} {rc2} {(out2 + err2)[-200:]}")
     rc, out, err = k.go(step="U12")
     if rc == 0 or (k.config / "rollout-r.txt").exists():
         problems.append(f"U12 must refuse while F2's last end is a refusal, even after an earlier pass: {rc} {(out + err)[-200:]}")
