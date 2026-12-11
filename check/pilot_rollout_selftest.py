@@ -2450,6 +2450,21 @@ def host_facts_read_the_host(rig):
     check("H.2", "facts_reads_listen_addresses_running_images_and_logs", problems)
 
 
+def host_snapshots_print_every_snapshot_line(rig):
+    problems = []
+    h = HostRig(rig.tmp / "snapshot-lines")
+    h.state["tx"] = {"'HEAD '": "HEAD 300", "'NEWEST_SNAPSHOT": "NEWEST_SNAPSHOT seq 290 time 2026-12-11T07:02:00.184024Z epoch 13",
+                     "'SNAPSHOTS_LAST_3": "SNAPSHOTS_LAST_3 270@05:00:00 280@06:02:00 290@07:02:00"}
+    planted = [f"2026-12-11T0{i}:00:04.600323385Z fbx-exchange: records snapshot {'failed: storage: timeout' if i % 2 == 0 else 'works again'}" for i in range(7)]
+    h.state["logs"]["fbx-exchange-1"] += "".join(l + "\n" for l in planted)
+    h.save()
+    rc, out, err = h.run("snapshots")
+    section = out.split("SNAPSHOT_LOG_LINES:\n", 1)[-1].split("EXCH_LOG_LINES", 1)[0].splitlines()
+    if rc != 0 or out.rstrip().splitlines()[-1:] != ["DONE"] or [l for l in planted if not any(l in s for s in section)]:
+        problems.append(f"snapshots.sh should print every snapshot line since the start, not the last five: {rc} {section} {err[-200:]}")
+    check("H.9", "snapshots_prints_every_snapshot_line_of_the_running_exchange_so_no_failure_falls_out_of_the_evidence", problems)
+
+
 def host_backup_takes_its_start_from_the_last_backup(rig):
     problems = []
     import time
@@ -3451,7 +3466,7 @@ def main():
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, host_facts_use_the_last_arming,
                 roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
-                roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_backup_takes_its_start_from_the_last_backup,
+                roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p13_input,
