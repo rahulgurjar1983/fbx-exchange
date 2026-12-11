@@ -190,3 +190,28 @@ so.
    (`crates/fbx-server/src/book.rs:735-763`; `ledgers.rs:4877`, `:4890` keep several per rail), but
    `GET rail_state` keeps showing the first (`internal_protocol.rs:1779`). `house.sh` never posts a
    second one.
+
+## 9. Slice 3: the testnet4 dry run and the owner's runbook
+
+- **Node sync.** The testnet4 node syncs on the chain volume before `up.sh`, so the 24 h journal
+  limit does not start during the sync: a plain container of the stack's own bitcoind image on
+  `fbx-staging-testnet4-chain`, stopped before `up.sh testnet4`.
+- **Coins.** The funder `fbx-staging-funder` lives on the chain volume and outlives a wipe. Public
+  faucets were tried without sign-ups (2026-12-12): coinfaucet.eu asks for an hCaptcha, the
+  anyone.eu.org faucet is closed, faucet.testnet4.dev fails TLS verification, and the mempool.space
+  faucet is an app behind an account. So the owner sends the coins. `testnet4-wallet.sh funder`
+  (plan 1zb) was never built, and the AWS custody hosts are not reached from here.
+- **The journey (`check/staging_testnet4_journey.py`, server-run, never in PR CI).** It runs against
+  the running `fbx-staging` stack and changes nothing in it but one account. A real browser signs
+  up, verifies its email, enrols TOTP and opens Funds, which must show a testnet4 address and its
+  QR code. The funder sends a deposit; the page's own row must count rising confirmations below
+  `FINAL` and then say it is credited, with the balance. The page's own form withdraws at least
+  the minimum to a fresh funder address; its row must show the txid, count confirmations and say
+  it is completed. The house must pay exactly the journaled network fee. Each screen is saved as
+  evidence with both txids. If the house is not funded, the journey still checks the screens up
+  to the address and fails.
+
+| Id | Given / when | Then | Check |
+|---|---|---|---|
+| T1 | the page's words for deposits and withdrawals | read as counts, credits, txids and end states | `check/staging_testnet4_selftest.py` |
+| T2-T7 | the journey above on testnet4 | each step `PASS`, screenshots and txids in the evidence folder | `check/staging_testnet4_journey.py` (server 1) |
