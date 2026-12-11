@@ -90,7 +90,7 @@ for args in "regtest --sweep" "regtest --bogus" "regtest --abandon --sweep" "reg
   fi
 done
 now="$(date +%s)"
-for script in wipe stop; do
+for script in wipe stop house; do
   for case in "none" "fbx-staging regtest $now" "fbx-staging-check testnet4 $now" "someone-else regtest $now"; do
     read -r owner chain launched <<<"$case"
     if [ "$owner" = none ]; then no_marker; else marker "$owner" "$chain" "$launched"; fi

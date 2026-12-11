@@ -1,0 +1,34 @@
+services:
+  page-origin:
+    image: alpine/socat@sha256:7f9a06753033f2b7de18edc2353f2c15153413d95a039163c6db270fc7a6c3b0
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        socat TCP-LISTEN:8080,fork,reuseaddr TCP:exchange:8081 &
+        exec socat TCP-LISTEN:8025,fork,reuseaddr TCP:mailpit:8025
+    networks:
+      default: {}
+      mail: {}
+
+  page-test:
+    image: fbx-page-test:${FBX_TAG:-local}
+    build:
+      context: ../check/page_e2e
+    profiles: [page-test]
+    user: "${FBX_UID}:${FBX_GID}"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    network_mode: service:page-origin
+    shm_size: 1gb
+    environment:
+      HOME: /tmp
+      FBX_STAGING_NETWORK: ${FBX_STAGING_NETWORK:?FBX_STAGING_NETWORK must name the rail's network}
+      FBX_STAGING_FINAL: ${FBX_STAGING_FINAL:?FBX_STAGING_FINAL must be the custody service's final confirmations}
+    tmpfs: [/tmp]
+    entrypoint: ["python3", "-I", "-u", "/test/staging_browser.py"]
+    volumes:
+      - ${FBX_STAGING_ASK:?FBX_STAGING_ASK must name the folder the browser and the host talk through}:/run/staging
