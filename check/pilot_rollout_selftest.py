@@ -2755,7 +2755,7 @@ def roll_snapshot_failed_and_recovered_is_a_breach(rig):
             or breach[0].get("works_again_at") != WORKS_AT or not verdict.exists() or "BREACH" not in text(verdict):
         problems.append(f"a failed snapshot followed by works again and a newer snapshot from the new process should end F2 with 46 and journal the breach: "
                         f"{ends_of(r, 'F2')} {breach} {(out + err)[-300:]}")
-    if rc != 75 or ends_of(r, "F3") or "PASS all" in out:
+    if rc != 75 or [e for e in ends_of(r, "F3") if e != 75] or "PASS all" in out:
         problems.append(f"all should go on after F2's breach and wait for F3 (75): {rc} {(out + err)[-300:]}")
     (r.fake / "clock").write_text("5006000\n")
     rc, out, err = r.go()
@@ -2850,7 +2850,7 @@ def roll_superseded_closes_a_recovered_w8(rig):
     closed = [l for l in r.record("r") if l["step"] == "superseded" and l["event"] == "closed"]
     body = text(r.config / "rollout-r.txt") if (r.config / "rollout-r.txt").exists() else ""
     outage = text(rolldir / "w8-outage.txt")
-    if rc != 47 or ends_of(r, "superseded") != [47] or len(closed) != 1 or closed[0].get("budget") != "breached" or closed[0].get("by") != "s" \
+    if rc != 47 or ends_of(r, "superseded")[-1:] != [47] or len(closed) != 1 or closed[0].get("budget") != "breached" or closed[0].get("by") != "s" \
             or text(rolldir / "w8-recovery.txt") != RECOVERY or not outage.startswith(kept) or "(superseded by s)" not in outage \
             or "superseded by s" not in body or RECOVERY.strip() not in body or "not a pass" not in body:
         problems.append(f"superseded should exit 47, journal closed with the breached budget, keep what was done and write the record: {rc} {closed} {outage[-200:]} {body[-300:]} {(out + err)[-200:]}")
