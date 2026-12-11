@@ -287,6 +287,45 @@ def newest_snapshot_reads_the_record_line():
     need(r.newest_snapshot() is None, "no snapshot record reads as none")
 
 
+def snapshot_hour_alignment():
+    every = ur.snapshot_every_s()
+    need(every == 3600, f"the hourly snapshot's interval is read from fbx-budget's SNAPSHOT_EVERY: {every}")
+    lead = ur.SNAPSHOT_LEAD_S
+    need(0 < lead < every, f"the lead before the hour is inside one interval: {lead}")
+    base = 1_765_000_000 - 1_765_000_000 % every
+    for now, want in ((base, every - lead), (base + every - lead, 0), (base + every - lead - 1, 1),
+                      (base + every - lead + 1, every - 1), (base + every - 1, 1 + every - lead)):
+        got = ur.hour_wait(now, every, lead)
+        need(got == want, f"at {now % every} s past the hour the stack waits {got} s, want {want}")
+        need(0 <= got < every and (now + got + lead) % every == 0, f"at {now % every} s past the hour the wait {got} s does not end {lead} s before an hour")
+    need(ur.hour_wait(base + every - lead + 1, every, lead) > every - lead, "a start already inside the lead waits for the next hour instead of racing it")
+    order = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.clock = lambda: base + 100
+    r.sleep = lambda s: order.append(("sleep", s))
+    r.say = lambda *a: order.append(("say", " ".join(str(x) for x in a)))
+    boundary = r.align_to_the_hour()
+    need(boundary == base + every, f"aligning at 100 s past the hour aims at the next hour: {boundary - base}")
+    need([o[0] for o in order] == ["say", "sleep"] and order[1][1] == every - lead - 100,
+         f"the rehearsal says the wait, then waits it: {order}")
+    need("waits" in order[0][1] and str(every - lead - 100) in order[0][1], f"the printed line names the wait in seconds: {order[0][1]!r}")
+
+
+def scheduled_snapshots_run():
+    wf_path = ROOT / ".github" / "workflows" / "upgrade-snapshots.yml"
+    need(wf_path.is_file(), "the snapshot stages run in their own scheduled workflow, upgrade-snapshots.yml")
+    if not wf_path.is_file():
+        return
+    wf = wf_path.read_text()
+    need(re.search(r'^  schedule:\n    - cron: "[0-9]+ [0-9]+ \* \* \*"$', wf, re.M) is not None, "the workflow runs daily on a cron")
+    need("python3 -I check/upgrade_rehearsal.py --snapshots" in wf, "the workflow runs the rehearsal's snapshot stages")
+    need("python3 -I check/upgrade_rehearsal_selftest.py" in wf, "the workflow runs this selftest first")
+    need("github.ref == 'refs/heads/main'" in wf, "the workflow runs on main only")
+    need("pull_request" not in wf, "no pull request starts it")
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    need("--snapshots" not in ci, "the pull request workflow never runs the snapshot stages")
+
+
 def main():
     before, after, facts = control()
     need(red(before, after, facts) == [], "the control, a clean upgrade, turns no check red")
@@ -328,6 +367,8 @@ def main():
     restart_plant_waits_for_status()
     snapshot_stages()
     newest_snapshot_reads_the_record_line()
+    snapshot_hour_alignment()
+    scheduled_snapshots_run()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
     print(f"PASS: upgrade_rehearsal judges a clean upgrade green and turns exactly the named checks red for each planted break, takes only a tracked full commit that is an ancestor of the candidate, and is wired as a scheduled-only CI job ({total} cases)")
