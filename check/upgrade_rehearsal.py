@@ -52,6 +52,7 @@ SNAPSHOT_NAMES = {
 SNAPSHOT_CHECK_IDS = list(SNAPSHOT_NAMES)
 STAGES = ("s1a", "s1b", "s1b_again", "rollback")
 BUCKET_SNAPSHOTS = "/data/fbx-journal/snapshots"
+SNAPSHOT_LEAD_S = 360
 
 
 class Refusal(Exception):
@@ -276,6 +277,19 @@ def start_bound_s():
     return int(found[0].replace("_", "")) / 1000
 
 
+def snapshot_every_s():
+    text = (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text()
+    found = re.findall(r"^pub const SNAPSHOT_EVERY: Duration = ms\(([0-9_]+)\);$", text, re.M)
+    if len(found) != 1:
+        die("crates/fbx-budget/src/lib.rs does not define SNAPSHOT_EVERY as ms(...) once")
+    return int(found[0].replace("_", "")) // 1000
+
+
+def hour_wait(now, every, lead):
+    remaining = every - now % every
+    return remaining - lead if remaining >= lead else remaining + every - lead
+
+
 def free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -325,6 +339,7 @@ class Rehearsal:
         self.pil, self.k, self.project, self.env, self.invites, self.keys, self.plants = pil, k, project, env, invites, keys, plants
         self.snapshots = snapshots
         self.old_snapshot = None
+        self.clock, self.sleep, self.say = time.time, time.sleep, say
         self.stack = pil.Stack(project, env, invites)
         original = pil.v1
 
@@ -491,6 +506,7 @@ class Rehearsal:
         r = self.compose("build", "page-feed", timeout=2400)
         if r.returncode != 0:
             die(f"the feed fixture image did not build: {r.stderr[-800:]}")
+        boundary = self.align_to_the_hour() if self.snapshots else None
         r = self.compose("up", "-d", "--wait", "--no-build", "front", "mailpit", timeout=1800)
         if r.returncode != 0:
             die(f"the from stack did not come up: {r.stderr[-1500:]}\n{self.compose('logs', '--no-color', '--tail', '60').stdout[-3000:]}")
@@ -499,6 +515,9 @@ class Rehearsal:
         self.stack.mailpit = f"http://127.0.0.1:{self.env['FBX_MAIL_PORT']}"
         self.populate()
         if self.snapshots:
+            if self.started_at() >= boundary:
+                die(f"the from exchange started {self.started_at() - boundary:.0f} s after the hour it was aligned to: the stack took longer than the {SNAPSHOT_LEAD_S} s lead")
+            self.say(f"the from stack is up and populated {boundary - time.time():.0f} s before its first hourly snapshot")
             self.old_snapshot = self.wait_snapshot(0)
             say(f"the from release wrote its hourly snapshot of {self.old_snapshot[0]}")
         seq1 = self.psql("journal", "SELECT line FROM journal WHERE seq = 1")
@@ -545,6 +564,16 @@ class Rehearsal:
                    "probes_old": probes_old}
         say(f"served {first_wall - epoch:.1f} s after the process started, {first_wall - t_up_wall:.1f} s after compose up began")
         return before, after, self.facts(carried), carried
+
+    def align_to_the_hour(self):
+        every = snapshot_every_s()
+        now = int(self.clock())
+        wait = hour_wait(now, every, SNAPSHOT_LEAD_S)
+        boundary = now + wait + SNAPSHOT_LEAD_S
+        at = datetime.fromtimestamp(boundary, timezone.utc).strftime("%H:%M:%SZ")
+        self.say(f"the snapshot stages need the from release's hourly snapshot: the stack waits {wait} s to start {SNAPSHOT_LEAD_S} s before {at}")
+        self.sleep(wait)
+        return boundary
 
     def newest_snapshot(self):
         line = self.psql("journal", "SELECT line FROM journal WHERE kind = 'snapshot' ORDER BY seq DESC LIMIT 1")
