@@ -434,15 +434,29 @@ If snapshots stop before release 1 ships:
   `expected_changed_files`: `["compose.pilot.yaml"]` plus any other file the diff changes;
   `sign_up` and `account_open_max` as the live pilot runs them (`"invited"`, `20`); no
   `compressed_snapshots` key. Rollback below it is supported: it writes nothing new.
-- **Rollout 2 (S1b, the writer): the same commit, the setting on.** Input keys: `from`: rollout
-  1's commit (the same commit); `expected_changed_tasks: ["The stack's settings", "Restart the
-  stack"]`; `expected_migrations: {"journal": [], "identity": []}`;
-  `expected_new_settings: ["FBX_COMPRESSED_SNAPSHOTS"]`; `expected_changed_files: []`;
-  `sign_up: "invited"`; `account_open_max: 20`; `compressed_snapshots: true`. Its rollback is
-  the play run without `compressed_snapshots`: it removes the line and the exchange restarts
-  reading both keys. Through `pilot-rollout.sh` that rollback applies at W8 and then stops U7 with
-  31, since the input has no key for a removed setting (`compare.py` refuses any name host.env
-  loses); a key for it is not built.
+- **Readers first is enforced (2026-12-12).** U1 reads `FACT compressed_snapshots` (the running
+  exchange's `FBX_COMPRESSED_SNAPSHOTS`, `true` or `unset`; any other answer stops U1). An input
+  with `compressed_snapshots: true` on a host that does not compress yet is refused at U1, before
+  anything is touched, unless the rolled commit is the input's `from`, the release already
+  running: a settings-only rollout. Turning them on and changing the image in one rollout is
+  never accepted; a later rollout that keeps them on may change the image. A settings-only
+  rollout replaces U1's two checks that assume a new commit (main has not moved past it, and its
+  own `deploy/aws/pilot-release` names `from`) with one: `deploy/aws/pilot-release` on
+  `origin/main` names `from`. Tests: `check/pilot_rollout_selftest.py` R.35.
+- **Rollout 2 (S1b, the writer): a settings-only rollout of rollout 1's commit.** First merge
+  the commit that points `deploy/aws/pilot-release` at rollout 1's commit. Input keys: `from`:
+  rollout 1's commit, and the rollout's commit is the same; `expected_changed_tasks: ["The
+  stack's settings", "Restart the stack"]`; `expected_migrations: {"journal": [], "identity":
+  []}`; `expected_new_settings: ["FBX_COMPRESSED_SNAPSHOTS"]`; `expected_changed_files: []`;
+  `sign_up: "invited"`; `account_open_max: 20`; `compressed_snapshots: true`.
+- **Rollback of rollout 2 is not built in `pilot-rollout.sh`.** Its input would drop
+  `compressed_snapshots`, W8 would apply it, and U7 would stop with 31, since the input has no key
+  for a removed setting (`compare.py` refuses any name host.env loses). The manual path: from a
+  clean checkout of the running commit, `FBX_PILOT_DOMAIN=... FBX_PILOT_PHASE=certification
+  deploy/aws/pilot-play.sh <commit> account_open_max=20` (no `compressed_snapshots`), which
+  removes the line from host.env and restarts the stack; then check host.env and the exchange's
+  environment hold no `FBX_COMPRESSED_SNAPSHOTS` and its `start:` line ends `compressed
+  snapshots off` and names the newest `.z` snapshot (U20 rehearses exactly this start).
 - **When:** run release 2 right after a good hourly snapshot (a `records snapshot works again`
   or a first try that did not fail, and U5's gap small), so the rollout's own gap check passes and
   a rollback to release 1 restarts from a snapshot at most an hour old. After release 2 has
@@ -459,7 +473,13 @@ If snapshots stop before release 1 ships:
 - **The start says what it did:** `start: from the snapshot at <generation>:<seq>, <n> passed
   over[: <position> (<why>); ...]; compressed snapshots on|off`, or `from the launch`.
 - **Rehearsal:** `check/upgrade_rehearsal.py --snapshots` (U17-U22; section 6 named U16, which
-  the rehearsal already uses for the log check). The differential of section 6 is
+  the rehearsal already uses for the log check), daily on `main` in
+  `.github/workflows/upgrade-snapshots.yml`. A run takes the wait to 6 minutes before an hour, about
+  two hours (the from release's snapshot, S1b's `.z` snapshot an hour later, the rollback's tail
+  of an hour less 2 minutes, the rolled-back S1a's old-key snapshot) and the builds. U22 proves the
+  old release started from that old-key snapshot: Postgres's own counters
+  (`pg_stat_user_tables`, `seq_tup_read + idx_tup_fetch` on `journal`) show its start and first
+  15 s read fewer journal rows than the snapshot covers, which a replay from the launch cannot. The differential of section 6 is
   `a_restore_from_each_snapshot_of_either_form_equals_a_full_replay` in
   `crates/fbx-server/tests/writer.rs`; the Docker rehearsal compares each user's orders and
   balance across every restart instead, since the binary has no drill mode.
@@ -531,9 +551,21 @@ The fallback envelope:
   4.2 M rows plus a re-encode at every snapshot record (2.5 item 6): far past `START_BOUND`. It is
   an outage, not a recovery path, and the rehearsal shows it as one: U4 ("serves /v1/markets
   within START_BOUND") fails, and the passed-over list names each snapshot and why.
-- **Rehearsed rollback S1b → S1a** with a realistic tail: U16 runs old release → S1a → S1b, writes
-  three `.z` snapshots, adds a tail of 14,400 records (an hour at pilot shape), rolls back to S1a
-  and requires its start within `START_BOUND` from the newest `.z`.
+- **Rehearsed rollback S1b → S1a** with a realistic tail (revised 2026-12-12, option (b) of the
+  review): the number of `.z` snapshots before the newest cannot change the rollback's start, so
+  the rehearsal writes one and rehearses the largest tail the hourly schedule allows. From the
+  code: `snapshot::restore` reads snapshot records one at a time, newest first
+  (`db.newest_of_kind("snapshot", 0, through)`, `crates/fbx-server/src/snapshot.rs:264`), and
+  returns at the first usable one, so a start from a usable newest `.z` reads one snapshot record
+  and one object however many came before; it then reads and replays only the records after it
+  (`replay::tail_from(db, covers.seq())`, `snapshot.rs:382`), and that tail holds no snapshot
+  record, since the snapshot is the newest, so replay's re-encode at each snapshot record
+  (`replay.rs:743-763`) does not run. The tail is the only variable. U20 therefore rolls back to
+  S1a `ROLLBACK_LEAD_S` (2 minutes) before the next hourly snapshot, an hour's tail less the lead
+  (about 14,000 records at the rehearsal's 500 ms seals), and requires its start within
+  `START_BOUND` from the newest `.z` and a tail at least as long as the seals since that snapshot.
+  This proves the rollback with one hour's tail on a DL380, not on a t3.small and not with the
+  pilot's 2.09 M batches; the pilot's object size is the separate measurement of 0.2.
 - Changed snapshot duration changes when later seals land (the step is shorter): live timing after
   S1 differs from before, as it does after any change in step time; no record's content depends on
   it beyond `seal_skipped`, which replay already reads from the journal.
