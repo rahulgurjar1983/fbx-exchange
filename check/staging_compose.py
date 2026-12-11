@@ -184,6 +184,18 @@ def node_and_custody_hardened(m, env):
     return problems
 
 
+def exchange_reads_the_fixture_clock(m):
+    exchange = m["services"]["exchange"]
+    e = exchange.get("environment") or {}
+    target = e.get("FBX_CHRONYC")
+    mounts = [v for v in exchange.get("volumes") or [] if v.get("target") == target]
+    if target != "/run/fbx-fixture/chronyc" or len(mounts) != 1 or not mounts[0].get("read_only") \
+            or Path(mounts[0].get("source", "")).resolve() != (ROOT / "check" / "fixtures" / "trusted-chronyc").resolve():
+        return [f"exchange FBX_CHRONYC is {target!r} with the mounts {mounts}, not check/fixtures/trusted-chronyc read-only at "
+                "/run/fbx-fixture/chronyc: on server 1 no internet time source is within the exchange's 1 ms clock bound, so it never launches"]
+    return []
+
+
 def main():
     if shutil.which("docker") is None:
         fail("docker is required")
@@ -205,14 +217,14 @@ def main():
                      ("3", "custody_is_the_real_service_in_test_mode_in_the_nodes_namespace"),
                      ("4", "exchange_has_the_terms_both_listeners_and_the_pilots_seal_interval"),
                      ("5", "nothing_is_published_off_loopback"), ("6", "node_and_custody_are_hardened"),
-                     ("7", "the_rpc_cookie_lives_on_an_owner_only_tmpfs")]
+                     ("7", "the_rpc_cookie_lives_on_an_owner_only_tmpfs"), ("8", "exchange_reads_the_fixture_clock_as_every_stack_off_aws")]
             if error is not None:
                 for number, name in names:
                     check(f"{n}.{number}", f"{chain}_{name}", [f"the {chain} files do not merge: {error}"])
                 continue
             found = [project_is_staging(m, want), node_runs_the_chain(m, want, env), custody_is_real_and_in_test_mode(m, want, env),
                      exchange_has_terms_and_listeners(m), nothing_published_off_loopback(m), node_and_custody_hardened(m, env),
-                     cookie_on_tmpfs(m, env)]
+                     cookie_on_tmpfs(m, env), exchange_reads_the_fixture_clock(m)]
             for (number, name), problems in zip(names, found):
                 check(f"{n}.{number}", f"{chain}_{name}", problems)
     failed = 0
