@@ -34,6 +34,7 @@ NOTE_WALK = "public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text)"
 BUCKET = "fbx-rails-journal"
 HOSTS = {"rails-primary": ("fbx-exchange-rails-p", "fbx-backup-rails-p"), "rails-restored": ("fbx-exchange-rails-r", "fbx-backup-rails-r")}
 ORDER = [("rails.stack", "rails.writable"), ("rails.authorize_refused_while_running", "rails.custody_refused"),
+         ("rails.wal_archiving", "rails.wal_archiving"),
          ("rails.pause_before_backup", "rails.paused"), ("rails.backup", "rails.backed_up"), ("rails.ran_past_the_backup", "rails.ahead"),
          ("rails.disaster", "rails.lost"), ("rails.R1_fence", "R1"), ("rails.R3_unseal", "R4"), ("rails.R4_restore_database", "R5"),
          ("rails.R4_recovery_marked", "rails.marker_present"), ("rails.R5_postgres", "R6"), ("rails.R6_catch_up", "rails.catch_up"),
@@ -140,6 +141,13 @@ def verify_recovered_order(status, body, generation, after):
          and type(mark.get("seq")) is int and mark["seq"] >= order,
          f"the enrolled seat's new order was missing or refused: {status} {body}")
     return order
+
+
+def verify_archiving(failed_count, last_failed_wal, switched, archived):
+    need(bool(archived) and archived >= switched
+         and (failed_count == 0 or (bool(last_failed_wal) and last_failed_wal < archived)),
+         f"WAL archiving is failing before the catch-up: switched {switched}, last archived {archived or 'none'}, "
+         f"{failed_count} failed, last failed {last_failed_wal or 'none'}")
 
 
 def recovered_order(m, send, generation, after, seconds):
@@ -550,6 +558,10 @@ def drill(m):
         d.agent_start()
         records, backup = d.users("rails-primary")
         d.dc("up", "-d", "--wait", "postgres", timeout=1800)
+        stanza = m.run([str(m.DEPLOY / "database-backup.sh"), "stanza"], env={**d.stack_env, "FBX_POSTGRES_CONTAINER": f"{d.primary}-postgres-1"},
+                       check=False, timeout=3600)
+        (d.work / "evidence" / "stanza-create.txt").write_text(stanza.stdout + stanza.stderr)
+        need(stanza.returncode == 0, f"the rails primary's pgBackRest stanza was not created: {stanza.stdout[-300:]} {stanza.stderr[-300:]}")
         d.dc("run", "--rm", "install", timeout=1800)
         d.dc("run", "--rm", "kratos-migrate", timeout=1800)
         loaded = d.dc("exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "journal", stdin=journal_sql(), check=False)
@@ -571,6 +583,16 @@ def drill(m):
         (d.work / "evidence" / "authorize-while-recovering.json").write_text(json.dumps(evidence, indent=1, sort_keys=True))
         verify_custody_refused(status, response)
         return evidence
+
+    def wal_archiving():
+        switched, _ = m.switch_and_archive(lambda sql: d.psql(sql, "postgres").stdout.strip())
+        row = d.psql("SELECT failed_count, coalesce(last_failed_wal, ''), coalesce(last_archived_wal, '') FROM pg_stat_archiver", "postgres")
+        fields = row.stdout.strip().split("|")
+        need(row.returncode == 0 and len(fields) == 3 and fields[0].isdigit(), f"pg_stat_archiver could not be read: {row.stdout!r} {row.stderr}")
+        failed, last_failed, archived = int(fields[0]), fields[1], fields[2]
+        verify_archiving(failed, last_failed, switched, archived)
+        return d.evidence("wal-archiving.json", {"switched": switched, "last_archived_wal": archived,
+                                                 "failed_count": failed, "last_failed_wal": last_failed})
 
     def pause_before_backup():
         identity = d.tool("identity", "--server", d.server(), *d.tls(), "--out", str(d.pin))
@@ -913,7 +935,7 @@ def drill(m):
         verify_resume_accepted(rc, text)
         return {"clean_audits": count, "accepted": text.strip()[-200:]}
 
-    steps = {"rails.stack": stack, "rails.authorize_refused_while_running": authorize_refused,
+    steps = {"rails.stack": stack, "rails.authorize_refused_while_running": authorize_refused, "rails.wal_archiving": wal_archiving,
              "rails.pause_before_backup": pause_before_backup, "rails.backup": backup, "rails.ran_past_the_backup": ran, "rails.disaster": disaster, "rails.R1_fence": fence,
              "rails.R3_unseal": unseal, "rails.R4_restore_database": restore_database, "rails.R4_recovery_marked": restore_marked,
              "rails.R5_postgres": postgres_up, "rails.R6_catch_up": catch_up, "rails.R7_verify": verify, "rails.R8_suspend_keys": suspend,
@@ -936,4 +958,6 @@ def drill(m):
             d.project = project
             logs = d.dc("logs", "--no-color", "--timestamps", "exchange", check=False, timeout=300)
             (d.work / "evidence" / f"exchange-{project}.log").write_text(logs.stdout + logs.stderr)
+            logs = d.dc("logs", "--no-color", "--timestamps", "postgres", check=False, timeout=300)
+            (d.work / "evidence" / f"postgres-{project}.log").write_text(logs.stdout + logs.stderr)
             d.dc("down", "-v", "--remove-orphans", check=False, timeout=600)

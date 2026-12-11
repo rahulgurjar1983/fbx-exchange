@@ -49,6 +49,7 @@ STEPS = RIG / "steps.jsonl"
 STATE = RIG / "state.json"
 RESUMING_SECONDS = 120
 LONG_WAIT_SECONDS = 3 * 3600
+ARCHIVE_SECONDS = 60
 LOCK = threading.Lock()
 
 
@@ -77,6 +78,14 @@ def through_resuming(call, seconds=RESUMING_SECONDS):
                 and answer.get("outcome") == "not_applied" and now() < deadline):
             return status, answer, round(now() - began, 3)
         time.sleep(2)
+
+
+def switch_and_archive(pg):
+    switched = pg("SELECT pg_walfile_name(pg_switch_wal())")
+    deadline = now() + ARCHIVE_SECONDS
+    while now() < deadline and pg("SELECT coalesce(last_archived_wal, '') FROM pg_stat_archiver") < switched:
+        time.sleep(1)
+    return switched, pg("SELECT coalesce(last_archived_wal, '') FROM pg_stat_archiver")
 
 
 START_LOAD = {}
@@ -726,11 +735,7 @@ def late_changes(state, env, stack):
             state["pre_disaster_session"] = {"id": who["id"], "cookies": {ck.name: ck.value for ck in c.jar}}
     t = start()
     pg = lambda sql: run(["docker", "exec", f"{PRIMARY}-postgres-1", "psql", "-X", "-At", "-U", "postgres", "-c", sql]).stdout.strip()
-    switched = pg("SELECT pg_walfile_name(pg_switch_wal())")
-    deadline = now() + 60
-    while now() < deadline and pg("SELECT coalesce(last_archived_wal, '') FROM pg_stat_archiver") < switched:
-        time.sleep(1)
-    archived = pg("SELECT coalesce(last_archived_wal, '') FROM pg_stat_archiver")
+    switched, archived = switch_and_archive(pg)
     window_from = now()
     late = {"switched_wal": switched, "archived_wal": archived, "window_from": utc(window_from)}
     address = f"late-{secrets.token_hex(4)}@example.test"
