@@ -143,3 +143,33 @@ so.
    own custody branch; the custody pin then moves to the exchange the staging stack builds.
 2. No fbx-custody deploy key in fbx-exchange CI for now: `check/staging_stack.py` stays a
    server-run check (section 5).
+
+## 8. Slice 2: the custody pin, the house, and the page round trip
+
+- **A1 (fbx-custody).** The test exchange in fbx-custody's harness starts with
+  `FBX_RETENTION_DAYS` and `FBX_ARCHIVE_EXPIRY_DAYS` (fbx-exchange `serve` needs both since #226,
+  #233 and plan 1j); then the pin moves to `7234f3d9`, main after #328, which is what the staging
+  stack builds. Acceptance: `check/image_run.sh` green on regtest at that pin; red at the pin
+  without the harness fix.
+- **The house (`deploy/staging/house.sh`).** It takes the custody wallet's one `house` label
+  (or makes it, as `testnet4-wallet.sh` does), posts it once through the operator listener
+  (`POST /operator/v1/house_address`; a repeat answers `first: false`), and reads the house
+  balance from the journal: the House ledger's newest `balance` record after `house_funded`
+  (measured on regtest 2026-12-12: an 80,000 sat send became `house_funded` and a balance of
+  80,000 about 20 s after 6 blocks). Below two withdrawal fees (2 × `FBX_BITCOIN_FEE_CAP`,
+  10,000 sat) it funds the house from an unencrypted funder wallet `fbx-staging-funder`
+  (regtest: mined; testnet4: filled from a faucet by hand) and refuses to go on (exit 2) while
+  the house holds less.
+- **The page round trip (`check/staging_page.py`, server-run).** A real browser signs up,
+  verifies its email, enrols TOTP and opens Funds, which must show a real deposit address. The
+  same signed-in session then deposits through the API, counts the pending confirmations to
+  `FINAL` (read from fbx-custody's `pass.rs`), sees the credit and the balance, withdraws at AAL2,
+  and sees the txid, one confirmation and the completion; the host checks that the house pays
+  exactly the journaled network fee, equal to the fee on chain and within the cap.
+
+| Id | Given / when | Then | Check |
+|---|---|---|---|
+| H1 | house funded with 5,000 sat | exit 2, "less than two withdrawal fees (10000 sats"; journal: `house_funded` 5,000, house 5,000 | `check/staging_house.py` |
+| H2 | `house.sh` | exit 0; one house label = the journaled house = `rail_state`'s; house 85,000 | same |
+| H3 | `house.sh` again | exit 0; no new `house_address` or `house_funded` | same |
+| P1-P5 | the page round trip above | each step `PASS`, the house down by exactly the network fee | `check/staging_page.py` |
