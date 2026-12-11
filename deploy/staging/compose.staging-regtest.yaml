@@ -1,12 +1,6 @@
 name: fbx-staging-check
 
 services:
-  exchange:
-    environment:
-      FBX_CHRONYC: /run/fbx-fixture/chronyc
-    volumes:
-      - ../check/fixtures/trusted-chronyc:/run/fbx-fixture/chronyc:ro
-
   bitcoind:
     command: !override
       - -regtest

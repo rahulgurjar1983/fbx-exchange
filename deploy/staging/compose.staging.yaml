@@ -13,7 +13,9 @@ services:
       FBX_OPERATOR_LEAF_KEYS: ${FBX_OPERATOR_LEAF_KEYS:?FBX_OPERATOR_LEAF_KEYS must be the operator leaf's SPKI SHA-256}
       FBX_INTERNAL_CERT: /run/fbx-tls/server.pem
       FBX_INTERNAL_KEY: /run/fbx-tls/server.key
+      FBX_CHRONYC: /run/fbx-fixture/chronyc
     volumes:
+      - ../check/fixtures/trusted-chronyc:/run/fbx-fixture/chronyc:ro
       - ${FBX_STAGING_STATE:?FBX_STAGING_STATE must name the staging stack's state folder}/terms.json:/run/fbx-terms/terms.json:ro
       - ${FBX_STAGING_STATE}/tls/client-ca.pem:/run/fbx-tls/client-ca.pem:ro
       - ${FBX_STAGING_STATE}/tls/operator-ca.pem:/run/fbx-tls/operator-ca.pem:ro
