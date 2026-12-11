@@ -72,7 +72,9 @@ def control():
     new["/v1/markets"]["shape"] = sorted([".reference", ".generation", ".mode"])
     facts = {
         "project": "fbx-rehearsal-x",
-        "volumes": ["fbx-rehearsal-x_minio", "fbx-rehearsal-x_postgres"],
+        "volumes": ["fbx-rehearsal-x_exchange-data", "fbx-rehearsal-x_minio", "fbx-rehearsal-x_postgres"],
+        "volumes_before": ["fbx-rehearsal-x_minio", "fbx-rehearsal-x_postgres"],
+        "volumes_declared": ["fbx-rehearsal-x_exchange-data", "fbx-rehearsal-x_minio", "fbx-rehearsal-x_postgres"],
         "to_image_id": "sha256:" + "1" * 64,
         "running_image_id": "sha256:" + "1" * 64,
         "restarts": "0",
@@ -393,6 +395,9 @@ def main():
     plant("a lost account", ["U8"], lambda b, a, f: a.update(accounts="3"))
     plant("an account that changed", ["U9"], lambda b, a, f: a["users"]["bob"].update(account="zz"))
     plant("a volume that was not kept", ["U2"], lambda b, a, f: f.update(volumes=[]))
+    plant("the from release's postgres volume replaced", ["U2"], lambda b, a, f: f.update(volumes=["fbx-rehearsal-x_exchange-data", "fbx-rehearsal-x_minio"]))
+    plant("a volume the to release does not declare", ["U2"], lambda b, a, f: f.update(volumes=f["volumes"] + ["fbx-rehearsal-x_stray"]))
+    plant("the to release with no new volume", [], lambda b, a, f: f.update(volumes=["fbx-rehearsal-x_minio", "fbx-rehearsal-x_postgres"]))
     plant("the old image still running", ["U3"], lambda b, a, f: f.update(running_image_id="sha256:" + "2" * 64))
     plant("a restart", ["U3"], lambda b, a, f: f.update(restarts="1"))
     plant("a start slower than the bound", ["U4"], lambda b, a, f: f.update(from_start_s=61.0))
