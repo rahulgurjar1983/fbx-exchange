@@ -550,7 +550,7 @@ class Rehearsal:
         line = self.psql("journal", "SELECT line FROM journal WHERE kind = 'snapshot' ORDER BY seq DESC LIMIT 1")
         if not line:
             return None
-        body = json.loads(line)
+        body = json.loads(line)["body"]
         return f"{body['covers_gen']}:{body['covers_seq']}", int(body["covers_seq"])
 
     def wait_snapshot(self, after_seq):
