@@ -236,6 +236,41 @@ def restart_plant_waits_for_status():
          f"the sign_up_open plant's restart returns while /v1/status still answers 503 resuming (asked /v1/status {asked['/v1/status']} times, it serves on ask {len(answers['/v1/status'])})")
 
 
+def staged():
+    old, new = f"{'1' * 32}:4100", f"{'1' * 32}:11300"
+    line = lambda at, form: f"start: from the snapshot at {at}, 0 passed over; compressed snapshots {form}"
+    stage = lambda text: {"line": text, "served_s": 3.5, "state_same": True}
+    return {"old": old, "new": new, "bound_s": 60.0, "keys_old": ["4100"], "keys_new": ["11300.z"],
+            "stages": {"s1a": stage(line(old, "off")), "s1b": stage(line(old, "on")), "s1b_again": stage(line(new, "on")),
+                       "rollback": stage(line(new, "off")), "below": {"line": None, "served_s": 9.0, "state_same": True}}}
+
+
+def snapshot_plant(name, expect, change):
+    f = staged()
+    change(f)
+    got = sorted(i for i, why in ur.judge_snapshots(f).items() if why)
+    need(got == sorted(expect), f"snapshot plant {name}: red {got}, want {sorted(expect)}")
+
+
+def snapshot_stages():
+    f = staged()
+    need(sorted(ur.judge_snapshots(f)) == sorted(ur.SNAPSHOT_CHECK_IDS), "the snapshot judge answers for every snapshot check")
+    need(all(not why for why in ur.judge_snapshots(f).values()), f"the snapshot control turns no check red: {ur.judge_snapshots(f)}")
+    need(not set(ur.SNAPSHOT_CHECK_IDS) & set(ur.CHECK_IDS), "the snapshot checks have their own ids")
+    snapshot_plant("S1a started from the launch", ["U17"], lambda f: f["stages"]["s1a"].update(line="start: from the launch, 1 passed over: x (y); compressed snapshots off"))
+    snapshot_plant("S1a compressing", ["U17"], lambda f: f["stages"]["s1a"].update(line=f"start: from the snapshot at {f['old']}, 0 passed over; compressed snapshots on"))
+    snapshot_plant("S1b's snapshot also at the old key", ["U18"], lambda f: f.update(keys_new=["11300", "11300.z"]))
+    snapshot_plant("S1b's snapshot only at the old key", ["U18"], lambda f: f.update(keys_new=["11300"]))
+    snapshot_plant("S1b not compressing", ["U18"], lambda f: f["stages"]["s1b"].update(line=f"start: from the snapshot at {f['old']}, 0 passed over; compressed snapshots off"))
+    snapshot_plant("S1b's restart passed the .z over", ["U19"], lambda f: f["stages"]["s1b_again"].update(line=f"start: from the snapshot at {f['old']}, 1 passed over: {f['new']} (z); compressed snapshots on"))
+    snapshot_plant("the rollback to S1a passed the .z over", ["U20"], lambda f: f["stages"]["rollback"].update(line=f"start: from the snapshot at {f['old']}, 1 passed over: {f['new']} (z); compressed snapshots off"))
+    snapshot_plant("the rollback to S1a slower than the bound", ["U20", "U21"], lambda f: f["stages"]["rollback"].update(served_s=61.0))
+    snapshot_plant("a restart that lost an order", ["U21"], lambda f: f["stages"]["s1b"].update(state_same=False))
+    snapshot_plant("the release below S1a slower than the bound", ["U22"], lambda f: f["stages"]["below"].update(served_s=75.0))
+    snapshot_plant("the release below S1a lost a balance", ["U22"], lambda f: f["stages"]["below"].update(state_same=False))
+    snapshot_plant("the old release's snapshot missing", ["U17"], lambda f: f.update(keys_old=[]))
+
+
 def main():
     before, after, facts = control()
     need(red(before, after, facts) == [], "the control, a clean upgrade, turns no check red")
@@ -275,6 +310,7 @@ def main():
     releases()
     wiring()
     restart_plant_waits_for_status()
+    snapshot_stages()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
     print(f"PASS: upgrade_rehearsal judges a clean upgrade green and turns exactly the named checks red for each planted break, takes only a tracked full commit that is an ancestor of the candidate, and is wired as a scheduled-only CI job ({total} cases)")
