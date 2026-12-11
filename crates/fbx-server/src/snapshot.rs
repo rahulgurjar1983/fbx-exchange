@@ -62,7 +62,8 @@ pub struct SnapshotTimings {
     pub decode: std::time::Duration,
 }
 
-/// Times one hourly snapshot of a grown state, for `examples/snapshot_speed.rs` (plan 1zz S1b).
+/// Times one hourly snapshot of a grown record format 2 state, for `examples/snapshot_speed.rs`
+/// (plan 1zz S1b): encoding 4, the encoding of a journal launched with custody terms.
 ///
 /// The state is the encoding-4 one `state` holds, with `batches` more batch entries after its
 /// own, two sequence numbers apart, and `finished` filled orders naming the newest of them.
@@ -78,6 +79,39 @@ pub fn snapshot_timings(
 ) -> Result<SnapshotTimings, String> {
     let value = encoding4::decode(state)?;
     let (head, mut book) = encoding4::parts(&value)?;
+    grow(head, &mut book, batches, finished)?;
+    timed(
+        &|| encode_4(head, &book).map_err(|e| e.to_string()),
+        &|bytes| encoding4::parts(&encoding4::decode(bytes)?).map(|_parts| ()),
+    )
+}
+
+/// Times one hourly snapshot of a grown record format 1 state, for `examples/snapshot_speed.rs`
+/// (plan 1zz S1b): encoding 3, the encoding of a journal launched without custody terms, as the
+/// pilot's is.
+///
+/// The state is the encoding-3 one `state` holds, grown as [`snapshot_timings`] grows its state.
+///
+/// # Errors
+///
+/// Fails if `state` is not encoding-3 bytes, if the grown state does not encode, or if the
+/// object does not decompress under the ceiling to the bytes encoded.
+pub fn snapshot_timings_3(
+    state: &[u8],
+    batches: u64,
+    finished: u64,
+) -> Result<SnapshotTimings, String> {
+    let (head, mut book) = encoding3::decode(state)?.into_parts()?;
+    grow(head, &mut book, batches, finished)?;
+    timed(
+        &|| encode(head, &book).map_err(|e| e.to_string()),
+        &|bytes| encoding3::decode(bytes)?.into_parts().map(|_parts| ()),
+    )
+}
+
+/// Adds `batches` batch entries after the book's own, two sequence numbers apart, and `finished`
+/// filled orders naming the newest of them.
+fn grow(head: Checkpoint, book: &mut Book, batches: u64, finished: u64) -> Result<(), String> {
     let generation = head.position.generation();
     let first = book
         .batches
@@ -110,29 +144,38 @@ pub fn snapshot_timings(
         );
     }
     book.engine = fbx_core::engine::Engine::from_state(book.engine.config(), st);
+    Ok(())
+}
+
+/// Times `encode` with the digest, the compression, the decompression under the ceiling, and
+/// `decode`, as the writer's snapshot and a start do them.
+fn timed(
+    encode: &dyn Fn() -> Result<Vec<u8>, String>,
+    decode: &dyn Fn(&[u8]) -> Result<(), String>,
+) -> Result<SnapshotTimings, String> {
     let clock = std::time::Instant::now();
-    let bytes = encode_4(head, &book).map_err(|e| e.to_string())?;
+    let bytes = encode()?;
     let named = digest(&bytes);
-    let encode = clock.elapsed();
+    let encoded = clock.elapsed();
     let clock = std::time::Instant::now();
     let packed = compress(&bytes).map_err(|e| e.to_string())?;
-    let compress = clock.elapsed();
+    let compressed = clock.elapsed();
     let clock = std::time::Instant::now();
     let back = decompress(&packed)?;
-    let decompress = clock.elapsed();
+    let decompressed = clock.elapsed();
     if digest(&back) != named {
         return Err("the object decompressed to other bytes".to_owned());
     }
     let clock = std::time::Instant::now();
-    encoding4::parts(&encoding4::decode(&back)?)?;
-    let decode = clock.elapsed();
+    decode(&back)?;
+    let decoded = clock.elapsed();
     Ok(SnapshotTimings {
         encoded_bytes: bytes.len(),
         compressed_bytes: packed.len(),
-        encode,
-        compress,
-        decompress,
-        decode,
+        encode: encoded,
+        compress: compressed,
+        decompress: decompressed,
+        decode: decoded,
     })
 }
 
