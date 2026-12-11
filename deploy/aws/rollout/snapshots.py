@@ -7,7 +7,25 @@ BREACH = 46
 STAMP = r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z"
 FAILED = re.compile(rf"^{STAMP} fbx-exchange: records snapshot failed: (.+)$")
 WORKS = re.compile(rf"^{STAMP} fbx-exchange: records snapshot works again$")
-NEWEST = re.compile(rf"^NEWEST_SNAPSHOT seq (\d+) time {STAMP} epoch (\d+)$", re.M)
+NEWEST = re.compile(rf"^NEWEST_SNAPSHOT seq (\d+) time {STAMP} epoch (\d+)$")
+EXCH = re.compile(r"^EXCH started=\S+ restarts=(\d+)$")
+COUNT = re.compile(r"^EXCH_LOG_LINES \d+$")
+
+
+def parts(evidence):
+    lines = evidence.splitlines()
+    if "SNAPSHOT_LOG_LINES:" not in lines:
+        return None
+    start = lines.index("SNAPSHOT_LOG_LINES:")
+    ends = [i for i, l in enumerate(lines) if i > start and COUNT.match(l)]
+    if not ends or lines[ends[-1] + 1:] != ["DONE"]:
+        return None
+    return lines[:start], lines[start + 1:ends[-1]]
+
+
+def header(evidence):
+    found = parts(evidence)
+    return found[0] if found else []
 
 
 def nanos(whole, fraction):
@@ -16,10 +34,14 @@ def nanos(whole, fraction):
 
 
 def judge(evidence, before_epoch):
-    if "SNAPSHOT_LOG_LINES:\n" not in evidence:
-        return 1, ["the evidence has no SNAPSHOT_LOG_LINES section"]
-    section = evidence.split("SNAPSHOT_LOG_LINES:\n", 1)[1].split("\nEXCH_LOG_LINES", 1)[0]
-    lines = [l for l in section.splitlines() if l.strip()]
+    found = parts(evidence)
+    if found is None:
+        return 1, ["FAIL the evidence has no SNAPSHOT_LOG_LINES section ended by EXCH_LOG_LINES and DONE"]
+    head, section = found
+    restarts = [m.group(1) for m in map(EXCH.match, head) if m]
+    if restarts != ["0"]:
+        return 1, [f"FAIL the evidence's EXCH line gives restarts {restarts or 'none'}, not one line with 0"]
+    lines = [l for l in section if l.strip()]
     if not any("snapshot failed" in l.lower() for l in lines):
         return 0, ["PASS no records snapshot failed since the exchange started"]
     status = []
@@ -31,13 +53,16 @@ def judge(evidence, before_epoch):
             status.append(("works", nanos(works.group(1), works.group(2)), line))
         elif "snapshot failed" in line.lower():
             return 1, [f"FAIL a failed snapshot line that is not the exchange's form: {line[:300]}"]
+    if any(later[1] < earlier[1] for earlier, later in zip(status, status[1:])):
+        return 1, ["FAIL the snapshot status lines are not in time order"]
     failures = [s for s in status if s[0] == "failed"]
     last_failed = failures[-1]
     if status[-1][0] != "works" or status[-1][1] < last_failed[1]:
         return 1, [f"FAIL the last records snapshot failure has no works again after it: {last_failed[2][:300]}"]
-    newest = NEWEST.search(evidence)
-    if newest is None:
-        return 1, ["FAIL the evidence names no newest snapshot"]
+    newest = [m for m in map(NEWEST.match, head) if m]
+    if len(newest) != 1:
+        return 1, ["FAIL the evidence does not name one newest snapshot before its log lines"]
+    newest = newest[0]
     newest_at, epoch = nanos(newest.group(2), newest.group(3)), int(newest.group(4))
     newest_text = f"{newest.group(2)}.{newest.group(3) or '0'}Z"
     if newest_at <= last_failed[1]:
@@ -52,8 +77,11 @@ def judge(evidence, before_epoch):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[2] == "header":
+        print("\n".join(header(Path(sys.argv[1]).read_text())))
+        return
     if len(sys.argv) != 3 or not sys.argv[2].isdigit():
-        sys.exit("usage: snapshots.py <snapshots evidence> <lease epoch before W8>")
+        sys.exit("usage: snapshots.py <snapshots evidence> <lease epoch before W8> | header")
     try:
         evidence = Path(sys.argv[1]).read_text()
     except OSError as e:

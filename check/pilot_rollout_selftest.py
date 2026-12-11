@@ -3065,7 +3065,9 @@ def p13_host(phase, text, name):
 
 
 def p13_tie(spec, release):
-    if release in (spec.get("from"), P13_COMMIT):
+    if spec.get("from") != P13_FROM:
+        return [f"p13's input starts from {spec.get('from')}, not the release it was reviewed against, {P13_FROM}"]
+    if release in (P13_FROM, P13_COMMIT):
         return []
     return [f"deploy/aws/pilot-release names {release}: neither p13's from {spec.get('from')} nor the commit p13 rolled out, {P13_COMMIT}"]
 

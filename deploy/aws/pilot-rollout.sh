@@ -356,7 +356,7 @@ w8r() {
 
 superseded() {
   local file="${3:?superseded needs the file that says what was done}" later="${4:?superseded needs the later rollout id}" later_input="${5:?superseded needs the input file of the later rollout}"
-  local later_record line pinned_commit pinned_sha down
+  local later_record line pinned_commit pinned_sha down w8_end later_pin
   roll_args "$1" "$2"
   ! has superseded closed || refuse "rollout $id is already closed as superseded"
   began W8 || refuse "W8 has not begun; there is nothing to close"
@@ -378,6 +378,9 @@ superseded() {
   [ "$(python3 -I "$here/rollout/input.py" "$later_input" from)" = "$commit" ] || refuse "rollout $later's input does not start from $commit"
   grep -qE '"step":"U1","event":"end",.*"exit":0\}' "$later_record" || refuse "rollout $later's U1 has not passed, so nothing proved the host ran $commit"
   grep -qE '"step":"(W8|W8R)","event":"end",.*"exit":0\}' "$later_record" || refuse "rollout $later's W8 has not passed and no W8R recorded it; the host has not moved on"
+  w8_end="$(grep -F '"step":"W8","event":"end"' "$record" | tail -1 | sed -nE 's/.*"time":"([^"]+)".*/\1/p')"
+  later_pin="$(sed -nE 's/.*"time":"([^"]+)".*/\1/p' <<<"$line")"
+  [[ "$w8_end" =~ ^[0-9T:Z-]{20}$ && "$later_pin" =~ ^[0-9T:Z-]{20}$ ]] && [[ "$later_pin" > "$w8_end" ]] || refuse "rollout $later was pinned at ${later_pin:-unknown}, not after this W8 ended at ${w8_end:-unknown}; it cannot have moved the host on from this release"
   down="$(sed -nE 's/^([^ ]+) live=([0-9]+)$/\1 \2/p' "$rolldir/w8-outage.txt" 2>/dev/null | awk '$2 != "200" {print $1; exit}')"
   cp "$file" "$rolldir/w8-recovery.txt"
   chmod 600 "$rolldir/w8-recovery.txt"
@@ -913,7 +916,7 @@ u10() {
   pass "$smoke unread feedback rows, all the smoke's; none marked read: the owner marks them by hand (docs/pilot-runbook.md)"
 }
 follow() {
-  local minutes="$1" base now due out epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left code verdict failures first_at last_at works_at newest_at newest_epoch
+  local minutes="$1" base now due out head epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left code verdict failures first_at last_at works_at newest_at newest_epoch
   shift
   roll_args "$@"
   base="$(field U7 begin t)"
@@ -936,7 +939,8 @@ follow() {
   out="$(host_script snapshots)"
   if [ -f "$rolldir/snapshots-$minutes.txt" ]; then cp "$rolldir/snapshots-$minutes.txt" "$rolldir/snapshots-$minutes-$(date -u +%Y%m%dT%H%M%SZ).txt"; fi
   printf '%s\n' "$out" > "$rolldir/snapshots-$minutes.txt"
-  [[ "$out" == *"restarts=0"* ]] || refuse "the exchange restarted after W8"
+  head="$(python3 -I "$here/rollout/snapshots.py" "$rolldir/snapshots-$minutes.txt" header)"
+  [ "$(grep -cxE 'EXCH started=[^ ]+ restarts=0' <<<"$head")" = 1 ] || refuse "the exchange restarted after W8, or the evidence has no single EXCH line before its log lines"
   before_epoch="$(sed -nE 's/^LEASE ([0-9]+)\|.*/\1/p' "$rolldir/before/settings.txt")"
   [[ "$before_epoch" =~ ^[0-9]+$ ]] || refuse "the before-record names no lease epoch"
   code=0
@@ -951,7 +955,7 @@ follow() {
   fi
   [ "$code" = 0 ] || refuse "the exchange logged a failed records snapshot: $(tr '\n' ' ' <<<"$verdict" | cut -c1-400)"
   if [ "$minutes" = 70 ]; then
-    epoch="$(sed -nE 's/^NEWEST_SNAPSHOT seq [0-9]+ time .* epoch ([0-9]+)$/\1/p' <<<"$out")"
+    epoch="$(sed -nE 's/^NEWEST_SNAPSHOT seq [0-9]+ time .* epoch ([0-9]+)$/\1/p' <<<"$head")"
     [[ "$epoch" =~ ^[0-9]+$ ]] && [ "$epoch" -gt "$before_epoch" ] || refuse "the newest snapshot is from epoch ${epoch:-none}, not from the new process (after epoch $before_epoch)"
   fi
   pass "$minutes minutes after the restart: no restart, no failed snapshot"
@@ -963,7 +967,7 @@ u12() {
   local record_file="$config/rollout-$id.txt" branch url wt now lost new f n
   roll_args "$@"
   for f in F1 F2 F3; do
-    done_ok "$f" || breached "$f" || refuse "$f has not passed or recorded a records snapshot breach (exit 46); nothing is closed"
+    passed_last "$f" || breached "$f" || refuse "$f has not passed or recorded a records snapshot breach (exit 46); nothing is closed"
   done
   now="$(host_script sessions)"
   printf '%s\n' "$now" > "$rolldir/sessions-close.txt"
@@ -1040,6 +1044,7 @@ u12() {
 done_ok() { grep -qE "\"step\":\"$1\",\"event\":\"end\",.*\"exit\":0\}" "$record"; }
 last_end() { grep -F "\"step\":\"$1\",\"event\":\"end\"" "$record" | tail -1 | sed -nE 's/.*"exit":([0-9]+)\}$/\1/p'; }
 breached() { has "$1" breach && [ "$(last_end "$1")" = 46 ]; }
+passed_last() { [ "$(last_end "$1")" = 0 ]; }
 w1_with_retry() {
   local out sig rc=0
   out="$(mktemp)"
@@ -1077,7 +1082,7 @@ all() {
         if done_ok W8; then echo "SKIP $s: finished"; continue; fi ;;
       U7) if done_ok W8R && ended_with U7 45; then echo "SKIP U7: compared after W8R; not a pass"; continue; fi
         if done_ok U7; then echo "SKIP $s: finished"; continue; fi ;;
-      F1 | F2 | F3) if done_ok "$s"; then echo "SKIP $s: finished"; continue; fi
+      F1 | F2 | F3) if passed_last "$s"; then echo "SKIP $s: finished"; continue; fi
         if breached "$s"; then echo "SKIP $s: a records snapshot breach is recorded (exit 46); not a pass"; continue; fi ;;
       *) if done_ok "$s"; then echo "SKIP $s: finished"; continue; fi ;;
     esac
