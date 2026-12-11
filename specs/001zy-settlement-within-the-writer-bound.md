@@ -1,6 +1,6 @@
 # Plan 1zy: an outcome settles inside the writer's 2 s bound (#375)
 
-Status: plan, revision 3, 2026-12-11. Nothing here is built. Class A: journal, timers.
+Status: plan, revision 3, 2026-12-11. S0 and S1 are built (section 11); M and S2 are not. Class A: journal, timers.
 Review 1 (`375-plan-codex-terra1-findings.txt`) said REDESIGN; review 2
 (`375-plan-codex-terra2-findings.txt`) said BUILD S0 AND S1 ONLY. Revision 3 builds S0 and S1,
 measures the pilot's shape on a rig, sizes the book from that measurement, and defers S2
@@ -93,9 +93,10 @@ S1 acceptance (tests fail on `main`, where V22 does not exist):
   pinned Tether contract, wrong `prev`, gaps, a launch later; and multi-line arrays with a
   recovery or upgrade at the start, middle and end, with right and wrong parent fields, a reused
   generation, and a bad line before and after the transition. Each array runs through V21 and
-  V22 in rolled-back transactions: same verdict, SQLSTATE and message. Any line one accepts and
-  the other refuses must appear in the test's named list `INTENDED_DIFFERENCES`, which is empty;
-  any other difference fails the build. About 12 s of database time, inside the CI test step.
+  V22 in rolled-back transactions: same verdict, SQLSTATE, message and inserted rows (seq,
+  generation, hash, kind, epoch, line). The test's named list `INTENDED_DIFFERENCES` holds one
+  entry, which the fuzz cannot reach (section 11); any difference in the fuzz fails the build. About 50 s of database time (measured, section 11; the
+  V21 oracle alone takes about 22 s), inside the CI test step.
 - `two_appends_under_one_epoch_commit_one_and_refuse_the_other`;
   `a_takeover_waits_for_an_append_then_fences_it`; `a_bad_line_in_the_middle_writes_nothing`.
 - Wrong builds: a dropped check; a valid line refused; rows out of order; a gap or generation
@@ -193,3 +194,79 @@ Check: `python3 -c 'print(int(250*.2)+1, int(250*.75), int(250*.05), 51//5, 250/
 - S1's gain at the pilot's shape is unknown until the rig: at 35,001 records on server 1's pilot
   shape it gained nothing; at 7,001 the simpler set version gained 1.46x.
 - The rig's filler journal is synthetic; its kind mix is derived from 1zm, not read from the pilot.
+- `fbx_append_v21` is owned by whichever role ran V22, with no grant to PUBLIC. If a later
+  migration replaced `fbx_append` under another owner, the fallback would fail `42501` instead of
+  V21's `FB003`. Every install today runs all migrations as one role.
+
+## 11. S1 as built (2026-12-11)
+
+Server 1, the test image (tmpfs, `fsync=off`), idle (load under 3), the 1zu worst shape (every
+order fills, 3.5N + 1 records), 5 batches per N, each in a fresh writer session; two rounds,
+alternating V21 and V22 (one round at 5,000). µs a record = the median database time of the seal
+and outcome appends (`pg_stat_user_functions`) over the records. V21 ran with V22's file removed.
+
+| N | Records | V21 µs a record | V22 as first built | V22 as built | V21 production commit | V22 production commit |
+| --- | --- | --- | --- | --- | --- | --- |
+| 190 | 666 | 572-574 | not run | 224-226 | 479-480 ms | 164 ms |
+| 500 | 1,751 | 567-571 | 287-296, worst run 2.0 s | 219-221 | 1,010-1,069 ms | 442-448 ms |
+| 1,000 | 3,501 | 558-572 | 652-657 | 219-220 | 1,999-2,063 ms, once fails | 856-908 ms |
+| 2,000 | 7,001 | 544-561 | 234-238 | 219-229 | fails after 2.2 s | 1,754-1,844 ms |
+| 5,000 | 17,501 | not run | not run | 223 | not run | fails after 2.6 s |
+
+V22 as first built was bimodal: PostgreSQL planned its set query per call with the call's array
+folded in (`plan_cache_mode = auto` gives the first five calls of a session custom plans, and
+every outcome runs in such a session). Some of those plans were slower than V21: a N = 500 outcome
+took 1.9 s to commit, against V21's 1.0 s. `fbx_append` now carries `SET plan_cache_mode =
+force_generic_plan`. The setting holds for the whole call, so the V21 fallback runs under it too;
+its statements are single-row and gain nothing from per-call plans. With the setting, cost is
+linear from 666 to 17,501 records. On this host, N = 1,000 is the largest size measured to commit
+within half the bound; the book bound still comes from the rig (section 5).
+Commands: `check/outcome_commit.sh 190 500 1000 2000` and `check/outcome_commit.sh 5000`; for
+V21, the same after `mv crates/fbx-io/migrations/V22__set_append.sql` out of the tree.
+Guards: `the_installed_append_is_planned_once_not_per_call` and
+`a_small_and_a_large_append_in_one_session_run_one_plan_that_holds_neither_calls_lines`
+(auto_explain shows a 2-line and a 498-line call running one plan, holding neither call's lines).
+
+Side costs (per-call times inside the differential fuzz, 20,000 arrays):
+- Valid arrays of 1 to 5 lines: V22 1.33 ms a call, V21 1.71 ms (before the setting: V22 2.28 ms).
+- Arrays V21 refuses: V22 1.36 ms a call, V21 0.81 ms, because V22 tries its set query, then runs
+  V21's loop. The writer sends no such array.
+- One valid 1 MiB line: V22 129-133 ms, V21 44-46 ms (the set query parses and compares the line
+  several times).
+- The fuzz: 49.2-50.0 s of database time, 57.6-58.5 s for the test (before the setting: 72 s
+  and 80 s). The fixed seed makes V21 accept 6,171 of the 20,000 arrays, 4,263 of them with more
+  than one line; the test asserts both counts.
+  `cargo test -p fbx-io --locked --test db -- v22_and_v21_agree_on_generated_lines --nocapture`.
+
+The one intended difference (`INTENDED_DIFFERENCES`). V22 checks the whole array before its
+fallback, so for an array V21 refuses, V22 spends the set query's time first: 134-139 µs a line
+when the first line's error is in the chain checks. A line that is not JSON stops the set query
+at once (V22 took 236 ms against V21's 206 ms for a 60,000-line array). Measured on server 1
+under the 2 s bound, with a first line whose seq is wrong:
+
+| Lines | V21 | V22 |
+| --- | --- | --- |
+| 1,000 | `FB003`, 13 ms | `FB003`, 154 ms |
+| 10,000 | `FB003`, 49 ms | `FB003`, 1,393 ms |
+| 15,000 | `FB003`, 60 ms | `FB003`, 2,008 ms |
+| 20,000 to 60,000 | `FB003`, 74-206 ms | `25P04` at the bound |
+
+So past about 15,000 lines V22 answers `25P04` where V21 answers `FB003`. This is accepted
+because:
+- only the writer role (and the owner) may call `fbx_append`;
+- the writer builds every line itself from its own chain;
+- both answers stop the writer (`Writer::handle` and `outcome` keep their stop latch on a failed
+  commit: `self.commit(tx).await?` comes before `self.stop.unlatch`);
+- a valid array of that size also outlasts the bound (V22 commits about 9,000 records in 2 s).
+The pilot's largest outcome at `FBX_BOOK_OPEN_MAX=190` is 5N + 2 = 952 records; the largest
+`BOOK_OPEN_MAX` allows (10,000) is 50,002, which outlasts the bound under V21 and V22 alike.
+Test: `an_array_v21_refuses_at_its_first_line_and_too_large_to_check_in_the_bound_times_out` pins
+`25P04` against `FB003` at 60,000 lines and V21's exact answer from V22 at 1,000.
+
+The generation lookup on a large journal. A recovery or upgrade checks that no generation start
+in the journal used its generation. The generic plan, on a synthetic 3.9 million-row journal
+(1,837 MB, analyzed, tmpfs, server 1), is `Index Scan using journal_kind_seq`,
+`kind = ANY ('{launch,region_loss_recovery,format_upgrade}')`, filter `generation = fields.g`:
+0.025 ms, reading only the generation starts (one row here). Its cost follows the number of
+generations, not the journal's size, and V21 runs the same query. A two-line append starting
+with a recovery took 9.5 ms on its first call and 1.9 ms after. No index change is needed.

@@ -754,7 +754,7 @@ impl Writer {
                 .step_until(&mut self.db, &self.store, &mut stops, &mut acked)
                 .await;
             let result = match result {
-                Err(e) if e.is_fenced() => {
+                Err(e) if e.is_fenced() || e.is_transaction_timeout() => {
                     let _ = self.stop.latch();
                     Err(e)
                 }
@@ -786,9 +786,9 @@ impl Writer {
     ///
     /// Fails with [`WriterError::is_integrity_breach`] on a page with a breach, recorded or not
     /// (the error then says it could not be recorded, and why), and with
-    /// [`WriterError::is_fenced`] on a lost lease; each of them stops the writer. A database
-    /// error recording a clean page fails the call but leaves the writer trading, so the walk
-    /// tries the page again.
+    /// [`WriterError::is_fenced`] on a lost lease or [`WriterError::is_transaction_timeout`] on
+    /// a timed-out transaction. These errors stop the writer. Other database errors recording
+    /// a clean page leave the writer trading, so the walk tries the page again.
     pub async fn note_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
         self.running()?;
         let latch = self.stop.latch();
@@ -796,7 +796,7 @@ impl Writer {
         match (&page.breach, noted) {
             (Some(breach), Ok(())) => Err(breach.to_error().into()),
             (Some(breach), Err(e)) => Err(breach.to_error().not_recorded(e).into()),
-            (None, Err(e)) if e.is_fenced() => Err(e),
+            (None, Err(e)) if e.is_fenced() || e.is_transaction_timeout() => Err(e),
             (None, noted) => {
                 self.stop.unlatch(latch);
                 noted
