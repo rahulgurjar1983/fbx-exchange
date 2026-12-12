@@ -3295,17 +3295,16 @@ def roll_compressed_snapshots_are_a_rollout_input(rig):
     on = (("after", "settings", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_COMPRESSED_SNAPSHOTS,FBX_OPEN_REGISTRATION"),
           ("after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_COMPRESSED_SNAPSHOTS,FBX_OPEN_REGISTRATION,FBX_LISTEN"),
           ("after", "settings", "SET FBX_COMPRESSED_SNAPSHOTS 0", "SET FBX_COMPRESSED_SNAPSHOTS 2"),
-          ("before", "facts", "FACT compressed_snapshots unset", "FACT compressed_snapshots true"),
           ("after", "facts", "FACT compressed_snapshots unset", "FACT compressed_snapshots true"))
     named = {"compressed_snapshots": True, "expected_new_settings": ["FBX_OPEN_REGISTRATION", "FBX_COMPRESSED_SNAPSHOTS"]}
-    plays, rc, out = u7_of(limit_rig(rig.tmp, "compressed-named", **named), on)
+    plays, rc, out = u7_of(readers_rig(rig.tmp, "compressed-named", **named), on)
     if not plays or "compressed_snapshots=true" not in plays[0].split() or rc != 34 or "FBX_COMPRESSED_SNAPSHOTS" not in out:
         problems.append(f"compressed_snapshots true should go to the play, and a host whose exchange does not run it should stop U7 with 34 naming it: {rc} {plays} {out[-200:]}")
     kept = on + (("after", "settings", "VALUE FBX_COMPRESSED_SNAPSHOTS - -", "VALUE FBX_COMPRESSED_SNAPSHOTS true true"),)
-    plays, rc, out = u7_of(limit_rig(rig.tmp, "compressed-kept", **named), kept)
+    plays, rc, out = u7_of(readers_rig(rig.tmp, "compressed-kept", **named), kept)
     if rc != 0:
         problems.append(f"a host that runs compressed_snapshots true as the input says should pass U7: {rc} {out[-200:]}")
-    plays, rc, out = u7_of(limit_rig(rig.tmp, "compressed-unexpected", compressed_snapshots=True), kept)
+    plays, rc, out = u7_of(readers_rig(rig.tmp, "compressed-unexpected", compressed_snapshots=True), kept)
     if rc != 31 or "FBX_COMPRESSED_SNAPSHOTS" not in out:
         problems.append(f"compressed_snapshots true without FBX_COMPRESSED_SNAPSHOTS in expected_new_settings should stop U7 with 31 naming it: {rc} {out[-200:]}")
     for v in ("true", 1, 0, None, "false", ["true"]):
@@ -3317,40 +3316,55 @@ def roll_compressed_snapshots_are_a_rollout_input(rig):
     check("R.34", "compressed_snapshots_is_a_reviewed_input_the_play_and_u7_follow", problems)
 
 
-def settings_only_rig(tmp, name, released=True, **keys):
+READERS = "pub const SNAPSHOT_COMPRESSED_BYTES_MAX: usize = 1;\n"
+NO_READERS = "pub const SNAPSHOT_BYTES_MAX: usize = 1;\n"
+
+
+def readers_rig(tmp, name, from_readers=True, commit_readers=True, **keys):
     r = limit_rig(tmp, name, **keys)
+    old = r.commit
+    lib = r.root / "crates" / "fbx-budget" / "src" / "lib.rs"
+    lib.parent.mkdir(parents=True, exist_ok=True)
+    lib.write_text(READERS if from_readers else NO_READERS)
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the release running before the rollout")
+    running = r.git("rev-parse", "HEAD").strip()
+    lib.write_text(READERS if commit_readers else NO_READERS)
+    (r.repo / "pilot-release").write_text(running + "\n")
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the release the rollout rolls")
+    r.git("push", "-q", "origin", "main")
+    r.commit = r.git("rev-parse", "HEAD").strip()
     spec = json.loads(r.input.read_text())
-    spec["from"] = r.commit
+    spec["from"] = running
     r.input.write_text(json.dumps(spec))
-    for repo in REPO_VARS:
-        r.host("before", "facts", lambda t, repo=repo: t.replace(digest(repo, FROM_SHA), digest(repo, r.commit)))
-    if released:
-        (r.repo / "pilot-release").write_text(r.commit + "\n")
-        r.git("commit", "-qam", "the release pointer names the running release")
-        r.git("push", "-q", "origin", "main")
-        r.git("checkout", "-q", r.commit)
+    (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+    for f in (r.fake / "host").rglob("*.txt"):
+        t = f.read_text()
+        for repo in REPO_VARS:
+            t = t.replace(digest(repo, old), digest(repo, r.commit)).replace(digest(repo, FROM_SHA), digest(repo, running))
+        f.write_text(t)
     return r
 
 
-def roll_compressed_snapshots_turn_on_only_in_a_settings_only_rollout(rig):
+def roll_compressed_snapshots_need_readers_in_the_running_release(rig):
     problems = []
     touched = ("pilot-play.sh", "push-images.sh")
-    r = limit_rig(rig.tmp, "on-with-a-new-image", compressed_snapshots=True)
+    r = readers_rig(rig.tmp, "on-without-running-readers", from_readers=False, compressed_snapshots=True)
     rc, out, err = r.go()
-    if rc == 0 or "turns compressed snapshots on while it changes the release" not in out + err or r.began("r", "U2") \
-            or any(t in r.log() for t in touched):
-        problems.append(f"an input that changes the image and turns compressed snapshots on should stop at U1 before anything is touched: {rc} {(out + err)[-300:]}")
-    r = limit_rig(rig.tmp, "kept-on-with-a-new-image", compressed_snapshots=True)
+    if rc == 0 or "does not hold the .z readers" not in out + err or r.began("r", "U2") or any(t in r.log() for t in touched):
+        problems.append(f"compression on while the running release has no readers should stop at U1 before anything is touched: {rc} {(out + err)[-300:]}")
+    r = readers_rig(rig.tmp, "on-to-a-release-without-readers", commit_readers=False, compressed_snapshots=True)
+    rc, out, err = r.go()
+    if rc == 0 or "does not hold the .z readers" not in out + err or r.began("r", "U2") or any(t in r.log() for t in touched):
+        problems.append(f"compression on with a rolled release that has no readers should stop at U1: {rc} {(out + err)[-300:]}")
+    r = readers_rig(rig.tmp, "compressing-host-to-no-readers", from_readers=True, commit_readers=False)
     r.host("before", "facts", lambda t: swap(t, "FACT compressed_snapshots unset", "FACT compressed_snapshots true"))
-    rc, out, err = r.go(step="U1")
-    if rc != 0:
-        problems.append(f"an input that keeps compressed snapshots on may change the image: {rc} {(out + err)[-300:]}")
-    r = settings_only_rig(rig.tmp, "settings-only-on", compressed_snapshots=True)
-    rc, out, err = r.go(step="U1")
-    if rc != 0:
-        problems.append(f"a settings-only rollout of the running release may turn compressed snapshots on: {rc} {(out + err)[-300:]}")
-    r = settings_only_rig(rig.tmp, "settings-only-to-u7", compressed_snapshots=True,
-                          expected_new_settings=["FBX_OPEN_REGISTRATION", "FBX_COMPRESSED_SNAPSHOTS"])
+    rc, out, err = r.go()
+    if rc == 0 or "the host writes compressed snapshots" not in out + err or r.began("r", "U2") or any(t in r.log() for t in touched):
+        problems.append(f"a release change to a commit without readers on a compressing host should stop at U1: {rc} {(out + err)[-300:]}")
+    r = readers_rig(rig.tmp, "readers-then-on", compressed_snapshots=True,
+                    expected_new_settings=["FBX_OPEN_REGISTRATION", "FBX_COMPRESSED_SNAPSHOTS"])
     on = (("after", "settings", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_COMPRESSED_SNAPSHOTS,FBX_OPEN_REGISTRATION"),
           ("after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_COMPRESSED_SNAPSHOTS,FBX_OPEN_REGISTRATION,FBX_LISTEN"),
           ("after", "settings", "SET FBX_COMPRESSED_SNAPSHOTS 0", "SET FBX_COMPRESSED_SNAPSHOTS 2"),
@@ -3358,17 +3372,19 @@ def roll_compressed_snapshots_turn_on_only_in_a_settings_only_rollout(rig):
           ("after", "facts", "FACT compressed_snapshots unset", "FACT compressed_snapshots true"))
     plays, rc, out = u7_of(r, on)
     if rc != 0 or not plays or plays[0].split()[1] != r.commit or "compressed_snapshots=true" not in plays[0].split():
-        problems.append(f"a settings-only rollout should play the running release with compressed_snapshots=true and pass U7: {rc} {plays} {out[-300:]}")
-    r = settings_only_rig(rig.tmp, "settings-only-unreleased", released=False, compressed_snapshots=True)
-    rc, out, err = r.go(step="U1")
-    if rc == 0 or "settings-only" not in out + err or "pilot-release" not in out + err:
-        problems.append(f"a settings-only rollout needs origin/main's pilot-release to name the running release: {rc} {(out + err)[-300:]}")
-    r = limit_rig(rig.tmp, "on-fact-unread", compressed_snapshots=True)
+        problems.append(f"a rollout from a release with the readers may turn compression on and pass U7: {rc} {plays} {out[-300:]}")
+    r = readers_rig(rig.tmp, "stale-at-w8", from_readers=True, commit_readers=False)
+    bad = run_to_w8(r)
+    r.host("before", "facts", lambda t: swap(t, "FACT compressed_snapshots unset", "FACT compressed_snapshots true"))
+    rc, out, err = r.go(step="W8")
+    if bad or rc == 0 or "the host writes compressed snapshots" not in out + err or "pilot-play.sh" in r.log():
+        problems.append(f"W8 should read the host again and refuse a release without readers once the host compresses: {bad} {rc} {(out + err)[-300:]}")
+    r = readers_rig(rig.tmp, "on-fact-unread", compressed_snapshots=True)
     r.host("before", "facts", lambda t: swap(t, "FACT compressed_snapshots unset\n", ""))
     rc, out, err = r.go()
     if rc == 0 or r.began("r", "U2") or any(t in r.log() for t in touched):
         problems.append(f"a host that does not say whether it compresses should stop at U1: {rc} {(out + err)[-300:]}")
-    check("R.35", "compressed_snapshots_turn_on_only_in_a_settings_only_rollout_of_the_running_release", problems)
+    check("R.35", "compressed_snapshots_need_the_readers_in_the_running_release_checked_at_u1_and_again_at_w8", problems)
 
 
 def roll_open_sign_up_is_refused_before_anything_changes(rig):
@@ -3600,7 +3616,7 @@ def main():
                 roll_superseded_closes_a_recovered_w8, roll_p13_input,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
                 roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
-                roll_compressed_snapshots_turn_on_only_in_a_settings_only_rollout,
+                roll_compressed_snapshots_need_readers_in_the_running_release,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
     for test in serial:
         run_one(test)
