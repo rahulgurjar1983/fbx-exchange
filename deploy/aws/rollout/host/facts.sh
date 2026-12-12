@@ -63,7 +63,7 @@ inlog="$(docker logs fbx-install-1 2>&1)"
 echo "FACT exchange_listening $(sed -nE 's/^listening (.*)$/\1/p' <<<"$exlog" | paste -sd, -)"
 echo "FACT migrations_applied $(grep -c 'migrations applied' <<<"$inlog" || true)"
 echo "FACT sqlstate_25p04 $(printf '%s\n%s\n' "$exlog" "$inlog" | grep -c '25P04' || true)"
-sed -nE 's/^(FBX_(EXCHANGE|MINIO|CHRONY|FRONT|POSTGRES)_IMAGE=.*)$/FACT image \1/p' /opt/fbx/host.env
+sed -nE 's/^(FBX_[A-Z0-9_]*_IMAGE=.*)$/FACT image \1/p' /opt/fbx/host.env
 for c in fbx-exchange-1 fbx-front-1 fbx-net-1; do
   ref="$(docker inspect -f '{{.Config.Image}}' "$c")"
   have="$(docker inspect -f '{{.Image}}' "$c")"
