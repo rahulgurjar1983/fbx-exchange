@@ -311,7 +311,7 @@ def origin_case(env, state, first):
             problems.append("the sign-up flow start named no flow id, so the CSRF refusal was not proven")
         else:
             post_status, _, post_body = http_post(f"{flow.removesuffix('/browser')}?flow={flow_id}",
-                                                  '{"method":"password","traits":{"email":"nobody@example.test","password":"x"}}')
+                                                  '{"method":"password","traits":{"email":"nobody@example.test"},"password":"a-long-enough-password-9431"}')
             if post_status != "403" or "security_csrf_violation" not in post_body:
                 problems.append(f"a POST without the CSRF token answered {post_status} with {post_body[:300]!r}, not 403 "
                                 f"security_csrf_violation")
