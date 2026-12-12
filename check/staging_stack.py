@@ -185,10 +185,12 @@ def container_id(service):
     return docker("inspect", "-f", "{{.Id}}", f"{PROJECT}-{service}-1").strip()
 
 
-def http_headers(url, auth=None, tries=120):
+def http_headers(url, auth=None, tries=120, accept=None):
     for _ in range(tries):
         argv = ["curl", "-sS", "--max-time", "10", "-D", "-", "-o", "/dev/null",
                 "-H", "Host: staging.example.test", "-H", "X-Forwarded-Proto: https"]
+        if accept is not None:
+            argv += ["-H", f"Accept: {accept}"]
         if auth is not None:
             argv += ["-u", auth]
         r = subprocess.run([*argv, url], capture_output=True, text=True, timeout=30, check=False)
@@ -231,7 +233,7 @@ def origin_case(env, state, first):
                 problems.append(f"the origin change did not restart {name}")
         exchange_port = port("exchange", "8081")
         flow = f"http://127.0.0.1:{exchange_port}/auth/self-service/registration/browser"
-        status, lines = http_headers(flow)
+        status, lines = http_headers(flow, accept="text/html")
         location = next((line.split(":", 1)[1].strip() for line in lines if line.lower().startswith("location:")), "")
         if status != "303" or not location.startswith(f"{origin}/"):
             logs = subprocess.run(["docker", "logs", "--tail", "20", f"{PROJECT}-kratos-1"], capture_output=True, text=True,
