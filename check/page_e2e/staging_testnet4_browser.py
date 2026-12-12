@@ -23,6 +23,7 @@ CHAIN_WAIT_S = int(os.environ["FBX_STAGING_CHAIN_WAIT_S"])
 DEADLINE = int(os.environ["FBX_STAGING_DEADLINE"])
 SESSION = ASK / "session.json"
 RESUME = json.loads(os.environ.get("FBX_STAGING_RESUME") or "{}")
+RUN = os.environ.get("FBX_STAGING_RUN", "")
 PLAN = w.resume_plan(RESUME)
 ADDRESS = re.compile(r"tb1[02-9ac-hj-np-z]{20,90}")
 QR_LABEL = "QR code of your deposit address"
@@ -158,6 +159,7 @@ def withdrawal_journey(page, creds):
         if last4.count():
             last4.fill(to[-4:])
         shot(page, "withdraw-confirm")
+        ask("intent", handle="withdrawal", to=to, sats=w.sats(WITHDRAW_BTC), run=RUN)
         fb.send(page).click()
         requested = fb.withdraw(page).get_by_text(fb.REQUESTED)
         expect(requested).to_be_visible(timeout=120_000)

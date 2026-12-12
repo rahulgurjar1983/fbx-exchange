@@ -33,6 +33,64 @@ def step_done(prior, name):
     return any(not s["problems"] for s in prior.get("steps") or [] if s["name"] == name)
 
 
+def deposit_intent(address, sats, run, at):
+    return {"address": address, "sats": int(sats), "run": run, "sent_at": int(at)}
+
+
+def withdrawal_intent(to, sats, run, at):
+    return {"to": to, "sats": int(sats), "run": run, "requested_at": int(at)}
+
+
+def resolve_deposit(intent, txs):
+    found = [t for t in txs if t.get("address") == intent.get("address") and int(t.get("sats", -1)) == int(intent.get("sats", -2))]
+    if len(found) == 1:
+        return found[0].get("txid"), None
+    if not found:
+        return None, (f"the deposit intent of {intent.get('sats')} sats to {intent.get('address')} is unresolved: no transaction to that "
+                      f"address for that amount left the funder, so it is not sent again")
+    return None, (f"the deposit intent of {intent.get('sats')} sats to {intent.get('address')} is ambiguous: {len(found)} transactions "
+                  f"to that address for that amount left the funder, so it is not sent again")
+
+
+def resolve_withdrawal(intent, lines):
+    found = [l for l in lines if l.get("kind") == "withdrawal_requested"
+             and (l.get("body") or {}).get("to") == intent.get("to")
+             and int((l.get("body") or {}).get("amount", -1)) == int(intent.get("sats", -2))]
+    if len(found) == 1:
+        return int(found[0]["seq"]), None
+    if not found:
+        return None, (f"the withdrawal intent of {intent.get('sats')} sats to {intent.get('to')} is unresolved: the journal holds no "
+                      f"withdrawal request to that address for that amount, so it is not requested again")
+    return None, (f"the withdrawal intent of {intent.get('sats')} sats to {intent.get('to')} is ambiguous: {len(found)} requests are "
+                  f"journaled, so it is not requested again")
+
+
+def reconcile(intent, run, deposit_txs, journal_lines):
+    adopted, problems = {}, []
+    deposit = (intent or {}).get("deposit") or {}
+    if deposit and not deposit.get("txid"):
+        if deposit.get("run") not in (None, run):
+            problems.append(f"the deposit intent belongs to the run {deposit.get('run')}, not this stack's {run}, so nothing is sent")
+        else:
+            txid, message = resolve_deposit(deposit, deposit_txs)
+            if txid:
+                adopted["deposit"] = {**deposit, "txid": txid}
+            else:
+                problems.append(message)
+    withdrawal = (intent or {}).get("withdrawal") or {}
+    if withdrawal and not withdrawal.get("id"):
+        if withdrawal.get("run") not in (None, run):
+            problems.append(f"the withdrawal intent belongs to the run {withdrawal.get('run')}, not this stack's {run}, so it is not "
+                            f"requested again")
+        else:
+            wid, message = resolve_withdrawal(withdrawal, journal_lines)
+            if wid is not None:
+                adopted["withdrawal"] = {**withdrawal, "id": wid}
+            else:
+                problems.append(message)
+    return adopted, problems
+
+
 def deposit_seen(text):
     if m := CREDITED.search(text):
         return ("credited", int(m.group(1)))

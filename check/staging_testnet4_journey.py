@@ -67,6 +67,38 @@ def funder_sats():
     return words.trusted_sats(cli(f"-rpcwallet={FUNDER}", "getbalances"))
 
 
+INTENT = "journey-intent.json"
+
+
+def write_durable(path, data):
+    part = path.with_name(path.name + ".part")
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(data, indent=1, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(part, path)
+    held = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(held)
+    finally:
+        os.close(held)
+
+
+def read_intent(state, document):
+    path = state / INTENT
+    if path.is_file():
+        return json.loads(path.read_text())
+    return document.get("intent") or {}
+
+
+def funder_sends():
+    raw = cli(f"-rpcwallet={FUNDER}", "listtransactions", "*", "1000")
+    return [{"address": t.get("address"), "sats": int(Decimal(str(t.get("amount", 0))) * 100_000_000),
+             "txid": t.get("txid"), "time": int(t.get("time", 0))}
+            for t in json.loads(raw, parse_float=Decimal) if t.get("category") == "send"]
+
+
 def deadline():
     labels = json.loads(run(["docker", "volume", "inspect", "-f", "{{json .Labels}}", f"{PROJECT}-marker"]))
     return int(labels["fbx.staging.launched"]) + sp.s.limit_hours() * 3600
@@ -93,13 +125,26 @@ def compose(env, *args, popen=False, timeout=1800):
     return run([*argv, *args], timeout=timeout, env=env)
 
 
-def serve(ask, n):
+def serve(ask, n, state, document, run):
     request = json.loads((ask / f"ask-{n}.json").read_text())
     try:
         if request["do"] == "send":
+            intent = read_intent(state, document)
+            intent["deposit"] = words.deposit_intent(request["to"], request["sats"], run, int(time.time()))
+            write_durable(state / INTENT, intent)
             amount = str(Decimal(int(request["sats"])) / 100_000_000)
             txid = cli(f"-rpcwallet={FUNDER}", "-named", "sendtoaddress", f"address={request['to']}", f"amount={amount}", f"fee_rate={FUNDER_FEE_RATE}")
+            intent["deposit"]["txid"] = txid
+            write_durable(state / INTENT, intent)
             answer = {"txid": txid}
+        elif request["do"] == "intent":
+            intent = read_intent(state, document)
+            if request.get("handle") == "withdrawal":
+                intent["withdrawal"] = words.withdrawal_intent(request["to"], request["sats"], run, int(time.time()))
+                write_durable(state / INTENT, intent)
+                answer = {"ok": True}
+            else:
+                answer = {"error": f"no such intent {request.get('handle')!r}"}
         elif request["do"] == "address":
             answer = {"address": cli(f"-rpcwallet={FUNDER}", "getnewaddress", "withdrawal", "bech32")}
         else:
@@ -124,17 +169,34 @@ def house_step(state):
 def journey(state, ask, evidence, final):
     house_ready = house_step(state)
     before = house_balance() if house_ready else None
-    resume = json.loads((evidence / "evidence.json").read_text()) if (evidence / "evidence.json").is_file() else {}
+    run = (state / "launch").read_text().strip()
+    path = evidence / "evidence.json"
+    document = json.loads(path.read_text()) if path.is_file() else {}
+    intent = read_intent(state, document)
+    deposit = intent.get("deposit") or {}
+    withdrawal = intent.get("withdrawal") or {}
+    adopted, trouble = words.reconcile(intent, run,
+                                       funder_sends() if deposit and not deposit.get("txid") else [],
+                                       journal() if withdrawal and not withdrawal.get("id") else [])
+    if trouble:
+        sys.exit(f"FAIL: {'; '.join(trouble)}; the intent is in {state / INTENT} and {path}; nothing was sent")
+    if adopted:
+        intent.update(adopted)
+        write_durable(state / INTENT, intent)
+    for kind in ("deposit", "withdrawal"):
+        if intent.get(kind):
+            document[kind] = {**intent[kind], **(document.get(kind) or {})}
     session = state / "journey-session.json"
     env = stack_env(state, ask, final, house_ready)
-    env["FBX_STAGING_RESUME"] = json.dumps(resume)
+    env["FBX_STAGING_RESUME"] = json.dumps(document)
+    env["FBX_STAGING_RUN"] = run
     if session.is_file():
         (ask / "session.json").write_bytes(session.read_bytes())
         os.chmod(ask / "session.json", 0o600)
     compose(env, "up", "-d", "--no-deps", "--quiet-pull", "page-origin")
     compose(env, "build", "page-test")
     passed = [a for k in ("FBX_STAGING_HOUSE_READY", "FBX_STAGING_DEPOSIT_SATS", "FBX_STAGING_WITHDRAW_BTC", "FBX_STAGING_CHAIN_WAIT_S", "FBX_STAGING_DEADLINE",
-                           "FBX_STAGING_RESUME") for a in ("-e", k)]
+                           "FBX_STAGING_RESUME", "FBX_STAGING_RUN") for a in ("-e", k)]
     browser = compose(env, "run", "--rm", "--no-deps", "-T", *passed, "--entrypoint", "python3", "page-test", "-I", "-u",
                       "/test/staging_testnet4_browser.py", popen=True)
     served, started = 0, time.monotonic()
@@ -144,7 +206,7 @@ def journey(state, ask, evidence, final):
             browser.wait()
             break
         while (ask / f"ask-{served}.json").is_file():
-            serve(ask, served)
+            serve(ask, served, state, document, run)
             served += 1
         time.sleep(1)
     log = browser.stdout.read()
@@ -166,7 +228,9 @@ def journey(state, ask, evidence, final):
     check(str(len(names) + 2), "the_browser_runs_every_step_to_the_end", [] if wait else sp.browser_exit(browser.returncode))
     if wait:
         outcome["results"] = [{"number": n, "name": name, "problems": p} for n, name, p in results]
-        (evidence / "evidence.json").write_text(json.dumps(outcome, indent=1, sort_keys=True) + "\n")
+        document.update(outcome)
+        document["intent"] = read_intent(state, document)
+        write_durable(path, document)
         compose(env, "rm", "-sf", "page-origin")
         print(wait["message"], flush=True)
         print(f"resume: run this journey again with the same evidence folder {evidence}; it holds the deposit and withdrawal already sent, "
@@ -181,8 +245,7 @@ def journey(state, ask, evidence, final):
     else:
         fee = int(completed[0]["body"]["network_fee"])
         after = house_balance()
-        launch = (state / "launch").read_text().strip()
-        chain_fee = Decimal(words.fee_sats(cli(f"-rpcwallet=fbx-staging-{launch[:16]}", "gettransaction", withdrawal["txid"]))) / 100_000_000
+        chain_fee = Decimal(words.fee_sats(cli(f"-rpcwallet=fbx-staging-{run[:16]}", "gettransaction", withdrawal["txid"]))) / 100_000_000
         outcome["house"] = {"before": before, "after": after, "network_fee": fee, "chain_fee_btc": str(chain_fee)}
         if not 0 < fee <= FEE_CAP:
             problems.append(f"the network fee {fee} is outside 1 to the fee cap {FEE_CAP}")
@@ -192,7 +255,9 @@ def journey(state, ask, evidence, final):
             problems.append(f"the transaction paid {chain_fee} BTC in fees on chain, not the journaled {fee} sats")
     check(str(len(names) + 3), "the_house_pays_the_withdrawals_network_fee_exactly", problems)
     outcome["results"] = [{"number": n, "name": name, "problems": p} for n, name, p in results]
-    (evidence / "evidence.json").write_text(json.dumps(outcome, indent=1, sort_keys=True) + "\n")
+    document.update(outcome)
+    document["intent"] = read_intent(state, document)
+    write_durable(path, document)
     compose(env, "rm", "-sf", "page-origin")
     return len(names) + 3
 
