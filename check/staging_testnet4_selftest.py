@@ -93,6 +93,21 @@ def main():
     adopted, trouble = w.reconcile({"deposit": deposit}, "another-launch", sent, [])
     if not trouble or adopted:
         problems.append(f"an intent of another run was reconciled into this stack: {adopted} {trouble}")
+    bound = {"launch": "launch-1", "account": "a001", "deposit_address": TB1}
+    if w.binding_problems(bound, "launch-1", "a001", TB1) != []:
+        problems.append(f"a resume bound to this launch, account and deposit address was refused: "
+                        f"{w.binding_problems(bound, 'launch-1', 'a001', TB1)}")
+    if w.binding_problems(None, "launch-1", "a001", TB1) != []:
+        problems.append("a new evidence folder with no binding was refused")
+    for other, field in (("another-launch", "launch"), ("a002", "account"), ("tb1qother", "deposit_address")):
+        changed = {**bound, field: other}
+        if not w.binding_problems(changed, "launch-1", "a001", TB1):
+            problems.append(f"a resume bound to another {field} was accepted: {changed}")
+    if w.house_before({"house": {"before": 80000}}, 79000) != 80000:
+        problems.append(f"the house balance of 80000 sats captured before the withdrawal was not used on resume: "
+                        f"{w.house_before({'house': {'before': 80000}}, 79000)}")
+    if w.house_before({}, 79000) != 79000:
+        problems.append(f"a first run did not capture the house balance now: {w.house_before({}, 79000)}")
     journal = [{"kind": "withdrawal_completed", "body": {"id": 5, "txid": "aa" * 32, "network_fee": "552"}},
                {"kind": "withdrawal_completed", "body": {"id": 129266, "txid": TXID, "network_fee": "552"}},
                {"kind": "withdrawal_requested", "body": {"id": 129266}}]
