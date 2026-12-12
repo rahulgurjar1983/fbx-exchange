@@ -90,6 +90,12 @@
     fail_msg: "the age recipients file {{ recipients_file }} is missing; the sealed secrets copy is encrypted to the age public keys it holds, one age1 line each (deploy/recovery/seal-secrets.sh)"
     quiet: true
 
+- name: The age recipients file is not group or world writable
+  ansible.builtin.assert:
+    that: not (recipients_source.stat.wgrp or recipients_source.stat.woth)
+    fail_msg: "the age recipients file {{ recipients_file }} is group or world writable; chmod 0644 or stricter"
+    quiet: true
+
 - name: The age recipients
   ansible.builtin.slurp:
     src: "{{ recipients_file }}"
@@ -98,10 +104,12 @@
   register: recipients_text
   when: recipients_source.stat.exists and recipients_source.stat.isreg
 
-- name: The age recipients file holds at least one age1 line
+- name: The age recipients file holds only full age1 recipients and at least one
   ansible.builtin.assert:
-    that: (recipients_text.content | b64decode).splitlines() | select('match', '^age1') | list | length > 0
-    fail_msg: "the age recipients file {{ recipients_file }} holds no age1 line; the sealed secrets copy would be encrypted to nobody, so add the owner's age public key, one age1 line each"
+    that:
+      - (recipients_text.content | b64decode).splitlines() | reject('match', '^\s*(#.*)?$') | select('match', '^age1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}$') | list | length > 0
+      - (recipients_text.content | b64decode).splitlines() | reject('match', '^\s*(#.*)?$') | reject('match', '^age1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}$') | list | length == 0
+    fail_msg: "the age recipients file {{ recipients_file }} must hold at least one full age1 recipient (age1 and 58 lower-case bech32 characters) and no other non-comment line; the sealed secrets copy is encrypted to every age1 line"
     quiet: true
   when: recipients_text.content is defined
 
