@@ -54,7 +54,7 @@ STAGES = ("s1a", "s1b", "s1b_again", "rollback")
 BUCKET_SNAPSHOTS = "/data/fbx-journal/snapshots"
 SNAPSHOT_LEAD_S = 360
 ROLLBACK_LEAD_S = 120
-STATS_FLUSH_S = 15
+QUIET_S = 60
 
 
 class Refusal(Exception):
@@ -642,6 +642,26 @@ class Rehearsal:
     def users_state(self):
         return {name: (u["orders_status"], u["orders"], u["balance_status"], u["balance"]) for name, u in self.measure()["users"].items()}
 
+    def quiet_rows_read(self, label):
+        r = self.compose("stop", "exchange", "front", timeout=900)
+        if r.returncode != 0:
+            die(f"{label}: stopping the exchange exited {r.returncode}: {r.stderr[-500:]}")
+        deadline = time.monotonic() + QUIET_S
+        sessions = "SELECT count(*) FROM pg_stat_activity WHERE datname = 'journal' AND backend_type = 'client backend' AND pid <> pg_backend_pid()"
+        while int(self.psql("journal", sessions)) > 0:
+            if time.monotonic() > deadline:
+                die(f"{label}: a journal session was still open {QUIET_S} s after the exchange stopped")
+            self.sleep(0.5)
+        last = None
+        while True:
+            now = self.journal_rows_read()
+            if now == last:
+                return now
+            if time.monotonic() > deadline:
+                die(f"{label}: the journal's read counters still moved {QUIET_S} s after the exchange stopped")
+            last = now
+            self.sleep(1)
+
     def journal_rows_read(self):
         return int(self.psql("journal", "SELECT coalesce(sum(seq_tup_read + coalesce(idx_tup_fetch, 0)), 0) FROM pg_stat_user_tables WHERE relname = 'journal'"))
 
@@ -660,12 +680,7 @@ class Rehearsal:
         else:
             self.env.pop("FBX_COMPRESSED_SNAPSHOTS", None)
         self.stack.env = self.env
-        read_before = None
-        if count_reads:
-            r = self.compose("stop", "exchange", "front", timeout=900)
-            if r.returncode != 0:
-                die(f"{label}: stopping the exchange exited {r.returncode}: {r.stderr[-500:]}")
-            read_before = self.journal_rows_read()
+        read_before = self.quiet_rows_read(label) if count_reads else None
         r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", "front", timeout=900)
         if r.returncode != 0:
             die(f"{label}: recreating the exchange exited {r.returncode}: {r.stderr[-500:]}")
@@ -679,9 +694,13 @@ class Rehearsal:
             time.sleep(0.5)
         stage = {"line": self.start_said(), "served_s": served}
         if count_reads:
-            self.sleep(STATS_FLUSH_S)
-            stage["rows_read"] = self.journal_rows_read() - read_before
-            say(f"{label}: its start and first {STATS_FLUSH_S} s read {stage['rows_read']} journal rows")
+            stage["rows_read"] = self.quiet_rows_read(label) - read_before
+            say(f"{label}: its start and run until stopped read {stage['rows_read']} journal rows")
+            r = self.compose("up", "-d", "--no-build", "--no-deps", "exchange", "front", timeout=900)
+            if r.returncode != 0:
+                die(f"{label}: starting the exchange again exited {r.returncode}: {r.stderr[-500:]}")
+            while (self.markets()[0] != 200 or self.serving() != 200) and time.monotonic() < deadline + 900:
+                time.sleep(0.5)
         stage["state_same"] = self.users_state() == held
         say(f"{label}: served {served:.1f} s after its process started; {stage['line']}")
         return stage
