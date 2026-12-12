@@ -12276,17 +12276,13 @@ async fn mainnet_suspense_reasons_are_served_under_their_spec_names() {
         "the fixture holds one live entry of each mainnet reason"
     );
     let p = parts().await;
-    let short = fbx_budget::TICK * 4;
-    let mut db = JournalDb::connect(&p.journal_url, "fixture", short)
+    let mut db = JournalDb::connect(&p.journal_url, "fixture", p.lease)
         .await
         .expect("the lease is free");
     db.append(&records).await.expect("the mainnet journal");
-    drop(db);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the fixture's short lease lapse in real time before the server takes it (#166)"
-    )]
-    tokio::time::sleep(short * 2).await;
+    db.release()
+        .await
+        .expect("the fixture gives its lease back");
     let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
         .expect("the lease is free");
@@ -15072,14 +15068,15 @@ fn record_json(record: &Record) -> Value {
 
 async fn pilot_writer(p: &Parts, lines: usize) -> (Writer, Vec<Record>) {
     let records = pilot_records();
-    let short = fbx_budget::TICK * 4;
-    let mut db = JournalDb::connect(&p.journal_url, "fixture", short)
+    let mut db = JournalDb::connect(&p.journal_url, "fixture", p.lease)
         .await
         .expect("the lease is free");
     db.append(&records[..lines])
         .await
         .expect("the mainnet journal");
-    drop(db);
+    db.release()
+        .await
+        .expect("the fixture gives its lease back");
     until_the_writer_lease_is_free(p).await;
     let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
