@@ -1,4 +1,6 @@
+import contextlib
 import copy
+import io
 import json
 import re
 import subprocess
@@ -218,24 +220,92 @@ def wiring():
     need(re.fullmatch(r"[0-9a-f]{40}\n", text) is not None, "deploy/aws/pilot-release holds one commit")
 
 
-def restart_plant_waits_for_status():
-    answers = {"/v1/status": [503, 503, 503, 200], "/v1/markets": [200]}
-    asked = {"/v1/status": 0, "/v1/markets": 0}
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
 
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def plant_sign_up_open(clock, answers, asked):
     def raw(method, path):
         seq = answers[path]
         st = seq[min(asked[path], len(seq) - 1)]
         asked[path] += 1
-        body = {"state": "serving", "generation": 1} if st == 200 else {"code": "resuming", "state": "resuming", "outcome": "not_applied"}
+        body = {"state": "serving", "generation": 1} if st == 200 else {
+            "code": "resuming", "state": "resuming", "outcome": "not_applied",
+            "message": "journaling the scheduled times missed while down"}
         return st, {}, json.dumps(body).encode()
 
     r = ur.Rehearsal.__new__(ur.Rehearsal)
-    r.env, r.stack = {}, SimpleNamespace(env=None)
+    r.env, r.stack = {"FBX_SEAL_INTERVAL_MS": "500"}, SimpleNamespace(env=None)
     r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
+    r.raw, r.monotonic, r.sleep = raw, clock.monotonic, clock.sleep
+    real_monotonic, real_sleep = ur.time.monotonic, ur.time.sleep
+    ur.time.monotonic, ur.time.sleep = clock.monotonic, clock.sleep
+    try:
+        r.plant_stage("sign_up_open")
+    finally:
+        ur.time.monotonic, ur.time.sleep = real_monotonic, real_sleep
+
+
+def restart_plant_waits_for_the_exchange_to_catch_up():
+    clock = Clock()
+    answers = {"/v1/status": [200, 503] + [200] * 100, "/v1/markets": [200] * 200}
+    asked = {"/v1/status": 0, "/v1/markets": 0}
+    plant_sign_up_open(clock, answers, asked)
+    need(asked["/v1/status"] > 2,
+         f"the sign_up_open plant waits past its first 200 and the 503 resuming that follows it (asked /v1/status {asked['/v1/status']} times)")
+
+
+def restart_plant_fails_naming_the_body_when_the_exchange_never_settles():
+    clock = Clock()
+    answers = {"/v1/status": [503], "/v1/markets": [200]}
+    asked = {"/v1/status": 0, "/v1/markets": 0}
+    try:
+        plant_sign_up_open(clock, answers, asked)
+    except SystemExit as e:
+        message = str(e)
+    else:
+        message = ""
+    need("resuming" in message and "journaling the scheduled times missed while down" in message,
+         f"a restart whose exchange never settles fails within the bound, naming the 503 body: {message!r}")
+
+
+def probes_name_the_refusal_body():
+    body = {"code": "resuming", "state": "resuming", "outcome": "not_applied",
+            "message": "journaling the scheduled times missed while down",
+            "watermark": {"generation": 1, "seq": 10}}
+
+    def raw(method, path):
+        if path == "/v1/status":
+            return 503, {}, json.dumps(body).encode()
+        return 200, {}, json.dumps({"state": "serving"}).encode()
+
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
     r.raw = raw
-    r.plant_stage("sign_up_open")
-    need(asked["/v1/status"] >= len(answers["/v1/status"]),
-         f"the sign_up_open plant's restart returns while /v1/status still answers 503 resuming (asked /v1/status {asked['/v1/status']} times, it serves on ask {len(answers['/v1/status'])})")
+    r.stack = SimpleNamespace(auth="auth")
+    r.k = SimpleNamespace(Client=lambda auth: object())
+    r.pil = SimpleNamespace(join=lambda client, email, password: (403, {"code": "invite", "message": "registration is by invitation"}))
+    probe = r.probes()["/v1/status"]
+    need(probe["status"] == 503 and probe.get("code") == "resuming" and probe.get("state") == "resuming"
+         and probe.get("message") == body["message"],
+         f"a refused status probe carries the body's code, state and message: {probe}")
+
+
+def a_refusal_is_printed_whole():
+    message = "journaling " + "x" * 600
+    results = {i: [] for i in ur.CHECK_IDS}
+    results["U13"] = [message]
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text):
+        ur.report(results, "plant")
+    need(message in text.getvalue(),
+         f"the report prints a refusal whole, not clipped: {len(text.getvalue())} chars")
 
 
 def staged():
@@ -486,7 +556,10 @@ def main():
          "the live rehearsal plants exactly the six named breaks")
     releases()
     wiring()
-    restart_plant_waits_for_status()
+    restart_plant_waits_for_the_exchange_to_catch_up()
+    restart_plant_fails_naming_the_body_when_the_exchange_never_settles()
+    probes_name_the_refusal_body()
+    a_refusal_is_printed_whole()
     snapshot_stages()
     newest_snapshot_reads_the_record_line()
     snapshot_hour_alignment()
