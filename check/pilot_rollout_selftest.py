@@ -3716,6 +3716,7 @@ def p15_host(tag, lease):
     for name, content in canned("after", tag).items():
         if name == "settings":
             content = content.replace("HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", f"HOST_ENV_NAMES {P15_HOST_ENV}")
+            content = content.replace("VALUE FBX_ACCOUNT_OPEN_MAX - -", f"VALUE FBX_ACCOUNT_OPEN_MAX {P15_ACCOUNT_OPEN_MAX} {P15_ACCOUNT_OPEN_MAX}")
             content = content.replace("LEASE 13|", f"LEASE {lease}|")
         elif name == "pgstate":
             content = content.replace("LEASE 13|", f"LEASE {lease}|")
@@ -3788,7 +3789,7 @@ def roll_p15_input(rig):
         (r.root / "deploy").mkdir(exist_ok=True)
         (r.root / "deploy" / "compose.yaml").write_text("services:\n  exchange:\n    environment:\n      FBX_DATA_DIR: ${FBX_DATA_DIR}\n")
         (r.root / "deploy" / "compose.backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
-        (r.repo / "pilot-release").write_text(P15_PREV + "\n")
+        (r.repo / "pilot-release").write_text(P15_FROM + "\n")
         r.git("add", "-A")
         r.git("commit", "-qm", "the p15 release")
         r.git("push", "-q", "origin", "main")
