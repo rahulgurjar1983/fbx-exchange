@@ -245,3 +245,14 @@ so.
 7. **Tooling found on the way, fixed here**: house.sh died of SIGPIPE under `pipefail` on a
    125,349-line journal; the journey's count began at 1 (the page shows 0 while in the mempool); the
    on-chain fee was read as a float.
+
+## 10. Kratos with `--dev` on the public origin (2026-12-12)
+
+`deploy/compose.identity.yaml` keeps `--dev` because the test mailbox must show the sign-up and
+verification codes: without it Kratos writes them only to its log, and the page check and the
+journey read them from `mailpit`. Measured on the live stack with the pinned Kratos (v26.2.0) on
+2026-12-12: the CSRF cookie is `HttpOnly; Secure; SameSite=Lax`; a `return_to` outside
+`allowed_return_urls` answers `400 self_service_flow_return_to_forbidden`; and a POST without the
+CSRF token answers `403 security_csrf_violation`. `check/staging_stack.py` asserts all three in its
+origin case (case 12), so a `--dev` relaxation that stops holding a public origin fails the check.
+
