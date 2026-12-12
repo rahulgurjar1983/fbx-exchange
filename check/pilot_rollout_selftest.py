@@ -2179,6 +2179,7 @@ def roll_outage_measured(rig):
 def roll_probe(rig):
     problems = []
     r = RollRig(rig.tmp / "probe")
+    (r.fake / "host" / "before" / "facts.txt").write_text(host_facts(rig.tmp / "probe-facts", FROM_SHA, after=False))
     want = {"facts", "chain", "disk", "feedback-count", "settings", "snapshots", "sessions", "pgstate", "record", "backup"}
     before = r.host_state()
 
@@ -2199,7 +2200,7 @@ def roll_probe(rig):
         problems.append("probe changed the fake host or sent a command that writes")
     if any(l["event"] in ("begin", "end", "pinned") for l in r.record("r")):
         problems.append(f"probe wrote a journal step: {r.record('r')}")
-    for name, file, change, says in (("empty fact", "facts", lambda t: swap(t, "FACT identity_migrations 1,9", "FACT identity_migrations "), "identity_migrations"),
+    for name, file, change, says in (("empty fact", "facts", lambda t: swap(t, "FACT identity_migrations 1,9,10", "FACT identity_migrations "), "identity_migrations"),
                                      ("no DONE", "sessions", lambda t: swap(t, "DONE\n", ""), "DONE"),
                                      ("empty line", "settings", lambda t: swap(t, "HOST_ENV_NAMES FBX_A,FBX_B", "HOST_ENV_NAMES"), "HOST_ENV_NAMES")):
         kept = (r.fake / "host" / "before" / f"{file}.txt").read_text()
@@ -2417,7 +2418,7 @@ sys.exit(0 if up else 7)
 
 
 class HostRig:
-    def __init__(self, tmp):
+    def __init__(self, tmp, commit=COMMIT):
         self.tmp = tmp
         self.bin, self.pg, self.scripts = tmp / "bin", tmp / "pg", tmp / "scripts"
         for d in (self.bin, self.pg, self.scripts, tmp / "opt" / "fbx" / "deploy" / "kratos", tmp / "opt" / "fbx" / "invites", tmp / "var" / "backups",
@@ -2432,7 +2433,7 @@ class HostRig:
         for f in [*self.bin.iterdir(), *self.pg.iterdir()]:
             f.chmod(0o755)
         opt = tmp / "opt" / "fbx"
-        refs = {repo: f"{REGISTRY}/{repo}@{digest(repo, COMMIT)}" for repo in REPO_VARS}
+        refs = {repo: f"{REGISTRY}/{repo}@{digest(repo, commit)}" for repo in REPO_VARS}
         (opt / "host.env").write_text("".join(f"{var}={refs[repo]}\n" for repo, var in REPO_VARS.items()) + "FBX_OPEN_REGISTRATION=false\n")
         (opt / "phase-exchange.env").write_text("FBX_LAUNCH_TERMS=x\n")
         for f in ("Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
@@ -2477,6 +2478,40 @@ class HostRig:
         h = lambda n: hashlib.sha256(f"row{n}".encode()).hexdigest()
         rows = [f"{n}\t\\\\x0a\t{{}}\t\\\\x{('0' * 64) if corrupt and n == last else h(n)}\t12" for n in range(first, last + 1)]
         (d / f"journal-rows-from-{first - 1}.copy").write_text("\n".join(rows) + "\n")
+
+
+FACTS_TCP = ("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+             "   0: 00000000:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000 65532 0 5 1\n"
+             "   1: 00000000:20FB 00000000:0000 0A 00000000:00000000 00:00000000 00000000 65532 0 6 1\n"
+             "   2: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 65532 0 7 1\n")
+
+
+def host_facts(tmp, tag, after=True):
+    h = HostRig(tmp, commit=tag)
+    refs = {repo: f"{REGISTRY}/{repo}@{digest(repo, tag)}" for repo in REPO_VARS}
+    started = "2026-12-08T22:42:27.294Z"
+    h.state["containers"] = {
+        "fbx-exchange-1": {"env": ["FBX_LISTEN=127.0.0.1:8080", "FBX_OPEN_REGISTRATION=false"],
+                            "ref": refs["fbx-exchange"], "id": "sha256:e1", "started": started},
+        "fbx-front-1": {"ref": refs["fbx-front"], "id": "sha256:f1"},
+        "fbx-net-1": {"ref": refs["fbx-front"], "id": "sha256:f1", "pid": 0},
+        "fbx-postgres-1": {"ref": refs["fbx-postgres"], "id": "sha256:p1"},
+        "fbx-install-1": {},
+    }
+    h.state["images"] = {refs["fbx-exchange"]: "sha256:e1", refs["fbx-front"]: "sha256:f1", refs["fbx-postgres"]: "sha256:p1"}
+    h.state["logs"] = {"fbx-exchange-1": "listening FBX_LISTEN 127.0.0.1:8080\n",
+                       "fbx-install-1": "journal: already installed; migrations applied, writer role fbx_writer brought up to date\n"}
+    h.state["tcp"] = FACTS_TCP
+    h.save()
+    if after:
+        watch = h.tmp / "var" / "tmp" / "fbx-r" / "watch.log"
+        watch.write_text(f"2026-12-08T22:42:00Z WATCH armed; exchange started={STARTED_BEFORE}\n"
+                         f"2026-12-08T22:42:29.294Z FIRST markets 200 (exchange started={started} ok)\n"
+                         "WATCH end\n")
+    rc, out, err = h.run("facts", "r")
+    if rc != 0 or out.rstrip().splitlines()[-1:] != ["DONE"]:
+        raise AssertionError(f"facts.sh on the stub host exited {rc}: {(out + err)[-300:]}")
+    return out
 
 
 def host_scripts_fail_hard(rig):
@@ -3334,6 +3369,7 @@ def p14_rig(tmp, name, spec=None):
             for repo in REPO_VARS:
                 content = content.replace(digest(repo, FROM_SHA), digest(repo, P14_FROM))
             (r.fake / "host" / phase / f"{file}.txt").write_text(p14_host(phase, content, file))
+    (r.fake / "host" / "after" / "facts.txt").write_text(host_facts(tmp / f"{name}-facts", r.commit))
     return r
 
 
@@ -3396,6 +3432,7 @@ def roll_p14_input(rig):
                 for repo in REPO_VARS:
                     content = content.replace(digest(repo, FROM_SHA), digest(repo, P14_FROM))
                 (r.fake / "host" / phase / f"{name}.txt").write_text(p14_host(phase, content, name))
+        (r.fake / "host" / "after" / "facts.txt").write_text(host_facts(rig.tmp / (label.split()[0].replace("'", "") + "-facts"), r.commit))
         bad = run_to_w8(r)
         if bad:
             problems.append(f"{label}: {bad}")
@@ -3435,7 +3472,7 @@ def roll_u7_checks_the_backup_runs_where_the_play_places_it(rig):
     if got == 0 or "FBX_POSTGRES_IMAGE" not in said:
         problems.append(f"a release whose own tree places the fifth image must have the input list it as a new setting: {got} {said[-400:]}")
     base = canned("after", COMMIT)["settings"]
-    facts = canned("after", COMMIT)["facts"]
+    facts = host_facts(rig.tmp / "required-facts", COMMIT)
     for mode, text, mutate, says in (
             ("settings", base, lambda t: swap(t, f"VALUE_HOST FBX_POSTGRES_IMAGE {REGISTRY}/fbx-postgres@{digest('fbx-postgres', COMMIT)}", "VALUE_HOST FBX_POSTGRES_IMAGE -"), "FBX_POSTGRES_IMAGE"),
             ("settings", base, lambda t: swap(t, "VALUE_EXCH FBX_DATA_DIR /var/lib/fbx", "VALUE_EXCH FBX_DATA_DIR 0"), "FBX_DATA_DIR"),
