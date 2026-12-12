@@ -778,3 +778,27 @@ fn parse_snapshot_key(key: &str) -> Option<Position> {
     );
     (snapshot_key(position) == key).then_some(position)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::append_within;
+
+    #[test]
+    fn a_chunk_is_copied_only_up_to_one_byte_past_the_bound() {
+        let mut out = Vec::new();
+        assert!(!append_within(&mut out, &[1; 10], 16));
+        assert_eq!(out.len(), 10);
+        assert!(append_within(&mut out, &[2; 1 << 20], 16));
+        assert_eq!(
+            out.len(),
+            17,
+            "a megabyte chunk past a 16-byte bound adds one byte past it"
+        );
+        let mut at = Vec::new();
+        assert!(!append_within(&mut at, &[3; 16], 16));
+        assert_eq!(at.len(), 16);
+        let mut big = Vec::new();
+        assert!(append_within(&mut big, &[4; 1 << 20], 0));
+        assert_eq!(big.len(), 1);
+    }
+}

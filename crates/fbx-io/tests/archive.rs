@@ -387,6 +387,69 @@ async fn a_snapshot_read_past_its_bound_is_refused_by_name_and_one_at_it_is_read
 }
 
 #[tokio::test]
+async fn a_snapshot_put_that_meets_an_object_past_the_read_bound_is_refused_unread() {
+    let w = world().await;
+    let [plain, compressed] = [10, 11].map(|n| head(&records(n)).position);
+    let last = records(10).last().expect("last record").time;
+    for (key, size) in [
+        (
+            format!(
+                "snapshots/{:032x}/{:020}",
+                plain.generation().get(),
+                plain.seq()
+            ),
+            17,
+        ),
+        (
+            format!(
+                "snapshots/{:032x}/{:020}.z",
+                compressed.generation().get(),
+                compressed.seq()
+            ),
+            9,
+        ),
+    ] {
+        w.s3.put_object()
+            .bucket(&w.bucket)
+            .key(&key)
+            .body(ByteStream::from(vec![7_u8; size]))
+            .send()
+            .await
+            .expect("an object already at the key");
+    }
+    let store = w.store().with_snapshot_read_bounds(16, 8);
+    let past = store
+        .put_snapshot(plain, &[1; 5], last)
+        .await
+        .expect_err("the held object is past the plain bound");
+    assert!(
+        past.is_past_read_bound() && !past.is_integrity_breach(),
+        "{past}"
+    );
+    assert!(past.to_string().contains("16 bytes"), "{past}");
+    let past = store
+        .put_compressed_snapshot(compressed, &[1; 5], last)
+        .await
+        .expect_err("the held object is past the compressed bound");
+    assert!(
+        past.is_past_read_bound() && !past.is_integrity_breach(),
+        "{past}"
+    );
+    assert!(
+        past.to_string().contains("8 bytes") && past.to_string().contains(".z"),
+        "{past}"
+    );
+    let within = w.store().with_snapshot_read_bounds(17, 9);
+    assert!(
+        within
+            .put_snapshot(plain, &[1; 5], last)
+            .await
+            .expect_err("other bytes within the bound")
+            .is_integrity_breach()
+    );
+}
+
+#[tokio::test]
 async fn the_bucket_lists_each_snapshot_position_once_whichever_keys_hold_it() {
     let w = world().await;
     let store = w.store();
