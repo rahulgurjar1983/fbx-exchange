@@ -31,7 +31,7 @@ POLL_S = 5
 STEPS = ["signs_up_verifies_the_email_and_enrols_totp_on_the_page", "the_funds_view_shows_a_testnet4_address_and_its_qr_code",
          "a_real_deposit_counts_its_confirmations_on_the_page_and_is_credited",
          "a_withdrawal_from_the_page_shows_its_txid_counts_confirmations_and_completes"]
-outcome = {"steps": [], "deposit": None, "withdrawal": None, "shots": [], "notes": []}
+outcome = {"steps": [], "deposit": RESUME.get("deposit"), "withdrawal": RESUME.get("withdrawal"), "shots": [], "notes": []}
 
 
 def save():

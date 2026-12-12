@@ -125,7 +125,7 @@ def journey(state, ask, evidence, final):
     house_ready = house_step(state)
     before = house_balance() if house_ready else None
     resume = json.loads((evidence / "evidence.json").read_text()) if (evidence / "evidence.json").is_file() else {}
-    session = evidence / "session.json"
+    session = state / "journey-session.json"
     env = stack_env(state, ask, final, house_ready)
     env["FBX_STAGING_RESUME"] = json.dumps(resume)
     if session.is_file():
@@ -133,7 +133,8 @@ def journey(state, ask, evidence, final):
         os.chmod(ask / "session.json", 0o600)
     compose(env, "up", "-d", "--no-deps", "--quiet-pull", "page-origin")
     compose(env, "build", "page-test")
-    passed = [a for k in ("FBX_STAGING_HOUSE_READY", "FBX_STAGING_DEPOSIT_SATS", "FBX_STAGING_WITHDRAW_BTC", "FBX_STAGING_CHAIN_WAIT_S", "FBX_STAGING_DEADLINE") for a in ("-e", k)]
+    passed = [a for k in ("FBX_STAGING_HOUSE_READY", "FBX_STAGING_DEPOSIT_SATS", "FBX_STAGING_WITHDRAW_BTC", "FBX_STAGING_CHAIN_WAIT_S", "FBX_STAGING_DEADLINE",
+                           "FBX_STAGING_RESUME") for a in ("-e", k)]
     browser = compose(env, "run", "--rm", "--no-deps", "-T", *passed, "--entrypoint", "python3", "page-test", "-I", "-u",
                       "/test/staging_testnet4_browser.py", popen=True)
     served, started = 0, time.monotonic()
