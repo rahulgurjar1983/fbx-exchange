@@ -82,6 +82,10 @@ def main():
     note = w.abort_note({"address": TB1, "txid": TXID, "sats": 20000})
     if TB1 not in note or "--sweep" not in note or "sits" not in note:
         problems.append(f"the note on an aborted journey does not say where the coins are and that the wipe needs --sweep: {note}")
+    for raw, want in (('{"mine":{"trusted":0.00020000}}', 20000), ('{"mine":{"trusted":0.00079448}}', 79448),
+                      ('{"mine":{"trusted":0}}', 0), ('{"mine":{"trusted":0.1}}', 10000000)):
+        if w.trusted_sats(raw) != want:
+            problems.append(f"a getbalances trusted balance of {raw} was not read as {want} satoshis, but {w.trusted_sats(raw)}")
     if w.fee_sats('{"amount": -0.00010000, "fee": -0.00000552, "confirmations": 6}') != 552:
         problems.append("a gettransaction fee of -0.00000552 BTC was not read as 552 sats")
     if w.sats("0.00020000") != 20000 or w.sats("0.0001") != 10000:
