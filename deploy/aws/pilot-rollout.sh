@@ -257,7 +257,7 @@ else:
 PY
 }
 w8() {
-  local commit="${1:?W8 needs the commit}" ip got signup=invited open_args=() input="${2:-}" from=""
+  local commit="${1:?W8 needs the commit}" ip got signup=invited open_args=() input="${2:-}" from="" facts
   if [ -n "${2:-}" ]; then
     from="$(python3 -I "$here/rollout/input.py" "$2" from)" || refuse "the input file $2 is not acceptable"
     signup="$(python3 -I "$here/rollout/input.py" "$2" sign_up)" || refuse "the input file $2 is not acceptable"
@@ -268,7 +268,11 @@ w8() {
     named="$(python3 -I "$here/rollout/input.py" "$2" compressed_snapshots)" || refuse "the input file $2 is not acceptable"
     [ -z "$named" ] || open_args+=("compressed_snapshots=$named")
   fi
-  if [ -n "$input" ]; then readers_first "$(host_script facts "$id")"; fi
+  if [ -n "$input" ]; then
+    facts="$(host_script facts "$id")"
+    readers_first "$facts"
+    if [ "$(python3 -I "$here/rollout/input.py" "$input" compressed_snapshots)" = true ]; then runs_from "$facts"; fi
+  fi
   if [ "$signup" = open ]; then
     done_ok U1 || refuse "the input opens sign-up and U1 has not passed: U1 refuses a host with custody listeners before anything changes"
     open_args+=(invites_enforced=false)
@@ -739,7 +743,7 @@ digest_of() {
 sign_up_of() { python3 -I "$here/rollout/input.py" "$1" sign_up; }
 fact_of() { sed -nE "s/^FACT $2 (.*)$/\1/p" <<<"$1" | head -1; }
 readers_marker=SNAPSHOT_COMPRESSED_BYTES_MAX
-holds_readers() { git -C "$root" grep -q "pub const $readers_marker" "$1" -- crates/fbx-budget/src/lib.rs 2>/dev/null; }
+holds_readers() { git -C "$root" grep -qE "^pub const $readers_marker:" "$1" -- crates/fbx-budget/src/lib.rs 2>/dev/null; }
 readers_first() {
   local line
   line="$(fact_of "$1" compressed_snapshots)"
@@ -752,8 +756,22 @@ readers_first() {
     holds_readers "$commit" || refuse "the host writes compressed snapshots, but $commit does not hold the .z readers (no $readers_marker in its crates/fbx-budget/src/lib.rs), so it could not start from them"
   fi
 }
+runs_from() {
+  local repo want line container ref same
+  for repo in "${repos[@]}"; do
+    want="$(digest_of "$repo" "$from")"
+    line="$(grep -F "FACT image ${image_var[$repo]}=" <<<"$1" || true)"
+    [ -n "$line" ] && [ "${line##*@}" = "$want" ] || refuse "live is not the release $from: the host's ${image_var[$repo]} is ${line##*@}, ECR has $want for $repo"
+  done
+  for container in fbx-exchange-1:fbx-exchange fbx-front-1:fbx-front fbx-net-1:fbx-front; do
+    want="$(digest_of "${container#*:}" "$from")"
+    line="$(grep -F "FACT running ${container%%:*} " <<<"$1" || true)"
+    read -r _ _ _ ref same <<<"$line"
+    [ "${ref##*@}" = "$want" ] && [ "${same:-}" = yes ] || refuse "live is not the release $from: ${container%%:*} runs ${ref:-nothing} (image id matches: ${same:-no}), ECR has $want for ${container#*:}"
+  done
+}
 u1() {
-  local facts repo want line container ref same
+  local facts line
   roll_args "$@"
   idle_box
   [ -z "$(git -C "$root" status --porcelain)" ] || refuse "the checkout has changes; the rollout runs a clean checkout"
@@ -768,17 +786,7 @@ u1() {
     line="$(fact_of "$facts" listen_settings)"
     [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
   fi
-  for repo in "${repos[@]}"; do
-    want="$(digest_of "$repo" "$from")"
-    line="$(grep -F "FACT image ${image_var[$repo]}=" <<<"$facts" || true)"
-    [ -n "$line" ] && [ "${line##*@}" = "$want" ] || refuse "live is not the release $from: the host's ${image_var[$repo]} is ${line##*@}, ECR has $want for $repo"
-  done
-  for container in fbx-exchange-1:fbx-exchange fbx-front-1:fbx-front fbx-net-1:fbx-front; do
-    want="$(digest_of "${container#*:}" "$from")"
-    line="$(grep -F "FACT running ${container%%:*} " <<<"$facts" || true)"
-    read -r _ _ _ ref same <<<"$line"
-    [ "${ref##*@}" = "$want" ] && [ "${same:-}" = yes ] || refuse "live is not the release $from: ${container%%:*} runs ${ref:-nothing} (image id matches: ${same:-no}), ECR has $want for ${container#*:}"
-  done
+  runs_from "$facts"
   pass "the box is idle, the checkout is clean at $commit, main has not moved, CI evidence is yes, and the host runs $from"
 }
 u2() {
