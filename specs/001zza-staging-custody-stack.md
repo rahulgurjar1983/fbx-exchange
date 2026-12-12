@@ -235,3 +235,13 @@ so.
    and the staging stack has no USDT house.
 4. **Sync.** From an empty volume to the tip (166,025 blocks) in about 30 minutes, 20:40:39Z to
    21:10:48Z; 13.7 GB of blocks, 14.84 GB on the volume, under the 30,000 MiB prune.
+5. **The journey on testnet4 (run 2, 2026-12-12).** Deposit `78ddb718…0c63`: the page counted 0,
+   then 4, then "Credited ... in block 166055" (about 6 minutes in a burst of blocks). Withdrawal
+   129266 from the page's own form: txid `924dbb02…e856` shown, 0 to 5 confirmations, completed in
+   block 166066 (about 88 minutes). The house paid exactly the journaled 552 sats (80,000 to
+   79,448), the fee on chain. The owner's funding took 4.6 hours to its first confirmation.
+6. **A stale withdrawal note** (product, low). "Withdrawal requested (number 129266)." stays above
+   the form after the withdrawal completed (`deploy/front/site/app.js:2361` sets it, `:2345` shows it).
+7. **Tooling found on the way, fixed here**: house.sh died of SIGPIPE under `pipefail` on a
+   125,349-line journal; the journey's count began at 1 (the page shows 0 while in the mempool); the
+   on-chain fee was read as a float.
