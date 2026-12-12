@@ -53,7 +53,7 @@ count=0
 if [ -n "$envs" ]; then
   mapfile -t ids <<<"$envs"
   count=${#ids[@]}
-  out="$(timeout -k 10 "$list_bound" docker rm -f -v "${ids[@]}" 2>&1)" || refused "remove a test environment's database" $? "$out"
+  "$(dirname "$0")/remove_test_db.sh" "$list_bound" "label=fbx.test-env.root=$ws" "${ids[@]}"
 fi
 
 out="$(timeout -k 10 "$down_bound" "$(dirname "$0")/test_env.sh" stop 2>&1)" || refused "stop this checkout's test_env.sh environment" $? "$out"

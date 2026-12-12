@@ -58,7 +58,7 @@ minio_api_port() {
 
 stop_pg() {
   if [ -n "$(docker ps -aq --filter name="^$pg\$")" ]; then
-    docker rm -f -v "$pg" >/dev/null
+    "$(dirname "$0")/remove_test_db.sh" "${FBX_TEST_ENV_REMOVE_BOUND_S:-120}" "name=^$pg\$" "$pg"
   fi
 }
 
