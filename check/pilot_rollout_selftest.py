@@ -2881,6 +2881,56 @@ def roll_w8_recovered_by_hand_is_closed(rig):
     check("R.31", "a_w8_whose_restart_failed_is_closed_by_w8r_which_records_the_breach_u7_does_not_pass_and_the_read_only_checks_still_run", problems)
 
 
+FAILED_AFTER_RESTART = """PLAY [The pilot site] ***
+TASK [The stack's settings] ***
+changed: [pilot]
+TASK [Remove the open registration overlay] ***
+changed: [pilot]
+RUNNING HANDLER [Restart the stack] ***
+changed: [pilot]
+TASK [The database backup stanza, so the host archives WAL from the stack's first start] ***
+fatal: [pilot]: FAILED! => {"msg": "fbx-postgres-1 has no pgbackrest; the stack is not on the release's postgres image"}
+PLAY RECAP ***
+pilot : ok=50 changed=3 unreachable=0 failed=1 skipped=8 rescued=0 ignored=0
+"""
+FAILED_BEFORE_RESTART = """PLAY [The pilot site] ***
+TASK [The stack's settings] ***
+fatal: [pilot]: FAILED! => {"msg": "the unit did not restart"}
+TASK [Remove the open registration overlay] ***
+skipping: [pilot]
+RUNNING HANDLER [Restart the stack] ***
+changed: [pilot]
+PLAY RECAP ***
+pilot : ok=10 changed=1 unreachable=0 failed=1 skipped=40 rescued=0 ignored=0
+"""
+
+
+def roll_w8_failure_after_the_restart_is_closed(rig):
+    problems = []
+    r = RollRig(rig.tmp / "after-restart")
+    note = r.tmp / "recovery.txt"
+    note.write_text(RECOVERY)
+    bad, rc, said = failed_restart(r, FAILED_AFTER_RESTART)
+    if bad or rc == 0:
+        problems.append(f"the planted failure after the restart should fail W8: {bad} {rc} {said[-200:]}")
+    else:
+        rc, out, err = r.go(step="W8R", extra=(str(note),))
+        rec = [l for l in r.record("r") if l["step"] == "W8R" and l["event"] == "recovered"]
+        if rc != 0 or len(rec) != 1 or "after it at The database backup stanza" not in out:
+            problems.append(f"W8R should close a W8 whose play restarted the stack and then failed at the stanza, saying where it failed: {rc} {rec} {(out + err)[-400:]}")
+    v = RollRig(rig.tmp / "before-restart")
+    vnote = v.tmp / "recovery.txt"
+    vnote.write_text(RECOVERY)
+    bad, rc, said = failed_restart(v, FAILED_BEFORE_RESTART)
+    if bad or rc == 0:
+        problems.append(f"the planted failure before the restart should fail W8: {bad} {rc} {said[-200:]}")
+    else:
+        rc, out, err = v.go(step="W8R", extra=(str(vnote),))
+        if rc == 0 or [l for l in v.record("r") if l["step"] == "W8R" and l["event"] == "recovered"]:
+            problems.append(f"W8R must still refuse a play that failed before it restarted the stack: {rc} {(out + err)[-300:]}")
+    check("R.40", "a_w8_that_failed_after_the_stack_restarted_is_closed_by_w8r_while_a_failure_before_it_is_not", problems)
+
+
 FAILED_AT = "2026-12-08T20:00:04.600323385Z"
 WORKS_AT = "2026-12-08T20:02:02.570114201Z"
 FAILED_LINE = f"{FAILED_AT} fbx-exchange: records snapshot failed: storage: request has timed out: operation timeout (all attempts including retries) occurred after 3.75s\n"
@@ -3636,6 +3686,135 @@ def roll_p14_input(rig):
     check("L.13", P14_NAME, problems)
 
 
+P15_INPUT = AWS / "rollout" / "inputs" / "p15-20261213.json"
+P15_FROM = "d1ac3883b77b3266ca3afbee8bdbad7bbad01c2e"
+P15_PREV = P14_FROM
+P15_CHANGED = ["The stack's settings", "The smoke and reset scripts", "The backup and sealing timers run with the stack", "Restart the stack"]
+P15_HANDLERS = ("Restart the stack",)
+P15_ACCOUNT_OPEN_MAX = 20
+P15_NAME = "p15s_input_starts_at_the_release_after_p14_and_names_the_tasks_that_change_for_a_five_image_host_whose_stanza_and_timers_never_ran"
+
+
+def p15_tie(spec, release):
+    if spec.get("from") != P15_FROM:
+        return [f"p15's input starts from {spec.get('from')}, not the release the host runs after p14, {P15_FROM}"]
+    if release not in (P15_PREV, P15_FROM):
+        return [f"deploy/aws/pilot-release names {release}: neither the release before p15, {P15_PREV}, nor p15's from {P15_FROM}"]
+    return []
+
+
+def changed_since(rev, paths):
+    return subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", rev, "HEAD", "--", *paths],
+                          capture_output=True, text=True, check=False)
+
+
+P15_HOST_ENV = "FBX_A,FBX_B,FBX_POSTGRES_IMAGE,FBX_DATABASE_BACKUP_BUCKET,FBX_DATABASE_BACKUP_REGION,FBX_DATABASE_BACKUP_ENDPOINT"
+
+
+def p15_host(tag, lease):
+    files = {}
+    for name, content in canned("after", tag).items():
+        if name == "settings":
+            content = content.replace("HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", f"HOST_ENV_NAMES {P15_HOST_ENV}")
+            content = content.replace("LEASE 13|", f"LEASE {lease}|")
+        elif name == "pgstate":
+            content = content.replace("LEASE 13|", f"LEASE {lease}|")
+        elif name == "facts":
+            content = content.replace("FACT lease 13|", f"FACT lease {lease}|")
+        files[name] = content
+    return files
+
+
+def roll_p15_input(rig):
+    problems = []
+    if not P15_INPUT.is_file():
+        check("L.14", P15_NAME, [f"{P15_INPUT.relative_to(ROOT)} does not exist: rollout p15 from the live release has no reviewed input"])
+        return
+    spec = json.loads(P15_INPUT.read_text())
+    validated = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "input.py"), str(P15_INPUT)], capture_output=True, text=True)
+    if validated.returncode != 0:
+        problems.append(f"the input selftest refuses p15: {(validated.stdout + validated.stderr)[-300:]}")
+    release = (AWS / "pilot-release").read_text().strip()
+    problems += p15_tie(spec, release)
+    for planted, given, ties in ((P15_FROM, spec, True), (P15_PREV, spec, True), ("5" * 40, spec, False),
+                                 ("5" * 40, {**spec, "from": "5" * 40}, False), (P15_PREV, {**spec, "from": P15_PREV}, False)):
+        if (not p15_tie(given, planted)) != ties:
+            problems.append(f"a release pointer of {planted} with p15's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
+    tasks, handlers = play_names()
+    names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
+    for name in spec.get("expected_changed_tasks", []):
+        if name not in names:
+            problems.append(f"the input expects the task {name!r}, which pilot.yml does not have")
+    if sorted(spec.get("expected_changed_tasks", [])) != sorted(P15_CHANGED):
+        problems.append(f"the input expects the changed tasks {spec.get('expected_changed_tasks')}, not the traced {P15_CHANGED}")
+    by_name = {t.get("name"): t for t in tasks}
+    settings = json.dumps(by_name.get("The stack's settings") or {})
+    if "FBX_POSTGRES_IMAGE" not in settings or "Restart the stack" not in settings:
+        problems.append("pilot.yml's \"The stack's settings\" no longer writes FBX_POSTGRES_IMAGE and notifies the restart, so the input's reason to expect it changed is gone")
+    scripts = json.dumps(by_name.get("The smoke and reset scripts") or {})
+    if "database-backup.sh" not in scripts:
+        problems.append("pilot.yml's \"The smoke and reset scripts\" no longer copies database-backup.sh, so the input's reason to expect it changed is gone")
+    timers = json.dumps(by_name.get("The backup and sealing timers run with the stack") or {})
+    for timer in ("fbx-database-backup-full.timer", "fbx-database-backup-diff.timer", "fbx-database-backup-check.timer", "fbx-seal-secrets.timer"):
+        if timer not in timers:
+            problems.append(f"pilot.yml's timers task no longer names {timer}, so the input's reason to expect it changed is gone")
+    if spec.get("expected_new_settings") != []:
+        problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not none")
+    if spec.get("expected_changed_files") != []:
+        problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not none")
+    if spec.get("expected_migrations") != {"journal": [], "identity": []}:
+        problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not none")
+    migrations = changed_since(P15_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"])
+    if migrations.returncode != 0 or migrations.stdout.strip():
+        problems.append(f"there are migrations since {P15_FROM}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
+    image = changed_since(P15_FROM, ["deploy/postgres/Dockerfile"])
+    if image.returncode != 0 or not image.stdout.strip():
+        problems.append(f"deploy/postgres/Dockerfile is unchanged since {P15_FROM}, so the input's postgres image change is not there")
+    script = changed_since(P15_FROM, ["deploy/database-backup.sh"])
+    if script.returncode != 0 or not script.stdout.strip():
+        problems.append(f"deploy/database-backup.sh is unchanged since {P15_FROM}, so the input's stanza fix is not there")
+    if spec.get("account_open_max") != P15_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
+        problems.append(f"the input should keep account_open_max {P15_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
+    if "compressed_snapshots" in spec:
+        problems.append(f"the input should leave compressed_snapshots out for this rollout: {spec}")
+    play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n in P15_HANDLERS else 'TASK'} [{n}] ***\nchanged: [pilot]\n" for n in P15_CHANGED)
+    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=70 changed={len(P15_CHANGED)} unreachable=0 failed=0 skipped=14 rescued=0 ignored=0\n"
+    no_timers = {**spec, "expected_changed_tasks": [n for n in spec.get("expected_changed_tasks", []) if n != "The backup and sealing timers run with the stack"]}
+    for label, given, want_pass, names_it in (("p15's input", spec, True, ""), ("an input without the timers task", no_timers, False, "The backup and sealing timers run with the stack")):
+        r = RollRig(rig.tmp / label.split()[0].replace("'", ""))
+        (r.repo / "compose.pilot-backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
+        (r.repo / "fbx-pilot.service").write_text("[Service]\nExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml up -d --no-build --remove-orphans\n")
+        (r.repo / "ansible" / "pilot-phase.yml").write_text("FBX_DATABASE_BACKUP_BUCKET=x\nFBX_DATABASE_BACKUP_REGION=x\nFBX_DATABASE_BACKUP_ENDPOINT=x\n")
+        (r.root / "deploy").mkdir(exist_ok=True)
+        (r.root / "deploy" / "compose.yaml").write_text("services:\n  exchange:\n    environment:\n      FBX_DATA_DIR: ${FBX_DATA_DIR}\n")
+        (r.root / "deploy" / "compose.backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
+        (r.repo / "pilot-release").write_text(P15_PREV + "\n")
+        r.git("add", "-A")
+        r.git("commit", "-qm", "the p15 release")
+        r.git("push", "-q", "origin", "main")
+        r.commit = r.git("rev-parse", "HEAD").strip()
+        (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+        r.input.write_text(json.dumps({**given, "from": P15_FROM}))
+        (r.fake / "play-output").write_text(play)
+        for phase, tag, lease in (("before", P15_FROM, 12), ("after", r.commit, 13)):
+            for name, content in p15_host(tag, lease).items():
+                (r.fake / "host" / phase / f"{name}.txt").write_text(content)
+        bad = run_to_w8(r)
+        if bad:
+            problems.append(f"{label}: {bad}")
+            continue
+        r.go(step="W8")
+        plays = [l.split() for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]
+        rc, out, err = r.go(step="U7")
+        compared = r.config / "pilot-rollout-r" / "compare.txt"
+        said = text(compared) if compared.exists() else ""
+        if want_pass and (rc != 0 or not plays or f"account_open_max={P15_ACCOUNT_OPEN_MAX}" not in plays[0] or any("book_open_max" in a for a in plays[0])):
+            problems.append(f"{label}: W8 should pass account_open_max={P15_ACCOUNT_OPEN_MAX} and no book_open_max, and U7 should pass on a host changed as traced: {rc} {plays} {(out + err + said)[-400:]}")
+        if not want_pass and (rc == 0 or names_it not in out + err + said):
+            problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
+    check("L.14", P15_NAME, problems)
+
+
 def roll_u7_checks_the_backup_runs_where_the_play_places_it(rig):
     problems = []
     ok = p14_rig(rig.tmp, "backup-ok")
@@ -4197,8 +4376,8 @@ def main():
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
-                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
-                roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input,
+                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
+                roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input,
                 roll_u7_checks_the_backup_runs_where_the_play_places_it,
                 roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
                 host_facts_reports_the_postgres_image_whatever_its_registry,
