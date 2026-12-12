@@ -380,13 +380,13 @@ def a_counted_start_excludes_the_rehearsals_own_reads():
 
     def counted():
         events.append("count")
-        return rows["read"]
+        return {"rows": rows["read"], "db_reset": "2026-12-11 00:00:00+00", "table_reset": None, "autovacuum": 3}
 
     r.compose = compose
     r.psql = psql
     r.tag = lambda name, ref: None
     r.users_state = users_state
-    r.journal_rows_read = counted
+    r.journal_counters = counted
     r.markets = lambda: (200, {})
     r.serving = lambda: 200
     r.started_at = lambda: __import__("time").time()
@@ -401,6 +401,33 @@ def a_counted_start_excludes_the_rehearsals_own_reads():
     need(seq[:2] == ["stop", "quiet"] and "up" in seq and seq[seq.index("up") + 1:seq.index("up") + 3] == ["stop", "quiet"]
          and seq.count("up") == 2 and first_count > 0,
          f"each count is taken with the exchange stopped and no journal session left, before and after the counted start, and the exchange starts again after: {seq}")
+
+
+def a_counted_start_fails_closed_on_a_reset_or_autovacuum():
+    for name, second, says in (("reset", {"rows": 300, "db_reset": "2026-12-12 05:00:00+00", "table_reset": None, "autovacuum": 3}, "reset"),
+                               ("table reset", {"rows": 1500, "db_reset": "2026-12-11 00:00:00+00", "table_reset": "2026-12-12 05:00:00+00", "autovacuum": 3}, "reset"),
+                               ("counters fell", {"rows": 900, "db_reset": "2026-12-11 00:00:00+00", "table_reset": None, "autovacuum": 3}, "reset"),
+                               ("autovacuum", {"rows": 1200, "db_reset": "2026-12-11 00:00:00+00", "table_reset": None, "autovacuum": 4}, "autovacuum")):
+        readings = iter([{"rows": 1000, "db_reset": "2026-12-11 00:00:00+00", "table_reset": None, "autovacuum": 3}] * 2 + [second] * 2)
+        r = ur.Rehearsal.__new__(ur.Rehearsal)
+        r.env, r.stack = {}, SimpleNamespace(env=None)
+        r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
+        r.psql = lambda db, sql: "0"
+        r.tag = lambda n, ref: None
+        r.users_state = lambda: {"bob": 1}
+        r.journal_counters = lambda: next(readings)
+        r.markets = lambda: (200, {})
+        r.serving = lambda: 200
+        r.started_at = lambda: __import__("time").time()
+        r.start_said = lambda: None
+        r.sleep = lambda secs: None
+        stage = r.restage({"fbx-exchange": "x"}, False, "below", count_reads=True)
+        need(stage.get("rows_read") is None and says in (stage.get("rows_why") or ""),
+             f"a count across a {name} is no count: {stage}")
+        f = staged()
+        f["stages"]["below"].update(rows_read=stage.get("rows_read"), rows_why=stage.get("rows_why"))
+        why = ur.judge_snapshots(f)["U22"]
+        need(why and says in why[0], f"U22 fails on a {name}, naming it: {why}")
 
 
 def scheduled_snapshots_run():
@@ -466,6 +493,7 @@ def main():
     restage_recreates_the_front_with_the_exchange()
     rollback_waits_for_the_largest_tail_the_hour_allows()
     a_counted_start_excludes_the_rehearsals_own_reads()
+    a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     scheduled_snapshots_run()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")

@@ -3326,11 +3326,12 @@ def readers_rig(tmp, name, from_readers=True, commit_readers=True, **keys):
     lib = r.root / "crates" / "fbx-budget" / "src" / "lib.rs"
     lib.parent.mkdir(parents=True, exist_ok=True)
     base = "".join(ln for ln in (lib.read_text() if lib.exists() else "").splitlines(keepends=True) if "SNAPSHOT_COMPRESSED_BYTES_MAX" not in ln)
-    lib.write_text(base + (READERS if from_readers else NO_READERS))
+    marker = {True: READERS, False: NO_READERS}
+    lib.write_text(base + marker.get(from_readers, from_readers))
     r.git("add", "-A")
     r.git("commit", "-qm", "the release running before the rollout")
     running = r.git("rev-parse", "HEAD").strip()
-    lib.write_text(base + (READERS if commit_readers else NO_READERS))
+    lib.write_text(base + marker.get(commit_readers, commit_readers))
     (r.repo / "pilot-release").write_text(running + "\n")
     r.git("add", "-A")
     r.git("commit", "-qm", "the release the rollout rolls")
@@ -3380,6 +3381,18 @@ def roll_compressed_snapshots_need_readers_in_the_running_release(rig):
     rc, out, err = r.go(step="W8")
     if bad or rc == 0 or "the host writes compressed snapshots" not in out + err or "pilot-play.sh" in r.log():
         problems.append(f"W8 should read the host again and refuse a release without readers once the host compresses: {bad} {rc} {(out + err)[-300:]}")
+    for label, text in (("a-comment", "// pub const SNAPSHOT_COMPRESSED_BYTES_MAX: usize = 1;\n"),
+                        ("a-longer-name", "pub const SNAPSHOT_COMPRESSED_BYTES_MAX_OLD: usize = 1;\n")):
+        r = readers_rig(rig.tmp, f"marker-in-{label}", from_readers=text, compressed_snapshots=True)
+        rc, out, err = r.go()
+        if rc == 0 or "does not hold the .z readers" not in out + err or r.began("r", "U2"):
+            problems.append(f"the marker in {label} is not the declaration and should stop U1: {rc} {(out + err)[-300:]}")
+    r = readers_rig(rig.tmp, "running-image-changed-before-w8", compressed_snapshots=True)
+    bad = run_to_w8(r)
+    r.host("before", "facts", lambda t: t.replace(digest("fbx-exchange", json.loads(r.input.read_text())["from"]), digest("fbx-exchange", "other")))
+    rc, out, err = r.go(step="W8")
+    if bad or rc == 0 or "live is not the release" not in out + err or "pilot-play.sh" in r.log():
+        problems.append(f"W8 with compression on should check again that the host runs the input's from release: {bad} {rc} {(out + err)[-300:]}")
     r = readers_rig(rig.tmp, "on-fact-unread", compressed_snapshots=True)
     r.host("before", "facts", lambda t: swap(t, "FACT compressed_snapshots unset\n", ""))
     rc, out, err = r.go()
