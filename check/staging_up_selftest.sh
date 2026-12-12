@@ -132,6 +132,17 @@ ports() {
 }
 ports 9999 9998 "8080 8025"
 ports "" "" "8080 8025"
+set +e
+out="$(env -i PATH="$work/all" HOME="$work/home" FBX_STAGING_ROOT="$work/state" FBX_STAGING_FREE_PORTS=1 \
+  FBX_PORT="" FBX_MAIL_PORT="" "$bash_exe" -c '. "$1/deploy/staging/lib.sh"; staging_args regtest; echo "$FBX_PORT $FBX_MAIL_PORT"' \
+  _ "$root" 2>&1)"
+rc=$?
+set -e
+if [ "$rc" != 0 ] || [ "$out" != " " ]; then
+  bad "lib.sh with FBX_STAGING_FREE_PORTS=1: exit $rc, '$out', not the ports left to Docker"
+else
+  pass "lib.sh leaves the page and mailbox ports to Docker when FBX_STAGING_FREE_PORTS=1"
+fi
 origin_bad=(http://name.example.com https://name.example.com/ https://name.example.com:8443
   https://name.example.com/path "https://name.example.com?x=1" https:// https://-bad.example.com
   https://bad-.example.com https://name..example.com https://name.example.com. "https://name example.com")
