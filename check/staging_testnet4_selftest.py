@@ -40,6 +40,19 @@ def main():
     late = w.short_of_time(deadline=100_000, now=84_000, wait=14_400)
     if not late or "stops at" not in late[0]:
         problems.append(f"a step that cannot finish an hour before the stop was allowed: {late}")
+    one = [("sent", TXID, 0), ("completed", TXID, 9)]
+    found, reason = w.withdrawal_outcome(one)
+    if found or not reason or "Completed" not in reason or "block" not in reason:
+        problems.append(f"a withdrawal that completed before a second count was read was not accepted with its reason: {found} {reason}")
+    rose = [("sent", TXID, 0), ("sent", TXID, 1), ("completed", TXID, 9)]
+    if w.withdrawal_outcome(rose) != ([], None):
+        problems.append(f"a withdrawal whose count rose was not accepted: {w.withdrawal_outcome(rose)}")
+    for seen in ([("sent", TXID, 4), ("sent", TXID, 3), ("completed", TXID, 9)],
+                 [("completed", TXID, 9)],
+                 [("sent", TXID, 1), ("ended", "Failed")],
+                 [("sent", TXID, 1), ("completed", "ab" * 31 + "cd", 9)]):
+        if not w.withdrawal_outcome(seen)[0]:
+            problems.append(f"the withdrawal states {seen} were accepted")
     note = w.abort_note({"address": TB1, "txid": TXID, "sats": 20000})
     if TB1 not in note or "--sweep" not in note or "sits" not in note:
         problems.append(f"the note on an aborted journey does not say where the coins are and that the wipe needs --sweep: {note}")
