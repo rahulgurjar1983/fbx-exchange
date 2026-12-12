@@ -53,6 +53,24 @@ def main():
                  [("sent", TXID, 1), ("completed", "ab" * 31 + "cd", 9)]):
         if not w.withdrawal_outcome(seen)[0]:
             problems.append(f"the withdrawal states {seen} were accepted")
+    wait = w.chain_wait("the deposit", "the deposit", 14_400, TXID, TB1)
+    for part in ("did not confirm", "14400", TXID, TB1, "resume"):
+        if part not in wait:
+            problems.append(f"the chain-wait message does not say {part!r}: {wait}")
+    if w.CHAIN_WAIT_EXIT in (0, 1):
+        problems.append(f"running out of chain wait exits {w.CHAIN_WAIT_EXIT}, not a code of its own apart from success and failure")
+    for prior, send, request in ([{}, True, True],
+                                 [{"deposit": {"address": TB1, "txid": TXID}}, False, True],
+                                 [{"withdrawal": {"id": 129266}}, True, False],
+                                 [{"deposit": {"address": TB1, "txid": TXID}, "withdrawal": {"id": 129266}}, False, False]):
+        plan = w.resume_plan(prior)
+        if plan["send_deposit"] != send or plan["request_withdrawal"] != request:
+            problems.append(f"a resumed run with {prior} would send a deposit {plan['send_deposit']} or request a withdrawal "
+                            f"{plan['request_withdrawal']}, not {send} and {request}")
+    if not w.step_done({"steps": [{"name": "a", "problems": []}]}, "a"):
+        problems.append("a step that passed was not read as done")
+    if w.step_done({"steps": [{"name": "a", "problems": ["x"]}]}, "a"):
+        problems.append("a step that failed was read as done")
     journal = [{"kind": "withdrawal_completed", "body": {"id": 5, "txid": "aa" * 32, "network_fee": "552"}},
                {"kind": "withdrawal_completed", "body": {"id": 129266, "txid": TXID, "network_fee": "552"}},
                {"kind": "withdrawal_requested", "body": {"id": 129266}}]
