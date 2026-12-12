@@ -267,9 +267,9 @@ def journey(state, ask, evidence, final):
         write_durable(path, document)
         compose(env, "rm", "-sf", "page-origin")
         print(wait["message"], flush=True)
-        print(f"{len(skips)} skipped", flush=True)
         print(f"resume: run this journey again with the same evidence folder {evidence}; it holds the deposit and withdrawal already sent, "
               f"so it sends no second one", flush=True)
+        print(f"{len(skips)} skipped", flush=True)
         sys.exit(words.CHAIN_WAIT_EXIT)
     problems = []
     withdrawal = outcome.get("withdrawal") or {}
