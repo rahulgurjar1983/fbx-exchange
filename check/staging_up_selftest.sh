@@ -132,4 +132,107 @@ ports() {
 }
 ports 9999 9998 "8080 8025"
 ports "" "" "8080 8025"
+origin_bad=(http://name.example.com https://name.example.com/ https://name.example.com:8443
+  https://name.example.com/path "https://name.example.com?x=1" https:// https://-bad.example.com
+  https://bad-.example.com https://name..example.com https://name.example.com. "https://name example.com")
+no_marker
+for origin in "${origin_bad[@]}"; do
+  : > "$work/calls"
+  set +e
+  env -i PATH="$work/all" HOME="$work/home" FBX_STAGING_ROOT="$work/state" FBX_STAGING_ORIGIN="$origin" \
+    "$bash_exe" "$root/deploy/staging/up.sh" regtest > "$work/out" 2>&1
+  rc=$?
+  set -e
+  if [ "$rc" != 2 ] || ! grep -q '^refused' "$work/out" || [ -s "$work/calls" ]; then
+    bad "up.sh with the origin '$origin': exit $rc, $(said), calls: $(tr '\n' ';' < "$work/calls")"
+  else
+    pass "up.sh refuses the origin '$origin' before it runs any tool"
+  fi
+done
+origin_ok="https://staging.example.test"
+for origin in "$origin_ok" "https://a.b" "https://stage-1.example.co.uk"; do
+  set +e
+  out="$(env -i PATH="$work/all" HOME="$work/home" FBX_STAGING_ROOT="$work/origin-lib" \
+    "$bash_exe" -c 'here="$1/deploy/staging"; . "$here/lib.sh"; staging_args regtest; origin_validate "$2"; echo ok' \
+    _ "$root" "$origin" 2>&1)"
+  rc=$?
+  set -e
+  if [ "$rc" != 0 ] || [ "$(tr -d '\n' <<<"$out")" != ok ]; then
+    bad "origin_validate refuses the hostname '$origin': exit $rc, '$out'"
+  else
+    pass "origin_validate accepts the hostname '$origin'"
+  fi
+done
+rm -rf "$work/kratos.yml"
+set +e
+render_out="$(env -i PATH="$work/all" HOME="$work/home" FBX_STAGING_ROOT="$work/render-state" \
+  "$bash_exe" -c 'here="$1/deploy/staging"; . "$here/lib.sh"; staging_args regtest; kratos_render "$2" "$3"' \
+  _ "$root" "$work/kratos.yml" "$origin_ok" 2>&1)"
+rc=$?
+set -e
+if [ "$rc" != 0 ] || [ ! -f "$work/kratos.yml" ]; then
+  bad "kratos_render did not write the rendered config: exit $rc, '$render_out'"
+else
+  problems=()
+  for want in "base_url: $origin_ok/auth/" "default_browser_return_url: $origin_ok/" "- $origin_ok/" \
+    "ui_url: $origin_ok/error" "ui_url: $origin_ok/signup" "ui_url: $origin_ok/login" \
+    "ui_url: $origin_ok/verify" "ui_url: $origin_ok/settings" "default_browser_return_url: $origin_ok/"; do
+    grep -qF -- "$want" "$work/kratos.yml" || problems+=("without '$want'")
+  done
+  grep -q 'http://127.0.0.1:8080' "$work/kratos.yml" && problems+=("with a loopback URL")
+  [ "$(grep -c '^    secure: true$' "$work/kratos.yml")" = 1 ] || problems+=("without the session cookie's secure flag")
+  grep -q '^cookies:$' "$work/kratos.yml" || problems+=("without the continuity cookies' secure flag")
+  grep -q '^  secure: true$' "$work/kratos.yml" || problems+=("without the continuity cookies' secure flag")
+  if [ "${#problems[@]}" != 0 ]; then
+    bad "the rendered Kratos config is ${problems[*]}"
+  else
+    pass "the rendered Kratos config puts $origin_ok in every base and return URL and makes the cookies secure"
+  fi
+  if grep -q 'http://127.0.0.1:8080' "$root/deploy/kratos/kratos.yml"; then
+    pass "the base Kratos config is still the loopback one"
+  else
+    bad "kratos_render changed the base deploy/kratos/kratos.yml"
+  fi
+fi
+mkdir -p "$work/real-tools"
+ln -sf "$(command -v openssl)" "$work/real-tools/openssl"
+rm -f "$work/mail-auth"
+set +e
+mail_out="$(env -i PATH="$work/real-tools:$work/all" HOME="$work/home" FBX_STAGING_ROOT="$work/mail-state" \
+  "$bash_exe" -c 'here="$1/deploy/staging"; . "$here/lib.sh"; staging_args regtest; mail_auth_make "$2"' \
+  _ "$root" "$work/mail-auth" 2>&1)"
+rc=$?
+set -e
+mail_one="$(sha256sum "$work/mail-auth" 2>/dev/null | cut -d ' ' -f 1)"
+env -i PATH="$work/real-tools:$work/all" HOME="$work/home" FBX_STAGING_ROOT="$work/mail-state" \
+  "$bash_exe" -c 'here="$1/deploy/staging"; . "$here/lib.sh"; staging_args regtest; mail_auth_make "$2"' \
+  _ "$root" "$work/mail-auth" >/dev/null 2>&1 || true
+mail_two="$(sha256sum "$work/mail-auth" 2>/dev/null | cut -d ' ' -f 1)"
+if [ "$rc" != 0 ] || [ -z "$mail_one" ] || [ "$mail_one" != "$mail_two" ] || [ -n "$mail_out" ] \
+  || [ "$(stat -c %a "$work/mail-auth")" != 600 ] || ! grep -Eq '^fbx:[0-9a-f]{32}$' "$work/mail-auth"; then
+  bad "mail_auth_make: exit $rc, output '$mail_out', mode '$(stat -c %a "$work/mail-auth" 2>/dev/null)', content '$(cat "$work/mail-auth" 2>/dev/null)'"
+else
+  pass "mail_auth_make writes one owner-only password file, keeps it on a second call and prints nothing"
+fi
+rm -rf "$work/keep"
+set +e
+keep_out="$(env -i PATH="$work/all" HOME="$work/home" FBX_STAGING_ROOT="$work/keep" \
+  "$bash_exe" -c 'here="$1/deploy/staging"; . "$here/lib.sh"; staging_args regtest
+    mkdir -p "$state"
+    printf "https://first.example.com\n" > "$state/origin"
+    printf "one=%s\n" "$(origin_effective)"
+    FBX_STAGING_ORIGIN=https://second.example.com
+    origin_save "$(origin_effective)"
+    unset FBX_STAGING_ORIGIN
+    printf "two=%s\n" "$(origin_effective)"
+    unset FBX_STAGING_ORIGIN
+    rm -f "$state/origin"
+    printf "none=%s\n" "$(origin_effective)"' _ "$root" 2>&1)"
+rc=$?
+set -e
+if [ "$rc" != 0 ] || [ "$(tr -d '\n' <<<"$keep_out")" != "one=https://first.example.comtwo=https://second.example.comnone=" ]; then
+  bad "an origin is not kept across a second up: exit $rc, '$(tr '\n' ' ' <<<"$keep_out")'"
+else
+  pass "a stored origin is used by the next up without the variable, and a new one replaces it"
+fi
 [ "$fails" = 0 ] || exit 1

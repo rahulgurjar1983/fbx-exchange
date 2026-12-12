@@ -181,6 +181,64 @@ def cookie_on_tmpfs():
     return problems
 
 
+def container_id(service):
+    return docker("inspect", "-f", "{{.Id}}", f"{PROJECT}-{service}-1").strip()
+
+
+def origin_case(env, state, first):
+    origin = "https://staging.example.test"
+    services = ("bitcoind", "custody", "exchange", "kratos", "mailpit")
+    before = {name: container_id(name) for name in services}
+    rc, out = script({**env, "FBX_STAGING_ORIGIN": origin}, "up")
+    problems = [f"up.sh with a public origin exited {rc}: {out}"] if rc != 0 else []
+    if rc == 0:
+        again = state_digests(state)
+        problems += [f"{k} changed from {first[k]} to {again[k]}" for k in first if first[k] != again[k]]
+        config = (state / "kratos.yml").read_text() if (state / "kratos.yml").is_file() else ""
+        for want in (f"base_url: {origin}/auth/", f"default_browser_return_url: {origin}/", f"ui_url: {origin}/signup"):
+            if want not in config:
+                problems.append(f"the rendered Kratos config has no {want!r}")
+        if "http://127.0.0.1:8080" in config:
+            problems.append("the rendered Kratos config still has a loopback URL")
+        page = docker("inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", f"{PROJECT}-exchange-1")
+        if f"FBX_PAGE_ORIGIN={origin}" not in page:
+            problems.append("the exchange does not run with FBX_PAGE_ORIGIN set to the public origin")
+        for name in ("bitcoind", "custody"):
+            if container_id(name) != before[name]:
+                problems.append(f"the origin change restarted {name}")
+        for name in ("exchange", "kratos", "mailpit"):
+            if container_id(name) == before[name]:
+                problems.append(f"the origin change did not restart {name}")
+        exchange_port = port("exchange", "8081")
+        r = subprocess.run(["curl", "-sS", "--max-time", "30", "-o", "/dev/null", "-w", "%{http_code} %{redirect_url}",
+                            "-H", "Host: staging.example.test", "-H", "X-Forwarded-Proto: https",
+                            f"http://127.0.0.1:{exchange_port}/auth/self-service/registration/browser"],
+                           capture_output=True, text=True, timeout=60, check=False)
+        code, _, location = (r.stdout.strip() + "  ").partition(" ")
+        if code != "303" or not location.strip().startswith(f"{origin}/"):
+            problems.append(f"the sign-up flow start answered {r.stdout.strip()!r}, not a redirect to {origin}")
+        r = subprocess.run(["curl", "-sS", "--max-time", "30", "-D", "-", "-o", "/dev/null",
+                            "-H", "Host: staging.example.test", "-H", "X-Forwarded-Proto: https",
+                            f"http://127.0.0.1:{exchange_port}/auth/self-service/registration/browser"],
+                           capture_output=True, text=True, timeout=60, check=False)
+        for line in r.stdout.splitlines():
+            if line.lower().startswith("set-cookie:") and "secure" not in line.lower():
+                problems.append(f"a cookie is set without Secure: {line}")
+        mailbox_port = port("mailpit", "8025")
+        plain = subprocess.run(["curl", "-sS", "--max-time", "30", "-o", "/dev/null", "-w", "%{http_code}",
+                                f"http://127.0.0.1:{mailbox_port}/api/v1/messages"],
+                               capture_output=True, text=True, timeout=60, check=False).stdout.strip()
+        password = (state / "mail-auth").read_text().split(":", 1)[1].strip()
+        with_password = subprocess.run(["curl", "-sS", "--max-time", "30", "-u", f"fbx:{password}", "-o", "/dev/null",
+                                        "-w", "%{http_code}", f"http://127.0.0.1:{mailbox_port}/api/v1/messages"],
+                                       capture_output=True, text=True, timeout=60, check=False).stdout.strip()
+        if plain != "401" or with_password != "200":
+            problems.append(f"the mailbox answers {plain} without the password and {with_password} with it, not 401 and 200")
+        if password in out:
+            problems.append("up.sh printed the mailbox password")
+    check("12", "a_public_origin_reaches_the_identity_flow_and_locks_the_mailbox_while_the_journal_stays", problems)
+
+
 def journey(env, state, limit):
     old = int(time.time()) - limit * 3600 - 60
     docker("volume", "create", "--label", f"fbx.staging.owner={PROJECT}", "--label", f"fbx.staging.chain={CHAIN}",
@@ -220,6 +278,7 @@ def journey(env, state, limit):
     if containers() != made:
         problems.append(f"the second up made or replaced containers: {len(set(containers()) - set(made))} new")
     check("6", "up_twice_keeps_the_journal_terms_keys_tls_marker_timer_and_every_container", problems)
+    origin_case(env, state, first)
     owner_before = exists("volume", "fbx-staging-marker")
     r = subprocess.run(["bash", str(STAGING / "wipe.sh"), "testnet4", "--abandon"], env=env, capture_output=True, text=True,
                        timeout=600, check=False)
@@ -315,7 +374,7 @@ def main():
             if anything_left():
                 problems.append(f"{PROJECT} still has {anything_left()}")
             check("11", "the_check_leaves_nothing_behind", problems)
-    if any(problems for _, _, problems in results) or len(results) != 11:
+    if any(problems for _, _, problems in results) or len(results) != 12:
         sys.exit(1)
 
 

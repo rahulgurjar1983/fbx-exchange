@@ -16,6 +16,8 @@ VARIANTS = {
                 "rpc": "http://127.0.0.1:18443", "flags": ["-regtest", "-blockfilterindex=1"],
                 "absent": ["-chain=testnet4", "-testnet4"]},
 }
+ORIGIN_FILE = STAGING / "compose.staging-origin.yaml"
+ORIGIN = "https://staging.example.test"
 LOOPBACK_RPC = ["-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1", "-listen=0"]
 JOURNAL = "d" * 64
 LISTENERS = {
@@ -196,6 +198,43 @@ def exchange_reads_the_fixture_clock(m):
     return []
 
 
+def page_origin_and_mailbox(m, origin, env):
+    services = m["services"]
+    problems = []
+    wanted = "http://127.0.0.1:8080" if origin is None else origin
+    got = (services["exchange"].get("environment") or {}).get("FBX_PAGE_ORIGIN")
+    if got != wanted:
+        problems.append(f"exchange FBX_PAGE_ORIGIN is {got!r}, not {wanted!r}")
+    mailpit = services.get("mailpit") or {}
+    environment = mailpit.get("environment") or {}
+    mounts = [v for v in mailpit.get("volumes") or [] if v.get("target") == "/run/fbx-mail-auth"]
+    if origin is None:
+        if "MP_UI_AUTH_FILE" in environment:
+            problems.append(f"mailpit asks for a password file without a public origin: {environment.get('MP_UI_AUTH_FILE')!r}")
+        if mailpit.get("user") != "65534:65534":
+            problems.append(f"mailpit runs as {mailpit.get('user')!r} without a public origin")
+        if mounts:
+            problems.append("mailpit mounts a password file without a public origin")
+    else:
+        if environment.get("MP_UI_AUTH_FILE") != "/run/fbx-mail-auth":
+            problems.append(f"mailpit MP_UI_AUTH_FILE is {environment.get('MP_UI_AUTH_FILE')!r}, not '/run/fbx-mail-auth'")
+        if mailpit.get("user") != f"{env['FBX_UID']}:{env['FBX_GID']}":
+            problems.append(f"mailpit runs as {mailpit.get('user')!r}, not the state's owner, so it cannot read the password file")
+        source = Path(env["FBX_STAGING_STATE"]) / "mail-auth"
+        if len(mounts) != 1 or mounts[0].get("type") != "bind" or Path(mounts[0].get("source", "")).resolve() != source.resolve() \
+                or not mounts[0].get("read_only"):
+            problems.append(f"mailpit does not mount {source} read-only at /run/fbx-mail-auth: {mounts}")
+    kratos = [v for v in (services.get("kratos") or {}).get("volumes") or [] if v.get("target") == "/etc/kratos/kratos.yml"]
+    if origin is None:
+        if kratos:
+            problems.append("kratos takes a rendered config without a public origin")
+    else:
+        wanted_file = Path(env["FBX_KRATOS_CONFIG_FILE"]).resolve()
+        if len(kratos) != 1 or Path(kratos[0].get("source", "")).resolve() != wanted_file or not kratos[0].get("read_only"):
+            problems.append(f"kratos does not mount {wanted_file} read-only at /etc/kratos/kratos.yml: {kratos}")
+    return problems
+
+
 def main():
     if shutil.which("docker") is None:
         fail("docker is required")
@@ -217,16 +256,24 @@ def main():
                      ("3", "custody_is_the_real_service_in_test_mode_in_the_nodes_namespace"),
                      ("4", "exchange_has_the_terms_both_listeners_and_the_pilots_seal_interval"),
                      ("5", "nothing_is_published_off_loopback"), ("6", "node_and_custody_are_hardened"),
-                     ("7", "the_rpc_cookie_lives_on_an_owner_only_tmpfs"), ("8", "exchange_reads_the_fixture_clock_as_every_stack_off_aws")]
+                     ("7", "the_rpc_cookie_lives_on_an_owner_only_tmpfs"), ("8", "exchange_reads_the_fixture_clock_as_every_stack_off_aws"),
+                     ("9", "the_default_origin_is_loopback_and_the_mailbox_needs_no_password")]
             if error is not None:
                 for number, name in names:
                     check(f"{n}.{number}", f"{chain}_{name}", [f"the {chain} files do not merge: {error}"])
                 continue
             found = [project_is_staging(m, want), node_runs_the_chain(m, want, env), custody_is_real_and_in_test_mode(m, want, env),
                      exchange_has_terms_and_listeners(m), nothing_published_off_loopback(m), node_and_custody_hardened(m, env),
-                     cookie_on_tmpfs(m, env), exchange_reads_the_fixture_clock(m)]
+                     cookie_on_tmpfs(m, env), exchange_reads_the_fixture_clock(m), page_origin_and_mailbox(m, None, env)]
             for (number, name), problems in zip(names, found):
                 check(f"{n}.{number}", f"{chain}_{name}", problems)
+            origin_env = {**host_env(tmp, chain, want["project"]), "FBX_PAGE_ORIGIN": ORIGIN,
+                          "FBX_KRATOS_CONFIG_FILE": str(tmp / "origin-kratos.yml")}
+            (tmp / "origin-kratos.yml").write_text("")
+            origin_model, origin_error = model([*want["files"], ORIGIN_FILE], origin_env)
+            check(f"{n}.10", f"{chain}_a_public_origin_reaches_the_page_and_locks_the_mailbox",
+                  [f"the public origin files do not merge: {origin_error}"] if origin_error is not None
+                  else page_origin_and_mailbox(origin_model, ORIGIN, origin_env))
     failed = 0
     for number, name, problems in sorted(results):
         if problems:
