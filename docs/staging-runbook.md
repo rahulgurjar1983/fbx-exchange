@@ -32,8 +32,9 @@ It prints nothing. That is normal.
 
 1. Open **Funds**. You see your deposit address and its QR code.
 2. Send at least 0.0001 test BTC to that address from your testnet4 wallet.
-3. Your deposit shows as **Pending** with a count of confirmations. It is credited after 6.
-   A confirmation comes about every 10 minutes, so this takes about an hour. Some take longer.
+3. Your deposit shows as **Pending** with a count of confirmations, starting at 0. It is
+   credited after 6. Test blocks come in bursts: on 12 December one deposit took 6 minutes,
+   and another waited 4.6 hours for its first confirmation. Plan for an hour or more.
 4. When it says **Credited**, your BTC balance goes up.
 
 ## 4. Withdraw
@@ -42,7 +43,7 @@ It prints nothing. That is normal.
    BTC. Choose **Review**.
 2. Tick the box, type the last 4 characters of the address, and choose **Send withdrawal**.
 3. You see **Withdrawal requested**, then the transaction id, then the confirmations, then
-   **Completed**. This also takes about an hour.
+   **Completed**. This also takes an hour or more.
 
 ## The 24 hour limit
 
