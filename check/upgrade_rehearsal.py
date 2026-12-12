@@ -677,11 +677,12 @@ class Rehearsal:
         served = time.time() - self.started_at()
         while self.serving() != 200 and time.monotonic() < deadline:
             time.sleep(0.5)
-        stage = {"line": self.start_said(), "served_s": served, "state_same": self.users_state() == held}
+        stage = {"line": self.start_said(), "served_s": served}
         if count_reads:
-            time.sleep(STATS_FLUSH_S)
+            self.sleep(STATS_FLUSH_S)
             stage["rows_read"] = self.journal_rows_read() - read_before
             say(f"{label}: its start and first {STATS_FLUSH_S} s read {stage['rows_read']} journal rows")
+        stage["state_same"] = self.users_state() == held
         say(f"{label}: served {served:.1f} s after its process started; {stage['line']}")
         return stage
 
