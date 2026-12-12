@@ -1200,6 +1200,16 @@ def roll_preconditions(rig):
     def foreign(r):
         (r.fake / "docker-ps").write_text("some-other-stack-web-1\n")
 
+    def new_repo(r):
+        r.host("before", "facts", lambda t: "\n".join(ln for ln in t.splitlines() if not ln.startswith("FACT image FBX_POSTGRES_IMAGE=")) + "\n")
+
+    def new_repo_kept(r):
+        new_repo(r)
+        (r.fake / "gone-fbx-postgres").touch()
+
+    def postgres_differs(r):
+        r.host("before", "facts", lambda t: t.replace(digest("fbx-postgres", FROM_SHA), digest("fbx-postgres", "2" * 40)))
+
     stops("dirty", dirty, "the checkout has changes")
     stops("moved", moved, "main has moved")
     stops("other-head", other_head, "HEAD is not")
@@ -1213,6 +1223,14 @@ def roll_preconditions(rig):
     stops("timeshift", timeshift, "timeshift")
     stops("busy-io", busy_io, "io pressure")
     stops("foreign", foreign, "container")
+    stops("new-repo", new_repo, "is new to it, but ECR holds")
+    stops("postgres-differs", postgres_differs, "live is not the release")
+    r = RollRig(rig.tmp / "new-repo-kept")
+    new_repo_kept(r)
+    rc, out, err = r.go(step="U1")
+    end = [l for l in r.record("r") if l["event"] == "end"]
+    if rc != 0 or not end or end[-1].get("step") != "U1" or end[-1].get("exit") != 0 or r.began("r", "U2"):
+        problems.append(f"a repository the from release never built, with no digest of its from tag in ECR, should pass U1: {rc} {end[-1:]} {(out + err)[-300:]}")
     r = RollRig(rig.tmp / "main-moved")
     (r.root / "x").write_text("x")
     r.git("add", "-A")
