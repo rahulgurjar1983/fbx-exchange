@@ -32,6 +32,11 @@ def main():
     for seen in ([], [2, 1], [1, 1], [1, 6], [0, 1]):
         if not w.counted(seen, 6):
             problems.append(f"the count {seen} was accepted")
+    if w.short_of_time(deadline=100_000, now=80_000, wait=14_400) != []:
+        problems.append("a step with its whole chain wait and an hour to spare was refused")
+    late = w.short_of_time(deadline=100_000, now=84_000, wait=14_400)
+    if not late or "stops at" not in late[0]:
+        problems.append(f"a step that cannot finish an hour before the stop was allowed: {late}")
     if w.sats("0.00020000") != 20000 or w.sats("0.0001") != 10000:
         problems.append("BTC text was not read as whole satoshis")
     if problems:
