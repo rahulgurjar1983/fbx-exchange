@@ -249,6 +249,21 @@ def postgres_archives_its_wal_from_the_registry_image(m):
     return problems
 
 
+def postgres_verifies_s3_against_the_system_bundle(m):
+    problems = []
+    env = m["services"].get("postgres", {}).get("environment") or {}
+    for key in ("PGBACKREST_REPO1_STORAGE_CA_FILE", "PGBACKREST_REPO1_S3_CA_FILE"):
+        if key in env:
+            problems.append(f"the pilot sets {key}={env[key]!r}, a test CA; it must verify against the system bundle")
+    if env.get("PGBACKREST_REPO1_STORAGE_VERIFY_TLS", "y") not in ("y", "true"):
+        problems.append(f"the pilot sets PGBACKREST_REPO1_STORAGE_VERIFY_TLS={env['PGBACKREST_REPO1_STORAGE_VERIFY_TLS']!r}, so it does not verify S3's certificate")
+    dockerfile = (DEPLOY / "postgres" / "Dockerfile").read_text()
+    installs = [ln.strip() for ln in dockerfile.splitlines() if "apt-snapshot" in ln]
+    if not any("ca-certificates" in ln for ln in installs):
+        problems.append("deploy/postgres/Dockerfile installs no ca-certificates, so pgBackRest has no system CA bundle to verify S3 with")
+    return problems
+
+
 TERMS_WORD = "$FBX_TERMS_COMPOSE"
 
 
@@ -413,6 +428,7 @@ def main():
         check("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none",
               archive_expiry_per_phase(models))
         check("1.8", "pilot_postgres_archives_its_wal_from_the_registry_image", postgres_archives_its_wal_from_the_registry_image(m))
+        check("1.11", "pilot_postgres_verifies_s3_against_the_system_bundle_and_sets_no_test_ca", postgres_verifies_s3_against_the_system_bundle(m))
     failed = 0
     for number, name, problems in sorted(results):
         if problems:

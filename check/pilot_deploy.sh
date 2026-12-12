@@ -83,6 +83,7 @@ done
 echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.yml"
 
 bash "$root/check/push_images_selftest.sh"
+python3 -I "$root/check/postgres_ca.py"
 python3 -I - "$root" <<'PY'
 import pathlib
 import re
