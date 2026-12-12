@@ -28,6 +28,7 @@ FUNDER_FEE_RATE = 2
 CHAIN_WAIT_S = 4 * 3600
 BROWSER_TIMEOUT_S = 9 * 3600
 results = []
+skips = []
 
 
 class Broken(Exception):
@@ -37,6 +38,11 @@ class Broken(Exception):
 def check(number, name, problems):
     results.append((number, name, problems))
     print(f"{'FAIL' if problems else 'PASS'} {number} {name}{': ' + '; '.join(problems) if problems else ''}", flush=True)
+
+
+def skip(number, name, reason):
+    skips.append((number, name, reason))
+    print(f"SKIP {number} {name}: {reason}", flush=True)
 
 
 def run(argv, timeout=600, env=None):
@@ -248,14 +254,20 @@ def journey(state, ask, evidence, final):
              "a_withdrawal_from_the_page_shows_its_txid_counts_confirmations_and_completes"]
     for n, name in enumerate(names, start=2):
         check(str(n), name, steps.get(name, ["the browser never reached this step"]))
-    check(str(len(names) + 2), "the_browser_runs_every_step_to_the_end", [] if wait else sp.browser_exit(browser.returncode))
+    if wait:
+        skip(str(len(names) + 2), "the_browser_runs_every_step_to_the_end",
+             f"the chain did not confirm {wait['step']} within its chain wait, so the run is resumed from its evidence")
+    else:
+        check(str(len(names) + 2), "the_browser_runs_every_step_to_the_end", sp.browser_exit(browser.returncode))
     if wait:
         outcome["results"] = [{"number": n, "name": name, "problems": p} for n, name, p in results]
         document.update(outcome)
         document["intent"] = read_intent(state, document)
+        document["skipped"] = [{"number": n, "name": name, "reason": r} for n, name, r in skips]
         write_durable(path, document)
         compose(env, "rm", "-sf", "page-origin")
         print(wait["message"], flush=True)
+        print(f"{len(skips)} skipped", flush=True)
         print(f"resume: run this journey again with the same evidence folder {evidence}; it holds the deposit and withdrawal already sent, "
               f"so it sends no second one", flush=True)
         sys.exit(words.CHAIN_WAIT_EXIT)
@@ -282,6 +294,7 @@ def journey(state, ask, evidence, final):
     document["intent"] = read_intent(state, document)
     write_durable(path, document)
     compose(env, "rm", "-sf", "page-origin")
+    print(f"{len(skips)} skipped", flush=True)
     return len(names) + 3
 
 

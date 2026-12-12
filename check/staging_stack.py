@@ -26,6 +26,7 @@ KEPT = ["terms.json", "operator-1.pem", "operator-2.pem", "tls/ca.pem", "tls/ser
 LEASE_TRIES = 120
 NOT_OURS = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
 results = []
+skips = []
 
 
 class Broken(Exception):
@@ -39,6 +40,11 @@ def fail(message):
 def check(number, name, problems):
     results.append((number, name, problems))
     print(f"{'FAIL' if problems else 'PASS'} {number} {name}{': ' + '; '.join(problems) if problems else ''}", flush=True)
+
+
+def skip(number, name, reason):
+    skips.append((number, name, reason))
+    print(f"SKIP {number} {name}: {reason}", flush=True)
 
 
 def limit_hours():
@@ -208,6 +214,19 @@ def http_code(url, auth=None, tries=120):
     return status
 
 
+def cookie_problems(lines):
+    cookies = [line for line in lines if line.lower().startswith("set-cookie:")]
+    if not cookies:
+        return ["the sign-up flow start set no cookie, so its Secure and HttpOnly flags were not shown"]
+    problems = []
+    for line in cookies:
+        low = line.lower()
+        missing = [flag for flag in ("secure", "httponly") if flag not in low]
+        if missing:
+            problems.append(f"a cookie is set without {' and '.join(missing)}: {line}")
+    return problems
+
+
 def origin_case(env, state, first):
     origin = "https://staging.example.test"
     services = ("bitcoind", "custody", "exchange", "kratos", "mailpit")
@@ -251,9 +270,7 @@ def origin_case(env, state, first):
                                   timeout=60, check=False)
             problems.append(f"the sign-up flow start answered {status} with the action {action!r} and the location {location!r}, "
                             f"not a URL under {origin}: {(logs.stdout + logs.stderr)[-600:]}")
-        for line in lines:
-            if line.lower().startswith("set-cookie:") and "secure" not in line.lower():
-                problems.append(f"a cookie is set without Secure: {line}")
+        problems += cookie_problems(lines)
         mailbox_port = port("mailpit", "8025")
         mailbox = f"http://127.0.0.1:{mailbox_port}/api/v1/messages"
         plain = http_code(mailbox)
@@ -393,7 +410,8 @@ def main():
             if anything_left():
                 problems.append(f"{PROJECT} still has {anything_left()}")
             check("11", "the_check_leaves_nothing_behind", problems)
-    if any(problems for _, _, problems in results) or len(results) != 11:
+    print(f"{len(skips)} skipped", flush=True)
+    if any(problems for _, _, problems in results) or len(results) + len(skips) != 11:
         sys.exit(1)
 
 

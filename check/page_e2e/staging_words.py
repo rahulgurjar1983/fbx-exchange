@@ -143,11 +143,11 @@ def withdrawal_outcome(seen):
     if txids != [end[1]]:
         return [f"the page showed the txids {txids}, not the completed {end[1]}"], None
     counts = [s[2] for s in sent]
-    if any(b > a for a, b in zip(counts, counts[1:])):
-        return [], None
+    if any(b < a for a, b in zip(counts, counts[1:])):
+        return [f"the withdrawal's count went {counts}, not rising"], None
     if len(sent) == 1:
         return [], "the page showed Completed with its block before a second confirmation count could be read"
-    return [f"the withdrawal's count went {counts}, not rising"], None
+    return [], None
 
 
 def counted(seen, final):
