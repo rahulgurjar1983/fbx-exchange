@@ -23,7 +23,7 @@ finish() {
 }
 trap finish EXIT
 mkdir -p "$work/bin" "$work/state" "$work/bad-sort" "$work/ws" "$work/check"
-cp "$here"/ci_*.sh "$here/test_env.sh" "$work/check/"
+cp "$here"/ci_*.sh "$here/test_env.sh" "$here/remove_test_db.sh" "$work/check/"
 cat >"$work/check/ci_leftover_stop.sh" <<'STUB'
 #!/bin/sh
 echo "${STUB_STOP_LINE:-PASS: stopped 0 process(es) an earlier job of this runner left}"
@@ -140,7 +140,7 @@ serving() { curl -sf -o /dev/null --max-time 2 "$1/minio/health/live"; }
 field() { sed -n "s|.*$1=\([^ ]*\).*|\1|p" <<<"$2" | head -n 1; }
 for n in a b; do
   mkdir -p "$work/slot-$n/check"
-  cp "$here"/ci_*.sh "$here/test_env.sh" "$work/slot-$n/check/"
+  cp "$here"/ci_*.sh "$here/test_env.sh" "$here/remove_test_db.sh" "$work/slot-$n/check/"
   cp "$work/check/ci_leftover_stop.sh" "$work/slot-$n/check/"
   "$work/slot-$n/check/test_env.sh" >"$work/slot-$n.env" || { echo "FAIL: slot $n's test environment did not start" >&2; exit 1; }
 done

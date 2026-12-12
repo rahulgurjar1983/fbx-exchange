@@ -19,7 +19,7 @@ cleanup() {
 trap cleanup EXIT
 for n in a b; do
   mkdir -p "$work/$n/check"
-  cp "$root/check/test_env.sh" "$work/$n/check/"
+  cp "$root/check/test_env.sh" "$root/check/remove_test_db.sh" "$work/$n/check/"
 done
 field() { sed -n "s|.*$1=\([^ ]*\).*|\1|p" <<<"$2" | head -n 1; }
 db_port() { sed -n 's|.*@127.0.0.1:\([0-9]*\)/.*|\1|p' <<<"$1"; }

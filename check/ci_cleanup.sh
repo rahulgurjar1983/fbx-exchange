@@ -53,26 +53,7 @@ count=0
 if [ -n "$envs" ]; then
   mapfile -t ids <<<"$envs"
   count=${#ids[@]}
-  deadline=$(($(date +%s) + list_bound))
-  rc=0
-  out="$(timeout -k 10 "$list_bound" docker rm -f -v "${ids[@]}" 2>&1)" || rc=$?
-  if [ "$rc" != 0 ]; then
-    case "$rc" in 124 | 137) refused "remove a test environment's database" "$rc" "$out" ;; esac
-    if grep -qvE '^Error response from daemon: removal of container [0-9a-f]+ is already in progress$' <<<"$out"; then
-      refused "remove a test environment's database" "$rc" "$out"
-    fi
-    while :; do
-      left=$((deadline - $(date +%s)))
-      if [ "$left" -le 0 ]; then
-        echo "could not remove a test environment's database within its time bound: it was still there $list_bound s after Docker said: $out" >&2
-        exit 1
-      fi
-      still="$(timeout -k 10 "$left" docker ps -aq --filter "label=fbx.test-env.root=$ws")" \
-        || refused "list this checkout's test databases while another removal of them was in progress" $? ""
-      [ -n "$still" ] || break
-      sleep 1
-    done
-  fi
+  "$(dirname "$0")/remove_test_db.sh" "$list_bound" "label=fbx.test-env.root=$ws" "${ids[@]}"
 fi
 
 out="$(timeout -k 10 "$down_bound" "$(dirname "$0")/test_env.sh" stop 2>&1)" || refused "stop this checkout's test_env.sh environment" $? "$out"

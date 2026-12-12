@@ -8,7 +8,7 @@ here="$(cd "$(dirname "$0")" && pwd -P)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/ws" "$work/check"
-cp "$here"/ci_*.sh "$here/test_env.sh" "$work/check/"
+cp "$here"/ci_*.sh "$here/test_env.sh" "$here/remove_test_db.sh" "$work/check/"
 cat >"$work/check/ci_leftover_stop.sh" <<'STUB'
 #!/bin/sh
 echo "PASS: stopped $STUB_STOPPED process(es) an earlier job of this runner left"

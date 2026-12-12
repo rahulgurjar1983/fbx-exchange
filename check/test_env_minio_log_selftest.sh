@@ -14,7 +14,7 @@ finish() {
 trap finish EXIT
 
 mkdir -p "$work/check" "$work/bin"
-cp "$here/test_env.sh" "$work/check/"
+cp "$here/test_env.sh" "$here/remove_test_db.sh" "$work/check/"
 printf '#!/usr/bin/env bash\necho boom >&2\nexit 3\n' >"$work/minio"
 chmod +x "$work/minio"
 got="$(sha256sum "$work/minio" | cut -d ' ' -f 1)"
