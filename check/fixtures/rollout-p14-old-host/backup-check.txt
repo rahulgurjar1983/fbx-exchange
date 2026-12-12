@@ -1,0 +1,4 @@
+BACKUP_PLAN previous /var/backups/fbx-p13-00000000/journal-rows-from-4041137.copy last 4186722 from 4186722 head 4692829 previous_matches yes
+BACKUP_TOOLS timeout ionice pg_dump
+BACKUP_PRECHECK ok
+DONE

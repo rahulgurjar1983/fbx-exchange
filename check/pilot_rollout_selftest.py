@@ -3373,6 +3373,193 @@ def p14_rig(tmp, name, spec=None):
     return r
 
 
+OLD_HOST_FIXTURE = ROOT / "check" / "fixtures" / "rollout-p14-old-host"
+FIXTURE_TOKENS = {"fbx-exchange": "a1" * 32, "fbx-minio": "b2" * 32, "fbx-chrony": "c3" * 32, "fbx-front": "d4" * 32}
+
+
+def p14_old_host_files(commit):
+    files = {}
+    for path in sorted(OLD_HOST_FIXTURE.glob("*.txt")):
+        text = path.read_text()
+        for repo, token in FIXTURE_TOKENS.items():
+            text = text.replace(token, digest(repo, commit)[len("sha256:"):])
+        files[path.name] = text
+    return files
+
+
+def p14_old_host_after(before, frm, to):
+    def swap_all(text, old, new):
+        if old not in text:
+            raise AssertionError(f"{old!r} is not in the old-host record")
+        return text.replace(old, new)
+
+    old = lambda repo: digest(repo, frm)
+    new = lambda repo: digest(repo, to)
+    registry = lambda text: text.replace("000000000000.dkr.ecr.us-east-1.amazonaws.com", REGISTRY)
+    after = {}
+    f = registry(before["facts.txt"])
+    for repo in REPO_VARS:
+        f = f.replace("@" + old(repo), "@" + new(repo))
+    f = swap_all(f, "FACT lease 17|fbx-exchange-1-00000000", "FACT lease 18|fbx-exchange-1-00000000")
+    f = swap_all(f, "FACT watch_done 0", "FACT watch_done 1")
+    f = swap_all(f, "FACT exchange_started 2026-12-11T06:20:34.203145097Z",
+                 "FACT exchange_started 2026-12-12T17:30:00.000000000Z")
+    f = swap_all(f, "FACT exchange_listening", "FACT serve_seconds 3.60\nFACT serve_started 2026-12-12T17:30:00.000000000Z\nFACT exchange_listening")
+    f = swap_all(f, "FACT image FBX_FRONT_IMAGE=", "FACT image FBX_POSTGRES_IMAGE=" + REGISTRY + "/fbx-postgres@" + new("fbx-postgres") + "\nFACT image FBX_FRONT_IMAGE=")
+    f = swap_all(f, "FACT running fbx-postgres-1 postgres:17.6 yes",
+                 "FACT running fbx-postgres-1 " + REGISTRY + "/fbx-postgres@" + new("fbx-postgres") + " yes")
+    after["facts.txt"] = f
+    r = registry(before["record.txt"])
+    for repo in REPO_VARS:
+        r = r.replace("@" + old(repo), "@" + new(repo))
+    r = swap_all(r, "J_HEAD 4692523 count 4692523", "J_HEAD 4692923 count 4692923")
+    after["record.txt"] = r
+    p = registry(before["pgstate.txt"])
+    for repo in REPO_VARS:
+        p = p.replace("@" + old(repo), "@" + new(repo))
+    p = swap_all(p, "J_HEAD 4692420", "J_HEAD 4692920")
+    p = swap_all(p, "LEASE 17|fbx-exchange-1-00000000", "LEASE 18|fbx-exchange-1-00000000")
+    p = swap_all(p, "REFINERY 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+                 "REFINERY 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23")
+    after["pgstate.txt"] = p
+    s = before["settings.txt"]
+    s = swap_all(s, "FBX_TERMS_COMPOSE,FBX_UID",
+                 "FBX_TERMS_COMPOSE,FBX_UID,FBX_POSTGRES_IMAGE,FBX_DATABASE_BACKUP_BUCKET,FBX_DATABASE_BACKUP_REGION,FBX_DATABASE_BACKUP_ENDPOINT")
+    s = swap_all(s, ",FBX_LISTEN,", ",FBX_DATA_DIR,FBX_LISTEN,")
+    for name in ("FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION", "FBX_DATABASE_BACKUP_ENDPOINT", "FBX_DATA_DIR"):
+        s = swap_all(s, f"SET {name} 0", f"SET {name} 1")
+    s = swap_all(s, "VALUE_HOST FBX_POSTGRES_IMAGE \n", "VALUE_HOST FBX_POSTGRES_IMAGE " + REGISTRY + "/fbx-postgres@" + new("fbx-postgres") + "\n")
+    s = swap_all(s, "VALUE_HOST FBX_DATABASE_BACKUP_BUCKET \n", "VALUE_HOST FBX_DATABASE_BACKUP_BUCKET fbx-pilot-database-backup-000000000000-us-west-2-an\n")
+    s = swap_all(s, "VALUE_HOST FBX_DATABASE_BACKUP_REGION \n", "VALUE_HOST FBX_DATABASE_BACKUP_REGION us-west-2\n")
+    s = swap_all(s, "VALUE_HOST FBX_DATABASE_BACKUP_ENDPOINT \n", "VALUE_HOST FBX_DATABASE_BACKUP_ENDPOINT s3.us-west-2.amazonaws.com\n")
+    s = swap_all(s, "VALUE_EXCH FBX_DATA_DIR \n", "VALUE_EXCH FBX_DATA_DIR /var/lib/fbx\n")
+    s = swap_all(s, "FILE_SHA compose.yaml 398493487e952623", "FILE_SHA compose.yaml 1111111111111111")
+    s = swap_all(s, "FILE_SHA compose.pilot.yaml 0f76f2a980a4a9c3", "FILE_SHA compose.pilot.yaml 5555555555555555")
+    s = swap_all(s, "FILE_SHA compose.backup.yaml -", "FILE_SHA compose.backup.yaml b7b7b7b7b7b7b7b7")
+    s = swap_all(s, "FILE_SHA compose.pilot-backup.yaml -", "FILE_SHA compose.pilot-backup.yaml c8c8c8c8c8c8c8c8")
+    s = swap_all(s, "FILE_SHA fbx-pilot.service 2f7808f25d4b2cf0", "FILE_SHA fbx-pilot.service e9e9e9e9e9e9e9e9")
+    s = swap_all(s, "compose.pilot-identity.yaml $FBX_TERMS_COMPOSE",
+                 "compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml $FBX_TERMS_COMPOSE")
+    s = swap_all(s, "LEASE 17|fbx-exchange-1-00000000|", "LEASE 18|fbx-exchange-1-00000000|")
+    after["settings.txt"] = s
+    se = swap_all(before["sessions.txt"], "NOW 1797094780", "NOW 1797098380")
+    after["sessions.txt"] = se
+    sn = registry(before["snapshots.txt"])
+    for repo in REPO_VARS:
+        sn = sn.replace("@" + old(repo), "@" + new(repo))
+    sn = swap_all(sn, "HEAD 4692237", "HEAD 4692923")
+    sn = swap_all(sn, "NEWEST_SNAPSHOT seq 4678211 time 2026-12-12T16:01:00.132694Z epoch 17",
+                  "NEWEST_SNAPSHOT seq 4692823 time 2026-12-12T17:30:00.037745Z epoch 18")
+    sn = swap_all(sn, "EXCH started=2026-12-11T06:20:34.203145097Z restarts=0",
+                  "EXCH started=2026-12-12T17:30:00.000000000Z restarts=0")
+    after["snapshots.txt"] = sn
+    after["chain.txt"] = before["chain.txt"]
+    after["disk.txt"] = before["disk.txt"]
+    after["feedback-count.txt"] = before["feedback-count.txt"]
+    return after
+
+
+def p14_old_host_rig(tmp, name, spec=None):
+    r = RollRig(tmp / name)
+    frm = r.commit
+    (r.repo / "compose.pilot-backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
+    (r.repo / "fbx-pilot.service").write_text(
+        "[Service]\nExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml up -d --no-build --remove-orphans\n")
+    (r.repo / "ansible" / "pilot-phase.yml").write_text(
+        "FBX_DATABASE_BACKUP_BUCKET=x\nFBX_DATABASE_BACKUP_REGION=x\nFBX_DATABASE_BACKUP_ENDPOINT=x\n")
+    (r.root / "deploy" / "compose.yaml").write_text("services:\n  exchange:\n    environment:\n      FBX_DATA_DIR: ${FBX_DATA_DIR}\n")
+    (r.root / "deploy" / "compose.backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
+    (r.repo / "pilot-release").write_text(frm + "\n")
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the p14 target release")
+    r.git("push", "-q", "origin", "main")
+    r.commit = r.git("rev-parse", "HEAD").strip()
+    (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+    r.input.write_text(json.dumps({**(spec or json.loads(P14_INPUT.read_text())), "from": frm}))
+    (r.fake / "play-output").write_text(p14_play())
+    (r.fake / f"no-tag-fbx-postgres-{frm}").touch()
+    before = p14_old_host_files(frm)
+    for file, content in before.items():
+        (r.fake / "host" / "before" / file).write_text(content)
+    (r.fake / "host" / "before" / "backup.txt").write_text(
+        "BACKUP_PLAN previous /var/backups/fbx-p13-00000000/journal-rows-from-4692827.copy last 4692827 from 4692827 head 4692829 previous_matches yes\n"
+        "BACKUP_CHECK identity_dump ok tables 7\nBACKUP_CHECK kratos_dump ok tables 9\n"
+        "BACKUP_CHECK journal_rows_first ok seq 4692828 prev_matches yes\nBACKUP_CHECK function_saved ok lines 171\n"
+        "BACKUP_CHECK lease_unchanged ok\nBACKUP_CHECK restarts_unchanged ok\n"
+        "BACKUP_DONE dir /var/backups/fbx-r first 4692828 last 4692829 rows 2 seconds 31.7\nDONE\n")
+    (r.fake / "host" / "before" / "prepull.txt").write_text(
+        "".join(f"PULL rc=0 1.3 s {REGISTRY}/{repo}@{digest(repo, r.commit)} present=1\n" for repo in REPO_VARS) + "DONE\n")
+    after = p14_old_host_after(before, frm, r.commit)
+    for file, content in after.items():
+        (r.fake / "host" / "after" / file).write_text(content)
+    r.frm = frm
+    return r
+
+
+def roll_p14_probe_a_four_image_release_before_the_fifth(rig):
+    problems = []
+    r = p14_old_host_rig(rig.tmp, "old-probe")
+    rc, out, err = r.go(step="probe")
+    names = ("facts", "disk", "feedback-count", "settings", "snapshots", "sessions", "pgstate", "record", "chain", "backup")
+    if rc != 0 or any(f"PROBE {name} PASS" not in out for name in names):
+        problems.append(f"the probe must pass a host on a four-image release, with the fifth image and the backup settings absent: {rc} {(out + err)[-600:]}")
+    facts = (r.fake / "host" / "before" / "facts.txt").read_text()
+    settings = (r.fake / "host" / "before" / "settings.txt").read_text()
+    required = r.repo / "rollout" / "required.py"
+    for mode, text, says in (
+            ("facts", facts, ["FBX_POSTGRES_IMAGE"]),
+            ("settings", settings, ["FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION",
+                                    "FBX_DATABASE_BACKUP_ENDPOINT", "FBX_DATA_DIR", "compose.backup.yaml", "compose.pilot-backup.yaml"])):
+        x = subprocess.run([sys.executable, "-I", str(required), mode], input=text, capture_output=True, text=True, timeout=60)
+        missing = [s for s in says if s not in x.stdout]
+        if x.returncode == 0 or missing:
+            problems.append(f"the four-image record judged after the rollout must fail naming {missing or says}: {x.returncode} {x.stdout[-300:]}")
+    five = p14_host("after", canned("after", r.commit)["settings"], "settings")
+    five = swap(five, "VALUE_HOST FBX_DATABASE_BACKUP_REGION us-west-2", "VALUE_HOST FBX_DATABASE_BACKUP_REGION -")
+    five_facts = "\n".join(ln for ln in host_facts(rig.tmp / "five-facts", r.commit).splitlines() if not ln.startswith("FACT image FBX_POSTGRES_IMAGE=")) + "\n"
+    for mode, text, says in (("settings", five, "FBX_DATABASE_BACKUP_REGION"), ("facts", five_facts, "FBX_POSTGRES_IMAGE")):
+        for args in ([mode, "--release", r.commit], [mode]):
+            x = subprocess.run([sys.executable, "-I", str(required), *args], input=text, capture_output=True, text=True, timeout=60)
+            if x.returncode == 0 or says not in x.stdout:
+                problems.append(f"a five-image record missing {says} must fail required.py {args}: {x.returncode} {x.stdout[-250:]}")
+    check("P.2", "the_probe_judges_a_four_image_host_by_the_release_it_runs_and_an_after_host_by_the_target", problems)
+
+
+def roll_p14_path_from_a_four_image_host(rig):
+    problems = []
+    r = p14_old_host_rig(rig.tmp, "old-path")
+    rc, out, err = r.go(step="probe")
+    if rc != 0:
+        problems.append(f"the probe refused the host before the rollout: {rc} {(out + err)[-500:]}")
+    bad = advance(r, "W8")
+    if bad:
+        problems.append(f"a step before W8 refused the four-image host: {bad}")
+    else:
+        rc, out, err = r.go(step="U7")
+        if rc != 0:
+            problems.append(f"U7 refused a correct after-state: {rc} {(out + err)[-600:]}")
+    check("R.39", "p14_from_a_four_image_host_probes_runs_u1_to_w8_and_passes_u7_on_the_target", problems)
+
+
+def host_facts_reports_the_postgres_image_whatever_its_registry(rig):
+    problems = []
+    h = HostRig(rig.tmp / "old-postgres")
+    env = h.tmp / "opt" / "fbx" / "host.env"
+    env.write_text("".join(ln + "\n" for ln in env.read_text().splitlines() if not ln.startswith("FBX_POSTGRES_IMAGE=")))
+    h.state["containers"]["fbx-postgres-1"] = {"ref": "postgres:17.6", "id": "sha256:p1"}
+    h.state["images"]["postgres:17.6"] = "sha256:p1"
+    h.save()
+    rc, out, err = h.run("facts", "r")
+    want = "FACT running fbx-postgres-1 postgres:17.6 yes"
+    if rc != 0 or want not in out.splitlines() or out.rstrip().splitlines()[-1:] != ["DONE"]:
+        problems.append(f"facts.sh must report the running postgres image even when host.env does not name its registry: {rc} {out[-400:]} {err[-200:]}")
+    x = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "required.py"), "facts", "--release", P14_FROM],
+                       input=out, capture_output=True, text=True, timeout=60)
+    if x.returncode != 0 or x.stdout.strip() != "ok":
+        problems.append(f"a four-image release's facts with the running postgres image must pass required.py: {x.returncode} {x.stdout[-300:]}")
+    check("H.11", "facts_names_the_running_postgres_image_whatever_registry_its_container_comes_from", problems)
+
+
 def roll_p14_input(rig):
     problems = []
     if not P14_INPUT.is_file():
@@ -4013,6 +4200,8 @@ def main():
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input,
                 roll_u7_checks_the_backup_runs_where_the_play_places_it,
+                roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
+                host_facts_reports_the_postgres_image_whatever_its_registry,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
                 roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
                 roll_compressed_snapshots_need_readers_in_the_running_release,
