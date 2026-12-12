@@ -43,6 +43,12 @@ expects = ["Holds every email the local stack sends, and sends nothing on"]
 [actors.chrony]
 expects = ["Selects a trusted source from its configured NTP servers", "Reports its error bound truthfully"]
 
+[actors.stagingnode]
+expects = ["Runs only in the staging stack, on testnet4 or regtest, never on mainnet", "Answers RPC on 127.0.0.1 alone", "Keeps its chain through a wipe"]
+
+[actors.stagingcustody]
+expects = ["Runs only in the staging stack, in test mode, with a wallet of its own for each journal", "Refuses a journal other than the one up.sh read", "Reaches its node on 127.0.0.1 and the exchange only through mutual TLS"]
+
 [actors.tool]
 expects = ["Refuses a record for another journal, generation or network before anything is signed", "Never reads a private key: signatures come from the operator's ssh-agent", "Shows every signed field in plain words, and changes nothing on a dry run"]
 
@@ -153,3 +159,10 @@ r = ["operator", "tool"]
 a = "owner"
 c = ["server"]
 i = ["auditor"]
+
+[[activity]]
+name = "Bring the staging stack up for a deposit and withdrawal session, and wipe it after (plan 1zza)"
+r = ["builder", "stagingnode", "stagingcustody"]
+a = "owner"
+c = []
+i = ["operator"]

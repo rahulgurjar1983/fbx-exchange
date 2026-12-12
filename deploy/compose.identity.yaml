@@ -98,7 +98,7 @@ services:
       FBX_KRATOS_PUBLIC_URL: http://kratos-admin:4433/
       FBX_KRATOS_ADMIN_URL: http://kratos-admin:4434/
       FBX_CSRF_KEY_FILE: /run/fbx-secrets/csrf_key
-      FBX_PAGE_ORIGIN: http://127.0.0.1:8080
+      FBX_PAGE_ORIGIN: ${FBX_PAGE_ORIGIN:-http://127.0.0.1:8080}
     volumes:
       - ${FBX_SECRETS:-./secrets}/csrf_key:/run/fbx-secrets/csrf_key:ro
     depends_on:

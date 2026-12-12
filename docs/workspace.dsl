@@ -115,6 +115,17 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
                     "compose" "chrony"
                 }
             }
+            stagingnode = container "Staging Bitcoin node" "Bitcoin Core 30.2 in the staging stack only (plan 1zza): testnet4, pruned, with the filter index; its chain volume outlives a wipe" "Bitcoin Core" {
+                properties {
+                    "compose" "bitcoind"
+                }
+            }
+            stagingcustody = container "Staging custody" "The real fbx-custody service in test mode, in the staging stack only (plan 1zza): it holds the custody lease and answers deposits and withdrawals through the custody listener" "Rust" {
+                properties {
+                    "compose" "custody"
+                    "patterns" "Shared namespace: custody runs in the node container's network namespace, so its node is on 127.0.0.1 as the service requires"
+                }
+            }
             ci = container "CI" "On a pull request only the jobs its change class needs (format, lints, tests against real PostgreSQL and MinIO, spec checks, the browser suite, the Docker smoke, the offline deployment suites, a seeded journal fuzz smoke); a quick job on each push to main; everything nightly, including the pilot release upgraded to the candidate on its own volumes; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash" "GitHub Actions" {
                 properties {
                     "ci" "changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-host, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal, ci-gate, daily-audit, daily-audit-file, fuzz-journal, fuzz-journal-file, upgrade-snapshots"
@@ -135,6 +146,8 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         api -> writer "Submits each request in order and drives the seals" "Rust"
         api -> db "Reads keys and history" "SQL"
         api -> chrony "Reads the clock's error before every seal" "chronyc"
+        stagingcustody -> api "Holds the custody lease and reports deposits and withdrawals" "HTTPS, mutual TLS"
+        stagingcustody -> stagingnode "Makes addresses, watches the chain and sends withdrawals" "JSON-RPC on 127.0.0.1"
         api -> coinbase "Fetches the level-1 book for the reference" "HTTPS"
         writer -> core "Clears each batch" "Rust"
         writer -> journal "Builds and chains each record" "Rust"

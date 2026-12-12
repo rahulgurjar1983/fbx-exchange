@@ -231,7 +231,7 @@ def report_snapshots(results):
 
 def report(results, stage):
     for i in CHECK_IDS:
-        print(f"{'FAIL' if results[i] else 'PASS'} {stage} {i} {NAMES[i]}{': ' + '; '.join(results[i])[:400] if results[i] else ''}", flush=True)
+        print(f"{'FAIL' if results[i] else 'PASS'} {stage} {i} {NAMES[i]}{': ' + '; '.join(results[i]) if results[i] else ''}", flush=True)
     return sorted(i for i in CHECK_IDS if results[i])
 
 
@@ -359,6 +359,7 @@ class Rehearsal:
         self.snapshots = snapshots
         self.old_snapshot = None
         self.clock, self.sleep, self.say = time.time, time.sleep, say
+        self.monotonic = time.monotonic
         self.stack = pil.Stack(project, env, invites)
         original = pil.v1
 
@@ -403,6 +404,35 @@ class Rehearsal:
             return self.raw("GET", "/v1/status")[0]
         except (OSError, http.client.HTTPException):
             return None
+
+    def status_answer(self):
+        try:
+            status, _, body = self.raw("GET", "/v1/status")
+        except (OSError, http.client.HTTPException):
+            return None, None, b""
+        try:
+            answer = json.loads(body)
+        except ValueError:
+            answer = None
+        return status, answer, body
+
+    def wait_caught_up(self, deadline):
+        interval = int(self.env["FBX_SEAL_INTERVAL_MS"]) / 1000
+        steady, last = None, "no answer"
+        while True:
+            now = self.monotonic()
+            status, answer, body = self.status_answer()
+            if status == 200:
+                if steady is None:
+                    steady = now
+                elif now - steady >= 2 * interval:
+                    return
+            else:
+                steady = None
+                last = answer if answer is not None else body.decode("utf-8", "replace") or "no answer"
+            if now >= deadline:
+                die(f"/v1/status did not stay serving for two {interval * 1000:g} ms seal intervals within the wait: {last}")
+            self.sleep(interval / 4)
 
     def markets(self):
         try:
@@ -494,6 +524,11 @@ class Rehearsal:
             except ValueError:
                 j = None
             out[path] = {"status": st, "shape": sorted(shape(j)), "headers": {a: h.get(a) for a in ("content-type", "cache-control", "x-content-type-options")}}
+            if st != 200:
+                if isinstance(j, dict):
+                    out[path].update({key: j.get(key) for key in ("code", "state", "message")})
+                else:
+                    out[path]["body"] = body.decode("utf-8", "replace")
         c = self.k.Client(self.stack.auth)
         status, answer = self.pil.join(c, f"stranger-{secrets.token_hex(4)}@example.test", secrets.token_urlsafe(18))
         out["uninvited_signup"] = {"status": status, "answer": json.dumps(answer, sort_keys=True)[:300]}
@@ -755,10 +790,7 @@ class Rehearsal:
             r = self.compose("up", "-d", "--no-build", "front", "mailpit", timeout=900)
             if r.returncode != 0:
                 die(f"recreating the exchange with open registration exited {r.returncode}: {r.stderr[-500:]}")
-            deadline = time.monotonic() + 300
-            while (self.markets()[0] != 200 or self.serving() != 200) and time.monotonic() < deadline:
-                time.sleep(0.5)
-            time.sleep(3)
+            self.wait_caught_up(self.monotonic() + 300)
         elif name == "public_listener":
             r = docker("run", "-d", "--name", f"{self.project}-plant-listener", "--network", f"container:{self.exchange}", "--cap-drop", "ALL",
                        "--entrypoint", "socat", SOCAT, "TCP-LISTEN:9000,fork,reuseaddr", "-")
