@@ -105,16 +105,7 @@ waiting=""
 if [ -f "$pending_file" ]; then
   waiting="$(cat "$pending_file")"
   [[ "$waiting" =~ ^[0-9a-f]{64}$ ]] || fail "$pending_file holds '$waiting', not a txid; look at the funder's sends before removing it"
-  credited="$(journal_lines | python3 -I -c 'import json, sys
-txid = sys.argv[1]
-for raw in sys.stdin:
-    raw = raw.strip()
-    if raw:
-        line = json.loads(raw)
-        if line.get("kind") == "house_funded" and ((line.get("body") or {}).get("identity") or {}).get("txid") == txid:
-            print("yes")
-            sys.exit(0)
-print("no")' "$waiting")" || fail "the journal could not be read for the pending house funding $waiting"
+  credited="$(journal_lines | python3 -I "$here/house_funded.py" "$waiting")" || fail "the journal could not be read for the pending house funding $waiting"
   if [ "$credited" = yes ]; then
     rm -f "$pending_file"
     waiting=""
