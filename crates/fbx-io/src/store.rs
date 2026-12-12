@@ -788,7 +788,7 @@ mod tests {
         let mut out = Vec::new();
         assert!(!append_within(&mut out, &[1; 10], 16));
         assert_eq!(out.len(), 10);
-        assert!(append_within(&mut out, &[2; 1 << 20], 16));
+        assert!(append_within(&mut out, &vec![2; 1 << 20], 16));
         assert_eq!(
             out.len(),
             17,
@@ -798,7 +798,7 @@ mod tests {
         assert!(!append_within(&mut at, &[3; 16], 16));
         assert_eq!(at.len(), 16);
         let mut big = Vec::new();
-        assert!(append_within(&mut big, &[4; 1 << 20], 0));
+        assert!(append_within(&mut big, &vec![4; 1 << 20], 0));
         assert_eq!(big.len(), 1);
     }
 }
