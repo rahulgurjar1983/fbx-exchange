@@ -15,6 +15,7 @@ def main():
         (w.deposit_seen("Pending: 0.0002 BTC, 3 confirmations. Not spendable yet. Transaction " + TXID), ("pending", 3)),
         (w.deposit_seen("Credited: 0.0002 BTC, in block 123456. Transaction " + TXID), ("credited", 123456)),
         (w.deposit_seen("Received, not credited"), None),
+        (w.deposit_seen("Pending: 0.0002 BTC, 0 confirmations. Not spendable yet. Transaction " + TXID), ("pending", 0)),
         (w.withdrawal_seen(f"Withdrawal 1: 0.0001 BTC to {TB1}. Sent: transaction {TXID}, not yet confirmed."), ("sent", TXID, 0)),
         (w.withdrawal_seen(f"Withdrawal 1: 0.0001 BTC to {TB1}. Sent: transaction {TXID}, 1 confirmation."), ("sent", TXID, 1)),
         (w.withdrawal_seen(f"Withdrawal 1: 0.0001 BTC to {TB1}. Sent: transaction {TXID}, 4 confirmations."), ("sent", TXID, 4)),
@@ -29,7 +30,9 @@ def main():
             problems.append(f"read {got}, not {want}")
     if w.counted([1, 2, 4, 5], 6) != []:
         problems.append("a rising count below final with a skipped block was refused")
-    for seen in ([], [2, 1], [1, 1], [1, 6], [0, 1]):
+    if w.counted([0, 1, 2, 3, 4, 5], 6) != []:
+        problems.append("a count that starts at 0 confirmations, the deposit still in the mempool, was refused")
+    for seen in ([], [2, 1], [1, 1], [1, 6], [-1, 1]):
         if not w.counted(seen, 6):
             problems.append(f"the count {seen} was accepted")
     if w.short_of_time(deadline=100_000, now=80_000, wait=14_400) != []:
