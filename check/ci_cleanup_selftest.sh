@@ -98,6 +98,25 @@ grep -qF "could not remove a test environment's database within its time bound: 
 grep -qF "removal of container 0123456789ab is already in progress" "$work/err" \
   || { echo "FAIL: the clean-up did not show Docker's own words about the removal in progress" >&2; cat "$work/err" >&2; exit 1; }
 
+stop_run() {
+  rc=0
+  rm -f "$work/state/rm-called"
+  env PATH="$work/bin:$PATH" STUB_REFUSE="$1" STUB_STATE="$work/state" FBX_TEST_ENV_REMOVE_BOUND_S=1 \
+    timeout 40 "$work/check/test_env.sh" stop >"$work/out" 2>"$work/err" || rc=$?
+}
+stop_run inprogress
+[ "$rc" = 0 ] || { echo "FAIL: test_env.sh stop exited $rc when another removal of its test database was already in progress and then finished" >&2; cat "$work/err" >&2; exit 1; }
+stop_run stuck
+[ "$rc" != 124 ] || { echo "FAIL: test_env.sh stop was still running 40 s after another removal of its test database stuck" >&2; cat "$work/err" >&2; exit 1; }
+[ "$rc" != 0 ] || { echo "FAIL: test_env.sh stop passed when its test database was still there after another removal of it was in progress" >&2; exit 1; }
+grep -qF "could not remove a test environment's database within its time bound: it was still there" "$work/err" \
+  || { echo "FAIL: test_env.sh stop did not say its test database was still there at its bound" >&2; cat "$work/err" >&2; exit 1; }
+grep -qF "removal of container 0123456789ab is already in progress" "$work/err" \
+  || { echo "FAIL: test_env.sh stop did not show Docker's own words about the removal in progress" >&2; cat "$work/err" >&2; exit 1; }
+stop_run rm
+[ "$rc" != 0 ] && [ "$rc" != 124 ] || { echo "FAIL: test_env.sh stop exited $rc when Docker refused to remove its test database" >&2; exit 1; }
+grep -qF "stand-in refusal of rm" "$work/err" || { echo "FAIL: test_env.sh stop did not show Docker's refusal" >&2; cat "$work/err" >&2; exit 1; }
+
 STUB_STOP_LINE="PASS: stand-in stopper" run none "$work/bin"
 [ "$rc" != 0 ] && [ "$rc" != 124 ] || { echo "FAIL: the clean-up passed (exit $rc) when the leftover stopper printed no count" >&2; cat "$work/out" >&2; exit 1; }
 grep -qF "the leftover stopper printed no 'PASS: stopped N process(es)' line" "$work/err" \
@@ -148,4 +167,4 @@ env HOME="$work/two-runners" DOCKER_CONFIG="${DOCKER_CONFIG:-$HOME/.docker}" MIN
 serving "$(field FBX_TEST_S3_ENDPOINT "$env_b")" || { echo "FAIL: slot a's clean-up stopped slot b's test_env.sh MinIO" >&2; exit 1; }
 serving "$ci_b" || { echo "FAIL: slot a's clean-up stopped slot b's MinIO" >&2; exit 1; }
 [ -d "$shm/b-minio-data" ] || { echo "FAIL: slot a's clean-up removed slot b's MinIO data" >&2; exit 1; }
-echo "PASS: a slot's clean-up removes its checkout's test_env.sh PostgreSQL and MinIO and its slot's MinIO and leaves another slot's serving, on a host with two fbx-exchange runners registered; ci_cleanup.sh fails when the leftover stopper prints no count, shows the error text and exit code of each refused Docker call and of a failed sort, waits within its bound for a test database another removal is already taking away and fails if it is still there, and stops a hung Docker call at its bound"
+echo "PASS: a slot's clean-up removes its checkout's test_env.sh PostgreSQL and MinIO and its slot's MinIO and leaves another slot's serving, on a host with two fbx-exchange runners registered; ci_cleanup.sh fails when the leftover stopper prints no count, shows the error text and exit code of each refused Docker call and of a failed sort, waits within its bound for a test database another removal is already taking away and fails if it is still there (so does test_env.sh stop), and stops a hung Docker call at its bound"
