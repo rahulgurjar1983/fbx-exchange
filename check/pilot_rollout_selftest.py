@@ -3325,11 +3325,12 @@ def readers_rig(tmp, name, from_readers=True, commit_readers=True, **keys):
     old = r.commit
     lib = r.root / "crates" / "fbx-budget" / "src" / "lib.rs"
     lib.parent.mkdir(parents=True, exist_ok=True)
-    lib.write_text(READERS if from_readers else NO_READERS)
+    base = "".join(ln for ln in (lib.read_text() if lib.exists() else "").splitlines(keepends=True) if "SNAPSHOT_COMPRESSED_BYTES_MAX" not in ln)
+    lib.write_text(base + (READERS if from_readers else NO_READERS))
     r.git("add", "-A")
     r.git("commit", "-qm", "the release running before the rollout")
     running = r.git("rev-parse", "HEAD").strip()
-    lib.write_text(READERS if commit_readers else NO_READERS)
+    lib.write_text(base + (READERS if commit_readers else NO_READERS))
     (r.repo / "pilot-release").write_text(running + "\n")
     r.git("add", "-A")
     r.git("commit", "-qm", "the release the rollout rolls")
