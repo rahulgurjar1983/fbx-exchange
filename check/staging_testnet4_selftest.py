@@ -64,7 +64,8 @@ def main():
         print("FAIL T.1 the_journey_reads_the_funds_screens_words: " + "; ".join(problems), file=sys.stderr)
         sys.exit(1)
     print("PASS T.1 the_journey_reads_the_funds_screens_words: pending counts, credits, sent and completed withdrawals with their txids, "
-          "and the end states are read from the page's own words; a count must rise and stay below final")
+          "and the end states are read from the page's own words; a deposit's count must rise and stay below final, and a withdrawal's "
+          "count must rise or the evidence must say the page completed before a second count could be read")
 
 
 if __name__ == "__main__":

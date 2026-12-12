@@ -146,20 +146,13 @@ def withdrawal_journey(page, creds):
     seen, text = watch(page, creds, "the withdrawal", lambda: fb.wrow(page, wid), w.withdrawal_seen,
                        lambda s: s[0] in ("completed", "ended"), "withdrawal")
     outcome["withdrawal"].update({"seen": seen, "row": text, "ended_at": int(time.time())})
-    sent = [s for s in seen if s[0] == "sent"]
-    end = seen[-1]
-    if end[0] != "completed":
-        return [f"the withdrawal ended as {end}, not completed: {text[:300]}"]
-    outcome["withdrawal"]["txid"] = end[1]
+    problems, reason = w.withdrawal_outcome(seen)
+    if reason:
+        outcome["withdrawal"]["reason"] = reason
+        note(reason)
+    if not problems:
+        outcome["withdrawal"]["txid"] = seen[-1][1]
     save()
-    problems = []
-    if not sent:
-        problems.append("the page never showed the withdrawal's txid before it completed")
-    elif any(s[1] != end[1] for s in sent):
-        problems.append(f"the page showed the txids {sorted({s[1] for s in sent})}, not the completed {end[1]}")
-    counts = [s[2] for s in sent]
-    if any(b <= a for a, b in zip(counts, counts[1:])):
-        problems.append(f"the withdrawal's count went {counts}, not rising")
     return problems
 
 
