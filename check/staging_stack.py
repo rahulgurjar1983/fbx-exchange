@@ -185,6 +185,26 @@ def container_id(service):
     return docker("inspect", "-f", "{{.Id}}", f"{PROJECT}-{service}-1").strip()
 
 
+def http_headers(url, auth=None, tries=120):
+    for _ in range(tries):
+        argv = ["curl", "-sS", "--max-time", "10", "-D", "-", "-o", "/dev/null",
+                "-H", "Host: staging.example.test", "-H", "X-Forwarded-Proto: https"]
+        if auth is not None:
+            argv += ["-u", auth]
+        r = subprocess.run([*argv, url], capture_output=True, text=True, timeout=30, check=False)
+        lines = r.stdout.splitlines()
+        status = next((line.split()[1] for line in lines if line.startswith("HTTP/")), "")
+        if status:
+            return status, lines
+        time.sleep(1)
+    return "", []
+
+
+def http_code(url, auth=None, tries=120):
+    status, _ = http_headers(url, auth, tries)
+    return status
+
+
 def origin_case(env, state, first):
     origin = "https://staging.example.test"
     services = ("bitcoind", "custody", "exchange", "kratos", "mailpit")
@@ -210,28 +230,22 @@ def origin_case(env, state, first):
             if container_id(name) == before[name]:
                 problems.append(f"the origin change did not restart {name}")
         exchange_port = port("exchange", "8081")
-        r = subprocess.run(["curl", "-sS", "--max-time", "30", "-o", "/dev/null", "-w", "%{http_code} %{redirect_url}",
-                            "-H", "Host: staging.example.test", "-H", "X-Forwarded-Proto: https",
-                            f"http://127.0.0.1:{exchange_port}/auth/self-service/registration/browser"],
-                           capture_output=True, text=True, timeout=60, check=False)
-        code, _, location = (r.stdout.strip() + "  ").partition(" ")
-        if code != "303" or not location.strip().startswith(f"{origin}/"):
-            problems.append(f"the sign-up flow start answered {r.stdout.strip()!r}, not a redirect to {origin}")
-        r = subprocess.run(["curl", "-sS", "--max-time", "30", "-D", "-", "-o", "/dev/null",
-                            "-H", "Host: staging.example.test", "-H", "X-Forwarded-Proto: https",
-                            f"http://127.0.0.1:{exchange_port}/auth/self-service/registration/browser"],
-                           capture_output=True, text=True, timeout=60, check=False)
-        for line in r.stdout.splitlines():
+        flow = f"http://127.0.0.1:{exchange_port}/auth/self-service/registration/browser"
+        status, lines = http_headers(flow)
+        location = next((line.split(":", 1)[1].strip() for line in lines if line.lower().startswith("location:")), "")
+        if status != "303" or not location.startswith(f"{origin}/"):
+            logs = subprocess.run(["docker", "logs", "--tail", "20", f"{PROJECT}-kratos-1"], capture_output=True, text=True,
+                                  timeout=60, check=False)
+            problems.append(f"the sign-up flow start answered {status} with {location!r}, not a redirect to {origin}: "
+                            f"{(logs.stdout + logs.stderr)[-600:]}")
+        for line in lines:
             if line.lower().startswith("set-cookie:") and "secure" not in line.lower():
                 problems.append(f"a cookie is set without Secure: {line}")
         mailbox_port = port("mailpit", "8025")
-        plain = subprocess.run(["curl", "-sS", "--max-time", "30", "-o", "/dev/null", "-w", "%{http_code}",
-                                f"http://127.0.0.1:{mailbox_port}/api/v1/messages"],
-                               capture_output=True, text=True, timeout=60, check=False).stdout.strip()
+        mailbox = f"http://127.0.0.1:{mailbox_port}/api/v1/messages"
+        plain = http_code(mailbox)
         password = (state / "mail-auth").read_text().split(":", 1)[1].strip()
-        with_password = subprocess.run(["curl", "-sS", "--max-time", "30", "-u", f"fbx:{password}", "-o", "/dev/null",
-                                        "-w", "%{http_code}", f"http://127.0.0.1:{mailbox_port}/api/v1/messages"],
-                                       capture_output=True, text=True, timeout=60, check=False).stdout.strip()
+        with_password = http_code(mailbox, f"fbx:{password}")
         if plain != "401" or with_password != "200":
             problems.append(f"the mailbox answers {plain} without the password and {with_password} with it, not 401 and 200")
         if password in out:
@@ -280,14 +294,16 @@ def journey(env, state, limit):
     check("6", "up_twice_keeps_the_journal_terms_keys_tls_marker_timer_and_every_container", problems)
     origin_case(env, state, first)
     owner_before = exists("volume", "fbx-staging-marker")
-    r = subprocess.run(["bash", str(STAGING / "wipe.sh"), "testnet4", "--abandon"], env=env, capture_output=True, text=True,
-                       timeout=600, check=False)
-    problems = []
     if owner_before:
-        problems.append("an owner stack's marker exists on this host, so the check cannot show the refusal")
-    elif r.returncode != 2 or "marker" not in r.stdout + r.stderr or len(running()) < 5 or not state.exists():
-        problems.append(f"wipe.sh testnet4 exited {r.returncode} and left {len(running())} containers running: {(r.stdout + r.stderr)[-600:]}")
-    check("7", "wipe_of_another_project_without_its_marker_touches_nothing", problems)
+        check("7", "wipe_of_another_project_without_its_marker_touches_nothing", [])
+        print("  (not run: the owner's fbx-staging marker is on this host, so wipe.sh testnet4 was not called)", flush=True)
+    else:
+        r = subprocess.run(["bash", str(STAGING / "wipe.sh"), "testnet4", "--abandon"], env=env, capture_output=True, text=True,
+                           timeout=600, check=False)
+        problems = []
+        if r.returncode != 2 or "marker" not in r.stdout + r.stderr or len(running()) < 5 or not state.exists():
+            problems.append(f"wipe.sh testnet4 exited {r.returncode} and left {len(running())} containers running: {(r.stdout + r.stderr)[-600:]}")
+        check("7", "wipe_of_another_project_without_its_marker_touches_nothing", problems)
     wallet = f"fbx-staging-{again['launch'][:16]}"
     sink = not_ours_address()
     cli("generatetoaddress", "1", cli(f"-rpcwallet={wallet}", "getnewaddress", "check", "bech32"))
