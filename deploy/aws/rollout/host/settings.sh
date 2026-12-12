@@ -13,6 +13,15 @@ for v in FBX_ACCOUNT_OPEN_MAX FBX_BOOK_OPEN_MAX FBX_COMPRESSED_SNAPSHOTS; do
   exch="$(sed -nE "s/^$v=(.+)$/\1/p" <<<"$exch_env" | tail -n 1)"
   echo "VALUE $v ${host:--} ${exch:--}"
 done
+for v in FBX_HOLDER FBX_LEASE_MS FBX_LAUNCH_TERMS FBX_FEED_URL FBX_OPEN_REGISTRATION FBX_ACCOUNT_OPEN_MAX FBX_BOOK_OPEN_MAX FBX_COMPRESSED_SNAPSHOTS FBX_POSTGRES_IMAGE FBX_DATABASE_BACKUP_BUCKET FBX_DATABASE_BACKUP_REGION FBX_DATABASE_BACKUP_ENDPOINT FBX_DATA_DIR FBX_ARCHIVE_EXPIRY_DAYS; do
+  host="$(sed -nE "s/^$v=(.*)$/\1/p" /opt/fbx/host.env | tail -n 1)"
+  phase="$(sed -nE "s/^$v=(.*)$/\1/p" /opt/fbx/phase-exchange.env | tail -n 1)"
+  exch="$(sed -nE "s/^$v=(.*)$/\1/p" <<<"$exch_env" | tail -n 1)"
+  echo "VALUE_HOST $v ${host--}"
+  echo "VALUE_PHASE $v ${phase--}"
+  echo "VALUE_EXCH $v ${exch--}"
+done
+echo "UNIT_EXECSTART $(systemctl show -p ExecStart --value fbx-pilot 2>/dev/null || echo -)"
 for f in Caddyfile.pilot compose.yaml compose.identity.yaml compose.invites.yaml compose.cert.yaml compose.pilot.yaml compose.pilot-identity.yaml compose.backup.yaml compose.pilot-backup.yaml kratos/kratos.yml; do
   path="/opt/fbx/deploy/$f"; sha=-
   [ ! -f "$path" ] || sha="$(sha256sum "$path" | cut -c1-16)"
