@@ -916,7 +916,8 @@ def image_lines(tag):
 
 def running_lines(tag):
     return "".join(f"FACT running {name} {REGISTRY}/{repo}@{digest(repo, tag)} yes\n"
-                   for name, repo in (("fbx-exchange-1", "fbx-exchange"), ("fbx-front-1", "fbx-front"), ("fbx-net-1", "fbx-front")))
+                   for name, repo in (("fbx-exchange-1", "fbx-exchange"), ("fbx-front-1", "fbx-front"), ("fbx-net-1", "fbx-front"),
+                                      ("fbx-postgres-1", "fbx-postgres")))
 
 
 IDS = ["a1" * 8, "b2" * 8, "c3" * 8]
@@ -948,6 +949,8 @@ def canned(phase, commit):
     lease = 13 if after else 12
     versions = "18,19,20,21" if after else "18,19,20"
     settings = "FBX_A,FBX_B,FBX_OPEN_REGISTRATION" if after else "FBX_A,FBX_B"
+    refs = {repo: f"{REGISTRY}/{repo}@{digest(repo, commit if after else FROM_SHA)}" for repo in REPO_VARS}
+    open_registration = "true" if after else "false"
     files = {**FILES, **({"compose.pilot-identity.yaml": "7e57ab1e55667788"} if after else {})}
     return {
         "record": f"T 2026-12-08T21:56:10Z\nJ_HEAD {head} count {head}\nJ_GEN 14640d6f\nSEG 3 max_last {head - 30}\n"
@@ -962,6 +965,14 @@ def canned(phase, commit):
                     f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\nSET FBX_BOOK_OPEN_MAX 2\n"
                     "VALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\nSET FBX_COMPRESSED_SNAPSHOTS 0\nVALUE FBX_COMPRESSED_SNAPSHOTS - -\n"
                     "SET FBX_POSTGRES_IMAGE 0\nSET FBX_DATABASE_BACKUP_BUCKET 0\nSET FBX_DATABASE_BACKUP_REGION 0\nSET FBX_DATABASE_BACKUP_ENDPOINT 0\nSET FBX_DATA_DIR 0\n"
+                    + f"VALUE_HOST FBX_POSTGRES_IMAGE {refs['fbx-postgres']}\nVALUE_PHASE FBX_POSTGRES_IMAGE -\nVALUE_EXCH FBX_POSTGRES_IMAGE -\n"
+                    + "VALUE_HOST FBX_DATABASE_BACKUP_BUCKET fbx-pilot-database-backup-688090942172-us-west-2-an\nVALUE_PHASE FBX_DATABASE_BACKUP_BUCKET -\nVALUE_EXCH FBX_DATABASE_BACKUP_BUCKET -\n"
+                    + "VALUE_HOST FBX_DATABASE_BACKUP_REGION us-west-2\nVALUE_PHASE FBX_DATABASE_BACKUP_REGION -\nVALUE_EXCH FBX_DATABASE_BACKUP_REGION -\n"
+                    + "VALUE_HOST FBX_DATABASE_BACKUP_ENDPOINT s3.us-west-2.amazonaws.com\nVALUE_PHASE FBX_DATABASE_BACKUP_ENDPOINT -\nVALUE_EXCH FBX_DATABASE_BACKUP_ENDPOINT -\n"
+                    + "VALUE_HOST FBX_DATA_DIR -\nVALUE_PHASE FBX_DATA_DIR -\nVALUE_EXCH FBX_DATA_DIR /var/lib/fbx\n"
+                    + f"VALUE_HOST FBX_OPEN_REGISTRATION {open_registration}\nVALUE_PHASE FBX_OPEN_REGISTRATION -\nVALUE_EXCH FBX_OPEN_REGISTRATION {open_registration}\n"
+                    + "VALUE_HOST FBX_TERMS_COMPOSE \nVALUE_PHASE FBX_TERMS_COMPOSE -\nVALUE_EXCH FBX_TERMS_COMPOSE -\n"
+                    + "UNIT_EXECSTART { path=/usr/bin/docker ; argv[]=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml up -d --no-build --remove-orphans ; }\n"
                     + "".join(f"FILE_SHA {name} {sha}\n" for name, sha in files.items())
                     + f"DROPINS none\nLEASE {lease}|holder-{lease}|2026-12-08\nDONE\n",
         "pgstate": f"T x\nJ_HEAD {head}\nSNAPSHOT_SEQ {head - 14000}\nLEASE {lease}|holder-{lease}\nSTAT journal seq_scan 212\nPG_START x\nREFINERY {versions}\nEXCH x\nDONE\n",
@@ -3300,6 +3311,32 @@ def p14_host(phase, text, name):
     return swap(text, f"FILE_SHA fbx-pilot.service {FILES['fbx-pilot.service']}", "FILE_SHA fbx-pilot.service e9e9e9e9e9e9e9e9")
 
 
+def p14_play():
+    play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n in P14_HANDLERS else 'TASK'} [{n}] ***\nchanged: [pilot]\n" for n in P14_CHANGED)
+    return play + f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=70 changed={len(P14_CHANGED)} unreachable=0 failed=0 skipped=14 rescued=0 ignored=0\n"
+
+
+def p14_rig(tmp, name, spec=None):
+    r = RollRig(tmp / name)
+    (r.repo / "pilot-release").write_text(P14_FROM + "\n")
+    (r.repo / "compose.pilot-backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
+    (r.repo / "fbx-pilot.service").write_text("[Service]\nExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml up -d --no-build --remove-orphans\n")
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the p14 release")
+    r.git("push", "-q", "origin", "main")
+    r.commit = r.git("rev-parse", "HEAD").strip()
+    (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+    r.input.write_text(json.dumps({**(spec or json.loads(P14_INPUT.read_text())), "from": P14_FROM}))
+    (r.fake / "play-output").write_text(p14_play())
+    (r.fake / f"no-tag-fbx-postgres-{P14_FROM}").touch()
+    for phase in ("before", "after"):
+        for file, content in canned(phase, r.commit).items():
+            for repo in REPO_VARS:
+                content = content.replace(digest(repo, FROM_SHA), digest(repo, P14_FROM))
+            (r.fake / "host" / phase / f"{file}.txt").write_text(p14_host(phase, content, file))
+    return r
+
+
 def roll_p14_input(rig):
     problems = []
     if not P14_INPUT.is_file():
@@ -3340,8 +3377,7 @@ def roll_p14_input(rig):
         problems.append(f"the input should keep account_open_max {P14_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
     if "compressed_snapshots" in spec:
         problems.append(f"the input should leave compressed_snapshots out for this rollout: {spec}")
-    play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n in P14_HANDLERS else 'TASK'} [{n}] ***\nchanged: [pilot]\n" for n in P14_CHANGED)
-    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=70 changed={len(P14_CHANGED)} unreachable=0 failed=0 skipped=14 rescued=0 ignored=0\n"
+    play = p14_play()
     p13 = json.loads((AWS / "rollout" / "inputs" / "p13-20261211.json").read_text())
     for label, given, want_pass, names_it in (("p14's input", spec, True, ""), ("p13's input", p13, False, "FBX_POSTGRES_IMAGE"),
                                               ("an input without the new settings", {**spec, "expected_new_settings": []}, False, "FBX_POSTGRES_IMAGE")):
@@ -3374,6 +3410,43 @@ def roll_p14_input(rig):
         if not want_pass and (rc == 0 or names_it not in out + err + said):
             problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
     check("L.13", P14_NAME, problems)
+
+
+def roll_u7_checks_the_backup_runs_where_the_play_places_it(rig):
+    problems = []
+    ok = p14_rig(rig.tmp, "backup-ok")
+    plays, rc, out = u7_of(ok)
+    if rc != 0:
+        problems.append(f"the p14 input on a host changed as traced should pass U7: {rc} {out[-400:]}")
+    other = f"{REGISTRY}/fbx-postgres@{digest('fbx-postgres', '2' * 40)}"
+    for name, change, says, code in (
+            ("postgres image absent", lambda x: ("after", "settings", f"VALUE_HOST FBX_POSTGRES_IMAGE {REGISTRY}/fbx-postgres@{digest('fbx-postgres', x.commit)}", "VALUE_HOST FBX_POSTGRES_IMAGE -"), "FBX_POSTGRES_IMAGE", 31),
+            ("data dir zero", lambda x: ("after", "settings", "VALUE_EXCH FBX_DATA_DIR /var/lib/fbx", "VALUE_EXCH FBX_DATA_DIR 0"), "FBX_DATA_DIR", 31),
+            ("postgres container elsewhere", lambda x: ("after", "facts", f"FACT running fbx-postgres-1 {REGISTRY}/fbx-postgres@{digest('fbx-postgres', x.commit)} yes", f"FACT running fbx-postgres-1 {other} yes"), "fbx-postgres-1", 29),
+            ("unit without an overlay", lambda x: ("after", "settings", " -f compose.pilot-backup.yaml", ""), "compose.pilot-backup.yaml", 31),
+            ("changed file missing", lambda x: ("after", "settings", f"FILE_SHA compose.backup.yaml {P14_BACKUP_SHA}", "FILE_SHA compose.backup.yaml -"), "compose.backup.yaml", 31)):
+        x = p14_rig(rig.tmp, "backup-" + re.sub(r"\W+", "-", name))
+        _, got, said = u7_of(x, (change(x),))
+        if got != code or says not in said:
+            problems.append(f"{name}: U7 should stop with {code} naming {says}: {got} {said[-400:]}")
+    r = p14_rig(rig.tmp, "backup-fifth-omitted", spec={**json.loads(P14_INPUT.read_text()),
+                                                        "expected_new_settings": [s for s in P14_SETTINGS if s != "FBX_POSTGRES_IMAGE"]})
+    _, got, said = u7_of(r)
+    if got == 0 or "FBX_POSTGRES_IMAGE" not in said:
+        problems.append(f"a release whose own tree places the fifth image must have the input list it as a new setting: {got} {said[-400:]}")
+    base = canned("after", COMMIT)["settings"]
+    facts = canned("after", COMMIT)["facts"]
+    for mode, text, mutate, says in (
+            ("settings", base, lambda t: swap(t, f"VALUE_HOST FBX_POSTGRES_IMAGE {REGISTRY}/fbx-postgres@{digest('fbx-postgres', COMMIT)}", "VALUE_HOST FBX_POSTGRES_IMAGE -"), "FBX_POSTGRES_IMAGE"),
+            ("settings", base, lambda t: swap(t, "VALUE_EXCH FBX_DATA_DIR /var/lib/fbx", "VALUE_EXCH FBX_DATA_DIR 0"), "FBX_DATA_DIR"),
+            ("settings", base, lambda t: re.sub(r"(?m)^UNIT_EXECSTART .*$", "UNIT_EXECSTART -", t), "UNIT_EXECSTART"),
+            ("settings", base, lambda t: swap(t, f"FILE_SHA compose.backup.yaml {FILES['compose.backup.yaml']}", "FILE_SHA compose.backup.yaml -"), "compose.backup.yaml"),
+            ("facts", facts, lambda t: swap(t, f"FACT image FBX_POSTGRES_IMAGE={REGISTRY}/fbx-postgres@{digest('fbx-postgres', COMMIT)}", "FACT image FBX_POSTGRES_IMAGE=0"), "FBX_POSTGRES_IMAGE")):
+        good = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "required.py"), mode], input=text, capture_output=True, text=True, timeout=60)
+        bad = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "required.py"), mode], input=mutate(text), capture_output=True, text=True, timeout=60)
+        if good.returncode != 0 or bad.returncode == 0 or says not in bad.stdout:
+            problems.append(f"required.py should accept the traced {mode} record and refuse the bad one naming {says}: {good.returncode} {bad.returncode} {bad.stdout[-200:]}")
+    check("R.38", "u7_sees_the_running_postgres_image_the_effective_unit_both_overlays_the_placed_values_and_every_required_file", problems)
 
 
 def open_rig(tmp, name, sign_up="open"):
@@ -3902,6 +3975,7 @@ def main():
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input,
+                roll_u7_checks_the_backup_runs_where_the_play_places_it,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
                 roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
                 roll_compressed_snapshots_need_readers_in_the_running_release,
