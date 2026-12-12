@@ -162,7 +162,7 @@ def journey(state, ask, evidence, final):
         fee = int(completed[0]["body"]["network_fee"])
         after = house_balance()
         launch = (state / "launch").read_text().strip()
-        chain_fee = -Decimal(json.loads(cli(f"-rpcwallet=fbx-staging-{launch[:16]}", "gettransaction", withdrawal["txid"]))["fee"])
+        chain_fee = Decimal(words.fee_sats(cli(f"-rpcwallet=fbx-staging-{launch[:16]}", "gettransaction", withdrawal["txid"]))) / 100_000_000
         outcome["house"] = {"before": before, "after": after, "network_fee": fee, "chain_fee_btc": str(chain_fee)}
         if not 0 < fee <= FEE_CAP:
             problems.append(f"the network fee {fee} is outside 1 to the fee cap {FEE_CAP}")

@@ -1,3 +1,4 @@
+import json
 import re
 from decimal import Decimal
 
@@ -50,3 +51,8 @@ def short_of_time(deadline, now, wait):
         return []
     return [f"the stack stops at {deadline} (Unix seconds), {deadline - now} s from now, less than this step's chain wait of {wait} s and "
             f"an hour to spare: stopped before it"]
+
+
+def fee_sats(gettransaction):
+    fee = json.loads(gettransaction, parse_float=Decimal)["fee"]
+    return int(-Decimal(fee) * 100_000_000)

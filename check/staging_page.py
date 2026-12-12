@@ -168,7 +168,7 @@ def journey(env, state, ask, final):
         if before - after != fee:
             problems.append(f"the house went from {before} to {after} sats, not down by the network fee {fee}")
         launch = (state / "launch").read_text().strip()
-        chain_fee = -Decimal(json.loads(s.cli(f"-rpcwallet=fbx-staging-{launch[:16]}", "gettransaction", withdrawal["txid"]))["fee"])
+        chain_fee = -Decimal(json.loads(s.cli(f"-rpcwallet=fbx-staging-{launch[:16]}", "gettransaction", withdrawal["txid"]), parse_float=Decimal)["fee"])
         if int(chain_fee * 100_000_000) != fee:
             problems.append(f"the transaction paid {chain_fee} BTC in fees on chain, not the journaled {fee} sats")
     check(str(len(STEPS) + 3), "the_house_pays_the_withdrawals_network_fee_exactly", problems)
