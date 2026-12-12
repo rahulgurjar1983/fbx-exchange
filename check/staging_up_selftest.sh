@@ -117,4 +117,19 @@ else
   pass "up.sh refuses a marker of another chain before any Compose call"
 fi
 no_marker
+ports() {
+  local port="$1" mail="$2" want="$3" out
+  set +e
+  out="$(env -i PATH="$work/all" HOME="$work/home" FBX_STAGING_ROOT="$work/state" FBX_PORT="$port" FBX_MAIL_PORT="$mail" \
+    "$bash_exe" -c '. "$1/deploy/staging/lib.sh"; staging_args regtest; echo "$FBX_PORT $FBX_MAIL_PORT"' _ "$root" 2>&1)"
+  rc=$?
+  set -e
+  if [ "$rc" != 0 ] || [ "$out" != "$want" ]; then
+    bad "lib.sh with FBX_PORT='$port' FBX_MAIL_PORT='$mail': exit $rc, '$out', not '$want'"
+  else
+    pass "lib.sh fixes FBX_PORT and FBX_MAIL_PORT to '$want' for the staging projects"
+  fi
+}
+ports 9999 9998 "8080 8025"
+ports "" "" "8080 8025"
 [ "$fails" = 0 ] || exit 1
