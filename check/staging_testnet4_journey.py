@@ -124,7 +124,13 @@ def house_step(state):
 def journey(state, ask, evidence, final):
     house_ready = house_step(state)
     before = house_balance() if house_ready else None
+    resume = json.loads((evidence / "evidence.json").read_text()) if (evidence / "evidence.json").is_file() else {}
+    session = evidence / "session.json"
     env = stack_env(state, ask, final, house_ready)
+    env["FBX_STAGING_RESUME"] = json.dumps(resume)
+    if session.is_file():
+        (ask / "session.json").write_bytes(session.read_bytes())
+        os.chmod(ask / "session.json", 0o600)
     compose(env, "up", "-d", "--no-deps", "--quiet-pull", "page-origin")
     compose(env, "build", "page-test")
     passed = [a for k in ("FBX_STAGING_HOUSE_READY", "FBX_STAGING_DEPOSIT_SATS", "FBX_STAGING_WITHDRAW_BTC", "FBX_STAGING_CHAIN_WAIT_S", "FBX_STAGING_DEADLINE") for a in ("-e", k)]
@@ -145,14 +151,26 @@ def journey(state, ask, evidence, final):
     print(log[-6000:], flush=True)
     for shot in sorted((ask / "shots").glob("*.png")) if (ask / "shots").is_dir() else []:
         shutil.copy2(shot, evidence / shot.name)
+    if (ask / "session.json").is_file():
+        shutil.copyfile(ask / "session.json", session)
+        os.chmod(session, 0o600)
     outcome = json.loads((ask / "outcome.json").read_text()) if (ask / "outcome.json").is_file() else {"steps": []}
+    wait = outcome.get("chain_wait")
     steps = {s["name"]: s["problems"] for s in outcome["steps"]}
     names = ["signs_up_verifies_the_email_and_enrols_totp_on_the_page", "the_funds_view_shows_a_testnet4_address_and_its_qr_code",
              "a_real_deposit_counts_its_confirmations_on_the_page_and_is_credited",
              "a_withdrawal_from_the_page_shows_its_txid_counts_confirmations_and_completes"]
     for n, name in enumerate(names, start=2):
         check(str(n), name, steps.get(name, ["the browser never reached this step"]))
-    check(str(len(names) + 2), "the_browser_runs_every_step_to_the_end", sp.browser_exit(browser.returncode))
+    check(str(len(names) + 2), "the_browser_runs_every_step_to_the_end", [] if wait else sp.browser_exit(browser.returncode))
+    if wait:
+        outcome["results"] = [{"number": n, "name": name, "problems": p} for n, name, p in results]
+        (evidence / "evidence.json").write_text(json.dumps(outcome, indent=1, sort_keys=True) + "\n")
+        compose(env, "rm", "-sf", "page-origin")
+        print(wait["message"], flush=True)
+        print(f"resume: run this journey again with the same evidence folder {evidence}; it holds the deposit and withdrawal already sent, "
+              f"so it sends no second one", flush=True)
+        sys.exit(words.CHAIN_WAIT_EXIT)
     problems = []
     withdrawal = outcome.get("withdrawal") or {}
     completed = words.completed_withdrawals(journal(), withdrawal)

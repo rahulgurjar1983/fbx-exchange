@@ -21,6 +21,9 @@ DEPOSIT_SATS = int(os.environ["FBX_STAGING_DEPOSIT_SATS"])
 WITHDRAW_BTC = os.environ["FBX_STAGING_WITHDRAW_BTC"]
 CHAIN_WAIT_S = int(os.environ["FBX_STAGING_CHAIN_WAIT_S"])
 DEADLINE = int(os.environ["FBX_STAGING_DEADLINE"])
+SESSION = ASK / "session.json"
+RESUME = json.loads(os.environ.get("FBX_STAGING_RESUME") or "{}")
+PLAN = w.resume_plan(RESUME)
 ADDRESS = re.compile(r"tb1[02-9ac-hj-np-z]{20,90}")
 QR_LABEL = "QR code of your deposit address"
 ANSWER_TRIES = 600
@@ -97,7 +100,7 @@ def address_screen(page):
     return (served if served in shown else (shown or [None])[0]), problems
 
 
-def watch(page, creds, what, row, read, done, name):
+def watch(page, creds, what, row, read, done, name, step, address, txid=None):
     seen, last, deadline = [], None, time.monotonic() + CHAIN_WAIT_S
     while time.monotonic() < deadline:
         signed_in(page, creds)
@@ -110,14 +113,30 @@ def watch(page, creds, what, row, read, done, name):
             if done(now):
                 return seen, text
         time.sleep(POLL_S)
-    raise AssertionError(f"{what} did not finish within {CHAIN_WAIT_S} s; the page showed {seen}")
+    shown = txid or next((s[1] for s in reversed(seen) if s[0] in ("sent", "completed")), "not shown")
+    raise w.ChainWait(w.chain_wait(step, what, CHAIN_WAIT_S, shown, address))
+
+
+def stop(page, step, e):
+    outcome["chain_wait"] = {"step": step, "message": str(e), "at": int(time.time())}
+    shot(page, "chain-wait")
+    record(step, [str(e)])
 
 
 def deposit_journey(page, creds, address):
-    txid = ask("send", to=address, sats=DEPOSIT_SATS)["txid"]
-    outcome["deposit"] = {"address": address, "txid": txid, "sats": DEPOSIT_SATS, "sent_at": int(time.time())}
-    save()
-    seen, text = watch(page, creds, "the deposit", lambda: fb.deposit(page, txid), w.deposit_seen, lambda s: s[0] == "credited", "deposit")
+    prior = RESUME.get("deposit") or {}
+    if PLAN["send_deposit"]:
+        txid = ask("send", to=address, sats=DEPOSIT_SATS)["txid"]
+        outcome["deposit"] = {"address": address, "txid": txid, "sats": DEPOSIT_SATS, "sent_at": int(time.time())}
+        save()
+    else:
+        txid = PLAN["deposit_txid"]
+        outcome["deposit"] = prior
+        note(f"the evidence holds the deposit {txid} to {address}; it is not sent a second time")
+    seen, text = watch(page, creds, "the deposit", lambda: fb.deposit(page, txid), w.deposit_seen,
+                       lambda s: s[0] == "credited", "deposit", STEPS[2], address, txid)
+    high = max([n for state, n in prior.get("seen") or [] if state == "pending"], default=-1)
+    seen = (prior.get("seen") or []) + [s for s in seen if s[0] != "pending" or s[1] > high]
     outcome["deposit"].update({"seen": seen, "credited_at": int(time.time()), "row": text})
     problems = w.counted([n for state, n in seen if state == "pending"], FINAL)
     available = page.get_by_label("BTC available").inner_text().strip()
@@ -128,23 +147,31 @@ def deposit_journey(page, creds, address):
 
 
 def withdrawal_journey(page, creds):
-    to = ask("address")["address"]
-    signed_in(page, creds)
-    fb.review(page, to, WITHDRAW_BTC)
-    expect(fb.says(page, fb.confirmation(WITHDRAW_BTC, to))).to_be_visible()
-    fb.withdraw(page).get_by_label(fb.TICK, exact=True).check()
-    last4 = page.locator("#w-last4")
-    if last4.count():
-        last4.fill(to[-4:])
-    shot(page, "withdraw-confirm")
-    fb.send(page).click()
-    requested = fb.withdraw(page).get_by_text(fb.REQUESTED)
-    expect(requested).to_be_visible(timeout=120_000)
-    wid = int(re.search(r"number ([0-9]+)", requested.inner_text()).group(1))
-    outcome["withdrawal"] = {"id": wid, "to": to, "btc": WITHDRAW_BTC, "requested_at": int(time.time())}
-    shot(page, "withdraw-requested")
+    prior = RESUME.get("withdrawal") or {}
+    if PLAN["request_withdrawal"]:
+        to = ask("address")["address"]
+        signed_in(page, creds)
+        fb.review(page, to, WITHDRAW_BTC)
+        expect(fb.says(page, fb.confirmation(WITHDRAW_BTC, to))).to_be_visible()
+        fb.withdraw(page).get_by_label(fb.TICK, exact=True).check()
+        last4 = page.locator("#w-last4")
+        if last4.count():
+            last4.fill(to[-4:])
+        shot(page, "withdraw-confirm")
+        fb.send(page).click()
+        requested = fb.withdraw(page).get_by_text(fb.REQUESTED)
+        expect(requested).to_be_visible(timeout=120_000)
+        wid = int(re.search(r"number ([0-9]+)", requested.inner_text()).group(1))
+        outcome["withdrawal"] = {"id": wid, "to": to, "btc": WITHDRAW_BTC, "requested_at": int(time.time())}
+        shot(page, "withdraw-requested")
+    else:
+        wid, to = PLAN["withdrawal_id"], prior.get("to")
+        outcome["withdrawal"] = prior
+        note(f"the evidence holds the withdrawal {wid}; it is not requested a second time")
     seen, text = watch(page, creds, "the withdrawal", lambda: fb.wrow(page, wid), w.withdrawal_seen,
-                       lambda s: s[0] in ("completed", "ended"), "withdrawal")
+                       lambda s: s[0] in ("completed", "ended"), "withdrawal", STEPS[3], to)
+    high = max([s[2] for s in prior.get("seen") or [] if s[0] == "sent"], default=-1)
+    seen = (prior.get("seen") or []) + [s for s in seen if s[0] != "sent" or s[2] > high]
     outcome["withdrawal"].update({"seen": seen, "row": text, "ended_at": int(time.time())})
     problems, reason = w.withdrawal_outcome(seen)
     if reason:
@@ -165,7 +192,14 @@ def main():
         page.set_default_timeout(b.WAIT_MS)
         page.goto("/")
         try:
-            creds = fb.make_account(page)
+            if SESSION.is_file():
+                creds = json.loads(SESSION.read_text())
+                fb.sign_in_again(page, creds)
+                note("the evidence's session signs in again as the same account")
+            else:
+                creds = fb.make_account(page)
+                SESSION.write_text(json.dumps(creds))
+                os.chmod(SESSION, 0o600)
             shot(page, "signed-in")
             record(STEPS[0], [])
         except Exception as e:
@@ -178,28 +212,46 @@ def main():
             note("the house is not funded, so the journey stops before the deposit")
             browser.close()
             return
-        late = w.short_of_time(DEADLINE, int(time.time()), 2 * CHAIN_WAIT_S)
-        if late:
-            record(STEPS[2], late)
-            sys.exit(1)
-        try:
-            record(STEPS[2], deposit_journey(page, creds, address))
-        except Exception as e:
-            shot(page, "deposit-stopped")
-            if outcome["deposit"]:
-                note(w.abort_note(outcome["deposit"]))
-            record(STEPS[2], [str(e)[:600]])
-            sys.exit(1)
-        late = w.short_of_time(DEADLINE, int(time.time()), CHAIN_WAIT_S)
-        if late:
-            record(STEPS[3], late)
-            sys.exit(1)
-        try:
-            record(STEPS[3], withdrawal_journey(page, creds))
-        except Exception as e:
-            shot(page, "withdrawal-stopped")
-            record(STEPS[3], [str(e)[:600]])
-            sys.exit(1)
+        if w.step_done(RESUME, STEPS[2]):
+            record(STEPS[2], [])
+            note(f"the evidence holds the deposit {PLAN['deposit_txid']} to {PLAN['deposit_address']}; it is not sent a second time")
+        else:
+            late = w.short_of_time(DEADLINE, int(time.time()), 2 * CHAIN_WAIT_S)
+            if late:
+                record(STEPS[2], late)
+                sys.exit(1)
+            try:
+                record(STEPS[2], deposit_journey(page, creds, address))
+            except w.ChainWait as e:
+                stop(page, STEPS[2], e)
+                browser.close()
+                sys.exit(w.CHAIN_WAIT_EXIT)
+            except Exception as e:
+                shot(page, "deposit-stopped")
+                if outcome["deposit"]:
+                    note(w.abort_note(outcome["deposit"]))
+                record(STEPS[2], [str(e)[:600]])
+                sys.exit(1)
+        if w.step_done(RESUME, STEPS[3]):
+            record(STEPS[3], [])
+            note(f"the evidence holds the withdrawal {PLAN['withdrawal_id']}; it is not requested a second time")
+        else:
+            late = w.short_of_time(DEADLINE, int(time.time()), CHAIN_WAIT_S)
+            if late:
+                record(STEPS[3], late)
+                sys.exit(1)
+            try:
+                record(STEPS[3], withdrawal_journey(page, creds))
+            except w.ChainWait as e:
+                stop(page, STEPS[3], e)
+                browser.close()
+                sys.exit(w.CHAIN_WAIT_EXIT)
+            except Exception as e:
+                shot(page, "withdrawal-stopped")
+                record(STEPS[3], [str(e)[:600]])
+                sys.exit(1)
+        SESSION.write_text(json.dumps(creds))
+        os.chmod(SESSION, 0o600)
         browser.close()
 
 

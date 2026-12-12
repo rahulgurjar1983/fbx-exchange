@@ -76,3 +76,7 @@ deploy/staging/wipe.sh testnet4 --sweep <that address>
 ```
 
 `--abandon` leaves the coins on the chain volume instead of sweeping them.
+
+If the journey stops because the chain did not confirm within its wait, it exits 3 and names the step,
+the txid and the address. Run it again with the same evidence folder: it signs in as the same account
+and holds the deposit and withdrawal already sent, so it sends no second one.

@@ -8,6 +8,29 @@ SENT = re.compile(r"Sent: transaction ([0-9a-f]{64}), (not yet confirmed|([0-9]+
 COMPLETED = re.compile(r"Completed: transaction ([0-9a-f]{64}), in block ([0-9]+)\.")
 WAITING = ("Requested: waiting to be sent.", "Being sent.")
 ENDED = ("Failed", "Under review", "Cancelled")
+CHAIN_WAIT_EXIT = 3
+
+
+class ChainWait(Exception):
+    pass
+
+
+def chain_wait(step, what, wait, txid, address):
+    return (f"the chain did not confirm {what} within the chain wait of {wait} s at the step {step}: the txid {txid} on the address "
+            f"{address} is still unconfirmed; the run can be resumed from its evidence file, which holds the deposit and withdrawal "
+            f"already sent, so it sends no second one")
+
+
+def resume_plan(prior):
+    deposit = prior.get("deposit") or {}
+    withdrawal = prior.get("withdrawal") or {}
+    return {"deposit_address": deposit.get("address"), "deposit_txid": deposit.get("txid"),
+            "send_deposit": deposit.get("txid") is None, "withdrawal_id": withdrawal.get("id"),
+            "request_withdrawal": withdrawal.get("id") is None}
+
+
+def step_done(prior, name):
+    return any(not s["problems"] for s in prior.get("steps") or [] if s["name"] == name)
 
 
 def deposit_seen(text):
