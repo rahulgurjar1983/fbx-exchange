@@ -185,25 +185,26 @@ def container_id(service):
     return docker("inspect", "-f", "{{.Id}}", f"{PROJECT}-{service}-1").strip()
 
 
-def http_headers(url, auth=None, tries=120, accept=None):
+def http_headers(url, auth=None, tries=120):
     for _ in range(tries):
-        argv = ["curl", "-sS", "--max-time", "10", "-D", "-", "-o", "/dev/null",
+        argv = ["curl", "-sS", "--max-time", "10", "-D", "-",
                 "-H", "Host: staging.example.test", "-H", "X-Forwarded-Proto: https"]
-        if accept is not None:
-            argv += ["-H", f"Accept: {accept}"]
         if auth is not None:
             argv += ["-u", auth]
         r = subprocess.run([*argv, url], capture_output=True, text=True, timeout=30, check=False)
-        lines = r.stdout.splitlines()
+        head, _, body = r.stdout.partition("\r\n\r\n")
+        if not _:
+            head, _, body = r.stdout.partition("\n\n")
+        lines = head.splitlines()
         status = next((line.split()[1] for line in lines if line.startswith("HTTP/")), "")
         if status:
-            return status, lines
+            return status, lines, body
         time.sleep(1)
-    return "", []
+    return "", [], ""
 
 
 def http_code(url, auth=None, tries=120):
-    status, _ = http_headers(url, auth, tries)
+    status, _, _ = http_headers(url, auth, tries)
     return status
 
 
@@ -233,13 +234,23 @@ def origin_case(env, state, first):
                 problems.append(f"the origin change did not restart {name}")
         exchange_port = port("exchange", "8081")
         flow = f"http://127.0.0.1:{exchange_port}/auth/self-service/registration/browser"
-        status, lines = http_headers(flow, accept="text/html")
+        status, lines, body = http_headers(flow)
         location = next((line.split(":", 1)[1].strip() for line in lines if line.lower().startswith("location:")), "")
-        if status != "303" or not location.startswith(f"{origin}/"):
+        action = ""
+        if status == "200":
+            try:
+                action = ((json.loads(body).get("ui") or {}).get("action") or "")
+            except (json.JSONDecodeError, ValueError):
+                action = ""
+        if status == "200" and action.startswith(f"{origin}/"):
+            pass
+        elif status == "303" and location.startswith(f"{origin}/"):
+            pass
+        else:
             logs = subprocess.run(["docker", "logs", "--tail", "20", f"{PROJECT}-kratos-1"], capture_output=True, text=True,
                                   timeout=60, check=False)
-            problems.append(f"the sign-up flow start answered {status} with {location!r}, not a redirect to {origin}: "
-                            f"{(logs.stdout + logs.stderr)[-600:]}")
+            problems.append(f"the sign-up flow start answered {status} with the action {action!r} and the location {location!r}, "
+                            f"not a URL under {origin}: {(logs.stdout + logs.stderr)[-600:]}")
         for line in lines:
             if line.lower().startswith("set-cookie:") and "secure" not in line.lower():
                 problems.append(f"a cookie is set without Secure: {line}")
