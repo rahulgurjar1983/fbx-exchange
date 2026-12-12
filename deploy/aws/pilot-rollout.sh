@@ -257,8 +257,9 @@ else:
 PY
 }
 w8() {
-  local commit="${1:?W8 needs the commit}" ip got signup=invited open_args=()
+  local commit="${1:?W8 needs the commit}" ip got signup=invited open_args=() input="${2:-}" from=""
   if [ -n "${2:-}" ]; then
+    from="$(python3 -I "$here/rollout/input.py" "$2" from)" || refuse "the input file $2 is not acceptable"
     signup="$(python3 -I "$here/rollout/input.py" "$2" sign_up)" || refuse "the input file $2 is not acceptable"
     for limit in book_open_max account_open_max; do
       named="$(python3 -I "$here/rollout/input.py" "$2" "$limit")" || refuse "the input file $2 is not acceptable"
@@ -267,6 +268,7 @@ w8() {
     named="$(python3 -I "$here/rollout/input.py" "$2" compressed_snapshots)" || refuse "the input file $2 is not acceptable"
     [ -z "$named" ] || open_args+=("compressed_snapshots=$named")
   fi
+  readers_first "$(host_script facts "$id")"
   if [ "$signup" = open ]; then
     done_ok U1 || refuse "the input opens sign-up and U1 has not passed: U1 refuses a host with custody listeners before anything changes"
     open_args+=(invites_enforced=false)
@@ -736,6 +738,20 @@ digest_of() {
 }
 sign_up_of() { python3 -I "$here/rollout/input.py" "$1" sign_up; }
 fact_of() { sed -nE "s/^FACT $2 (.*)$/\1/p" <<<"$1" | head -1; }
+readers_marker=SNAPSHOT_COMPRESSED_BYTES_MAX
+holds_readers() { git -C "$root" grep -q "pub const $readers_marker" "$1" -- crates/fbx-budget/src/lib.rs 2>/dev/null; }
+readers_first() {
+  local line
+  line="$(fact_of "$1" compressed_snapshots)"
+  case "$line" in true | unset) ;; *) refuse "the host does not say whether its exchange writes compressed snapshots (compressed_snapshots: ${line:-missing})" ;; esac
+  if [ -n "${input:-}" ] && [ "$(python3 -I "$here/rollout/input.py" "$input" compressed_snapshots)" = true ]; then
+    holds_readers "$from" || refuse "the input turns compressed snapshots on, but the release running before this rollout, $from, does not hold the .z readers (no $readers_marker in its crates/fbx-budget/src/lib.rs); roll out a release with them first (plan 1zz 5.1)"
+    holds_readers "$commit" || refuse "the input turns compressed snapshots on, but $commit does not hold the .z readers (no $readers_marker in its crates/fbx-budget/src/lib.rs)"
+  fi
+  if [ "$line" = true ]; then
+    holds_readers "$commit" || refuse "the host writes compressed snapshots, but $commit does not hold the .z readers (no $readers_marker in its crates/fbx-budget/src/lib.rs), so it could not start from them"
+  fi
+}
 u1() {
   local facts repo want line container ref same
   roll_args "$@"
@@ -743,19 +759,11 @@ u1() {
   [ -z "$(git -C "$root" status --porcelain)" ] || refuse "the checkout has changes; the rollout runs a clean checkout"
   [ "$(git -C "$root" rev-parse HEAD)" = "$commit" ] || refuse "HEAD is not $commit; check it out first"
   git -C "$root" fetch -q origin || refuse "git fetch origin failed"
-  if [ "$commit" = "$from" ]; then
-    [ "$(git -C "$root" show origin/main:deploy/aws/pilot-release)" = "$from" ] || refuse "a settings-only rollout keeps the running release $from, so deploy/aws/pilot-release on origin/main must name it first"
-  else
-    [ -z "$(git -C "$root" rev-list "$commit..origin/main")" ] || refuse "main has moved past $commit; re-read the diff and rehearse what main now holds"
-    [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
-  fi
+  [ -z "$(git -C "$root" rev-list "$commit..origin/main")" ] || refuse "main has moved past $commit; re-read the diff and rehearse what main now holds"
   evidence "$commit" >/dev/null
+  [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
   facts="$(host_script facts "$id")"
-  line="$(fact_of "$facts" compressed_snapshots)"
-  case "$line" in true | unset) ;; *) refuse "the host does not say whether its exchange writes compressed snapshots (compressed_snapshots: ${line:-missing})" ;; esac
-  if [ "$(python3 -I "$here/rollout/input.py" "$input" compressed_snapshots)" = true ] && [ "$line" != true ] && [ "$commit" != "$from" ]; then
-    refuse "the input turns compressed snapshots on while it changes the release from $from to $commit; turn them on in a settings-only rollout of the running release, whose exchange already reads .z objects (plan 1zz 5.1)"
-  fi
+  readers_first "$facts"
   if [ "$(sign_up_of "$input")" = open ]; then
     line="$(fact_of "$facts" listen_settings)"
     [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
