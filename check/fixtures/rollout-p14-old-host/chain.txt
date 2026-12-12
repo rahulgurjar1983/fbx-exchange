@@ -1,0 +1,2 @@
+CHAIN count=1309 max=4692728 gaps=0 bad_hash=0 bad_prev=0 epochs=17..17
+DONE

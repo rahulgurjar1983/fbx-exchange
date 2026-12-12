@@ -67,9 +67,10 @@ sed -nE 's/^(FBX_[A-Z0-9_]*_IMAGE=.*)$/FACT image \1/p' /opt/fbx/host.env
 images="$(sed -nE 's/^FBX_[A-Z0-9_]*_IMAGE=(.*)$/\1/p' /opt/fbx/host.env)"
 for c in $(docker ps --format '{{.Names}}'); do
   ref="$(docker inspect -f '{{.Config.Image}}' "$c")"
-  grep -qxF -- "$ref" <<<"$images" || continue
+  [ -n "$ref" ] || continue
+  if ! grep -qxF -- "$ref" <<<"$images" && [ "$c" != fbx-postgres-1 ]; then continue; fi
   have="$(docker inspect -f '{{.Image}}' "$c")"
-  want="$(docker image inspect -f '{{.Id}}' "$ref")"
+  want="$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null || true)"
   if [ -n "$have" ] && [ "$have" = "$want" ]; then same=yes; else same=no; fi
   echo "FACT running $c $ref $same"
 done

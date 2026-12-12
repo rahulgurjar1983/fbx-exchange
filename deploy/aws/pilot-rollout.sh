@@ -1163,7 +1163,8 @@ all() {
 }
 
 probe_host() {
-  local name out rc failed=0 head="" verdict args tz signup=""
+  local name out rc failed=0 head="" verdict args tz signup="" release=""
+  release="$(git -C "$root" rev-parse --verify --quiet "$(cat "$root/deploy/aws/pilot-release" 2>/dev/null)" 2>/dev/null || true)"
   for name in facts disk feedback-count settings snapshots sessions pgstate record chain backup; do
     case "$name" in
       facts) args=("$id") ;;
@@ -1186,6 +1187,8 @@ probe_host() {
     printf '%s\n' "$out"
     if [ "$rc" != 0 ]; then
       verdict="exited $rc"
+    elif [ -n "$release" ]; then
+      verdict="$(python3 -I "$here/rollout/required.py" "$name" --release "$release" <<<"$out")" || true
     else
       verdict="$(python3 -I "$here/rollout/required.py" "$name" <<<"$out")" || true
     fi
