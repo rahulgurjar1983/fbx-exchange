@@ -53,6 +53,14 @@ def main():
                  [("sent", TXID, 1), ("completed", "ab" * 31 + "cd", 9)]):
         if not w.withdrawal_outcome(seen)[0]:
             problems.append(f"the withdrawal states {seen} were accepted")
+    journal = [{"kind": "withdrawal_completed", "body": {"id": 5, "txid": "aa" * 32, "network_fee": "552"}},
+               {"kind": "withdrawal_completed", "body": {"id": 129266, "txid": TXID, "network_fee": "552"}},
+               {"kind": "withdrawal_requested", "body": {"id": 129266}}]
+    mine = w.completed_withdrawals(journal, {"id": 129266, "txid": TXID})
+    if len(mine) != 1 or mine[0]["body"]["id"] != 129266:
+        problems.append(f"the completed withdrawal was not scoped to this run's own: {mine}")
+    if w.completed_withdrawals(journal, {"id": 7, "txid": TXID}) != []:
+        problems.append("a completed withdrawal of another run or the owner's was taken as this run's")
     note = w.abort_note({"address": TB1, "txid": TXID, "sats": 20000})
     if TB1 not in note or "--sweep" not in note or "sits" not in note:
         problems.append(f"the note on an aborted journey does not say where the coins are and that the wipe needs --sweep: {note}")
