@@ -738,7 +738,10 @@ idle_box() {
   [ -z "$containers" ] || refuse "containers are running on this box: $(tr '\n' ' ' <<<"$containers")"
 }
 digest_of() {
-  aws ecr describe-images --region us-east-1 --repository-name "$1" --image-ids "imageTag=$2" --query 'imageDetails[0].imageDigest' --output text
+  local want
+  want="$(aws ecr describe-images --region us-east-1 --repository-name "$1" --image-ids "imageTag=$2" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null)" || want=""
+  [ "$want" != None ] || want=""
+  printf '%s\n' "$want"
 }
 sign_up_of() { python3 -I "$here/rollout/input.py" "$1" sign_up; }
 fact_of() { sed -nE "s/^FACT $2 (.*)$/\1/p" <<<"$1" | head -1; }
@@ -759,9 +762,13 @@ readers_first() {
 runs_from() {
   local repo want line container ref same
   for repo in "${repos[@]}"; do
-    want="$(digest_of "$repo" "$from")"
     line="$(grep -F "FACT image ${image_var[$repo]}=" <<<"$1" || true)"
-    [ -n "$line" ] && [ "${line##*@}" = "$want" ] || refuse "live is not the release $from: the host's ${image_var[$repo]} is ${line##*@}, ECR has $want for $repo"
+    want="$(digest_of "$repo" "$from")"
+    if [ -z "$line" ]; then
+      [ -z "$want" ] || refuse "live is not the release $from: the host does not name ${image_var[$repo]}, so $repo is new to it, but ECR holds $want for $repo at $from"
+      continue
+    fi
+    [ "${line##*@}" = "$want" ] || refuse "live is not the release $from: the host's ${image_var[$repo]} is ${line##*@}, ECR has ${want:-none} for $repo"
   done
   for container in fbx-exchange-1:fbx-exchange fbx-front-1:fbx-front fbx-net-1:fbx-front; do
     want="$(digest_of "${container#*:}" "$from")"
