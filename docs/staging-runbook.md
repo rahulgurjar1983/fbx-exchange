@@ -9,6 +9,12 @@ coins, which are worth nothing. Your accounts and coins there are thrown away af
 - You need your desktop (gurjar) on the home network and a testnet4 wallet, or ask us to send
   the test coins for you.
 
+## From your phone
+
+The staging page and the test mailbox will be given to you at their public `https://` addresses,
+together with a password for the mailbox. Open the page and the mailbox on your phone and type
+that password when the mailbox asks for it. You do not need the tunnel below on the phone.
+
 ## 1. Open the tunnel
 
 On your desktop, open a terminal and run this one command. Leave the window open while you use
