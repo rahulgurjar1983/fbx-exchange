@@ -9,10 +9,12 @@ LISTENERS = "*:8000,*:8443,127.0.0.1:8080"
 EXCHANGE_LISTENING = "FBX_LISTEN 127.0.0.1:8080"
 RUNNING = {"fbx-exchange-1": "fbx-exchange", "fbx-front-1": "fbx-front", "fbx-net-1": "fbx-front"}
 FILES = ("Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
-         "compose.pilot-identity.yaml", "kratos.yml", "invites")
+         "compose.pilot-identity.yaml", "compose.backup.yaml", "compose.pilot-backup.yaml", "fbx-pilot.service", "kratos.yml", "invites")
 LIMITS = (("FBX_BOOK_OPEN_MAX", "book_open_max"), ("FBX_ACCOUNT_OPEN_MAX", "account_open_max"))
 PLAY_INPUTS = Path(__file__).resolve().parent.parent / "ansible" / "pilot-inputs.yml"
-SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION", "FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_COMPRESSED_SNAPSHOTS")
+SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION", "FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX",
+             "FBX_COMPRESSED_SNAPSHOTS", "FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION",
+             "FBX_DATABASE_BACKUP_ENDPOINT", "FBX_DATA_DIR")
 
 
 def read(directory, phase, name):
@@ -211,13 +213,15 @@ def judge(directory, spec, budget):
         if a != sorted(set(b) | set(want[family_key])):
             j.fail("migrations", f"{family_key} history {b} -> {a}, want plus {want[family_key]}")
     allowed = set(spec["expected_new_settings"])
-    for key, exact in (("HOST_ENV_NAMES", True), ("PHASE_ENV_NAMES", False), ("EXCH_ENV_NAMES", False)):
+    new, gone = set(), set()
+    for key in ("HOST_ENV_NAMES", "PHASE_ENV_NAMES", "EXCH_ENV_NAMES"):
         b, a = names(set_b, key), names(set_a, key)
         if not j.both("settings", key, b, a):
             continue
-        new, gone = a - b, b - a
-        if gone or (new != allowed if exact else not new <= allowed):
-            j.fail("settings", f"{key}: new {sorted(new)} (may be {sorted(allowed)}), removed {sorted(gone)}")
+        new |= a - b
+        gone |= b - a
+    if gone or new != allowed:
+        j.fail("settings", f"the settings that are new {sorted(new)} and gone {sorted(gone)}, want exactly the input's new {sorted(allowed)}")
     for name in SET_NAMES:
         b, a = value(set_b, f"SET {name}"), value(set_a, f"SET {name}")
         if j.both("settings", f"SET {name}", b, a) and b != a and name not in allowed:
