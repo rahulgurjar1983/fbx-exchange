@@ -48,6 +48,7 @@ def main():
     if w.withdrawal_outcome(rose) != ([], None):
         problems.append(f"a withdrawal whose count rose was not accepted: {w.withdrawal_outcome(rose)}")
     for seen in ([("sent", TXID, 4), ("sent", TXID, 3), ("completed", TXID, 9)],
+                 [("sent", TXID, 1), ("sent", TXID, 3), ("sent", TXID, 2), ("completed", TXID, 9)],
                  [("completed", TXID, 9)],
                  [("sent", TXID, 1), ("ended", "Failed")],
                  [("sent", TXID, 1), ("completed", "ab" * 31 + "cd", 9)]):
