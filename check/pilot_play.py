@@ -24,6 +24,8 @@ INVITES = f"{CONFIG}/pilot-invites"
 SMTP = f"{CONFIG}/pilot-ses-smtp.yml"
 TARGET = "/opt/fbx/state/secrets/kratos.smtp.yml"
 TERMS_LOCAL = f"{CONFIG}/pilot-launch-terms.json"
+RECIPIENTS = f"{CONFIG}/pilot-recovery-recipients"
+AGE_RECIPIENT = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
 TERMS_HOST = "/opt/fbx/state/secrets/launch-terms.json"
 TERMS_OVERLAY = "compose.pilot-terms.yaml"
 TERMS_WORD = "$FBX_TERMS_COMPOSE"
@@ -90,7 +92,7 @@ def play_extra(phase):
         "primary_bucket": PRIMARY_BUCKET, "backup_bucket": "fbx-pilot-records-backup-688090942172-us-west-2-an",
         "test_bucket": TEST_BUCKET, "database_backup_bucket": "fbx-pilot-database-backup-688090942172-us-west-2-an", "primary_region": "us-east-1", "backup_region": "us-west-2",
         "aws_account_id": "688090942172", "pilot_domain": "pilot.example.test", "registry": "registry.example.test",
-        "invites_file": INVITES, "smtp_file": SMTP, "terms_file": TERMS_LOCAL,
+        "invites_file": INVITES, "smtp_file": SMTP, "terms_file": TERMS_LOCAL, "recipients_file": RECIPIENTS,
     }
 
 
@@ -160,10 +162,12 @@ class Host:
             if up.returncode != 0:
                 fail(f"dockerd did not start in the Debian host {self.name}: {up.stdout[-600:]}")
 
-    def controller(self, password, invites=True, smtp_mode="0600"):
+    def controller(self, password, invites=True, smtp_mode="0600", recipients=True):
         sh(self.name, f"install -d -m 0700 {CONFIG}")
         if invites:
             sh(self.name, f"printf 'tester-a@example.test\\ntester-b@example.test\\n' > {INVITES}; chmod 0600 {INVITES}")
+        if recipients:
+            sh(self.name, f"umask 077; printf '%s\\n' '{AGE_RECIPIENT}' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}")
         docker("exec", "-i", self.name, "bash", "-c", f"umask 077; cat > {SMTP}; chmod {smtp_mode} {SMTP}",
                stdin=f"courier:\n  smtp:\n    connection_uri: smtp://AKIACHECK:{password}@email-smtp.us-east-1.amazonaws.com:587/\n")
 
@@ -215,7 +219,15 @@ def refuses(run, image):
         problems.append("with a 0644 SMTP file the play still copied it")
     if password in out:
         problems.append("the refusing play printed the SMTP password")
-    check("3.1", "play_refuses_without_the_invite_file_or_with_a_wide_secret", problems)
+    c = Host(run, image, "no-recipients")
+    c.controller(password, recipients=False)
+    before = sh(c.name, MANIFEST).stdout
+    rc, out = c.play("certification")
+    if rc == 0 or "age recipients file" not in out or "age1" not in out:
+        problems.append(f"with no age recipients file the play exited {rc} without saying the recipients file is missing: {out[-600:]}")
+    if sh(c.name, MANIFEST).stdout != before:
+        problems.append("with no age recipients file the play changed the host before it refused")
+    check("3.1", "play_refuses_without_the_invite_file_the_age_recipients_or_with_a_wide_secret", problems)
 
 
 def certification_host(run, image):
@@ -944,6 +956,10 @@ def refused_fresh_host(run, image):
          "production", (), {}, "test journals only"),
         ("no invite file", f"rm -f {INVITES}", f"printf 'tester-a@example.test\\n' > {INVITES}; chmod 0600 {INVITES}",
          "certification", (), {}, "the invite list"),
+        ("no age recipients file", f"rm -f {RECIPIENTS}", f"umask 077; printf '%s\\n' '{AGE_RECIPIENT}' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}",
+         "certification", (), {}, "age1"),
+        ("a recipients file with no age1 line", f"umask 077; printf 'owner@example.test\\n' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}",
+         f"umask 077; printf '%s\\n' '{AGE_RECIPIENT}' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}", "certification", (), {}, "age1"),
         ("a 0644 SMTP file", f"chmod 0644 {SMTP}", f"chmod 0600 {SMTP}", "certification", (), {}, "readable by group or others"),
         ("no pilot_domain", "true", "true", "certification", ("pilot_domain",), {}, "the play needs"),
         ("an unknown phase", "true", "true", "staging", (), {}, "phase must be certification or production"),
