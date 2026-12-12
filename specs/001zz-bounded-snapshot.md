@@ -435,14 +435,15 @@ If snapshots stop before release 1 ships:
   `sign_up` and `account_open_max` as the live pilot runs them (`"invited"`, `20`); no
   `compressed_snapshots` key. Rollback below it is supported: it writes nothing new.
 - **Readers first is enforced from the release's own tree (revised 2026-12-12, review 2).** The
-  marker is `pub const SNAPSHOT_COMPRESSED_BYTES_MAX` in `crates/fbx-budget/src/lib.rs`, which only
-  a release with the bounded `.z` readers holds (`git grep` on the commit). An input with
+  marker is the line `pub const SNAPSHOT_COMPRESSED_BYTES_MAX:` in `crates/fbx-budget/src/lib.rs`
+  (anchored, so a comment or a longer name does not count), which only a release with the bounded
+  `.z` readers holds (`git grep` on the commit). An input with
   `compressed_snapshots: true` is refused unless the release running before the rollout (`from`)
   and the rolled commit both hold the marker; and while the host compresses (`FACT
   compressed_snapshots true`), a rolled commit without the marker is refused. The host's setting
   alone is never the evidence. U1 checks this before anything is touched, and W8, the step that
-  writes the setting, checks it again from a fresh read of the host, so a resumed `all` cannot
-  use stale evidence. The pilot's running release 6795c492 has no readers, so rollout 1 (the
+  writes the setting, checks it again from a fresh read of the host, and with compression on checks again, with U1's
+  own function, that the host runs `from`, so a resumed `all` cannot use stale evidence. The pilot's running release 6795c492 has no readers, so rollout 1 (the
   readers) cannot turn compression on; rollout 2 can, from rollout 1's release. The settings-only
   path of review 1 is removed and U1's two commit checks are back. Tests:
   `check/pilot_rollout_selftest.py` R.35.
@@ -487,8 +488,11 @@ If snapshots stop before release 1 ships:
   second apart equal. A backend's statistics are flushed when it exits, so a quiet count holds
   every read of the sessions before it; the old release's start and run is the difference between
   a quiet count before it starts and one after it is stopped, and it must be fewer rows than the
-  snapshot covers, which a replay from the launch cannot be. The exchange then starts again for
-  the state comparison. The differential of section 6 is
+  snapshot covers, which a replay from the launch cannot be. It fails closed rather than count
+  across a statistics reset (the database's or the table's `stats_reset` changed, or the counters
+  fell), an autovacuum or autoanalyze of `journal` (its counts changed), or a journal session or
+  autovacuum worker still open at a quiet point (it names the sessions). The exchange then starts
+  again for the state comparison. The differential of section 6 is
   `a_restore_from_each_snapshot_of_either_form_equals_a_full_replay` in
   `crates/fbx-server/tests/writer.rs`; the Docker rehearsal compares each user's orders and
   balance across every restart instead, since the binary has no drill mode.
