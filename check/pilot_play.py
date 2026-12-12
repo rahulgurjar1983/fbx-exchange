@@ -442,7 +442,7 @@ def production_refuses_keys(run, exchange_image):
         for phase in ("production", "certification"):
             m, error = pilot_compose.model(deploy, pilot_compose.host_env(secrets_dir, invites, phase))
             if error is not None:
-                problems.append(f"{phase}: the six files do not merge: {error}")
+                problems.append(f"{phase}: the eight files do not merge: {error}")
                 continue
             env = dict(m["services"]["exchange"]["environment"])
             env["FBX_KEYS_URL"] = "postgres://fbx_keys:none@keys-unreachable.invalid:5432/identity"
