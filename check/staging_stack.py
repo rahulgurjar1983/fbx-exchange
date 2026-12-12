@@ -191,6 +191,15 @@ def container_id(service):
     return docker("inspect", "-f", "{{.Id}}", f"{PROJECT}-{service}-1").strip()
 
 
+def split_http(stdout):
+    head, _, body = stdout.partition("\r\n\r\n")
+    if not _:
+        head, _, body = stdout.partition("\n\n")
+    lines = head.splitlines()
+    status = next((line.split()[1] for line in lines if line.startswith("HTTP/")), "")
+    return status, lines, body
+
+
 def http_headers(url, auth=None, tries=120):
     for _ in range(tries):
         argv = ["curl", "-sS", "--max-time", "10", "-D", "-",
@@ -198,11 +207,19 @@ def http_headers(url, auth=None, tries=120):
         if auth is not None:
             argv += ["-u", auth]
         r = subprocess.run([*argv, url], capture_output=True, text=True, timeout=30, check=False)
-        head, _, body = r.stdout.partition("\r\n\r\n")
-        if not _:
-            head, _, body = r.stdout.partition("\n\n")
-        lines = head.splitlines()
-        status = next((line.split()[1] for line in lines if line.startswith("HTTP/")), "")
+        status, lines, body = split_http(r.stdout)
+        if status:
+            return status, lines, body
+        time.sleep(1)
+    return "", [], ""
+
+
+def http_post(url, data, tries=120):
+    for _ in range(tries):
+        r = subprocess.run(["curl", "-sS", "--max-time", "10", "-D", "-", "-X", "POST", "-H", "Content-Type: application/json",
+                            "-H", "Host: staging.example.test", "-H", "X-Forwarded-Proto: https", "--data", data, url],
+                           capture_output=True, text=True, timeout=30, check=False)
+        status, lines, body = split_http(r.stdout)
         if status:
             return status, lines, body
         time.sleep(1)
@@ -271,6 +288,33 @@ def origin_case(env, state, first):
             problems.append(f"the sign-up flow start answered {status} with the action {action!r} and the location {location!r}, "
                             f"not a URL under {origin}: {(logs.stdout + logs.stderr)[-600:]}")
         problems += cookie_problems(lines)
+        csrf = next((line for line in lines if line.lower().startswith("set-cookie:") and "csrf" in line.lower()), "")
+        if not csrf:
+            problems.append("the sign-up flow start set no CSRF cookie")
+        elif not all(flag in csrf.lower() for flag in ("httponly", "secure", "samesite=lax")):
+            problems.append(f"the CSRF cookie is not HttpOnly, Secure and SameSite=Lax: {csrf}")
+        foreign = f"{flow}?return_to=https%3A%2F%2Fevil.example.com%2F"
+        refused_status, _, refused_body = http_headers(foreign)
+        if refused_status != "400" or "self_service_flow_return_to_forbidden" not in refused_body:
+            problems.append(f"a foreign return_to answered {refused_status} with {refused_body[:300]!r}, not 400 "
+                            f"self_service_flow_return_to_forbidden")
+        flow_id = ""
+        if status == "200":
+            try:
+                flow_id = json.loads(body).get("id") or ""
+            except (json.JSONDecodeError, ValueError):
+                flow_id = ""
+        if not flow_id:
+            held = re.search(r"[?&]flow=([0-9a-zA-Z_-]+)", location or action)
+            flow_id = held.group(1) if held else ""
+        if not flow_id:
+            problems.append("the sign-up flow start named no flow id, so the CSRF refusal was not proven")
+        else:
+            post_status, _, post_body = http_post(f"{flow}?flow={flow_id}",
+                                                  '{"method":"password","traits":{"email":"nobody@example.test","password":"x"}}')
+            if post_status != "403" or "security_csrf_violation" not in post_body:
+                problems.append(f"a POST without the CSRF token answered {post_status} with {post_body[:300]!r}, not 403 "
+                                f"security_csrf_violation")
         mailbox_port = port("mailpit", "8025")
         mailbox = f"http://127.0.0.1:{mailbox_port}/api/v1/messages"
         plain = http_code(mailbox)
