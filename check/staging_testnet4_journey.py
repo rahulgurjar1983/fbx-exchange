@@ -64,7 +64,7 @@ def house_balance():
 
 
 def funder_sats():
-    return words.sats(str(json.loads(cli(f"-rpcwallet={FUNDER}", "getbalances"))["mine"]["trusted"]))
+    return words.trusted_sats(cli(f"-rpcwallet={FUNDER}", "getbalances"))
 
 
 def deadline():

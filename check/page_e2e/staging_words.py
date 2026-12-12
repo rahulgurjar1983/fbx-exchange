@@ -106,6 +106,10 @@ def abort_note(deposit):
             f"that wallet holds them, so wipe.sh refuses unless it is given --sweep <address the coins go to>")
 
 
+def trusted_sats(getbalances):
+    return int(json.loads(getbalances, parse_float=Decimal)["mine"]["trusted"] * 100_000_000)
+
+
 def fee_sats(gettransaction):
     fee = json.loads(gettransaction, parse_float=Decimal)["fee"]
     return int(-Decimal(fee) * 100_000_000)
