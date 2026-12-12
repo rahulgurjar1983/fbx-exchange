@@ -69,6 +69,50 @@ utc() {
   date -u -d "@$1" '+%Y-%m-%d %H:%M:%S UTC'
 }
 
+origin_validate() {
+  local value="$1"
+  [ -n "$value" ] || refuse "the public origin is empty: give https://<hostname>"
+  [ "${#value}" -le 253 ] || refuse "the public origin '$value' is longer than a hostname"
+  [[ "$value" =~ ^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] \
+    || refuse "the public origin '$value' is not https://<hostname> with no port, path or trailing slash"
+  [[ "$value" =~ [a-z] ]] || refuse "the public origin '$value' names no hostname"
+}
+
+origin_effective() {
+  local value="${FBX_STAGING_ORIGIN:-}"
+  if [ -z "$value" ] && [ -f "$state/origin" ]; then
+    value="$(cat "$state/origin")"
+  fi
+  [ -z "$value" ] || origin_validate "$value"
+  printf '%s' "$value"
+}
+
+origin_save() {
+  printf '%s\n' "$1" > "$state/.origin.part"
+  chmod 600 "$state/.origin.part"
+  mv -f "$state/.origin.part" "$state/origin"
+}
+
+kratos_render() {
+  local target="$1" origin="$2"
+  sed -e "s#http://127.0.0.1:8080#${origin}#g" \
+    -e 's/^    same_site: Lax$/    same_site: Lax\n    secure: true/' \
+    "$deploy/kratos/kratos.yml" > "$target.part"
+  printf '\ncookies:\n  secure: true\n' >> "$target.part"
+  chmod 644 "$target.part"
+  mv -f "$target.part" "$target"
+}
+
+mail_auth_make() {
+  local path="$1" password
+  [ ! -f "$path" ] || return 0
+  password="$(openssl rand -hex 16)" || return 1
+  [ -n "$password" ] || return 1
+  printf 'fbx:%s\n' "$password" > "$path.part"
+  chmod 600 "$path.part"
+  mv -f "$path.part" "$path"
+}
+
 compose() {
   docker compose -p "$project" --project-directory "$deploy" "${files[@]}" "$@"
 }

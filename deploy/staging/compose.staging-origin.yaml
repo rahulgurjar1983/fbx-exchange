@@ -1,0 +1,11 @@
+services:
+  kratos:
+    volumes:
+      - ${FBX_KRATOS_CONFIG_FILE:?FBX_KRATOS_CONFIG_FILE must name the Kratos config rendered for the public origin}:/etc/kratos/kratos.yml:ro
+
+  mailpit:
+    user: "${FBX_UID}:${FBX_GID}"
+    environment:
+      MP_UI_AUTH_FILE: /run/fbx-mail-auth
+    volumes:
+      - ${FBX_STAGING_STATE:?FBX_STAGING_STATE must name the staging stack's state folder}/mail-auth:/run/fbx-mail-auth:ro

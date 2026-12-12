@@ -10,6 +10,7 @@ fail() {
 }
 umask 077
 
+origin="$(origin_effective)" || exit $?
 now="$(date +%s)"
 if marker_read; then
   own_marker
@@ -44,6 +45,20 @@ if ! marker_read; then
 fi
 mkdir -p "$state"
 chmod 700 "$state"
+origin_changed=no
+if [ -n "$origin" ]; then
+  if [ -f "$state/launch" ] && { [ ! -f "$state/origin" ] || [ "$(cat "$state/origin")" != "$origin" ]; }; then
+    origin_changed=yes
+  fi
+  if [ -f "$state/launch" ] && [ ! -f "$state/kratos.yml" ]; then
+    origin_changed=yes
+  fi
+  origin_save "$origin"
+  kratos_render "$state/kratos.yml" "$origin" || fail "the Kratos config for $origin could not be written"
+  mail_auth_make "$state/mail-auth" || fail "the mailbox password file $state/mail-auth could not be made"
+  export FBX_PAGE_ORIGIN="$origin" FBX_KRATOS_CONFIG_FILE="$state/kratos.yml"
+  files+=(-f "$here/compose.staging-origin.yaml")
+fi
 if [ -f "$state/chain" ]; then
   [ "$(cat "$state/chain")" = "$chain" ] || refuse "$state holds a $(cat "$state/chain") journal, not $chain; run wipe.sh $(cat "$state/chain") first"
 else
@@ -104,8 +119,18 @@ docker volume inspect "$FBX_STAGING_CHAIN_VOLUME" >/dev/null 2>&1 \
 kept=""
 [ ! -f "$state/launch" ] || kept="$(cat "$state/launch")"
 export FBX_STAGING_JOURNAL="$kept" FBX_STAGING_WALLET="fbx-staging-${kept:0:16}"
+if [ "$origin_changed" = yes ]; then
+  compose up -d --wait --quiet-pull --force-recreate kratos \
+    || { compose logs --no-color --tail 40 kratos >&2 || true; fail "the identity service did not restart with the public origin"; }
+fi
 compose up -d --wait --quiet-pull exchange front mailpit bitcoind \
   || { compose logs --no-color --tail 40 exchange bitcoind >&2 || true; fail "the stack did not come up"; }
+if [ "$origin_changed" = yes ] && [ -n "$kept" ]; then
+  echo "the public origin changed to $origin on the existing journal $kept: the journal, identities, terms, keys and wallets stay; only the identity, mail and front containers restarted"
+fi
+if [ -n "$origin" ]; then
+  echo "the public origin is $origin: the page is at $origin through the tunnel; the mailbox password is in $state/mail-auth"
+fi
 
 custody_port="$(compose port exchange 9443 | head -n 1)"
 custody_port="${custody_port##*:}"
@@ -136,5 +161,7 @@ fi
 systemctl --user is-active --quiet "$timer.timer" || fail "the stop timer $timer.timer is not active"
 
 page="$(compose port exchange 8081 | head -n 1)"
-echo "PASS: $project is up on $chain: journal $launch, page http://$page, custody $FBX_CUSTODY_IMAGE with the wallet $FBX_STAGING_WALLET, chain volume $FBX_STAGING_CHAIN_VOLUME"
+page_at="http://$page"
+[ -z "$origin" ] || page_at="$origin"
+echo "PASS: $project is up on $chain: journal $launch, page $page_at, custody $FBX_CUSTODY_IMAGE with the wallet $FBX_STAGING_WALLET, chain volume $FBX_STAGING_CHAIN_VOLUME"
 echo "deadline $deadline: the journal was launched at $(utc "$marker_launched"); the stack stops at $(utc "$deadline") ($journal_limit_hours h), then run wipe.sh $chain"
