@@ -356,6 +356,35 @@ def restage_recreates_the_front_with_the_exchange():
          f"a restage recreates the front with the exchange, since the front lives in the exchange's network namespace: {calls}")
 
 
+def a_counted_start_excludes_the_rehearsals_own_reads():
+    rows = {"read": 1000}
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.env, r.stack = {}, SimpleNamespace(env=None)
+
+    def compose(*args, timeout=600):
+        if args[:1] == ("up",):
+            rows["read"] += 200
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def users_state():
+        rows["read"] += 30000
+        return {"bob": 1}
+
+    r.compose = compose
+    r.tag = lambda name, ref: None
+    r.users_state = users_state
+    r.journal_rows_read = lambda: rows["read"]
+    r.markets = lambda: (200, {})
+    r.serving = lambda: 200
+    r.started_at = lambda: __import__("time").time()
+    r.start_said = lambda: None
+    r.sleep = lambda secs: None
+    stage = r.restage({"fbx-exchange": "x"}, False, "below", count_reads=True)
+    need(stage.get("rows_read") == 200,
+         f"the counted start is the exchange's 200 rows, not the rehearsal's own reads of the journal: {stage.get('rows_read')}")
+    need(stage.get("state_same") is True, f"the state is still compared after the count: {stage}")
+
+
 def scheduled_snapshots_run():
     wf_path = ROOT / ".github" / "workflows" / "upgrade-snapshots.yml"
     need(wf_path.is_file(), "the snapshot stages run in their own scheduled workflow, upgrade-snapshots.yml")
@@ -418,6 +447,7 @@ def main():
     snapshot_hour_alignment()
     restage_recreates_the_front_with_the_exchange()
     rollback_waits_for_the_largest_tail_the_hour_allows()
+    a_counted_start_excludes_the_rehearsals_own_reads()
     scheduled_snapshots_run()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
