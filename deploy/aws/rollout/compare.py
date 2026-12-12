@@ -281,7 +281,7 @@ def judge(directory, spec, budget):
     fifth_new = target_fifth is True and (from_fifth is False or (from_fifth is None and "FBX_POSTGRES_IMAGE" not in before_names))
     if fifth_new and "FBX_POSTGRES_IMAGE" not in set(spec["expected_new_settings"]):
         j.fail("images", "this release's own tree places FBX_POSTGRES_IMAGE and the before-record did not name it, but the input does not list it in expected_new_settings")
-    if refs.get("fbx-postgres") and (fifth_new or "FBX_POSTGRES_IMAGE" in set(spec["expected_new_settings"])):
+    if refs.get("fbx-postgres") and (target_fifth or "FBX_POSTGRES_IMAGE" in set(spec["expected_new_settings"])):
         got = (fact(fac_a, "running fbx-postgres-1") or "").split()
         if len(got) != 2 or got[0] != refs["fbx-postgres"] or got[1] != "yes":
             j.fail("images", f"fbx-postgres-1 runs {got or 'nothing'}, want {refs['fbx-postgres']} with its image id")
