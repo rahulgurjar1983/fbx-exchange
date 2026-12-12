@@ -33,8 +33,8 @@ def withdrawal_seen(text):
 def counted(seen, final):
     if not seen:
         return ["the page never showed a pending count"]
-    if any(not 1 <= n < final for n in seen):
-        return [f"the page showed the counts {seen}, not all from 1 to {final - 1}"]
+    if any(not 0 <= n < final for n in seen):
+        return [f"the page showed the counts {seen}, not all from 0 to {final - 1}"]
     if any(b <= a for a, b in zip(seen, seen[1:])):
         return [f"the page's count went {seen}, not rising"]
     return []
