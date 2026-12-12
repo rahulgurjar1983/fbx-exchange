@@ -200,8 +200,15 @@ def main():
                 note("the evidence's session signs in again as the same account")
             else:
                 creds = fb.make_account(page)
-                SESSION.write_text(json.dumps(creds))
-                os.chmod(SESSION, 0o600)
+            creds["account"] = b.session(page)["account"]
+            outcome["account"] = creds["account"]
+            SESSION.write_text(json.dumps(creds))
+            os.chmod(SESSION, 0o600)
+            trouble = w.binding_problems(RESUME.get("binding") or {}, RUN, creds["account"], None)
+            if trouble:
+                record(STEPS[0], trouble)
+                browser.close()
+                sys.exit(1)
             shot(page, "signed-in")
             record(STEPS[0], [])
         except Exception as e:
@@ -209,7 +216,14 @@ def main():
             sys.exit(1)
         address, problems = address_screen(page)
         shot(page, "deposit-address")
-        record(STEPS[1], problems)
+        outcome["deposit_address"] = address
+        trouble = w.binding_problems(RESUME.get("binding") or {}, RUN, creds["account"], address)
+        record(STEPS[1], problems + trouble)
+        if trouble:
+            browser.close()
+            sys.exit(1)
+        if address is not None:
+            ask("bind", account=creds["account"], address=address)
         if not HOUSE_READY or address is None:
             note("the house is not funded, so the journey stops before the deposit")
             browser.close()

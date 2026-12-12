@@ -125,7 +125,7 @@ def compose(env, *args, popen=False, timeout=1800):
     return run([*argv, *args], timeout=timeout, env=env)
 
 
-def serve(ask, n, state, document, run):
+def serve(ask, n, state, document, run, path):
     request = json.loads((ask / f"ask-{n}.json").read_text())
     try:
         if request["do"] == "send":
@@ -145,6 +145,10 @@ def serve(ask, n, state, document, run):
                 answer = {"ok": True}
             else:
                 answer = {"error": f"no such intent {request.get('handle')!r}"}
+        elif request["do"] == "bind":
+            document["binding"] = {"launch": run, "account": request.get("account"), "deposit_address": request.get("address")}
+            write_durable(path, document)
+            answer = {"ok": True}
         elif request["do"] == "address":
             answer = {"address": cli(f"-rpcwallet={FUNDER}", "getnewaddress", "withdrawal", "bech32")}
         else:
@@ -168,10 +172,30 @@ def house_step(state):
 
 def journey(state, ask, evidence, final):
     house_ready = house_step(state)
-    before = house_balance() if house_ready else None
     run = (state / "launch").read_text().strip()
     path = evidence / "evidence.json"
+    session = state / "journey-session.json"
     document = json.loads(path.read_text()) if path.is_file() else {}
+    binding = document.get("binding")
+    if document and not binding:
+        sys.exit(f"FAIL: {path} holds no launch binding; start the journey with a new evidence folder")
+    if binding and binding.get("launch") != run:
+        sys.exit(f"FAIL: {path} belongs to the launch {binding.get('launch')}, not the running stack's {run}")
+    if not binding:
+        binding = {"launch": run}
+        document["binding"] = binding
+        write_durable(path, document)
+    if session.is_file() and binding.get("account") is not None:
+        held = json.loads(session.read_text()).get("account")
+        if held is not None and held != binding["account"]:
+            sys.exit(f"FAIL: {session} belongs to the account {held}, not the evidence's {binding['account']}")
+    if house_ready:
+        before = words.house_before(document, house_balance())
+        if (document.get("house") or {}).get("before") is None:
+            document["house"] = {**(document.get("house") or {}), "before": before}
+            write_durable(path, document)
+    else:
+        before = None
     intent = read_intent(state, document)
     deposit = intent.get("deposit") or {}
     withdrawal = intent.get("withdrawal") or {}
@@ -186,7 +210,6 @@ def journey(state, ask, evidence, final):
     for kind in ("deposit", "withdrawal"):
         if intent.get(kind):
             document[kind] = {**intent[kind], **(document.get(kind) or {})}
-    session = state / "journey-session.json"
     env = stack_env(state, ask, final, house_ready)
     env["FBX_STAGING_RESUME"] = json.dumps(document)
     env["FBX_STAGING_RUN"] = run
@@ -206,7 +229,7 @@ def journey(state, ask, evidence, final):
             browser.wait()
             break
         while (ask / f"ask-{served}.json").is_file():
-            serve(ask, served, state, document, run)
+            serve(ask, served, state, document, run, path)
             served += 1
         time.sleep(1)
     log = browser.stdout.read()

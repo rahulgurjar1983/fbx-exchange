@@ -65,6 +65,24 @@ def resolve_withdrawal(intent, lines):
                   f"journaled, so it is not requested again")
 
 
+def binding_problems(binding, run, account, address):
+    if not binding:
+        return []
+    problems = []
+    if binding.get("launch") != run:
+        problems.append(f"the evidence is bound to the launch {binding.get('launch')}, not the running stack's {run}")
+    if binding.get("account") is not None and account is not None and binding["account"] != account:
+        problems.append(f"the evidence is bound to the account {binding.get('account')}, not the signed-in {account}")
+    if binding.get("deposit_address") is not None and address is not None and binding["deposit_address"] != address:
+        problems.append(f"the evidence is bound to the deposit address {binding.get('deposit_address')}, not the page's {address}")
+    return problems
+
+
+def house_before(prior, current):
+    held = ((prior or {}).get("house") or {}).get("before")
+    return held if held is not None else current
+
+
 def reconcile(intent, run, deposit_txs, journal_lines):
     adopted, problems = {}, []
     deposit = (intent or {}).get("deposit") or {}
