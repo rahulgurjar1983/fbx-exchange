@@ -67,6 +67,11 @@ def funder_sats():
     return words.sats(str(json.loads(cli(f"-rpcwallet={FUNDER}", "getbalances"))["mine"]["trusted"]))
 
 
+def deadline():
+    labels = json.loads(run(["docker", "volume", "inspect", "-f", "{{json .Labels}}", f"{PROJECT}-marker"]))
+    return int(labels["fbx.staging.launched"]) + sp.s.limit_hours() * 3600
+
+
 def stack_env(state, ask, final, house_ready):
     launch = (state / "launch").read_text().strip()
     image = run(["docker", "inspect", "-f", "{{.Config.Image}}", f"{PROJECT}-custody-1"]).strip()
@@ -76,7 +81,7 @@ def stack_env(state, ask, final, house_ready):
             "FBX_CUSTODY_IMAGE": image, "FBX_STAGING_JOURNAL": launch, "FBX_STAGING_WALLET": f"fbx-staging-{launch[:16]}",
             "FBX_STAGING_NETWORK": f"bitcoin-{CHAIN}", "FBX_STAGING_FINAL": str(final), "FBX_STAGING_ASK": str(ask),
             "FBX_STAGING_HOUSE_READY": "1" if house_ready else "0", "FBX_STAGING_DEPOSIT_SATS": str(DEPOSIT_SATS),
-            "FBX_STAGING_WITHDRAW_BTC": WITHDRAW_BTC, "FBX_STAGING_CHAIN_WAIT_S": str(CHAIN_WAIT_S)}
+            "FBX_STAGING_WITHDRAW_BTC": WITHDRAW_BTC, "FBX_STAGING_CHAIN_WAIT_S": str(CHAIN_WAIT_S), "FBX_STAGING_DEADLINE": str(deadline())}
 
 
 def compose(env, *args, popen=False, timeout=1800):
@@ -122,7 +127,7 @@ def journey(state, ask, evidence, final):
     env = stack_env(state, ask, final, house_ready)
     compose(env, "up", "-d", "--no-deps", "--quiet-pull", "page-origin")
     compose(env, "build", "page-test")
-    passed = [a for k in ("FBX_STAGING_HOUSE_READY", "FBX_STAGING_DEPOSIT_SATS", "FBX_STAGING_WITHDRAW_BTC", "FBX_STAGING_CHAIN_WAIT_S") for a in ("-e", k)]
+    passed = [a for k in ("FBX_STAGING_HOUSE_READY", "FBX_STAGING_DEPOSIT_SATS", "FBX_STAGING_WITHDRAW_BTC", "FBX_STAGING_CHAIN_WAIT_S", "FBX_STAGING_DEADLINE") for a in ("-e", k)]
     browser = compose(env, "run", "--rm", "--no-deps", "-T", *passed, "--entrypoint", "python3", "page-test", "-I", "-u",
                       "/test/staging_testnet4_browser.py", popen=True)
     served, started = 0, time.monotonic()

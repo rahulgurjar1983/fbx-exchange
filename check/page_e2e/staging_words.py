@@ -42,3 +42,11 @@ def counted(seen, final):
 
 def sats(btc):
     return int(Decimal(btc) * 100_000_000)
+
+
+def short_of_time(deadline, now, wait):
+    spare = 3600
+    if deadline - now >= wait + spare:
+        return []
+    return [f"the stack stops at {deadline} (Unix seconds), {deadline - now} s from now, less than this step's chain wait of {wait} s and "
+            f"an hour to spare: stopped before it"]

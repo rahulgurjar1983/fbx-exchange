@@ -20,6 +20,7 @@ HOUSE_READY = os.environ["FBX_STAGING_HOUSE_READY"] == "1"
 DEPOSIT_SATS = int(os.environ["FBX_STAGING_DEPOSIT_SATS"])
 WITHDRAW_BTC = os.environ["FBX_STAGING_WITHDRAW_BTC"]
 CHAIN_WAIT_S = int(os.environ["FBX_STAGING_CHAIN_WAIT_S"])
+DEADLINE = int(os.environ["FBX_STAGING_DEADLINE"])
 ADDRESS = re.compile(r"tb1[02-9ac-hj-np-z]{20,90}")
 QR_LABEL = "QR code of your deposit address"
 ANSWER_TRIES = 600
@@ -184,11 +185,19 @@ def main():
             note("the house is not funded, so the journey stops before the deposit")
             browser.close()
             return
+        late = w.short_of_time(DEADLINE, int(time.time()), 2 * CHAIN_WAIT_S)
+        if late:
+            record(STEPS[2], late)
+            sys.exit(1)
         try:
             record(STEPS[2], deposit_journey(page, creds, address))
         except Exception as e:
             shot(page, "deposit-stopped")
             record(STEPS[2], [str(e)[:600]])
+            sys.exit(1)
+        late = w.short_of_time(DEADLINE, int(time.time()), CHAIN_WAIT_S)
+        if late:
+            record(STEPS[3], late)
             sys.exit(1)
         try:
             record(STEPS[3], withdrawal_journey(page, creds))
