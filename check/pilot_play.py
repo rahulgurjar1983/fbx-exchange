@@ -167,7 +167,7 @@ class Host:
         if invites:
             sh(self.name, f"printf 'tester-a@example.test\\ntester-b@example.test\\n' > {INVITES}; chmod 0600 {INVITES}")
         if recipients:
-            sh(self.name, f"umask 077; printf '%s\\n' '{AGE_RECIPIENT}' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}")
+            sh(self.name, f"umask 077; printf '# the owner\\n\\n%s\\n' '{AGE_RECIPIENT}' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}")
         docker("exec", "-i", self.name, "bash", "-c", f"umask 077; cat > {SMTP}; chmod {smtp_mode} {SMTP}",
                stdin=f"courier:\n  smtp:\n    connection_uri: smtp://AKIACHECK:{password}@email-smtp.us-east-1.amazonaws.com:587/\n")
 
@@ -959,7 +959,12 @@ def refused_fresh_host(run, image):
         ("no age recipients file", f"rm -f {RECIPIENTS}", f"umask 077; printf '%s\\n' '{AGE_RECIPIENT}' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}",
          "certification", (), {}, "age1"),
         ("a recipients file with no age1 line", f"umask 077; printf 'owner@example.test\\n' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}",
-         f"umask 077; printf '%s\\n' '{AGE_RECIPIENT}' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}", "certification", (), {}, "age1"),
+         f"umask 077; printf '# the owner\\n\\n%s\\n' '{AGE_RECIPIENT}' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}", "certification", (), {}, "age1"),
+        ("a bare age1 line", f"umask 077; printf 'age1\\n' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}",
+         f"umask 077; printf '# the owner\\n\\n%s\\n' '{AGE_RECIPIENT}' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}", "certification", (), {}, "age1"),
+        ("a malformed line among recipients", f"umask 077; printf '# the owner\\n\\n%s\\nage1\\n' '{AGE_RECIPIENT}' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}",
+         f"umask 077; printf '# the owner\\n\\n%s\\n' '{AGE_RECIPIENT}' > {RECIPIENTS}; chmod 0600 {RECIPIENTS}", "certification", (), {}, "age1"),
+        ("a group-writable recipients file", f"chmod 0664 {RECIPIENTS}", f"chmod 0600 {RECIPIENTS}", "certification", (), {}, "group or world writable"),
         ("a 0644 SMTP file", f"chmod 0644 {SMTP}", f"chmod 0600 {SMTP}", "certification", (), {}, "readable by group or others"),
         ("no pilot_domain", "true", "true", "certification", ("pilot_domain",), {}, "the play needs"),
         ("an unknown phase", "true", "true", "staging", (), {}, "phase must be certification or production"),
