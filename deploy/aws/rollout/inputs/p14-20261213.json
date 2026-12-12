@@ -1,0 +1,9 @@
+{
+  "from": "6795c4921d2b365fda53ed36d54bd0cf5b59b7b5",
+  "expected_changed_tasks": ["The stack's unit", "The script that makes the secrets", "The stack's settings", "The script that wipes the host's state", "The smoke and reset scripts", "The recovery directory", "The recovery scripts (docs/pilot-runbook.md, Recovery)", "The owner's age recipients for the sealed secrets copy", "The database backup cipher pass, made on the host once", "The backup and sealing units", "The stack's files", "The backup and sealing timers run with the stack", "Restart the stack"],
+  "expected_migrations": {"journal": [22, 23], "identity": []},
+  "expected_new_settings": ["FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION", "FBX_DATABASE_BACKUP_ENDPOINT", "FBX_DATA_DIR"],
+  "expected_changed_files": ["compose.yaml", "compose.pilot.yaml", "compose.backup.yaml", "compose.pilot-backup.yaml", "fbx-pilot.service"],
+  "sign_up": "invited",
+  "account_open_max": 20
+}
