@@ -191,9 +191,9 @@ else
     grep -qF -- "$want" "$work/kratos.yml" || problems+=("without '$want'")
   done
   grep -q 'http://127.0.0.1:8080' "$work/kratos.yml" && problems+=("with a loopback URL")
-  [ "$(grep -c '^    secure: true$' "$work/kratos.yml")" = 1 ] || problems+=("without the session cookie's secure flag")
+  [ "$(grep -c '^    secure: "true"$' "$work/kratos.yml")" = 1 ] || problems+=("without the session cookie's secure flag")
   grep -q '^cookies:$' "$work/kratos.yml" || problems+=("without the continuity cookies' secure flag")
-  grep -q '^  secure: true$' "$work/kratos.yml" || problems+=("without the continuity cookies' secure flag")
+  grep -q '^  secure: "true"$' "$work/kratos.yml" || problems+=("without the continuity cookies' secure flag")
   if [ "${#problems[@]}" != 0 ]; then
     bad "the rendered Kratos config is ${problems[*]}"
   else

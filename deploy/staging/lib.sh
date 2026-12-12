@@ -100,9 +100,9 @@ origin_save() {
 kratos_render() {
   local target="$1" origin="$2"
   sed -e "s#http://127.0.0.1:8080#${origin}#g" \
-    -e 's/^    same_site: Lax$/    same_site: Lax\n    secure: true/' \
+    -e 's/^    same_site: Lax$/    same_site: Lax\n    secure: "true"/' \
     "$deploy/kratos/kratos.yml" > "$target.part"
-  printf '\ncookies:\n  secure: true\n' >> "$target.part"
+  printf '\ncookies:\n  secure: "true"\n' >> "$target.part"
   chmod 644 "$target.part"
   mv -f "$target.part" "$target"
 }
