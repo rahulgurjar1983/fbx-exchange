@@ -358,10 +358,12 @@ def restage_recreates_the_front_with_the_exchange():
 
 def a_counted_start_excludes_the_rehearsals_own_reads():
     rows = {"read": 1000}
+    events = []
     r = ur.Rehearsal.__new__(ur.Rehearsal)
     r.env, r.stack = {}, SimpleNamespace(env=None)
 
     def compose(*args, timeout=600):
+        events.append(args[0])
         if args[:1] == ("up",):
             rows["read"] += 200
         return subprocess.CompletedProcess(args, 0, "", "")
@@ -370,10 +372,21 @@ def a_counted_start_excludes_the_rehearsals_own_reads():
         rows["read"] += 30000
         return {"bob": 1}
 
+    def psql(db, sql):
+        if "pg_stat_activity" in sql:
+            events.append("quiet")
+            return "0"
+        raise AssertionError(sql)
+
+    def counted():
+        events.append("count")
+        return rows["read"]
+
     r.compose = compose
+    r.psql = psql
     r.tag = lambda name, ref: None
     r.users_state = users_state
-    r.journal_rows_read = lambda: rows["read"]
+    r.journal_rows_read = counted
     r.markets = lambda: (200, {})
     r.serving = lambda: 200
     r.started_at = lambda: __import__("time").time()
@@ -383,6 +396,11 @@ def a_counted_start_excludes_the_rehearsals_own_reads():
     need(stage.get("rows_read") == 200,
          f"the counted start is the exchange's 200 rows, not the rehearsal's own reads of the journal: {stage.get('rows_read')}")
     need(stage.get("state_same") is True, f"the state is still compared after the count: {stage}")
+    seq = [e for e in events if e in ("stop", "up", "quiet", "count")]
+    first_count = seq.index("count") if "count" in seq else -1
+    need(seq[:2] == ["stop", "quiet"] and "up" in seq and seq[seq.index("up") + 1:seq.index("up") + 3] == ["stop", "quiet"]
+         and seq.count("up") == 2 and first_count > 0,
+         f"each count is taken with the exchange stopped and no journal session left, before and after the counted start, and the exchange starts again after: {seq}")
 
 
 def scheduled_snapshots_run():
