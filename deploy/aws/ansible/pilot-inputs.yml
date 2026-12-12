@@ -104,13 +104,15 @@
   register: recipients_text
   when: recipients_source.stat.exists and recipients_source.stat.isreg
 
-- name: The age recipients file holds only full age1 recipients and at least one
-  ansible.builtin.assert:
-    that:
-      - (recipients_text.content | b64decode).splitlines() | reject('match', '^\s*(#.*)?$') | select('match', '^age1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}$') | list | length > 0
-      - (recipients_text.content | b64decode).splitlines() | reject('match', '^\s*(#.*)?$') | reject('match', '^age1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}$') | list | length == 0
-    fail_msg: "the age recipients file {{ recipients_file }} must hold at least one full age1 recipient (age1 and 58 lower-case bech32 characters) and no other non-comment line; the sealed secrets copy is encrypted to every age1 line"
-    quiet: true
+- name: The age recipients are valid age1 Bech32 keys
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ aws }}/age-recipients.py"
+      - "{{ recipients_file }}"
+  delegate_to: localhost
+  become: false
+  changed_when: false
   when: recipients_text.content is defined
 
 - name: The custody listeners' settings are well formed
