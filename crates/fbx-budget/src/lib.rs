@@ -137,6 +137,20 @@ pub const LAUNCH_TERMS_MAX: usize = 64 * 1024;
 pub const LAUNCH_TERMS_READ_BOUND: Duration = ms(1_000);
 /// The largest segment body, in bytes.
 pub const SEGMENT_BODY_MAX: usize = 4 * 1024 * 1024;
+/// The most bytes a compressed snapshot object may decompress to (plan 1zz S1): a size, not a
+/// time.
+///
+/// The pilot's object was 77.5 MB on 2026-12-11 and grows about 6.4 MB a day until plan 1zz S2
+/// bounds it, so it reaches this in about 68 days; raising it is a reviewed change. A start reads
+/// at most this and one byte more from an object, so a hostile one cannot exhaust memory.
+pub const SNAPSHOT_BYTES_MAX: usize = 512 * 1024 * 1024;
+/// The most bytes read from a compressed snapshot object (plan 1zz S1).
+///
+/// It is zstd's worst case for [`SNAPSHOT_BYTES_MAX`] bytes, `ZSTD_COMPRESSBOUND`, which adds a
+/// 256th for a source of 128 KiB or more. A writer that stays under the ceiling never makes a larger object, so one
+/// past this is passed over unread, and a start or a records check holds at most this and one
+/// byte more of it.
+pub const SNAPSHOT_COMPRESSED_BYTES_MAX: usize = SNAPSHOT_BYTES_MAX + SNAPSHOT_BYTES_MAX / 256;
 /// The most open orders the live writer lets the book hold (spec 1zu).
 ///
 /// An outcome's curve has at most one point per open order, so this bounds the largest record a

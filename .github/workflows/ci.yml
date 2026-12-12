@@ -220,6 +220,8 @@ jobs:
         run: check/test_db_leftovers.sh "$FBX_TEST_PG"
       - name: seal speed (Done when 9, core alone)
         run: cargo +1.96.0 run --release --locked -p fbx-core --example seal_speed
+      - name: the hourly snapshot encodes and compresses inside WEDGED, encoding 3 at the pilot's shape and encoding 4 at its supported limit (plan 1zz S1b)
+        run: cargo +1.96.0 run --release --locked -p fbx-server --example snapshot_speed
       - name: cargo-hack
         run: cargo +1.96.0 hack check --workspace --each-feature --locked
       - name: cargo-udeps

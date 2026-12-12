@@ -191,6 +191,7 @@ pub struct Writer {
     book_open_max: usize,
     account_open_max: Option<AccountOpenMax>,
     queued_max: usize,
+    compressed_snapshots: bool,
 }
 
 enum StartupAudit {
@@ -618,6 +619,7 @@ impl Writer {
             book_open_max: fbx_budget::BOOK_OPEN_MAX,
             account_open_max: None,
             queued_max: fbx_budget::QUEUED_MAX,
+            compressed_snapshots: false,
         };
         writer.renew_now().await?;
         writer.found = writer.head();
@@ -629,6 +631,21 @@ impl Writer {
             writer.outcome(now, clock_error_ns).await?;
         }
         Ok(writer)
+    }
+
+    /// Writes every later snapshot compressed at its `.z` key, or at the old key without
+    /// compression (plan 1zz S1b). The journal's snapshot record, and the digest it names of the
+    /// uncompressed bytes, are the same either way, and a start reads either form, so the
+    /// setting can change at any restart. A start writes the old key; the exchange calls this
+    /// with `FBX_COMPRESSED_SNAPSHOTS`.
+    pub const fn set_compressed_snapshots(&mut self, compressed: bool) {
+        self.compressed_snapshots = compressed;
+    }
+
+    /// Whether this writer writes its snapshots compressed.
+    #[must_use]
+    pub const fn compressed_snapshots(&self) -> bool {
+        self.compressed_snapshots
     }
 
     /// Uses the exchange's persistent data directory for the archive breach marker.
@@ -1328,7 +1345,9 @@ impl Writer {
 
     /// Writes a snapshot of the whole state at the last record to the bucket, create-only, then
     /// journals a snapshot record naming it by digest, at `now`, and returns the position it
-    /// covers (spec 1 Records 6). The same state always gives the same bytes.
+    /// covers (spec 1 Records 6). The same state always gives the same bytes. With
+    /// [`Writer::set_compressed_snapshots`] the object is those bytes compressed, at the `.z`
+    /// key; the record names the digest of the uncompressed bytes either way (plan 1zz S1b).
     ///
     /// # Errors
     ///
@@ -1357,12 +1376,25 @@ impl Writer {
             .record_at(head.position.seq())
             .await?
             .ok_or_else(|| WriterError::unexpected("snapshot head is missing"))?;
+        let packed = if self.compressed_snapshots {
+            Some(snapshot::compress(&bytes)?)
+        } else {
+            None
+        };
         self.check_at(Threshold::Unit).await?;
-        if let Err(e) = self
-            .store
-            .put_snapshot(head.position, &bytes, last.time)
-            .await
-        {
+        let put = match &packed {
+            Some(packed) => {
+                self.store
+                    .put_compressed_snapshot(head.position, packed, last.time)
+                    .await
+            }
+            None => {
+                self.store
+                    .put_snapshot(head.position, &bytes, last.time)
+                    .await
+            }
+        };
+        if let Err(e) = put {
             if e.is_integrity_breach() {
                 let _ = self.stop.latch();
             }

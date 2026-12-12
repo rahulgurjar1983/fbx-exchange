@@ -6443,6 +6443,109 @@ async fn a_book_open_max_outside_1_to_10000_stops_the_start_and_1_refuses_a_seco
 }
 
 #[tokio::test]
+async fn a_compressed_snapshots_setting_other_than_true_or_false_stops_the_start() {
+    for (value, said) in [
+        ("yes", "true or false"),
+        ("1", "true or false"),
+        ("", "set but empty"),
+    ] {
+        let mut x = exchange_with(SYNCED, &[("FBX_COMPRESSED_SNAPSHOTS", value)]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_COMPRESSED_SNAPSHOTS") && stderr.contains(said),
+            "{value:?}: {stderr}"
+        );
+    }
+}
+
+/// A journal launched a few seconds ago, two seals and their outcomes, each put to `bucket`, and
+/// a snapshot of the head written at the old key, as the release before plan 1zz S1 writes it.
+async fn journal_with_a_snapshot(journal_url: &str, bucket: &str) -> fbx_journal::Position {
+    let db = JournalDb::connect(journal_url, "seed", fbx_budget::DEFAULT_LEASE)
+        .await
+        .expect("the lease is free");
+    let store = fbx_io::SegmentStore::new(s3(), bucket).with_retention(fbx_budget::RETENTION_DAY);
+    let second = u64::try_from(fbx_budget::MIN_SEAL_INTERVAL.as_micros())
+        .expect("micros")
+        .saturating_mul(2);
+    let now = u64::try_from(unix_now()).expect("after the epoch");
+    let launch = now
+        .saturating_mul(SECOND)
+        .saturating_sub(second.saturating_mul(3));
+    let mut writer = fbx_server::Writer::start(
+        db,
+        store,
+        fbx_journal::Generation::new(rand::rng().random()),
+        fbx_journal::UtcMicros::new(launch),
+        900,
+    )
+    .await
+    .expect("a launch");
+    writer.archive().await.expect("the launch is put");
+    let mut covers = None;
+    for n in 1..3 {
+        let scheduled = launch.saturating_add(second.saturating_mul(n));
+        writer
+            .seal(
+                fbx_journal::UtcMicros::new(scheduled),
+                fbx_journal::UtcMicros::new(scheduled.saturating_add(100)),
+                None,
+            )
+            .await
+            .expect("a seal");
+        writer
+            .outcome(
+                fbx_journal::UtcMicros::new(scheduled.saturating_add(200)),
+                900,
+            )
+            .await
+            .expect("its outcome");
+        covers = Some(
+            writer
+                .snapshot(fbx_journal::UtcMicros::new(scheduled.saturating_add(300)))
+                .await
+                .expect("a snapshot"),
+        );
+        writer.archive().await.expect("its segment is put");
+    }
+    writer.release().await.expect("the seed lets the lease go");
+    covers.expect("a snapshot")
+}
+
+#[tokio::test]
+async fn the_binary_says_which_snapshot_it_started_from() {
+    let tag: u64 = rand::rng().random();
+    let (journal_admin, journal_db) = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
+    let bucket = bucket(tag).await;
+    let covers = journal_with_a_snapshot(&journal_url, &bucket).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut x = exchange_on(
+        SYNCED,
+        (journal_url, role),
+        bucket,
+        (tag, journal_db),
+        dir,
+        (&[("FBX_COMPRESSED_SNAPSHOTS", "true")], &[]),
+    )
+    .await;
+    x.serving().await;
+    let report = x.killed().await;
+    assert!(
+        report.contains(&format!(
+            "start: from the snapshot at {covers}, 0 passed over; compressed snapshots on"
+        )),
+        "{report}"
+    );
+}
+
+#[tokio::test]
 async fn an_open_registration_setting_that_cannot_work_refuses_the_start_naming_the_setting() {
     let dir = tempfile::tempdir().expect("a directory");
     let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));

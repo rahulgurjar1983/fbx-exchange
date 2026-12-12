@@ -1,14 +1,14 @@
 import sys
 
 REQUIRED = {
-    "facts": ["FACT exchange_restarts", "FACT exchange_started", "FACT watch_done", "FACT listeners", "FACT listen_settings", "FACT open_registration",
+    "facts": ["FACT exchange_restarts", "FACT exchange_started", "FACT watch_done", "FACT listeners", "FACT listen_settings", "FACT open_registration", "FACT compressed_snapshots",
               "FACT lease", "FACT identity_migrations", "FACT exchange_listening", "FACT migrations_applied", "FACT sqlstate_25p04",
               "FACT image FBX_EXCHANGE_IMAGE=", "FACT image FBX_MINIO_IMAGE=", "FACT image FBX_CHRONY_IMAGE=", "FACT image FBX_FRONT_IMAGE=",
               "FACT running fbx-exchange-1", "FACT running fbx-front-1", "FACT running fbx-net-1"],
     "disk": ["DISK_AVAIL_KB"],
     "feedback-count": ["FEEDBACK_UNLISTED"],
     "settings": ["HOST_ENV_NAMES", "PHASE_ENV_NAMES", "EXCH_ENV_NAMES", "SET FBX_HOLDER", "SET FBX_LEASE_MS", "SET FBX_LAUNCH_TERMS", "SET FBX_FEED_URL",
-                 "SET FBX_OPEN_REGISTRATION", "SET FBX_ACCOUNT_OPEN_MAX", "SET FBX_BOOK_OPEN_MAX", "VALUE FBX_ACCOUNT_OPEN_MAX", "VALUE FBX_BOOK_OPEN_MAX", "FILE_SHA Caddyfile.pilot", "FILE_SHA compose.yaml", "FILE_SHA compose.identity.yaml",
+                 "SET FBX_OPEN_REGISTRATION", "SET FBX_ACCOUNT_OPEN_MAX", "SET FBX_BOOK_OPEN_MAX", "VALUE FBX_ACCOUNT_OPEN_MAX", "VALUE FBX_BOOK_OPEN_MAX", "SET FBX_COMPRESSED_SNAPSHOTS", "VALUE FBX_COMPRESSED_SNAPSHOTS", "FILE_SHA Caddyfile.pilot", "FILE_SHA compose.yaml", "FILE_SHA compose.identity.yaml",
                  "FILE_SHA compose.invites.yaml", "FILE_SHA compose.cert.yaml", "FILE_SHA compose.pilot.yaml", "FILE_SHA compose.pilot-identity.yaml",
                  "FILE_SHA kratos.yml", "FILE_SHA invites", "DROPINS", "LEASE"],
     "snapshots": ["HEAD", "NEWEST_SNAPSHOT", "EXCH", "EXCH_LOG_LINES"],

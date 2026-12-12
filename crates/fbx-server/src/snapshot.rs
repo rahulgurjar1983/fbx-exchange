@@ -34,9 +34,207 @@ pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
     encoding4::encode_state(&state).map_err(WriterError::unexpected)
 }
 
+/// The zstd level a compressed snapshot is written at (plan 1zz S1b): 16.7 times smaller than
+/// the pilot's object of 2026-12-11 in 0.31 s on a t3.small (RIG-RUN C, libzstd 1.5.7).
+const LEVEL: i32 = 3;
+
+/// The object a compressed snapshot stores: `bytes` as one zstd frame at [`LEVEL`]. The same
+/// bytes always give the same object, so a retried put finds its own bytes.
+pub(crate) fn compress(bytes: &[u8]) -> Result<Vec<u8>, WriterError> {
+    zstd::bulk::compress(bytes, LEVEL)
+        .map_err(|e| WriterError::unexpected(format!("the snapshot did not compress: {e}")))
+}
+
+/// What one snapshot of a grown state took, step by step (plan 1zz S1b).
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotTimings {
+    /// The encoding-4 bytes' length.
+    pub encoded_bytes: usize,
+    /// The compressed object's length.
+    pub compressed_bytes: usize,
+    /// Encoding and checking the state and taking its digest, as the writer's snapshot does.
+    pub encode: std::time::Duration,
+    /// Compressing the bytes, as the writer's snapshot does next.
+    pub compress: std::time::Duration,
+    /// Decompressing the object under the ceiling, as a start does.
+    pub decompress: std::time::Duration,
+    /// Decoding the bytes and restoring a book from them, as a start does next.
+    pub decode: std::time::Duration,
+}
+
+/// Times one hourly snapshot of a grown record format 2 state, for `examples/snapshot_speed.rs`
+/// (plan 1zz S1b): encoding 4, the encoding of a journal launched with custody terms.
+///
+/// The state is the encoding-4 one `state` holds, with `batches` more batch entries after its
+/// own, two sequence numbers apart, and `finished` filled orders naming the newest of them.
+///
+/// # Errors
+///
+/// Fails if `state` is not encoding-4 bytes, if the grown state does not encode, or if the
+/// object does not decompress under the ceiling to the bytes encoded.
+pub fn snapshot_timings(
+    state: &[u8],
+    batches: u64,
+    finished: u64,
+) -> Result<SnapshotTimings, String> {
+    let value = encoding4::decode(state)?;
+    let (head, mut book) = encoding4::parts(&value)?;
+    grow(head, &mut book, batches, finished)?;
+    timed(
+        &|| encode_4(head, &book).map_err(|e| e.to_string()),
+        &|bytes| encoding4::parts(&encoding4::decode(bytes)?).map(|_parts| ()),
+    )
+}
+
+/// Times one hourly snapshot of a grown record format 1 state, for `examples/snapshot_speed.rs`
+/// (plan 1zz S1b): encoding 3, the encoding of a journal launched without custody terms, as the
+/// pilot's is.
+///
+/// The state is the encoding-3 one `state` holds, grown as [`snapshot_timings`] grows its state.
+///
+/// # Errors
+///
+/// Fails if `state` is not encoding-3 bytes, if the grown state does not encode, or if the
+/// object does not decompress under the ceiling to the bytes encoded.
+pub fn snapshot_timings_3(
+    state: &[u8],
+    batches: u64,
+    finished: u64,
+) -> Result<SnapshotTimings, String> {
+    let (head, mut book) = encoding3::decode(state)?.into_parts()?;
+    grow(head, &mut book, batches, finished)?;
+    timed(
+        &|| encode(head, &book).map_err(|e| e.to_string()),
+        &|bytes| encoding3::decode(bytes)?.into_parts().map(|_parts| ()),
+    )
+}
+
+/// Adds `batches` batch entries after the book's own, two sequence numbers apart, and `finished`
+/// filled orders naming the newest of them.
+fn grow(head: Checkpoint, book: &mut Book, batches: u64, finished: u64) -> Result<(), String> {
+    let generation = head.position.generation();
+    let first = book
+        .batches
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or_default()
+        .saturating_add(2);
+    let mut newest = first;
+    for n in 0..batches {
+        newest = n.saturating_mul(2).saturating_add(first);
+        book.batches
+            .insert(newest, Position::new(generation, newest));
+    }
+    let mut st = book.engine.state();
+    let account = *st
+        .accounts
+        .keys()
+        .next()
+        .ok_or_else(|| "the state holds no account".to_owned())?;
+    let after = st.gone.keys().next_back().map_or(0, |id| id.get());
+    for i in 0..finished {
+        st.gone.insert(
+            fbx_core::OrderId::new(after.saturating_add(u128::from(i)).saturating_add(1)),
+            (
+                account,
+                fbx_core::engine::Gone::Filled,
+                Some(fbx_core::BatchId::new(newest)),
+            ),
+        );
+    }
+    book.engine = fbx_core::engine::Engine::from_state(book.engine.config(), st);
+    Ok(())
+}
+
+/// Times `encode` with the digest, the compression, the decompression under the ceiling, and
+/// `decode`, as the writer's snapshot and a start do them.
+fn timed(
+    encode: &dyn Fn() -> Result<Vec<u8>, String>,
+    decode: &dyn Fn(&[u8]) -> Result<(), String>,
+) -> Result<SnapshotTimings, String> {
+    let clock = std::time::Instant::now();
+    let bytes = encode()?;
+    let named = digest(&bytes);
+    let encoded = clock.elapsed();
+    let clock = std::time::Instant::now();
+    let packed = compress(&bytes).map_err(|e| e.to_string())?;
+    let compressed = clock.elapsed();
+    let clock = std::time::Instant::now();
+    let back = decompress(&packed)?;
+    let decompressed = clock.elapsed();
+    if digest(&back) != named {
+        return Err("the object decompressed to other bytes".to_owned());
+    }
+    let clock = std::time::Instant::now();
+    decode(&back)?;
+    let decoded = clock.elapsed();
+    Ok(SnapshotTimings {
+        encoded_bytes: bytes.len(),
+        compressed_bytes: packed.len(),
+        encode: encoded,
+        compress: compressed,
+        decompress: decompressed,
+        decode: decoded,
+    })
+}
+
 /// The SHA-256 a snapshot record names its bytes by.
 pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
+}
+
+/// The bytes a compressed snapshot object holds (plan 1zz S1): a zstd stream read until its
+/// end or until more than [`fbx_budget::SNAPSHOT_BYTES_MAX`] bytes came out, whichever is first.
+/// An object that is not a whole zstd stream is unreadable, and one that holds more than the
+/// ceiling is refused naming it; at most the ceiling and one byte more are ever held.
+pub(crate) fn decompress(packed: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let ceiling = fbx_budget::SNAPSHOT_BYTES_MAX;
+    let most = u64::try_from(ceiling)
+        .ok()
+        .and_then(|c| c.checked_add(1))
+        .ok_or_else(|| "the ceiling does not fit a read limit".to_owned())?;
+    let decoder = zstd::stream::read::Decoder::with_buffer(packed)
+        .map_err(|e| format!("unreadable as zstd: {e}"))?;
+    let mut out = Vec::new();
+    decoder
+        .take(most)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("unreadable as zstd: {e}"))?;
+    if out.len() > ceiling {
+        return Err(format!(
+            "it decompresses past the ceiling of {ceiling} bytes (SNAPSHOT_BYTES_MAX)"
+        ));
+    }
+    Ok(out)
+}
+
+/// The bytes the journal names, from a compressed object: decompressed under the ceiling, then
+/// checked against the named digest.
+fn unpacked(packed: &[u8], named: [u8; 32]) -> Result<Vec<u8>, String> {
+    let bytes = decompress(packed)?;
+    if digest(&bytes) != named {
+        return Err("the object's digest is not the one named".to_owned());
+    }
+    Ok(bytes)
+}
+
+/// A snapshot read, with an object past its read bound turned into the reason to pass it over;
+/// any other storage error stays an error.
+fn within(
+    read: Result<Option<Vec<u8>>, fbx_io::IoError>,
+) -> Result<Result<Option<Vec<u8>>, String>, fbx_io::IoError> {
+    match read {
+        Ok(found) => Ok(Ok(found)),
+        Err(e) if e.is_past_read_bound() => Ok(Err(e.to_string())),
+        Err(e) => Err(e),
+    }
+}
+
+/// Why a position's compressed object was passed over, naming its key.
+fn compressed_passed_over(covers: Position, why: &str) -> String {
+    format!("{}: {why}", fbx_io::compressed_snapshot_key(covers))
 }
 
 /// What a restart found: the snapshot it started from, if any, and the named snapshots it
@@ -49,7 +247,10 @@ pub(crate) struct Restored {
 /// Rebuilds the writer from the newest snapshot the journal names whose bytes match its
 /// digest and whose position and hash lie on the journal, then writes the records after it
 /// again (spec 1 Records 6, "Restart"). A named snapshot that does not fit is passed over and
-/// reported, and an older one is tried; with none, the caller replays from the launch. Each
+/// reported, and an older one is tried; with none, the caller replays from the launch. At each
+/// position the compressed object is tried first and then the old key (plan 1zz S1): a
+/// compressed object that is unreadable, past the ceiling or not the named bytes is reported by
+/// its key and the old key at the same position is tried. Each
 /// snapshot record is read alone, newest first, when it is tried, so a start reads one record
 /// per snapshot tried, not every snapshot the journal names (plan 1zm).
 pub(crate) async fn restore(
@@ -93,7 +294,16 @@ pub(crate) async fn restore(
             continue;
         }
         db.renew().await?;
-        match Box::pin(load(db, store, covers, named_digest, format)).await? {
+        match Box::pin(load(
+            db,
+            store,
+            covers,
+            named_digest,
+            format,
+            &mut passed_over,
+        ))
+        .await?
+        {
             Ok(from) => {
                 return Ok(Restored {
                     from: Some(from),
@@ -109,22 +319,54 @@ pub(crate) async fn restore(
     })
 }
 
-async fn load(
+/// The named bytes of the snapshot at `covers`: its compressed object's if that is usable, else
+/// its old key's, each read after a lease check and decompressed or checked after another.
+async fn named_bytes(
     db: &mut JournalDb,
     store: &SegmentStore,
     covers: Position,
     named: [u8; 32],
-    format: u32,
-) -> Result<Result<(Position, Chain, Book), String>, WriterError> {
+    passed_over: &mut Vec<(Position, String)>,
+) -> Result<Result<Vec<u8>, String>, WriterError> {
     crate::writer::check(db, Threshold::Unit).await?;
-    let Some(bytes) = store.snapshot(covers).await? else {
-        return Ok(Err("the object is missing".to_owned()));
+    match within(store.compressed_snapshot(covers).await)? {
+        Ok(Some(packed)) => {
+            crate::writer::check(db, Threshold::Unit).await?;
+            db.note(Op::Decode);
+            match unpacked(&packed, named) {
+                Ok(bytes) => return Ok(Ok(bytes)),
+                Err(why) => passed_over.push((covers, compressed_passed_over(covers, &why))),
+            }
+        }
+        Ok(None) => {}
+        Err(why) => passed_over.push((covers, compressed_passed_over(covers, &why))),
+    }
+    crate::writer::check(db, Threshold::Unit).await?;
+    let bytes = match within(store.snapshot(covers).await)? {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(Err("the object is missing".to_owned())),
+        Err(why) => return Ok(Err(why)),
     };
     crate::writer::check(db, Threshold::Unit).await?;
     db.note(Op::Decode);
     if digest(&bytes) != named {
         return Ok(Err("the object's digest is not the one named".to_owned()));
     }
+    Ok(Ok(bytes))
+}
+
+async fn load(
+    db: &mut JournalDb,
+    store: &SegmentStore,
+    covers: Position,
+    named: [u8; 32],
+    format: u32,
+    passed_over: &mut Vec<(Position, String)>,
+) -> Result<Result<(Position, Chain, Book), String>, WriterError> {
+    let bytes = match Box::pin(named_bytes(db, store, covers, named, passed_over)).await? {
+        Ok(bytes) => bytes,
+        Err(why) => return Ok(Err(why)),
+    };
     let restored = if format == SNAPSHOT_FORMAT_2 {
         match encoding4::decode(&bytes) {
             Ok(state) => restore4::restore(db, &state).await?,
@@ -175,7 +417,21 @@ fn placed(head: Checkpoint, covers: Position, hash: fbx_journal::RecordHash) -> 
     Ok(())
 }
 
-/// Every journal-named snapshot whose object is missing, unreadable or not the named bytes.
+/// Why bytes the journal names do not decode in their encoding, if they do not; an encoding this
+/// writer has no decoder for passes on its digest alone.
+fn undecodable(format: u32, bytes: &[u8]) -> Option<String> {
+    if format == FORMAT {
+        encoding3::decode(bytes).err()
+    } else if format == encoding4::FORMAT {
+        encoding4::decode(bytes).err()
+    } else {
+        None
+    }
+}
+
+/// Every journal-named snapshot whose object is missing, unreadable or not the named bytes. A
+/// position's compressed object, if any, is read first and reported by its key when it is
+/// unusable (plan 1zz S1); the old key is then read as a start would read it.
 pub(crate) async fn check(
     db: &JournalDb,
     store: &SegmentStore,
@@ -190,25 +446,33 @@ pub(crate) async fn check(
         else {
             continue;
         };
-        match store.snapshot(covers).await? {
-            None => found.push((covers, "the object is missing".to_owned())),
-            Some(bytes) if digest(&bytes) != named_digest => {
+        match within(store.compressed_snapshot(covers).await)? {
+            Ok(Some(packed)) => match unpacked(&packed, named_digest) {
+                Ok(bytes) => {
+                    if let Some(why) = undecodable(format, &bytes) {
+                        found.push((covers, compressed_passed_over(covers, &why)));
+                    }
+                    continue;
+                }
+                Err(why) => found.push((covers, compressed_passed_over(covers, &why))),
+            },
+            Ok(None) => {}
+            Err(why) => found.push((covers, compressed_passed_over(covers, &why))),
+        }
+        match within(store.snapshot(covers).await)? {
+            Err(why) => found.push((covers, why)),
+            Ok(None) => found.push((covers, "the object is missing".to_owned())),
+            Ok(Some(bytes)) if digest(&bytes) != named_digest => {
                 found.push((
                     covers,
                     "the object's digest is not the one named".to_owned(),
                 ));
             }
-            Some(bytes) if format == FORMAT => {
-                if let Err(why) = encoding3::decode(&bytes) {
+            Ok(Some(bytes)) => {
+                if let Some(why) = undecodable(format, &bytes) {
                     found.push((covers, why));
                 }
             }
-            Some(bytes) if format == encoding4::FORMAT => {
-                if let Err(why) = encoding4::decode(&bytes) {
-                    found.push((covers, why));
-                }
-            }
-            Some(_) => {}
         }
     }
     Ok(found)
@@ -387,6 +651,69 @@ mod tests {
             *field(field(field(v, "book"), "engine"), "fee_account") = past.clone();
         });
         assert!(fee.contains("over 2^64 - 1"), "{fee}");
+    }
+
+    fn bytes_of_hex(text: &str) -> Vec<u8> {
+        let hex = text.lines().next().expect("the bytes");
+        hex.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ASCII"), 16).expect("hex")
+            })
+            .collect()
+    }
+
+    fn zeros_compressed(n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let zeros = std::io::Read::take(std::io::repeat(0), u64::try_from(n).expect("fits"));
+        zstd::stream::copy_encode(zeros, &mut out, 3).expect("zstd compresses");
+        out
+    }
+
+    #[test]
+    fn every_published_fixture_round_trips_through_zstd_under_the_ceiling() {
+        for published in [
+            include_str!("../../../check/snapshot_encoding_3.hex"),
+            include_str!("../../../check/snapshot_encoding_4.hex"),
+            include_str!("../../../check/snapshot_encoding_4_mainnet.hex"),
+            include_str!("../../../check/snapshot_encoding_4_mainnet_edge.hex"),
+            include_str!("../../../check/snapshot_encoding_4_pilot_eth.hex"),
+        ] {
+            let bytes = bytes_of_hex(published);
+            let packed = zstd::encode_all(bytes.as_slice(), 3).expect("zstd compresses");
+            assert_eq!(decompress(&packed).expect("it decompresses"), bytes);
+        }
+    }
+
+    #[test]
+    fn the_compressed_read_bound_is_zstds_worst_case_for_the_ceiling() {
+        assert_eq!(
+            fbx_budget::SNAPSHOT_COMPRESSED_BYTES_MAX,
+            zstd::zstd_safe::compress_bound(fbx_budget::SNAPSHOT_BYTES_MAX)
+        );
+    }
+
+    #[test]
+    fn a_compressed_object_past_the_ceiling_or_unreadable_is_refused_by_name() {
+        let ceiling = fbx_budget::SNAPSHOT_BYTES_MAX;
+        assert_eq!(ceiling, 512 * 1024 * 1024, "plan 1zz S1: 512 MiB");
+        assert_eq!(
+            decompress(&zeros_compressed(ceiling))
+                .expect("an object of exactly the ceiling")
+                .len(),
+            ceiling
+        );
+        let past = decompress(&zeros_compressed(ceiling + 1)).expect_err("one byte past it");
+        assert!(
+            past.contains("ceiling") && past.contains(&ceiling.to_string()),
+            "{past}"
+        );
+        let garbage = decompress(b"not a zstd frame").expect_err("not zstd");
+        assert!(garbage.contains("unreadable"), "{garbage}");
+        let (bytes, _) = published();
+        let packed = zstd::encode_all(bytes.as_slice(), 3).expect("zstd compresses");
+        let cut = decompress(&packed[..packed.len() / 2]).expect_err("a cut frame");
+        assert!(cut.contains("unreadable"), "{cut}");
     }
 
     #[test]

@@ -67,6 +67,8 @@ pub struct SegmentStore {
     clock: fn() -> UtcMicros,
     retention: std::time::Duration,
     expiry: Option<std::time::Duration>,
+    snapshot_bound: usize,
+    compressed_bound: usize,
     beside: BTreeSet<Generation>,
 }
 
@@ -82,8 +84,28 @@ impl SegmentStore {
             clock: system_now,
             retention: fbx_budget::RECORD_RETENTION,
             expiry: None,
+            snapshot_bound: fbx_budget::SNAPSHOT_BYTES_MAX,
+            compressed_bound: fbx_budget::SNAPSHOT_COMPRESSED_BYTES_MAX,
             beside: BTreeSet::new(),
         }
+    }
+
+    /// The most bytes this store reads from a snapshot's old key and from its compressed key
+    /// (plan 1zz S1): `SNAPSHOT_BYTES_MAX` and `SNAPSHOT_COMPRESSED_BYTES_MAX`.
+    #[must_use]
+    pub const fn snapshot_read_bounds(&self) -> (usize, usize) {
+        (self.snapshot_bound, self.compressed_bound)
+    }
+
+    /// The same store, reading at most `plain` bytes from a snapshot's old key and `compressed`
+    /// from its compressed key, so a test can put an object past a bound without writing one of
+    /// the budget's size.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub const fn with_snapshot_read_bounds(mut self, plain: usize, compressed: usize) -> Self {
+        self.snapshot_bound = plain;
+        self.compressed_bound = compressed;
+        self
     }
 
     /// The same store, accepting segments of `generations` in the bucket beside a journal that
@@ -289,7 +311,7 @@ impl SegmentStore {
         self.log(Op::BucketPut);
         let records = Segment::parse(&segment.key(), segment.bytes())?;
         let last = records.last().ok_or(IoError::invalid("empty segment"))?;
-        Box::pin(self.put_once(&segment.key().to_string(), segment.bytes(), last.time)).await
+        Box::pin(self.put_once(&segment.key().to_string(), segment.bytes(), last.time, None)).await
     }
 
     /// Creates a snapshot at the key its position gives (spec 1 Records 6), or confirms its
@@ -307,20 +329,72 @@ impl SegmentStore {
         last: UtcMicros,
     ) -> Result<Put, IoError> {
         self.log(Op::BucketPut);
-        Box::pin(self.put_once(&snapshot_key(position), bytes, last)).await
+        Box::pin(self.put_once(
+            &snapshot_key(position),
+            bytes,
+            last,
+            Some(self.snapshot_bound),
+        ))
+        .await
     }
 
-    /// The snapshot at a position, or `None` if there is none.
+    /// Creates a compressed snapshot at its own key, [`compressed_snapshot_key`] (plan 1zz S1),
+    /// or confirms its bytes and compliance retention, as [`SegmentStore::put_snapshot`] does at
+    /// the old key. `bytes` are the compressed object; the journal names the digest of the bytes
+    /// it decompresses to.
     ///
     /// # Errors
     ///
-    /// Fails on a storage error.
-    pub async fn snapshot(&self, position: Position) -> Result<Option<Vec<u8>>, IoError> {
-        self.log(Op::BucketGet);
-        self.get_key(&snapshot_key(position)).await
+    /// Fails with [`IoError::is_integrity_breach`] if the key holds other bytes or insufficient retention, and on any
+    /// storage error.
+    pub async fn put_compressed_snapshot(
+        &self,
+        position: Position,
+        bytes: &[u8],
+        last: UtcMicros,
+    ) -> Result<Put, IoError> {
+        self.log(Op::BucketPut);
+        Box::pin(self.put_once(
+            &compressed_snapshot_key(position),
+            bytes,
+            last,
+            Some(self.compressed_bound),
+        ))
+        .await
     }
 
-    /// The positions of every snapshot in the bucket, in order.
+    /// The snapshot at a position's old key, or `None` if there is none. At most
+    /// [`SegmentStore::snapshot_read_bounds`]' first bound and one byte more are read.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a storage error, and with [`IoError::is_past_read_bound`] for an object past
+    /// the bound.
+    pub async fn snapshot(&self, position: Position) -> Result<Option<Vec<u8>>, IoError> {
+        self.log(Op::BucketGet);
+        self.get_bounded(&snapshot_key(position), self.snapshot_bound)
+            .await
+    }
+
+    /// The compressed snapshot at a position, as stored, or `None` if there is none (plan 1zz
+    /// S1). At most [`SegmentStore::snapshot_read_bounds`]' second bound and one byte more are
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a storage error, and with [`IoError::is_past_read_bound`] for an object past
+    /// the bound.
+    pub async fn compressed_snapshot(
+        &self,
+        position: Position,
+    ) -> Result<Option<Vec<u8>>, IoError> {
+        self.log(Op::BucketGet);
+        self.get_bounded(&compressed_snapshot_key(position), self.compressed_bound)
+            .await
+    }
+
+    /// The positions of every snapshot in the bucket, in order, each once whether its old key,
+    /// its compressed key or both hold it.
     ///
     /// # Errors
     ///
@@ -342,6 +416,7 @@ impl SegmentStore {
             }
         }
         out.sort_by_key(|p| (p.seq(), p.generation()));
+        out.dedup();
         Ok(out)
     }
 
@@ -385,7 +460,7 @@ impl SegmentStore {
         };
         let bytes = serde_json::to_vec(&audit).map_err(IoError::storage)?;
         self.log(Op::BucketPut);
-        Box::pin(self.put_once(&checkpoint_key, &bytes, at)).await?;
+        Box::pin(self.put_once(&checkpoint_key, &bytes, at, None)).await?;
         Ok(())
     }
 
@@ -399,7 +474,7 @@ impl SegmentStore {
             return Ok(None);
         };
         self.log(Op::BucketGet);
-        let Some((bytes, mode, until)) = Box::pin(self.get_with_retention(key)).await? else {
+        let Some((bytes, mode, until)) = Box::pin(self.get_with_retention(key, None)).await? else {
             return Ok(None);
         };
         let Ok(audit) = serde_json::from_slice::<AuditObject>(&bytes) else {
@@ -467,7 +542,13 @@ impl SegmentStore {
         }))
     }
 
-    async fn put_once(&self, key: &str, bytes: &[u8], last: UtcMicros) -> Result<Put, IoError> {
+    async fn put_once(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        last: UtcMicros,
+        bound: Option<usize>,
+    ) -> Result<Put, IoError> {
         let seconds = retention_deadline(last, self.retention)?;
         let requested = retention_deadline(last.max((self.clock)()), self.retention)?;
         let deadline = aws_sdk_s3::primitives::DateTime::from_secs(requested);
@@ -486,7 +567,7 @@ impl SegmentStore {
         match sent {
             Ok(_) => Ok(Put::Created),
             Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(412) => {
-                match Box::pin(self.get_with_retention(key)).await? {
+                match Box::pin(self.get_with_retention(key, bound)).await? {
                     Some((held, mode, until)) if held == bytes => {
                         if mode != Some(ObjectLockMode::Compliance)
                             || until.is_none_or(|date| date.secs() < seconds)
@@ -513,7 +594,7 @@ impl SegmentStore {
         let records = Segment::parse(&segment.key(), segment.bytes())?;
         let last = records.last().ok_or(IoError::invalid("empty segment"))?;
         let seconds = retention_deadline(last.time, self.retention)?;
-        match Box::pin(self.get_with_retention(&key)).await? {
+        match Box::pin(self.get_with_retention(&key, None)).await? {
             Some((bytes, mode, until)) if bytes == segment.bytes() => {
                 if mode != Some(ObjectLockMode::Compliance)
                     || until.is_none_or(|date| date.secs() < seconds)
@@ -542,14 +623,66 @@ impl SegmentStore {
     }
 
     async fn get_key(&self, key: &str) -> Result<Option<Vec<u8>>, IoError> {
-        Ok(Box::pin(self.get_with_retention(key))
+        Ok(Box::pin(self.get_with_retention(key, None))
             .await?
             .map(|(bytes, _, _)| bytes))
+    }
+
+    async fn get_bounded(&self, key: &str, bound: usize) -> Result<Option<Vec<u8>>, IoError> {
+        let got = self
+            .client
+            .get_object()
+            .bucket(self.bucket.as_ref())
+            .key(key)
+            .send()
+            .await;
+        let object = match got {
+            Ok(object) => object,
+            Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(404) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(IoError::storage(e)),
+        };
+        if object
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .is_some_and(|n| n > bound)
+        {
+            return Err(IoError::past_read_bound(key, bound));
+        }
+        Ok(Some(self.read_within(object.body, key, bound).await?))
+    }
+
+    async fn read_within(
+        &self,
+        mut body: ByteStream,
+        key: &str,
+        bound: usize,
+    ) -> Result<Vec<u8>, IoError> {
+        let read = async {
+            let mut out = Vec::new();
+            while let Some(chunk) = body.try_next().await.map_err(IoError::storage)? {
+                if append_within(&mut out, &chunk, bound) {
+                    return Err(IoError::past_read_bound(key, bound));
+                }
+            }
+            Ok(out)
+        };
+        match self.body_limit {
+            Some(limit) => tokio::time::timeout(limit, read).await.map_err(|_e| {
+                IoError::storage(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("the body of {key} took over {} ms", limit.as_millis()),
+                ))
+            })?,
+            None => read.await,
+        }
     }
 
     async fn get_with_retention(
         &self,
         key: &str,
+        bound: Option<usize>,
     ) -> Result<
         Option<(
             Vec<u8>,
@@ -569,6 +702,17 @@ impl SegmentStore {
             Ok(object) => {
                 let mode = object.object_lock_mode().cloned();
                 let until = object.object_lock_retain_until_date().copied();
+                if let Some(bound) = bound {
+                    if object
+                        .content_length()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .is_some_and(|n| n > bound)
+                    {
+                        return Err(IoError::past_read_bound(key, bound));
+                    }
+                    let held = self.read_within(object.body, key, bound).await?;
+                    return Ok(Some((held, mode, until)));
+                }
                 let body = object.body.collect();
                 let collected = match self.body_limit {
                     Some(limit) => tokio::time::timeout(limit, body).await.map_err(|_e| {
@@ -650,7 +794,16 @@ fn snapshot_key(position: Position) -> String {
     )
 }
 
+const COMPRESSED: &str = ".z";
+
+/// The key of a position's compressed snapshot: `snapshots/<generation>/<seq>.z` (plan 1zz S1).
+#[must_use]
+pub fn compressed_snapshot_key(position: Position) -> String {
+    format!("{}{COMPRESSED}", snapshot_key(position))
+}
+
 fn parse_snapshot_key(key: &str) -> Option<Position> {
+    let key = key.strip_suffix(COMPRESSED).unwrap_or(key);
     let (generation, seq) = key.strip_prefix(SNAPSHOTS)?.split_once('/')?;
     if generation.len() != 32 || seq.len() != 20 {
         return None;
@@ -660,4 +813,36 @@ fn parse_snapshot_key(key: &str) -> Option<Position> {
         seq.parse().ok()?,
     );
     (snapshot_key(position) == key).then_some(position)
+}
+
+/// Appends `chunk` to `out`, but never more than one byte past `bound` in all, and says whether
+/// `out` is now past it.
+fn append_within(out: &mut Vec<u8>, chunk: &[u8], bound: usize) -> bool {
+    let room = bound.saturating_add(1).saturating_sub(out.len());
+    out.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
+    out.len() > bound
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_within;
+
+    #[test]
+    fn a_chunk_is_copied_only_up_to_one_byte_past_the_bound() {
+        let mut out = Vec::new();
+        assert!(!append_within(&mut out, &[1; 10], 16));
+        assert_eq!(out.len(), 10);
+        assert!(append_within(&mut out, &vec![2; 1 << 20], 16));
+        assert_eq!(
+            out.len(),
+            17,
+            "a megabyte chunk past a 16-byte bound adds one byte past it"
+        );
+        let mut at = Vec::new();
+        assert!(!append_within(&mut at, &[3; 16], 16));
+        assert_eq!(at.len(), 16);
+        let mut big = Vec::new();
+        assert!(append_within(&mut big, &vec![4; 1 << 20], 0));
+        assert_eq!(big.len(), 1);
+    }
 }

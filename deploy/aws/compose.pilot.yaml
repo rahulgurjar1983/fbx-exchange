@@ -29,6 +29,7 @@ services:
       FBX_SEAL_INTERVAL_MS: ${FBX_SEAL_INTERVAL_MS:-500}
       FBX_ACCOUNT_OPEN_MAX:
       FBX_BOOK_OPEN_MAX:
+      FBX_COMPRESSED_SNAPSHOTS:
       FBX_MASTER_KEY_FILE: /run/fbx-secrets/master_key
       FBX_DATA_DIR: /var/lib/fbx
       FBX_CHRONY_HOST: host.docker.internal

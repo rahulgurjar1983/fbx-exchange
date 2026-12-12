@@ -24,4 +24,4 @@ pub use db::{
 pub use error::IoError;
 pub use reader::ArchiveReader;
 pub use schema::{Schema, migrate, schema_against};
-pub use store::{Put, SegmentStore};
+pub use store::{Put, SegmentStore, compressed_snapshot_key};

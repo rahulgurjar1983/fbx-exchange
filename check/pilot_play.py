@@ -309,6 +309,31 @@ def book_limit(cert, prod):
     check("3.5b", "host_env_holds_book_open_max_190_unless_the_play_names_another", problems)
 
 
+def compressed_snapshots(cert, prod):
+    problems = []
+    for phase, host in (("certification", cert), ("production", prod)):
+        if "FBX_COMPRESSED_SNAPSHOTS" in host.env():
+            problems.append(f"{phase}: a play with no compressed_snapshots wrote FBX_COMPRESSED_SNAPSHOTS={host.env()['FBX_COMPRESSED_SNAPSHOTS']}")
+    rc, out = cert.play("certification", compressed_snapshots="true")
+    env = cert.env()
+    if rc != 0 or env.get("FBX_COMPRESSED_SNAPSHOTS") != "true":
+        problems.append(f"compressed_snapshots=true exited {rc} and wrote FBX_COMPRESSED_SNAPSHOTS={env.get('FBX_COMPRESSED_SNAPSHOTS')}, not true: {out[-300:]}")
+    rc, out = cert.play("certification", compressed_snapshots="yes")
+    env = cert.env()
+    if rc == 0 or "compressed_snapshots must be true or false" not in out or env.get("FBX_COMPRESSED_SNAPSHOTS") != "true":
+        problems.append(f"compressed_snapshots=yes should be refused before host.env changes: {rc} {env.get('FBX_COMPRESSED_SNAPSHOTS')} {out[-300:]}")
+    rc, out = cert.play("certification", compressed_snapshots="false")
+    env = cert.env()
+    if rc != 0 or "FBX_COMPRESSED_SNAPSHOTS" in env:
+        problems.append(f"compressed_snapshots=false exited {rc} and left FBX_COMPRESSED_SNAPSHOTS={env.get('FBX_COMPRESSED_SNAPSHOTS')}: {out[-300:]}")
+    rc, out = cert.play("certification", compressed_snapshots="true")
+    rc2, out2 = cert.play("certification")
+    env = cert.env()
+    if rc != 0 or rc2 != 0 or "FBX_COMPRESSED_SNAPSHOTS" in env:
+        problems.append(f"the next play without compressed_snapshots exited {rc2} and left FBX_COMPRESSED_SNAPSHOTS={env.get('FBX_COMPRESSED_SNAPSHOTS')}: {(out + out2)[-300:]}")
+    check("3.5c", "host_env_holds_compressed_snapshots_only_while_the_play_sets_it_true", problems)
+
+
 def phase_exchange_env(host, phase, env):
     found = re.findall(r"(?m)^  test_expiry_days += ([0-9]+)$", STACK.read_text())
     if len(found) != 1:
@@ -1153,6 +1178,7 @@ def main():
         prod_first = prod.play("production")
         host_env_per_phase({"certification": (cert, cert_first), "production": (prod, prod_first)})
         book_limit(cert, prod)
+        compressed_snapshots(cert, prod)
         production_refuses_certification(cert, prod)
         invite_replace(cert)
         unmarked_host_fails_closed(run, image)
@@ -1179,7 +1205,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 17:
+    if failed or len(results) != 18:
         sys.exit(1)
 
 

@@ -41,6 +41,20 @@ NAMES = {
     "U16": "the exchange log has no error, panic or fatal line",
 }
 CHECK_IDS = list(NAMES)
+SNAPSHOT_NAMES = {
+    "U17": "with FBX_COMPRESSED_SNAPSHOTS unset (S1a) the new exchange started from the old release's snapshot at its old key",
+    "U18": "set to true (S1b) it started from the same snapshot, and its next hourly snapshot is a .z object alone",
+    "U19": "restarted, S1b started from that .z snapshot",
+    "U20": "rolled back to S1a (the setting unset) after the largest tail the hour allows, it started from the newest .z snapshot within START_BOUND and wrote its next hourly snapshot at the old key",
+    "U21": "every restart served within START_BOUND and kept each user's open orders and balance",
+    "U22": "the old release, rolled back below S1a, started from S1a's old-key snapshot, reading fewer journal rows than it covers, and served within START_BOUND with each user's state",
+}
+SNAPSHOT_CHECK_IDS = list(SNAPSHOT_NAMES)
+STAGES = ("s1a", "s1b", "s1b_again", "rollback")
+BUCKET_SNAPSHOTS = "/data/fbx-journal/snapshots"
+SNAPSHOT_LEAD_S = 360
+ROLLBACK_LEAD_S = 120
+QUIET_S = 60
 
 
 class Refusal(Exception):
@@ -86,9 +100,11 @@ def versions(text):
 
 def judge(before, after, facts):
     out = {i: [] for i in CHECK_IDS}
-    want = sorted([f"{facts['project']}_minio", f"{facts['project']}_postgres"])
-    if sorted(facts["volumes"]) != want:
-        out["U2"].append(f"volumes {sorted(facts['volumes'])}, want {want}")
+    after_vols, before_vols = set(facts["volumes"]), set(facts["volumes_before"])
+    lost = sorted(before_vols - after_vols)
+    stray = sorted(after_vols - before_vols - set(facts["volumes_declared"]))
+    if not before_vols or lost or stray:
+        out["U2"].append(f"volumes {sorted(after_vols)}: the from release's {sorted(before_vols)} lost {lost}, new ones the to release does not declare {stray}")
     if facts["running_image_id"] != facts["to_image_id"]:
         out["U3"].append(f"the exchange runs {facts['running_image_id']}, not the to image {facts['to_image_id']}")
     if facts["restarts"] != "0":
@@ -161,6 +177,58 @@ def judge(before, after, facts):
     return out
 
 
+def start_line(at, compressed):
+    return f"start: from the snapshot at {at}, 0 passed over; compressed snapshots {'on' if compressed else 'off'}"
+
+
+def judge_snapshots(f):
+    out = {i: [] for i in SNAPSHOT_CHECK_IDS}
+    st, bound = f["stages"], f["bound_s"]
+    old_seq, new_seq = f["old"].split(":")[1], f["new"].split(":")[1]
+    if st["s1a"]["line"] != start_line(f["old"], False):
+        out["U17"].append(f"the start said {st['s1a']['line']!r}")
+    if old_seq not in f["keys_old"]:
+        out["U17"].append(f"the old release's snapshot {old_seq} is not at its old key: {f['keys_old']}")
+    if st["s1b"]["line"] != start_line(f["old"], True):
+        out["U18"].append(f"the start said {st['s1b']['line']!r}")
+    if f["keys_new"] != [f"{new_seq}.z"]:
+        out["U18"].append(f"the next snapshot {new_seq} is at {f['keys_new']}, not at its .z key alone")
+    if st["s1b_again"]["line"] != start_line(f["new"], True):
+        out["U19"].append(f"the start said {st['s1b_again']['line']!r}")
+    if st["rollback"]["line"] != start_line(f["new"], False):
+        out["U20"].append(f"the start said {st['rollback']['line']!r}")
+    if not st["rollback"]["served_s"] < bound:
+        out["U20"].append(f"served {st['rollback']['served_s']:.1f} s after its process started, bound {bound:g} s")
+    tail = f["tail"]
+    if not tail["rows"] >= tail["seals"]:
+        out["U20"].append(f"its tail of {tail['rows']} records is shorter than the {tail['seals']} seals since the .z snapshot")
+    rolled_seq = f["rolled"].split(":")[1]
+    if f["keys_rolled"] != [rolled_seq]:
+        out["U20"].append(f"the rolled-back S1a's hourly snapshot {rolled_seq} is at {f['keys_rolled']}, not at its old key alone")
+    for name in STAGES:
+        if not st[name]["served_s"] < bound:
+            out["U21"].append(f"{name} served {st[name]['served_s']:.1f} s after its process started, bound {bound:g} s")
+        if not st[name]["state_same"]:
+            out["U21"].append(f"{name} changed a user's open orders or balance")
+    below = st["below"]
+    if not below["served_s"] < bound:
+        out["U22"].append(f"served {below['served_s']:.1f} s after its process started, bound {bound:g} s")
+    if not below["state_same"]:
+        out["U22"].append("it changed a user's open orders or balance")
+    read = below.get("rows_read")
+    if read is None:
+        out["U22"].append(f"the journal rows its start read were not counted: {below.get('rows_why') or 'no count'}")
+    elif not read < int(rolled_seq):
+        out["U22"].append(f"its start read {read} journal rows, not fewer than the {rolled_seq} its old-key snapshot covers: it replayed from the launch")
+    return out
+
+
+def report_snapshots(results):
+    for i in SNAPSHOT_CHECK_IDS:
+        print(f"{'FAIL' if results[i] else 'PASS'} snapshots {i} {SNAPSHOT_NAMES[i]}{': ' + '; '.join(results[i])[:400] if results[i] else ''}", flush=True)
+    return sorted(i for i in SNAPSHOT_CHECK_IDS if results[i])
+
+
 def report(results, stage):
     for i in CHECK_IDS:
         print(f"{'FAIL' if results[i] else 'PASS'} {stage} {i} {NAMES[i]}{': ' + '; '.join(results[i])[:400] if results[i] else ''}", flush=True)
@@ -224,6 +292,23 @@ def start_bound_s():
     return int(found[0].replace("_", "")) / 1000
 
 
+def snapshot_every_s():
+    text = (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text()
+    found = re.findall(r"^pub const SNAPSHOT_EVERY: Duration = ms\(([0-9_]+)\);$", text, re.M)
+    if len(found) != 1:
+        die("crates/fbx-budget/src/lib.rs does not define SNAPSHOT_EVERY as ms(...) once")
+    return int(found[0].replace("_", "")) // 1000
+
+
+def hour_wait(now, every, lead):
+    remaining = every - now % every
+    return remaining - lead if remaining >= lead else remaining + every - lead
+
+
+def rollback_wait(now, snapshot_at, every, lead):
+    return max(0, snapshot_at + every - lead - now)
+
+
 def free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -269,8 +354,11 @@ PLANT_SQL = {
 
 
 class Rehearsal:
-    def __init__(self, pil, k, project, env, invites, keys, plants):
+    def __init__(self, pil, k, project, env, invites, keys, plants, snapshots=False):
         self.pil, self.k, self.project, self.env, self.invites, self.keys, self.plants = pil, k, project, env, invites, keys, plants
+        self.snapshots = snapshots
+        self.old_snapshot = None
+        self.clock, self.sleep, self.say = time.time, time.sleep, say
         self.stack = pil.Stack(project, env, invites)
         original = pil.v1
 
@@ -421,12 +509,21 @@ class Rehearsal:
         bad = [ln for ln in (log.stdout + log.stderr).splitlines() if re.search(r"(?i)\b(error|panic|fatal)\b", ln)]
         return {"env": envs, "ports": ports, "published": published.strip(), "log_bad": bad}
 
+    def volumes(self):
+        return docker("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={self.project}").stdout.split()
+
+    def declared_volumes(self):
+        r = self.compose("config", "--volumes")
+        if r.returncode != 0:
+            die(f"compose config --volumes exited {r.returncode}: {r.stderr[-300:]}")
+        return [f"{self.project}_{name}" for name in r.stdout.split()]
+
     def facts(self, carried):
         info = docker("inspect", "-f", "{{.Image}}|{{.RestartCount}}", self.exchange).stdout.strip().split("|")
-        vols = docker("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={self.project}").stdout.split()
+        vols = self.volumes()
         st, ob = self.pil.signed_ready(self.stack.base, str(self.read_key), "GET", "/v1/balance")
         st2, tr = self.pil.signed_ready(self.stack.base, str(self.trade_key), "GET", "/v1/orders/open")
-        return {**carried, "project": self.project, "volumes": vols, "running_image_id": info[0], "restarts": info[1],
+        return {**carried, "project": self.project, "volumes": vols, "volumes_declared": self.declared_volumes(), "running_image_id": info[0], "restarts": info[1],
                 "read_key_status": st, "read_key_same": st == 200 and bare(ob) == self.old_key_balance,
                 "trade_key_status": st2, "trade_key_orders": len(bare(tr).get("orders", [])) if isinstance(tr, dict) else -1,
                 "probes_new": self.probes(), **self.environment(), "final_chain": self.psql("journal", CHAIN_SQL)}
@@ -437,6 +534,7 @@ class Rehearsal:
         r = self.compose("build", "page-feed", timeout=2400)
         if r.returncode != 0:
             die(f"the feed fixture image did not build: {r.stderr[-800:]}")
+        boundary = self.align_to_the_hour() if self.snapshots else None
         r = self.compose("up", "-d", "--wait", "--no-build", "front", "mailpit", timeout=1800)
         if r.returncode != 0:
             die(f"the from stack did not come up: {r.stderr[-1500:]}\n{self.compose('logs', '--no-color', '--tail', '60').stdout[-3000:]}")
@@ -444,12 +542,19 @@ class Rehearsal:
         self.stack.auth = self.stack.base + "/auth"
         self.stack.mailpit = f"http://127.0.0.1:{self.env['FBX_MAIL_PORT']}"
         self.populate()
+        if self.snapshots:
+            if self.started_at() >= boundary:
+                die(f"the from exchange started {self.started_at() - boundary:.0f} s after the hour it was aligned to: the stack took longer than the {SNAPSHOT_LEAD_S} s lead")
+            self.say(f"the from stack is up and populated {boundary - time.time():.0f} s before its first hourly snapshot")
+            self.old_snapshot = self.wait_snapshot(0)
+            say(f"the from release wrote its hourly snapshot of {self.old_snapshot[0]}")
         seq1 = self.psql("journal", "SELECT line FROM journal WHERE seq = 1")
         if '"kind":"launch"' not in seq1:
             die(f"the from journal's seq 1 is not a launch record: {seq1[:100]}")
         before = self.measure()
         probes_old = self.probes()
         say("BEFORE chain", before["chain"], "journal versions", before["refinery_journal"], "identity", before["refinery_identity"])
+        volumes_before = self.volumes()
         r = self.compose("down", timeout=1800)
         if r.returncode != 0:
             die(f"compose down exited {r.returncode}: {r.stderr[-500:]}")
@@ -485,9 +590,158 @@ class Rehearsal:
                    "from_start_s": first_wall - epoch, "bound_s": bound,
                    "bob_orders_before": len(before["users"]["bob"]["orders"].get("orders", [])),
                    "new_order_status": st, "new_order_reply": ans.get("reply") if isinstance(ans, dict) else None,
-                   "probes_old": probes_old}
+                   "probes_old": probes_old, "volumes_before": volumes_before}
         say(f"served {first_wall - epoch:.1f} s after the process started, {first_wall - t_up_wall:.1f} s after compose up began")
         return before, after, self.facts(carried), carried
+
+    def align_to_the_hour(self):
+        every = snapshot_every_s()
+        now = int(self.clock())
+        wait = hour_wait(now, every, SNAPSHOT_LEAD_S)
+        boundary = now + wait + SNAPSHOT_LEAD_S
+        at = datetime.fromtimestamp(boundary, timezone.utc).strftime("%H:%M:%SZ")
+        self.say(f"the snapshot stages need the from release's hourly snapshot: the stack waits {wait} s to start {SNAPSHOT_LEAD_S} s before {at}")
+        self.sleep(wait)
+        return boundary
+
+    def newest_snapshot(self):
+        line = self.psql("journal", "SELECT line FROM journal WHERE kind = 'snapshot' ORDER BY seq DESC LIMIT 1")
+        if not line:
+            return None
+        body = json.loads(line)["body"]
+        return f"{body['covers_gen']}:{body['covers_seq']}", int(body["covers_seq"])
+
+    def wait_snapshot(self, after_seq):
+        deadline = time.monotonic() + 3900
+        while time.monotonic() < deadline:
+            found = self.newest_snapshot()
+            if found and found[1] > after_seq:
+                return found
+            time.sleep(15)
+        die(f"no hourly snapshot after seq {after_seq} within 65 minutes")
+
+    def snapshot_keys(self, seq):
+        r = docker("exec", f"{self.project}-minio-1", "find", BUCKET_SNAPSHOTS, "-mindepth", "2", "-maxdepth", "2")
+        if r.returncode != 0:
+            die(f"listing {BUCKET_SNAPSHOTS} in the MinIO container exited {r.returncode}: {r.stderr[-300:]}")
+        names = [Path(p).name for p in r.stdout.split()]
+        return sorted(n.lstrip("0") for n in names if n.split(".")[0].lstrip("0") == str(seq))
+
+    def started_at(self):
+        started = docker("inspect", "-f", "{{.State.StartedAt}}", self.exchange).stdout.strip()
+        m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z", started)
+        if not m:
+            die(f"unreadable StartedAt {started!r}")
+        return datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() + float("0." + (m.group(2) or "0"))
+
+    def start_said(self):
+        log = docker("logs", self.exchange)
+        lines = [ln for ln in (log.stdout + log.stderr).splitlines() if ln.startswith("start: ")]
+        return lines[-1] if lines else None
+
+    def users_state(self):
+        return {name: (u["orders_status"], u["orders"], u["balance_status"], u["balance"]) for name, u in self.measure()["users"].items()}
+
+    def quiet_counters(self, label):
+        r = self.compose("stop", "exchange", "front", timeout=900)
+        if r.returncode != 0:
+            die(f"{label}: stopping the exchange exited {r.returncode}: {r.stderr[-500:]}")
+        deadline = time.monotonic() + QUIET_S
+        sessions = ("SELECT count(*) FROM pg_stat_activity WHERE datname = 'journal' AND pid <> pg_backend_pid() "
+                    "AND backend_type IN ('client backend', 'autovacuum worker')")
+        while int(self.psql("journal", sessions)) > 0:
+            if time.monotonic() > deadline:
+                seen = self.psql("journal", "SELECT string_agg(backend_type || ' ' || coalesce(usename, '') || ' ' || coalesce(application_name, '') || ' '"
+                                 " || left(coalesce(query, ''), 80), '; ') FROM pg_stat_activity WHERE datname = 'journal' AND pid <> pg_backend_pid()")
+                die(f"{label}: journal sessions were still open {QUIET_S} s after the exchange stopped: {seen}")
+            self.sleep(0.5)
+        last = None
+        while True:
+            now = self.journal_counters()
+            if now == last:
+                return now
+            if time.monotonic() > deadline:
+                die(f"{label}: the journal's read counters still moved {QUIET_S} s after the exchange stopped")
+            last = now
+            self.sleep(1)
+
+    def journal_counters(self):
+        line = self.psql("journal", "SELECT t.seq_tup_read + coalesce(t.idx_tup_fetch, 0) || '|' || coalesce(d.stats_reset::text, '') || '|' || "
+                         "coalesce(to_jsonb(t) ->> 'stats_reset', '') || '|' || (t.autovacuum_count + t.autoanalyze_count) "
+                         "FROM pg_stat_user_tables t, pg_stat_database d WHERE t.schemaname = 'public' AND t.relname = 'journal' AND d.datname = 'journal'")
+        rows, db_reset, table_reset, auto = line.split("|")
+        return {"rows": int(rows), "db_reset": db_reset or None, "table_reset": table_reset or None, "autovacuum": int(auto)}
+
+    def wait_for_the_tail(self, snapshot_at):
+        every = snapshot_every_s()
+        wait = rollback_wait(int(self.clock()), snapshot_at, every, ROLLBACK_LEAD_S)
+        self.say(f"the rollback to S1a takes the largest tail the hourly schedule allows: it waits {wait} s, to {ROLLBACK_LEAD_S} s before the next hourly snapshot")
+        self.sleep(wait)
+
+    def restage(self, images, compressed, label, count_reads=False):
+        held = self.users_state()
+        for name, ref in images.items():
+            self.tag(name, ref)
+        if compressed:
+            self.env["FBX_COMPRESSED_SNAPSHOTS"] = "true"
+        else:
+            self.env.pop("FBX_COMPRESSED_SNAPSHOTS", None)
+        self.stack.env = self.env
+        read_before = self.quiet_counters(label) if count_reads else None
+        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", "front", timeout=900)
+        if r.returncode != 0:
+            die(f"{label}: recreating the exchange exited {r.returncode}: {r.stderr[-500:]}")
+        deadline = time.monotonic() + 900
+        while self.markets()[0] != 200:
+            if time.monotonic() > deadline:
+                die(f"{label}: the exchange never served /v1/markets within 900 s")
+            time.sleep(0.25)
+        served = time.time() - self.started_at()
+        while self.serving() != 200 and time.monotonic() < deadline:
+            time.sleep(0.5)
+        stage = {"line": self.start_said(), "served_s": served}
+        if count_reads:
+            after = self.quiet_counters(label)
+            stage["rows_read"], stage["rows_why"] = None, None
+            if (after["db_reset"], after["table_reset"]) != (read_before["db_reset"], read_before["table_reset"]) or after["rows"] < read_before["rows"]:
+                stage["rows_why"] = f"the statistics were reset between the counts: {read_before} then {after}"
+            elif after["autovacuum"] != read_before["autovacuum"]:
+                stage["rows_why"] = f"autovacuum ran on journal between the counts: {read_before} then {after}"
+            else:
+                stage["rows_read"] = after["rows"] - read_before["rows"]
+            say(f"{label}: the journal table's seq_tup_read + idx_tup_fetch rose {stage['rows_read']} over its start and run until stopped"
+                + (f"; no count: {stage['rows_why']}" if stage["rows_why"] else ""))
+            r = self.compose("up", "-d", "--no-build", "--no-deps", "exchange", "front", timeout=900)
+            if r.returncode != 0:
+                die(f"{label}: starting the exchange again exited {r.returncode}: {r.stderr[-500:]}")
+            while (self.markets()[0] != 200 or self.serving() != 200) and time.monotonic() < deadline + 900:
+                time.sleep(0.5)
+        stage["state_same"] = self.users_state() == held
+        say(f"{label}: served {served:.1f} s after its process started; {stage['line']}")
+        return stage
+
+    def snapshot_stages(self, from_images, to_images, bound, carried, before, after):
+        old_at, old_seq = self.old_snapshot
+        same = all((after["users"][n]["orders"], after["users"][n]["balance"]) == (b["orders"], b["balance"]) for n, b in before["users"].items())
+        f = {"old": old_at, "bound_s": bound, "keys_old": self.snapshot_keys(old_seq),
+             "stages": {"s1a": {"line": self.start_said(), "served_s": carried["from_start_s"], "state_same": same}}}
+        f["stages"]["s1b"] = self.restage(to_images, True, "S1b")
+        new_at, new_seq = self.wait_snapshot(old_seq)
+        seen = int(self.clock())
+        say(f"S1b wrote its hourly snapshot of {new_at}")
+        f["new"], f["keys_new"] = new_at, self.snapshot_keys(new_seq)
+        f["stages"]["s1b_again"] = self.restage(to_images, True, "S1b restarted")
+        self.wait_for_the_tail(seen)
+        head = int(self.psql("journal", "SELECT max(seq) FROM journal"))
+        seals = int((self.clock() - seen) * 1000 // int(self.env["FBX_SEAL_INTERVAL_MS"]))
+        f["tail"] = {"rows": head - new_seq, "seals": seals}
+        say(f"the rollback's tail: {head - new_seq} records after the .z snapshot, {seals} seals since it was seen")
+        f["stages"]["rollback"] = self.restage(to_images, False, "rolled back to S1a")
+        rolled_at, rolled_seq = self.wait_snapshot(new_seq)
+        say(f"the rolled-back S1a wrote its hourly snapshot of {rolled_at}")
+        f["rolled"], f["keys_rolled"] = rolled_at, self.snapshot_keys(rolled_seq)
+        f["stages"]["below"] = self.restage(from_images, False, "rolled back below S1a", count_reads=True)
+        return report_snapshots(judge_snapshots(f))
 
     def tag(self, name, ref):
         r = docker("tag", ref, f"{name}:{self.project}")
@@ -571,7 +825,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--plants", action="store_true")
     parser.add_argument("--from", dest="from_sha")
+    parser.add_argument("--snapshots", action="store_true")
     args = parser.parse_args()
+    if args.plants and args.snapshots:
+        die("--plants and --snapshots are separate runs: the plants change the state the snapshot stages compare")
     tools()
     rc, head, err = git(ROOT, "rev-parse", "HEAD")
     if rc != 0:
@@ -622,9 +879,9 @@ def main():
         env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_INVITES_DIR": str(invites_dir), "FBX_ENVIRONMENT": "certification",
                "FBX_SEAL_INTERVAL_MS": "500", "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": str(free_port()), "FBX_MAIL_PORT": str(free_port()),
                "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture), "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
-        for v in ("FBX_LAUNCH_TERMS", "FBX_HOLDER", "FBX_LEASE_MS", "FBX_OPEN_REGISTRATION"):
+        for v in ("FBX_LAUNCH_TERMS", "FBX_HOLDER", "FBX_LEASE_MS", "FBX_OPEN_REGISTRATION", "FBX_COMPRESSED_SNAPSHOTS"):
             env.pop(v, None)
-        r = Rehearsal(pil, k, project, env, invites, keys, args.plants)
+        r = Rehearsal(pil, k, project, env, invites, keys, args.plants, args.snapshots)
         try:
             before, after, facts, carried = r.upgrade(from_images, to_images, bound)
             results = report(judge(before, after, facts), "upgrade")
@@ -632,11 +889,16 @@ def main():
                 die(f"the upgrade turned {results} red")
             if args.plants:
                 r.run_plants(after, carried)
+            if args.snapshots:
+                red = r.snapshot_stages(from_images, to_images, bound, carried, before, after)
+                if red:
+                    die(f"the snapshot stages turned {red} red")
         finally:
             for ref in [*from_images.values(), *to_images.values()]:
                 docker("rmi", ref)
             r.teardown()
-    say(f"RESULT PASS: from {from_sha[:12]} to {to[:12]}, {len(CHECK_IDS)} checks green" + (f", {len(PLANTS)} planted breaks red as declared" if args.plants else ""))
+    say(f"RESULT PASS: from {from_sha[:12]} to {to[:12]}, {len(CHECK_IDS)} checks green" + (f", {len(PLANTS)} planted breaks red as declared" if args.plants else "")
+        + (f", {len(SNAPSHOT_CHECK_IDS)} snapshot checks green" if args.snapshots else ""))
 
 
 if __name__ == "__main__":

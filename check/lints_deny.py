@@ -56,7 +56,7 @@ PATH_ATTR = re.compile(r"#\s*!?\s*\[\s*path\b")
 INCLUDE = re.compile(r"\binclude!\s*\(")
 RUSTFMT_SKIP = re.compile(r"rustfmt\s*::\s*skip")
 WILDCARD_MAP = {"fbx-core": "crates/fbx-core/src/lib.rs", "fbx-journal": "crates/fbx-journal/src/lib.rs", "fbx-server": "crates/fbx-server/src/lib.rs"}
-WILDCARD_EXAMPLES = {("fbx-core", "seal_speed"), ("fbx-server", "outcome_commit")}
+WILDCARD_EXAMPLES = {("fbx-core", "seal_speed"), ("fbx-server", "outcome_commit"), ("fbx-server", "snapshot_speed")}
 
 if not WILDCARD_HOSTS:
     fails.append("WILDCARD_HOSTS is empty, so no file is checked for the wildcard lint")

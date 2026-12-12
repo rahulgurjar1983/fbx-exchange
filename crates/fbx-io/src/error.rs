@@ -23,6 +23,7 @@ enum Kind {
     Expired(String),
     Storage(String),
     Unavailable(String),
+    PastReadBound(String),
 }
 
 impl IoError {
@@ -123,6 +124,21 @@ impl IoError {
         Self {
             kind: Kind::GenerationChanged(active),
         }
+    }
+
+    pub(crate) fn past_read_bound(key: &str, bound: usize) -> Self {
+        Self {
+            kind: Kind::PastReadBound(format!(
+                "the object at {key} is past its read bound of {bound} bytes"
+            )),
+        }
+    }
+
+    /// An object is larger than the most a reader takes of it (plan 1zz S1): it was not read,
+    /// and the caller passes it over as it would an unreadable one.
+    #[must_use]
+    pub const fn is_past_read_bound(&self) -> bool {
+        matches!(self.kind, Kind::PastReadBound(_))
     }
 
     pub(crate) fn unavailable(detail: impl fmt::Display) -> Self {
@@ -235,6 +251,7 @@ impl fmt::Display for IoError {
             Kind::Expired(detail) => write!(f, "expired: {detail}"),
             Kind::Storage(detail) => write!(f, "storage: {detail}"),
             Kind::Unavailable(detail) => write!(f, "unavailable: {detail}"),
+            Kind::PastReadBound(detail) => f.write_str(detail),
         }
     }
 }

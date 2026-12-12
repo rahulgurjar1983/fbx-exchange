@@ -266,6 +266,218 @@ async fn a_snapshot_retry_accepts_identical_bytes_and_refuses_different_bytes() 
 }
 
 #[tokio::test]
+async fn a_retried_compressed_put_that_finds_its_own_bytes_is_accepted_and_other_bytes_are_a_breach()
+ {
+    let w = world().await;
+    let position = head(&records(10)).position;
+    let last = records(10).last().expect("last record").time;
+    let earliest = last
+        .get()
+        .checked_div(1_000_000)
+        .expect("seconds")
+        .checked_add(fbx_budget::RECORD_RETENTION.as_secs())
+        .expect("retention deadline");
+    assert_eq!(
+        w.store()
+            .put_compressed_snapshot(position, b"compressed", last)
+            .await
+            .expect("create"),
+        Put::Created
+    );
+    assert_eq!(
+        w.store()
+            .put_compressed_snapshot(position, b"compressed", last)
+            .await
+            .expect("retry"),
+        Put::AlreadyThere
+    );
+    assert!(
+        w.store()
+            .put_compressed_snapshot(position, b"different", last)
+            .await
+            .expect_err("different")
+            .is_integrity_breach()
+    );
+    let key = format!(
+        "snapshots/{:032x}/{:020}.z",
+        position.generation().get(),
+        position.seq()
+    );
+    let retention =
+        w.s3.get_object_retention()
+            .bucket(&w.bucket)
+            .key(&key)
+            .send()
+            .await
+            .expect("the object is at the compressed key");
+    let retention = retention.retention().expect("object retention");
+    assert_eq!(retention.mode(), Some(&ObjectLockRetentionMode::Compliance));
+    let until = retention.retain_until_date().expect("deadline").secs();
+    assert!(u64::try_from(until).expect("positive deadline") >= earliest);
+    assert_eq!(
+        w.store().compressed_snapshot(position).await.expect("get"),
+        Some(b"compressed".to_vec())
+    );
+    assert_eq!(
+        w.store().snapshot(position).await.expect("get"),
+        None,
+        "the old key holds nothing"
+    );
+}
+
+#[test]
+fn a_store_reads_each_snapshot_key_within_its_budget() {
+    let s3 = S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .build(),
+    );
+    assert_eq!(
+        SegmentStore::new(s3, "b").snapshot_read_bounds(),
+        (
+            fbx_budget::SNAPSHOT_BYTES_MAX,
+            fbx_budget::SNAPSHOT_COMPRESSED_BYTES_MAX
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_read_past_its_bound_is_refused_by_name_and_one_at_it_is_read() {
+    let w = world().await;
+    let [plain, compressed] = [10, 11].map(|n| head(&records(n)).position);
+    let last = records(10).last().expect("last record").time;
+    let store = w.store().with_snapshot_read_bounds(16, 8);
+    store
+        .put_snapshot(plain, &[7; 17], last)
+        .await
+        .expect("plain");
+    store
+        .put_compressed_snapshot(compressed, &[7; 9], last)
+        .await
+        .expect("compressed");
+    let past = store.snapshot(plain).await.expect_err("17 bytes past 16");
+    assert!(past.is_past_read_bound(), "{past}");
+    assert!(
+        past.to_string().contains(&format!(
+            "snapshots/{:032x}/{:020}",
+            plain.generation().get(),
+            plain.seq()
+        )) && past.to_string().contains("16 bytes"),
+        "{past}"
+    );
+    let past = store
+        .compressed_snapshot(compressed)
+        .await
+        .expect_err("9 bytes past 8");
+    assert!(past.is_past_read_bound(), "{past}");
+    assert!(
+        past.to_string().contains(".z") && past.to_string().contains("8 bytes"),
+        "{past}"
+    );
+    let at = w.store().with_snapshot_read_bounds(17, 9);
+    assert_eq!(
+        at.snapshot(plain).await.expect("17 at 17"),
+        Some(vec![7; 17])
+    );
+    assert_eq!(
+        at.compressed_snapshot(compressed).await.expect("9 at 9"),
+        Some(vec![7; 9])
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_put_that_meets_an_object_past_the_read_bound_is_refused_unread() {
+    let w = world().await;
+    let [plain, compressed] = [10, 11].map(|n| head(&records(n)).position);
+    let last = records(10).last().expect("last record").time;
+    for (key, size) in [
+        (
+            format!(
+                "snapshots/{:032x}/{:020}",
+                plain.generation().get(),
+                plain.seq()
+            ),
+            17,
+        ),
+        (
+            format!(
+                "snapshots/{:032x}/{:020}.z",
+                compressed.generation().get(),
+                compressed.seq()
+            ),
+            9,
+        ),
+    ] {
+        w.s3.put_object()
+            .bucket(&w.bucket)
+            .key(&key)
+            .body(ByteStream::from(vec![7_u8; size]))
+            .send()
+            .await
+            .expect("an object already at the key");
+    }
+    let store = w.store().with_snapshot_read_bounds(16, 8);
+    let past = store
+        .put_snapshot(plain, &[1; 5], last)
+        .await
+        .expect_err("the held object is past the plain bound");
+    assert!(
+        past.is_past_read_bound() && !past.is_integrity_breach(),
+        "{past}"
+    );
+    assert!(past.to_string().contains("16 bytes"), "{past}");
+    let past = store
+        .put_compressed_snapshot(compressed, &[1; 5], last)
+        .await
+        .expect_err("the held object is past the compressed bound");
+    assert!(
+        past.is_past_read_bound() && !past.is_integrity_breach(),
+        "{past}"
+    );
+    assert!(
+        past.to_string().contains("8 bytes") && past.to_string().contains(".z"),
+        "{past}"
+    );
+    let within = w.store().with_snapshot_read_bounds(17, 9);
+    assert!(
+        within
+            .put_snapshot(plain, &[1; 5], last)
+            .await
+            .expect_err("other bytes within the bound")
+            .is_integrity_breach()
+    );
+}
+
+#[tokio::test]
+async fn the_bucket_lists_each_snapshot_position_once_whichever_keys_hold_it() {
+    let w = world().await;
+    let store = w.store();
+    let [plain, compressed, both] = [10, 11, 12].map(|n| head(&records(n)).position);
+    let last = records(10).last().expect("last record").time;
+    store
+        .put_snapshot(plain, b"plain", last)
+        .await
+        .expect("plain");
+    store
+        .put_compressed_snapshot(compressed, b"compressed", last)
+        .await
+        .expect("compressed");
+    store
+        .put_snapshot(both, b"plain", last)
+        .await
+        .expect("both, plain");
+    store
+        .put_compressed_snapshot(both, b"compressed", last)
+        .await
+        .expect("both, compressed");
+    assert_eq!(
+        store.snapshots().await.expect("list"),
+        vec![plain, compressed, both]
+    );
+}
+
+#[tokio::test]
 async fn a_put_long_after_its_last_record_locks_from_the_put() {
     let w = world().await;
     let store = w.store();

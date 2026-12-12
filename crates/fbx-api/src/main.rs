@@ -60,6 +60,12 @@
 //!   the most open orders the live writer lets the whole book hold (plan 1zu section 13). A new
 //!   order past it is refused `book_full` and nothing is written; replay never applies it.
 //!   Unset, the book holds up to `BOOK_OPEN_MAX`.
+//! - Optional: `FBX_COMPRESSED_SNAPSHOTS`, `true` or `false` (default `false`): `true` writes each
+//!   hourly snapshot compressed with zstd at `snapshots/<generation>/<seq>.z`, `false` at the
+//!   old key (plan 1zz S1b). The journal's records are the same either way and a start reads
+//!   both forms, so it can change at any restart; a release before plan 1zz S1a reads only the
+//!   old key. The start prints `start: from the snapshot at <position>, <n> passed over` (with
+//!   each one passed over and why), or `start: from the launch, ...`, and the setting.
 //! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms (spec 1z): an
 //!   owner-only JSON file of `operators`, `rails` and, both or neither, `limits` and `markets`.
 //!   An empty journal is launched at record format 2 with them; a journal launched with equal
@@ -282,6 +288,7 @@ struct Settings {
     open_registration: bool,
     account_open_max: Option<AccountOpenMax>,
     book_open_max: Option<BookOpenMax>,
+    compressed_snapshots: bool,
 }
 
 fn launch_beside(
@@ -759,6 +766,15 @@ impl Settings {
                 .as_deref()
                 .map(book_open_max)
                 .transpose()?,
+            compressed_snapshots: match setting("FBX_COMPRESSED_SNAPSHOTS")?.as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "FBX_COMPRESSED_SNAPSHOTS must be true or false, not {other:?}"
+                    ));
+                }
+            },
         };
         if settings.open_registration && settings.kratos.is_none() {
             return Err(
@@ -2166,6 +2182,41 @@ fn live_limits(writer: &mut Writer, s: &Settings) {
     }
 }
 
+/// Sets the live writer's limits and snapshot form from the settings and prints what its start
+/// began from.
+fn started(writer: &mut Writer, s: &Settings) {
+    live_limits(writer, s);
+    writer.set_compressed_snapshots(s.compressed_snapshots);
+    eprintln!("{}", start_line(writer));
+}
+
+/// What the start began from and passed over, and how it writes snapshots (plan 1zz S1).
+fn start_line(writer: &Writer) -> String {
+    let from = writer.restored_from().map_or_else(
+        || "the launch".to_owned(),
+        |at| format!("the snapshot at {at}"),
+    );
+    let passed = writer.passed_over();
+    let each: Vec<String> = passed
+        .iter()
+        .map(|(at, why)| format!("{at} ({why})"))
+        .collect();
+    let detail = if each.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", each.join("; "))
+    };
+    let form = if writer.compressed_snapshots() {
+        "on"
+    } else {
+        "off"
+    };
+    format!(
+        "start: from {from}, {} passed over{detail}; compressed snapshots {form}",
+        passed.len()
+    )
+}
+
 async fn run() -> Result<ExitCode, String> {
     let s = Settings::from_env()?;
     let backup = backup_source()?;
@@ -2223,7 +2274,7 @@ async fn run() -> Result<ExitCode, String> {
         .await?
         .with_archive_breach_marker(&s.data_dir)
         .map_err(|e| format!("FBX_DATA_DIR: {e}"))?;
-    live_limits(&mut writer, &s);
+    started(&mut writer, &s);
     let recovery = Recovery::of(&s, &writer);
     let config = app_config(&s);
     let keys = Box::pin(fenced_keys(

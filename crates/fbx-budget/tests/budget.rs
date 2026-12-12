@@ -12,9 +12,9 @@ use fbx_budget::{
     MIN_LEASE, MIN_SEAL_INTERVAL, Op, PATHS, QUOTE_AGE, QUOTE_AHEAD, READING_MAX_AGE,
     RECORDS_OUTAGE, RECOVERY_VERIFY_BOUND, REPLAY_CHUNK, REPLAY_CHUNK_BOUND, REQUEST_QUEUE,
     REQUESTS_PER_TURN, RESTORE_RENEW_EVERY, SAMPLE_EVERY, SESSION_BOUND, SIGN_IN_BOUND,
-    SIGNED_REQUEST_WINDOW, SKIPS_PER_STEP, SNAPSHOT_EVERY, SNAPSHOT_RETRY, STATEMENT_BOUND, Step,
-    TICK, TRUST_WAIT_LOG, Threshold, WEDGED, WRITER_TRANSACTION_BOUND, bucket_attempt, bucket_call,
-    op_bound, threshold, worst_gap,
+    SIGNED_REQUEST_WINDOW, SKIPS_PER_STEP, SNAPSHOT_BYTES_MAX, SNAPSHOT_EVERY, SNAPSHOT_RETRY,
+    STATEMENT_BOUND, Step, TICK, TRUST_WAIT_LOG, Threshold, WEDGED, WRITER_TRANSACTION_BOUND,
+    bucket_attempt, bucket_call, op_bound, threshold, worst_gap,
 };
 
 const fn ms(n: u64) -> Duration {
@@ -61,6 +61,7 @@ fn the_clock_feed_and_io_timings_are_the_spec_values() {
     assert_eq!(FEED_EVERY, ms(1_000));
     assert_eq!(FEED_FETCH_BOUND, ms(2_000));
     assert_eq!(FEED_BODY_MAX, 64 * 1024);
+    assert_eq!(SNAPSHOT_BYTES_MAX, 512 * 1024 * 1024, "plan 1zz S1");
     assert_eq!(MIN_LEASE, ms(15_000));
     assert_eq!(DEFAULT_LEASE, ms(15_000));
     assert_eq!(MAX_LEASE, ms(3_600_000));

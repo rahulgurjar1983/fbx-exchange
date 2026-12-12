@@ -1893,3 +1893,258 @@ async fn mainnet_replay_refuses_oracle_plants() {
         );
     }
 }
+
+/// `batches_named` as it was before plan 1zz S0: a scan of every batch for each named one.
+fn scanned_batches_named(bk: &Value) -> Result<(), String> {
+    use super::{get, list, need, repr};
+    let eng = get(bk, "engine");
+    let known: Vec<Value> = list(get(bk, "batches"))
+        .iter()
+        .filter_map(|p| list(p).first().cloned())
+        .collect();
+    let mut named: Vec<Value> = Vec::new();
+    for l in list(get(eng, "live")) {
+        named.push(get(get(list(l).get(1).unwrap_or(&Value::Null), "open"), "batch").clone());
+    }
+    for g in list(get(eng, "gone")) {
+        named.push(
+            list(list(g).get(1).unwrap_or(&Value::Null))
+                .get(2)
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+    }
+    for r in list(get(eng, "rotation")) {
+        named.push(list(r).get(1).cloned().unwrap_or(Value::Null));
+    }
+    for acc in list(get(eng, "accounts")) {
+        for a in list(get(list(acc).get(1).unwrap_or(&Value::Null), "answers")) {
+            named.push(get(list(a).get(1).unwrap_or(&Value::Null), "batch").clone());
+        }
+    }
+    let sealed = get(eng, "sealed");
+    if *sealed != Value::Null {
+        named.push(get(sealed, "batch").clone());
+        named.extend(
+            list(get(sealed, "orders"))
+                .iter()
+                .map(|o| get(o, "batch").clone()),
+        );
+    }
+    for b in &named {
+        need(*b == Value::Null || known.contains(b), || {
+            format!("batch {} has no batches entry", repr(b))
+        })?;
+    }
+    Ok(())
+}
+
+/// `sealed_consistent` as it was before plan 1zz S0: the sealed batch's position found by a scan.
+fn scanned_sealed_consistent(bk: &Value) -> Result<(), String> {
+    use super::{get, list, need, number};
+    let eng = get(bk, "engine");
+    let sealed = get(eng, "sealed");
+    need(
+        (*get(bk, "sealed") == Value::Null) == (*sealed == Value::Null),
+        || "book.sealed and engine.sealed disagree on whether a batch is sealed".to_owned(),
+    )?;
+    let live_sealed: BTreeMap<i128, &Value> = list(get(eng, "live"))
+        .iter()
+        .filter_map(|l| match list(l) {
+            [k, o] if *get(get(o, "open"), "sealed") == Value::Bool(true) => Some((number(k), o)),
+            _ => None,
+        })
+        .collect();
+    if *sealed == Value::Null {
+        need(live_sealed.is_empty(), || {
+            "a live order is sealed but no batch is".to_owned()
+        })?;
+    } else {
+        let at = list(get(bk, "batches"))
+            .iter()
+            .find(|p| list(p).first() == Some(get(sealed, "batch")))
+            .and_then(|p| list(p).get(1));
+        need(Some(get(bk, "sealed")) == at, || {
+            "book.sealed is not the sealed batch's position".to_owned()
+        })?;
+        need(get(bk, "reference") == get(sealed, "reference"), || {
+            "book.reference is not the sealed batch's frozen reference".to_owned()
+        })?;
+        let ids: Vec<i128> = list(get(sealed, "orders"))
+            .iter()
+            .map(|o| number(get(o, "id")))
+            .collect();
+        need(
+            ids == live_sealed.keys().copied().collect::<Vec<_>>(),
+            || "the sealed orders are not the sealed live orders".to_owned(),
+        )?;
+        for o in list(get(sealed, "orders")) {
+            let id = number(get(o, "id"));
+            let lo = live_sealed.get(&id).copied().unwrap_or(&Value::Null);
+            let open = get(lo, "open");
+            let same = get(o, "account") == get(lo, "account")
+                && ["side", "price", "lots", "batch", "seq"]
+                    .iter()
+                    .all(|k| get(o, k) == get(open, k));
+            need(same, || {
+                format!("sealed order {id} differs from its live order")
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// A state grown from the fixed state with `rng`: more batches, finished orders and answers
+/// naming batches that are and are not in `batches`, then a named batch removed, the sealed
+/// position moved, or nothing changed.
+fn generated_state(rng: &mut rand::rngs::StdRng) -> Value {
+    use rand::Rng;
+    let mut state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_state.json"
+    ));
+    let book = map_mut(&mut state, "book");
+    let generation = {
+        let batches = array_mut(map_mut(book, "batches"));
+        let first = array_mut(&mut batches[0]);
+        field(&first[1], "gen").clone()
+    };
+    let extra = rng.random_range(0..40_u32);
+    let mut keys: Vec<i128> = vec![15, 32];
+    let mut next = 33_i128;
+    for _ in 0..extra {
+        next = next.saturating_add(rng.random_range(1..4_i128));
+        keys.push(next);
+    }
+    let batches = array_mut(map_mut(book, "batches"));
+    for k in keys.iter().skip(2) {
+        let mut at = BTreeMap::new();
+        at.insert("gen".to_owned(), generation.clone());
+        at.insert("seq".to_owned(), Value::Int(*k));
+        batches.push(Value::Array(vec![Value::Int(*k), Value::Map(at)]));
+    }
+    let pick = |rng: &mut rand::rngs::StdRng| match rng.random_range(0..10_u32) {
+        0 => Value::Null,
+        1 => Value::Int(next.saturating_add(rng.random_range(1..50_i128))),
+        _ => Value::Int(keys[rng.random_range(0..keys.len())]),
+    };
+    let engine = map_mut(book, "engine");
+    let gone = array_mut(map_mut(engine, "gone"));
+    let account = super::list(&super::list(&gone[0])[1])[0].clone();
+    for i in 0..rng.random_range(0..30_i128) {
+        gone.push(Value::Array(vec![
+            Value::Int(i.saturating_add(1_000)),
+            Value::Array(vec![
+                account.clone(),
+                Value::Text("filled".to_owned()),
+                pick(rng),
+            ]),
+        ]));
+    }
+    for acc in array_mut(map_mut(engine, "accounts")) {
+        for answer in array_mut(map_mut(&mut array_mut(acc)[1], "answers")) {
+            if rng.random_range(0..3_u32) == 0 {
+                *map_mut(&mut array_mut(answer)[1], "batch") = pick(rng);
+            }
+        }
+    }
+    match rng.random_range(0..3_u32) {
+        0 => {
+            let batches = array_mut(map_mut(book, "batches"));
+            let gone = rng.random_range(0..batches.len());
+            batches.remove(gone);
+        }
+        1 => {
+            let sealed = map_mut(book, "sealed");
+            let seq = map_mut(sealed, "seq");
+            *seq = Value::Int(rng.random_range(1..80_i128));
+        }
+        _ => {}
+    }
+    state
+}
+
+#[test]
+fn the_indexed_checks_accept_and_refuse_exactly_as_the_scans_did() {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x2026_1211);
+    let (mut refused, mut taken) = (0, 0);
+    for case in 0..5_000 {
+        let state = generated_state(&mut rng);
+        let book = field(&state, "book");
+        let named = super::batches_named(book);
+        assert_eq!(
+            named,
+            scanned_batches_named(book),
+            "case {case}: batches_named"
+        );
+        let sealed = super::sealed_consistent(book);
+        assert_eq!(
+            sealed,
+            scanned_sealed_consistent(book),
+            "case {case}: sealed_consistent"
+        );
+        if named.is_ok() && sealed.is_ok() {
+            taken += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    assert!(
+        taken > 500 && refused > 500,
+        "{taken} taken, {refused} refused"
+    );
+}
+
+/// The fixed state with `batches` more batch entries after its own and `finished` filled orders
+/// naming the newest of them, as its book and its head.
+fn grown(batches: u64, finished: u64) -> (fbx_journal::Checkpoint, Book) {
+    let given = json(include_str!(
+        "../../../../check/snapshot_encoding_4_state.json"
+    ));
+    let (head, mut book) = parts(&given).expect("the fixed state restores");
+    let generation = head.position.generation();
+    let start = 1_000_000_u64;
+    for n in 0..batches {
+        let seq = n.saturating_mul(2).saturating_add(start);
+        book.batches.insert(seq, Position::new(generation, seq));
+    }
+    let newest = batches
+        .saturating_sub(1)
+        .saturating_mul(2)
+        .saturating_add(start);
+    let mut st = book.engine.state();
+    let account = *st.accounts.keys().next().expect("an account");
+    for i in 0..finished {
+        st.gone.insert(
+            fbx_core::OrderId::new(u128::from(i.saturating_add(900_000_000))),
+            (
+                account,
+                fbx_core::engine::Gone::Filled,
+                Some(fbx_core::BatchId::new(newest)),
+            ),
+        );
+    }
+    book.engine = fbx_core::engine::Engine::from_state(book.engine.config(), st);
+    (head, book)
+}
+
+fn encode_and_decode(head: fbx_journal::Checkpoint, book: &Book) -> std::time::Duration {
+    let started = std::time::Instant::now();
+    let bytes = crate::snapshot::encode_4(head, book).expect("the grown state encodes");
+    let value = decode(&bytes).expect("and decodes");
+    parts(&value).expect("and restores");
+    started.elapsed()
+}
+
+#[test]
+fn a_snapshot_with_many_batches_and_many_finished_orders_encodes_in_linear_time() {
+    let (head, without) = grown(200_000, 0);
+    let (_, with) = grown(200_000, 20_000);
+    let base = encode_and_decode(head, &without).min(encode_and_decode(head, &without));
+    let named = encode_and_decode(head, &with).min(encode_and_decode(head, &with));
+    assert!(
+        named < base * 2,
+        "200,000 batches and 20,000 finished orders naming the newest took {named:?} to encode \
+         and decode, the same state without them {base:?}"
+    );
+}

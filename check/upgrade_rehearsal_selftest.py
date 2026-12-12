@@ -72,7 +72,9 @@ def control():
     new["/v1/markets"]["shape"] = sorted([".reference", ".generation", ".mode"])
     facts = {
         "project": "fbx-rehearsal-x",
-        "volumes": ["fbx-rehearsal-x_minio", "fbx-rehearsal-x_postgres"],
+        "volumes": ["fbx-rehearsal-x_exchange-data", "fbx-rehearsal-x_minio", "fbx-rehearsal-x_postgres"],
+        "volumes_before": ["fbx-rehearsal-x_minio", "fbx-rehearsal-x_postgres"],
+        "volumes_declared": ["fbx-rehearsal-x_exchange-data", "fbx-rehearsal-x_minio", "fbx-rehearsal-x_postgres"],
         "to_image_id": "sha256:" + "1" * 64,
         "running_image_id": "sha256:" + "1" * 64,
         "restarts": "0",
@@ -236,6 +238,213 @@ def restart_plant_waits_for_status():
          f"the sign_up_open plant's restart returns while /v1/status still answers 503 resuming (asked /v1/status {asked['/v1/status']} times, it serves on ask {len(answers['/v1/status'])})")
 
 
+def staged():
+    old, new = f"{'1' * 32}:4100", f"{'1' * 32}:11300"
+    line = lambda at, form: f"start: from the snapshot at {at}, 0 passed over; compressed snapshots {form}"
+    stage = lambda text: {"line": text, "served_s": 3.5, "state_same": True}
+    return {"old": old, "new": new, "bound_s": 60.0, "keys_old": ["4100"], "keys_new": ["11300.z"],
+            "tail": {"rows": 14100, "seals": 6960}, "rolled": f"{'1' * 32}:25500", "keys_rolled": ["25500"],
+            "stages": {"s1a": stage(line(old, "off")), "s1b": stage(line(old, "on")), "s1b_again": stage(line(new, "on")),
+                       "rollback": stage(line(new, "off")),
+                       "below": {"line": None, "served_s": 9.0, "state_same": True, "rows_read": 240}}}
+
+
+def snapshot_plant(name, expect, change):
+    f = staged()
+    change(f)
+    got = sorted(i for i, why in ur.judge_snapshots(f).items() if why)
+    need(got == sorted(expect), f"snapshot plant {name}: red {got}, want {sorted(expect)}")
+
+
+def snapshot_stages():
+    f = staged()
+    need(sorted(ur.judge_snapshots(f)) == sorted(ur.SNAPSHOT_CHECK_IDS), "the snapshot judge answers for every snapshot check")
+    need(all(not why for why in ur.judge_snapshots(f).values()), f"the snapshot control turns no check red: {ur.judge_snapshots(f)}")
+    need(not set(ur.SNAPSHOT_CHECK_IDS) & set(ur.CHECK_IDS), "the snapshot checks have their own ids")
+    snapshot_plant("S1a started from the launch", ["U17"], lambda f: f["stages"]["s1a"].update(line="start: from the launch, 1 passed over: x (y); compressed snapshots off"))
+    snapshot_plant("S1a compressing", ["U17"], lambda f: f["stages"]["s1a"].update(line=f"start: from the snapshot at {f['old']}, 0 passed over; compressed snapshots on"))
+    snapshot_plant("S1b's snapshot also at the old key", ["U18"], lambda f: f.update(keys_new=["11300", "11300.z"]))
+    snapshot_plant("S1b's snapshot only at the old key", ["U18"], lambda f: f.update(keys_new=["11300"]))
+    snapshot_plant("S1b not compressing", ["U18"], lambda f: f["stages"]["s1b"].update(line=f"start: from the snapshot at {f['old']}, 0 passed over; compressed snapshots off"))
+    snapshot_plant("S1b's restart passed the .z over", ["U19"], lambda f: f["stages"]["s1b_again"].update(line=f"start: from the snapshot at {f['old']}, 1 passed over: {f['new']} (z); compressed snapshots on"))
+    snapshot_plant("the rollback to S1a passed the .z over", ["U20"], lambda f: f["stages"]["rollback"].update(line=f"start: from the snapshot at {f['old']}, 1 passed over: {f['new']} (z); compressed snapshots off"))
+    snapshot_plant("the rollback to S1a slower than the bound", ["U20", "U21"], lambda f: f["stages"]["rollback"].update(served_s=61.0))
+    snapshot_plant("a restart that lost an order", ["U21"], lambda f: f["stages"]["s1b"].update(state_same=False))
+    snapshot_plant("the release below S1a slower than the bound", ["U22"], lambda f: f["stages"]["below"].update(served_s=75.0))
+    snapshot_plant("the release below S1a lost a balance", ["U22"], lambda f: f["stages"]["below"].update(state_same=False))
+    snapshot_plant("the old release's snapshot missing", ["U17"], lambda f: f.update(keys_old=[]))
+    snapshot_plant("a rollback tail shorter than the seals since the snapshot", ["U20"], lambda f: f["tail"].update(rows=6000))
+    snapshot_plant("the rolled-back S1a's snapshot at its .z key", ["U20"], lambda f: f.update(keys_rolled=["25500.z"]))
+    snapshot_plant("the rolled-back S1a wrote no snapshot", ["U20"], lambda f: f.update(keys_rolled=[]))
+    snapshot_plant("the old release replayed from the launch", ["U22"], lambda f: f["stages"]["below"].update(rows_read=25600))
+    snapshot_plant("the old release's rows read unmeasured", ["U22"], lambda f: f["stages"]["below"].update(rows_read=None))
+
+
+def newest_snapshot_reads_the_record_line():
+    gen = "6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071"
+    line = json.dumps({"account": None, "body": {"covers_gen": gen, "covers_seq": 4100, "digest": "ab" * 32, "format": 3},
+                       "fmt": 1, "gen": gen, "kind": "snapshot", "prev": "00" * 32, "seq": 4101, "time": "2026-12-11T14:00:00.000000Z"},
+                      separators=(",", ":"), sort_keys=True)
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.psql = lambda db, sql: line
+    try:
+        got = r.newest_snapshot()
+    except (KeyError, ValueError) as e:
+        got = f"{type(e).__name__}: {e}"
+    need(got == (f"{gen}:4100", 4100), f"the newest snapshot is read from the record line's body: {got}")
+    r.psql = lambda db, sql: ""
+    need(r.newest_snapshot() is None, "no snapshot record reads as none")
+
+
+def snapshot_hour_alignment():
+    every = ur.snapshot_every_s()
+    need(every == 3600, f"the hourly snapshot's interval is read from fbx-budget's SNAPSHOT_EVERY: {every}")
+    lead = ur.SNAPSHOT_LEAD_S
+    need(0 < lead < every, f"the lead before the hour is inside one interval: {lead}")
+    base = 1_765_000_000 - 1_765_000_000 % every
+    for now, want in ((base, every - lead), (base + every - lead, 0), (base + every - lead - 1, 1),
+                      (base + every - lead + 1, every - 1), (base + every - 1, 1 + every - lead)):
+        got = ur.hour_wait(now, every, lead)
+        need(got == want, f"at {now % every} s past the hour the stack waits {got} s, want {want}")
+        need(0 <= got < every and (now + got + lead) % every == 0, f"at {now % every} s past the hour the wait {got} s does not end {lead} s before an hour")
+    need(ur.hour_wait(base + every - lead + 1, every, lead) > every - lead, "a start already inside the lead waits for the next hour instead of racing it")
+    order = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.clock = lambda: base + 100
+    r.sleep = lambda s: order.append(("sleep", s))
+    r.say = lambda *a: order.append(("say", " ".join(str(x) for x in a)))
+    boundary = r.align_to_the_hour()
+    need(boundary == base + every, f"aligning at 100 s past the hour aims at the next hour: {boundary - base}")
+    need([o[0] for o in order] == ["say", "sleep"] and order[1][1] == every - lead - 100,
+         f"the rehearsal says the wait, then waits it: {order}")
+    need("waits" in order[0][1] and str(every - lead - 100) in order[0][1], f"the printed line names the wait in seconds: {order[0][1]!r}")
+
+
+def rollback_waits_for_the_largest_tail_the_hour_allows():
+    every, lead = 3600, ur.ROLLBACK_LEAD_S
+    need(0 < lead < every // 4, f"the rollback lead is a few minutes: {lead}")
+    base = 1_765_000_000 - 1_765_000_000 % every
+    snapshot_at = base + 5
+    need(ur.rollback_wait(snapshot_at + 60, snapshot_at, every, lead) == every - lead - 60,
+         "after the .z snapshot the rollback waits until the lead before the next hour")
+    need(ur.rollback_wait(base + every - lead + 10, snapshot_at, every, lead) == 0,
+         "a rollback already inside the lead goes at once")
+    order = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.clock = lambda: snapshot_at + 100
+    r.sleep = lambda secs: order.append(("sleep", secs))
+    r.say = lambda *a: order.append(("say", " ".join(str(x) for x in a)))
+    r.wait_for_the_tail(snapshot_at)
+    need([o[0] for o in order] == ["say", "sleep"] and order[1][1] == every - lead - 100 and str(every - lead - 100) in order[0][1],
+         f"the rehearsal says the tail wait in seconds, then waits it: {order}")
+
+
+def restage_recreates_the_front_with_the_exchange():
+    calls = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.env, r.stack = {}, SimpleNamespace(env=None)
+    r.compose = lambda *args, timeout=600: calls.append(args) or subprocess.CompletedProcess(args, 0, "", "")
+    r.tag = lambda name, ref: None
+    r.users_state = lambda: {"bob": 1}
+    r.markets = lambda: (200, {})
+    r.serving = lambda: 200
+    r.started_at = lambda: __import__('time').time()
+    r.start_said = lambda: "start: x"
+    r.restage({"fbx-exchange": "x"}, True, "S1b")
+    ups = [c for c in calls if c[:1] == ("up",)]
+    need(len(ups) == 1 and "--force-recreate" in ups[0] and {"exchange", "front"} <= set(ups[0]),
+         f"a restage recreates the front with the exchange, since the front lives in the exchange's network namespace: {calls}")
+
+
+def a_counted_start_excludes_the_rehearsals_own_reads():
+    rows = {"read": 1000}
+    events = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.env, r.stack = {}, SimpleNamespace(env=None)
+
+    def compose(*args, timeout=600):
+        events.append(args[0])
+        if args[:1] == ("up",):
+            rows["read"] += 200
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def users_state():
+        rows["read"] += 30000
+        return {"bob": 1}
+
+    def psql(db, sql):
+        if "pg_stat_activity" in sql:
+            events.append("quiet")
+            return "0"
+        raise AssertionError(sql)
+
+    def counted():
+        events.append("count")
+        return {"rows": rows["read"], "db_reset": "2026-12-11 00:00:00+00", "table_reset": None, "autovacuum": 3}
+
+    r.compose = compose
+    r.psql = psql
+    r.tag = lambda name, ref: None
+    r.users_state = users_state
+    r.journal_counters = counted
+    r.markets = lambda: (200, {})
+    r.serving = lambda: 200
+    r.started_at = lambda: __import__("time").time()
+    r.start_said = lambda: None
+    r.sleep = lambda secs: None
+    stage = r.restage({"fbx-exchange": "x"}, False, "below", count_reads=True)
+    need(stage.get("rows_read") == 200,
+         f"the counted start is the exchange's 200 rows, not the rehearsal's own reads of the journal: {stage.get('rows_read')}")
+    need(stage.get("state_same") is True, f"the state is still compared after the count: {stage}")
+    seq = [e for e in events if e in ("stop", "up", "quiet", "count")]
+    first_count = seq.index("count") if "count" in seq else -1
+    need(seq[:2] == ["stop", "quiet"] and "up" in seq and seq[seq.index("up") + 1:seq.index("up") + 3] == ["stop", "quiet"]
+         and seq.count("up") == 2 and first_count > 0,
+         f"each count is taken with the exchange stopped and no journal session left, before and after the counted start, and the exchange starts again after: {seq}")
+
+
+def a_counted_start_fails_closed_on_a_reset_or_autovacuum():
+    for name, second, says in (("reset", {"rows": 300, "db_reset": "2026-12-12 05:00:00+00", "table_reset": None, "autovacuum": 3}, "reset"),
+                               ("table reset", {"rows": 1500, "db_reset": "2026-12-11 00:00:00+00", "table_reset": "2026-12-12 05:00:00+00", "autovacuum": 3}, "reset"),
+                               ("counters fell", {"rows": 900, "db_reset": "2026-12-11 00:00:00+00", "table_reset": None, "autovacuum": 3}, "reset"),
+                               ("autovacuum", {"rows": 1200, "db_reset": "2026-12-11 00:00:00+00", "table_reset": None, "autovacuum": 4}, "autovacuum")):
+        readings = iter([{"rows": 1000, "db_reset": "2026-12-11 00:00:00+00", "table_reset": None, "autovacuum": 3}] * 2 + [second] * 2)
+        r = ur.Rehearsal.__new__(ur.Rehearsal)
+        r.env, r.stack = {}, SimpleNamespace(env=None)
+        r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
+        r.psql = lambda db, sql: "0"
+        r.tag = lambda n, ref: None
+        r.users_state = lambda: {"bob": 1}
+        r.journal_counters = lambda: next(readings)
+        r.markets = lambda: (200, {})
+        r.serving = lambda: 200
+        r.started_at = lambda: __import__("time").time()
+        r.start_said = lambda: None
+        r.sleep = lambda secs: None
+        stage = r.restage({"fbx-exchange": "x"}, False, "below", count_reads=True)
+        need(stage.get("rows_read") is None and says in (stage.get("rows_why") or ""),
+             f"a count across a {name} is no count: {stage}")
+        f = staged()
+        f["stages"]["below"].update(rows_read=stage.get("rows_read"), rows_why=stage.get("rows_why"))
+        why = ur.judge_snapshots(f)["U22"]
+        need(why and says in why[0], f"U22 fails on a {name}, naming it: {why}")
+
+
+def scheduled_snapshots_run():
+    wf_path = ROOT / ".github" / "workflows" / "upgrade-snapshots.yml"
+    need(wf_path.is_file(), "the snapshot stages run in their own scheduled workflow, upgrade-snapshots.yml")
+    if not wf_path.is_file():
+        return
+    wf = wf_path.read_text()
+    need(re.search(r'^  schedule:\n    - cron: "[0-9]+ [0-9]+ \* \* \*"$', wf, re.M) is not None, "the workflow runs daily on a cron")
+    need("python3 -I check/upgrade_rehearsal.py --snapshots" in wf, "the workflow runs the rehearsal's snapshot stages")
+    need("python3 -I check/upgrade_rehearsal_selftest.py" in wf, "the workflow runs this selftest first")
+    need("github.ref == 'refs/heads/main'" in wf, "the workflow runs on main only")
+    need("pull_request" not in wf, "no pull request starts it")
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    need("--snapshots" not in ci, "the pull request workflow never runs the snapshot stages")
+
+
 def main():
     before, after, facts = control()
     need(red(before, after, facts) == [], "the control, a clean upgrade, turns no check red")
@@ -260,6 +469,9 @@ def main():
     plant("a lost account", ["U8"], lambda b, a, f: a.update(accounts="3"))
     plant("an account that changed", ["U9"], lambda b, a, f: a["users"]["bob"].update(account="zz"))
     plant("a volume that was not kept", ["U2"], lambda b, a, f: f.update(volumes=[]))
+    plant("the from release's postgres volume replaced", ["U2"], lambda b, a, f: f.update(volumes=["fbx-rehearsal-x_exchange-data", "fbx-rehearsal-x_minio"]))
+    plant("a volume the to release does not declare", ["U2"], lambda b, a, f: f.update(volumes=f["volumes"] + ["fbx-rehearsal-x_stray"]))
+    plant("the to release with no new volume", [], lambda b, a, f: f.update(volumes=["fbx-rehearsal-x_minio", "fbx-rehearsal-x_postgres"]))
     plant("the old image still running", ["U3"], lambda b, a, f: f.update(running_image_id="sha256:" + "2" * 64))
     plant("a restart", ["U3"], lambda b, a, f: f.update(restarts="1"))
     plant("a start slower than the bound", ["U4"], lambda b, a, f: f.update(from_start_s=61.0))
@@ -275,6 +487,14 @@ def main():
     releases()
     wiring()
     restart_plant_waits_for_status()
+    snapshot_stages()
+    newest_snapshot_reads_the_record_line()
+    snapshot_hour_alignment()
+    restage_recreates_the_front_with_the_exchange()
+    rollback_waits_for_the_largest_tail_the_hour_allows()
+    a_counted_start_excludes_the_rehearsals_own_reads()
+    a_counted_start_fails_closed_on_a_reset_or_autovacuum()
+    scheduled_snapshots_run()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
     print(f"PASS: upgrade_rehearsal judges a clean upgrade green and turns exactly the named checks red for each planted break, takes only a tracked full commit that is an ancestor of the candidate, and is wired as a scheduled-only CI job ({total} cases)")

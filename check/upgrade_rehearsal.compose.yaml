@@ -4,6 +4,7 @@ services:
       FBX_FEED_URL: https://page-feed:8443/products/BTC-USDT/book?level=1
       FBX_FEED_CA: /run/fbx-fixture/feed-ca.pem
       FBX_OPEN_REGISTRATION: "${FBX_OPEN_REGISTRATION:-false}"
+      FBX_COMPRESSED_SNAPSHOTS: "${FBX_COMPRESSED_SNAPSHOTS:-false}"
     volumes:
       - ${FBX_PAGE_FIXTURE:?FBX_PAGE_FIXTURE must name the rehearsal's fixture directory}/ca.pem:/run/fbx-fixture/feed-ca.pem:ro
     depends_on:
