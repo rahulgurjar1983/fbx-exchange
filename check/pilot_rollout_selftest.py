@@ -932,7 +932,8 @@ def sessions_text(ids=IDS, sessions=((SESSION, FAR),), now=NOW_AFTER):
 
 FILES = {"Caddyfile.pilot": "8653e4e9a0c3d2f1", "compose.yaml": "1111111111111111", "compose.identity.yaml": "2222222222222222",
          "compose.invites.yaml": "3333333333333333", "compose.cert.yaml": "4444444444444444", "compose.pilot.yaml": "5555555555555555",
-         "compose.pilot-identity.yaml": "209668fa11223344", "kratos.yml": "5d3c82b8634158fd", "invites": "6666666666666666"}
+         "compose.pilot-identity.yaml": "209668fa11223344", "kratos.yml": "5d3c82b8634158fd", "invites": "6666666666666666",
+         "compose.backup.yaml": "b7b7b7b7b7b7b7b7", "compose.pilot-backup.yaml": "c8c8c8c8c8c8c8c8", "fbx-pilot.service": "d9d9d9d9d9d9d9d9"}
 STARTED_BEFORE = "2026-12-07T22:42:27.293829813Z"
 STARTED_AFTER = "2026-12-08T21:38:14.016015085Z"
 
@@ -956,6 +957,7 @@ def canned(phase, commit):
         "settings": f"T x\nHOST_ENV_NAMES {settings}\nPHASE_ENV_NAMES FBX_PHASE_A\nEXCH_ENV_NAMES {settings},FBX_LISTEN\n"
                     f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\nSET FBX_BOOK_OPEN_MAX 2\n"
                     "VALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\nSET FBX_COMPRESSED_SNAPSHOTS 0\nVALUE FBX_COMPRESSED_SNAPSHOTS - -\n"
+                    "SET FBX_POSTGRES_IMAGE 0\nSET FBX_DATABASE_BACKUP_BUCKET 0\nSET FBX_DATABASE_BACKUP_REGION 0\nSET FBX_DATABASE_BACKUP_ENDPOINT 0\nSET FBX_DATA_DIR 0\n"
                     + "".join(f"FILE_SHA {name} {sha}\n" for name, sha in files.items())
                     + f"DROPINS none\nLEASE {lease}|holder-{lease}|2026-12-08\nDONE\n",
         "pgstate": f"T x\nJ_HEAD {head}\nSNAPSHOT_SEQ {head - 14000}\nLEASE {lease}|holder-{lease}\nSTAT journal seq_scan 212\nPG_START x\nREFINERY {versions}\nEXCH x\nDONE\n",
@@ -2498,6 +2500,33 @@ def host_snapshots_print_every_snapshot_line(rig):
     check("H.9", "snapshots_prints_every_snapshot_line_of_the_running_exchange_so_no_failure_falls_out_of_the_evidence", problems)
 
 
+def host_settings_name_the_backup_files_and_the_unit(rig):
+    problems = []
+    h = HostRig(rig.tmp / "settings-names")
+    rc, out, err = h.run("settings")
+    lines = out.splitlines()
+    missing = [f"SET {name} " for name in NEW_SETTINGS if not any(l.startswith(f"SET {name} ") for l in lines)]
+    missing += [f"FILE_SHA {name} -" for name in ("compose.backup.yaml", "compose.pilot-backup.yaml") if f"FILE_SHA {name} -" not in lines]
+    if rc != 0 or lines[-1:] != ["DONE"] or missing:
+        problems.append(f"settings.sh on a host that has not met the backup release should still finish and say which settings and files it looks for: {rc} missing {missing} {(out + err)[-300:]}")
+    unit = h.tmp / "etc" / "systemd" / "system" / "fbx-pilot.service"
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Unit]\nDescription=the stack\n")
+    for name in ("compose.backup.yaml", "compose.pilot-backup.yaml"):
+        (h.tmp / "opt" / "fbx" / "deploy" / name).write_text(name + "\n")
+    rc, out, err = h.run("settings")
+    lines = out.splitlines()
+    for name, path in (("compose.backup.yaml", h.tmp / "opt" / "fbx" / "deploy" / "compose.backup.yaml"),
+                       ("compose.pilot-backup.yaml", h.tmp / "opt" / "fbx" / "deploy" / "compose.pilot-backup.yaml"),
+                       ("fbx-pilot.service", unit)):
+        want = f"FILE_SHA {name} {hashlib.sha256(path.read_bytes()).hexdigest()[:16]}"
+        if want not in lines:
+            problems.append(f"settings.sh should hash {name} once the host holds it: {want} is not in {[l for l in lines if 'FILE_SHA' in l]}")
+    if rc != 0 or lines[-1:] != ["DONE"]:
+        problems.append(f"settings.sh with the backup files on the host exited {rc}: {(out + err)[-300:]}")
+    check("H.10", "settings_names_the_backup_overlays_the_unit_and_the_new_settings_and_says_so_before_they_arrive", problems)
+
+
 def host_backup_takes_its_start_from_the_last_backup(rig):
     problems = []
     import time
@@ -3419,6 +3448,58 @@ def roll_compressed_snapshots_need_readers_in_the_running_release(rig):
     check("R.35", "compressed_snapshots_need_the_readers_in_the_running_release_checked_at_u1_and_again_at_w8", problems)
 
 
+NEW_SETTINGS = ["FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION", "FBX_DATABASE_BACKUP_ENDPOINT", "FBX_DATA_DIR"]
+
+
+def roll_knows_five_images_and_the_backup_settings(rig):
+    problems = []
+    r = RollRig(rig.tmp / "names")
+    env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
+
+    def probe():
+        (r.fake / "log").write_text("")
+        x = subprocess.run(["bash", str(r.repo / "pilot-rollout.sh"), "r", "probe"], env=env, capture_output=True, text=True, timeout=300, cwd=r.root)
+        return x.returncode, x.stdout, x.stderr
+
+    rc, out, err = probe()
+    if rc != 0 or "PROBE facts PASS" not in out or "PROBE settings PASS" not in out:
+        problems.append(f"probe on a host that names five images and the backup settings should pass: {rc} {(out + err)[-400:]}")
+    for file, change, says in (
+            ("facts", lambda t: "\n".join(ln for ln in t.splitlines() if not ln.startswith("FACT image FBX_POSTGRES_IMAGE=")) + "\n", "FBX_POSTGRES_IMAGE"),
+            ("settings", lambda t: t.replace("SET FBX_DATABASE_BACKUP_BUCKET 0\n", ""), "FBX_DATABASE_BACKUP_BUCKET"),
+            ("settings", lambda t: t.replace("FILE_SHA compose.backup.yaml", "FILE_SHA other.yaml"), "compose.backup.yaml")):
+        kept = (r.fake / "host" / "before" / f"{file}.txt").read_text()
+        r.host("before", file, change)
+        rc, out, err = probe()
+        if rc == 0 or f"PROBE {file} FAIL" not in out + err or says not in out + err:
+            problems.append(f"a {file}-record without {says} should fail the probe naming it: {rc} {(out + err)[-300:]}")
+        (r.fake / "host" / "before" / f"{file}.txt").write_text(kept)
+    host_before = "HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION"
+    host_after = f"{host_before},{','.join(NEW_SETTINGS[:4])}"
+    exch_before = "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN"
+    exch_after = "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_DATA_DIR,FBX_LISTEN"
+    sets = tuple(("after", "settings", f"SET {name} 0", f"SET {name} 1") for name in NEW_SETTINGS)
+    r = limit_rig(rig.tmp, "names-kept", expected_new_settings=["FBX_OPEN_REGISTRATION", *NEW_SETTINGS])
+    plays, rc, out = u7_of(r, (("after", "settings", host_before, host_after), ("after", "settings", exch_before, exch_after), *sets))
+    if rc != 0:
+        problems.append(f"U7 should pass when the host names the new settings the input expects, the exchange's own FBX_DATA_DIR among them: {rc} {out[-400:]}")
+    r = RollRig(rig.tmp / "backup-file-changed")
+    plays, rc, out = u7_of(r, (("after", "settings", f"FILE_SHA compose.backup.yaml {FILES['compose.backup.yaml']}",
+                                "FILE_SHA compose.backup.yaml a0a0a0a0a0a0a0a0"),))
+    if rc != 31 or "compose.backup.yaml" not in out:
+        problems.append(f"a backup overlay the host changed and the input does not expect should stop U7 with 31 naming it: {rc} {out[-300:]}")
+    r = RollRig(rig.tmp / "unit-changed")
+    plays, rc, out = u7_of(r, (("after", "settings", f"FILE_SHA fbx-pilot.service {FILES['fbx-pilot.service']}",
+                                "FILE_SHA fbx-pilot.service a1a1a1a1a1a1a1a1"),))
+    if rc != 31 or "fbx-pilot.service" not in out:
+        problems.append(f"a unit the host changed and the input does not expect should stop U7 with 31 naming it: {rc} {out[-300:]}")
+    for path in sorted((AWS / "rollout" / "inputs").glob("*.json")):
+        rc = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "input.py"), str(path)], capture_output=True, text=True, timeout=60).returncode
+        if rc != 0:
+            problems.append(f"an input for a release before this one, {path.name}, no longer validates")
+    check("R.36", "the_rollout_names_five_images_both_backup_overlays_and_the_unit_so_u7_sees_them", problems)
+
+
 def roll_open_sign_up_is_refused_before_anything_changes(rig):
     problems = []
     for value in ("everyone", "OPEN", "", True, 1, None, ["open"]):
@@ -3649,6 +3730,7 @@ def main():
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
                 roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
                 roll_compressed_snapshots_need_readers_in_the_running_release,
+                roll_knows_five_images_and_the_backup_settings, host_settings_name_the_backup_files_and_the_unit,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
     for test in serial:
         run_one(test)
