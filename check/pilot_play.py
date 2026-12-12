@@ -962,7 +962,10 @@ def first_import_reads_only():
         modules = [k for k in task if k not in TASK_WORDS]
         listing = len(modules) == 1 and modules[0] == "ansible.builtin.command" and (task[modules[0]] or {}).get("argv") == VOLUME_LIST \
             and task.get("changed_when") is False
-        if not listing and (len(modules) != 1 or modules[0] not in READ_ONLY):
+        reader = len(modules) == 1 and modules[0] == "ansible.builtin.command" and task.get("changed_when") is False \
+            and ((task[modules[0]] or {}).get("argv") or [None, None])[0] == "python3" \
+            and str(((task[modules[0]] or {}).get("argv") or [None, None])[1]).endswith("/age-recipients.py")
+        if not listing and not reader and (len(modules) != 1 or modules[0] not in READ_ONLY):
             problems.append(f"{first}'s task {task.get('name')!r} uses {modules}, not a read-only module")
     return problems
 
