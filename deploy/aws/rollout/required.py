@@ -2,6 +2,10 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release import CONDITIONAL, requirements
+
+ROOT = Path(__file__).resolve().parents[3]
 RUNNING = json.loads((Path(__file__).resolve().parent / "running.json").read_text())
 VALUE = {"FACT image FBX_EXCHANGE_IMAGE=", "FACT image FBX_MINIO_IMAGE=", "FACT image FBX_CHRONY_IMAGE=", "FACT image FBX_FRONT_IMAGE=",
          "FACT image FBX_POSTGRES_IMAGE=", "UNIT_EXECSTART", "VALUE_HOST FBX_POSTGRES_IMAGE", "VALUE_HOST FBX_DATABASE_BACKUP_BUCKET",
@@ -44,14 +48,23 @@ def value(lines, key):
     return None
 
 
+def placed(lines, key):
+    v = value(lines, key)
+    return v is not None and v not in ("", "0", "-")
+
+
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in REQUIRED:
-        sys.exit(f"usage: required.py <{'|'.join(REQUIRED)}> < output")
+    args = sys.argv[1:]
+    if not args or args[0] not in REQUIRED or (len(args) != 1 and (len(args) != 3 or args[1] != "--release")):
+        sys.exit(f"usage: required.py <{'|'.join(REQUIRED)}> [--release <commit>] < output")
+    marks = requirements(ROOT, args[2]) if len(args) == 3 else None
     lines = sys.stdin.read().splitlines()
     problems = []
     if lines[-1:] != ["DONE"]:
         problems.append("the last line is not DONE")
-    for key in REQUIRED[sys.argv[1]]:
+    for key in REQUIRED[args[0]]:
+        if marks is not None and key in CONDITIONAL and marks.get(key) is False and not placed(lines, key):
+            continue
         v = value(lines, key)
         if v is None:
             problems.append(f"{key} is missing")
@@ -59,7 +72,7 @@ def main():
             problems.append(f"{key} is empty")
         elif key in VALUE and v in ("0", "-"):
             problems.append(f"{key} is {v!r}, not a value")
-    if sys.argv[1] == "backup" and "BACKUP_PRECHECK ok" not in lines:
+    if args[0] == "backup" and "BACKUP_PRECHECK ok" not in lines:
         problems.append("BACKUP_PRECHECK is not ok")
     print("; ".join(problems) if problems else "ok")
     sys.exit(1 if problems else 0)

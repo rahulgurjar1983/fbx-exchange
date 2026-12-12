@@ -1,8 +1,10 @@
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release import release_uses, requirements
 
 CODES = {"restarts": 21, "serve": 22, "chain": 23, "identities": 24, "sessions": 25, "orders": 26, "signup": 27, "listeners": 28,
          "images": 29, "migrations": 30, "settings": 31, "play": 32, "logs": 33, "limits": 34}
@@ -73,16 +75,6 @@ LEGIT = {
     "FBX_LAUNCH_TERMS": ("a path, not empty, 0 or -", _plain),
     "FBX_FEED_URL": ("a URL, not empty, 0 or -", _plain),
 }
-
-
-def release_uses(root, rev, needle, paths):
-    r = subprocess.run(["git", "-C", str(root), "grep", "-qF", needle, rev, "--", *paths],
-                       capture_output=True, text=True)
-    if r.returncode == 0:
-        return True
-    if r.returncode == 1:
-        return False
-    return None
 
 
 def placed_value(text, name, where):
@@ -272,9 +264,8 @@ def judge(directory, spec, budget):
         if len(got) != 2 or got[0] != refs.get(repo) or got[1] != "yes":
             j.fail("images", f"{container} runs {got or 'nothing'}, want {refs.get(repo)} with its image id")
     root = Path(budget).resolve().parents[3]
-    fifth_paths = ("deploy/aws/compose.pilot-backup.yaml", "deploy/compose.backup.yaml")
-    target_fifth = release_uses(root, "HEAD", "FBX_POSTGRES_IMAGE", fifth_paths)
-    from_fifth = release_uses(root, spec["from"], "FBX_POSTGRES_IMAGE", fifth_paths)
+    target_fifth = requirements(root, "HEAD")["FACT image FBX_POSTGRES_IMAGE="]
+    from_fifth = requirements(root, spec["from"])["FACT image FBX_POSTGRES_IMAGE="]
     before_names = set()
     for key in ("HOST_ENV_NAMES", "PHASE_ENV_NAMES", "EXCH_ENV_NAMES"):
         before_names |= names(set_b, key) or set()
