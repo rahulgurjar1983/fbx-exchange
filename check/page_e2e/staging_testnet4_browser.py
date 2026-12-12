@@ -193,6 +193,8 @@ def main():
             record(STEPS[2], deposit_journey(page, creds, address))
         except Exception as e:
             shot(page, "deposit-stopped")
+            if outcome["deposit"]:
+                note(w.abort_note(outcome["deposit"]))
             record(STEPS[2], [str(e)[:600]])
             sys.exit(1)
         late = w.short_of_time(DEADLINE, int(time.time()), CHAIN_WAIT_S)

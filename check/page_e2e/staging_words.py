@@ -53,6 +53,11 @@ def short_of_time(deadline, now, wait):
             f"an hour to spare: stopped before it"]
 
 
+def abort_note(deposit):
+    return (f"the deposit {deposit['txid']} of {deposit['sats']} sats sits at the deposit address {deposit['address']} until the wipe: "
+            f"that wallet holds them, so wipe.sh refuses unless it is given --sweep <address the coins go to>")
+
+
 def fee_sats(gettransaction):
     fee = json.loads(gettransaction, parse_float=Decimal)["fee"]
     return int(-Decimal(fee) * 100_000_000)

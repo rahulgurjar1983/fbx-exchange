@@ -53,5 +53,26 @@ still in it stay there until the wipe.
 
 ## When you are done
 
-Close the tunnel window and ask for a wipe ("wipe staging"). The wipe sends every coin left in the
-copy back to our test wallet and deletes the accounts. A new session starts fresh.
+Close the tunnel window and ask for a wipe ("wipe staging"). Before the wipe deletes the accounts,
+it sweeps the coins the copy still holds to our test wallet; it refuses to delete anything while a
+wallet holds coins. A new session starts fresh.
+
+## For the operator
+
+`wipe.sh` reports each wallet's balance and refuses while any of them holds coins. Sweep them to our
+test wallet, then the wipe deletes the accounts, the journal and the mail and keeps only the chain.
+The address comes from the funder wallet `fbx-staging-funder`, which lives on the chain volume and
+outlives a wipe; read one from the stack's node:
+
+```
+docker exec fbx-staging-bitcoind-1 bitcoin-cli -chain=testnet4 -datadir=/data -rpcconnect=127.0.0.1 \
+  -rpccookiefile=/run/bitcoin/rpc.cookie -rpcwallet=fbx-staging-funder getnewaddress sweep bech32
+```
+
+Then run the wipe with that address:
+
+```
+deploy/staging/wipe.sh testnet4 --sweep <that address>
+```
+
+`--abandon` leaves the coins on the chain volume instead of sweeping them.
