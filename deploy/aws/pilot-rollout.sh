@@ -334,7 +334,7 @@ w8r() {
   began W8 || refuse "W8 has not begun; there is nothing to recover"
   ! done_ok W8 || refuse "W8 passed; there is nothing to recover"
   restart_reached || refuse "W8's play did not reach the stack's restart; run W8 again"
-  python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" || refuse "W8R closes only a W8 whose play changed the input's tasks and failed at the stack's restart; the owner decides"
+  python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" || refuse "W8R closes only a W8 whose play changed the input's tasks and failed at the stack's restart or at a task after it; the owner decides"
   ! done_ok W8R || refuse "W8R already recorded the recovery; run the same all command to go on"
   [ -f "$file" ] && [ -s "$file" ] || refuse "$file is missing or empty; it says what was done to bring the stack back, with times"
   [ -s "$rolldir/w1-images.env" ] || refuse "W1 wrote no image list"
@@ -356,7 +356,7 @@ w8r() {
   chmod 600 "$rolldir/w8-recovery.txt"
   echo "OUTAGE /v1/live budget breached: down from ${down:-unseen}, not back by the end of W8; back by $back (W8R)" | tee -a "$rolldir/w8-outage.txt"
   note W8R recovered ",\"budget\":\"breached\",\"down_from\":\"${down:-unseen}\",\"back_by\":\"$back\",\"recovery_sha256\":\"$(sha256sum < "$file" | cut -c1-64)\""
-  pass "W8's failed restart is recorded as recovered by hand (w8-recovery.txt), the outage budget as breached; the host runs W1's images and serves past RECORDS_OUTAGE ($outage_ms ms)"
+  pass "W8's failure at or after the stack's restart is recorded as recovered by hand (w8-recovery.txt), the outage budget as breached; the host runs W1's images and serves past RECORDS_OUTAGE ($outage_ms ms)"
 }
 
 superseded() {
