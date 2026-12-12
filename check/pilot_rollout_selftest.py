@@ -26,8 +26,9 @@ case "$*" in
   "sts get-caller-identity --query Account --output text") if [ "${AWS_PROFILE:-}" = default ]; then echo 361248982964; else cat "$FAKE/account"; fi ;;
   "ecr "*) repo="$(arg repository-name "$*")"
     held=no; if [ -e "$FAKE/images" ] && [ ! -e "$FAKE/gone-$repo" ]; then held=yes; fi
+    tag="$(sed -nE 's/.*imageTag=([^ ]+).*/\1/p' <<<"$*")"
     case "$*" in
-      "ecr describe-images "*"--query"*) if [ "$held" = yes ]; then echo "sha256:$(printf '%s' "$repo$(arg image-ids "$*")" | sha256sum | cut -c1-64)"; else echo None; fi ;;
+      "ecr describe-images "*"--query"*) if [ "$held" = yes ] && [ ! -e "$FAKE/no-digest-$repo-$tag" ]; then echo "sha256:$(printf '%s' "$repo$(arg image-ids "$*")" | sha256sum | cut -c1-64)"; else echo None; fi ;;
       "ecr describe-images "*) if [ "$held" = yes ]; then echo '{}'; else denied ImageNotFoundException DescribeImages "no image"; fi ;;
       "ecr batch-delete-image "*) touch "$FAKE/gone-$repo" ;;
     esac ;;
@@ -3090,6 +3091,31 @@ P13_FILES = ["compose.cert.yaml", "compose.pilot-identity.yaml"]
 P13_ACCOUNT_OPEN_MAX = 20
 P13_LIVE_NAMES = "FBX_A,FBX_B,FBX_ACCOUNT_OPEN_MAX,FBX_BOOK_OPEN_MAX,FBX_TERMS_COMPOSE"
 P13_NAME = "p13s_input_starts_at_the_release_names_the_traced_tasks_and_files_and_passes_u7_on_a_host_changed_as_traced_while_p12s_and_one_without_chrony_stop"
+P14_INPUT = AWS / "rollout" / "inputs" / "p14-20261213.json"
+P14_FROM = "6795c4921d2b365fda53ed36d54bd0cf5b59b7b5"
+P14_CHANGED = ["The stack's unit", "The script that makes the secrets", "The stack's settings", "The script that wipes the host's state",
+               "The smoke and reset scripts", "The recovery directory", "The recovery scripts (docs/pilot-runbook.md, Recovery)",
+               "The owner's age recipients for the sealed secrets copy", "The database backup cipher pass, made on the host once",
+               "The backup and sealing units", "The stack's files", "The backup and sealing timers run with the stack", "Restart the stack"]
+P14_HANDLERS = ("Restart the stack",)
+P14_SOURCES = {"The stack's unit": ["fbx-pilot.service"],
+               "The script that makes the secrets": ["make-secrets.sh"],
+               "The stack's settings": ["FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET"],
+               "The script that wipes the host's state": ["pilot-wipe.sh"],
+               "The smoke and reset scripts": ["database-backup.sh", "database-backup-metrics.sh"],
+               "The recovery directory": ["/opt/fbx/deploy/recovery"],
+               "The recovery scripts (docs/pilot-runbook.md, Recovery)": ["seal-secrets.sh", "restore-database.sh"],
+               "The owner's age recipients for the sealed secrets copy": ["recipients_file", "/opt/fbx/recovery-recipients"],
+               "The database backup cipher pass, made on the host once": ["PGBACKREST_REPO1_CIPHER_PASS", "pgbackrest.env"],
+               "The backup and sealing units": ["fbx-database-backup@.service", "fbx-seal-secrets.timer"],
+               "The stack's files": ["compose.backup.yaml", "compose.pilot-backup.yaml"]}
+P14_FILES = ["compose.yaml", "compose.pilot.yaml", "compose.backup.yaml", "compose.pilot-backup.yaml", "fbx-pilot.service"]
+P14_SETTINGS = ["FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION", "FBX_DATABASE_BACKUP_ENDPOINT", "FBX_DATA_DIR"]
+P14_MIGRATIONS = {"journal": [22, 23], "identity": []}
+P14_ACCOUNT_OPEN_MAX = 20
+P14_BACKUP_SHA = "b7b7b7b7b7b7b7b7"
+P14_PILOT_BACKUP_SHA = "c8c8c8c8c8c8c8c8"
+P14_NAME = "p14s_input_starts_at_the_release_names_the_traced_tasks_files_and_settings_and_passes_u7_on_a_host_changed_as_traced_while_p13s_and_one_without_the_new_settings_stop"
 
 
 def play_names():
@@ -3200,6 +3226,118 @@ def roll_p13_input(rig):
         if not want_pass and (rc == 0 or names_it not in out + err + said):
             problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
     check("L.12", P13_NAME, problems)
+
+def p14_tie(spec, release):
+    if spec.get("from") != P14_FROM:
+        return [f"p14's input starts from {spec.get('from')}, not the release on the host, {P14_FROM}"]
+    if release != P14_FROM:
+        return [f"deploy/aws/pilot-release names {release}, not p14's from {P14_FROM}: the input is committed in the release that is rolled, and that release still leaves the host on {P14_FROM}"]
+    return []
+
+
+def p14_host(phase, text, name):
+    if name == "facts":
+        if phase == "before":
+            text = re.sub(r"(?m)^FACT image FBX_POSTGRES_IMAGE=.*\n", "", text)
+            text = swap(text, "FACT identity_migrations 1,9", "FACT identity_migrations 1,9,10")
+        return text
+    if name != "settings":
+        if phase == "after" and name == "pgstate":
+            return swap(text, "REFINERY 18,19,20,21", "REFINERY 18,19,20,22,23")
+        return text
+    text = swap(text, "VALUE FBX_ACCOUNT_OPEN_MAX - -", f"VALUE FBX_ACCOUNT_OPEN_MAX {P14_ACCOUNT_OPEN_MAX} {P14_ACCOUNT_OPEN_MAX}")
+    if phase == "before":
+        text = swap(text, "SET FBX_OPEN_REGISTRATION 0", "SET FBX_OPEN_REGISTRATION 2")
+        for f in ("compose.backup.yaml", "compose.pilot-backup.yaml"):
+            text = swap(text, f"FILE_SHA {f} {FILES[f]}", f"FILE_SHA {f} -")
+        return text
+    text = swap(text, "HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", f"HOST_ENV_NAMES FBX_A,FBX_B,{','.join(P14_SETTINGS[:4])}")
+    text = swap(text, "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_DATA_DIR,FBX_LISTEN")
+    for setting in P14_SETTINGS:
+        text = swap(text, f"SET {setting} 0", f"SET {setting} 1")
+    text = swap(text, f"FILE_SHA compose.yaml {FILES['compose.yaml']}", "FILE_SHA compose.yaml 2222222222222222")
+    text = swap(text, f"FILE_SHA compose.pilot.yaml {FILES['compose.pilot.yaml']}", "FILE_SHA compose.pilot.yaml 6666666666666666")
+    text = swap(text, "FILE_SHA compose.pilot-identity.yaml 7e57ab1e55667788", f"FILE_SHA compose.pilot-identity.yaml {FILES['compose.pilot-identity.yaml']}")
+    text = swap(text, f"FILE_SHA compose.backup.yaml {FILES['compose.backup.yaml']}", f"FILE_SHA compose.backup.yaml {P14_BACKUP_SHA}")
+    text = swap(text, f"FILE_SHA compose.pilot-backup.yaml {FILES['compose.pilot-backup.yaml']}", f"FILE_SHA compose.pilot-backup.yaml {P14_PILOT_BACKUP_SHA}")
+    return swap(text, f"FILE_SHA fbx-pilot.service {FILES['fbx-pilot.service']}", "FILE_SHA fbx-pilot.service e9e9e9e9e9e9e9e9")
+
+
+def roll_p14_input(rig):
+    problems = []
+    if not P14_INPUT.is_file():
+        check("L.13", P14_NAME, [f"{P14_INPUT.relative_to(ROOT)} does not exist: rollout p14 from the live release has no reviewed input"])
+        return
+    spec = json.loads(P14_INPUT.read_text())
+    release = (AWS / "pilot-release").read_text().strip()
+    problems += p14_tie(spec, release)
+    tasks, handlers = play_names()
+    names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
+    for name in spec.get("expected_changed_tasks", []):
+        if name not in names:
+            problems.append(f"the input expects the task {name!r}, which pilot.yml does not have")
+    if sorted(spec.get("expected_changed_tasks", [])) != sorted(P14_CHANGED):
+        problems.append(f"the input expects the changed tasks {spec.get('expected_changed_tasks')}, not the traced {P14_CHANGED}")
+    by_name = {t.get("name"): t for t in tasks}
+    for name, sources in P14_SOURCES.items():
+        task = json.dumps(by_name.get(name) or {})
+        for source in sources:
+            if source not in task:
+                problems.append(f"pilot.yml's {name!r} no longer holds {source}, so the input's reason to expect it is gone")
+    if spec.get("expected_new_settings") != P14_SETTINGS:
+        problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not {P14_SETTINGS}")
+    for setting in P14_SETTINGS:
+        if setting != "FBX_DATA_DIR" and f"{setting}=" not in (AWS / "ansible" / "pilot-phase.yml").read_text():
+            problems.append(f"pilot-phase.yml no longer writes {setting}, so the input's reason to expect it is gone")
+    if "FBX_DATA_DIR" not in (ROOT / "deploy" / "compose.yaml").read_text():
+        problems.append("deploy/compose.yaml no longer sets FBX_DATA_DIR, so the input's reason to expect it is gone")
+    if sorted(spec.get("expected_changed_files", [])) != sorted(P14_FILES):
+        problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not {P14_FILES}")
+    if spec.get("expected_migrations") != P14_MIGRATIONS:
+        problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not {P14_MIGRATIONS}")
+    for version in P14_MIGRATIONS["journal"]:
+        found = sorted((ROOT / "crates" / "fbx-io" / "migrations").glob(f"V{version}__*.sql"))
+        if len(found) != 1:
+            problems.append(f"crates/fbx-io/migrations holds {len(found)} files for V{version}, so the input's journal migration is gone")
+    if spec.get("account_open_max") != P14_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
+        problems.append(f"the input should keep account_open_max {P14_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
+    if "compressed_snapshots" in spec:
+        problems.append(f"the input should leave compressed_snapshots out for this rollout: {spec}")
+    play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n in P14_HANDLERS else 'TASK'} [{n}] ***\nchanged: [pilot]\n" for n in P14_CHANGED)
+    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=70 changed={len(P14_CHANGED)} unreachable=0 failed=0 skipped=14 rescued=0 ignored=0\n"
+    p13 = json.loads((AWS / "rollout" / "inputs" / "p13-20261211.json").read_text())
+    for label, given, want_pass, names_it in (("p14's input", spec, True, ""), ("p13's input", p13, False, "FBX_POSTGRES_IMAGE"),
+                                              ("an input without the new settings", {**spec, "expected_new_settings": []}, False, "FBX_POSTGRES_IMAGE")):
+        r = RollRig(rig.tmp / label.split()[0].replace("'", ""))
+        (r.repo / "pilot-release").write_text(P14_FROM + "\n")
+        r.git("add", "-A")
+        r.git("commit", "-qm", "the p14 release")
+        r.git("push", "-q", "origin", "main")
+        r.commit = r.git("rev-parse", "HEAD").strip()
+        (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+        r.input.write_text(json.dumps({**given, "from": P14_FROM}))
+        (r.fake / "play-output").write_text(play)
+        (r.fake / f"no-digest-fbx-postgres-{P14_FROM}").touch()
+        for phase in ("before", "after"):
+            for name, content in canned(phase, r.commit).items():
+                for repo in REPO_VARS:
+                    content = content.replace(digest(repo, FROM_SHA), digest(repo, P14_FROM))
+                (r.fake / "host" / phase / f"{name}.txt").write_text(p14_host(phase, content, name))
+        bad = run_to_w8(r)
+        if bad:
+            problems.append(f"{label}: {bad}")
+            continue
+        r.go(step="W8")
+        plays = [l.split() for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]
+        rc, out, err = r.go(step="U7")
+        compared = r.config / "pilot-rollout-r" / "compare.txt"
+        said = text(compared) if compared.exists() else ""
+        if want_pass and (rc != 0 or not plays or f"account_open_max={P14_ACCOUNT_OPEN_MAX}" not in plays[0] or any("book_open_max" in a for a in plays[0])):
+            problems.append(f"{label}: W8 should pass account_open_max={P14_ACCOUNT_OPEN_MAX} and no book_open_max, and U7 should pass on a host changed as traced: {rc} {plays} {(out + err + said)[-400:]}")
+        if not want_pass and (rc == 0 or names_it not in out + err + said):
+            problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
+    check("L.13", P14_NAME, problems)
+
 
 def open_rig(tmp, name, sign_up="open"):
     r = RollRig(tmp / name)
@@ -3726,7 +3864,7 @@ def main():
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
-                roll_superseded_closes_a_recovered_w8, roll_p13_input,
+                roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
                 roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
                 roll_compressed_snapshots_need_readers_in_the_running_release,
