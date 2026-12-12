@@ -77,6 +77,34 @@
     fail_msg: "the SMTP file {{ smtp_file }} is missing or readable by group or others; make it with deploy/aws/ses-smtp-key.sh, mode 0600"
     quiet: true
 
+- name: The age recipients on the build machine
+  ansible.builtin.stat:
+    path: "{{ recipients_file }}"
+  delegate_to: localhost
+  become: false
+  register: recipients_source
+
+- name: The age recipients file is there
+  ansible.builtin.assert:
+    that: recipients_source.stat.exists and recipients_source.stat.isreg
+    fail_msg: "the age recipients file {{ recipients_file }} is missing; the sealed secrets copy is encrypted to the age public keys it holds, one age1 line each (deploy/recovery/seal-secrets.sh)"
+    quiet: true
+
+- name: The age recipients
+  ansible.builtin.slurp:
+    src: "{{ recipients_file }}"
+  delegate_to: localhost
+  become: false
+  register: recipients_text
+  when: recipients_source.stat.exists and recipients_source.stat.isreg
+
+- name: The age recipients file holds at least one age1 line
+  ansible.builtin.assert:
+    that: (recipients_text.content | b64decode).splitlines() | select('match', '^age1') | list | length > 0
+    fail_msg: "the age recipients file {{ recipients_file }} holds no age1 line; the sealed secrets copy would be encrypted to nobody, so add the owner's age public key, one age1 line each"
+    quiet: true
+  when: recipients_text.content is defined
+
 - name: The custody listeners' settings are well formed
   ansible.builtin.assert:
     that:
