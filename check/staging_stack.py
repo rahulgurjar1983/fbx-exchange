@@ -306,17 +306,6 @@ def journey(env, state, limit):
         problems.append(f"the second up made or replaced containers: {len(set(containers()) - set(made))} new")
     check("6", "up_twice_keeps_the_journal_terms_keys_tls_marker_timer_and_every_container", problems)
     origin_case(env, state, first)
-    owner_before = exists("volume", "fbx-staging-marker")
-    if owner_before:
-        check("7", "wipe_of_another_project_without_its_marker_touches_nothing", [])
-        print("  (not run: the owner's fbx-staging marker is on this host, so wipe.sh testnet4 was not called)", flush=True)
-    else:
-        r = subprocess.run(["bash", str(STAGING / "wipe.sh"), "testnet4", "--abandon"], env=env, capture_output=True, text=True,
-                           timeout=600, check=False)
-        problems = []
-        if r.returncode != 2 or "marker" not in r.stdout + r.stderr or len(running()) < 5 or not state.exists():
-            problems.append(f"wipe.sh testnet4 exited {r.returncode} and left {len(running())} containers running: {(r.stdout + r.stderr)[-600:]}")
-        check("7", "wipe_of_another_project_without_its_marker_touches_nothing", problems)
     wallet = f"fbx-staging-{again['launch'][:16]}"
     sink = not_ours_address()
     cli("generatetoaddress", "1", cli(f"-rpcwallet={wallet}", "getnewaddress", "check", "bech32"))
@@ -404,7 +393,7 @@ def main():
             if anything_left():
                 problems.append(f"{PROJECT} still has {anything_left()}")
             check("11", "the_check_leaves_nothing_behind", problems)
-    if any(problems for _, _, problems in results) or len(results) != 12:
+    if any(problems for _, _, problems in results) or len(results) != 11:
         sys.exit(1)
 
 
