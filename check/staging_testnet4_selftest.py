@@ -40,6 +40,9 @@ def main():
     late = w.short_of_time(deadline=100_000, now=84_000, wait=14_400)
     if not late or "stops at" not in late[0]:
         problems.append(f"a step that cannot finish an hour before the stop was allowed: {late}")
+    note = w.abort_note({"address": TB1, "txid": TXID, "sats": 20000})
+    if TB1 not in note or "--sweep" not in note or "sits" not in note:
+        problems.append(f"the note on an aborted journey does not say where the coins are and that the wipe needs --sweep: {note}")
     if w.fee_sats('{"amount": -0.00010000, "fee": -0.00000552, "confirmations": 6}') != 552:
         problems.append("a gettransaction fee of -0.00000552 BTC was not read as 552 sats")
     if w.sats("0.00020000") != 20000 or w.sats("0.0001") != 10000:
