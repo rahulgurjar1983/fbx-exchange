@@ -26,7 +26,11 @@ staging_args() {
   [ "$chain" != regtest ] || files+=(-f "$here/compose.staging-regtest.yaml")
   export FBX_STAGING_STATE="$state" FBX_SECRETS="$state/secrets" FBX_ENVIRONMENT=local
   export FBX_STAGING_CHAIN_VOLUME="$project-$chain-chain" FBX_TAG="$project"
-  export FBX_PORT=8080 FBX_MAIL_PORT=8025
+  if [ "${FBX_STAGING_FREE_PORTS:-}" = 1 ]; then
+    export FBX_PORT= FBX_MAIL_PORT=
+  else
+    export FBX_PORT=8080 FBX_MAIL_PORT=8025
+  fi
   FBX_UID="$(id -u)"
   FBX_GID="$(id -g)"
   export FBX_UID FBX_GID

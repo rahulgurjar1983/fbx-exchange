@@ -349,7 +349,8 @@ def main():
         tmp = Path(tmp)
         state = tmp / PROJECT
         env = {k: v for k, v in os.environ.items() if k != "COMPOSE_PROJECT_NAME"}
-        env.update({"FBX_STAGING_ROOT": str(tmp), "FBX_TAG": PROJECT, "FBX_PORT": "", "FBX_MAIL_PORT": "",
+        env.update({"FBX_STAGING_ROOT": str(tmp), "FBX_TAG": PROJECT, "FBX_STAGING_FREE_PORTS": "1",
+                    "FBX_PORT": "", "FBX_MAIL_PORT": "",
                     "FBX_STAGING_CUSTODY_PORT": "", "FBX_STAGING_OPERATOR_PORT": "", "FBX_CUSTODY_SRC": src})
         try:
             journey(env, state, limit)
