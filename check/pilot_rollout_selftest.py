@@ -19,8 +19,11 @@ FAKE_AWS = r"""#!/usr/bin/env bash
 printf 'aws profile=%s %s\n' "${AWS_PROFILE:-}" "$*" >> "$FAKE/log"
 denied() { echo "An error occurred ($1) when calling the $2 operation: $3" >&2; exit 254; }
 op="$(cut -d' ' -f2 <<<"$*")"
-if [ -e "$FAKE/fail-$op" ]; then denied AccessDenied "$op" "Access Denied"; fi
 arg() { sed -nE "s/.*--$1 ([^ ]+).*/\1/p" <<<"$*"; }
+repo_arg="$(arg repository-name "$*")"
+if [ -e "$FAKE/fail-$op" ]; then denied AccessDenied "$op" "Access Denied"; fi
+if [ -n "$repo_arg" ] && [ -e "$FAKE/fail-$op-$repo_arg" ]; then denied AccessDenied "$op" "Access Denied"; fi
+if [ -n "$repo_arg" ] && [ -e "$FAKE/err-$op-$repo_arg" ]; then cat "$FAKE/err-$op-$repo_arg" >&2; exit 254; fi
 case "$*" in
   "ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=running --query Reservations[].Instances[].InstanceId --output text") echo i-0123456789abcdef0 ;;
   "sts get-caller-identity --query Account --output text") if [ "${AWS_PROFILE:-}" = default ]; then echo 361248982964; else cat "$FAKE/account"; fi ;;
@@ -28,7 +31,7 @@ case "$*" in
     held=no; if [ -e "$FAKE/images" ] && [ ! -e "$FAKE/gone-$repo" ]; then held=yes; fi
     tag="$(sed -nE 's/.*imageTag=([^ ]+).*/\1/p' <<<"$*")"
     case "$*" in
-      "ecr describe-images "*"--query"*) if [ "$held" = yes ] && [ ! -e "$FAKE/no-digest-$repo-$tag" ]; then echo "sha256:$(printf '%s' "$repo$(arg image-ids "$*")" | sha256sum | cut -c1-64)"; else echo None; fi ;;
+      "ecr describe-images "*"--query"*) if [ "$held" = yes ] && [ -e "$FAKE/no-tag-$repo-$tag" ]; then denied ImageNotFoundException DescribeImages "The image with imageId does not exist"; elif [ "$held" = yes ] && [ ! -e "$FAKE/no-digest-$repo-$tag" ]; then echo "sha256:$(printf '%s' "$repo$(arg image-ids "$*")" | sha256sum | cut -c1-64)"; else echo None; fi ;;
       "ecr describe-images "*) if [ "$held" = yes ]; then echo '{}'; else denied ImageNotFoundException DescribeImages "no image"; fi ;;
       "ecr batch-delete-image "*) touch "$FAKE/gone-$repo" ;;
     esac ;;
@@ -1208,7 +1211,7 @@ def roll_preconditions(rig):
 
     def new_repo_kept(r):
         new_repo(r)
-        (r.fake / "gone-fbx-postgres").touch()
+        (r.fake / f"no-tag-fbx-postgres-{FROM_SHA}").touch()
 
     def postgres_differs(r):
         r.host("before", "facts", lambda t: t.replace(digest("fbx-postgres", FROM_SHA), digest("fbx-postgres", "2" * 40)))
@@ -1244,6 +1247,35 @@ def roll_preconditions(rig):
     if rc == 0 or "main has moved" not in out + err or r.began("r", "U2"):
         problems.append(f"origin/main past the commit did not stop U1: {rc} {(out + err)[-250:]}")
     check("R.3", "preconditions_stop_the_rollout_before_it_reads_or_changes_anything", problems)
+
+
+def roll_registry_failures_stop_u1(rig):
+    problems = []
+
+    def case(name, repo, marker, want_refuse, says):
+        r = RollRig(rig.tmp / name)
+        var = REPO_VARS[repo]
+        r.host("before", "facts", lambda t: "\n".join(ln for ln in t.splitlines() if not ln.startswith(f"FACT image {var}=")) + "\n")
+        marker(r)
+        rc, out, err = r.go(step="U1")
+        said = out + err
+        if want_refuse:
+            if rc == 0 or repo not in said or says not in said or r.began("r", "U2") or "push-images.sh" in r.log():
+                problems.append(f"{name}: a registry answer that is not image-not-found should stop U1 naming {repo} and {says!r}: {rc} {said[-400:]}")
+        elif rc != 0 or not r.began("r", "U1") or r.began("r", "U2"):
+            problems.append(f"{name}: a confirmed image-not-found answer is the only absence, and the host's missing {var} should pass U1: {rc} {said[-400:]}")
+        return r
+
+    case("denied", "fbx-minio", lambda r: (r.fake / "fail-describe-images-fbx-minio").touch(), True, "AccessDenied")
+    case("timeout", "fbx-minio", lambda r: (r.fake / "err-describe-images-fbx-minio").write_text("Read timeout on endpoint URL: 10.0.0.1\n"), True, "Read timeout")
+    case("malformed", "fbx-minio", lambda r: (r.fake / f"no-digest-fbx-minio-{FROM_SHA}").touch(), True, "not a digest")
+    case("not-found", "fbx-minio", lambda r: (r.fake / f"no-tag-fbx-minio-{FROM_SHA}").touch(), False, "")
+    r = RollRig(rig.tmp / "unknown-image")
+    r.host("before", "facts", lambda t: t.replace("DONE\n", f"FACT image FBX_EXTRA_IMAGE={REGISTRY}/fbx-extra@sha256:{'a' * 64}\nDONE\n"))
+    rc, out, err = r.go(step="U1")
+    if rc == 0 or "FBX_EXTRA_IMAGE" not in out + err or r.began("r", "U2"):
+        problems.append(f"an image variable the comparison does not know should stop U1 naming it: {rc} {(out + err)[-400:]}")
+    check("R.37", "a_registry_error_never_reads_as_a_new_repository_and_an_unknown_image_variable_stops_u1", problems)
 
 
 def roll_box_checks_before_w1_and_w8(rig):
@@ -2483,6 +2515,11 @@ def host_facts_read_the_host(rig):
     rc, out, err = h.run("pgstate")
     if rc == 0 or "DONE" in out:
         problems.append(f"pgstate.sh against a database that cannot answer its queries printed DONE or exited 0: {rc}")
+    env = h.tmp / "opt" / "fbx" / "host.env"
+    env.write_text(env.read_text() + f"FBX_EXTRA_IMAGE={REGISTRY}/fbx-extra@sha256:{'a' * 64}\n")
+    rc, out, err = h.run("facts", "r")
+    if rc != 0 or f"FACT image FBX_EXTRA_IMAGE={REGISTRY}/fbx-extra@sha256:{'a' * 64}" not in out.splitlines():
+        problems.append(f"facts.sh should name every FBX_*_IMAGE the host's env holds, so an unknown sixth image is visible: {out[-300:]}")
     check("H.2", "facts_reads_listen_addresses_running_images_and_logs", problems)
 
 
@@ -3317,7 +3354,7 @@ def roll_p14_input(rig):
         (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
         r.input.write_text(json.dumps({**given, "from": P14_FROM}))
         (r.fake / "play-output").write_text(play)
-        (r.fake / f"no-digest-fbx-postgres-{P14_FROM}").touch()
+        (r.fake / f"no-tag-fbx-postgres-{P14_FROM}").touch()
         for phase in ("before", "after"):
             for name, content in canned(phase, r.commit).items():
                 for repo in REPO_VARS:
@@ -3856,7 +3893,7 @@ def main():
               r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound,
               w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound,
               w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record, rollout_needs_ci_evidence)
-    parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_box_checks_before_w1_and_w8,
+    parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_registry_failures_stop_u1, roll_box_checks_before_w1_and_w8,
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, host_facts_use_the_last_arming,
                 roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
