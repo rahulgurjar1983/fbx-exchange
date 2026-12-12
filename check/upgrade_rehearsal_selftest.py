@@ -445,6 +445,20 @@ def scheduled_snapshots_run():
     need("--snapshots" not in ci, "the pull request workflow never runs the snapshot stages")
 
 
+def records_a_real_play():
+    text = (HERE / "upgrade_rehearsal.py").read_text()
+    need("--record" in text and "--play-log" in text and "--settings-before" in text and "--settings-after" in text,
+         "the rehearsal can write a real play's changed tasks and before and after settings to an output directory")
+    need("rollout_play_truth.record" in text, "the rehearsal writes that record with check/rollout_play_truth.py")
+    sys.path.insert(0, str(HERE))
+    import rollout_play_truth
+    spec = json.loads((ROOT / "deploy" / "aws" / "rollout" / "inputs" / "p14-20261213.json").read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        rollout_play_truth.from_rollout(HERE / "fixtures" / "rollout-play", Path(tmp))
+        rc, said = rollout_play_truth.compare(spec, Path(tmp))
+    need(rc == 0, f"the recorded sample matches the p14 input: {said}")
+
+
 def main():
     before, after, facts = control()
     need(red(before, after, facts) == [], "the control, a clean upgrade, turns no check red")
@@ -495,6 +509,7 @@ def main():
     a_counted_start_excludes_the_rehearsals_own_reads()
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     scheduled_snapshots_run()
+    records_a_real_play()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
     print(f"PASS: upgrade_rehearsal judges a clean upgrade green and turns exactly the named checks red for each planted break, takes only a tracked full commit that is an ancestor of the candidate, and is wired as a scheduled-only CI job ({total} cases)")
