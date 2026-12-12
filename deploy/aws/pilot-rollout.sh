@@ -738,7 +738,18 @@ idle_box() {
   [ -z "$containers" ] || refuse "containers are running on this box: $(tr '\n' ' ' <<<"$containers")"
 }
 digest_of() {
-  aws ecr describe-images --region us-east-1 --repository-name "$1" --image-ids "imageTag=$2" --query 'imageDetails[0].imageDigest' --output text
+  local want err rc=0
+  err="$(mktemp)"
+  want="$(aws ecr describe-images --region us-east-1 --repository-name "$1" --image-ids "imageTag=$2" --query 'imageDetails[0].imageDigest' --output text 2>"$err")" || rc=$?
+  if [ "$rc" != 0 ]; then
+    if grep -qF ImageNotFoundException "$err"; then rm -f "$err"; printf 'absent\n'; return 0; fi
+    echo "FAIL $step: ECR did not answer for $1 at $2 (exit $rc): $(tr '\n' ' ' < "$err" | cut -c1-300)" >&2
+    rm -f "$err"
+    exit 1
+  fi
+  rm -f "$err"
+  [[ "$want" =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "ECR's answer for $1 at $2 is not a digest: ${want:-empty}"
+  printf '%s\n' "$want"
 }
 sign_up_of() { python3 -I "$here/rollout/input.py" "$1" sign_up; }
 fact_of() { sed -nE "s/^FACT $2 (.*)$/\1/p" <<<"$1" | head -1; }
@@ -757,14 +768,28 @@ readers_first() {
   fi
 }
 runs_from() {
-  local repo want line container ref same
+  local repo want line container ref same known=" " tag kind var rest
+  for repo in "${repos[@]}"; do known+="${image_var[$repo]} "; done
+  while read -r tag kind var rest; do
+    [ "$tag $kind" = "FACT image" ] || continue
+    case "$known" in
+      *" ${var%%=*} "*) ;;
+      *) refuse "the host's host.env names an image variable this rollout does not know: ${var%%=*}; add it to repos and image_var, or remove it from host.env" ;;
+    esac
+  done <<<"$1"
   for repo in "${repos[@]}"; do
-    want="$(digest_of "$repo" "$from")"
     line="$(grep -F "FACT image ${image_var[$repo]}=" <<<"$1" || true)"
-    [ -n "$line" ] && [ "${line##*@}" = "$want" ] || refuse "live is not the release $from: the host's ${image_var[$repo]} is ${line##*@}, ECR has $want for $repo"
+    want="$(digest_of "$repo" "$from")"
+    if [ "$want" = absent ]; then
+      [ -z "$line" ] || refuse "live is not the release $from: the host names ${image_var[$repo]} as ${line##*@}, but ECR holds no $from image for $repo"
+      continue
+    fi
+    [ -n "$line" ] || refuse "live is not the release $from: the host does not name ${image_var[$repo]}, so $repo is new to it, but ECR holds $want for $repo at $from"
+    [ "${line##*@}" = "$want" ] || refuse "live is not the release $from: the host's ${image_var[$repo]} is ${line##*@}, ECR has $want for $repo"
   done
   for container in fbx-exchange-1:fbx-exchange fbx-front-1:fbx-front fbx-net-1:fbx-front; do
     want="$(digest_of "${container#*:}" "$from")"
+    [ "$want" != absent ] || refuse "live is not the release $from: ECR holds no $from image for ${container#*:}"
     line="$(grep -F "FACT running ${container%%:*} " <<<"$1" || true)"
     read -r _ _ _ ref same <<<"$line"
     [ "${ref##*@}" = "$want" ] && [ "${same:-}" = yes ] || refuse "live is not the release $from: ${container%%:*} runs ${ref:-nothing} (image id matches: ${same:-no}), ECR has $want for ${container#*:}"

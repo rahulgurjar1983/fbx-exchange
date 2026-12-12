@@ -39,7 +39,7 @@ const m = await import(pathToFileURL(v.module).href);
 process.stdout.write(await m.sign(v.secret, v.generation, v.timestamp, v.nonce, v.method, v.target, v.body));
 """
 HOST_TOOLS = ["python3", "chronyc", "sha256sum", "docker", "sshd", "systemctl"]
-REPOSITORIES = ["fbx-exchange", "fbx-front", "fbx-chrony", "fbx-minio"]
+REPOSITORIES = ["fbx-exchange", "fbx-front", "fbx-chrony", "fbx-minio", "fbx-postgres"]
 DOCKER_NETWORKS = ["10.231.0.0/24", "10.231.1.0/24"]
 CHRONY_RANGES = sorted(DOCKER_NETWORKS + ["172.20.0.0/24", "172.20.1.0/24"])
 
@@ -483,7 +483,7 @@ def access(host):
         (("ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"), tuple(want_repos), "Allow"),
     ])
     if grants != expected:
-        fail(f"the host's ECR policy grants {grants}, not pulls from its four repositories")
+        fail(f"the host's ECR policy grants {grants}, not pulls from its five repositories")
     settings = dict(l.split(" ", 1) for l in ssh(host, "sudo sshd -T").splitlines() if " " in l)
     wanted = {"passwordauthentication": "no", "kbdinteractiveauthentication": "no", "permitrootlogin": "no", "pubkeyauthentication": "yes"}
     if any(settings.get(k) != v for k, v in wanted.items()):

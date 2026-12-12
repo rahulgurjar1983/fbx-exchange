@@ -445,11 +445,11 @@ echo "PASS: pilot-play.sh is W6's entry: custody_leaf_keys and operator_leaf_key
 as 688090942172 bash "$copy/push-images.sh" "$commit" pilot > "$fake/out"
 ecr="$(grep '^aws ecr ' "$fake/log")"
 if [ -z "$ecr" ] || grep -qv -- '--region us-east-1\( \|$\)' <<<"$ecr"; then cat "$fake/log"; echo "FAIL: push-images.sh pilot called ECR outside us-east-1" >&2; exit 1; fi
-for service in exchange minio chrony front; do
+for service in exchange minio chrony front postgres; do
   grep -qxF "docker push -q $registry/fbx-$service:$commit" "$fake/log" || { cat "$fake/log"; echo "FAIL: push-images.sh pilot did not push fbx-$service to $registry" >&2; exit 1; }
 done
 grep -qxF "docker login --username AWS --password-stdin $registry" "$fake/log" || { cat "$fake/log"; echo "FAIL: push-images.sh pilot did not log in to $registry" >&2; exit 1; }
-echo "PASS: push-images.sh pilot pushes the four images to the pilot account's own registry in us-east-1"
+echo "PASS: push-images.sh pilot pushes the five images to the pilot account's own registry in us-east-1"
 
 cat > "$fake/bin/aws" <<'FAKE'
 #!/usr/bin/env bash

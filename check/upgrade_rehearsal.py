@@ -858,9 +858,15 @@ def main():
     parser.add_argument("--plants", action="store_true")
     parser.add_argument("--from", dest="from_sha")
     parser.add_argument("--snapshots", action="store_true")
+    parser.add_argument("--record", metavar="DIR")
+    parser.add_argument("--play-log", metavar="FILE")
+    parser.add_argument("--settings-before", metavar="FILE")
+    parser.add_argument("--settings-after", metavar="FILE")
     args = parser.parse_args()
     if args.plants and args.snapshots:
         die("--plants and --snapshots are separate runs: the plants change the state the snapshot stages compare")
+    if args.record and not (args.play_log and args.settings_before and args.settings_after):
+        die("--record needs --play-log, --settings-before and --settings-after")
     tools()
     rc, head, err = git(ROOT, "rev-parse", "HEAD")
     if rc != 0:
@@ -926,6 +932,12 @@ def main():
                 if red:
                     die(f"the snapshot stages turned {red} red")
         finally:
+            if args.record:
+                sys.path.insert(0, str(HERE))
+                import rollout_play_truth
+                rollout_play_truth.record(args.record, Path(args.play_log).read_text(), Path(args.settings_before).read_text(),
+                                          Path(args.settings_after).read_text())
+                say(f"recorded the play's changed tasks and the before and after settings in {args.record}")
             for ref in [*from_images.values(), *to_images.values()]:
                 docker("rmi", ref)
             r.teardown()

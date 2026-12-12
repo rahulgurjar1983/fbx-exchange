@@ -354,7 +354,7 @@ def compressed_snapshots_from_host_env(deploy, env):
         given = dict(env) if setting is None else {**env, "FBX_COMPRESSED_SNAPSHOTS": setting}
         m, error = model(deploy, given)
         if error is not None:
-            problems.append(f"the six files do not merge with FBX_COMPRESSED_SNAPSHOTS={setting}: {error}")
+            problems.append(f"the eight files do not merge with FBX_COMPRESSED_SNAPSHOTS={setting}: {error}")
             continue
         got = ((m.get("services") or {}).get("exchange", {}).get("environment") or {}).get("FBX_COMPRESSED_SNAPSHOTS")
         if got != want:
@@ -369,7 +369,7 @@ def main():
     r = subprocess.run(["docker", "compose", "version"], capture_output=True, text=True, timeout=60, check=False)
     if r.returncode != 0:
         fail("docker compose is required")
-    check("1.5", "pilot_unit_merges_the_six_files_in_order", unit_merges_in_order())
+    check("1.5", "pilot_unit_merges_the_eight_files_in_order", unit_merges_in_order())
     files = shipped()
     models = {}
     with tempfile.TemporaryDirectory() as tmp:
@@ -392,7 +392,7 @@ def main():
                 models[phase], error = model(deploy, host_env(secrets, invites, phase))
         check("1.9", "pilot_exchange_takes_compressed_snapshots_from_host_env_and_none_without_it",
               compressed_snapshots_from_host_env(deploy, host_env(secrets, invites, "certification")) if not missing else [f"the play does not ship {missing}"])
-        check("1.8", "every_host_stack_network_has_its_own_subnet_outside_dockers_pools_and_chrony_takes_nets",
+        check("1.10", "every_host_stack_network_has_its_own_subnet_outside_dockers_pools_and_chrony_takes_nets",
               every_network_has_its_own_subnet(deploy, host_env(secrets, invites, "certification")) if not missing else [f"the play does not ship {missing}"])
     if error is not None:
         for number, name in (("1.1", "pilot_stack_runs_kratos_without_dev_or_mailpit"),

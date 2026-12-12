@@ -1,5 +1,6 @@
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -7,12 +8,89 @@ CODES = {"restarts": 21, "serve": 22, "chain": 23, "identities": 24, "sessions":
          "images": 29, "migrations": 30, "settings": 31, "play": 32, "logs": 33, "limits": 34}
 LISTENERS = "*:8000,*:8443,127.0.0.1:8080"
 EXCHANGE_LISTENING = "FBX_LISTEN 127.0.0.1:8080"
-RUNNING = {"fbx-exchange-1": "fbx-exchange", "fbx-front-1": "fbx-front", "fbx-net-1": "fbx-front"}
+RUNNING = json.loads((Path(__file__).resolve().parent / "running.json").read_text())
 FILES = ("Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
-         "compose.pilot-identity.yaml", "kratos.yml", "invites")
+         "compose.pilot-identity.yaml", "compose.backup.yaml", "compose.pilot-backup.yaml", "fbx-pilot.service", "kratos.yml", "invites")
 LIMITS = (("FBX_BOOK_OPEN_MAX", "book_open_max"), ("FBX_ACCOUNT_OPEN_MAX", "account_open_max"))
 PLAY_INPUTS = Path(__file__).resolve().parent.parent / "ansible" / "pilot-inputs.yml"
-SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION", "FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_COMPRESSED_SNAPSHOTS")
+SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION", "FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX",
+             "FBX_COMPRESSED_SNAPSHOTS", "FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION",
+             "FBX_DATABASE_BACKUP_ENDPOINT", "FBX_DATA_DIR")
+PLACED = {
+    "FBX_POSTGRES_IMAGE": ("host",),
+    "FBX_DATABASE_BACKUP_BUCKET": ("host",),
+    "FBX_DATABASE_BACKUP_REGION": ("host",),
+    "FBX_DATABASE_BACKUP_ENDPOINT": ("host",),
+    "FBX_DATA_DIR": ("exch",),
+    "FBX_OPEN_REGISTRATION": ("host", "exch"),
+    "FBX_ACCOUNT_OPEN_MAX": ("host", "exch"),
+    "FBX_BOOK_OPEN_MAX": ("host", "exch"),
+    "FBX_TERMS_COMPOSE": ("host",),
+    "FBX_ARCHIVE_EXPIRY_DAYS": ("phase", "exch"),
+    "FBX_HOLDER": ("exch",),
+    "FBX_LEASE_MS": ("exch",),
+    "FBX_LAUNCH_TERMS": ("exch",),
+    "FBX_FEED_URL": ("exch",),
+}
+VALUE_PLACED = {"FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_COMPRESSED_SNAPSHOTS"}
+WHERE = {"host": "host.env", "phase": "the phase env", "exch": "the exchange env"}
+
+
+def _image(v):
+    return re.fullmatch(r"\S+@sha256:[0-9a-f]{64}", v) is not None
+
+
+def _plain(v):
+    return v not in ("", "0", "-")
+
+
+def _positive(v):
+    return v.isdigit() and int(v) > 0
+
+
+def _count(most):
+    return lambda v: v.isdigit() and 1 <= int(v) <= most
+
+
+def _terms(v):
+    return v == "" or re.fullmatch(r"(?:-f \S+\.yaml)(?: -f \S+\.yaml)*", v) is not None
+
+
+LEGIT = {
+    "FBX_POSTGRES_IMAGE": ("an image reference by digest, <name>@sha256:<64 hex>", _image),
+    "FBX_DATABASE_BACKUP_BUCKET": ("a bucket name, not empty, 0 or -", _plain),
+    "FBX_DATABASE_BACKUP_REGION": ("a region name, not empty, 0 or -", _plain),
+    "FBX_DATABASE_BACKUP_ENDPOINT": ("an S3 endpoint, not empty, 0 or -", _plain),
+    "FBX_DATA_DIR": ("an absolute path", lambda v: v.startswith("/")),
+    "FBX_OPEN_REGISTRATION": ("true or false", lambda v: v in ("true", "false")),
+    "FBX_ACCOUNT_OPEN_MAX": ("a whole number from 1 to 200", _count(200)),
+    "FBX_BOOK_OPEN_MAX": ("a whole number from 1 to 10000", _count(10000)),
+    "FBX_COMPRESSED_SNAPSHOTS": ("true or false", lambda v: v in ("true", "false")),
+    "FBX_TERMS_COMPOSE": ("empty or a list of -f overlays", _terms),
+    "FBX_ARCHIVE_EXPIRY_DAYS": ("a whole number of days", _positive),
+    "FBX_HOLDER": ("a name, not empty, 0 or -", _plain),
+    "FBX_LEASE_MS": ("a whole number of milliseconds", _positive),
+    "FBX_LAUNCH_TERMS": ("a path, not empty, 0 or -", _plain),
+    "FBX_FEED_URL": ("a URL, not empty, 0 or -", _plain),
+}
+
+
+def release_uses(root, rev, needle, paths):
+    r = subprocess.run(["git", "-C", str(root), "grep", "-qF", needle, rev, "--", *paths],
+                       capture_output=True, text=True)
+    if r.returncode == 0:
+        return True
+    if r.returncode == 1:
+        return False
+    return None
+
+
+def placed_value(text, name, where):
+    if name in VALUE_PLACED:
+        got = (value(text, f"VALUE {name}") or "").split()
+        i = {"host": 0, "exch": 1}.get(where)
+        return got[i] if i is not None and len(got) > i else None
+    return value(text, f"VALUE_{where.upper()} {name}")
 
 
 def read(directory, phase, name):
@@ -193,6 +271,20 @@ def judge(directory, spec, budget):
         got = (fact(fac_a, f"running {container}") or "").split()
         if len(got) != 2 or got[0] != refs.get(repo) or got[1] != "yes":
             j.fail("images", f"{container} runs {got or 'nothing'}, want {refs.get(repo)} with its image id")
+    root = Path(budget).resolve().parents[3]
+    fifth_paths = ("deploy/aws/compose.pilot-backup.yaml", "deploy/compose.backup.yaml")
+    target_fifth = release_uses(root, "HEAD", "FBX_POSTGRES_IMAGE", fifth_paths)
+    from_fifth = release_uses(root, spec["from"], "FBX_POSTGRES_IMAGE", fifth_paths)
+    before_names = set()
+    for key in ("HOST_ENV_NAMES", "PHASE_ENV_NAMES", "EXCH_ENV_NAMES"):
+        before_names |= names(set_b, key) or set()
+    fifth_new = target_fifth is True and (from_fifth is False or (from_fifth is None and "FBX_POSTGRES_IMAGE" not in before_names))
+    if fifth_new and "FBX_POSTGRES_IMAGE" not in set(spec["expected_new_settings"]):
+        j.fail("images", "this release's own tree places FBX_POSTGRES_IMAGE and the before-record did not name it, but the input does not list it in expected_new_settings")
+    if refs.get("fbx-postgres") and (target_fifth or "FBX_POSTGRES_IMAGE" in set(spec["expected_new_settings"])):
+        got = (fact(fac_a, "running fbx-postgres-1") or "").split()
+        if len(got) != 2 or got[0] != refs["fbx-postgres"] or got[1] != "yes":
+            j.fail("images", f"fbx-postgres-1 runs {got or 'nothing'}, want {refs['fbx-postgres']} with its image id")
     lease_b, lease_a = number(r"^(\d+)\|", value(set_b, "LEASE")), number(r"^(\d+)\|", value(set_a, "LEASE"))
     if j.both("images", "LEASE", lease_b, lease_a) and lease_a != lease_b + 1:
         j.fail("images", f"lease epoch {lease_b} -> {lease_a}, want plus 1")
@@ -211,13 +303,29 @@ def judge(directory, spec, budget):
         if a != sorted(set(b) | set(want[family_key])):
             j.fail("migrations", f"{family_key} history {b} -> {a}, want plus {want[family_key]}")
     allowed = set(spec["expected_new_settings"])
-    for key, exact in (("HOST_ENV_NAMES", True), ("PHASE_ENV_NAMES", False), ("EXCH_ENV_NAMES", False)):
+    new, gone = set(), set()
+    for key in ("HOST_ENV_NAMES", "PHASE_ENV_NAMES", "EXCH_ENV_NAMES"):
         b, a = names(set_b, key), names(set_a, key)
         if not j.both("settings", key, b, a):
             continue
-        new, gone = a - b, b - a
-        if gone or (new != allowed if exact else not new <= allowed):
-            j.fail("settings", f"{key}: new {sorted(new)} (may be {sorted(allowed)}), removed {sorted(gone)}")
+        new |= a - b
+        gone |= b - a
+    if gone or new != allowed:
+        j.fail("settings", f"the settings that are new {sorted(new)} and gone {sorted(gone)}, want exactly the input's new {sorted(allowed)}")
+    for name in sorted(allowed):
+        if name in VALUE_PLACED:
+            continue
+        if name not in PLACED:
+            j.fail("settings", f"the input expects the new setting {name}, which this comparison has no placement rule for")
+            continue
+        for where in PLACED[name]:
+            v = placed_value(set_a, name, where)
+            if name == "FBX_TERMS_COMPOSE" and v is None:
+                v = ""
+            if v is None:
+                j.fail("settings", f"{name} is missing in {WHERE[where]} after the rollout")
+            elif not LEGIT[name][1](v):
+                j.fail("settings", f"{name} is {v!r} in {WHERE[where]}; it is {LEGIT[name][0]}")
     for name in SET_NAMES:
         b, a = value(set_b, f"SET {name}"), value(set_a, f"SET {name}")
         if j.both("settings", f"SET {name}", b, a) and b != a and name not in allowed:
@@ -227,6 +335,16 @@ def judge(directory, spec, budget):
         b, a = value(set_b, f"FILE_SHA {name}"), value(set_a, f"FILE_SHA {name}")
         if j.both("settings", f"FILE_SHA {name}", b, a) and b != a and name not in files:
             j.fail("settings", f"{name} changed ({b} -> {a}) and the input does not expect it")
+        if a in (None, "-"):
+            j.fail("settings", f"{name} is missing after the rollout")
+    for name in sorted(files):
+        if value(set_a, f"FILE_SHA {name}") in (None, "-"):
+            j.fail("settings", f"the input expects {name} changed, but it is missing after the rollout")
+    if release_uses(root, "HEAD", "compose.backup.yaml", ("deploy/aws/fbx-pilot.service",)):
+        start = value(set_a, "UNIT_EXECSTART") or ""
+        for overlay in ("compose.backup.yaml", "compose.pilot-backup.yaml"):
+            if f"-f {overlay}" not in start:
+                j.fail("settings", f"the effective unit's ExecStart does not run with {overlay}: {start[:160] or 'missing'}")
     for name, key in LIMITS:
         want = spec.get(key, play_book_open_max() if key == "book_open_max" else None)
         if want is None:

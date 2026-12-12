@@ -1,0 +1,46 @@
+PLAY [The fbx pilot exchange host] ***
+
+TASK [The stack's unit] ***
+changed: [pilot]
+
+TASK [The script that makes the secrets] ***
+changed: [pilot]
+
+TASK [The stack's settings] ***
+changed: [pilot]
+
+TASK [The script that wipes the host's state] ***
+changed: [pilot]
+
+TASK [The smoke and reset scripts] ***
+changed: [pilot]
+
+TASK [The recovery directory] ***
+changed: [pilot]
+
+TASK [The recovery scripts (docs/pilot-runbook.md, Recovery)] ***
+changed: [pilot]
+
+TASK [The owner's age recipients for the sealed secrets copy] ***
+changed: [pilot]
+
+TASK [The database backup cipher pass, made on the host once] ***
+changed: [pilot]
+
+TASK [The backup and sealing units] ***
+changed: [pilot]
+
+TASK [The stack's files] ***
+changed: [pilot]
+
+TASK [The backup and sealing timers run with the stack] ***
+changed: [pilot]
+
+TASK [Anything unchanged] ***
+ok: [pilot]
+
+RUNNING HANDLER [Restart the stack] ***
+changed: [pilot]
+
+PLAY RECAP ***
+pilot : ok=70 changed=13 unreachable=0 failed=0 skipped=14 rescued=0 ignored=0

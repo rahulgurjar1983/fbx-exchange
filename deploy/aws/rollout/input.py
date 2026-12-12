@@ -8,7 +8,7 @@ ALLOWED = REQUIRED | {"new_routes", "first_backup", "sign_up", "book_open_max", 
 LIMITS = {"book_open_max": 10000, "account_open_max": 200}
 SIGN_UP = ("invited", "open")
 FILES = {"Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
-         "compose.pilot-identity.yaml", "kratos.yml", "invites"}
+         "compose.pilot-identity.yaml", "compose.backup.yaml", "compose.pilot-backup.yaml", "fbx-pilot.service", "kratos.yml", "invites"}
 
 
 def fail(message):

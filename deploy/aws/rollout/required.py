@@ -1,15 +1,28 @@
+import json
 import sys
+from pathlib import Path
 
+RUNNING = json.loads((Path(__file__).resolve().parent / "running.json").read_text())
+VALUE = {"FACT image FBX_EXCHANGE_IMAGE=", "FACT image FBX_MINIO_IMAGE=", "FACT image FBX_CHRONY_IMAGE=", "FACT image FBX_FRONT_IMAGE=",
+         "FACT image FBX_POSTGRES_IMAGE=", "UNIT_EXECSTART", "VALUE_HOST FBX_POSTGRES_IMAGE", "VALUE_HOST FBX_DATABASE_BACKUP_BUCKET",
+         "VALUE_HOST FBX_DATABASE_BACKUP_REGION", "VALUE_HOST FBX_DATABASE_BACKUP_ENDPOINT", "VALUE_EXCH FBX_DATA_DIR",
+         "FILE_SHA compose.backup.yaml", "FILE_SHA compose.pilot-backup.yaml", "FILE_SHA fbx-pilot.service"}
 REQUIRED = {
     "facts": ["FACT exchange_restarts", "FACT exchange_started", "FACT watch_done", "FACT listeners", "FACT listen_settings", "FACT open_registration", "FACT compressed_snapshots",
               "FACT lease", "FACT identity_migrations", "FACT exchange_listening", "FACT migrations_applied", "FACT sqlstate_25p04",
               "FACT image FBX_EXCHANGE_IMAGE=", "FACT image FBX_MINIO_IMAGE=", "FACT image FBX_CHRONY_IMAGE=", "FACT image FBX_FRONT_IMAGE=",
-              "FACT running fbx-exchange-1", "FACT running fbx-front-1", "FACT running fbx-net-1"],
+              "FACT image FBX_POSTGRES_IMAGE=",
+              *[f"FACT running {name}" for name in RUNNING]],
     "disk": ["DISK_AVAIL_KB"],
     "feedback-count": ["FEEDBACK_UNLISTED"],
     "settings": ["HOST_ENV_NAMES", "PHASE_ENV_NAMES", "EXCH_ENV_NAMES", "SET FBX_HOLDER", "SET FBX_LEASE_MS", "SET FBX_LAUNCH_TERMS", "SET FBX_FEED_URL",
-                 "SET FBX_OPEN_REGISTRATION", "SET FBX_ACCOUNT_OPEN_MAX", "SET FBX_BOOK_OPEN_MAX", "VALUE FBX_ACCOUNT_OPEN_MAX", "VALUE FBX_BOOK_OPEN_MAX", "SET FBX_COMPRESSED_SNAPSHOTS", "VALUE FBX_COMPRESSED_SNAPSHOTS", "FILE_SHA Caddyfile.pilot", "FILE_SHA compose.yaml", "FILE_SHA compose.identity.yaml",
+                 "SET FBX_OPEN_REGISTRATION", "SET FBX_ACCOUNT_OPEN_MAX", "SET FBX_BOOK_OPEN_MAX", "VALUE FBX_ACCOUNT_OPEN_MAX", "VALUE FBX_BOOK_OPEN_MAX", "SET FBX_COMPRESSED_SNAPSHOTS", "VALUE FBX_COMPRESSED_SNAPSHOTS",
+                 "SET FBX_POSTGRES_IMAGE", "SET FBX_DATABASE_BACKUP_BUCKET", "SET FBX_DATABASE_BACKUP_REGION", "SET FBX_DATABASE_BACKUP_ENDPOINT", "SET FBX_DATA_DIR",
+                 "VALUE_HOST FBX_POSTGRES_IMAGE", "VALUE_HOST FBX_DATABASE_BACKUP_BUCKET", "VALUE_HOST FBX_DATABASE_BACKUP_REGION",
+                 "VALUE_HOST FBX_DATABASE_BACKUP_ENDPOINT", "VALUE_EXCH FBX_DATA_DIR", "UNIT_EXECSTART",
+                 "FILE_SHA Caddyfile.pilot", "FILE_SHA compose.yaml", "FILE_SHA compose.identity.yaml",
                  "FILE_SHA compose.invites.yaml", "FILE_SHA compose.cert.yaml", "FILE_SHA compose.pilot.yaml", "FILE_SHA compose.pilot-identity.yaml",
+                 "FILE_SHA compose.backup.yaml", "FILE_SHA compose.pilot-backup.yaml", "FILE_SHA fbx-pilot.service",
                  "FILE_SHA kratos.yml", "FILE_SHA invites", "DROPINS", "LEASE"],
     "snapshots": ["HEAD", "NEWEST_SNAPSHOT", "EXCH", "EXCH_LOG_LINES"],
     "sessions": ["NOW", "KRATOS_SESSIONS", "KRATOS_IDENTITIES", "KRATOS", "KRATOS_YML"],
@@ -44,6 +57,8 @@ def main():
             problems.append(f"{key} is missing")
         elif not v:
             problems.append(f"{key} is empty")
+        elif key in VALUE and v in ("0", "-"):
+            problems.append(f"{key} is {v!r}, not a value")
     if sys.argv[1] == "backup" and "BACKUP_PRECHECK ok" not in lines:
         problems.append("BACKUP_PRECHECK is not ok")
     print("; ".join(problems) if problems else "ok")

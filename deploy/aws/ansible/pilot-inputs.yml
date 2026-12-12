@@ -77,6 +77,44 @@
     fail_msg: "the SMTP file {{ smtp_file }} is missing or readable by group or others; make it with deploy/aws/ses-smtp-key.sh, mode 0600"
     quiet: true
 
+- name: The age recipients on the build machine
+  ansible.builtin.stat:
+    path: "{{ recipients_file }}"
+  delegate_to: localhost
+  become: false
+  register: recipients_source
+
+- name: The age recipients file is there
+  ansible.builtin.assert:
+    that: recipients_source.stat.exists and recipients_source.stat.isreg
+    fail_msg: "the age recipients file {{ recipients_file }} is missing; the sealed secrets copy is encrypted to the age public keys it holds, one age1 line each (deploy/recovery/seal-secrets.sh)"
+    quiet: true
+
+- name: The age recipients file is not group or world writable
+  ansible.builtin.assert:
+    that: not (recipients_source.stat.wgrp or recipients_source.stat.woth)
+    fail_msg: "the age recipients file {{ recipients_file }} is group or world writable; chmod 0644 or stricter"
+    quiet: true
+
+- name: The age recipients
+  ansible.builtin.slurp:
+    src: "{{ recipients_file }}"
+  delegate_to: localhost
+  become: false
+  register: recipients_text
+  when: recipients_source.stat.exists and recipients_source.stat.isreg
+
+- name: The age recipients are valid age1 Bech32 keys
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ aws }}/age-recipients.py"
+      - "{{ recipients_file }}"
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  when: recipients_text.content is defined
+
 - name: The custody listeners' settings are well formed
   ansible.builtin.assert:
     that:
