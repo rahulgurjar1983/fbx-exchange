@@ -693,6 +693,10 @@ expectations are `deploy/aws/rollout/routes.json`; `/v1/markets`, `/v1/status` a
 also have the shape the commit's `deploy/front/site/openapi.json` gives them (every required key,
 no key it does not list).
 
+The changed-task truth is recorded, not fixed: the comparison runs at U7, after W8, so a mismatch
+stops the rollout there rather than before it. Extending `check/pilot_play.py` to replay an upgrade
+from the previous release's host state would close that gap.
+
 The journal's first record pins the commit and the input's sha256. A later run under the same id
 with another commit or input stops at once with exit 42 and names both; a new commit takes a new id.
 `all` is the only supported path. W1 and W8 can be run directly without a pin; that is for recovery
