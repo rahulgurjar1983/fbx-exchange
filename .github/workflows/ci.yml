@@ -601,6 +601,14 @@ jobs:
           [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
       - name: the pilot's certification custody instance, offline, and its mutual TLS with the real exchange binary (plan 1zb slices 1 to 4)
         run: check/pilot_cert.sh
+      - name: the staging stack's Compose model and the refusals of its up and wipe scripts (plan 1zza)
+        run: |
+          python3 -I check/staging_compose.py
+          check/staging_up_selftest.sh
+          python3 -I check/staging_page_selftest.py
+          python3 -I check/staging_testnet4_selftest.py
+          python3 -I check/staging_house_selftest.py
+          python3 -I check/staging_safety_selftest.py
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh

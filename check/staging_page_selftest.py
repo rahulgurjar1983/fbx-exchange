@@ -1,0 +1,50 @@
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import staging_page as p
+
+ADDRESS = "the_funds_view_shows_a_real_deposit_address"
+KNOWN = ("the Funds view shows no deposit address for bitcoin-regtest; it says: 'Deposits and withdrawals are not open on this "
+         "exchange. BTC on bitcoin-regtest is not supported on this page.'")
+OTHER = "a_real_deposit_counts_its_confirmations_and_is_credited_after_final"
+
+
+def main():
+    problems = []
+    if p.expected(ADDRESS, [KNOWN]) != []:
+        problems.append(f"the known regtest address failure was not accepted: {p.expected(ADDRESS, [KNOWN])}")
+    passed = p.expected(ADDRESS, [])
+    if not passed or "remove the expectation" not in passed[0]:
+        problems.append(f"the address step passing on regtest was not turned into a failure: {passed}")
+    other_text = ["the Funds view shows no deposit address for bitcoin-regtest; it says: 'Loading'"]
+    if p.expected(ADDRESS, other_text) != other_text:
+        problems.append("a different address failure was hidden behind the known one")
+    if p.expected(ADDRESS, [KNOWN, "a second problem"]) != [KNOWN, "a second problem"]:
+        problems.append("a second problem on the address step was hidden behind the known one")
+    if p.expected(OTHER, ["the deposit was not credited"]) != ["the deposit was not credited"]:
+        problems.append("a failure of another step was changed by the expectation")
+    if p.expected(OTHER, []) != []:
+        problems.append("a passing step that is not expected to fail was turned into a failure")
+    if p.browser_exit(0) != []:
+        problems.append("a browser that exited 0 was judged a failure")
+    for code in (1, -9, None):
+        if not p.browser_exit(code):
+            problems.append(f"a browser that exited {code} was not judged a failure")
+    good = [("1", "a", []), ("2", "b", [])]
+    if p.gate(good, 2) != 0:
+        problems.append("every step passing did not give exit 0")
+    if p.gate(good, 3) != 1:
+        problems.append("a missing step did not give exit 1")
+    if p.gate([("1", "a", []), ("2", "b", ["x"])], 2) != 1:
+        problems.append("a failed step did not give exit 1")
+    if problems:
+        print("FAIL G.1 the_page_check_fails_on_every_regression_and_accepts_only_the_known_regtest_address_failure: " + "; ".join(problems),
+              file=sys.stderr)
+        sys.exit(1)
+    print("PASS G.1 the_page_check_fails_on_every_regression_and_accepts_only_the_known_regtest_address_failure: the known failure is "
+          "accepted only alone and word for word, its passing fails the check, any other failure or a browser exit other than 0 fails it")
+
+
+if __name__ == "__main__":
+    main()
