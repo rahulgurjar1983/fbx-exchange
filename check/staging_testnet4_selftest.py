@@ -71,6 +71,28 @@ def main():
         problems.append("a step that passed was not read as done")
     if w.step_done({"steps": [{"name": "a", "problems": ["x"]}]}, "a"):
         problems.append("a step that failed was read as done")
+    run = "launch-1"
+    deposit = w.deposit_intent(TB1, 20000, run, 1000)
+    sent = [{"address": TB1, "sats": 20000, "txid": TXID, "time": 1001}]
+    adopted, trouble = w.reconcile({"deposit": deposit}, run, sent, [])
+    if trouble or adopted.get("deposit", {}).get("txid") != TXID or w.resume_plan(adopted)["send_deposit"]:
+        problems.append(f"a crash after the deposit was sent and before it was recorded was not adopted from the funder's transaction: "
+                        f"{adopted} {trouble}")
+    adopted, trouble = w.reconcile({"deposit": deposit}, run, [], [])
+    if not trouble or adopted:
+        problems.append(f"a deposit intent with no transaction to its address and amount was not left unresolved: {adopted} {trouble}")
+    withdrawal = w.withdrawal_intent(TB1, 10000, run, 2000)
+    requests = [{"kind": "withdrawal_requested", "seq": 77, "body": {"to": TB1, "amount": "10000", "rail": "BTC/bitcoin-testnet4"}}]
+    adopted, trouble = w.reconcile({"withdrawal": withdrawal}, run, [], requests)
+    if trouble or adopted.get("withdrawal", {}).get("id") != 77 or w.resume_plan(adopted)["request_withdrawal"]:
+        problems.append(f"a crash after the withdrawal was confirmed and before it was recorded was not adopted from the journal: "
+                        f"{adopted} {trouble}")
+    adopted, trouble = w.reconcile({"withdrawal": withdrawal}, run, [], [])
+    if not trouble or adopted:
+        problems.append(f"a withdrawal intent with no journaled request was not left unresolved: {adopted} {trouble}")
+    adopted, trouble = w.reconcile({"deposit": deposit}, "another-launch", sent, [])
+    if not trouble or adopted:
+        problems.append(f"an intent of another run was reconciled into this stack: {adopted} {trouble}")
     journal = [{"kind": "withdrawal_completed", "body": {"id": 5, "txid": "aa" * 32, "network_fee": "552"}},
                {"kind": "withdrawal_completed", "body": {"id": 129266, "txid": TXID, "network_fee": "552"}},
                {"kind": "withdrawal_requested", "body": {"id": 129266}}]
