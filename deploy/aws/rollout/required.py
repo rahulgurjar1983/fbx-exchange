@@ -1,5 +1,8 @@
+import json
 import sys
+from pathlib import Path
 
+RUNNING = json.loads((Path(__file__).resolve().parent / "running.json").read_text())
 VALUE = {"FACT image FBX_EXCHANGE_IMAGE=", "FACT image FBX_MINIO_IMAGE=", "FACT image FBX_CHRONY_IMAGE=", "FACT image FBX_FRONT_IMAGE=",
          "FACT image FBX_POSTGRES_IMAGE=", "UNIT_EXECSTART", "VALUE_HOST FBX_POSTGRES_IMAGE", "VALUE_HOST FBX_DATABASE_BACKUP_BUCKET",
          "VALUE_HOST FBX_DATABASE_BACKUP_REGION", "VALUE_HOST FBX_DATABASE_BACKUP_ENDPOINT", "VALUE_EXCH FBX_DATA_DIR",
@@ -9,7 +12,7 @@ REQUIRED = {
               "FACT lease", "FACT identity_migrations", "FACT exchange_listening", "FACT migrations_applied", "FACT sqlstate_25p04",
               "FACT image FBX_EXCHANGE_IMAGE=", "FACT image FBX_MINIO_IMAGE=", "FACT image FBX_CHRONY_IMAGE=", "FACT image FBX_FRONT_IMAGE=",
               "FACT image FBX_POSTGRES_IMAGE=",
-              "FACT running fbx-exchange-1", "FACT running fbx-front-1", "FACT running fbx-net-1", "FACT running fbx-postgres-1"],
+              *[f"FACT running {name}" for name in RUNNING]],
     "disk": ["DISK_AVAIL_KB"],
     "feedback-count": ["FEEDBACK_UNLISTED"],
     "settings": ["HOST_ENV_NAMES", "PHASE_ENV_NAMES", "EXCH_ENV_NAMES", "SET FBX_HOLDER", "SET FBX_LEASE_MS", "SET FBX_LAUNCH_TERMS", "SET FBX_FEED_URL",

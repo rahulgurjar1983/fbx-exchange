@@ -8,7 +8,7 @@ CODES = {"restarts": 21, "serve": 22, "chain": 23, "identities": 24, "sessions":
          "images": 29, "migrations": 30, "settings": 31, "play": 32, "logs": 33, "limits": 34}
 LISTENERS = "*:8000,*:8443,127.0.0.1:8080"
 EXCHANGE_LISTENING = "FBX_LISTEN 127.0.0.1:8080"
-RUNNING = {"fbx-exchange-1": "fbx-exchange", "fbx-front-1": "fbx-front", "fbx-net-1": "fbx-front"}
+RUNNING = json.loads((Path(__file__).resolve().parent / "running.json").read_text())
 FILES = ("Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
          "compose.pilot-identity.yaml", "compose.backup.yaml", "compose.pilot-backup.yaml", "fbx-pilot.service", "kratos.yml", "invites")
 LIMITS = (("FBX_BOOK_OPEN_MAX", "book_open_max"), ("FBX_ACCOUNT_OPEN_MAX", "account_open_max"))
