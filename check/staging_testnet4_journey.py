@@ -155,9 +155,10 @@ def journey(state, ask, evidence, final):
     check(str(len(names) + 2), "the_browser_runs_every_step_to_the_end", sp.browser_exit(browser.returncode))
     problems = []
     withdrawal = outcome.get("withdrawal") or {}
-    completed = [l for l in journal() if l["kind"] == "withdrawal_completed"]
+    completed = words.completed_withdrawals(journal(), withdrawal)
     if not withdrawal.get("txid") or len(completed) != 1 or before is None:
-        problems.append(f"no single completed withdrawal to account for: {len(completed)} withdrawal_completed records")
+        problems.append(f"no single completed withdrawal of this run's number {withdrawal.get('id')} to account for: "
+                        f"{len(completed)} withdrawal_completed records")
     else:
         fee = int(completed[0]["body"]["network_fee"])
         after = house_balance()

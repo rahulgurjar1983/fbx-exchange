@@ -202,14 +202,14 @@ so.
   faucet is an app behind an account. So the owner sends the coins. `testnet4-wallet.sh funder`
   (plan 1zb) was never built, and the AWS custody hosts are not reached from here.
 - **The journey (`check/staging_testnet4_journey.py`, server-run, never in PR CI).** It runs against
-  the running `fbx-staging` stack and changes nothing in it but one account. A real browser signs
-  up, verifies its email, enrols TOTP and opens Funds, which must show a testnet4 address and its
-  QR code. The funder sends a deposit; the page's own row must count rising confirmations below
-  `FINAL` and then say it is credited, with the balance. The page's own form withdraws at least
-  the minimum to a fresh funder address; its row must show the txid, count confirmations and say
-  it is completed. The house must pay exactly the journaled network fee. Each screen is saved as
-  evidence with both txids. If the house is not funded, the journey still checks the screens up
-  to the address and fails.
+  the running `fbx-staging` stack and changes nothing in it but the one account it signs up and that
+  account's own deposit and withdrawal. A real browser signs up, verifies its email, enrols TOTP and
+  opens Funds, which must show a testnet4 address and its QR code. The funder sends a deposit; the
+  page's own row must count rising confirmations below `FINAL` and then say it is credited, with the
+  balance. The page's own form withdraws at least the minimum to a fresh funder address; its row
+  must show the txid, count confirmations and say it is completed. The house must pay exactly the
+  journaled network fee. Each screen is saved as evidence with both txids. If the house is not
+  funded, the journey still checks the screens up to the address and fails.
 
 | Id | Given / when | Then | Check |
 |---|---|---|---|

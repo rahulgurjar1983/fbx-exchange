@@ -73,6 +73,11 @@ def short_of_time(deadline, now, wait):
             f"an hour to spare: stopped before it"]
 
 
+def completed_withdrawals(lines, withdrawal):
+    return [l for l in lines if l["kind"] == "withdrawal_completed" and l["body"].get("id") == withdrawal.get("id")
+            and (withdrawal.get("txid") is None or l["body"].get("txid") == withdrawal.get("txid"))]
+
+
 def abort_note(deposit):
     return (f"the deposit {deposit['txid']} of {deposit['sats']} sats sits at the deposit address {deposit['address']} until the wipe: "
             f"that wallet holds them, so wipe.sh refuses unless it is given --sweep <address the coins go to>")
