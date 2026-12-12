@@ -311,7 +311,7 @@ impl SegmentStore {
         self.log(Op::BucketPut);
         let records = Segment::parse(&segment.key(), segment.bytes())?;
         let last = records.last().ok_or(IoError::invalid("empty segment"))?;
-        Box::pin(self.put_once(&segment.key().to_string(), segment.bytes(), last.time)).await
+        Box::pin(self.put_once(&segment.key().to_string(), segment.bytes(), last.time, None)).await
     }
 
     /// Creates a snapshot at the key its position gives (spec 1 Records 6), or confirms its
@@ -329,7 +329,13 @@ impl SegmentStore {
         last: UtcMicros,
     ) -> Result<Put, IoError> {
         self.log(Op::BucketPut);
-        Box::pin(self.put_once(&snapshot_key(position), bytes, last)).await
+        Box::pin(self.put_once(
+            &snapshot_key(position),
+            bytes,
+            last,
+            Some(self.snapshot_bound),
+        ))
+        .await
     }
 
     /// Creates a compressed snapshot at its own key, [`compressed_snapshot_key`] (plan 1zz S1),
@@ -348,7 +354,13 @@ impl SegmentStore {
         last: UtcMicros,
     ) -> Result<Put, IoError> {
         self.log(Op::BucketPut);
-        Box::pin(self.put_once(&compressed_snapshot_key(position), bytes, last)).await
+        Box::pin(self.put_once(
+            &compressed_snapshot_key(position),
+            bytes,
+            last,
+            Some(self.compressed_bound),
+        ))
+        .await
     }
 
     /// The snapshot at a position's old key, or `None` if there is none. At most
@@ -448,7 +460,7 @@ impl SegmentStore {
         };
         let bytes = serde_json::to_vec(&audit).map_err(IoError::storage)?;
         self.log(Op::BucketPut);
-        Box::pin(self.put_once(&checkpoint_key, &bytes, at)).await?;
+        Box::pin(self.put_once(&checkpoint_key, &bytes, at, None)).await?;
         Ok(())
     }
 
@@ -462,7 +474,7 @@ impl SegmentStore {
             return Ok(None);
         };
         self.log(Op::BucketGet);
-        let Some((bytes, mode, until)) = Box::pin(self.get_with_retention(key)).await? else {
+        let Some((bytes, mode, until)) = Box::pin(self.get_with_retention(key, None)).await? else {
             return Ok(None);
         };
         let Ok(audit) = serde_json::from_slice::<AuditObject>(&bytes) else {
@@ -530,7 +542,13 @@ impl SegmentStore {
         }))
     }
 
-    async fn put_once(&self, key: &str, bytes: &[u8], last: UtcMicros) -> Result<Put, IoError> {
+    async fn put_once(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        last: UtcMicros,
+        bound: Option<usize>,
+    ) -> Result<Put, IoError> {
         let seconds = retention_deadline(last, self.retention)?;
         let requested = retention_deadline(last.max((self.clock)()), self.retention)?;
         let deadline = aws_sdk_s3::primitives::DateTime::from_secs(requested);
@@ -549,7 +567,7 @@ impl SegmentStore {
         match sent {
             Ok(_) => Ok(Put::Created),
             Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(412) => {
-                match Box::pin(self.get_with_retention(key)).await? {
+                match Box::pin(self.get_with_retention(key, bound)).await? {
                     Some((held, mode, until)) if held == bytes => {
                         if mode != Some(ObjectLockMode::Compliance)
                             || until.is_none_or(|date| date.secs() < seconds)
@@ -576,7 +594,7 @@ impl SegmentStore {
         let records = Segment::parse(&segment.key(), segment.bytes())?;
         let last = records.last().ok_or(IoError::invalid("empty segment"))?;
         let seconds = retention_deadline(last.time, self.retention)?;
-        match Box::pin(self.get_with_retention(&key)).await? {
+        match Box::pin(self.get_with_retention(&key, None)).await? {
             Some((bytes, mode, until)) if bytes == segment.bytes() => {
                 if mode != Some(ObjectLockMode::Compliance)
                     || until.is_none_or(|date| date.secs() < seconds)
@@ -605,7 +623,7 @@ impl SegmentStore {
     }
 
     async fn get_key(&self, key: &str) -> Result<Option<Vec<u8>>, IoError> {
-        Ok(Box::pin(self.get_with_retention(key))
+        Ok(Box::pin(self.get_with_retention(key, None))
             .await?
             .map(|(bytes, _, _)| bytes))
     }
@@ -632,32 +650,39 @@ impl SegmentStore {
         {
             return Err(IoError::past_read_bound(key, bound));
         }
-        let mut body = object.body;
+        Ok(Some(self.read_within(object.body, key, bound).await?))
+    }
+
+    async fn read_within(
+        &self,
+        mut body: ByteStream,
+        key: &str,
+        bound: usize,
+    ) -> Result<Vec<u8>, IoError> {
         let read = async {
             let mut out = Vec::new();
             while let Some(chunk) = body.try_next().await.map_err(IoError::storage)? {
-                out.extend_from_slice(&chunk);
-                if out.len() > bound {
+                if append_within(&mut out, &chunk, bound) {
                     return Err(IoError::past_read_bound(key, bound));
                 }
             }
             Ok(out)
         };
-        let bytes = match self.body_limit {
+        match self.body_limit {
             Some(limit) => tokio::time::timeout(limit, read).await.map_err(|_e| {
                 IoError::storage(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!("the body of {key} took over {} ms", limit.as_millis()),
                 ))
-            })??,
-            None => read.await?,
-        };
-        Ok(Some(bytes))
+            })?,
+            None => read.await,
+        }
     }
 
     async fn get_with_retention(
         &self,
         key: &str,
+        bound: Option<usize>,
     ) -> Result<
         Option<(
             Vec<u8>,
@@ -677,6 +702,17 @@ impl SegmentStore {
             Ok(object) => {
                 let mode = object.object_lock_mode().cloned();
                 let until = object.object_lock_retain_until_date().copied();
+                if let Some(bound) = bound {
+                    if object
+                        .content_length()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .is_some_and(|n| n > bound)
+                    {
+                        return Err(IoError::past_read_bound(key, bound));
+                    }
+                    let held = self.read_within(object.body, key, bound).await?;
+                    return Ok(Some((held, mode, until)));
+                }
                 let body = object.body.collect();
                 let collected = match self.body_limit {
                     Some(limit) => tokio::time::timeout(limit, body).await.map_err(|_e| {
@@ -777,6 +813,14 @@ fn parse_snapshot_key(key: &str) -> Option<Position> {
         seq.parse().ok()?,
     );
     (snapshot_key(position) == key).then_some(position)
+}
+
+/// Appends `chunk` to `out`, but never more than one byte past `bound` in all, and says whether
+/// `out` is now past it.
+fn append_within(out: &mut Vec<u8>, chunk: &[u8], bound: usize) -> bool {
+    let room = bound.saturating_add(1).saturating_sub(out.len());
+    out.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
+    out.len() > bound
 }
 
 #[cfg(test)]
