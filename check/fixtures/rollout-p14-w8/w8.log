@@ -1,0 +1,347 @@
+PLAY [The fbx pilot exchange host] *********************************************
+
+TASK [Gathering Facts] *********************************************************
+[WARNING]: Host '203.0.113.10' is using the discovered Python interpreter at '/usr/bin/python3.13', but future installation of another Python interpreter could cause a different interpreter to be discovered. See https://docs.ansible.com/ansible-core/2.21/reference_appendices/interpreter_discovery.html for more information.
+ok: [203.0.113.10]
+
+TASK [The phase is certification or production] ********************************
+ok: [203.0.113.10]
+
+TASK [The play's variables are given] ******************************************
+ok: [203.0.113.10]
+
+TASK [invites_enforced is exactly true or false, so a typo can never open registration] ***
+ok: [203.0.113.10]
+
+TASK [account_open_max, when given, is a whole number from 1 to 200, so a typo can never refuse every order] ***
+ok: [203.0.113.10]
+
+TASK [book_open_max, when given, is a whole number from 1 to 10000, so a typo can never refuse every order] ***
+ok: [203.0.113.10]
+
+TASK [compressed_snapshots, when given, is true or false, so a typo can never turn compressed snapshots on (plan 1zz S1b)] ***
+ok: [203.0.113.10]
+
+TASK [The book's open-order limit, 190 unless the play names one (spec 1zu section 13)] ***
+ok: [203.0.113.10]
+
+TASK [The invite list on the build machine] ************************************
+ok: [203.0.113.10 -> localhost]
+
+TASK [The invite list is there] ************************************************
+ok: [203.0.113.10]
+
+TASK [The SMTP file on the build machine] **************************************
+ok: [203.0.113.10 -> localhost]
+
+TASK [The SMTP file is there and owner-only] ***********************************
+ok: [203.0.113.10]
+
+TASK [The age recipients on the build machine] *********************************
+ok: [203.0.113.10 -> localhost]
+
+TASK [The age recipients file is there] ****************************************
+ok: [203.0.113.10]
+
+TASK [The age recipients file is not group or world writable] ******************
+ok: [203.0.113.10]
+
+TASK [The age recipients] ******************************************************
+ok: [203.0.113.10 -> localhost]
+
+TASK [The age recipients are valid age1 Bech32 keys] ***************************
+ok: [203.0.113.10 -> localhost]
+
+TASK [The custody listeners' settings are well formed] *************************
+skipping: [203.0.113.10]
+
+TASK [The test bucket's lifecycle expiry, from stack.tf (plan 1j section 4.2)] ***
+ok: [203.0.113.10]
+
+TASK [Stack.tf names the test bucket's expiry once] ****************************
+ok: [203.0.113.10]
+
+TASK [The launch terms on the build machine] ***********************************
+ok: [203.0.113.10 -> localhost]
+
+TASK [The launch terms on the host] ********************************************
+ok: [203.0.113.10]
+
+TASK [Whether the host holds a journal's secrets] ******************************
+ok: [203.0.113.10]
+
+TASK [The launch terms match the host's journal] *******************************
+ok: [203.0.113.10]
+
+TASK [The host's phase marker] *************************************************
+ok: [203.0.113.10]
+
+TASK [The host's phase is this play's phase] ***********************************
+ok: [203.0.113.10]
+
+TASK [What an unmarked host holds in /opt/fbx/state] ***************************
+skipping: [203.0.113.10]
+
+TASK [Whether an unmarked host has Docker] *************************************
+skipping: [203.0.113.10]
+
+TASK [Whether an unmarked host holds the fbx_postgres volume's folder] *********
+skipping: [203.0.113.10]
+
+TASK [Whether an unmarked host holds the fbx_postgres volume] ******************
+skipping: [203.0.113.10]
+
+TASK [Docker answers for an unmarked host] *************************************
+skipping: [203.0.113.10]
+
+TASK [An unmarked host holds no state] *****************************************
+skipping: [203.0.113.10]
+
+TASK [The package lists are fresh] *********************************************
+ok: [203.0.113.10]
+
+TASK [Packages] ****************************************************************
+ok: [203.0.113.10]
+
+TASK [Services present] ********************************************************
+ok: [203.0.113.10]
+
+TASK [systemd-timesyncd is off] ************************************************
+skipping: [203.0.113.10]
+
+TASK [The host's chrony takes the Amazon Time Sync endpoint alone] *************
+ok: [203.0.113.10]
+
+TASK [chrony runs] *************************************************************
+ok: [203.0.113.10]
+
+TASK [systemd-resolved's drop-in directory] ************************************
+ok: [203.0.113.10]
+
+TASK [systemd-resolved answers no LLMNR or mDNS, so nothing listens on 5355 or 5353] ***
+ok: [203.0.113.10]
+
+TASK [The resolver's settings apply before its listeners are read] *************
+
+TASK [Nothing listens on 5355 or 5353] *****************************************
+ok: [203.0.113.10]
+
+TASK [chrony's new configuration applies before anything reads the clock] ******
+
+TASK [chrony is synchronised to the endpoint] **********************************
+ok: [203.0.113.10]
+
+TASK [sshd takes keys only and no root] ****************************************
+ok: [203.0.113.10]
+
+TASK [Docker's client configuration directory] *********************************
+ok: [203.0.113.10]
+
+TASK [Docker pulls from ECR with the instance's role] **************************
+ok: [203.0.113.10]
+
+TASK [Docker runs] *************************************************************
+ok: [203.0.113.10]
+
+TASK [The fbx user owns the secrets] *******************************************
+ok: [203.0.113.10]
+
+TASK [Directories] *************************************************************
+ok: [203.0.113.10] => (item={'path': '/opt/fbx', 'owner': 'root', 'mode': '0755'})
+ok: [203.0.113.10] => (item={'path': '/opt/fbx/deploy', 'owner': 'root', 'mode': '0755'})
+ok: [203.0.113.10] => (item={'path': '/opt/fbx/state', 'owner': 'fbx', 'mode': '0700'})
+
+TASK [Caddy's directories] *****************************************************
+ok: [203.0.113.10] => (item={'path': '/opt/fbx/caddy', 'owner': 'root', 'mode': '0755'})
+ok: [203.0.113.10] => (item={'path': '/opt/fbx/caddy/data', 'owner': '65532', 'mode': '0700'})
+ok: [203.0.113.10] => (item={'path': '/opt/fbx/caddy/config', 'owner': '65532', 'mode': '0700'})
+
+TASK [The phase marker, written on the first run] ******************************
+ok: [203.0.113.10]
+
+TASK [Whether the stack's unit is on the host] *********************************
+ok: [203.0.113.10]
+
+TASK [The stack waits while a new journal's secrets and terms are placed] ******
+skipping: [203.0.113.10]
+
+TASK [The stack stops before its unit changes, on a host without a journal] ****
+skipping: [203.0.113.10]
+
+TASK [The stack's unit] ********************************************************
+changed: [203.0.113.10]
+
+TASK [The unit's drop-in directory] ********************************************
+ok: [203.0.113.10]
+
+TASK [What an older release made for open registration is gone, the setting being FBX_OPEN_REGISTRATION in host.env now] ***
+ok: [203.0.113.10] => (item=/etc/systemd/system/fbx-pilot.service.d/open-registration.conf)
+ok: [203.0.113.10] => (item=/opt/fbx/deploy/compose.pilot-open-registration.yaml)
+
+TASK [The custody listeners' settings] *****************************************
+skipping: [203.0.113.10]
+
+TASK [The custody overlay in the stack's unit] *********************************
+skipping: [203.0.113.10]
+
+TASK [No custody overlay without custody_listeners] ****************************
+ok: [203.0.113.10]
+
+TASK [systemd reads the new unit and drop-ins before any secret or terms reach the host] ***
+ok: [203.0.113.10]
+
+TASK [The exchange's settings for this phase alone] ****************************
+ok: [203.0.113.10]
+
+TASK [The stack's settings] ****************************************************
+changed: [203.0.113.10]
+
+TASK [The script that makes the secrets] ***************************************
+changed: [203.0.113.10]
+
+TASK [The launch terms, staged for the secrets only as the rule checked them] ***
+skipping: [203.0.113.10]
+
+TASK [The staged launch terms] *************************************************
+skipping: [203.0.113.10]
+
+TASK [The staged launch terms are the ones the rule checked] *******************
+skipping: [203.0.113.10]
+
+TASK [The secrets, made on the host once] **************************************
+[WARNING]: Unable to use '/home/fbx/.ansible/tmp' as temporary directory, falling back to system default: [Errno 13] Permission denied: '/home/fbx'
+
+Unable to use '/home/fbx/.ansible/tmp' as temporary directory, falling back to system default.
+
+<<< caused by >>>
+
+[Errno 13] Permission denied: '/home/fbx'
+
+ok: [203.0.113.10]
+
+TASK [No staged terms are left] ************************************************
+ok: [203.0.113.10]
+
+TASK [The installed launch terms] **********************************************
+skipping: [203.0.113.10]
+
+TASK [The installed launch terms are the ones the rule checked] ****************
+skipping: [203.0.113.10]
+
+TASK [The launch terms, 0400 to the fbx user] **********************************
+skipping: [203.0.113.10]
+
+TASK [The launch terms on the build machine, read again] ***********************
+skipping: [203.0.113.10]
+
+TASK [The build machine's launch terms did not change during the play] *********
+skipping: [203.0.113.10]
+
+TASK [The stack may start, its journal's secrets and terms in place] ***********
+ok: [203.0.113.10]
+
+TASK [Kratos's SMTP file] ******************************************************
+ok: [203.0.113.10]
+
+TASK [The invite directory] ****************************************************
+ok: [203.0.113.10]
+
+TASK [The script that replaces the invite list in one rename] ******************
+ok: [203.0.113.10]
+
+TASK [The next invite list] ****************************************************
+ok: [203.0.113.10]
+
+TASK [The invite list, replaced in one rename] *********************************
+ok: [203.0.113.10]
+
+TASK [Kratos's directories] ****************************************************
+ok: [203.0.113.10] => (item=/opt/fbx/deploy/kratos)
+ok: [203.0.113.10] => (item=/opt/fbx/deploy/kratos/templates/verification_code/valid)
+
+TASK [Kratos's identity schema and mail templates] *****************************
+ok: [203.0.113.10] => (item=identity.schema.json)
+ok: [203.0.113.10] => (item=templates/verification_code/valid/email.subject.gotmpl)
+ok: [203.0.113.10] => (item=templates/verification_code/valid/email.body.plaintext.gotmpl)
+ok: [203.0.113.10] => (item=templates/verification_code/valid/email.body.gotmpl)
+
+TASK [Kratos's pilot configuration] ********************************************
+ok: [203.0.113.10]
+
+TASK [The script that wipes the host's state] **********************************
+changed: [203.0.113.10]
+
+TASK [The smoke and reset scripts] *********************************************
+ok: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../pilot-kratos-admin.sh', 'dest': 'pilot-kratos-admin.sh', 'mode': '0644'})
+ok: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../pilot-smoke-invite.sh', 'dest': 'pilot-smoke-invite.sh', 'mode': '0755'})
+ok: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../pilot-smoke-cleanup.sh', 'dest': 'pilot-smoke-cleanup.sh', 'mode': '0755'})
+ok: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../pilot-reset-identity.sh', 'dest': 'pilot-reset-identity.sh', 'mode': '0755'})
+ok: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../pilot-invites-replace.sh', 'dest': 'pilot-invites-replace.sh', 'mode': '0755'})
+ok: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../pilot-feedback.sh', 'dest': 'pilot-feedback.sh', 'mode': '0755'})
+changed: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../../../check/fbx_request.py', 'dest': 'fbx_request.py', 'mode': '0644'})
+changed: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../../database-backup.sh', 'dest': 'database-backup.sh', 'mode': '0755'})
+changed: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../database-backup-metrics.sh', 'dest': 'database-backup-metrics.sh', 'mode': '0755'})
+
+TASK [The recovery directory] **************************************************
+changed: [203.0.113.10]
+
+TASK [The recovery scripts (docs/pilot-runbook.md, Recovery)] ******************
+changed: [203.0.113.10] => (item={'dest': 'seal-secrets.sh'})
+changed: [203.0.113.10] => (item={'dest': 'unseal-secrets.sh'})
+changed: [203.0.113.10] => (item={'dest': 'restore-database.sh'})
+changed: [203.0.113.10] => (item={'dest': 'prove-accounts.sh'})
+
+TASK [The owner's age recipients for the sealed secrets copy] ******************
+changed: [203.0.113.10]
+
+TASK [The database backup cipher pass, made on the host once] ******************
+changed: [203.0.113.10]
+
+TASK [The backup and sealing units] ********************************************
+changed: [203.0.113.10] => (item={'dest': 'fbx-database-backup@.service'})
+changed: [203.0.113.10] => (item={'dest': 'fbx-database-backup-full.timer'})
+changed: [203.0.113.10] => (item={'dest': 'fbx-database-backup-diff.timer'})
+changed: [203.0.113.10] => (item={'dest': 'fbx-database-backup-check.service'})
+changed: [203.0.113.10] => (item={'dest': 'fbx-database-backup-check.timer'})
+changed: [203.0.113.10] => (item={'dest': 'fbx-seal-secrets.service'})
+changed: [203.0.113.10] => (item={'dest': 'fbx-seal-secrets.timer'})
+
+TASK [The stack's files] *******************************************************
+changed: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../../compose.yaml', 'dest': 'compose.yaml'})
+changed: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../../compose.identity.yaml', 'dest': 'compose.identity.yaml'})
+ok: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../../compose.invites.yaml', 'dest': 'compose.invites.yaml'})
+ok: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../compose.cert.yaml', 'dest': 'compose.cert.yaml'})
+changed: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../compose.pilot.yaml', 'dest': 'compose.pilot.yaml'})
+ok: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../compose.pilot-identity.yaml', 'dest': 'compose.pilot-identity.yaml'})
+ok: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../compose.pilot-custody.yaml', 'dest': 'compose.pilot-custody.yaml'})
+changed: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../../compose.backup.yaml', 'dest': 'compose.backup.yaml'})
+changed: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../compose.pilot-backup.yaml', 'dest': 'compose.pilot-backup.yaml'})
+ok: [203.0.113.10] => (item={'src': '/home/build/fbx/deploy/aws/ansible/../compose.pilot-terms.yaml', 'dest': 'compose.pilot-terms.yaml'})
+
+TASK [The pilot's site file] ***************************************************
+ok: [203.0.113.10]
+
+TASK [Containers the pilot stack does not run] *********************************
+ok: [203.0.113.10]
+
+TASK [The stack runs at boot, or stays stopped for a recovery (stack_running=false, runbook R3)] ***
+ok: [203.0.113.10]
+
+TASK [The database backup stanza, so the host archives WAL from the stack's first start] ***
+[ERROR]: Task failed: Module failed: The command exited with a non-zero return code.
+Origin: /home/build/fbx/deploy/aws/ansible/pilot.yml:181:7
+
+179         daemon_reload: true
+180
+181     - name: The database backup stanza, so the host archives WAL from the stack's first start
+          ^ column 7
+
+fatal: [203.0.113.10]: FAILED! => {"changed": false, "changed_when_result": false, "cmd": ["/opt/fbx/deploy/database-backup.sh", "stanza"], "delta": "0:00:00.082770", "end": "2026-12-12 20:53:13.292455", "msg": "The command exited with a non-zero return code.", "rc": 126, "start": "2026-12-12 20:53:13.209685", "stderr": "", "stderr_lines": [], "stdout": "OCI runtime exec failed: exec failed: unable to start container process: exec: \"pgbackrest\": executable file not found in $PATH: unknown", "stdout_lines": ["OCI runtime exec failed: exec failed: unable to start container process: exec: \"pgbackrest\": executable file not found in $PATH: unknown"]}
+
+RUNNING HANDLER [Restart the stack] ********************************************
+changed: [203.0.113.10]
+
+PLAY RECAP *********************************************************************
+203.0.113.10              : ok=74   changed=12   unreachable=0    failed=1    skipped=20   rescued=0    ignored=0   
+
+STOP W8: exit 2; the journal /home/operator/.config/fbx/pilot-rollout-p14-20261213.jsonl shows where; run the same command again to resume
