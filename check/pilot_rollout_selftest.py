@@ -3885,8 +3885,8 @@ P16_NAME = "p16s_input_starts_at_the_release_after_p15_and_turns_compressed_snap
 def p16_tie(spec, release):
     if spec.get("from") != P16_FROM:
         return [f"p16's input starts from {spec.get('from')}, not the release the pilot runs after p15, {P16_FROM}"]
-    if release not in (P15_FROM, P16_FROM):
-        return [f"deploy/aws/pilot-release names {release}: neither the release p15 rolls from, {P15_FROM}, nor p16's from {P16_FROM}"]
+    if release != P16_FROM:
+        return [f"deploy/aws/pilot-release names {release}, not p16's from {P16_FROM}; U1 refuses a target whose pointer does not name it"]
     return []
 
 
@@ -3985,7 +3985,7 @@ def roll_p16_input(rig):
         problems.append(f"the input selftest refuses p16: {(validated.stdout + validated.stderr)[-300:]}")
     release = (AWS / "pilot-release").read_text().strip()
     problems += p16_tie(spec, release)
-    for planted, given, ties in ((P16_FROM, spec, True), (P15_FROM, spec, True), ("5" * 40, spec, False),
+    for planted, given, ties in ((P16_FROM, spec, True), (P15_FROM, spec, False), ("5" * 40, spec, False),
                                  ("5" * 40, {**spec, "from": "5" * 40}, False), (P15_FROM, {**spec, "from": P15_FROM}, False)):
         if (not p16_tie(given, planted)) != ties:
             problems.append(f"a release pointer of {planted} with p16's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
