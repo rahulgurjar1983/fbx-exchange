@@ -278,22 +278,28 @@ active.
   higher F that passes `267,000 × F` past the budget is refused, never started. **A landed house
   funding does not block the next one.** A house funding is admitted against the committed total
   above, not against a balance it is meant to raise, so a partial house funding never blocks the
-  next intended funding. **Before an operational transfer — the top-up, a sweep, the withdrawal or
-  the cancel — the preflight checks the sender's actual balance** against the reserve the
+  next intended funding. **Before a forward operational transfer — the top-up, a sweep or the
+  withdrawal — the preflight checks the sender's actual balance** against the reserve the
   operations that remain still need, counted from completed operations: before the top-up is final
   the house owes the top-up value, its gas, the withdrawal and the cancel, `267,000 × F`; once the
   top-up is final it owes the withdrawal and the cancel, `111,000 × F`; once the withdrawal is
-  final it owes the cancel alone, `21,000 × F`. The seat, once its top-up is final, owes its sweep,
+  final it owes the cancel alone, `21,000 × F`. **A recovery cancel is checked against its own fee
+  alone.** The preflight checks only that the house holds the cancel's `21,000 × F`
+  (`python3 -c "print(21000*10**10)"` is 210,000,000,000,000 wei at 10 gwei), never the reserve the
+  operations that remain still need, and admits the cancel whatever its state: a pending top-up or
+  withdrawal does not block it, because a live attempt must stay cancellable while its gas exists.
+  The seat, once its top-up is final, owes its sweep,
   `90,000 × F`; the `45,000 × F` the top-up leaves over is not a reserve. At 10 gwei the house
   holds 0.00144 ETH after the top-up (`python3 -c
   "print(3*10**15-(int(1.5*90000)+21000)*10**10)"`), which covers the `111,000 × F` it then owes
   (`python3 -c "print((90000+21000)*10**10)"` is 1,110,000,000,000,000 wei); a landed balance short
-  of the still-owed reserve refuses the next operational transfer, for example because the owner
-  sent less than committed. A global sum is not enough.
+  of the still-owed reserve refuses the next forward operational transfer, for example because the
+  owner sent less than committed. A global sum is not enough.
   The top-up is the 1.5 times sweep estimate above, not plan 1zr's 0.01 ETH ceiling. Plan 1zr's
-  recovery paths draw from the same reserve; one the reserve cannot cover leaves the attempt unsent
-  with its hold in place. If the committed sum passes its funds the profile does not start; if a
-  landed sum does, it makes no next operational transfer.
+  recovery paths draw from the same reserve, but a recovery cancel needs only its own fee as above;
+  a path the reserve cannot cover leaves the attempt unsent with its hold in place. If the
+  committed sum passes its funds the profile does not start; if a landed sum does, it makes no
+  next forward operational transfer.
 
 ## 4. Custody on mainnet
 
@@ -623,11 +629,11 @@ is in the line checker, its self-test and the vectors before any Rust.
     | `deposit_day`, `net`, `day`, `exchange_day` at 10,000 sat and 5,000,000 micro-USDT | writer and replay: a credit takes the narrower cap; both keys sign | `the_certification_limits_are_10000_sat_and_5000000_micro_usdt` |
     | One 10,000-sat BTC deposit, 30,000 sat total with the house allowance | writer: a second BTC credit before the owner's withdrawal is `over_limit` (N at `net`); after a withdrawal and a later UTC day it can be credited, so the one-shot budget is the owner's action and the transfer admission, not a cap | `a_certification_second_btc_credit_before_a_withdrawal_is_over_limit`, `a_certification_credit_after_a_withdrawal_and_a_new_day_is_credited` |
     | One 5 USDT deposit | writer: a second USDT credit before the owner's withdrawal is `over_limit`; the rollover and withdrawal rule is BTC's | `a_certification_second_usdt_credit_before_a_withdrawal_is_over_limit` |
-    | At most 0.003 ETH, covering top-up, sweep, withdrawal, recovery cancel and plan 1zr's recovery paths | preflight refusal before start unless the committed ETH covers the house (the top-up value, 1.5× the sweep fee, with 45,000×F stranded at the seat, plus its gas, the withdrawal and the cancel) and the seat's top-up covers the sweep; a house funding is admitted against the committed budget, so a partial one does not block the next; before an operational transfer (top-up, sweep, withdrawal, cancel) the sender's actual balance is checked against the reserve the remaining operations still need (the house 267,000×F before the top-up, 111,000×F after it, 21,000×F after the withdrawal; the seat 90,000×F after its top-up); a shortfall makes no next operational transfer | `the_certification_eth_reservation_covers_each_sender` |
+    | At most 0.003 ETH, covering top-up, sweep, withdrawal, recovery cancel and plan 1zr's recovery paths | preflight refusal before start unless the committed ETH covers the house (the top-up value, 1.5× the sweep fee, with 45,000×F stranded at the seat, plus its gas, the withdrawal and the cancel) and the seat's top-up covers the sweep; a house funding is admitted against the committed budget, so a partial one does not block the next; before a forward operational transfer (top-up, sweep, withdrawal) the sender's actual balance is checked against the reserve the remaining operations still need (the house 267,000×F before the top-up, 111,000×F after it, 21,000×F after the withdrawal; the seat 90,000×F after its top-up); a recovery cancel is checked against its own 21,000×F alone, whatever remains, so it is admitted while the house covers it; a shortfall makes no next operational transfer | `the_certification_eth_reservation_covers_each_sender` |
     | No BTC fee above 5,000 sat | adapter refusal before signing | `a_certification_btc_fee_above_5000_sat_is_refused` |
     | No replenishment | preflight refusal: the one journaled narrowing is the one-time authorization; each remaining house funding is admitted against the recorded `house_funded` plus open reservations, and an open reservation blocks the next funding on its asset until the original has landed or can no longer land (a conflicting spend only once final), also after a restart; a second narrowing and any funding past the one-shot budget are refused before it is sent; an arrival is always recorded; an external transfer to a shown address is recorded and bounded by section 2, and the owner sends none | `a_certification_replenishment_is_refused`, `a_certification_second_funding_is_refused_after_a_restart`, `a_certification_funding_in_flight_blocks_the_next_after_a_restart`, `a_certification_conflicting_spend_closes_the_reservation_only_when_final` |
     | A cap bounds credits, not arrivals to a shown address | writer: the credit is `over_limit`, the arrival is recorded | `an_arrival_above_the_certification_cap_goes_to_suspense` |
-    | Fees estimated against the funds before start | preflight refusal before start when the BTC fees pass the 20,000-sat allowance or the committed ETH does not cover the house's outflow and the seat's top-up; before an operational transfer, the sender's actual balance against the reserve the remaining operations still need | `the_certification_preflight_refuses_when_fees_exceed_the_funds`, `the_certification_preflight_checks_committed_funding_before_start` |
+    | Fees estimated against the funds before start | preflight refusal before start when the BTC fees pass the 20,000-sat allowance or the committed ETH does not cover the house's outflow and the seat's top-up; before a forward operational transfer, the sender's actual balance against the reserve the remaining operations still need, and a recovery cancel against its own fee alone | `the_certification_preflight_refuses_when_fees_exceed_the_funds`, `the_certification_preflight_checks_committed_funding_before_start` |
 34. **The per-account deposit cap holds** (plan 1zs slices 0 and 1). A credit past `deposit_day` for
     its UTC day is `over_limit`, is credited out only with room on the day of the credit out, and
     replay and a snapshot restore agree.
