@@ -9164,17 +9164,15 @@ async fn limits_usage_answers_the_writers_own_sums() {
         keys,
     )
     .expect("custody terms")
-    .with_limits(
-        Limits::certification().with(
-            Asset::Btc,
-            AssetLimits {
-                ceiling: 2_100_000_000_000_000,
-                day: Some(5_000_000),
-                exchange_day: Some(5_000_000),
-                net: Some(1_000_000_000),
-            },
-        ),
-    )
+    .with_limits(Limits::certification().with(
+        Asset::Btc,
+        AssetLimits {
+            ceiling: 2_100_000_000_000_000,
+            day: Some(5_000_000),
+            exchange_day: Some(5_000_000),
+            net: Some(1_000_000_000),
+        },
+    ))
     .expect("the limits");
     let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
@@ -9365,11 +9363,7 @@ async fn limits_usage_answers_the_writers_own_sums() {
         usage["position"]["seq"].as_u64().expect("seq") > 0,
         "{usage}"
     );
-    assert_eq!(
-        requested(&s).await,
-        records,
-        "the route writes nothing"
-    );
+    assert_eq!(requested(&s).await, records, "the route writes nothing");
     for listener in [
         fbx_api::internal::custody_api(s.app.service_handle()),
         s.app.router(),
