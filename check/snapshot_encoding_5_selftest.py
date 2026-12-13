@@ -72,6 +72,12 @@ def main():
         open_batches = sorted({o["open"]["batch"] for _, o in engine(states["open"])["live"] if o["open"]["batch"] is not None})
         if not all(b in batches(states["open"]) for b in open_batches):
             failures.append(f"the open fixture keeps {batches(states['open'])}, not its open orders' batches {open_batches}")
+        extra = copy.deepcopy(states["open"])
+        first = extra["book"]["batches"][0][1]
+        extra["book"]["batches"].insert(1, [20, {"gen": first["gen"], "seq": 20}])
+        r = run(ENCODER, extra, out)
+        if r.returncode != 0 or out.read_text() != (HERE / FIXTURES["open"][1]).read_text():
+            failures.append(f"a batch outside K changes the open bytes: {r.stdout.strip()}")
 
         open_dropped = copy.deepcopy(states["open"])
         live_batch = next(o["open"]["batch"] for _, o in engine(open_dropped)["live"] if o["open"]["batch"] is not None)
