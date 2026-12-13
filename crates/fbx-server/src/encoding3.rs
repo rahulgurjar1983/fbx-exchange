@@ -688,8 +688,21 @@ pub(crate) fn book_from_bytes(bytes: &[u8], config: EngineConfig) -> Result<Book
 
 impl BookWire {
     fn into_book(self, config: EngineConfig) -> Result<Book, String> {
+        let state = self.engine.into_state()?;
+        let accepted = self
+            .placed
+            .iter()
+            .filter(|(a, c, _)| {
+                state
+                    .accounts
+                    .get(&account_id(*a))
+                    .and_then(|account| account.answers.get(c))
+                    .is_some_and(|answer| matches!(answer.reply, Reply::Accepted { .. }))
+            })
+            .map(|(a, _, p)| (account_id(*a), p.position().seq()))
+            .collect();
         Ok(Book {
-            engine: Engine::from_state(config, self.engine.into_state()?),
+            engine: Engine::from_state(config, state),
             batches: self
                 .batches
                 .into_iter()
@@ -702,6 +715,7 @@ impl BookWire {
                 .into_iter()
                 .map(|(a, c, p)| ((account_id(a), c), p.position()))
                 .collect(),
+            accepted,
             last_clear: self
                 .last_clear
                 .map(|(p, t)| (Price::new(p), UtcMicros::new(t))),

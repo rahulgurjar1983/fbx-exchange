@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fbx_core::engine::{
     Answer, BTC_FAUCET_SATS, Engine, EngineConfig, Fills, Funds, OpenOrder, Place, QueuedRequest,
@@ -217,6 +217,9 @@ pub(crate) struct Book {
     pub(crate) reference: Option<Price>,
     /// Where each client order id was first answered, by account then client id.
     pub(crate) placed: BTreeMap<(AccountId, u64), Position>,
+    /// The record sequence of each accepted place, by account then sequence, so the place
+    /// budget counts only what was placed and never scans a history of refusals (plan 1zz R).
+    pub(crate) accepted: BTreeSet<(AccountId, u64)>,
     pub(crate) last_clear: Option<(Price, UtcMicros)>,
     pub(crate) last_scheduled: Option<UtcMicros>,
     pub(crate) recovered_at: Option<UtcMicros>,
@@ -361,6 +364,7 @@ impl Book {
             sealed: None,
             reference: None,
             placed: BTreeMap::new(),
+            accepted: BTreeSet::new(),
             last_clear: None,
             last_scheduled: None,
             recovered_at: None,
@@ -1990,12 +1994,10 @@ impl Book {
             ));
         }
         if let Some(max) = limits.account_order_max {
+            let low = at.get().saturating_sub(limits.order_window);
             let counted = self
-                .placed
-                .range((place.account, 0)..=(place.account, u64::MAX))
-                .filter(|(_, position)| {
-                    at.get().saturating_sub(position.seq()) <= limits.order_window
-                })
+                .accepted
+                .range((place.account, low)..=(place.account, at.get()))
                 .take(max)
                 .count();
             if counted >= max {
@@ -2227,6 +2229,7 @@ impl Book {
         }
         let before = self.funds([place.account]);
         let answer = self.engine.place(place, seq, reference);
+        let accepted = matches!(&answer.reply, Reply::Accepted { .. });
         let body = match answer.reply {
             Reply::Accepted { .. } => Body::OrderAccepted {
                 client_id: place.client_id,
@@ -2262,6 +2265,9 @@ impl Book {
         {
             self.placed
                 .insert((place.account, place.client_id), position);
+            if accepted {
+                self.accepted.insert((place.account, position.seq()));
+            }
         }
         self.balances(&before, tx, true)?;
         Ok(answer)
