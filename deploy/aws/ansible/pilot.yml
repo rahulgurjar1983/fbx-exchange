@@ -104,6 +104,11 @@
         dest: /opt/fbx/recovery-recipients
         mode: "0644"
 
+    - name: The backup repository is not given a new cipher pass
+      ansible.builtin.script:
+        cmd: "{{ aws }}/pgbackrest-pass-guard.sh /opt/fbx/state/secrets/pgbackrest.env {{ database_backup_bucket }} {{ backup_region }} pgbackrest/"
+      changed_when: false
+
     - name: The database backup cipher pass, made on the host once
       ansible.builtin.shell:
         cmd: |
@@ -177,6 +182,9 @@
         enabled: "{{ running }}"
         state: "{{ 'started' if running else 'stopped' }}"
         daemon_reload: true
+
+    - name: The stack's pending restart, before the stanza reads the running container
+      ansible.builtin.meta: flush_handlers
 
     - name: The database backup stanza, so the host archives WAL from the stack's first start
       ansible.builtin.command:

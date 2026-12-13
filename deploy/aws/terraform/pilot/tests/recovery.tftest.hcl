@@ -174,3 +174,27 @@ run "the_database_backup_bucket_is_an_output_for_the_play" {
     error_message = "terraform output database_backup_bucket, which pilot-play.sh reads for host.env, is missing or wrong."
   }
 }
+
+run "the_disk_exhaustion_alarm_pages_before_the_disk_fills" {
+  command = plan
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.alarm_name == "fbx-pilot-database-backup-disk-exhaustion" &&
+      aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.namespace == "FBX/DatabaseBackup" &&
+      aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.metric_name == "WalExhaustionHours" &&
+      aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.statistic == "Minimum" &&
+      aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.threshold == 12 &&
+      aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.comparison_operator == "LessThanThreshold" &&
+      aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.treat_missing_data == "breaching"
+    )
+    error_message = "the disk exhaustion alarm must fire below 12 hours at the current WAL growth, on the least headroom, and on silence."
+  }
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.alarm_actions == toset(["arn:aws:sns:us-east-1:688090942172:fbx-pilot-alerts"]) &&
+      aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.ok_actions == toset(["arn:aws:sns:us-east-1:688090942172:fbx-pilot-alerts"])
+    )
+    error_message = "the disk exhaustion alarm does not page the alerts topic on alarm and on recovery."
+  }
+}
+
