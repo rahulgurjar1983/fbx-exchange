@@ -79,6 +79,13 @@ def main():
         if r.returncode != 0 or out.read_text() != (HERE / FIXTURES["open"][1]).read_text():
             failures.append(f"a batch outside K changes the open bytes: {r.stdout.strip()}")
 
+        invalid = copy.deepcopy(states["open"])
+        first = invalid["book"]["batches"][0][1]
+        invalid["book"]["batches"].insert(1, [20, {"gen": first["gen"], "seq": 21}])
+        outcome = refused(ENCODER, invalid, out, "is not at seq")
+        if outcome:
+            failures.append(f"the encoder takes an invalid batch outside K: {outcome}")
+
         open_dropped = copy.deepcopy(states["open"])
         live_batch = next(o["open"]["batch"] for _, o in engine(open_dropped)["live"] if o["open"]["batch"] is not None)
         open_dropped["book"]["batches"] = [b for b in open_dropped["book"]["batches"] if b[0] != live_batch]

@@ -933,7 +933,15 @@ fn a_snapshot_record_names_encoding_4_or_5_only_under_format_2() {
     let terms = test_custody();
     let (two, _) = Chain::launch_format_2(Generation::new(2), UtcMicros::new(1), 2, terms)
         .expect("a format-2 launch");
-    for (format, taken) in [(4, true), (5, true), (0, false), (6, false)] {
+    for (format, taken) in [
+        (1, false),
+        (2, false),
+        (3, false),
+        (4, true),
+        (5, true),
+        (0, false),
+        (6, false),
+    ] {
         assert_eq!(
             two.clone()
                 .append(UtcMicros::new(2), None, snapshot_of(&two, format))
