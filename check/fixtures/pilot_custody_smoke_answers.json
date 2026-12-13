@@ -183,7 +183,8 @@
    "amount": "0.00020000",
    "category": "send",
    "confirmations": 6,
-   "txid": "1dd7eea05a6f42892d5b699d2fcc4536cdf6a7922c157b756def9c940a6ff234"
+   "txid": "1dd7eea05a6f42892d5b699d2fcc4536cdf6a7922c157b756def9c940a6ff234",
+   "vout": 1
   },
   {
    "address": "bcrt1qvqn8ug34qzxgfl8dj5e0rd4n7cy4hlar74ntnt",

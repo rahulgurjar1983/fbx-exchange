@@ -276,17 +276,21 @@ def e10(s, a, passed, p):
 
 
 class Reading:
-    def __init__(self, usage, deposits, sends, after=None):
+    def __init__(self, usage, deposits, sends, after=None, late=None):
         self.usage = usage
         self.deposits = deposits
         self.sends = sends
         self.gen = usage["position"]["generation"]
         self.before = int(usage["position"]["seq"])
         self.after = after
+        self.late = late
         self.read = False
 
-    def watermark(self):
-        seq = self.after if self.read and self.after is not None else self.before
+    def watermark(self, limit):
+        if self.read and limit == 1 and self.late is not None:
+            seq = self.late
+        else:
+            seq = self.after if self.read and self.after is not None else self.before
         return {"gen": self.gen, "seq": seq}
 
     def api(self, method, target, body=None):
@@ -296,7 +300,7 @@ class Reading:
         page = self.deposits[offset:offset + limit]
         following = offset + len(page)
         return {"account": self.usage["account"], "deposits": page,
-                "next": str(following) if following < len(self.deposits) else None, "watermark": self.watermark()}
+                "next": str(following) if following < len(self.deposits) else None, "watermark": self.watermark(limit)}
 
     def operator_get(self, target):
         self.read = True
@@ -352,7 +356,8 @@ def e11(s, a, passed, p):
 
     credited = [{"txid": f"{n:064x}", "state": "credited", "amount": "0.00020000"} for n in range(150)]
     credited[-1]["txid"] = "dd" * 32
-    one = [{"category": "send", "address": address, "amount": "0.00020000", "txid": "dd" * 32, "confirmations": 6}]
+    credited[-1]["k"] = 3
+    one = [{"category": "send", "address": address, "amount": "0.00020000", "txid": "dd" * 32, "vout": 3, "confirmations": 6}]
     expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, credited, one), address, house)), passed["E.11"])
     received = [{"category": "receive", "address": "bcrt1qreceiveonly", "amount": "0.00001000", "txid": f"{n:064x}",
                  "confirmations": 6} for n in range(s.WALLET_PAGE)]
@@ -361,6 +366,19 @@ def e11(s, a, passed, p):
     seq = int(usage["position"]["seq"])
     expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, [], [], after=seq + 1), address, house)), "FAIL E.11:")
     expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, [], [], after=seq), address, house)), passed["E.11"])
+
+    tx = a["deposits"]["deposits"][0]["txid"]
+    credited_send = {"category": "send", "address": address, "amount": "0.00020000", "txid": tx, "vout": 1, "confirmations": 6}
+    second = {"category": "send", "address": address, "amount": "0.00020000", "txid": tx, "vout": 0, "confirmations": 0}
+    change = {"category": "send", "address": "bcrt1qfunderchange", "amount": "-0.00009000", "txid": tx, "vout": 2, "confirmations": 0}
+    back = {"category": "receive", "address": "bcrt1qfunderchange", "amount": "0.00009000", "txid": tx, "vout": 2, "confirmations": 0}
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, [credited_send, second, change, back], address, house)),
+           "FAIL E.11: the net deposits 0 plus pending 20000 plus 40000 pass the net cap 50000")
+    elsewhere = {"category": "send", "address": "bcrt1qunassignedaddressfornobodyaaaaaaaa",
+                 "amount": "0.00020000", "txid": tx, "vout": 0, "confirmations": 0}
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, [credited_send, elsewhere], address, house)),
+           f"FAIL E.11: an unmatched funder send {tx} to {elsewhere['address']} of 0.00020000 sat")
+    expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, [], [], late=seq + 1), address, house)), "FAIL E.11:")
 
 
 def main():
