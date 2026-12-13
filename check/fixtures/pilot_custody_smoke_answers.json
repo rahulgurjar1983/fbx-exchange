@@ -54,7 +54,7 @@
   "next": null,
   "pending": [],
   "watermark": {
-   "generation": "00000000000000000000000000000001",
+   "gen": "00000000000000000000000000000001",
    "seq": 121
   }
  },
@@ -187,7 +187,7 @@
   },
   {
    "address": "bcrt1qvqn8ug34qzxgfl8dj5e0rd4n7cy4hlar74ntnt",
-   "amount": "0.00012000",
+   "amount": "0.00020000",
    "category": "receive",
    "confirmations": 6,
    "txid": "abababababababababababababababababababababababababababababababab"

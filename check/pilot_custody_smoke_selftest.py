@@ -284,6 +284,9 @@ def e11(s, a, passed, p):
     stale = copy.deepcopy(usage)
     stale["position"]["seq"] = deposits["watermark"]["seq"] - 1
     expect(p, "E.11", s.line("E.11", s.cap_guard(stale, deposits, sends, address)), "FAIL E.11:")
+    older = copy.deepcopy(usage)
+    older["position"]["generation"] = "00000000000000000000000000000002"
+    expect(p, "E.11", s.line("E.11", s.cap_guard(older, deposits, sends, address)), "FAIL E.11:")
     unmatched = sends + [{"category": "send", "address": "bcrt1qunassignedaddressfornobodyaaaaaaaa",
                           "amount": "0.00020000", "txid": "cc" * 32, "confirmations": 0}]
     expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, unmatched, address)), "FAIL E.11:")
