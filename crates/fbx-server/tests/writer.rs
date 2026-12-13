@@ -15719,15 +15719,8 @@ async fn a_recovery_after_the_upgrade_keeps_format_2_and_the_whole_custody_state
         .await
         .expect("a clean stop gives the lease back");
     let recovered_at = UtcMicros::new(T_END + 60_000_000);
-    let (_, recovery) = Chain::recover(
-        G3,
-        parent,
-        RecordFormat::Two,
-        Vec::new(),
-        recovered_at,
-        None,
-    )
-    .expect("a format-2 recovery record");
+    let (_, recovery) = Chain::recover(G3, parent, RecordFormat::Two, vec![], recovered_at, None)
+        .expect("a format-2 recovery record");
     assert!(
         recovery.to_line().expect("a line").contains("\"fmt\":2"),
         "the recovery is format 2"
@@ -16807,15 +16800,8 @@ async fn recovered_writer(w: &World, writer: Writer) -> Writer {
         .await
         .expect("a clean stop gives the lease back");
     let recovered_at = UtcMicros::new(NOW + 60_000_000);
-    let (_, recovery) = Chain::recover(
-        G3,
-        parent,
-        RecordFormat::Two,
-        Vec::new(),
-        recovered_at,
-        None,
-    )
-    .expect("a format-2 recovery record");
+    let (_, recovery) = Chain::recover(G3, parent, RecordFormat::Two, vec![], recovered_at, None)
+        .expect("a format-2 recovery record");
     let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
         .await
         .expect("the lease is free");
