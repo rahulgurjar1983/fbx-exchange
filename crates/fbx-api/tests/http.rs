@@ -25,8 +25,9 @@ use fbx_io::{ArchiveReader, JournalBounds, JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint, Custody,
     CustodyEvent, Feed, Generation, Identity, Limits, MarketLimits, OperatorKey, OperatorSignature,
-    Position, ProofAttempt, Record, RecordFormat, SNAPSHOT_FORMAT_2, Segment, SegmentKey, Spender,
-    Stop, UtcMicros, walk,
+    PilotBlock, PilotEvent, PilotKind, PilotSignature, Position, ProofAttempt, Record,
+    RecordFormat, RecordHash, SNAPSHOT_FORMAT_2, Segment, SegmentKey, Spender, Stop, UtcMicros,
+    walk,
 };
 use fbx_server::{AccountOpenMax, BookOpenMax, Landing, Request, Writer};
 use fbx_test_db::Dropped;
@@ -16880,6 +16881,227 @@ async fn watch_includes_unprepared_authorizations_and_survives_restore() {
     .await;
 }
 
+const W27_SENT_AT: usize = 32;
+const W27_ID: u64 = 27;
+const STRANGER_SPEND: [u8; 32] = [0x99; 32];
+
+/// Withdrawal 27's live send, killed by `spender`: a proof no journaled attempt of the writer
+/// relates to.
+fn w27_failure_proof(spender: [u8; 32]) -> Vec<ProofAttempt> {
+    vec![ProofAttempt {
+        attempt: 1,
+        spenders: vec![Spender {
+            block: Block {
+                hash: [0x88; 32],
+                height: 870_008,
+            },
+            txid: spender,
+        }],
+    }]
+}
+
+/// Both operators' `attempt_resolved` of withdrawal 27's attempt 1, signed for the fixture's
+/// launch.
+fn w27_resolution_event(
+    launch: RecordHash,
+    generation: Generation,
+    outcome: &str,
+    occurrence: u64,
+    nonce: &str,
+) -> CustodyEvent {
+    let kind = |operators: Vec<PilotSignature>| PilotKind::AttemptResolved {
+        attempt: 1,
+        block: PilotBlock {
+            hash: "ab".repeat(32),
+            height: 870_009,
+        },
+        evidence: "both operators read the chain".to_owned(),
+        id: W27_ID,
+        nonce: nonce.to_owned(),
+        occurrence,
+        operators,
+        outcome: outcome.to_owned(),
+    };
+    let message = CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(Vec::new()))))
+        .mainnet_signed_message(launch, generation)
+        .expect("a signed mainnet kind");
+    let mut signatures: Vec<PilotSignature> = [0, 1]
+        .map(|n| {
+            let key = pilot_operator(n);
+            PilotSignature {
+                operator: OperatorKey::from_bytes(key.verifying_key().to_bytes()).to_string(),
+                signature: hex(&key.sign(&message).to_bytes()),
+            }
+        })
+        .into_iter()
+        .collect();
+    signatures.sort_by(|a, b| a.operator.cmp(&b.operator));
+    CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(signatures))))
+}
+
+/// A pilot-rules journal replayed to withdrawal 27's send, then a contradictory failure, then,
+/// when given, both operators' resolution. Replays it through a fresh writer, serves the custody
+/// listener and gives the watch answer and the resolution record's position.
+async fn watch_with_resolution(
+    p: Parts,
+    resolution: Option<(&str, u64, &str)>,
+) -> (Value, Option<Position>) {
+    let (mut writer, records) = pilot_writer(&p, W27_SENT_AT).await;
+    let now = UtcMicros::new(PILOT_NOW);
+    writer
+        .failed(W27_ID, w27_failure_proof(STRANGER_SPEND), 0, now)
+        .await
+        .expect("the contradictory failure is journaled");
+    let position = match resolution {
+        Some((outcome, occurrence, nonce)) => {
+            let launch = writer.launch_hash().await.expect("the launch hash");
+            let event = w27_resolution_event(
+                launch,
+                records[0].position.generation(),
+                outcome,
+                occurrence,
+                nonce,
+            );
+            Some(
+                writer
+                    .pilot_inventory(event, now)
+                    .await
+                    .expect("both operators' resolution is journaled"),
+            )
+        }
+        None => None,
+    };
+    writer.release().await.expect("a clean stop");
+    let writer = pilot_writer_after_serving(&p, now).await;
+    let (s, _clock) = pilot_server(p, writer).await;
+    (watched(&s, "BTC/bitcoin").await, position)
+}
+
+fn resolution_position(position: Position) -> Value {
+    json!({
+        "generation": format!("{:032x}", position.generation().get()),
+        "seq": position.seq(),
+    })
+}
+
+/// A custody client's view of a withdrawal before `resolutions` existed.
+#[derive(Debug, serde::Deserialize)]
+struct OldWatched {
+    id: u64,
+    state: String,
+    attempts: Vec<Value>,
+    outcomes: Vec<Value>,
+    failures: Vec<Value>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OldWatch {
+    dispositions: Vec<Value>,
+    withdrawals: Vec<OldWatched>,
+}
+
+#[tokio::test]
+async fn watch_exposes_a_not_paid_two_key_resolution_that_older_clients_parse() {
+    let p = parts().await;
+    let (watch, position) = watch_with_resolution(p, Some(("not_paid", 1, &"2".repeat(32)))).await;
+    let position = position.expect("the resolution's journal position");
+    let w27 = watched_withdrawal(&watch, W27_ID);
+    assert_eq!(w27["state"], "failed", "{w27}");
+    assert_eq!(
+        w27["resolutions"],
+        json!([{
+            "attempt": 1,
+            "occurrence": 1,
+            "decision": "not_paid",
+            "position": resolution_position(position),
+            "two_key": true,
+            "live": true,
+        }]),
+        "{w27}"
+    );
+    let old: OldWatch = serde_json::from_value(watch.clone()).expect("an older client parses it");
+    let parsed = old
+        .withdrawals
+        .iter()
+        .find(|w| w.id == W27_ID)
+        .expect("withdrawal 27");
+    assert_eq!(parsed.state, "failed");
+    assert_eq!(
+        parsed.attempts.len(),
+        w27["attempts"].as_array().expect("attempts").len()
+    );
+    assert_eq!(
+        parsed.outcomes.len(),
+        w27["outcomes"].as_array().expect("outcomes").len()
+    );
+    assert_eq!(
+        parsed.failures.len(),
+        w27["failures"].as_array().expect("failures").len()
+    );
+    assert_eq!(
+        old.dispositions.len(),
+        watch["dispositions"]
+            .as_array()
+            .expect("dispositions")
+            .len()
+    );
+}
+
+#[tokio::test]
+async fn watch_exposes_a_paid_two_key_resolution() {
+    let p = parts().await;
+    let (watch, position) = watch_with_resolution(p, Some(("paid", 1, &"3".repeat(32)))).await;
+    let position = position.expect("the resolution's journal position");
+    let w27 = watched_withdrawal(&watch, W27_ID);
+    assert_eq!(w27["state"], "completed", "{w27}");
+    assert_eq!(
+        w27["resolutions"],
+        json!([{
+            "attempt": 1,
+            "occurrence": 1,
+            "decision": "paid",
+            "position": resolution_position(position),
+            "two_key": true,
+            "live": true,
+        }]),
+        "{w27}"
+    );
+    assert_eq!(
+        w27["outcomes"].as_array().map(Vec::len),
+        Some(1),
+        "the paid resolution books one completion: {w27}"
+    );
+}
+
+#[tokio::test]
+async fn watch_has_no_resolution_until_both_operators_decide() {
+    let p = parts().await;
+    let (watch, position) = watch_with_resolution(p, None).await;
+    assert!(position.is_none());
+    let w27 = watched_withdrawal(&watch, W27_ID);
+    assert_eq!(w27["state"], "ambiguous", "{w27}");
+    assert_eq!(w27.get("resolutions"), None, "{w27}");
+    let mut keys: Vec<&str> = w27
+        .as_object()
+        .expect("a withdrawal")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "attempts",
+            "authorizations",
+            "failures",
+            "id",
+            "outcomes",
+            "state"
+        ],
+        "an unresolved withdrawal keeps the old field set: {w27}"
+    );
+}
+
 async fn start_with_backup(p: &Parts, writer: Writer, backup: BackupSource) -> Result<App, String> {
     let generation = writer.head().generation().get();
     App::start(
@@ -18906,8 +19128,6 @@ async fn startup_archive_walk_breach_keeps_operator_rail_resume_refused() {
 }
 
 async fn operator_resume_after_walk(corrupt: bool) {
-    use fbx_journal::{PilotEvent, PilotKind};
-
     let p = parts().await;
     let (cut, _) = pilot_records()
         .into_iter()
