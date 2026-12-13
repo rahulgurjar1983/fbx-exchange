@@ -1012,6 +1012,7 @@ mod tests {
             RecordFormat::One,
             vec![],
             time,
+            None,
         )
         .expect("recover");
         let (_, back) = Chain::recover(
@@ -1020,6 +1021,7 @@ mod tests {
             RecordFormat::One,
             vec![],
             time,
+            None,
         )
         .expect("recover");
         let book = || {
@@ -1060,6 +1062,7 @@ mod tests {
             RecordFormat::One,
             vec![],
             time,
+            None,
         )
         .expect("recover");
         let (_, back) = Chain::recover(
@@ -1068,6 +1071,7 @@ mod tests {
             RecordFormat::One,
             vec![],
             time,
+            None,
         )
         .expect("the chain alone cannot know the generation was used");
         let err = replay(&[launch, listed, recovery, back], &mut Free)
@@ -1099,6 +1103,7 @@ mod tests {
             RecordFormat::One,
             vec![],
             time,
+            None,
         )
         .expect("recover");
         let (_, into_used) = recovered

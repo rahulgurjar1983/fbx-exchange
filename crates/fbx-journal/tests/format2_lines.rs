@@ -1149,7 +1149,7 @@ fn the_walk_takes_the_whole_upgraded_journal_and_refuses_a_rail_outside_its_rail
     let lines = upgraded();
     let records = rechained(&lines);
     let from = Checkpoint::before_launch(launch_generation(&lines));
-    let w = walk(&store(&records), from);
+    let w = walk(&store(&records), from, None);
     assert_eq!(w.stop, Stop::End);
     assert_eq!(w.records, records);
 
@@ -1173,7 +1173,7 @@ fn the_walk_takes_the_whole_upgraded_journal_and_refuses_a_rail_outside_its_rail
     });
     cases.push(("a reconciliation's height", heights));
     for (name, outside) in cases {
-        let w = walk(&store(&rechained(&outside)), from);
+        let w = walk(&store(&rechained(&outside)), from, None);
         assert!(
             matches!(w.stop, Stop::Mismatch(_)),
             "{name} on a rail outside the journal's rails: {:?}",

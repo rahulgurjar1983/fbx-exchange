@@ -587,6 +587,7 @@ async fn a_recovered_generation_still_matches_its_launch() {
         RecordFormat::Two,
         Vec::new(),
         now_micros(),
+        None,
     )
     .expect("a recovery record");
     db.append(std::slice::from_ref(&recovery))
@@ -1377,6 +1378,7 @@ async fn an_upgraded_journal_answers_its_upgrade_terms_also_after_a_recovery() {
         RecordFormat::Two,
         Vec::new(),
         now_micros(),
+        None,
     )
     .expect("a recovery record");
     db.append(std::slice::from_ref(&recovery))

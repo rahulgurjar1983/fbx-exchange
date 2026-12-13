@@ -761,7 +761,7 @@ async fn the_acknowledged_records_are_the_unbroken_run_in_the_bucket() {
         "nothing new, nothing defined"
     );
     let bucket = store.list().await.expect("list");
-    let walked = walk(&bucket, Checkpoint::before_launch(G1));
+    let walked = walk(&bucket, Checkpoint::before_launch(G1), None);
     assert_eq!(walked.records, r);
     assert_eq!(walked.end, head(&r));
     assert_eq!(db.segments().await.expect("segments").len(), 2);
@@ -812,7 +812,8 @@ async fn a_crash_between_defining_and_uploading_loses_nothing_and_forks_nothing(
     assert_eq!(
         walk(
             &store.list().await.expect("list"),
-            Checkpoint::before_launch(G1)
+            Checkpoint::before_launch(G1),
+            None
         )
         .records,
         r
@@ -871,6 +872,7 @@ async fn a_backlog_across_a_recovery_is_archived_one_generation_per_segment() {
         RecordFormat::One,
         vec![],
         UtcMicros::new(T0 + 9_000_000),
+        None,
     )
     .expect("recover");
     let mut g2 = vec![recovery];
@@ -910,7 +912,8 @@ async fn a_backlog_across_a_recovery_is_archived_one_generation_per_segment() {
     assert_eq!(
         walk(
             &store.list().await.expect("list"),
-            Checkpoint::before_launch(G1)
+            Checkpoint::before_launch(G1),
+            None
         )
         .records,
         all

@@ -6119,6 +6119,7 @@ mod tests {
             fbx_journal::RecordFormat::Two,
             vec![],
             deadline,
+            None,
         )
         .expect("recovery");
         let (mut chain, recovered) = crate::replay::replay_after(
@@ -7985,6 +7986,7 @@ mod tests {
             fbx_journal::RecordFormat::Two,
             Vec::new(),
             records[58].time,
+            None,
         )
         .expect("recovery");
         journal.push(recovery);
@@ -8055,6 +8057,7 @@ mod tests {
             fbx_journal::RecordFormat::Two,
             Vec::new(),
             records[58].time,
+            None,
         )
         .expect("recovery");
         journal.push(recovery);

@@ -135,6 +135,7 @@ mod tests {
             RecordFormat::One,
             orphaned,
             UtcMicros::new(at),
+            None,
         )
         .expect("a recovery");
         let mut segment = vec![recovery];
@@ -150,7 +151,7 @@ mod tests {
         let mut store = BTreeMap::new();
         let (cut, end_of_g1, g1_past_the_cut) = launched(&mut store);
         let (g2_segment, _) = recovered(&mut store, G2, end_of_g1, Vec::new(), 3);
-        let walked = walk(&store, Checkpoint::before_launch(G1));
+        let walked = walk(&store, Checkpoint::before_launch(G1), None);
         assert!(
             walked.active.contains(&g2_segment) && !walked.ambiguous,
             "the store's walk crosses into generation 2: {walked:?}"
@@ -170,7 +171,7 @@ mod tests {
         let (older_branch, _) = recovered(&mut store, G2, cut, vec![g1_past_the_cut], 2);
         let (newer_branch, _) =
             recovered(&mut store, G3, cut, vec![g1_past_the_cut, older_branch], 1);
-        let walked = walk(&store, Checkpoint::before_launch(G1));
+        let walked = walk(&store, Checkpoint::before_launch(G1), None);
         assert!(
             walked.active.contains(&newer_branch) && !walked.active.contains(&older_branch),
             "the walk takes generation 3 at the cut, which names generation 2: {walked:?}"
@@ -183,7 +184,7 @@ mod tests {
         );
         let mut with_it = store.clone();
         let (_, end) = recovered(&mut with_it, G4, cut, found, 2);
-        let walked = walk(&with_it, Checkpoint::before_launch(G1));
+        let walked = walk(&with_it, Checkpoint::before_launch(G1), None);
         assert!(
             !walked.ambiguous && walked.end == end,
             "the new recovery names every branch at the cut, so the walk takes it: {walked:?}"
@@ -191,7 +192,7 @@ mod tests {
         let mut without = store.clone();
         recovered(&mut without, G4, cut, vec![newer_branch], 2);
         assert!(
-            walk(&without, Checkpoint::before_launch(G1)).ambiguous,
+            walk(&without, Checkpoint::before_launch(G1), None).ambiguous,
             "leaving out the older branch makes the walk ambiguous at the cut"
         );
     }
