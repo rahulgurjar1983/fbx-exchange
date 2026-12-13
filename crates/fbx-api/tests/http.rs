@@ -15311,6 +15311,29 @@ async fn custody_get(s: &Server, uri: &str) -> (u16, Value) {
     .await
 }
 
+async fn custody_get_body(s: &Server, uri: &str) -> (u16, String) {
+    use axum::body::Body as HttpBody;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(HttpBody::empty())
+        .expect("request");
+    let response = fbx_api::internal::custody_api(s.app.service_handle())
+        .oneshot(request)
+        .await
+        .expect("response");
+    let status = response.status().as_u16();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
+}
+
 async fn custody_post(s: &Server, uri: &str, body: &Value) -> (u16, Value) {
     internal_call(
         fbx_api::internal::custody_api(s.app.service_handle()),
@@ -17100,6 +17123,46 @@ async fn watch_has_no_resolution_until_both_operators_decide() {
         ],
         "an unresolved withdrawal keeps the old field set: {w27}"
     );
+}
+
+/// Whether a record is an operator's `attempt_resolved`.
+fn is_resolution(record: &Record) -> bool {
+    match &record.body {
+        Body::Custody(CustodyEvent::Pilot(event)) => {
+            matches!(**event, PilotEvent::Kind(PilotKind::AttemptResolved { .. }))
+        }
+        _ => false,
+    }
+}
+
+#[tokio::test]
+async fn watch_answer_for_a_journal_without_resolutions_is_byte_for_byte_unchanged() {
+    let p = parts().await;
+    let records = pilot_records();
+    let cut = records
+        .iter()
+        .position(is_resolution)
+        .expect("the mainnet fixture resolves an attempt");
+    let (writer, _) = pilot_writer(&p, cut).await;
+    let (s, _clock) = pilot_server(p, writer).await;
+    for (rail, expected) in [
+        (
+            "BTC/bitcoin",
+            include_str!("fixtures/watch_without_resolutions_btc.json"),
+        ),
+        (
+            "USDT/ethereum",
+            include_str!("fixtures/watch_without_resolutions_usdt.json"),
+        ),
+    ] {
+        let (status, body) = custody_get_body(&s, &format!("/internal/v1/watch?rail={rail}")).await;
+        assert_eq!(status, 200, "{rail}: {body}");
+        assert_eq!(
+            body,
+            expected.trim_end_matches('\n'),
+            "a journal without resolutions keeps its pre-change answer, {rail}"
+        );
+    }
 }
 
 async fn start_with_backup(p: &Parts, writer: Writer, backup: BackupSource) -> Result<App, String> {
