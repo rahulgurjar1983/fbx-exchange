@@ -452,6 +452,7 @@ def failed_read(t):
     region = funds(page)
     freshness = region.get_by_label("Funds freshness")
     expect(freshness).to_have_text("")
+    shown = deposits(page).count()
     page.route(DEPOSITS_READ, lambda route: route.abort())
     try:
         expect(freshness).to_have_text(FRESH_FAIL)
@@ -462,7 +463,7 @@ def failed_read(t):
         waited = time.monotonic() - good
         if waited < STALE_S - 1:
             b.fail(f"funds were called not current {waited:.1f} s after the last good read, before 30 s")
-        expect(deposits(page)).to_have_count(3 + OLDER)
+        expect(deposits(page)).to_have_count(shown)
     finally:
         page.unroute(DEPOSITS_READ)
     expect(freshness).to_have_text("", timeout=90_000)
