@@ -1898,6 +1898,24 @@ fn failures_json(view: &fbx_server::WithdrawalView) -> Value {
     )
 }
 
+fn resolutions_json(view: &fbx_server::WithdrawalView) -> Value {
+    Value::Array(
+        view.resolutions
+            .iter()
+            .map(|resolution| {
+                serde_json::json!({
+                    "attempt": resolution.attempt,
+                    "occurrence": resolution.occurrence,
+                    "decision": if resolution.paid { "paid" } else { "not_paid" },
+                    "position": position_json(resolution.position),
+                    "two_key": true,
+                    "live": resolution.live,
+                })
+            })
+            .collect(),
+    )
+}
+
 fn authorizations_json(authorizations: &[fbx_server::AuthorizationView]) -> Value {
     Value::Array(
         authorizations
@@ -1921,7 +1939,8 @@ fn authorizations_json(authorizations: &[fbx_server::AuthorizationView]) -> Valu
 /// A watch read's answer: every disposition the rail saw, latest occurrence first by journal
 /// position, and every withdrawal on it (spec 1c section 5, `watch`).
 ///
-/// In a mainnet journal each withdrawal also carries its authorizations.
+/// In a mainnet journal each withdrawal also carries its authorizations, and one both operators
+/// resolved carries its resolutions (plan 1zo).
 #[must_use]
 pub fn watch_answer(watch: &fbx_server::Watch) -> Value {
     serde_json::json!({
@@ -1934,6 +1953,9 @@ pub fn watch_answer(watch: &fbx_server::Watch) -> Value {
                 "outcomes": outcomes_json(view),
                 "failures": failures_json(view),
             });
+            if !view.resolutions.is_empty() {
+                withdrawal["resolutions"] = resolutions_json(view);
+            }
             if let Some(authorizations) = &view.authorizations {
                 withdrawal["authorizations"] = authorizations_json(authorizations);
             }
