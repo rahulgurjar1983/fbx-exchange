@@ -310,7 +310,7 @@ def cap_guard(usage, deposits, sends, address):
         return [f"limits_usage answered for {asset!r}, not BTC"]
     problems = []
     watermark = (deposits or {}).get("watermark") or {}
-    if position.get("generation") != watermark.get("generation") \
+    if position.get("generation") != watermark.get("gen") \
             or int(position.get("seq", -1)) < int(watermark.get("seq", 0)):
         problems.append(f"the position {position.get('seq')} is older than the journal's {watermark.get('seq')}")
     credited = {d.get("txid") for d in (deposits or {}).get("deposits", []) if d.get("state") == "credited"}
