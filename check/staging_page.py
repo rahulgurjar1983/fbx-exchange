@@ -70,18 +70,30 @@ def spki(pem):
     return hashlib.sha256(der).hexdigest()
 
 
+def deposit_sats():
+    found = re.findall(r"(?m)^DEPOSIT_SATS = ([0-9]+)$", (ROOT / "check" / "page_e2e" / "staging_browser.py").read_text())
+    if len(found) != 1:
+        s.fail("the staging browser holds no single DEPOSIT_SATS")
+    return int(found[0])
+
+
+def over_cap_sats(net, deposit):
+    if not isinstance(net, str) or not net.isdigit() or int(net) < deposit:
+        raise s.Broken("the launch terms' BTC net cap is below the normal deposit's sats, so the over-cap page step cannot run")
+    return int(net) + 1
+
+
 def compose_env(base, state, ask, final):
     launch = (state / "launch").read_text().strip()
     image = s.docker("inspect", "-f", "{{.Config.Image}}", f"{s.PROJECT}-custody-1").strip()
     net = (json.loads((state / "terms.json").read_text()).get("limits") or {}).get("BTC", {}).get("net")
-    if not isinstance(net, str) or not net.isdigit() or int(net) < 1:
-        raise s.Broken("the launch terms hold no BTC net cap for the over-cap page step")
+    over = over_cap_sats(net, deposit_sats())
     return {**base, "FBX_STAGING_STATE": str(state), "FBX_SECRETS": str(state / "secrets"), "FBX_ENVIRONMENT": "local",
             "FBX_STAGING_CHAIN_VOLUME": s.CHAIN_VOLUME, "FBX_TAG": s.PROJECT, "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()),
             "FBX_CUSTODY_LEAF_KEYS": spki(state / "tls" / "client.pem"), "FBX_OPERATOR_LEAF_KEYS": spki(state / "tls" / "operator.pem"),
             "FBX_CUSTODY_IMAGE": image, "FBX_STAGING_JOURNAL": launch, "FBX_STAGING_WALLET": f"fbx-staging-{launch[:16]}",
             "FBX_STAGING_NETWORK": f"bitcoin-{s.CHAIN}", "FBX_STAGING_FINAL": str(final), "FBX_STAGING_ASK": str(ask),
-            "FBX_STAGING_OVER_CAP_SATS": str(int(net) + 1)}
+            "FBX_STAGING_OVER_CAP_SATS": str(over)}
 
 
 def compose(env, *args, timeout=1800, popen=False):
