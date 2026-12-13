@@ -1,3 +1,4 @@
+import datetime
 import hashlib
 import json
 import re
@@ -4021,6 +4022,18 @@ def roll_p16_input(rig):
         if marked.returncode != 0:
             problems.append(f"{rev} does not hold the .z readers (pub const SNAPSHOT_COMPRESSED_BYTES_MAX), so the input cannot turn compression on from it")
     r = p16_rig(rig.tmp, "p16")
+    after = {name: (r.fake / "host" / "after" / f"{name}.txt").read_text() for name in ("facts", "sessions", "settings")}
+    started = next((ln.split(" ", 2)[2] for ln in after["facts"].splitlines() if ln.startswith("FACT exchange_started ")), "")
+    now = next((int(ln.split()[1]) for ln in after["sessions"].splitlines() if ln.startswith("NOW ") and ln.split()[1].isdigit()), None)
+    started_epoch = int(datetime.datetime.strptime(started[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp()) if started else None
+    if now is None or started_epoch is None or now < started_epoch:
+        problems.append(f"the after-record's NOW {now} is before the exchange it was taken from, started {started or 'unknown'}")
+    for where in ("HOST", "EXCH"):
+        prefix = f"VALUE_{where} FBX_COMPRESSED_SNAPSHOTS"
+        line = next((ln for ln in after["settings"].splitlines() if ln == prefix or ln.startswith(prefix + " ")), None)
+        got = None if line is None else line[len(prefix):].strip()
+        if got != "true":
+            problems.append(f"the after-record's VALUE_{where} FBX_COMPRESSED_SNAPSHOTS is {got!r}, but the play writes true to host.env and the exchange's environment")
 
     def probe():
         (r.fake / "log").write_text("")
