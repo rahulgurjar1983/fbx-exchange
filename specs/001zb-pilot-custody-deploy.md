@@ -1230,9 +1230,10 @@ build 5's slices.
 The mainnet **certification profile** of spec 1m sections 1-9 is not this rehearsal and has its own
 budget: one 10,000-sat customer deposit, 30,000 sat of BTC including the house fee allowance, one
 5 USDT deposit, and at most 0.003 ETH of gas (spec 1m section 3). Its first mainnet transfer, the
-house funding included, is refused until W11's two full runs are green on both the deposit and the
-withdrawal on the same commit C; W10a's 194,000 testnet satoshis fund this rehearsal only and never
-the profile.
+house funding included, is refused until W11's two full runs are green on the BTC deposit and
+withdrawal on commit C and plan 1zr section 9's Sepolia rehearsal is green on the USDT deposit,
+top-up, sweep and withdrawal on the build that includes plan 1zr's S6; W10a's 194,000 testnet
+satoshis fund this rehearsal only and never the profile.
 
 | Step | Write | Gate before the next | Monthly cost |
 |---|---|---|---|
@@ -1253,7 +1254,7 @@ the profile.
 | W10c (new) | 80,000 sat from the funder to the house address, at `fee_rate` with the funder fee cap | 6 confirmations; `house_funded` 80,000 in the journal | 0 |
 | W10d (new) | the faucet's funding: one USDT `gain` of 200,000 USDT signed by both operators (option (b); 16.2, gap 5) | the USDT house's `house_balance` line at least 200,000 USDT | 0 |
 | W11 | the smoke, one run a UTC day: run 1; the breaks with their green runs; run 2; then M.1. Before each run the cap guard reads `limits_usage` (16.2, gap 4) | every E line `PASS` in two full runs; each break's red line; no run refused by the guard | 0 |
-| CP (new) | spec 1m's certification profile: one owner seat, signup closed, `market_halt` on, `limits_changed` to 10,000 sat / 5,000,000 micro-USDT; then one 10,000-sat deposit, a 20,000-sat house allowance, one 5 USDT deposit, at most 0.003 ETH gas | refused before W11's two full runs are green on both rails; then every spec 1m Done-when 33 row passes; no replenishment | 0 |
+| CP (new) | spec 1m's certification profile: one owner seat, signup closed, `market_halt` on, `limits_changed` to 10,000 sat / 5,000,000 micro-USDT; then one 10,000-sat deposit, a 20,000-sat house allowance, one 5 USDT deposit, at most 0.003 ETH gas | refused before W11 is green on the BTC deposit and withdrawal and plan 1zr's Sepolia rehearsal on the USDT ones; then every spec 1m Done-when 33 row passes; no replenishment | 0 |
 | 1x 11-13 | expiry run, breaks, back to `24h`, each play with both leaf-key lists (fact 49) | 16 `PASS`, which needs owner question 11 for 5.5 | 0 |
 | 1x 15 | testers told | after 1x step 13 | 0 |
 
