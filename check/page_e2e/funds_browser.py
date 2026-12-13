@@ -159,10 +159,13 @@ def vendored_qr(t):
         b.fail(f"the page did not load /vendor/qrcode.js?v={QR_SHA256}")
 
 
-def faucet_empty(t):
+def faucet_absent(t):
     page = t.page
-    b.write(page, page.get_by_role("button", name="Claim faucet"))
-    expect(b.status_line(page)).to_have_text("The faucet is empty; ask the operator.")
+    answer = page.request.get("/v1/markets")
+    if answer.status != 200 or answer.json().get("faucet") is not False:
+        b.fail(f"/v1/markets answered {answer.status} with faucet "
+               f"{None if answer.status != 200 else answer.json().get('faucet')!r}: no house pays this journal's faucet")
+    expect(page.get_by_role("button", name="Claim faucet")).to_have_count(0)
 
 
 def other_rails(t):
@@ -339,6 +342,35 @@ def suspense(t):
             b.fail("the page stopped reading balances")
         page.wait_for_timeout(100)
     expect(page.get_by_label("BTC available")).to_have_text("0.00040000")
+
+
+def over_cap_history(t):
+    page = t.page
+    txid = "c9" * 32
+    driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
+    driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "c9"), "block": cd.block("0f", 300)})
+    row = deposit(page, txid)
+    expect(row).to_contain_text("0.00050001 BTC")
+    expect(row).to_contain_text("over the deposit limit")
+    expect(row).to_contain_text(fb_held())
+    served = page.request.get("/v1/rails").json()
+    def unsupported(route):
+        route.fulfill(status=200, headers=NO_STORE,
+                      json={"rails": [r for r in served.get("rails", []) if r.get("network") != cd.NETWORK]})
+    page.route(RAILS_READ, unsupported)
+    try:
+        page.reload()
+        trading(page)
+        expect(deposit(page, txid)).to_contain_text("over the deposit limit")
+        expect(deposit(page, txid)).to_contain_text(fb_held())
+    finally:
+        page.unroute(RAILS_READ)
+    page.reload()
+    trading(page)
+
+
+def fb_held():
+    return "The coins are held, not lost; contact us and the operators will credit them or send them back."
 
 
 def history_to_the_end(t):
@@ -2736,7 +2768,7 @@ CHECKS = [
     ("deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost", deposit_block),
     ("other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address", other_rails),
     ("the_vendored_qr_file_has_the_pinned_sha256", vendored_qr),
-    ("the_faucet_says_it_is_empty_in_words", faucet_empty),
+    ("the_faucet_is_absent_when_no_house_can_pay_it", faucet_absent),
     ("deposit_address_waits_as_pending_then_says_the_service_may_be_stopped", pending_address),
     ("the_served_qr_decodes_to_the_same_bytes_as_the_shown_and_copied_address", qr_matches),
     ("a_confirmation_count_change_shows_within_two_reads", confirmations_change),
@@ -2744,6 +2776,7 @@ CHECKS = [
     ("a_removed_then_reincluded_deposit_shows_removed_then_pending", removed_then_reincluded),
     ("suspense_shows_operator_review_and_is_not_available", suspense),
     ("deposit_history_follows_next_to_the_end", history_to_the_end),
+    ("an_over_cap_arrival_stays_visible_after_a_reload_without_a_supported_rail", over_cap_history),
     ("held_btc_shows_at_8_decimals_and_nonzero_after_a_request", held),
     ("a_failed_funds_read_shows_last_updated_then_not_current_after_30_s", failed_read),
     ("a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current", limit_change),

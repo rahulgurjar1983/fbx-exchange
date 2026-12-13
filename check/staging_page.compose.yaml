@@ -28,6 +28,7 @@ services:
       HOME: /tmp
       FBX_STAGING_NETWORK: ${FBX_STAGING_NETWORK:?FBX_STAGING_NETWORK must name the rail's network}
       FBX_STAGING_FINAL: ${FBX_STAGING_FINAL:?FBX_STAGING_FINAL must be the custody service's final confirmations}
+      FBX_STAGING_OVER_CAP_SATS: ${FBX_STAGING_OVER_CAP_SATS:-}
     tmpfs: [/tmp]
     entrypoint: ["python3", "-I", "-u", "/test/staging_browser.py"]
     volumes:

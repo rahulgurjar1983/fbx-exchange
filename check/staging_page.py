@@ -21,8 +21,10 @@ FILES = [DEPLOY / "compose.yaml", DEPLOY / "compose.identity.yaml", s.STAGING / 
          s.STAGING / "compose.staging-regtest.yaml", OVERLAY]
 FUNDER = "fbx-staging-funder"
 BROWSER_TIMEOUT_S = 3600
-STEPS = ["signs_up_verifies_the_email_and_enrols_totp_on_the_page", "the_funds_view_shows_a_real_deposit_address",
+STEPS = ["signs_up_verifies_the_email_and_enrols_totp_on_the_page", "custody_staging_has_no_claim_faucet",
+         "the_funds_view_shows_a_real_deposit_address",
          "a_real_deposit_counts_its_confirmations_and_is_credited_after_final",
+         "over_cap_arrival_remains_visible_after_reload",
          "a_withdrawal_at_aal2_is_sent_confirmed_and_completed_with_its_txid"]
 EXPECTED = {"the_funds_view_shows_a_real_deposit_address": ("the Funds view shows no deposit address for bitcoin-regtest; it says: ",
                                                              "BTC on bitcoin-regtest is not supported on this page.")}
@@ -71,11 +73,15 @@ def spki(pem):
 def compose_env(base, state, ask, final):
     launch = (state / "launch").read_text().strip()
     image = s.docker("inspect", "-f", "{{.Config.Image}}", f"{s.PROJECT}-custody-1").strip()
+    net = (json.loads((state / "terms.json").read_text()).get("limits") or {}).get("BTC", {}).get("net")
+    if not isinstance(net, str) or not net.isdigit() or int(net) < 1:
+        raise s.Broken("the launch terms hold no BTC net cap for the over-cap page step")
     return {**base, "FBX_STAGING_STATE": str(state), "FBX_SECRETS": str(state / "secrets"), "FBX_ENVIRONMENT": "local",
             "FBX_STAGING_CHAIN_VOLUME": s.CHAIN_VOLUME, "FBX_TAG": s.PROJECT, "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()),
             "FBX_CUSTODY_LEAF_KEYS": spki(state / "tls" / "client.pem"), "FBX_OPERATOR_LEAF_KEYS": spki(state / "tls" / "operator.pem"),
             "FBX_CUSTODY_IMAGE": image, "FBX_STAGING_JOURNAL": launch, "FBX_STAGING_WALLET": f"fbx-staging-{launch[:16]}",
-            "FBX_STAGING_NETWORK": f"bitcoin-{s.CHAIN}", "FBX_STAGING_FINAL": str(final), "FBX_STAGING_ASK": str(ask)}
+            "FBX_STAGING_NETWORK": f"bitcoin-{s.CHAIN}", "FBX_STAGING_FINAL": str(final), "FBX_STAGING_ASK": str(ask),
+            "FBX_STAGING_OVER_CAP_SATS": str(int(net) + 1)}
 
 
 def compose(env, *args, timeout=1800, popen=False):
