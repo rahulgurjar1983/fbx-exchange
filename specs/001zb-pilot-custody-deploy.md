@@ -1229,11 +1229,14 @@ build 5's slices.
 
 The mainnet **certification profile** of spec 1m sections 1-9 is not this rehearsal and has its own
 budget: one 10,000-sat customer deposit, 30,000 sat of BTC including the house fee allowance, one
-5 USDT deposit, and at most 0.003 ETH of gas (spec 1m section 3). Its first mainnet transfer, the
-house funding included, is refused until W11's two full runs are green on the BTC deposit and
-withdrawal on commit C and plan 1zr section 9's Sepolia rehearsal is green on the USDT deposit,
-top-up, sweep and withdrawal on the build that includes plan 1zr's S6; W10a's 194,000 testnet
-satoshis fund this rehearsal only and never the profile.
+5 USDT deposit, and at most 0.003 ETH of gas (spec 1m section 3). **The profile's rehearsal journal
+carries `pilot_rules` and `certification_profile`**, so spec 1m Done-when 33's designation and
+lifetime-halt rows run on it, on testnet4 and Sepolia, before the mainnet journal; it holds no real
+money and is destroyed at the mainnet cutover. Its first mainnet transfer, the house funding
+included, is refused until W11's two full runs are green on the BTC deposit and withdrawal on
+commit C and plan 1zr section 9's Sepolia rehearsal is green on the USDT deposit, top-up, sweep and
+withdrawal on the build that includes plan 1zr's S6; W10a's 194,000 testnet satoshis fund this
+rehearsal only and never the profile.
 
 | Step | Write | Gate before the next | Monthly cost |
 |---|---|---|---|

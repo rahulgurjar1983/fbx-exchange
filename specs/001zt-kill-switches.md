@@ -59,19 +59,20 @@ described below. A lost or stolen key requires a new journal under 1m section 6'
 1m does not specify a complete compromised-key response procedure. Filing and designing that
 procedure is out of scope below.
 
-**The certification profile (spec 1m section 1).** A journal may be launched as the certification
+**The certification profile (spec 1m section 1).** A pilot-rules journal — the mainnet journal or
+its rehearsal journal, never an ordinary test journal — may be launched as the certification
 profile, with trading disabled for its lifetime. **Its identity is the launch, not a record's
-position:** the profile is exactly a journal whose `launch` carries `certification_profile` `true`
-(1m section 1). Replay derives it from the launch; encoding 4's `pilot` section carries it, so a
-snapshot restore and the tail keep it, and replay checks the restored value against the launch. In
-such a journal the writer and replay refuse every `market_halt on:false` at any position, forever,
-also after a restart and a restore, so the operators cannot resume trading. The journal must still
-set `market_halt on:true` as the first record after `book_listed`, before any order and before any
-`seal`; the preflight refuses to fund a profile without that halt, or whose book has accepted an
-order or written a `seal`. A `seal_skipped` with reason `market_halted` neither accepts an order
-nor writes a `seal`. An ordinary journal whose halt happens to be that first record is not the
-profile — its launch carries nothing — so its resume is unchanged; section 3's halt rules are
-otherwise unchanged.
+position:** the profile is exactly a pilot-rules journal whose `launch` carries
+`certification_profile` `true` (1m section 1). Replay derives it from the launch; encoding 4's
+`pilot` section carries it, so a snapshot restore and the tail keep it, and replay checks the
+restored value against the launch. In such a journal the writer and replay refuse every
+`market_halt on:false` at any position, forever, also after a restart and a restore, so the
+operators cannot resume trading. The journal must still set `market_halt on:true` as the first
+record after `book_listed`, before any order and before any `seal`; the preflight refuses to fund
+a profile without that halt, or whose book has accepted an order or written a `seal`. A
+`seal_skipped` with reason `market_halted` neither accepts an order nor writes a `seal`. An
+ordinary journal whose halt happens to be that first record is not the profile — its launch
+carries nothing — so its resume is unchanged; section 3's halt rules are otherwise unchanged.
 
 **One format slice.** Build 1zr S0, then 1zs slice 0, then this plan's slice 0, before the
 final Rust parity build and before G5 or any real-money launch. Retain 1zr's S0–S6 and 1zs's
