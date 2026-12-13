@@ -46,4 +46,4 @@ pub use transaction::{
     BitcoinInput, BitcoinOutput, BitcoinTransaction, EthereumTransaction, bitcoin_script_address,
     bitcoin_transaction, ethereum_transaction, ethereum_transaction_on_any_chain,
 };
-pub use walk::{Stop, Walk, walk, walk_from, walk_holding_snapshot};
+pub use walk::{Stop, Walk, walk, walk_from};

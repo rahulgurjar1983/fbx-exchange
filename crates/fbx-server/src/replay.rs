@@ -234,7 +234,7 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
     let (parent, next) = match &r.body {
         Body::RegionLossRecovery { parent, orphaned } => (
             *parent,
-            Chain::recover_with(
+            Chain::recover(
                 r.position.generation(),
                 *parent,
                 chain.format(),

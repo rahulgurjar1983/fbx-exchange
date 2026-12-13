@@ -885,7 +885,7 @@ async fn check_records(args: &[&str]) -> Result<ExitCode, String> {
             return Ok(ExitCode::FAILURE);
         }
     };
-    let w = walk(&segments, Checkpoint::before_launch(launch));
+    let w = walk(&segments, Checkpoint::before_launch(launch), None);
     println!(
         "segments: {} read, {} not on the chain",
         w.active.len(),

@@ -21,7 +21,7 @@ pub fn orphans(
     launch: Generation,
     cut: Checkpoint,
 ) -> Vec<SegmentKey> {
-    let walked = walk(store, Checkpoint::before_launch(launch));
+    let walked = walk(store, Checkpoint::before_launch(launch), None);
     let mut out: BTreeSet<SegmentKey> = walked
         .active
         .iter()

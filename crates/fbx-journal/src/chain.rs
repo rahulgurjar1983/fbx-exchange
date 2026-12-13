@@ -151,27 +151,13 @@ impl Chain {
     ///
     /// Its first record is the recovery record, at the sequence number after `parent` and
     /// chained from `parent`'s hash, in `format`, the record format of `parent`'s generation.
+    /// `snapshot` is the latest snapshot encoding the chain held at `parent`; a recovery cut
+    /// before the switch passes `None`.
     ///
     /// # Errors
     ///
     /// Fails if the record cannot be encoded or the sequence number would overflow.
     pub fn recover(
-        generation: Generation,
-        parent: Checkpoint,
-        format: RecordFormat,
-        orphaned: Vec<SegmentKey>,
-        time: UtcMicros,
-    ) -> Result<(Self, Record), JournalError> {
-        Self::recover_with(generation, parent, format, orphaned, time, None)
-    }
-
-    /// As [`Chain::recover`], the new generation continuing a chain that held snapshot encoding
-    /// `snapshot` at `parent`; a recovery cut before the switch passes `None`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Chain::recover`].
-    pub fn recover_with(
         generation: Generation,
         parent: Checkpoint,
         format: RecordFormat,
@@ -268,19 +254,10 @@ impl Chain {
     }
 
     /// Continues a journal whose last record is `head`, in its generation's record `format`,
-    /// as a restarted writer does.
+    /// as a restarted writer does, holding the snapshot encoding `snapshot` the chain had at
+    /// `head`.
     #[must_use]
-    pub const fn resume(head: Checkpoint, format: RecordFormat) -> Self {
-        Self::resume_with(head, format, None)
-    }
-
-    /// As [`Chain::resume`], holding the snapshot encoding `snapshot` the chain had at `head`.
-    #[must_use]
-    pub const fn resume_with(
-        head: Checkpoint,
-        format: RecordFormat,
-        snapshot: Option<u32>,
-    ) -> Self {
+    pub const fn resume(head: Checkpoint, format: RecordFormat, snapshot: Option<u32>) -> Self {
         Self {
             head,
             format,

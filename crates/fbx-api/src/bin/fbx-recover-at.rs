@@ -693,7 +693,7 @@ async fn under_lease(
     let launch = launch.position.generation();
     still_one_database(proof, admin, launch_hash).await?;
     let segments = store.list().await.map_err(|e| storage(&e))?;
-    let walked = walk(&segments, Checkpoint::before_launch(launch));
+    let walked = walk(&segments, Checkpoint::before_launch(launch), None);
     let (at_record, at_hash) = record_at(db, s.at)
         .await?
         .ok_or_else(|| refused(format!("the journal holds no record at {}", s.at)))?;
@@ -749,7 +749,7 @@ async fn under_lease(
         })
         .max();
     let orphaned = orphans(&segments, launch, parent);
-    let (_, recovery) = Chain::recover_with(
+    let (_, recovery) = Chain::recover(
         s.generation,
         parent,
         at_record.format,

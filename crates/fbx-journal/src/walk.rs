@@ -449,6 +449,12 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
 
 /// Walks the active chain from `from` through `segments`, keyed as stored.
 ///
+/// `snapshot` is the latest snapshot encoding the chain wrote before `from`, or `None` before
+/// its first snapshot; the walk refuses an encoding older than it. A caller walking from before
+/// launch passes `None`; one continuing a chain that may have switched must pass what it held.
+/// For a caller that verifies one segment at a time, the segment holding `from` may be the only
+/// one it still holds, so the state cannot be read from `segments`.
+///
 /// It reads records in sequence order. At a position where a later generation's recovery or
 /// upgrade record names it as parent with the matching hash, the walk moves to that generation;
 /// when several do, it takes the one whose first record names every other's generation as
@@ -456,17 +462,7 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
 /// parent's; a record that does not ends the walk as a mismatch. It ends at the first missing,
 /// failing or overlapping segment.
 #[must_use]
-pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk {
-    walk_with(segments, from, None, None)
-}
-
-/// Walks as [`walk`] does from a checkpoint whose chain already held snapshot encoding
-/// `snapshot`, the latest it wrote before `from`; the walk refuses an encoding older than it.
-///
-/// For a caller that verifies one segment at a time: the segment holding `from` may be the
-/// only one it still holds.
-#[must_use]
-pub fn walk_holding_snapshot(
+pub fn walk(
     segments: &BTreeMap<SegmentKey, Vec<u8>>,
     from: Checkpoint,
     snapshot: Option<u32>,
@@ -484,8 +480,9 @@ pub fn walk_from(
     segments: &BTreeMap<SegmentKey, Vec<u8>>,
     from: Checkpoint,
     format: RecordFormat,
+    snapshot: Option<u32>,
 ) -> Walk {
-    walk_with(segments, from, Some(format), None)
+    walk_with(segments, from, Some(format), snapshot)
 }
 
 #[expect(

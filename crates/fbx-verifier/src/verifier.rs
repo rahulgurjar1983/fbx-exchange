@@ -7,7 +7,7 @@ use aws_sdk_s3::types::ObjectLockMode;
 use fbx_budget::{BUCKET_ATTEMPT_MAX, RECORD_RETENTION, SEGMENT_BODY_MAX};
 use fbx_journal::{
     Body, Checkpoint as JournalCheckpoint, Generation, Position, Record, RecordHash, Segment,
-    SegmentKey, Stop as JournalStop, UtcMicros, walk_holding_snapshot,
+    SegmentKey, Stop as JournalStop, UtcMicros, walk,
 };
 
 use crate::checkpoint::{Checkpoint, SegmentEnd};
@@ -523,7 +523,7 @@ impl Verifier {
             ),
         };
         segments.insert(key, bytes.clone());
-        let walked = walk_holding_snapshot(&segments, from, held);
+        let walked = walk(&segments, from, held);
         let count = definition
             .last_seq
             .checked_sub(definition.first_seq)
