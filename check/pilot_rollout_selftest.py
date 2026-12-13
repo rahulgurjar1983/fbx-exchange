@@ -4028,15 +4028,25 @@ def roll_book_and_account_limits_are_rollout_inputs(rig):
                            held + (("after", "settings", "VALUE FBX_ACCOUNT_OPEN_MAX - -", "VALUE FBX_ACCOUNT_OPEN_MAX 20 20"),))
     if rc != 0:
         problems.append(f"a host that runs the input's account_open_max 20 should pass U7: {rc} {out[-200:]}")
+    for key, value in (("account_order_max", 2000), ("order_window", 345600)):
+        plays, rc, out = u7_of(limit_rig(rig.tmp, f"{key}-named", **{key: value}))
+        if not plays or f"{key}={value}" not in plays[0].split() or rc != 34 or f"FBX_{key.upper()}" not in out:
+            problems.append(f"{key} {value} should go to the play, and a host without it should stop U7 with 34 naming it: {rc} {plays} {out[-200:]}")
+        kept = (("after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190", f"VALUE FBX_BOOK_OPEN_MAX 190 190\nVALUE FBX_{key.upper()} {value} {value}"),)
+        plays, rc, out = u7_of(limit_rig(rig.tmp, f"{key}-kept", **{key: value}), kept)
+        if rc != 0:
+            problems.append(f"a host that runs the input's {key} {value} should pass U7: {rc} {out[-200:]}")
     for key, says, values in (("book_open_max", "a whole number from 1 to 10000", (0, 10001, "190", 1.5, True, None, -1)),
-                              ("account_open_max", "a whole number from 1 to 200", (0, 201, "20", 2.0, False, None))):
+                              ("account_open_max", "a whole number from 1 to 200", (0, 201, "20", 2.0, False, None)),
+                              ("account_order_max", "a whole number from 1 to 2000", (0, 2001, "2000", 2.0, False, None)),
+                              ("order_window", "a whole number from 1 to 345600", (0, 345601, "345600", 1.5, True, None, -1))):
         for v in values:
             r = limit_rig(rig.tmp, f"bad-{key}-{abs(hash(repr(v)))}", **{key: v})
             rc, out, err = r.go()
             if rc == 0 or f"has a {key} of {json.dumps(v)}; it is {says}" not in out + err or r.record("r") \
                     or any(l.startswith(("ssh ", "pilot-play.sh", "hostscript")) for l in r.log().splitlines()):
                 problems.append(f"{key} {v!r} should be refused before any step, naming {key}: {rc} {(out + err)[-200:]}")
-    check("R.30", "the_book_and_account_limits_are_reviewed_inputs_the_play_and_u7_follow", problems)
+    check("R.30", "the_book_and_account_limits_and_the_place_budget_are_reviewed_inputs_the_play_and_u7_follow", problems)
 
 
 def roll_compressed_snapshots_are_a_rollout_input(rig):
