@@ -1940,14 +1940,14 @@ impl Book {
     /// Refuses a new order the live writer does not take, writing nothing (spec 1zu sections 4
     /// and 10; plan 1zz R).
     ///
-    /// The reason the engine would answer it with, changed to none of `placed`, `answers` or
-    /// the journal, when the engine would refuse it; typed [`Reason::TooManyOrders`] when the
-    /// account already has `account_order_max` accepted places among the last `order_window`
-    /// records; then [`Reason::TooManyOpen`] when the account holds `account_open_max` orders
-    /// and that is below the limit in force; then [`Reason::BookFull`] when the book holds
-    /// `book_open_max`. A repeated client order id, a mainnet refusal, and an account the engine
-    /// rejects for its state (not open, frozen, an outcome still draining) are answered first,
-    /// as they would be without the limits. `at` is the record the place would write.
+    /// A repeated client order id and a mainnet refusal are answered first, then an account the
+    /// engine rejects for its state (not open, frozen, an outcome still draining), as they would
+    /// be without the limits. Then typed [`Reason::TooManyOpen`] when the account holds
+    /// `account_open_max` orders and that is below the limit in force, [`Reason::BookFull`] when
+    /// the book holds `book_open_max`, and [`Reason::TooManyOrders`] when the account already has
+    /// `account_order_max` accepted places among the last `order_window` records. Finally the
+    /// reason the engine would answer the order itself with (funds and the rest), changed to none
+    /// of `placed`, `answers` or the journal. `at` is the record the place would write.
     pub(crate) fn admit(
         &self,
         place: &Place,
@@ -1971,8 +1971,23 @@ impl Book {
         if self.engine.queued_len() > 0 && !self.engine.is_sealed() {
             return Ok(Some(Reject::OutcomePending));
         }
-        if let Some(reject) = self.engine.refusal(place, reference, false) {
-            return Ok(Some(reject));
+        if !self.engine.takes_orders_from(place.account) {
+            return Ok(Some(Reject::Frozen));
+        }
+        if let Some(max) = limits.account_open_max
+            && max < self.engine.config().max_open_per_account
+            && self.engine.open_count_of(place.account) >= max
+        {
+            return Err(WriterError::refused_as(
+                Reason::TooManyOpen,
+                "the account holds the most open orders the exchange takes from one account",
+            ));
+        }
+        if self.engine.open_count() >= limits.book_open_max {
+            return Err(WriterError::refused_as(
+                Reason::BookFull,
+                "the book holds the most open orders it takes",
+            ));
         }
         if let Some(max) = limits.account_order_max {
             let counted = self
@@ -1990,20 +2005,8 @@ impl Book {
                 ));
             }
         }
-        if let Some(max) = limits.account_open_max
-            && max < self.engine.config().max_open_per_account
-            && self.engine.open_count_of(place.account) >= max
-        {
-            return Err(WriterError::refused_as(
-                Reason::TooManyOpen,
-                "the account holds the most open orders the exchange takes from one account",
-            ));
-        }
-        if self.engine.open_count() >= limits.book_open_max {
-            return Err(WriterError::refused_as(
-                Reason::BookFull,
-                "the book holds the most open orders it takes",
-            ));
+        if let Some(reject) = self.engine.refusal(place, reference, false) {
+            return Ok(Some(reject));
         }
         Ok(None)
     }
