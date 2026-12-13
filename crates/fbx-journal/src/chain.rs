@@ -131,7 +131,7 @@ impl Chain {
                 parent.hash,
             ),
             format: RecordFormat::Two,
-            snapshot: None,
+            snapshot: self.snapshot,
         };
         let record = chain.push(
             time,
@@ -162,6 +162,23 @@ impl Chain {
         orphaned: Vec<SegmentKey>,
         time: UtcMicros,
     ) -> Result<(Self, Record), JournalError> {
+        Self::recover_with(generation, parent, format, orphaned, time, None)
+    }
+
+    /// As [`Chain::recover`], the new generation continuing a chain that held snapshot encoding
+    /// `snapshot` at `parent`; a recovery cut before the switch passes `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Chain::recover`].
+    pub fn recover_with(
+        generation: Generation,
+        parent: Checkpoint,
+        format: RecordFormat,
+        orphaned: Vec<SegmentKey>,
+        time: UtcMicros,
+        snapshot: Option<u32>,
+    ) -> Result<(Self, Record), JournalError> {
         if generation == parent.position.generation() {
             return Err(JournalError::new(
                 "a recovery must start a new generation",
@@ -174,7 +191,7 @@ impl Chain {
                 parent.hash,
             ),
             format,
-            snapshot: None,
+            snapshot,
         };
         let record = chain.push(time, None, Body::RegionLossRecovery { parent, orphaned })?;
         Ok((chain, record))
@@ -254,11 +271,27 @@ impl Chain {
     /// as a restarted writer does.
     #[must_use]
     pub const fn resume(head: Checkpoint, format: RecordFormat) -> Self {
+        Self::resume_with(head, format, None)
+    }
+
+    /// As [`Chain::resume`], holding the snapshot encoding `snapshot` the chain had at `head`.
+    #[must_use]
+    pub const fn resume_with(
+        head: Checkpoint,
+        format: RecordFormat,
+        snapshot: Option<u32>,
+    ) -> Self {
         Self {
             head,
             format,
-            snapshot: None,
+            snapshot,
         }
+    }
+
+    /// The latest snapshot encoding this chain holds, or `None` before its first snapshot.
+    #[must_use]
+    pub const fn snapshot_encoding(&self) -> Option<u32> {
+        self.snapshot
     }
 
     /// The record format the chain writes.

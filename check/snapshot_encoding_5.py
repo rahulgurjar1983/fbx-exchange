@@ -348,13 +348,18 @@ def kept_batches(eng):
     return {b for b in kept if b is not None}
 
 
+def projected(v, key, value, keep, what):
+    keyed_pairs(v, key, value, what)
+    return keyed_pairs([p for p in v if p[0] in keep], key, value, what)
+
+
 def book(v):
     kept = kept_batches(v["engine"])
     return cmap(
         v,
         [
             ("engine", engine),
-            ("batches", lambda b: keyed_pairs([p for p in b if p[0] in kept], batch, batch_entry, "batches")),
+            ("batches", lambda b: projected(b, batch, batch_entry, kept, "batches")),
             ("sealed", lambda s: null_or(s, position)),
             ("reference", lambda r: null_or(r, price)),
             ("placed", lambda p: pairs(p, [account, client_id], position, "placed")),

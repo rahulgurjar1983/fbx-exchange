@@ -2555,6 +2555,7 @@ def journal_checks(j, record, item):
             if restored is not None:
                 j.replay = copy.deepcopy(restored[0])
                 j.confirmed_last = restored[1]
+                j.snapshot_encoding = restored[2]
         else:
             if kind == "launch":
                 j.launch_hash = item["hash"]
@@ -2684,7 +2685,7 @@ def run(journal, items):
         journal.records[(record.get("gen"), record.get("seq"))] = record
         journal.tail = (record.get("gen"), record.get("seq"))
         journal.replay.chain = None
-        journal.states[journal.tail] = (copy.deepcopy(journal.replay), journal.confirmed_last)
+        journal.states[journal.tail] = (copy.deepcopy(journal.replay), journal.confirmed_last, journal.snapshot_encoding)
         for name, ok in checks.items():
             fails += not ok
             print(f"{'PASS' if ok else 'FAIL'} {journal.name} line {i + 1} ({record.get('kind')}): {name}")

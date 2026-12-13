@@ -34,6 +34,8 @@ pub struct Checkpoint {
     pub generation: Generation,
     /// The rails in force at the last verified segment.
     pub rails: Option<Vec<String>>,
+    /// The latest snapshot encoding the verified chain held.
+    pub snapshot: Option<u32>,
     /// The last verified segment's end.
     pub last: SegmentEnd,
 }
@@ -75,6 +77,7 @@ impl Checkpoint {
     fn to_stored(&self) -> Stored {
         Stored {
             rails: self.rails.clone(),
+            snapshot: self.snapshot,
             bucket: self.bucket.clone(),
             launch_generation: hex128(self.launch.position.generation()),
             launch_hash: self.launch.hash.to_string(),
@@ -98,6 +101,7 @@ impl Checkpoint {
         let last_hash = RecordHash::from_str(&stored.last_hash).ok()?;
         Some(Self {
             rails: stored.rails,
+            snapshot: stored.snapshot,
             bucket: stored.bucket,
             launch: JournalCheckpoint::new(Position::new(launch_generation, 1), launch_hash),
             generation,
@@ -115,6 +119,8 @@ impl Checkpoint {
 struct Stored {
     #[serde(default)]
     rails: Option<Vec<String>>,
+    #[serde(default)]
+    snapshot: Option<u32>,
     bucket: String,
     launch_generation: String,
     launch_hash: String,

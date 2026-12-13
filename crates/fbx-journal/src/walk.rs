@@ -43,6 +43,9 @@ pub struct Walk {
     /// Several recoveries branched at one point and none named all the others as orphaned, so
     /// the latest by its record's time was taken. An integrity breach to page on.
     pub ambiguous: bool,
+    /// The latest snapshot encoding the walk accepted, or the one it started with; once it
+    /// holds 5 an encoding-4 record is refused (spec 001zz section 5, S2).
+    pub snapshot: Option<u32>,
 }
 
 struct Branch {
@@ -454,7 +457,21 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
 /// failing or overlapping segment.
 #[must_use]
 pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk {
-    walk_with(segments, from, None)
+    walk_with(segments, from, None, None)
+}
+
+/// Walks as [`walk`] does from a checkpoint whose chain already held snapshot encoding
+/// `snapshot`, the latest it wrote before `from`; the walk refuses an encoding older than it.
+///
+/// For a caller that verifies one segment at a time: the segment holding `from` may be the
+/// only one it still holds.
+#[must_use]
+pub fn walk_holding_snapshot(
+    segments: &BTreeMap<SegmentKey, Vec<u8>>,
+    from: Checkpoint,
+    snapshot: Option<u32>,
+) -> Walk {
+    walk_with(segments, from, None, snapshot)
 }
 
 /// Walks as [`walk`] does from a checkpoint whose record is of `format`.
@@ -468,7 +485,7 @@ pub fn walk_from(
     from: Checkpoint,
     format: RecordFormat,
 ) -> Walk {
-    walk_with(segments, from, Some(format))
+    walk_with(segments, from, Some(format), None)
 }
 
 #[expect(
@@ -479,6 +496,7 @@ fn walk_with(
     segments: &BTreeMap<SegmentKey, Vec<u8>>,
     from: Checkpoint,
     known: Option<RecordFormat>,
+    held: Option<u32>,
 ) -> Walk {
     let mut store = Store::new(segments);
     let overlaps = store.overlaps();
@@ -490,12 +508,13 @@ fn walk_with(
         active: Vec::new(),
         unreached: Vec::new(),
         ambiguous: false,
+        snapshot: held,
     };
     let mut reached: BTreeSet<SegmentKey> = BTreeSet::new();
     let mut generation = from.position.generation();
     let mut format = known.or_else(|| store.format_at(from.position));
     let mut rails = store.rails_at(from.position);
-    let mut snapshot: Option<u32> = None;
+    let mut snapshot = held;
     let before: Vec<SegmentKey> = store
         .by_generation
         .get(&generation)
@@ -586,6 +605,7 @@ fn walk_with(
         .copied()
         .collect();
     walk.active = reached.into_iter().collect();
+    walk.snapshot = snapshot;
     walk
 }
 

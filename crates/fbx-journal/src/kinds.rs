@@ -277,9 +277,10 @@ pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), Journ
         )),
         Body::Snapshot {
             format: encoding, ..
-        } if !(SNAPSHOT_FORMATS.contains(encoding)
-            || (format == RecordFormat::Two
-                && (*encoding == SNAPSHOT_FORMAT_2 || *encoding == SNAPSHOT_FORMAT_5))) =>
+        } if !match format {
+            RecordFormat::One => SNAPSHOT_FORMATS.contains(encoding),
+            RecordFormat::Two => *encoding == SNAPSHOT_FORMAT_2 || *encoding == SNAPSHOT_FORMAT_5,
+        } =>
         {
             Err(JournalError::new(
                 "a snapshot encoding that never was",
