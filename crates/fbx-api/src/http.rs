@@ -1180,6 +1180,35 @@ impl ServiceHandle {
             .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
     }
 
+    /// Returns the writer's cap usage for an account and asset on this UTC day (plan 1zb section
+    /// 16.2, gap 4).
+    ///
+    /// # Errors
+    /// Refuses a journal with no custody terms, an untrusted clock, and while records are out or
+    /// the writer has stopped.
+    pub async fn limits_usage(
+        &self,
+        asset: fbx_journal::Asset,
+        account: AccountId,
+    ) -> Result<(Position, u64, fbx_server::LimitsUsage), crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::LimitsUsage {
+                asset,
+                account,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let (position, day, usage) = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        let usage = usage.ok_or_else(|| {
+            crate::CustodyError::Refused("the journal has no custody terms".to_owned())
+        })?;
+        Ok((position, day, usage))
+    }
+
     /// Returns the newest cursor of every feed on a rail.
     ///
     /// # Errors
@@ -1521,6 +1550,13 @@ enum Command {
     RailState {
         rail: String,
         reply: oneshot::Sender<Result<fbx_server::RailState, crate::CustodyError>>,
+    },
+    LimitsUsage {
+        asset: fbx_journal::Asset,
+        account: AccountId,
+        reply: oneshot::Sender<
+            Result<(Position, u64, Option<fbx_server::LimitsUsage>), crate::CustodyError>,
+        >,
     },
     CustodyRailPauseAnswer {
         holder: u128,
@@ -3289,6 +3325,7 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         | Command::Journal { .. }
         | Command::ReferencePrice { .. }
         | Command::RailState { .. }
+        | Command::LimitsUsage { .. }
         | Command::CustodyRailPauseAnswer { .. }
         | Command::CustodyFundingStopAnswer { .. }
         | Command::CustodyAuthorizeAnswer { .. }) => custody_command(service, command).await,
@@ -3990,6 +4027,13 @@ async fn custody_command<C: Clock + 'static, F: Feed>(
         Command::RailState { rail, reply } => {
             let _ = reply.send(rail_state(service, &rail));
         }
+        Command::LimitsUsage {
+            asset,
+            account,
+            reply,
+        } => {
+            let _ = reply.send(limits_usage(service, account, asset));
+        }
         Command::CustodyRailPauseAnswer {
             holder,
             token,
@@ -4050,6 +4094,24 @@ fn rail_state<C: Clock + 'static, F: Feed>(
     records_open(service)?;
     service.journal_rail(rail)?;
     Ok(service.writer().rail_state(rail))
+}
+
+fn limits_usage<C: Clock + 'static, F: Feed>(
+    service: &Service<C, F>,
+    account: AccountId,
+    asset: fbx_journal::Asset,
+) -> Result<(Position, u64, Option<fbx_server::LimitsUsage>), crate::CustodyError> {
+    records_open(service)?;
+    let position = service.writer().head();
+    let now = service
+        .trusted_now()
+        .ok_or_else(|| crate::CustodyError::Failed("the clock is not trusted".to_owned()))?;
+    let day = fbx_server::utc_day(now);
+    Ok((
+        position,
+        day,
+        service.writer().limits_usage(account, asset, day),
+    ))
 }
 
 async fn custody_rail_pause_answer<C: Clock + 'static, F: Feed>(
@@ -4472,6 +4534,7 @@ impl Command {
             Self::Journal { reply } => return stopped_custody(reply),
             Self::ReferencePrice { reply, .. } => return stopped_custody(reply),
             Self::RailState { reply, .. } => return stopped_custody(reply),
+            Self::LimitsUsage { reply, .. } => return stopped_custody(reply),
             Self::CustodyRailPauseAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodyFundingStopAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodyAuthorizeAnswer { reply, .. } => return stopped_custody(reply),
