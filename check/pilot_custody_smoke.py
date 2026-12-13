@@ -36,6 +36,8 @@ NODE_PAGE_BOUND_S = 600
 RECONCILE_BOUND_S = 3600
 POLL_S = 20
 PREPARED_POLL_S = 1
+WALLET_PAGE = 1000
+DEPOSITS_PAGE = 100
 PREPARED = "sending"
 SIDES = ("before_broadcast", "after_broadcast")
 ENDED = ("completed", "failed", "cancelled")
@@ -291,7 +293,31 @@ def line(number, problems, tested=None):
     return f"PASS {number} {NAMES[number]}" + (f" (tested: {tested})" if tested else "")
 
 
-def cap_guard(usage, deposits, sends, address):
+def all_deposits(read_page):
+    first = read_page(None)
+    deposits = list(first.get("deposits", []))
+    watermark = first.get("watermark")
+    following = first.get("next")
+    while following:
+        page = read_page(following)
+        deposits.extend(page.get("deposits", []))
+        watermark = page.get("watermark") or watermark
+        following = page.get("next")
+    return deposits, watermark
+
+
+def wallet_transactions(list_page):
+    rows = []
+    skip = 0
+    while True:
+        page = list_page(skip)
+        rows.extend(page)
+        if len(page) < WALLET_PAGE:
+            return rows
+        skip += len(page)
+
+
+def cap_guard(usage, deposits, sends, address, house=None):
     if not isinstance(usage, dict):
         return ["limits_usage did not answer"]
     if WITHDRAW_SAT != DEPOSIT_SAT:
@@ -302,7 +328,7 @@ def cap_guard(usage, deposits, sends, address):
         net = int(usage["net"])
         daily = int(usage["withdrawals"]["account"])
         exchange = int(usage["withdrawals"]["exchange"])
-        house = int(usage["house"])
+        house_balance = int(usage["house"])
         asset = usage["asset"]
     except (KeyError, TypeError, ValueError) as e:
         return [f"limits_usage did not answer the fields the caps use: {type(e).__name__}: {e}"]
@@ -318,25 +344,32 @@ def cap_guard(usage, deposits, sends, address):
     for send in sends:
         if send.get("category") != "send":
             continue
-        if send.get("address") == address:
-            if not send.get("txid") or send.get("amount") is None:
-                problems.append(f"a funder send {send.get('txid')!r} to {address} cannot be matched")
-            elif send["txid"] not in credited:
+        txid = send.get("txid")
+        destination = send.get("address")
+        if txid is not None and txid in credited:
+            continue
+        if destination == address:
+            if not txid or send.get("amount") is None:
+                problems.append(f"a funder send {txid!r} to {address} cannot be matched")
+            else:
                 pending += abs(sat(send["amount"]))
-        elif send.get("amount") is not None and abs(sat(send["amount"])) == DEPOSIT_SAT:
-            problems.append(f"an unmatched funder send {send.get('txid')} to {send.get('address')} of {DEPOSIT_SAT} sat")
+        elif house is not None and destination == house:
+            continue
+        else:
+            problems.append(f"an unmatched funder send {txid} to {destination} of {send.get('amount')} sat")
     need_n = 2 * DEPOSIT_SAT
     need_day = 2 * WITHDRAW_SAT
     if limits.get("net") is not None and net + pending + need_n > int(limits["net"]):
         problems.append(f"the net deposits {net} plus pending {pending} plus {need_n} pass the net cap {limits['net']}")
-    if limits.get("day") is not None and daily + need_day > int(limits["day"]):
-        problems.append(f"the day's withdrawals {daily} plus {need_day} pass the day cap {limits['day']}")
+    day_limit = 0 if limits.get("day") is None else int(limits["day"])
+    if daily + need_day > day_limit:
+        problems.append(f"the day's withdrawals {daily} plus {need_day} pass the day cap {day_limit}")
     if limits.get("exchange_day") is not None and exchange + need_day > int(limits["exchange_day"]):
         problems.append(
             f"the exchange's withdrawals {exchange} plus {need_day} pass the exchange day cap {limits['exchange_day']}")
     need_house = 2 * FEE_CAP_SAT
-    if house < need_house:
-        problems.append(f"the house holds {house} sat, less than two withdrawal fees ({need_house})")
+    if house_balance < need_house:
+        problems.append(f"the house holds {house_balance} sat, less than two withdrawal fees ({need_house})")
     return problems
 
 
@@ -486,12 +519,13 @@ class Live:
     def operator_answer(self):
         return "refused" if self.operator_listener("/internal/v1/journal")[0] == "refused" else "accepted"
 
-    def cap_usage(self, address):
-        deposits = self.api("GET", "/v1/deposits")
-        account = deposits.get("account")
+    def cap_usage(self, address, house=None):
+        account = self.api("GET", "/v1/deposits?limit=1").get("account")
         usage = self.operator_get(f"/internal/v1/limits_usage?asset=BTC&account={account}")
-        sends = self.cli(FUNDER, "listtransactions", "*", "1000")
-        return cap_guard(usage, deposits, sends, address)
+        deposits, watermark = all_deposits(
+            lambda before: self.api("GET", "/v1/deposits?limit=" + str(DEPOSITS_PAGE) + (f"&before={before}" if before else "")))
+        sends = wallet_transactions(lambda skip: self.cli(FUNDER, "listtransactions", "*", str(WALLET_PAGE), str(skip)))
+        return cap_guard(usage, {"deposits": deposits, "watermark": watermark}, sends, address, house)
 
     def probes(self):
         seen = {}
@@ -522,10 +556,11 @@ class Live:
 def smoke(live):
     out = []
     start_balance = sat(live.cli(WALLET, "getbalances")["mine"]["trusted"])
-    out.append(line("E.1", house(live.cli(WALLET, "getaddressesbylabel", "house"), live.custody_get(f"/internal/v1/rail_state?rail={RAIL.replace('/', '%2F')}"))))
+    rail_state = live.custody_get(f"/internal/v1/rail_state?rail={RAIL.replace('/', '%2F')}")
+    out.append(line("E.1", house(live.cli(WALLET, "getaddressesbylabel", "house"), rail_state)))
     address = live.api("GET", f"/v1/deposit-address?rail={RAIL}").get("address")
     out.append(line("E.2", deposit_ismine(live.cli(WALLET, "getaddressinfo", address), address)))
-    guard = live.cap_usage(address)
+    guard = live.cap_usage(address, (rail_state.get("house") or {}).get("address"))
     out.append(line("E.11", guard))
     if guard:
         return out
