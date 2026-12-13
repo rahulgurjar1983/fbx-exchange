@@ -329,12 +329,12 @@ w8_again() {
   exit 44
 }
 w8r() {
-  local file="${3:?W8R needs the file that says what was done}" facts line container want ref same down back
+  local file="${3:?W8R needs the file that says what was done}" facts line container repo want ref same down back failed
   roll_args "$1" "$2"
   began W8 || refuse "W8 has not begun; there is nothing to recover"
   ! done_ok W8 || refuse "W8 passed; there is nothing to recover"
   restart_reached || refuse "W8's play did not reach the stack's restart; run W8 again"
-  python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" || refuse "W8R closes only a W8 whose play changed the input's tasks and failed at the stack's restart or at a task after it; the owner decides"
+  failed="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" task)" || refuse "W8R closes only a W8 whose play changed the input's tasks and failed at the stack's restart or at a task before or after it with the handler after it; the owner decides"
   ! done_ok W8R || refuse "W8R already recorded the recovery; run the same all command to go on"
   [ -f "$file" ] && [ -s "$file" ] || refuse "$file is missing or empty; it says what was done to bring the stack back, with times"
   [ -s "$rolldir/w1-images.env" ] || refuse "W1 wrote no image list"
@@ -343,25 +343,31 @@ w8r() {
   while read -r line; do
     grep -qxF "FACT image $line" <<<"$facts" || refuse "the host's host.env does not name W1's $line"
   done < "$rolldir/w1-images.env"
-  for container in fbx-exchange-1:fbx-exchange fbx-front-1:fbx-front fbx-net-1:fbx-front; do
-    want="$(grep -F "/${container#*:}@" "$rolldir/w1-images.env" | cut -d= -f2-)"
-    line="$(grep -F "FACT running ${container%%:*} " <<<"$facts" || true)"
+  while read -r container repo; do
+    want="$(grep -F "/${repo}@" "$rolldir/w1-images.env" | cut -d= -f2-)"
+    line="$(grep -F "FACT running ${container} " <<<"$facts" || true)"
     read -r _ _ _ ref same <<<"$line"
-    [ -n "$want" ] && [ "${ref:-}" = "$want" ] && [ "${same:-}" = yes ] || refuse "${container%%:*} runs ${ref:-nothing} (image id matches: ${same:-no}), not W1's $want"
-  done
+    [ -n "$want" ] && [ "${ref:-}" = "$want" ] && [ "${same:-}" = yes ] || refuse "${container} runs ${ref:-nothing} (image id matches: ${same:-no}), not W1's $want"
+  done < <(running_pairs)
   serving
   back="$(date -u +%FT%T.%3NZ)"
   down="$(sed -nE 's/^([^ ]+) live=([0-9]+)$/\1 \2/p' "$rolldir/w8-outage.txt" | awk '$2 != "200" {print $1; exit}')"
   cp "$file" "$rolldir/w8-recovery.txt"
   chmod 600 "$rolldir/w8-recovery.txt"
   echo "OUTAGE /v1/live budget breached: down from ${down:-unseen}, not back by the end of W8; back by $back (W8R)" | tee -a "$rolldir/w8-outage.txt"
-  note W8R recovered ",\"budget\":\"breached\",\"down_from\":\"${down:-unseen}\",\"back_by\":\"$back\",\"recovery_sha256\":\"$(sha256sum < "$file" | cut -c1-64)\""
-  pass "W8's failure at or after the stack's restart is recorded as recovered by hand (w8-recovery.txt), the outage budget as breached; the host runs W1's images and serves past RECORDS_OUTAGE ($outage_ms ms)"
+  note W8R recovered ",\"budget\":\"breached\",\"down_from\":\"${down:-unseen}\",\"back_by\":\"$back\",\"failed_task\":$(json_text "$failed"),\"outstanding\":$(json_text "$failed"),\"handler\":\"ran\",\"recovery_sha256\":\"$(sha256sum < "$file" | cut -c1-64)\""
+  pass "W8's failure at $failed is recorded as recovered by hand (w8-recovery.txt), the outage budget as breached, and the stack's restart ran afterwards; $failed is still outstanding, so this is not a pass; the host runs W1's images and serves past RECORDS_OUTAGE ($outage_ms ms)"
+}
+
+running_pairs() {
+  python3 -I -c 'import json, sys
+for container, repo in json.load(open(sys.argv[1])).items():
+    print(container, repo)' "$here/rollout/running.json"
 }
 
 superseded() {
   local file="${3:?superseded needs the file that says what was done}" later="${4:?superseded needs the later rollout id}" later_input="${5:?superseded needs the input file of the later rollout}"
-  local later_record line pinned_commit pinned_sha down w8_end later_pin
+  local later_record line pinned_commit pinned_sha down w8_end later_pin failed
   roll_args "$1" "$2"
   ! has superseded closed || refuse "rollout $id is already closed as superseded"
   began W8 || refuse "W8 has not begun; there is nothing to close"
@@ -369,7 +375,7 @@ superseded() {
   ! done_ok W8R || refuse "W8R recorded the recovery on this release's host; close the rollout with all"
   ! done_ok U12 || refuse "U12 has closed this rollout"
   restart_reached || refuse "W8's play did not reach the stack's restart; superseded closes only a W8 whose restart failed"
-  python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" || refuse "superseded closes only a W8 whose play changed the input's tasks and failed at the stack's restart; the owner decides"
+  failed="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" task)" || refuse "superseded closes only a W8 whose play changed the input's tasks and failed at the stack's restart or at a task before or after it with the handler after it; the owner decides"
   [ -f "$file" ] && [ -s "$file" ] || refuse "$file is missing or empty; it says what was done to bring the stack back, with times"
   [[ "$later" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] && [ "$later" != "$id" ] || refuse "the later rollout id $later is not another rollout's id"
   later_record="$config/pilot-rollout-$later.jsonl"
@@ -392,16 +398,16 @@ superseded() {
   echo "OUTAGE /v1/live budget breached: down from ${down:-unseen}, not back by the end of W8; back time not measured by the tool (superseded by $later)" | tee -a "$rolldir/w8-outage.txt"
   {
     echo "Rollout $id: the pilot moved from $from to $commit, then on to $pinned_commit (rollout $later). Closed as superseded by $later: not a pass."
-    echo "-- W8's restart failed and the stack was recovered by hand; the outage budget was breached. What was done:"
+    echo "-- W8 failed at $failed and the forced restart handler ran afterwards; $failed is still outstanding. The stack was recovered by hand; the outage budget was breached. What was done:"
     cat "$file"
     grep -h 'PLAY RECAP' -A1 "$rolldir/w8.log" || true
     echo "-- outage across W8, GET /v1/live from the operator box"; grep -h '^OUTAGE ' "$rolldir/w8-outage.txt" || true
     echo "-- not run in this rollout: U7 (comparison), U8 (routes), U9 (smoke), U10 (feedback), F1 to F3 (follow-ups), U12 (release pull request)"
-    echo "-- what the later rollout proved: $later's U1 ended 0 at $(grep -F '"step":"U1","event":"end"' "$later_record" | grep -F '"exit":0}' | tail -1 | sed -nE 's/.*"time":"([^"]+)".*/\1/p'): the host ran $commit's images and pilot-release at $pinned_commit named $commit"
+    echo "-- what the later rollout proved: $later's U1 ended 0 at $(grep -F '"step":"U1","event":"end"' "$later_record" | grep -F '"exit":0}' | tail -1 | sed -nE 's/.*"time":"([^"]+)".*/\1/p'): the host ran $commit's W1 images and pilot-release at $pinned_commit named $commit"
     echo "-- deploy/aws/pilot-release on origin/main: $(git -C "$root" show origin/main:deploy/aws/pilot-release 2>/dev/null || echo unreadable)"
   } > "$config/rollout-$id.txt"
   chmod 600 "$config/rollout-$id.txt"
-  note superseded closed ",\"budget\":\"breached\",\"by\":\"$later\",\"by_commit\":\"$pinned_commit\",\"recovery_sha256\":\"$(sha256sum < "$file" | cut -c1-64)\""
+  note superseded closed ",\"budget\":\"breached\",\"by\":\"$later\",\"by_commit\":\"$pinned_commit\",\"failed_task\":$(json_text "$failed"),\"outstanding\":$(json_text "$failed"),\"handler\":\"ran\",\"recovery_sha256\":\"$(sha256sum < "$file" | cut -c1-64)\""
   echo "CLOSED superseded: rollout $id is closed as superseded by $later (exit 47), not a pass; the record is in $config/rollout-$id.txt" >&2
   return 47
 }
@@ -787,13 +793,13 @@ runs_from() {
     [ -n "$line" ] || refuse "live is not the release $from: the host does not name ${image_var[$repo]}, so $repo is new to it, but ECR holds $want for $repo at $from"
     [ "${line##*@}" = "$want" ] || refuse "live is not the release $from: the host's ${image_var[$repo]} is ${line##*@}, ECR has $want for $repo"
   done
-  for container in fbx-exchange-1:fbx-exchange fbx-front-1:fbx-front fbx-net-1:fbx-front; do
-    want="$(digest_of "${container#*:}" "$from")"
-    [ "$want" != absent ] || refuse "live is not the release $from: ECR holds no $from image for ${container#*:}"
-    line="$(grep -F "FACT running ${container%%:*} " <<<"$1" || true)"
+  while read -r container repo; do
+    want="$(digest_of "$repo" "$from")"
+    [ "$want" != absent ] || continue
+    line="$(grep -F "FACT running ${container} " <<<"$1" || true)"
     read -r _ _ _ ref same <<<"$line"
-    [ "${ref##*@}" = "$want" ] && [ "${same:-}" = yes ] || refuse "live is not the release $from: ${container%%:*} runs ${ref:-nothing} (image id matches: ${same:-no}), ECR has $want for ${container#*:}"
-  done
+    [ "${ref##*@}" = "$want" ] && [ "${same:-}" = yes ] || refuse "live is not the release $from: ${container} runs ${ref:-nothing} (image id matches: ${same:-no}), ECR has $want for $repo"
+  done < <(running_pairs)
 }
 u1() {
   local facts line
