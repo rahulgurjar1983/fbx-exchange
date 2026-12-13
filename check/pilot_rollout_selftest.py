@@ -3917,12 +3917,14 @@ def p16_after(before, frm, to):
     s = swap(s, ",FBX_DATA_DIR,FBX_LISTEN,", ",FBX_COMPRESSED_SNAPSHOTS,FBX_DATA_DIR,FBX_LISTEN,")
     s = swap(s, "SET FBX_COMPRESSED_SNAPSHOTS 0", "SET FBX_COMPRESSED_SNAPSHOTS 2")
     s = swap(s, "VALUE FBX_COMPRESSED_SNAPSHOTS - -", "VALUE FBX_COMPRESSED_SNAPSHOTS true true")
+    s = swap(s, "VALUE_HOST FBX_COMPRESSED_SNAPSHOTS \n", "VALUE_HOST FBX_COMPRESSED_SNAPSHOTS true\n")
+    s = swap(s, "VALUE_EXCH FBX_COMPRESSED_SNAPSHOTS \n", "VALUE_EXCH FBX_COMPRESSED_SNAPSHOTS true\n")
     s = swap(s, "LEASE 18|fbx-exchange-1-00000000|", "LEASE 19|fbx-exchange-1-00000000|")
     after["settings.txt"] = s
     after["pgstate.txt"] = swap(swap(after["pgstate.txt"], "J_HEAD 4692920", "J_HEAD 4693320"),
                                 "LEASE 18|", "LEASE 19|")
     after["record.txt"] = swap(after["record.txt"], "J_HEAD 4692923 count 4692923", "J_HEAD 4693323 count 4693323")
-    after["sessions.txt"] = swap(after["sessions.txt"], "NOW 1797098380", "NOW 1797101980")
+    after["sessions.txt"] = swap(after["sessions.txt"], "NOW 1797098380", "NOW 1797188380")
     sn = swap(after["snapshots.txt"], "HEAD 4692923", "HEAD 4693323")
     sn = swap(sn, "NEWEST_SNAPSHOT seq 4692823 time 2026-12-12T17:30:00.037745Z epoch 18",
               "NEWEST_SNAPSHOT seq 4693223 time 2026-12-13T18:30:00.037745Z epoch 19")
