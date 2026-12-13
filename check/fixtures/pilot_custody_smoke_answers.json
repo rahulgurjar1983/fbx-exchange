@@ -278,7 +278,7 @@
   "wtxid": "f48f61a5441317c61865a302a32ce1508b2467c6676b680396d909365853a688"
  },
  "gettransaction_withdrawal": {
-  "amount": -0.00012,
+  "amount": -0.0002,
   "bip125-replaceable": "no",
   "blockhash": "7b7b55994653078ccd9427f6acfd0a6fb8b2b49866638d88e051c204edc2879d",
   "blockheight": 108,
@@ -327,7 +327,7 @@
       "hex": "001433540a2b9e01dd569822c308e121016c3e2a13ea",
       "type": "witness_v0_keyhash"
      },
-     "value": 0.00012
+     "value": 0.0002
     }
    ],
    "vsize": 141,
@@ -337,7 +337,7 @@
    {
     "abandoned": false,
     "address": "bcrt1qxd2q52u7q8w4dxpzcvywzggpdslz5yl2pq5t0z",
-    "amount": -0.00012,
+    "amount": -0.0002,
     "category": "send",
     "fee": -1.41e-05,
     "vout": 1
