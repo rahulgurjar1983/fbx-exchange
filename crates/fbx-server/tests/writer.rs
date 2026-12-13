@@ -5584,8 +5584,8 @@ async fn a_removed_credit_is_taken_back_into_debt_and_the_account_is_frozen_unti
     );
     assert_eq!(
         handle(&mut writer, place(A, 2, Side::Sell, 10_000_000, 1)).await,
-        Reply::Rejected(Reject::Frozen),
-        "a repeat answers the first record"
+        Reply::Rejected(Reject::Funds),
+        "the refusal at admission was not remembered, so the repeat is judged again"
     );
     credit(&mut writer, BTC_RAIL, deposit.clone(), block(211))
         .await
@@ -18616,7 +18616,7 @@ async fn an_old_journal_with_remembered_refusals_replays_unchanged() {
         .expect("a clean stop gives the lease back");
     w.forge(vec![(
         Some(A),
-        forged_order(Some(Reject::Collar), 12_000_000, 1),
+        forged_order(Some(Reject::TooLarge), 10_000_000, 10_000_001),
     )])
     .await;
     let mut again = w.start("b").await;
@@ -18625,13 +18625,13 @@ async fn an_old_journal_with_remembered_refusals_replays_unchanged() {
             .engine()
             .remembered(A, 90)
             .map(|answer| answer.reply.clone()),
-        Some(Reply::Rejected(Reject::Collar)),
+        Some(Reply::Rejected(Reject::TooLarge)),
         "the old journal's remembered refusal replays"
     );
     let head = again.head();
     assert_eq!(
         handle(&mut again, place(A, 90, Side::Sell, 10_000_000, 1)).await,
-        Reply::Rejected(Reject::Collar),
+        Reply::Rejected(Reject::TooLarge),
         "a resend answers the remembered refusal"
     );
     assert_eq!(again.head(), head, "and writes nothing");
