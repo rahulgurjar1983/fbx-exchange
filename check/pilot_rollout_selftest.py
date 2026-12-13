@@ -4417,6 +4417,43 @@ def order(result):
     return (m.group(1), int(m.group(2))) if m else ("~", 0)
 
 
+def backup_metrics_project_disk_exhaustion(rig):
+    problems = []
+    d = rig.tmp / "metrics"
+    d.mkdir()
+    shutil.copy(AWS / "database-backup-metrics.sh", d / "database-backup-metrics.sh")
+    shutil.copy(ROOT / "deploy" / "database-backup.sh", d / "database-backup.sh")
+    bin = d / "bin"
+    bin.mkdir()
+    docker = bin / "docker"
+    docker.write_text(r"""#!/bin/sh
+printf 'docker %s\n' "$*" >> "$FAKE/log"
+case "$*" in
+  *"command -v pgbackrest"*) exit 0 ;;
+  *"pgbackrest check"*) exit 0 ;;
+  *"pgbackrest info"*) printf '[{"backup":[{"type":"full","timestamp":{"stop":%s}}]}]\n' "$(($(date +%s) - 100))" ;;
+  *"df -Pk /var/lib/postgresql/data"*) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\noverlay 1000000 1 %s 1%% /var/lib/postgresql/data\n' "$(cat "$FAKE/free")" ;;
+  *"psql "*) cat "$FAKE/rate" ;;
+  *"put-metric-data"*) ;;
+  *) exit 2 ;;
+esac
+""")
+    docker.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin}:{os.environ['PATH']}", "FAKE": str(d)}
+    for label, free_kb, rate, hours in (("one hour", "3600", "1024", 1.0), ("a hundred hours", "360000", "1024", 100.0)):
+        (d / "free").write_text(free_kb + "\n")
+        (d / "rate").write_text(rate + "\n")
+        (d / "log").write_text("")
+        r = subprocess.run(["bash", str(d / "database-backup-metrics.sh")], env=env, capture_output=True, text=True)
+        log = (d / "log").read_text() if (d / "log").exists() else ""
+        found = re.search(r"MetricName=WalExhaustionHours,Value=([0-9.]+)", log)
+        if r.returncode != 0 or not found or abs(float(found.group(1)) - hours) > 0.01:
+            problems.append(f"{label}: the metrics should push WalExhaustionHours {hours} from {free_kb} KB free and {rate} B/s: {r.returncode} {log[-300:]} {(r.stdout + r.stderr)[-300:]}")
+        if "WalExhaustionHours" not in r.stdout:
+            problems.append(f"{label}: the metrics should print WalExhaustionHours: {r.stdout[-200:]}")
+    check("R.41", "the_backup_metrics_push_the_projected_disk_exhaustion_from_free_disk_and_wal_growth", problems)
+
+
 def main():
     for tool in ("bash", "awk", "sed", "paste", "python3", "sha256sum", "timeout", "ionice", "nice"):
         if shutil.which(tool) is None:
@@ -4442,6 +4479,7 @@ def main():
                 roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
                 roll_compressed_snapshots_need_readers_in_the_running_release,
                 roll_knows_five_images_and_the_backup_settings, host_settings_name_the_backup_files_and_the_unit,
+                backup_metrics_project_disk_exhaustion,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
     for test in serial:
         run_one(test)
