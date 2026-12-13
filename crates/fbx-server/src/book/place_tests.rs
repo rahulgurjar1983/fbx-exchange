@@ -1,5 +1,5 @@
 use fbx_core::engine::{Place, Reject, Reply, TimeInForce};
-use fbx_core::{AccountId, Lots, Price, Side};
+use fbx_core::{AccountId, Lots, Price, Seq, Side};
 use fbx_journal::{Body, Record, UtcMicros};
 
 use super::{Admission, Book, Tx};
@@ -165,9 +165,11 @@ async fn a_full_book_answers_not_enrolled_and_rail_closing_first() {
     let full = Admission {
         book_open_max: 0,
         account_open_max: None,
+        account_order_max: None,
+        order_window: fbx_budget::ORDER_WINDOW,
     };
     let reason = |book: &Book, place: Place| {
-        book.admit(&place, full)
+        book.admit(&place, full, REFERENCE, Seq::new(100))
             .expect_err("a full book takes no new order")
             .reason()
     };
@@ -183,7 +185,7 @@ async fn a_full_book_answers_not_enrolled_and_rail_closing_first() {
         Some(Reason::Closing)
     );
     closing
-        .admit(&place(ENROLLED, 1), full)
+        .admit(&place(ENROLLED, 1), full, REFERENCE, Seq::new(100))
         .expect("a repeated client order id answers its first answer");
 }
 

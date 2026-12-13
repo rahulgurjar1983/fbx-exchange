@@ -452,14 +452,17 @@ async fn a_repeated_client_order_id_after_a_restart_places_one_order() {
     let mut second = w.start("b").await;
     assert_eq!(
         handle(&mut second, place(A, 7, Side::Buy, 10_000_000, 5)).await,
-        Reply::Accepted { order }
-    );
-    assert_eq!(
-        handle(&mut second, place(A, 8, Side::Buy, 10_000_000, 1)).await,
-        Reply::Rejected(Reject::Funds),
-        "a rejection is remembered too"
+        Reply::Accepted { order },
+        "the accepted client id is remembered across the restart"
     );
     assert_eq!(second.engine().open_orders(A).len(), 1);
+    let eight = accepted(&mut second, place(A, 8, Side::Buy, 10_000_000, 1)).await;
+    assert_eq!(
+        handle(&mut second, place(A, 8, Side::Buy, 10_000_000, 1)).await,
+        Reply::Accepted { order: eight },
+        "the refusal was not remembered, so its client id placed once here"
+    );
+    assert_eq!(second.engine().open_orders(A).len(), 2);
 }
 
 #[tokio::test]
@@ -3922,7 +3925,7 @@ async fn the_round_trip_after_a_recovery_keeps_its_time_the_schedule_and_the_bat
 }
 
 #[tokio::test]
-async fn the_round_trip_keeps_rejections_ties_and_the_fee_account() {
+async fn the_round_trip_keeps_answers_ties_and_the_fee_account() {
     let w = world().await;
     let mut first = w.start("a").await;
     let c = AccountId::new(3);
@@ -3969,9 +3972,9 @@ async fn the_round_trip_keeps_rejections_ties_and_the_fee_account() {
         before.rotation().get(B),
         "the tie moved one seller's rotation number"
     );
-    assert_eq!(
-        before.remembered(A, 2).map(|a| a.reply.clone()),
-        Some(Reply::Rejected(Reject::Collar))
+    assert!(
+        before.remembered(A, 2).is_none(),
+        "a place the engine would refuse at admission is not remembered"
     );
     first
         .release()
@@ -15170,16 +15173,8 @@ fn holds_every_kind(lines: &[String]) {
             format_2.iter().any(|r| r["kind"] == "faucet_credit"),
         ),
         (
-            "a frozen rejection",
-            format_2
-                .iter()
-                .any(|r| r["kind"] == "order_rejected" && r["body"]["reason"] == "frozen"),
-        ),
-        (
-            "a price_range rejection",
-            format_2
-                .iter()
-                .any(|r| r["kind"] == "order_rejected" && r["body"]["reason"] == "price_range"),
+            "no admission refusal journaled",
+            !format_2.iter().any(|r| r["kind"] == "order_rejected"),
         ),
         (
             "a seal of rule version 2",
@@ -18466,6 +18461,187 @@ async fn a_book_filled_to_the_limit_seals_clears_archives_and_restarts() {
     let again = w.start("b").await;
     assert_eq!(again.records().await.expect("records").len(), count);
     assert_eq!(again.engine().open_count(), 6);
+}
+
+#[tokio::test]
+async fn a_place_the_engine_would_refuse_is_refused_at_admission_and_leaves_no_record_and_no_answer() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A, B]).await;
+    accepted(&mut writer, place(A, 100, Side::Sell, 10_000_000, 1)).await;
+    let cases = [
+        (
+            "no reference",
+            place(A, 1, Side::Buy, 10_000_000, 1),
+            None,
+            Reject::NoReference,
+        ),
+        (
+            "collar",
+            place(A, 2, Side::Buy, 12_000_000, 1),
+            REF,
+            Reject::Collar,
+        ),
+        (
+            "too large",
+            place(A, 3, Side::Buy, 10_000_000, 10_000_001),
+            REF,
+            Reject::TooLarge,
+        ),
+        (
+            "zero size",
+            place(A, 4, Side::Buy, 10_000_000, 0),
+            REF,
+            Reject::ZeroSize,
+        ),
+        (
+            "funds",
+            place(B, 5, Side::Buy, 10_000_000, 10_000),
+            REF,
+            Reject::Funds,
+        ),
+        (
+            "self trade",
+            place(A, 6, Side::Buy, 10_000_000, 1),
+            REF,
+            Reject::SelfTrade,
+        ),
+        (
+            "unknown account",
+            place(AccountId::new(99), 7, Side::Buy, 10_000_000, 1),
+            REF,
+            Reject::UnknownAccount,
+        ),
+    ];
+    for (label, request, reference, reason) in cases {
+        let Request::Place(p) = request else {
+            unreachable!("a place")
+        };
+        let head = writer.head();
+        let answer = writer
+            .handle(request, UtcMicros::new(T0 + 1_000), reference)
+            .await
+            .expect("an admission refusal answers without writing");
+        assert_eq!(answer.answer.reply, Reply::Rejected(reason), "{label}");
+        assert_eq!(writer.head(), head, "{label}: a refusal writes no record");
+        assert_eq!(
+            writer.engine().remembered(p.account, p.client_id),
+            None,
+            "{label}: a refusal is not remembered"
+        );
+    }
+    assert_eq!(
+        writer.engine().open_orders(A).len(),
+        1,
+        "only the resting sell is open"
+    );
+}
+
+#[tokio::test]
+async fn a_resend_of_a_client_id_refused_at_admission_is_judged_again_and_places_once() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A]).await;
+    let head = writer.head();
+    let refused = writer
+        .handle(
+            place(A, 1, Side::Buy, 10_000_000, 10_000_001),
+            UtcMicros::new(T0 + 1_000),
+            REF,
+        )
+        .await
+        .expect("the engine would refuse it at admission");
+    assert_eq!(refused.answer.reply, Reply::Rejected(Reject::TooLarge));
+    assert_eq!(writer.head(), head, "a refusal writes no record");
+    assert_eq!(
+        writer.engine().remembered(A, 1),
+        None,
+        "a refusal is not remembered, so its client id is judged again"
+    );
+    let order = accepted(&mut writer, place(A, 1, Side::Buy, 10_000_000, 1)).await;
+    assert_eq!(
+        handle(&mut writer, place(A, 1, Side::Buy, 10_000_000, 1)).await,
+        Reply::Accepted { order },
+        "the second send placed once and the third answers it"
+    );
+    assert_eq!(writer.engine().open_orders(A).len(), 1);
+}
+
+#[tokio::test]
+async fn the_qth_place_in_the_window_is_accepted_and_the_next_is_refused_too_many_orders() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A]).await;
+    writer.set_account_order_max(Some(3));
+    writer.set_order_window(fbx_budget::ORDER_WINDOW);
+    for client in 1..=3 {
+        accepted(
+            &mut writer,
+            place(A, client, Side::Buy, 9_900_000 + client, 1),
+        )
+        .await;
+    }
+    let head = writer.head();
+    let refused = try_handle(&mut writer, place(A, 4, Side::Buy, 9_900_004, 1))
+        .await
+        .expect_err("the fourth place is past the account's budget");
+    assert_eq!(refused.reason(), Some(Reason::TooManyOrders), "{refused}");
+    assert_eq!(writer.head(), head, "a refusal writes nothing");
+    assert_eq!(writer.engine().remembered(A, 4), None);
+    let at = writer.snapshot(SNAP).await.expect("snapshot");
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut again = w.start("b").await;
+    assert_eq!(again.restored_from(), Some(at));
+    again.set_account_order_max(Some(3));
+    again.set_order_window(fbx_budget::ORDER_WINDOW);
+    let refused = try_handle(&mut again, place(A, 5, Side::Buy, 9_900_005, 1))
+        .await
+        .expect_err("the restored count is the same");
+    assert_eq!(refused.reason(), Some(Reason::TooManyOrders), "{refused}");
+    assert_eq!(again.engine().open_orders(A).len(), 3);
+}
+
+#[tokio::test]
+async fn an_old_journal_with_remembered_refusals_replays_unchanged() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A]).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    w.forge(vec![(
+        Some(A),
+        forged_order(Some(Reject::Collar), 12_000_000, 1),
+    )])
+    .await;
+    let mut again = w.start("b").await;
+    assert_eq!(
+        again
+            .engine()
+            .remembered(A, 90)
+            .map(|answer| answer.reply.clone()),
+        Some(Reply::Rejected(Reject::Collar)),
+        "the old journal's remembered refusal replays"
+    );
+    let head = again.head();
+    assert_eq!(
+        handle(&mut again, place(A, 90, Side::Sell, 10_000_000, 1)).await,
+        Reply::Rejected(Reject::Collar),
+        "a resend answers the remembered refusal"
+    );
+    assert_eq!(again.head(), head, "and writes nothing");
+    let rejected = again
+        .records()
+        .await
+        .expect("records")
+        .iter()
+        .filter(|record| matches!(&record.body, Body::OrderRejected { .. }))
+        .count();
+    assert_eq!(rejected, 1, "the old refusal is still its one record");
 }
 
 fn book_max(n: usize) -> BookOpenMax {

@@ -902,6 +902,168 @@ fn random_sequences_conserve_assets_and_keep_reserves_equal_to_open_orders() {
     }
 }
 
+fn places_agree(
+    engine: &Engine,
+    rng: &mut rand_chacha::ChaCha8Rng,
+    n: usize,
+    next: &mut u64,
+    client: &mut u64,
+) {
+    use rand::Rng;
+    for _ in 0..n {
+        let account = if rng.random_bool(0.05) {
+            AccountId::new(99)
+        } else if rng.random_bool(0.5) {
+            A
+        } else {
+            B
+        };
+        let lots = if rng.random_bool(0.05) {
+            0
+        } else {
+            rng.random_range(1..=1_200)
+        };
+        let place = Place {
+            account,
+            client_id: *client,
+            side: if rng.random_bool(0.5) {
+                Side::Buy
+            } else {
+                Side::Sell
+            },
+            price: Price::new(rng.random_range(9_400_000..=10_600_000)),
+            lots: Lots::new(lots),
+            tif: TimeInForce::GoodTillCancelled,
+        };
+        *client = (*client).saturating_add(1);
+        let reference = if rng.random_bool(0.9) {
+            REF
+        } else {
+            None
+        };
+        let by_refusal = if !engine.has_account(account) {
+            Some(Reject::UnknownAccount)
+        } else if engine.queued_len() > 0 && !engine.is_sealed() {
+            Some(Reject::OutcomePending)
+        } else {
+            engine.refusal(&place, reference, false)
+        };
+        let at = Seq::new(*next);
+        *next = (*next).saturating_add(1);
+        let mut probe = engine.clone();
+        let by_place = match probe.place(place, at, reference).reply {
+            Reply::Accepted { .. } => None,
+            Reply::Rejected(reason) => Some(reason),
+            other => panic!("a place answered {other:?}"),
+        };
+        assert_eq!(
+            by_refusal, by_place,
+            "{account:?} {} {} at {} reference {:?}",
+            place.price.ticks(),
+            place.lots.get(),
+            at.get(),
+            reference
+        );
+    }
+}
+
+#[test]
+fn refusal_and_check_and_open_agree_on_every_generated_place() {
+    use rand::SeedableRng;
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0x1_00_20_00_0a_00_00_01);
+    let accounts = [A, B];
+    let mut engine = fresh(&accounts);
+    let mut next = 10_000u64;
+    let mut client = 10_000u64;
+
+    places_agree(&engine, &mut rng, 4_000, &mut next, &mut client);
+
+    let mut config = EngineConfig::spec1();
+    config.max_lots = Lots::new(1_000);
+    config.min_price = Price::new(9_500_000);
+    config.max_price = Price::new(10_500_000);
+    config.max_value = 10_000_000_000;
+    config.max_open_per_account = 4;
+    engine.set_config(config);
+    places_agree(&engine, &mut rng, 4_000, &mut next, &mut client);
+
+    let resting = Place {
+        account: A,
+        client_id: client,
+        side: Side::Sell,
+        price: Price::new(10_000_000),
+        lots: Lots::new(1),
+        tif: TimeInForce::GoodTillCancelled,
+    };
+    client = client.saturating_add(1);
+    assert!(matches!(
+        engine.place(resting, Seq::new(next), REF).reply,
+        Reply::Accepted { .. }
+    ));
+    next = next.saturating_add(1);
+    places_agree(&engine, &mut rng, 4_000, &mut next, &mut client);
+
+    engine.set_frozen(B, true);
+    places_agree(&engine, &mut rng, 3_000, &mut next, &mut client);
+    engine.set_frozen(B, false);
+
+    let sells = [
+        (Side::Sell, 9_500_000u64, 1u64),
+        (Side::Sell, 9_500_001, 1),
+        (Side::Sell, 9_500_002, 1),
+    ];
+    for (side, price, lots) in sells {
+        let place = Place {
+            account: A,
+            client_id: client,
+            side,
+            price: Price::new(price),
+            lots: Lots::new(lots),
+            tif: TimeInForce::GoodTillCancelled,
+        };
+        client = client.saturating_add(1);
+        assert!(matches!(
+            engine.place(place, Seq::new(next), REF).reply,
+            Reply::Accepted { .. }
+        ));
+        next = next.saturating_add(1);
+    }
+    places_agree(&engine, &mut rng, 3_000, &mut next, &mut client);
+
+    let order = match engine
+        .place(
+            Place {
+                account: B,
+                client_id: client,
+                side: Side::Sell,
+                price: Price::new(10_000_000),
+                lots: Lots::new(1),
+                tif: TimeInForce::GoodTillCancelled,
+            },
+            Seq::new(next),
+            REF,
+        )
+        .reply
+    {
+        Reply::Accepted { order } => order,
+        other => panic!("a resting order: {other:?}"),
+    };
+    client = client.saturating_add(1);
+    next = next.saturating_add(1);
+    engine
+        .seal(BatchId::new(next), REF)
+        .expect("the batch seals");
+    next = next.saturating_add(1);
+    engine.cancel(B, order, Seq::new(next));
+    next = next.saturating_add(1);
+    engine.outcome().expect("the outcome applies");
+    assert!(!engine.is_sealed() && engine.queued_len() > 0, "draining");
+    places_agree(&engine, &mut rng, 2_000, &mut next, &mut client);
+    while engine.apply_queued(Seq::new(next), REF).is_some() {
+        next = next.saturating_add(1);
+    }
+}
+
 #[test]
 fn replaying_the_recorded_inputs_rebuilds_the_same_engine_at_every_point() {
     for seed in [7, 8] {
