@@ -1794,18 +1794,21 @@
     f.railsStale = false;
     renderRails(f);
     if (supportedRail(f.rails) && (!f.address || f.address.state !== "ready")) {
-      const a = await request("GET", `/v1/deposit-address?asset=${FUNDS_ASSET}&network=${fundsNetwork()}`);
+      let a = null;
+      try {
+        a = await request("GET", `/v1/deposit-address?asset=${FUNDS_ASSET}&network=${fundsNetwork()}`);
+      } catch (e) {
+        a = null;
+      }
       if (s !== mine || s.funds !== f) return false;
-      if (a.status === 400 && a.data && a.data.code === "rail") {
+      if (a && a.status === 400 && a.data && a.data.code === "rail") {
         f.address = { state: "closed" };
-      } else if (fundsRead(a)) {
+      } else if (a && fundsRead(a)) {
         if (a.data.account !== mine.account) {
           sessionEnded();
           return false;
         }
         f.address = a.data;
-      } else {
-        return false;
       }
       renderAddress(f);
     }

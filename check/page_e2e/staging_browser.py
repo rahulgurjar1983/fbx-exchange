@@ -88,6 +88,26 @@ def no_claim_faucet(page):
     return problems
 
 
+def readable(page, path):
+    try:
+        return read(page, path)
+    except AssertionError:
+        return None
+
+
+def after_reload(page, txid, amount, before):
+    problems = []
+    expect(fb.deposit(page, txid)).to_contain_text(HELD)
+    expect(fb.deposit(page, txid)).to_contain_text(f"{amount} BTC")
+    found = next((d for d in (read(page, "/v1/deposits").get("deposits") or []) if d.get("txid") == txid), None)
+    if found is None or (found.get("state"), found.get("reason")) != ("suspense", "over_limit"):
+        problems.append(f"the signed-in API row after the reload is {found!r}, not a suspense over_limit deposit")
+    available = read(page, "/v1/balance")["btc_available"]
+    if available != before:
+        problems.append(f"BTC available after the reload is {available}, not the unchanged {before}")
+    return problems
+
+
 def over_cap_arrival(page):
     shown = until("a ready deposit address", lambda: (lambda v: v if v.get("state") == "ready" and v.get("address") else None)(
         read(page, f"/v1/deposit-address?asset=BTC&network={NETWORK}")))
@@ -113,12 +133,19 @@ def over_cap_arrival(page):
     expect(row_at).to_contain_text(f"{held['amount']} BTC")
     expect(row_at).to_contain_text("over the deposit limit")
     expect(row_at).to_contain_text(HELD)
-    page.screenshot(path=str(ASK / "over-cap.png"))
-    page.goto("/#funds")
+    page.reload()
     b.show(page, "Funds")
-    expect(fb.deposit(page, txid)).to_contain_text(HELD)
-    expect(fb.deposit(page, txid)).to_contain_text(f"{held['amount']} BTC")
+    problems += after_reload(page, txid, held["amount"], before)
+    page.screenshot(path=str(ASK / "over-cap.png"))
+    ask("restart")
+    until("the deposits read after the exchange restarts", lambda: readable(page, "/v1/deposits"))
+    page.reload()
+    b.show(page, "Funds")
+    problems += after_reload(page, txid, held["amount"], before)
+    page.screenshot(path=str(ASK / "over-cap-restart.png"))
+    problems += [f"after the restart, {p}" for p in no_claim_faucet(page)]
     outcome["over_cap"]["screenshot"] = "over-cap.png"
+    outcome["over_cap"]["restart_screenshot"] = "over-cap-restart.png"
     other_ctx = page.context.browser.new_context(base_url=b.BASE)
     try:
         other = other_ctx.new_page()
