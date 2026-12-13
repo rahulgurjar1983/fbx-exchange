@@ -162,6 +162,13 @@ pub const BOOK_OPEN_MAX: usize = 10_000;
 /// Each waiting request adds at most 3 records to the outcome's transaction, so the queue adds at
 /// most 600.
 pub const QUEUED_MAX: usize = 200;
+/// The most accepted places one account may have within [`ORDER_WINDOW`] (plan 1zz R), unless the
+/// deployment lowers it: 2,000 a day bounds the order entries one account can make the engine
+/// remember, at most 2,000 × 147 B of encoded snapshot.
+pub const ACCOUNT_ORDER_MAX: usize = 2_000;
+/// The records within which an account's accepted places count against
+/// [`ACCOUNT_ORDER_MAX`] (plan 1zz R): 345,600 rows, about a day at two seals a second.
+pub const ORDER_WINDOW: u64 = 345_600;
 /// The shortest lease the exchange runs with: the shortest for which every path's worst gap
 /// fits, a bucket put being the longest step.
 pub const MIN_LEASE: Duration = ms(15_000);

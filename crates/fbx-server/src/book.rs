@@ -35,6 +35,12 @@ pub(crate) struct Admission {
     /// The most open orders one account may hold, `FBX_ACCOUNT_OPEN_MAX`; `None` for no cap
     /// beyond the limit in force.
     pub(crate) account_open_max: Option<usize>,
+    /// The most accepted places one account may have within `order_window`,
+    /// `FBX_ACCOUNT_ORDER_MAX`; `None` for no budget.
+    pub(crate) account_order_max: Option<usize>,
+    /// The records within which an accepted place counts against `account_order_max`,
+    /// `FBX_ORDER_WINDOW`.
+    pub(crate) order_window: u64,
 }
 
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
@@ -1932,24 +1938,56 @@ impl Book {
     }
 
     /// Refuses a new order the live writer does not take, writing nothing (spec 1zu sections 4
-    /// and 10): typed [`Reason::TooManyOpen`] when the account holds `account_open_max` orders
-    /// and that is below the limit in force, then [`Reason::BookFull`] when the book holds
-    /// `book_open_max`. A repeated client order id, a mainnet refusal, and an account the engine
-    /// rejects for its state (not open, frozen, an outcome still draining) are answered first,
-    /// as they would be without the limits.
-    pub(crate) fn admit(&self, place: &Place, limits: Admission) -> Result<(), WriterError> {
+    /// and 10; plan 1zz R): the reason the engine would answer it with, changed to none of
+    /// `placed`, `answers` or the journal, when the engine would refuse it; typed
+    /// [`Reason::TooManyOrders`] when the account already has `account_order_max` accepted
+    /// places among the last `order_window` records; then [`Reason::TooManyOpen`] when the
+    /// account holds `account_open_max` orders and that is below the limit in force; then
+    /// [`Reason::BookFull`] when the book holds `book_open_max`. A repeated client order id, a
+    /// mainnet refusal, and an account the engine rejects for its state (not open, frozen, an
+    /// outcome still draining) are answered first, as they would be without the limits. `at` is
+    /// the record the place would write.
+    pub(crate) fn admit(
+        &self,
+        place: &Place,
+        limits: Admission,
+        reference: Option<Price>,
+        at: Seq,
+    ) -> Result<Option<Reject>, WriterError> {
         if self
             .engine
             .remembered(place.account, place.client_id)
             .is_some()
         {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(ledgers) = self.ledgers.as_ref().filter(|l| l.is_pilot_rules()) {
             ledgers.order_accepted_check(place.account)?;
         }
-        if !self.engine.takes_orders_from(place.account) {
-            return Ok(());
+        if !self.engine.has_account(place.account) {
+            return Ok(Some(Reject::UnknownAccount));
+        }
+        if self.engine.queued_len() > 0 && !self.engine.is_sealed() {
+            return Ok(Some(Reject::OutcomePending));
+        }
+        if let Some(reject) = self.engine.refusal(place, reference, false) {
+            return Ok(Some(reject));
+        }
+        if let Some(max) = limits.account_order_max {
+            let counted = self
+                .placed
+                .iter()
+                .filter(|((account, _), position)| {
+                    *account == place.account
+                        && at.get().saturating_sub(position.seq()) <= limits.order_window
+                })
+                .count();
+            if counted >= max {
+                return Err(WriterError::refused_as(
+                    Reason::TooManyOrders,
+                    "the account has the most accepted orders the exchange takes in its window",
+                ));
+            }
         }
         if let Some(max) = limits.account_open_max
             && max < self.engine.config().max_open_per_account
@@ -1966,7 +2004,7 @@ impl Book {
                 "the book holds the most open orders it takes",
             ));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Refuses, typed [`Reason::QueueFull`] and writing nothing, a cancel, modify or cancel-all
