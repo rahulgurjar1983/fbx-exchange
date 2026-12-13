@@ -1,9 +1,11 @@
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import staging_page as p
 
+BROWSER = Path(__file__).resolve().parent / "page_e2e" / "staging_browser.py"
 ADDRESS = "the_funds_view_shows_a_real_deposit_address"
 KNOWN = ("the Funds view shows no deposit address for bitcoin-regtest; it says: 'Deposits and withdrawals are not open on this "
          "exchange. BTC on bitcoin-regtest is not supported on this page.'")
@@ -51,6 +53,24 @@ def main():
         problems.append("a missing step did not give exit 1")
     if p.gate([("1", "a", []), ("2", "b", ["x"])], 2) != 1:
         problems.append("a failed step did not give exit 1")
+    found = p.browser_problems(BROWSER)
+    if found:
+        problems.append("the staging browser does not reload, reread and restart the over-cap row: " + "; ".join(found))
+    with tempfile.TemporaryDirectory() as tmp:
+        broken = Path(tmp) / "staging_browser.py"
+        broken.write_text(BROWSER.read_text().replace("page.reload()", 'page.goto("/#funds")').replace('ask("restart")', ""))
+        if not p.browser_problems(broken):
+            problems.append("a staging browser that navigates to a fragment and never restarts was accepted")
+        ask, evidence = Path(tmp) / "ask", Path(tmp) / "evidence"
+        ask.mkdir()
+        (ask / "outcome.json").write_text('{"steps": []}')
+        (ask / "over-cap.png").write_bytes(b"png")
+        folder = p.retain(evidence, ask, "ab" * 32)
+        kept = sorted(entry.name for entry in folder.iterdir())
+        if kept != ["outcome.json", "over-cap.png"]:
+            problems.append(f"the retained evidence is {kept}, not the outcome and the over-cap screenshot")
+        if (folder / "outcome.json").read_text() != '{"steps": []}':
+            problems.append("the retained outcome is not the browser's outcome")
     if problems:
         print("FAIL G.1 the_page_check_fails_on_every_regression_and_accepts_only_the_known_regtest_address_failure: " + "; ".join(problems),
               file=sys.stderr)

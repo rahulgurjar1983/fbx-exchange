@@ -32,6 +32,7 @@ FRESH_FAIL = re.compile(r"^Funds last updated \d\d:\d\d:\d\d UTC; retrying\.$")
 NOT_CURRENT = "Funds are not current."
 DEPOSITS_READ = re.compile(r".*/v1/deposits(\?.*)?$")
 RAILS_READ = re.compile(r".*/v1/rails$")
+ADDRESS_READ = re.compile(r".*/v1/deposit-address(\?.*)?$")
 ADDRESS_WAIT_MS = 120_000
 STALE_S = 30
 OLDER = 10
@@ -365,6 +366,27 @@ def over_cap_history(t):
         expect(deposit(page, txid)).to_contain_text(fb_held())
     finally:
         page.unroute(RAILS_READ)
+    page.reload()
+    trading(page)
+
+
+def over_cap_address_fails(t):
+    page = t.page
+    txid = "ca" * 32
+    driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
+    driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "ca"), "block": cd.block("10", 301)})
+    expect(deposit(page, txid)).to_contain_text("over the deposit limit")
+    def unavailable(route):
+        route.fulfill(status=503, headers=NO_STORE, json={"code": "unavailable", "message": "unavailable"})
+    page.route(ADDRESS_READ, unavailable)
+    try:
+        page.reload()
+        trading(page)
+        expect(deposit(page, txid)).to_contain_text("0.00050001 BTC")
+        expect(deposit(page, txid)).to_contain_text("over the deposit limit")
+        expect(deposit(page, txid)).to_contain_text(fb_held())
+    finally:
+        page.unroute(ADDRESS_READ)
     page.reload()
     trading(page)
 
@@ -2777,6 +2799,7 @@ CHECKS = [
     ("suspense_shows_operator_review_and_is_not_available", suspense),
     ("deposit_history_follows_next_to_the_end", history_to_the_end),
     ("an_over_cap_arrival_stays_visible_after_a_reload_without_a_supported_rail", over_cap_history),
+    ("an_over_cap_arrival_stays_visible_when_the_address_read_fails", over_cap_address_fails),
     ("held_btc_shows_at_8_decimals_and_nonzero_after_a_request", held),
     ("a_failed_funds_read_shows_last_updated_then_not_current_after_30_s", failed_read),
     ("a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current", limit_change),
