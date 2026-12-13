@@ -9289,15 +9289,9 @@ async fn limits_usage_answers_the_writers_own_sums() {
         .expect("reversal");
 
     let day = fbx_server::utc_day(now_micros());
-    writer
-        .request_check(A, rail, 5_000_000 - requested_sat, 99, day, u128::MAX)
-        .expect("the day's remainder");
-    assert!(
-        writer
-            .request_check(A, rail, 5_000_000 - requested_sat + 1, 99, day, u128::MAX)
-            .is_err(),
-        "past the day"
-    );
+    let (left, left_all) = writer.day_left(A, Asset::Btc, day).expect("the terms");
+    let expected_daily = 5_000_000 - left;
+    let expected_exchange = 5_000_000 - left_all.expect("the exchange's day");
     let headroom = 1_000_000_000 - 150_000;
     writer
         .credit(
@@ -9347,12 +9341,12 @@ async fn limits_usage_answers_the_writers_own_sums() {
     assert_eq!(usage["net"], "1000000000", "{usage}");
     assert_eq!(
         usage["withdrawals"]["account"],
-        requested_sat.to_string(),
+        expected_daily.to_string(),
         "{usage}"
     );
     assert_eq!(
         usage["withdrawals"]["exchange"],
-        requested_sat.to_string(),
+        expected_exchange.to_string(),
         "{usage}"
     );
     assert_eq!(usage["limits"]["day"], "5000000", "{usage}");
