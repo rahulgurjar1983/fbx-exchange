@@ -2,9 +2,11 @@
   "from": "72804f4b0f93e1127d77176ebd68d923230a8aa8",
   "expected_changed_tasks": ["The stack's settings", "Restart the stack"],
   "expected_migrations": {"journal": [], "identity": []},
-  "expected_new_settings": ["FBX_COMPRESSED_SNAPSHOTS"],
+  "expected_new_settings": ["FBX_COMPRESSED_SNAPSHOTS", "FBX_ACCOUNT_ORDER_MAX", "FBX_ORDER_WINDOW"],
   "expected_changed_files": [],
   "sign_up": "invited",
   "account_open_max": 20,
+  "account_order_max": 2000,
+  "order_window": 345600,
   "compressed_snapshots": true
 }

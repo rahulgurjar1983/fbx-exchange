@@ -13,7 +13,8 @@ EXCHANGE_LISTENING = "FBX_LISTEN 127.0.0.1:8080"
 RUNNING = json.loads((Path(__file__).resolve().parent / "running.json").read_text())
 FILES = ("Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
          "compose.pilot-identity.yaml", "compose.backup.yaml", "compose.pilot-backup.yaml", "fbx-pilot.service", "kratos.yml", "invites")
-LIMITS = (("FBX_BOOK_OPEN_MAX", "book_open_max"), ("FBX_ACCOUNT_OPEN_MAX", "account_open_max"))
+LIMITS = (("FBX_BOOK_OPEN_MAX", "book_open_max"), ("FBX_ACCOUNT_OPEN_MAX", "account_open_max"),
+          ("FBX_ACCOUNT_ORDER_MAX", "account_order_max"), ("FBX_ORDER_WINDOW", "order_window"))
 PLAY_INPUTS = Path(__file__).resolve().parent.parent / "ansible" / "pilot-inputs.yml"
 SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION", "FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX",
              "FBX_COMPRESSED_SNAPSHOTS", "FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION",
@@ -27,6 +28,8 @@ PLACED = {
     "FBX_OPEN_REGISTRATION": ("host", "exch"),
     "FBX_ACCOUNT_OPEN_MAX": ("host", "exch"),
     "FBX_BOOK_OPEN_MAX": ("host", "exch"),
+    "FBX_ACCOUNT_ORDER_MAX": ("host", "exch"),
+    "FBX_ORDER_WINDOW": ("host", "exch"),
     "FBX_TERMS_COMPOSE": ("host",),
     "FBX_ARCHIVE_EXPIRY_DAYS": ("phase", "exch"),
     "FBX_HOLDER": ("exch",),
@@ -34,7 +37,7 @@ PLACED = {
     "FBX_LAUNCH_TERMS": ("exch",),
     "FBX_FEED_URL": ("exch",),
 }
-VALUE_PLACED = {"FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_COMPRESSED_SNAPSHOTS"}
+VALUE_PLACED = {"FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_ACCOUNT_ORDER_MAX", "FBX_ORDER_WINDOW", "FBX_COMPRESSED_SNAPSHOTS"}
 WHERE = {"host": "host.env", "phase": "the phase env", "exch": "the exchange env"}
 
 
@@ -67,6 +70,8 @@ LEGIT = {
     "FBX_OPEN_REGISTRATION": ("true or false", lambda v: v in ("true", "false")),
     "FBX_ACCOUNT_OPEN_MAX": ("a whole number from 1 to 200", _count(200)),
     "FBX_BOOK_OPEN_MAX": ("a whole number from 1 to 10000", _count(10000)),
+    "FBX_ACCOUNT_ORDER_MAX": ("a whole number from 1 to 2000", _count(2000)),
+    "FBX_ORDER_WINDOW": ("a whole number from 1 to 345600", _count(345600)),
     "FBX_COMPRESSED_SNAPSHOTS": ("true or false", lambda v: v in ("true", "false")),
     "FBX_TERMS_COMPOSE": ("empty or a list of -f overlays", _terms),
     "FBX_ARCHIVE_EXPIRY_DAYS": ("a whole number of days", _positive),
