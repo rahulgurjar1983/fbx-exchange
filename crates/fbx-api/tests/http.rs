@@ -9362,8 +9362,11 @@ async fn limits_usage_answers_the_writers_own_sums() {
         fbx_api::internal::custody_api(s.app.service_handle()),
         s.app.router(),
     ] {
-        let (status, _) = get_json(listener, &target).await;
-        assert_eq!(status, 404, "{target} off the operator listener");
+        assert_eq!(
+            get_status(listener, &target).await,
+            404,
+            "{target} off the operator listener"
+        );
     }
 }
 
@@ -9521,6 +9524,22 @@ async fn get_json(router: axum::Router, uri: &str) -> (u16, Value) {
         .expect("body")
         .to_bytes();
     (status, serde_json::from_slice(&body).expect("json"))
+}
+
+async fn get_status(router: axum::Router, uri: &str) -> u16 {
+    use axum::body::Body as HttpBody;
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(HttpBody::empty())
+        .expect("request");
+    router
+        .oneshot(request)
+        .await
+        .expect("response")
+        .status()
+        .as_u16()
 }
 
 fn time_text(time: UtcMicros) -> String {
