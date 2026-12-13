@@ -1793,6 +1793,8 @@
     f.railsAt = utcNow();
     f.railsStale = false;
     renderRails(f);
+    const addressRead = supportedRail(f.rails) && (!f.address || f.address.state !== "ready")
+      ? request("GET", `/v1/deposit-address?asset=${FUNDS_ASSET}&network=${fundsNetwork()}`).catch(() => null) : null;
     const d = await request("GET", `/v1/deposits?limit=${FUNDS_PAGE}`);
     if (s !== mine || s.funds !== f || !fundsRead(d)) return false;
     if (d.data.account !== mine.account) {
@@ -1807,13 +1809,8 @@
       return false;
     }
     acceptWithdrawals(f, w.data);
-    if (supportedRail(f.rails) && (!f.address || f.address.state !== "ready")) {
-      let a = null;
-      try {
-        a = await request("GET", `/v1/deposit-address?asset=${FUNDS_ASSET}&network=${fundsNetwork()}`);
-      } catch (e) {
-        a = null;
-      }
+    if (addressRead) {
+      const a = await addressRead;
       if (s !== mine || s.funds !== f) return false;
       if (a && a.status === 400 && a.data && a.data.code === "rail") {
         f.address = { state: "closed" };
