@@ -2510,6 +2510,60 @@ def faucet_refused(doc, fragment):
     return None
 
 
+def switch_problems():
+    found = []
+
+    def snapshot(gen, time, covers_seq, encoding, seq, digest):
+        return {"account": None, "body": {"covers_gen": gen, "covers_seq": covers_seq, "digest": digest, "format": encoding}, "fmt": 2, "gen": gen, "kind": "snapshot", "prev": "", "seq": seq, "time": time}
+
+    def appended(doc, journal, encoding, digest):
+        out = copy.deepcopy(doc)
+        lines = out["journals"][journal]["lines"]
+        tail = json.loads(lines[-1]["line"])
+        lines.append({"line": canonical(snapshot(tail["gen"], tail["time"], tail["seq"], encoding, tail["seq"] + 1, digest)), "hash": ""})
+        out["journals"][journal]["lines"] = rechain(lines, len(lines) - 1)
+        return out
+
+    def checked(doc):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "switch.json"
+            path.write_text(json.dumps(doc))
+            return failing_checks([LINES, path])
+
+    def checked_format_1(items):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "switch-format-1.json"
+            path.write_text(json.dumps(items))
+            return failing_checks([path, LINES_FORMAT_2])
+
+    fragment = "a snapshot names its format's encoding"
+    doc = json.loads(LINES_FORMAT_2.read_text())
+    failing, outcome = failing_checks([LINES, LINES_FORMAT_2])
+    if outcome != "taken":
+        found.append(f"the published format-2 vectors, which hold the switch, are {outcome or 'refused'}: {sorted(failing or [])[:2]}")
+    control = copy.deepcopy(doc)
+    control["journals"][1]["lines"] = control["journals"][1]["lines"][:2]
+    failing, outcome = checked(appended(control, 1, 4, "cd" * 32))
+    if outcome != "taken":
+        found.append(f"an encoding-4 snapshot before any switch is {outcome or 'refused'}")
+    failing, outcome = checked(appended(doc, 2, 4, "ef" * 32))
+    if outcome is not None:
+        found.append(f"an encoding-4 snapshot after the switch is {outcome}")
+    elif not any(fragment in f for f in failing):
+        found.append(f"an encoding-4 snapshot after the switch is refused by other checks only: {sorted(failing)[:2]}")
+    fmt1 = json.loads(LINES.read_text())
+    tail = json.loads(fmt1[-1]["line"])
+    record = snapshot(tail["gen"], tail["time"], tail["seq"], 5, tail["seq"] + 1, "ab" * 32)
+    record["fmt"] = 1
+    fmt1.append({"line": canonical(record), "hash": ""})
+    failing, outcome = checked_format_1(rechain(fmt1, len(fmt1) - 1))
+    if outcome is not None:
+        found.append(f"an encoding-5 snapshot under format 1 is {outcome}")
+    elif not any(fragment in f for f in failing):
+        found.append(f"an encoding-5 snapshot under format 1 is refused by other checks only: {sorted(failing)[:2]}")
+    return found
+
+
 def faucet_assets_problems():
     doc = json.loads(LINES_FAUCET.read_text())
     problems = []
@@ -2834,7 +2888,7 @@ def main():
     })
     fmt1 = json.loads(LINES.read_text())
     rejected = [i for i, item in enumerate(fmt1) if json.loads(item["line"])["kind"] == "order_rejected"][0]
-    problems = snapshot_pilot_problems()
+    problems = snapshot_pilot_problems() + switch_problems()
     for problem in problems:
         print(f"FAIL {problem}")
     fails = len(problems)

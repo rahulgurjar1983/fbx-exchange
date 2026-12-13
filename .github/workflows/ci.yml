@@ -295,6 +295,7 @@ jobs:
           python3 check/journal_lines_selftest.py
           python3 check/snapshot_encoding_3_selftest.py
           python3 check/snapshot_encoding_4_selftest.py
+          python3 check/snapshot_encoding_5_selftest.py
           python3 -I check/fbx_request_selftest.py
           python3 -I check/try_host_selftest.py
           check/host_key_selftest.sh
