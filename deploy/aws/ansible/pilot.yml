@@ -104,6 +104,11 @@
         dest: /opt/fbx/recovery-recipients
         mode: "0644"
 
+    - name: The backup repository is not given a new cipher pass
+      ansible.builtin.script:
+        cmd: "{{ aws }}/pgbackrest-pass-guard.sh /opt/fbx/state/secrets/pgbackrest.env {{ database_backup_bucket }} {{ backup_region }} pgbackrest/"
+      changed_when: false
+
     - name: The database backup cipher pass, made on the host once
       ansible.builtin.shell:
         cmd: |
