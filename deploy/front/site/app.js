@@ -1793,6 +1793,20 @@
     f.railsAt = utcNow();
     f.railsStale = false;
     renderRails(f);
+    const d = await request("GET", `/v1/deposits?limit=${FUNDS_PAGE}`);
+    if (s !== mine || s.funds !== f || !fundsRead(d)) return false;
+    if (d.data.account !== mine.account) {
+      sessionEnded();
+      return false;
+    }
+    acceptDeposits(f, d.data);
+    const w = await request("GET", `/v1/withdrawals?limit=${FUNDS_PAGE}`);
+    if (s !== mine || s.funds !== f || !fundsRead(w) || !Array.isArray(w.data.withdrawals)) return false;
+    if (w.data.account !== mine.account) {
+      sessionEnded();
+      return false;
+    }
+    acceptWithdrawals(f, w.data);
     if (supportedRail(f.rails) && (!f.address || f.address.state !== "ready")) {
       let a = null;
       try {
@@ -1812,20 +1826,6 @@
       }
       renderAddress(f);
     }
-    const d = await request("GET", `/v1/deposits?limit=${FUNDS_PAGE}`);
-    if (s !== mine || s.funds !== f || !fundsRead(d)) return false;
-    if (d.data.account !== mine.account) {
-      sessionEnded();
-      return false;
-    }
-    acceptDeposits(f, d.data);
-    const w = await request("GET", `/v1/withdrawals?limit=${FUNDS_PAGE}`);
-    if (s !== mine || s.funds !== f || !fundsRead(w) || !Array.isArray(w.data.withdrawals)) return false;
-    if (w.data.account !== mine.account) {
-      sessionEnded();
-      return false;
-    }
-    acceptWithdrawals(f, w.data);
     syncWithdraw(f);
     resolveFromHistory(mine, f);
     return true;

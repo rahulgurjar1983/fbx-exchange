@@ -219,7 +219,7 @@ def journey(env, state, ask, final):
             run.kill()
             break
         while (ask / f"ask-{served}.json").is_file():
-            serve(ask, served, sink, env)
+            serve(ask, served, sink, cenv)
             served += 1
         time.sleep(0.5)
     print(run.stdout.read()[-6000:], flush=True)
