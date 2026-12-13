@@ -530,7 +530,14 @@ class Live:
             lambda before: self.api("GET", "/v1/deposits?limit=" + str(DEPOSITS_PAGE) + (f"&before={before}" if before else "")))
         sends = wallet_transactions(lambda skip: self.cli(FUNDER, "listtransactions", "*", str(WALLET_PAGE), str(skip)))
         head = self.api("GET", "/v1/deposits?limit=1").get("watermark") or watermark
-        return cap_guard(usage, {"deposits": deposits, "watermark": head}, sends, address, house)
+        problems = cap_guard(usage, {"deposits": deposits, "watermark": head}, sends, address, house)
+        latest = self.operator_get(f"/internal/v1/limits_usage?asset=BTC&account={account}")
+        if isinstance(usage, dict) and isinstance(latest, dict):
+            checked = usage.get("position") or {}
+            moved = latest.get("position") or {}
+            if (checked.get("generation"), str(checked.get("seq"))) != (moved.get("generation"), str(moved.get("seq"))):
+                problems.append(f"the usage moved from {checked.get('seq')} to {moved.get('seq')} while the guard read the wallet")
+        return problems
 
     def probes(self):
         seen = {}
