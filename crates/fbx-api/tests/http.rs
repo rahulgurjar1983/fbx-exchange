@@ -9150,6 +9150,10 @@ async fn house_address_and_suspense_credit_repeat_their_first_positions() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one journey through a credit, a credit out of suspense, a request, a completion and a reversal"
+)]
 async fn limits_usage_answers_the_writers_own_sums() {
     let p = parts().await;
     let rail = "BTC/bitcoin-regtest";
