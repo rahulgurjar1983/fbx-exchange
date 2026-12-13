@@ -23,7 +23,7 @@ use crate::book::{Admission, Book, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::{Reason, WriterError};
 use crate::ledgers::{
     ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, LimitsUsage, RailState, Watch,
-    WithdrawalState, WithdrawalView,
+    WithdrawalState, WithdrawalView, rail_asset,
 };
 use crate::replay::{Lease, replay};
 use crate::snapshot;
