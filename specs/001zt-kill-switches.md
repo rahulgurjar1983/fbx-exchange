@@ -59,6 +59,15 @@ described below. A lost or stolen key requires a new journal under 1m section 6'
 1m does not specify a complete compromised-key response procedure. Filing and designing that
 procedure is out of scope below.
 
+**The certification profile (spec 1m section 1).** A journal may be launched as the certification
+profile, with trading disabled for its lifetime. Its `market_halt on:true` is the first record after
+the launch's `book_listed`, before any order and before any `seal`, so no batch ever trades. The
+profile is used once and is never resumed: the operators sign no `market_halt on:false`, and the
+preflight refuses to fund a journal whose halt is off or whose book has accepted an order or written
+a `seal`. A `seal_skipped` with reason `market_halted` neither accepts an order nor writes a
+`seal`. Nothing here changes another journal's resume; section 3's halt rules are otherwise
+unchanged.
+
 **One format slice.** Build 1zr S0, then 1zs slice 0, then this plan's slice 0, before the
 final Rust parity build and before G5 or any real-money launch. Retain 1zr's S0–S6 and 1zs's
 preflight requirements. Carry their vectors forward and produce one final signed set using the
