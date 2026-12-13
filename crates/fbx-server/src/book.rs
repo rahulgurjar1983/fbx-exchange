@@ -1938,15 +1938,16 @@ impl Book {
     }
 
     /// Refuses a new order the live writer does not take, writing nothing (spec 1zu sections 4
-    /// and 10; plan 1zz R): the reason the engine would answer it with, changed to none of
-    /// `placed`, `answers` or the journal, when the engine would refuse it; typed
-    /// [`Reason::TooManyOrders`] when the account already has `account_order_max` accepted
-    /// places among the last `order_window` records; then [`Reason::TooManyOpen`] when the
-    /// account holds `account_open_max` orders and that is below the limit in force; then
-    /// [`Reason::BookFull`] when the book holds `book_open_max`. A repeated client order id, a
-    /// mainnet refusal, and an account the engine rejects for its state (not open, frozen, an
-    /// outcome still draining) are answered first, as they would be without the limits. `at` is
-    /// the record the place would write.
+    /// and 10; plan 1zz R).
+    ///
+    /// The reason the engine would answer it with, changed to none of `placed`, `answers` or
+    /// the journal, when the engine would refuse it; typed [`Reason::TooManyOrders`] when the
+    /// account already has `account_order_max` accepted places among the last `order_window`
+    /// records; then [`Reason::TooManyOpen`] when the account holds `account_open_max` orders
+    /// and that is below the limit in force; then [`Reason::BookFull`] when the book holds
+    /// `book_open_max`. A repeated client order id, a mainnet refusal, and an account the engine
+    /// rejects for its state (not open, frozen, an outcome still draining) are answered first,
+    /// as they would be without the limits. `at` is the record the place would write.
     pub(crate) fn admit(
         &self,
         place: &Place,

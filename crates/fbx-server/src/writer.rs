@@ -692,18 +692,22 @@ impl Writer {
         self.account_open_max = max;
     }
 
-    /// Caps the accepted places one account may have within [`Writer::set_order_window`]: a new
-    /// order of an account that already has `max` accepted places in the window is refused
-    /// [`crate::Reason::TooManyOrders`], writing nothing (plan 1zz R). The count is book state,
-    /// so a restart from a snapshot gives the same count. A start sets
+    /// Caps the accepted places one account may have within [`Writer::set_order_window`] (plan
+    /// 1zz R).
+    ///
+    /// A new order of an account that already has `max` accepted places in the window is
+    /// refused [`crate::Reason::TooManyOrders`], writing nothing. The count is book state, so a
+    /// restart from a snapshot gives the same count. A start sets
     /// [`fbx_budget::ACCOUNT_ORDER_MAX`]; the exchange calls it with `FBX_ACCOUNT_ORDER_MAX`.
     pub const fn set_account_order_max(&mut self, max: Option<usize>) {
         self.account_order_max = max;
     }
 
-    /// Sets the records within which an accepted place counts against the account's order cap: a
-    /// start sets [`fbx_budget::ORDER_WINDOW`], and the exchange calls it with
-    /// `FBX_ORDER_WINDOW` (plan 1zz R).
+    /// Sets the records within which an accepted place counts against the account's order cap
+    /// (plan 1zz R).
+    ///
+    /// A start sets [`fbx_budget::ORDER_WINDOW`], and the exchange calls it with
+    /// `FBX_ORDER_WINDOW`.
     pub const fn set_order_window(&mut self, window: u64) {
         self.order_window = window;
     }
