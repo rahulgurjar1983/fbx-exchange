@@ -1719,6 +1719,18 @@ impl Writer {
             .is_some_and(Ledgers::is_pilot_rules)
     }
 
+    /// Whether a faucet claim would be paid: a journal with no custody terms pays from the
+    /// engine's baseline; a custody journal pays from its houses when they cover the assets the
+    /// terms list (plan 1zb section 16, slice FA). The route must also be mounted and the journal
+    /// not mainnet, which `GET /v1/markets` decides.
+    #[must_use]
+    pub fn faucet_payable(&self) -> bool {
+        self.book
+            .ledgers
+            .as_ref()
+            .is_none_or(Ledgers::faucet_payable)
+    }
+
     /// The rail's flags, the causes of its pause, its first house address and its owner
     /// inventory (spec 1o section 3, `rail_state`). A journal with no custody terms has none.
     #[must_use]

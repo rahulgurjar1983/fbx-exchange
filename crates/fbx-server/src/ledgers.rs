@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use fbx_core::engine::{Engine, EngineConfig};
+use fbx_core::engine::{BTC_FAUCET_SATS, Engine, EngineConfig, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, Price};
 use fbx_journal::{
     AdjustReason, Asset, AttemptKind, Block, BroadcastResult, Credit, Custody, CustodyEvent, Feed,
@@ -2454,6 +2454,13 @@ impl Ledgers {
     /// 16, slice FA).
     pub(crate) fn faucet_assets(&self) -> Option<&[Asset]> {
         self.terms.faucet_assets()
+    }
+
+    /// Whether a faucet claim would be paid: the terms list an asset and the houses cover every
+    /// credit of it (plan 1zb section 16, slice FA). An empty list closes the faucet.
+    pub(crate) fn faucet_payable(&self) -> bool {
+        let credits = faucet_credits(self.faucet_assets());
+        !credits.is_empty() && self.covers(&credits)
     }
 
     /// Takes the faucet list of the generation's first record, which a snapshot does not hold
@@ -5417,6 +5424,25 @@ impl Ledgers {
     }
 }
 
+/// The credits a faucet claim pays, given the terms' asset list: both of record format 1's
+/// amounts, filtered to the listed assets; an empty list closes the faucet (plan 1zb section 16,
+/// slice FA).
+pub(crate) fn faucet_credits(listed: Option<&[Asset]>) -> Vec<Credit> {
+    [
+        Credit {
+            asset: Asset::Btc,
+            amount: BTC_FAUCET_SATS,
+        },
+        Credit {
+            asset: Asset::Usdt,
+            amount: u64::try_from(USDT_FAUCET_MICROS).unwrap_or(u64::MAX),
+        },
+    ]
+    .into_iter()
+    .filter(|c| listed.is_none_or(|l| l.contains(&c.asset)))
+    .collect()
+}
+
 /// `holdings` + the outs - the ins - `owed`: a reconciliation's difference (section 4). Each term
 /// is at most 2^126, and a positive term is added while the running total is not above 0 and a
 /// negative one taken off while it is, so the total stays within 2^127 while terms of both signs
@@ -5468,7 +5494,6 @@ pub use state4::identity_json;
 
 #[cfg(test)]
 mod tests {
-    use fbx_core::engine::BTC_FAUCET_SATS;
     use fbx_journal::{Body, OperatorKey, Record};
 
     use super::*;

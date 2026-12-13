@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 
 use fbx_core::engine::{
-    Answer, BTC_FAUCET_SATS, Engine, EngineConfig, Fills, Funds, OpenOrder, Place, QueuedRequest,
-    Reject, Reply, USDT_FAUCET_MICROS,
+    Answer, Engine, EngineConfig, Fills, Funds, OpenOrder, Place, QueuedRequest, Reject, Reply,
 };
 use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
-    Asset, BOOK, Block, Body, BroadcastResult, Chain, Commitment, Credit, Custody, CustodyBalance,
+    Asset, BOOK, Block, Body, BroadcastResult, Chain, Commitment, Custody, CustodyBalance,
     CustodyEvent, Feed, Generation, Identity, Ledger, OperatorKey, Position, ProofAttempt,
     RULE_VERSION_2, Record, RecordFormat, RecordedOutcome, SealedOrder, SealedState, SkipReason,
     UtcMicros, ledger_id, ledger_of,
@@ -15,7 +14,7 @@ use fbx_journal::{
 use crate::error::{Reason, WriterError};
 use crate::ledgers::{
     Cancel, ChainReading, Classified, Cut, Kind, Landing, Ledgers, NewDisposition, Outcomes,
-    Settles, Step, rail_asset, units, utc_day,
+    Settles, Step, faucet_credits, rail_asset, units, utc_day,
 };
 use crate::writer::{Markets, RULE_VERSION, Request};
 
@@ -2113,19 +2112,7 @@ impl Book {
             return Err(WriterError::refused("the faucet is unavailable on mainnet"));
         }
         let listed = self.ledgers.as_ref().and_then(Ledgers::faucet_assets);
-        let credits: Vec<Credit> = [
-            Credit {
-                asset: Asset::Btc,
-                amount: BTC_FAUCET_SATS,
-            },
-            Credit {
-                asset: Asset::Usdt,
-                amount: u64::try_from(USDT_FAUCET_MICROS).map_err(WriterError::unexpected)?,
-            },
-        ]
-        .into_iter()
-        .filter(|c| listed.is_none_or(|l| l.contains(&c.asset)))
-        .collect();
+        let credits = faucet_credits(listed);
         if credits.is_empty() {
             return Err(WriterError::refused_as(
                 Reason::FaucetClosed,
