@@ -3,6 +3,7 @@ use fbx_core::AccountId;
 use crate::custody::{Custody, Opening};
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash};
+use crate::kinds::{SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::record::{Body, Record, RecordFormat};
 use crate::segment::SegmentKey;
@@ -14,6 +15,7 @@ use crate::segment::SegmentKey;
 pub struct Chain {
     head: Checkpoint,
     format: RecordFormat,
+    snapshot: Option<u32>,
 }
 
 impl Chain {
@@ -30,6 +32,7 @@ impl Chain {
         let mut chain = Self {
             head: Checkpoint::before_launch(generation),
             format: RecordFormat::One,
+            snapshot: None,
         };
         let record = chain.push(
             time,
@@ -57,6 +60,7 @@ impl Chain {
         let mut chain = Self {
             head: Checkpoint::before_launch(generation),
             format: RecordFormat::Two,
+            snapshot: None,
         };
         let record = chain.push(
             time,
@@ -127,6 +131,7 @@ impl Chain {
                 parent.hash,
             ),
             format: RecordFormat::Two,
+            snapshot: None,
         };
         let record = chain.push(
             time,
@@ -169,6 +174,7 @@ impl Chain {
                 parent.hash,
             ),
             format,
+            snapshot: None,
         };
         let record = chain.push(time, None, Body::RegionLossRecovery { parent, orphaned })?;
         Ok((chain, record))
@@ -205,6 +211,17 @@ impl Chain {
         account: Option<AccountId>,
         body: Body,
     ) -> Result<Record, JournalError> {
+        if let Body::Snapshot {
+            format: encoding, ..
+        } = &body
+            && self.snapshot == Some(SNAPSHOT_FORMAT_5)
+            && *encoding == SNAPSHOT_FORMAT_2
+        {
+            return Err(JournalError::new(
+                "a snapshot encoding older than one already used",
+                *encoding,
+            ));
+        }
         let seq = self
             .head
             .position
@@ -223,6 +240,12 @@ impl Chain {
             body,
         };
         let hash = record.hash()?;
+        if let Body::Snapshot {
+            format: encoding, ..
+        } = &record.body
+        {
+            self.snapshot = Some(self.snapshot.map_or(*encoding, |seen| seen.max(*encoding)));
+        }
         self.head = Checkpoint::new(record.position, hash);
         Ok(record)
     }
@@ -231,7 +254,11 @@ impl Chain {
     /// as a restarted writer does.
     #[must_use]
     pub const fn resume(head: Checkpoint, format: RecordFormat) -> Self {
-        Self { head, format }
+        Self {
+            head,
+            format,
+            snapshot: None,
+        }
     }
 
     /// The record format the chain writes.

@@ -2472,6 +2472,7 @@ class Journal:
         self.tail = None
         self.replay = Replay()
         self.states = {}
+        self.snapshot_encoding = 0
 
     def active(self, gen, seq):
         record = self.records.get((gen, seq))
@@ -2651,10 +2652,15 @@ def journal_checks(j, record, item):
             more, replayable = custody_checks(j, record, gen)
             checks.update(more)
     if kind == "snapshot":
-        allowed = (4,) if fmt == 2 else (1, 2, 3)
-        checks["a snapshot names its format's encoding (3 or below under format 1, 4 under format 2) and covers the record before it (record format 2, section 6)"] = (
-            body.get("format") in allowed and (body.get("covers_gen"), body.get("covers_seq")) == (record["gen"], record["seq"] - 1)
+        allowed = (4, 5) if fmt == 2 else (1, 2, 3)
+        encoding = body.get("format")
+        checks["a snapshot names its format's encoding (3 or below under format 1, 4 or 5 under format 2) and covers the record before it, and is never older than one the chain holds (record format 2, section 6)"] = (
+            encoding in allowed
+            and (body.get("covers_gen"), body.get("covers_seq")) == (record["gen"], record["seq"] - 1)
+            and not (fmt == 2 and encoding == 4 and j.snapshot_encoding == 5)
         )
+        if fmt == 2 and encoding == 5:
+            j.snapshot_encoding = 5
     if fmt == 2 and kind != "balance" and replayable:
         r.record(checks, record, gen)
     if kind == "region_loss_recovery":

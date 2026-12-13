@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::hash::Checkpoint;
+use crate::kinds::{SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::record::{Body, Record, RecordFormat};
 use crate::segment::{Segment, SegmentKey};
@@ -315,11 +316,23 @@ fn follows(
     end: Checkpoint,
     format: Option<RecordFormat>,
     rails: Option<&[String]>,
+    snapshot: Option<u32>,
 ) -> bool {
     record.prev == end.hash
         && !starts_wrongly(record, end)
         && in_format(record, format)
         && on_its_rails(record, rails)
+        && !older_encoding_after_switch(record, snapshot)
+}
+
+/// Whether `record` names an encoding older than one the walk already accepted: once a chain
+/// holds an encoding-5 record, an encoding-4 one is refused (spec 001zz section 5, S2).
+fn older_encoding_after_switch(record: &Record, snapshot: Option<u32>) -> bool {
+    matches!(
+        &record.body,
+        Body::Snapshot { format, .. }
+            if snapshot == Some(SNAPSHOT_FORMAT_5) && *format == SNAPSHOT_FORMAT_2
+    )
 }
 
 fn in_format(record: &Record, format: Option<RecordFormat>) -> bool {
@@ -458,6 +471,10 @@ pub fn walk_from(
     walk_with(segments, from, Some(format))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the chain loop and its branch handling read as one piece"
+)]
 fn walk_with(
     segments: &BTreeMap<SegmentKey, Vec<u8>>,
     from: Checkpoint,
@@ -478,6 +495,7 @@ fn walk_with(
     let mut generation = from.position.generation();
     let mut format = known.or_else(|| store.format_at(from.position));
     let mut rails = store.rails_at(from.position);
+    let mut snapshot: Option<u32> = None;
     let before: Vec<SegmentKey> = store
         .by_generation
         .get(&generation)
@@ -540,13 +558,20 @@ fn walk_with(
         };
         for record in &records[start..] {
             let hash = record.hash().ok();
-            let Some(hash) = hash.filter(|_| follows(record, walk.end, format, rails.as_deref()))
+            let Some(hash) =
+                hash.filter(|_| follows(record, walk.end, format, rails.as_deref(), snapshot))
             else {
                 walk.stop = Stop::Mismatch(key);
                 break 'chain;
             };
             format = Some(record.format);
             rails = rails_set_by(record).or(rails);
+            if let Body::Snapshot {
+                format: encoding, ..
+            } = &record.body
+            {
+                snapshot = Some(snapshot.map_or(*encoding, |seen| seen.max(*encoding)));
+            }
             reached.insert(key);
             walk.end = Checkpoint::new(record.position, hash);
             walk.records.push(record.clone());

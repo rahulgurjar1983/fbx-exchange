@@ -72,6 +72,11 @@ pub const SNAPSHOT_FORMATS: std::ops::RangeInclusive<u32> = 1..=3;
 /// format 2 (record format 2, section 6).
 pub const SNAPSHOT_FORMAT_2: u32 = 4;
 
+/// Record format 2's pruned snapshot encoding, which keeps only the batches a live order, the
+/// sealed batch and the orders it seals, and the rotation numbers name (spec 001zz section 5,
+/// S2).
+pub const SNAPSHOT_FORMAT_5: u32 = 5;
+
 /// Whether `items` strictly rise, so an array in a line has one order (record format 1,
 /// section 4, "Arrays").
 fn rising<T: PartialOrd>(items: impl Iterator<Item = T>) -> bool {
@@ -273,7 +278,8 @@ pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), Journ
         Body::Snapshot {
             format: encoding, ..
         } if !(SNAPSHOT_FORMATS.contains(encoding)
-            || (format == RecordFormat::Two && *encoding == SNAPSHOT_FORMAT_2)) =>
+            || (format == RecordFormat::Two
+                && (*encoding == SNAPSHOT_FORMAT_2 || *encoding == SNAPSHOT_FORMAT_5))) =>
         {
             Err(JournalError::new(
                 "a snapshot encoding that never was",
