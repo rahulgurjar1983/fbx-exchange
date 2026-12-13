@@ -1992,11 +1992,11 @@ impl Book {
         if let Some(max) = limits.account_order_max {
             let counted = self
                 .placed
-                .iter()
-                .filter(|((account, _), position)| {
-                    *account == place.account
-                        && at.get().saturating_sub(position.seq()) <= limits.order_window
+                .range((place.account, 0)..=(place.account, u64::MAX))
+                .filter(|(_, position)| {
+                    at.get().saturating_sub(position.seq()) <= limits.order_window
                 })
+                .take(max)
                 .count();
             if counted >= max {
                 return Err(WriterError::refused_as(
