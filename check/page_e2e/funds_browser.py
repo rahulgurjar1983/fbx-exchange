@@ -387,8 +387,6 @@ def over_cap_address_fails(t):
         expect(deposit(page, txid)).to_contain_text(fb_held())
     finally:
         page.unroute(ADDRESS_READ)
-    page.reload()
-    trading(page)
 
 
 def fb_held():
@@ -424,6 +422,7 @@ def history_to_the_end(t):
 def held(t):
     page = t.page
     expect(page.get_by_label("BTC held for withdrawals")).to_have_text("0.00000000")
+    until_room(t, 2)
     csrf = b.session(page)["csrf"]
     body = {"asset": "BTC", "network": "bitcoin-testnet4", "to": "tb1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkgkkf5",
             "amount": "0.0001", "client_id": 4242}
