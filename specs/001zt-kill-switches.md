@@ -60,14 +60,17 @@ described below. A lost or stolen key requires a new journal under 1m section 6'
 procedure is out of scope below.
 
 **The certification profile (spec 1m section 1).** A journal may be launched as the certification
-profile, with trading disabled for its lifetime. **Its identity is the journal, not a promise:** a
-journal is the profile exactly when its `market_halt on:true` is the first record after
-`book_listed`, before any order and before any `seal`; that position survives a restart, and replay
-derives it. In such a journal the writer and replay refuse every `market_halt on:false` at any
-position, forever, also after a restart and a restore, so the operators cannot resume trading. The
-preflight refuses to fund a journal without that first-record halt, or whose book has accepted an
+profile, with trading disabled for its lifetime. **Its identity is the launch, not a record's
+position:** the profile is exactly a journal whose `launch` carries `certification_profile` `true`
+(1m section 1). Replay derives it from the launch; encoding 4's `pilot` section carries it, so a
+snapshot restore and the tail keep it, and replay checks the restored value against the launch. In
+such a journal the writer and replay refuse every `market_halt on:false` at any position, forever,
+also after a restart and a restore, so the operators cannot resume trading. The journal must still
+set `market_halt on:true` as the first record after `book_listed`, before any order and before any
+`seal`; the preflight refuses to fund a profile without that halt, or whose book has accepted an
 order or written a `seal`. A `seal_skipped` with reason `market_halted` neither accepts an order
-nor writes a `seal`. Nothing here changes another journal's resume; section 3's halt rules are
+nor writes a `seal`. An ordinary journal whose halt happens to be that first record is not the
+profile — its launch carries nothing — so its resume is unchanged; section 3's halt rules are
 otherwise unchanged.
 
 **One format slice.** Build 1zr S0, then 1zs slice 0, then this plan's slice 0, before the
