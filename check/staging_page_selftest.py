@@ -1,3 +1,4 @@
+import ast
 import sys
 import tempfile
 from pathlib import Path
@@ -10,6 +11,16 @@ ADDRESS = "the_funds_view_shows_a_real_deposit_address"
 KNOWN = ("the Funds view shows no deposit address for bitcoin-regtest; it says: 'Deposits and withdrawals are not open on this "
          "exchange. BTC on bitcoin-regtest is not supported on this page.'")
 OTHER = "a_real_deposit_counts_its_confirmations_and_is_credited_after_final"
+
+
+def served_env(path):
+    tree = ast.parse(Path(path).read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "journey":
+            for call in ast.walk(node):
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "serve":
+                    return [ast.unparse(arg) for arg in call.args]
+    return []
 
 
 def main():
@@ -71,6 +82,9 @@ def main():
             problems.append(f"the retained evidence is {kept}, not the outcome and the over-cap screenshot")
         if (folder / "outcome.json").read_text() != '{"steps": []}':
             problems.append("the retained outcome is not the browser's outcome")
+    served = served_env(p.__file__)
+    if len(served) != 4 or served[3] != "cenv":
+        problems.append(f"the exchange's restart answers are served with {served}, not the Compose environment cenv")
     if problems:
         print("FAIL G.1 the_page_check_fails_on_every_regression_and_accepts_only_the_known_regtest_address_failure: " + "; ".join(problems),
               file=sys.stderr)

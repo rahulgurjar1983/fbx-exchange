@@ -389,6 +389,26 @@ def over_cap_address_fails(t):
         page.unroute(ADDRESS_READ)
 
 
+def over_cap_address_slow(t):
+    page = t.page
+    txid = "cb" * 32
+    driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
+    driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "cb"), "block": cd.block("11", 302)})
+    expect(deposit(page, txid)).to_contain_text("over the deposit limit")
+    held = []
+    page.route(ADDRESS_READ, lambda route: held.append(route))
+    try:
+        page.reload()
+        trading(page)
+        expect(deposit(page, txid)).to_contain_text("0.00050001 BTC", timeout=10_000)
+        expect(deposit(page, txid)).to_contain_text("over the deposit limit", timeout=10_000)
+        expect(deposit(page, txid)).to_contain_text(fb_held(), timeout=10_000)
+    finally:
+        for route in held:
+            route.abort()
+        page.unroute(ADDRESS_READ)
+
+
 def fb_held():
     return "The coins are held, not lost; contact us and the operators will credit them or send them back."
 
@@ -2800,6 +2820,7 @@ CHECKS = [
     ("deposit_history_follows_next_to_the_end", history_to_the_end),
     ("an_over_cap_arrival_stays_visible_after_a_reload_without_a_supported_rail", over_cap_history),
     ("an_over_cap_arrival_stays_visible_when_the_address_read_fails", over_cap_address_fails),
+    ("an_over_cap_arrival_is_shown_without_waiting_for_the_address_read", over_cap_address_slow),
     ("held_btc_shows_at_8_decimals_and_nonzero_after_a_request", held),
     ("a_failed_funds_read_shows_last_updated_then_not_current_after_30_s", failed_read),
     ("a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current", limit_change),
