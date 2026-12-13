@@ -28,7 +28,7 @@ def main():
                                timeout=300, check=False)
         if check.returncode != 0:
             fail(f"the built image cannot verify S3's certificate: {(check.stdout + check.stderr)[-800:]}")
-        print("PASS: the built postgres image carries a system CA bundle and openssl verifies a chain to a root in it")
+        print("PASS: the built postgres image lets postgres verify an S3 test chain through its default trust path")
     finally:
         subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=120, check=False)
 
