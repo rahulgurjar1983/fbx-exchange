@@ -18942,10 +18942,21 @@ async fn a_frozen_account_at_a_full_book_or_its_own_cap_is_answered_frozen() {
         .expect("the credit's block left the chain");
     handle(&mut writer, Request::OpenAccount(B)).await;
     writer.set_book_open_max(book_max(writer.engine().open_count()));
+    let frozen_head = writer.head();
     assert_eq!(
         handle(&mut writer, place(A, 2, Side::Sell, 10_000_000, 1)).await,
         Reply::Rejected(Reject::Frozen),
         "a full book does not hide the freeze"
+    );
+    assert_eq!(
+        writer.head(),
+        frozen_head,
+        "a frozen refusal writes nothing"
+    );
+    assert_eq!(
+        writer.engine().remembered(A, 2),
+        None,
+        "a frozen refusal leaves no answer"
     );
     let head = writer.head();
     assert_eq!(
