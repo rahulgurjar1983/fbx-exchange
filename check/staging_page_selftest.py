@@ -31,6 +31,19 @@ def main():
     for code in (1, -9, None):
         if not p.browser_exit(code):
             problems.append(f"a browser that exited {code} was not judged a failure")
+    if p.deposit_sats() != 40000:
+        problems.append(f"the staging browser's normal deposit is read as {p.deposit_sats()} sats, not 40000")
+    if p.over_cap_sats("50000", 40000) != 50001:
+        problems.append(f"a 50000-sat cap over a 40000-sat deposit gave {p.over_cap_sats('50000', 40000)}, not 50001")
+    if p.over_cap_sats("40000", 40000) != 40001:
+        problems.append("a cap equal to the normal deposit, which still credits it, was refused")
+    for bad in ("39999", "0", None, "", "50000.0", 50000):
+        try:
+            p.over_cap_sats(bad, 40000)
+        except p.s.Broken:
+            pass
+        else:
+            problems.append(f"a BTC net cap of {bad!r} was accepted under the 40000-sat normal deposit")
     good = [("1", "a", []), ("2", "b", [])]
     if p.gate(good, 2) != 0:
         problems.append("every step passing did not give exit 0")
