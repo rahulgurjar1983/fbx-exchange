@@ -18606,6 +18606,36 @@ async fn the_qth_place_in_the_window_is_accepted_and_the_next_is_refused_too_man
 }
 
 #[tokio::test]
+async fn a_place_past_the_order_window_no_longer_counts_against_the_accounts_budget() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A, B]).await;
+    writer.set_account_order_max(Some(2));
+    let before = writer.head().seq();
+    accepted(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1)).await;
+    accepted(&mut writer, place(A, 2, Side::Buy, 9_900_002, 1)).await;
+    let after = writer.head().seq();
+    writer.set_order_window(after - before + 1);
+    let head = writer.head();
+    let refused = try_handle(&mut writer, place(A, 3, Side::Buy, 9_900_003, 1))
+        .await
+        .expect_err("the third place inside the window is past the budget");
+    assert_eq!(refused.reason(), Some(Reason::TooManyOrders), "{refused}");
+    assert_eq!(writer.head(), head, "a refusal writes nothing");
+    let mut batch = 1;
+    while writer.head().seq() <= after + (after - before + 1) + 2 {
+        next_batch(&mut writer, batch).await;
+        batch += 1;
+    }
+    accepted(&mut writer, place(A, 3, Side::Buy, 9_900_003, 1)).await;
+    assert_eq!(
+        writer.engine().open_orders(A).len(),
+        3,
+        "the two places outside the window no longer count, so the refused client id places"
+    );
+}
+
+#[tokio::test]
 async fn an_old_journal_with_remembered_refusals_replays_unchanged() {
     let w = world().await;
     let mut writer = w.start("a").await;
