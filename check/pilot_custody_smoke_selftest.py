@@ -276,7 +276,7 @@ def e10(s, a, passed, p):
 
 
 class Reading:
-    def __init__(self, usage, deposits, sends, after=None, late=None):
+    def __init__(self, usage, deposits, sends, after=None, late=None, later=None):
         self.usage = usage
         self.deposits = deposits
         self.sends = sends
@@ -284,6 +284,8 @@ class Reading:
         self.before = int(usage["position"]["seq"])
         self.after = after
         self.late = late
+        self.later = later
+        self.reads = 0
         self.read = False
 
     def watermark(self, limit):
@@ -304,6 +306,9 @@ class Reading:
 
     def operator_get(self, target):
         self.read = True
+        self.reads += 1
+        if self.reads > 1 and self.later is not None:
+            return {**self.usage, "position": {**self.usage["position"], "seq": self.later}}
         return self.usage
 
     def cli(self, wallet, *args):
@@ -379,6 +384,7 @@ def e11(s, a, passed, p):
     expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, [credited_send, elsewhere], address, house)),
            f"FAIL E.11: an unmatched funder send {tx} to {elsewhere['address']} of 0.00020000 sat")
     expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, [], [], late=seq + 1), address, house)), "FAIL E.11:")
+    expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, [], [], later=seq + 1), address, house)), "FAIL E.11:")
 
 
 def main():
