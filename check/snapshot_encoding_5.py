@@ -339,12 +339,22 @@ def last_clear(v):
     return head(4, 2) + price(v[0]) + time(v[1])
 
 
+def kept_batches(eng):
+    kept = [o["open"]["batch"] for _, o in eng["live"]]
+    kept += [b for _, b in eng["rotation"]]
+    sealed = eng["sealed"]
+    if sealed is not None:
+        kept += [sealed["batch"]] + [o["batch"] for o in sealed["orders"]]
+    return {b for b in kept if b is not None}
+
+
 def book(v):
+    kept = kept_batches(v["engine"])
     return cmap(
         v,
         [
             ("engine", engine),
-            ("batches", lambda b: keyed_pairs(b, batch, batch_entry, "batches")),
+            ("batches", lambda b: keyed_pairs([p for p in b if p[0] in kept], batch, batch_entry, "batches")),
             ("sealed", lambda s: null_or(s, position)),
             ("reference", lambda r: null_or(r, price)),
             ("placed", lambda p: pairs(p, [account, client_id], position, "placed")),
@@ -896,12 +906,8 @@ def consistent(state):
     eng = bk["engine"]
     known = {k for k, _ in bk["batches"]}
     sealed = eng["sealed"]
-    kept = [o["open"]["batch"] for _, o in eng["live"]]
-    kept += [b for _, b in eng["rotation"]]
-    if sealed is not None:
-        kept += [sealed["batch"]] + [o["batch"] for o in sealed["orders"]]
-    for b in kept:
-        need(b is None or b in known, f"batch {b} has no batches entry")
+    for b in kept_batches(eng):
+        need(b in known, f"batch {b} has no batches entry")
     need((bk["sealed"] is None) == (sealed is None), "book.sealed and engine.sealed disagree on whether a batch is sealed")
     live_sealed = {k: o for k, o in eng["live"] if o["open"]["sealed"]}
     if sealed is None:
