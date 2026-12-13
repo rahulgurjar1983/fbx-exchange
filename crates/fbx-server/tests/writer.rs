@@ -18675,6 +18675,52 @@ async fn an_old_journal_with_remembered_refusals_replays_unchanged() {
     assert_eq!(rejected, 1, "the old refusal is still its one record");
 }
 
+#[tokio::test]
+async fn old_remembered_refusals_do_not_consume_the_accounts_order_budget() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A]).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let refusals: Vec<(Option<AccountId>, Body)> = (1..=3)
+        .map(|client_id| {
+            (
+                Some(A),
+                Body::OrderRejected {
+                    client_id,
+                    side: Side::Sell,
+                    price: Price::new(10_000_000),
+                    lots: Lots::new(10_000_001),
+                    tif: TimeInForce::GoodTillCancelled,
+                    reference: REF,
+                    reason: Reject::TooLarge,
+                },
+            )
+        })
+        .collect();
+    w.forge(refusals).await;
+    let mut again = w.start("b").await;
+    assert_eq!(
+        again.engine().open_orders(A).len(),
+        0,
+        "the old refusals placed nothing"
+    );
+    again.set_account_order_max(Some(1));
+    again.set_order_window(fbx_budget::ORDER_WINDOW);
+    accepted(&mut again, place(A, 10, Side::Buy, 9_900_000, 1)).await;
+    assert_eq!(
+        again.engine().open_orders(A).len(),
+        1,
+        "the new place is open"
+    );
+    let refused = try_handle(&mut again, place(A, 11, Side::Buy, 9_900_001, 1))
+        .await
+        .expect_err("the one accepted place fills the budget");
+    assert_eq!(refused.reason(), Some(Reason::TooManyOrders), "{refused}");
+}
+
 fn book_max(n: usize) -> BookOpenMax {
     BookOpenMax::new(n).expect("from 1 to BOOK_OPEN_MAX")
 }
