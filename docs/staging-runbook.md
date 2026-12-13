@@ -104,3 +104,10 @@ deploy/staging/wipe.sh testnet4 --sweep <that address>
 If the journey stops because the chain did not confirm within its wait, it exits 3 and names the step,
 the txid and the address. Run it again with the same evidence folder: it signs in again as the account
 kept in the stack's state and holds the deposit and withdrawal already sent, so it sends no second one.
+
+The regtest page check (`check/staging_page.py`) keeps `over-cap.png`,
+`over-cap-restart.png` and `outcome.json` in `~/.local/state/fbx-staging-page-evidence/<launch>`
+(or the folder named by `FBX_STAGING_EVIDENCE`, or its one argument) even though it wipes the
+journal. `outcome.json` holds the txid, the `over_limit` reason, the amount and the unchanged
+available balance; the screenshots show the held line after a reload and after the exchange
+restarts, with no Claim faucet.
