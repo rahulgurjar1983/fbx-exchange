@@ -25,7 +25,9 @@ rail flags; nothing about any account:
 
 - `mode`: `"mainnet"` when the journal's rails are mainnet rails (`Writer::mainnet`), else
   `"certification"`.
-- `faucet`: `true` only when the faucet route is mounted and the journal is not mainnet.
+- `faucet`: `true` only when the faucet route is mounted, the journal is not mainnet, and its
+  houses cover the assets the terms let the faucet pay; an empty list or a house short of a
+  claim closes it.
 - `rails`: one entry per BTC or USDT rail of the journal: `asset`, `network`, `state` (the
   strictest of `paused`, `closing`, `funding_stop`, else `open`, spec 1m section 5), `minimum`
   (decimal), `finality` (`{"confirmations": 6}` on Bitcoin networks, fbx-custody spec 3a-1;
@@ -56,6 +58,7 @@ read, the header shows no money label at all.
 | Fee before confirming | today's line | "Fee: 0 BTC. The exchange pays the network fee." on the review step |
 | New address | none | one extra step (section 4) |
 | Unknown sender deposit | "from an unknown sender" | "Received, not credited: it came from a wallet that is not on the owner's list. Contact us." |
+| A deposit held in suspense (`below_minimum`, `over_limit`, `unassigned_address`, `wrong_asset`, `rail_stopped`) | "Needs operator review: A, not credited (R). The coins are held, not lost; contact us and the operators will credit them or send them back." | "Received, not credited (R); the operators review it. The coins are held, not lost; contact us and the operators will credit them or send them back." (`unknown_origin` keeps the row above) |
 | Withdrawal state `ambiguous` | raw word | "Under review: custody reported this withdrawal as failed, but we could not confirm it. The amount stays held until the operators check the chain. It is not lost." (plan 1zo, PR #318) |
 
 Funds in mainnet mode, after the owner's review of the first screenshots (2026-12-04):
@@ -73,6 +76,10 @@ Funds in mainnet mode, after the owner's review of the first screenshots (2026-1
   address, and a requested one its Cancel button on the row.
 - **A paused rail** shows its pause line only: no deposit instruction, no address, no withdrawal
   form. A closing rail or a funding stop hides the deposit block and keeps withdrawals.
+- **Funds history is account data.** Whenever the mode is known the page reads and shows deposits
+  and withdrawals, even when it shows no deposit or withdrawal form for the rail (a rail the page
+  does not support, a paused rail, or a journal with no such rail). A held arrival is never hidden
+  with the form.
 - **Recent activity and History** name every record in words; a record with no words of its own
   reads "Account record", never its record name. Recent activity leaves out balance records.
 - **A withdrawal with no transaction yet** shows "No transaction yet" in its id cell.
