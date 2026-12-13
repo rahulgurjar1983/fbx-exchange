@@ -2561,6 +2561,23 @@ def switch_problems():
         found.append(f"an encoding-5 snapshot under format 1 is {outcome}")
     elif not any(fragment in f for f in failing):
         found.append(f"an encoding-5 snapshot under format 1 is refused by other checks only: {sorted(failing)[:2]}")
+    for encoding in (1, 2, 3):
+        failing, outcome = checked(appended(doc, 2, encoding, "a1" * 32))
+        if outcome is not None:
+            found.append(f"an encoding-{encoding} snapshot under format 2 is {outcome}")
+        elif not any(fragment in f for f in failing):
+            found.append(f"an encoding-{encoding} snapshot under format 2 is refused by other checks only: {sorted(failing)[:2]}")
+    cut = copy.deepcopy(doc)
+    lines = cut["journals"][2]["lines"]
+    switch = json.loads(lines[2]["line"])
+    parent = json.loads(lines[1]["line"])
+    recovery = {"account": None, "body": {"orphaned": [f"{switch['gen']}/{switch['seq']:020d}"], "parent_gen": parent["gen"], "parent_hash": lines[1]["hash"], "parent_seq": parent["seq"]}, "fmt": 2, "gen": "e" * 32, "kind": "region_loss_recovery", "prev": lines[1]["hash"], "seq": parent["seq"] + 1, "time": switch["time"]}
+    lines.append({"line": canonical(recovery), "hash": ""})
+    lines.append({"line": canonical(snapshot("e" * 32, switch["time"], parent["seq"] + 1, 4, parent["seq"] + 2, "ef" * 32)), "hash": ""})
+    cut["journals"][2]["lines"] = rechain(lines, 3)
+    failing, outcome = checked(cut)
+    if outcome != "taken":
+        found.append(f"an encoding-4 snapshot after a recovery cut before the switch is {outcome or 'refused'}: {sorted(failing or [])[:2]}")
     return found
 
 

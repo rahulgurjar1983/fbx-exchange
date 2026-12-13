@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use fbx_core::{AccountId, Price};
 use fbx_journal::{
-    Body, Chain, Checkpoint, Generation, Position, Record, RecordFormat, RecordHash, Segment,
-    SegmentKey, SkipReason, Stop, UtcMicros, walk,
+    Body, Chain, Checkpoint, Custody, Generation, OperatorKey, Position, Rail, Record,
+    RecordFormat, RecordHash, Segment, SegmentKey, SkipReason, Stop, UtcMicros, walk,
+    walk_holding_snapshot,
 };
 use serde::Deserialize;
 
@@ -1802,4 +1803,127 @@ fn a_references_presence_follows_its_record() {
         1,
     ))
     .expect("a no_reference modify refusal with null");
+}
+
+fn switch_custody() -> Custody {
+    Custody::new(
+        vec![Rail {
+            id: "BTC/bitcoin-regtest".to_owned(),
+            minimum: 10_000,
+            token: None,
+        }],
+        [
+            OperatorKey::from_bytes([1; 32]),
+            OperatorKey::from_bytes([3; 32]),
+        ],
+    )
+    .expect("custody terms")
+}
+
+fn snapshot_body(chain: &Chain, encoding: u32) -> Body {
+    Body::Snapshot {
+        covers: chain.head().position,
+        digest: [7; 32],
+        format: encoding,
+    }
+}
+
+#[test]
+fn a_resumed_chain_after_the_switch_refuses_an_encoding_4_record() {
+    let (mut chain, _) = Chain::launch_format_2(G2, UtcMicros::new(T0), 2, switch_custody())
+        .expect("a format-2 launch");
+    chain
+        .append(UtcMicros::new(T0 + 1), None, snapshot_body(&chain, 5))
+        .expect("a switch record");
+    let mut resumed = Chain::resume_with(chain.head(), RecordFormat::Two, Some(5));
+    let older = resumed.append(UtcMicros::new(T0 + 2), None, snapshot_body(&resumed, 4));
+    assert!(
+        older.is_err(),
+        "a resumed chain after the switch wrote an encoding-4 record"
+    );
+    let mut same = Chain::resume_with(chain.head(), RecordFormat::Two, Some(4));
+    same.append(UtcMicros::new(T0 + 2), None, snapshot_body(&same, 4))
+        .expect("an encoding 4 after an encoding 4");
+}
+
+#[test]
+fn a_recovery_after_the_switch_refuses_an_encoding_4_record() {
+    let (mut chain, _) = Chain::launch_format_2(G2, UtcMicros::new(T0), 2, switch_custody())
+        .expect("a format-2 launch");
+    chain
+        .append(UtcMicros::new(T0 + 1), None, snapshot_body(&chain, 5))
+        .expect("a switch record");
+    let parent = chain.head();
+    let (mut recovered, recovery) = Chain::recover_with(
+        G3,
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        UtcMicros::new(T0 + 2),
+        Some(5),
+    )
+    .expect("a recovery");
+    assert_eq!(recovery.format, RecordFormat::Two);
+    let older = recovered.append(UtcMicros::new(T0 + 3), None, snapshot_body(&recovered, 4));
+    assert!(
+        older.is_err(),
+        "a recovered chain after the switch wrote an encoding-4 record"
+    );
+}
+
+#[test]
+fn a_recovery_cut_before_the_switch_keeps_the_older_encoding() {
+    let (mut chain, _) = Chain::launch_format_2(G2, UtcMicros::new(T0), 2, switch_custody())
+        .expect("a format-2 launch");
+    let parent = chain.head();
+    chain
+        .append(UtcMicros::new(T0 + 1), None, snapshot_body(&chain, 5))
+        .expect("a switch record the recovery cuts off");
+    let (mut recovered, _) = Chain::recover_with(
+        G3,
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        UtcMicros::new(T0 + 2),
+        None,
+    )
+    .expect("a recovery before the switch");
+    recovered
+        .append(UtcMicros::new(T0 + 3), None, snapshot_body(&recovered, 4))
+        .expect("an encoding 4 after a recovery cut before the switch");
+}
+
+#[test]
+fn a_walk_from_a_checkpoint_after_the_switch_refuses_an_encoding_4_record() {
+    let (mut chain, launch) = Chain::launch_format_2(G2, UtcMicros::new(T0), 2, switch_custody())
+        .expect("a format-2 launch");
+    let switch = chain
+        .append(UtcMicros::new(T0 + 1), None, snapshot_body(&chain, 5))
+        .expect("a switch record");
+    let from = chain.head();
+    let older = Record {
+        position: Position::new(switch.position.generation(), switch.position.seq() + 1),
+        format: RecordFormat::Two,
+        time: UtcMicros::new(T0 + 2),
+        account: None,
+        prev: switch.hash().expect("a hash"),
+        body: Body::Snapshot {
+            covers: switch.position,
+            digest: [9; 32],
+            format: 4,
+        },
+    };
+    let mut store = BTreeMap::new();
+    for segment in [
+        Segment::cut(&[launch, switch]).expect("a cut segment"),
+        Segment::cut(std::slice::from_ref(&older)).expect("a cut segment"),
+    ] {
+        store.insert(segment.key(), segment.bytes().to_vec());
+    }
+    let w = walk_holding_snapshot(&store, from, Some(5));
+    assert!(
+        matches!(w.stop, Stop::Mismatch(_)),
+        "a walk from a checkpoint after the switch: {:?}",
+        w.stop
+    );
 }
