@@ -936,11 +936,7 @@ fn places_agree(
             tif: TimeInForce::GoodTillCancelled,
         };
         *client = (*client).saturating_add(1);
-        let reference = if rng.random_bool(0.9) {
-            REF
-        } else {
-            None
-        };
+        let reference = if rng.random_bool(0.9) { REF } else { None };
         let by_refusal = if !engine.has_account(account) {
             Some(Reject::UnknownAccount)
         } else if engine.queued_len() > 0 && !engine.is_sealed() {
@@ -957,7 +953,8 @@ fn places_agree(
             other => panic!("a place answered {other:?}"),
         };
         assert_eq!(
-            by_refusal, by_place,
+            by_refusal,
+            by_place,
             "{account:?} {} {} at {} reference {:?}",
             place.price.ticks(),
             place.lots.get(),

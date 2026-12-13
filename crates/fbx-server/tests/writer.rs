@@ -18464,7 +18464,8 @@ async fn a_book_filled_to_the_limit_seals_clears_archives_and_restarts() {
 }
 
 #[tokio::test]
-async fn a_place_the_engine_would_refuse_is_refused_at_admission_and_leaves_no_record_and_no_answer() {
+async fn a_place_the_engine_would_refuse_is_refused_at_admission_and_leaves_no_record_and_no_answer()
+{
     let w = world().await;
     let mut writer = w.start("a").await;
     funded(&mut writer, &[A, B]).await;
