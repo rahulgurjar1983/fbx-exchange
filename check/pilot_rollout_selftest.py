@@ -3283,6 +3283,7 @@ P13_NAME = "p13s_input_starts_at_the_release_names_the_traced_tasks_and_files_an
 P14_INPUT = AWS / "rollout" / "inputs" / "p14-20261213.json"
 P14_FROM = "6795c4921d2b365fda53ed36d54bd0cf5b59b7b5"
 P14_COMMIT = "d1ac3883b77b3266ca3afbee8bdbad7bbad01c2e"
+P15_COMMIT = "72804f4b0f93e1127d77176ebd68d923230a8aa8"
 P14_CHANGED = ["The stack's unit", "The script that makes the secrets", "The stack's settings", "The script that wipes the host's state",
                "The smoke and reset scripts", "The recovery directory", "The recovery scripts (docs/pilot-runbook.md, Recovery)",
                "The owner's age recipients for the sealed secrets copy", "The database backup cipher pass, made on the host once",
@@ -3345,9 +3346,9 @@ def p13_host(phase, text, name):
 def p13_tie(spec, release):
     if spec.get("from") != P13_FROM:
         return [f"p13's input starts from {spec.get('from')}, not the release it was reviewed against, {P13_FROM}"]
-    if release in (P13_FROM, P13_COMMIT, P14_COMMIT):
+    if release in (P13_FROM, P13_COMMIT, P14_COMMIT, P15_COMMIT):
         return []
-    return [f"deploy/aws/pilot-release names {release}: neither p13's from {spec.get('from')}, the commit p13 rolled out, {P13_COMMIT}, nor the commit p14 rolled out, {P14_COMMIT}"]
+    return [f"deploy/aws/pilot-release names {release}: neither p13's from {spec.get('from')}, the commit p13 rolled out, {P13_COMMIT}, the commit p14 rolled out, {P14_COMMIT}, nor the commit p15 rolled out, {P15_COMMIT}"]
 
 
 def roll_p13_input(rig):
@@ -3358,7 +3359,7 @@ def roll_p13_input(rig):
     spec = json.loads(P13_INPUT.read_text())
     release = (AWS / "pilot-release").read_text().strip()
     problems += p13_tie(spec, release)
-    for planted, given, ties in ((P13_FROM, spec, True), (P13_COMMIT, spec, True), (P14_COMMIT, spec, True), ("5" * 40, spec, False),
+    for planted, given, ties in ((P13_FROM, spec, True), (P13_COMMIT, spec, True), (P14_COMMIT, spec, True), (P15_COMMIT, spec, True), ("5" * 40, spec, False),
                                  ("5" * 40, {**spec, "from": "5" * 40}, False), (P13_COMMIT, {**spec, "from": "5" * 40}, False)):
         if (not p13_tie(given, planted)) != ties:
             problems.append(f"a release pointer of {planted} with p13's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
@@ -3420,8 +3421,8 @@ def roll_p13_input(rig):
 def p14_tie(spec, release):
     if spec.get("from") != P14_FROM:
         return [f"p14's input starts from {spec.get('from')}, not the release on the host, {P14_FROM}"]
-    if release not in (P14_FROM, P14_COMMIT):
-        return [f"deploy/aws/pilot-release names {release}, neither p14's from {P14_FROM} nor the commit p14 rolled out, {P14_COMMIT}"]
+    if release not in (P14_FROM, P14_COMMIT, P15_COMMIT):
+        return [f"deploy/aws/pilot-release names {release}, neither p14's from {P14_FROM}, the commit p14 rolled out, {P14_COMMIT}, nor the commit p15 rolled out, {P15_COMMIT}"]
     return []
 
 
@@ -3755,8 +3756,8 @@ P15_NAME = "p15s_input_starts_at_the_release_after_p14_and_names_the_tasks_that_
 def p15_tie(spec, release):
     if spec.get("from") != P15_FROM:
         return [f"p15's input starts from {spec.get('from')}, not the release the host runs after p14, {P15_FROM}"]
-    if release not in (P15_PREV, P15_FROM):
-        return [f"deploy/aws/pilot-release names {release}: neither the release before p15, {P15_PREV}, nor p15's from {P15_FROM}"]
+    if release not in (P15_PREV, P15_FROM, P15_COMMIT):
+        return [f"deploy/aws/pilot-release names {release}: neither the release before p15, {P15_PREV}, p15's from {P15_FROM}, nor the commit p15 rolled out, {P15_COMMIT}"]
     return []
 
 
@@ -3794,7 +3795,7 @@ def roll_p15_input(rig):
         problems.append(f"the input selftest refuses p15: {(validated.stdout + validated.stderr)[-300:]}")
     release = (AWS / "pilot-release").read_text().strip()
     problems += p15_tie(spec, release)
-    for planted, given, ties in ((P15_FROM, spec, True), (P15_PREV, spec, True), ("5" * 40, spec, False),
+    for planted, given, ties in ((P15_FROM, spec, True), (P15_PREV, spec, True), (P15_COMMIT, spec, True), ("5" * 40, spec, False),
                                  ("5" * 40, {**spec, "from": "5" * 40}, False), (P15_PREV, {**spec, "from": P15_PREV}, False)):
         if (not p15_tie(given, planted)) != ties:
             problems.append(f"a release pointer of {planted} with p15's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
@@ -3874,7 +3875,7 @@ def roll_p15_input(rig):
 
 
 P16_INPUT = AWS / "rollout" / "inputs" / "p16-20261214.json"
-P16_FROM = "72804f4b0f93e1127d77176ebd68d923230a8aa8"
+P16_FROM = P15_COMMIT
 P16_CHANGED = ["The stack's settings", "Restart the stack"]
 P16_HANDLERS = ("Restart the stack",)
 P16_SETTINGS = ["FBX_COMPRESSED_SNAPSHOTS"]
