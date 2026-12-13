@@ -339,17 +339,21 @@ def cap_guard(usage, deposits, sends, address, house=None):
     if position.get("generation") != watermark.get("gen") \
             or int(position.get("seq", -1)) < int(watermark.get("seq", 0)):
         problems.append(f"the position {position.get('seq')} is older than the journal's {watermark.get('seq')}")
-    credited = {d.get("txid") for d in (deposits or {}).get("deposits", []) if d.get("state") == "credited"}
+    credited = {(d.get("txid"), d.get("k")) for d in (deposits or {}).get("deposits", []) if d.get("state") == "credited"}
+    own = {(s.get("txid"), s.get("vout")) for s in sends if s.get("category") == "receive"}
     pending = 0
     for send in sends:
         if send.get("category") != "send":
             continue
         txid = send.get("txid")
         destination = send.get("address")
-        if txid is not None and txid in credited:
+        vout = send.get("vout")
+        if txid is not None and vout is not None and (txid, vout) in credited:
+            continue
+        if txid is not None and vout is not None and (txid, vout) in own:
             continue
         if destination == address:
-            if not txid or send.get("amount") is None:
+            if not txid or vout is None or send.get("amount") is None:
                 problems.append(f"a funder send {txid!r} to {address} cannot be matched")
             else:
                 pending += abs(sat(send["amount"]))
@@ -525,7 +529,8 @@ class Live:
         deposits, watermark = all_deposits(
             lambda before: self.api("GET", "/v1/deposits?limit=" + str(DEPOSITS_PAGE) + (f"&before={before}" if before else "")))
         sends = wallet_transactions(lambda skip: self.cli(FUNDER, "listtransactions", "*", str(WALLET_PAGE), str(skip)))
-        return cap_guard(usage, {"deposits": deposits, "watermark": watermark}, sends, address, house)
+        head = self.api("GET", "/v1/deposits?limit=1").get("watermark") or watermark
+        return cap_guard(usage, {"deposits": deposits, "watermark": head}, sends, address, house)
 
     def probes(self):
         seen = {}
