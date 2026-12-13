@@ -239,20 +239,25 @@ active.
   file — `asset`, `rail`, `amount`, `destination` and the exact transaction identity (`txid`, or
   the Ethereum transaction hash), fsynced before the send — as plan 1zs section 3.6 keeps the
   budget's reservations. It admits no next funding on that asset while any reservation for it is
-  open, and on every start it reconciles each open reservation against the chain: a seen arrival
-  writes the `house_funded` and closes it; a transaction proven never broadcast or replaced by a
-  conflicting spend closes it; anything it cannot tell is fail-closed and admits nothing. **An
-  arrival is always recorded.** A `house_funded` is the chain's disposition, so the writer records
-  it whenever the chain shows it, even when the total then passes the budget; passing refuses every
-  later funding, never the arrival. The seat's BTC and USDT deposits are external transfers to a
-  shown address: they do not consult the preflight, the writer records them, section 2 bounds
-  them, and the owner's action — never send more — is the boundary. **On restart** the preflight
-  reads the journal by replay and its reservation file: exactly one `limits_changed` narrowing,
-  the `house_funded` records and the open reservations are the durable authorization, evidence and
-  count, so it resumes admitting each remaining house funding the committed total still covers only
-  after it reconciles every reservation. If it cannot establish exactly one narrowing, cannot read
-  its reservations — a missing file is unknown, not empty — or cannot tell what has been funded,
-  it refuses the authorization or the transfer it was about to admit (fail-closed).
+  open, and it reconciles each open reservation against the chain on every start and before it
+  admits another funding on the asset: a seen arrival writes the `house_funded` and closes it; a
+  transaction proven never broadcast closes it; a conflicting spend closes it only once that
+  conflict is final (Bitcoin's 6 confirmations, Ethereum's finalized cut, section 4), because an
+  unfinalized conflict can be reorged out and let the original land after another funding is
+  admitted; anything it cannot tell is fail-closed and admits nothing. A reservation therefore
+  stays open, and admits no next funding on its asset, until the original has landed or can no
+  longer land. **An arrival is always recorded.** A `house_funded` is the chain's disposition, so
+  the writer records it whenever the chain shows it, even when the total then passes the budget;
+  passing refuses every later funding, never the arrival. The seat's BTC and USDT deposits are
+  external transfers to a shown address: they do not consult the preflight, the writer records
+  them, section 2 bounds them, and the owner's action — never send more — is the boundary.
+  **On restart** the preflight reads the journal by replay and its reservation file: exactly one
+  `limits_changed` narrowing, the `house_funded` records and the open reservations are the durable
+  authorization, evidence and count, so it resumes admitting each remaining house funding the
+  committed total still covers only after it reconciles every reservation. If it cannot establish
+  exactly one narrowing, cannot read its reservations — a missing file is unknown, not empty — or
+  cannot tell what has been funded, it refuses the authorization or the transfer it was about to
+  admit (fail-closed).
   Before it starts it reserves the fees per sender, because a global sum can pass while the sender
   that must pay the next fee has too little. Let `F` be the max fee per gas the adapter will set
   (plan 1zr check 6). The top-up to the seat is `1.5 × 90,000 × F`; the sweep spends `90,000 × F`
@@ -270,21 +275,25 @@ active.
   its fees; a committed total the estimates do not cover refuses the start and makes no transfer.
   At 10 gwei the 0.003 ETH budget leaves 0.00033 ETH after the four (`python3 -c
   "print(3*10**15-(int(1.5*90000)+21000+90000+21000)*10**10)"` is 330,000,000,000,000 wei), and a
-  higher F that passes `267,000 × F` past the budget is refused, never started. **Once a transfer
-  is final, the preflight checks the sender's actual balance** against the reserve it still has to
-  pay, counted from completed operations: before the top-up is final the house owes the top-up
-  value, its gas, the withdrawal and the cancel, `267,000 × F`; once the top-up is final it owes
-  the withdrawal and the cancel, `111,000 × F`; once the withdrawal is final it owes the cancel
-  alone, `21,000 × F`. The seat, once its top-up is final, owes its sweep, `90,000 × F`; the
-  `45,000 × F` the top-up leaves over is not a reserve. At 10 gwei the house holds 0.00144 ETH
-  after the top-up (`python3 -c "print(3*10**15-(int(1.5*90000)+21000)*10**10)"`), which covers
-  the `111,000 × F` it then owes (`python3 -c "print((90000+21000)*10**10)"` is
-  1,110,000,000,000,000 wei); a landed balance short of the still-owed reserve refuses the next
-  transfer, for example because the owner sent less than committed. A global sum is not enough.
+  higher F that passes `267,000 × F` past the budget is refused, never started. **A landed house
+  funding does not block the next one.** A house funding is admitted against the committed total
+  above, not against a balance it is meant to raise, so a partial house funding never blocks the
+  next intended funding. **Before an operational transfer — the top-up, a sweep, the withdrawal or
+  the cancel — the preflight checks the sender's actual balance** against the reserve the
+  operations that remain still need, counted from completed operations: before the top-up is final
+  the house owes the top-up value, its gas, the withdrawal and the cancel, `267,000 × F`; once the
+  top-up is final it owes the withdrawal and the cancel, `111,000 × F`; once the withdrawal is
+  final it owes the cancel alone, `21,000 × F`. The seat, once its top-up is final, owes its sweep,
+  `90,000 × F`; the `45,000 × F` the top-up leaves over is not a reserve. At 10 gwei the house
+  holds 0.00144 ETH after the top-up (`python3 -c
+  "print(3*10**15-(int(1.5*90000)+21000)*10**10)"`), which covers the `111,000 × F` it then owes
+  (`python3 -c "print((90000+21000)*10**10)"` is 1,110,000,000,000,000 wei); a landed balance short
+  of the still-owed reserve refuses the next operational transfer, for example because the owner
+  sent less than committed. A global sum is not enough.
   The top-up is the 1.5 times sweep estimate above, not plan 1zr's 0.01 ETH ceiling. Plan 1zr's
   recovery paths draw from the same reserve; one the reserve cannot cover leaves the attempt unsent
   with its hold in place. If the committed sum passes its funds the profile does not start; if a
-  landed sum does, it makes no next transfer.
+  landed sum does, it makes no next operational transfer.
 
 ## 4. Custody on mainnet
 
@@ -614,11 +623,11 @@ is in the line checker, its self-test and the vectors before any Rust.
     | `deposit_day`, `net`, `day`, `exchange_day` at 10,000 sat and 5,000,000 micro-USDT | writer and replay: a credit takes the narrower cap; both keys sign | `the_certification_limits_are_10000_sat_and_5000000_micro_usdt` |
     | One 10,000-sat BTC deposit, 30,000 sat total with the house allowance | writer: a second BTC credit before the owner's withdrawal is `over_limit` (N at `net`); after a withdrawal and a later UTC day it can be credited, so the one-shot budget is the owner's action and the transfer admission, not a cap | `a_certification_second_btc_credit_before_a_withdrawal_is_over_limit`, `a_certification_credit_after_a_withdrawal_and_a_new_day_is_credited` |
     | One 5 USDT deposit | writer: a second USDT credit before the owner's withdrawal is `over_limit`; the rollover and withdrawal rule is BTC's | `a_certification_second_usdt_credit_before_a_withdrawal_is_over_limit` |
-    | At most 0.003 ETH, covering top-up, sweep, withdrawal, recovery cancel and plan 1zr's recovery paths | preflight refusal before start unless the committed ETH covers the house (the top-up value, 1.5× the sweep fee, with 45,000×F stranded at the seat, plus its gas, the withdrawal and the cancel) and the seat's top-up covers the sweep; after a transfer lands, the sender's actual balance is checked against the operations it has not paid yet (the house 267,000×F before the top-up, 111,000×F after it, 21,000×F after the withdrawal; the seat 90,000×F after its top-up); a shortfall makes no next transfer | `the_certification_eth_reservation_covers_each_sender` |
+    | At most 0.003 ETH, covering top-up, sweep, withdrawal, recovery cancel and plan 1zr's recovery paths | preflight refusal before start unless the committed ETH covers the house (the top-up value, 1.5× the sweep fee, with 45,000×F stranded at the seat, plus its gas, the withdrawal and the cancel) and the seat's top-up covers the sweep; a house funding is admitted against the committed budget, so a partial one does not block the next; before an operational transfer (top-up, sweep, withdrawal, cancel) the sender's actual balance is checked against the reserve the remaining operations still need (the house 267,000×F before the top-up, 111,000×F after it, 21,000×F after the withdrawal; the seat 90,000×F after its top-up); a shortfall makes no next operational transfer | `the_certification_eth_reservation_covers_each_sender` |
     | No BTC fee above 5,000 sat | adapter refusal before signing | `a_certification_btc_fee_above_5000_sat_is_refused` |
-    | No replenishment | preflight refusal: the one journaled narrowing is the one-time authorization; each remaining house funding is admitted against the recorded `house_funded` plus open reservations, and a transfer in flight blocks the next, also after a restart; a second narrowing and any funding past the one-shot budget are refused before it is sent; an arrival is always recorded; an external transfer to a shown address is recorded and bounded by section 2, and the owner sends none | `a_certification_replenishment_is_refused`, `a_certification_second_funding_is_refused_after_a_restart`, `a_certification_funding_in_flight_blocks_the_next_after_a_restart` |
+    | No replenishment | preflight refusal: the one journaled narrowing is the one-time authorization; each remaining house funding is admitted against the recorded `house_funded` plus open reservations, and an open reservation blocks the next funding on its asset until the original has landed or can no longer land (a conflicting spend only once final), also after a restart; a second narrowing and any funding past the one-shot budget are refused before it is sent; an arrival is always recorded; an external transfer to a shown address is recorded and bounded by section 2, and the owner sends none | `a_certification_replenishment_is_refused`, `a_certification_second_funding_is_refused_after_a_restart`, `a_certification_funding_in_flight_blocks_the_next_after_a_restart`, `a_certification_conflicting_spend_closes_the_reservation_only_when_final` |
     | A cap bounds credits, not arrivals to a shown address | writer: the credit is `over_limit`, the arrival is recorded | `an_arrival_above_the_certification_cap_goes_to_suspense` |
-    | Fees estimated against the funds before start | preflight refusal before start when the BTC fees pass the 20,000-sat allowance or the committed ETH does not cover the house's outflow and the seat's top-up; after a transfer lands, the sender's actual balance against the reserve | `the_certification_preflight_refuses_when_fees_exceed_the_funds`, `the_certification_preflight_checks_committed_funding_before_start` |
+    | Fees estimated against the funds before start | preflight refusal before start when the BTC fees pass the 20,000-sat allowance or the committed ETH does not cover the house's outflow and the seat's top-up; before an operational transfer, the sender's actual balance against the reserve the remaining operations still need | `the_certification_preflight_refuses_when_fees_exceed_the_funds`, `the_certification_preflight_checks_committed_funding_before_start` |
 34. **The per-account deposit cap holds** (plan 1zs slices 0 and 1). A credit past `deposit_day` for
     its UTC day is `over_limit`, is credited out only with room on the day of the credit out, and
     replay and a snapshot restore agree.
