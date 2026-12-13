@@ -1344,6 +1344,10 @@ enum CreationError {
     Failed,
 }
 
+/// What a limits-usage read answers: the position it was read at, its UTC day, and the sums when
+/// the journal has custody terms (plan 1zb section 16.2, gap 4).
+type LimitsUsageReply = (Position, u64, Option<fbx_server::LimitsUsage>);
+
 enum Command {
     #[cfg(feature = "test-util")]
     CustodyAddressPaused {
@@ -1554,9 +1558,7 @@ enum Command {
     LimitsUsage {
         asset: fbx_journal::Asset,
         account: AccountId,
-        reply: oneshot::Sender<
-            Result<(Position, u64, Option<fbx_server::LimitsUsage>), crate::CustodyError>,
-        >,
+        reply: oneshot::Sender<Result<LimitsUsageReply, crate::CustodyError>>,
     },
     CustodyRailPauseAnswer {
         holder: u128,
@@ -4100,7 +4102,7 @@ fn limits_usage<C: Clock + 'static, F: Feed>(
     service: &Service<C, F>,
     account: AccountId,
     asset: fbx_journal::Asset,
-) -> Result<(Position, u64, Option<fbx_server::LimitsUsage>), crate::CustodyError> {
+) -> Result<LimitsUsageReply, crate::CustodyError> {
     records_open(service)?;
     let position = service.writer().head();
     let now = service

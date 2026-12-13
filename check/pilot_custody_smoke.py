@@ -322,8 +322,8 @@ def cap_guard(usage, deposits, sends, address):
             if not send.get("txid") or send.get("amount") is None:
                 problems.append(f"a funder send {send.get('txid')!r} to {address} cannot be matched")
             elif send["txid"] not in credited:
-                pending += sat(send["amount"])
-        elif send.get("amount") is not None and sat(send["amount"]) == DEPOSIT_SAT:
+                pending += abs(sat(send["amount"]))
+        elif send.get("amount") is not None and abs(sat(send["amount"])) == DEPOSIT_SAT:
             problems.append(f"an unmatched funder send {send.get('txid')} to {send.get('address')} of {DEPOSIT_SAT} sat")
     need_n = 2 * DEPOSIT_SAT
     need_day = 2 * WITHDRAW_SAT
