@@ -52,7 +52,11 @@
    }
   ],
   "next": null,
-  "pending": []
+  "pending": [],
+  "watermark": {
+   "generation": "00000000000000000000000000000001",
+   "seq": 121
+  }
  },
  "describe_security_groups": {
   "SecurityGroups": [
@@ -173,6 +177,22 @@
   ]
  },
  "destination": "bcrt1qxd2q52u7q8w4dxpzcvywzggpdslz5yl2pq5t0z",
+ "funder_transactions": [
+  {
+   "address": "bcrt1qvqn8ug34qzxgfl8dj5e0rd4n7cy4hlar74ntnt",
+   "amount": "0.00020000",
+   "category": "send",
+   "confirmations": 6,
+   "txid": "1dd7eea05a6f42892d5b699d2fcc4536cdf6a7922c157b756def9c940a6ff234"
+  },
+  {
+   "address": "bcrt1qvqn8ug34qzxgfl8dj5e0rd4n7cy4hlar74ntnt",
+   "amount": "0.00012000",
+   "category": "receive",
+   "confirmations": 6,
+   "txid": "abababababababababababababababababababababababababababababababab"
+  }
+ ],
  "getaddressesbylabel_house": {
   "bcrt1qjnqjwy9grg4yv8t3nr4qhpuwyw9d5ezjvxmz0z": {
    "purpose": "receive"
@@ -340,6 +360,27 @@
  "ismine": {
   "bcrt1qxd2q52u7q8w4dxpzcvywzggpdslz5yl2pq5t0z": false,
   "bcrt1qyfkgfrffzfnalyy7yv790l2nzcxmrgpwxn345c": true
+ },
+ "limits_usage": {
+  "account": "00000000000000000000000000000002",
+  "asset": "BTC",
+  "day": 20744,
+  "house": "80000",
+  "limits": {
+   "ceiling": "2100000000000000",
+   "day": "50000",
+   "exchange_day": "50000",
+   "net": "50000"
+  },
+  "net": "0",
+  "position": {
+   "generation": "00000000000000000000000000000001",
+   "seq": 122
+  },
+  "withdrawals": {
+   "account": "0",
+   "exchange": "0"
+  }
  },
  "page_alarm": {
   "AlarmName": "fbx-pilot-cert-page",

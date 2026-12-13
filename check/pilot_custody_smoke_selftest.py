@@ -274,6 +274,36 @@ def e10(s, a, passed, p):
     expect(p, "E.10", s.line("E.10", s.mainnet(1, "FAIL M.1: LaunchTime changed\n")), "FAIL E.10")
 
 
+def e11(s, a, passed, p):
+    usage, deposits, sends = a["limits_usage"], a["deposits"], a["funder_transactions"]
+    address = a["deposit_address"]
+    if s.WITHDRAW_SAT != s.DEPOSIT_SAT:
+        p.append(f"WITHDRAW_SAT is {s.WITHDRAW_SAT} sat, not DEPOSIT_SAT {s.DEPOSIT_SAT}: withdrawals do not equal deposits")
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, sends, address)), passed["E.11"])
+    expect(p, "E.11", s.line("E.11", s.cap_guard(None, deposits, sends, address)), "FAIL E.11:")
+    stale = copy.deepcopy(usage)
+    stale["position"]["seq"] = deposits["watermark"]["seq"] - 1
+    expect(p, "E.11", s.line("E.11", s.cap_guard(stale, deposits, sends, address)), "FAIL E.11:")
+    unmatched = sends + [{"category": "send", "address": "bcrt1qunassignedaddressfornobodyaaaaaaaa",
+                          "amount": "0.00020000", "txid": "cc" * 32, "confirmations": 0}]
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, unmatched, address)), "FAIL E.11:")
+    over_net = copy.deepcopy(usage)
+    over_net["net"] = "10001"
+    expect(p, "E.11", s.line("E.11", s.cap_guard(over_net, deposits, sends, address)), "FAIL E.11:")
+    uncredited = sends + [{"category": "send", "address": address, "amount": "0.00020000",
+                           "txid": "dd" * 32, "confirmations": 0}]
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, uncredited, address)), "FAIL E.11:")
+    pending = copy.deepcopy(usage)
+    pending["withdrawals"]["account"] = str(s.DEPOSIT_SAT)
+    expect(p, "E.11", s.line("E.11", s.cap_guard(pending, deposits, sends, address)), "FAIL E.11:")
+    exchange = copy.deepcopy(usage)
+    exchange["withdrawals"]["exchange"] = "10001"
+    expect(p, "E.11", s.line("E.11", s.cap_guard(exchange, deposits, sends, address)), "FAIL E.11:")
+    house = copy.deepcopy(usage)
+    house["house"] = str(2 * s.FEE_CAP_SAT - 1)
+    expect(p, "E.11", s.line("E.11", s.cap_guard(house, deposits, sends, address)), "FAIL E.11:")
+
+
 def main():
     if not SMOKE.is_file():
         sys.exit(f"FAIL: {SMOKE.relative_to(ROOT)} is missing")
@@ -283,7 +313,7 @@ def main():
     a = json.loads(ANSWERS.read_text())
     passed = {n: f"PASS {n} {name}" for n, name in s.NAMES.items()}
     for number, family in (("E.1", e1), ("E.2", e2), ("E.3", e3), ("E.4", e4), ("E.5", e5), ("E.6", e6), ("E.7", e7), ("E.8", e8),
-                           ("E.9", e9), ("E.10", e10)):
+                           ("E.9", e9), ("E.10", e10), ("E.11", e11)):
         p = []
         try:
             family(s, a, passed, p)

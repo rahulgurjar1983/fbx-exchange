@@ -23,10 +23,10 @@ use fbx_api::{
 use fbx_core::{AccountId, Price};
 use fbx_io::{ArchiveReader, JournalBounds, JournalDb, SegmentStore, install};
 use fbx_journal::{
-    AdjustReason, Asset, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint, Custody,
-    CustodyEvent, Feed, Generation, Identity, Limits, MarketLimits, OperatorKey, OperatorSignature,
-    Position, ProofAttempt, Record, RecordFormat, SNAPSHOT_FORMAT_2, Segment, SegmentKey, Spender,
-    Stop, UtcMicros, walk,
+    AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
+    Custody, CustodyEvent, Feed, Generation, Identity, Limits, MarketLimits, OperatorKey,
+    OperatorSignature, Position, ProofAttempt, Record, RecordFormat, SNAPSHOT_FORMAT_2, Segment,
+    SegmentKey, Spender, Stop, UtcMicros, walk,
 };
 use fbx_server::{AccountOpenMax, BookOpenMax, Landing, Request, Writer};
 use fbx_test_db::Dropped;
@@ -9147,6 +9147,236 @@ async fn house_address_and_suspense_credit_repeat_their_first_positions() {
         head,
         "a suspense_credit repeat writes nothing"
     );
+}
+
+#[tokio::test]
+async fn limits_usage_answers_the_writers_own_sums() {
+    let p = parts().await;
+    let rail = "BTC/bitcoin-regtest";
+    let address = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    let keys = operator_keys().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    let terms = Custody::new(
+        vec![fbx_journal::Rail {
+            id: rail.to_owned(),
+            minimum: 10_000,
+            token: None,
+        }],
+        keys,
+    )
+    .expect("custody terms")
+    .with_limits(
+        Limits::certification().with(
+            Asset::Btc,
+            AssetLimits {
+                ceiling: 2_100_000_000_000_000,
+                day: Some(5_000_000),
+                exchange_day: Some(5_000_000),
+                net: Some(1_000_000_000),
+            },
+        ),
+    )
+    .expect("the limits");
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start_format_2(
+        db,
+        p.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+        terms,
+    )
+    .await
+    .expect("a format-2 launch");
+    writer
+        .handle(Request::OpenAccount(A), now_micros(), None)
+        .await
+        .expect("account");
+    writer.request_address(A, rail).expect("ask");
+    writer
+        .address(A, rail, address.to_owned(), now_micros())
+        .await
+        .expect("address");
+
+    writer
+        .credit(
+            rail,
+            writer_identity(100_000, 1, address, None),
+            Block {
+                hash: [2; 32],
+                height: 1,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("credit");
+    let unassigned = "bcrt1qunassignedaddressfornobodyaaaaaaaa";
+    let out = writer_identity(50_000, 2, unassigned, None);
+    writer
+        .credit(
+            rail,
+            out.clone(),
+            Block {
+                hash: [3; 32],
+                height: 2,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("a suspense disposition");
+    writer
+        .suspense_credited(
+            out,
+            1,
+            A,
+            OperatorKey::from_bytes([0x11; 32]),
+            "the transfer was ours".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("credit out of suspense");
+    let requested_sat = 100_000;
+    let id = writer
+        .request_withdrawal(
+            A,
+            rail,
+            "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt".to_owned(),
+            requested_sat,
+            1,
+            now_micros(),
+        )
+        .await
+        .expect("request")
+        .seq();
+    writer
+        .prepared(
+            CustodyEvent::WithdrawalPrepared {
+                id,
+                attempt: 1,
+                kind: AttemptKind::Send,
+                change: Some(1),
+                expiry: None,
+                network_fee: 1_410,
+                tx: vec![0xaa],
+                txid: [4; 32],
+            },
+            now_micros(),
+        )
+        .await
+        .expect("prepared");
+    writer
+        .sent(id, 1, [4; 32], now_micros())
+        .await
+        .expect("sent");
+    writer
+        .completed(
+            id,
+            Landing {
+                attempt: 1,
+                txid: [4; 32],
+                block: Block {
+                    hash: [7; 32],
+                    height: 300,
+                },
+                network_fee: 1_410,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("completed");
+    writer
+        .reopened(id, 1, 1, now_micros())
+        .await
+        .expect("reversal");
+
+    let day = fbx_server::utc_day(now_micros());
+    writer
+        .request_check(A, rail, 5_000_000 - requested_sat, 99, day, u128::MAX)
+        .expect("the day's remainder");
+    assert!(
+        writer
+            .request_check(A, rail, 5_000_000 - requested_sat + 1, 99, day, u128::MAX)
+            .is_err(),
+        "past the day"
+    );
+    let headroom = 1_000_000_000 - 150_000;
+    writer
+        .credit(
+            rail,
+            writer_identity(headroom + 1, 3, address, None),
+            Block {
+                hash: [4; 32],
+                height: 3,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("an over-limit suspense");
+    writer
+        .credit(
+            rail,
+            writer_identity(headroom, 4, address, None),
+            Block {
+                hash: [5; 32],
+                height: 4,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("to the cap");
+    archive_all(&mut writer).await;
+
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let target = format!(
+        "/internal/v1/limits_usage?asset=BTC&account={:032x}",
+        A.get()
+    );
+    let records = requested(&s).await;
+    let (status, usage) = get_json(operator(), &target).await;
+    assert_eq!(status, 200, "{usage}");
+    assert_eq!(usage["asset"], "BTC", "{usage}");
+    assert_eq!(usage["account"], format!("{:032x}", A.get()), "{usage}");
+    assert_eq!(usage["net"], "1000000000", "{usage}");
+    assert_eq!(
+        usage["withdrawals"]["account"],
+        requested_sat.to_string(),
+        "{usage}"
+    );
+    assert_eq!(
+        usage["withdrawals"]["exchange"],
+        requested_sat.to_string(),
+        "{usage}"
+    );
+    assert_eq!(usage["limits"]["day"], "5000000", "{usage}");
+    assert_eq!(usage["limits"]["exchange_day"], "5000000", "{usage}");
+    assert_eq!(usage["limits"]["net"], "1000000000", "{usage}");
+    assert!(usage["day"].as_u64().is_some(), "{usage}");
+    assert!(
+        usage["position"]["seq"].as_u64().expect("seq") > 0,
+        "{usage}"
+    );
+    assert_eq!(
+        requested(&s).await,
+        records,
+        "the route writes nothing"
+    );
+    for listener in [
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        s.app.router(),
+    ] {
+        let (status, _) = get_json(listener, &target).await;
+        assert_eq!(status, 404, "{target} off the operator listener");
+    }
 }
 
 #[tokio::test]
