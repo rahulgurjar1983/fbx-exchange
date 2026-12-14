@@ -615,6 +615,41 @@ def a_switch_reader_starts_on_the_fixture_without_asking_the_stopped_exchange_fo
          f"a switch reader starts on the fixture journal, which holds no users, without measuring the exchange the load stopped: asked {asked}, stage {stage}")
 
 
+def a_switch_load_leaves_no_earlier_journal_in_the_database_or_the_bucket():
+    events = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.project = "fbx-rehearsal-x"
+    r.compose = lambda *args, timeout=600: events.append(("compose", *args)) or subprocess.CompletedProcess(args, 0, "", "")
+
+    def psql(db, sql):
+        events.append(("psql", sql))
+        return "7" if "fbx_acquire" in sql else ""
+
+    def docker(*args, timeout=600, input=None):
+        events.append(("docker", *args))
+        if args[:1] == ("inspect",):
+            return subprocess.CompletedProcess(args, 0, "MINIO_ROOT_USER=u\nMINIO_ROOT_PASSWORD=p\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    r.psql = psql
+    real = ur.docker
+    ur.docker = docker
+    try:
+        r.switch_load([{"line": "{}", "hash": "00"}])
+    finally:
+        ur.docker = real
+    sql = " ".join(e[1] for e in events if e[0] == "psql")
+    cleared = [e for e in events if e[0] == "docker" and "rm" in e and "--recursive" in e and "--force" in e
+               and any(str(a).rstrip("/").endswith("local/fbx-journal") for a in e)]
+    need(re.search(r"TRUNCATE[^;]*\bjournal\b[^;]*\bsegment\b|TRUNCATE[^;]*\bsegment\b[^;]*\bjournal\b", sql) is not None,
+         f"a switch load empties the journal and its segment definitions together: {sql}")
+    need("archive_walk" in sql, f"a switch load resets the archive walk, which names the earlier journal's position: {sql}")
+    need(len(cleared) == 1, f"a switch load hides every earlier object in the bucket, so the fixture's journal has archived nothing beside another: {events}")
+    order = [e[0] + (":append" if e[0] == "psql" and "fbx_append" in e[1] else "") for e in events]
+    need("psql:append" in order and cleared and events.index(cleared[0]) < order.index("psql:append"),
+         f"the bucket is cleared before the fixture is appended: {order}")
+
+
 def a_counted_start_excludes_the_rehearsals_own_reads():
     rows = {"read": 1000}
     events = []
@@ -775,6 +810,7 @@ def main():
     restage_recreates_the_front_with_the_exchange()
     rollback_waits_for_the_largest_tail_the_hour_allows()
     a_switch_reader_starts_on_the_fixture_without_asking_the_stopped_exchange_for_users()
+    a_switch_load_leaves_no_earlier_journal_in_the_database_or_the_bucket()
     a_counted_start_excludes_the_rehearsals_own_reads()
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     scheduled_snapshots_run()
