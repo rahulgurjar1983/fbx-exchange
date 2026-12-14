@@ -15,7 +15,7 @@ mod trace;
 
 pub use archive::{Archiver, Stopped, WalkPage};
 #[cfg(feature = "test-util")]
-pub use db::HeldForTest;
+pub use db::{DefinitionFault, HeldForTest};
 pub use db::{
     BLOCKER_GRACE, Breach, JournalBounds, JournalDb, Published, RESTORE_READS, SEGMENT_DEFINITIONS,
     SegmentDefinition, SegmentDefinitions, WalkMark, generation_first_kind, install, is_mainnet,

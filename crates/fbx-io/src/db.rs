@@ -165,6 +165,16 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<S
     Ok(schema)
 }
 
+/// How [`JournalDb::define_segment`] fails for a test, so an uncertain reply can be injected.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefinitionFault {
+    /// Fail before the definition is sent: no row is written.
+    BeforeCommit,
+    /// Define the segment, then fail as a reply lost after the commit: the row is written.
+    AfterCommit,
+}
+
 /// A writer's transaction left open by [`JournalDb::renewal_held_for_test`].
 #[cfg(feature = "test-util")]
 pub struct HeldForTest<'a>(tokio_postgres::Transaction<'a>);
@@ -206,6 +216,8 @@ pub struct JournalDb {
     trace: Option<Trace>,
     segment_body_max: usize,
     bounds: JournalBounds,
+    #[cfg(feature = "test-util")]
+    definition_fault: Option<DefinitionFault>,
 }
 
 impl JournalDb {
@@ -341,6 +353,8 @@ impl JournalDb {
             trace: None,
             segment_body_max: Self::default_segment_body_max(),
             bounds,
+            #[cfg(feature = "test-util")]
+            definition_fault: None,
         };
         Ok((db, asked))
     }
@@ -373,6 +387,12 @@ impl JournalDb {
     #[must_use]
     pub const fn default_segment_body_max() -> usize {
         fbx_budget::SEGMENT_BODY_MAX
+    }
+
+    /// Fails the next [`JournalDb::define_segment`] as the given uncertain reply would.
+    #[cfg(feature = "test-util")]
+    pub const fn fail_next_definition_for_test(&mut self, fault: DefinitionFault) {
+        self.definition_fault = Some(fault);
     }
 
     /// Sets a smaller segment body limit for this writer and its archiver.
@@ -696,7 +716,13 @@ impl JournalDb {
     /// one generation, and on a database error, including when the segment is already defined.
     pub async fn define_segment(&mut self, first: u64, last: u64) -> Result<Segment, IoError> {
         self.statement();
-        bounded(self.bounds.statement, async {
+        #[cfg(feature = "test-util")]
+        let fault = self.definition_fault.take();
+        #[cfg(feature = "test-util")]
+        if matches!(fault, Some(DefinitionFault::BeforeCommit)) {
+            return Err(IoError::unanswered(self.bounds.statement));
+        }
+        let defined = bounded(self.bounds.statement, async {
             let segment = build(&self.client, first, last).await?;
             if !segment_fits(segment.bytes().len(), self.segment_body_max) {
                 return Err(IoError::invalid("segment exceeds the body limit"));
@@ -710,7 +736,12 @@ impl JournalDb {
                 .map_err(IoError::from_database)?;
             Ok(segment)
         })
-        .await
+        .await;
+        #[cfg(feature = "test-util")]
+        if matches!(fault, Some(DefinitionFault::AfterCommit)) && defined.is_ok() {
+            return Err(IoError::unanswered(self.bounds.statement));
+        }
+        defined
     }
 
     /// Rebuilds the defined segment starting at `first` from its rows.
