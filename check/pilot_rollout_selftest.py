@@ -962,8 +962,10 @@ def canned(phase, commit):
                   "TESTER_ACCOUNTS_WITH_OPEN_ORDERS 1\nKRATOS_SESSIONS active 1\nJOURNAL_ACCOUNTS_OPENED 19 faucet_claims_total 3 faucet_claims_by_tester_accounts 3\n"
                   "EXCH x 2026-12-08T22:42:27Z 0\nUNIT active\nDONE\n",
         "settings": f"T x\nHOST_ENV_NAMES {settings}\nPHASE_ENV_NAMES FBX_PHASE_A\nEXCH_ENV_NAMES {settings},FBX_LISTEN\n"
-                    f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\nSET FBX_BOOK_OPEN_MAX 2\n"
-                    "VALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\nSET FBX_COMPRESSED_SNAPSHOTS 0\nVALUE FBX_COMPRESSED_SNAPSHOTS - -\n"
+                    f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\nSET FBX_ACCOUNT_ORDER_MAX 0\nSET FBX_ORDER_WINDOW 0\nSET FBX_BOOK_OPEN_MAX 2\n"
+                    "VALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\n"
+                    "VALUE FBX_ACCOUNT_ORDER_MAX - -\nVALUE FBX_ORDER_WINDOW - -\n"
+                    "SET FBX_COMPRESSED_SNAPSHOTS 0\nVALUE FBX_COMPRESSED_SNAPSHOTS - -\n"
                     "SET FBX_POSTGRES_IMAGE 0\nSET FBX_DATABASE_BACKUP_BUCKET 0\nSET FBX_DATABASE_BACKUP_REGION 0\nSET FBX_DATABASE_BACKUP_ENDPOINT 0\nSET FBX_DATA_DIR 0\n"
                     + f"VALUE_HOST FBX_POSTGRES_IMAGE {refs['fbx-postgres']}\nVALUE_PHASE FBX_POSTGRES_IMAGE -\nVALUE_EXCH FBX_POSTGRES_IMAGE -\n"
                     + "VALUE_HOST FBX_DATABASE_BACKUP_BUCKET fbx-pilot-database-backup-688090942172-us-west-2-an\nVALUE_PHASE FBX_DATABASE_BACKUP_BUCKET -\nVALUE_EXCH FBX_DATABASE_BACKUP_BUCKET -\n"
@@ -1559,6 +1561,8 @@ def roll_w8_and_compare(rig):
         ("exchange-setting-new", 31, "after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN,FBX_SURPRISE"),
         ("setting-set-twice", 31, "after", "settings", "SET FBX_HOLDER 0", "SET FBX_HOLDER 1"),
         ("account-open-max-set", 31, "after", "settings", "SET FBX_ACCOUNT_OPEN_MAX 0", "SET FBX_ACCOUNT_OPEN_MAX 1"),
+        ("account-order-max-set", 31, "after", "settings", "SET FBX_ACCOUNT_ORDER_MAX 0", "SET FBX_ACCOUNT_ORDER_MAX 1"),
+        ("order-window-set", 31, "after", "settings", "SET FBX_ORDER_WINDOW 0", "SET FBX_ORDER_WINDOW 1"),
         ("book-open-max-set", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 2", "SET FBX_BOOK_OPEN_MAX 3"),
         ("book-open-max-unread", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 2\n", ""),
         ("book-open-max-value-changed-same-count", 34, "after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190", "VALUE FBX_BOOK_OPEN_MAX 10000 10000"),
