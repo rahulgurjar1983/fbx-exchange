@@ -935,7 +935,10 @@ async fn definition_timeout_with_new_appends_makes_bounded_progress() {
         .await
         .expect("later records arrive while the definition times out");
     assert_eq!(
-        archiver.step(&mut db, &store).await.expect("bounded progress"),
+        archiver
+            .step(&mut db, &store)
+            .await
+            .expect("bounded progress"),
         Some(head(&first)),
         "the retry defines the range chosen before the timeout"
     );
@@ -1023,7 +1026,10 @@ async fn lost_definition_reply_reuses_the_committed_segment() {
         "the committed segment was never put"
     );
     assert_eq!(
-        archiver.step(&mut restarted, &second_store).await.expect("step"),
+        archiver
+            .step(&mut restarted, &second_store)
+            .await
+            .expect("step"),
         Some(head(&r)),
         "the restarted archiver puts the committed segment"
     );
