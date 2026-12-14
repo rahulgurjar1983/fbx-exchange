@@ -4108,6 +4108,47 @@ def p17_rig(tmp, name, spec=None):
     return r
 
 
+def p17_later_commits(work):
+    problems = []
+    clone = work / "clone"
+    work.mkdir(parents=True, exist_ok=True)
+    cloned = subprocess.run(["git", "clone", "-q", str(ROOT), str(clone)], capture_output=True, text=True)
+    if cloned.returncode != 0:
+        return [f"could not clone the checkout to try later commits: {cloned.stderr.strip()}"]
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@t", *args], capture_output=True, text=True)
+
+    def commit(path, text, message):
+        target = clone / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        git("add", "-f", path)
+        git("commit", "-qm", message)
+
+    saved = globals()["ROOT"], globals()["P17_INPUT"]
+    globals()["ROOT"], globals()["P17_INPUT"] = clone, clone / saved[1].relative_to(saved[0])
+    try:
+        held = p17_target()
+        commit("crates/fbx-io/src/p17_later.rs", "pub const LATER: u8 = 1;\n", "a later change under crates")
+        commit("deploy/aws/ansible/p17_later.yml", "- later\n", "a later play file")
+        for paths, what in ((["crates"], "crates/"), (P16_PLAY_INPUTS, "a play input")):
+            seen = changed_since(P17_FROM, paths, held)
+            if seen.returncode != 0 or seen.stdout.strip():
+                problems.append(f"a commit after the one holding p17's input changed {what} and the guard still saw {seen.stdout.strip() or seen.stderr.strip()}")
+        commit("crates/fbx-io/src/p17_before.rs", "pub const BEFORE: u8 = 1;\n", "a change under crates before the input's commit")
+        commit("deploy/aws/rollout/inputs/p17-20261214.json", P17_INPUT.read_text() + "\n", "the input's commit moves on")
+        moved = p17_target()
+        if moved == held:
+            problems.append("the target did not move to the commit that last touched the input")
+        seen = changed_since(P17_FROM, ["crates"], moved)
+        if seen.returncode != 0 or not seen.stdout.strip():
+            problems.append(f"a change under crates before the input's commit must be seen up to {moved}, but the check saw none: {seen.stdout.strip() or seen.stderr.strip()}")
+    finally:
+        globals()["ROOT"], globals()["P17_INPUT"] = saved
+    return problems
+
+
 def roll_p17_input(rig):
     problems = []
     if not P17_INPUT.is_file():
@@ -4178,6 +4219,7 @@ def roll_p17_input(rig):
             problems.append(f"{label}: W8 should pass account_open_max={P17_ACCOUNT_OPEN_MAX} and compressed_snapshots=true and no book_open_max, and U7 should pass on a host changed as traced: {rc} {plays} {(out + err + said)[-400:]}")
         if not want_pass and (rc == 0 or names_it not in out + err + said):
             problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
+    problems += p17_later_commits(rig.tmp / "p17-later")
     check("L.18", P17_NAME, problems)
 
 
