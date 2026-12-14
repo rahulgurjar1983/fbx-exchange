@@ -649,7 +649,26 @@ certification only, as below. Any other breach goes to the owner.
       WHERE id = 1 AND breach_first = <n> AND breach = '<the recorded text>' RETURNING id;"
    ```
 
-4. Any other breach — another version, an object that is not the segment's bytes, a weak lock, a
+4. The exchange also latched the same breach in `FBX_DATA_DIR/archive-breach` (the stack's
+   `exchange-data` volume, `/var/lib/fbx/archive-breach`) before it tried to record the row. It
+   holds `generation=`, `segment=` and `time_unix_micros=`, and is written once and fsynced
+   (`crates/fbx-server/src/writer.rs`, `latch_archive_breach`). Keep its output with the evidence.
+   Every start reads the file (`with_archive_breach_marker`): present, it logs that rail resumes
+   stay refused and latches the startup audit, and a clean walk never clears that latch. A rail
+   resume re-reads it, and a file that cannot be read counts as present. Remove it, for the same
+   proven case and only with the exchange stopped, using the stack's Compose settings:
+
+   ```bash
+   sudo -E docker compose $FBX_COMPOSE run --rm --no-deps -T --entrypoint /bin/sh exchange \
+     -ec 'cat /var/lib/fbx/archive-breach; rm -- /var/lib/fbx/archive-breach && sync -f /var/lib/fbx'
+   ```
+
+   Clear both the row and the marker, or neither. With the row cleared and the marker left, the
+   exchange serves, but every rail resume stays refused until the marker is removed. With the
+   marker removed and the row left, every start still refuses with `a walk recorded a breach at
+   segment <key>` and serves nothing. A marker a recovery found is R12's, not this step.
+
+5. Any other breach — another version, an object that is not the segment's bytes, a weak lock, a
    missing object younger than the expiry, or a marker not at a lawful midnight — is not cleared.
    Tell the owner with the evidence. Production clears nothing yet (a go-live condition): the
    owner decides.
