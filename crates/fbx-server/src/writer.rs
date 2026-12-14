@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use fbx_budget::{Op, Threshold};
-use fbx_core::engine::{Answer, Engine, Place};
-use fbx_core::{AccountId, Lots, OrderId, Price};
+use fbx_core::engine::{Answer, Engine, Place, Reply};
+use fbx_core::{AccountId, Lots, OrderId, Price, Seq};
 use fbx_io::{
     Archiver, Breach, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped, WalkMark,
     WalkPage,
@@ -190,6 +190,8 @@ pub struct Writer {
     stamp: Option<Box<Stamp>>,
     book_open_max: usize,
     account_open_max: Option<AccountOpenMax>,
+    account_order_max: Option<usize>,
+    order_window: u64,
     queued_max: usize,
     compressed_snapshots: bool,
 }
@@ -618,6 +620,8 @@ impl Writer {
             stamp,
             book_open_max: fbx_budget::BOOK_OPEN_MAX,
             account_open_max: None,
+            account_order_max: None,
+            order_window: fbx_budget::ORDER_WINDOW,
             queued_max: fbx_budget::QUEUED_MAX,
             compressed_snapshots: false,
         };
@@ -688,6 +692,26 @@ impl Writer {
         self.account_open_max = max;
     }
 
+    /// Caps the accepted places one account may have within [`Writer::set_order_window`] (plan
+    /// 1zz R).
+    ///
+    /// A new order of an account that already has `max` accepted places in the window is
+    /// refused [`crate::Reason::TooManyOrders`], writing nothing. The count is book state, so a
+    /// restart from a snapshot gives the same count. A start sets
+    /// [`fbx_budget::ACCOUNT_ORDER_MAX`]; the exchange calls it with `FBX_ACCOUNT_ORDER_MAX`.
+    pub const fn set_account_order_max(&mut self, max: Option<usize>) {
+        self.account_order_max = max;
+    }
+
+    /// Sets the records within which an accepted place counts against the account's order cap
+    /// (plan 1zz R).
+    ///
+    /// A start sets [`fbx_budget::ORDER_WINDOW`], and the exchange calls it with
+    /// `FBX_ORDER_WINDOW`.
+    pub const fn set_order_window(&mut self, window: u64) {
+        self.order_window = window;
+    }
+
     /// Lowers the most requests that may wait for a sealed batch's outcome before the writer
     /// refuses one that would queue with [`crate::Reason::QueueFull`]; a start sets
     /// [`fbx_budget::QUEUED_MAX`]. Replay and a start's own outcome never check it, so requests
@@ -704,9 +728,12 @@ impl Writer {
     /// above 2^53 - 1, and with [`WriterError::is_refused`], changing nothing, if it opens an
     /// account starting with `ff`, the ledgers' prefix, that no account holds, under record
     /// format 2, or if a mainnet journal refuses it, or if it is a new order the live limits do
-    /// not take ([`crate::Reason::TooManyOpen`], [`crate::Reason::BookFull`], spec 1zu), or if it
-    /// would queue past the waiting requests' limit ([`crate::Reason::QueueFull`], spec 1zu
-    /// section 12), with its [`WriterError::reason`]. Any other failure stops the writer.
+    /// not take ([`crate::Reason::TooManyOpen`], [`crate::Reason::BookFull`],
+    /// [`crate::Reason::TooManyOrders`], spec 1zu and plan 1zz R), or if it would queue past the
+    /// waiting requests' limit ([`crate::Reason::QueueFull`], spec 1zu section 12), with its
+    /// [`WriterError::reason`]. A new order the engine itself would refuse is answered with its
+    /// [`Reply::Rejected`] reason and writes no record and remembers no answer (plan 1zz R).
+    /// Any other failure stops the writer.
     pub async fn handle(
         &mut self,
         request: Request,
@@ -725,13 +752,27 @@ impl Writer {
             ));
         }
         if let Request::Place(place) = request {
-            self.book.admit(
+            let at = Seq::new(self.chain.head().position.seq().saturating_add(1));
+            let refused = self.book.admit(
                 &place,
                 Admission {
                     book_open_max: self.book_open_max,
                     account_open_max: self.account_open_max.map(AccountOpenMax::get),
+                    account_order_max: self.account_order_max,
+                    order_window: self.order_window,
                 },
+                reference,
+                at,
             )?;
+            if let Some(reject) = refused {
+                return Ok(Handled {
+                    position: self.chain.head().position,
+                    answer: Answer {
+                        reply: Reply::Rejected(reject),
+                        batch: None,
+                    },
+                });
+            }
         }
         self.book.admit_queued(&request, self.queued_max)?;
         let latch = self.stop.latch();

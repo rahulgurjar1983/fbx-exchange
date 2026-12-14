@@ -4,8 +4,8 @@ import sys
 from pathlib import Path
 
 REQUIRED = {"from", "expected_changed_tasks", "expected_migrations", "expected_new_settings", "expected_changed_files"}
-ALLOWED = REQUIRED | {"new_routes", "first_backup", "sign_up", "book_open_max", "account_open_max", "compressed_snapshots"}
-LIMITS = {"book_open_max": 10000, "account_open_max": 200}
+ALLOWED = REQUIRED | {"new_routes", "first_backup", "sign_up", "book_open_max", "account_open_max", "account_order_max", "order_window", "compressed_snapshots"}
+LIMITS = {"book_open_max": 10000, "account_open_max": 200, "account_order_max": 2000, "order_window": 345600}
 SIGN_UP = ("invited", "open")
 FILES = {"Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
          "compose.pilot-identity.yaml", "compose.backup.yaml", "compose.pilot-backup.yaml", "fbx-pilot.service", "kratos.yml", "invites"}
@@ -25,7 +25,7 @@ def main():
     if not isinstance(spec, dict):
         fail("is not a JSON object")
     if set(spec) - ALLOWED or REQUIRED - set(spec):
-        fail(f"has keys {sorted(spec)}; it takes exactly {sorted(REQUIRED)} and may add new_routes, first_backup, sign_up, book_open_max, account_open_max and compressed_snapshots")
+        fail(f"has keys {sorted(spec)}; it takes exactly {sorted(REQUIRED)} and may add new_routes, first_backup, sign_up, book_open_max, account_open_max, account_order_max, order_window and compressed_snapshots")
     if not isinstance(spec["from"], str) or not re.fullmatch(r"[0-9a-f]{40}", spec["from"]):
         fail("names a from that is not a full 40-hex commit")
     for key in ("expected_changed_tasks", "expected_new_settings", "expected_changed_files"):

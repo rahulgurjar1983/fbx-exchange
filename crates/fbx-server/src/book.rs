@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fbx_core::engine::{
     Answer, Engine, EngineConfig, Fills, Funds, OpenOrder, Place, QueuedRequest, Reject, Reply,
@@ -34,6 +34,12 @@ pub(crate) struct Admission {
     /// The most open orders one account may hold, `FBX_ACCOUNT_OPEN_MAX`; `None` for no cap
     /// beyond the limit in force.
     pub(crate) account_open_max: Option<usize>,
+    /// The most accepted places one account may have within `order_window`,
+    /// `FBX_ACCOUNT_ORDER_MAX`; `None` for no budget.
+    pub(crate) account_order_max: Option<usize>,
+    /// The records within which an accepted place counts against `account_order_max`,
+    /// `FBX_ORDER_WINDOW`.
+    pub(crate) order_window: u64,
 }
 
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
@@ -210,6 +216,9 @@ pub(crate) struct Book {
     pub(crate) reference: Option<Price>,
     /// Where each client order id was first answered, by account then client id.
     pub(crate) placed: BTreeMap<(AccountId, u64), Position>,
+    /// The record sequence of each accepted place, by account then sequence, so the place
+    /// budget counts only what was placed and never scans a history of refusals (plan 1zz R).
+    pub(crate) accepted: BTreeSet<(AccountId, u64)>,
     pub(crate) last_clear: Option<(Price, UtcMicros)>,
     pub(crate) last_scheduled: Option<UtcMicros>,
     pub(crate) recovered_at: Option<UtcMicros>,
@@ -354,6 +363,7 @@ impl Book {
             sealed: None,
             reference: None,
             placed: BTreeMap::new(),
+            accepted: BTreeSet::new(),
             last_clear: None,
             last_scheduled: None,
             recovered_at: None,
@@ -1930,25 +1940,56 @@ impl Book {
         Ok(position)
     }
 
+    /// Drops the account's accepted places before `low` from the index; they are outside every
+    /// order window the exchange allows, so no count reads them again (plan 1zz R).
+    fn prune_accepted(&mut self, account: AccountId, low: u64) {
+        while let Some(&key) = self.accepted.range((account, 0)..(account, low)).next() {
+            self.accepted.remove(&key);
+        }
+    }
+
     /// Refuses a new order the live writer does not take, writing nothing (spec 1zu sections 4
-    /// and 10): typed [`Reason::TooManyOpen`] when the account holds `account_open_max` orders
-    /// and that is below the limit in force, then [`Reason::BookFull`] when the book holds
-    /// `book_open_max`. A repeated client order id, a mainnet refusal, and an account the engine
-    /// rejects for its state (not open, frozen, an outcome still draining) are answered first,
-    /// as they would be without the limits.
-    pub(crate) fn admit(&self, place: &Place, limits: Admission) -> Result<(), WriterError> {
+    /// and 10; plan 1zz R).
+    ///
+    /// A repeated client order id and a mainnet refusal are answered first, then an account the
+    /// engine rejects for its state (not open, frozen, an outcome still draining), as they would
+    /// be without the limits. Then typed [`Reason::TooManyOpen`] when the account holds
+    /// `account_open_max` orders and that is below the limit in force, [`Reason::BookFull`] when
+    /// the book holds `book_open_max`, and [`Reason::TooManyOrders`] when the account already has
+    /// `account_order_max` accepted places among the last `order_window` records. Finally the
+    /// reason the engine would answer the order itself with (funds and the rest), changed to none
+    /// of `placed`, `answers` or the journal. `at` is the record the place would write. The
+    /// account's accepted places older than the longest order window are dropped from the index
+    /// first, so it never holds more than a window's worth for an account that places.
+    pub(crate) fn admit(
+        &mut self,
+        place: &Place,
+        limits: Admission,
+        reference: Option<Price>,
+        at: Seq,
+    ) -> Result<Option<Reject>, WriterError> {
+        self.prune_accepted(
+            place.account,
+            at.get().saturating_sub(fbx_budget::ORDER_WINDOW),
+        );
         if self
             .engine
             .remembered(place.account, place.client_id)
             .is_some()
         {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(ledgers) = self.ledgers.as_ref().filter(|l| l.is_pilot_rules()) {
             ledgers.order_accepted_check(place.account)?;
         }
+        if !self.engine.has_account(place.account) {
+            return Ok(Some(Reject::UnknownAccount));
+        }
+        if self.engine.queued_len() > 0 && !self.engine.is_sealed() {
+            return Ok(Some(Reject::OutcomePending));
+        }
         if !self.engine.takes_orders_from(place.account) {
-            return Ok(());
+            return Ok(Some(Reject::Frozen));
         }
         if let Some(max) = limits.account_open_max
             && max < self.engine.config().max_open_per_account
@@ -1965,7 +2006,24 @@ impl Book {
                 "the book holds the most open orders it takes",
             ));
         }
-        Ok(())
+        if let Some(max) = limits.account_order_max {
+            let low = at.get().saturating_sub(limits.order_window);
+            let counted = self
+                .accepted
+                .range((place.account, low)..=(place.account, at.get()))
+                .take(max)
+                .count();
+            if counted >= max {
+                return Err(WriterError::refused_as(
+                    Reason::TooManyOrders,
+                    "the account has the most accepted orders the exchange takes in its window",
+                ));
+            }
+        }
+        if let Some(reject) = self.engine.refusal(place, reference, false) {
+            return Ok(Some(reject));
+        }
+        Ok(None)
     }
 
     /// Refuses, typed [`Reason::QueueFull`] and writing nothing, a cancel, modify or cancel-all
@@ -2172,6 +2230,7 @@ impl Book {
         }
         let before = self.funds([place.account]);
         let answer = self.engine.place(place, seq, reference);
+        let accepted = matches!(&answer.reply, Reply::Accepted { .. });
         let body = match answer.reply {
             Reply::Accepted { .. } => Body::OrderAccepted {
                 client_id: place.client_id,
@@ -2207,6 +2266,11 @@ impl Book {
         {
             self.placed
                 .insert((place.account, place.client_id), position);
+            if accepted {
+                let seq = position.seq();
+                self.accepted.insert((place.account, seq));
+                self.prune_accepted(place.account, seq.saturating_sub(fbx_budget::ORDER_WINDOW));
+            }
         }
         self.balances(&before, tx, true)?;
         Ok(answer)

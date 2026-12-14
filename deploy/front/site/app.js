@@ -25,6 +25,7 @@
     funds: "not enough balance",
     self_trade: "it would trade with your own order",
     too_many_open: "you have too many open orders",
+    too_many_orders: "you have placed the most orders the exchange takes in its window",
     unknown_account: "the account is not open",
     account_exists: "the account is already open",
     unknown_order: "no such order",
@@ -181,6 +182,7 @@
     faucet_closed: "The faucet is closed on this exchange; test funds come from the operator.",
     book_full: "The book is full for now; try again later.",
     too_many_open: "You have the most open orders an account may hold; cancel one first.",
+    too_many_orders: "You have the most orders an account may place in the window; try again later.",
     queue_full: "Too many requests are waiting for the batch's outcome; try again in a moment.",
   };
   const FUNDS_REFUSED = "The exchange refused this request.";

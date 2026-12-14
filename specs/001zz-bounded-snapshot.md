@@ -447,12 +447,19 @@ If snapshots stop before release 1 ships:
   readers) cannot turn compression on; rollout 2 can, from rollout 1's release. The settings-only
   path of review 1 is removed and U1's two commit checks are back. Tests:
   `check/pilot_rollout_selftest.py` R.35.
-- **Rollout 2 (S1b, the writer): the next release, from rollout 1's.** Input keys: `from`:
+- **Rollout 2 (S1b, the writer, and R's place budget): the next release, from rollout 1's.** Input
+  keys: `from`:
   rollout 1's commit; the rolled commit is any later one on main whose
   `deploy/aws/pilot-release` names it; `expected_changed_tasks` including "The stack's settings"
   and "Restart the stack" (plus what the diff changes); `expected_migrations` as the diff adds;
-  `expected_new_settings: ["FBX_COMPRESSED_SNAPSHOTS"]`; `expected_changed_files` as the diff
-  changes; `sign_up: "invited"`; `account_open_max: 20`; `compressed_snapshots: true`.
+  `expected_new_settings: ["FBX_COMPRESSED_SNAPSHOTS", "FBX_ACCOUNT_ORDER_MAX",
+  "FBX_ORDER_WINDOW"]`; `expected_changed_files` as the diff changes; `sign_up: "invited"`;
+  `account_open_max: 20`; `account_order_max: 2000`; `order_window: 345600`;
+  `compressed_snapshots: true`.
+  `account_order_max` and `order_window` are input keys like `account_open_max` (1 to 2,000 and 1
+  to 345,600): W8 passes them to the play, `pilot-phase.yml` writes them to host.env,
+  `compose.pilot.yaml` gives them to the exchange, and U7 stops with 34 unless host.env and the
+  exchange both hold them.
 - **Rollback of rollout 2 is not built in `pilot-rollout.sh`.** Its input would drop
   `compressed_snapshots`, W8 would apply it, and U7 would stop with 31, since the input has no key
   for a removed setting (`compare.py` refuses any name host.env loses). The manual path: from a
@@ -635,6 +642,10 @@ The slice, in two parts, neither changing the journal's grammar:
    W = 345,600 rows is about a day at pilot shape). The count is read from `placed`, which is book
    state, keyed by account (`book.rs:213`), so a restart gives the same count. The operator's bot
    gets its own Q from its measured daily order count, which the plan does not have.
+   The pilot's rollout records Q and W: rollout 2's input names `account_order_max` and
+   `order_window` (2,000 and 345,600 unless the bot's measured daily count says otherwise), the
+   play writes `FBX_ACCOUNT_ORDER_MAX` and `FBX_ORDER_WINDOW`, and U7 checks the host and the
+   exchange both hold them (5.1).
 
 Journal compatibility: old journals replay unchanged (the engine still remembers the refusals they
 hold, and admission never runs in replay). New journals hold fewer `order_refused` records and no

@@ -343,6 +343,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>timestamp</code></td><td>401</td><td>The timestamp is more than 5 seconds from the exchange&#x27;s clock. Sign again with the current time in milliseconds.</td></tr>
 <tr><td><code>too_large</code></td><td>409</td><td>The order is larger than the largest order the market allows.</td></tr>
 <tr><td><code>too_many_open</code></td><td>409</td><td>The account already has the most open orders it may have.</td></tr>
+<tr><td><code>too_many_orders</code></td><td>409</td><td>The account already has the most accepted orders the exchange takes in its window. Nothing was written; this new client id may be sent again later.</td></tr>
 <tr><td><code>unavailable</code></td><td>503</td><td>A part the request needs did not answer in time. The request may have been applied; ask again after Retry-After and read before you resend.</td></tr>
 <tr><td><code>unknown_account</code></td><td>409</td><td>There is no account with that id.</td></tr>
 <tr><td><code>unknown_order</code></td><td>409</td><td>No such open order for this account.</td></tr>

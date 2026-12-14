@@ -4729,6 +4729,8 @@ async fn the_start_cannot_serve_until_its_sweep_has_run() {
 async fn once_the_writer_stops_no_key_is_made_revoked_cleared_or_confirmed() {
     let p = page_server(true).await;
     let (key, id) = p.key("trade").await;
+    let (status, v) = p.s.call(&key, "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!(status, 200, "the account is funded: {v}");
     let (status, v) = p.s.call(&key, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 200, "{v}");
     connect(&env("FBX_TEST_DATABASE_URL"))
