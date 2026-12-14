@@ -3889,8 +3889,11 @@ def commit_holds(pointer, path):
     if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{pointer}^{{commit}}"],
                       capture_output=True, text=True).returncode != 0:
         return 2
-    return 0 if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{pointer}:{rel}"],
-                               capture_output=True, text=True).returncode == 0 else 1
+    shown = subprocess.run(["git", "-C", str(ROOT), "show", f"{pointer}:{rel}"],
+                           capture_output=True, text=True)
+    if shown.returncode != 0:
+        return 1
+    return 0 if shown.stdout == path.read_text() else 1
 
 
 def pointer_record():
@@ -3912,6 +3915,8 @@ def pointer_problems(pointer, chain, record, holds):
     newest = max(chain)
     path, frm = chain[newest]
     if pointer == frm:
+        if holds(pointer, path) == 2:
+            return [f"deploy/aws/pilot-release names {pointer}, the newest input {path.name}'s from, but this checkout does not hold that commit"]
         return []
     if pointer in {f for _, f in chain.values()}:
         return [f"deploy/aws/pilot-release names {pointer}, the from of an input older than {path.name}; that rollout has run, but the pointer still names the release before it, so it is stale"]
