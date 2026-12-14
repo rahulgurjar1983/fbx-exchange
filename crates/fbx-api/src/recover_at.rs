@@ -255,7 +255,7 @@ mod tests {
         };
         assert_eq!(*format, 5, "the fixture's switch is encoding 5");
         assert_eq!(
-            digest.to_string(),
+            hex::encode(digest),
             doc["sha256"].as_str().expect("the object's digest"),
             "the switch names the fixture object's digest"
         );
