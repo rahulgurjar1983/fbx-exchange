@@ -11429,36 +11429,52 @@ async fn try_mainnet_writer_with(
 }
 
 #[tokio::test]
-async fn a_restore_from_a_snapshot_computes_the_same_age() {
+async fn a_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared() {
     let w = world().await;
     let records = mainnet_journal();
     let authorized = records[28].time;
+    let at = |minutes: u64| UtcMicros::new(authorized.get() + minutes * 60 * 1_000_000);
     let mut replayed = mainnet_writer(&w, 29).await;
-    let covers = replayed
-        .snapshot(UtcMicros::new(authorized.get() + 1))
+    replayed
+        .clock_sample(at(61), 0, TEST_CLOCK_ERROR_NS)
         .await
-        .expect("a snapshot at the authorization");
+        .expect("a record 61 minutes after the authorization");
+    replayed
+        .clock_sample(at(30), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a record after a clock step back to 30 minutes");
+    let head = replayed.head();
+    let refused = replayed
+        .snapshot(at(30))
+        .await
+        .expect_err("a snapshot of an unprepared authorization waits for slice 15");
+    assert!(
+        refused
+            .to_string()
+            .contains("waits for plan 1zs's slice 15"),
+        "{refused}"
+    );
+    assert!(
+        !replayed.is_stopped(),
+        "a refused snapshot leaves the writer running"
+    );
+    assert_eq!(replayed.head(), head, "a refused snapshot writes nothing");
     replayed
         .release()
         .await
         .expect("a clean stop gives the lease back");
-    let mut restored = w
+    let mut restarted = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
-        .expect("a restore from the mainnet snapshot");
-    assert_eq!(
-        restored.restored_from(),
-        Some(covers),
-        "it used the snapshot at the authorization"
-    );
+        .expect("a restart replays from the launch");
+    assert_eq!(restarted.restored_from(), None, "no snapshot was written");
     let Body::Custody(preparation) = records[29].body.clone() else {
         panic!("the fixture's preparation");
     };
-    let later = UtcMicros::new(authorized.get() + 61 * 60 * 1_000_000);
-    let refused = restored
-        .prepared(preparation, later)
+    let refused = restarted
+        .prepared(preparation, at(30))
         .await
-        .expect_err("a preparation 61 minutes after the authorization");
+        .expect_err("the high-water time stays at 61 minutes after the step back and the restart");
     assert!(
         refused.to_string().contains("more than 60 minutes"),
         "{refused}"

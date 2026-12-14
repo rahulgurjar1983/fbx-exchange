@@ -169,10 +169,7 @@ fn a_mined_expired_send_is_refused_while_the_rail_is_open() {
 #[test]
 fn an_expired_house_send_is_still_prepared() {
     let (mut l, prep, time) = btc_send();
-    l.withdrawals
-        .get_mut(&27)
-        .expect("withdrawal")
-        .operation = Operation::Sweep {
+    l.withdrawals.get_mut(&27).expect("withdrawal").operation = Operation::Sweep {
         source: BTC_WALLET.to_owned(),
     };
     l.prepare_event_check(&prep, after(time, 61))
@@ -182,10 +179,7 @@ fn an_expired_house_send_is_still_prepared() {
 #[test]
 fn a_house_send_past_the_age_is_not_a_recovery_preparation() {
     let (mut l, prep, time) = btc_send();
-    l.withdrawals
-        .get_mut(&27)
-        .expect("withdrawal")
-        .operation = Operation::Sweep {
+    l.withdrawals.get_mut(&27).expect("withdrawal").operation = Operation::Sweep {
         source: BTC_WALLET.to_owned(),
     };
     l.inventory_tick(after(time, 90));
@@ -454,6 +448,34 @@ async fn a_mined_expired_send_is_prepared_from_chain_bytes_while_paused_and_comp
     crate::replay::replay(&records, &mut Free)
         .await
         .expect("R1x takes the mined send and its completion together");
+}
+
+#[tokio::test]
+async fn a_snapshot_waits_for_slice_15_after_a_recovery_preparation() {
+    let time = record_at(29).time;
+    let at = after(time, 61);
+    let account = record_at(29).account;
+    let records = journal(
+        29,
+        &[
+            (time, None, pause()),
+            (at, account, record_at(29).body.clone()),
+            (at, account, record_at(32).body.clone()),
+            (at, record_at(33).account, record_at(33).body.clone()),
+            (at, record_at(34).account, record_at(34).body.clone()),
+        ],
+    );
+    let (chain, book) = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("R1x takes the mined send and its completion together");
+    let refused = crate::snapshot::encode_4(chain.head(), &book)
+        .expect_err("a recovery preparation's high-water time waits for slice 15's encoding");
+    assert!(
+        refused
+            .to_string()
+            .contains("waits for plan 1zs's slice 15"),
+        "{refused}"
+    );
 }
 
 #[tokio::test]
