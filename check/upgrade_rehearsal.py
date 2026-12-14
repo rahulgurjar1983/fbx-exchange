@@ -261,6 +261,39 @@ def fallback_fixture():
     return doc["journal"], obj, generation, older["covers_seq"], doc["switch"]["covers_seq"]
 
 
+def record_time(record):
+    return datetime.strptime(record["time"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+
+
+def retimed(records, objects, now):
+    first = json.loads(records[0]["line"])
+    last = json.loads(records[-1]["line"])
+    shift = timedelta(seconds=int(now) - 2 - int(record_time(last).timestamp()))
+    old_launch = int(record_time(first).timestamp() * 1_000_000).to_bytes(8, "big")
+    new_launch = int((record_time(first) + shift).timestamp() * 1_000_000).to_bytes(8, "big")
+    out, moved, hashes = [], {}, {}
+    for item in records:
+        record = json.loads(item["line"])
+        if json.dumps(record, sort_keys=True, separators=(",", ":")) != item["line"]:
+            die(f"a fixture line is not canonical JSON: {item['line'][:120]}")
+        record["time"] = (record_time(record) + shift).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        if out:
+            record["prev"] = out[-1]["hash"]
+        if record["kind"] == "snapshot":
+            k = record["body"]["covers_seq"]
+            obj = objects[k]
+            for old, new in ((bytes.fromhex(hashes[k][0]), bytes.fromhex(hashes[k][1])), (b"launched_at\x1b" + old_launch, b"launched_at\x1b" + new_launch)):
+                if obj.count(old) != 1:
+                    die(f"the object of {k} holds {obj.count(old)} copies of a value the retiming replaces, not one")
+                obj = obj.replace(old, new)
+            moved[k] = obj
+            record["body"]["digest"] = hashlib.sha256(obj).hexdigest()
+        line = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        out.append({"line": line, "hash": hashlib.sha256(line.encode()).hexdigest()})
+        hashes[record["seq"]] = (item["hash"], out[-1]["hash"])
+    return out, moved
+
+
 def recovery_line(parent, generation):
     record = json.loads(parent["line"])
     at = datetime.strptime(record["time"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc) + timedelta(seconds=1)
@@ -974,6 +1007,8 @@ class Rehearsal:
 
     def switch_stages(self, from_images, to_images, bound):
         records, obj, at, generation, seq = switch_fixture()
+        records, moved = retimed(records, {seq: obj}, self.clock())
+        obj = moved[seq]
         f = {"bound_s": bound, "switch_at": at, "stages": {}}
         self.switch_load(records)
         self.switch_object(obj, generation, seq)
@@ -987,6 +1022,9 @@ class Rehearsal:
         self.switch_load(records[:3] + [recovery_line(records[2], SWITCH_GENERATION)])
         f["stages"]["after_cut"] = self.switch_reader(to_images, "a recovery cut after the switch")
         fallback, older, fallback_gen, older_seq, switch_seq = fallback_fixture()
+        switch_object = bytes.fromhex(json.loads(FALLBACK_FIXTURE.read_text())["switch"]["object"])
+        fallback, moved = retimed(fallback, {older_seq: older, switch_seq: switch_object}, self.clock())
+        older = moved[older_seq]
         f["fallback_older"], f["fallback_switch"] = f"{fallback_gen}:{older_seq}", f"{fallback_gen}:{switch_seq}"
         self.switch_load(fallback)
         self.switch_object(older, fallback_gen, older_seq)
