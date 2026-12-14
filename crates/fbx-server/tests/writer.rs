@@ -3879,13 +3879,13 @@ async fn recovered_after_a_session(w: &World) -> Writer {
     second
 }
 
-async fn seal_commitment(writer: &mut Writer) -> fbx_journal::Commitment {
+async fn seal_commitment_at(
+    writer: &mut Writer,
+    scheduled: u64,
+    now: u64,
+) -> fbx_journal::Commitment {
     let sealed = writer
-        .seal(
-            UtcMicros::new(T0 + 120_000_000),
-            UtcMicros::new(T0 + 120_000_100),
-            REF,
-        )
+        .seal(UtcMicros::new(scheduled), UtcMicros::new(now), REF)
         .await
         .expect("a seal needs every open order's batch position");
     let records = writer.records().await.expect("records");
@@ -3897,6 +3897,10 @@ async fn seal_commitment(writer: &mut Writer) -> fbx_journal::Commitment {
         panic!("a seal")
     };
     commitment
+}
+
+async fn seal_commitment(writer: &mut Writer) -> fbx_journal::Commitment {
+    seal_commitment_at(writer, T0 + 120_000_000, T0 + 120_000_100).await
 }
 
 #[tokio::test]
@@ -19455,6 +19459,29 @@ async fn recover_after_the_switch(w: &World) -> Position {
     after
 }
 
+/// Recovers the journal into `generation` at its tail, before any writer restarts into it.
+async fn recover_into(w: &World, generation: Generation, at: u64) -> Position {
+    let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    let tail = db.tail().await.expect("tail").expect("a journal");
+    let (_, recovery) = Chain::recover(
+        generation,
+        Checkpoint::new(tail.position, tail.hash),
+        RecordFormat::Two,
+        Vec::new(),
+        UtcMicros::new(at),
+        None,
+    )
+    .expect("a recovery record");
+    let position = recovery.position;
+    db.append(&[recovery]).await.expect("append");
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    position
+}
+
 #[tokio::test]
 async fn the_drill_decodes_encoding_5() {
     let w = world().await;
@@ -19678,71 +19705,80 @@ async fn a_restore_whose_newest_object_is_missing_or_refused_replays_across_the_
 async fn a_commitment_after_the_switch_names_the_same_seal_positions_as_before() {
     let w = world().await;
     let twin = world().await;
-    let (at, four) = Box::pin(switch_bytes(&w, &twin)).await;
-    let switch = w.forge_switch(&four, at).await;
-    let mut writer = w
-        .start_format_2_with("b", signed_custody(regtest()))
-        .await
-        .expect("a restart across the switch");
-    assert_eq!(writer.restored_from(), Some(switch));
-    writer
-        .seal(
-            UtcMicros::new(T0 + 300_000_000),
-            UtcMicros::new(T0 + 300_000_100),
-            REF,
-        )
-        .await
-        .expect("every kept order's seal position is there to commit to");
-    writer
-        .outcome(UtcMicros::new(T0 + 300_000_200), TEST_CLOCK_ERROR_NS)
-        .await
-        .expect("a no-trade outcome");
-    let post = writer
-        .snapshot(UtcMicros::new(T0 + 310_000_000))
-        .await
-        .expect("an encoding-5 snapshot");
-    writer
+    let first = switch_scene(&w).await;
+    let same = switch_scene(&twin).await;
+    assert_eq!(first.head(), same.head(), "the twins reached the same head");
+    first
         .release()
         .await
         .expect("a clean stop gives the lease back");
+    same.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let older = Generation::new(0x51a2_b3c4_d5e6_f708_192a_3b4c_5d6e_7f80);
+    let recovered = recover_into(&w, older, T0 + 380_000_000).await;
+    assert_eq!(
+        recover_into(&twin, older, T0 + 380_000_000).await,
+        recovered,
+        "the twins recover at the same record"
+    );
+    let mut same = twin
+        .start_format_2_with("b", signed_custody(regtest()))
+        .await
+        .expect("a restart into the recovery's generation");
+    let covers = same
+        .snapshot(UtcMicros::new(T0 + 390_000_000))
+        .await
+        .expect("an encoding-4 snapshot after the recovery");
+    let four = twin
+        .store
+        .snapshot(covers)
+        .await
+        .expect("get")
+        .expect("there");
+    same.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let switch = w.forge_switch(&four, covers).await;
+    assert_ne!(
+        covers.generation(),
+        G2,
+        "the switch is in the recovery's generation"
+    );
     let before_state = cbor(&four);
     let before_book = read_field(&before_state, "book").expect("a book");
-    let before = batches_of(before_book);
-    let object = cbor(&w.store.snapshot(post).await.expect("get").expect("there"));
-    assert_eq!(
-        read_field(&object, "format").and_then(batch_of),
-        Some(5),
-        "the snapshot after the switch is encoding 5"
-    );
-    let after = batches_of(read_field(&object, "book").expect("a book"));
     let keep = kept_batches(before_book);
-    let dropped: Vec<u64> = before
-        .keys()
-        .copied()
-        .filter(|id| !keep.contains(id))
-        .collect();
+    let positions = batches_of(before_book);
     assert!(
-        !dropped.is_empty(),
-        "the unpruned object holds batches K does not name"
+        keep.iter().any(|id| positions
+            .get(id)
+            .is_some_and(|(generation, _)| *generation == G2.get())),
+        "an order rests since before the recovery, in a batch of the older generation: {positions:?}"
     );
-    for id in dropped {
-        assert!(
-            !after.contains_key(&id),
-            "batch {id}, outside K, is not in the encoding-5 object"
-        );
-    }
-    let resting: Vec<u64> = keep
-        .into_iter()
-        .filter(|id| before.contains_key(id))
-        .collect();
-    assert!(!resting.is_empty(), "orders rest since before the switch");
-    for id in resting {
-        assert_eq!(
-            after.get(&id),
-            before.get(&id),
-            "batch {id} keeps the position its commitment named before the switch"
-        );
-    }
+    let mut before = twin
+        .start_format_2_with("b", signed_custody(regtest()))
+        .await
+        .expect("the encoding-4 restart");
+    assert_eq!(before.restored_from(), Some(covers));
+    let mut after = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("the encoding-5 restart");
+    assert_eq!(after.restored_from(), Some(switch));
+    let unswitched = seal_commitment_at(&mut before, T0 + 400_000_000, T0 + 400_000_100).await;
+    let switched = seal_commitment_at(&mut after, T0 + 400_000_000, T0 + 400_000_100).await;
+    assert_eq!(
+        switched, unswitched,
+        "the switch names the same seal positions the unpruned book committed to"
+    );
+    before
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    after
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
 }
 
 #[tokio::test]
