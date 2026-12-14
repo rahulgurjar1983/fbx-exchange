@@ -221,8 +221,10 @@ deletes rows, so it keeps the row that depends on them in the same transaction.
   `a_missing_segment_expires_from_its_last_record_not_the_next_definition`,
   `a_segment_whose_last_record_is_past_the_expiry_missing_now_is_expired` and
   `a_start_missing_a_segment_whose_last_record_is_past_the_expiry_starts` (fbx-io
-  `bounded_start`), and `the_archive_walk_judges_expiry_by_the_service_clock` (fbx-api `http`),
-  go red without it. Spec 1 Records 3 calls any delete marker a breach (`specs/001-crypto-batch-demo.md:571-577`);
+  `bounded_start`) go red without it, each on a time the latest bound and its strict-midnight
+  round-up put past `now`; `the_archive_walk_judges_expiry_by_the_service_clock` (fbx-api `http`)
+  passes under both rules, its service clock three days ahead of the record. Spec 1 Records 3
+  calls any delete marker a breach (`specs/001-crypto-batch-demo.md:571-577`);
   this exception for certification needs a recorded spec amendment, owner decision 9.
 - Missing before its deadline, other bytes, or a version not locked to its deadline: an
   integrity breach. The task stops the writer through the stop latch it already has for a
