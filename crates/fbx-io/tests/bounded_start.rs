@@ -752,22 +752,26 @@ async fn a_young_missing_one_before_the_last_is_a_breach_under_the_expiry() {
 }
 
 #[test]
-fn an_object_expires_at_the_first_midnight_after_its_expiry() {
-    let day = 86_400_000_000;
-    let last = UtcMicros::new(T0 + 3_600_000_000);
-    let due = T0 + 3 * day;
+fn an_expiry_counts_from_the_earliest_second_the_object_can_have_been_created() {
     let store = SegmentStore::new(s3_offline(), "fbx-test-offline").with_expiry(EXPIRY);
-    assert!(!store.expired_at(last, UtcMicros::new(due - 1)));
-    assert!(store.expired_at(last, UtcMicros::new(due)));
-    let exact = UtcMicros::new(T0);
+    let at_midnight = UtcMicros::new(1_796_947_200_400_000);
     assert!(
-        !store.expired_at(exact, UtcMicros::new(T0 + 2 * day)),
-        "strictly after"
+        !store.expired_at(at_midnight, UtcMicros::new(1_797_119_999_999_999)),
+        "a microsecond before the first midnight at or after creation + 2 days"
     );
-    assert!(store.expired_at(exact, UtcMicros::new(T0 + 3 * day)));
+    assert!(store.expired_at(at_midnight, UtcMicros::new(1_797_120_000_000_000)));
+    let just_before_midnight = UtcMicros::new(1_796_947_199_900_000);
+    assert!(
+        !store.expired_at(just_before_midnight, UtcMicros::new(1_797_119_999_999_999)),
+        "a deletion inside the window is still a breach"
+    );
+    assert!(store.expired_at(just_before_midnight, UtcMicros::new(1_797_120_000_000_000)));
+    let after_midnight = UtcMicros::new(1_796_947_201_000_000);
+    assert!(!store.expired_at(after_midnight, UtcMicros::new(1_797_206_399_000_000)));
+    assert!(store.expired_at(after_midnight, UtcMicros::new(1_797_206_400_000_000)));
     let production = SegmentStore::new(s3_offline(), "fbx-test-offline");
     assert!(
-        !production.expired_at(last, UtcMicros::new(u64::MAX)),
+        !production.expired_at(at_midnight, UtcMicros::new(u64::MAX)),
         "nothing expires in production"
     );
 }
@@ -985,23 +989,8 @@ async fn the_background_walk_counts_expired_segments_and_breaks_on_early_missing
     assert_eq!(expired(&walked), 0);
 }
 
-/// When segment `segment`'s row was defined, by the database's clock, in microseconds.
-async fn defined_at(w: &World, segment: u64) -> u64 {
-    let first = i64::try_from(key(segment).first()).expect("a sequence");
-    let micros: i64 = connect(&w.admin_url)
-        .await
-        .query_one(
-            "SELECT (extract(epoch FROM defined_at) * 1000000)::bigint FROM segment WHERE first = $1",
-            &[&first],
-        )
-        .await
-        .expect("a definition time")
-        .get(0);
-    u64::try_from(micros).expect("after 1970")
-}
-
 #[tokio::test]
-async fn a_segment_put_late_and_removed_before_its_put_expiry_is_a_breach() {
+async fn a_segment_whose_last_record_is_past_the_expiry_missing_now_is_expired() {
     let w = world().await;
     let store = w.store().with_expiry(EXPIRY);
     let mut db = w.writer().await;
@@ -1010,47 +999,53 @@ async fn a_segment_put_late_and_removed_before_its_put_expiry_is_a_breach() {
     w.delete_marker(key(2)).await;
     let to = acknowledged(&mut db, &store).await;
     let walked = walk_all(&mut db, reader(&w).await, &store, to, trusted_now()).await;
-    let found = breach(&walked)
-        .expect("records older than the expiry, put now and removed now, are no expiry");
-    assert_eq!(found.key, key(2), "{found:?}");
-    assert_eq!(expired(&walked), 0);
+    assert_eq!(
+        breach(&walked),
+        None,
+        "records older than the expiry read as expired, not a breach"
+    );
+    assert_eq!(expired(&walked), 1);
 }
 
 #[tokio::test]
-async fn a_start_missing_a_late_put_one_before_the_last_is_a_breach() {
+async fn a_start_missing_a_segment_whose_last_record_is_past_the_expiry_starts() {
     let w = world().await;
     let store = w.store().with_expiry(EXPIRY);
     let mut db = w.writer().await;
     let mut journal = Journal::new();
     journal.segments(&mut db, &store, 10, true).await;
     w.delete_marker(key(9)).await;
-    let error = Archiver::reconcile(&mut db, &store, trusted_now())
+    let archiver = Archiver::reconcile(&mut db, &store, trusted_now())
         .await
-        .expect_err("old records put now and removed now are no expiry");
-    assert!(error.is_integrity_breach(), "{error}");
+        .expect("a segment whose records are past the expiry is not a breach");
+    assert_eq!(acknowledged_seq(&archiver), Some(end_of(10)));
 }
 
 #[tokio::test]
-async fn a_late_put_expires_at_the_first_midnight_after_the_next_definition_plus_the_expiry() {
+async fn a_missing_segment_expires_from_its_last_record_not_the_next_definition() {
     let w = world().await;
     let store = w.store().with_expiry(EXPIRY);
     let mut db = w.writer().await;
-    let mut journal = Journal::new();
+    let mut journal = Journal::at(1_796_947_199_899_000);
     journal.segments(&mut db, &store, 10, true).await;
-    w.delete_marker(key(2)).await;
+    w.delete_marker(key(1)).await;
     let to = acknowledged(&mut db, &store).await;
-    let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).expect("a day");
-    let expiry = u64::try_from(EXPIRY.as_micros()).expect("the expiry");
-    let due = (defined_at(&w, 3).await + expiry) / day * day + day;
-    let early = Archiver::walk_page(&reader(&w).await, &store, None, to, UtcMicros::new(due - 1))
-        .await
-        .expect("a page");
+    let midnight = UtcMicros::new(1_797_120_000_000_000);
+    let early = Archiver::walk_page(
+        &reader(&w).await,
+        &store,
+        None,
+        to,
+        UtcMicros::new(1_797_119_999_999_999),
+    )
+    .await
+    .expect("a page");
     assert_eq!(
         early.breach.map(|b| b.key),
-        Some(key(2)),
-        "a microsecond before that midnight it is a breach"
+        Some(key(1)),
+        "a deletion a microsecond before that midnight is a breach"
     );
-    let at = Archiver::walk_page(&reader(&w).await, &store, None, to, UtcMicros::new(due))
+    let at = Archiver::walk_page(&reader(&w).await, &store, None, to, midnight)
         .await
         .expect("a page");
     assert_eq!(at.breach, None, "at that midnight it is expired");
