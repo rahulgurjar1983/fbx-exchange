@@ -956,7 +956,7 @@ class Rehearsal:
             stage["restarts"] = int(state[2])
             stage["served"] = stage["served"] or self.serving() == 200
             refused = any(OLD_REFUSAL.fullmatch(line) for line in stage["log"].splitlines())
-            if (refused and (stage["exit_code"] or stage["restarts"])) or self.monotonic() >= deadline:
+            if self.monotonic() >= deadline:
                 break
             self.sleep(1)
         self.compose("stop", "exchange", "front", timeout=900)
