@@ -56,9 +56,11 @@ SWITCH_NAMES = {
     "U24": "the older reader refused the journal holding the switch, so the readers go first",
     "U25": "with the switch's object missing the new reader passed it over and replayed across it",
     "U26": "a recovery cut before the switch and one after it each started within the bound",
+    "U27": "with the switch's object missing and an encoding-4 snapshot before it, the new reader fell back to that snapshot and replayed across the switch",
 }
 SWITCH_CHECK_IDS = list(SWITCH_NAMES)
 SWITCH_FIXTURE = HERE / "switch_fixture.json"
+FALLBACK_FIXTURE = HERE / "switch_fallback_fixture.json"
 SWITCH_GENERATION = "51" * 16
 OLD_REFUSAL = re.compile(r"fbx-exchange: .*\ba snapshot encoding that never was: 5")
 REFUSAL_WAIT_S = 300
@@ -249,6 +251,16 @@ def switch_fixture():
     return records, bytes.fromhex(doc["object"]), at, switch["covers_gen"], switch["covers_seq"]
 
 
+def fallback_fixture():
+    doc = json.loads(FALLBACK_FIXTURE.read_text())
+    older = doc["older"]
+    obj = bytes.fromhex(older["object"])
+    if hashlib.sha256(obj).hexdigest() != older["sha256"]:
+        die(f"{FALLBACK_FIXTURE.name}: the older object does not hash to its sha256")
+    generation = json.loads(doc["journal"][0]["line"])["gen"]
+    return doc["journal"], obj, generation, older["covers_seq"], doc["switch"]["covers_seq"]
+
+
 def recovery_line(parent, generation):
     record = json.loads(parent["line"])
     at = datetime.strptime(record["time"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc) + timedelta(seconds=1)
@@ -313,6 +325,15 @@ def judge_switch(f):
         out["U26"].append(f"the cut after the switch served {after['served_s']:.1f} s, bound {bound:g} s")
     if not after["serving"]:
         out["U26"].append("the cut after the switch never served /v1/status")
+    fallback = f["stages"]["fallback"]
+    expected = (f"start: from the snapshot at {f['fallback_older']}, 1 passed over: {f['fallback_switch']} (the object is missing); "
+                "compressed snapshots off")
+    if fallback["line"] != expected:
+        out["U27"].append(f"the start said {fallback['line']!r}, not {expected!r}")
+    if not fallback["served_s"] < bound:
+        out["U27"].append(f"served {fallback['served_s']:.1f} s after its process started, bound {bound:g} s")
+    if not fallback["serving"]:
+        out["U27"].append("it never served /v1/status")
     return out
 
 
@@ -956,6 +977,11 @@ class Rehearsal:
         f["stages"]["before_cut"] = self.switch_reader(to_images, "a recovery cut before the switch")
         self.switch_load(records[:3] + [recovery_line(records[2], SWITCH_GENERATION)])
         f["stages"]["after_cut"] = self.switch_reader(to_images, "a recovery cut after the switch")
+        fallback, older, fallback_gen, older_seq, switch_seq = fallback_fixture()
+        f["fallback_older"], f["fallback_switch"] = f"{fallback_gen}:{older_seq}", f"{fallback_gen}:{switch_seq}"
+        self.switch_load(fallback)
+        self.switch_object(older, fallback_gen, older_seq)
+        f["stages"]["fallback"] = self.switch_reader(to_images, "the switch object missing, an encoding-4 snapshot before it")
         return report_switch(judge_switch(f))
 
     def tag(self, name, ref):
