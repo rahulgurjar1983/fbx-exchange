@@ -186,6 +186,10 @@ pub enum DefinitionFault {
     /// `transaction_timeout`, so the server ends the session, as a range-dependent query too slow
     /// for the host would; a range this size or smaller is defined as usual. It stays set.
     ServerEndsAbove(u64),
+    /// Stop before the definition is sent, after the archiver noted the attempt, as a crash, a
+    /// lost reply to the note or a takeover right after it would: no row is written and the
+    /// failure is not uncertain, so the archiver does not retry.
+    StopAfterNote,
     /// Define the segment, then fail as a reply lost after the commit: the row is written.
     AfterCommit,
     /// Define the segment, then fail as a reply lost after the commit and hide the row from the
@@ -798,6 +802,11 @@ impl JournalDb {
                     .await?;
                     return Err(IoError::unanswered(self.bounds.statement));
                 }
+            }
+            Some(DefinitionFault::StopAfterNote) => {
+                return Err(IoError::invalid(
+                    "the process stopped after noting the attempt",
+                ));
             }
             Some(DefinitionFault::AfterCommit | DefinitionFault::AfterCommitUnseen) | None => {}
         }

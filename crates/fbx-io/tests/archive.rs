@@ -1373,3 +1373,110 @@ async fn a_range_the_server_always_ends_shrinks_across_restarts_until_a_prefix_c
         "the backup verifier reads the committed prefix"
     );
 }
+
+#[tokio::test]
+async fn interrupted_notes_shrink_one_range_to_one_record_and_full_ranges_resume_after_it_commits()
+{
+    let w = world().await;
+    let store = w.store();
+    let r = records(20);
+    let mut db = w.writer("a", Duration::from_secs(30)).await;
+    db.append(&r).await.expect("append");
+    db.release().await.expect("a clean stop");
+    for session in 0..7 {
+        let mut db = w
+            .writer(&format!("i{session}"), Duration::from_secs(30))
+            .await;
+        let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+            .await
+            .expect("reconcile");
+        db.fail_next_definition_for_test(DefinitionFault::StopAfterNote);
+        archiver
+            .step(&mut db, &store)
+            .await
+            .expect_err("the session stops between its note and its definition");
+        assert_eq!(
+            db.segments().await.expect("segments"),
+            Vec::<SegmentKey>::new()
+        );
+        db.release().await.expect("a takeover follows");
+    }
+    let mut db = w.writer("z", Duration::from_secs(30)).await;
+    assert_eq!(
+        db.definition_attempt().await.expect("the noted attempt"),
+        Some((1, 1)),
+        "each interrupted session halved the range it inherited, down to one record"
+    );
+    let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect("reconcile");
+    assert_eq!(
+        archiver.step(&mut db, &store).await.expect("step"),
+        Some(head(&r))
+    );
+    assert_eq!(
+        db.segments().await.expect("segments"),
+        vec![SegmentKey::new(G1, 1), SegmentKey::new(G1, 2)],
+        "one one-record segment commits, then the row no longer applies and the full range resumes"
+    );
+    assert_eq!(
+        walk(
+            &store.list().await.expect("list"),
+            Checkpoint::before_launch(G1),
+            None
+        )
+        .records,
+        r,
+        "the backup verifier reads every record across the short segment"
+    );
+}
+
+async fn boundaries(restarting: bool) -> (Vec<SegmentKey>, Vec<Record>) {
+    let w = world().await;
+    let store = w.store();
+    let r = records(20);
+    let mut db = w.writer("s0", Duration::from_secs(30)).await;
+    let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect("reconcile");
+    for batch in 0..4 {
+        if restarting && batch > 0 {
+            db.release().await.expect("a clean stop");
+            db = w
+                .writer(&format!("s{batch}"), Duration::from_secs(30))
+                .await;
+            archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+                .await
+                .expect("reconcile");
+        }
+        db.append(&r[batch * 5..batch * 5 + 5])
+            .await
+            .expect("append");
+        archiver.step(&mut db, &store).await.expect("step");
+    }
+    let records = walk(
+        &store.list().await.expect("list"),
+        Checkpoint::before_launch(G1),
+        None,
+    )
+    .records;
+    (db.segments().await.expect("segments"), records)
+}
+
+#[tokio::test]
+async fn clean_restarts_leave_the_same_segment_boundaries_as_one_session() {
+    let (once, once_records) = boundaries(false).await;
+    let (restarted, restarted_records) = boundaries(true).await;
+    assert_eq!(
+        once,
+        [1, 6, 11, 16]
+            .map(|first| SegmentKey::new(G1, first))
+            .to_vec()
+    );
+    assert_eq!(
+        restarted, once,
+        "a clean restart's noted range commits, so it never shortens the next session's range"
+    );
+    assert_eq!(restarted_records, once_records);
+    assert_eq!(once_records, records(20));
+}
