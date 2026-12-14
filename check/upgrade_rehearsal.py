@@ -61,6 +61,8 @@ SWITCH_NAMES = {
 SWITCH_CHECK_IDS = list(SWITCH_NAMES)
 SWITCH_FIXTURE = HERE / "switch_fixture.json"
 FALLBACK_FIXTURE = HERE / "switch_fallback_fixture.json"
+RETIMED_SAMPLE = HERE / "switch_retimed_sample.json"
+TIME_KEY = re.compile(r"_at$|time|scheduled|until|expir")
 SWITCH_GENERATION = "51" * 16
 OLD_REFUSAL = re.compile(r"fbx-exchange: .*\ba snapshot encoding that never was: 5")
 REFUSAL_WAIT_S = 300
@@ -265,7 +267,65 @@ def record_time(record):
     return datetime.strptime(record["time"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
 
 
+def cbor(data, at=0):
+    head = data[at]
+    major, info = head >> 5, head & 31
+    at += 1
+    if info < 24:
+        n = info
+    elif info in (24, 25, 26, 27):
+        size = 1 << (info - 24)
+        n, at = int.from_bytes(data[at:at + size], "big"), at + size
+    else:
+        die(f"a snapshot object holds CBOR the retiming cannot read (major {major}, info {info})")
+    if major in (0, 1):
+        return (n if major == 0 else -1 - n), at
+    if major in (2, 3):
+        raw = data[at:at + n]
+        return (raw if major == 2 else raw.decode()), at + n
+    if major == 4:
+        items = []
+        for _ in range(n):
+            item, at = cbor(data, at)
+            items.append(item)
+        return items, at
+    if major == 5:
+        pairs = []
+        for _ in range(n):
+            key, at = cbor(data, at)
+            value, at = cbor(data, at)
+            pairs.append((key, value))
+        return pairs, at
+    if major == 6:
+        return cbor(data, at)
+    return {20: False, 21: True, 22: None}.get(info, n), at
+
+
+def unshifted_times(value, path=""):
+    found = []
+    pairs = value if isinstance(value, list) and all(isinstance(x, tuple) for x in value) else value.items() if isinstance(value, dict) else None
+    if pairs is not None:
+        for key, item in pairs:
+            name = f"{path}.{key}"
+            if isinstance(key, str) and TIME_KEY.search(key) and name not in (".time", ".book.launched_at") and item not in (None, [], {}):
+                found.append(name)
+            found += unshifted_times(item, name)
+    elif isinstance(value, list):
+        for item in value:
+            found += unshifted_times(item, path + "[]")
+    return found
+
+
 def retimed(records, objects, now):
+    for item in records:
+        found = unshifted_times(json.loads(item["line"]))
+        if found:
+            die(f"a fixture record holds a time the retiming does not shift: {found}")
+    for k, obj in objects.items():
+        decoded, end = cbor(obj)
+        found = unshifted_times(decoded)
+        if end != len(obj) or found:
+            die(f"the object of {k} holds a time the retiming does not shift: {found or 'trailing bytes'}")
     first = json.loads(records[0]["line"])
     last = json.loads(records[-1]["line"])
     shift = timedelta(seconds=int(now) - 2 - int(record_time(last).timestamp()))
@@ -292,6 +352,17 @@ def retimed(records, objects, now):
         out.append({"line": line, "hash": hashlib.sha256(line.encode()).hexdigest()})
         hashes[record["seq"]] = (item["hash"], out[-1]["hash"])
     return out, moved
+
+
+def retimed_sample(now):
+    sample = {"now": now}
+    records, obj, _, _, seq = switch_fixture()
+    fallback, older, _, older_seq, switch_seq = fallback_fixture()
+    switch_object = bytes.fromhex(json.loads(FALLBACK_FIXTURE.read_text())["switch"]["object"])
+    for name, journal, objects in (("switch", records, {seq: obj}), ("fallback", fallback, {older_seq: older, switch_seq: switch_object})):
+        moved_journal, moved = retimed(journal, objects, now)
+        sample[name] = {"journal": moved_journal, "objects": {str(k): v.hex() for k, v in sorted(moved.items())}}
+    return sample
 
 
 def recovery_line(parent, generation):
@@ -933,8 +1004,10 @@ class Rehearsal:
     def switch_load(self, records):
         self.compose("stop", "exchange", "front", timeout=900)
         self.psql("journal", "TRUNCATE journal, segment")
-        self.psql("journal", "UPDATE archive_walk SET through = 0, through_generation = NULL, through_hash = NULL, breach_first = NULL, "
-                  "breach_generation = NULL, breach = NULL WHERE id = 1")
+        changed = self.psql("journal", "UPDATE archive_walk SET through = 0, through_generation = NULL, through_hash = NULL, breach_first = NULL, "
+                            "breach_generation = NULL, breach = NULL WHERE id = 1 RETURNING id")
+        if changed != "1":
+            die(f"the archive walk reset changed {changed!r}, not its one row (V19 inserts it)")
         r = self.mc("rm", "--recursive", "--force", "local/fbx-journal")
         if r.returncode != 0:
             die(f"the bucket's earlier objects were not hidden: {r.stderr[-300:]}")
@@ -1005,7 +1078,7 @@ class Rehearsal:
         stage = {"log": "", "served": False, "exit_code": 0, "restarts": 0}
         while True:
             logs = docker("logs", self.exchange)
-            stage["log"] = logs.stdout + logs.stderr
+            stage["log"] = logs.stdout + "\n" + logs.stderr
             state = docker("inspect", "-f", "{{.State.Running}}|{{.State.ExitCode}}|{{.RestartCount}}", self.exchange).stdout.strip().split("|")
             if len(state) != 3:
                 die(f"{label}: unreadable container state {state!r}")
