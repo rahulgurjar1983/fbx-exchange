@@ -329,12 +329,24 @@ w8_again() {
   exit 44
 }
 w8r() {
-  local file="${3:?W8R needs the file that says what was done}" facts line container repo want ref same down back failed
+  local file="${3:?W8R needs the file that says what was done}" facts line container repo want ref same down back failed handler skipped ran skipped_said
   roll_args "$1" "$2"
   began W8 || refuse "W8 has not begun; there is nothing to recover"
   ! done_ok W8 || refuse "W8 passed; there is nothing to recover"
   restart_reached || refuse "W8's play did not reach the stack's restart; run W8 again"
   failed="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" task)" || refuse "W8R closes only a W8 whose play changed the input's tasks and failed at the stack's restart or at a task before or after it with the handler after it; the owner decides"
+  handler="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" handler)" || refuse "W8's play does not say where the forced restart handler ran; the owner decides"
+  skipped="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" skipped)" || refuse "W8's play does not say which tasks were skipped after its failure; the owner decides"
+  case "$handler" in
+    after) ran="the forced restart handler ran after it" ;;
+    before) ran="the forced restart handler ran before it" ;;
+    failed) ran="the forced restart handler failed, so the stack's restart did not complete" ;;
+    *) refuse "W8's play names no result for the forced restart handler; the owner decides" ;;
+  esac
+  skipped_said="no task after the failure was recorded as skipped"
+  if [ "$skipped" != "[]" ]; then
+    skipped_said="skipped after the failure: $(python3 -I -c 'import json, sys; print(", ".join(json.load(sys.stdin)))' <<<"$skipped")"
+  fi
   ! done_ok W8R || refuse "W8R already recorded the recovery; run the same all command to go on"
   [ -f "$file" ] && [ -s "$file" ] || refuse "$file is missing or empty; it says what was done to bring the stack back, with times"
   [ -s "$rolldir/w1-images.env" ] || refuse "W1 wrote no image list"
@@ -355,8 +367,8 @@ w8r() {
   cp "$file" "$rolldir/w8-recovery.txt"
   chmod 600 "$rolldir/w8-recovery.txt"
   echo "OUTAGE /v1/live budget breached: down from ${down:-unseen}, not back by the end of W8; back by $back (W8R)" | tee -a "$rolldir/w8-outage.txt"
-  note W8R recovered ",\"budget\":\"breached\",\"down_from\":\"${down:-unseen}\",\"back_by\":\"$back\",\"failed_task\":$(json_text "$failed"),\"outstanding\":$(json_text "$failed"),\"handler\":\"ran\",\"recovery_sha256\":\"$(sha256sum < "$file" | cut -c1-64)\""
-  pass "W8's failure at $failed is recorded as recovered by hand (w8-recovery.txt), the outage budget as breached, and the stack's restart ran afterwards; $failed is still outstanding, so this is not a pass; the host runs W1's images and serves past RECORDS_OUTAGE ($outage_ms ms)"
+  note W8R recovered ",\"budget\":\"breached\",\"down_from\":\"${down:-unseen}\",\"back_by\":\"$back\",\"failed_task\":$(json_text "$failed"),\"handler\":$(json_text "$handler"),\"skipped\":$skipped,\"outstanding\":$(json_text "$failed"),\"recovery_sha256\":\"$(sha256sum < "$file" | cut -c1-64)\""
+  pass "W8's failure at $failed is recorded as recovered by hand (w8-recovery.txt), the outage budget as breached; $ran; $skipped_said; $failed is still outstanding, so this is not a pass; the host runs W1's images and serves past RECORDS_OUTAGE ($outage_ms ms)"
 }
 
 running_pairs() {
@@ -367,7 +379,7 @@ for container, repo in json.load(open(sys.argv[1])).items():
 
 superseded() {
   local file="${3:?superseded needs the file that says what was done}" later="${4:?superseded needs the later rollout id}" later_input="${5:?superseded needs the input file of the later rollout}"
-  local later_record line pinned_commit pinned_sha down w8_end later_pin failed
+  local later_record line pinned_commit pinned_sha down w8_end later_pin failed handler skipped ran skipped_said
   roll_args "$1" "$2"
   ! has superseded closed || refuse "rollout $id is already closed as superseded"
   began W8 || refuse "W8 has not begun; there is nothing to close"
@@ -376,6 +388,18 @@ superseded() {
   ! done_ok U12 || refuse "U12 has closed this rollout"
   restart_reached || refuse "W8's play did not reach the stack's restart; superseded closes only a W8 whose restart failed"
   failed="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" task)" || refuse "superseded closes only a W8 whose play changed the input's tasks and failed at the stack's restart or at a task before or after it with the handler after it; the owner decides"
+  handler="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" handler)" || refuse "W8's play does not say where the forced restart handler ran; the owner decides"
+  skipped="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" skipped)" || refuse "W8's play does not say which tasks were skipped after its failure; the owner decides"
+  case "$handler" in
+    after) ran="the forced restart handler ran after it" ;;
+    before) ran="the forced restart handler ran before it" ;;
+    failed) ran="the forced restart handler failed, so the stack's restart did not complete" ;;
+    *) refuse "W8's play names no result for the forced restart handler; the owner decides" ;;
+  esac
+  skipped_said="no task after the failure was recorded as skipped"
+  if [ "$skipped" != "[]" ]; then
+    skipped_said="skipped after the failure: $(python3 -I -c 'import json, sys; print(", ".join(json.load(sys.stdin)))' <<<"$skipped")"
+  fi
   [ -f "$file" ] && [ -s "$file" ] || refuse "$file is missing or empty; it says what was done to bring the stack back, with times"
   [[ "$later" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] && [ "$later" != "$id" ] || refuse "the later rollout id $later is not another rollout's id"
   later_record="$config/pilot-rollout-$later.jsonl"
@@ -398,7 +422,7 @@ superseded() {
   echo "OUTAGE /v1/live budget breached: down from ${down:-unseen}, not back by the end of W8; back time not measured by the tool (superseded by $later)" | tee -a "$rolldir/w8-outage.txt"
   {
     echo "Rollout $id: the pilot moved from $from to $commit, then on to $pinned_commit (rollout $later). Closed as superseded by $later: not a pass."
-    echo "-- W8 failed at $failed and the forced restart handler ran afterwards; $failed is still outstanding. The stack was recovered by hand; the outage budget was breached. What was done:"
+    echo "-- W8 failed at $failed; $ran; $skipped_said; $failed is still outstanding. The stack was recovered by hand; the outage budget was breached. What was done:"
     cat "$file"
     grep -h 'PLAY RECAP' -A1 "$rolldir/w8.log" || true
     echo "-- outage across W8, GET /v1/live from the operator box"; grep -h '^OUTAGE ' "$rolldir/w8-outage.txt" || true
@@ -407,7 +431,7 @@ superseded() {
     echo "-- deploy/aws/pilot-release on origin/main: $(git -C "$root" show origin/main:deploy/aws/pilot-release 2>/dev/null || echo unreadable)"
   } > "$config/rollout-$id.txt"
   chmod 600 "$config/rollout-$id.txt"
-  note superseded closed ",\"budget\":\"breached\",\"by\":\"$later\",\"by_commit\":\"$pinned_commit\",\"failed_task\":$(json_text "$failed"),\"outstanding\":$(json_text "$failed"),\"handler\":\"ran\",\"recovery_sha256\":\"$(sha256sum < "$file" | cut -c1-64)\""
+  note superseded closed ",\"budget\":\"breached\",\"by\":\"$later\",\"by_commit\":\"$pinned_commit\",\"failed_task\":$(json_text "$failed"),\"handler\":$(json_text "$handler"),\"skipped\":$skipped,\"outstanding\":$(json_text "$failed"),\"recovery_sha256\":\"$(sha256sum < "$file" | cut -c1-64)\""
   echo "CLOSED superseded: rollout $id is closed as superseded by $later (exit 47), not a pass; the record is in $config/rollout-$id.txt" >&2
   return 47
 }

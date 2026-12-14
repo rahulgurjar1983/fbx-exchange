@@ -631,9 +631,13 @@ start refuses with `a walk recorded a breach at segment <key>`. No command clear
 ### The database backup disk is filling
 
 The alarm `fbx-pilot-database-backup-disk-exhaustion` fires when the free disk divided by the
-current WAL growth is under 12 hours (`WalExhaustionHours`, pushed by
-`/opt/fbx/deploy/database-backup-metrics.sh` every five minutes). It means pgBackRest cannot push
-WAL to S3, usually because S3 or the CA path is blocked, and PostgreSQL will fill its disk.
+recent WAL growth is under 12 hours (`WalExhaustionHours`). The metric
+`/opt/fbx/deploy/database-backup-metrics.sh` measures the `pg_wal` directory twice, two minutes
+apart, pushes the projection every five minutes, and treats no growth or a checkpoint that shrank
+the directory as 100000 hours, so a healthy archive never alarms. It publishes that projection
+even when `pgbackrest check` fails (and then exits non-zero), so an archive failure still records
+how long the disk has. The alarm means pgBackRest cannot push WAL to S3, usually because S3 or the
+CA path is blocked, and PostgreSQL will fill its disk.
 
 1. Read the fault before changing anything:
    `sudo -n /opt/fbx/deploy/database-backup.sh check`, then
@@ -827,13 +831,18 @@ deploy/aws/pilot-rollout.sh <rollout id> W8R <commit> deploy/aws/rollout/inputs/
 deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json --wait
 ```
 
-W8R refuses unless W8's play changed the input's tasks and failed at `Restart the stack` alone
+W8R refuses unless W8's play changed the input's tasks and failed at `Restart the stack`, at a
+task before it with the forced restart handler running afterwards, or at a task after it
 (`deploy/aws/rollout/recovered.py`; a restart that passed and a front that did not answer is not
 this case, and the owner decides), the file is there and not empty, the host
 runs W1's images (host.env and the exchange, front and net containers) and `/` and `/v1/markets`
-answer 200 past `RECORDS_OUTAGE`. It keeps W8's log and outage lines, adds `OUTAGE /v1/live budget
+answer 200 past `RECORDS_OUTAGE`. A handler block with no result means the handler did not run, and
+W8R refuses; a handler that failed is accepted but recorded as failed, so the record says the
+restart did not complete. It keeps W8's log and outage lines, adds `OUTAGE /v1/live budget
 breached: down from <first non-200>, not back by the end of W8; back by <now> (W8R)`, copies the
-file to `w8-recovery.txt` and journals `W8R recovered` with `"budget":"breached"`. `all` then skips
+file to `w8-recovery.txt` and journals `W8R recovered` with `"budget":"breached"`, the failed task,
+`"handler"` (`after`, `before` or `failed`) and `"skipped"`, every later task the play skipped.
+`all` then skips
 W8, and U7 compares as always: when every family but the play passes it exits 45, which is not a
 pass; `all` goes on only after a 45 that follows W8R, so U8, U9, U10 and F1 to F3 still run. U12's
 record and the `pilot-release` pull request say the restart failed, the budget was breached, U7
@@ -871,12 +880,14 @@ the hand recovery's commands and times in a file, then run
 deploy/aws/pilot-rollout.sh <rollout id> superseded <commit> <input> <file saying what was done> <later rollout id> <later input>
 ```
 
-It refuses unless W8's play failed at `Restart the stack` alone, no W8R and no U12 passed, the file
-is not empty, and the later rollout is pinned to another commit and to the later input, whose
-`from` is this commit, with its U1 passed (it proved the host ran this commit) and its W8 passed or
-recorded by W8R. It keeps W8's log, adds the breached outage line `(superseded by <later id>)`,
-copies the file to `w8-recovery.txt`, writes `~/.config/fbx/rollout-<id>.txt`, journals
-`superseded closed` with `"budget":"breached"` and exits 47: closed, not a pass. It touches no host
+It refuses unless W8's play failed at the same tasks W8R accepts (a handler block with no result is
+still refused), no W8R and no U12 passed, the file is not empty, and the later rollout is pinned to
+another commit and to the later input, whose `from` is this commit, with its U1 passed (it proved
+the host ran this commit) and its W8 passed or recorded by W8R. It keeps W8's log, adds the
+breached outage line `(superseded by <later id>)`, copies the file to `w8-recovery.txt`, writes
+`~/.config/fbx/rollout-<id>.txt` with the failed task, the handler's place and every later skipped
+task, journals `superseded closed` with `"budget":"breached"`, the same sequence and exits 47:
+closed, not a pass. It touches no host
 and opens no pull request; `all` on that rollout refuses afterwards.
 
 The first restart with the fix (rollout p13, input `deploy/aws/rollout/inputs/p13-20261211.json`):

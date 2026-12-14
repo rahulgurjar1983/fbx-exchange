@@ -19,13 +19,23 @@ def blocks(play):
     return found
 
 
-def handler_ran(parts, handler_i):
+def handler_state(parts, handler_i):
     block = parts[handler_i][2]
-    return re.search(r"(?m)^fatal: ", block) is None and re.search(r"(?m)^skipping: ", block) is None
+    if re.search(r"(?m)^fatal: ", block):
+        return "failed"
+    if re.search(r"(?m)^(?:changed|ok): ", block):
+        return "ran"
+    return "missing"
+
+
+def skipped_after(parts, fail_i):
+    return [name for kind, name, block in parts[fail_i + 1:]
+            if kind == "TASK" and re.search(r"(?m)^skipping: ", block)]
 
 
 def problems(play, expected):
     found = []
+    detail = {"failed_task": "", "handler": "", "skipped": []}
     recap = re.search(r"unreachable=(\d+)\s+failed=(\d+)", play)
     if recap is None or recap.groups() != ("0", "1"):
         found.append(f"the play recap is {recap.groups() if recap else 'missing'}, not unreachable=0 failed=1")
@@ -33,46 +43,65 @@ def problems(play, expected):
     handler = [i for i, (kind, name, _) in enumerate(parts) if kind == "RUNNING HANDLER" and name == HANDLER]
     if not handler:
         found.append(f"the play did not run {HANDLER}, so it never reached the stack's restart")
-        return found, "", ""
+        return found, "", detail
     handler_i = handler[0]
     failed = [i for i, (_, _, block) in enumerate(parts) if re.search(r"(?m)^fatal: ", block)]
     if not failed:
         found.append("no task or handler failed in the play")
-        return found, "", ""
+        return found, "", detail
     fail_i = failed[0]
     got = compare.changed_tasks(play)
     name = parts[fail_i][1]
+    detail = {"failed_task": name, "handler": "", "skipped": skipped_after(parts, fail_i)}
     if fail_i == handler_i:
         want = set(expected) - {HANDLER}
         if got != want:
             found.append(f"the play changed {sorted(got)}, not the input's tasks but the failed restart {sorted(want)}")
-        return found, f"failed at {HANDLER}", name
+        detail["handler"] = "failed"
+        return found, f"failed at {HANDLER}", detail
     extra = got - set(expected)
     if extra:
         found.append(f"the play changed {sorted(extra)}, which the input does not expect")
     if name in got:
         found.append(f"the play says it changed the task it failed at, {name}")
+    state = handler_state(parts, handler_i)
+    if state == "missing":
+        found.append(f"the {HANDLER} block has no result, so the handler did not run and the play never showed the stack restarted")
+    elif state == "failed" and handler_i < fail_i:
+        found.append(f"the {HANDLER} failed, so the play did not restart the stack before failing at {name}")
     if fail_i < handler_i:
-        if not handler_ran(parts, handler_i):
-            found.append(f"the play failed at {name} and the forced {HANDLER} did not run afterwards")
-        return found, f"failed at {name} and the forced {HANDLER} ran afterwards", name
-    return found, f"restarted the stack and failed after it at {name}", name
+        detail["handler"] = "after" if state == "ran" else state
+        said = f"failed at {name} and the forced {HANDLER} ran afterwards" if state == "ran" \
+            else f"failed at {name} and the forced {HANDLER} failed afterwards"
+        return found, said, detail
+    detail["handler"] = "before" if state == "ran" else state
+    return found, f"restarted the stack and failed after it at {name}", detail
 
 
 def main():
-    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "task"):
-        sys.exit("usage: recovered.py <rollout directory> <input file> [task]")
+    modes = ("task", "handler", "skipped")
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in modes):
+        sys.exit("usage: recovered.py <rollout directory> <input file> [" + "|".join(modes) + "]")
     try:
         play = (Path(sys.argv[1]) / "w8.log").read_text()
     except OSError as e:
         sys.exit(f"FAIL: w8.log is unreadable: {e}")
-    found, said, name = problems(play, json.loads(Path(sys.argv[2]).read_text())["expected_changed_tasks"])
+    found, said, detail = problems(play, json.loads(Path(sys.argv[2]).read_text())["expected_changed_tasks"])
     if found:
         sys.exit("FAIL: W8 is not a restart that failed, or a task that failed before or after it with the handler after it, with nothing else: " + "; ".join(found))
     if len(sys.argv) == 4:
-        print(name)
+        if sys.argv[3] == "task":
+            print(detail["failed_task"])
+        elif sys.argv[3] == "handler":
+            print(detail["handler"])
+        else:
+            print(json.dumps(detail["skipped"]))
         return
-    print(f"PASS: W8's play changed only the input's tasks and {said}; {name} is outstanding")
+    ran = {"after": "the forced restart handler ran after it", "before": "the forced restart handler ran before it",
+           "failed": "the forced restart handler failed"}.get(detail["handler"], "")
+    skipped = ", ".join(detail["skipped"]) if detail["skipped"] else "none"
+    print(f"PASS: W8's play changed only the input's tasks and {said}; {ran}; skipped after the failure: {skipped}; "
+          f"{detail['failed_task']} is outstanding")
 
 
 if __name__ == "__main__":
