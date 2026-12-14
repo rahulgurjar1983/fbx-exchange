@@ -4629,6 +4629,8 @@ def backup_metrics_project_disk_exhaustion(rig):
     bin.mkdir()
     (bin / "sleep").write_text("#!/bin/sh\nexit 0\n")
     (bin / "sleep").chmod(0o755)
+    (bin / "date").write_text('#!/bin/sh\nn="$(cat "$FAKE/date-count" 2>/dev/null || echo 0)"\necho $((n + 1))\necho $((n + 1)) > "$FAKE/date-count"\n')
+    (bin / "date").chmod(0o755)
     docker = bin / "docker"
     docker.write_text(r"""#!/bin/sh
 printf 'docker %s\n' "$*" >> "$FAKE/log"
@@ -4658,6 +4660,7 @@ esac
         (d / "wal-kb").write_text("\n".join(sizes) + "\n")
         (d / "log").write_text("")
         (d / "du-count").unlink(missing_ok=True)
+        (d / "date-count").unlink(missing_ok=True)
         r = subprocess.run(["bash", str(d / "database-backup-metrics.sh")], env=env, capture_output=True, text=True)
         log = text(d / "log")
         found = re.search(r"MetricName=WalExhaustionHours,Value=([0-9.]+)", log)
@@ -4674,6 +4677,16 @@ esac
             problems.append(f"{label}: the rate must not come from Postgres cumulative counters: {log[-300:]}")
         if (check_rc == 0) != ("MetricName=WalAgeSeconds" in log):
             problems.append(f"{label}: WalAgeSeconds is published only when the check passed: {log[-300:]}")
+    (d / "check-rc").write_text("0\n")
+    (d / "info-rc").write_text("0\n")
+    (d / "free").write_text("8388608\n")
+    (d / "wal-kb").write_text("0\n16384\n")
+    (d / "log").write_text("")
+    (d / "du-count").unlink(missing_ok=True)
+    (d / "date-count").unlink(missing_ok=True)
+    zero = subprocess.run(["bash", str(d / "database-backup-metrics.sh")], env={**env, "FBX_WAL_SAMPLE_SECONDS": "0"}, capture_output=True, text=True)
+    if zero.returncode == 0 or "FBX_WAL_SAMPLE_SECONDS" not in zero.stdout + zero.stderr:
+        problems.append(f"a zero sample window should be refused before sampling, not used: {zero.returncode} {(zero.stdout + zero.stderr)[-300:]}")
     check("R.41", "the_backup_metrics_publish_the_projected_disk_exhaustion_from_two_recent_wal_samples_even_when_the_archive_check_fails", problems)
 
 
