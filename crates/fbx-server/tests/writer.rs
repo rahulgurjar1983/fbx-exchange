@@ -10448,7 +10448,7 @@ async fn replay_refuses_a_format_2_snapshot_record_of_an_older_encoding_or_other
     }
     for format in [1, 2, 3] {
         let w = world().await;
-        let mut writer = funded_writer(&w, 100_000).await;
+        let writer = funded_writer(&w, 100_000).await;
         let covers = head(&writer).await;
         writer
             .release()
@@ -19280,6 +19280,26 @@ fn kept_batches(book: &ciborium::Value) -> std::collections::BTreeSet<u64> {
     keep
 }
 
+/// A position in an encoding-4/5 state: its generation and sequence number.
+fn position_in(value: &ciborium::Value) -> Option<(u128, u64)> {
+    let ciborium::Value::Bytes(bytes) = read_field(value, "gen")? else {
+        return None;
+    };
+    let generation = u128::from_be_bytes(<[u8; 16]>::try_from(bytes.as_slice()).ok()?);
+    Some((generation, batch_of(read_field(value, "seq")?)?))
+}
+
+/// The `batches` map of an encoding-4/5 object's book: each batch id and its seal position.
+fn batches_of(book: &ciborium::Value) -> std::collections::BTreeMap<u64, (u128, u64)> {
+    array_of(read_field(book, "batches"))
+        .iter()
+        .filter_map(|entry| {
+            let pair = pair_of(entry);
+            Some((batch_of(pair.first()?)?, position_in(pair.get(1)?)?))
+        })
+        .collect()
+}
+
 /// An encoding-4 object as encoding 5 of the same state: `format` 5 and `book.batches` cut to K.
 fn encoding_5_object(four: &[u8]) -> Vec<u8> {
     let parsed = cbor(four);
@@ -19387,6 +19407,54 @@ async fn switch_bytes(w: &World, twin: &World) -> (Position, Vec<u8>) {
     (at, four)
 }
 
+/// Recovers into a new generation at the journal's tail, restarts, and writes a clearing outcome
+/// and an encoding-5 snapshot: the record the differential's newest snapshot covers.
+async fn recover_after_the_switch(w: &World) -> Position {
+    let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    let tail = db.tail().await.expect("tail").expect("a journal");
+    let g3 = Generation::new(0x51a2_b3c4_d5e6_f708_192a_3b4c_5d6e_7f80);
+    let (_, recovery) = Chain::recover(
+        g3,
+        Checkpoint::new(tail.position, tail.hash),
+        RecordFormat::Two,
+        Vec::new(),
+        UtcMicros::new(T0 + 380_000_000),
+        None,
+    )
+    .expect("a recovery record after the switch");
+    db.append(&[recovery]).await.expect("append");
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut writer = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("a restart into the recovery's generation");
+    crossing(&mut writer, 15, T0 + 400_000_000).await;
+    writer
+        .outcome(UtcMicros::new(T0 + 400_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a clearing outcome in the recovery's generation");
+    let after = writer
+        .snapshot(UtcMicros::new(T0 + 410_000_000))
+        .await
+        .expect("an encoding-5 snapshot after the recovery");
+    let Body::Snapshot { format, .. } = last_body(&writer).await else {
+        panic!("a snapshot record")
+    };
+    assert_eq!(
+        format, 5,
+        "the recovery's generation keeps the pruned book in encoding 5"
+    );
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    after
+}
+
 #[tokio::test]
 async fn the_drill_decodes_encoding_5() {
     let w = world().await;
@@ -19473,6 +19541,12 @@ async fn a_restore_from_each_snapshot_equals_a_full_replay_to_the_same_record() 
         .release()
         .await
         .expect("a clean stop gives the lease back");
+    let after = recover_after_the_switch(&w).await;
+    assert_ne!(
+        after.generation(),
+        G1,
+        "the recovery started a new generation"
+    );
     let db = JournalDb::connect(&w.writer_url, "scan", LEASE)
         .await
         .expect("the lease is free");
@@ -19490,8 +19564,11 @@ async fn a_restore_from_each_snapshot_equals_a_full_replay_to_the_same_record() 
         .await
         .expect("a clean stop gives the lease back");
     assert!(
-        snapshots.len() >= 3 && snapshots.contains(&switch) && snapshots.contains(&post),
-        "a snapshot before the switch, the switch and one after: {snapshots:?}"
+        snapshots.len() >= 4
+            && snapshots.contains(&switch)
+            && snapshots.contains(&post)
+            && snapshots.contains(&after),
+        "a snapshot before the switch, the switch, one after it and one after the recovery: {snapshots:?}"
     );
     let db = JournalDb::connect(&w.writer_url, "full", LEASE)
         .await
@@ -19527,5 +19604,207 @@ async fn a_restore_from_each_snapshot_equals_a_full_replay_to_the_same_record() 
             .release()
             .await
             .expect("a clean stop gives the lease back");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_whose_newest_object_is_missing_or_refused_replays_across_the_switch_from_encoding_4()
+ {
+    let w = world().await;
+    let twin = world().await;
+    let (at, four) = Box::pin(switch_bytes(&w, &twin)).await;
+    let switch = w.forge_switch(&four, at).await;
+    let db = JournalDb::connect(&w.writer_url, "scan", LEASE)
+        .await
+        .expect("the lease is free");
+    let before = db
+        .records(1)
+        .await
+        .expect("records")
+        .iter()
+        .find_map(|r| match &r.body {
+            Body::Snapshot {
+                covers, format: 4, ..
+            } => Some(*covers),
+            _ => None,
+        })
+        .expect("an encoding-4 snapshot before the switch");
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, "full", LEASE)
+        .await
+        .expect("the lease is free");
+    let full = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the whole journal replays");
+    let engine = full.engine().clone();
+    full.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let only = bucket_with_only(&w, before, false).await;
+    let restored = start_on(&w, &only.store, "r").await;
+    assert_eq!(
+        restored.restored_from(),
+        Some(before),
+        "the restore fell back past the switch to the encoding-4 object"
+    );
+    assert!(
+        restored
+            .passed_over()
+            .iter()
+            .any(|(at, why)| *at == switch && why.as_str() == "the object is missing"),
+        "the switch object is missing and reported: {:?}",
+        restored.passed_over()
+    );
+    assert_eq!(
+        restored.engine(),
+        &engine,
+        "the fallback replays the switch to the state a full replay reaches"
+    );
+    restored
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+}
+
+#[tokio::test]
+async fn a_commitment_after_the_switch_names_the_same_seal_positions_as_before() {
+    let w = world().await;
+    let twin = world().await;
+    let (at, four) = Box::pin(switch_bytes(&w, &twin)).await;
+    let switch = w.forge_switch(&four, at).await;
+    let mut writer = w
+        .start_format_2_with("b", signed_custody(regtest()))
+        .await
+        .expect("a restart across the switch");
+    assert_eq!(writer.restored_from(), Some(switch));
+    writer
+        .seal(
+            UtcMicros::new(T0 + 300_000_000),
+            UtcMicros::new(T0 + 300_000_100),
+            REF,
+        )
+        .await
+        .expect("every kept order's seal position is there to commit to");
+    writer
+        .outcome(UtcMicros::new(T0 + 300_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a no-trade outcome");
+    let post = writer
+        .snapshot(UtcMicros::new(T0 + 310_000_000))
+        .await
+        .expect("an encoding-5 snapshot");
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let before_state = cbor(&four);
+    let before_book = read_field(&before_state, "book").expect("a book");
+    let before = batches_of(before_book);
+    let object = cbor(&w.store.snapshot(post).await.expect("get").expect("there"));
+    let after = batches_of(read_field(&object, "book").expect("a book"));
+    let resting: Vec<u64> = kept_batches(before_book)
+        .into_iter()
+        .filter(|id| before.contains_key(id))
+        .collect();
+    assert!(!resting.is_empty(), "orders rest since before the switch");
+    for id in resting {
+        assert_eq!(
+            after.get(&id),
+            before.get(&id),
+            "batch {id} keeps the position its commitment named before the switch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_keeps_every_batch_the_state_names_and_nothing_else() {
+    let w = world().await;
+    let twin = world().await;
+    let (at, four) = Box::pin(switch_bytes(&w, &twin)).await;
+    let switch = w.forge_switch(&four, at).await;
+    assert_eq!(switch, at, "the switch covers the head");
+    let db = JournalDb::connect(&w.writer_url, "scan", LEASE)
+        .await
+        .expect("the lease is free");
+    let before = db
+        .records(1)
+        .await
+        .expect("records")
+        .iter()
+        .find_map(|r| match &r.body {
+            Body::Snapshot {
+                covers, format: 4, ..
+            } => Some(*covers),
+            _ => None,
+        })
+        .expect("an encoding-4 snapshot before the switch");
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let only = bucket_with_only(&w, before, false).await;
+    let mut writer = start_on(&w, &only.store, "s").await;
+    assert_eq!(
+        writer.restored_from(),
+        Some(before),
+        "the restart replayed the switch's tail and pruned"
+    );
+    let post = writer
+        .snapshot(UtcMicros::new(T0 + 310_000_000))
+        .await
+        .expect("an encoding-5 snapshot");
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let object = cbor(
+        &only
+            .store
+            .snapshot(post)
+            .await
+            .expect("get")
+            .expect("there"),
+    );
+    let book = read_field(&object, "book").expect("a book");
+    let actual = batches_of(book);
+    let keep = kept_batches(book);
+    assert_eq!(
+        actual
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<u64>>(),
+        keep,
+        "the object's batches are exactly K: every named batch and nothing else"
+    );
+    let before_state = cbor(&four);
+    let before_book = read_field(&before_state, "book").expect("a book");
+    let before = batches_of(before_book);
+    let before_keep = kept_batches(before_book);
+    let dropped: Vec<u64> = before
+        .keys()
+        .copied()
+        .filter(|id| !before_keep.contains(id))
+        .collect();
+    assert!(
+        !dropped.is_empty(),
+        "the unpruned object holds batches K does not name"
+    );
+    for id in dropped {
+        assert!(
+            !actual.contains_key(&id),
+            "batch {id}, outside K, was swept at the switch"
+        );
+    }
+    for (id, at) in &actual {
+        if let Some(earlier) = before.get(id) {
+            assert_eq!(at, earlier, "kept batch {id} is never rewritten");
+        }
     }
 }
