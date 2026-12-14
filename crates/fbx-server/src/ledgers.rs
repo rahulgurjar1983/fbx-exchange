@@ -2665,6 +2665,11 @@ impl Ledgers {
                 "a limits map cannot drop deposit_day once the journal has it",
             ));
         }
+        if !self.limits.has_deposit_day() && limits.has_deposit_day() {
+            return Err(WriterError::refused(
+                "a four-key journal refuses a five-key limits_changed until plan 1zs's slice 15",
+            ));
+        }
         self.verify_signed(event, generation)?;
         if self.nonces.contains(nonce) {
             return Err(WriterError::refused(
@@ -2779,8 +2784,8 @@ impl Ledgers {
     }
 
     /// Counts a credit of `amount` toward `account`'s day for `asset` while a `deposit_day` is in
-    /// force; a four-key credit before a five-key change counts in neither a restore from a
-    /// snapshot nor a full replay, so the two start the count at the same place.
+    /// force; a four-key journal refuses a five-key change until slice 15 and a five-key journal
+    /// launches with `deposit_day` in force, so no credit precedes it.
     fn credited_today(
         &mut self,
         account: AccountId,
@@ -3159,7 +3164,7 @@ impl Ledgers {
             net: self.net(asset),
             daily: same_day(self.daily.get(&(account, asset)).copied(), day),
             exchange_daily: same_day(self.exchange_daily.get(&asset).copied(), day),
-            credit: same_day(self.deposit_daily.get(&(account, asset)).copied(), day),
+            credit: self.deposit_day_sum(account, asset, day).1,
             deposit_day: self.deposit_day(asset),
             house: self.house(asset),
             limits: self.limits.get(asset),
