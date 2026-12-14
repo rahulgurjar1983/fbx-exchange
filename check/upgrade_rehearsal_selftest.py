@@ -673,6 +673,41 @@ def a_start_that_never_serves_fails_naming_the_exchanges_last_lines():
          f"a start that never serves fails naming the exchange's last log lines: {said!r}")
 
 
+def a_retimed_fixture_ends_now_and_still_chains_and_names_its_objects():
+    import hashlib
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 14, 19, 30, 0, 250000, tzinfo=timezone.utc).timestamp()
+    stamp = lambda line: datetime.strptime(json.loads(line)["time"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc).timestamp()
+    records, obj, at, gen, seq = ur.switch_fixture()
+    fallback, older, fgen, older_seq, switch_seq = ur.fallback_fixture()
+    doc = json.loads(ur.FALLBACK_FIXTURE.read_text())
+    for name, journal, objects in (("switch", records, {seq: obj}),
+                                   ("fallback", fallback, {older_seq: older, switch_seq: bytes.fromhex(doc["switch"]["object"])})):
+        new, moved = ur.retimed(journal, objects, now)
+        bodies = [json.loads(r["line"]) for r in new]
+        need(len(new) == len(journal) and [b["seq"] for b in bodies] == [json.loads(r["line"])["seq"] for r in journal],
+             f"{name}: a retimed fixture keeps every record in order")
+        need(all(hashlib.sha256(r["line"].encode()).hexdigest() == r["hash"] for r in new)
+             and all(bodies[k]["prev"] == new[k - 1]["hash"] for k in range(1, len(new))),
+             f"{name}: each retimed line hashes to its hash and chains to the one before")
+        need(all(json.dumps(b, sort_keys=True, separators=(",", ":")) == r["line"] for b, r in zip(bodies, new)),
+             f"{name}: each retimed line is canonical JSON")
+        shifts = {round(stamp(n["line"]) - stamp(o["line"]), 6) for n, o in zip(new, journal)}
+        need(len(shifts) == 1 and float(next(iter(shifts))).is_integer(),
+             f"{name}: every record moves by one whole number of seconds: {shifts}")
+        need(0 < now - stamp(new[-1]["line"]) <= 5, f"{name}: the retimed journal ends just before now: {now - stamp(new[-1]['line'])} s")
+        launch_us = int(round(stamp(new[0]["line"]) * 1_000_000))
+        for b in bodies:
+            if b["kind"] != "snapshot":
+                continue
+            k = b["body"]["covers_seq"]
+            o = moved[k]
+            need(hashlib.sha256(o).hexdigest() == b["body"]["digest"], f"{name}: the snapshot of {k} names its retimed object's digest")
+            need(bytes.fromhex(new[k - 1]["hash"]) in o and bytes.fromhex(journal[k - 1]["hash"]) not in o,
+                 f"{name}: the object of {k} holds its covered record's new hash, not the old one")
+            need(b"launched_at\x1b" + launch_us.to_bytes(8, "big") in o, f"{name}: the object of {k} holds the retimed launch time")
+
+
 def a_counted_start_excludes_the_rehearsals_own_reads():
     rows = {"read": 1000}
     events = []
@@ -835,6 +870,7 @@ def main():
     a_switch_reader_starts_on_the_fixture_without_asking_the_stopped_exchange_for_users()
     a_switch_load_leaves_no_earlier_journal_in_the_database_or_the_bucket()
     a_start_that_never_serves_fails_naming_the_exchanges_last_lines()
+    a_retimed_fixture_ends_now_and_still_chains_and_names_its_objects()
     a_counted_start_excludes_the_rehearsals_own_reads()
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     scheduled_snapshots_run()
