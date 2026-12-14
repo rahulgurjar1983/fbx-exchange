@@ -1154,7 +1154,7 @@ async fn a_definition_timed_out_in_flight_reports_it_and_a_lease_expiry_restart_
             clippy::disallowed_methods,
             reason = "holds the insert past the writer's server bound, as a loaded database would"
         )]
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         admin.batch_execute("COMMIT").await.expect("commit");
     });
     let error = archiver
