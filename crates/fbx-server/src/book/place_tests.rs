@@ -168,25 +168,58 @@ async fn a_full_book_answers_not_enrolled_and_rail_closing_first() {
         account_order_max: None,
         order_window: fbx_budget::ORDER_WINDOW,
     };
-    let reason = |book: &Book, place: Place| {
+    let reason = |book: &mut Book, place: Place| {
         book.admit(&place, full, REFERENCE, Seq::new(100))
             .expect_err("a full book takes no new order")
             .reason()
     };
-    let (open, _) = mainnet(OPEN).await;
+    let (mut open, _) = mainnet(OPEN).await;
     assert_eq!(
-        reason(&open, place(NOT_ENROLLED, 101)),
+        reason(&mut open, place(NOT_ENROLLED, 101)),
         Some(Reason::NotEnrolled)
     );
-    assert_eq!(reason(&open, place(ENROLLED, 101)), Some(Reason::BookFull));
-    let (closing, _) = mainnet(records().len()).await;
     assert_eq!(
-        reason(&closing, place(ENROLLED, 101)),
+        reason(&mut open, place(ENROLLED, 101)),
+        Some(Reason::BookFull)
+    );
+    let (mut closing, _) = mainnet(records().len()).await;
+    assert_eq!(
+        reason(&mut closing, place(ENROLLED, 101)),
         Some(Reason::Closing)
     );
     closing
         .admit(&place(ENROLLED, 1), full, REFERENCE, Seq::new(100))
         .expect("a repeated client order id answers its first answer");
+}
+
+#[tokio::test]
+async fn an_admission_drops_the_accounts_accepted_places_that_have_left_the_window() {
+    let (mut book, _) = mainnet(OPEN).await;
+    book.accepted.insert((ENROLLED, 100));
+    book.accepted.insert((ENROLLED, 499_999));
+    book.accepted.insert((NOT_ENROLLED, 100));
+    let limits = Admission {
+        book_open_max: fbx_budget::BOOK_OPEN_MAX,
+        account_open_max: None,
+        account_order_max: None,
+        order_window: 1,
+    };
+    let answer = book
+        .admit(&place(ENROLLED, 4242), limits, REFERENCE, Seq::new(500_000))
+        .expect("an admitted place");
+    assert_eq!(answer, None);
+    assert!(
+        !book.accepted.contains(&(ENROLLED, 100)),
+        "the accepted place that left the window is gone"
+    );
+    assert!(
+        book.accepted.contains(&(ENROLLED, 499_999)),
+        "the accepted place inside the window stays"
+    );
+    assert!(
+        book.accepted.contains(&(NOT_ENROLLED, 100)),
+        "another account's index is not pruned by this admission"
+    );
 }
 
 #[tokio::test]
