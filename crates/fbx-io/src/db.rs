@@ -791,7 +791,11 @@ impl JournalDb {
     /// committed segment can be up to [`fbx_budget::SEGMENT_BODY_MAX`] bytes and must never be
     /// retried smaller, so a read-back that ran under the statement bound could time out on every
     /// read after a heavy load and keep the archiver from acknowledging (plan 1j section 4.2).
-    /// The read writes nothing, so one that outlasts the lease cannot cause a double write.
+    /// The session's own `transaction_timeout` is raised to that bound for the read and put back
+    /// after it, because the server ends a session whose transaction outlasts the writer's bound,
+    /// and the writer's bound would otherwise abort the read and stop the session before the
+    /// client can give up on it. The read writes nothing, so one that outlasts the lease cannot
+    /// cause a double write.
     ///
     /// # Errors
     ///
@@ -806,11 +810,22 @@ impl JournalDb {
             return Ok(None);
         }
         self.statement();
-        bounded(
-            fbx_budget::SEGMENT_READ_BOUND,
-            segment_at(&self.client, first),
-        )
-        .await
+        let restore = format!(
+            "SET transaction_timeout = '{}'",
+            interval(self.bounds.transaction)
+        );
+        let read = bounded(fbx_budget::SEGMENT_READ_BOUND, async {
+            self.client
+                .batch_execute(&format!(
+                    "SET transaction_timeout = '{}'",
+                    interval(fbx_budget::SEGMENT_READ_BOUND)
+                ))
+                .await?;
+            segment_at(&self.client, first).await
+        })
+        .await;
+        let restored = self.client.batch_execute(&restore).await;
+        read.and_then(|segment| restored.map_err(IoError::from_database).map(|()| segment))
     }
 
     /// The last record from `first` that fits in one bounded segment of its generation.

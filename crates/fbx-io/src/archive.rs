@@ -364,9 +364,10 @@ impl Archiver {
 /// committed is never replaced by a smaller one. Absent, it retries the same range once and
 /// then halves it, so a range whose rebuild outlasts the bound still makes bounded progress; a
 /// chain break on such a retry means the earlier call committed and its row is visible now, so
-/// it is read again and reused. A failure that ended the session cannot be read back here; the
-/// next start's put loop finds the committed definition then. Every range is contiguous in one
-/// generation and cut from the journal's rows. Nothing is acknowledged here; the caller puts
+/// it is read again and reused. A failure that ended the session cannot be read back here, and
+/// it is reported as it came rather than as the read's lost connection, so the caller stops and
+/// the next start's put loop finds the committed definition then. Every range is contiguous in
+/// one generation and cut from the journal's rows. Nothing is acknowledged here; the caller puts
 /// the segment first.
 ///
 /// # Errors
@@ -382,8 +383,11 @@ async fn define(db: &mut JournalDb, first: u64, last: u64) -> Result<Segment, Io
             Ok(segment) => return Ok(segment),
             Err(e) if uncertain(&e) => {
                 uncertain_before = true;
-                if let Some(segment) = db.segment(first).await? {
-                    return Ok(segment);
+                match db.segment(first).await {
+                    Ok(Some(segment)) => return Ok(segment),
+                    Ok(None) => {}
+                    Err(read) if read.is_connection() => return Err(e),
+                    Err(read) => return Err(read),
                 }
                 if same {
                     same = false;
