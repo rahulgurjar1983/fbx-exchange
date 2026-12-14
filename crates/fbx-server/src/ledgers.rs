@@ -2660,6 +2660,11 @@ impl Ledgers {
                 "a limits map with deposit_day exists only in a pilot-rules journal",
             ));
         }
+        if self.limits.has_deposit_day() && !limits.has_deposit_day() {
+            return Err(WriterError::refused(
+                "a limits map cannot drop deposit_day once the journal has it",
+            ));
+        }
         self.verify_signed(event, generation)?;
         if self.nonces.contains(nonce) {
             return Err(WriterError::refused(

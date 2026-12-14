@@ -708,7 +708,7 @@ impl<'de> Deserialize<'de> for AdjustReasonText {
 struct AssetLimitsWire {
     ceiling: Value,
     day: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     deposit_day: Option<Value>,
     exchange_day: Value,
     net: Value,
