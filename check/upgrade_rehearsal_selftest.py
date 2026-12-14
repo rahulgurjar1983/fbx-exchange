@@ -320,7 +320,8 @@ def staged():
 
 
 def switch_staged():
-    at = "d3c2b1a0f9e8d7c6b5a4938271605f4e:2"
+    gen = "d3c2b1a0f9e8d7c6b5a4938271605f4e"
+    at = f"{gen}:2"
     stage = lambda text: {"line": text, "served_s": 3.5, "serving": True}
     return {"bound_s": 60.0, "switch_at": at, "stages": {
         "switch": stage(f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off"),
@@ -328,7 +329,9 @@ def switch_staged():
                 "served": False, "exit_code": 1, "restarts": 2},
         "missing": stage(f"start: from the launch, 1 passed over: {at} (the object is missing); compressed snapshots off"),
         "before_cut": stage("start: from the launch, 0 passed over; compressed snapshots off"),
-        "after_cut": stage(f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off")}}
+        "after_cut": stage(f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off"),
+        "fallback": stage(f"start: from the snapshot at {gen}:2, 1 passed over: {gen}:3 (the object is missing); compressed snapshots off")},
+        "fallback_older": f"{gen}:2", "fallback_switch": f"{gen}:3"}
 
 
 def snapshot_plant(name, expect, change):
@@ -404,6 +407,36 @@ def switch_stages():
         line="start: from the launch, 1 passed over: x (y); compressed snapshots off"))
     switch_plant("the cut after the switch slower than the bound", ["U26"], lambda f: f["stages"]["after_cut"].update(served_s=61.0))
     switch_plant("the cut before the switch never served", ["U26"], lambda f: f["stages"]["before_cut"].update(serving=False))
+    older, switch = f["fallback_older"], f["fallback_switch"]
+    need("U27" in ur.SWITCH_CHECK_IDS, "the fallback across the switch has its own check")
+    switch_plant("the fallback replayed from the launch", ["U27"], lambda f: f["stages"]["fallback"].update(
+        line=f"start: from the launch, 2 passed over: {switch} (the object is missing); {older} (the object is missing); compressed snapshots off"))
+    switch_plant("the fallback read the switch's object", ["U27"], lambda f: f["stages"]["fallback"].update(
+        line=f"start: from the snapshot at {switch}, 0 passed over; compressed snapshots off"))
+    switch_plant("the fallback passed the switch over for another reason", ["U27"], lambda f: f["stages"]["fallback"].update(
+        line=f"start: from the snapshot at {older}, 1 passed over: {switch} (its digest differs); compressed snapshots off"))
+    switch_plant("the fallback slower than the bound", ["U27"], lambda f: f["stages"]["fallback"].update(served_s=61.0))
+    switch_plant("the fallback never served", ["U27"], lambda f: f["stages"]["fallback"].update(serving=False))
+
+
+def the_fallback_fixture_holds_an_encoding_4_snapshot_then_the_switch():
+    records, older, gen, older_seq, switch_seq = ur.fallback_fixture()
+    bodies = [json.loads(r["line"]) for r in records]
+    need([b["kind"] for b in bodies] == ["launch", "book_listed", "snapshot", "snapshot"],
+         f"the fallback journal is the launch, the listing, a snapshot and the switch: {[b['kind'] for b in bodies]}")
+    need(all(__import__("hashlib").sha256(r["line"].encode()).hexdigest() == r["hash"] for r in records)
+         and all(bodies[k]["prev"] == records[k - 1]["hash"] for k in range(1, len(records))),
+         "each fallback line hashes to its published hash and chains to the one before")
+    first, second = bodies[2]["body"], bodies[3]["body"]
+    need(first["format"] == 4 and first["covers_seq"] == older_seq == 2 and first["covers_gen"] == gen,
+         f"the older snapshot is encoding 4 of the listing: {first}")
+    need(second["format"] == 5 and second["covers_seq"] == switch_seq == 3 and bodies[3]["seq"] == 4,
+         f"the switch is encoding 5 of the older snapshot's record: {second}")
+    need(__import__("hashlib").sha256(older).hexdigest() == first["digest"],
+         "the older object is the one its record names")
+    switched, _, _, _, _ = ur.switch_fixture()
+    need([r["line"] for r in records[:2]] == [r["line"] for r in switched[:2]],
+         "the fallback journal starts with the switch fixture's launch and listing")
 
 
 def older_reader(timeline):
@@ -709,6 +742,7 @@ def main():
     snapshot_stages()
     switch_stages()
     the_older_reader_is_judged_on_its_refusal_and_its_exit()
+    the_fallback_fixture_holds_an_encoding_4_snapshot_then_the_switch()
     a_recovery_line_chains_from_its_parent()
     newest_snapshot_reads_the_record_line()
     snapshot_hour_alignment()
