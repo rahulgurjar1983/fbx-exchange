@@ -502,6 +502,31 @@ The test fails past `TAKEOVER_BOUND`, as 1j's start test fails past `START_BOUND
 review fixes add the pilot bucket checks and the key store install inside the take; the 20 runs
 after them are recorded in `1zg-s2-20-runs-r2.txt`.
 
+### 5.6 The availability alarm as built (class B, 2026-12-14)
+
+The pilot exchange refused to start for 13 hours on 2026-12-13 (2,396 restarts) and no page
+reached the owner: every alarm in `deploy/aws/terraform/pilot` is fed by the stack itself.
+`availability.tf` adds the outside probe C15 needs: an `aws_route53_health_check` of type
+`HTTPS` on `https://pilot.fbatchex.com/v1/markets`, port 443, every 30 s, failure threshold 3,
+and an `aws_cloudwatch_metric_alarm` on `AWS/Route53` `HealthCheckStatus` on the stack's primary
+provider (us-east-1), where Route 53 publishes health-check metrics only, statistic `Minimum`,
+period 60, threshold 1, `treat_missing_data = "breaching"`, paging `fbx-pilot-alerts` on ALARM
+and on OK. The path is the route the reverse proxy sends to the exchange and that needs no
+session, the route W8 and plan 1p's external check use; it answers 200 only while the exchange
+serves. This is the crash-loop detector; 5.4's `/v1/status` check remains the serving-state
+signal. C15 remains the live proof: this section builds the resources and their offline plan
+test only.
+
+Build or buy (searched 2026-12-14): the managed Route 53 health check, not a hand-rolled
+prober. A prober on the host or in this stack dies with the failure it must report; Route 53
+checks from outside the account, and its metric feeds the existing alarm and topic.
+
+Cost, a month: Route 53 health check US$0.50 for an AWS endpoint plus US$1.00 for HTTPS
+(published Route 53 pricing, read 2026-12-14); one CloudWatch alarm US$0.10. **About
+US$1.60, to be confirmed at apply.** The "up to 50 health checks for AWS endpoints" free
+offer (D8, A47) may apply to this endpoint; if it does, the check is US$0.00 and the total is
+US$0.10.
+
 ## 6. Build or buy (searched 2026-11-28)
 
 - **Database failover:** RDS Multi-AZ instance, Multi-AZ DB cluster, Aurora, Patroni (D1-D3,
