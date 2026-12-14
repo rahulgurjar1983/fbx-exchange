@@ -176,6 +176,10 @@ pub enum DefinitionFault {
     BeforeCommitAfterAppending(Vec<Record>),
     /// Fail the next this many definitions this way, so a range is retried before it is halved.
     BeforeCommitFor(u32),
+    /// Every definition of more than this many records rebuilds its segment, waits out the
+    /// statement bound and fails unanswered with no row written, as a rebuild too slow for the
+    /// host would; a range this size or smaller is defined as usual. It stays set.
+    OutlastsTheBoundAbove(u64),
     /// Define the segment, then fail as a reply lost after the commit: the row is written.
     AfterCommit,
     /// Define the segment, then fail as a reply lost after the commit and hide the row from the
@@ -755,6 +759,18 @@ impl JournalDb {
                 }
                 build(&self.client, first, last).await?;
                 return Err(IoError::unanswered(self.bounds.statement));
+            }
+            Some(DefinitionFault::OutlastsTheBoundAbove(records)) => {
+                self.definition_fault = Some(DefinitionFault::OutlastsTheBoundAbove(*records));
+                if last.saturating_sub(first) >= *records {
+                    build(&self.client, first, last).await?;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "a rebuild too slow for the host takes the whole statement bound"
+                    )]
+                    tokio::time::sleep(self.bounds.statement).await;
+                    return Err(IoError::unanswered(self.bounds.statement));
+                }
             }
             Some(DefinitionFault::AfterCommit | DefinitionFault::AfterCommitUnseen) | None => {}
         }

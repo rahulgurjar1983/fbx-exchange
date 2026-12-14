@@ -1238,3 +1238,60 @@ async fn a_definition_timed_out_in_flight_reports_it_and_a_lease_expiry_restart_
         "the backup verifier reads every affected record, the later seal included"
     );
 }
+
+#[tokio::test]
+async fn a_range_that_always_outlasts_the_bound_shrinks_across_steps_until_a_prefix_commits() {
+    let w = world().await;
+    let store = w.store();
+    let r = records(40);
+    let mut db = w.writer("a", Duration::from_secs(30)).await;
+    db.append(&r[..20]).await.expect("append");
+    let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect("reconcile");
+    db.fail_next_definition_for_test(DefinitionFault::OutlastsTheBoundAbove(5));
+    let mut appended = 20;
+    for _ in 0..4 {
+        match archiver.step(&mut db, &store).await {
+            Ok(_) => {}
+            Err(e) if e.is_storage() => {}
+            Err(e) => panic!("each step either commits a prefix or reports the timeout: {e}"),
+        }
+        if archiver.acknowledged().is_some() {
+            break;
+        }
+        assert_eq!(
+            db.segments().await.expect("segments"),
+            Vec::<SegmentKey>::new(),
+            "a definition that outlasts the bound writes no row"
+        );
+        db.append(&r[appended..appended + 5])
+            .await
+            .expect("a seal arrives between steps");
+        appended += 5;
+    }
+    assert!(
+        appended > 20,
+        "the first step used up its budget on the full range"
+    );
+    assert_eq!(
+        archiver.acknowledged(),
+        Some(head(&r[..5])),
+        "a later step resumes from the smaller range, not the advancing head, and the prefix that \
+         fits commits"
+    );
+    assert_eq!(
+        db.segments().await.expect("segments"),
+        vec![SegmentKey::new(G1, 1)]
+    );
+    assert_eq!(
+        walk(
+            &store.list().await.expect("list"),
+            Checkpoint::before_launch(G1),
+            None
+        )
+        .records,
+        r[..5].to_vec(),
+        "the backup verifier reads the committed prefix"
+    );
+}
