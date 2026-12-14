@@ -650,6 +650,29 @@ def a_switch_load_leaves_no_earlier_journal_in_the_database_or_the_bucket():
          f"the bucket is cleared before the fixture is appended: {order}")
 
 
+def a_start_that_never_serves_fails_naming_the_exchanges_last_lines():
+    clock = Clock()
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.env, r.stack, r.exchange = {}, SimpleNamespace(env=None), "fbx-rehearsal-x-exchange-1"
+    r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
+    r.tag = lambda name, ref: None
+    r.markets = lambda: (None, None)
+    r.serving = lambda: None
+    real = ur.docker, ur.time.monotonic, ur.time.sleep
+    logs = lambda *args, timeout=600, input=None: subprocess.CompletedProcess(
+        args, 0, "listening FBX_LISTEN 127.0.0.1:8080\n", "fbx-exchange: the launch names custody rails this exchange has no settings for\n")
+    ur.docker, ur.time.monotonic, ur.time.sleep = logs, clock.monotonic, clock.sleep
+    said = ""
+    try:
+        r.restage({"fbx-exchange": "x"}, False, "the switch fixture", users=False)
+    except SystemExit as e:
+        said = str(e)
+    finally:
+        ur.docker, ur.time.monotonic, ur.time.sleep = real
+    need("never served" in said and "custody rails this exchange has no settings for" in said,
+         f"a start that never serves fails naming the exchange's last log lines: {said!r}")
+
+
 def a_counted_start_excludes_the_rehearsals_own_reads():
     rows = {"read": 1000}
     events = []
@@ -811,6 +834,7 @@ def main():
     rollback_waits_for_the_largest_tail_the_hour_allows()
     a_switch_reader_starts_on_the_fixture_without_asking_the_stopped_exchange_for_users()
     a_switch_load_leaves_no_earlier_journal_in_the_database_or_the_bucket()
+    a_start_that_never_serves_fails_naming_the_exchanges_last_lines()
     a_counted_start_excludes_the_rehearsals_own_reads()
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     scheduled_snapshots_run()
