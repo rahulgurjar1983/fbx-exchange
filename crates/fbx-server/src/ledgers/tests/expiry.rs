@@ -111,13 +111,6 @@ fn pause() -> Body {
     body
 }
 
-fn resume() -> Body {
-    let (_, body) = zr::changed(&record_at(48), &[0, 1], |body| {
-        body["rail"] = "BTC/bitcoin".into();
-    });
-    body
-}
-
 #[test]
 fn a_preparation_61_minutes_after_its_authorization_is_refused() {
     let (l, prep, time) = btc_send();
@@ -402,24 +395,45 @@ fn a_negative_age_is_zero() {
 
 #[tokio::test]
 async fn a_restore_computes_the_same_age() {
-    let time = record_at(29).time;
+    let time = record_at(28).time;
     let records = journal(
         29,
         &[(
-            after(time, 90),
+            after(time, 61),
             record_at(29).account,
             record_at(29).body.clone(),
         )],
     );
-    for _ in 0..2 {
-        let refused = crate::replay::replay(&records, &mut Free)
-            .await
-            .expect_err("a replay computes the authorization's age from the record times");
-        assert!(
-            refused.to_string().contains("more than 60 minutes"),
-            "{refused}"
-        );
-    }
+    let (chain, book) = crate::replay::replay(&records[..29], &mut Free)
+        .await
+        .expect("the journal replays to the snapshot's cut");
+    let at = crate::encoding4::state(chain.head(), &book).expect("the cut's state");
+    let bytes = crate::encoding4::encode_state(&at).expect("the cut state encodes");
+    let decoded = crate::encoding4::decode(&bytes).expect("the snapshot decodes");
+    let (head, mut restored) = crate::encoding4::parts(&decoded).expect("the snapshot restores");
+    restored
+        .ledgers
+        .as_mut()
+        .expect("the restored book holds ledgers")
+        .fill_from(book.ledgers.clone().expect("the cut's ledgers"))
+        .expect("the snapshot agrees with the journal");
+    let used = records[..29]
+        .iter()
+        .map(|r| r.position.generation())
+        .collect();
+    let refused = crate::replay::replay_after(
+        fbx_journal::Chain::resume(head, fbx_journal::RecordFormat::Two, None),
+        restored,
+        &records[29..],
+        &mut Free,
+        used,
+    )
+    .await
+    .expect_err("a restore computes the authorization's age from the snapshot");
+    assert!(
+        refused.to_string().contains("more than 60 minutes"),
+        "{refused}"
+    );
 }
 
 #[tokio::test]
@@ -467,25 +481,30 @@ async fn a_recovery_preparation_without_its_final_completion_in_the_same_transac
     );
 }
 
-#[tokio::test]
-async fn a_recovery_preparation_is_never_broadcast_after_resume() {
-    let time = record_at(29).time;
-    let at = after(time, 61);
-    let account = record_at(29).account;
-    let records = journal(
-        29,
-        &[
-            (time, None, pause()),
-            (at, account, record_at(29).body.clone()),
-            (at, account, record_at(32).body.clone()),
-            (at, record_at(33).account, record_at(33).body.clone()),
-            (at, record_at(34).account, record_at(34).body.clone()),
-            (after(at, 1), None, resume()),
-            (after(at, 2), account, record_at(30).body.clone()),
-        ],
+#[test]
+fn a_recovery_preparation_is_never_broadcast_after_resume_and_keeps_r3() {
+    let (mut l, prep, time) = btc_send();
+    let later = after(time, 61);
+    l.set_flag("BTC/bitcoin", RailFlag::Paused, true);
+    l.inventory_tick(later);
+    l.prepare_check(27, 1, AttemptKind::Send)
+        .expect("the state machine takes an expired send while paused");
+    l.prepare_event_check(&prep, later)
+        .expect("R1x takes the expired send while paused");
+    l.prepared(&prep, Position::new(Generation::new(0), 40))
+        .expect("the recovery preparation is journaled");
+    l.set_flag("BTC/bitcoin", RailFlag::Paused, false);
+    assert!(
+        l.rail_expired("BTC/bitcoin", later),
+        "R3 stays while the recovery preparation's withdrawal is open"
     );
-    let refused = crate::replay::replay(&records, &mut Free)
-        .await
+    let refused = l
+        .broadcast_check(27, 1)
         .expect_err("a recovery preparation is never broadcast, even after resume");
     assert!(refused.to_string().contains("never broadcast"), "{refused}");
+    l.withdrawals.get_mut(&27).expect("withdrawal").state = State::Completed;
+    assert!(
+        !l.rail_expired("BTC/bitcoin", later),
+        "R3 lifts when the withdrawal ends"
+    );
 }

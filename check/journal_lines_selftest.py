@@ -2314,6 +2314,7 @@ def deposit_day_plants():
         "a credit after a sweep gave no room back": (rehearsal, [append(*raise_sepolia())], [append(*over_sepolia())], Z["deposit_day"]),
         "a send prepared 61 minutes after its authorization": (main, [append(*bitcoin_withdrawal, send_prepared(59))], [put("btc prepared", time=at(sent_at + 61))], Z["age"]),
         "a recovery preparation without its final completion": (main, [append(*bitcoin_withdrawal, recovery_pause, send_prepared(61), *recovery_completed(61))], [drop("btc recovery completed", "btc recovery balance", "btc recovery house")], Z["r1x"]),
+        "a recovery preparation whose final completion is in another transaction": (main, [append(*bitcoin_withdrawal, recovery_pause, send_prepared(61), *recovery_completed(61))], [end_with("btc prepared"), append(*recovery_completed(62))], Z["r1x"]),
         "a recovery preparation broadcast after resume": (main, [append(*bitcoin_withdrawal, recovery_pause, send_prepared(61), *recovery_completed(61))], [append(recovery_resumed, recovery_broadcast)], Z["r1x_broadcast"]),
         "a replacement send authorized after 61 minutes": (main, [append(*bitcoin_withdrawal, cancel_authorized(61))], [append(replacement(61)), drop("btc cancel authorized")], Z["r2"], ["attempt_authorized follows the withdrawal_prepared state machine"]),
         "a request on a rail 61 minutes after an unprepared send": (main, [append(*bitcoin_withdrawal, *second_request(59))], [put("btc second request", time=at(sent_at + 61))], Z["r3"]),
