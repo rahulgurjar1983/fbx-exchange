@@ -448,7 +448,7 @@ def older_reader(timeline):
     def docker(*args, timeout=600, input=None):
         calls.append(args)
         if args[0] == "logs":
-            return subprocess.CompletedProcess(args, 0, at()["log"], "")
+            return subprocess.CompletedProcess(args, 0, at()["log"], at().get("stderr", ""))
         if args[0] == "inspect":
             running, code, restarts = at()["state"]
             return subprocess.CompletedProcess(args, 0, f"{running}|{code}|{restarts}\n", "")
@@ -626,7 +626,7 @@ def a_switch_load_leaves_no_earlier_journal_in_the_database_or_the_bucket():
 
     def psql(db, sql):
         events.append(("psql", sql))
-        return "7" if "fbx_acquire" in sql else ""
+        return "7" if "fbx_acquire" in sql else "1" if "RETURNING" in sql else ""
 
     def docker(*args, timeout=600, input=None):
         events.append(("docker", *args))
@@ -723,7 +723,7 @@ def a_switch_load_names_every_generation_the_bucket_lists_as_beside():
     r.project, r.env, r.stack = "fbx-rehearsal-x", {}, SimpleNamespace(env=None)
     r.pil = SimpleNamespace(FILES=["-f", "deploy/compose.yaml"])
     r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
-    r.psql = lambda db, sql: "7" if "fbx_acquire" in sql else ""
+    r.psql = lambda db, sql: "7" if "fbx_acquire" in sql else "1" if "RETURNING" in sql else ""
 
     def docker(*args, timeout=600, input=None):
         if args[:1] == ("inspect",):
@@ -770,6 +770,56 @@ def each_switch_stage_that_reads_the_switch_object_has_it_put_after_its_load():
         rms = [k for k, e in enumerate(before) if e == ("rm", seq)]
         need(loads and puts and puts[-1] > loads[-1] and (not rms or puts[-1] > rms[-1]),
              f"{label}: the switch object is put after the last load, which hides every object, and after any removal: {before}")
+
+
+def retiming_refuses_a_time_it_does_not_shift():
+    records, obj, at, gen, seq = ur.switch_fixture()
+    now = 1_797_000_000.0
+    stamp = (1_797_000_000 * 1_000_000).to_bytes(8, "big")
+    for name, journal, objects in (
+            ("an object time other than launched_at", records, {seq: obj.replace(b"recovered_at\xf6", b"recovered_at\x1b" + stamp)}),
+            ("a record body time", [records[0], {"line": records[1]["line"].replace('"tick":10000', '"tick":10000,"listed_at":"2026-11-05T03:00:00.000000Z"'), "hash": ""}] + records[2:],
+             {seq: obj})):
+        try:
+            ur.retimed(journal, objects, now)
+            said = None
+        except SystemExit as e:
+            said = str(e)
+        need(said is not None and "time" in said, f"retiming fails hard on {name}, which it does not know how to shift: {said!r}")
+
+
+def the_retimed_sample_is_what_retiming_makes_now():
+    sample = json.loads(ur.RETIMED_SAMPLE.read_text()) if ur.RETIMED_SAMPLE.exists() else {}
+    made = ur.retimed_sample(sample.get("now", 0))
+    need(sample and made == sample,
+         "check/switch_retimed_sample.json is ur.retimed_sample at its own now; the writer test "
+         "the_retimed_switch_fixtures_are_what_the_writer_writes_at_the_shifted_time pins it to the writer's bytes")
+
+
+def the_archive_walk_reset_must_change_its_one_row():
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.project, r.env, r.stack = "fbx-rehearsal-x", {}, SimpleNamespace(env=None)
+    r.pil = SimpleNamespace(FILES=["-f", "deploy/compose.yaml"])
+    r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
+    r.psql = lambda db, sql: "7" if "fbx_acquire" in sql else ""
+    real = ur.docker
+    ur.docker = lambda *args, timeout=600, input=None: subprocess.CompletedProcess(args, 0, "MINIO_ROOT_USER=u\nMINIO_ROOT_PASSWORD=p\n", "")
+    try:
+        r.switch_load([{"line": "{}", "hash": "00"}])
+        said = None
+    except SystemExit as e:
+        said = str(e)
+    finally:
+        ur.docker = real
+    need(said is not None and "archive walk" in said, f"a switch load fails clearly when the archive walk reset changes no row: {said!r}")
+
+
+def the_older_readers_log_keeps_its_streams_apart():
+    refusal = "fbx-exchange: journal: a snapshot encoding that never was: 5"
+    why, _ = older_reader([
+        {"log": "", "state": ("true", 0, 0), "status": None},
+        {"log": "listening FBX_LISTEN 127.0.0.1:8080", "stderr": refusal + "\n", "state": ("false", 1, 0), "status": None}])
+    need(not why, f"a stdout line without a final newline does not swallow the refusal on stderr: {why}")
 
 
 def a_counted_start_excludes_the_rehearsals_own_reads():
@@ -937,6 +987,10 @@ def main():
     a_retimed_fixture_ends_now_and_still_chains_and_names_its_objects()
     a_switch_load_names_every_generation_the_bucket_lists_as_beside()
     each_switch_stage_that_reads_the_switch_object_has_it_put_after_its_load()
+    retiming_refuses_a_time_it_does_not_shift()
+    the_retimed_sample_is_what_retiming_makes_now()
+    the_archive_walk_reset_must_change_its_one_row()
+    the_older_readers_log_keeps_its_streams_apart()
     a_counted_start_excludes_the_rehearsals_own_reads()
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     scheduled_snapshots_run()

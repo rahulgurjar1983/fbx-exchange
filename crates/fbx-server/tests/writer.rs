@@ -19666,8 +19666,7 @@ fn fixture_object(seq: u64, object: &[u8]) -> serde_json::Value {
 
 /// The shared fixture's launch and listing, an encoding-4 snapshot of the listing, and the
 /// switch covering that snapshot record: the journal the rehearsal's fallback stage loads.
-async fn fallback_fixture_from_the_writer() -> serde_json::Value {
-    let (records, _, _) = shared_switch_fixture();
+async fn fallback_fixture_from_the_writer(records: &[Record]) -> serde_json::Value {
     let launch = records[0].position.generation();
     let start = records[1].time.get();
     let w = world().await;
@@ -19747,7 +19746,8 @@ async fn fallback_fixture_from_the_writer() -> serde_json::Value {
 
 #[tokio::test]
 async fn the_fallback_switch_fixture_restores_from_encoding_4_across_a_missing_switch_object() {
-    let produced = Box::pin(fallback_fixture_from_the_writer()).await;
+    let (records, _, _) = shared_switch_fixture();
+    let produced = Box::pin(fallback_fixture_from_the_writer(&records)).await;
     let committed: serde_json::Value =
         serde_json::from_str(SWITCH_FALLBACK_FIXTURE).expect("the fallback fixture parses");
     assert_eq!(
@@ -19757,6 +19757,104 @@ async fn the_fallback_switch_fixture_restores_from_encoding_4_across_a_missing_s
         serde_json::to_string(&produced).expect("json")
     );
     Box::pin(fallback_restores_across_the_switch(&committed)).await;
+}
+
+const SWITCH_RETIMED_SAMPLE: &str = include_str!("../../../check/switch_retimed_sample.json");
+
+fn sample_records(journal: &serde_json::Value) -> Vec<Record> {
+    journal
+        .as_array()
+        .expect("a journal")
+        .iter()
+        .map(|item| Record::parse_line(item["line"].as_str().expect("a line")).expect("a record"))
+        .collect()
+}
+
+/// The shared switch fixture's journal through the switch, made by the writer from a launch and
+/// listing: a twin's encoding-4 snapshot of the listing projected to encoding 5 at `time`.
+async fn switch_fixture_from_the_writer(records: &[Record], time: UtcMicros) -> serde_json::Value {
+    let launch = records[0].position.generation();
+    let w = world().await;
+    let twin = world().await;
+    for world in [&w, &twin] {
+        let mut db = JournalDb::connect(&world.writer_url, "fixture", LEASE)
+            .await
+            .expect("the lease is free");
+        db.append(&records[..2])
+            .await
+            .expect("the launch and the listing append");
+        db.release()
+            .await
+            .expect("a clean stop gives the lease back");
+    }
+    let mut same = fixture_writer(&twin, "twin", launch, records[1].time.get())
+        .await
+        .expect("the listing replays");
+    let at = same
+        .snapshot(time)
+        .await
+        .expect("the twin's snapshot of the listing");
+    let four = twin.store.snapshot(at).await.expect("get").expect("there");
+    same.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let switch = w.forge_switch_at(&four, at, time).await;
+    let db = JournalDb::connect(&w.writer_url, "fixture-scan", LEASE)
+        .await
+        .expect("the lease is free");
+    let journal = db
+        .records(1)
+        .await
+        .expect("records")
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "line": r.to_line().expect("a record line"),
+                "hash": r.hash().expect("a record hash").to_string(),
+            })
+        })
+        .collect::<Vec<_>>();
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let object = w.store.snapshot(switch).await.expect("get").expect("there");
+    serde_json::json!({
+        "journal": journal,
+        "objects": { switch.seq().to_string(): lower_hex(&object) },
+    })
+}
+
+#[tokio::test]
+async fn the_retimed_switch_fixtures_are_what_the_writer_writes_at_the_shifted_time() {
+    let sample: serde_json::Value =
+        serde_json::from_str(SWITCH_RETIMED_SAMPLE).expect("the retimed sample parses");
+    let switch = &sample["switch"];
+    let records = sample_records(&switch["journal"]);
+    let produced = Box::pin(switch_fixture_from_the_writer(&records, records[2].time)).await;
+    assert_eq!(
+        produced["journal"].as_array().expect("a journal")[..],
+        switch["journal"].as_array().expect("a journal")[..3],
+        "the rehearsal's retimed switch journal is the writer's at the shifted time"
+    );
+    assert_eq!(
+        produced["objects"], switch["objects"],
+        "the rehearsal's retimed switch object is the writer's at the shifted time"
+    );
+    let fallback = &sample["fallback"];
+    let records = sample_records(&fallback["journal"]);
+    let produced = Box::pin(fallback_fixture_from_the_writer(&records)).await;
+    assert_eq!(
+        produced["journal"], fallback["journal"],
+        "the rehearsal's retimed fallback journal is the writer's at the shifted time"
+    );
+    for name in ["older", "switch"] {
+        let seq = produced[name]["covers_seq"].as_u64().expect("a sequence");
+        assert_eq!(
+            produced[name]["object"],
+            fallback["objects"][seq.to_string()],
+            "the rehearsal's retimed {name} object is the writer's at the shifted time"
+        );
+    }
 }
 
 async fn fixture_writer(
