@@ -198,24 +198,29 @@ deletes rows, so it keeps the row that depends on them in the same transaction.
 - Equal bytes and adequate retention: fine.
 - **Missing, past the bucket's expiry**: expired, counted, not a breach. Expiry is the
   lifecycle's, not the lock's: `FBX_ARCHIVE_EXPIRY_DAYS` (certification: 2, as `stack.tf`; unset in
-  production, where nothing expires). The lifecycle counts from the put, and a put can be late
-  (a bucket outage, a catch-up after a restart), so the count starts from the latest time the
-  put can have been made (review round 1, finding B). No put time is stored. The latest bound
-  the journal holds is the definition of the next segment: the archiver defines it only after
-  this one's put (`archive.rs` `step_until`; spec 1 Records 3, "It never starts the next segment
-  before then"). So the migration adds `segment.defined_at`, filled by the database's clock
-  (`fbx_now()`) when `fbx_define_segment` inserts the row; rows that exist when the migration
-  runs get the migration's time, which is later than their real definition, so it excuses less.
-  A missing segment is expired once the later of its last record's time and the next segment's
-  `defined_at`, plus that many days, rounded up to the next 00:00 UTC (D5), has passed on the
-  trusted clock (the walk: the service clock, and a walk on an untrusted reading fails and is
-  tried again; the start: the trusted time the writer starts at). A segment with no next segment
-  is never expired. A missing segment younger than that is a breach, so a real deletion between
-  day 1 (the lock ends) and day 2 is not taken for expiry. The database and the exchange share
-  one host clock on the pilot (Postgres runs in the same Compose stack, `deploy/compose.yaml`
-  `postgres`); a database clock behind the trusted one would excuse that much early.
-  `a_segment_put_late_and_removed_before_its_put_expiry_is_a_breach` and
-  `a_late_put_expires_at_the_first_midnight_after_the_next_definition_plus_the_expiry` (fbx-io
+  production, where nothing expires). S3 reports creation at whole seconds and expires an object
+  at the first 00:00 UTC at or after its creation second plus the expiry days (D5), so a removal
+  is lawful from the earliest instant it could have passed, not the latest. The lifecycle counts
+  from the put, and no put time is stored, so the walk bounds the put from what it knows: no
+  earlier than the segment's last record, no later than the next segment's `defined_at` (the
+  archiver defines it only after this one's put, `archive.rs` `step_until`; spec 1 Records 3, "It
+  never starts the next segment before then"). The count uses the earliest bound: the last
+  record's time, which soundly precedes any put of it, truncated to the second is the earliest
+  creation S3 can have seen. The next definition is only what tells the walk a segment follows,
+  and a segment with no next segment is never expired. A missing segment is expired once that
+  earliest creation second plus the expiry, rounded up to 00:00 UTC only when it is not already
+  one (D5), has passed on the trusted clock (the walk: the service clock, and a walk on an
+  untrusted reading fails and is tried again; the start: the trusted time the writer starts at).
+  Counting from the earliest bound is what keeps a lawful expiry from reading as a breach: the
+  incident of 2026-12-13 was an object S3 created at 2026-12-11T00:00:00Z and deleted at the
+  2026-12-13 midnight, which the latest bound (the next definition, a microsecond past midnight)
+  pushed a day later. A missing segment younger than its earliest expiry is a breach, so a real
+  deletion inside that window is still caught; once a journal is down past the expiry, a deletion
+  and the expiry are not distinguishable, and certification's answer is the wipe (plan 1x).
+  `an_expiry_counts_from_the_earliest_second_the_object_can_have_been_created`,
+  `a_missing_segment_expires_from_its_last_record_not_the_next_definition`,
+  `a_segment_whose_last_record_is_past_the_expiry_missing_now_is_expired` and
+  `a_start_missing_a_segment_whose_last_record_is_past_the_expiry_starts` (fbx-io
   `bounded_start`), and `the_archive_walk_judges_expiry_by_the_service_clock` (fbx-api `http`),
   go red without it. Spec 1 Records 3 calls any delete marker a breach (`specs/001-crypto-batch-demo.md:571-577`);
   this exception for certification needs a recorded spec amendment, owner decision 9.
@@ -253,6 +258,11 @@ latch, and the process exits as it does today for any writer stop (`main.rs:1473
 known breach. `serve()` does not change. A breach found while archiving (`writer.rs:625`) is
 written to the row the same way. This replaces this draft's first idea (stay up with 503
 `integrity_breach`), which any restart would have undone. Owner decision 3.
+
+A breach the on-call proves was the bucket's lifecycle expiry may be cleared on certification
+only, with the recorded SQL in `docs/pilot-runbook.md`, "A recorded archive breach"; any other
+breach goes to the owner. This slice builds no clearing command (production's, below, is a
+go-live condition).
 
 **A failure to record is not a breach (review round 1, finding C).** A database error while the
 writer records a clean page does not stop trading: the writer stays up, the page's mark is not
@@ -527,7 +537,9 @@ Draft 5 section 3, unchanged: `snapshot_records()` reads every `snapshot` record
    60 s.** **Approved by the owner, 2026-11-28: 60 s.** `START_BOUND` lands in slice 1 (below).
 3. **A breach the walk finds is recorded**, the writer stops, and every later start refuses until
    the on-call clears it (a recorded operator event, as spec 1 Records 3's breach handling).
-   **Recommended: yes.**
+   **Recommended: yes.** On certification, a breach proven to be the bucket's lifecycle expiry is
+   cleared by the recorded SQL in `docs/pilot-runbook.md`; in production only a journaled,
+   lease-checked command clears it (a go-live condition, not this slice).
 4. **A new typed code `starting`**, apart from `resuming`. **Recommended: yes.**
 5. **Defer the archive mark** (slice 6) until before mainnet. **Recommended: defer.**
 6. **No change to the cut rule** for empty seals (option d). **Recommended: no change.**
@@ -585,7 +597,9 @@ No tool replaces the probe. It uses code already in the repo.
   or if the current object version is a delete marker, the write operation succeeds."
 - D5, expiry timing (https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-configuration-examples.html):
   a rule of 0 days means objects "are eligible for archival ... at midnight UTC following
-  creation", so lifecycle days count to a midnight UTC. The plan rounds up to the next 00:00 UTC.
+  creation", so lifecycle days count to a midnight UTC. Creation is reported at whole seconds;
+  the plan counts from the earliest possible creation second (the last record's time, truncated)
+  and rounds the creation second plus the expiry up to 00:00 UTC only when it is not already one.
 - D4, `PutObject`'s `x-amz-version-id` (https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html):
   "Amazon S3 automatically generates a unique version ID for the object being stored. Amazon S3
   returns this ID in the response." (slice 6 only.)
