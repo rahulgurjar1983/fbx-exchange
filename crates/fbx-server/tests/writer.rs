@@ -19676,6 +19676,10 @@ async fn s2a_writes_encoding_5_after_the_switch() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "every snapshot's restore, next snapshot and comparison reads as one differential"
+)]
 async fn a_restore_from_each_snapshot_equals_a_full_replay_to_the_same_record() {
     let w = world().await;
     let twin = world().await;
