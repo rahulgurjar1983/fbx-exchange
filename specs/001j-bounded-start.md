@@ -206,8 +206,12 @@ deletes rows, so it keeps the row that depends on them in the same transaction.
   archiver defines it only after this one's put, `archive.rs` `step_until`; spec 1 Records 3, "It
   never starts the next segment before then"). The count uses the earliest bound: the last
   record's time, which soundly precedes any put of it, truncated to the second is the earliest
-  creation S3 can have seen. The next definition is only what tells the walk a segment follows,
-  and a segment with no next segment is never expired. A missing segment is expired once that
+  creation S3 can have seen. That bound is read on the exchange's clock while S3 stamps creation
+  on its own: it is sound only while the host clock is not behind S3's, which the certification
+  proof measures with `chronyc tracking` beside the object's `LastModified`
+  (`docs/pilot-runbook.md`, "A recorded archive breach"); a host clock behind S3's would count a
+  removal lawful before S3 could write it. The next definition is only what tells the walk a
+  segment follows, and a segment with no next segment is never expired. A missing segment is expired once that
   earliest creation second plus the expiry, rounded up to 00:00 UTC only when it is not already
   one (D5), has passed on the trusted clock (the walk: the service clock, and a walk on an
   untrusted reading fails and is tried again; the start: the trusted time the writer starts at).
@@ -607,6 +611,8 @@ No tool replaces the probe. It uses code already in the repo.
   creation", so lifecycle days count to a midnight UTC. Creation is reported at whole seconds;
   the plan counts from the earliest possible creation second (the last record's time, truncated)
   and rounds the creation second plus the expiry up to 00:00 UTC only when it is not already one.
+  The record time is the exchange's and creation is S3's, so the certification proof also measures
+  the host's chrony offset against S3's `LastModified` before treating a removal as lawful.
 - D4, `PutObject`'s `x-amz-version-id` (https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html):
   "Amazon S3 automatically generates a unique version ID for the object being stored. Amazon S3
   returns this ID in the response." (slice 6 only.)
