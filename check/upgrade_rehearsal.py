@@ -333,7 +333,7 @@ def judge_switch(f):
     if not any(OLD_REFUSAL.fullmatch(line) for line in old["log"].splitlines()):
         out["U24"].append(f"the older release's log has no line {OLD_REFUSAL.pattern!r}: {old['log'][-300:]!r}")
     if old["served"]:
-        out["U24"].append("the older release answered /v1/status 200 on a journal holding the switch")
+        out["U24"].append("the older release started its writer (a start line) on a journal holding the switch")
     if old["exit_code"] == 0 and old["restarts"] == 0:
         out["U24"].append(f"the older release never exited within {REFUSAL_WAIT_S} s")
     missing = f["stages"]["missing"]
@@ -998,7 +998,9 @@ class Rehearsal:
             self.tag(name, ref)
         self.env.pop("FBX_COMPRESSED_SNAPSHOTS", None)
         self.stack.env = self.env
-        self.recreate(label)
+        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", timeout=900)
+        if r.returncode != 0:
+            die(f"{label}: recreating the exchange exited {r.returncode}: {r.stderr[-500:]}")
         deadline = self.monotonic() + REFUSAL_WAIT_S
         stage = {"log": "", "served": False, "exit_code": 0, "restarts": 0}
         while True:
@@ -1010,12 +1012,12 @@ class Rehearsal:
             exited = state[0] == "false" and int(state[1]) != 0
             stage["exit_code"] = int(state[1]) if exited else stage["exit_code"]
             stage["restarts"] = int(state[2])
-            stage["served"] = stage["served"] or self.serving() == 200
+            stage["served"] = any(line.startswith("start: ") for line in stage["log"].splitlines())
             refused = any(OLD_REFUSAL.fullmatch(line) for line in stage["log"].splitlines())
             if self.monotonic() >= deadline:
                 break
             self.sleep(1)
-        self.compose("stop", "exchange", "front", timeout=900)
+        self.compose("stop", "exchange", timeout=900)
         say(f"{label}: refusal line {'seen' if refused else 'not seen'}, served {stage['served']}, exit {stage['exit_code']}, restarts {stage['restarts']}")
         return stage
 
