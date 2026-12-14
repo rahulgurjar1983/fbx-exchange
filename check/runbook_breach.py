@@ -10,6 +10,9 @@ MARKER = "Clear a local archive breach marker before R13"
 RESUME = "**R13. Resume the rails"
 STDIN = re.compile(r"<\s*/dev/null\b")
 SUDO_COMPOSE = re.compile(r"\bsudo\b[^\n]*\bdocker compose\b")
+WINDOW = "from the segment's last-record time to the walk's time"
+OLD_WINDOW = "day before and the day of"
+AWS_CLI_IMAGE = "public.ecr.aws/aws-cli/aws-cli"
 
 
 def section(text, start, stop):
@@ -36,6 +39,7 @@ def main():
     text = RUNBOOK.read_text()
     breach = section(text, BREACH, "### The database backup disk is filling")
     marker = section(text, MARKER, RESUME)
+    flat = re.sub(r"\s+", " ", breach)
     problems = []
     if "sudo -i" not in breach:
         problems.append(f"{RUNBOOK.name} does not say to run the archive breach procedure from a root shell (`sudo -i`); `/opt/fbx/host.env` is root-only")
@@ -54,6 +58,13 @@ def main():
         problems.append(f"{RUNBOOK.name} runs the chrony journal with literal dates; use <start> and <end> like the section's other placeholders")
     if "slew" not in breach:
         problems.append(f"{RUNBOOK.name} does not say that chrony also corrects by slewing, so a step-free journal does not prove the offset at the marker's instant")
+    if OLD_WINDOW in flat:
+        problems.append(f"{RUNBOOK.name} runs the chrony journal over only the day before and the day of the marker, but the clock mattered when the segment was written; start the window at the segment's last-record time")
+    if WINDOW not in flat:
+        problems.append(f"{RUNBOOK.name} does not run the chrony journal from the segment's last-record time to the walk ({WINDOW})")
+    if not any("list-object-versions" in line and AWS_CLI_IMAGE in line
+               for line in lines(breach)):
+        problems.append(f"{RUNBOOK.name} lists the key's versions with a host `aws` command; the host's package lists do not install it, so run it from the {AWS_CLI_IMAGE} container its own scripts use")
     for where, region in (("the archive breach section", breach), ("the marker step before R13", marker)):
         for command in compose_commands(region):
             if not STDIN.search(unquoted(command)):
@@ -61,7 +72,7 @@ def main():
     if problems:
         print(f"FAIL S.1 {NAME}: {'; '.join(problems)}")
         sys.exit(1)
-    print(f"PASS S.1 {NAME}: the archive breach procedure runs from a root shell that loads /opt/fbx/host.env, uses the host's instance role for AWS, never prefixes compose with sudo, every compose exec and run closes stdin, and the clock evidence is `chronyc tracking` plus the chrony journal for the marker's day with the slewing limit stated")
+    print(f"PASS S.1 {NAME}: the archive breach procedure runs from a root shell that loads /opt/fbx/host.env, lists versions through the host's AWS CLI container with its instance role, never prefixes compose with sudo, every compose exec and run closes stdin, and the clock evidence is `chronyc tracking` plus the chrony journal from the segment's last-record time to the walk with the slewing limit stated")
 
 
 if __name__ == "__main__":
