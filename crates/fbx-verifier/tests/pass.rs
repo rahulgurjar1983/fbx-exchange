@@ -986,7 +986,25 @@ async fn a_restart_at_the_switch_refuses_an_encoding_4_record_in_the_next_segmen
     );
 }
 
-fn switch_only_records() -> Vec<Record> {
+const SWITCH_OBJECT_HEX: &str = include_str!("../../../check/snapshot_encoding_5_open.hex");
+
+fn switch_object_and_digest() -> (Vec<u8>, [u8; 32]) {
+    let mut lines = SWITCH_OBJECT_HEX.lines();
+    let object = hex::decode(lines.next().expect("the object's hex")).expect("encoding-5 hex");
+    let digest = lines
+        .next()
+        .and_then(|line| line.strip_prefix("sha256 "))
+        .expect("the oracle's published digest");
+    let mut bytes = [0_u8; 32];
+    hex::decode_to_slice(digest, &mut bytes).expect("a SHA-256");
+    (object, bytes)
+}
+
+fn snapshot_key(at: Position) -> String {
+    format!("snapshots/{:032x}/{:020}", at.generation().get(), at.seq())
+}
+
+fn switch_only_records(digest: [u8; 32]) -> Vec<Record> {
     let custody = Custody::new(
         vec![Rail {
             id: "BTC/bitcoin-regtest".to_owned(),
@@ -1010,7 +1028,7 @@ fn switch_only_records() -> Vec<Record> {
             None,
             Body::Snapshot {
                 covers: chain.head().position,
-                digest: [7; 32],
+                digest,
                 format: 5,
             },
         )
@@ -1031,7 +1049,12 @@ fn switch_only_records() -> Vec<Record> {
 #[tokio::test]
 async fn the_verifier_walks_a_journal_holding_the_switch() {
     let mut w = world().await;
-    let records = switch_only_records();
+    let (object, digest) = switch_object_and_digest();
+    let records = switch_only_records(digest);
+    let Body::Snapshot { covers, .. } = &records[2].body else {
+        panic!("a switch record")
+    };
+    w.storage.put_both(&snapshot_key(*covers), &object).await;
     w.append_and_define(&records, &[(1, 3), (4, 4)]).await;
     w.upload(&records, 1, 3).await;
     w.upload(&records, 4, 4).await;

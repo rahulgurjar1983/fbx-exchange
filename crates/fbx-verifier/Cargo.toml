@@ -21,6 +21,7 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 fbx-core = { path = "../fbx-core" }
 fbx-io = { path = "../fbx-io" }
 fbx-test-db = { path = "../fbx-test-db" }
+hex = "0.4"
 rand = "0.9"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
