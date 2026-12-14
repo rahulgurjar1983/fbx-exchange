@@ -618,15 +618,41 @@ writes fail `AccessDenied`. Row 1 showed the operator alone sets and releases ho
 
 The archive walk (plan 1j section 4.2) found a segment missing, changed or weakly locked. It
 recorded the breach in the journal's `archive_walk` row and stopped the exchange. Every later
-start refuses with `a walk recorded a breach at segment <key>`. No command clears the row yet
-(owner decision 3 names the clearing; no slice builds it), so a restart cannot help.
+start refuses with `a walk recorded a breach at segment <key>`. No command clears the row, so a
+restart cannot help: the on-call clears one proven to be the bucket's lifecycle expiry, on
+certification only, as below. Any other breach goes to the owner.
 
-1. Do not restart the exchange or edit the row. Tell the owner, with the key and the reason
-   from the refusal.
-2. Keep the evidence: the refusal line, the exchange's log since the last start, and the
-   object versions at that key (`aws s3api list-object-versions --bucket <bucket> --prefix <key>`).
-3. Certification: the answer is the wipe of plan 1x (`pilot-wipe.sh`, in "The pilot host stack" below), after the owner
-   says so. Production: the owner decides; no recovery exists yet.
+1. Do not restart the exchange or edit the row. Keep the evidence: the row, the refusal lines,
+   the exchange's log since the last start, and every version at that key
+   (`aws s3api list-object-versions --bucket <bucket> --prefix <key>`).
+
+2. A breach is the lifecycle's, not a deletion or a tamper, only when the versions show:
+   - the current version is a delete marker stamped `00:00:00Z` (the lifecycle writes one at a
+     midnight; a hand delete carries no such stamp);
+   - that midnight is the first at or after the object's creation (`LastModified`, whole
+     seconds) plus `FBX_ARCHIVE_EXPIRY_DAYS` days, with no round-up when creation plus the days
+     is already a midnight;
+   - no other version of the key holds other bytes or an earlier delete marker.
+
+   The breach recorded at 21:20:45Z on 2026-12-13 met this for `.../00000000000004100197`:
+   `LastModified` 2026-12-11T00:00:00Z and the lifecycle's delete marker at
+   2026-12-13T00:00:00Z, two days later.
+
+3. On certification only, with the exchange stopped, clear exactly that row as the postgres
+   superuser, substituting the recorded values (the `WHERE` refuses any other breach; exactly one
+   row must change):
+
+   ```bash
+   sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -v ON_ERROR_STOP=1 \
+     -U postgres -d journal -c \
+     "UPDATE archive_walk SET breach = NULL, breach_first = NULL, breach_generation = NULL \
+      WHERE id = 1 AND breach_first = <n> AND breach = '<the recorded text>' RETURNING id;"
+   ```
+
+4. Any other breach — another version, an object that is not the segment's bytes, a weak lock, a
+   missing object younger than the expiry, or a marker not at a lawful midnight — is not cleared.
+   Tell the owner with the evidence. Production clears nothing yet (a go-live condition): the
+   owner decides.
 
 ### The database backup disk is filling
 
