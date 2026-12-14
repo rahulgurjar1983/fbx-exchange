@@ -894,7 +894,11 @@ class Rehearsal:
 
     def switch_load(self, records):
         self.compose("stop", "exchange", "front", timeout=900)
-        self.psql("journal", "TRUNCATE journal")
+        self.psql("journal", "TRUNCATE journal, segment")
+        self.psql("journal", "DELETE FROM archive_walk")
+        r = self.mc("rm", "--recursive", "--force", "local/fbx-journal")
+        if r.returncode != 0:
+            die(f"the bucket's earlier objects were not hidden: {r.stderr[-300:]}")
         deadline = time.monotonic() + 90
         epoch = None
         while time.monotonic() < deadline:
@@ -909,13 +913,17 @@ class Rehearsal:
         self.psql("journal", f"SELECT fbx_append({epoch}, ARRAY[{lines}]::text[])")
         self.psql("journal", f"SELECT fbx_release({epoch})")
 
-    def switch_object(self, obj, generation, seq, put=True):
+    def mc(self, *args):
         container = f"{self.project}-minio-1"
-        key = f"snapshots/{generation}/{seq:020}"
         envs = dict(line.split("=", 1) for line in docker("inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", container).stdout.splitlines() if "=" in line)
         if "MINIO_ROOT_USER" not in envs or "MINIO_ROOT_PASSWORD" not in envs:
             die(f"the minio container names no root credentials: {sorted(envs)}")
         host = f"http://{envs['MINIO_ROOT_USER']}:{envs['MINIO_ROOT_PASSWORD']}@127.0.0.1:9000"
+        return docker("exec", "-e", f"MC_HOST_local={host}", container, "mc", *args)
+
+    def switch_object(self, obj, generation, seq, put=True):
+        container = f"{self.project}-minio-1"
+        key = f"snapshots/{generation}/{seq:020}"
         if put:
             with tempfile.NamedTemporaryFile(delete=False) as handle:
                 handle.write(obj)
@@ -924,9 +932,9 @@ class Rehearsal:
             copied = docker("cp", local, f"{container}:/tmp/switch-object")
             if copied.returncode != 0:
                 die(f"the switch object did not reach the minio container: {copied.stderr[-300:]}")
-            r = docker("exec", "-e", f"MC_HOST_local={host}", container, "mc", "cp", "/tmp/switch-object", f"local/fbx-journal/{key}")
+            r = self.mc("cp", "/tmp/switch-object", f"local/fbx-journal/{key}")
         else:
-            r = docker("exec", "-e", f"MC_HOST_local={host}", container, "mc", "rm", f"local/fbx-journal/{key}")
+            r = self.mc("rm", f"local/fbx-journal/{key}")
         if r.returncode != 0:
             die(f"the switch object at {key} was not {'put' if put else 'removed'}: {r.stderr[-300:]}")
 
