@@ -4104,6 +4104,13 @@ def roll_p16_input(rig):
                                  ("5" * 40, {**spec, "from": "5" * 40}, False), (target, {**spec, "from": P15_FROM}, False)):
         if (not p16_tie(given, planted, target)) != ties:
             problems.append(f"a fixture pointer of {planted} with p16's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
+    problems += p16_real_pointer_problems(AWS / "pilot-release", spec, target)
+    for planted, ties in ((P16_FROM, True), (target, True), (head_commit(), True), (P15_FROM, False), ("5" * 40, False), ("not a commit", False)):
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = Path(scratch) / "pilot-release"
+            fixture.write_text(planted + "\n")
+            if (not p16_real_pointer_problems(fixture, spec, target)) != ties:
+                problems.append(f"a pointer file holding {planted} should {'keep' if ties else 'break'} the tie")
     tasks, handlers = play_names()
     names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
     for name in spec.get("expected_changed_tasks", []):
