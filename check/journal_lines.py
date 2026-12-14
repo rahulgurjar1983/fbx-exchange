@@ -1095,13 +1095,14 @@ class Replay:
         self.move_rule = None
         self.pending_book = body.get("book") if isinstance(body, dict) else None
         if self.r1x_wait is not None:
-            want_id, want_attempt = self.r1x_wait
+            want_id, want_attempt, want_time = self.r1x_wait
             self.r1x_wait = None
             checks[ZS["r1x"]] = (
                 kind == "withdrawal_completed"
                 and isinstance(body, dict)
                 and body.get("id") == want_id
                 and body.get("attempt") == want_attempt
+                and record.get("time") == want_time
             )
         if self.expect:
             want = self.expect.pop(0)
@@ -1515,7 +1516,7 @@ class Replay:
                 checks[ZS["age"]] = not expired or recovery
                 if recovery:
                     checks[ZS["r1x"]] = True
-                    self.r1x_wait = (body["id"], attempt)
+                    self.r1x_wait = (body["id"], attempt, record["time"])
         else:
             checks["an attempt is one past the withdrawal's last prepared attempt"] = attempt == newest + 1
             checks["withdrawal_prepared from requested (a send, attempt 1), in_flight, or sending after a refused broadcast (the state machine)"] = self.may_prepare(w, body["kind"], attempt, False)

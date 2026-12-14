@@ -525,6 +525,7 @@ impl Ledgers {
         self.removals = history.removals;
         self.credits_out = history.credits_out;
         self.withdrawals = history.withdrawals;
+        self.auth_times = history.auth_times;
         self.client_ids = history.client_ids;
         self.cursors = history.cursors;
         self.reconciled = history.reconciled;
