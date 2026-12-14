@@ -214,9 +214,14 @@ deletes rows, so it keeps the row that depends on them in the same transaction.
   Counting from the earliest bound is what keeps a lawful expiry from reading as a breach: the
   incident of 2026-12-13 was an object S3 created at 2026-12-11T00:00:00Z and deleted at the
   2026-12-13 midnight, which the latest bound (the next definition, a microsecond past midnight)
-  pushed a day later. A missing segment younger than its earliest expiry is a breach, so a real
-  deletion inside that window is still caught; once a journal is down past the expiry, a deletion
-  and the expiry are not distinguishable, and certification's answer is the wipe (plan 1x).
+  pushed a day later. A missing segment younger than its earliest expiry is a breach, so a
+  deletion before that earliest expiry is still caught. A late put is the gap: a bucket outage
+  can delay a segment's put past its last record, so S3 creates the object later than the
+  earliest bound, and a hand deletion between that bound's expiry and the delayed creation plus
+  the expiry reads as expired. Nothing stored bounds the put closer (the `segment` row has no put
+  time; slice 6's `version_id` is deferred), so certification accepts that gap, its bucket
+  holding no real records; once a journal is down past the expiry, a deletion and the expiry are
+  not distinguishable, and certification's answer is the wipe (plan 1x).
   `an_expiry_counts_from_the_earliest_second_the_object_can_have_been_created`,
   `a_missing_segment_expires_from_its_last_record_not_the_next_definition`,
   `a_segment_whose_last_record_is_past_the_expiry_missing_now_is_expired` and
