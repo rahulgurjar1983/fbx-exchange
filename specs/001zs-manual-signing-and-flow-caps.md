@@ -334,10 +334,10 @@ a rehearsal journal's snapshot carries it too, 1zr section 5) gains two fields, 
 (uint), `amount`]: the sum for the UTC day of the account's newest credit of the asset; no entry
 before its first credit). The top-level `limits` stays four members wide, so test-journal snapshots
 do not change. A restore checks both against replay, as it does `daily` (spec 1c section 6).
-Until slice 15 a four-key journal that has snapshotted must not take a five-key `limits_changed`:
-the restore starts `deposit_daily` empty at the snapshot's head, so a credit before it would not
-count, where full replay counts it. The writer cannot tell a restored book from a replayed one, so
-this is a procedure, not a check.
+A credit counts toward `deposit_daily` only while a `deposit_day` is in force, so a four-key
+journal's credits before a five-key `limits_changed` count in neither a restore from a snapshot
+nor a full replay: both start the count at the change, and the two cannot disagree about a later
+credit. The count is a check in the writer, not a procedure.
 
 **Line checker and vectors.** `check/journal_lines.py` gains: the five-key pilot-rules `limits` grammar
 and the four-key grammar with `deposit_day` refused in every other journal; step 4 of the classification; the credit
@@ -555,7 +555,8 @@ Tests: `a_mainnet_launch_with_the_new_caps_is_taken_and_one_above_is_refused`;
 `a_second_usdt_credit_past_100_in_a_utc_day_goes_to_over_limit`;
 `the_day_rolls_over_at_utc_midnight_by_record_time`;
 `a_limits_changed_above_the_maximum_is_refused`; `a_btc_reset_lowers_and_restores_deposit_day`;
-`a_snapshot_restore_keeps_deposit_daily`; `a_rehearsal_journal_enforces_deposit_day`. They fail today because no `deposit_day` exists and
+`a_snapshot_restore_keeps_deposit_daily`; `a_rehearsal_journal_enforces_deposit_day`;
+`a_restore_from_a_snapshot_and_a_full_replay_agree_after_a_five_key_change`. They fail today because no `deposit_day` exists and
 `check_pilot_caps` refuses anything above 50,000 (`ledgers.rs:986-997`). The tests that pin 50,000
 today (`ledgers.rs:4684-4706`, `crates/fbx-api/tests/launch_terms/mod.rs:80-83`) are replaced in the
 tests commit by these, because this plan changes the rule they test; that is a spec change, not a
