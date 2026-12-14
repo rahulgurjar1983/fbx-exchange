@@ -3986,7 +3986,10 @@ def roll_p16_input(rig):
         problems.append(f"the input selftest refuses p16: {(validated.stdout + validated.stderr)[-300:]}")
     release = (AWS / "pilot-release").read_text().strip()
     problems += p16_tie(spec, release)
-    for planted, given, ties in ((P16_FROM, spec, True), (P15_FROM, spec, False), ("5" * 40, spec, False),
+    added = subprocess.run(["git", "-C", str(ROOT), "log", "--diff-filter=A", "--format=%H", "--",
+                            str(P16_INPUT.relative_to(ROOT))], capture_output=True, text=True)
+    recorded = (added.stdout.split() or ["5" * 40])[-1]
+    for planted, given, ties in ((P16_FROM, spec, True), (recorded, spec, True), (P15_FROM, spec, False), ("5" * 40, spec, False),
                                  ("5" * 40, {**spec, "from": "5" * 40}, False), (P15_FROM, {**spec, "from": P15_FROM}, False)):
         if (not p16_tie(given, planted)) != ties:
             problems.append(f"a release pointer of {planted} with p16's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
