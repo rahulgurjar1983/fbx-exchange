@@ -1038,11 +1038,7 @@ async fn an_unseen_committed_definition_is_reused_after_the_retry_breaks_the_cha
         "the committed range is not defined again"
     );
     assert_eq!(
-        store
-            .get(defined.key())
-            .await
-            .expect("get")
-            .as_deref(),
+        store.get(defined.key()).await.expect("get").as_deref(),
         Some(defined.bytes()),
         "the committed bytes are the ones put"
     );
