@@ -622,6 +622,14 @@ start refuses with `a walk recorded a breach at segment <key>`. No command clear
 restart cannot help: the on-call clears one proven to be the bucket's lifecycle expiry, on
 certification only, as below. Any other breach goes to the owner.
 
+These steps run on the pilot host from `/opt/fbx/deploy`. Load the stack's settings once, the
+same set the recovery's R4 uses, so `$FBX_COMPOSE` is defined for every command below:
+
+```bash
+cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
+export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml"
+```
+
 1. Do not restart the exchange or edit the row. Keep the evidence: the row, the refusal lines,
    the exchange's log since the last start, and every version at that key
    (`aws s3api list-object-versions --bucket <bucket> --prefix <key>`).
@@ -638,9 +646,15 @@ certification only, as below. Any other breach goes to the owner.
    `LastModified` 2026-12-11T00:00:00Z and the lifecycle's delete marker at
    2026-12-13T00:00:00Z, two days later.
 
-3. On certification only, with the exchange stopped, clear exactly that row as the postgres
-   superuser, substituting the recorded values (the `WHERE` refuses any other breach; exactly one
-   row must change):
+3. On certification only, stop the exchange's own container and leave PostgreSQL up for the
+   `psql` below (stopping the `fbx-pilot` unit would take PostgreSQL down too):
+
+   ```bash
+   sudo -E docker compose $FBX_COMPOSE stop exchange
+   ```
+
+   Then clear exactly that row as the postgres superuser, substituting the recorded values (the
+   `WHERE` refuses any other breach; exactly one row must change):
 
    ```bash
    sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -v ON_ERROR_STOP=1 \
@@ -664,9 +678,14 @@ certification only, as below. Any other breach goes to the owner.
    ```
 
    Clear both the row and the marker, or neither. With the row cleared and the marker left, the
-   exchange serves, but every rail resume stays refused until the marker is removed. With the
-   marker removed and the row left, every start still refuses with `a walk recorded a breach at
-   segment <key>` and serves nothing. A marker a recovery found is R12's, not this step.
+   exchange serves, but every rail resume stays refused until the marker is removed and the
+   exchange is restarted: a start latches the marker, and a running writer never clears that
+   latch. With the marker removed and the row left, every start still refuses with `a walk
+   recorded a breach at segment <key>` and serves nothing. A marker a recovery found is R12's,
+   not this step. Once both are clear, restart the whole stack with
+   `sudo systemctl restart fbx-pilot` (its unit carries the custody overlay and launch terms that a
+   bare Compose command would drop) and wait for its clean startup walk (`archive walk: ... done
+   in ... ms` in `sudo -E docker compose $FBX_COMPOSE logs exchange`) before trading resumes.
 
 5. Any other breach — another version, an object that is not the segment's bytes, a weak lock, a
    missing object younger than the expiry, or a marker not at a lawful midnight — is not cleared.
