@@ -3709,6 +3709,12 @@ def p14_old_host_after(before, frm, to):
 
 def p14_old_host_rig(tmp, name, spec=None):
     r = RollRig(tmp / name)
+    phase = r.repo / "ansible" / "pilot-phase.yml"
+    phase.write_text("".join(ln + "\n" for ln in phase.read_text().splitlines() if "FBX_DATABASE_BACKUP_" not in ln))
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the release before the fifth image")
+    r.git("push", "-q", "origin", "main")
+    r.commit = r.git("rev-parse", "HEAD").strip()
     frm = r.commit
     (r.repo / "compose.pilot-backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
     (r.repo / "fbx-pilot.service").write_text(
@@ -3905,8 +3911,8 @@ def p15_tie(spec, pointer):
     return []
 
 
-def changed_since(rev, paths):
-    return subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", rev, "HEAD", "--", *paths],
+def changed_since(rev, paths, to="HEAD"):
+    return subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", rev, to, "--", *paths],
                           capture_output=True, text=True, check=False)
 
 
@@ -4122,9 +4128,9 @@ def roll_p16_input(rig):
     migrations = changed_since(P16_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"])
     if migrations.returncode != 0 or migrations.stdout.strip():
         problems.append(f"there are migrations since {P16_FROM}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
-    inputs = changed_since(P16_FROM, P16_PLAY_INPUTS)
+    inputs = changed_since(P16_FROM, P16_PLAY_INPUTS, target or "HEAD")
     if inputs.returncode != 0 or inputs.stdout.strip():
-        problems.append(f"a play input changed since {P16_FROM}, so the play could report a changed task the input leaves out: {inputs.stdout.strip() or inputs.stderr.strip()}")
+        problems.append(f"a play input changed in the commit that holds p16's input, since {P16_FROM}, so the play could report a changed task the input leaves out: {inputs.stdout.strip() or inputs.stderr.strip()}")
     if spec.get("account_open_max") != P16_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
         problems.append(f"the input should keep account_open_max {P16_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
     if "compressed_snapshots" in spec:
