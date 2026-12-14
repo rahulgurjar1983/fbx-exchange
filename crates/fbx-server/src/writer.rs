@@ -16,7 +16,7 @@ use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, PilotEvent, PilotKind, Position,
     ProofAttempt, RULE_VERSION_2, Record, RecordFormat, RecordHash, RecordedOutcome,
-    SNAPSHOT_FORMAT_2, Segment, SegmentKey, SkipReason, UtcMicros,
+    SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, Segment, SegmentKey, SkipReason, UtcMicros,
 };
 
 use crate::book::{Admission, Book, Confirmed, Final, Resume, Settled, Tx};
@@ -1398,7 +1398,11 @@ impl Writer {
         self.running()?;
         let head = self.chain.head();
         let (bytes, format) = if self.book.ledgers.is_some() {
-            (snapshot::encode_4(head, &self.book)?, SNAPSHOT_FORMAT_2)
+            if self.book.pruned {
+                (snapshot::encode_5(head, &self.book)?, SNAPSHOT_FORMAT_5)
+            } else {
+                (snapshot::encode_4(head, &self.book)?, SNAPSHOT_FORMAT_2)
+            }
         } else {
             (snapshot::encode(head, &self.book)?, snapshot::FORMAT)
         };

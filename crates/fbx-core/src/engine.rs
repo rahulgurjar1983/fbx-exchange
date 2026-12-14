@@ -912,6 +912,17 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// The batch awaiting its outcome, if any (spec 001zz section 5, S2).
+    #[must_use]
+    pub fn sealed_batch(&self) -> Option<BatchId> {
+        self.sealed.as_ref().map(|s| s.batch)
+    }
+
+    /// Each live order's priority batch, the batches K keeps (spec 001zz section 5, S2).
+    pub fn live_batches(&self) -> impl Iterator<Item = Option<BatchId>> + '_ {
+        self.live.values().map(|l| l.open.batch)
+    }
+
     /// Clears the sealed batch and applies its outcome: fills, released and refunded
     /// reserves, the rotation and IOC expiry (rule 4, Records 4). The requests queued against
     /// the batch are applied after, one at a time, by [`Engine::apply_queued`].

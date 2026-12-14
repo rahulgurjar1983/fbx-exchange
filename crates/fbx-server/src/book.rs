@@ -210,6 +210,9 @@ pub(crate) struct Book {
     pub(crate) engine: Engine,
     /// The seal position of each batch the book has sealed, by batch id.
     pub(crate) batches: BTreeMap<u64, Position>,
+    /// Whether the book has switched to encoding 5 and keeps only the batches K names (spec
+    /// 001zz section 5, S2).
+    pub(crate) pruned: bool,
     /// The sealed batch's seal, while its outcome is pending.
     pub(crate) sealed: Option<Position>,
     /// The sealed batch's frozen reference; after an outcome, the last one.
@@ -360,6 +363,7 @@ impl Book {
         Self {
             engine: Engine::new(EngineConfig::spec1()),
             batches: BTreeMap::new(),
+            pruned: false,
             sealed: None,
             reference: None,
             placed: BTreeMap::new(),
@@ -1051,6 +1055,42 @@ impl Book {
         if self.sums.is_some() {
             self.sums = Some(BTreeMap::new());
         }
+    }
+
+    /// K(state): the batches a live order, the sealed batch and the orders it seals, and the
+    /// rotation numbers name (spec 001zz section 5, S2).
+    fn kept_batches(&self) -> BTreeSet<u64> {
+        let mut keep = BTreeSet::new();
+        for batch in self.engine.live_batches().flatten() {
+            keep.insert(batch.get());
+        }
+        for (_, batch) in self.engine.rotation().entries() {
+            keep.insert(batch.get());
+        }
+        if let Some(batch) = self.engine.sealed_batch() {
+            keep.insert(batch.get());
+        }
+        for order in self.engine.sealed_orders() {
+            keep.insert(order.batch.get());
+        }
+        keep
+    }
+
+    /// Switches the book to encoding 5: pruned from now on and keeping only K's batches.
+    /// Applying the switch to a book that is already pruned changes nothing (spec 001zz
+    /// section 5, S2).
+    pub(crate) fn switch_pruned(&mut self) {
+        self.pruned = true;
+        self.prune();
+    }
+
+    /// After the switch, drops every batch K does not name.
+    fn prune(&mut self) {
+        if !self.pruned {
+            return;
+        }
+        let keep = self.kept_batches();
+        self.batches.retain(|b, _| keep.contains(b));
     }
 
     /// Keeps each asset's U + S + H + F at `at`, the last record of a transaction a replay wrote
@@ -2519,6 +2559,9 @@ impl Book {
             RecordedOutcome::NoTrade | RecordedOutcome::Hold(_) => self.reference,
         };
         let answers = self.drain(tx, reference)?;
+        if self.pruned {
+            self.prune();
+        }
         Ok(Settled { outcome, answers })
     }
 
