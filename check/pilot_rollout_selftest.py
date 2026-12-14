@@ -3761,8 +3761,8 @@ def p15_tie(spec, pointer):
     return []
 
 
-def changed_since(rev, paths):
-    return subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", rev, "HEAD", "--", *paths],
+def changed_since(rev, paths, to="HEAD"):
+    return subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", rev, to, "--", *paths],
                           capture_output=True, text=True, check=False)
 
 
@@ -4185,12 +4185,12 @@ def roll_p17_input(rig):
         problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not none")
     if spec.get("expected_migrations") != {"journal": [], "identity": []}:
         problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not none")
-    migrations = changed_since(P17_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"])
+    migrations = changed_since(P17_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"], target or "HEAD")
     if migrations.returncode != 0 or migrations.stdout.strip():
         problems.append(f"there are migrations since {P17_FROM}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
-    inputs = changed_since(P17_FROM, P16_PLAY_INPUTS + ["crates"])
+    inputs = changed_since(P17_FROM, P16_PLAY_INPUTS + ["crates"], target or "HEAD")
     if inputs.returncode != 0 or inputs.stdout.strip():
-        problems.append(f"a play input or crates/ changed since {P17_FROM}, so the play could report a changed task the input leaves out: {inputs.stdout.strip() or inputs.stderr.strip()}")
+        problems.append(f"a play input or crates/ changed in the commit that holds p17's input, since {P17_FROM}, so the play could report a changed task the input leaves out: {inputs.stdout.strip() or inputs.stderr.strip()}")
     if spec.get("account_open_max") != P17_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
         problems.append(f"the input should keep account_open_max {P17_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
     if spec.get("compressed_snapshots") is not True:
