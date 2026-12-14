@@ -1553,7 +1553,9 @@ async fn a_committed_segments_read_back_outlasts_the_statement_bound() {
         .await
         .expect("the lease is free");
     w.append(&r).await.expect("append");
-    w.define_segment(1, 20).await.expect("the segment is committed");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
     let expected = Segment::cut(&r).expect("cut");
     armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let read = w.segment(1).await;
