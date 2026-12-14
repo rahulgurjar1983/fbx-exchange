@@ -152,7 +152,11 @@ impl World {
         let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
             .await
             .expect("the lease is free");
-        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"), format);
+        let mut chain = Chain::resume(
+            db.tail().await.expect("tail").expect("a journal"),
+            format,
+            None,
+        );
         let records: Vec<_> = bodies
             .into_iter()
             .map(|(account, body)| {
@@ -182,7 +186,11 @@ impl World {
         let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
             .await
             .expect("the lease is free");
-        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"), format);
+        let mut chain = Chain::resume(
+            db.tail().await.expect("tail").expect("a journal"),
+            format,
+            None,
+        );
         let head = chain.head().position;
         let batch = Position::new(head.generation(), head.seq().saturating_add(1));
         let scheduled = UtcMicros::new(scheduled);
@@ -476,6 +484,7 @@ async fn the_archived_records_walk_back_to_the_journal() {
     let walked = walk(
         &w.store.list().await.expect("list"),
         Checkpoint::before_launch(G1),
+        None,
     );
     assert_eq!(walked.records, records);
 }
@@ -1550,7 +1559,7 @@ async fn a_replay_from_the_launch_checks_every_named_snapshot_against_the_state_
         .await
         .expect("the lease is free");
     let tail = db.tail().await.expect("tail").expect("a journal");
-    let mut chain = Chain::resume(tail, RecordFormat::One);
+    let mut chain = Chain::resume(tail, RecordFormat::One, None);
     let crafted = {
         let mut b = real.clone();
         let last = b.len() - 1;
@@ -2461,6 +2470,7 @@ async fn after_a_region_loss_recovery_no_seal_is_claimed_skipped_and_times_still
         RecordFormat::One,
         Vec::new(),
         UtcMicros::new(T0 + 90_000_000),
+        None,
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
@@ -2533,6 +2543,7 @@ async fn a_snapshot_record_of_a_format_that_never_was_is_refused() {
     let mut chain = Chain::resume(
         Checkpoint::new(head, last.hash().expect("a hash")),
         RecordFormat::One,
+        None,
     );
     for format in [0, 4] {
         chain
@@ -3484,6 +3495,7 @@ impl World {
         let mut chain = Chain::resume(
             db.tail().await.expect("tail").expect("a journal"),
             RecordFormat::One,
+            None,
         );
         let head = chain.head().position;
         self.store
@@ -3848,6 +3860,7 @@ async fn recovered_after_a_session(w: &World) -> Writer {
         RecordFormat::One,
         Vec::new(),
         UtcMicros::new(T0 + 90_000_000),
+        None,
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
@@ -6298,6 +6311,7 @@ async fn a_recovery_after_a_limits_change_keeps_the_changed_limits() {
         RecordFormat::Two,
         Vec::new(),
         UtcMicros::new(T0 + 90_000_000),
+        None,
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
@@ -7057,6 +7071,7 @@ async fn a_recovery_after_credits_keeps_the_net_deposits() {
         RecordFormat::Two,
         Vec::new(),
         UtcMicros::new(T0 + 90_000_000),
+        None,
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
@@ -9349,6 +9364,7 @@ async fn a_recovery_keeps_the_market_limits_in_force_and_next() {
         RecordFormat::Two,
         Vec::new(),
         UtcMicros::new(T0 + 90_000_000),
+        None,
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
@@ -10516,6 +10532,7 @@ async fn replay_refuses_an_upgrade_whose_baseline_or_fees_is_not_its_parents() {
         let chain = Chain::resume(
             db.tail().await.expect("tail").expect("a journal"),
             RecordFormat::One,
+            None,
         );
         let (_, record) = chain
             .upgrade_with(
@@ -10856,6 +10873,7 @@ async fn a_recovery_before_or_after_the_first_fee_charge_keeps_the_fee_ledger_at
             RecordFormat::Two,
             Vec::new(),
             UtcMicros::new(T0 + 200_000_000),
+            None,
         )
         .expect("a recovery record");
         db.append(&[record]).await.expect("append");
@@ -11383,6 +11401,7 @@ async fn try_mainnet_writer_with(
     let mut chain = Chain::resume(
         db.tail().await.expect("tail").expect("a tail"),
         RecordFormat::Two,
+        None,
     );
     for (account, body) in additional {
         let record = chain
@@ -12635,7 +12654,7 @@ async fn replay_refuses_a_pilot_flag_on_a_rail_the_journal_lacks() {
             .await
             .expect("the launch and its listing");
         let tail = db.tail().await.expect("tail").expect("a tail");
-        let mut chain = Chain::resume(tail, RecordFormat::Two);
+        let mut chain = Chain::resume(tail, RecordFormat::Two, None);
         let forged = chain
             .append(
                 UtcMicros::new(records[0].time.get().checked_add(1_000_000).expect("now")),
@@ -12781,6 +12800,7 @@ impl World {
         let mut chain = Chain::resume(
             db.tail().await.expect("tail").expect("a journal"),
             RecordFormat::Two,
+            None,
         );
         let head = chain.head().position;
         self.store
@@ -13423,6 +13443,7 @@ async fn fee_source_history(w: &World, source: FeeSource) -> (Writer, Custody) {
                 RecordFormat::Two,
                 Vec::new(),
                 UtcMicros::new(T0 + 200_000_000),
+                None,
             )
             .expect("a recovery record");
             db.append(&[record]).await.expect("append");
@@ -13849,6 +13870,7 @@ async fn journal_before(w: &World, before: Before) -> Writer {
                 RecordFormat::Two,
                 Vec::new(),
                 UtcMicros::new(T0 + 200_000_000),
+                None,
             )
             .expect("a recovery record");
             db.append(&[record]).await.expect("append");
@@ -14255,6 +14277,7 @@ async fn a_confirmation_written_after_a_recovery_for_an_earlier_segment_is_marke
         RecordFormat::Two,
         Vec::new(),
         UtcMicros::new(T0 + 200_000_000),
+        None,
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
@@ -14742,6 +14765,7 @@ impl World {
         let mut chain = Chain::resume(
             db.tail().await.expect("tail").expect("a journal"),
             RecordFormat::Two,
+            None,
         );
         let head = chain.head().position;
         let record = chain
@@ -15695,7 +15719,7 @@ async fn a_recovery_after_the_upgrade_keeps_format_2_and_the_whole_custody_state
         .await
         .expect("a clean stop gives the lease back");
     let recovered_at = UtcMicros::new(T_END + 60_000_000);
-    let (_, recovery) = Chain::recover(G3, parent, RecordFormat::Two, Vec::new(), recovered_at)
+    let (_, recovery) = Chain::recover(G3, parent, RecordFormat::Two, vec![], recovered_at, None)
         .expect("a format-2 recovery record");
     assert!(
         recovery.to_line().expect("a line").contains("\"fmt\":2"),
@@ -16776,7 +16800,7 @@ async fn recovered_writer(w: &World, writer: Writer) -> Writer {
         .await
         .expect("a clean stop gives the lease back");
     let recovered_at = UtcMicros::new(NOW + 60_000_000);
-    let (_, recovery) = Chain::recover(G3, parent, RecordFormat::Two, Vec::new(), recovered_at)
+    let (_, recovery) = Chain::recover(G3, parent, RecordFormat::Two, vec![], recovered_at, None)
         .expect("a format-2 recovery record");
     let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
         .await
@@ -18271,8 +18295,9 @@ async fn a_signed_record_right_after_a_generation_change_is_taken_alike_by_the_w
     db.append(&records).await.expect("the mainnet journal");
     let parent = db.tail().await.expect("tail").expect("a tail");
     let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
-    let (_, recovery) = Chain::recover(g2, parent, RecordFormat::Two, Vec::new(), pilot_now())
-        .expect("a recovery record");
+    let (_, recovery) =
+        Chain::recover(g2, parent, RecordFormat::Two, Vec::new(), pilot_now(), None)
+            .expect("a recovery record");
     db.append(&[recovery]).await.expect("the recovery");
     db.release()
         .await

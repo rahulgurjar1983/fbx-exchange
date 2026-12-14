@@ -3,6 +3,7 @@ use fbx_core::AccountId;
 use crate::custody::{Custody, Opening};
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash};
+use crate::kinds::{SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::record::{Body, Record, RecordFormat};
 use crate::segment::SegmentKey;
@@ -14,6 +15,7 @@ use crate::segment::SegmentKey;
 pub struct Chain {
     head: Checkpoint,
     format: RecordFormat,
+    snapshot: Option<u32>,
 }
 
 impl Chain {
@@ -30,6 +32,7 @@ impl Chain {
         let mut chain = Self {
             head: Checkpoint::before_launch(generation),
             format: RecordFormat::One,
+            snapshot: None,
         };
         let record = chain.push(
             time,
@@ -57,6 +60,7 @@ impl Chain {
         let mut chain = Self {
             head: Checkpoint::before_launch(generation),
             format: RecordFormat::Two,
+            snapshot: None,
         };
         let record = chain.push(
             time,
@@ -127,6 +131,7 @@ impl Chain {
                 parent.hash,
             ),
             format: RecordFormat::Two,
+            snapshot: self.snapshot,
         };
         let record = chain.push(
             time,
@@ -146,6 +151,8 @@ impl Chain {
     ///
     /// Its first record is the recovery record, at the sequence number after `parent` and
     /// chained from `parent`'s hash, in `format`, the record format of `parent`'s generation.
+    /// `snapshot` is the latest snapshot encoding the chain held at `parent`; a recovery cut
+    /// before the switch passes `None`.
     ///
     /// # Errors
     ///
@@ -156,6 +163,7 @@ impl Chain {
         format: RecordFormat,
         orphaned: Vec<SegmentKey>,
         time: UtcMicros,
+        snapshot: Option<u32>,
     ) -> Result<(Self, Record), JournalError> {
         if generation == parent.position.generation() {
             return Err(JournalError::new(
@@ -169,6 +177,7 @@ impl Chain {
                 parent.hash,
             ),
             format,
+            snapshot,
         };
         let record = chain.push(time, None, Body::RegionLossRecovery { parent, orphaned })?;
         Ok((chain, record))
@@ -205,6 +214,17 @@ impl Chain {
         account: Option<AccountId>,
         body: Body,
     ) -> Result<Record, JournalError> {
+        if let Body::Snapshot {
+            format: encoding, ..
+        } = &body
+            && self.snapshot == Some(SNAPSHOT_FORMAT_5)
+            && *encoding == SNAPSHOT_FORMAT_2
+        {
+            return Err(JournalError::new(
+                "a snapshot encoding older than one already used",
+                *encoding,
+            ));
+        }
         let seq = self
             .head
             .position
@@ -223,15 +243,32 @@ impl Chain {
             body,
         };
         let hash = record.hash()?;
+        if let Body::Snapshot {
+            format: encoding, ..
+        } = &record.body
+        {
+            self.snapshot = Some(self.snapshot.map_or(*encoding, |seen| seen.max(*encoding)));
+        }
         self.head = Checkpoint::new(record.position, hash);
         Ok(record)
     }
 
     /// Continues a journal whose last record is `head`, in its generation's record `format`,
-    /// as a restarted writer does.
+    /// as a restarted writer does, holding the snapshot encoding `snapshot` the chain had at
+    /// `head`.
     #[must_use]
-    pub const fn resume(head: Checkpoint, format: RecordFormat) -> Self {
-        Self { head, format }
+    pub const fn resume(head: Checkpoint, format: RecordFormat, snapshot: Option<u32>) -> Self {
+        Self {
+            head,
+            format,
+            snapshot,
+        }
+    }
+
+    /// The latest snapshot encoding this chain holds, or `None` before its first snapshot.
+    #[must_use]
+    pub const fn snapshot_encoding(&self) -> Option<u32> {
+        self.snapshot
     }
 
     /// The record format the chain writes.

@@ -1292,8 +1292,8 @@ async fn journal_recovered_with_creation(
     } else {
         RecordFormat::One
     };
-    let (_, recovery) =
-        Chain::recover(g2, parent, format, orphaned, now_micros()).expect("a recovery record");
+    let (_, recovery) = Chain::recover(g2, parent, format, orphaned, now_micros(), None)
+        .expect("a recovery record");
     let recovery_seq = recovery.position.seq();
     db.append(&[recovery]).await.expect("append");
     drop(db);
@@ -6072,6 +6072,7 @@ async fn after_a_recovery_an_orphaned_creation_is_revoked_and_no_record_is_writt
     let archive = walk(
         &r.s.parts.store.list().await.expect("the bucket"),
         Checkpoint::before_launch(G1),
+        None,
     );
     assert_eq!(archive.stop, Stop::End);
     assert_eq!(
@@ -6996,6 +6997,7 @@ async fn recovered_deposit_address_stays_pending_until_new_generation_is_verifie
         RecordFormat::Two,
         Vec::new(),
         now_micros(),
+        None,
     )
     .expect("recovery");
     let checkpoint = Checkpoint::new(recovery.position, recovery.hash().expect("hash"));
@@ -7320,7 +7322,7 @@ async fn address_waiting_for_archive_is_pending_after_recovery() {
         wait_for_lease().await;
         let mut db = JournalDb::connect(&recovered.journal_url, "recovery", recovered.lease).await.expect("lease");
         let generation = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
-        let (_, recovery) = Chain::recover(generation, parent, RecordFormat::Two, Vec::new(), now_micros()).expect("recovery");
+        let (_, recovery) = Chain::recover(generation, parent, RecordFormat::Two, Vec::new(), now_micros(), None).expect("recovery");
         db.append(&[recovery]).await.expect("append");
         drop(db);
         wait_for_lease().await;
@@ -7429,6 +7431,7 @@ async fn recover_waiting_journal(
         RecordFormat::Two,
         Vec::new(),
         now_micros(),
+        None,
     )
     .expect("recovery");
     db.append(&[recovery]).await.expect("append recovery");
@@ -10789,9 +10792,15 @@ async fn segmented_journal(p: &Parts) -> Segmented {
         .await
         .expect("the lease is free");
     let recovered = off_the_hour();
-    let (_, recovery) =
-        Chain::recover(SEGMENT_G2, parent, RecordFormat::Two, Vec::new(), recovered)
-            .expect("a recovery record");
+    let (_, recovery) = Chain::recover(
+        SEGMENT_G2,
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        recovered,
+        None,
+    )
+    .expect("a recovery record");
     db.append(&[recovery]).await.expect("append the recovery");
     drop(db);
     expire_segment_leases(&p.journal_admin).await;

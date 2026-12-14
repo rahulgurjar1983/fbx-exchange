@@ -1176,7 +1176,7 @@ async fn restored_mainnet_book_replays_the_same_tail() {
         .map(|r| r.position.generation())
         .collect();
     let (chain, book) = replay_after(
-        Chain::resume(head, RecordFormat::Two),
+        Chain::resume(head, RecordFormat::Two, None),
         book,
         &records[48..],
         &mut Free,
@@ -1287,7 +1287,7 @@ async fn restored_and_replayed(records: &[Record], cut: usize, end: usize) -> (C
         .map(|r| r.position.generation())
         .collect();
     replay_after(
-        Chain::resume(head, RecordFormat::Two),
+        Chain::resume(head, RecordFormat::Two, None),
         restored,
         &records[cut..end],
         &mut Free,
@@ -1467,7 +1467,11 @@ fn check_record_chain(vector: &[MainnetSample]) -> Vec<Record> {
 fn check_active_chain(records: &[Record]) -> Checkpoint {
     let segments = mainnet_segments(records);
     let launch_generation = records.first().expect("the launch").position.generation();
-    let walked = walk(&segments, Checkpoint::before_launch(launch_generation));
+    let walked = walk(
+        &segments,
+        Checkpoint::before_launch(launch_generation),
+        None,
+    );
     assert_eq!(
         walked.stop,
         Stop::End,
@@ -1627,7 +1631,7 @@ fn check_recovery_walk(
     recovery: usize,
 ) -> Vec<Record> {
     let launch_generation = records.first().expect("the launch").position.generation();
-    let walked = walk(segments, Checkpoint::before_launch(launch_generation));
+    let walked = walk(segments, Checkpoint::before_launch(launch_generation), None);
     assert_eq!(walked.stop, Stop::End);
     assert_eq!(
         walked.records.as_slice(),

@@ -981,6 +981,7 @@ async fn a_recovery_stamped_before_the_last_scheduled_time_resumes_after_it() {
         RecordFormat::One,
         Vec::new(),
         UtcMicros::new(T0 + 30 * SECOND),
+        None,
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
@@ -1679,6 +1680,7 @@ async fn a_recovery_stamped_ahead_of_the_restart_is_still_where_the_schedule_res
         RecordFormat::One,
         Vec::new(),
         UtcMicros::new(T0 + 150 * SECOND),
+        None,
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");

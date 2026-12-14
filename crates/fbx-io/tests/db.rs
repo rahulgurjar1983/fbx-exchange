@@ -1143,7 +1143,7 @@ async fn the_database_takes_a_book_listing() {
     let mut w = writer(&db, "a", Duration::from_secs(30)).await;
     w.append(&r).await.expect("the launch");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let mut chain = Chain::resume(tail, RecordFormat::One);
+    let mut chain = Chain::resume(tail, RecordFormat::One, None);
     let listed = chain
         .append(UtcMicros::new(T0), None, Body::BookListed)
         .expect("the listing");
@@ -1536,7 +1536,7 @@ async fn the_database_takes_a_fee_release() {
     let mut w = writer(&db, "a", Duration::from_secs(30)).await;
     w.append(&r).await.expect("the launch");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let mut chain = Chain::resume(tail, RecordFormat::One);
+    let mut chain = Chain::resume(tail, RecordFormat::One, None);
     let released = chain
         .append(
             UtcMicros::new(T0),
@@ -1600,7 +1600,7 @@ async fn the_database_takes_an_upgrade_from_the_tail_and_format_2_records_after_
     let mut w = writer(&db, "a", Duration::from_secs(30)).await;
     w.append(&r).await.expect("format 1");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let chain = Chain::resume(tail, RecordFormat::One);
+    let chain = Chain::resume(tail, RecordFormat::One, None);
     let (mut upgraded, upgrade) = chain
         .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
         .expect("upgrade");
@@ -1618,6 +1618,7 @@ async fn the_database_takes_an_upgrade_from_the_tail_and_format_2_records_after_
         RecordFormat::Two,
         vec![],
         UtcMicros::new(T0 + 20_000),
+        None,
     )
     .expect("recover");
     w.append(&[recovery])
@@ -1647,7 +1648,7 @@ async fn the_database_refuses_record_format_breaks() {
     let mut w = writer(&db, "a", Duration::from_secs(30)).await;
     w.append(&r).await.expect("format 1");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let mut wrong = Chain::resume(tail, RecordFormat::Two);
+    let mut wrong = Chain::resume(tail, RecordFormat::Two, None);
     let line = sample(&mut wrong, 6).to_line().expect("line");
     refused(
         &db,
@@ -1663,7 +1664,7 @@ async fn the_database_refuses_record_format_breaks() {
     ] {
         refused(&db, &w, vec![line.replacen(from, to, 1)], to).await;
     }
-    let chain = Chain::resume(tail, RecordFormat::One);
+    let chain = Chain::resume(tail, RecordFormat::One, None);
     let (_, upgrade) = chain
         .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
         .expect("upgrade");
@@ -1690,7 +1691,7 @@ async fn the_database_refuses_record_format_breaks() {
         .expect("upgrade");
     w.append(&[upgrade]).await.expect("the upgrade");
     let head = upgraded.head();
-    let mut back = Chain::resume(head, RecordFormat::One);
+    let mut back = Chain::resume(head, RecordFormat::One, None);
     refused(
         &db,
         &w,
@@ -1704,6 +1705,7 @@ async fn the_database_refuses_record_format_breaks() {
         RecordFormat::One,
         vec![],
         UtcMicros::new(T0 + 20_000),
+        None,
     )
     .expect("recover");
     refused(
@@ -1726,6 +1728,7 @@ async fn the_database_refuses_an_upgrade_on_an_empty_journal_or_into_a_used_gene
     let chain = Chain::resume(
         fbx_journal::Checkpoint::new(r[2].position, r[2].hash().expect("hash")),
         RecordFormat::One,
+        None,
     );
     let (_, upgrade) = chain
         .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
@@ -1749,6 +1752,7 @@ async fn the_database_refuses_an_upgrade_on_an_empty_journal_or_into_a_used_gene
         RecordFormat::One,
         vec![],
         UtcMicros::new(T0 + 5_000),
+        None,
     )
     .expect("recover");
     w.append(&[recovery])
@@ -1778,7 +1782,7 @@ async fn the_database_refuses_a_recovery_into_a_generation_already_used() {
     let mut w = writer(&db, "a", Duration::from_secs(30)).await;
     w.append(&records(3)).await.expect("format 1");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let (upgraded, upgrade) = Chain::resume(tail, RecordFormat::One)
+    let (upgraded, upgrade) = Chain::resume(tail, RecordFormat::One, None)
         .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
         .expect("upgrade");
     w.append(&[upgrade]).await.expect("the upgrade");
@@ -1788,6 +1792,7 @@ async fn the_database_refuses_a_recovery_into_a_generation_already_used() {
         RecordFormat::Two,
         vec![],
         UtcMicros::new(T0 + 20_000),
+        None,
     )
     .expect("recover");
     refused(
@@ -1803,6 +1808,7 @@ async fn the_database_refuses_a_recovery_into_a_generation_already_used() {
         RecordFormat::Two,
         vec![],
         UtcMicros::new(T0 + 20_000),
+        None,
     )
     .expect("recover");
     w.append(&[onward])
@@ -1819,6 +1825,7 @@ async fn the_database_refuses_a_recovery_into_a_generation_already_used() {
         RecordFormat::One,
         vec![],
         UtcMicros::new(T0 + 5_000),
+        None,
     )
     .expect("recover");
     w.append(&[recovery]).await.expect("a recovery");
@@ -1828,6 +1835,7 @@ async fn the_database_refuses_a_recovery_into_a_generation_already_used() {
         RecordFormat::One,
         vec![],
         UtcMicros::new(T0 + 6_000),
+        None,
     )
     .expect("recover");
     refused(
@@ -1851,6 +1859,7 @@ async fn the_database_lists_every_generation_it_holds() {
         RecordFormat::One,
         vec![],
         UtcMicros::new(T0 + 5_000),
+        None,
     )
     .expect("recover");
     w.append(&[recovery]).await.expect("a recovery");
@@ -1880,6 +1889,7 @@ async fn padded_then_recovered(db: &Db) -> u64 {
         RecordFormat::One,
         vec![],
         UtcMicros::new(T0 + PADDING * 1000),
+        None,
     )
     .expect("recover");
     let head = recovery.position.seq();
@@ -1927,6 +1937,7 @@ async fn a_recoverys_new_generation_check_is_a_bounded_read() {
         RecordFormat::One,
         vec![],
         UtcMicros::new(T0 + PADDING * 1000 + 1000),
+        None,
     )
     .expect("recover");
     w.append(&[recovery])
@@ -2723,7 +2734,7 @@ async fn database_refuses_a_format_2_launch_or_upgrade_with_malformed_rails() {
     let r = records(3);
     w.append(&r).await.expect("format 1");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let chain = Chain::resume(tail, RecordFormat::One);
+    let chain = Chain::resume(tail, RecordFormat::One, None);
     let (_, upgrade) = chain
         .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
         .expect("upgrade");
@@ -2741,7 +2752,7 @@ async fn database_refuses_a_format_upgrade_naming_mainnet_rails() {
     let mut w = writer(&db, "pilot", Duration::from_secs(30)).await;
     w.append(&r).await.expect("format 1");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let chain = Chain::resume(tail, RecordFormat::One);
+    let chain = Chain::resume(tail, RecordFormat::One, None);
     let (_, upgrade) = chain
         .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
         .expect("upgrade");
