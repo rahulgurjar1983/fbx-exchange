@@ -257,7 +257,8 @@ class Rig:
         shutil.copy(AWS / "terraform" / "pilot" / "stack.tf", self.repo / "terraform" / "pilot" / "stack.tf")
         shutil.copy(AWS / "pilot-host-state.sh", self.repo / "pilot-host-state.sh")
         (self.repo / "ansible").mkdir()
-        shutil.copy(AWS / "ansible" / "pilot-inputs.yml", self.repo / "ansible" / "pilot-inputs.yml")
+        for name in ("pilot.yml", "pilot-inputs.yml"):
+            shutil.copy(AWS / "ansible" / name, self.repo / "ansible" / name)
         for name in ("pilot-tf.sh", "push-images.sh", "ses-smtp-key.sh", "pilot-iam-check.sh", "pilot-play.sh", "host-key.sh"):
             (self.repo / name).write_text(STUB)
         (self.bin / "aws").write_text(FAKE_AWS)
@@ -2864,6 +2865,23 @@ def roll_w8_recovered_by_hand_is_closed(rig):
     if rc != 0 or "budget breached" not in body or RECOVERY.strip() not in body or "U7 did not pass" not in body \
             or "recovered by hand" not in pr or len([l for l in r.log().splitlines() if l.startswith("gh pr create")]) != 1:
         problems.append(f"U12 should close the rollout with the breach, what was done and U7 not passed in the record and the release PR: {rc} {body[-400:]} {pr} {(out + err)[-200:]}")
+    p = RollRig(rig.tmp / "recovered-after-restart-u12")
+    pnote = p.tmp / "recovery.txt"
+    pnote.write_text(RECOVERY)
+    bad, rc, said = failed_restart(p, FAILED_BEFORE_RESTART)
+    if bad or rc == 0:
+        problems.append(f"the planted failure after the forced restart should fail W8: {bad} {rc} {said[-200:]}")
+    else:
+        p.go(step="W8R", extra=(str(pnote),))
+        p.go()
+        through(p, ("5001000", "5003000", "5006000"))
+        body = text(p.config / "rollout-r.txt") if (p.config / "rollout-r.txt").exists() else ""
+        prp = p.config / "pilot-rollout-r" / "release-pr-body.txt"
+        pr = text(prp) if prp.exists() else ""
+        if "W8's restart failed" in body or "W8's restart failed" in pr or STANZA not in body \
+                or "after the forced restart ran" not in body or "after the forced restart ran" not in pr:
+            problems.append(f"U12's record and pull request should say the forced restart ran and a later task failed, not that the restart failed: "
+                            f"{body[-400:]} {pr[-300:]}")
     u = RollRig(rig.tmp / "recovered-and-more")
     failed_restart(u)
     u.go(step="W8R", extra=(str(note),)) if note.exists() else None
@@ -2903,13 +2921,15 @@ pilot : ok=50 changed=3 unreachable=0 failed=1 skipped=8 rescued=0 ignored=0
 """
 FAILED_BEFORE_RESTART = """PLAY [The pilot site] ***
 TASK [The stack's settings] ***
-fatal: [pilot]: FAILED! => {"msg": "the unit did not restart"}
+changed: [pilot]
 TASK [Remove the open registration overlay] ***
-skipping: [pilot]
+changed: [pilot]
+TASK [The database backup stanza, so the host archives WAL from the stack's first start] ***
+fatal: [pilot]: FAILED! => {"msg": "fbx-postgres-1 has no pgbackrest; the stack is not on the release's postgres image"}
 RUNNING HANDLER [Restart the stack] ***
 changed: [pilot]
 PLAY RECAP ***
-pilot : ok=10 changed=1 unreachable=0 failed=1 skipped=40 rescued=0 ignored=0
+pilot : ok=50 changed=3 unreachable=0 failed=1 skipped=8 rescued=0 ignored=0
 """
 FAILED_BEFORE_RESTART_WITHOUT_HANDLER = """PLAY [The pilot site] ***
 TASK [The stack's settings] ***
@@ -2942,13 +2962,20 @@ RUNNING HANDLER [Restart the stack] ***
 changed: [pilot]
 TASK [The database backup stanza, so the host archives WAL from the stack's first start] ***
 fatal: [pilot]: FAILED! => {"msg": "the container has no pgbackrest"}
-TASK [The recovery directory] ***
-skipping: [pilot]
 PLAY RECAP ***
 pilot : ok=10 changed=2 unreachable=0 failed=1 skipped=8 rescued=0 ignored=0
 """
+HANDLER_FAILED_AFTER_TASK = """PLAY [The pilot site] ***
+TASK [The database backup stanza, so the host archives WAL from the stack's first start] ***
+fatal: [pilot]: FAILED! => {"msg": "the container has no pgbackrest"}
+RUNNING HANDLER [Restart the stack] ***
+fatal: [pilot]: FAILED! => {"msg": "Unable to restart service fbx-pilot: Job for fbx-pilot.service failed"}
+PLAY RECAP ***
+pilot : ok=10 changed=0 unreachable=0 failed=1 skipped=8 rescued=0 ignored=0
+"""
 P14_W8 = ROOT / "check" / "fixtures" / "rollout-p14-w8" / "w8.log"
 STANZA = "The database backup stanza, so the host archives WAL from the stack's first start"
+TIMERS = "The backup and sealing timers run with the stack"
 
 
 def recovered(directory, input_file, mode=()):
@@ -2967,10 +2994,10 @@ def roll_w8_failure_before_or_after_the_restart_is_closed(rig):
     else:
         rc, out, err = r.go(step="W8R", extra=(str(note),))
         rec = [l for l in r.record("r") if l["step"] == "W8R" and l["event"] == "recovered"]
-        if rc != 0 or len(rec) != 1 or "failure at The stack's settings" not in out or "ran after it" not in out \
-                or "skipped after the failure: Remove the open registration overlay" not in out \
-                or rec[0].get("failed_task") != "The stack's settings" or rec[0].get("outstanding") != "The stack's settings" \
-                or rec[0].get("handler") != "after" or rec[0].get("skipped") != ["Remove the open registration overlay"]:
+        if rc != 0 or len(rec) != 1 or f"failure at {STANZA}" not in out or "ran after it" not in out \
+                or f"skipped after the failure: {TIMERS}" not in out \
+                or rec[0].get("failed_task") != STANZA or rec[0].get("outstanding") != STANZA \
+                or rec[0].get("handler") != "after" or rec[0].get("skipped") != [TIMERS]:
             problems.append(f"W8R should close a W8 whose task failed and whose forced restart handler ran after it, naming the failed task, the handler and every skipped task: {rc} {rec} {(out + err)[-400:]}")
     a = RollRig(rig.tmp / "after-restart")
     anote = a.tmp / "recovery.txt"
@@ -2983,7 +3010,7 @@ def roll_w8_failure_before_or_after_the_restart_is_closed(rig):
         rec = [l for l in a.record("r") if l["step"] == "W8R" and l["event"] == "recovered"]
         if rc != 0 or len(rec) != 1 or STANZA not in out or "outstanding" not in out or "ran before it" not in out \
                 or rec[0].get("failed_task") != STANZA or rec[0].get("outstanding") != STANZA \
-                or rec[0].get("handler") != "before" or rec[0].get("skipped") != []:
+                or rec[0].get("handler") != "before" or rec[0].get("skipped") != [TIMERS]:
             problems.append(f"W8R should close a W8 whose play restarted the stack and then failed at the stanza, naming the failed task, the handler before it and the work outstanding: {rc} {rec} {(out + err)[-400:]}")
     v = RollRig(rig.tmp / "no-handler")
     vnote = v.tmp / "recovery.txt"
@@ -3014,10 +3041,17 @@ def roll_w8_failure_before_or_after_the_restart_is_closed(rig):
     got = recovered(b, changed_input)
     handler = recovered(b, changed_input, ("handler",))
     skipped = recovered(b, changed_input, ("skipped",))
-    if got.returncode != 0 or handler.stdout.strip() != "before" or json.loads(skipped.stdout) != ["The recovery directory"] \
-            or "ran before it" not in got.stdout or "The recovery directory" not in got.stdout:
+    if got.returncode != 0 or handler.stdout.strip() != "before" or json.loads(skipped.stdout) != [TIMERS] \
+            or "ran before it" not in got.stdout or TIMERS not in got.stdout:
         problems.append(f"a failure after the handler must record the handler before it and every task skipped later: {got.returncode} "
                         f"{handler.stdout!r} {skipped.stdout!r} {(got.stdout + got.stderr)[-300:]}")
+    f = rig.tmp / "handler-failed-after-task"
+    f.mkdir()
+    (f / "w8.log").write_text(HANDLER_FAILED_AFTER_TASK)
+    got = recovered(f, changed_input)
+    if got.returncode == 0 or "Restart the stack" not in got.stdout + got.stderr or "failed" not in got.stdout + got.stderr:
+        problems.append(f"a task failure followed by a forced restart handler that failed must be refused, not recorded as the restart having run: "
+                        f"{(got.stdout + got.stderr)[-300:]}")
     for name, play in (("empty-handler", EMPTY_HANDLER), ("empty-handler-then-failure", EMPTY_HANDLER_THEN_FAILURE)):
         q = rig.tmp / name
         q.mkdir()
@@ -3043,9 +3077,10 @@ def roll_w8_failure_before_or_after_the_restart_is_closed(rig):
         problems.append(f"the real p14 W8 log, with its failed stanza and the forced restart after it, must be closable: {got.returncode} {(got.stdout + got.stderr)[-400:]}")
     task = recovered(d, P14_INPUT, ("task",))
     handler = recovered(d, P14_INPUT, ("handler",))
+    skipped = recovered(d, P14_INPUT, ("skipped",))
     if task.returncode != 0 or task.stdout.strip() != STANZA or handler.stdout.strip() != "after" \
-            or recovered(d, P14_INPUT, ("skipped",)).stdout.strip() != "[]":
-        problems.append(f"the real p14 W8 log must name its failed task, the handler after it and nothing skipped: {task.returncode} {task.stdout!r} {handler.stdout!r} {task.stderr[-200:]}")
+            or json.loads(skipped.stdout) != [TIMERS]:
+        problems.append(f"the real p14 W8 log must name its failed task, the handler after it and the timers task it skipped: {task.returncode} {task.stdout!r} {handler.stdout!r} {skipped.stdout!r} {task.stderr[-200:]}")
     (d / "w8.log").write_text(re.sub(r"(?ms)^RUNNING HANDLER \[Restart the stack\].*?(?=^PLAY RECAP)", "", P14_W8.read_text()))
     got = recovered(d, P14_INPUT)
     if got.returncode == 0:
@@ -3235,8 +3270,8 @@ def roll_superseded_closes_a_recovered_w8(rig):
     failed_restart(q, FAILED_BEFORE_RESTART)
     rc, out, err = q.go(step="superseded", extra=(str(note), "s", str(later_rollout(q))))
     closed = [l for l in q.record("r") if l["step"] == "superseded" and l["event"] == "closed"]
-    if rc != 47 or len(closed) != 1 or closed[0].get("failed_task") != "The stack's settings" or closed[0].get("outstanding") != "The stack's settings" \
-            or closed[0].get("handler") != "after" or closed[0].get("skipped") != ["Remove the open registration overlay"]:
+    if rc != 47 or len(closed) != 1 or closed[0].get("failed_task") != STANZA or closed[0].get("outstanding") != STANZA \
+            or closed[0].get("handler") != "after" or closed[0].get("skipped") != [TIMERS]:
         problems.append(f"superseded should close the real p14 shape, a failed task and the forced restart handler after it, naming the failed task, the handler and every skipped task: {rc} {closed} {(out + err)[-400:]}")
     check("R.33", "a_w8_whose_restart_failed_on_a_host_a_later_rollout_moved_on_is_closed_by_superseded_exit_47_never_a_pass_and_touches_nothing", problems)
 
@@ -4642,7 +4677,8 @@ case "$*" in
   *"du -sk /var/lib/postgresql/data/pg_wal"*)
     n="$(cat "$FAKE/du-count" 2>/dev/null || echo 0)"
     echo $((n + 1)) > "$FAKE/du-count"
-    sed -n "$((n + 1))p" "$FAKE/wal-kb" | awk '{ printf "%s\t/var/lib/postgresql/data/pg_wal\n", $1 }' ;;
+    sed -n "$((n + 1))p" "$FAKE/wal-kb" | awk '{ printf "%s\t/var/lib/postgresql/data/pg_wal\n", $1 }'
+    if [ -e "$FAKE/du-vanished" ] && [ "$n" = 0 ]; then exit 1; fi ;;
   *"psql "*) exit 3 ;;
   *"put-metric-data"*) ;;
   *) exit 2 ;;
@@ -4677,6 +4713,21 @@ esac
             problems.append(f"{label}: the rate must not come from Postgres cumulative counters: {log[-300:]}")
         if (check_rc == 0) != ("MetricName=WalAgeSeconds" in log):
             problems.append(f"{label}: WalAgeSeconds is published only when the check passed: {log[-300:]}")
+    (d / "check-rc").write_text("1\n")
+    (d / "info-rc").write_text("1\n")
+    (d / "free").write_text("8388608\n")
+    (d / "wal-kb").write_text("0\n16384\n")
+    (d / "log").write_text("")
+    (d / "du-count").unlink(missing_ok=True)
+    (d / "date-count").unlink(missing_ok=True)
+    (d / "du-vanished").touch()
+    r = subprocess.run(["bash", str(d / "database-backup-metrics.sh")], env=env, capture_output=True, text=True)
+    (d / "du-vanished").unlink(missing_ok=True)
+    log = text(d / "log")
+    found = re.search(r"MetricName=WalExhaustionHours,Value=([0-9.]+)", log)
+    if found is None or abs(float(found.group(1)) - 8.53) > 0.05 or r.returncode != 1:
+        problems.append(f"a WAL segment that vanishes during the first sample (du exits 1 after printing its total) must not stop the metric: "
+                        f"{r.returncode} {log[-300:]} {(r.stdout + r.stderr)[-300:]}")
     (d / "check-rc").write_text("0\n")
     (d / "info-rc").write_text("0\n")
     (d / "free").write_text("8388608\n")
