@@ -132,7 +132,7 @@ fn a_preparation_61_minutes_after_its_authorization_is_refused() {
 
 #[test]
 fn a_preparation_59_minutes_after_is_taken_under_a_new_holders_token() {
-    let (l, prep, time) = btc_send();
+    let (mut l, prep, time) = btc_send();
     let mut newer = prep.clone();
     let CustodyEvent::Pilot(pilot) = &mut newer else {
         panic!("pilot")
@@ -141,20 +141,76 @@ fn a_preparation_59_minutes_after_is_taken_under_a_new_holders_token() {
         panic!("prepared")
     };
     *fence = 3;
+    l.key_state.highest_fence = 3;
     l.prepare_event_check(&newer, after(time, 59))
-        .expect("59 minutes is inside the age");
+        .expect("59 minutes is inside the age under the new holder's token");
+    let mut stale = newer.clone();
+    let CustodyEvent::Pilot(pilot) = &mut stale else {
+        panic!("pilot")
+    };
+    let fbx_journal::PilotEvent::Prepared { fence, .. } = pilot.as_mut() else {
+        panic!("prepared")
+    };
+    *fence = 2;
+    let refused = l
+        .prepare_event_check(&stale, after(time, 59))
+        .expect_err("the old holder's token is stale");
+    assert!(refused.to_string().contains("stale fence"), "{refused}");
 }
 
 #[test]
 fn a_mined_expired_send_is_refused_while_the_rail_is_open() {
-    let (l, prep, time) = btc_send();
+    let (mut l, prep, time) = btc_send();
+    l.withdrawals.get_mut(&27).expect("withdrawal").state = State::InFlight;
     let refused = l
         .prepare_event_check(&prep, after(time, 61))
-        .expect_err("R1 refuses an expired preparation on an open rail");
+        .expect_err("R1x needs a paused rail, so an open rail still refuses the age");
     assert!(
         refused.to_string().contains("more than 60 minutes"),
         "{refused}"
     );
+}
+
+/// R1 to R3 apply to withdrawals only (plan 1zs section 0, "House operations"): a house
+/// operation's every transaction pays only our own address, so its age decides nothing.
+#[test]
+fn an_expired_house_send_is_still_prepared() {
+    let (mut l, prep, time) = btc_send();
+    l.withdrawals
+        .get_mut(&27)
+        .expect("withdrawal")
+        .operation = Operation::Sweep {
+        source: BTC_WALLET.to_owned(),
+    };
+    l.prepare_event_check(&prep, after(time, 61))
+        .expect("R1 does not expire a house operation's send");
+}
+
+#[test]
+fn a_house_send_past_the_age_is_not_a_recovery_preparation() {
+    let (mut l, prep, time) = btc_send();
+    l.withdrawals
+        .get_mut(&27)
+        .expect("withdrawal")
+        .operation = Operation::Sweep {
+        source: BTC_WALLET.to_owned(),
+    };
+    l.inventory_tick(after(time, 90));
+    l.prepare_check(27, 1, AttemptKind::Send)
+        .expect("a house send prepares");
+    l.prepared(&prep, Position::new(Generation::new(0), 40))
+        .expect("the house send is journaled");
+    let CustodyEvent::Pilot(pilot) = &prep else {
+        panic!("pilot")
+    };
+    let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_ref() else {
+        panic!("prepared")
+    };
+    let CustodyEvent::WithdrawalPrepared { txid, .. } = base.as_ref() else {
+        panic!("prepared")
+    };
+    l.sent_check(27, 1, txid)
+        .expect("a house send past the age is not a recovery preparation");
 }
 
 /// A send in flight and a bump authorized but not prepared, so the bump can expire.
@@ -243,6 +299,12 @@ fn a_recovery_preparation_from_in_flight_to_a_since_removed_wallet_is_taken() {
         .expect("the state machine takes a recovery preparation from in_flight");
     l.prepare_event_check(&prep, later)
         .expect("R1x checks the destination at its authorization, not now");
+    l.prepared(&prep, Position::new(Generation::new(0), 40))
+        .expect("the recovery preparation is journaled");
+    assert!(
+        l.rail_expired("BTC/bitcoin", later),
+        "R3 stays until the withdrawal ends"
+    );
 }
 
 #[test]
