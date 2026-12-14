@@ -334,9 +334,9 @@ w8r() {
   began W8 || refuse "W8 has not begun; there is nothing to recover"
   ! done_ok W8 || refuse "W8 passed; there is nothing to recover"
   restart_reached || refuse "W8's play did not reach the stack's restart; run W8 again"
-  failed="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" task)" || refuse "W8R closes only a W8 whose play changed the input's tasks and failed at the stack's restart or at a task before or after it with the handler after it; the owner decides"
-  handler="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" handler)" || refuse "W8's play does not say where the forced restart handler ran; the owner decides"
-  skipped="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" skipped)" || refuse "W8's play does not say which tasks were skipped after its failure; the owner decides"
+  failed="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" task --root "$root" --commit "$commit")" || refuse "W8R closes only a W8 whose play changed the input's tasks and failed at the stack's restart or at a task before or after it with the handler after it; the owner decides"
+  handler="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" handler --root "$root" --commit "$commit")" || refuse "W8's play does not say where the forced restart handler ran; the owner decides"
+  skipped="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" skipped --root "$root" --commit "$commit")" || refuse "W8's play does not say which tasks were skipped after its failure; the owner decides"
   case "$handler" in
     after) ran="the forced restart handler ran after it" ;;
     before) ran="the forced restart handler ran before it" ;;
@@ -387,9 +387,9 @@ superseded() {
   ! done_ok W8R || refuse "W8R recorded the recovery on this release's host; close the rollout with all"
   ! done_ok U12 || refuse "U12 has closed this rollout"
   restart_reached || refuse "W8's play did not reach the stack's restart; superseded closes only a W8 whose restart failed"
-  failed="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" task)" || refuse "superseded closes only a W8 whose play changed the input's tasks and failed at the stack's restart or at a task before or after it with the handler after it; the owner decides"
-  handler="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" handler)" || refuse "W8's play does not say where the forced restart handler ran; the owner decides"
-  skipped="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" skipped)" || refuse "W8's play does not say which tasks were skipped after its failure; the owner decides"
+  failed="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" task --root "$root" --commit "$commit")" || refuse "superseded closes only a W8 whose play changed the input's tasks and failed at the stack's restart or at a task before or after it with the handler after it; the owner decides"
+  handler="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" handler --root "$root" --commit "$commit")" || refuse "W8's play does not say where the forced restart handler ran; the owner decides"
+  skipped="$(python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" skipped --root "$root" --commit "$commit")" || refuse "W8's play does not say which tasks were skipped after its failure; the owner decides"
   case "$handler" in
     after) ran="the forced restart handler ran after it" ;;
     before) ran="the forced restart handler ran before it" ;;
@@ -961,7 +961,7 @@ u7() {
   code=0
   python3 -I "$here/rollout/compare.py" "$rolldir" "$input" "$root/crates/fbx-budget/src/lib.rs" | tee "$rolldir/compare.txt" || code="${PIPESTATUS[0]}"
   if [ "$code" != 0 ] && done_ok W8R && [ "$(grep -c '^FAIL ' "$rolldir/compare.txt")" = 1 ] && grep -q '^FAIL play' "$rolldir/compare.txt" \
-    && python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" >/dev/null; then
+    && python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" --root "$root" --commit "$commit" >/dev/null; then
     echo "STOP U7: every family but the play passed; W8's restart failed and was recovered by hand (W8R), so U7 is not a pass (exit 45); the read-only checks and the smoke go on" >&2
     return 45
   fi

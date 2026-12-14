@@ -1,5 +1,8 @@
+import argparse
 import json
+import posixpath
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -8,26 +11,36 @@ import compare
 
 HANDLER = "Restart the stack"
 BLOCK = re.compile(r"(?m)^(?=(?:TASK|RUNNING HANDLER) \[)")
-PLAYBOOK = Path(__file__).resolve().parent.parent / "ansible" / "pilot.yml"
+PLAYBOOK = "deploy/aws/ansible/pilot.yml"
 IMPORT = re.compile(r"^\s*ansible\.builtin\.import_tasks:\s*(\S+)\s*$")
 TASK = re.compile(r"^(\s*)- name:\s*(.*?)\s*$")
 
 
-def play_section(path):
-    lines, inside = [], False
-    for line in path.read_text().splitlines():
+def read(root, commit, path):
+    try:
+        result = subprocess.run(["git", "-C", root, "show", f"{commit}:{path}"], capture_output=True, text=True)
+    except OSError as e:
+        raise OSError(f"{path} at {commit} cannot be read: {e}") from e
+    if result.returncode != 0:
+        raise OSError(f"{path} at {commit} cannot be read: {result.stderr.strip() or f'git show exited {result.returncode}'}")
+    return result.stdout.splitlines()
+
+
+def play_section(lines):
+    out, inside = [], False
+    for line in lines:
         if line.rstrip() == "  tasks:":
             inside = True
             continue
         if inside and (line.startswith("  handlers:") or (line and not line[0].isspace())):
             break
         if inside:
-            lines.append(line)
-    return lines
+            out.append(line)
+    return out
 
 
-def play_tasks(path, top):
-    lines = play_section(path) if top else path.read_text().splitlines()
+def play_tasks(root, commit, path, top):
+    lines = play_section(read(root, commit, path)) if top else read(root, commit, path)
     blocks, indent, current = [], None, None
     for line in lines:
         m = TASK.match(line)
@@ -43,21 +56,13 @@ def play_tasks(path, top):
         if not imported:
             names.append(name)
             continue
-        try:
-            names += play_tasks(path.parent / imported[0], False)
-        except OSError:
-            continue
+        for target in imported:
+            names += play_tasks(root, commit, posixpath.normpath(posixpath.join(posixpath.dirname(path), target)), False)
     return names
 
 
-def task_names():
-    try:
-        return play_tasks(PLAYBOOK, True)
-    except (OSError, ValueError):
-        return []
-
-
-TASKS = task_names()
+def task_names(root, commit):
+    return play_tasks(root, commit, PLAYBOOK, True)
 
 
 def blocks(play):
@@ -78,17 +83,17 @@ def handler_state(parts, handler_i):
     return "missing"
 
 
-def skipped_after(parts, fail_i, tasks):
+def skipped_after(parts, fail_i, tasks, commit):
     kind, name, _ = parts[fail_i]
     if kind == "RUNNING HANDLER":
         before = [n for k, n, _ in parts[:fail_i] if k == "TASK"]
         name = before[-1] if before else ""
     if name not in tasks:
-        return []
+        raise LookupError(f"the failed task {name!r} is not in the playbook at {commit}; the record cannot say what was skipped")
     return tasks[tasks.index(name) + 1:]
 
 
-def problems(play, expected):
+def problems(play, expected, tasks, commit):
     found = []
     detail = {"failed_task": "", "handler": "", "skipped": []}
     recap = re.search(r"unreachable=(\d+)\s+failed=(\d+)", play)
@@ -107,7 +112,7 @@ def problems(play, expected):
     fail_i = failed[0]
     got = compare.changed_tasks(play)
     name = parts[fail_i][1]
-    detail = {"failed_task": name, "handler": "", "skipped": skipped_after(parts, fail_i, TASKS)}
+    detail = {"failed_task": name, "handler": "", "skipped": skipped_after(parts, fail_i, tasks, commit)}
     if fail_i == handler_i:
         want = set(expected) - {HANDLER}
         if got != want:
@@ -134,20 +139,32 @@ def problems(play, expected):
 
 
 def main():
-    modes = ("task", "handler", "skipped")
-    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in modes):
-        sys.exit("usage: recovered.py <rollout directory> <input file> [" + "|".join(modes) + "]")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory")
+    parser.add_argument("input_file")
+    parser.add_argument("mode", nargs="?", choices=("task", "handler", "skipped"))
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--commit", required=True)
+    args = parser.parse_args()
     try:
-        play = (Path(sys.argv[1]) / "w8.log").read_text()
+        tasks = task_names(args.root, args.commit)
+    except (OSError, ValueError) as e:
+        sys.exit(f"FAIL: the playbook at {args.commit} is unreadable: {e}")
+    try:
+        play = (Path(args.directory) / "w8.log").read_text()
     except OSError as e:
         sys.exit(f"FAIL: w8.log is unreadable: {e}")
-    found, said, detail = problems(play, json.loads(Path(sys.argv[2]).read_text())["expected_changed_tasks"])
+    expected = json.loads(Path(args.input_file).read_text())["expected_changed_tasks"]
+    try:
+        found, said, detail = problems(play, expected, tasks, args.commit)
+    except LookupError as e:
+        sys.exit(f"FAIL: {e}")
     if found:
         sys.exit("FAIL: W8 is not a restart that failed, or a task that failed before or after it with the handler after it, with nothing else: " + "; ".join(found))
-    if len(sys.argv) == 4:
-        if sys.argv[3] == "task":
+    if args.mode:
+        if args.mode == "task":
             print(detail["failed_task"])
-        elif sys.argv[3] == "handler":
+        elif args.mode == "handler":
             print(detail["handler"])
         else:
             print(json.dumps(detail["skipped"]))
