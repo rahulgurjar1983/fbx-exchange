@@ -23,6 +23,16 @@ use crate::store::SegmentStore;
 pub struct Archiver {
     acknowledged: Option<Checkpoint>,
     unchecked: bool,
+    retry: Option<Retry>,
+}
+
+/// The range the next definition at `first` tries after an uncertain failure left no row, kept
+/// across steps so a retry never grows with the head (plan 1j section 4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Retry {
+    first: u64,
+    last: u64,
+    same: bool,
 }
 
 impl Archiver {
@@ -117,6 +127,7 @@ impl Archiver {
         Ok(Self {
             acknowledged,
             unchecked,
+            retry: None,
         })
     }
 
@@ -201,7 +212,7 @@ impl Archiver {
             unit(db).await?;
             let last = db.generation_end(first).await?;
             unit(db).await?;
-            let segment = define(db, first, last).await?;
+            let segment = define(db, first, last, &mut self.retry).await?;
             unit(db).await?;
             store.put(&segment).await?;
             self.acknowledged = Some(end(&segment));
@@ -371,27 +382,48 @@ impl Archiver {
 /// one generation and cut from the journal's rows. Nothing is acknowledged here; the caller puts
 /// the segment first.
 ///
-/// The retrying is bounded against the writer's acknowledgment budget: halving stops once
-/// [`fbx_budget::RECORDS_OUTAGE`] has passed, after the same-range retry, so a step overruns it
-/// by at most those attempts (each a definition and a read-back) rather than halving a whole
-/// generation one range at a time. Halving can end a segment before an outcome in the original
-/// range; that outcome is then in a later segment and is confirmed after that segment's put, as
-/// record format 2 requires. A definition failure on that later segment delays the outcome's
-/// publication, but loses nothing: the row is read back on the next step and the walk still
-/// compares every affected record.
+/// The next range to try is kept in `retry`, keyed by `first`, across steps: a later step at the
+/// same first record resumes from it instead of the larger range the advancing head now allows,
+/// so a range is never retried larger than the last one tried. The caller reads the last defined
+/// segment before every step, so a range that committed moves `first` on and the kept range no
+/// longer applies. Retrying within one step is bounded against the writer's acknowledgment
+/// budget: once [`fbx_budget::RECORDS_OUTAGE`] has passed, the step stores the next range and
+/// returns the failure, so a range that always outlasts the statement bound cannot spend every
+/// step on the same attempts; each step tries a range no larger than the last, and a prefix that
+/// fits commits. Halving can end a segment before an outcome in the original range; that outcome
+/// is then in a later segment and is confirmed after that segment's put, as record format 2
+/// requires. A definition failure on that later segment delays the outcome's publication, but
+/// loses nothing: the row is read back on the next step and the walk still compares every
+/// affected record.
 ///
 /// # Errors
 ///
 /// Fails as [`JournalDb::define_segment`] when the failure is not uncertain, and with the last
 /// uncertain failure once a one-record range still does not commit or the acknowledgment budget
 /// runs out.
-async fn define(db: &mut JournalDb, first: u64, last: u64) -> Result<Segment, IoError> {
-    let mut last = last;
-    let mut same = true;
-    let mut uncertain_before = false;
+async fn define(
+    db: &mut JournalDb,
+    first: u64,
+    last: u64,
+    retry: &mut Option<Retry>,
+) -> Result<Segment, IoError> {
+    let kept = retry.filter(|r| r.first == first);
+    let mut uncertain_before = kept.is_some();
+    let mut next = kept.map_or(
+        Retry {
+            first,
+            last,
+            same: true,
+        },
+        |r| Retry {
+            last: r.last.min(last),
+            ..r
+        },
+    );
+    *retry = None;
     let budget = Instant::now().checked_add(fbx_budget::RECORDS_OUTAGE);
     loop {
-        match db.define_segment(first, last).await {
+        match db.define_segment(first, next.last).await {
             Ok(segment) => return Ok(segment),
             Err(e) if uncertain(&e) => {
                 uncertain_before = true;
@@ -401,14 +433,20 @@ async fn define(db: &mut JournalDb, first: u64, last: u64) -> Result<Segment, Io
                     Err(read) if read.is_connection() => return Err(e),
                     Err(read) => return Err(read),
                 }
-                if same {
-                    same = false;
-                    continue;
+                if next.same {
+                    next.same = false;
+                } else if next.last == first {
+                    *retry = Some(next);
+                    return Err(e);
+                } else {
+                    next.last = first.saturating_add(
+                        next.last.saturating_sub(first).checked_div(2).unwrap_or(0),
+                    );
                 }
-                if last == first || budget.is_some_and(|budget| Instant::now() >= budget) {
+                if budget.is_some_and(|budget| Instant::now() >= budget) {
+                    *retry = Some(next);
                     return Err(e);
                 }
-                last = first.saturating_add(last.saturating_sub(first).checked_div(2).unwrap_or(0));
             }
             Err(e) if uncertain_before && e.is_chain_break() => {
                 if let Some(segment) = db.segment(first).await? {
