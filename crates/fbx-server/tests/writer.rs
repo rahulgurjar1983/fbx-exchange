@@ -19649,7 +19649,11 @@ async fn the_shared_switch_fixture_restores_and_stays_switched() {
 const SWITCH_FALLBACK_FIXTURE: &str = include_str!("../../../check/switch_fallback_fixture.json");
 
 fn lower_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, b| {
+        write!(text, "{b:02x}").expect("a string takes hex");
+        text
+    })
 }
 
 fn fixture_object(seq: u64, object: &[u8]) -> serde_json::Value {
@@ -19752,6 +19756,31 @@ async fn the_fallback_switch_fixture_restores_from_encoding_4_across_a_missing_s
         "check/switch_fallback_fixture.json is the writer's own journal and objects: {}",
         serde_json::to_string(&produced).expect("json")
     );
+    Box::pin(fallback_restores_across_the_switch(&committed)).await;
+}
+
+async fn fixture_writer(
+    w: &World,
+    holder: &str,
+    launch: Generation,
+    now: u64,
+) -> Result<Writer, WriterError> {
+    let db = JournalDb::connect(&w.writer_url, holder, LEASE)
+        .await
+        .expect("the lease is free");
+    Writer::start(
+        db,
+        w.store.clone(),
+        launch,
+        UtcMicros::new(now),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+}
+
+/// Loads the fallback fixture with only its encoding-4 object: the restore falls back past the
+/// missing switch object, equals a full replay, and writes encoding 5 next.
+async fn fallback_restores_across_the_switch(committed: &serde_json::Value) {
     let records = committed["journal"]
         .as_array()
         .expect("the fixture's journal")
@@ -19781,17 +19810,9 @@ async fn the_fallback_switch_fixture_restores_from_encoding_4_across_a_missing_s
         )
         .await
         .expect("the older object alone");
-    let restored = Writer::start(
-        JournalDb::connect(&only.writer_url, "restored", LEASE)
-            .await
-            .expect("the lease is free"),
-        only.store.clone(),
-        launch,
-        UtcMicros::new(last),
-        TEST_CLOCK_ERROR_NS,
-    )
-    .await
-    .expect("the fallback restores across the switch");
+    let restored = fixture_writer(&only, "restored", launch, last)
+        .await
+        .expect("the fallback restores across the switch");
     assert_eq!(
         restored.restored_from(),
         Some(older),
@@ -19829,17 +19850,9 @@ async fn the_fallback_switch_fixture_restores_from_encoding_4_across_a_missing_s
     full.release()
         .await
         .expect("a clean stop gives the lease back");
-    let mut again = Writer::start(
-        JournalDb::connect(&only.writer_url, "again", LEASE)
-            .await
-            .expect("the lease is free"),
-        only.store.clone(),
-        launch,
-        UtcMicros::new(last),
-        TEST_CLOCK_ERROR_NS,
-    )
-    .await
-    .expect("the fallback restores again");
+    let mut again = fixture_writer(&only, "again", launch, last)
+        .await
+        .expect("the fallback restores again");
     again
         .snapshot(UtcMicros::new(last + 1_000_000))
         .await
