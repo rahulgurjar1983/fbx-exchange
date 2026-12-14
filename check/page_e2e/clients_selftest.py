@@ -106,7 +106,19 @@ check("an order post after the change answered 503 breaks the invariant (only 40
 check("an order post before the change answered 200 is not the old session's after the change",
       clients.old_session_order_problems([post(584619.0, 200)], CLEARED) == [])
 
+submitted, accepted = 100.0, 103.0
+check("the other page's reads that lose access a moment before the changing page sees Kratos's answer still pass",
+      clients.other_session_reads_problem([(101.0, 200), (102.999, 401)], submitted, accepted) is None)
+check("the other page's reads that never answer 401 fail",
+      clients.other_session_reads_problem([(101.0, 200), (102.0, 200)], submitted, accepted) is not None)
+check("the other page's read answered 200 after its first 401 fails",
+      clients.other_session_reads_problem([(101.0, 401), (102.0, 200)], submitted, accepted) is not None)
+check("the other page's read answered 200 after Kratos answered the change fails",
+      clients.other_session_reads_problem([(101.0, 200), (104.0, 200), (105.0, 401)], submitted, accepted) is not None)
+check("the other page's read before the submission was sent does not count as one after it",
+      clients.other_session_reads_problem([(99.0, 200)], submitted, accepted) is not None)
+
 server.shutdown()
 if fails:
     sys.exit(f"{fails} failed")
-print("PASS: checks ask again on opening, resuming, records_unavailable and 429 as the page does, up to the budget's RETRY_AFTER_HELD over RETRY_AFTER tries, take any other answer at once, and judge the old session's order posts after a password change one by one: each answered 401 or never completed")
+print("PASS: checks ask again on opening, resuming, records_unavailable and 429 as the page does, up to the budget's RETRY_AFTER_HELD over RETRY_AFTER tries, take any other answer at once, judge the old session's order posts after a password change one by one (each answered 401 or never completed), and judge a second signed-in page's reads after a change without comparing clocks taken on different sides of the answer: 200 only until the first 401, at least one 401, only 401 after it, and 401 for any read that begins after Kratos answered")
