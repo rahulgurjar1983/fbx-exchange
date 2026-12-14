@@ -964,72 +964,75 @@ async fn definition_timeout_with_new_appends_makes_bounded_progress() {
 
 #[tokio::test]
 async fn lost_definition_reply_reuses_the_committed_segment() {
-    {
-        let w = world().await;
-        let store = w.store();
-        let r = records(20);
-        let mut db = w.writer("a", Duration::from_secs(30)).await;
-        db.append(&r).await.expect("append");
-        let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+    let first = world().await;
+    let first_store = first.store();
+    let r = records(20);
+    let mut db = first.writer("a", Duration::from_secs(30)).await;
+    db.append(&r).await.expect("append");
+    let mut archiver = Archiver::reconcile(&mut db, &first_store, trusted_now())
+        .await
+        .expect("reconcile");
+    db.fail_next_definition_for_test(DefinitionFault::AfterCommit);
+    assert_eq!(
+        archiver
+            .step(&mut db, &first_store)
             .await
-            .expect("reconcile");
-        db.fail_next_definition_for_test(DefinitionFault::AfterCommit);
-        assert_eq!(
-            archiver
-                .step(&mut db, &store)
-                .await
-                .expect("the committed definition is read back"),
-            Some(head(&r)),
-            "the step acknowledges what the lost reply committed"
-        );
-        let defined = db.segment(1).await.expect("durable").expect("defined");
-        assert_eq!(defined.last(), 20);
-        assert_eq!(
-            db.segments().await.expect("segments"),
-            vec![SegmentKey::new(G1, 1)],
-            "the committed range is not defined again"
-        );
-        assert_eq!(
-            store.get(defined.key()).await.expect("get").as_deref(),
-            Some(defined.bytes()),
-            "the committed bytes are the ones put"
-        );
-    }
-    {
-        let w = world().await;
-        let store = w.store();
-        let r = records(20);
-        let mut dying = w.writer("a", Duration::from_secs(30)).await;
-        dying.append(&r).await.expect("append");
-        dying.fail_next_definition_for_test(DefinitionFault::AfterCommit);
-        let lost = dying
-            .define_segment(1, 20)
+            .expect("the committed definition is read back"),
+        Some(head(&r)),
+        "the step acknowledges what the lost reply committed"
+    );
+    let defined = db.segment(1).await.expect("durable").expect("defined");
+    assert_eq!(defined.last(), 20);
+    assert_eq!(
+        db.segments().await.expect("segments"),
+        vec![SegmentKey::new(G1, 1)],
+        "the committed range is not defined again"
+    );
+    assert_eq!(
+        first_store
+            .get(defined.key())
             .await
-            .expect_err("the reply is lost after the commit");
-        assert!(lost.is_storage(), "{lost}");
-        let committed = dying
-            .segment(1)
+            .expect("get")
+            .as_deref(),
+        Some(defined.bytes()),
+        "the committed bytes are the ones put"
+    );
+    let second = world().await;
+    let second_store = second.store();
+    let mut dying = second.writer("a", Duration::from_secs(30)).await;
+    dying.append(&r).await.expect("append");
+    dying.fail_next_definition_for_test(DefinitionFault::AfterCommit);
+    let lost = dying
+        .define_segment(1, 20)
+        .await
+        .expect_err("the reply is lost after the commit");
+    assert!(lost.is_storage(), "{lost}");
+    let committed = dying
+        .segment(1)
+        .await
+        .expect("durable")
+        .expect("the claim committed");
+    dying.release().await.expect("release the lease");
+    let mut restarted = second.writer("b", Duration::from_secs(30)).await;
+    let mut archiver = Archiver::reconcile(&mut restarted, &second_store, trusted_now())
+        .await
+        .expect("reconcile");
+    assert_eq!(
+        archiver.acknowledged(),
+        None,
+        "the committed segment was never put"
+    );
+    assert_eq!(
+        archiver.step(&mut restarted, &second_store).await.expect("step"),
+        Some(head(&r)),
+        "the restarted archiver puts the committed segment"
+    );
+    assert_eq!(
+        second_store
+            .get(committed.key())
             .await
-            .expect("durable")
-            .expect("the claim committed");
-        dying.release().await.expect("release the lease");
-        let mut restarted = w.writer("b", Duration::from_secs(30)).await;
-        let mut archiver = Archiver::reconcile(&mut restarted, &store, trusted_now())
-            .await
-            .expect("reconcile");
-        assert_eq!(
-            archiver.acknowledged(),
-            None,
-            "the committed segment was never put"
-        );
-        assert_eq!(
-            archiver.step(&mut restarted, &store).await.expect("step"),
-            Some(head(&r)),
-            "the restarted archiver puts the committed segment"
-        );
-        assert_eq!(
-            store.get(committed.key()).await.expect("get").as_deref(),
-            Some(committed.bytes())
-        );
-    }
+            .expect("get")
+            .as_deref(),
+        Some(committed.bytes())
+    );
 }
