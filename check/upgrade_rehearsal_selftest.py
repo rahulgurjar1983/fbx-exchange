@@ -750,6 +750,28 @@ def a_switch_load_names_every_generation_the_bucket_lists_as_beside():
          f"the switch compose file passes FBX_LAUNCH_BESIDE to the exchange and refuses it unset: {text!r}")
 
 
+def each_switch_stage_that_reads_the_switch_object_has_it_put_after_its_load():
+    events = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.clock = lambda: 1_797_000_000.0
+    r.switch_load = lambda records: events.append(("load", len(records)))
+    r.switch_object = lambda obj, generation, seq, put=True: events.append(("put" if put else "rm", seq))
+    stage = {"line": "", "served_s": 1.0, "serving": True}
+    r.switch_reader = lambda images, label: events.append(("read", label)) or dict(stage)
+    r.switch_refusal = lambda images, label: events.append(("read", label)) or {"log": "", "served": False, "exit_code": 1, "restarts": 1}
+    with contextlib.redirect_stdout(io.StringIO()):
+        r.switch_stages({}, {}, 60.0)
+    _, _, _, _, seq = ur.switch_fixture()
+    for label in ("the switch fixture", "a recovery cut after the switch"):
+        at = events.index(("read", label))
+        before = events[:at]
+        loads = [k for k, e in enumerate(before) if e[0] == "load"]
+        puts = [k for k, e in enumerate(before) if e == ("put", seq)]
+        rms = [k for k, e in enumerate(before) if e == ("rm", seq)]
+        need(loads and puts and puts[-1] > loads[-1] and (not rms or puts[-1] > rms[-1]),
+             f"{label}: the switch object is put after the last load, which hides every object, and after any removal: {before}")
+
+
 def a_counted_start_excludes_the_rehearsals_own_reads():
     rows = {"read": 1000}
     events = []
@@ -914,6 +936,7 @@ def main():
     a_start_that_never_serves_fails_naming_the_exchanges_last_lines()
     a_retimed_fixture_ends_now_and_still_chains_and_names_its_objects()
     a_switch_load_names_every_generation_the_bucket_lists_as_beside()
+    each_switch_stage_that_reads_the_switch_object_has_it_put_after_its_load()
     a_counted_start_excludes_the_rehearsals_own_reads()
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     scheduled_snapshots_run()
