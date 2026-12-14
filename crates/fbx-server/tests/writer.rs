@@ -11428,6 +11428,43 @@ async fn try_mainnet_writer_with(
     .await
 }
 
+#[tokio::test]
+async fn a_restore_from_a_snapshot_computes_the_same_age() {
+    let w = world().await;
+    let records = mainnet_journal();
+    let authorized = records[28].time;
+    let mut replayed = mainnet_writer(&w, 29).await;
+    let covers = replayed
+        .snapshot(UtcMicros::new(authorized.get() + 1))
+        .await
+        .expect("a snapshot at the authorization");
+    replayed
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut restored = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("a restore from the mainnet snapshot");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "it used the snapshot at the authorization"
+    );
+    let Body::Custody(preparation) = records[29].body.clone() else {
+        panic!("the fixture's preparation");
+    };
+    let later = UtcMicros::new(authorized.get() + 61 * 60 * 1_000_000);
+    let refused = restored
+        .prepared(preparation, later)
+        .await
+        .expect_err("a preparation 61 minutes after the authorization");
+    assert!(
+        refused.to_string().contains("more than 60 minutes"),
+        "{refused}"
+    );
+}
+
 /// A limit buy by `a001` with a client id it has not used, under its own sell at 10 200 000.
 fn pilot_buy() -> Request {
     place(PILOT_A001, 2, Side::Buy, 10_100_000, 1)
