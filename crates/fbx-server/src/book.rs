@@ -615,6 +615,14 @@ impl Book {
             .is_some_and(Ledgers::holds_house_operation)
     }
 
+    /// Whether the limits in force carry plan 1zs's five-key form, whose snapshot encoding 4
+    /// cannot write until slice 15 (plan 1zs section 3.2).
+    pub(crate) fn limits_have_deposit_day(&self) -> bool {
+        self.ledgers
+            .as_ref()
+            .is_some_and(|ledgers| ledgers.limits().has_deposit_day())
+    }
+
     pub(crate) fn note_record_time(&mut self, time: UtcMicros) {
         if let Some(ledgers) = self.ledgers.as_mut() {
             ledgers.inventory_tick(time);
@@ -864,7 +872,7 @@ impl Book {
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?;
         ledgers
-            .dispose(rail, identity, new, block, position)
+            .dispose(rail, identity, new, block, position, utc_day(tx.time))
             .map_err(WriterError::after_change)?;
         match kind {
             Kind::Suspense(_, asset) => {
@@ -1827,7 +1835,9 @@ impl Book {
         }
         self.custody()?
             .credit_out_gate(identity, occurrence, account)?;
-        let (asset, amount) = self.custody()?.credit_out_check(identity, occurrence)?;
+        let (asset, amount) =
+            self.custody()?
+                .credit_out_check(identity, occurrence, account, utc_day(tx.time))?;
         if ledger_of(account).is_some() || !self.engine.has_account(account) {
             return Err(WriterError::refused(
                 "a suspense entry is credited only to a user's open account",
@@ -1851,7 +1861,15 @@ impl Book {
             .ledgers
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?;
-        ledgers.credited_out(identity, occurrence, account, asset, amount, position)?;
+        ledgers.credited_out(
+            identity,
+            occurrence,
+            account,
+            asset,
+            amount,
+            position,
+            utc_day(tx.time),
+        )?;
         tx.push(
             Some(ledger_id(Ledger::Suspense, asset)),
             house_balance(asset, ledgers.suspense(asset)),

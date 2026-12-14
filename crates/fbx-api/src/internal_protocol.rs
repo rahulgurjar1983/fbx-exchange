@@ -708,6 +708,8 @@ impl<'de> Deserialize<'de> for AdjustReasonText {
 struct AssetLimitsWire {
     ceiling: Value,
     day: Value,
+    #[serde(default)]
+    deposit_day: Option<Value>,
     exchange_day: Value,
     net: Value,
 }
@@ -756,16 +758,35 @@ fn limits_value(value: &Value) -> Result<Limits, String> {
         return Err("a limits map other than one entry per asset".to_owned());
     }
     let mut limits = Limits::certification();
-    for (name, asset) in [
+    let mut days = [None; 4];
+    let mut any = false;
+    let mut all = true;
+    for (slot, (name, asset)) in [
         ("BTC", Asset::Btc),
         ("ETH", Asset::Eth),
         ("TRX", Asset::Trx),
         ("USDT", Asset::Usdt),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let entry = wire
             .get(name)
             .ok_or_else(|| format!("a limits map without {name}"))?;
         limits = limits.with(asset, asset_limits(asset, entry)?);
+        match &entry.deposit_day {
+            Some(value) => {
+                any = true;
+                days[slot] = optional_amount(value)?;
+            }
+            None => all = false,
+        }
+    }
+    if any && !all {
+        return Err("a limits map with deposit_day on some assets and not others".to_owned());
+    }
+    if all {
+        limits = limits.with_deposit_day(days);
     }
     limits.check(&[]).map_err(|e| e.to_string())?;
     Ok(limits)
@@ -1813,6 +1834,7 @@ pub fn limits_usage_answer(
         "limits": {
             "ceiling": usage.limits.ceiling.to_string(),
             "day": usage.limits.day.map(|d| d.to_string()),
+            "deposit_day": usage.deposit_day.map(|d| d.to_string()),
             "exchange_day": usage.limits.exchange_day.map(|d| d.to_string()),
             "net": usage.limits.net.map(|d| d.to_string()),
         },
@@ -1820,6 +1842,9 @@ pub fn limits_usage_answer(
         "withdrawals": {
             "account": usage.daily.to_string(),
             "exchange": usage.exchange_daily.to_string(),
+        },
+        "deposits": {
+            "account": usage.credit.to_string(),
         },
         "house": usage.house.to_string(),
     })
