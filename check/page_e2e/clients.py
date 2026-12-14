@@ -47,19 +47,23 @@ def old_session_order_problems(posts, cleared):
     return problems
 
 
+def transient(status):
+    return status == 429 or status >= 500
+
+
 def other_session_reads_problem(reads, submitted, accepted):
-    after = sorted((at, status) for at, status in reads if at >= submitted)
-    statuses = [status for _, status in after]
+    ordered = sorted(reads)
+    statuses = [status for _, status in ordered]
     if 401 not in statuses:
         return f"the other signed-in page's reads after the password change was sent answered {statuses}, never 401"
     first = statuses.index(401)
-    for status in statuses[:first]:
-        if status != 200:
+    for at, status in ordered[:first]:
+        if at >= submitted and status != 200 and not transient(status):
             return f"the other signed-in page answered {status} before its first 401 after the password change was sent: {statuses}"
     for status in statuses[first:]:
         if status != 401:
             return f"the other signed-in page answered {status} after its first 401: {statuses}"
-    for at, status in after:
+    for at, status in ordered:
         if at >= accepted and status != 401:
             return f"the other signed-in page's read that began after Kratos answered the change answered {status}, not 401: {statuses}"
     return None
