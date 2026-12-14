@@ -3,9 +3,9 @@ use fbx_api::internal_protocol::{
     Address, AssetQuery, Authorize, Broadcast, Completed, Credit, Cursor, Cut, Failed,
     FailureReversed, FundingStop, HouseAddress, HouseAdjust, Lease, LimitsChange, LimitsUsageQuery,
     PaidTwice, PaidTwiceReversed, Pending, Prepared, RailPause, RailQuery, Reconcile, Removed,
-    Reopened, Sent, SuspenseCredit, VerifiedRunSubmission, WriteAnswer,
+    Reopened, Sent, SuspenseCredit, VerifiedRunSubmission, WriteAnswer, limits_usage_answer,
 };
-use fbx_journal::{Generation, Position};
+use fbx_journal::{Asset, AssetLimits, Generation, Position};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -684,6 +684,47 @@ fn a_five_key_limits_map_parses() {
         parses::<LimitsChange>(limits_change().tap("limits", five_key)),
         "a five-key limits map, with a null deposit_day on the gas assets"
     );
+}
+
+#[test]
+fn a_limits_map_with_deposit_day_on_only_some_assets_is_refused() {
+    let partial = json!({
+        "BTC":{"ceiling":"2100000000000000","day":"1800000","deposit_day":"180000","exchange_day":"1800000","net":"90000"},
+        "ETH":{"ceiling":"1000000000000000000000000000","day":null,"exchange_day":null,"net":null},
+        "TRX":{"ceiling":"1000000000000000000","day":null,"exchange_day":null,"net":null},
+        "USDT":{"ceiling":"1000000000000000000","day":"1000000000","exchange_day":"1000000000","net":"50000000"},
+    });
+    assert!(
+        !parses::<LimitsChange>(limits_change().tap("limits", partial)),
+        "deposit_day on BTC and not on USDT is refused"
+    );
+}
+
+#[test]
+fn a_limits_usage_answer_carries_the_deposit_day_and_the_credited_sum() {
+    let usage = fbx_server::LimitsUsage {
+        net: 110_000_000,
+        daily: 0,
+        exchange_daily: 0,
+        credit: 70_000_000,
+        deposit_day: Some(100_000_000),
+        house: 0,
+        limits: AssetLimits {
+            ceiling: 1_000_000_000_000_000_000,
+            day: Some(1_000_000_000),
+            exchange_day: Some(1_000_000_000),
+            net: Some(250_000_000),
+        },
+    };
+    let answer = limits_usage_answer(
+        &usage,
+        Position::new(Generation::new(1), 7),
+        Asset::Usdt,
+        fbx_core::AccountId::new(0xa001),
+        20_766,
+    );
+    assert_eq!(answer["limits"]["deposit_day"], "100000000", "{answer}");
+    assert_eq!(answer["deposits"]["account"], "70000000", "{answer}");
 }
 
 #[test]

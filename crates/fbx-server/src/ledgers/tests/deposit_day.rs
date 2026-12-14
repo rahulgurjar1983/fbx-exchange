@@ -1,5 +1,5 @@
 use ed25519_dalek::{Signer as _, SigningKey};
-use fbx_journal::Chain;
+use fbx_journal::{Chain, RecordFormat};
 use serde_json::{Value, json};
 
 use super::*;
@@ -115,6 +115,19 @@ fn five_key_limits(net_btc: u128, net_usdt: u128, btc_day: u128, usdt_day: u128)
             },
         )
         .with_deposit_day([Some(btc_day), None, None, Some(usdt_day)])
+}
+
+/// The fixture launch's own four-key terms, before any five-key change.
+fn four_key_terms() -> Custody {
+    let records = pilot_records();
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &records[0].body
+    else {
+        panic!("launch")
+    };
+    terms.clone()
 }
 
 fn five_key_terms(net_btc: u128, net_usdt: u128, btc_day: u128, usdt_day: u128) -> Custody {
@@ -452,6 +465,63 @@ fn a_five_key_snapshot_waits_for_slice_15() {
             .to_string()
             .contains("waits for plan 1zs's slice 15"),
         "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_restore_from_a_snapshot_and_a_full_replay_agree_after_a_five_key_change() {
+    let t = pilot_record_at(15).time;
+    let at =
+        |seconds: u64| UtcMicros::new(t.get().saturating_add(seconds.saturating_mul(60_000_000)));
+    let records = journal(
+        &four_key_terms(),
+        16,
+        &four_key_limits(),
+        &[
+            (t, a001(), deposit_at(20, "40000000", &txid(21))),
+            (t, a001(), balance_at(21, "USDT", "40000000")),
+            (
+                at(600),
+                None,
+                limits_change(change(), "0f0000000000000000000000000000c1"),
+            ),
+            (at(600), a001(), deposit_at(20, "70000000", &txid(22))),
+            (at(600), a001(), balance_at(21, "USDT", "110000000")),
+        ],
+    );
+    let cut = 18;
+    let (full_chain, full_book) = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("a four-key credit before a five-key change replays");
+    let (cut_chain, cut_book) = crate::replay::replay(&records[..cut], &mut Free)
+        .await
+        .expect("the four-key cut replays");
+    let bytes = crate::snapshot::encode_4(cut_chain.head(), &cut_book)
+        .expect("a four-key journal snapshots");
+    let value = crate::encoding4::decode(&bytes).expect("the snapshot decodes");
+    let (head, mut book) = crate::encoding4::parts(&value).expect("the snapshot restores");
+    book.ledgers
+        .as_mut()
+        .expect("the restored book holds ledgers")
+        .fill_from(cut_book.ledgers.clone().expect("the cut's ledgers"))
+        .expect("the snapshot agrees with the journal");
+    let used = records[..cut]
+        .iter()
+        .map(|r| r.position.generation())
+        .collect();
+    let (chain, book) = crate::replay::replay_after(
+        Chain::resume(head, RecordFormat::Two, None),
+        book,
+        &records[cut..],
+        &mut Free,
+        used,
+    )
+    .await
+    .expect("the tail replays from the snapshot");
+    assert_eq!(
+        crate::encoding4::state(chain.head(), &book).expect("the restored state"),
+        crate::encoding4::state(full_chain.head(), &full_book).expect("the replayed state"),
+        "a restore from a snapshot and a full replay give one answer"
     );
 }
 
