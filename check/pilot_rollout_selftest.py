@@ -257,7 +257,7 @@ class Rig:
         shutil.copy(AWS / "terraform" / "pilot" / "stack.tf", self.repo / "terraform" / "pilot" / "stack.tf")
         shutil.copy(AWS / "pilot-host-state.sh", self.repo / "pilot-host-state.sh")
         (self.repo / "ansible").mkdir()
-        for name in ("pilot.yml", "pilot-inputs.yml"):
+        for name in ("pilot.yml", "pilot-inputs.yml", "pilot-common.yml", "pilot-phase.yml", "pilot-unit.yml", "pilot-resolved.yml"):
             shutil.copy(AWS / "ansible" / name, self.repo / "ansible" / name)
         for name in ("pilot-tf.sh", "push-images.sh", "ses-smtp-key.sh", "pilot-iam-check.sh", "pilot-play.sh", "host-key.sh"):
             (self.repo / name).write_text(STUB)
@@ -891,7 +891,7 @@ STEPS = ["U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8", "U7", "U8",
 PLAY = """PLAY [The pilot site] ***
 TASK [The stack's settings] ***
 changed: [pilot]
-TASK [Remove the open registration overlay] ***
+TASK [The backup and sealing timers run with the stack] ***
 changed: [pilot]
 TASK [Anything unchanged] ***
 ok: [pilot]
@@ -900,7 +900,7 @@ changed: [pilot]
 PLAY RECAP ***
 pilot : ok=51 changed=3 unreachable=0 failed=0 skipped=8 rescued=0 ignored=0
 """
-CHANGED = ["The stack's settings", "Remove the open registration overlay", "Restart the stack"]
+CHANGED = ["The stack's settings", "The backup and sealing timers run with the stack", "Restart the stack"]
 GOOD_ROUTES = {"routes": [{"path": "/", "status": 200, "content_type": "text/html", "cache_control": "no-cache"},
                           {"path": "/v1/markets", "status": 200, "content_type": "application/json"},
                           {"path": "/admin", "status": 404}]}
@@ -2783,7 +2783,7 @@ def roll_u7_rerun_keeps_the_first_after_record(rig):
 FAILED_RESTART = """PLAY [The pilot site] ***
 TASK [The stack's settings] ***
 changed: [pilot]
-TASK [Remove the open registration overlay] ***
+TASK [The backup and sealing timers run with the stack] ***
 changed: [pilot]
 RUNNING HANDLER [Restart the stack] ***
 fatal: [pilot]: FAILED! => {"msg": "Unable to restart service fbx-pilot: Job for fbx-pilot.service failed. failed to create network fbx_default: Error response from daemon: Pool overlaps with other one on this address space"}
@@ -2904,32 +2904,47 @@ def roll_w8_recovered_by_hand_is_closed(rig):
     rc3, out3, err3 = w.go(step="U7")
     if rc == 0 or rc2 == 0 or rc3 == 0:
         problems.append(f"a W8 whose restart passed but whose front did not answer is not a restart recovered by hand: W8R must refuse it and U7 must not pass after it: W8 {rc}, W8R {rc2}, U7 {rc3} {(out3 + err3)[-200:]}")
+    for label, change in (("renames the failed task", lambda t: t.replace(STANZA, "A renamed stanza task")),
+                          ("adds a task", lambda t: t.replace(
+                              "  handlers:", "    - name: A task added later\n      ansible.builtin.debug:\n        msg: x\n\n  handlers:", 1))):
+        z = RollRig(rig.tmp / ("later-commit-" + label.split()[0]))
+        znote = z.tmp / "recovery.txt"
+        znote.write_text(RECOVERY)
+        bad, rc, said = failed_restart(z, FAILED_BEFORE_RESTART)
+        if bad or rc == 0:
+            problems.append(f"the planted failure before the restart should fail W8 when a later commit {label}: {bad} {rc} {said[-200:]}")
+            continue
+        pb = z.root / "deploy" / "aws" / "ansible" / "pilot.yml"
+        pb.write_text(change(pb.read_text()))
+        z.git("add", "-A")
+        z.git("commit", "-q", "-m", "later")
+        rc, out, err = z.go(step="W8R", extra=(str(znote),))
+        rec = [l for l in z.record("r") if l["step"] == "W8R" and l["event"] == "recovered"]
+        if rc != 0 or len(rec) != 1 or rec[0].get("failed_task") != STANZA or rec[0].get("skipped") != [TIMERS]:
+            problems.append(f"W8R must read the playbook at the release commit, not the working tree, when a later commit {label}: "
+                            f"{rc} {rec} {(out + err)[-400:]}")
     check("R.31", "a_w8_whose_restart_failed_is_closed_by_w8r_which_records_the_breach_u7_does_not_pass_and_the_read_only_checks_still_run", problems)
 
 
 FAILED_AFTER_RESTART = """PLAY [The pilot site] ***
 TASK [The stack's settings] ***
 changed: [pilot]
-TASK [Remove the open registration overlay] ***
-changed: [pilot]
 RUNNING HANDLER [Restart the stack] ***
 changed: [pilot]
 TASK [The database backup stanza, so the host archives WAL from the stack's first start] ***
 fatal: [pilot]: FAILED! => {"msg": "fbx-postgres-1 has no pgbackrest; the stack is not on the release's postgres image"}
 PLAY RECAP ***
-pilot : ok=50 changed=3 unreachable=0 failed=1 skipped=8 rescued=0 ignored=0
+pilot : ok=50 changed=2 unreachable=0 failed=1 skipped=8 rescued=0 ignored=0
 """
 FAILED_BEFORE_RESTART = """PLAY [The pilot site] ***
 TASK [The stack's settings] ***
 changed: [pilot]
-TASK [Remove the open registration overlay] ***
-changed: [pilot]
 TASK [The database backup stanza, so the host archives WAL from the stack's first start] ***
 fatal: [pilot]: FAILED! => {"msg": "fbx-postgres-1 has no pgbackrest; the stack is not on the release's postgres image"}
 RUNNING HANDLER [Restart the stack] ***
 changed: [pilot]
 PLAY RECAP ***
-pilot : ok=50 changed=3 unreachable=0 failed=1 skipped=8 rescued=0 ignored=0
+pilot : ok=50 changed=2 unreachable=0 failed=1 skipped=8 rescued=0 ignored=0
 """
 FAILED_BEFORE_RESTART_WITHOUT_HANDLER = """PLAY [The pilot site] ***
 TASK [The stack's settings] ***
@@ -2976,11 +2991,14 @@ pilot : ok=10 changed=0 unreachable=0 failed=1 skipped=8 rescued=0 ignored=0
 P14_W8 = ROOT / "check" / "fixtures" / "rollout-p14-w8" / "w8.log"
 STANZA = "The database backup stanza, so the host archives WAL from the stack's first start"
 TIMERS = "The backup and sealing timers run with the stack"
+MISSING_TASK = FAILED_BEFORE_RESTART.replace(STANZA, "A task the playbook no longer has")
 
 
-def recovered(directory, input_file, mode=()):
-    return subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "recovered.py"), str(directory), str(input_file), *mode],
-                          capture_output=True, text=True)
+def recovered(directory, input_file, mode=(), root=None, commit=None):
+    if commit is None:
+        commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "recovered.py"), str(directory), str(input_file), *mode,
+                           "--root", str(root or ROOT), "--commit", commit], capture_output=True, text=True)
 
 
 def roll_w8_failure_before_or_after_the_restart_is_closed(rig):
@@ -3024,6 +3042,21 @@ def roll_w8_failure_before_or_after_the_restart_is_closed(rig):
             problems.append(f"W8R must refuse a play that failed before the stack was restarted and did not run the handler: {rc} {(out + err)[-300:]}")
     changed_input = rig.tmp / "changed.json"
     changed_input.write_text(json.dumps({"expected_changed_tasks": CHANGED}))
+    m = rig.tmp / "failed-task-missing"
+    m.mkdir()
+    (m / "w8.log").write_text(MISSING_TASK)
+    got = recovered(m, changed_input)
+    if got.returncode == 0 or "not in the playbook" not in got.stdout + got.stderr \
+            or "A task the playbook no longer has" not in got.stdout + got.stderr:
+        problems.append(f"a failed task the playbook does not name must be refused, not recorded as having skipped nothing: "
+                        f"{got.returncode} {(got.stdout + got.stderr)[-300:]}")
+    u = rig.tmp / "playbook-unreadable"
+    u.mkdir()
+    (u / "w8.log").write_text(HANDLER_BEFORE_AND_SKIPPED)
+    got = recovered(u, changed_input, commit="0" * 40)
+    if got.returncode == 0 or "unreadable" not in got.stdout + got.stderr:
+        problems.append(f"a playbook that cannot be read at the release commit must be refused, not recorded as having skipped nothing: "
+                        f"{got.returncode} {(got.stdout + got.stderr)[-300:]}")
     h = rig.tmp / "handler-failed"
     h.mkdir()
     (h / "w8.log").write_text(FAILED_RESTART)
