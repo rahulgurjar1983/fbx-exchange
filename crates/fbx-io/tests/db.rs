@@ -1530,6 +1530,39 @@ async fn a_segment_definition_keeps_no_transaction_open_while_the_writer_stalls(
 }
 
 #[tokio::test]
+async fn a_committed_segments_read_back_outlasts_the_statement_bound() {
+    let db = fresh().await;
+    let r = records(20);
+    let (scheme, rest) = db.writer_url.split_once("://").expect("a URL");
+    let (credentials, rest) = rest.split_once('@').expect("credentials");
+    let (host, database) = rest.split_once('/').expect("a database");
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bounds = JournalBounds {
+        statement: Duration::from_millis(400),
+        transaction: Duration::from_millis(200),
+        ..JournalBounds::PRODUCTION
+    };
+    let proxy = stalled_writer_proxy(
+        host.to_owned(),
+        std::sync::Arc::clone(&armed),
+        Duration::from_millis(900),
+    )
+    .await;
+    let through = format!("{scheme}://{credentials}@{proxy}/{database}");
+    let mut w = JournalDb::connect_with(&through, "a", Duration::from_secs(30), bounds)
+        .await
+        .expect("the lease is free");
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20).await.expect("the segment is committed");
+    let expected = Segment::cut(&r).expect("cut");
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let read = w.segment(1).await;
+    armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    let read = read.expect("the committed read-back has its own bound, over the statement bound");
+    assert_eq!(read.expect("defined").bytes(), expected.bytes());
+}
+
+#[tokio::test]
 async fn the_database_takes_a_fee_release() {
     let db = fresh().await;
     let r = records(1);
