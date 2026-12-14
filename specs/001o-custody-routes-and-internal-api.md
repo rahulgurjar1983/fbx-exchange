@@ -269,7 +269,7 @@ second identical call does:
 | `POST credit` | `{rail, identity, block}`, and `origin` on a mainnet journal | answers the live record (spec 1c section 5) | `kind` (`credited`, `suspense`, `house_funded`, `foreign`, `quarantined`), `reason` when it has one, `occurrence` |
 | `POST removed` | `{identity, occurrence}` | answers the first record | |
 | `POST pending` | `{rail, deposits, attempts}` | replaces the rail's report | none: 200 `{}`; no record, no `position` |
-| `GET watch?rail=` | | read | spec 1c section 5's `watch`; on a mainnet journal each withdrawal also has `authorizations` |
+| `GET watch?rail=` | | read | spec 1c section 5's `watch`; on a mainnet journal each withdrawal also has `authorizations` and, once one has a resolution, `resolutions` |
 | `GET withdrawals?rail=` | | read | spec 1c section 5's `withdrawals` |
 | `POST prepared` | `{id, attempt, kind, tx, txid, network_fee, change, expiry}` | answers the first record, whatever the token | |
 | `POST broadcast` | `{id, attempt, result, reason}` | on the test rails **writes another record** (one per broadcast, spec 1c section 4), so `first` is always true; in a mainnet journal a call whose `result` equals the attempt's newest journaled `result` answers that record and writes nothing, with `first` false (one record per change of result, spec 1c section 4, "Broadcasts") | |
@@ -441,6 +441,12 @@ kind, no change to replay or to encoding 4.
   holds these in encoding 4, so the answer is the same after a snapshot restore and a replay. A test
   journal has no authorizations, and its `watch` keeps the shape it had, without the field: spec
   1c section 5 adds it in a mainnet journal only.
+- **`watch`'s resolutions.** On a mainnet journal a withdrawal whose replay holds a resolution
+  also has `resolutions`, in journal order, each `{attempt, occurrence, decision, position,
+  two_key, live}`. `decision` is the record's `outcome` (`paid` or `not_paid`), `position` is the
+  `attempt_resolved` record's, `two_key` says both operators signed it (plan 1zo), and `live` is
+  whether replay still holds it. The field is additive: a withdrawal without a resolution keeps
+  the shape it had, and a client that does not know `resolutions` parses the view unchanged.
 
 Where spec 3a-3 and this spec differ on these four, this spec's rule holds. `watch` answers each
 authorization's `attempt` and `live` beside 3a-3's terms, position and `fence`, because spec 1c

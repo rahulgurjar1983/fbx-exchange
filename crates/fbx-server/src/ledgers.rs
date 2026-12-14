@@ -577,6 +577,21 @@ pub struct FailureView {
     pub live: bool,
 }
 
+/// A journaled `attempt_resolved` of a withdrawal, as the custody service watches it (plan 1zo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolutionView {
+    /// The attempt it names.
+    pub attempt: u64,
+    /// Its occurrence.
+    pub occurrence: u64,
+    /// Whether both operators found the attempt paid.
+    pub paid: bool,
+    /// The record's journal position.
+    pub position: Position,
+    /// Whether no reopening has ended it.
+    pub live: bool,
+}
+
 /// A journaled production key and its current scopes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyView {
@@ -620,6 +635,8 @@ pub struct WithdrawalView {
     pub outcomes: Vec<OutcomeView>,
     /// Its failures, in journal order.
     pub failures: Vec<FailureView>,
+    /// Its `attempt_resolved` records, in journal order (plan 1zo).
+    pub resolutions: Vec<ResolutionView>,
     /// In a mainnet journal, every `attempt_authorized` of it, prepared or not, by attempt
     /// rising; `None` in a test journal, which has none (record format 2, section 5, `watch`).
     pub authorizations: Option<Vec<AuthorizationView>>,
@@ -939,6 +956,17 @@ fn view(id: u64, w: &Withdrawal, mainnet: bool) -> WithdrawalView {
                 proof: f.proof.clone(),
                 network_fee: f.network_fee,
                 live: f.ended.is_none(),
+            })
+            .collect(),
+        resolutions: w
+            .resolutions
+            .iter()
+            .map(|r| ResolutionView {
+                attempt: r.attempt,
+                occurrence: r.occurrence,
+                paid: r.paid,
+                position: r.position,
+                live: r.ended.is_none(),
             })
             .collect(),
         authorizations: mainnet.then(|| {
