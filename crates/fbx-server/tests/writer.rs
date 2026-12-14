@@ -19582,7 +19582,8 @@ fn shared_switch_fixture() -> (Vec<Record>, Vec<u8>, Position) {
         named.as_slice(),
         "the switch names the fixture object's digest"
     );
-    (records, object, *covers)
+    let covers = *covers;
+    (records, object, covers)
 }
 
 #[tokio::test]
