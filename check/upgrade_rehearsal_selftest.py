@@ -478,8 +478,9 @@ def the_older_reader_is_judged_on_its_refusal_and_its_exit():
         {"log": refusal, "state": ("false", 1, 0), "status": None}])
     need(not why, f"an older reader that names the refusal and exits without serving passes U24: {why}")
     ups = [c for c in calls if c[:2] == ("compose", "up")]
-    need(len(ups) == 1 and {"exchange", "front"} <= set(ups[0]) and "--force-recreate" in ups[0],
-         f"the older reader is recreated with the front, so /v1/status reaches it: {ups}")
+    need(len(ups) == 2 and ups[0][-1] == "exchange" and "front" not in ups[0] and ups[1][-1] == "front"
+         and all("--force-recreate" in u for u in ups),
+         f"the older reader is recreated, then the front that joins its network namespace, so /v1/status reaches it: {ups}")
     why, _ = older_reader([
         {"log": refusal, "state": ("true", 0, 0), "status": None},
         {"log": refusal, "state": ("true", 0, 0), "status": 200},
@@ -592,8 +593,9 @@ def restage_recreates_the_front_with_the_exchange():
     r.start_said = lambda: "start: x"
     r.restage({"fbx-exchange": "x"}, True, "S1b")
     ups = [c for c in calls if c[:1] == ("up",)]
-    need(len(ups) == 1 and "--force-recreate" in ups[0] and {"exchange", "front"} <= set(ups[0]),
-         f"a restage recreates the front with the exchange, since the front lives in the exchange's network namespace: {calls}")
+    need(len(ups) == 2 and ups[0][-1] == "exchange" and "front" not in ups[0] and ups[1][-1] == "front"
+         and all("--force-recreate" in u for u in ups),
+         f"a restage recreates the exchange and then the front, which joins the new exchange's network namespace: {calls}")
 
 
 def a_switch_reader_starts_on_the_fixture_without_asking_the_stopped_exchange_for_users():
@@ -715,8 +717,8 @@ def a_counted_start_excludes_the_rehearsals_own_reads():
     r.env, r.stack = {}, SimpleNamespace(env=None)
 
     def compose(*args, timeout=600):
-        events.append(args[0])
-        if args[:1] == ("up",):
+        events.append(args[0] if args[0] != "up" or "exchange" in args else "up front")
+        if args[:1] == ("up",) and "exchange" in args:
             rows["read"] += 200
         return subprocess.CompletedProcess(args, 0, "", "")
 
