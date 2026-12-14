@@ -334,10 +334,12 @@ a rehearsal journal's snapshot carries it too, 1zr section 5) gains two fields, 
 (uint), `amount`]: the sum for the UTC day of the account's newest credit of the asset; no entry
 before its first credit). The top-level `limits` stays four members wide, so test-journal snapshots
 do not change. A restore checks both against replay, as it does `daily` (spec 1c section 6).
-A credit counts toward `deposit_daily` only while a `deposit_day` is in force, so a four-key
-journal's credits before a five-key `limits_changed` count in neither a restore from a snapshot
-nor a full replay: both start the count at the change, and the two cannot disagree about a later
-credit. The count is a check in the writer, not a procedure.
+A credit counts toward `deposit_daily` only while a `deposit_day` is in force. Until slice 15 a
+four-key journal refuses a five-key `limits_changed`: a restore from a four-key snapshot does not
+carry the UTC day's earlier credits, so an upgrade could neither count them in a restore nor keep
+a restore and a full replay in agreement. Every five-key journal launches with `deposit_day` in
+force, so no credit can precede it. The refusal is a check in the writer, not a procedure. The
+usage read reports the kept day's sum even when asked for an earlier day, as enforcement uses it.
 
 **Line checker and vectors.** `check/journal_lines.py` gains: the five-key pilot-rules `limits` grammar
 and the four-key grammar with `deposit_day` refused in every other journal; step 4 of the classification; the credit
@@ -536,7 +538,8 @@ while it is true and the launch path takes a mainnet or rehearsal journal's term
   `Limits` keeps the five-key form beside the four-key form without a change to `AssetLimits`;
   a launch or upgrade whose terms are not pilot-rules but carry `deposit_day` is refused by the
   crate. From slice 1 `check_pilot_launch` takes a five-key pilot-rules launch at 3.3's exact
-  values, and `change_limits` takes a five-key change within the maxima and refuses a map that
+  values, and `change_limits` takes a five-key change within the maxima from a five-key journal,
+  refuses a five-key change from a four-key journal until slice 15, and refuses a map that
   drops `deposit_day` from a journal whose limits have it. A four-key journal keeps spec 1m's
   form and its 50,000 pins until slice 15 regenerates the vectors. A `format_upgrade` never
   carries `deposit_day`, whatever its rails (it is never a pilot-rules record): the crate and
@@ -556,7 +559,7 @@ Tests: `a_mainnet_launch_with_the_new_caps_is_taken_and_one_above_is_refused`;
 `the_day_rolls_over_at_utc_midnight_by_record_time`;
 `a_limits_changed_above_the_maximum_is_refused`; `a_btc_reset_lowers_and_restores_deposit_day`;
 `a_snapshot_restore_keeps_deposit_daily`; `a_rehearsal_journal_enforces_deposit_day`;
-`a_restore_from_a_snapshot_and_a_full_replay_agree_after_a_five_key_change`. They fail today because no `deposit_day` exists and
+`a_four_key_journal_refuses_a_five_key_change`. They fail today because no `deposit_day` exists and
 `check_pilot_caps` refuses anything above 50,000 (`ledgers.rs:986-997`). The tests that pin 50,000
 today (`ledgers.rs:4684-4706`, `crates/fbx-api/tests/launch_terms/mod.rs:80-83`) are replaced in the
 tests commit by these, because this plan changes the rule they test; that is a spec change, not a
