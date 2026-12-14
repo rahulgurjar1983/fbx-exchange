@@ -640,6 +640,10 @@ export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.i
    - that midnight is the first at or after the object's creation (`LastModified`, whole
      seconds) plus `FBX_ARCHIVE_EXPIRY_DAYS` days, with no round-up when creation plus the days
      is already a midnight;
+   - the exchange host's clock is not behind S3's: `chronyc tracking` on the host reports an
+     offset within a second of UTC. The walk counts from the segment's last-record time on the
+     exchange's clock while `LastModified` is S3's, so a host clock behind S3's would call a
+     removal lawful before S3 could write it. Keep the output with the evidence;
    - no other version of the key holds other bytes or an earlier delete marker.
 
    The breach recorded at 21:20:45Z on 2026-12-13 met this for `.../00000000000004100197`:
