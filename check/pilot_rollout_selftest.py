@@ -4088,6 +4088,21 @@ def p16_tie(spec, pointer, target):
     return [f"the pointer {pointer} is neither the release p16 started from, {P16_FROM}, nor the commit that holds its input, {target}"]
 
 
+def head_commit():
+    return subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def p16_real_pointer_problems(pointer_file, spec, target):
+    pointer = pointer_file.read_text().strip()
+    problems = p16_tie(spec, pointer, target)
+    if not problems:
+        return problems
+    if re.fullmatch(r"[0-9a-f]{40}", pointer) is None:
+        return problems
+    descends = subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", target, pointer], capture_output=True)
+    return [] if descends.returncode == 0 else problems
+
+
 def roll_p16_input(rig):
     problems = []
     if not P16_INPUT.is_file():
