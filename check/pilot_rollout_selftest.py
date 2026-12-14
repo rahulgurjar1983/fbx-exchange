@@ -3877,6 +3877,50 @@ P16_FROM = "72804f4b0f93e1127d77176ebd68d923230a8aa8"
 P16_CHANGED = ["The stack's settings", "Restart the stack"]
 P16_HANDLERS = ("Restart the stack",)
 P16_ACCOUNT_OPEN_MAX = 20
+P16_PLAY_INPUTS = [
+    "deploy/aws/ansible/pilot.yml",
+    "deploy/aws/ansible/pilot-inputs.yml",
+    "deploy/aws/ansible/pilot-common.yml",
+    "deploy/aws/ansible/pilot-resolved.yml",
+    "deploy/aws/ansible/pilot-phase.yml",
+    "deploy/aws/ansible/pilot-unit.yml",
+    "deploy/aws/chrony.host.conf",
+    "deploy/aws/terraform/pilot/stack.tf",
+    "deploy/kratos/identity.schema.json",
+    "deploy/kratos/templates",
+    "deploy/aws/kratos.pilot.yml.j2",
+    "deploy/aws/pilot-wipe.sh",
+    "deploy/aws/pilot-kratos-admin.sh",
+    "deploy/aws/pilot-smoke-invite.sh",
+    "deploy/aws/pilot-smoke-cleanup.sh",
+    "deploy/aws/pilot-reset-identity.sh",
+    "deploy/aws/pilot-invites-replace.sh",
+    "deploy/aws/pilot-feedback.sh",
+    "check/fbx_request.py",
+    "deploy/database-backup.sh",
+    "deploy/aws/database-backup-metrics.sh",
+    "deploy/make-secrets.sh",
+    "deploy/recovery",
+    "deploy/aws/fbx-pilot.service",
+    "deploy/aws/fbx-database-backup@.service",
+    "deploy/aws/fbx-database-backup-full.timer",
+    "deploy/aws/fbx-database-backup-diff.timer",
+    "deploy/aws/fbx-database-backup-check.service",
+    "deploy/aws/fbx-database-backup-check.timer",
+    "deploy/aws/fbx-seal-secrets.service",
+    "deploy/aws/fbx-seal-secrets.timer",
+    "deploy/compose.yaml",
+    "deploy/compose.identity.yaml",
+    "deploy/compose.invites.yaml",
+    "deploy/compose.backup.yaml",
+    "deploy/aws/compose.cert.yaml",
+    "deploy/aws/compose.pilot.yaml",
+    "deploy/aws/compose.pilot-identity.yaml",
+    "deploy/aws/compose.pilot-custody.yaml",
+    "deploy/aws/compose.pilot-backup.yaml",
+    "deploy/aws/compose.pilot-terms.yaml",
+    "deploy/aws/Caddyfile.pilot.j2",
+]
 P16_NAME = "p16s_input_starts_at_the_release_after_p15_and_names_the_only_tasks_a_release_with_changed_images_changes"
 
 
@@ -3934,6 +3978,9 @@ def roll_p16_input(rig):
     migrations = changed_since(P16_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"])
     if migrations.returncode != 0 or migrations.stdout.strip():
         problems.append(f"there are migrations since {P16_FROM}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
+    inputs = changed_since(P16_FROM, P16_PLAY_INPUTS)
+    if inputs.returncode != 0 or inputs.stdout.strip():
+        problems.append(f"a play input changed since {P16_FROM}, so the play could report a changed task the input leaves out: {inputs.stdout.strip() or inputs.stderr.strip()}")
     if spec.get("account_open_max") != P16_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
         problems.append(f"the input should keep account_open_max {P16_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
     if "compressed_snapshots" in spec:
