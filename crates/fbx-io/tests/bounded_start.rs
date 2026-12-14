@@ -169,12 +169,12 @@ impl World {
 
     async fn set_defined_at(&self, key: SegmentKey, micros: u64) {
         let first = i64::try_from(key.first()).expect("a sequence");
-        let at = i64::try_from(micros).expect("a time");
+        let at = micros.to_string();
         connect(&self.admin_url)
             .await
             .execute(
-                "UPDATE segment SET defined_at = to_timestamp($2::double precision / 1000000) \
-                 WHERE first = $1",
+                "UPDATE segment SET defined_at = timestamptz 'epoch' + \
+                 ($2 || ' microseconds')::interval WHERE first = $1",
                 &[&first, &at],
             )
             .await
