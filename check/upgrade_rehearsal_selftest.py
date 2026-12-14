@@ -324,7 +324,8 @@ def switch_staged():
     stage = lambda text: {"line": text, "served_s": 3.5, "serving": True}
     return {"bound_s": 60.0, "switch_at": at, "stages": {
         "switch": stage(f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off"),
-        "old": {"refused": True},
+        "old": {"log": "listening FBX_LISTEN 127.0.0.1:8080\nfbx-exchange: journal: a snapshot encoding that never was: 5\n",
+                "served": False, "exit_code": 1, "restarts": 2},
         "missing": stage(f"start: from the launch, 1 passed over: {at} (the object is missing); compressed snapshots off"),
         "before_cut": stage("start: from the launch, 0 passed over; compressed snapshots off"),
         "after_cut": stage(f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off")}}
@@ -381,7 +382,17 @@ def switch_stages():
         line=f"start: from the snapshot at {at}, 1 passed over: x (y); compressed snapshots off"))
     switch_plant("the new reader slower than the bound", ["U23"], lambda f: f["stages"]["switch"].update(served_s=61.0))
     switch_plant("the new reader never served", ["U23"], lambda f: f["stages"]["switch"].update(serving=False))
-    switch_plant("the older reader took the switch", ["U24"], lambda f: f["stages"]["old"].update(refused=False))
+    switch_plant("the older reader logged the snapshot words and served", ["U24"], lambda f: f["stages"]["old"].update(
+        log="snapshot: encoding 5 seen, format 5 has no encoder here, passed over\nlistening FBX_LISTEN 127.0.0.1:8080\n",
+        served=True, exit_code=0, restarts=0))
+    switch_plant("the older reader logged the snapshot words but no refusal", ["U24"], lambda f: f["stages"]["old"].update(
+        log="snapshot: encoding 5: no encoder for snapshot format 5\nfbx-exchange: database: connection refused\n"))
+    switch_plant("the older reader logged the refusal and still served", ["U24"], lambda f: f["stages"]["old"].update(served=True))
+    switch_plant("the older reader logged the refusal and never exited", ["U24"], lambda f: f["stages"]["old"].update(exit_code=0, restarts=0))
+    switch_plant("the older reader refused another encoding", ["U24"], lambda f: f["stages"]["old"].update(
+        log="fbx-exchange: journal: a snapshot encoding that never was: 6\n"))
+    switch_plant("the refusal words in a line the exchange did not stop on", ["U24"], lambda f: f["stages"]["old"].update(
+        log="archive walk: a snapshot encoding that never was: 5\n"))
     switch_plant("the missing object raised no pass-over", ["U25"], lambda f: f["stages"]["missing"].update(
         line="start: from the launch, 0 passed over; compressed snapshots off"))
     switch_plant("the missing object named another position", ["U25"], lambda f: f["stages"]["missing"].update(
@@ -393,6 +404,59 @@ def switch_stages():
         line="start: from the launch, 1 passed over: x (y); compressed snapshots off"))
     switch_plant("the cut after the switch slower than the bound", ["U26"], lambda f: f["stages"]["after_cut"].update(served_s=61.0))
     switch_plant("the cut before the switch never served", ["U26"], lambda f: f["stages"]["before_cut"].update(serving=False))
+
+
+def older_reader(timeline):
+    clock, calls = Clock(), []
+
+    def at():
+        return timeline[min(int(clock.now - 1000.0), len(timeline) - 1)]
+
+    def docker(*args, timeout=600, input=None):
+        calls.append(args)
+        if args[0] == "logs":
+            return subprocess.CompletedProcess(args, 0, at()["log"], "")
+        if args[0] == "inspect":
+            running, code, restarts = at()["state"]
+            return subprocess.CompletedProcess(args, 0, f"{running}|{code}|{restarts}\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.env, r.stack, r.exchange = {}, SimpleNamespace(env=None), "fbx-rehearsal-x-exchange-1"
+    r.compose = lambda *args, timeout=600: calls.append(("compose", *args)) or subprocess.CompletedProcess(args, 0, "", "")
+    r.tag = lambda name, ref: None
+    r.serving = lambda: at()["status"]
+    r.monotonic, r.sleep = clock.monotonic, clock.sleep
+    real = ur.docker, ur.time.monotonic, ur.time.sleep
+    ur.docker, ur.time.monotonic, ur.time.sleep = docker, clock.monotonic, clock.sleep
+    try:
+        stage = r.switch_refusal({"fbx-exchange": "x"}, "the older reader")
+    finally:
+        ur.docker, ur.time.monotonic, ur.time.sleep = real
+    f = switch_staged()
+    f["stages"]["old"] = stage
+    return ur.judge_switch(f)["U24"], calls
+
+
+def the_older_reader_is_judged_on_its_refusal_and_its_exit():
+    refusal = "fbx-exchange: journal: a snapshot encoding that never was: 5\n"
+    why, calls = older_reader([
+        {"log": "", "state": ("true", 0, 0), "status": None},
+        {"log": refusal, "state": ("false", 1, 0), "status": None}])
+    need(not why, f"an older reader that names the refusal and exits without serving passes U24: {why}")
+    ups = [c for c in calls if c[:2] == ("compose", "up")]
+    need(len(ups) == 1 and {"exchange", "front"} <= set(ups[0]) and "--force-recreate" in ups[0],
+         f"the older reader is recreated with the front, so /v1/status reaches it: {ups}")
+    why, _ = older_reader([
+        {"log": refusal, "state": ("true", 0, 0), "status": None},
+        {"log": refusal, "state": ("true", 0, 0), "status": 200},
+        {"log": refusal, "state": ("false", 1, 1), "status": None}])
+    need(why, "an older reader that logs the refusal first and serves before it exits fails U24")
+    why, _ = older_reader([
+        {"log": "snapshot: encoding 5, format 5: no encoder\n", "state": ("true", 0, 0), "status": 200}])
+    need(why, "an older reader that logs the snapshot words and serves fails U24")
+    why, _ = older_reader([{"log": refusal, "state": ("true", 0, 0), "status": None}])
+    need(why, "an older reader that names the refusal but never exits within the wait fails U24")
 
 
 def a_recovery_line_chains_from_its_parent():
@@ -644,6 +708,7 @@ def main():
     a_refusal_is_printed_whole()
     snapshot_stages()
     switch_stages()
+    the_older_reader_is_judged_on_its_refusal_and_its_exit()
     a_recovery_line_chains_from_its_parent()
     newest_snapshot_reads_the_record_line()
     snapshot_hour_alignment()
