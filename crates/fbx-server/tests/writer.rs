@@ -176,7 +176,10 @@ impl World {
     async fn rewrite_last_line(&self, from: &str, to: &str) {
         let admin = connect(&self.admin_url).await;
         let line: String = admin
-            .query_one("SELECT line FROM public.journal ORDER BY seq DESC LIMIT 1", &[])
+            .query_one(
+                "SELECT line FROM public.journal ORDER BY seq DESC LIMIT 1",
+                &[],
+            )
             .await
             .expect("the last line")
             .get(0);
@@ -10454,7 +10457,7 @@ async fn replay_refuses_a_format_2_snapshot_record_of_an_older_encoding_or_other
             format,
         };
         if format != 4 {
-            let mut db = JournalDb::connect(&w.writer_url, "reader", LEASE)
+            let db = JournalDb::connect(&w.writer_url, "reader", LEASE)
                 .await
                 .expect("the lease is free");
             let tail = db.tail().await.expect("tail").expect("a journal");
@@ -10463,7 +10466,8 @@ async fn replay_refuses_a_format_2_snapshot_record_of_an_older_encoding_or_other
                 .append(UtcMicros::new(T0 + 9_000_000), None, snapshot(format))
                 .expect_err("a format-2 chain writes no snapshot record of an older encoding");
         }
-        w.forge_in(RecordFormat::Two, vec![(None, snapshot(4))]).await;
+        w.forge_in(RecordFormat::Two, vec![(None, snapshot(4))])
+            .await;
         if format != 4 {
             w.rewrite_last_line("\"format\":4", &format!("\"format\":{format}"))
                 .await;
