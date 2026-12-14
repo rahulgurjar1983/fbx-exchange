@@ -473,29 +473,29 @@ def older_reader(timeline):
 
 def the_older_reader_is_judged_on_its_refusal_and_its_exit():
     refusal = "fbx-exchange: journal: a snapshot encoding that never was: 5\n"
+    started = "start: from the launch, 0 passed over; compressed snapshots off\n"
     why, calls = older_reader([
         {"log": "", "state": ("true", 0, 0), "status": None},
         {"log": refusal, "state": ("false", 1, 0), "status": None}])
-    need(not why, f"an older reader that names the refusal and exits without serving passes U24: {why}")
+    need(not why, f"an older reader that names the refusal and exits without starting its writer passes U24: {why}")
     ups = [c for c in calls if c[:2] == ("compose", "up")]
-    need(len(ups) == 2 and ups[0][-1] == "exchange" and "front" not in ups[0] and ups[1][-1] == "front"
-         and all("--force-recreate" in u for u in ups),
-         f"the older reader is recreated, then the front that joins its network namespace, so /v1/status reaches it: {ups}")
+    need(len(ups) == 1 and ups[0][-1] == "exchange" and "front" not in ups[0] and "--force-recreate" in ups[0],
+         f"the older reader is recreated alone: a front cannot join the namespace of a process that exits: {ups}")
     why, _ = older_reader([
         {"log": refusal, "state": ("true", 0, 0), "status": None},
-        {"log": refusal, "state": ("true", 0, 0), "status": 200},
-        {"log": refusal, "state": ("false", 1, 1), "status": None}])
-    need(why, "an older reader that logs the refusal first and serves before it exits fails U24")
+        {"log": refusal + started, "state": ("true", 0, 0), "status": None},
+        {"log": refusal + started, "state": ("false", 1, 1), "status": None}])
+    need(why, "an older reader that logs the refusal first and then starts its writer fails U24")
     why, _ = older_reader([
-        {"log": "snapshot: encoding 5, format 5: no encoder\n", "state": ("true", 0, 0), "status": 200}])
-    need(why, "an older reader that logs the snapshot words and serves fails U24")
+        {"log": "snapshot: encoding 5, format 5: no encoder\n" + started, "state": ("true", 0, 0), "status": None}])
+    need(why, "an older reader that logs the snapshot words and starts its writer fails U24")
     why, _ = older_reader([
         {"log": "", "state": ("true", 0, 0), "status": None},
         {"log": refusal, "state": ("false", 1, 0), "status": None},
         {"log": refusal, "state": ("true", 1, 1), "status": None},
         {"log": refusal, "state": ("true", 0, 1), "status": None}] + [
-        {"log": refusal + "listening FBX_LISTEN 127.0.0.1:8080\n", "state": ("true", 0, 1), "status": 200}] * 3)
-    need(why, "an older reader that refuses once and serves on a later attempt after its restart fails U24")
+        {"log": refusal + "listening FBX_LISTEN 127.0.0.1:8080\n" + started, "state": ("true", 0, 1), "status": None}] * 3)
+    need(why, "an older reader that refuses once and starts its writer on a later attempt after its restart fails U24")
     why, _ = older_reader([{"log": refusal, "state": ("true", 0, 0), "status": None}])
     need(why, "an older reader that names the refusal but never exits within the wait fails U24")
 
