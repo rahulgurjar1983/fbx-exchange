@@ -1,3 +1,4 @@
+import datetime
 import hashlib
 import json
 import re
@@ -3872,6 +3873,223 @@ def roll_p15_input(rig):
     check("L.14", P15_NAME, problems)
 
 
+P16_INPUT = AWS / "rollout" / "inputs" / "p16-20261214.json"
+P16_FROM = P15_TARGET
+P16_CHANGED = ["The stack's settings", "Restart the stack"]
+P16_HANDLERS = ("Restart the stack",)
+P16_SETTINGS = ["FBX_COMPRESSED_SNAPSHOTS"]
+P16_ACCOUNT_OPEN_MAX = 20
+P16_NAME = "p16s_input_starts_at_the_release_after_p15_and_turns_compressed_snapshots_on_for_a_five_image_host_while_the_trace_stops_when_the_setting_or_the_readers_are_not_what_it_says"
+
+
+def p16_records(release):
+    if not re.fullmatch(r"[0-9a-f]{40}", release or ""):
+        return False
+
+    def show(path):
+        return subprocess.run(["git", "-C", str(ROOT), "show", f"{release}:{path}"], capture_output=True, text=True)
+
+    target = show("deploy/aws/pilot-release")
+    held = show(str(P16_INPUT.relative_to(ROOT)))
+    if target.returncode != 0 or target.stdout.strip() != P16_FROM or held.returncode != 0:
+        return False
+    try:
+        return json.loads(held.stdout).get("from") == P16_FROM
+    except ValueError:
+        return False
+
+
+def p16_tie(spec, release):
+    if spec.get("from") != P16_FROM:
+        return [f"p16's input starts from {spec.get('from')}, not the release the pilot runs after p15, {P16_FROM}"]
+    if release != P16_FROM and not p16_records(release):
+        return [f"deploy/aws/pilot-release names {release}: neither p16's from {P16_FROM} nor a target commit p16 records whose deploy/aws/pilot-release names it"]
+    return []
+
+
+def p16_play():
+    play = "PLAY [The pilot site] ***\n" + "".join(
+        f"{'RUNNING HANDLER' if n in P16_HANDLERS else 'TASK'} [{n}] ***\nchanged: [pilot]\n" for n in P16_CHANGED)
+    return play + "TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=70 changed=2 unreachable=0 failed=0 skipped=14 rescued=0 ignored=0\n"
+
+
+def p16_before(frm):
+    return p14_old_host_after(p14_old_host_files(frm), frm, frm)
+
+
+def p16_after(before, frm, to):
+    old, new = (lambda repo: digest(repo, frm)), (lambda repo: digest(repo, to))
+    after = {}
+    for name, text in before.items():
+        for repo in REPO_VARS:
+            text = text.replace("@" + old(repo), "@" + new(repo))
+        after[name] = text
+    f = swap(after["facts.txt"], "FACT lease 18|fbx-exchange-1-00000000", "FACT lease 19|fbx-exchange-1-00000000")
+    f = swap(f, "FACT exchange_started 2026-12-12T17:30:00.000000000Z", "FACT exchange_started 2026-12-13T18:30:00.000000000Z")
+    f = swap(f, "FACT serve_started 2026-12-12T17:30:00.000000000Z", "FACT serve_started 2026-12-13T18:30:00.000000000Z")
+    f = swap(f, "FACT compressed_snapshots unset", "FACT compressed_snapshots true")
+    after["facts.txt"] = f
+    s = swap(after["settings.txt"], "FBX_TERMS_COMPOSE,FBX_UID",
+             "FBX_COMPRESSED_SNAPSHOTS,FBX_TERMS_COMPOSE,FBX_UID")
+    s = swap(s, ",FBX_DATA_DIR,FBX_LISTEN,", ",FBX_COMPRESSED_SNAPSHOTS,FBX_DATA_DIR,FBX_LISTEN,")
+    s = swap(s, "SET FBX_COMPRESSED_SNAPSHOTS 0", "SET FBX_COMPRESSED_SNAPSHOTS 2")
+    s = swap(s, "VALUE FBX_COMPRESSED_SNAPSHOTS - -", "VALUE FBX_COMPRESSED_SNAPSHOTS true true")
+    s = swap(s, "VALUE_HOST FBX_COMPRESSED_SNAPSHOTS \n", "VALUE_HOST FBX_COMPRESSED_SNAPSHOTS true\n")
+    s = swap(s, "VALUE_EXCH FBX_COMPRESSED_SNAPSHOTS \n", "VALUE_EXCH FBX_COMPRESSED_SNAPSHOTS true\n")
+    s = swap(s, "LEASE 18|fbx-exchange-1-00000000|", "LEASE 19|fbx-exchange-1-00000000|")
+    after["settings.txt"] = s
+    after["pgstate.txt"] = swap(swap(after["pgstate.txt"], "J_HEAD 4692920", "J_HEAD 4693320"),
+                                "LEASE 18|", "LEASE 19|")
+    after["record.txt"] = swap(after["record.txt"], "J_HEAD 4692923 count 4692923", "J_HEAD 4693323 count 4693323")
+    after["sessions.txt"] = swap(after["sessions.txt"], "NOW 1797098380", "NOW 1797188380")
+    sn = swap(after["snapshots.txt"], "HEAD 4692923", "HEAD 4693323")
+    sn = swap(sn, "NEWEST_SNAPSHOT seq 4692823 time 2026-12-12T17:30:00.037745Z epoch 18",
+              "NEWEST_SNAPSHOT seq 4693223 time 2026-12-13T18:30:00.037745Z epoch 19")
+    sn = swap(sn, "EXCH started=2026-12-12T17:30:00.000000000Z restarts=0",
+              "EXCH started=2026-12-13T18:30:00.000000000Z restarts=0")
+    after["snapshots.txt"] = sn
+    return after
+
+
+def p16_rig(tmp, name, spec=None):
+    r = RollRig(tmp / name)
+    (r.repo / "compose.pilot-backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
+    (r.repo / "fbx-pilot.service").write_text(
+        "[Service]\nExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml up -d --no-build --remove-orphans\n")
+    (r.repo / "ansible" / "pilot-phase.yml").write_text(
+        "FBX_DATABASE_BACKUP_BUCKET=x\nFBX_DATABASE_BACKUP_REGION=x\nFBX_DATABASE_BACKUP_ENDPOINT=x\n")
+    (r.root / "deploy").mkdir(exist_ok=True)
+    (r.root / "deploy" / "compose.yaml").write_text("services:\n  exchange:\n    environment:\n      FBX_DATA_DIR: ${FBX_DATA_DIR}\n")
+    (r.root / "deploy" / "compose.backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the five-image release the host runs")
+    r.git("push", "-q", "origin", "main")
+    frm = r.git("rev-parse", "HEAD").strip()
+    (r.repo / "pilot-release").write_text(frm + "\n")
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the p16 target release")
+    r.git("push", "-q", "origin", "main")
+    r.commit = r.git("rev-parse", "HEAD").strip()
+    (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+    r.input.write_text(json.dumps({**(spec or json.loads(P16_INPUT.read_text())), "from": frm}))
+    (r.fake / "play-output").write_text(p16_play())
+    before = p16_before(frm)
+    for file, content in before.items():
+        (r.fake / "host" / "before" / file).write_text(content)
+    (r.fake / "host" / "before" / "backup.txt").write_text(
+        "BACKUP_PLAN previous /var/backups/fbx-p15-00000000/journal-rows-from-4692323.copy last 4692323 from 4692323 head 4692923 previous_matches yes\n"
+        "BACKUP_CHECK identity_dump ok tables 7\nBACKUP_CHECK kratos_dump ok tables 9\n"
+        "BACKUP_CHECK journal_rows_first ok seq 4692324 prev_matches yes\nBACKUP_CHECK function_saved ok lines 171\n"
+        "BACKUP_CHECK lease_unchanged ok\nBACKUP_CHECK restarts_unchanged ok\n"
+        "BACKUP_DONE dir /var/backups/fbx-r first 4692324 last 4692923 rows 600 seconds 31.7\nDONE\n")
+    (r.fake / "host" / "before" / "prepull.txt").write_text(
+        "".join(f"PULL rc=0 1.3 s {REGISTRY}/{repo}@{digest(repo, r.commit)} present=1\n" for repo in REPO_VARS) + "DONE\n")
+    after = p16_after(before, frm, r.commit)
+    for file, content in after.items():
+        (r.fake / "host" / "after" / file).write_text(content)
+    r.frm = frm
+    return r
+
+
+def roll_p16_input(rig):
+    problems = []
+    if not P16_INPUT.is_file():
+        check("L.15", P16_NAME, [f"{P16_INPUT.relative_to(ROOT)} does not exist: rollout p16 from the release after p15 has no reviewed input"])
+        return
+    spec = json.loads(P16_INPUT.read_text())
+    validated = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "input.py"), str(P16_INPUT)], capture_output=True, text=True)
+    if validated.returncode != 0:
+        problems.append(f"the input selftest refuses p16: {(validated.stdout + validated.stderr)[-300:]}")
+    release = (AWS / "pilot-release").read_text().strip()
+    problems += p16_tie(spec, release)
+    added = subprocess.run(["git", "-C", str(ROOT), "log", "--diff-filter=A", "--format=%H", "--",
+                            str(P16_INPUT.relative_to(ROOT))], capture_output=True, text=True)
+    recorded = (added.stdout.split() or ["5" * 40])[-1]
+    for planted, given, ties in ((P16_FROM, spec, True), (recorded, spec, True), (P15_FROM, spec, False), ("5" * 40, spec, False),
+                                 ("5" * 40, {**spec, "from": "5" * 40}, False), (P15_FROM, {**spec, "from": P15_FROM}, False)):
+        if (not p16_tie(given, planted)) != ties:
+            problems.append(f"a release pointer of {planted} with p16's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
+    tasks, handlers = play_names()
+    names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
+    for name in spec.get("expected_changed_tasks", []):
+        if name not in names:
+            problems.append(f"the input expects the task {name!r}, which pilot.yml does not have")
+    if sorted(spec.get("expected_changed_tasks", [])) != sorted(P16_CHANGED):
+        problems.append(f"the input expects the changed tasks {spec.get('expected_changed_tasks')}, not the traced {P16_CHANGED}")
+    holders = [t.get("name") for t in tasks if "FBX_COMPRESSED_SNAPSHOTS" in json.dumps(t)] + \
+              [h.get("name") for h in handlers if "FBX_COMPRESSED_SNAPSHOTS" in json.dumps(h)]
+    if holders != ["The stack's settings"]:
+        problems.append(f"the play places FBX_COMPRESSED_SNAPSHOTS in {holders}, not only \"The stack's settings\"")
+    settings = json.dumps(next((t for t in tasks if t.get("name") == "The stack's settings"), {}))
+    if "FBX_COMPRESSED_SNAPSHOTS=true" not in settings or "Restart the stack" not in settings:
+        problems.append("pilot.yml's \"The stack's settings\" no longer writes FBX_COMPRESSED_SNAPSHOTS=true and notifies the restart, so the input's reason to expect it changed is gone")
+    if "FBX_COMPRESSED_SNAPSHOTS:" not in (AWS / "compose.pilot.yaml").read_text():
+        problems.append("compose.pilot.yaml no longer passes FBX_COMPRESSED_SNAPSHOTS to the exchange, so the input's reason to expect it in the exchange's environment is gone")
+    if spec.get("expected_new_settings") != P16_SETTINGS:
+        problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not {P16_SETTINGS}")
+    if spec.get("expected_changed_files") != []:
+        problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not none")
+    if spec.get("expected_migrations") != {"journal": [], "identity": []}:
+        problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not none")
+    migrations = changed_since(P16_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"])
+    if migrations.returncode != 0 or migrations.stdout.strip():
+        problems.append(f"there are migrations since {P16_FROM}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
+    if spec.get("account_open_max") != P16_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
+        problems.append(f"the input should keep account_open_max {P16_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
+    if spec.get("compressed_snapshots") is not True:
+        problems.append(f"the input should turn compressed snapshots on with compressed_snapshots true: {spec.get('compressed_snapshots')}")
+    for rev in (P16_FROM, "HEAD"):
+        marked = subprocess.run(["git", "-C", str(ROOT), "grep", "-qE", r"^pub const SNAPSHOT_COMPRESSED_BYTES_MAX:", rev, "--",
+                                 "crates/fbx-budget/src/lib.rs"])
+        if marked.returncode != 0:
+            problems.append(f"{rev} does not hold the .z readers (pub const SNAPSHOT_COMPRESSED_BYTES_MAX), so the input cannot turn compression on from it")
+    r = p16_rig(rig.tmp, "p16")
+    after = {name: (r.fake / "host" / "after" / f"{name}.txt").read_text() for name in ("facts", "sessions", "settings")}
+    started = next((ln.split(" ", 2)[2] for ln in after["facts"].splitlines() if ln.startswith("FACT exchange_started ")), "")
+    now = next((int(ln.split()[1]) for ln in after["sessions"].splitlines() if ln.startswith("NOW ") and ln.split()[1].isdigit()), None)
+    started_epoch = int(datetime.datetime.strptime(started[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp()) if started else None
+    if now is None or started_epoch is None or now < started_epoch:
+        problems.append(f"the after-record's NOW {now} is before the exchange it was taken from, started {started or 'unknown'}")
+    for where in ("HOST", "EXCH"):
+        prefix = f"VALUE_{where} FBX_COMPRESSED_SNAPSHOTS"
+        line = next((ln for ln in after["settings"].splitlines() if ln == prefix or ln.startswith(prefix + " ")), None)
+        got = None if line is None else line[len(prefix):].strip()
+        if got != "true":
+            problems.append(f"the after-record's VALUE_{where} FBX_COMPRESSED_SNAPSHOTS is {got!r}, but the play writes true to host.env and the exchange's environment")
+
+    def probe():
+        (r.fake / "log").write_text("")
+        env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
+        x = subprocess.run(["bash", str(r.repo / "pilot-rollout.sh"), "r", "probe"], env=env, capture_output=True, text=True, timeout=300, cwd=r.root)
+        return x.returncode, x.stdout, x.stderr
+    rc, out, err = probe()
+    want = ("facts", "disk", "feedback-count", "settings", "snapshots", "sessions", "pgstate", "record", "chain", "backup")
+    if rc != 0 or any(f"PROBE {name} PASS" not in out for name in want):
+        problems.append(f"the probe must pass a five-image host on the release after p15 with compression off: {rc} {(out + err)[-500:]}")
+    bad = advance(r, "W8")
+    plays = [l.split() for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]
+    if bad:
+        problems.append(f"p16's input refused a step before W8: {bad}")
+    else:
+        rc, out, err = r.go(step="U7")
+        compared = r.config / "pilot-rollout-r" / "compare.txt"
+        said = text(compared) if compared.exists() else ""
+        if rc != 0 or not plays or "compressed_snapshots=true" not in plays[0] or any("book_open_max" in a for a in plays[0]):
+            problems.append(f"W8 should pass compressed_snapshots=true and no book_open_max, and U7 should pass on a host changed as traced: {rc} {plays} {(out + err + said)[-400:]}")
+    for label, given, want_rc, names_it in (
+            ("an input without the new setting", {**spec, "expected_new_settings": []}, 31, "FBX_COMPRESSED_SNAPSHOTS"),
+            ("an input that leaves compression off", {**spec, "compressed_snapshots": False}, 34, "FBX_COMPRESSED_SNAPSHOTS")):
+        x = p16_rig(rig.tmp, "p16-" + re.sub(r"\W+", "-", label).strip("-"), spec=given)
+        bad = advance(x, "W8")
+        if bad:
+            problems.append(f"{label}: {bad}")
+            continue
+        rc, out, err = x.go(step="U7")
+        if rc != want_rc or names_it not in out + err:
+            problems.append(f"{label}: U7 should stop with {want_rc} naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
+    check("L.15", P16_NAME, problems)
+
+
 LIVE_NAME = "the_live_pilot_release_names_the_newest_inputs_from_or_a_commit_that_holds_that_input_and_no_input_names"
 
 
@@ -4597,7 +4815,7 @@ def main():
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
-                roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input,
+                roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input, roll_p16_input,
                 pilot_release_pointer, deploy_records_checkout_has_history,
                 roll_u7_checks_the_backup_runs_where_the_play_places_it,
                 roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
