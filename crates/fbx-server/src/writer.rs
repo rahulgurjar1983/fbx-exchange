@@ -312,9 +312,10 @@ pub const PUBLISHED_PAGE: i64 = 100;
 pub const PILOT_LAUNCH_LATER: &str =
     "a pilot-rules journal cannot launch until plan 1zr's slice S6";
 
-/// Why the writer launches no pilot-rules journal until its snapshot carries each
-/// authorization's `time` and `time_high`: until then a snapshot holding an authorization whose
-/// age can still decide is refused (plan 1zs section 2.4, slice 15).
+/// Why the writer launches no pilot-rules journal before plan 1zs's slice 15.
+///
+/// Until its snapshot carries each authorization's `time` and `time_high`, a snapshot holding
+/// an authorization whose age can still decide is refused (plan 1zs section 2.4).
 pub const AUTHORIZATION_TIMES_LATER: &str =
     "until plan 1zs's slice 15 snapshots each authorization's time and time_high";
 
