@@ -339,9 +339,24 @@ range was tried and left no segment (the step starts at the last defined segment
 session tries half of it, never more than the size bound allows. A restart loop therefore halves
 the range once per restart and a prefix that fits commits within `log2` of its length restarts.
 Ordinary sessions are unchanged: their noted range commits and moves the first record on, so the
-row no longer applies, and a session that never defines writes nothing. Segment boundaries, and
-so the journal's `segment_confirmed` records, still depend only on real failures, not on how
-many sessions ran. The row is read by the writer role (SELECT, as `segment`); a recovery cut
+row no longer applies, and a session that never defines writes nothing.
+
+**What segment boundaries may depend on (Codex round 6 P2).** A note commits before its
+definition is sent, and a stop after the note (a crash, a lost reply to the note, a takeover)
+cannot be told apart from a definition the server ended, so the next session halves that range
+too. Boundaries, and so the journal's `segment_confirmed` records, may therefore depend on
+uncertain definition failures and on interruptions between a note and its definition. They never
+depend on the number of clean sessions: a clean session's noted range commits, which moves the
+first record past the note, and a session that defines nothing writes no note. Why that is safe:
+the archive protocol accepts any contiguous cut. `fbx_define_segment` refuses only a segment
+that does not start right after the last one or does not hold every record in it in one
+generation (`V1__journal.sql:162-170`); the walk checks that each segment starts after the one
+before and chains to its end hash, whatever its length (`archive.rs` `unjoined`, and
+`fbx_journal::walk`, `walk.rs:465`); replay checks a `segment_confirmed` against the previous
+confirmed segment and the oldest unconfirmed outcome, not against a length (`replay.rs`
+`confirm_again`, line 632). The worst case is one-record segments while every session is
+interrupted at that step; once a definition commits, `first` moves past the row's first record,
+the row no longer applies, and full ranges under the size bound resume. The row is read by the writer role (SELECT, as `segment`); a recovery cut
 leaves it naming a first record past the cut or, if equal, a range the next definition cuts to
 its generation's end. Considered and not chosen: counting sessions from the epochs the rows keep
 (no migration, but it halves after any session that ended without archiving, so segment
@@ -353,6 +368,10 @@ host does not guarantee). Build or buy: PostgreSQL has no per-statement memory o
 range, and the archive protocol is this repo's own, so this is hand-rolled.
 `a_range_that_always_outlasts_the_bound_shrinks_across_steps_until_a_prefix_commits` and
 `a_range_the_server_always_ends_shrinks_across_restarts_until_a_prefix_commits` (fbx-io `archive`) go red without it.
+`interrupted_notes_shrink_one_range_to_one_record_and_full_ranges_resume_after_it_commits` and
+`clean_restarts_leave_the_same_segment_boundaries_as_one_session` (fbx-io `archive`) are
+regressions for the contract above: no code changes with them, and they pass on the code they
+follow.
 
 ### 4.3 Answering while starting (slice 2)
 
