@@ -2778,7 +2778,9 @@ impl Ledgers {
         sum.checked_add(amount).is_none_or(|sum| sum > cap)
     }
 
-    /// Counts a credit of `amount` toward `account`'s day for `asset`; only BTC and USDT keep one.
+    /// Counts a credit of `amount` toward `account`'s day for `asset` while a `deposit_day` is in
+    /// force; a four-key credit before a five-key change counts in neither a restore from a
+    /// snapshot nor a full replay, so the two start the count at the same place.
     fn credited_today(
         &mut self,
         account: AccountId,
@@ -2786,7 +2788,7 @@ impl Ledgers {
         amount: u128,
         day: u64,
     ) -> Result<(), WriterError> {
-        if !matches!(asset, Asset::Btc | Asset::Usdt) {
+        if !matches!(asset, Asset::Btc | Asset::Usdt) || self.deposit_day(asset).is_none() {
             return Ok(());
         }
         let (counted, sum) = self.deposit_day_sum(account, asset, day);
