@@ -167,6 +167,20 @@ impl World {
             .expect("a lock allows a delete marker");
     }
 
+    async fn set_defined_at(&self, key: SegmentKey, micros: u64) {
+        let first = i64::try_from(key.first()).expect("a sequence");
+        let at = i64::try_from(micros).expect("a time");
+        connect(&self.admin_url)
+            .await
+            .execute(
+                "UPDATE segment SET defined_at = to_timestamp($2::double precision / 1000000) \
+                 WHERE first = $1",
+                &[&first, &at],
+            )
+            .await
+            .expect("a definition time");
+    }
+
     async fn other_version(&self, key: SegmentKey, mode: Option<ObjectLockMode>) {
         let put = self
             .s3
@@ -1028,6 +1042,7 @@ async fn a_missing_segment_expires_from_its_last_record_not_the_next_definition(
     let mut db = w.writer().await;
     let mut journal = Journal::at(1_796_947_199_899_000);
     journal.segments(&mut db, &store, 10, true).await;
+    w.set_defined_at(key(2), 1_796_947_200_400_000).await;
     w.delete_marker(key(1)).await;
     let to = acknowledged(&mut db, &store).await;
     let midnight = UtcMicros::new(1_797_120_000_000_000);
