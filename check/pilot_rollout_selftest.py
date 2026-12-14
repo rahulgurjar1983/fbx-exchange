@@ -3883,11 +3883,28 @@ P16_ACCOUNT_OPEN_MAX = 20
 P16_NAME = "p16s_input_starts_at_the_release_after_p15_and_turns_compressed_snapshots_on_for_a_five_image_host_while_the_trace_stops_when_the_setting_or_the_readers_are_not_what_it_says"
 
 
+def p16_records(release):
+    if not re.fullmatch(r"[0-9a-f]{40}", release or ""):
+        return False
+
+    def show(path):
+        return subprocess.run(["git", "-C", str(ROOT), "show", f"{release}:{path}"], capture_output=True, text=True)
+
+    target = show("deploy/aws/pilot-release")
+    held = show(str(P16_INPUT.relative_to(ROOT)))
+    if target.returncode != 0 or target.stdout.strip() != P16_FROM or held.returncode != 0:
+        return False
+    try:
+        return json.loads(held.stdout).get("from") == P16_FROM
+    except ValueError:
+        return False
+
+
 def p16_tie(spec, release):
     if spec.get("from") != P16_FROM:
         return [f"p16's input starts from {spec.get('from')}, not the release the pilot runs after p15, {P16_FROM}"]
-    if release != P16_FROM:
-        return [f"deploy/aws/pilot-release names {release}, not p16's from {P16_FROM}; U1 refuses a target whose pointer does not name it"]
+    if release != P16_FROM and not p16_records(release):
+        return [f"deploy/aws/pilot-release names {release}: neither p16's from {P16_FROM} nor a target commit p16 records whose deploy/aws/pilot-release names it"]
     return []
 
 
