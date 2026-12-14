@@ -522,8 +522,12 @@ while it is true and the launch path takes a mainnet or rehearsal journal's term
 - **Encoding 4: the two fields come with plan 1zr's four.** The `pilot` map's two new keys
   and each authorization's `time` and `time_high` are required exactly when plan 1zr's four keys
   are present, and refused without them. A map without all six is spec 1m's form, which the Rust
-  encoder writes until 1zr's S5. A map with 1zr's four and not 1zs's two is refused, and so is one
-  with 1zs's two and not 1zr's four, so the one format gate cannot be built half.
+  encoder writes while a journal's limits are four-key. Slice 1 takes a five-key launch before the
+  snapshot carries `deposit_day` and `deposit_daily`, so a five-key journal's 1m form would drop
+  both. The writer therefore refuses every snapshot of a five-key journal until slice 15, as it
+  refuses a house operation's until 1zr's S5 (`crates/fbx-server/src/snapshot.rs`). A map with
+  1zr's four and not 1zs's two is refused, and so is one with 1zs's two and not 1zr's four, so the
+  one format gate cannot be built half.
 - **The journal crate reads and writes both forms; the writer refuses the new one.**
   `Limits` keeps the five-key form beside the four-key form without a change to `AssetLimits`;
   a launch or upgrade whose terms are not pilot-rules but carry `deposit_day` is refused by the
