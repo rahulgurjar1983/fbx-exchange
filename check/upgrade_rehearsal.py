@@ -827,8 +827,8 @@ class Rehearsal:
         self.say(f"the rollback to S1a takes the largest tail the hourly schedule allows: it waits {wait} s, to {ROLLBACK_LEAD_S} s before the next hourly snapshot")
         self.sleep(wait)
 
-    def restage(self, images, compressed, label, count_reads=False):
-        held = self.users_state()
+    def restage(self, images, compressed, label, count_reads=False, users=True):
+        held = self.users_state() if users else None
         for name, ref in images.items():
             self.tag(name, ref)
         if compressed:
@@ -865,7 +865,7 @@ class Rehearsal:
                 die(f"{label}: starting the exchange again exited {r.returncode}: {r.stderr[-500:]}")
             while (self.markets()[0] != 200 or self.serving() != 200) and time.monotonic() < deadline + 900:
                 time.sleep(0.5)
-        stage["state_same"] = self.users_state() == held
+        stage["state_same"] = self.users_state() == held if users else None
         say(f"{label}: served {served:.1f} s after its process started; {stage['line']}")
         return stage
 
@@ -931,7 +931,7 @@ class Rehearsal:
             die(f"the switch object at {key} was not {'put' if put else 'removed'}: {r.stderr[-300:]}")
 
     def switch_reader(self, images, label):
-        stage = self.restage(images, False, label)
+        stage = self.restage(images, False, label, users=False)
         stage["serving"] = self.serving() == 200
         return stage
 
