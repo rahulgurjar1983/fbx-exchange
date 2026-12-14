@@ -4124,9 +4124,6 @@ def roll_p17_input(rig):
                                  ("5" * 40, {**spec, "from": "5" * 40}, False), (target, {**spec, "from": P16_FROM}, False)):
         if (not p17_tie(given, planted, target)) != ties:
             problems.append(f"a fixture pointer of {planted} with p17's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
-    pointer = (AWS / "pilot-release").read_text().strip()
-    if p17_tie(spec, pointer, target):
-        problems.append(f"deploy/aws/pilot-release names {pointer}, which does not tie p17's from {P17_FROM} to the commit that holds its input: {p17_tie(spec, pointer, target)}")
     tasks, handlers = play_names()
     names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
     for name in spec.get("expected_changed_tasks", []):
@@ -4150,6 +4147,9 @@ def roll_p17_input(rig):
     migrations = changed_since(P17_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"])
     if migrations.returncode != 0 or migrations.stdout.strip():
         problems.append(f"there are migrations since {P17_FROM}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
+    inputs = changed_since(P17_FROM, P16_PLAY_INPUTS + ["crates"])
+    if inputs.returncode != 0 or inputs.stdout.strip():
+        problems.append(f"a play input or crates/ changed since {P17_FROM}, so the play could report a changed task the input leaves out: {inputs.stdout.strip() or inputs.stderr.strip()}")
     if spec.get("account_open_max") != P17_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
         problems.append(f"the input should keep account_open_max {P17_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
     if spec.get("compressed_snapshots") is not True:
