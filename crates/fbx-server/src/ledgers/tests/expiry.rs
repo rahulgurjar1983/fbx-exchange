@@ -1,0 +1,429 @@
+//! Plan 1zs slice 2: the age of an authorized but unprepared attempt, R1, R1x, R2 and R3.
+
+use super::*;
+
+fn minutes(n: u64) -> u64 {
+    n.saturating_mul(60).saturating_mul(1_000_000)
+}
+
+fn after(time: UtcMicros, n: u64) -> UtcMicros {
+    UtcMicros::new(time.get().saturating_add(minutes(n)))
+}
+
+/// The mainnet vectors' first `prefix` records written again on a fresh chain, then `planted`
+/// appended at the times given, so the planted records' hashes follow the journal's own.
+fn journal(prefix: usize, planted: &[(UtcMicros, Option<AccountId>, Body)]) -> Vec<Record> {
+    let records = pilot_records();
+    let launch = &records[0];
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &launch.body
+    else {
+        panic!("launch")
+    };
+    let (mut chain, first) = fbx_journal::Chain::launch_format_2(
+        launch.position.generation(),
+        launch.time,
+        2,
+        terms.clone(),
+    )
+    .expect("chain");
+    let mut out = vec![first];
+    for r in &records[1..prefix] {
+        out.push(
+            chain
+                .append(r.time, r.account, r.body.clone())
+                .expect("a vector record appends"),
+        );
+    }
+    assert_eq!(out, records[..prefix], "the vectors append again unchanged");
+    for (time, account, body) in planted {
+        out.push(
+            chain
+                .append(*time, *account, body.clone())
+                .expect("a planted record appends"),
+        );
+    }
+    out
+}
+
+/// The vectors' Bitcoin send of withdrawal 27, authorized at `record_at(28)` and prepared at
+/// `record_at(29)`, as the writer's own state holds it just after its authorization.
+fn btc_send() -> (Ledgers, CustodyEvent, UtcMicros) {
+    let auth = record_at(28);
+    let prep = record_at(29);
+    let time = auth.time;
+    let mut l = pilot_ledgers();
+    l.withdrawals.insert(
+        27,
+        Withdrawal {
+            operation: Operation::Withdrawal,
+            account: AccountId::new(0xa001),
+            client_id: 1,
+            rail: "BTC/bitcoin".to_owned(),
+            asset: Asset::Btc,
+            to: BTC_WALLET.to_owned(),
+            amount: 20000,
+            held: 20000,
+            state: State::Requested,
+            attempts: BTreeMap::new(),
+            authorized: BTreeMap::new(),
+            broadcasts: Vec::new(),
+            completions: Vec::new(),
+            paid_twice: Vec::new(),
+            failures: Vec::new(),
+            resolutions: Vec::new(),
+            touched: 0,
+            reopenings: BTreeMap::new(),
+        },
+    );
+    l.key_state.wallets.insert(
+        ("BTC/bitcoin".to_owned(), BTC_WALLET.to_owned()),
+        InventoryWallet {
+            state: WalletStatus::Active,
+            added: time,
+            active_at: time,
+            recovery: None,
+            events: Vec::new(),
+        },
+    );
+    l.houses.insert(
+        ("BTC/bitcoin".to_owned(), BTC_HOUSE.to_owned()),
+        auth.position,
+    );
+    let Body::Custody(event) = &auth.body else {
+        panic!("authorization")
+    };
+    l.inventory_transition(event, auth.position, time)
+        .expect("authorization");
+    let Body::Custody(prep_event) = &prep.body else {
+        panic!("preparation")
+    };
+    (l, prep_event.clone(), time)
+}
+
+fn pause() -> Body {
+    let (_, body) = zr::changed(&record_at(42), &[], |body| {
+        body["rail"] = "BTC/bitcoin".into();
+        body["cause"] = "node".into();
+    });
+    body
+}
+
+fn resume() -> Body {
+    let (_, body) = zr::changed(&record_at(48), &[0, 1], |body| {
+        body["rail"] = "BTC/bitcoin".into();
+    });
+    body
+}
+
+#[test]
+fn a_preparation_61_minutes_after_its_authorization_is_refused() {
+    let (l, prep, time) = btc_send();
+    let refused = l
+        .prepare_event_check(&prep, after(time, 61))
+        .expect_err("R1 refuses a send prepared 61 minutes after its authorization");
+    assert!(
+        refused.to_string().contains("more than 60 minutes"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_preparation_59_minutes_after_is_taken_under_a_new_holders_token() {
+    let (l, prep, time) = btc_send();
+    let mut newer = prep.clone();
+    let CustodyEvent::Pilot(pilot) = &mut newer else {
+        panic!("pilot")
+    };
+    let fbx_journal::PilotEvent::Prepared { fence, .. } = pilot.as_mut() else {
+        panic!("prepared")
+    };
+    *fence = 3;
+    l.prepare_event_check(&newer, after(time, 59))
+        .expect("59 minutes is inside the age");
+}
+
+#[test]
+fn a_mined_expired_send_is_refused_while_the_rail_is_open() {
+    let (l, prep, time) = btc_send();
+    let refused = l
+        .prepare_event_check(&prep, after(time, 61))
+        .expect_err("R1 refuses an expired preparation on an open rail");
+    assert!(
+        refused.to_string().contains("more than 60 minutes"),
+        "{refused}"
+    );
+}
+
+/// A send in flight and a bump authorized but not prepared, so the bump can expire.
+fn send_with_unprepared_bump() -> Ledgers {
+    let mut l = live_send_and_bump();
+    let w = l.withdrawals.get_mut(&1).expect("withdrawal");
+    w.attempts.remove(&2);
+    w.state = State::InFlight;
+    l
+}
+
+#[test]
+fn after_expiry_only_a_cancel_is_authorized() {
+    let mut l = send_with_unprepared_bump();
+    let time = record_at(28).time;
+    l.inventory_tick(after(time, 61));
+    let refused = authorize(
+        &mut l,
+        1,
+        3,
+        1,
+        "bump",
+        fbx_journal::InputsOrNonce::Nonce(7),
+    )
+    .expect_err("R2 refuses a bump after an expired attempt");
+    assert!(refused.to_string().contains("only a cancel"), "{refused}");
+    authorize(
+        &mut l,
+        1,
+        3,
+        1,
+        "cancel",
+        fbx_journal::InputsOrNonce::Nonce(7),
+    )
+    .expect("R2 takes a cancel");
+}
+
+#[test]
+fn a_new_request_on_the_rail_waits_until_the_expired_withdrawal_ends() {
+    let (mut l, _prep, time) = btc_send();
+    let later = after(time, 61);
+    assert!(
+        !l.rail_expired("BTC/bitcoin", time),
+        "an attempt inside its age does not block its rail"
+    );
+    assert!(
+        l.rail_expired("BTC/bitcoin", later),
+        "R3 blocks the rail while a withdrawal has an expired attempt"
+    );
+    assert!(
+        !l.rail_expired("USDT/ethereum", later),
+        "R3 is per rail, not per exchange"
+    );
+    l.withdrawals.get_mut(&27).expect("withdrawal").state = State::Failed;
+    assert!(
+        !l.rail_expired("BTC/bitcoin", later),
+        "the rail's wait lifts when the expired withdrawal ends"
+    );
+}
+
+#[test]
+fn the_cancel_then_a_failure_with_its_proof_ends_it_and_lifts_the_wait() {
+    let (mut l, _prep, time) = btc_send();
+    let later = after(time, 61);
+    assert!(l.rail_expired("BTC/bitcoin", later));
+    l.withdrawals.get_mut(&27).expect("withdrawal").state = State::Failed;
+    assert!(
+        !l.rail_expired("BTC/bitcoin", later),
+        "a failure ends the withdrawal and lifts R3"
+    );
+}
+
+#[test]
+fn a_recovery_preparation_from_in_flight_to_a_since_removed_wallet_is_taken() {
+    let (mut l, prep, time) = btc_send();
+    l.withdrawals.get_mut(&27).expect("withdrawal").state = State::InFlight;
+    l.key_state
+        .wallets
+        .get_mut(&("BTC/bitcoin".to_owned(), BTC_WALLET.to_owned()))
+        .expect("wallet")
+        .state = WalletStatus::Removed;
+    l.set_flag("BTC/bitcoin", RailFlag::Paused, true);
+    let later = after(time, 61);
+    l.inventory_tick(later);
+    l.prepare_check(27, 1, AttemptKind::Send)
+        .expect("the state machine takes a recovery preparation from in_flight");
+    l.prepare_event_check(&prep, later)
+        .expect("R1x checks the destination at its authorization, not now");
+}
+
+#[test]
+fn r1x_is_refused_with_two_live_nonces() {
+    let mut l = send_with_unprepared_bump();
+    let time = record_at(28).time;
+    let live = l
+        .withdrawals
+        .get(&1)
+        .expect("withdrawal")
+        .authorized
+        .get(&2)
+        .expect("authorization")
+        .clone();
+    let mut other = live;
+    other.input = fbx_journal::InputsOrNonce::Nonce(8);
+    l.withdrawals
+        .get_mut(&1)
+        .expect("withdrawal")
+        .authorized
+        .insert(3, other);
+    l.auth_times.insert((1, 3), (time, time));
+    let later = after(time, 61);
+    l.inventory_tick(later);
+    l.set_flag("USDT/ethereum", RailFlag::Paused, true);
+    let w = l.withdrawals.get(&1).expect("withdrawal");
+    assert!(l.authorization_expired(1, w, 2, later));
+    assert!(
+        !l.recovery_allowed(1, w, 2, later),
+        "R1x refuses two live nonces"
+    );
+}
+
+#[test]
+fn two_live_nonces_need_two_cancels() {
+    let mut l = live_send_and_bump();
+    let time = record_at(28).time;
+    let live = l
+        .withdrawals
+        .get(&1)
+        .expect("withdrawal")
+        .authorized
+        .get(&2)
+        .expect("authorization")
+        .clone();
+    let mut other = live;
+    other.input = fbx_journal::InputsOrNonce::Nonce(8);
+    l.withdrawals
+        .get_mut(&1)
+        .expect("withdrawal")
+        .authorized
+        .insert(3, other);
+    l.auth_times.insert((1, 3), (time, time));
+    l.key_state.highest_fence = 2;
+    authorize(
+        &mut l,
+        1,
+        4,
+        2,
+        "cancel",
+        fbx_journal::InputsOrNonce::Nonce(7),
+    )
+    .expect("a cancel at the first live nonce");
+    authorize(
+        &mut l,
+        1,
+        5,
+        2,
+        "cancel",
+        fbx_journal::InputsOrNonce::Nonce(8),
+    )
+    .expect("a cancel at the second live nonce");
+}
+
+#[test]
+fn expiry_survives_a_clock_step_back() {
+    let (mut l, prep, time) = btc_send();
+    l.inventory_tick(after(time, 90));
+    let refused = l
+        .prepare_event_check(&prep, after(time, 1))
+        .expect_err("a high-water time past the age keeps the attempt expired");
+    assert!(
+        refused.to_string().contains("more than 60 minutes"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_negative_age_is_zero() {
+    let (l, prep, time) = btc_send();
+    let before = UtcMicros::new(time.get().saturating_sub(minutes(30)));
+    l.prepare_event_check(&prep, before)
+        .expect("an age before the authorization is zero, not negative");
+}
+
+#[tokio::test]
+async fn a_restore_computes_the_same_age() {
+    let time = record_at(29).time;
+    let records = journal(
+        29,
+        &[(
+            after(time, 90),
+            record_at(29).account,
+            record_at(29).body.clone(),
+        )],
+    );
+    for _ in 0..2 {
+        let refused = crate::replay::replay(&records, &mut Free)
+            .await
+            .expect_err("a replay computes the authorization's age from the record times");
+        assert!(
+            refused.to_string().contains("more than 60 minutes"),
+            "{refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_mined_expired_send_is_prepared_from_chain_bytes_while_paused_and_completed() {
+    let time = record_at(29).time;
+    let at = after(time, 61);
+    let account = record_at(29).account;
+    let records = journal(
+        29,
+        &[
+            (time, None, pause()),
+            (at, account, record_at(29).body.clone()),
+            (at, account, record_at(32).body.clone()),
+            (at, record_at(33).account, record_at(33).body.clone()),
+            (at, record_at(34).account, record_at(34).body.clone()),
+        ],
+    );
+    crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("R1x takes the mined send and its completion together");
+}
+
+#[tokio::test]
+async fn a_recovery_preparation_without_its_final_completion_in_the_same_transaction_is_refused() {
+    let time = record_at(29).time;
+    let records = journal(
+        29,
+        &[
+            (time, None, pause()),
+            (
+                after(time, 61),
+                record_at(29).account,
+                record_at(29).body.clone(),
+            ),
+        ],
+    );
+    let refused = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect_err("R1x refuses a recovery preparation without its completion");
+    assert!(
+        refused
+            .to_string()
+            .contains("only with its final completion"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_recovery_preparation_is_never_broadcast_after_resume() {
+    let time = record_at(29).time;
+    let at = after(time, 61);
+    let account = record_at(29).account;
+    let records = journal(
+        29,
+        &[
+            (time, None, pause()),
+            (at, account, record_at(29).body.clone()),
+            (at, account, record_at(32).body.clone()),
+            (at, record_at(33).account, record_at(33).body.clone()),
+            (at, record_at(34).account, record_at(34).body.clone()),
+            (after(at, 1), None, resume()),
+            (after(at, 2), account, record_at(30).body.clone()),
+        ],
+    );
+    let refused = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect_err("a recovery preparation is never broadcast, even after resume");
+    assert!(refused.to_string().contains("never broadcast"), "{refused}");
+}

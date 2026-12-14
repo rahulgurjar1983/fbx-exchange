@@ -2198,6 +2198,9 @@ ZS_NAMES = {
     "deposit_day": "a credit keeps its account's credits of the asset on the record's UTC day within the deposit_day in force (plan 1zs section 3.2)",
     "credit_out": "a suspense_credited keeps the account's credits of the asset on its UTC day within the deposit_day in force (plan 1zs section 3.2)",
     "age": "a send or bump is prepared at most 60 minutes after its authorization's time (plan 1zs R1)",
+    "r1x": "an expired send or bump is prepared only while its rail is paused, without a live completion, at one live nonce, and followed in its transaction by its final completion (plan 1zs R1x)",
+    "r1x_sent": "a recovery preparation is never sent (plan 1zs R1x)",
+    "r1x_broadcast": "a recovery preparation is never broadcast (plan 1zs R1x)",
     "r2": "while a withdrawal has an expired attempt only a cancel is authorized (plan 1zs R2)",
     "r3": "a withdrawal_requested on a rail with an expired attempt is refused with reason limit (plan 1zs R3)",
 }
@@ -2237,6 +2240,14 @@ def deposit_day_plants():
     send_prepared = lambda minutes: prepared_at(sent_at + minutes)
     cancel_authorized = lambda minutes: attempt("cancel", "btc request", SEAT_A, 2, btc_house, 0, outpoints, at(sent_at + minutes), "btc cancel authorized")
     cancel_prepared = lambda minutes: mk("withdrawal_prepared", {"attempt": 2, "change": None, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": "cancel", "network_fee": "1410", "tx": cancel_tx, "txid": cancel_txid}, at(sent_at + minutes), SEAT_A, "btc cancel prepared")
+    recovery_pause = pause("BTC/bitcoin", "btc recovery pause")
+    recovery_completed = lambda minutes: [
+        mk("withdrawal_completed", {"attempt": 1, "block": block("btc recovery", 870007), "gas": None, "id": Seq("btc request"), "network_fee": "1410", "occurrence": 1, "txid": send_txid}, at(sent_at + minutes), SEAT_A, "btc recovery completed"),
+        balance(SEAT_A, "BTC", 10000, at(sent_at + minutes), name="btc recovery balance"),
+        balance(jl.ledger_id("01", "BTC"), "BTC", -1410, at(sent_at + minutes), name="btc recovery house"),
+    ]
+    recovery_resumed = mk("rail_resumed", {"nonce": label_hex("nonce btc recovery resume", 32), "operators": [], "rail": "BTC/bitcoin"}, at(sent_at + 62))
+    recovery_broadcast = mk("withdrawal_broadcast", {"attempt": 1, "id": Seq("btc request"), "reason": None, "result": "broadcast"}, at(sent_at + 63), SEAT_A)
     second_request_at = lambda time: [
         mk("withdrawal_requested", {"amount": "10000", "client_id": 3, "fee": "0", "rail": "BTC/bitcoin", "to": w1}, at(time), SEAT_A, "btc second request"),
         balance(SEAT_A, "BTC", 0, at(time), held=30000),
@@ -2302,6 +2313,8 @@ def deposit_day_plants():
         "a credit 1 above deposit_day under a stepped back time": (dd, [end_with("credit out suspense"), append(*stepped(90000000))], resize(96000000), Z["deposit_day"]),
         "a credit after a sweep gave no room back": (rehearsal, [append(*raise_sepolia())], [append(*over_sepolia())], Z["deposit_day"]),
         "a send prepared 61 minutes after its authorization": (main, [append(*bitcoin_withdrawal, send_prepared(59))], [put("btc prepared", time=at(sent_at + 61))], Z["age"]),
+        "a recovery preparation without its final completion": (main, [append(*bitcoin_withdrawal, recovery_pause, send_prepared(61), *recovery_completed(61))], [drop("btc recovery completed", "btc recovery balance", "btc recovery house")], Z["r1x"]),
+        "a recovery preparation broadcast after resume": (main, [append(*bitcoin_withdrawal, recovery_pause, send_prepared(61), *recovery_completed(61))], [append(recovery_resumed, recovery_broadcast)], Z["r1x_broadcast"]),
         "a replacement send authorized after 61 minutes": (main, [append(*bitcoin_withdrawal, cancel_authorized(61))], [append(replacement(61)), drop("btc cancel authorized")], Z["r2"], ["attempt_authorized follows the withdrawal_prepared state machine"]),
         "a request on a rail 61 minutes after an unprepared send": (main, [append(*bitcoin_withdrawal, *second_request(59))], [put("btc second request", time=at(sent_at + 61))], Z["r3"]),
         "a send prepared after a clock step back, expired by a record before the step": (main, [append(*bitcoin_withdrawal, *late_credit(59), send_prepared(30))], late(61), Z["age"]),
@@ -2312,6 +2325,7 @@ def deposit_day_plants():
     taken = {
         "a credit under a stepped back time added to the newer day": (dd, [end_with("credit out suspense"), append(*stepped(90000000))]),
         "a cancel authorized and prepared long after an unprepared send": (main, [append(*bitcoin_withdrawal, cancel_authorized(120), cancel_prepared(200))]),
+        "a mined expired send prepared while paused and completed": (main, [append(*bitcoin_withdrawal, recovery_pause, send_prepared(61), *recovery_completed(61))]),
         "a sweep and a top-up requested on a rail with an expired attempt": (main, [append(*bitcoin_withdrawal, *sweep_state, *house_ops(61))]),
         "a credit up to deposit_day after a sweep": (rehearsal, [append(*raise_sepolia())]),
         "a send authorized after a clock step back and prepared a minute later": (main, [append(*bitcoin_at(1500), prepared_at(1503))]),

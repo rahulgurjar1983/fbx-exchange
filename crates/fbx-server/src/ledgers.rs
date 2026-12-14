@@ -9220,6 +9220,7 @@ mod tests {
     }
 
     mod deposit_day;
+    mod expiry;
     mod sweeps;
     mod zr;
 }
