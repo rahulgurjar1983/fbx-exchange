@@ -210,6 +210,12 @@ so.
   must show the txid, count confirmations and say it is completed. The house must pay exactly the
   journaled network fee. Each screen is saved as evidence with both txids. If the house is not
   funded, the journey still checks the screens up to the address and fails.
+- **The held arrival and the absent faucet (`check/staging_page.py`, server-run).** A real deposit
+  over the launch terms' BTC net cap is driven through the funder and mined. The signed-in
+  `/v1/deposits` row and the page's Funds history must show the same txid, amount, `over_limit`
+  reason and unchanged available balance, before and after a reload, with the words for what the
+  owner should do; another account must not see it. On the same custody journal the page must show
+  no Claim faucet: its faucet pays USDT from a house the stack does not have.
 
 | Id | Given / when | Then | Check |
 |---|---|---|---|

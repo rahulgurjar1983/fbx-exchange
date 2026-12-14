@@ -6544,6 +6544,52 @@ async fn custody_address_writer(p: &Parts) -> Writer {
     custody_writer_with_extra_rails(p, false).await
 }
 
+async fn funded_faucet_writer(p: &Parts) -> Writer {
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("lease");
+    let keys = operator_keys().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    let custody = Custody::new(
+        vec![fbx_journal::Rail {
+            id: "BTC/bitcoin-regtest".to_owned(),
+            minimum: 10_000,
+            token: None,
+        }],
+        keys,
+    )
+    .expect("custody terms")
+    .with_faucet_assets(vec![Asset::Btc])
+    .expect("a BTC faucet");
+    let mut writer = Writer::start_format_2(
+        db,
+        p.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+        custody,
+    )
+    .await
+    .expect("launch");
+    let house = "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa";
+    writer
+        .house_address("BTC/bitcoin-regtest", house.to_owned(), now_micros())
+        .await
+        .expect("house address");
+    writer
+        .credit(
+            "BTC/bitcoin-regtest",
+            writer_identity(10_000_000, 1, house, None),
+            Block {
+                hash: [1; 32],
+                height: 1,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("house funded");
+    writer
+}
+
 async fn custody_writer_with_extra_rails(p: &Parts, extra: bool) -> Writer {
     let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
@@ -20554,18 +20600,41 @@ async fn markets_name_a_closing_mainnet_rail_closing() {
 }
 
 #[tokio::test]
-async fn markets_on_a_certification_journal_name_the_mode_its_rails_and_the_faucet() {
+async fn markets_withhold_a_faucet_the_houses_cannot_pay_and_keep_one_they_can() {
     let p = parts().await;
     let writer = custody_address_writer(&p).await;
     let s = served_rails(writer, p).await;
     let (status, m) = s.call_unsigned("GET", "/v1/markets").await;
     assert_eq!(status, 200, "{m}");
     assert_eq!(m["mode"], "certification", "{m}");
-    assert_eq!(m["faucet"], true, "{m}");
+    assert_eq!(
+        m["faucet"], false,
+        "no house can pay the terms' faucet: {m}"
+    );
     assert_eq!(
         m["rails"],
         json!([{"asset": "BTC", "network": "bitcoin-regtest", "state": "open", "minimum": "0.0001",
                 "finality": {"confirmations": 6}}]),
+    );
+
+    let p = parts().await;
+    let writer = funded_faucet_writer(&p).await;
+    let s = served_rails(writer, p).await;
+    let (status, m) = s.call_unsigned("GET", "/v1/markets").await;
+    assert_eq!(status, 200, "{m}");
+    assert_eq!(
+        m["faucet"], true,
+        "the BTC house covers the BTC faucet: {m}"
+    );
+
+    let p = parts().await;
+    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    until_archived(&s).await;
+    let (status, m) = s.call_unsigned("GET", "/v1/markets").await;
+    assert_eq!(status, 200, "{m}");
+    assert_eq!(
+        m["faucet"], true,
+        "a format-1 journal pays from its baseline: {m}"
     );
 }
 

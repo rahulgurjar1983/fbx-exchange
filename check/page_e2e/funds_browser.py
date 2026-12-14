@@ -32,6 +32,7 @@ FRESH_FAIL = re.compile(r"^Funds last updated \d\d:\d\d:\d\d UTC; retrying\.$")
 NOT_CURRENT = "Funds are not current."
 DEPOSITS_READ = re.compile(r".*/v1/deposits(\?.*)?$")
 RAILS_READ = re.compile(r".*/v1/rails$")
+ADDRESS_READ = re.compile(r".*/v1/deposit-address(\?.*)?$")
 ADDRESS_WAIT_MS = 120_000
 STALE_S = 30
 OLDER = 10
@@ -159,10 +160,13 @@ def vendored_qr(t):
         b.fail(f"the page did not load /vendor/qrcode.js?v={QR_SHA256}")
 
 
-def faucet_empty(t):
+def faucet_absent(t):
     page = t.page
-    b.write(page, page.get_by_role("button", name="Claim faucet"))
-    expect(b.status_line(page)).to_have_text("The faucet is empty; ask the operator.")
+    answer = page.request.get("/v1/markets")
+    if answer.status != 200 or answer.json().get("faucet") is not False:
+        b.fail(f"/v1/markets answered {answer.status} with faucet "
+               f"{None if answer.status != 200 else answer.json().get('faucet')!r}: no house pays this journal's faucet")
+    expect(page.get_by_role("button", name="Claim faucet")).to_have_count(0)
 
 
 def other_rails(t):
@@ -341,6 +345,74 @@ def suspense(t):
     expect(page.get_by_label("BTC available")).to_have_text("0.00040000")
 
 
+def over_cap_history(t):
+    page = t.page
+    txid = "c9" * 32
+    driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
+    driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "c9"), "block": cd.block("0f", 300)})
+    row = deposit(page, txid)
+    expect(row).to_contain_text("0.00050001 BTC")
+    expect(row).to_contain_text("over the deposit limit")
+    expect(row).to_contain_text(fb_held())
+    served = page.request.get("/v1/rails").json()
+    def unsupported(route):
+        route.fulfill(status=200, headers=NO_STORE,
+                      json={"rails": [r for r in served.get("rails", []) if r.get("network") != cd.NETWORK]})
+    page.route(RAILS_READ, unsupported)
+    try:
+        page.reload()
+        trading(page)
+        expect(deposit(page, txid)).to_contain_text("over the deposit limit")
+        expect(deposit(page, txid)).to_contain_text(fb_held())
+    finally:
+        page.unroute(RAILS_READ)
+    page.reload()
+    trading(page)
+
+
+def over_cap_address_fails(t):
+    page = t.page
+    txid = "ca" * 32
+    driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
+    driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "ca"), "block": cd.block("10", 301)})
+    expect(deposit(page, txid)).to_contain_text("over the deposit limit")
+    def unavailable(route):
+        route.fulfill(status=503, headers=NO_STORE, json={"code": "unavailable", "message": "unavailable"})
+    page.route(ADDRESS_READ, unavailable)
+    try:
+        page.reload()
+        trading(page)
+        expect(deposit(page, txid)).to_contain_text("0.00050001 BTC")
+        expect(deposit(page, txid)).to_contain_text("over the deposit limit")
+        expect(deposit(page, txid)).to_contain_text(fb_held())
+    finally:
+        page.unroute(ADDRESS_READ)
+
+
+def over_cap_address_slow(t):
+    page = t.page
+    txid = "cb" * 32
+    driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
+    driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "cb"), "block": cd.block("11", 302)})
+    expect(deposit(page, txid)).to_contain_text("over the deposit limit")
+    held = []
+    page.route(ADDRESS_READ, lambda route: held.append(route))
+    try:
+        page.reload()
+        trading(page)
+        expect(deposit(page, txid)).to_contain_text("0.00050001 BTC", timeout=10_000)
+        expect(deposit(page, txid)).to_contain_text("over the deposit limit", timeout=10_000)
+        expect(deposit(page, txid)).to_contain_text(fb_held(), timeout=10_000)
+    finally:
+        for route in held:
+            route.abort()
+        page.unroute(ADDRESS_READ)
+
+
+def fb_held():
+    return "The coins are held, not lost; contact us and the operators will credit them or send them back."
+
+
 def history_to_the_end(t):
     page = t.page
     txids = [f"{n:02x}" * 32 for n in range(0x10, 0x10 + OLDER)]
@@ -370,6 +442,7 @@ def history_to_the_end(t):
 def held(t):
     page = t.page
     expect(page.get_by_label("BTC held for withdrawals")).to_have_text("0.00000000")
+    until_room(t, 2)
     csrf = b.session(page)["csrf"]
     body = {"asset": "BTC", "network": "bitcoin-testnet4", "to": "tb1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkgkkf5",
             "amount": "0.0001", "client_id": 4242}
@@ -398,6 +471,7 @@ def failed_read(t):
     region = funds(page)
     freshness = region.get_by_label("Funds freshness")
     expect(freshness).to_have_text("")
+    shown = deposits(page).count()
     page.route(DEPOSITS_READ, lambda route: route.abort())
     try:
         expect(freshness).to_have_text(FRESH_FAIL)
@@ -408,7 +482,7 @@ def failed_read(t):
         waited = time.monotonic() - good
         if waited < STALE_S - 1:
             b.fail(f"funds were called not current {waited:.1f} s after the last good read, before 30 s")
-        expect(deposits(page)).to_have_count(3 + OLDER)
+        expect(deposits(page)).to_have_count(shown)
     finally:
         page.unroute(DEPOSITS_READ)
     expect(freshness).to_have_text("", timeout=90_000)
@@ -2736,7 +2810,7 @@ CHECKS = [
     ("deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost", deposit_block),
     ("other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address", other_rails),
     ("the_vendored_qr_file_has_the_pinned_sha256", vendored_qr),
-    ("the_faucet_says_it_is_empty_in_words", faucet_empty),
+    ("the_faucet_is_absent_when_no_house_can_pay_it", faucet_absent),
     ("deposit_address_waits_as_pending_then_says_the_service_may_be_stopped", pending_address),
     ("the_served_qr_decodes_to_the_same_bytes_as_the_shown_and_copied_address", qr_matches),
     ("a_confirmation_count_change_shows_within_two_reads", confirmations_change),
@@ -2744,6 +2818,9 @@ CHECKS = [
     ("a_removed_then_reincluded_deposit_shows_removed_then_pending", removed_then_reincluded),
     ("suspense_shows_operator_review_and_is_not_available", suspense),
     ("deposit_history_follows_next_to_the_end", history_to_the_end),
+    ("an_over_cap_arrival_stays_visible_after_a_reload_without_a_supported_rail", over_cap_history),
+    ("an_over_cap_arrival_stays_visible_when_the_address_read_fails", over_cap_address_fails),
+    ("an_over_cap_arrival_is_shown_without_waiting_for_the_address_read", over_cap_address_slow),
     ("held_btc_shows_at_8_decimals_and_nonzero_after_a_request", held),
     ("a_failed_funds_read_shows_last_updated_then_not_current_after_30_s", failed_read),
     ("a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current", limit_change),

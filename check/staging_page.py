@@ -21,9 +21,12 @@ FILES = [DEPLOY / "compose.yaml", DEPLOY / "compose.identity.yaml", s.STAGING / 
          s.STAGING / "compose.staging-regtest.yaml", OVERLAY]
 FUNDER = "fbx-staging-funder"
 BROWSER_TIMEOUT_S = 3600
-STEPS = ["signs_up_verifies_the_email_and_enrols_totp_on_the_page", "the_funds_view_shows_a_real_deposit_address",
+STEPS = ["signs_up_verifies_the_email_and_enrols_totp_on_the_page", "custody_staging_has_no_claim_faucet",
+         "the_funds_view_shows_a_real_deposit_address",
          "a_real_deposit_counts_its_confirmations_and_is_credited_after_final",
+         "over_cap_arrival_remains_visible_after_reload",
          "a_withdrawal_at_aal2_is_sent_confirmed_and_completed_with_its_txid"]
+EVIDENCE = ("outcome.json", "over-cap.png", "over-cap-restart.png")
 EXPECTED = {"the_funds_view_shows_a_real_deposit_address": ("the Funds view shows no deposit address for bitcoin-regtest; it says: ",
                                                              "BTC on bitcoin-regtest is not supported on this page.")}
 results = []
@@ -42,6 +45,59 @@ def expected(name, problems):
 
 def browser_exit(code):
     return [] if code == 0 else [f"the browser exited {code}, not 0, so it did not run every step to the end"]
+
+
+def evidence_folder(argv):
+    if len(argv) > 2:
+        sys.exit("usage: staging_page.py [evidence folder]")
+    if len(argv) == 2:
+        return Path(argv[1])
+    return Path(os.environ.get("FBX_STAGING_EVIDENCE", str(Path.home() / ".local" / "state" / "fbx-staging-page-evidence")))
+
+
+def retain(evidence, ask, launch):
+    sources = [ask / name for name in EVIDENCE if (ask / name).is_file()]
+    if not sources:
+        return None
+    folder = evidence / (launch[:16] or "unknown")
+    folder.mkdir(parents=True, exist_ok=True)
+    for source in sources:
+        shutil.copy2(source, folder / source.name)
+    return folder
+
+
+def browser_problems(path):
+    text = Path(path).read_text()
+    start = text.find("def over_cap_arrival(page):")
+    end = text.find("\ndef deposit_journey(page):", start)
+    if start < 0 or end < 0:
+        return [f"{Path(path).name} has no over_cap_arrival step"]
+    step = text[start:end]
+    helper_at = text.find("def after_reload(page, txid, amount, before):")
+    helper = text[helper_at:text.find("\ndef ", helper_at + 1)] if helper_at >= 0 else ""
+    problems = []
+    if 'page.goto("/#funds")' in step:
+        problems.append("the over-cap step navigates to a fragment, which can be a same-document navigation")
+    reload_at = step.find("page.reload()")
+    if reload_at < 0:
+        return problems + ["the over-cap step never reloads the page"]
+    if step.find("after_reload(page", reload_at) < 0:
+        problems.append("the over-cap step does not reread the row after the reload")
+    for what, needle in (("the signed-in API reason", 'read(page, "/v1/deposits")'),
+                         ("the available balance", 'read(page, "/v1/balance")')):
+        if needle not in helper:
+            problems.append(f"the over-cap step does not reread {what} after the reload")
+    if '"over_limit"' not in helper:
+        problems.append("the over-cap step does not compare the API reason with over_limit")
+    restart_at = step.find('ask("restart")')
+    if restart_at < 0:
+        problems.append("the over-cap step does not restart the exchange")
+    else:
+        if step.find("after_reload(page", restart_at) < 0:
+            problems.append("the over-cap step does not reread the row after the restart")
+        if step.find("no_claim_faucet(page)", restart_at) < 0:
+            problems.append("the over-cap step does not reread the faucet after the restart")
+    return problems
 
 
 def gate(found, count):
@@ -68,14 +124,30 @@ def spki(pem):
     return hashlib.sha256(der).hexdigest()
 
 
+def deposit_sats():
+    found = re.findall(r"(?m)^DEPOSIT_SATS = ([0-9]+)$", (ROOT / "check" / "page_e2e" / "staging_browser.py").read_text())
+    if len(found) != 1:
+        s.fail("the staging browser holds no single DEPOSIT_SATS")
+    return int(found[0])
+
+
+def over_cap_sats(net, deposit):
+    if not isinstance(net, str) or not net.isdigit() or int(net) < deposit:
+        raise s.Broken("the launch terms' BTC net cap is below the normal deposit's sats, so the over-cap page step cannot run")
+    return int(net) + 1
+
+
 def compose_env(base, state, ask, final):
     launch = (state / "launch").read_text().strip()
     image = s.docker("inspect", "-f", "{{.Config.Image}}", f"{s.PROJECT}-custody-1").strip()
+    net = (json.loads((state / "terms.json").read_text()).get("limits") or {}).get("BTC", {}).get("net")
+    over = over_cap_sats(net, deposit_sats())
     return {**base, "FBX_STAGING_STATE": str(state), "FBX_SECRETS": str(state / "secrets"), "FBX_ENVIRONMENT": "local",
             "FBX_STAGING_CHAIN_VOLUME": s.CHAIN_VOLUME, "FBX_TAG": s.PROJECT, "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()),
             "FBX_CUSTODY_LEAF_KEYS": spki(state / "tls" / "client.pem"), "FBX_OPERATOR_LEAF_KEYS": spki(state / "tls" / "operator.pem"),
             "FBX_CUSTODY_IMAGE": image, "FBX_STAGING_JOURNAL": launch, "FBX_STAGING_WALLET": f"fbx-staging-{launch[:16]}",
-            "FBX_STAGING_NETWORK": f"bitcoin-{s.CHAIN}", "FBX_STAGING_FINAL": str(final), "FBX_STAGING_ASK": str(ask)}
+            "FBX_STAGING_NETWORK": f"bitcoin-{s.CHAIN}", "FBX_STAGING_FINAL": str(final), "FBX_STAGING_ASK": str(ask),
+            "FBX_STAGING_OVER_CAP_SATS": str(over)}
 
 
 def compose(env, *args, timeout=1800, popen=False):
@@ -96,10 +168,13 @@ def answer(ask, n, body):
     part.replace(ask / f"answer-{n}.json")
 
 
-def serve(ask, n, sink):
+def serve(ask, n, sink, env):
     request = json.loads((ask / f"ask-{n}.json").read_text())
     try:
-        if request["do"] == "send":
+        if request["do"] == "restart":
+            compose(env, "restart", "exchange")
+            answer(ask, n, {"ok": True})
+        elif request["do"] == "send":
             amount = str(Decimal(int(request["sats"])) / 100_000_000)
             txid = s.cli(f"-rpcwallet={FUNDER}", "-named", "sendtoaddress", f"address={request['to']}", f"amount={amount}", "fee_rate=2")
             answer(ask, n, {"txid": txid})
@@ -144,7 +219,7 @@ def journey(env, state, ask, final):
             run.kill()
             break
         while (ask / f"ask-{served}.json").is_file():
-            serve(ask, served, sink)
+            serve(ask, served, sink, cenv)
             served += 1
         time.sleep(0.5)
     print(run.stdout.read()[-6000:], flush=True)
@@ -175,6 +250,7 @@ def journey(env, state, ask, final):
 
 
 def main():
+    evidence = evidence_folder(sys.argv)
     for tool in ("docker", "curl", "bash", "openssl", "systemctl"):
         if shutil.which(tool) is None:
             s.fail(f"{tool} is required")
@@ -204,6 +280,10 @@ def main():
         except s.Broken as e:
             check("0", "every_docker_call_answers", [str(e)])
         finally:
+            launch = (state / "launch").read_text().strip() if (state / "launch").is_file() else ""
+            kept = retain(evidence, ask, launch)
+            if kept is not None:
+                print(f"the screenshot and its outcome are kept in {kept}", flush=True)
             problems = []
             if s.exists("volume", s.MARKER):
                 rc, out = s.script(env, "wipe", "--abandon")
