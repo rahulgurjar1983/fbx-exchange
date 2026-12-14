@@ -860,6 +860,12 @@ class Rehearsal:
         self.say(f"the rollback to S1a takes the largest tail the hourly schedule allows: it waits {wait} s, to {ROLLBACK_LEAD_S} s before the next hourly snapshot")
         self.sleep(wait)
 
+    def recreate(self, label):
+        for service in ("exchange", "front"):
+            r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", service, timeout=900)
+            if r.returncode != 0:
+                die(f"{label}: recreating the {service} exited {r.returncode}: {r.stderr[-500:]}")
+
     def restage(self, images, compressed, label, count_reads=False, users=True):
         held = self.users_state() if users else None
         for name, ref in images.items():
@@ -870,9 +876,7 @@ class Rehearsal:
             self.env.pop("FBX_COMPRESSED_SNAPSHOTS", None)
         self.stack.env = self.env
         read_before = self.quiet_counters(label) if count_reads else None
-        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", "front", timeout=900)
-        if r.returncode != 0:
-            die(f"{label}: recreating the exchange exited {r.returncode}: {r.stderr[-500:]}")
+        self.recreate(label)
         deadline = time.monotonic() + 900
         while self.markets()[0] != 200:
             if time.monotonic() > deadline:
@@ -982,9 +986,7 @@ class Rehearsal:
             self.tag(name, ref)
         self.env.pop("FBX_COMPRESSED_SNAPSHOTS", None)
         self.stack.env = self.env
-        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", "front", timeout=900)
-        if r.returncode != 0:
-            die(f"{label}: recreating the exchange exited {r.returncode}: {r.stderr[-500:]}")
+        self.recreate(label)
         deadline = self.monotonic() + REFUSAL_WAIT_S
         stage = {"log": "", "served": False, "exit_code": 0, "restarts": 0}
         while True:
