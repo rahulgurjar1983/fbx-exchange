@@ -628,6 +628,31 @@ start refuses with `a walk recorded a breach at segment <key>`. No command clear
 3. Certification: the answer is the wipe of plan 1x (`pilot-wipe.sh`, in "The pilot host stack" below), after the owner
    says so. Production: the owner decides; no recovery exists yet.
 
+### The database backup disk is filling
+
+The alarm `fbx-pilot-database-backup-disk-exhaustion` fires when the free disk divided by the
+current WAL growth is under 12 hours (`WalExhaustionHours`, pushed by
+`/opt/fbx/deploy/database-backup-metrics.sh` every five minutes). It means pgBackRest cannot push
+WAL to S3, usually because S3 or the CA path is blocked, and PostgreSQL will fill its disk.
+
+1. Read the fault before changing anything:
+   `sudo -n /opt/fbx/deploy/database-backup.sh check`, then
+   `sudo docker exec -u postgres fbx-postgres-1 df -Pk /var/lib/postgresql/data` and the postgres
+   log's `archive-push` lines. The exchange log names the same failure.
+2. Restore S3 access: the instance role's `s3:PutObject` on the database backup bucket, the bucket,
+   region and endpoint in `/opt/fbx/host.env`, and the resolved endpoint. Or restore the CA path:
+   the image's `/etc/ssl/certs/ca-certificates.crt`, and no `PGBACKREST_REPO1_STORAGE_CA_FILE` or
+   `PGBACKREST_REPO1_STORAGE_VERIFY_TLS=n` override.
+3. Never discard WAL and never turn archiving off: do not delete `pg_wal`, do not run
+   `pg_archivecleanup`, and do not set `archive_mode=off` or point `archive_command` at a no-op. A
+   missing segment breaks the archive, and the exchange's startup walk refuses to serve.
+4. When access returns, repeat step 1 until `check` passes and the next forced WAL archives
+   (`/opt/fbx/deploy/database-backup.sh info` shows it). The alarm clears with the next metric. If
+   access cannot return before the projection, expand the volume and page the owner; keep the
+   stack running so the WAL stays in one place.
+5. Confirm: `aws cloudwatch describe-alarms --region us-east-1 --alarm-names fbx-pilot-database-backup-disk-exhaustion --query 'MetricAlarms[0].StateValue'`
+   is `OK`, and `WalAgeSeconds` is reported again.
+
 ## The pilot host stack (spec 1x)
 
 Run these in order, after the owner's go, from a clean checkout of the commit to deploy, with

@@ -22,8 +22,8 @@ use fbx_journal::{
 use crate::book::{Admission, Book, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::{Reason, WriterError};
 use crate::ledgers::{
-    ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, RailState, Watch, WithdrawalState,
-    WithdrawalView, rail_asset,
+    ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, LimitsUsage, RailState, Watch,
+    WithdrawalState, WithdrawalView, rail_asset,
 };
 use crate::replay::{Lease, replay};
 use crate::snapshot;
@@ -2326,6 +2326,16 @@ impl Writer {
     #[must_use]
     pub fn asset_limits(&self, asset: Asset) -> Option<fbx_journal::AssetLimits> {
         self.book.ledgers.as_ref().map(|l| l.limits().get(asset))
+    }
+
+    /// The writer's cap usage for `account` and `asset` on UTC `day` (plan 1zb section 16.2, gap
+    /// 4). `None` on a journal with no custody terms.
+    #[must_use]
+    pub fn limits_usage(&self, account: AccountId, asset: Asset, day: u64) -> Option<LimitsUsage> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map(|l| l.limits_usage(account, asset, day))
     }
 
     /// Whether withdrawals and credits of the asset are paused: its latest reconciliation
