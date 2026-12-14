@@ -3341,12 +3341,12 @@ def p13_host(phase, text, name):
     return text
 
 
-def p13_tie(spec, release):
+def p13_tie(spec, pointer):
     if spec.get("from") != P13_FROM:
         return [f"p13's input starts from {spec.get('from')}, not the release it was reviewed against, {P13_FROM}"]
-    if release in (P13_FROM, P13_COMMIT, P14_COMMIT):
+    if pointer in (P13_FROM, P13_COMMIT):
         return []
-    return [f"deploy/aws/pilot-release names {release}: neither p13's from {spec.get('from')}, the commit p13 rolled out, {P13_COMMIT}, nor the commit p14 rolled out, {P14_COMMIT}"]
+    return [f"the pointer {pointer} is neither the release p13 started from, {P13_FROM}, nor the release it ended at, {P13_COMMIT}"]
 
 
 def roll_p13_input(rig):
@@ -3355,12 +3355,10 @@ def roll_p13_input(rig):
         check("L.12", P13_NAME, [f"{P13_INPUT.relative_to(ROOT)} does not exist: rollout p13 from the live release has no reviewed input"])
         return
     spec = json.loads(P13_INPUT.read_text())
-    release = (AWS / "pilot-release").read_text().strip()
-    problems += p13_tie(spec, release)
-    for planted, given, ties in ((P13_FROM, spec, True), (P13_COMMIT, spec, True), (P14_COMMIT, spec, True), ("5" * 40, spec, False),
+    for planted, given, ties in ((P13_FROM, spec, True), (P13_COMMIT, spec, True), (P14_COMMIT, spec, False), ("5" * 40, spec, False),
                                  ("5" * 40, {**spec, "from": "5" * 40}, False), (P13_COMMIT, {**spec, "from": "5" * 40}, False)):
         if (not p13_tie(given, planted)) != ties:
-            problems.append(f"a release pointer of {planted} with p13's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
+            problems.append(f"a fixture pointer of {planted} with p13's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
     tasks, handlers = play_names()
     names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
     for name in spec.get("expected_changed_tasks", []):
@@ -3416,11 +3414,11 @@ def roll_p13_input(rig):
             problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
     check("L.12", P13_NAME, problems)
 
-def p14_tie(spec, release):
+def p14_tie(spec, pointer):
     if spec.get("from") != P14_FROM:
         return [f"p14's input starts from {spec.get('from')}, not the release on the host, {P14_FROM}"]
-    if release not in (P14_FROM, P14_COMMIT):
-        return [f"deploy/aws/pilot-release names {release}, neither p14's from {P14_FROM} nor the commit p14 rolled out, {P14_COMMIT}"]
+    if pointer not in (P14_FROM, P14_COMMIT):
+        return [f"the pointer {pointer} is neither the release p14 started from, {P14_FROM}, nor the release it ended at, {P14_COMMIT}"]
     return []
 
 
@@ -3672,8 +3670,11 @@ def roll_p14_input(rig):
         check("L.13", P14_NAME, [f"{P14_INPUT.relative_to(ROOT)} does not exist: rollout p14 from the live release has no reviewed input"])
         return
     spec = json.loads(P14_INPUT.read_text())
-    release = (AWS / "pilot-release").read_text().strip()
-    problems += p14_tie(spec, release)
+    for planted, given, ties in ((P14_FROM, spec, True), (P14_COMMIT, spec, True), (P13_FROM, spec, False), (P15_TARGET, spec, False),
+                                 ("5" * 40, spec, False), ("5" * 40, {**spec, "from": "5" * 40}, False),
+                                 (P14_COMMIT, {**spec, "from": "5" * 40}, False)):
+        if (not p14_tie(given, planted)) != ties:
+            problems.append(f"a fixture pointer of {planted} with p14's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
     tasks, handlers = play_names()
     names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
     for name in spec.get("expected_changed_tasks", []):
@@ -3744,6 +3745,7 @@ def roll_p14_input(rig):
 
 P15_INPUT = AWS / "rollout" / "inputs" / "p15-20261213.json"
 P15_FROM = "d1ac3883b77b3266ca3afbee8bdbad7bbad01c2e"
+P15_TARGET = "72804f4b0f93e1127d77176ebd68d923230a8aa8"
 P15_PREV = P14_FROM
 P15_CHANGED = ["The stack's settings", "The smoke and reset scripts", "The backup and sealing timers run with the stack", "Restart the stack"]
 P15_HANDLERS = ("Restart the stack",)
@@ -3751,11 +3753,11 @@ P15_ACCOUNT_OPEN_MAX = 20
 P15_NAME = "p15s_input_starts_at_the_release_after_p14_and_names_the_tasks_that_change_for_a_five_image_host_whose_stanza_and_timers_never_ran"
 
 
-def p15_tie(spec, release):
+def p15_tie(spec, pointer):
     if spec.get("from") != P15_FROM:
         return [f"p15's input starts from {spec.get('from')}, not the release the host runs after p14, {P15_FROM}"]
-    if release not in (P15_PREV, P15_FROM):
-        return [f"deploy/aws/pilot-release names {release}: neither the release before p15, {P15_PREV}, nor p15's from {P15_FROM}"]
+    if pointer not in (P15_FROM, P15_TARGET):
+        return [f"the pointer {pointer} is neither the release p15 started from, {P15_FROM}, nor the release it ended at, {P15_TARGET}"]
     return []
 
 
@@ -3791,12 +3793,10 @@ def roll_p15_input(rig):
     validated = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "input.py"), str(P15_INPUT)], capture_output=True, text=True)
     if validated.returncode != 0:
         problems.append(f"the input selftest refuses p15: {(validated.stdout + validated.stderr)[-300:]}")
-    release = (AWS / "pilot-release").read_text().strip()
-    problems += p15_tie(spec, release)
-    for planted, given, ties in ((P15_FROM, spec, True), (P15_PREV, spec, True), ("5" * 40, spec, False),
-                                 ("5" * 40, {**spec, "from": "5" * 40}, False), (P15_PREV, {**spec, "from": P15_PREV}, False)):
+    for planted, given, ties in ((P15_FROM, spec, True), (P15_TARGET, spec, True), (P15_PREV, spec, False), ("5" * 40, spec, False),
+                                 ("5" * 40, {**spec, "from": "5" * 40}, False), (P15_TARGET, {**spec, "from": P15_PREV}, False)):
         if (not p15_tie(given, planted)) != ties:
-            problems.append(f"a release pointer of {planted} with p15's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
+            problems.append(f"a fixture pointer of {planted} with p15's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
     tasks, handlers = play_names()
     names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
     for name in spec.get("expected_changed_tasks", []):
@@ -3870,6 +3870,132 @@ def roll_p15_input(rig):
         if not want_pass and (rc == 0 or names_it not in out + err + said):
             problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
     check("L.14", P15_NAME, problems)
+
+
+LIVE_NAME = "the_live_pilot_release_names_the_newest_inputs_from_or_a_commit_that_holds_that_input_and_no_input_names"
+
+
+def input_chain():
+    chain = {}
+    for path in sorted((AWS / "rollout" / "inputs").glob("p*.json")):
+        m = re.fullmatch(r"p([0-9]+)-[0-9]+\.json", path.name)
+        if m:
+            chain[int(m.group(1))] = (path, json.loads(path.read_text())["from"])
+    return chain
+
+
+def commit_holds(pointer, path):
+    rel = str(path.relative_to(ROOT))
+    if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{pointer}^{{commit}}"],
+                      capture_output=True, text=True).returncode != 0:
+        return 2
+    shown = subprocess.run(["git", "-C", str(ROOT), "show", f"{pointer}:{rel}"],
+                           capture_output=True, text=True)
+    if shown.returncode != 0:
+        return 1
+    return 0 if shown.stdout == path.read_text() else 1
+
+
+def pointer_record():
+    rel = str((AWS / "pilot-release").relative_to(ROOT))
+    found = subprocess.run(["git", "-C", str(ROOT), "log", "-1", "--format=%H", "--", rel], capture_output=True, text=True)
+    if found.returncode != 0 or not found.stdout.strip():
+        return None
+    commit = found.stdout.strip()
+
+    def value(rev):
+        shown = subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:{rel}"], capture_output=True, text=True)
+        return shown.stdout.strip() if shown.returncode == 0 else None
+    return commit, value(commit), value(f"{commit}^")
+
+
+def pointer_problems(pointer, chain, record, holds):
+    if re.fullmatch(r"[0-9a-f]{40}", pointer) is None:
+        return [f"deploy/aws/pilot-release holds {pointer!r}, not one full 40-character commit"]
+    newest = max(chain)
+    path, frm = chain[newest]
+    if pointer == frm:
+        if holds(pointer, path) == 2:
+            return [f"deploy/aws/pilot-release names {pointer}, the newest input {path.name}'s from, but this checkout does not hold that commit"]
+        return []
+    if pointer in {f for _, f in chain.values()}:
+        return [f"deploy/aws/pilot-release names {pointer}, the from of an input older than {path.name}; that rollout has run, but the pointer still names the release before it, so it is stale"]
+    if record is None:
+        return [f"deploy/aws/pilot-release names {pointer}, neither the newest input {path.name}'s from {frm} nor a value this checkout records moving the file to"]
+    commit, recorded, before = record
+    if pointer != recorded:
+        return [f"deploy/aws/pilot-release names {pointer}, but the newest recorded move of the file set it to {recorded} in {commit}; the pointer is not the target that move recorded"]
+    if before != frm:
+        return [f"the newest recorded move of deploy/aws/pilot-release went from {before}, not the newest input {path.name}'s from {frm}; the pointer does not record that input's target"]
+    held = holds(pointer, path)
+    if held == 2:
+        return [f"deploy/aws/pilot-release names {pointer}, which is not a commit this checkout holds; the newest input {path.name} starts from {frm}"]
+    if held == 1:
+        return [f"deploy/aws/pilot-release names {pointer}, which does not hold the newest input {path.name} it records as its target"]
+    return []
+
+
+def pilot_release_pointer(rig):
+    problems = []
+    chain = input_chain()
+    if not chain:
+        problems.append("deploy/aws/rollout/inputs holds no pN-*.json input")
+        check("L.16", LIVE_NAME, problems)
+        return
+    raw = (AWS / "pilot-release").read_text().strip()
+    problems += pointer_problems(raw, chain, pointer_record(), commit_holds)
+    newest = max(chain)
+    path, frm = chain[newest]
+    older = sorted(n for n in chain if n < newest)
+    fake_holds = lambda pointer, name: 0
+    if pointer_problems(frm, chain, None, fake_holds):
+        problems.append(f"a pointer still naming the newest input's from {frm} should pass before that rollout runs")
+    if not pointer_problems(frm, chain, None, lambda pointer, name: 2):
+        problems.append(f"a pointer naming the newest input's from {frm} was taken as a commit although this checkout does not hold it")
+    if older and not pointer_problems(chain[older[-1]][1], chain, None, fake_holds):
+        problems.append("a pointer naming an earlier input's from should be called stale")
+    target = "6" * 40
+    move = ("c" * 40, target, frm)
+    if pointer_problems(target, chain, move, fake_holds):
+        problems.append(f"a recorded move from {frm} to a commit that holds {path.name} should pass as the newest rollout's target")
+    if not pointer_problems(target, chain, ("c" * 40, "8" * 40, frm), fake_holds):
+        problems.append("a pointer that is not the value the newest recorded move set was taken as that move's target")
+    if not pointer_problems(target, chain, ("c" * 40, target, "9" * 40), fake_holds):
+        problems.append("a recorded move that did not start from the newest input's from was taken as that input's target")
+    if not pointer_problems(target, chain, move, lambda pointer, name: 1):
+        problems.append(f"a target that does not hold the newest input {path.name} was taken as that input's target")
+    if not pointer_problems(target, chain, move, lambda pointer, name: 2):
+        problems.append("a target this checkout does not hold was taken as the newest input's target")
+    if not pointer_problems(target, chain, None, fake_holds):
+        problems.append("a pointer that is no input's from and has no recorded move was taken on trust")
+    for bad in ("6" * 39, "6" * 41, "main", "", "6" * 40 + "\n"):
+        if not pointer_problems(bad, chain, move, fake_holds):
+            problems.append(f"a pointer holding {bad!r} was taken as one full 40-character commit")
+    after_next = {**chain, newest + 1: (path.with_name(f"p{newest + 1}-20991231.json"), target)}
+    if pointer_problems(target, after_next, None, lambda pointer, name: 1):
+        problems.append(f"after an input starts from {target}, a pointer still at that from should pass before its rollout runs")
+    next_target = "7" * 40
+    if pointer_problems(next_target, after_next, ("d" * 40, next_target, target), fake_holds):
+        problems.append("after that rollout a recorded move from the newer input's from should pass as its target while no newer input exists")
+    if commit_holds(P13_FROM, Path(__file__).resolve()) != 1:
+        problems.append("a commit that holds an older version of a file was taken as holding the reviewed version")
+    check("L.16", LIVE_NAME, problems)
+
+
+def deploy_records_checkout_has_history(rig):
+    problems = []
+    import yaml
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    job = (workflow.get("jobs") or {}).get("deploy-records") or {}
+    checkout = next((step for step in job.get("steps") or []
+                     if str(step.get("uses", "")).partition("@")[0] == "actions/checkout"), None)
+    if checkout is None:
+        problems.append("the deploy-records job has no actions/checkout step")
+    else:
+        depth = (checkout.get("with") or {}).get("fetch-depth")
+        if depth != 0:
+            problems.append(f"the deploy-records checkout has fetch-depth {depth!r}, not 0: this selftest diffs the tree against earlier releases and reads the commit that moved deploy/aws/pilot-release, so it needs the full history")
+    check("L.17", "the_deploy_records_checkout_fetches_the_history_this_selftest_compares_against", problems)
 
 
 def roll_u7_checks_the_backup_runs_where_the_play_places_it(rig):
@@ -4472,6 +4598,7 @@ def main():
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input,
+                pilot_release_pointer, deploy_records_checkout_has_history,
                 roll_u7_checks_the_backup_runs_where_the_play_places_it,
                 roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
                 host_facts_reports_the_postgres_image_whatever_its_registry,

@@ -186,6 +186,7 @@ fn operator() -> Routes {
         .post("/operator/v1/pilot/rail_resumed", rail_resumed)
         .post("/operator/v1/pilot/rail_closing", rail_closing)
         .post("/operator/v1/pilot/attempt_resolved", attempt_resolved)
+        .get("/internal/v1/limits_usage", limits_usage)
 }
 
 fn verifier() -> Routes {
@@ -1075,6 +1076,29 @@ async fn attempt_resolved(
     request: Result<axum::Json<serde_json::Value>, JsonRejection>,
 ) -> Reply {
     pilot_record(&service, "attempt_resolved", request).await
+}
+
+async fn limits_usage(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<crate::internal_protocol::LimitsUsageQuery>, QueryRejection>,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    let account = fbx_core::AccountId::new(query.account.0);
+    match service.limits_usage(query.asset.0, account).await {
+        Ok((position, day, usage)) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::limits_usage_answer(
+                &usage,
+                position,
+                query.asset.0,
+                account,
+                day,
+            )),
+        ),
+        Err(error) => failed(&error),
+    }
 }
 
 async fn limits_change(

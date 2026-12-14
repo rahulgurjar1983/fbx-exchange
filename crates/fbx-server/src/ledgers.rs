@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use fbx_core::engine::{Engine, EngineConfig};
 use fbx_core::{AccountId, Lots, Price};
 use fbx_journal::{
-    AdjustReason, Asset, AttemptKind, Block, BroadcastResult, Credit, Custody, CustodyEvent, Feed,
-    FinalOut, Generation, Identity, Ledger, Limits, MAX_JSON_INT, MarketLimits, Opening, PerAsset,
-    Position, ProofAttempt, QuarantineReason, Rail, RailHeight, RecordHash, SuspenseReason,
-    UtcMicros, ledger_id, ledger_of,
+    AdjustReason, Asset, AssetLimits, AttemptKind, Block, BroadcastResult, Credit, Custody,
+    CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger, Limits, MAX_JSON_INT, MarketLimits,
+    Opening, PerAsset, Position, ProofAttempt, QuarantineReason, Rail, RailHeight, RecordHash,
+    SuspenseReason, UtcMicros, ledger_id, ledger_of,
 };
 
 use crate::error::{Reason, WriterError};
@@ -452,6 +452,22 @@ pub struct RailState {
     pub house: Option<(String, Position)>,
     /// The rail's owner inventory by address, each with its state's name.
     pub wallets: Vec<(String, &'static str)>,
+}
+
+/// The writer's cap usage for one account and asset on a UTC day (plan 1zb section 16.2, gap 4):
+/// the sums the admission calculation already holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitsUsage {
+    /// The asset's net deposits N, what `over_net` holds.
+    pub net: i128,
+    /// The account's withdrawals of the day, what `request_check` holds.
+    pub daily: u128,
+    /// Every account's withdrawals of the day, what `request_check` holds.
+    pub exchange_daily: u128,
+    /// The asset's house balance.
+    pub house: i128,
+    /// The asset's limits in force.
+    pub limits: AssetLimits,
 }
 
 /// What the custody service watches on a rail (record format 2, section 5, `watch`).
@@ -2994,6 +3010,19 @@ impl Ledgers {
             limits.day.unwrap_or(0).saturating_sub(mine),
             limits.exchange_day.map(|cap| cap.saturating_sub(all)),
         )
+    }
+
+    /// The writer's cap usage for `account` and `asset` on UTC `day` (plan 1zb section 16.2, gap
+    /// 4): the sums [`Self::request_check`] and [`Self::over_net`] hold, the house balance and the
+    /// limits in force. Changes nothing.
+    pub(crate) fn limits_usage(&self, account: AccountId, asset: Asset, day: u64) -> LimitsUsage {
+        LimitsUsage {
+            net: self.net(asset),
+            daily: same_day(self.daily.get(&(account, asset)).copied(), day),
+            exchange_daily: same_day(self.exchange_daily.get(&asset).copied(), day),
+            house: self.house(asset),
+            limits: self.limits.get(asset),
+        }
     }
 
     pub(crate) fn request_check(

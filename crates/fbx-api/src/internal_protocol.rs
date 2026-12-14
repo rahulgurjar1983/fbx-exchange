@@ -883,6 +883,16 @@ pub struct AssetQuery {
     pub asset: AssetName,
 }
 
+/// A read of the writer's cap usage for one account and asset (plan 1zb section 16.2, gap 4).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsUsageQuery {
+    /// The requested asset.
+    pub asset: AssetName,
+    /// The requested account.
+    pub account: Holder,
+}
+
 /// A verifier's segment-definition page request (spec 1n section 3).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1783,6 +1793,45 @@ pub fn rail_state_answer(state: &fbx_server::RailState) -> Value {
             serde_json::json!({"address": address, "state": wallet})
         }).collect::<Vec<Value>>(),
     })
+}
+
+/// A limits-usage read's answer (plan 1zb section 16.2, gap 4): the sums the admission
+/// calculation holds, the caps in force and the position they were read at.
+#[must_use]
+pub fn limits_usage_answer(
+    usage: &fbx_server::LimitsUsage,
+    position: Position,
+    asset: Asset,
+    account: fbx_core::AccountId,
+    day: u64,
+) -> Value {
+    serde_json::json!({
+        "position": position_json(position),
+        "asset": asset_name(asset),
+        "account": format!("{:032x}", account.get()),
+        "day": day,
+        "limits": {
+            "ceiling": usage.limits.ceiling.to_string(),
+            "day": usage.limits.day.map(|d| d.to_string()),
+            "exchange_day": usage.limits.exchange_day.map(|d| d.to_string()),
+            "net": usage.limits.net.map(|d| d.to_string()),
+        },
+        "net": usage.net.to_string(),
+        "withdrawals": {
+            "account": usage.daily.to_string(),
+            "exchange": usage.exchange_daily.to_string(),
+        },
+        "house": usage.house.to_string(),
+    })
+}
+
+const fn asset_name(asset: Asset) -> &'static str {
+    match asset {
+        Asset::Btc => "BTC",
+        Asset::Eth => "ETH",
+        Asset::Trx => "TRX",
+        Asset::Usdt => "USDT",
+    }
 }
 
 /// A cursors read's answer: the newest journaled block of each feed on the rail (spec 1c section
