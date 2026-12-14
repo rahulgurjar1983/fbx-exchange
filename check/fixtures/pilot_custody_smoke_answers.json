@@ -52,7 +52,11 @@
    }
   ],
   "next": null,
-  "pending": []
+  "pending": [],
+  "watermark": {
+   "gen": "00000000000000000000000000000001",
+   "seq": 121
+  }
  },
  "describe_security_groups": {
   "SecurityGroups": [
@@ -173,6 +177,23 @@
   ]
  },
  "destination": "bcrt1qxd2q52u7q8w4dxpzcvywzggpdslz5yl2pq5t0z",
+ "funder_transactions": [
+  {
+   "address": "bcrt1qvqn8ug34qzxgfl8dj5e0rd4n7cy4hlar74ntnt",
+   "amount": "0.00020000",
+   "category": "send",
+   "confirmations": 6,
+   "txid": "1dd7eea05a6f42892d5b699d2fcc4536cdf6a7922c157b756def9c940a6ff234",
+   "vout": 1
+  },
+  {
+   "address": "bcrt1qvqn8ug34qzxgfl8dj5e0rd4n7cy4hlar74ntnt",
+   "amount": "0.00020000",
+   "category": "receive",
+   "confirmations": 6,
+   "txid": "abababababababababababababababababababababababababababababababab"
+  }
+ ],
  "getaddressesbylabel_house": {
   "bcrt1qjnqjwy9grg4yv8t3nr4qhpuwyw9d5ezjvxmz0z": {
    "purpose": "receive"
@@ -258,7 +279,7 @@
   "wtxid": "f48f61a5441317c61865a302a32ce1508b2467c6676b680396d909365853a688"
  },
  "gettransaction_withdrawal": {
-  "amount": -0.00012,
+  "amount": -0.0002,
   "bip125-replaceable": "no",
   "blockhash": "7b7b55994653078ccd9427f6acfd0a6fb8b2b49866638d88e051c204edc2879d",
   "blockheight": 108,
@@ -307,7 +328,7 @@
       "hex": "001433540a2b9e01dd569822c308e121016c3e2a13ea",
       "type": "witness_v0_keyhash"
      },
-     "value": 0.00012
+     "value": 0.0002
     }
    ],
    "vsize": 141,
@@ -317,7 +338,7 @@
    {
     "abandoned": false,
     "address": "bcrt1qxd2q52u7q8w4dxpzcvywzggpdslz5yl2pq5t0z",
-    "amount": -0.00012,
+    "amount": -0.0002,
     "category": "send",
     "fee": -1.41e-05,
     "vout": 1
@@ -340,6 +361,27 @@
  "ismine": {
   "bcrt1qxd2q52u7q8w4dxpzcvywzggpdslz5yl2pq5t0z": false,
   "bcrt1qyfkgfrffzfnalyy7yv790l2nzcxmrgpwxn345c": true
+ },
+ "limits_usage": {
+  "account": "00000000000000000000000000000002",
+  "asset": "BTC",
+  "day": 20744,
+  "house": "80000",
+  "limits": {
+   "ceiling": "2100000000000000",
+   "day": "50000",
+   "exchange_day": "50000",
+   "net": "50000"
+  },
+  "net": "0",
+  "position": {
+   "generation": "00000000000000000000000000000001",
+   "seq": 122
+  },
+  "withdrawals": {
+   "account": "0",
+   "exchange": "0"
+  }
  },
  "page_alarm": {
   "AlarmName": "fbx-pilot-cert-page",
