@@ -646,6 +646,10 @@ def a_switch_load_leaves_no_earlier_journal_in_the_database_or_the_bucket():
     need(re.search(r"TRUNCATE[^;]*\bjournal\b[^;]*\bsegment\b|TRUNCATE[^;]*\bsegment\b[^;]*\bjournal\b", sql) is not None,
          f"a switch load empties the journal and its segment definitions together: {sql}")
     need("archive_walk" in sql, f"a switch load resets the archive walk, which names the earlier journal's position: {sql}")
+    need("DELETE FROM archive_walk" not in sql and re.search(
+        r"UPDATE archive_walk SET through = 0, through_generation = NULL, through_hash = NULL, breach_first = NULL, "
+        r"breach_generation = NULL, breach = NULL WHERE id = 1", sql) is not None,
+         f"a switch load keeps the archive walk's one row (V19 inserts it; the walk reads it with query_one) and sets it to the launch: {sql}")
     need(len(cleared) == 1, f"a switch load hides every earlier object in the bucket, so the fixture's journal has archived nothing beside another: {events}")
     order = [e[0] + (":append" if e[0] == "psql" and "fbx_append" in e[1] else "") for e in events]
     need("psql:append" in order and cleared and events.index(cleared[0]) < order.index("psql:append"),
