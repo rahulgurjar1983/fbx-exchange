@@ -1941,6 +1941,14 @@ impl Book {
         Ok(position)
     }
 
+    /// Drops the account's accepted places before `low` from the index; they are outside every
+    /// order window the exchange allows, so no count reads them again (plan 1zz R).
+    fn prune_accepted(&mut self, account: AccountId, low: u64) {
+        while let Some(&key) = self.accepted.range((account, 0)..(account, low)).next() {
+            self.accepted.remove(&key);
+        }
+    }
+
     /// Refuses a new order the live writer does not take, writing nothing (spec 1zu sections 4
     /// and 10; plan 1zz R).
     ///
@@ -1951,14 +1959,20 @@ impl Book {
     /// the book holds `book_open_max`, and [`Reason::TooManyOrders`] when the account already has
     /// `account_order_max` accepted places among the last `order_window` records. Finally the
     /// reason the engine would answer the order itself with (funds and the rest), changed to none
-    /// of `placed`, `answers` or the journal. `at` is the record the place would write.
+    /// of `placed`, `answers` or the journal. `at` is the record the place would write. The
+    /// account's accepted places older than the longest order window are dropped from the index
+    /// first, so it never holds more than a window's worth for an account that places.
     pub(crate) fn admit(
-        &self,
+        &mut self,
         place: &Place,
         limits: Admission,
         reference: Option<Price>,
         at: Seq,
     ) -> Result<Option<Reject>, WriterError> {
+        self.prune_accepted(
+            place.account,
+            at.get().saturating_sub(fbx_budget::ORDER_WINDOW),
+        );
         if self
             .engine
             .remembered(place.account, place.client_id)
@@ -2266,7 +2280,12 @@ impl Book {
             self.placed
                 .insert((place.account, place.client_id), position);
             if accepted {
-                self.accepted.insert((place.account, position.seq()));
+                let seq = position.seq();
+                self.accepted.insert((place.account, seq));
+                self.prune_accepted(
+                    place.account,
+                    seq.saturating_sub(fbx_budget::ORDER_WINDOW),
+                );
             }
         }
         self.balances(&before, tx, true)?;

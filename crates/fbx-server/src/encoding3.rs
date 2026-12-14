@@ -689,6 +689,7 @@ pub(crate) fn book_from_bytes(bytes: &[u8], config: EngineConfig) -> Result<Book
 impl BookWire {
     fn into_book(self, config: EngineConfig) -> Result<Book, String> {
         let state = self.engine.into_state()?;
+        let latest = self.placed.iter().map(|(_, _, p)| p.position().seq()).max();
         let accepted = self
             .placed
             .iter()
@@ -700,6 +701,9 @@ impl BookWire {
                     .is_some_and(|answer| matches!(answer.reply, Reply::Accepted { .. }))
             })
             .map(|(a, _, p)| (account_id(*a), p.position().seq()))
+            .filter(|(_, seq)| {
+                latest.is_none_or(|l| *seq > l.saturating_sub(fbx_budget::ORDER_WINDOW))
+            })
             .collect();
         Ok(Book {
             engine: Engine::from_state(config, state),
