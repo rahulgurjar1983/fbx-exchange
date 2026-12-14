@@ -60,6 +60,8 @@ SWITCH_NAMES = {
 SWITCH_CHECK_IDS = list(SWITCH_NAMES)
 SWITCH_FIXTURE = HERE / "switch_fixture.json"
 SWITCH_GENERATION = "51" * 16
+OLD_REFUSAL = re.compile(r"fbx-exchange: .*\ba snapshot encoding that never was: 5")
+REFUSAL_WAIT_S = 300
 STAGES = ("s1a", "s1b", "s1b_again", "rollback")
 BUCKET_SNAPSHOTS = "/data/fbx-journal/snapshots"
 SNAPSHOT_LEAD_S = 360
@@ -282,8 +284,13 @@ def judge_switch(f):
         out["U23"].append(f"served {switch['served_s']:.1f} s after its process started, bound {bound:g} s")
     if not switch["serving"]:
         out["U23"].append("it never served /v1/status")
-    if not f["stages"]["old"]["refused"]:
-        out["U24"].append("the older release took a journal holding the switch")
+    old = f["stages"]["old"]
+    if not any(OLD_REFUSAL.fullmatch(line) for line in old["log"].splitlines()):
+        out["U24"].append(f"the older release's log has no line {OLD_REFUSAL.pattern!r}: {old['log'][-300:]!r}")
+    if old["served"]:
+        out["U24"].append("the older release answered /v1/status 200 on a journal holding the switch")
+    if old["exit_code"] == 0 and old["restarts"] == 0:
+        out["U24"].append(f"the older release never exited within {REFUSAL_WAIT_S} s")
     missing = f["stages"]["missing"]
     expected = f"start: from the launch, 1 passed over: {at} (the object is missing); compressed snapshots off"
     if missing["line"] != expected:
@@ -912,22 +919,28 @@ class Rehearsal:
             self.tag(name, ref)
         self.env.pop("FBX_COMPRESSED_SNAPSHOTS", None)
         self.stack.env = self.env
-        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", timeout=900)
+        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", "front", timeout=900)
         if r.returncode != 0:
             die(f"{label}: recreating the exchange exited {r.returncode}: {r.stderr[-500:]}")
-        deadline = time.monotonic() + 300
-        log = ""
-        while time.monotonic() < deadline:
-            log = docker("logs", self.exchange).stdout + docker("logs", self.exchange).stderr
-            if "snapshot" in log and ("encoding" in log or "format 5" in log or "no encoder" in log):
-                say(f"{label}: the older release refused the switch")
-                return {"refused": True, "log": log[-1500:]}
-            if self.serving() == 200:
-                say(f"{label}: the older release served the switch")
-                return {"refused": False, "log": log[-1500:]}
-            time.sleep(1)
-        say(f"{label}: the older release neither served nor named the switch within 300 s")
-        return {"refused": False, "log": log[-1500:]}
+        deadline = self.monotonic() + REFUSAL_WAIT_S
+        stage = {"log": "", "served": False, "exit_code": 0, "restarts": 0}
+        while True:
+            logs = docker("logs", self.exchange)
+            stage["log"] = logs.stdout + logs.stderr
+            state = docker("inspect", "-f", "{{.State.Running}}|{{.State.ExitCode}}|{{.RestartCount}}", self.exchange).stdout.strip().split("|")
+            if len(state) != 3:
+                die(f"{label}: unreadable container state {state!r}")
+            exited = state[0] == "false" and int(state[1]) != 0
+            stage["exit_code"] = int(state[1]) if exited else stage["exit_code"]
+            stage["restarts"] = int(state[2])
+            stage["served"] = stage["served"] or self.serving() == 200
+            refused = any(OLD_REFUSAL.fullmatch(line) for line in stage["log"].splitlines())
+            if (refused and (stage["exit_code"] or stage["restarts"])) or self.monotonic() >= deadline:
+                break
+            self.sleep(1)
+        self.compose("stop", "exchange", "front", timeout=900)
+        say(f"{label}: refusal line {'seen' if refused else 'not seen'}, served {stage['served']}, exit {stage['exit_code']}, restarts {stage['restarts']}")
+        return stage
 
     def switch_stages(self, from_images, to_images, bound):
         records, obj, at, generation, seq = switch_fixture()
