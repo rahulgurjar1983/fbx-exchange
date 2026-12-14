@@ -312,15 +312,24 @@ pub const PUBLISHED_PAGE: i64 = 100;
 pub const PILOT_LAUNCH_LATER: &str =
     "a pilot-rules journal cannot launch until plan 1zr's slice S6";
 
+/// Why the writer launches no pilot-rules journal until its snapshot carries each
+/// authorization's `time` and `time_high`: until then a snapshot holding an authorization whose
+/// age can still decide is refused (plan 1zs section 2.4, slice 15).
+pub const AUTHORIZATION_TIMES_LATER: &str =
+    "until plan 1zs's slice 15 snapshots each authorization's time and time_high";
+
 /// Refuses terms that would launch a journal under pilot rules. A replay of a journal that
 /// already holds its launch does not come here.
 ///
 /// # Errors
 ///
-/// Refused with [`PILOT_LAUNCH_LATER`] when `terms` run under pilot rules.
+/// Refused with [`PILOT_LAUNCH_LATER`] and [`AUTHORIZATION_TIMES_LATER`] when `terms` run
+/// under pilot rules.
 pub fn pilot_launch_refusal(terms: &Custody) -> Result<(), WriterError> {
     if terms.is_pilot_rules() {
-        return Err(WriterError::refused(PILOT_LAUNCH_LATER));
+        return Err(WriterError::refused(format!(
+            "{PILOT_LAUNCH_LATER}, and {AUTHORIZATION_TIMES_LATER}"
+        )));
     }
     Ok(())
 }

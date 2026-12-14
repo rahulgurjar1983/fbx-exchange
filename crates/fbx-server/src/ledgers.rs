@@ -261,6 +261,17 @@ impl Withdrawal {
         )
     }
 
+    /// Whether a `withdrawal_reopened` could open it again ([`Ledgers::reopen_check`]): a
+    /// completed withdrawal's live completion, or a not-paid resolution not yet reopened whose
+    /// failure was not ambiguous.
+    fn may_reopen(&self) -> bool {
+        (self.state == State::Completed && self.completions.iter().any(|o| o.ended.is_none()))
+            || self
+                .resolutions
+                .iter()
+                .any(|r| !r.paid && r.ended.is_none() && r.before != State::Ambiguous)
+    }
+
     /// What a house operation still holds against its source's sweepable amount and its sweep's
     /// cap: its amount once while it is open and once per live completion (plan 1zr section 4,
     /// checks 1 and 2).
@@ -1914,11 +1925,13 @@ impl Ledgers {
     }
 
     /// Whether an authorization's high-water time can still decide (plan 1zs section 2.4): a
-    /// withdrawal holds an unprepared send or bump, or a recovery preparation. Encoding 4 cannot
-    /// write `time_high` until slice 15, and a restore rebuilds it only from custody records.
+    /// withdrawal that is open or may reopen holds an unprepared send or bump, or a recovery
+    /// preparation. Encoding 4 cannot write `time_high` until slice 15, and a restore rebuilds
+    /// it only from custody records.
     pub(crate) fn holds_expiry_clock(&self) -> bool {
         self.withdrawals.iter().any(|(id, w)| {
             !w.is_house_operation()
+                && (w.is_open() || w.may_reopen())
                 && w.authorized.iter().any(|(n, a)| {
                     (a.kind == "send" || a.kind == "bump")
                         && (!w.attempts.contains_key(n) || self.attempt_is_recovery(*id, w, *n))
