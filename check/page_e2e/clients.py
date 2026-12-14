@@ -45,3 +45,21 @@ def old_session_order_problems(posts, cleared):
         if p["outcome"] not in (401, "failed", None):
             problems.append(f"an order post of the old session sent {p['sent'] - cleared:.3f} s after the change was answered {p['outcome']}, not 401 or never completed")
     return problems
+
+
+def other_session_reads_problem(reads, submitted, accepted):
+    after = sorted((at, status) for at, status in reads if at >= submitted)
+    statuses = [status for _, status in after]
+    if 401 not in statuses:
+        return f"the other signed-in page's reads after the password change was sent answered {statuses}, never 401"
+    first = statuses.index(401)
+    for status in statuses[:first]:
+        if status != 200:
+            return f"the other signed-in page answered {status} before its first 401 after the password change was sent: {statuses}"
+    for status in statuses[first:]:
+        if status != 401:
+            return f"the other signed-in page answered {status} after its first 401: {statuses}"
+    for at, status in after:
+        if at >= accepted and status != 401:
+            return f"the other signed-in page's read that began after Kratos answered the change answered {status}, not 401: {statuses}"
+    return None
