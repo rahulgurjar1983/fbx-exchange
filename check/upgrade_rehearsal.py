@@ -938,6 +938,17 @@ class Rehearsal:
         r = self.mc("rm", "--recursive", "--force", "local/fbx-journal")
         if r.returncode != 0:
             die(f"the bucket's earlier objects were not hidden: {r.stderr[-300:]}")
+        listed = self.mc("ls", "local/fbx-journal/")
+        if listed.returncode != 0:
+            die(f"the bucket could not be listed: {listed.stderr[-300:]}")
+        beside = set(re.findall(r"\s([0-9a-f]{32})/$", listed.stdout, re.M))
+        own = json.loads(records[0]["line"]).get("gen")
+        beside |= {own} if own else set()
+        self.env["FBX_LAUNCH_BESIDE"] = ",".join(sorted(beside))
+        self.stack.env = self.env
+        extra = str(HERE / "upgrade_rehearsal.switch.compose.yaml")
+        if extra not in self.pil.FILES:
+            self.pil.FILES += ["-f", extra]
         deadline = time.monotonic() + 90
         epoch = None
         while time.monotonic() < deadline:
