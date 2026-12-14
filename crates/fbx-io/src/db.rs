@@ -714,6 +714,8 @@ impl JournalDb {
     /// the lease is lost, with [`IoError::is_chain_break`] unless the segment starts right after
     /// the last defined one (or at the journal's first record) and holds every record in it in
     /// one generation, and on a database error, including when the segment is already defined.
+    /// A call whose client-side bound runs out may still have committed, so the archiver reads
+    /// [`JournalDb::segment`] before defining the range again (plan 1j section 4.2).
     pub async fn define_segment(&mut self, first: u64, last: u64) -> Result<Segment, IoError> {
         self.statement();
         #[cfg(feature = "test-util")]

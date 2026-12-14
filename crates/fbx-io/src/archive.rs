@@ -200,12 +200,12 @@ impl Archiver {
             unit(db).await?;
             let last = db.generation_end(first).await?;
             unit(db).await?;
-            let segment = db.define_segment(first, last).await?;
+            let segment = define(db, first, last).await?;
             unit(db).await?;
             store.put(&segment).await?;
             self.acknowledged = Some(end(&segment));
             acked(segment.last());
-            last_defined = last;
+            last_defined = segment.last();
             if stops(&segment) {
                 return Ok(Some(stopped(&segment)));
             }
@@ -352,6 +352,60 @@ impl Archiver {
         page.done = !full;
         Ok(page)
     }
+}
+
+/// Defines the segment of records `first` to `last`, or reuses the definition a lost reply
+/// committed.
+///
+/// A definition's client-side bound covers rebuilding the segment's bytes as well as its one
+/// statement (plan 1j section 4.2), so a call that fails as unanswered, at the transaction
+/// timeout or on a lost connection may still have committed. It reads the durable definition
+/// first: present, that is the segment to put, so a range that committed is never replaced by a
+/// smaller one. Absent, it retries the same range once and then halves it, so a range whose
+/// rebuild outlasts the bound still makes bounded progress. Every range is contiguous in one
+/// generation and cut from the journal's rows. Nothing is acknowledged here; the caller puts
+/// the segment first.
+///
+/// # Errors
+///
+/// Fails as [`JournalDb::define_segment`] when the failure is not uncertain, and with the last
+/// uncertain failure once a one-record range still does not commit.
+async fn define(db: &mut JournalDb, first: u64, last: u64) -> Result<Segment, IoError> {
+    let mut last = last;
+    let mut same = true;
+    let mut uncertain_before = false;
+    loop {
+        match db.define_segment(first, last).await {
+            Ok(segment) => return Ok(segment),
+            Err(e) if uncertain(&e) => {
+                uncertain_before = true;
+                if let Some(segment) = db.segment(first).await? {
+                    return Ok(segment);
+                }
+                if same {
+                    same = false;
+                    continue;
+                }
+                if last == first {
+                    return Err(e);
+                }
+                last = first.saturating_add(last.saturating_sub(first).checked_div(2).unwrap_or(0));
+            }
+            Err(e) if uncertain_before && e.is_chain_break() => {
+                if let Some(segment) = db.segment(first).await? {
+                    return Ok(segment);
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether a failed definition may have committed anyway: the answer was lost, the session
+/// outlasted its bound, or the connection went away after the statement was sent.
+fn uncertain(e: &IoError) -> bool {
+    e.is_storage() || e.is_transaction_timeout() || e.is_connection()
 }
 
 fn stopped(segment: &Segment) -> Stopped {
