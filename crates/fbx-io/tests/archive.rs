@@ -930,29 +930,21 @@ async fn definition_timeout_with_new_appends_makes_bounded_progress() {
     let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
         .await
         .expect("reconcile");
-    db.fail_next_definition_for_test(DefinitionFault::BeforeCommit);
-    db.append(&first[10..])
-        .await
-        .expect("later records arrive while the definition times out");
+    db.fail_next_definition_for_test(DefinitionFault::BeforeCommitAfterAppending(
+        first[10..].to_vec(),
+    ));
     assert_eq!(
         archiver
             .step(&mut db, &store)
             .await
             .expect("bounded progress"),
-        Some(head(&first)),
-        "the retry defines the range chosen before the timeout"
+        Some(head(&first[..10])),
+        "the retry defines the range chosen before the appends arrived"
     );
     assert_eq!(
         db.last_defined().await.expect("last defined"),
-        20,
+        10,
         "the retry selects no new end from the advancing head"
-    );
-    let later = records(25);
-    db.append(&later[20..]).await.expect("new appends");
-    assert_eq!(
-        archiver.step(&mut db, &store).await.expect("step"),
-        Some(head(&later)),
-        "the next step acknowledges the later appends"
     );
     assert_eq!(
         walk(
@@ -961,7 +953,98 @@ async fn definition_timeout_with_new_appends_makes_bounded_progress() {
             None
         )
         .records,
-        later
+        first[..10].to_vec()
+    );
+    assert_eq!(
+        archiver.step(&mut db, &store).await.expect("step"),
+        Some(head(&first)),
+        "the next step acknowledges the records appended during the timeout"
+    );
+    assert_eq!(
+        walk(
+            &store.list().await.expect("list"),
+            Checkpoint::before_launch(G1),
+            None
+        )
+        .records,
+        first
+    );
+}
+
+#[tokio::test]
+async fn repeated_definition_timeouts_halve_the_range_and_make_bounded_progress() {
+    let w = world().await;
+    let store = w.store();
+    let r = records(20);
+    let mut db = w.writer("a", Duration::from_secs(30)).await;
+    db.append(&r).await.expect("append");
+    let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect("reconcile");
+    db.fail_next_definition_for_test(DefinitionFault::BeforeCommitFor(2));
+    let mut stops = |_: &Segment| true;
+    let mut acked = |_: u64| {};
+    let stopped = archiver
+        .step_until(&mut db, &store, &mut stops, &mut acked)
+        .await
+        .expect("bounded progress")
+        .expect("a segment");
+    assert_eq!(
+        stopped.last.seq(),
+        10,
+        "the range is retried once, then halved, before it commits"
+    );
+    assert_eq!(db.last_defined().await.expect("last defined"), 10);
+    assert_eq!(
+        archiver.step(&mut db, &store).await.expect("step"),
+        Some(head(&r)),
+        "the next step acknowledges the rest"
+    );
+    assert_eq!(
+        walk(
+            &store.list().await.expect("list"),
+            Checkpoint::before_launch(G1),
+            None
+        )
+        .records,
+        r
+    );
+}
+
+#[tokio::test]
+async fn an_unseen_committed_definition_is_reused_after_the_retry_breaks_the_chain() {
+    let w = world().await;
+    let store = w.store();
+    let r = records(20);
+    let mut db = w.writer("a", Duration::from_secs(30)).await;
+    db.append(&r).await.expect("append");
+    let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect("reconcile");
+    db.fail_next_definition_for_test(DefinitionFault::AfterCommitUnseen);
+    assert_eq!(
+        archiver
+            .step(&mut db, &store)
+            .await
+            .expect("the committed definition is reused"),
+        Some(head(&r)),
+        "the retry's chain break is answered from the committed row"
+    );
+    let defined = db.segment(1).await.expect("durable").expect("defined");
+    assert_eq!(defined.last(), 20);
+    assert_eq!(
+        db.segments().await.expect("segments"),
+        vec![SegmentKey::new(G1, 1)],
+        "the committed range is not defined again"
+    );
+    assert_eq!(
+        store
+            .get(defined.key())
+            .await
+            .expect("get")
+            .as_deref(),
+        Some(defined.bytes()),
+        "the committed bytes are the ones put"
     );
 }
 

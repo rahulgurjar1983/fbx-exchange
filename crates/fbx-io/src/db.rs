@@ -167,12 +167,20 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<S
 
 /// How [`JournalDb::define_segment`] fails for a test, so an uncertain reply can be injected.
 #[cfg(feature = "test-util")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefinitionFault {
-    /// Fail before the definition is sent: no row is written.
+    /// Rebuild the segment, then fail before the definition is sent: no row is written.
     BeforeCommit,
+    /// Append these records, rebuild the segment, then fail before the definition is sent: the
+    /// head moves while the definition is timed out, and no row is written.
+    BeforeCommitAfterAppending(Vec<Record>),
+    /// Fail the next this many definitions this way, so a range is retried before it is halved.
+    BeforeCommitFor(u32),
     /// Define the segment, then fail as a reply lost after the commit: the row is written.
     AfterCommit,
+    /// Define the segment, then fail as a reply lost after the commit and hide the row from the
+    /// next read: the retry learns it committed only from the chain break.
+    AfterCommitUnseen,
 }
 
 /// A writer's transaction left open by [`JournalDb::renewal_held_for_test`].
@@ -218,6 +226,8 @@ pub struct JournalDb {
     bounds: JournalBounds,
     #[cfg(feature = "test-util")]
     definition_fault: Option<DefinitionFault>,
+    #[cfg(feature = "test-util")]
+    hide_segment_read: std::sync::atomic::AtomicBool,
 }
 
 impl JournalDb {
@@ -355,6 +365,8 @@ impl JournalDb {
             bounds,
             #[cfg(feature = "test-util")]
             definition_fault: None,
+            #[cfg(feature = "test-util")]
+            hide_segment_read: std::sync::atomic::AtomicBool::new(false),
         };
         Ok((db, asked))
     }
@@ -391,7 +403,7 @@ impl JournalDb {
 
     /// Fails the next [`JournalDb::define_segment`] as the given uncertain reply would.
     #[cfg(feature = "test-util")]
-    pub const fn fail_next_definition_for_test(&mut self, fault: DefinitionFault) {
+    pub fn fail_next_definition_for_test(&mut self, fault: DefinitionFault) {
         self.definition_fault = Some(fault);
     }
 
@@ -721,8 +733,25 @@ impl JournalDb {
         #[cfg(feature = "test-util")]
         let fault = self.definition_fault.take();
         #[cfg(feature = "test-util")]
-        if matches!(fault, Some(DefinitionFault::BeforeCommit)) {
-            return Err(IoError::unanswered(self.bounds.statement));
+        match fault.as_ref() {
+            Some(DefinitionFault::BeforeCommit) => {
+                build(&self.client, first, last).await?;
+                return Err(IoError::unanswered(self.bounds.statement));
+            }
+            Some(DefinitionFault::BeforeCommitAfterAppending(records)) => {
+                self.append(records).await?;
+                build(&self.client, first, last).await?;
+                return Err(IoError::unanswered(self.bounds.statement));
+            }
+            Some(DefinitionFault::BeforeCommitFor(times)) => {
+                if *times > 1 {
+                    self.definition_fault =
+                        Some(DefinitionFault::BeforeCommitFor(times.saturating_sub(1)));
+                }
+                build(&self.client, first, last).await?;
+                return Err(IoError::unanswered(self.bounds.statement));
+            }
+            Some(DefinitionFault::AfterCommit | DefinitionFault::AfterCommitUnseen) | None => {}
         }
         let defined = bounded(self.bounds.statement, async {
             let segment = build(&self.client, first, last).await?;
@@ -740,8 +769,18 @@ impl JournalDb {
         })
         .await;
         #[cfg(feature = "test-util")]
-        if matches!(fault, Some(DefinitionFault::AfterCommit)) && defined.is_ok() {
-            return Err(IoError::unanswered(self.bounds.statement));
+        if defined.is_ok() {
+            match fault.as_ref() {
+                Some(DefinitionFault::AfterCommit) => {
+                    return Err(IoError::unanswered(self.bounds.statement));
+                }
+                Some(DefinitionFault::AfterCommitUnseen) => {
+                    self.hide_segment_read
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(IoError::unanswered(self.bounds.statement));
+                }
+                _ => {}
+            }
         }
         defined
     }
@@ -753,6 +792,13 @@ impl JournalDb {
     /// Fails on a database error, or if the rows no longer give the defined generation, last
     /// number and end hash.
     pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
+        #[cfg(feature = "test-util")]
+        if self
+            .hide_segment_read
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(None);
+        }
         self.statement();
         bounded(self.bounds.statement, segment_at(&self.client, first)).await
     }
