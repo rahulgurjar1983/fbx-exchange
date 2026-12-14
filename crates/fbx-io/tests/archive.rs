@@ -1224,8 +1224,8 @@ async fn a_definition_timed_out_in_flight_reports_it_and_a_lease_expiry_restart_
     );
     assert_eq!(
         restarted.segments().await.expect("segments"),
-        vec![SegmentKey::new(G1, 1)],
-        "one contiguous segment covers the records the fault left behind"
+        vec![SegmentKey::new(G1, 1), SegmentKey::new(G1, 11)],
+        "the restart tries half of the range the ended session noted, then the rest, contiguous"
     );
     assert_eq!(
         walk(
@@ -1292,6 +1292,84 @@ async fn a_range_that_always_outlasts_the_bound_shrinks_across_steps_until_a_pre
         )
         .records,
         r[..5].to_vec(),
+        "the backup verifier reads the committed prefix"
+    );
+}
+
+#[tokio::test]
+async fn a_range_the_server_always_ends_shrinks_across_restarts_until_a_prefix_commits() {
+    let w = world().await;
+    let store = w.store();
+    let r = records(30);
+    let bounds = JournalBounds {
+        statement: Duration::from_millis(1_200),
+        transaction: Duration::from_millis(800),
+        ..JournalBounds::PRODUCTION
+    };
+    let admin = connect(&w.admin_url).await;
+    let mut appended = 20;
+    let mut acknowledged = None;
+    let mut sessions = 0;
+    while sessions < 6 && acknowledged.is_none() {
+        let mut db = JournalDb::connect_with(&w.writer_url, &format!("w{sessions}"), SHORT, bounds)
+            .await
+            .expect("the dead session's lease has lapsed");
+        if sessions == 0 {
+            db.append(&r[..20]).await.expect("append");
+        } else {
+            db.append(&r[appended..=appended])
+                .await
+                .expect("a seal arrives after the restart");
+            appended += 1;
+        }
+        sessions += 1;
+        let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+            .await
+            .expect("reconcile");
+        db.fail_next_definition_for_test(DefinitionFault::ServerEndsAbove(8));
+        if let Err(e) = archiver.step(&mut db, &store).await {
+            assert!(
+                e.is_transaction_timeout(),
+                "the server ends the session and the writer stops: {e}"
+            );
+        }
+        acknowledged = archiver.acknowledged();
+        if acknowledged.is_none() {
+            let rows: i64 = admin
+                .query_one("SELECT count(*) FROM segment", &[])
+                .await
+                .expect("segment rows")
+                .get(0);
+            assert_eq!(rows, 0, "a session the server ended defined nothing");
+            drop(db);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "lets the dead session's 5 s lease lapse in real time before the restart"
+            )]
+            tokio::time::sleep(PAST_SHORT).await;
+        }
+    }
+    assert!(
+        sessions > 1,
+        "the first session's full range was ended by the server"
+    );
+    let done = acknowledged
+        .expect("a later session commits a prefix that fits")
+        .position
+        .seq();
+    assert!(
+        (1..=8).contains(&done),
+        "each restart tries at most half of the range the session before it tried, so the \
+         prefix that commits fits: {done}"
+    );
+    assert_eq!(
+        walk(
+            &store.list().await.expect("list"),
+            Checkpoint::before_launch(G1),
+            None
+        )
+        .records,
+        r[..usize::try_from(done).expect("index")].to_vec(),
         "the backup verifier reads the committed prefix"
     );
 }

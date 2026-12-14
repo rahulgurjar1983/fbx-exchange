@@ -180,6 +180,10 @@ pub enum DefinitionFault {
     /// statement bound and fails unanswered with no row written, as a rebuild too slow for the
     /// host would; a range this size or smaller is defined as usual. It stays set.
     OutlastsTheBoundAbove(u64),
+    /// Every definition of more than this many records runs a query that outlasts the session's
+    /// `transaction_timeout`, so the server ends the session, as a range-dependent query too slow
+    /// for the host would; a range this size or smaller is defined as usual. It stays set.
+    ServerEndsAbove(u64),
     /// Define the segment, then fail as a reply lost after the commit: the row is written.
     AfterCommit,
     /// Define the segment, then fail as a reply lost after the commit and hide the row from the
@@ -769,6 +773,27 @@ impl JournalDb {
                         reason = "a rebuild too slow for the host takes the whole statement bound"
                     )]
                     tokio::time::sleep(self.bounds.statement).await;
+                    return Err(IoError::unanswered(self.bounds.statement));
+                }
+            }
+            Some(DefinitionFault::ServerEndsAbove(records)) => {
+                self.definition_fault = Some(DefinitionFault::ServerEndsAbove(*records));
+                if last.saturating_sub(first) >= *records {
+                    let slow = format!(
+                        "SELECT pg_sleep_for('{}')",
+                        interval(
+                            self.bounds
+                                .transaction
+                                .saturating_add(self.bounds.transaction)
+                        )
+                    );
+                    bounded(self.bounds.statement, async {
+                        self.client
+                            .batch_execute(&slow)
+                            .await
+                            .map_err(IoError::from_database)
+                    })
+                    .await?;
                     return Err(IoError::unanswered(self.bounds.statement));
                 }
             }
