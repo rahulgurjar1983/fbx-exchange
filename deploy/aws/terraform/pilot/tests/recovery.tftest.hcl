@@ -185,9 +185,10 @@ run "the_disk_exhaustion_alarm_pages_before_the_disk_fills" {
       aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.statistic == "Minimum" &&
       aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.threshold == 12 &&
       aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.comparison_operator == "LessThanThreshold" &&
-      aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.treat_missing_data == "breaching"
+      aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.treat_missing_data == "breaching" &&
+      strcontains(aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion.alarm_description, "recent WAL growth")
     )
-    error_message = "the disk exhaustion alarm must fire below 12 hours at the current WAL growth, on the least headroom, and on silence."
+    error_message = "the disk exhaustion alarm must fire below 12 hours at the recent WAL growth, on the least headroom, and on silence."
   }
   assert {
     condition = (
