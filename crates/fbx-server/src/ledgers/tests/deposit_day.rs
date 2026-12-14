@@ -469,7 +469,7 @@ fn a_five_key_snapshot_waits_for_slice_15() {
 }
 
 #[tokio::test]
-async fn a_restore_from_a_snapshot_and_a_full_replay_agree_after_a_five_key_change() {
+async fn a_four_key_journal_refuses_a_five_key_change() {
     let t = pilot_record_at(15).time;
     let at =
         |seconds: u64| UtcMicros::new(t.get().saturating_add(seconds.saturating_mul(60_000_000)));
@@ -489,10 +489,16 @@ async fn a_restore_from_a_snapshot_and_a_full_replay_agree_after_a_five_key_chan
             (at(600), a001(), balance_at(21, "USDT", "110000000")),
         ],
     );
-    let cut = 18;
-    let (full_chain, full_book) = crate::replay::replay(&records, &mut Free)
+    let refused = crate::replay::replay(&records, &mut Free)
         .await
-        .expect("a four-key credit before a five-key change replays");
+        .expect_err("a four-key journal cannot take a five-key limits_changed until slice 15");
+    assert!(
+        refused.to_string().contains(
+            "a four-key journal refuses a five-key limits_changed until plan 1zs's slice 15"
+        ),
+        "{refused}"
+    );
+    let cut = 18;
     let (cut_chain, cut_book) = crate::replay::replay(&records[..cut], &mut Free)
         .await
         .expect("the four-key cut replays");
@@ -509,7 +515,7 @@ async fn a_restore_from_a_snapshot_and_a_full_replay_agree_after_a_five_key_chan
         .iter()
         .map(|r| r.position.generation())
         .collect();
-    let (chain, book) = crate::replay::replay_after(
+    let refused = crate::replay::replay_after(
         Chain::resume(head, RecordFormat::Two, None),
         book,
         &records[cut..],
@@ -517,11 +523,12 @@ async fn a_restore_from_a_snapshot_and_a_full_replay_agree_after_a_five_key_chan
         used,
     )
     .await
-    .expect("the tail replays from the snapshot");
-    assert_eq!(
-        crate::encoding4::state(chain.head(), &book).expect("the restored state"),
-        crate::encoding4::state(full_chain.head(), &full_book).expect("the replayed state"),
-        "a restore from a snapshot and a full replay give one answer"
+    .expect_err("the restored tail refuses the five-key change too");
+    assert!(
+        refused.to_string().contains(
+            "a four-key journal refuses a five-key limits_changed until plan 1zs's slice 15"
+        ),
+        "{refused}"
     );
 }
 
@@ -636,9 +643,16 @@ async fn a_clock_step_back_over_midnight_adds_to_the_newer_day() {
         ),
     ];
     let records = five_key_journal(16, &change(), &plants);
-    crate::replay::replay(&records, &mut Free)
+    let (_, book) = crate::replay::replay(&records, &mut Free)
         .await
         .expect("an earlier record adds to the newer day, so the 5 USDT is over_limit");
+    let usage = book
+        .ledgers
+        .as_ref()
+        .expect("the journal holds ledgers")
+        .limits_usage(AccountId::new(0xa001), Asset::Usdt, utc_day(before));
+    assert_eq!(usage.credit, 100_000_000);
+    assert_eq!(usage.deposit_day, Some(100_000_000));
 }
 
 #[tokio::test]
@@ -743,20 +757,25 @@ async fn over_limit_credit_out_needs_room_and_the_original_seat() {
             .contains("a credit out past the asset's net deposit cap"),
         "{refused}"
     );
-    let no_day = zr::changed(&records[limits], &[0, 1], |body| {
-        for asset in ["BTC", "ETH", "TRX", "USDT"] {
-            body["limits"][asset]["deposit_day"] = if asset == "BTC" || asset == "USDT" {
-                "0".into()
-            } else {
-                Value::Null
-            };
-        }
-        body["limits"]["USDT"]["net"] = "50000000".into();
-        body["nonce"] = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd".into();
-    });
-    let full = zr::mainnet_with(
+    let mut no_day = record_json(&records[limits]);
+    for asset in ["BTC", "ETH", "TRX", "USDT"] {
+        no_day["body"]["limits"][asset]["deposit_day"] = if asset == "BTC" || asset == "USDT" {
+            "0".into()
+        } else {
+            Value::Null
+        };
+    }
+    no_day["body"]["limits"]["USDT"]["net"] = "50000000".into();
+    no_day["body"]["nonce"] = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd".into();
+    let time = records[credit_out.checked_sub(1).expect("prior")].time;
+    let full = journal(
+        &five_key_terms(90_000, 50_000_000, 180_000, 100_000_000),
         credit_out,
-        &[no_day, with_account(&records[credit_out], seat)],
+        &fixture_change(),
+        &[
+            (time, None, no_day),
+            (time, seat, record_json(&records[credit_out])),
+        ],
     );
     let refused = crate::replay::replay(&full, &mut Free)
         .await
