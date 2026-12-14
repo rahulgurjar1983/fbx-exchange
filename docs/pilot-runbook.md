@@ -624,9 +624,11 @@ certification only, as below. Any other breach goes to the owner.
 
 These steps run on the pilot host from `/opt/fbx/deploy`. Run the whole procedure from a root
 shell (`sudo -i`, or a root script): `/opt/fbx/host.env` is root-only, so an admin shell cannot
-load it. Do not prefix the compose commands with `sudo -E`; the settings are already exported in
-this shell. Load the stack's settings once, the same set the recovery's R4 uses, so
-`$FBX_COMPOSE` is defined for every command below:
+load it. The host's instance role supplies the AWS credentials for the evidence in step 1; do not
+export `AWS_PROFILE=fbx-pilot` in this shell; that profile is the operator machine's. Do not
+prefix the compose commands with `sudo -E`; the settings are already exported in this shell. Load
+the stack's settings once, the same set the recovery's R4 uses, so `$FBX_COMPOSE` is defined for
+every command below:
 
 ```bash
 cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
@@ -650,12 +652,14 @@ skipped. Copy the script to the host and run it there, and close stdin on each c
      is already a midnight;
    - the exchange host's clock was not behind S3's at the marker's time: `chronyc tracking` reports
      an offset within a second of UTC now, and the chrony journal for the day before and the day of
-     the marker (`journalctl -u chrony --since 2026-12-12 --until 2026-12-14`) shows no `System
-     clock` step, so the clock the walk read then is the clock it reads now. The walk counts from
-     the segment's last-record time on the exchange's clock while `LastModified` is S3's, so a host
-     clock behind S3's would call a removal lawful before S3 could write it. This proves the offset
-     now and that chrony did not step the clock across the marker; it does not prove the offset at
-     the exact instant or S3's clock. Keep both outputs with the evidence;
+     the marker (`journalctl -u chrony --since <start> --until <end>`) shows no `System clock`
+     step. The walk counts from the segment's last-record time on the exchange's clock while
+     `LastModified` is S3's, so a host clock behind S3's would call a removal lawful before S3
+     could write it. This proves the offset now and that the journal records no clock step across
+     the marker. It does not prove the offset at the exact instant: chrony also corrects small
+     offsets by slewing, which leaves no journal line, and journal silence also fits a chronyd that
+     was not running. If the journal does not cover the marker's day or the host's clock history is
+     in doubt, the breach is not proven: tell the owner. Keep both outputs with the evidence;
    - no other version of the key holds other bytes or an earlier delete marker.
 
    The breach recorded at 21:20:45Z on 2026-12-13 met this for `.../00000000000004100197`:
