@@ -10,7 +10,7 @@ use aws_sdk_s3::types::{
     ObjectLockRetentionMode, ObjectLockRule,
 };
 use fbx_core::AccountId;
-use fbx_io::{Archiver, DefinitionFault, JournalDb, Put, SegmentStore, install};
+use fbx_io::{Archiver, DefinitionFault, JournalBounds, JournalDb, Put, SegmentStore, install};
 use fbx_journal::{
     Body, Chain, Checkpoint, Generation, Record, RecordFormat, Segment, SegmentKey, UtcMicros, walk,
 };
@@ -44,6 +44,7 @@ async fn connect(url: &str) -> Client {
 }
 
 struct World {
+    admin_url: String,
     writer_url: String,
     s3: S3,
     bucket: String,
@@ -111,8 +112,10 @@ async fn world() -> World {
         .send()
         .await
         .expect("compliance-mode retention");
+    let writer_url = format!("{scheme}://{role}:{password}@{host}");
     World {
-        writer_url: format!("{scheme}://{role}:{password}@{host}"),
+        admin_url,
+        writer_url,
         s3,
         bucket,
         _database: database,
@@ -1119,5 +1122,87 @@ async fn lost_definition_reply_reuses_the_committed_segment() {
             .expect("get")
             .as_deref(),
         Some(committed.bytes())
+    );
+}
+
+#[tokio::test]
+async fn a_definition_timed_out_in_flight_reports_it_and_a_lease_expiry_restart_puts_the_later_records()
+ {
+    let w = world().await;
+    let store = w.store();
+    let r = records(20);
+    let later = records(21);
+    let bounds = JournalBounds {
+        statement: Duration::from_millis(1_200),
+        transaction: Duration::from_millis(800),
+        ..JournalBounds::PRODUCTION
+    };
+    let mut db = JournalDb::connect_with(&w.writer_url, "a", SHORT, bounds)
+        .await
+        .expect("the lease is free");
+    db.append(&r).await.expect("append");
+    let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect("reconcile");
+    let admin = connect(&w.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.segment IN SHARE MODE")
+        .await
+        .expect("hold the definition's insert");
+    let release = tokio::spawn(async move {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "holds the insert past the writer's server bound, as a loaded database would"
+        )]
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        admin.batch_execute("COMMIT").await.expect("commit");
+    });
+    let error = archiver
+        .step(&mut db, &store)
+        .await
+        .expect_err("the definition times out while its insert waits");
+    assert!(
+        error.is_transaction_timeout(),
+        "the session's own timeout is reported, not the dead connection's: {error}"
+    );
+    release.await.expect("the insert is released");
+    drop(db);
+    let admin = connect(&w.admin_url).await;
+    admin
+        .execute("UPDATE lease SET expires_at = '-infinity'", &[])
+        .await
+        .expect("expire the dead session's lease");
+    let mut restarted = w.writer("b", Duration::from_secs(30)).await;
+    let mut archiver = Archiver::reconcile(&mut restarted, &store, trusted_now())
+        .await
+        .expect("reconcile");
+    assert_eq!(archiver.acknowledged(), None);
+    assert_eq!(
+        archiver.step(&mut restarted, &store).await.expect("step"),
+        Some(head(&r)),
+        "the restarted archiver defines and puts the records the timeout left unclaimed"
+    );
+    restarted
+        .append(&later[20..])
+        .await
+        .expect("a later record, as seals continue");
+    assert_eq!(
+        archiver.step(&mut restarted, &store).await.expect("step"),
+        Some(head(&later)),
+        "the later record is acknowledged after its put"
+    );
+    assert_eq!(
+        restarted.segments().await.expect("segments"),
+        vec![SegmentKey::new(G1, 1), SegmentKey::new(G1, 21)]
+    );
+    assert_eq!(
+        walk(
+            &store.list().await.expect("list"),
+            Checkpoint::before_launch(G1),
+            None
+        )
+        .records,
+        later,
+        "the backup verifier reads every affected record"
     );
 }

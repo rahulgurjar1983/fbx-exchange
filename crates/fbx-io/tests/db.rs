@@ -1565,6 +1565,53 @@ async fn a_committed_segments_read_back_outlasts_the_statement_bound() {
 }
 
 #[tokio::test]
+async fn a_committed_segments_read_back_outlasts_the_writers_server_bound() {
+    let db = fresh().await;
+    let r = records(20);
+    let bounds = JournalBounds {
+        statement: Duration::from_millis(700),
+        transaction: Duration::from_millis(500),
+        ..JournalBounds::PRODUCTION
+    };
+    let mut w = JournalDb::connect_with(&db.writer_url, "a", Duration::from_secs(30), bounds)
+        .await
+        .expect("the lease is free");
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    let expected = Segment::cut(&r).expect("cut");
+    let admin = connect(&db.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the rows the rebuild reads");
+    let release = tokio::spawn(async move {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "holds the rows past the writer's server bound, as a loaded database would"
+        )]
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        admin.batch_execute("COMMIT").await.expect("commit");
+    });
+    let read = w
+        .segment(1)
+        .await
+        .expect("the committed read-back outlasts the writer's server bound");
+    release.await.expect("the rows are released");
+    assert_eq!(
+        read.expect("defined").bytes(),
+        expected.bytes(),
+        "the read-back rebuilds the committed segment"
+    );
+    assert_eq!(
+        w.timeout_ms_for_test("transaction_timeout").await,
+        i64::try_from(bounds.transaction.as_millis()).expect("milliseconds"),
+        "the writer's own server bound is put back after the read"
+    );
+}
+
+#[tokio::test]
 async fn the_database_takes_a_fee_release() {
     let db = fresh().await;
     let r = records(1);
