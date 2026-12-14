@@ -787,6 +787,12 @@ impl JournalDb {
 
     /// Rebuilds the defined segment starting at `first` from its rows.
     ///
+    /// Its client bound is [`fbx_budget::SEGMENT_READ_BOUND`], not the statement bound: a
+    /// committed segment can be up to [`fbx_budget::SEGMENT_BODY_MAX`] bytes and must never be
+    /// retried smaller, so a read-back that ran under the statement bound could time out on every
+    /// read after a heavy load and keep the archiver from acknowledging (plan 1j section 4.2).
+    /// The read writes nothing, so one that outlasts the lease cannot cause a double write.
+    ///
     /// # Errors
     ///
     /// Fails on a database error, or if the rows no longer give the defined generation, last
@@ -800,7 +806,7 @@ impl JournalDb {
             return Ok(None);
         }
         self.statement();
-        bounded(self.bounds.statement, segment_at(&self.client, first)).await
+        bounded(fbx_budget::SEGMENT_READ_BOUND, segment_at(&self.client, first)).await
     }
 
     /// The last record from `first` that fits in one bounded segment of its generation.
