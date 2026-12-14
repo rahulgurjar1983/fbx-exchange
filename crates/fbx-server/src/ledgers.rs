@@ -3350,12 +3350,13 @@ impl Ledgers {
     /// Whether authorization `attempt` is an unprepared send or bump past its age (plan 1zs
     /// R1): the writer's `prepare_event_check` and replay both refuse its preparation.
     fn authorization_expired(&self, id: u64, w: &Withdrawal, attempt: u64, at: UtcMicros) -> bool {
-        w.authorized.get(&attempt).is_some_and(|a| {
-            (a.kind == "send" || a.kind == "bump")
-                && ((!w.attempts.contains_key(&attempt)
-                    && self.attempt_age(id, attempt, at) > Self::unprepared_max_micros())
-                    || self.attempt_is_recovery(id, w, attempt))
-        })
+        !w.is_house_operation()
+            && w.authorized.get(&attempt).is_some_and(|a| {
+                (a.kind == "send" || a.kind == "bump")
+                    && ((!w.attempts.contains_key(&attempt)
+                        && self.attempt_age(id, attempt, at) > Self::unprepared_max_micros())
+                        || self.attempt_is_recovery(id, w, attempt))
+            })
     }
 
     /// Whether the withdrawal has any authorization R1 expired (plan 1zs R2, R3).
@@ -3456,7 +3457,8 @@ impl Ledgers {
     /// Whether `attempt` was prepared as a recovery preparation (plan 1zs section 2.4): its
     /// authorization's high-water time stopped past its age, so its bytes are never broadcast.
     fn attempt_is_recovery(&self, id: u64, w: &Withdrawal, attempt: u64) -> bool {
-        w.attempts.contains_key(&attempt)
+        !w.is_house_operation()
+            && w.attempts.contains_key(&attempt)
             && w.authorized.get(&attempt).is_some_and(|a| {
                 (a.kind == "send" || a.kind == "bump")
                     && self
