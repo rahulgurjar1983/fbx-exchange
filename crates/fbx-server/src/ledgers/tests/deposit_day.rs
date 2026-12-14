@@ -1,68 +1,417 @@
+use ed25519_dalek::{Signer as _, SigningKey};
+use fbx_journal::Chain;
+use serde_json::{Value, json};
+
 use super::*;
 
-/// Plan 1zs slice 0: the writer refuses a limits map with `deposit_day` until slice 1 books it.
-const LATER: &str = "a limits map with deposit_day waits for plan 1zs's slice 1";
-
-fn with_deposit_day(record: &Record) -> Record {
-    let mut value: serde_json::Value =
-        serde_json::from_str(&record.to_line().expect("line")).expect("JSON");
-    for asset in ["BTC", "ETH", "TRX", "USDT"] {
-        let entry = &mut value["body"]["limits"][asset];
-        entry["deposit_day"] = if asset == "BTC" || asset == "USDT" {
-            entry["day"].clone()
-        } else {
-            serde_json::Value::Null
-        };
-    }
-    Record::parse_line(&serde_json::to_string(&value).expect("JSON")).expect("a five-key record")
-}
-
-fn terms_of(record: &Record) -> &Custody {
-    let Body::Launch {
-        custody: Some(terms),
-        ..
-    } = &record.body
-    else {
-        panic!("launch")
-    };
-    terms
-}
-
-#[test]
-fn the_writer_refuses_a_launch_with_deposit_day_until_slice_1() {
-    let records = pilot_records();
-    check_pilot_launch(terms_of(&records[0]), true).expect("the four-key launch control");
-    let five = with_deposit_day(&records[0]);
-    let refused = check_pilot_launch(terms_of(&five), true)
-        .expect_err("a launch with deposit_day waits for slice 1");
-    assert!(refused.to_string().contains(LATER), "{refused}");
-}
-
-#[tokio::test]
-async fn the_writer_refuses_a_limits_changed_with_deposit_day_until_slice_1() {
-    let records = pilot_records();
-    let at = records
-        .iter()
-        .position(|r| {
-            r.to_line()
-                .expect("line")
-                .contains("\"kind\":\"limits_changed\"")
-        })
-        .expect("the mainnet vectors hold a limits_changed");
-    crate::replay::replay(&records[..=at], &mut Free)
-        .await
-        .expect("the four-key limits_changed control");
-    let mut planted = records[..at].to_vec();
-    planted.push(with_deposit_day(&records[at]));
-    let refused = crate::replay::replay(&planted, &mut Free)
-        .await
-        .expect_err("a limits_changed with deposit_day waits for slice 1");
-    assert!(refused.to_string().contains(LATER), "{refused}");
-}
+/// Plan 1zs slice 1: a five-key mainnet journal replays its `deposit_day` cap, and its snapshot
+/// waits for slice 15.
+const OUTSIDE: &str = "outside their allowed bounds";
 
 /// Spec 1m section 2 and plan 1zt (issue #334): a suspense entry that arrived at a seat's
 /// deposit address is credited out only to that seat.
 const BOUND_SEAT: &str = "a suspense entry with a bound seat is credited only to that seat";
+
+fn pilot_record_at(index: usize) -> Record {
+    pilot_records().into_iter().nth(index).expect("record")
+}
+
+fn record_json(record: &Record) -> Value {
+    serde_json::from_str(&record.to_line().expect("line")).expect("json")
+}
+
+fn operator_secrets() -> Vec<[u8; 32]> {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("fixture");
+    doc["operator_secrets"]
+        .as_array()
+        .expect("secrets")
+        .iter()
+        .map(|secret| {
+            let text = secret.as_str().expect("hex");
+            let mut bytes = [0_u8; 32];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                let at = i.checked_mul(2).expect("offset");
+                *byte = u8::from_str_radix(
+                    text.get(at..at.checked_add(2).expect("end")).expect("hex"),
+                    16,
+                )
+                .expect("byte");
+            }
+            bytes
+        })
+        .collect()
+}
+
+/// Signs every signed body again against `launch`, as a journal rebuilt from another launch
+/// must be.
+fn resign(value: &mut Value, secrets: &[[u8; 32]], launch: RecordHash, generation: Generation) {
+    if value["body"].get("operators").is_none() {
+        return;
+    }
+    let parsed = Record::parse_line(&value.to_string()).expect("the record parses");
+    let Body::Custody(event) = &parsed.body else {
+        panic!("custody")
+    };
+    let message = if value["kind"] == "deposit_address" {
+        event
+            .seat_signed_message(launch, generation, parsed.account.expect("account"))
+            .expect("a seat message")
+    } else {
+        event
+            .mainnet_signed_message(launch, generation)
+            .expect("a signed message")
+    };
+    let mut operators: Vec<Value> = secrets
+        .iter()
+        .map(|secret| {
+            let key = SigningKey::from_bytes(secret);
+            json!({
+                "operator": hex(key.verifying_key().as_bytes()),
+                "signature": hex(&key.sign(&message).to_bytes()),
+            })
+        })
+        .collect();
+    operators.sort_by_key(|o| o["operator"].as_str().expect("key").to_owned());
+    value["body"]["operators"] = Value::Array(operators);
+}
+
+/// The 3.3 launch values and maxima, in the five-key form: `net_btc` and `net_usdt` choose the
+/// `net` cap, `btc_day` and `usdt_day` the `deposit_day` cap.
+fn five_key_limits(net_btc: u128, net_usdt: u128, btc_day: u128, usdt_day: u128) -> Limits {
+    let records = pilot_records();
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &records[0].body
+    else {
+        panic!("launch")
+    };
+    let btc = terms.limits().get(Asset::Btc);
+    let usdt = terms.limits().get(Asset::Usdt);
+    terms
+        .limits()
+        .with(
+            Asset::Btc,
+            AssetLimits {
+                day: Some(1_800_000),
+                exchange_day: Some(1_800_000),
+                net: Some(net_btc),
+                ..btc
+            },
+        )
+        .with(
+            Asset::Usdt,
+            AssetLimits {
+                day: Some(1_000_000_000),
+                exchange_day: Some(1_000_000_000),
+                net: Some(net_usdt),
+                ..usdt
+            },
+        )
+        .with_deposit_day([Some(btc_day), None, None, Some(usdt_day)])
+}
+
+fn five_key_terms(net_btc: u128, net_usdt: u128, btc_day: u128, usdt_day: u128) -> Custody {
+    let records = pilot_records();
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &records[0].body
+    else {
+        panic!("launch")
+    };
+    terms
+        .clone()
+        .with_limits(five_key_limits(net_btc, net_usdt, btc_day, usdt_day))
+        .expect("five-key terms")
+}
+
+fn limits_json(net_btc: &str, net_usdt: &str, btc_day: &str, usdt_day: &str) -> Value {
+    json!({
+        "BTC": {"ceiling": "2100000000000000", "day": "1800000", "deposit_day": btc_day, "exchange_day": "1800000", "net": net_btc},
+        "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+        "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+        "USDT": {"ceiling": "1000000000000000000", "day": "1000000000", "deposit_day": usdt_day, "exchange_day": "1000000000", "net": net_usdt},
+    })
+}
+
+fn txid(byte: u8) -> String {
+    format!("{byte:02x}").repeat(32)
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the plants name a record's optional account"
+)]
+fn a001() -> Option<AccountId> {
+    Some(AccountId::new(0xa001))
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the plants name a record's optional account"
+)]
+fn suspense(asset: Asset) -> Option<AccountId> {
+    Some(ledger_id(Ledger::Suspense, asset))
+}
+
+fn deposit_at(template: usize, amount: &str, txid: &str) -> Value {
+    let mut value = record_json(&pilot_record_at(template));
+    value["body"]["identity"]["amount"] = amount.into();
+    value["body"]["identity"]["txid"] = txid.into();
+    value
+}
+
+fn btc_suspense(amount: &str, txid: &str) -> Value {
+    let mut value = deposit_at(16, amount, txid);
+    value["kind"] = "deposit_suspense".into();
+    value["body"]["asset"] = "BTC".into();
+    value["body"]["reason"] = "over_limit".into();
+    value
+}
+
+fn balance_at(template: usize, asset: &str, available: &str) -> Value {
+    let mut value = record_json(&pilot_record_at(template));
+    value["body"]["asset"] = asset.into();
+    value["body"]["available"] = available.into();
+    value
+}
+
+fn limits_change(limits: Value, nonce: &str) -> Value {
+    let mut value = record_json(&pilot_record_at(13));
+    value["body"]["limits"] = limits;
+    value["body"]["nonce"] = nonce.into();
+    value
+}
+
+/// A journal launched with `terms`, its vectors' first `prefix` records written again against
+/// that launch (signed records signed again), then `plants` appended at their own times.
+fn journal(
+    terms: &Custody,
+    prefix: usize,
+    change: &Value,
+    plants: &[(UtcMicros, Option<AccountId>, Value)],
+) -> Vec<Record> {
+    let records = pilot_records();
+    let (mut chain, launch) = Chain::launch_format_2(
+        records[0].position.generation(),
+        records[0].time,
+        2,
+        terms.clone(),
+    )
+    .expect("chain");
+    let launch_hash = launch.hash().expect("hash");
+    let generation = launch.position.generation();
+    let secrets = operator_secrets();
+    let mut out = vec![launch];
+    for r in &records[1..prefix] {
+        let mut value = record_json(r);
+        if value["kind"] == "limits_changed" {
+            value["body"]["limits"] = change.clone();
+        }
+        resign(&mut value, &secrets, launch_hash, generation);
+        let parsed = Record::parse_line(&value.to_string()).expect("record");
+        out.push(
+            chain
+                .append(parsed.time, parsed.account, parsed.body.clone())
+                .expect("append"),
+        );
+    }
+    for (time, account, value) in plants {
+        let mut value = value.clone();
+        value["account"] = (*account).map_or(Value::Null, |a| json!(format!("{:032x}", a.get())));
+        resign(&mut value, &secrets, launch_hash, generation);
+        let parsed = Record::parse_line(&value.to_string()).expect("plant");
+        out.push(
+            chain
+                .append(*time, *account, parsed.body.clone())
+                .expect("plant append"),
+        );
+    }
+    out
+}
+
+fn five_key_journal(
+    prefix: usize,
+    change: &Value,
+    plants: &[(UtcMicros, Option<AccountId>, Value)],
+) -> Vec<Record> {
+    journal(
+        &five_key_terms(90_000, 50_000_000, 180_000, 100_000_000),
+        prefix,
+        change,
+        plants,
+    )
+}
+
+fn change() -> Value {
+    limits_json("450000", "250000000", "180000", "100000000")
+}
+
+#[test]
+fn the_pilot_caps_table_takes_the_launch_values_and_their_maxima() {
+    check_pilot_caps(
+        &five_key_limits(90_000, 50_000_000, 180_000, 100_000_000),
+        true,
+    )
+    .expect("the 3.3 launch values");
+    check_pilot_caps(
+        &five_key_limits(450_000, 250_000_000, 270_000, 100_000_000),
+        false,
+    )
+    .expect("the 3.3 maxima");
+    for above in [
+        five_key_limits(450_001, 250_000_000, 180_000, 100_000_000),
+        five_key_limits(90_000, 250_000_001, 180_000, 100_000_000),
+        five_key_limits(90_000, 50_000_000, 270_001, 100_000_000),
+        five_key_limits(90_000, 50_000_000, 180_000, 100_000_001),
+    ] {
+        check_pilot_caps(&above, false).expect_err("a cap above the maximum");
+    }
+}
+
+#[tokio::test]
+async fn a_mainnet_launch_with_the_new_caps_is_taken_and_one_above_is_refused() {
+    let taken = five_key_journal(2, &change(), &[]);
+    crate::replay::replay(&taken, &mut Free)
+        .await
+        .expect("a mainnet launch with the 3.3 values");
+    let above = journal(
+        &five_key_terms(450_001, 250_000_001, 270_001, 100_000_001),
+        2,
+        &change(),
+        &[],
+    );
+    let refused = crate::replay::replay(&above, &mut Free)
+        .await
+        .expect_err("one cap above the maximum");
+    assert!(refused.to_string().contains(OUTSIDE), "{refused}");
+}
+
+#[tokio::test]
+async fn a_second_usdt_credit_past_100_in_a_utc_day_goes_to_over_limit() {
+    let t = pilot_record_at(15).time;
+    let plants = vec![
+        (t, a001(), deposit_at(20, "100000000", &txid(1))),
+        (t, a001(), balance_at(21, "USDT", "100000000")),
+        (
+            t,
+            suspense(Asset::Usdt),
+            deposit_at(22, "5000000", &txid(2)),
+        ),
+        (t, suspense(Asset::Usdt), balance_at(19, "USDT", "5000000")),
+        (
+            t,
+            suspense(Asset::Usdt),
+            deposit_at(18, "5000000", &txid(3)),
+        ),
+        (t, suspense(Asset::Usdt), balance_at(19, "USDT", "10000000")),
+    ];
+    let records = five_key_journal(16, &change(), &plants);
+    crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("the second credit is over_limit and an unknown origin stays unknown_origin");
+}
+
+#[tokio::test]
+async fn the_day_rolls_over_at_utc_midnight_by_record_time() {
+    let base = pilot_record_at(15).time;
+    let midnight = UtcMicros::new(
+        utc_day(base)
+            .saturating_add(1)
+            .saturating_mul(86_400_000_000),
+    );
+    let before = UtcMicros::new(midnight.get().saturating_sub(1));
+    let plants = vec![
+        (before, a001(), deposit_at(20, "100000000", &txid(4))),
+        (before, a001(), balance_at(21, "USDT", "100000000")),
+        (midnight, a001(), deposit_at(20, "5000000", &txid(5))),
+        (midnight, a001(), balance_at(21, "USDT", "105000000")),
+    ];
+    let records = five_key_journal(16, &change(), &plants);
+    crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("a credit after UTC midnight starts the day at 0");
+}
+
+#[tokio::test]
+async fn a_limits_changed_above_the_maximum_is_refused() {
+    let records = five_key_journal(
+        16,
+        &limits_json("450001", "250000000", "180000", "100000000"),
+        &[],
+    );
+    let refused = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect_err("a limits_changed above the maximum");
+    assert!(refused.to_string().contains(OUTSIDE), "{refused}");
+}
+
+#[tokio::test]
+async fn a_btc_reset_lowers_and_restores_deposit_day() {
+    let t = pilot_record_at(15).time;
+    let at =
+        |seconds: u64| UtcMicros::new(t.get().saturating_add(seconds.saturating_mul(60_000_000)));
+    let plants = vec![
+        (t, a001(), deposit_at(16, "100000", &txid(6))),
+        (t, a001(), balance_at(17, "BTC", "100000")),
+        (
+            at(600),
+            None,
+            limits_change(
+                limits_json("450000", "250000000", "90000", "100000000"),
+                "0f0000000000000000000000000000a1",
+            ),
+        ),
+        (
+            at(1200),
+            suspense(Asset::Btc),
+            btc_suspense("20000", &txid(7)),
+        ),
+        (
+            at(1200),
+            suspense(Asset::Btc),
+            balance_at(19, "BTC", "20000"),
+        ),
+        (
+            at(1800),
+            None,
+            limits_change(
+                limits_json("450000", "250000000", "180000", "100000000"),
+                "0f0000000000000000000000000000a2",
+            ),
+        ),
+        (at(2400), a001(), deposit_at(16, "20000", &txid(8))),
+        (at(2400), a001(), balance_at(17, "BTC", "120000")),
+    ];
+    let records = five_key_journal(16, &change(), &plants);
+    crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("a lowered deposit_day refuses the next credit and a restore takes it");
+}
+
+#[test]
+fn a_five_key_snapshot_waits_for_slice_15() {
+    let terms = five_key_terms(90_000, 50_000_000, 180_000, 100_000_000);
+    let position = pilot_record_at(0).position;
+    let mut book = crate::book::Book::new();
+    book.start_custody(terms, true, position)
+        .expect("the five-key launch is taken");
+    let refused = crate::snapshot::encode_4(
+        fbx_journal::Checkpoint::new(position, pilot_record_at(0).hash().expect("hash")),
+        &book,
+    )
+    .expect_err("a five-key snapshot waits for slice 15");
+    assert!(
+        refused
+            .to_string()
+            .contains("waits for plan 1zs's slice 15"),
+        "{refused}"
+    );
+}
 
 fn index_of(records: &[Record], kind: &str, also: &str) -> usize {
     records
@@ -131,6 +480,30 @@ async fn over_limit_credit_out_needs_room_and_the_original_seat() {
         refused
             .to_string()
             .contains("a credit out past the asset's net deposit cap"),
+        "{refused}"
+    );
+    let no_day = zr::changed(&records[limits], &[0, 1], |body| {
+        for asset in ["BTC", "ETH", "TRX", "USDT"] {
+            body["limits"][asset]["deposit_day"] = if asset == "BTC" || asset == "USDT" {
+                "0".into()
+            } else {
+                Value::Null
+            };
+        }
+        body["limits"]["USDT"]["net"] = "50000000".into();
+        body["nonce"] = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd".into();
+    });
+    let full = zr::mainnet_with(
+        credit_out,
+        &[no_day, with_account(&records[credit_out], seat)],
+    );
+    let refused = crate::replay::replay(&full, &mut Free)
+        .await
+        .expect_err("a credit out with no room in the receiving account's day");
+    assert!(
+        refused
+            .to_string()
+            .contains("a credit out past the receiving account's deposits for the UTC day"),
         "{refused}"
     );
 }
