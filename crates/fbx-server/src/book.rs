@@ -2282,10 +2282,7 @@ impl Book {
             if accepted {
                 let seq = position.seq();
                 self.accepted.insert((place.account, seq));
-                self.prune_accepted(
-                    place.account,
-                    seq.saturating_sub(fbx_budget::ORDER_WINDOW),
-                );
+                self.prune_accepted(place.account, seq.saturating_sub(fbx_budget::ORDER_WINDOW));
             }
         }
         self.balances(&before, tx, true)?;
