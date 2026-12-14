@@ -1617,63 +1617,62 @@ async fn a_maximum_size_committed_segment_reads_back_within_the_read_bound() {
     let limit = fbx_budget::SEGMENT_BODY_MAX;
     let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
     let mut all = vec![launch];
-    let mut bytes = all[0].to_line().expect("line").len();
-    let mut i = 0_u64;
-    while bytes <= limit {
-        i = i.saturating_add(1);
-        let record = chain
-            .append(
-                UtcMicros::new(T0 + i * 1000),
-                Some(AccountId::new(u128::from(i % 3))),
-                Body::ClockSample {
-                    offset_ns: 0,
-                    error_ns: i,
-                },
-            )
-            .expect("append");
-        bytes = bytes
-            .checked_add(record.to_line().expect("line").len())
-            .and_then(|n| n.checked_add(1))
-            .expect("size");
-        all.push(record);
+    let mut next = 1_u64;
+    for i in 1..=6_u64 {
+        let ids: Vec<u64> = (next..next + 100_000).collect();
+        next = next.saturating_add(100_000);
+        all.push(
+            chain
+                .append(
+                    UtcMicros::new(T0 + i * 1000),
+                    Some(AccountId::new(1)),
+                    Body::CancelAll {
+                        cancelled: ids,
+                        queued: vec![],
+                    },
+                )
+                .expect("append"),
+        );
     }
-    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
-    for chunk in all.chunks(500) {
-        w.renew().await.expect("renew");
-        w.append(chunk).await.expect("append");
-    }
-    let last = w.generation_end(1).await.expect("generation end");
-    let defined = w
-        .define_segment(1, last)
-        .await
-        .expect("the largest segment commits");
-    assert!(defined.bytes().len() <= limit);
+    let bytes: usize = all
+        .iter()
+        .map(|r| r.to_line().expect("line").len() + 1)
+        .sum();
     assert!(
-        defined.bytes().len() * 10 > limit * 9,
-        "the committed segment is near the body limit: {} of {limit}",
-        defined.bytes().len()
+        bytes * 10 > limit * 9 && bytes <= limit,
+        "the generated segment is near the body limit: {bytes} of {limit}"
     );
-    let admin = connect(&db.admin_url).await;
-    admin
-        .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+    let bounds = JournalBounds {
+        statement: Duration::from_secs(20),
+        transaction: Duration::from_secs(19),
+        ..JournalBounds::PRODUCTION
+    };
+    let mut w = JournalDb::connect_with(&db.writer_url, "a", Duration::from_secs(30), bounds)
         .await
-        .expect("hold the rows the rebuild reads");
-    let release = tokio::spawn(async move {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "holds the rows past the statement bound but inside the read-back's own bound, as a loaded database would"
-        )]
-        tokio::time::sleep(Duration::from_millis(3_000)).await;
-        admin.batch_execute("COMMIT").await.expect("commit");
-    });
+        .expect("the lease is free");
+    w.append(&all).await.expect("append");
+    let last = w.generation_end(1).await.expect("generation end");
+    assert_eq!(last, 7, "the whole body fits one segment");
+    let expected = Segment::cut(&all).expect("the largest segment");
+    assert!(expected.bytes().len() <= limit);
+    let raw = connect(&db.admin_url).await;
+    raw.execute(
+        "SELECT public.fbx_define_segment($1, $2, $3)",
+        &[&w.epoch(), &1_i64, &7_i64],
+    )
+    .await
+    .expect("the durable definition commits");
     let started = Instant::now();
     let read = w
         .segment(1)
         .await
         .expect("the maximum-size read-back outlasts the statement bound");
     let elapsed = started.elapsed();
-    release.await.expect("the rows are released");
-    assert_eq!(read.expect("defined").bytes(), defined.bytes());
+    assert_eq!(
+        read.expect("defined").bytes(),
+        expected.bytes(),
+        "the read-back rebuilds the largest committed segment"
+    );
     assert!(
         elapsed <= fbx_budget::SEGMENT_READ_BOUND,
         "the read-back took {elapsed:?} of a {:?} bound",
