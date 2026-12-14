@@ -321,6 +321,7 @@ jobs:
           check/ci_cleanup_settle_selftest.sh
           python3 -I check/ci_step_shell_selftest.py
           python3 check/pg_ready.py
+          python3 -I check/unprepared_age_scan_selftest.py
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh

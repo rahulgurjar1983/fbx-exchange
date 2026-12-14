@@ -271,6 +271,21 @@ fn the_cancel_then_a_failure_with_its_proof_ends_it_and_lifts_the_wait() {
 }
 
 #[test]
+fn a_snapshot_is_written_once_an_expired_withdrawal_ends_and_cannot_reopen() {
+    let (mut l, _prep, time) = btc_send();
+    l.inventory_tick(after(time, 61));
+    assert!(
+        l.holds_expiry_clock(),
+        "an open withdrawal's expired attempt holds the expiry clock"
+    );
+    l.withdrawals.get_mut(&27).expect("withdrawal").state = State::Failed;
+    assert!(
+        !l.holds_expiry_clock(),
+        "a failed withdrawal with no live completion and no not-paid resolution never reopens"
+    );
+}
+
+#[test]
 fn a_recovery_preparation_from_in_flight_to_a_since_removed_wallet_is_taken() {
     let (mut l, prep, time) = btc_send();
     l.withdrawals.get_mut(&27).expect("withdrawal").state = State::InFlight;

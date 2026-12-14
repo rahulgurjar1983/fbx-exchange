@@ -18044,6 +18044,55 @@ async fn the_writer_launches_no_pilot_rules_journal() {
     }
 }
 
+#[tokio::test]
+async fn a_pilot_rules_launch_waits_for_slice_15s_authorization_times() {
+    let rehearsal: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_pilot_eth.json"
+    ))
+    .expect("the pilot-eth vectors");
+    let rehearsal_launch = Record::parse_line(
+        rehearsal["journals"][1]["lines"][0]["line"]
+            .as_str()
+            .expect("line"),
+    )
+    .expect("the rehearsal launch");
+    for (what, launch) in [
+        ("a mainnet journal", mainnet_journal().remove(0)),
+        ("a rehearsal journal", rehearsal_launch),
+    ] {
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &launch.body
+        else {
+            panic!("{what} launches with terms")
+        };
+        let w = world().await;
+        let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
+            .await
+            .expect("the lease is free");
+        let Err(refused) = Writer::start_format_2(
+            db,
+            w.store.clone(),
+            launch.position.generation(),
+            launch.time,
+            TEST_CLOCK_ERROR_NS,
+            terms.clone(),
+        )
+        .await
+        else {
+            panic!("{what} launched")
+        };
+        assert!(
+            refused.is_refused()
+                && refused.to_string().contains(
+                    "until plan 1zs's slice 15 snapshots each authorization's time and time_high"
+                ),
+            "{what}: {refused}"
+        );
+    }
+}
+
 /// The pin of the writer's journal: its launch hash, its generation now and its two keys.
 async fn tool_pin(writer: &mut Writer) -> fbx_operator::Pin {
     let mut operators = operators().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
