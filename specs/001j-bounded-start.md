@@ -309,6 +309,26 @@ another. Rebuilding now refuses a row whose generation is not its records' as a 
 `a_start_whose_last_row_names_another_generation_is_refused` (fbx-io `bounded_start`) go red
 without it.
 
+**A definition retry never grows and always makes progress (#390, queue slice 04, Codex round 4
+P1).** A segment definition whose answer is uncertain (unanswered, the session's timeout, or a
+lost connection) may have committed. Before any retry the archiver reads the durable definition
+at the range's first record: present, it puts that one, so a committed range is never replaced
+by a smaller one. Absent, it retries the same range once, then halves it, down to one record.
+The retry range is kept by the archiver across steps, keyed by its first record, so the next
+step resumes from the smaller range instead of choosing a new end from the advancing head. A
+step stops retrying once `RECORDS_OUTAGE` (5 s) has passed, after it has stored the next range.
+So a range whose definition always outlasts the 2.5 s statement bound cannot use up every step
+on the same two attempts: each step tries a range no larger than the last, and a prefix that
+fits commits. Every step first reads the last defined segment, so a range that committed while
+its reply was lost moves the first record on and the stale retry is dropped. Limit: the retry
+range lives in the process. A failure that ends the session (the server's
+`transaction_timeout`) stops the writer, and the next start chooses its range afresh from the
+generation and size bounds. That failure is mostly a wait on a lock or a stalled host, which a
+smaller range does not shorten, so the restart's fresh range is no worse; a range-dependent
+slow rebuild is cut short by the client bound, which leaves the session and the stored range
+alive. `a_range_that_always_outlasts_the_bound_shrinks_across_steps_until_a_prefix_commits`
+(fbx-io `archive`) goes red without it.
+
 ### 4.3 Answering while starting (slice 2)
 
 From bind until `App::start` returns, every listener answers every route 503 `starting`, "the
