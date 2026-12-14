@@ -224,6 +224,7 @@ pub struct JournalDb {
     trace: Option<Trace>,
     segment_body_max: usize,
     bounds: JournalBounds,
+    unusable: std::sync::atomic::AtomicBool,
     #[cfg(feature = "test-util")]
     definition_fault: Option<DefinitionFault>,
     #[cfg(feature = "test-util")]
@@ -363,6 +364,7 @@ impl JournalDb {
             trace: None,
             segment_body_max: Self::default_segment_body_max(),
             bounds,
+            unusable: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-util")]
             definition_fault: None,
             #[cfg(feature = "test-util")]
@@ -457,6 +459,9 @@ impl JournalDb {
     ///
     /// Fails with [`IoError::is_fenced`] if the lease is lost, and on a database error.
     pub async fn check(&mut self, threshold: Duration) -> Result<bool, IoError> {
+        if self.unusable.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Self::not_reusable());
+        }
         let due = self.renewed.elapsed() >= threshold;
         self.log(Event::Check {
             threshold,
@@ -791,17 +796,30 @@ impl JournalDb {
     /// committed segment can be up to [`fbx_budget::SEGMENT_BODY_MAX`] bytes and must never be
     /// retried smaller, so a read-back that ran under the statement bound could time out on every
     /// read after a heavy load and keep the archiver from acknowledging (plan 1j section 4.2).
+    /// The bound is a proof, not a guess: a committed segment's own definition rebuilt these exact
+    /// bytes from these rows inside [`fbx_budget::STATEMENT_BOUND`] on this host, or the
+    /// definition could not have committed; the read-back repeats that one query and parse with
+    /// twice the budget, so a range that committed has the same work and more time to answer.
+    ///
     /// The session's own `transaction_timeout` is raised to that bound for the read and put back
     /// after it, because the server ends a session whose transaction outlasts the writer's bound,
     /// and the writer's bound would otherwise abort the read and stop the session before the
     /// client can give up on it. The read writes nothing, so one that outlasts the lease cannot
-    /// cause a double write.
+    /// cause a double write. The restoration is bounded too, at the same read bound: a connection
+    /// that goes silent during the read would otherwise hold the queued `SET` forever and keep
+    /// the archiver from reporting the timeout, restarting, or acknowledging. If the setting
+    /// cannot be put back, the session is marked unusable and [`JournalDb::check`] and this
+    /// method refuse it, so a transaction is never run under the read bound.
     ///
     /// # Errors
     ///
     /// Fails on a database error, or if the rows no longer give the defined generation, last
-    /// number and end hash.
+    /// number and end hash; and with [`IoError::is_unavailable`] once the session's setting could
+    /// not be restored.
     pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
+        if self.unusable.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Self::not_reusable());
+        }
         #[cfg(feature = "test-util")]
         if self
             .hide_segment_read
@@ -824,8 +842,28 @@ impl JournalDb {
             segment_at(&self.client, first).await
         })
         .await;
-        let restored = self.client.batch_execute(&restore).await;
-        read.and_then(|segment| restored.map_err(IoError::from_database).map(|()| segment))
+        let restored = bounded(fbx_budget::SEGMENT_READ_BOUND, async {
+            self.client
+                .batch_execute(&restore)
+                .await
+                .map_err(IoError::from_database)
+        })
+        .await;
+        match restored {
+            Ok(()) => read,
+            Err(e) => {
+                self.unusable
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    }
+
+    fn not_reusable() -> IoError {
+        IoError::unavailable(
+            "the session's transaction_timeout could not be restored after a committed \
+             read-back; the session is not reused",
+        )
     }
 
     /// The last record from `first` that fits in one bounded segment of its generation.

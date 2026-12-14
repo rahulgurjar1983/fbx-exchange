@@ -1,4 +1,5 @@
 use fbx_journal::{Checkpoint, Position, Segment, SegmentKey, UtcMicros};
+use tokio::time::Instant;
 
 /// Where [`Archiver::step_until`] stopped: the segment its `stops` asked for, just put.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,14 +371,25 @@ impl Archiver {
 /// one generation and cut from the journal's rows. Nothing is acknowledged here; the caller puts
 /// the segment first.
 ///
+/// The retrying is bounded against the writer's acknowledgment budget: halving stops once
+/// [`fbx_budget::RECORDS_OUTAGE`] has passed, after the same-range retry, so a step overruns it
+/// by at most those attempts (each a definition and a read-back) rather than halving a whole
+/// generation one range at a time. Halving can end a segment before an outcome in the original
+/// range; that outcome is then in a later segment and is confirmed after that segment's put, as
+/// record format 2 requires. A definition failure on that later segment delays the outcome's
+/// publication, but loses nothing: the row is read back on the next step and the walk still
+/// compares every affected record.
+///
 /// # Errors
 ///
 /// Fails as [`JournalDb::define_segment`] when the failure is not uncertain, and with the last
-/// uncertain failure once a one-record range still does not commit.
+/// uncertain failure once a one-record range still does not commit or the acknowledgment budget
+/// runs out.
 async fn define(db: &mut JournalDb, first: u64, last: u64) -> Result<Segment, IoError> {
     let mut last = last;
     let mut same = true;
     let mut uncertain_before = false;
+    let budget = Instant::now().checked_add(fbx_budget::RECORDS_OUTAGE);
     loop {
         match db.define_segment(first, last).await {
             Ok(segment) => return Ok(segment),
@@ -393,7 +405,7 @@ async fn define(db: &mut JournalDb, first: u64, last: u64) -> Result<Segment, Io
                     same = false;
                     continue;
                 }
-                if last == first {
+                if last == first || budget.is_some_and(|budget| Instant::now() >= budget) {
                     return Err(e);
                 }
                 last = first.saturating_add(last.saturating_sub(first).checked_div(2).unwrap_or(0));
