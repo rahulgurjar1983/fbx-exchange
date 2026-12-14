@@ -673,6 +673,20 @@ fn unknown_missing_and_invalid_fields_are_malformed() {
 }
 
 #[test]
+fn a_five_key_limits_map_parses() {
+    let five_key = json!({
+        "BTC":{"ceiling":"2100000000000000","day":"1800000","deposit_day":"180000","exchange_day":"1800000","net":"90000"},
+        "ETH":{"ceiling":"1000000000000000000000000000","day":null,"deposit_day":null,"exchange_day":null,"net":null},
+        "TRX":{"ceiling":"1000000000000000000","day":null,"deposit_day":null,"exchange_day":null,"net":null},
+        "USDT":{"ceiling":"1000000000000000000","day":"1000000000","deposit_day":"100000000","exchange_day":"1000000000","net":"50000000"},
+    });
+    assert!(
+        parses::<LimitsChange>(limits_change().tap("limits", five_key)),
+        "a five-key limits map, with a null deposit_day on the gas assets"
+    );
+}
+
+#[test]
 fn record_numbers_at_two_to_the_fifty_three_minus_one_parse() {
     let max = 9_007_199_254_740_991_u64;
     assert!(
