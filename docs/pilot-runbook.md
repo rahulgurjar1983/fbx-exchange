@@ -707,6 +707,21 @@ deploy/aws/pilot-rollout.sh <rollout id> probe
 deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json
 ```
 
+**Before upgrading any pilot-rules journal (a mainnet or rehearsal journal) to a release with
+plan 1zs's unprepared age, scan it.** A preparation more than 60 minutes of record time after its
+authorization fails replay under R1 after the upgrade, so the new writer would not start; an
+unprepared send or bump past 60 minutes holds its rail under R2 and R3 until a cancel. Run, with
+psql reaching the journal's database (the libpq `PG*` variables, or a psql command after `--`):
+
+```
+python3 -I check/unprepared_age_scan.py -- docker exec -i <postgres container> psql -U postgres -d <journal database>
+```
+
+It must print one `PASS` line and exit 0. Each `FAIL withdrawal <id> attempt <n>` line names a
+withdrawal to resolve before the upgrade; do not upgrade over one. It fails hard when psql or the
+journal table is missing. The AWS pilot's test journal holds no authorization (only a pilot-rules
+journal may), so it passes by construction; no pilot-rules journal is deployed today.
+
 The input file is reviewed in a pull request before the run. It holds exactly: `from` (the commit in
 `deploy/aws/pilot-release`), `expected_changed_tasks` (the Ansible tasks and handlers W8 may change),
 `expected_migrations` (`journal` and `identity` versions the release adds), `expected_new_settings`
