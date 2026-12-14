@@ -620,7 +620,8 @@ def a_switch_reader_starts_on_the_fixture_without_asking_the_stopped_exchange_fo
 def a_switch_load_leaves_no_earlier_journal_in_the_database_or_the_bucket():
     events = []
     r = ur.Rehearsal.__new__(ur.Rehearsal)
-    r.project = "fbx-rehearsal-x"
+    r.project, r.env, r.stack = "fbx-rehearsal-x", {}, SimpleNamespace(env=None)
+    r.pil = SimpleNamespace(FILES=["-f", "deploy/compose.yaml"])
     r.compose = lambda *args, timeout=600: events.append(("compose", *args)) or subprocess.CompletedProcess(args, 0, "", "")
 
     def psql(db, sql):
@@ -712,6 +713,41 @@ def a_retimed_fixture_ends_now_and_still_chains_and_names_its_objects():
             need(bytes.fromhex(new[k - 1]["hash"]) in o and bytes.fromhex(journal[k - 1]["hash"]) not in o,
                  f"{name}: the object of {k} holds its covered record's new hash, not the old one")
             need(b"launched_at\x1b" + launch_us.to_bytes(8, "big") in o, f"{name}: the object of {k} holds the retimed launch time")
+
+
+def a_switch_load_names_every_generation_the_bucket_lists_as_beside():
+    records, _, _, gen, _ = ur.switch_fixture()
+    listing = ("[2026-12-14 20:33:00 UTC]     0B 52acaaa0c27cb5ae4e40b21939bb9ff6/\n"
+               "[2026-12-14 20:33:00 UTC]     0B snapshots/\n")
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.project, r.env, r.stack = "fbx-rehearsal-x", {}, SimpleNamespace(env=None)
+    r.pil = SimpleNamespace(FILES=["-f", "deploy/compose.yaml"])
+    r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
+    r.psql = lambda db, sql: "7" if "fbx_acquire" in sql else ""
+
+    def docker(*args, timeout=600, input=None):
+        if args[:1] == ("inspect",):
+            return subprocess.CompletedProcess(args, 0, "MINIO_ROOT_USER=u\nMINIO_ROOT_PASSWORD=p\n", "")
+        if "ls" in args:
+            return subprocess.CompletedProcess(args, 0, listing, "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    real = ur.docker
+    ur.docker = docker
+    try:
+        r.switch_load(records)
+        r.switch_load(records)
+    finally:
+        ur.docker = real
+    want = ",".join(sorted({"52acaaa0c27cb5ae4e40b21939bb9ff6", gen}))
+    need(r.env.get("FBX_LAUNCH_BESIDE") == want and r.stack.env is r.env,
+         f"a switch load names every generation the bucket lists, and the fixture's own, as FBX_LAUNCH_BESIDE (MinIO lists a prefix whose objects are all delete markers): {r.env.get('FBX_LAUNCH_BESIDE')!r}, want {want!r}")
+    extra = str(ur.HERE / "upgrade_rehearsal.switch.compose.yaml")
+    need(r.pil.FILES.count(extra) == 1 and r.pil.FILES[r.pil.FILES.index(extra) - 1] == "-f",
+         f"the switch stages add their compose file once: {r.pil.FILES}")
+    text = (ur.HERE / "upgrade_rehearsal.switch.compose.yaml").read_text() if Path(extra).exists() else ""
+    need(re.search(r"^  exchange:\n    environment:\n      FBX_LAUNCH_BESIDE: \"\$\{FBX_LAUNCH_BESIDE:\?[^}]+\}\"$", text, re.M) is not None,
+         f"the switch compose file passes FBX_LAUNCH_BESIDE to the exchange and refuses it unset: {text!r}")
 
 
 def a_counted_start_excludes_the_rehearsals_own_reads():
@@ -877,6 +913,7 @@ def main():
     a_switch_load_leaves_no_earlier_journal_in_the_database_or_the_bucket()
     a_start_that_never_serves_fails_naming_the_exchanges_last_lines()
     a_retimed_fixture_ends_now_and_still_chains_and_names_its_objects()
+    a_switch_load_names_every_generation_the_bucket_lists_as_beside()
     a_counted_start_excludes_the_rehearsals_own_reads()
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     scheduled_snapshots_run()
