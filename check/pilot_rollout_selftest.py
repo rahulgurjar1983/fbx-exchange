@@ -3983,6 +3983,157 @@ def roll_p15_input(rig):
     check("L.14", P15_NAME, problems)
 
 
+P16_INPUT = AWS / "rollout" / "inputs" / "p16-20261214.json"
+P16_FROM = "72804f4b0f93e1127d77176ebd68d923230a8aa8"
+P16_CHANGED = ["The stack's settings", "Restart the stack"]
+P16_HANDLERS = ("Restart the stack",)
+P16_ACCOUNT_OPEN_MAX = 20
+P16_PLAY_INPUTS = [
+    "deploy/aws/ansible/pilot.yml",
+    "deploy/aws/ansible/pilot-inputs.yml",
+    "deploy/aws/ansible/pilot-common.yml",
+    "deploy/aws/ansible/pilot-resolved.yml",
+    "deploy/aws/ansible/pilot-phase.yml",
+    "deploy/aws/ansible/pilot-unit.yml",
+    "deploy/aws/chrony.host.conf",
+    "deploy/aws/terraform/pilot/stack.tf",
+    "deploy/kratos/identity.schema.json",
+    "deploy/kratos/templates",
+    "deploy/aws/kratos.pilot.yml.j2",
+    "deploy/aws/pilot-wipe.sh",
+    "deploy/aws/pilot-kratos-admin.sh",
+    "deploy/aws/pilot-smoke-invite.sh",
+    "deploy/aws/pilot-smoke-cleanup.sh",
+    "deploy/aws/pilot-reset-identity.sh",
+    "deploy/aws/pilot-invites-replace.sh",
+    "deploy/aws/pilot-feedback.sh",
+    "check/fbx_request.py",
+    "deploy/database-backup.sh",
+    "deploy/aws/database-backup-metrics.sh",
+    "deploy/make-secrets.sh",
+    "deploy/recovery",
+    "deploy/aws/fbx-pilot.service",
+    "deploy/aws/fbx-database-backup@.service",
+    "deploy/aws/fbx-database-backup-full.timer",
+    "deploy/aws/fbx-database-backup-diff.timer",
+    "deploy/aws/fbx-database-backup-check.service",
+    "deploy/aws/fbx-database-backup-check.timer",
+    "deploy/aws/fbx-seal-secrets.service",
+    "deploy/aws/fbx-seal-secrets.timer",
+    "deploy/compose.yaml",
+    "deploy/compose.identity.yaml",
+    "deploy/compose.invites.yaml",
+    "deploy/compose.backup.yaml",
+    "deploy/aws/compose.cert.yaml",
+    "deploy/aws/compose.pilot.yaml",
+    "deploy/aws/compose.pilot-identity.yaml",
+    "deploy/aws/compose.pilot-custody.yaml",
+    "deploy/aws/compose.pilot-backup.yaml",
+    "deploy/aws/compose.pilot-terms.yaml",
+    "deploy/aws/Caddyfile.pilot.j2",
+]
+P16_NAME = "p16s_input_starts_at_the_release_after_p15_and_names_the_only_tasks_a_release_with_changed_images_changes"
+
+
+def p16_target():
+    found = subprocess.run(["git", "-C", str(ROOT), "log", "-1", "--format=%H", "--", str(P16_INPUT)],
+                           capture_output=True, text=True)
+    return found.stdout.strip() if found.returncode == 0 else ""
+
+
+def p16_tie(spec, pointer, target):
+    if spec.get("from") != P16_FROM:
+        return [f"p16's input starts from {spec.get('from')}, not the release the host runs after p15, {P16_FROM}"]
+    if pointer in (P16_FROM, target):
+        return []
+    return [f"the pointer {pointer} is neither the release p16 started from, {P16_FROM}, nor the commit that holds its input, {target}"]
+
+
+def roll_p16_input(rig):
+    problems = []
+    if not P16_INPUT.is_file():
+        check("L.15", P16_NAME, [f"{P16_INPUT.relative_to(ROOT)} does not exist: rollout p16 from the live release has no reviewed input"])
+        return
+    spec = json.loads(P16_INPUT.read_text())
+    validated = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "input.py"), str(P16_INPUT)], capture_output=True, text=True)
+    if validated.returncode != 0:
+        problems.append(f"the input selftest refuses p16: {(validated.stdout + validated.stderr)[-300:]}")
+    target = p16_target()
+    if re.fullmatch(r"[0-9a-f]{40}", target) is None:
+        problems.append(f"p16's input has no commit in this checkout: {target!r}")
+    for planted, given, ties in ((P16_FROM, spec, True), (target, spec, True), (P15_FROM, spec, False), ("5" * 40, spec, False),
+                                 ("5" * 40, {**spec, "from": "5" * 40}, False), (target, {**spec, "from": P15_FROM}, False)):
+        if (not p16_tie(given, planted, target)) != ties:
+            problems.append(f"a fixture pointer of {planted} with p16's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
+    tasks, handlers = play_names()
+    names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
+    for name in spec.get("expected_changed_tasks", []):
+        if name not in names:
+            problems.append(f"the input expects the task {name!r}, which pilot.yml does not have")
+    if sorted(spec.get("expected_changed_tasks", [])) != sorted(P16_CHANGED):
+        problems.append(f"the input expects the changed tasks {spec.get('expected_changed_tasks')}, not the traced {P16_CHANGED}")
+    by_name = {t.get("name"): t for t in tasks}
+    settings = json.dumps(by_name.get("The stack's settings") or {})
+    for var in ("FBX_EXCHANGE_IMAGE", "FBX_MINIO_IMAGE", "FBX_CHRONY_IMAGE", "FBX_FRONT_IMAGE", "FBX_POSTGRES_IMAGE"):
+        if var not in settings:
+            problems.append(f"pilot.yml's \"The stack's settings\" no longer writes {var}, so the input's reason to expect it changed with the release images is gone")
+    restart = json.dumps(next((h for h in handlers if h.get("name") == "Restart the stack"), {}))
+    if "restarted" not in restart:
+        problems.append("pilot.yml's \"Restart the stack\" handler no longer restarts, so the input's reason to expect it changed is gone")
+    if spec.get("expected_new_settings") != []:
+        problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not none")
+    if spec.get("expected_changed_files") != []:
+        problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not none")
+    if spec.get("expected_migrations") != {"journal": [], "identity": []}:
+        problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not none")
+    migrations = changed_since(P16_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"])
+    if migrations.returncode != 0 or migrations.stdout.strip():
+        problems.append(f"there are migrations since {P16_FROM}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
+    inputs = changed_since(P16_FROM, P16_PLAY_INPUTS)
+    if inputs.returncode != 0 or inputs.stdout.strip():
+        problems.append(f"a play input changed since {P16_FROM}, so the play could report a changed task the input leaves out: {inputs.stdout.strip() or inputs.stderr.strip()}")
+    if spec.get("account_open_max") != P16_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
+        problems.append(f"the input should keep account_open_max {P16_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
+    if "compressed_snapshots" in spec:
+        problems.append(f"the input should leave compressed_snapshots out for this rollout: {spec}")
+    play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n in P16_HANDLERS else 'TASK'} [{n}] ***\nchanged: [pilot]\n" for n in P16_CHANGED)
+    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=68 changed={len(P16_CHANGED)} unreachable=0 failed=0 skipped=14 rescued=0 ignored=0\n"
+    no_images = {**spec, "expected_changed_tasks": [n for n in spec.get("expected_changed_tasks", []) if n != "The stack's settings"]}
+    for label, given, want_pass, names_it in (("p16's input", spec, True, ""), ("an input without the settings task", no_images, False, "The stack's settings")):
+        r = RollRig(rig.tmp / label.split()[0].replace("'", ""))
+        (r.repo / "compose.pilot-backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
+        (r.repo / "fbx-pilot.service").write_text("[Service]\nExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml up -d --no-build --remove-orphans\n")
+        (r.repo / "ansible" / "pilot-phase.yml").write_text("FBX_DATABASE_BACKUP_BUCKET=x\nFBX_DATABASE_BACKUP_REGION=x\nFBX_DATABASE_BACKUP_ENDPOINT=x\n")
+        (r.root / "deploy").mkdir(exist_ok=True)
+        (r.root / "deploy" / "compose.yaml").write_text("services:\n  exchange:\n    environment:\n      FBX_DATA_DIR: ${FBX_DATA_DIR}\n")
+        (r.root / "deploy" / "compose.backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
+        (r.repo / "pilot-release").write_text(P16_FROM + "\n")
+        r.git("add", "-A")
+        r.git("commit", "-qm", "the p16 release")
+        r.git("push", "-q", "origin", "main")
+        r.commit = r.git("rev-parse", "HEAD").strip()
+        (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+        r.input.write_text(json.dumps({**given, "from": P16_FROM}))
+        (r.fake / "play-output").write_text(play)
+        for phase, tag, lease in (("before", P16_FROM, 13), ("after", r.commit, 14)):
+            for name, content in p15_host(tag, lease).items():
+                (r.fake / "host" / phase / f"{name}.txt").write_text(content)
+        bad = run_to_w8(r)
+        if bad:
+            problems.append(f"{label}: {bad}")
+            continue
+        r.go(step="W8")
+        plays = [l.split() for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]
+        rc, out, err = r.go(step="U7")
+        compared = r.config / "pilot-rollout-r" / "compare.txt"
+        said = text(compared) if compared.exists() else ""
+        if want_pass and (rc != 0 or not plays or f"account_open_max={P16_ACCOUNT_OPEN_MAX}" not in plays[0] or any("book_open_max" in a for a in plays[0])):
+            problems.append(f"{label}: W8 should pass account_open_max={P16_ACCOUNT_OPEN_MAX} and no book_open_max, and U7 should pass on a host changed as traced: {rc} {plays} {(out + err + said)[-400:]}")
+        if not want_pass and (rc == 0 or names_it not in out + err + said):
+            problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
+    check("L.15", P16_NAME, problems)
+
+
 LIVE_NAME = "the_live_pilot_release_names_the_newest_inputs_from_or_a_commit_that_holds_that_input_and_no_input_names"
 
 
@@ -4758,7 +4909,7 @@ def main():
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
-                roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input,
+                roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input, roll_p16_input,
                 pilot_release_pointer, deploy_records_checkout_has_history,
                 roll_u7_checks_the_backup_runs_where_the_play_places_it,
                 roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
