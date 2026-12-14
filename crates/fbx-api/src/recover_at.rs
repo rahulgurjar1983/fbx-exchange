@@ -268,7 +268,8 @@ mod tests {
         let launch = records[0].position.generation();
         let mut store = BTreeMap::new();
         stored(&mut store, &records[..2]);
-        let switched = stored(&mut store, &records[2..]);
+        let switched = stored(&mut store, &records[2..3]);
+        let after = stored(&mut store, &records[3..]);
         let walked = walk(&store, Checkpoint::before_launch(launch), None);
         assert_eq!(
             walked.snapshot,
@@ -292,12 +293,13 @@ mod tests {
         let before = checkpoint(&records[1]);
         assert_eq!(
             orphans(&store, launch, before),
-            vec![switched],
-            "a cut before the switch orphans the segment the switch opens"
+            vec![switched, after],
+            "a cut before the switch orphans every segment after it"
         );
         let at_switch = checkpoint(&records[2]);
-        assert!(
-            orphans(&store, launch, at_switch).is_empty(),
+        assert_eq!(
+            orphans(&store, launch, at_switch),
+            vec![after],
             "a cut at the switch keeps the segment that starts with it"
         );
         let mut recovered_store = store.clone();
@@ -305,7 +307,7 @@ mod tests {
             &mut recovered_store,
             G2,
             at_switch,
-            vec![switched],
+            vec![after],
             1,
             RecordFormat::Two,
             Some(5),
@@ -321,8 +323,10 @@ mod tests {
             "a recovery cut at the switch keeps the switch's encoding"
         );
         assert!(
-            walked.active.contains(&recovered_segment) && !walked.active.contains(&switched),
-            "the recovery's segment is the walk's, not the switch segment it orphaned: {walked:?}"
+            walked.active.contains(&switched)
+                && walked.active.contains(&recovered_segment)
+                && !walked.active.contains(&after),
+            "the switch is the walk's, the recovery replaces the record after it: {walked:?}"
         );
     }
 }
