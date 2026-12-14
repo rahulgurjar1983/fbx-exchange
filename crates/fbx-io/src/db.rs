@@ -143,14 +143,16 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<S
                     format('COMMENT ON ROLE %I IS %L', $1::text, $5::text),
                     format('ALTER ROLE %I SET transaction_timeout = %L', $1::text, $3::text),
                     format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), $1::text),
-                    format('GRANT SELECT ON public.journal, public.segment, public.archive_walk TO %I', $1::text),
+                    format('GRANT SELECT ON public.journal, public.segment, public.archive_walk, \
+                            public.definition_attempt TO %I', $1::text),
                     format('GRANT EXECUTE ON FUNCTION public.fbx_acquire(text, bigint), \
                             public.fbx_renew(bigint, bigint), public.fbx_release(bigint), \
                             public.fbx_append(bigint, text[]), \
                             public.fbx_define_segment(bigint, bigint, bigint), \
                             public.fbx_custody_lease(bigint, uuid, boolean), \
                             public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text), \
-                            public.fbx_latch_archive_breach(bigint, bigint, bytea, text) TO %I', $1::text)",
+                            public.fbx_latch_archive_breach(bigint, bigint, bytea, text), \
+                            public.fbx_note_definition_attempt(bigint, bigint, bigint) TO %I', $1::text)",
             &[
                 &role,
                 &password,
@@ -905,6 +907,55 @@ impl JournalDb {
             "the session's transaction_timeout could not be restored after a committed \
              read-back; the session is not reused",
         )
+    }
+
+    /// The range a session last noted it was about to define, or `None` before any (plan 1j
+    /// section 4.2). When its first record is the next one to define, that attempt left no
+    /// segment.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a malformed row.
+    pub async fn definition_attempt(&self) -> Result<Option<(u64, u64)>, IoError> {
+        self.statement();
+        bounded(self.bounds.statement, async {
+            let row = self
+                .client
+                .query_one(
+                    "SELECT first, last FROM definition_attempt WHERE id = 1",
+                    &[],
+                )
+                .await?;
+            let first = seq_value(row.get(0))?;
+            if first == 0 {
+                return Ok(None);
+            }
+            Ok(Some((first, seq_value(row.get(1))?)))
+        })
+        .await
+    }
+
+    /// Notes, under the lease, that this session is about to define records `first` to `last`,
+    /// before the definition is sent, so a session the server ends mid-definition leaves the
+    /// range for the next session to halve (plan 1j section 4.2). For an unchanged first record
+    /// the row keeps the smaller last, so it never grows.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_fenced`] if the lease is lost, and on a database error.
+    pub async fn note_definition_attempt(&self, first: u64, last: u64) -> Result<(), IoError> {
+        self.statement();
+        bounded(self.bounds.statement, async {
+            self.client
+                .execute(
+                    "SELECT fbx_note_definition_attempt($1, $2, $3)",
+                    &[&self.epoch, &seq_param(first)?, &seq_param(last)?],
+                )
+                .await
+                .map_err(IoError::from_database)?;
+            Ok(())
+        })
+        .await
     }
 
     /// The last record from `first` that fits in one bounded segment of its generation.
