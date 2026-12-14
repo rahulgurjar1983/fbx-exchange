@@ -424,6 +424,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
         run: check/ci_slot.sh
@@ -472,6 +473,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
         run: check/ci_slot.sh

@@ -1,9 +1,9 @@
 #![doc = "Internal protocol contract tests."]
 use fbx_api::internal_protocol::{
     Address, AssetQuery, Authorize, Broadcast, Completed, Credit, Cursor, Cut, Failed,
-    FailureReversed, FundingStop, HouseAddress, HouseAdjust, Lease, LimitsChange, PaidTwice,
-    PaidTwiceReversed, Pending, Prepared, RailPause, RailQuery, Reconcile, Removed, Reopened, Sent,
-    SuspenseCredit, VerifiedRunSubmission, WriteAnswer,
+    FailureReversed, FundingStop, HouseAddress, HouseAdjust, Lease, LimitsChange, LimitsUsageQuery,
+    PaidTwice, PaidTwiceReversed, Pending, Prepared, RailPause, RailQuery, Reconcile, Removed,
+    Reopened, Sent, SuspenseCredit, VerifiedRunSubmission, WriteAnswer,
 };
 use fbx_journal::{Generation, Position};
 use serde::de::DeserializeOwned;
@@ -294,6 +294,11 @@ fn operator_and_read_cases() -> Vec<Case> {
             json!({"asset":"BTC"}),
             parses::<AssetQuery>,
         ),
+        (
+            "limits_usage",
+            json!({"asset":"BTC","account":ACCOUNT}),
+            parses::<LimitsUsageQuery>,
+        ),
     ]
 }
 
@@ -304,13 +309,14 @@ const OPERATOR_CALLS: [&str; 4] = [
     "limits_change",
 ];
 
-const READS: [&str; 6] = [
+const READS: [&str; 7] = [
     "address_requests",
     "watch",
     "withdrawals",
     "cursors",
     "rail_state",
     "reference_price",
+    "limits_usage",
 ];
 
 fn verifier_calls() -> Vec<Case> {
