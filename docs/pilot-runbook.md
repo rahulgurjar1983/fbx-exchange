@@ -618,15 +618,83 @@ writes fail `AccessDenied`. Row 1 showed the operator alone sets and releases ho
 
 The archive walk (plan 1j section 4.2) found a segment missing, changed or weakly locked. It
 recorded the breach in the journal's `archive_walk` row and stopped the exchange. Every later
-start refuses with `a walk recorded a breach at segment <key>`. No command clears the row yet
-(owner decision 3 names the clearing; no slice builds it), so a restart cannot help.
+start refuses with `a walk recorded a breach at segment <key>`. No command clears the row, so a
+restart cannot help: the on-call clears one proven to be the bucket's lifecycle expiry, on
+certification only, as below. Any other breach goes to the owner.
 
-1. Do not restart the exchange or edit the row. Tell the owner, with the key and the reason
-   from the refusal.
-2. Keep the evidence: the refusal line, the exchange's log since the last start, and the
-   object versions at that key (`aws s3api list-object-versions --bucket <bucket> --prefix <key>`).
-3. Certification: the answer is the wipe of plan 1x (`pilot-wipe.sh`, in "The pilot host stack" below), after the owner
-   says so. Production: the owner decides; no recovery exists yet.
+These steps run on the pilot host from `/opt/fbx/deploy`. Load the stack's settings once, the
+same set the recovery's R4 uses, so `$FBX_COMPOSE` is defined for every command below:
+
+```bash
+cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
+export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml"
+```
+
+1. Do not restart the exchange or edit the row. Keep the evidence: the row, the refusal lines,
+   the exchange's log since the last start, and every version at that key
+   (`aws s3api list-object-versions --bucket <bucket> --prefix <key>`).
+
+2. A breach is the lifecycle's, not a deletion or a tamper, only when the versions show:
+   - the current version is a delete marker stamped `00:00:00Z` (the lifecycle writes one at a
+     midnight; a hand delete carries no such stamp);
+   - that midnight is the first at or after the object's creation (`LastModified`, whole
+     seconds) plus `FBX_ARCHIVE_EXPIRY_DAYS` days, with no round-up when creation plus the days
+     is already a midnight;
+   - the exchange host's clock is not behind S3's: `chronyc tracking` on the host reports an
+     offset within a second of UTC. The walk counts from the segment's last-record time on the
+     exchange's clock while `LastModified` is S3's, so a host clock behind S3's would call a
+     removal lawful before S3 could write it. Keep the output with the evidence;
+   - no other version of the key holds other bytes or an earlier delete marker.
+
+   The breach recorded at 21:20:45Z on 2026-12-13 met this for `.../00000000000004100197`:
+   `LastModified` 2026-12-11T00:00:00Z and the lifecycle's delete marker at
+   2026-12-13T00:00:00Z, two days later.
+
+3. On certification only, stop the exchange's own container and leave PostgreSQL up for the
+   `psql` below (stopping the `fbx-pilot` unit would take PostgreSQL down too):
+
+   ```bash
+   sudo -E docker compose $FBX_COMPOSE stop exchange
+   ```
+
+   Then clear exactly that row as the postgres superuser, substituting the recorded values (the
+   `WHERE` refuses any other breach; exactly one row must change):
+
+   ```bash
+   sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -v ON_ERROR_STOP=1 \
+     -U postgres -d journal -c \
+     "UPDATE archive_walk SET breach = NULL, breach_first = NULL, breach_generation = NULL \
+      WHERE id = 1 AND breach_first = <n> AND breach = '<the recorded text>' RETURNING id;"
+   ```
+
+4. The exchange also latched the same breach in `FBX_DATA_DIR/archive-breach` (the stack's
+   `exchange-data` volume, `/var/lib/fbx/archive-breach`) before it tried to record the row. It
+   holds `generation=`, `segment=` and `time_unix_micros=`, and is written once and fsynced
+   (`crates/fbx-server/src/writer.rs`, `latch_archive_breach`). Keep its output with the evidence.
+   Every start reads the file (`with_archive_breach_marker`): present, it logs that rail resumes
+   stay refused and latches the startup audit, and a clean walk never clears that latch. A rail
+   resume re-reads it, and a file that cannot be read counts as present. Remove it, for the same
+   proven case and only with the exchange stopped, using the stack's Compose settings:
+
+   ```bash
+   sudo -E docker compose $FBX_COMPOSE run --rm --no-deps -T --entrypoint /bin/sh exchange \
+     -ec 'cat /var/lib/fbx/archive-breach; rm -- /var/lib/fbx/archive-breach && sync -f /var/lib/fbx'
+   ```
+
+   Clear both the row and the marker, or neither. With the row cleared and the marker left, the
+   exchange serves, but every rail resume stays refused until the marker is removed and the
+   exchange is restarted: a start latches the marker, and a running writer never clears that
+   latch. With the marker removed and the row left, every start still refuses with `a walk
+   recorded a breach at segment <key>` and serves nothing. A marker a recovery found is R12's,
+   not this step. Once both are clear, restart the whole stack with
+   `sudo systemctl restart fbx-pilot` (its unit carries the custody overlay and launch terms that a
+   bare Compose command would drop) and wait for its clean startup walk (`archive walk: ... done
+   in ... ms` in `sudo -E docker compose $FBX_COMPOSE logs exchange`) before trading resumes.
+
+5. Any other breach — another version, an object that is not the segment's bytes, a weak lock, a
+   missing object younger than the expiry, or a marker not at a lawful midnight — is not cleared.
+   Tell the owner with the evidence. Production clears nothing yet (a go-live condition): the
+   owner decides.
 
 ### The database backup disk is filling
 
