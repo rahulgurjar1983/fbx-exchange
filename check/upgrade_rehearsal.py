@@ -843,7 +843,8 @@ class Rehearsal:
         deadline = time.monotonic() + 900
         while self.markets()[0] != 200:
             if time.monotonic() > deadline:
-                die(f"{label}: the exchange never served /v1/markets within 900 s")
+                logs = docker("logs", "--tail", "40", self.exchange)
+                die(f"{label}: the exchange never served /v1/markets within 900 s; its last lines:\n{(logs.stdout + logs.stderr)[-4000:]}")
             time.sleep(0.25)
         served = time.time() - self.started_at()
         while self.serving() != 200 and time.monotonic() < deadline:
