@@ -408,9 +408,9 @@ def a_recovery_line_chains_from_its_parent():
     body = json.loads(rec["line"])
     need(body["kind"] == "region_loss_recovery" and body["prev"] == parent["hash"] and body["seq"] == 3,
          "a recovery line is at the parent's next sequence and names the parent's hash as its prev")
-    need(body["body"]["parent_gen"] == body["gen"] == "51" * 16
+    need(body["body"]["parent_gen"] == "d3c2b1a0f9e8d7c6b5a4938271605f4e" and body["gen"] == "51" * 16
          and body["body"]["parent_hash"] == parent["hash"] and body["body"]["parent_seq"] == 2,
-         "a recovery line names its parent's generation, hash and sequence")
+         "a recovery line names its parent's generation, hash and sequence in a new generation")
     need(body["time"] == "2026-11-05T03:00:01.000000Z", "a recovery line is a second after its parent")
     need(rec["hash"] == __import__("hashlib").sha256(rec["line"].encode()).hexdigest(),
          "a recovery line's published hash is its line's")
