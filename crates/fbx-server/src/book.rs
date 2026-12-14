@@ -615,6 +615,14 @@ impl Book {
             .is_some_and(Ledgers::holds_house_operation)
     }
 
+    /// Whether an authorization's high-water time can still decide, which encoding 4 cannot
+    /// write until plan 1zs's slice 15 (section 2.4).
+    pub(crate) fn holds_expiry_clock(&self) -> bool {
+        self.ledgers
+            .as_ref()
+            .is_some_and(Ledgers::holds_expiry_clock)
+    }
+
     pub(crate) fn note_record_time(&mut self, time: UtcMicros) {
         if let Some(ledgers) = self.ledgers.as_mut() {
             ledgers.inventory_tick(time);

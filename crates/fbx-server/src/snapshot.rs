@@ -23,11 +23,18 @@ pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterErr
 ///
 /// A journal that holds a house operation is refused until S5 writes section 5's `pilot` map:
 /// no such journal can snapshot today, since a mainnet journal may not launch and a rehearsal
-/// journal is refused, so the refusal cannot strand one.
+/// journal is refused, so the refusal cannot strand one. So is a journal holding an unprepared
+/// send or bump or a recovery preparation until plan 1zs's slice 15 writes each authorization's
+/// `time` and `time_high`, for the same reason.
 pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
     if book.holds_house_operation() {
         return Err(WriterError::refused(
             "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)",
+        ));
+    }
+    if book.holds_expiry_clock() {
+        return Err(WriterError::refused(
+            "a snapshot of an unprepared send or bump or a recovery preparation waits for plan 1zs's slice 15: its authorizations' time and time_high",
         ));
     }
     let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;

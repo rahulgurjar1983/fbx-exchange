@@ -1913,6 +1913,19 @@ impl Ledgers {
             .any(Withdrawal::is_house_operation)
     }
 
+    /// Whether an authorization's high-water time can still decide (plan 1zs section 2.4): a
+    /// withdrawal holds an unprepared send or bump, or a recovery preparation. Encoding 4 cannot
+    /// write `time_high` until slice 15, and a restore rebuilds it only from custody records.
+    pub(crate) fn holds_expiry_clock(&self) -> bool {
+        self.withdrawals.iter().any(|(id, w)| {
+            !w.is_house_operation()
+                && w.authorized.iter().any(|(n, a)| {
+                    (a.kind == "send" || a.kind == "bump")
+                        && (!w.attempts.contains_key(n) || self.attempt_is_recovery(*id, w, *n))
+                })
+        })
+    }
+
     /// The house address of `network`: the journal's one house address on it, which its two
     /// rails share (plan 1zr section 4, "House pair").
     fn house_of(&self, network: &str) -> Option<String> {

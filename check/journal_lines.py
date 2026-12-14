@@ -976,6 +976,7 @@ class Replay:
         self.snapshot_seq = 0
         self.expect = []
         self.r1x_wait = None
+        self.r1x_block = None
         self.chain = None
         self.enrolled = {}
         self.seats = {}
@@ -1051,6 +1052,8 @@ class Replay:
 
     def balance(self, checks, record):
         body, account = record["body"], record["account"]
+        if self.r1x_block is not None:
+            checks[ZS["r1x"]] = record.get("time") == self.r1x_block
         key = (account, body["asset"])
         order = (account in LEDGERS, account, body["asset"])
         checks["a balance block is by user accounts, then ledger accounts, each rising, then asset (section 3)"] = self.last_key is None or order > self.last_key
@@ -1094,6 +1097,7 @@ class Replay:
         self.cause = kind
         self.move_rule = None
         self.pending_book = body.get("book") if isinstance(body, dict) else None
+        self.r1x_block = None
         if self.r1x_wait is not None:
             want_id, want_attempt, want_time = self.r1x_wait
             self.r1x_wait = None
@@ -1104,6 +1108,8 @@ class Replay:
                 and body.get("attempt") == want_attempt
                 and record.get("time") == want_time
             )
+            if checks[ZS["r1x"]]:
+                self.r1x_block = want_time
         if self.expect:
             want = self.expect.pop(0)
             checks[f"a reopening of a withdrawal with a live paid-twice record writes {want[0]} next, in its transaction (section 4)"] = (
