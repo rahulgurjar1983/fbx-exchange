@@ -933,7 +933,8 @@ class Rehearsal:
     def switch_load(self, records):
         self.compose("stop", "exchange", "front", timeout=900)
         self.psql("journal", "TRUNCATE journal, segment")
-        self.psql("journal", "DELETE FROM archive_walk")
+        self.psql("journal", "UPDATE archive_walk SET through = 0, through_generation = NULL, through_hash = NULL, breach_first = NULL, "
+                  "breach_generation = NULL, breach = NULL WHERE id = 1")
         r = self.mc("rm", "--recursive", "--force", "local/fbx-journal")
         if r.returncode != 0:
             die(f"the bucket's earlier objects were not hidden: {r.stderr[-300:]}")
