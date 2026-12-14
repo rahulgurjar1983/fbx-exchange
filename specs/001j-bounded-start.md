@@ -320,14 +320,39 @@ step stops retrying once `RECORDS_OUTAGE` (5 s) has passed, after it has stored 
 So a range whose definition always outlasts the 2.5 s statement bound cannot use up every step
 on the same two attempts: each step tries a range no larger than the last, and a prefix that
 fits commits. Every step first reads the last defined segment, so a range that committed while
-its reply was lost moves the first record on and the stale retry is dropped. Limit: the retry
-range lives in the process. A failure that ends the session (the server's
-`transaction_timeout`) stops the writer, and the next start chooses its range afresh from the
-generation and size bounds. That failure is mostly a wait on a lock or a stalled host, which a
-smaller range does not shorten, so the restart's fresh range is no worse; a range-dependent
-slow rebuild is cut short by the client bound, which leaves the session and the stored range
-alive. `a_range_that_always_outlasts_the_bound_shrinks_across_steps_until_a_prefix_commits`
-(fbx-io `archive`) goes red without it.
+its reply was lost moves the first record on and the stale retry is dropped.
+
+**A session's attempt is durable, so a restart resumes from half of it (Codex round 5 P1).** The
+kept range lives in the process, and a range-dependent query can outlast the writer's server
+`transaction_timeout` (`WRITER_TRANSACTION_BOUND`, 2 s) before the client bound
+(`STATEMENT_BOUND`, 2.5 s): the rows a definition rebuilds from (`db.rs` `build`) and
+`fbx_define_segment`'s count over the range (`V1__journal.sql`) are each one implicit transaction
+under the writer role's `transaction_timeout`. The server then ends the session with `25P04`
+(`error.rs`, `is_transaction_timeout`), the read-back cannot run, and the writer stops
+(`writer.rs` `archive_noting`). A new session would choose the same oversized range and stop
+again, forever. So migration V24 adds a one-row table `definition_attempt` (first, last, epoch),
+written only through the lease-checked `fbx_note_definition_attempt(epoch, first, last)`, which
+keeps the smaller `last` when `first` is unchanged, so the row never grows for one first record.
+Before its first definition, and before every retry, a session notes the range it is about to
+try. A session's first definition reads the row: when it names the same first record, that
+range was tried and left no segment (the step starts at the last defined segment's end), so the
+session tries half of it, never more than the size bound allows. A restart loop therefore halves
+the range once per restart and a prefix that fits commits within `log2` of its length restarts.
+Ordinary sessions are unchanged: their noted range commits and moves the first record on, so the
+row no longer applies, and a session that never defines writes nothing. Segment boundaries, and
+so the journal's `segment_confirmed` records, still depend only on real failures, not on how
+many sessions ran. The row is read by the writer role (SELECT, as `segment`); a recovery cut
+leaves it naming a first record past the cut or, if equal, a range the next definition cuts to
+its generation's end. Considered and not chosen: counting sessions from the epochs the rows keep
+(no migration, but it halves after any session that ended without archiving, so segment
+boundaries, and the journal, depended on session history: fbx-server's
+`a_format_2_journal_of_every_kind_replays_to_one_state_from_the_launch_the_upgrades_snapshot_and_the_newest`
+went red); a client bound under the server's (the statement keeps running after the client
+gives up, and the server still ends the session unless a cancel lands first, which a loaded
+host does not guarantee). Build or buy: PostgreSQL has no per-statement memory of a timed-out
+range, and the archive protocol is this repo's own, so this is hand-rolled.
+`a_range_that_always_outlasts_the_bound_shrinks_across_steps_until_a_prefix_commits` and
+`a_range_the_server_always_ends_shrinks_across_restarts_until_a_prefix_commits` (fbx-io `archive`) go red without it.
 
 ### 4.3 Answering while starting (slice 2)
 
