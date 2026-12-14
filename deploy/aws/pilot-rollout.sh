@@ -1068,7 +1068,7 @@ u12() {
     grep -h 'FACT serve_seconds' "$rolldir/after/facts.txt" || true
     echo "-- outage across W8, GET /v1/live from the operator box"; grep -h '^OUTAGE ' "$rolldir/w8-outage.txt" || echo "OUTAGE not measured"
     if done_ok W8R; then
-      echo "-- W8's restart failed and the stack was recovered by hand (W8R): the outage budget was breached; U7 did not pass (exit 45: every family but the play passed). What was done:"
+      echo "-- $(w8r_sequence) and the stack was recovered by hand (W8R): the outage budget was breached; U7 did not pass (exit 45: every family but the play passed). What was done:"
       cat "$rolldir/w8-recovery.txt"
     fi
     grep -h 'PLAY RECAP' -A1 "$rolldir/w8.log" || true
@@ -1111,7 +1111,7 @@ u12() {
       git -C "$root" branch -D -q "$branch"
     fi
     printf 'What: records that the pilot now runs %s, so the next upgrade rehearsal starts from it.\nVerify: the nightly upgrade-rehearsal job rehearses from it; not visible on the pilot, which is already on it (rollout %s).\nExpect: one file changes, deploy/aws/pilot-release; class B, docs class for CI.\n' "$commit" "$id" > "$rolldir/release-pr-body.txt"
-    if done_ok W8R; then printf "Note: W8's restart failed and the stack was recovered by hand (W8R); the outage budget was breached and U7 did not pass. The record file says what was done.\n" >> "$rolldir/release-pr-body.txt"; fi
+    if done_ok W8R; then printf "Note: %s; the stack was recovered by hand (W8R); the outage budget was breached and U7 did not pass. The record file says what was done.\n" "$(w8r_sequence)" >> "$rolldir/release-pr-body.txt"; fi
     for f in F1 F2 F3; do
       if has "$f" breach; then printf 'Note: at %s a records snapshot failed (last at %s) and worked again at %s, with a newer snapshot at %s; recorded as a breach (exit 46), not a pass (issue #384).\n' "$f" "$(field "$f" breach last_failed_at)" "$(field "$f" breach works_again_at)" "$(field "$f" breach newest_snapshot_at)" >> "$rolldir/release-pr-body.txt"; fi
     done
@@ -1119,6 +1119,17 @@ u12() {
   fi
   echo "pilot-release PR #${url##*/}: $url (draft; merge it yourself)"
   pass "the record is in $record_file and the pilot-release PR is open as a draft; identities: none lost since U7, $new new"
+}
+w8r_sequence() {
+  local line failed handler
+  line="$(grep -F '"event":"recovered"' "$record" | tail -1 || true)"
+  failed="$(sed -nE 's/.*"failed_task":"([^"]*)".*/\1/p' <<<"$line")"
+  handler="$(sed -nE 's/.*"handler":"([^"]*)".*/\1/p' <<<"$line")"
+  case "$handler" in
+    after) echo "W8 failed at $failed after the forced restart ran" ;;
+    before) echo "W8 restarted the stack and then failed at $failed" ;;
+    *) echo "W8's restart failed" ;;
+  esac
 }
 done_ok() { grep -qE "\"step\":\"$1\",\"event\":\"end\",.*\"exit\":0\}" "$record"; }
 last_end() { grep -F "\"step\":\"$1\",\"event\":\"end\"" "$record" | tail -1 | sed -nE 's/.*"exit":([0-9]+)\}$/\1/p'; }

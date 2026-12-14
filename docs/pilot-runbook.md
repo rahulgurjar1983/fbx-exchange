@@ -845,7 +845,8 @@ file to `w8-recovery.txt` and journals `W8R recovered` with `"budget":"breached"
 `all` then skips
 W8, and U7 compares as always: when every family but the play passes it exits 45, which is not a
 pass; `all` goes on only after a 45 that follows W8R, so U8, U9, U10 and F1 to F3 still run. U12's
-record and the `pilot-release` pull request say the restart failed, the budget was breached, U7
+record and the `pilot-release` pull request say where the forced restart ran and which task failed
+(the journal's `"handler"` and failed task), the budget was breached, U7
 did not pass and what was done. Any other failing family stops U7 with its own code as before. U7 refuses outright after a failed W8
 without W8R.
 W8 does not try to foresee this failure before the restart: with every range fixed and outside

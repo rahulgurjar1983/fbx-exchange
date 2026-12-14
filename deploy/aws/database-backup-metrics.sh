@@ -9,7 +9,7 @@ data=/var/lib/postgresql/data
 sample_s="${FBX_WAL_SAMPLE_SECONDS:-120}"
 [[ "$sample_s" =~ ^[1-9][0-9]*$ ]] || { echo "FBX_WAL_SAMPLE_SECONDS is not a positive whole number of seconds" >&2; exit 1; }
 wal_kb() {
-  docker exec -u postgres "$container" du -sk "$data/pg_wal" | awk 'NR == 1 { print $1 }'
+  docker exec -u postgres "$container" du -sk "$data/pg_wal" | awk 'NR == 1 { print $1 }' || true
 }
 free_kb="$(docker exec -u postgres "$container" df -Pk "$data" | awk 'NR == 2 { print $4 }')"
 [[ "$free_kb" =~ ^[0-9]+$ ]] || { echo "$container gave no free disk figure for $data, so the disk exhaustion projection is unknown" >&2; exit 1; }

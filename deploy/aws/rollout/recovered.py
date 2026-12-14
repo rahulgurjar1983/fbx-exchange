@@ -8,6 +8,56 @@ import compare
 
 HANDLER = "Restart the stack"
 BLOCK = re.compile(r"(?m)^(?=(?:TASK|RUNNING HANDLER) \[)")
+PLAYBOOK = Path(__file__).resolve().parent.parent / "ansible" / "pilot.yml"
+IMPORT = re.compile(r"^\s*ansible\.builtin\.import_tasks:\s*(\S+)\s*$")
+TASK = re.compile(r"^(\s*)- name:\s*(.*?)\s*$")
+
+
+def play_section(path):
+    lines, inside = [], False
+    for line in path.read_text().splitlines():
+        if line.rstrip() == "  tasks:":
+            inside = True
+            continue
+        if inside and (line.startswith("  handlers:") or (line and not line[0].isspace())):
+            break
+        if inside:
+            lines.append(line)
+    return lines
+
+
+def play_tasks(path, top):
+    lines = play_section(path) if top else path.read_text().splitlines()
+    blocks, indent, current = [], None, None
+    for line in lines:
+        m = TASK.match(line)
+        if m and (indent is None or len(m.group(1)) == indent):
+            indent = len(m.group(1))
+            current = [m.group(2), []]
+            blocks.append(current)
+        elif current is not None:
+            current[1].append(line)
+    names = []
+    for name, body in blocks:
+        imported = [m.group(1) for m in (IMPORT.match(line) for line in body) if m]
+        if not imported:
+            names.append(name)
+            continue
+        try:
+            names += play_tasks(path.parent / imported[0], False)
+        except OSError:
+            continue
+    return names
+
+
+def task_names():
+    try:
+        return play_tasks(PLAYBOOK, True)
+    except (OSError, ValueError):
+        return []
+
+
+TASKS = task_names()
 
 
 def blocks(play):
@@ -28,9 +78,14 @@ def handler_state(parts, handler_i):
     return "missing"
 
 
-def skipped_after(parts, fail_i):
-    return [name for kind, name, block in parts[fail_i + 1:]
-            if kind == "TASK" and re.search(r"(?m)^skipping: ", block)]
+def skipped_after(parts, fail_i, tasks):
+    kind, name, _ = parts[fail_i]
+    if kind == "RUNNING HANDLER":
+        before = [n for k, n, _ in parts[:fail_i] if k == "TASK"]
+        name = before[-1] if before else ""
+    if name not in tasks:
+        return []
+    return tasks[tasks.index(name) + 1:]
 
 
 def problems(play, expected):
@@ -52,7 +107,7 @@ def problems(play, expected):
     fail_i = failed[0]
     got = compare.changed_tasks(play)
     name = parts[fail_i][1]
-    detail = {"failed_task": name, "handler": "", "skipped": skipped_after(parts, fail_i)}
+    detail = {"failed_task": name, "handler": "", "skipped": skipped_after(parts, fail_i, TASKS)}
     if fail_i == handler_i:
         want = set(expected) - {HANDLER}
         if got != want:
@@ -67,9 +122,9 @@ def problems(play, expected):
     state = handler_state(parts, handler_i)
     if state == "missing":
         found.append(f"the {HANDLER} block has no result, so the handler did not run and the play never showed the stack restarted")
-    elif state == "failed" and handler_i < fail_i:
-        found.append(f"the {HANDLER} failed, so the play did not restart the stack before failing at {name}")
     if fail_i < handler_i:
+        if state == "failed":
+            found.append(f"the {HANDLER} failed, so the play did not restart the stack before failing at {name}")
         detail["handler"] = "after" if state == "ran" else state
         said = f"failed at {name} and the forced {HANDLER} ran afterwards" if state == "ran" \
             else f"failed at {name} and the forced {HANDLER} failed afterwards"
