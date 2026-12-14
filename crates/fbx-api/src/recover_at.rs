@@ -70,8 +70,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use fbx_journal::{
-        Body, Chain, Checkpoint, Generation, Record, RecordFormat, Segment, SegmentKey, UtcMicros,
-        walk,
+        Body, Chain, Checkpoint, Custody, Generation, OperatorKey, Rail, Record, RecordFormat,
+        Segment, SegmentKey, UtcMicros, walk,
     };
 
     use super::orphans;
@@ -194,6 +194,65 @@ mod tests {
         assert!(
             walk(&without, Checkpoint::before_launch(G1), None).ambiguous,
             "leaving out the older branch makes the walk ambiguous at the cut"
+        );
+    }
+
+    fn switch_custody() -> Custody {
+        Custody::new(
+            vec![Rail {
+                id: "BTC/bitcoin-regtest".to_owned(),
+                minimum: 10_000,
+                token: None,
+            }],
+            [
+                OperatorKey::from_bytes([1; 32]),
+                OperatorKey::from_bytes([3; 32]),
+            ],
+        )
+        .expect("custody terms")
+    }
+
+    #[test]
+    fn recover_at_reads_a_journal_holding_the_switch() {
+        let (mut chain, launch) =
+            Chain::launch_format_2(G1, UtcMicros::new(1), 2, switch_custody())
+                .expect("a format-2 launch");
+        let listed = chain
+            .append(UtcMicros::new(2), None, Body::BookListed)
+            .expect("a listing");
+        let switch = chain
+            .append(
+                UtcMicros::new(3),
+                None,
+                Body::Snapshot {
+                    covers: chain.head().position,
+                    digest: [7; 32],
+                    format: 5,
+                },
+            )
+            .expect("a switch record");
+        let after = sample(&mut chain, 4);
+        let mut store = BTreeMap::new();
+        stored(&mut store, &[launch, listed, switch, after]);
+        let walked = walk(&store, Checkpoint::before_launch(G1), None);
+        assert_eq!(
+            walked.snapshot,
+            Some(5),
+            "the walk carries the switch's encoding"
+        );
+        assert!(
+            walked
+                .records
+                .iter()
+                .any(|r| matches!(r.body, Body::Snapshot { format: 5, .. })),
+            "the switch record is on the walk: {:?}",
+            walked.records
+        );
+        let cut = checkpoint(walked.records.last().expect("a record"));
+        let found = orphans(&store, G1, cut);
+        assert!(
+            found.is_empty(),
+            "a cut at the head names no segment as orphaned: {found:?}"
         );
     }
 }

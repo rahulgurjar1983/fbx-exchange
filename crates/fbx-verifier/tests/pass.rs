@@ -985,3 +985,75 @@ async fn a_restart_at_the_switch_refuses_an_encoding_4_record_in_the_next_segmen
         "a restart from the switch's checkpoint held an encoding-4 record"
     );
 }
+
+fn switch_only_records() -> Vec<Record> {
+    let custody = Custody::new(
+        vec![Rail {
+            id: "BTC/bitcoin-regtest".to_owned(),
+            minimum: 10_000,
+            token: None,
+        }],
+        [
+            OperatorKey::from_bytes([1; 32]),
+            OperatorKey::from_bytes([3; 32]),
+        ],
+    )
+    .expect("custody terms");
+    let (mut chain, launch) =
+        Chain::launch_format_2(G1, UtcMicros::new(T0), 2, custody).expect("a format-2 launch");
+    let listed = chain
+        .append(UtcMicros::new(T0 + 1), None, Body::BookListed)
+        .expect("a listing");
+    let switch = chain
+        .append(
+            UtcMicros::new(T0 + 2),
+            None,
+            Body::Snapshot {
+                covers: chain.head().position,
+                digest: [7; 32],
+                format: 5,
+            },
+        )
+        .expect("a switch record");
+    let after = chain
+        .append(
+            UtcMicros::new(T0 + 3),
+            None,
+            Body::ClockSample {
+                offset_ns: 412,
+                error_ns: 900,
+            },
+        )
+        .expect("a clock sample");
+    vec![launch, listed, switch, after]
+}
+
+#[tokio::test]
+async fn the_verifier_walks_a_journal_holding_the_switch() {
+    let mut w = world().await;
+    let records = switch_only_records();
+    w.append_and_define(&records, &[(1, 3), (4, 4)]).await;
+    w.upload(&records, 1, 3).await;
+    w.upload(&records, 4, 4).await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let pass = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &checkpoint, Some(now()))
+            .await
+            .expect("a pass")
+    };
+    assert_eq!(
+        pass.verdict,
+        Verdict::Complete { advanced: true },
+        "the verifier walked a journal holding the switch"
+    );
+    let held = Checkpoint::read(&checkpoint).expect("the checkpoint at the head");
+    assert_eq!(
+        held.snapshot,
+        Some(5),
+        "the checkpoint carries the encoding the chain held"
+    );
+}
