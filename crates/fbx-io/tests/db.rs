@@ -1612,6 +1612,122 @@ async fn a_committed_segments_read_back_outlasts_the_writers_server_bound() {
 }
 
 #[tokio::test]
+async fn a_maximum_size_committed_segment_reads_back_within_the_read_bound() {
+    let db = fresh().await;
+    let limit = fbx_budget::SEGMENT_BODY_MAX;
+    let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    let mut all = vec![launch];
+    let mut bytes = all[0].to_line().expect("line").len();
+    let mut i = 0_u64;
+    while bytes <= limit {
+        i = i.saturating_add(1);
+        let record = chain
+            .append(
+                UtcMicros::new(T0 + i * 1000),
+                Some(AccountId::new(u128::from(i % 3))),
+                Body::ClockSample {
+                    offset_ns: 0,
+                    error_ns: i,
+                },
+            )
+            .expect("append");
+        bytes = bytes
+            .checked_add(record.to_line().expect("line").len())
+            .and_then(|n| n.checked_add(1))
+            .expect("size");
+        all.push(record);
+    }
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    for chunk in all.chunks(500) {
+        w.renew().await.expect("renew");
+        w.append(chunk).await.expect("append");
+    }
+    let last = w.generation_end(1).await.expect("generation end");
+    let defined = w
+        .define_segment(1, last)
+        .await
+        .expect("the largest segment commits");
+    assert!(defined.bytes().len() <= limit);
+    assert!(
+        defined.bytes().len() * 10 > limit * 9,
+        "the committed segment is near the body limit: {} of {limit}",
+        defined.bytes().len()
+    );
+    let admin = connect(&db.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the rows the rebuild reads");
+    let release = tokio::spawn(async move {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "holds the rows past the statement bound but inside the read-back's own bound, as a loaded database would"
+        )]
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        admin.batch_execute("COMMIT").await.expect("commit");
+    });
+    let started = Instant::now();
+    let read = w
+        .segment(1)
+        .await
+        .expect("the maximum-size read-back outlasts the statement bound");
+    let elapsed = started.elapsed();
+    release.await.expect("the rows are released");
+    assert_eq!(read.expect("defined").bytes(), defined.bytes());
+    assert!(
+        elapsed <= fbx_budget::SEGMENT_READ_BOUND,
+        "the read-back took {elapsed:?} of a {:?} bound",
+        fbx_budget::SEGMENT_READ_BOUND
+    );
+}
+
+#[tokio::test]
+async fn a_read_back_whose_restoration_gets_no_answer_is_not_used_again() {
+    let db = fresh().await;
+    let r = records(20);
+    let (scheme, rest) = db.writer_url.split_once("://").expect("a URL");
+    let (credentials, rest) = rest.split_once('@').expect("credentials");
+    let (host, database) = rest.split_once('/').expect("a database");
+    let stalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy = stalling_proxy(host.to_owned(), std::sync::Arc::clone(&stalled)).await;
+    let through = format!("{scheme}://{credentials}@{proxy}/{database}");
+    let bounds = JournalBounds {
+        statement: Duration::from_millis(400),
+        transaction: Duration::from_millis(200),
+        ..JournalBounds::PRODUCTION
+    };
+    let mut w = JournalDb::connect_with(&through, "a", Duration::from_secs(30), bounds)
+        .await
+        .expect("the lease is free");
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = Instant::now();
+    let read = tokio::time::timeout(Duration::from_secs(20), w.segment(1))
+        .await
+        .expect("the read-back gives up when its restoration gets no answer");
+    let _ = read.expect_err("no answer is an error, not a hang");
+    assert!(
+        started.elapsed() < fbx_budget::SEGMENT_READ_BOUND * 2 + Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    let reused = tokio::time::timeout(Duration::from_secs(2), w.segment(1))
+        .await
+        .expect("a session whose setting could not be restored is not reused");
+    let cause = reused.expect_err("the unusable session refuses the read-back");
+    assert!(cause.is_unavailable(), "{cause}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the unusable session refuses before sending: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn the_database_takes_a_fee_release() {
     let db = fresh().await;
     let r = records(1);

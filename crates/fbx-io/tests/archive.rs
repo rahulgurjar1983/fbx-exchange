@@ -1084,20 +1084,19 @@ async fn lost_definition_reply_reuses_the_committed_segment() {
     );
     let second = world().await;
     let second_store = second.store();
-    let mut dying = second.writer("a", Duration::from_secs(30)).await;
+    let later = records(21);
+    let mut dying = second.writer("a", SHORT).await;
     dying.append(&r).await.expect("append");
-    dying.fail_next_definition_for_test(DefinitionFault::AfterCommit);
-    let lost = dying
+    let committed = dying
         .define_segment(1, 20)
         .await
-        .expect_err("the reply is lost after the commit");
-    assert!(lost.is_storage(), "{lost}");
-    let committed = dying
-        .segment(1)
-        .await
-        .expect("durable")
-        .expect("the claim committed");
-    dying.release().await.expect("release the lease");
+        .expect("the definition committed before the reply was lost");
+    drop(dying);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dead writer's 5 s lease lapse in real time before writer b takes over"
+    )]
+    tokio::time::sleep(PAST_SHORT).await;
     let mut restarted = second.writer("b", Duration::from_secs(30)).await;
     let mut archiver = Archiver::reconcile(&mut restarted, &second_store, trusted_now())
         .await
@@ -1123,6 +1122,24 @@ async fn lost_definition_reply_reuses_the_committed_segment() {
             .as_deref(),
         Some(committed.bytes())
     );
+    restarted
+        .append(&later[20..])
+        .await
+        .expect("a later seal continues the journal");
+    restarted.fail_next_definition_for_test(DefinitionFault::AfterCommit);
+    assert_eq!(
+        archiver
+            .step(&mut restarted, &second_store)
+            .await
+            .expect("the lost reply is read back, not redefined smaller"),
+        Some(head(&later)),
+        "the restarted archiver still reuses a commit whose reply was lost"
+    );
+    assert_eq!(
+        second_store.list().await.expect("list").len(),
+        2,
+        "the committed ranges are put, not defined again"
+    );
 }
 
 #[tokio::test]
@@ -1141,6 +1158,7 @@ async fn a_definition_timed_out_in_flight_reports_it_and_a_lease_expiry_restart_
         .await
         .expect("the lease is free");
     db.append(&r).await.expect("append");
+    let epoch = db.epoch();
     let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
         .await
         .expect("reconcile");
@@ -1149,12 +1167,27 @@ async fn a_definition_timed_out_in_flight_reports_it_and_a_lease_expiry_restart_
         .batch_execute("BEGIN; LOCK TABLE public.segment IN SHARE MODE")
         .await
         .expect("hold the definition's insert");
+    let append_url = w.writer_url.clone();
+    let later_lines: Vec<String> = later[20..]
+        .iter()
+        .map(|r| r.to_line().expect("line"))
+        .collect();
     let release = tokio::spawn(async move {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "appends a seal before the definition's server bound, then holds the insert past it, as a loaded database would"
+        )]
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let appending = connect(&append_url).await;
+        appending
+            .execute("SELECT fbx_append($1, $2)", &[&epoch, &later_lines])
+            .await
+            .expect("a later seal is appended while the definition is in flight");
         #[expect(
             clippy::disallowed_methods,
             reason = "holds the insert past the writer's server bound, as a loaded database would"
         )]
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         admin.batch_execute("COMMIT").await.expect("commit");
     });
     let error = archiver
@@ -1166,12 +1199,19 @@ async fn a_definition_timed_out_in_flight_reports_it_and_a_lease_expiry_restart_
         "the session's own timeout is reported, not the dead connection's: {error}"
     );
     release.await.expect("the insert is released");
-    drop(db);
-    let admin = connect(&w.admin_url).await;
-    admin
-        .execute("UPDATE lease SET expires_at = '-infinity'", &[])
+    let tail: i64 = connect(&w.admin_url)
         .await
-        .expect("expire the dead session's lease");
+        .query_one("SELECT max(seq) FROM journal", &[])
+        .await
+        .expect("the journal's tail")
+        .get(0);
+    assert_eq!(tail, 21, "the later seal was journaled during the fault");
+    drop(db);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dead session's 5 s lease lapse in real time before writer b takes over"
+    )]
+    tokio::time::sleep(PAST_SHORT).await;
     let mut restarted = w.writer("b", Duration::from_secs(30)).await;
     let mut archiver = Archiver::reconcile(&mut restarted, &store, trusted_now())
         .await
@@ -1179,21 +1219,13 @@ async fn a_definition_timed_out_in_flight_reports_it_and_a_lease_expiry_restart_
     assert_eq!(archiver.acknowledged(), None);
     assert_eq!(
         archiver.step(&mut restarted, &store).await.expect("step"),
-        Some(head(&r)),
-        "the restarted archiver defines and puts the records the timeout left unclaimed"
-    );
-    restarted
-        .append(&later[20..])
-        .await
-        .expect("a later record, as seals continue");
-    assert_eq!(
-        archiver.step(&mut restarted, &store).await.expect("step"),
         Some(head(&later)),
-        "the later record is acknowledged after its put"
+        "the restarted archiver defines and puts the records the timeout left unclaimed"
     );
     assert_eq!(
         restarted.segments().await.expect("segments"),
-        vec![SegmentKey::new(G1, 1), SegmentKey::new(G1, 21)]
+        vec![SegmentKey::new(G1, 1)],
+        "one contiguous segment covers the records the fault left behind"
     );
     assert_eq!(
         walk(
@@ -1203,6 +1235,6 @@ async fn a_definition_timed_out_in_flight_reports_it_and_a_lease_expiry_restart_
         )
         .records,
         later,
-        "the backup verifier reads every affected record"
+        "the backup verifier reads every affected record, the later seal included"
     );
 }
