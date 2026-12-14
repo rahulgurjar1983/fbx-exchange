@@ -70,8 +70,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use fbx_journal::{
-        Body, Chain, Checkpoint, Custody, Generation, OperatorKey, Rail, Record, RecordFormat,
-        Segment, SegmentKey, UtcMicros, walk,
+        Body, Chain, Checkpoint, Generation, Record, RecordFormat, Segment, SegmentKey, UtcMicros,
+        walk,
     };
 
     use super::orphans;
@@ -127,15 +127,17 @@ mod tests {
         parent: Checkpoint,
         orphaned: Vec<SegmentKey>,
         records: u64,
+        format: RecordFormat,
+        snapshot: Option<u32>,
     ) -> (SegmentKey, Checkpoint) {
         let at = parent.position.seq().saturating_mul(10);
         let (mut chain, recovery) = Chain::recover(
             generation,
             parent,
-            RecordFormat::One,
+            format,
             orphaned,
             UtcMicros::new(at),
-            None,
+            snapshot,
         )
         .expect("a recovery");
         let mut segment = vec![recovery];
@@ -150,7 +152,15 @@ mod tests {
     fn orphans_span_generations() {
         let mut store = BTreeMap::new();
         let (cut, end_of_g1, g1_past_the_cut) = launched(&mut store);
-        let (g2_segment, _) = recovered(&mut store, G2, end_of_g1, Vec::new(), 3);
+        let (g2_segment, _) = recovered(
+            &mut store,
+            G2,
+            end_of_g1,
+            Vec::new(),
+            3,
+            RecordFormat::One,
+            None,
+        );
         let walked = walk(&store, Checkpoint::before_launch(G1), None);
         assert!(
             walked.active.contains(&g2_segment) && !walked.ambiguous,
@@ -168,9 +178,24 @@ mod tests {
     fn a_second_recovery_at_a_used_cut_walks_unambiguously() {
         let mut store = BTreeMap::new();
         let (cut, _, g1_past_the_cut) = launched(&mut store);
-        let (older_branch, _) = recovered(&mut store, G2, cut, vec![g1_past_the_cut], 2);
-        let (newer_branch, _) =
-            recovered(&mut store, G3, cut, vec![g1_past_the_cut, older_branch], 1);
+        let (older_branch, _) = recovered(
+            &mut store,
+            G2,
+            cut,
+            vec![g1_past_the_cut],
+            2,
+            RecordFormat::One,
+            None,
+        );
+        let (newer_branch, _) = recovered(
+            &mut store,
+            G3,
+            cut,
+            vec![g1_past_the_cut, older_branch],
+            1,
+            RecordFormat::One,
+            None,
+        );
         let walked = walk(&store, Checkpoint::before_launch(G1), None);
         assert!(
             walked.active.contains(&newer_branch) && !walked.active.contains(&older_branch),
@@ -183,60 +208,68 @@ mod tests {
             "both branches at the cut are orphaned, the one the walk no longer reaches too"
         );
         let mut with_it = store.clone();
-        let (_, end) = recovered(&mut with_it, G4, cut, found, 2);
+        let (_, end) = recovered(&mut with_it, G4, cut, found, 2, RecordFormat::One, None);
         let walked = walk(&with_it, Checkpoint::before_launch(G1), None);
         assert!(
             !walked.ambiguous && walked.end == end,
             "the new recovery names every branch at the cut, so the walk takes it: {walked:?}"
         );
         let mut without = store.clone();
-        recovered(&mut without, G4, cut, vec![newer_branch], 2);
+        recovered(
+            &mut without,
+            G4,
+            cut,
+            vec![newer_branch],
+            2,
+            RecordFormat::One,
+            None,
+        );
         assert!(
             walk(&without, Checkpoint::before_launch(G1), None).ambiguous,
             "leaving out the older branch makes the walk ambiguous at the cut"
         );
     }
 
-    fn switch_custody() -> Custody {
-        Custody::new(
-            vec![Rail {
-                id: "BTC/bitcoin-regtest".to_owned(),
-                minimum: 10_000,
-                token: None,
-            }],
-            [
-                OperatorKey::from_bytes([1; 32]),
-                OperatorKey::from_bytes([3; 32]),
-            ],
-        )
-        .expect("custody terms")
+    const SWITCH_FIXTURE: &str = include_str!("../../../check/switch_fixture.json");
+
+    fn switch_records() -> Vec<Record> {
+        let doc: serde_json::Value =
+            serde_json::from_str(SWITCH_FIXTURE).expect("the switch fixture parses");
+        let records = doc["journal"]
+            .as_array()
+            .expect("the fixture's journal")
+            .iter()
+            .map(|item| {
+                let text = item["line"].as_str().expect("a record line");
+                let record = Record::parse_line(text).expect("the fixture's record parses");
+                assert_eq!(
+                    record.hash().expect("a record hash").to_string(),
+                    item["hash"].as_str().expect("a record hash"),
+                    "the fixture's line hashes to its published hash"
+                );
+                record
+            })
+            .collect::<Vec<_>>();
+        let Body::Snapshot { digest, format, .. } = &records[2].body else {
+            panic!("the fixture's third record is the switch")
+        };
+        assert_eq!(*format, 5, "the fixture's switch is encoding 5");
+        assert_eq!(
+            digest.to_string(),
+            doc["sha256"].as_str().expect("the object's digest"),
+            "the switch names the fixture object's digest"
+        );
+        records
     }
 
     #[test]
     fn recover_at_reads_a_journal_holding_the_switch() {
-        let (mut chain, launch) =
-            Chain::launch_format_2(G1, UtcMicros::new(1), 2, switch_custody())
-                .expect("a format-2 launch");
-        let listed = chain
-            .append(UtcMicros::new(2), None, Body::BookListed)
-            .expect("a listing");
-        let switch = chain
-            .append(
-                UtcMicros::new(3),
-                None,
-                Body::Snapshot {
-                    covers: chain.head().position,
-                    digest: [7; 32],
-                    format: 5,
-                },
-            )
-            .expect("a switch record");
-        let after = sample(&mut chain, 4);
-        let before_switch = vec![launch, listed];
+        let records = switch_records();
+        let launch = records[0].position.generation();
         let mut store = BTreeMap::new();
-        stored(&mut store, &before_switch);
-        let switched = stored(&mut store, &[switch, after]);
-        let walked = walk(&store, Checkpoint::before_launch(G1), None);
+        stored(&mut store, &records[..2]);
+        let switched = stored(&mut store, &records[2..]);
+        let walked = walk(&store, Checkpoint::before_launch(launch), None);
         assert_eq!(
             walked.snapshot,
             Some(5),
@@ -251,16 +284,45 @@ mod tests {
             walked.records
         );
         let head = checkpoint(walked.records.last().expect("a record"));
-        let found = orphans(&store, G1, head);
+        let found = orphans(&store, launch, head);
         assert!(
             found.is_empty(),
             "a cut at the head names no segment as orphaned: {found:?}"
         );
-        let before = checkpoint(&before_switch[1]);
+        let before = checkpoint(&records[1]);
         assert_eq!(
-            orphans(&store, G1, before),
+            orphans(&store, launch, before),
             vec![switched],
             "a cut before the switch orphans the segment the switch opens"
+        );
+        let at_switch = checkpoint(&records[2]);
+        assert!(
+            orphans(&store, launch, at_switch).is_empty(),
+            "a cut at the switch keeps the segment that starts with it"
+        );
+        let mut recovered_store = store.clone();
+        let (recovered_segment, end) = recovered(
+            &mut recovered_store,
+            G2,
+            at_switch,
+            vec![switched],
+            1,
+            RecordFormat::Two,
+            Some(5),
+        );
+        let walked = walk(&recovered_store, Checkpoint::before_launch(launch), Some(5));
+        assert!(
+            !walked.ambiguous && walked.end == end,
+            "a recovery cut at the switch names the segment it replaces: {walked:?}"
+        );
+        assert_eq!(
+            walked.snapshot,
+            Some(5),
+            "a recovery cut at the switch keeps the switch's encoding"
+        );
+        assert!(
+            walked.active.contains(&recovered_segment) && !walked.active.contains(&switched),
+            "the recovery's segment is the walk's, not the switch segment it orphaned: {walked:?}"
         );
     }
 }

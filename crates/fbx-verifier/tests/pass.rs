@@ -986,78 +986,74 @@ async fn a_restart_at_the_switch_refuses_an_encoding_4_record_in_the_next_segmen
     );
 }
 
-const SWITCH_OBJECT_HEX: &str = include_str!("../../../check/snapshot_encoding_5_open.hex");
+const SWITCH_FIXTURE: &str = include_str!("../../../check/switch_fixture.json");
 
-fn switch_object_and_digest() -> (Vec<u8>, [u8; 32]) {
-    let mut lines = SWITCH_OBJECT_HEX.lines();
-    let object = hex::decode(lines.next().expect("the object's hex")).expect("encoding-5 hex");
-    let digest = lines
-        .next()
-        .and_then(|line| line.strip_prefix("sha256 "))
-        .expect("the oracle's published digest");
-    let mut bytes = [0_u8; 32];
-    hex::decode_to_slice(digest, &mut bytes).expect("a SHA-256");
-    (object, bytes)
+struct SwitchFixture {
+    records: Vec<Record>,
+    object: Vec<u8>,
+}
+
+fn switch_fixture() -> SwitchFixture {
+    let value: serde_json::Value =
+        serde_json::from_str(SWITCH_FIXTURE).expect("the switch fixture parses");
+    let records = value["journal"]
+        .as_array()
+        .expect("the fixture's journal")
+        .iter()
+        .map(|item| {
+            let text = item["line"].as_str().expect("a record line");
+            let record = Record::parse_line(text).expect("the fixture's record parses");
+            assert_eq!(
+                record.hash().expect("a record hash").to_string(),
+                item["hash"].as_str().expect("a record hash"),
+                "the fixture's line hashes to its published hash"
+            );
+            record
+        })
+        .collect::<Vec<_>>();
+    let object =
+        hex::decode(value["object"].as_str().expect("the object's hex")).expect("the object's hex");
+    let digest = hex::decode(value["sha256"].as_str().expect("the object's digest"))
+        .expect("the object's digest");
+    let digest = <[u8; 32]>::try_from(digest.as_slice()).expect("a SHA-256");
+    let Body::Snapshot {
+        covers,
+        digest: named,
+        format,
+    } = &records[2].body
+    else {
+        panic!("the fixture's third record is the switch")
+    };
+    assert_eq!(*format, 5, "the fixture's switch is encoding 5");
+    assert_eq!(
+        *covers, records[1].position,
+        "the switch covers the listing"
+    );
+    assert_eq!(
+        *named, digest,
+        "the switch names the fixture object's digest"
+    );
+    SwitchFixture { records, object }
 }
 
 fn snapshot_key(at: Position) -> String {
     format!("snapshots/{:032x}/{:020}", at.generation().get(), at.seq())
 }
 
-fn switch_only_records(digest: [u8; 32]) -> Vec<Record> {
-    let custody = Custody::new(
-        vec![Rail {
-            id: "BTC/bitcoin-regtest".to_owned(),
-            minimum: 10_000,
-            token: None,
-        }],
-        [
-            OperatorKey::from_bytes([1; 32]),
-            OperatorKey::from_bytes([3; 32]),
-        ],
-    )
-    .expect("custody terms");
-    let (mut chain, launch) =
-        Chain::launch_format_2(G1, UtcMicros::new(T0), 2, custody).expect("a format-2 launch");
-    let listed = chain
-        .append(UtcMicros::new(T0 + 1), None, Body::BookListed)
-        .expect("a listing");
-    let switch = chain
-        .append(
-            UtcMicros::new(T0 + 2),
-            None,
-            Body::Snapshot {
-                covers: chain.head().position,
-                digest,
-                format: 5,
-            },
-        )
-        .expect("a switch record");
-    let after = chain
-        .append(
-            UtcMicros::new(T0 + 3),
-            None,
-            Body::ClockSample {
-                offset_ns: 412,
-                error_ns: 900,
-            },
-        )
-        .expect("a clock sample");
-    vec![launch, listed, switch, after]
-}
-
 #[tokio::test]
 async fn the_verifier_walks_a_journal_holding_the_switch() {
     let mut w = world().await;
-    let (object, digest) = switch_object_and_digest();
-    let records = switch_only_records(digest);
+    let fixture = switch_fixture();
+    let records = &fixture.records;
     let Body::Snapshot { covers, .. } = &records[2].body else {
         panic!("a switch record")
     };
-    w.storage.put_both(&snapshot_key(*covers), &object).await;
-    w.append_and_define(&records, &[(1, 3), (4, 4)]).await;
-    w.upload(&records, 1, 3).await;
-    w.upload(&records, 4, 4).await;
+    w.storage
+        .put_both(&snapshot_key(*covers), &fixture.object)
+        .await;
+    w.append_and_define(records, &[(1, 2), (3, 4)]).await;
+    w.upload(records, 1, 2).await;
+    w.upload(records, 3, 4).await;
     let dir = tempfile::tempdir().expect("a temporary directory");
     let checkpoint = path(&dir);
     let pass = {

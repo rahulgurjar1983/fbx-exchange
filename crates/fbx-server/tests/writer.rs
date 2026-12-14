@@ -1713,6 +1713,32 @@ async fn start_on(w: &World, store: &SegmentStore, holder: &str) -> Writer {
     .expect("start")
 }
 
+/// A world whose journal is `w`'s record for record, so a test can start a writer at the same
+/// head and write a record there without appending to `w`'s journal.
+async fn journal_copy(w: &World) -> World {
+    let copy = world().await;
+    let source = JournalDb::connect(&w.writer_url, "scan", LEASE)
+        .await
+        .expect("the lease is free");
+    let records = source.records(1).await.expect("records");
+    source
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut target = JournalDb::connect(&copy.writer_url, "copy", LEASE)
+        .await
+        .expect("the lease is free");
+    target
+        .append(&records)
+        .await
+        .expect("the copy takes the journal");
+    target
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    copy
+}
+
 /// Two snapshots of one journal, both with the old key, and the engine at its head, the writer
 /// gone.
 async fn two_plain_snapshots(w: &World) -> (Position, Position, fbx_core::engine::Engine) {
@@ -19284,6 +19310,16 @@ fn kept_batches(book: &ciborium::Value) -> std::collections::BTreeSet<u64> {
     keep
 }
 
+/// The `open.batch` of every live order in an encoding-4/5 state's book, the batches that rest.
+fn live_batches(book: &ciborium::Value) -> std::collections::BTreeSet<u64> {
+    let engine = read_field(book, "engine");
+    array_of(engine.and_then(|e| read_field(e, "live")))
+        .iter()
+        .filter_map(|live| pair_of(live).get(1).and_then(|v| read_field(v, "open")))
+        .filter_map(|open| read_field(open, "batch").and_then(batch_of))
+        .collect()
+}
+
 /// A position in an encoding-4/5 state: its generation and sequence number.
 fn position_in(value: &ciborium::Value) -> Option<(u128, u64)> {
     let ciborium::Value::Bytes(bytes) = read_field(value, "gen")? else {
@@ -19506,6 +19542,103 @@ async fn the_drill_decodes_encoding_5() {
         .expect("a clean stop gives the lease back");
 }
 
+const SWITCH_FIXTURE: &str = include_str!("../../../check/switch_fixture.json");
+
+fn shared_switch_fixture() -> (Vec<Record>, Vec<u8>, Position) {
+    let value: serde_json::Value =
+        serde_json::from_str(SWITCH_FIXTURE).expect("the switch fixture parses");
+    let records = value["journal"]
+        .as_array()
+        .expect("the fixture's journal")
+        .iter()
+        .map(|item| {
+            let text = item["line"].as_str().expect("a record line");
+            let record = Record::parse_line(text).expect("the fixture's record parses");
+            assert_eq!(
+                record.hash().expect("a record hash").to_string(),
+                item["hash"].as_str().expect("a record hash"),
+                "the fixture's line hashes to its published hash"
+            );
+            record
+        })
+        .collect::<Vec<_>>();
+    let object = unhex(value["object"].as_str().expect("the object's hex"));
+    let named = unhex(value["sha256"].as_str().expect("the object's digest"));
+    assert_eq!(
+        digest(&object).as_slice(),
+        named.as_slice(),
+        "the fixture object hashes to its published digest"
+    );
+    let Body::Snapshot {
+        digest: record_digest,
+        covers,
+        ..
+    } = &records[2].body
+    else {
+        panic!("the fixture's third record is the switch")
+    };
+    assert_eq!(
+        record_digest.as_slice(),
+        named.as_slice(),
+        "the switch names the fixture object's digest"
+    );
+    (records, object, *covers)
+}
+
+#[tokio::test]
+async fn the_shared_switch_fixture_restores_and_stays_switched() {
+    let w = world().await;
+    let (records, object, covers) = shared_switch_fixture();
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&records)
+        .await
+        .expect("the fixture's journal appends");
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    w.store
+        .put_snapshot(covers, &object, UtcMicros::new(T0))
+        .await
+        .expect("the fixture's object");
+    let mut writer = Writer::start(
+        JournalDb::connect(&w.writer_url, "reader", LEASE)
+            .await
+            .expect("the lease is free"),
+        w.store.clone(),
+        covers.generation(),
+        records.last().expect("a record").time,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the switch fixture restores");
+    assert_eq!(
+        writer.restored_from(),
+        Some(covers),
+        "the fixture's switch object is the one the restore reads"
+    );
+    assert!(
+        writer.passed_over().is_empty(),
+        "{:?}",
+        writer.passed_over()
+    );
+    writer
+        .snapshot(UtcMicros::new(
+            records.last().expect("a record").time.get() + 1_000_000,
+        ))
+        .await
+        .expect("a snapshot after the restore");
+    let Body::Snapshot { format, .. } = last_body(&writer).await else {
+        panic!("a snapshot record")
+    };
+    assert_eq!(format, 5, "a restored encoding-5 book stays switched");
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+}
+
 #[tokio::test]
 async fn s2a_writes_encoding_5_after_the_switch() {
     let w = world().await;
@@ -19613,9 +19746,13 @@ async fn a_restore_from_each_snapshot_equals_a_full_replay_to_the_same_record() 
     full.release()
         .await
         .expect("a clean stop gives the lease back");
+    let next_at = UtcMicros::new(T0 + 500_000_000);
+    let mut restored_lines = Vec::new();
+    let mut restored_objects = Vec::new();
     for (k, covers) in snapshots.iter().enumerate() {
+        let copy = journal_copy(&w).await;
         let only = bucket_with_only(&w, *covers, false).await;
-        let restored = start_on(&w, &only.store, &format!("r{k}")).await;
+        let mut restored = start_on(&copy, &only.store, &format!("r{k}")).await;
         assert_eq!(
             restored.restored_from(),
             Some(*covers),
@@ -19627,10 +19764,77 @@ async fn a_restore_from_each_snapshot_equals_a_full_replay_to_the_same_record() 
             &engine,
             "snapshot {k}: its tail crossed the switch to the same state as a full replay"
         );
+        let next = restored
+            .snapshot(next_at)
+            .await
+            .expect("the next snapshot each restore writes");
+        let object = only
+            .store
+            .snapshot(next)
+            .await
+            .expect("get")
+            .expect("there");
+        restored_lines.push(last_line(&restored).await);
+        restored_objects.push(object);
         restored
             .release()
             .await
             .expect("a clean stop gives the lease back");
+    }
+    let replay_world = journal_copy(&w).await;
+    let db = JournalDb::connect(&replay_world.writer_url, "full", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut replay = Writer::start_from_launch(
+        db,
+        replay_world.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the whole journal replays");
+    let next = replay
+        .snapshot(next_at)
+        .await
+        .expect("the full replay's next snapshot");
+    let full_line = last_line(&replay).await;
+    let full_object = replay_world
+        .store
+        .snapshot(next)
+        .await
+        .expect("get")
+        .expect("there");
+    replay
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let full_state = cbor(&full_object);
+    let full_book = read_field(&full_state, "book").expect("a book");
+    let full_batches = batches_of(full_book);
+    for (k, (line, object)) in restored_lines.iter().zip(&restored_objects).enumerate() {
+        assert_eq!(
+            line, &full_line,
+            "snapshot {k}: the next snapshot's record and digest are a full replay's"
+        );
+        assert_eq!(
+            digest(object),
+            digest(&full_object),
+            "snapshot {k}: the next snapshot's digest is the full replay's"
+        );
+        let state = cbor(object);
+        assert_eq!(
+            read_field(&state, "format")
+                .and_then(ciborium::Value::as_integer)
+                .and_then(|n| u64::try_from(n).ok()),
+            Some(5),
+            "snapshot {k}: the restored book stays switched"
+        );
+        assert_eq!(
+            batches_of(read_field(&state, "book").expect("a book")),
+            full_batches,
+            "snapshot {k}: the restored book's batch map is the full replay's"
+        );
     }
 }
 
@@ -19747,13 +19951,13 @@ async fn a_commitment_after_the_switch_names_the_same_seal_positions_as_before()
     );
     let before_state = cbor(&four);
     let before_book = read_field(&before_state, "book").expect("a book");
-    let keep = kept_batches(before_book);
+    let live = live_batches(before_book);
     let positions = batches_of(before_book);
     assert!(
-        keep.iter().any(|id| positions
+        live.iter().any(|id| positions
             .get(id)
             .is_some_and(|(generation, _)| *generation == G2.get())),
-        "an order rests since before the recovery, in a batch of the older generation: {positions:?}"
+        "a live order rests since before the recovery, in a batch of the older generation: live batches {live:?}, positions {positions:?}"
     );
     let mut before = twin
         .start_format_2_with("b", signed_custody(regtest()))
