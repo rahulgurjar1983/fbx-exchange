@@ -232,24 +232,35 @@ impl SegmentStore {
         self
     }
 
-    /// Whether a segment put no later than `put_by` is past the bucket's expiry at `now`, a time
-    /// on the trusted clock: `now` is at or after the first 00:00 UTC strictly after `put_by`
-    /// plus the expiry, the lifecycle's rounding to the next midnight (plan 1j D5). The
-    /// lifecycle counts from the put, so `put_by` must be the latest time the put can have been
-    /// made. Never without an expiry.
+    /// Whether a segment whose earliest possible put was `put_from` is past the bucket's expiry
+    /// at `now`, a time on the trusted clock: `now` is at or after the first 00:00 UTC at or
+    /// after creation plus the expiry, the lifecycle's rounding (plan 1j D5). The lifecycle
+    /// counts from the object's creation, at whole seconds, so `put_from` truncated to the second
+    /// is the earliest creation S3 can have seen; a time already on a midnight is its own
+    /// rounding. Never without an expiry.
     #[must_use]
-    pub fn expired_at(&self, put_by: UtcMicros, now: UtcMicros) -> bool {
+    pub fn expired_at(&self, put_from: UtcMicros, now: UtcMicros) -> bool {
         let Some(expiry) = self.expiry else {
             return false;
         };
         let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).unwrap_or(u64::MAX);
-        let after = u64::try_from(expiry.as_micros())
-            .ok()
-            .and_then(|e| put_by.get().checked_add(e));
-        let midnight = after
-            .and_then(|at| at.checked_div(day))
-            .and_then(|days| days.checked_add(1))
-            .and_then(|days| days.checked_mul(day));
+        let midnight = put_from
+            .get()
+            .checked_div(MICROS_PER_SECOND)
+            .and_then(|seconds| seconds.checked_mul(MICROS_PER_SECOND))
+            .and_then(|created| {
+                u64::try_from(expiry.as_micros())
+                    .ok()
+                    .and_then(|e| created.checked_add(e))
+            })
+            .and_then(|after| {
+                let days = after.checked_div(day)?;
+                if after.checked_rem(day) == Some(0) {
+                    Some(after)
+                } else {
+                    days.checked_add(1)?.checked_mul(day)
+                }
+            });
         midnight.is_some_and(|midnight| now.get() >= midnight)
     }
 
@@ -783,6 +794,8 @@ fn retention_deadline(last: UtcMicros, retention: std::time::Duration) -> Result
     let seconds = i64::try_from(seconds).map_err(IoError::storage)?;
     Ok(seconds)
 }
+
+const MICROS_PER_SECOND: u64 = 1_000_000;
 
 const SNAPSHOTS: &str = "snapshots/";
 
