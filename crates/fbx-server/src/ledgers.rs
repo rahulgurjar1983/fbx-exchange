@@ -69,6 +69,9 @@ pub(crate) struct Ledgers {
     credits_out: HashMap<(Identity, u64), Position>,
     held: BTreeMap<(AccountId, Asset), u128>,
     withdrawals: BTreeMap<u64, Withdrawal>,
+    /// Each authorization's `time` and high-water time, by (withdrawal, attempt): plan 1zs
+    /// section 2.4. The high-water time stops moving once its attempt is prepared.
+    auth_times: BTreeMap<(u64, u64), (UtcMicros, UtcMicros)>,
     client_ids: BTreeMap<(AccountId, u64), Position>,
     /// One `client_id` space for house operations, which name no user account (plan 1zr section
     /// 4, "House operation": its key is its `client_id`, one space with both kinds).
@@ -1406,6 +1409,19 @@ impl Ledgers {
                 wallet.state = WalletStatus::Active;
             }
         }
+        for (id, w) in &self.withdrawals {
+            if !w.is_open() {
+                continue;
+            }
+            for (n, a) in &w.authorized {
+                if (a.kind == "send" || a.kind == "bump")
+                    && !w.attempts.contains_key(n)
+                    && let Some((_, high)) = self.auth_times.get_mut(&(*id, *n))
+                {
+                    *high = (*high).max(time);
+                }
+            }
+        }
     }
 
     pub(crate) fn active_wallet(&self, rail: &str, address: &str, time: UtcMicros) -> bool {
@@ -2018,6 +2034,7 @@ impl Ledgers {
         if !may_authorize(w, kind, attempt) {
             return Err(WriterError::refused("authorization state"));
         }
+        self.refuse_after_expiry(id, w, kind, time)?;
         if kind != "cancel" && self.flagged(&w.rail, RailFlag::Paused) {
             return Err(WriterError::refused("authorization on paused rail"));
         }
@@ -2096,6 +2113,7 @@ impl Ledgers {
         self.withdrawal_mut(id)?
             .authorized
             .insert(attempt, authorization);
+        self.auth_times.insert((id, attempt), (time, time));
         Ok(())
     }
 
@@ -2472,6 +2490,7 @@ impl Ledgers {
             credits_out: HashMap::new(),
             held: BTreeMap::new(),
             withdrawals: BTreeMap::new(),
+            auth_times: BTreeMap::new(),
             client_ids: BTreeMap::new(),
             house_client_ids: BTreeMap::new(),
             daily: BTreeMap::new(),
@@ -3270,20 +3289,29 @@ impl Ledgers {
         attempt: u64,
         kind: AttemptKind,
     ) -> Result<Step, WriterError> {
+        let at = self
+            .key_state
+            .last_record_time
+            .unwrap_or_else(|| UtcMicros::new(0));
         let w = self.withdrawal(id)?;
         if let Some(a) = w.attempts.get(&attempt) {
             return Ok(Step::Repeat(a.prepared));
         }
         let mainnet_cancel = self.is_pilot_rules() && kind == AttemptKind::Cancel;
-        if self.paused(w.asset) && !mainnet_cancel {
-            return Err(WriterError::refused("an attempt on a paused asset's rail"));
-        }
-        if !mainnet_cancel && self.flagged(&w.rail, RailFlag::Paused) {
-            return Err(WriterError::refused("an attempt on a paused rail"));
+        let recovery = self.is_recovery_preparation(id, w, attempt, kind, at);
+        if !recovery {
+            if self.paused(w.asset) && !mainnet_cancel {
+                return Err(WriterError::refused("an attempt on a paused asset's rail"));
+            }
+            if !mainnet_cancel && self.flagged(&w.rail, RailFlag::Paused) {
+                return Err(WriterError::refused("an attempt on a paused rail"));
+            }
         }
         let newest = w.attempts.keys().next_back().copied().unwrap_or(0);
         if (!self.is_pilot_rules() && newest.checked_add(1) != Some(attempt))
-            || (self.is_pilot_rules() && w.authorized.keys().next_back().copied() != Some(attempt))
+            || (self.is_pilot_rules()
+                && !recovery
+                && w.authorized.keys().next_back().copied() != Some(attempt))
         {
             return Err(WriterError::refused(
                 "an attempt that is not one past the withdrawal's last",
@@ -3293,7 +3321,7 @@ impl Ledgers {
             State::Requested => {
                 (kind == AttemptKind::Send && attempt == 1) || (mainnet_cancel && attempt > 1)
             }
-            State::Sending => mainnet_cancel || may_prepare(w),
+            State::Sending => recovery || mainnet_cancel || may_prepare(w),
             State::InFlight => true,
             State::Cancelled(_) | State::Completed | State::Failed | State::Ambiguous => false,
         };
@@ -3303,6 +3331,141 @@ impl Ledgers {
             ));
         }
         Ok(Step::New(w.account))
+    }
+
+    /// The longest an authorized send or bump may wait for its preparation, in microseconds.
+    fn unprepared_max_micros() -> u64 {
+        u64::try_from(fbx_budget::UNPREPARED_MAX.as_micros()).unwrap_or(u64::MAX)
+    }
+
+    /// Authorization `attempt`'s age at `at`: the later of its high-water time and `at`, less
+    /// its own time. Never negative (plan 1zs section 2.4).
+    fn attempt_age(&self, id: u64, attempt: u64, at: UtcMicros) -> u64 {
+        let Some((time, high)) = self.auth_times.get(&(id, attempt)).copied() else {
+            return 0;
+        };
+        high.max(at).get().saturating_sub(time.get())
+    }
+
+    /// Whether authorization `attempt` is an unprepared send or bump past its age (plan 1zs
+    /// R1): the writer's `prepare_event_check` and replay both refuse its preparation.
+    fn authorization_expired(&self, id: u64, w: &Withdrawal, attempt: u64, at: UtcMicros) -> bool {
+        w.authorized.get(&attempt).is_some_and(|a| {
+            (a.kind == "send" || a.kind == "bump")
+                && ((!w.attempts.contains_key(&attempt)
+                    && self.attempt_age(id, attempt, at) > Self::unprepared_max_micros())
+                    || self.attempt_is_recovery(id, w, attempt))
+        })
+    }
+
+    /// Whether the withdrawal has any authorization R1 expired (plan 1zs R2, R3).
+    fn expired_attempt(&self, id: u64, w: &Withdrawal, at: UtcMicros) -> bool {
+        w.authorized
+            .keys()
+            .any(|n| self.authorization_expired(id, w, *n, at))
+    }
+
+    /// R2 (plan 1zs): while a withdrawal has an attempt R1 expired, only a cancel is authorized.
+    fn refuse_after_expiry(
+        &self,
+        id: u64,
+        w: &Withdrawal,
+        kind: &str,
+        time: UtcMicros,
+    ) -> Result<(), WriterError> {
+        if !w.is_house_operation() && kind != "cancel" && self.expired_attempt(id, w, time) {
+            return Err(WriterError::refused(
+                "an authorized attempt after an expired attempt: only a cancel",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The live authorizations' distinct nonces on an Ethereum rail (plan 1zs R1x, two live
+    /// nonces).
+    fn live_nonces(w: &Withdrawal) -> BTreeSet<u64> {
+        w.authorized
+            .iter()
+            .filter(|(n, _)| live_authorization(w, **n))
+            .filter_map(|(_, a)| match &a.input {
+                fbx_journal::InputsOrNonce::Nonce(nonce) => Some(*nonce),
+                fbx_journal::InputsOrNonce::Outpoints(_) => None,
+            })
+            .collect()
+    }
+
+    /// Whether `attempt` is an expired preparation R1x takes (plan 1zs section 2.4): the
+    /// withdrawal's rail is paused, it has no live completion, and it has only one live nonce
+    /// (always on Bitcoin).
+    fn recovery_allowed(&self, id: u64, w: &Withdrawal, attempt: u64, at: UtcMicros) -> bool {
+        self.authorization_expired(id, w, attempt, at)
+            && !w.is_house_operation()
+            && self.flagged(&w.rail, RailFlag::Paused)
+            && !w.completions.iter().any(|o| o.ended.is_none())
+            && (network(&w.rail) == "bitcoin" || Self::live_nonces(w).len() <= 1)
+    }
+
+    /// Whether `kind` is a recovery preparation of `attempt` (plan 1zs R1x): an R1x preparation
+    /// when it is a send or bump that the withdrawal's age expired.
+    fn is_recovery_preparation(
+        &self,
+        id: u64,
+        w: &Withdrawal,
+        attempt: u64,
+        kind: AttemptKind,
+        at: UtcMicros,
+    ) -> bool {
+        kind != AttemptKind::Cancel && self.recovery_allowed(id, w, attempt, at)
+    }
+
+    /// Whether `event` is a recovery preparation of its withdrawal at `time` (plan 1zs R1x).
+    pub(crate) fn recovery_preparation(
+        &self,
+        event: &CustodyEvent,
+        time: UtcMicros,
+    ) -> Result<bool, WriterError> {
+        if !self.is_pilot_rules() {
+            return Ok(false);
+        }
+        let CustodyEvent::Pilot(pilot) = event else {
+            return Ok(false);
+        };
+        let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_ref() else {
+            return Ok(false);
+        };
+        let CustodyEvent::WithdrawalPrepared {
+            id, attempt, kind, ..
+        } = base.as_ref()
+        else {
+            return Ok(false);
+        };
+        let w = self.withdrawal(*id)?;
+        Ok(self.is_recovery_preparation(*id, w, *attempt, *kind, time))
+    }
+
+    /// Whether any open withdrawal on `rail` has an attempt R1 expired at `at` (plan 1zs R3).
+    pub(crate) fn rail_expired(&self, rail: &str, at: UtcMicros) -> bool {
+        self.withdrawals.iter().any(|(id, w)| {
+            w.rail == rail
+                && !w.is_house_operation()
+                && w.is_open()
+                && self.expired_attempt(*id, w, at)
+        })
+    }
+
+    /// Whether `attempt` was prepared as a recovery preparation (plan 1zs section 2.4): its
+    /// authorization's high-water time stopped past its age, so its bytes are never broadcast.
+    fn attempt_is_recovery(&self, id: u64, w: &Withdrawal, attempt: u64) -> bool {
+        w.attempts.contains_key(&attempt)
+            && w.authorized.get(&attempt).is_some_and(|a| {
+                (a.kind == "send" || a.kind == "bump")
+                    && self
+                        .auth_times
+                        .get(&(id, attempt))
+                        .is_some_and(|(time, high)| {
+                            high.get().saturating_sub(time.get()) > Self::unprepared_max_micros()
+                        })
+            })
     }
 
     /// Checks that a mainnet repeat of a journaled (id, attempt) preparation carries the first
@@ -3374,7 +3537,6 @@ impl Ledgers {
         let auth = w
             .authorized
             .get(attempt)
-            .filter(|_| w.authorized.keys().next_back() == Some(attempt))
             .ok_or_else(|| WriterError::refused("not newest authorization"))?;
         let kind_name = match kind {
             AttemptKind::Send => "send",
@@ -3384,8 +3546,19 @@ impl Ledgers {
         if auth.kind != kind_name {
             return Err(WriterError::refused("authorization kind differs"));
         }
+        let expired = self.authorization_expired(*id, w, *attempt, time);
+        let recovery = self.is_recovery_preparation(*id, w, *attempt, *kind, time);
+        if expired && !recovery {
+            return Err(WriterError::refused(
+                "a send or bump prepared more than 60 minutes after its authorization",
+            ));
+        }
+        if w.authorized.keys().next_back() != Some(attempt) && !recovery {
+            return Err(WriterError::refused("not newest authorization"));
+        }
         if *kind != AttemptKind::Cancel
             && !w.is_house_operation()
+            && !expired
             && !self.active_wallet(&w.rail, &w.to, time)
         {
             return Err(WriterError::refused(
@@ -3694,6 +3867,9 @@ impl Ledgers {
         txid: &[u8; 32],
     ) -> Result<Step, WriterError> {
         let w = self.withdrawal(id)?;
+        if self.attempt_is_recovery(id, w, attempt) {
+            return Err(WriterError::refused("a recovery preparation is never sent"));
+        }
         if let Some(first) = w.attempts.get(&attempt).and_then(|a| a.sent) {
             return Ok(Step::Repeat(first));
         }
@@ -3738,6 +3914,11 @@ impl Ledgers {
     /// with an earlier `broadcast` result. Returns the withdrawal's account; changes nothing.
     pub(crate) fn broadcast_check(&self, id: u64, attempt: u64) -> Result<AccountId, WriterError> {
         let w = self.withdrawal(id)?;
+        if self.attempt_is_recovery(id, w, attempt) {
+            return Err(WriterError::refused(
+                "a recovery preparation is never broadcast",
+            ));
+        }
         let Some(prepared) = w.attempts.get(&attempt) else {
             return Err(WriterError::refused(
                 "a broadcast before its attempt's withdrawal_prepared",

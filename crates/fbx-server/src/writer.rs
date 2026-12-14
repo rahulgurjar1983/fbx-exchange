@@ -2095,6 +2095,24 @@ impl Writer {
             .await
     }
 
+    /// Writes a recovery preparation and its final completion together (plan 1zs R1x): an
+    /// expired send or bump read from the chain while its rail is paused, taken only with the
+    /// completion that ends the withdrawal, so its bytes can never be broadcast.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
+    /// `landing` is that attempt's final completion; any other failure stops the writer.
+    pub async fn recovery_prepared(
+        &mut self,
+        event: CustodyEvent,
+        landing: Landing,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.prepare_recovery(tx, &event, landing))
+            .await
+    }
+
     /// Writes `withdrawal_broadcast`: what one broadcast of a prepared attempt returned (record
     /// format 2, section 5, `broadcast`). On mainnet a repeat of the newest result answers the
     /// first record and writes nothing; on the test rails every broadcast is its own record.
