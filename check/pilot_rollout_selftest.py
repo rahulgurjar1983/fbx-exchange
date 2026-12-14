@@ -3945,6 +3945,8 @@ def pilot_release_pointer(rig):
     fake_holds = lambda pointer, name: 0
     if pointer_problems(frm, chain, None, fake_holds):
         problems.append(f"a pointer still naming the newest input's from {frm} should pass before that rollout runs")
+    if not pointer_problems(frm, chain, None, lambda pointer, name: 2):
+        problems.append(f"a pointer naming the newest input's from {frm} was taken as a commit although this checkout does not hold it")
     if older and not pointer_problems(chain[older[-1]][1], chain, None, fake_holds):
         problems.append("a pointer naming an earlier input's from should be called stale")
     target = "6" * 40
@@ -3970,6 +3972,8 @@ def pilot_release_pointer(rig):
     next_target = "7" * 40
     if pointer_problems(next_target, after_next, ("d" * 40, next_target, target), fake_holds):
         problems.append("after that rollout a recorded move from the newer input's from should pass as its target while no newer input exists")
+    if commit_holds(P13_FROM, Path(__file__).resolve()) != 1:
+        problems.append("a commit that holds an older version of a file was taken as holding the reviewed version")
     check("L.16", LIVE_NAME, problems)
 
 
