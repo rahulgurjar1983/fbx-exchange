@@ -519,11 +519,37 @@ while it is true and the launch path takes a mainnet or rehearsal journal's term
 - **R1x is slice 2's.** Slice 0 takes R1, R2 and R3 only. The line checker refuses every
   `withdrawal_prepared` of a `send` or `bump` older than 60 minutes; slice 2 adds R1x's
   recovery preparation, with its own vectors, in the same commit as the writer.
+- **"In its transaction" is what replay writes again (builder escalation, 2026-12-15).** A
+  record carries no transaction mark (`crates/fbx-journal/src/record.rs` `Record`: position,
+  format, time, account, prev, body). Replay finds the boundary by writing the transaction again
+  from its first record and requiring the journal's next records to be those, byte for byte
+  (`crates/fbx-server/src/replay.rs` `again` and `same`); every record of one writer transaction
+  carries its `time` (`Tx`, `crates/fbx-server/src/book.rs`). An R1x transaction is the
+  preparation, its `withdrawal_completed`, and that completion's balance block. So the line
+  checker requires the completion next and every record through its balance block at the
+  preparation's time. Two writes at one time whose bytes are those of one transaction are
+  indistinguishable from it to replay and to the checker alike, and both take them.
 - **Encoding 4: the two fields come with plan 1zr's four.** The `pilot` map's two new keys
   and each authorization's `time` and `time_high` are required exactly when plan 1zr's four keys
   are present, and refused without them. A map without all six is spec 1m's form, which the Rust
   encoder writes until 1zr's S5. A map with 1zr's four and not 1zs's two is refused, and so is one
   with 1zs's two and not 1zr's four, so the one format gate cannot be built half.
+- **Until slice 15 the writer refuses a snapshot while an age can still decide (builder
+  escalation, 2026-12-15).** Without `time_high` in encoding 4, a restore rebuilds each
+  authorization's high-water time from the journal's custody records and the record the
+  snapshot covers (`crates/fbx-server/src/restore4.rs` `scan`), while full replay takes every
+  transaction's time. A record of another kind at 61 minutes, a clock step back, and a snapshot
+  at 30 minutes give a restore an age of 30 minutes where full replay gives 61: the restored
+  writer took a preparation full replay refuses (measured on q/12 at e5bbb379 with a probe test,
+  `cargo +1.96.0 test -p fbx-server --test writer`: "the high-water time is 61 minutes" panicked
+  on an accepted preparation). So `snapshot::encode_4` refuses, naming slice 15, while the journal
+  holds an unprepared `send` or `bump` authorization or a recovery preparation (the two cases in
+  which `time_high` decides anything, on an open withdrawal or one a reopening could reopen),
+  as it refuses a house operation until 1zr's S5. A prepared attempt within its age needs no time
+  after its preparation, so the mainnet vectors' whole journal still snapshots. No journal is
+  stranded: a mainnet journal may not launch and the writer refuses every rehearsal journal
+  until S5. Slice 15 writes `time` and `time_high`, lifts this refusal, and runs
+  `a_restore_computes_the_same_age` from encoding 4 and encoding 5.
 - **The journal crate reads and writes both forms; the writer refuses the new one.**
   `Limits` keeps the five-key form beside the four-key form without a change to `AssetLimits`;
   a launch or upgrade whose terms are not pilot-rules but carry `deposit_day` is refused by the
@@ -572,7 +598,9 @@ Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
 `r1x_is_refused_with_two_live_nonces`;
 `a_recovery_preparation_from_in_flight_to_a_since_removed_wallet_is_taken`;
 `expiry_survives_a_clock_step_back`; `two_live_nonces_need_two_cancels`; `a_negative_age_is_zero`;
-`a_restore_computes_the_same_age`. They fail today: nothing reads an authorization's age
+`a_restore_computes_the_same_age`;
+`a_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared`;
+`a_snapshot_waits_for_slice_15_after_a_recovery_preparation`. They fail today: nothing reads an authorization's age
 (`ledgers.rs:2718-2770`).
 
 Wrong builds: age from the writer's wall clock at the call instead of record times; R3 per account
