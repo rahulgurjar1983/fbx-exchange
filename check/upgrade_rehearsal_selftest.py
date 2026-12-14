@@ -319,6 +319,17 @@ def staged():
                        "below": {"line": None, "served_s": 9.0, "state_same": True, "rows_read": 240}}}
 
 
+def switch_staged():
+    at = "d3c2b1a0f9e8d7c6b5a4938271605f4e:2"
+    stage = lambda text: {"line": text, "served_s": 3.5, "serving": True}
+    return {"bound_s": 60.0, "switch_at": at, "stages": {
+        "switch": stage(f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off"),
+        "old": {"refused": True},
+        "missing": stage(f"start: from the launch, 1 passed over: {at} (the object is missing); compressed snapshots off"),
+        "before_cut": stage("start: from the launch, 0 passed over; compressed snapshots off"),
+        "after_cut": stage(f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off")}}
+
+
 def snapshot_plant(name, expect, change):
     f = staged()
     change(f)
@@ -348,6 +359,61 @@ def snapshot_stages():
     snapshot_plant("the rolled-back S1a wrote no snapshot", ["U20"], lambda f: f.update(keys_rolled=[]))
     snapshot_plant("the old release replayed from the launch", ["U22"], lambda f: f["stages"]["below"].update(rows_read=25600))
     snapshot_plant("the old release's rows read unmeasured", ["U22"], lambda f: f["stages"]["below"].update(rows_read=None))
+
+
+def switch_plant(name, expect, change):
+    f = switch_staged()
+    change(f)
+    got = sorted(i for i, why in ur.judge_switch(f).items() if why)
+    need(got == sorted(expect), f"switch plant {name}: red {got}, want {sorted(expect)}")
+
+
+def switch_stages():
+    f = switch_staged()
+    need(sorted(ur.judge_switch(f)) == sorted(ur.SWITCH_CHECK_IDS), "the switch judge answers for every switch check")
+    need(all(not why for why in ur.judge_switch(f).values()), f"the switch control turns no check red: {ur.judge_switch(f)}")
+    need(not set(ur.SWITCH_CHECK_IDS) & (set(ur.CHECK_IDS) | set(ur.SNAPSHOT_CHECK_IDS)),
+         "the switch checks have their own ids")
+    at = f["switch_at"]
+    switch_plant("the new reader from the launch", ["U23"], lambda f: f["stages"]["switch"].update(
+        line="start: from the launch, 1 passed over: x (y); compressed snapshots off"))
+    switch_plant("the new reader passed the switch over", ["U23"], lambda f: f["stages"]["switch"].update(
+        line=f"start: from the snapshot at {at}, 1 passed over: x (y); compressed snapshots off"))
+    switch_plant("the new reader slower than the bound", ["U23"], lambda f: f["stages"]["switch"].update(served_s=61.0))
+    switch_plant("the new reader never served", ["U23"], lambda f: f["stages"]["switch"].update(serving=False))
+    switch_plant("the older reader took the switch", ["U24"], lambda f: f["stages"]["old"].update(refused=False))
+    switch_plant("the missing object raised no pass-over", ["U25"], lambda f: f["stages"]["missing"].update(
+        line="start: from the launch, 0 passed over; compressed snapshots off"))
+    switch_plant("the missing object named another position", ["U25"], lambda f: f["stages"]["missing"].update(
+        line="start: from the launch, 1 passed over: x (the object is missing); compressed snapshots off"))
+    switch_plant("the missing object's reader slower than the bound", ["U25"], lambda f: f["stages"]["missing"].update(served_s=61.0))
+    switch_plant("the cut before the switch started from a snapshot", ["U26"], lambda f: f["stages"]["before_cut"].update(
+        line=f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off"))
+    switch_plant("the cut after the switch dropped it", ["U26"], lambda f: f["stages"]["after_cut"].update(
+        line="start: from the launch, 1 passed over: x (y); compressed snapshots off"))
+    switch_plant("the cut after the switch slower than the bound", ["U26"], lambda f: f["stages"]["after_cut"].update(served_s=61.0))
+    switch_plant("the cut before the switch never served", ["U26"], lambda f: f["stages"]["before_cut"].update(serving=False))
+
+
+def a_recovery_line_chains_from_its_parent():
+    parent_line = json.dumps({"account": None, "body": {"base": "BTC", "book": "BTC-USDT", "exercise_style": None,
+                                                       "expiry": None, "instrument_id": None, "lot": 10000, "max_lots": 10000000,
+                                                       "option_type": None, "product": "spot", "quote": "USDT", "rule_version": 2,
+                                                       "settlement": "USDT", "settlement_style": None, "strike": None, "tick": 10000},
+                              "fmt": 2, "gen": "d3c2b1a0f9e8d7c6b5a4938271605f4e", "kind": "book_listed",
+                              "prev": "05" + "00" * 31, "seq": 2, "time": "2026-11-05T03:00:00.000000Z"},
+                             separators=(",", ":"), sort_keys=True)
+    parent = {"line": parent_line, "hash": __import__("hashlib").sha256(parent_line.encode()).hexdigest()}
+    rec = ur.recovery_line(parent, "51" * 16)
+    body = json.loads(rec["line"])
+    need(body["kind"] == "region_loss_recovery" and body["prev"] == parent["hash"] and body["seq"] == 3,
+         "a recovery line is at the parent's next sequence and names the parent's hash as its prev")
+    need(body["body"]["parent_gen"] == body["gen"] == "51" * 16
+         and body["body"]["parent_hash"] == parent["hash"] and body["body"]["parent_seq"] == 2,
+         "a recovery line names its parent's generation, hash and sequence")
+    need(body["time"] == "2026-11-05T03:00:01.000000Z", "a recovery line is a second after its parent")
+    need(rec["hash"] == __import__("hashlib").sha256(rec["line"].encode()).hexdigest(),
+         "a recovery line's published hash is its line's")
 
 
 def newest_snapshot_reads_the_record_line():
@@ -508,11 +574,13 @@ def scheduled_snapshots_run():
     wf = wf_path.read_text()
     need(re.search(r'^  schedule:\n    - cron: "[0-9]+ [0-9]+ \* \* \*"$', wf, re.M) is not None, "the workflow runs daily on a cron")
     need("python3 -I check/upgrade_rehearsal.py --snapshots" in wf, "the workflow runs the rehearsal's snapshot stages")
+    need("python3 -I check/upgrade_rehearsal.py --switch" in wf, "the workflow runs the rehearsal's switch stages")
     need("python3 -I check/upgrade_rehearsal_selftest.py" in wf, "the workflow runs this selftest first")
     need("github.ref == 'refs/heads/main'" in wf, "the workflow runs on main only")
     need("pull_request" not in wf, "no pull request starts it")
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     need("--snapshots" not in ci, "the pull request workflow never runs the snapshot stages")
+    need("--switch" not in ci, "the pull request workflow never runs the switch stages")
 
 
 def records_a_real_play():
@@ -575,6 +643,8 @@ def main():
     probes_name_the_refusal_body()
     a_refusal_is_printed_whole()
     snapshot_stages()
+    switch_stages()
+    a_recovery_line_chains_from_its_parent()
     newest_snapshot_reads_the_record_line()
     snapshot_hour_alignment()
     restage_recreates_the_front_with_the_exchange()
