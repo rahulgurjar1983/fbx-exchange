@@ -7,7 +7,7 @@ cli="${FBX_AWS_CLI_IMAGE:-public.ecr.aws/aws-cli/aws-cli:2.22.0}"
 container="${FBX_POSTGRES_CONTAINER:-fbx-postgres-1}"
 data=/var/lib/postgresql/data
 sample_s="${FBX_WAL_SAMPLE_SECONDS:-120}"
-[[ "$sample_s" =~ ^[0-9]+$ ]] || { echo "FBX_WAL_SAMPLE_SECONDS is not a whole number of seconds" >&2; exit 1; }
+[[ "$sample_s" =~ ^[1-9][0-9]*$ ]] || { echo "FBX_WAL_SAMPLE_SECONDS is not a positive whole number of seconds" >&2; exit 1; }
 wal_kb() {
   docker exec -u postgres "$container" du -sk "$data/pg_wal" | awk 'NR == 1 { print $1 }'
 }
@@ -21,8 +21,7 @@ second="$(wal_kb)"
 [[ "$second" =~ ^[0-9]+$ ]] || { echo "$container gave no size for $data/pg_wal, so the disk exhaustion projection is unknown" >&2; exit 1; }
 t1="$(date +%s)"
 elapsed=$((t1 - t0))
-[ "$elapsed" -gt 0 ] || elapsed="$sample_s"
-[ "$elapsed" -gt 0 ] || elapsed=1
+[ "$elapsed" -ge "$sample_s" ] || elapsed="$sample_s"
 exhaustion="$(python3 -I - "$free_kb" "$first" "$second" "$elapsed" <<'PY'
 import sys
 free = int(sys.argv[1]) * 1024
