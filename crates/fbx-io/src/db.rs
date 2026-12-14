@@ -806,7 +806,11 @@ impl JournalDb {
             return Ok(None);
         }
         self.statement();
-        bounded(fbx_budget::SEGMENT_READ_BOUND, segment_at(&self.client, first)).await
+        bounded(
+            fbx_budget::SEGMENT_READ_BOUND,
+            segment_at(&self.client, first),
+        )
+        .await
     }
 
     /// The last record from `first` that fits in one bounded segment of its generation.
