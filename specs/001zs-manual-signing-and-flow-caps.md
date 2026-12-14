@@ -542,13 +542,39 @@ while it is true and the launch path takes a mainnet or rehearsal journal's term
   at 30 minutes give a restore an age of 30 minutes where full replay gives 61: the restored
   writer took a preparation full replay refuses (measured on q/12 at e5bbb379 with a probe test,
   `cargo +1.96.0 test -p fbx-server --test writer`: "the high-water time is 61 minutes" panicked
-  on an accepted preparation). So `snapshot::encode_4` refuses, naming slice 15, while the journal
-  holds an unprepared `send` or `bump` authorization or a recovery preparation (the two cases in
-  which `time_high` decides anything, on an open withdrawal or one a reopening could reopen),
-  as it refuses a house operation until 1zr's S5. A prepared attempt within its age needs no time
-  after its preparation, so the mainnet vectors' whole journal still snapshots. No journal is
-  stranded: a mainnet journal may not launch and the writer refuses every rehearsal journal
-  until S5. Slice 15 writes `time` and `time_high`, lifts this refusal, and runs
+  on an accepted preparation). So `snapshot::encode_4` refuses, naming slice 15, while a
+  withdrawal that is open or may reopen holds an unprepared `send` or `bump` authorization or a
+  recovery preparation. Those are the only states in which `time_high` decides anything: the
+  high-water time stops at a preparation and at a withdrawal's end (`inventory_tick` skips a
+  closed withdrawal), and a closed withdrawal opens again only by `withdrawal_reopened`, which
+  `reopen_check` (`crates/fbx-server/src/ledgers.rs`) takes only of a completed withdrawal's live
+  completion or of a not-paid resolution not yet reopened. Neither has a time limit, so a closed
+  withdrawal that may reopen still holds the clock; one that cannot (a failure or a cancel with
+  no not-paid resolution, the usual end of an expired send) does not. It is a refusal like
+  the house operation's until 1zr's S5. A prepared attempt within its age needs no time after
+  its preparation, so the mainnet vectors' whole journal still snapshots.
+- **The refusal never fires in a deployable journal (review 4, 2026-12-15).** Every
+  authorization is a pilot-rules record (`attempt_authorized` exists only in a mainnet or
+  rehearsal journal: the line checker's `PILOT_KINDS`, and `inventory_transition` refuses it
+  otherwise), and no pilot-rules journal can launch: `fbx-api` reads test terms only
+  (`launch_terms::read`), the writer's one launch path refuses pilot-rules terms
+  (`pilot_launch_refusal`, `crates/fbx-server/src/writer.rs`), a format-1 journal cannot
+  upgrade into either (`check_pilot_launch`), and a recovery keeps its parent's terms. That
+  launch refusal named only 1zr's S6, which could land before slice 15, so it now names slice 15
+  too: a pilot-rules launch is refused until the snapshot carries each authorization's `time` and
+  `time_high` (`a_pilot_rules_launch_waits_for_slice_15s_authorization_times`). Slice 15 lifts
+  both refusals together. The refusal's lifetime in any deployable journal is therefore zero; a
+  test journal (the AWS pilot's) holds no authorization at all.
+- **The scan before an upgrade.** A journal that already holds a preparation more than 60 minutes
+  of record time after its authorization fails replay under R1 after an upgrade, and an
+  unprepared `send` or `bump` past 60 minutes holds its rail under R2 and R3.
+  `check/unprepared_age_scan.py` reads the journal with `psql` and fails naming each one; the
+  pilot runbook runs it before upgrading any pilot-rules journal. No such journal exists today.
+- **Restore's clock is a separate defect (queue brief `rst`).** The same sparse scan misses
+  record times that activate a pending owner wallet, on `origin/main` too. Its fix, and lifting
+  the time part of this refusal, is the high-water time carried in the snapshot (slice 15's
+  encoding), not derived from the snapshot's last record.
+  Slice 15 writes `time` and `time_high`, lifts this refusal, and runs
   `a_restore_computes_the_same_age` from encoding 4 and encoding 5.
 - **The journal crate reads and writes both forms; the writer refuses the new one.**
   `Limits` keeps the five-key form beside the four-key form without a change to `AssetLimits`;
@@ -600,7 +626,9 @@ Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
 `expiry_survives_a_clock_step_back`; `two_live_nonces_need_two_cancels`; `a_negative_age_is_zero`;
 `a_restore_computes_the_same_age`;
 `a_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared`;
-`a_snapshot_waits_for_slice_15_after_a_recovery_preparation`. They fail today: nothing reads an authorization's age
+`a_snapshot_waits_for_slice_15_after_a_recovery_preparation`;
+`a_snapshot_is_written_once_an_expired_withdrawal_ends_and_cannot_reopen`;
+`a_pilot_rules_launch_waits_for_slice_15s_authorization_times`. They fail today: nothing reads an authorization's age
 (`ledgers.rs:2718-2770`).
 
 Wrong builds: age from the writer's wall clock at the call instead of record times; R3 per account
