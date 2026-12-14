@@ -359,10 +359,13 @@ impl Archiver {
 ///
 /// A definition's client-side bound covers rebuilding the segment's bytes as well as its one
 /// statement (plan 1j section 4.2), so a call that fails as unanswered, at the transaction
-/// timeout or on a lost connection may still have committed. It reads the durable definition
-/// first: present, that is the segment to put, so a range that committed is never replaced by a
-/// smaller one. Absent, it retries the same range once and then halves it, so a range whose
-/// rebuild outlasts the bound still makes bounded progress. Every range is contiguous in one
+/// timeout or on a lost connection may still have committed. While the session still answers,
+/// it reads the durable definition first: present, that is the segment to put, so a range that
+/// committed is never replaced by a smaller one. Absent, it retries the same range once and
+/// then halves it, so a range whose rebuild outlasts the bound still makes bounded progress; a
+/// chain break on such a retry means the earlier call committed and its row is visible now, so
+/// it is read again and reused. A failure that ended the session cannot be read back here; the
+/// next start's put loop finds the committed definition then. Every range is contiguous in one
 /// generation and cut from the journal's rows. Nothing is acknowledged here; the caller puts
 /// the segment first.
 ///
