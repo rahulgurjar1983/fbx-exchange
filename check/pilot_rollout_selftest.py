@@ -3973,6 +3973,22 @@ def pilot_release_pointer(rig):
     check("L.16", LIVE_NAME, problems)
 
 
+def deploy_records_checkout_has_history(rig):
+    problems = []
+    import yaml
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    job = (workflow.get("jobs") or {}).get("deploy-records") or {}
+    checkout = next((step for step in job.get("steps") or []
+                     if str(step.get("uses", "")).partition("@")[0] == "actions/checkout"), None)
+    if checkout is None:
+        problems.append("the deploy-records job has no actions/checkout step")
+    else:
+        depth = (checkout.get("with") or {}).get("fetch-depth")
+        if depth != 0:
+            problems.append(f"the deploy-records checkout has fetch-depth {depth!r}, not 0: this selftest diffs the tree against earlier releases and reads the commit that moved deploy/aws/pilot-release, so it needs the full history")
+    check("L.17", "the_deploy_records_checkout_fetches_the_history_this_selftest_compares_against", problems)
+
+
 def roll_u7_checks_the_backup_runs_where_the_play_places_it(rig):
     problems = []
     ok = p14_rig(rig.tmp, "backup-ok")
@@ -4573,7 +4589,7 @@ def main():
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input,
-                pilot_release_pointer,
+                pilot_release_pointer, deploy_records_checkout_has_history,
                 roll_u7_checks_the_backup_runs_where_the_play_places_it,
                 roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
                 host_facts_reports_the_postgres_image_whatever_its_registry,
