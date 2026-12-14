@@ -19709,8 +19709,29 @@ async fn a_commitment_after_the_switch_names_the_same_seal_positions_as_before()
     let before_book = read_field(&before_state, "book").expect("a book");
     let before = batches_of(before_book);
     let object = cbor(&w.store.snapshot(post).await.expect("get").expect("there"));
+    assert_eq!(
+        read_field(&object, "format").and_then(batch_of),
+        Some(5),
+        "the snapshot after the switch is encoding 5"
+    );
     let after = batches_of(read_field(&object, "book").expect("a book"));
-    let resting: Vec<u64> = kept_batches(before_book)
+    let keep = kept_batches(before_book);
+    let dropped: Vec<u64> = before
+        .keys()
+        .copied()
+        .filter(|id| !keep.contains(id))
+        .collect();
+    assert!(
+        !dropped.is_empty(),
+        "the unpruned object holds batches K does not name"
+    );
+    for id in dropped {
+        assert!(
+            !after.contains_key(&id),
+            "batch {id}, outside K, is not in the encoding-5 object"
+        );
+    }
+    let resting: Vec<u64> = keep
         .into_iter()
         .filter(|id| before.contains_key(id))
         .collect();

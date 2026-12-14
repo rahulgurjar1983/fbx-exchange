@@ -232,8 +232,10 @@ mod tests {
             )
             .expect("a switch record");
         let after = sample(&mut chain, 4);
+        let before_switch = vec![launch, listed];
         let mut store = BTreeMap::new();
-        stored(&mut store, &[launch, listed, switch, after]);
+        stored(&mut store, &before_switch);
+        let switched = stored(&mut store, &[switch, after]);
         let walked = walk(&store, Checkpoint::before_launch(G1), None);
         assert_eq!(
             walked.snapshot,
@@ -248,11 +250,17 @@ mod tests {
             "the switch record is on the walk: {:?}",
             walked.records
         );
-        let cut = checkpoint(walked.records.last().expect("a record"));
-        let found = orphans(&store, G1, cut);
+        let head = checkpoint(walked.records.last().expect("a record"));
+        let found = orphans(&store, G1, head);
         assert!(
             found.is_empty(),
             "a cut at the head names no segment as orphaned: {found:?}"
+        );
+        let before = checkpoint(&before_switch[1]);
+        assert_eq!(
+            orphans(&store, G1, before),
+            vec![switched],
+            "a cut before the switch orphans the segment the switch opens"
         );
     }
 }
