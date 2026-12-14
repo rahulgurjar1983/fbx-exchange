@@ -24,7 +24,7 @@ EXCHANGE_GROUP = "sg-0907e29bfc5fb2cbf"
 PRIVATE_IP = "172.31.33.120"
 MAINNET_INSTANCE = "i-011bee10bcf21df2a"
 DEPOSIT_SAT = 20000
-WITHDRAW_SAT = 12000
+WITHDRAW_SAT = 20000
 FEE_CAP_SAT = 5000
 CREDIT_AFTER_SIXTH_S = 3600
 SEND_BOUND_S = 1800
@@ -36,6 +36,8 @@ NODE_PAGE_BOUND_S = 600
 RECONCILE_BOUND_S = 3600
 POLL_S = 20
 PREPARED_POLL_S = 1
+WALLET_PAGE = 1000
+DEPOSITS_PAGE = 100
 PREPARED = "sending"
 SIDES = ("before_broadcast", "after_broadcast")
 ENDED = ("completed", "failed", "cancelled")
@@ -52,6 +54,7 @@ NAMES = {
     "E.8": "reconciliation_is_clean",
     "E.9": "network_bounds_match_the_plan",
     "E.10": "mainnet_instance_and_volumes_unchanged_and_node_syncing",
+    "E.11": "smoke_runs_inside_the_caps",
 }
 PROBES = {
     "cert custody instance to 172.31.33.120:9443, custody leaf": "accepted",
@@ -290,6 +293,90 @@ def line(number, problems, tested=None):
     return f"PASS {number} {NAMES[number]}" + (f" (tested: {tested})" if tested else "")
 
 
+def all_deposits(read_page):
+    first = read_page(None)
+    deposits = list(first.get("deposits", []))
+    watermark = first.get("watermark")
+    following = first.get("next")
+    while following:
+        page = read_page(following)
+        deposits.extend(page.get("deposits", []))
+        watermark = page.get("watermark") or watermark
+        following = page.get("next")
+    return deposits, watermark
+
+
+def wallet_transactions(list_page):
+    rows = []
+    skip = 0
+    while True:
+        page = list_page(skip)
+        rows.extend(page)
+        if len(page) < WALLET_PAGE:
+            return rows
+        skip += len(page)
+
+
+def cap_guard(usage, deposits, sends, address, house=None):
+    if not isinstance(usage, dict):
+        return ["limits_usage did not answer"]
+    if WITHDRAW_SAT != DEPOSIT_SAT:
+        return [f"WITHDRAW_SAT {WITHDRAW_SAT} is not DEPOSIT_SAT {DEPOSIT_SAT}: withdrawals do not equal deposits"]
+    try:
+        position = usage["position"]
+        limits = usage["limits"]
+        net = int(usage["net"])
+        daily = int(usage["withdrawals"]["account"])
+        exchange = int(usage["withdrawals"]["exchange"])
+        house_balance = int(usage["house"])
+        asset = usage["asset"]
+    except (KeyError, TypeError, ValueError) as e:
+        return [f"limits_usage did not answer the fields the caps use: {type(e).__name__}: {e}"]
+    if asset != "BTC":
+        return [f"limits_usage answered for {asset!r}, not BTC"]
+    problems = []
+    watermark = (deposits or {}).get("watermark") or {}
+    if position.get("generation") != watermark.get("gen") \
+            or int(position.get("seq", -1)) < int(watermark.get("seq", 0)):
+        problems.append(f"the position {position.get('seq')} is older than the journal's {watermark.get('seq')}")
+    credited = {(d.get("txid"), d.get("k")) for d in (deposits or {}).get("deposits", []) if d.get("state") == "credited"}
+    own = {(s.get("txid"), s.get("vout")) for s in sends if s.get("category") == "receive"}
+    pending = 0
+    for send in sends:
+        if send.get("category") != "send":
+            continue
+        txid = send.get("txid")
+        destination = send.get("address")
+        vout = send.get("vout")
+        if txid is not None and vout is not None and (txid, vout) in credited:
+            continue
+        if txid is not None and vout is not None and (txid, vout) in own:
+            continue
+        if destination == address:
+            if not txid or vout is None or send.get("amount") is None:
+                problems.append(f"a funder send {txid!r} to {address} cannot be matched")
+            else:
+                pending += abs(sat(send["amount"]))
+        elif house is not None and destination == house:
+            continue
+        else:
+            problems.append(f"an unmatched funder send {txid} to {destination} of {send.get('amount')} sat")
+    need_n = 2 * DEPOSIT_SAT
+    need_day = 2 * WITHDRAW_SAT
+    if limits.get("net") is not None and net + pending + need_n > int(limits["net"]):
+        problems.append(f"the net deposits {net} plus pending {pending} plus {need_n} pass the net cap {limits['net']}")
+    day_limit = 0 if limits.get("day") is None else int(limits["day"])
+    if daily + need_day > day_limit:
+        problems.append(f"the day's withdrawals {daily} plus {need_day} pass the day cap {day_limit}")
+    if limits.get("exchange_day") is not None and exchange + need_day > int(limits["exchange_day"]):
+        problems.append(
+            f"the exchange's withdrawals {exchange} plus {need_day} pass the exchange day cap {limits['exchange_day']}")
+    need_house = 2 * FEE_CAP_SAT
+    if house_balance < need_house:
+        problems.append(f"the house holds {house_balance} sat, less than two withdrawal fees ({need_house})")
+    return problems
+
+
 class Live:
     def __init__(self, origin, config):
         self.origin, self.config = origin, config
@@ -406,7 +493,13 @@ class Live:
                 return record
             time.sleep(POLL_S)
 
-    def operator_answer(self):
+    def operator_get(self, target):
+        answer = self.operator_listener(target)
+        if answer[0] != 200:
+            raise RuntimeError(f"GET {target} on the operator listener answered {answer[0]}: {answer[2][:200]}")
+        return json.loads(answer[2])
+
+    def operator_listener(self, target):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
@@ -422,11 +515,29 @@ class Live:
                 except OSError:
                     time.sleep(1)
             leaf = {"pem": self.config / "pilot-cert-operator.pem", "key": self.config / "pilot-cert-operator.key"}
-            answer = pilot_custody_tls.ask(port, self.config / "pilot-cert-ca" / "server-ca.pem", leaf)
+            return pilot_custody_tls.ask(port, self.config / "pilot-cert-ca" / "server-ca.pem", leaf, path=target)
         finally:
             tunnel.kill()
             tunnel.wait()
-        return "refused" if answer[0] == "refused" else "accepted"
+
+    def operator_answer(self):
+        return "refused" if self.operator_listener("/internal/v1/journal")[0] == "refused" else "accepted"
+
+    def cap_usage(self, address, house=None):
+        account = self.api("GET", "/v1/deposits?limit=1").get("account")
+        usage = self.operator_get(f"/internal/v1/limits_usage?asset=BTC&account={account}")
+        deposits, watermark = all_deposits(
+            lambda before: self.api("GET", "/v1/deposits?limit=" + str(DEPOSITS_PAGE) + (f"&before={before}" if before else "")))
+        sends = wallet_transactions(lambda skip: self.cli(FUNDER, "listtransactions", "*", str(WALLET_PAGE), str(skip)))
+        head = self.api("GET", "/v1/deposits?limit=1").get("watermark") or watermark
+        problems = cap_guard(usage, {"deposits": deposits, "watermark": head}, sends, address, house)
+        latest = self.operator_get(f"/internal/v1/limits_usage?asset=BTC&account={account}")
+        if isinstance(usage, dict) and isinstance(latest, dict):
+            checked = usage.get("position") or {}
+            moved = latest.get("position") or {}
+            if (checked.get("generation"), str(checked.get("seq"))) != (moved.get("generation"), str(moved.get("seq"))):
+                problems.append(f"the usage moved from {checked.get('seq')} to {moved.get('seq')} while the guard read the wallet")
+        return problems
 
     def probes(self):
         seen = {}
@@ -457,9 +568,14 @@ class Live:
 def smoke(live):
     out = []
     start_balance = sat(live.cli(WALLET, "getbalances")["mine"]["trusted"])
-    out.append(line("E.1", house(live.cli(WALLET, "getaddressesbylabel", "house"), live.custody_get(f"/internal/v1/rail_state?rail={RAIL.replace('/', '%2F')}"))))
+    rail_state = live.custody_get(f"/internal/v1/rail_state?rail={RAIL.replace('/', '%2F')}")
+    out.append(line("E.1", house(live.cli(WALLET, "getaddressesbylabel", "house"), rail_state)))
     address = live.api("GET", f"/v1/deposit-address?rail={RAIL}").get("address")
     out.append(line("E.2", deposit_ismine(live.cli(WALLET, "getaddressinfo", address), address)))
+    guard = live.cap_usage(address, (rail_state.get("house") or {}).get("address"))
+    out.append(line("E.11", guard))
+    if guard:
+        return out
     txid, observations, sixth_at, _ = live.deposit_and_watch(address)
     out.append(line("E.3", credit(observations, sixth_at)))
     destination = live.cli(FUNDER, "getnewaddress")

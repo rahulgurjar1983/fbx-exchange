@@ -1,0 +1,9 @@
+{
+  "from": "d1ac3883b77b3266ca3afbee8bdbad7bbad01c2e",
+  "expected_changed_tasks": ["The stack's settings", "The smoke and reset scripts", "The backup and sealing timers run with the stack", "Restart the stack"],
+  "expected_migrations": {"journal": [], "identity": []},
+  "expected_new_settings": [],
+  "expected_changed_files": [],
+  "sign_up": "invited",
+  "account_open_max": 20
+}

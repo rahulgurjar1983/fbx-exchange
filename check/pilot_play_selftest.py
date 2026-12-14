@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -107,8 +108,124 @@ def play_options():
     return "P.3 no_wrapper_option_can_skip_the_first_recipients_import", problems
 
 
+STANZA = "The database backup stanza, so the host archives WAL from the stack's first start"
+RESTARTS = "The stack runs at boot, or stays stopped for a recovery (stack_running=false, runbook R3)"
+
+
+def stanza_after_the_restart():
+    problems = []
+    play = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]
+    tasks = play["tasks"]
+    names = [t.get("name") for t in tasks]
+    if names.count(STANZA) != 1:
+        return "P.4 an_upgrade_gets_the_stanza_after_the_running_container_is_the_new_image", [f"pilot.yml has no single task {STANZA!r}"]
+    stanza = names.index(STANZA)
+    restarts = names.index(RESTARTS) if RESTARTS in names else None
+    if restarts is None:
+        problems.append(f"pilot.yml has no task {RESTARTS!r}")
+    flush = [i for i, t in enumerate(tasks) if t.get("ansible.builtin.meta") == "flush_handlers"]
+    if not flush:
+        problems.append("pilot.yml never flushes handlers, so the stanza runs before the pending stack restart, on the release's old postgres image")
+    elif flush[-1] != stanza - 1:
+        problems.append(f"pilot.yml's flush_handlers is task {flush[-1]}, not the one just before the stanza at {stanza}: the stanza can run before the stack is the new image")
+    if any(k > stanza for k in flush):
+        problems.append("pilot.yml flushes handlers after the stanza, where it cannot order the restart first")
+    return "P.4 an_upgrade_gets_the_stanza_after_the_running_container_is_the_new_image", problems
+
+
+FAKE_DOCKER = r"""#!/bin/sh
+case "$*" in
+  *"command -v pgbackrest"*) exit "${HAS:-1}" ;;
+  *"pgbackrest stanza-create"*) if [ "${HAS:-1}" = 0 ]; then echo "stanza create ok"; exit 0; fi
+    echo "exec: pgbackrest: executable file not found in \$PATH" >&2; exit 126 ;;
+esac
+exit 0
+"""
+
+
+def stanza_says_why_it_cannot_run():
+    problems = []
+    script = ROOT / "deploy" / "database-backup.sh"
+    with tempfile.TemporaryDirectory() as tmp:
+        bin = Path(tmp) / "bin"
+        bin.mkdir()
+        docker = bin / "docker"
+        docker.write_text(FAKE_DOCKER)
+        docker.chmod(0o755)
+        env = {**os.environ, "PATH": f"{bin}:{os.environ['PATH']}"}
+        stock = subprocess.run(["bash", str(script), "stanza"], env={**env, "HAS": "1"}, capture_output=True, text=True)
+        said = stock.stdout + stock.stderr
+        if stock.returncode == 0:
+            problems.append("on a container without pgbackrest the stanza task succeeded, so the play stops only with docker's bare exec error")
+        if "has no pgbackrest" not in said:
+            problems.append(f"on a container without pgbackrest the stanza task does not say the container has no pgbackrest: {said[-300:]}")
+        fresh = subprocess.run(["bash", str(script), "stanza"], env={**env, "HAS": "0"}, capture_output=True, text=True)
+        if fresh.returncode != 0 or "stanza create ok" not in fresh.stdout:
+            problems.append(f"on a container with pgbackrest the stanza task exited {fresh.returncode} without creating it: {(fresh.stdout + fresh.stderr)[-300:]}")
+    return "P.5 the_stanza_task_says_when_the_running_container_has_no_pgbackrest", problems
+
+
+CIPHER = "The database backup cipher pass, made on the host once"
+GUARD = "The backup repository is not given a new cipher pass"
+
+
+def cipher_pass_guard():
+    problems = []
+    tasks = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]["tasks"]
+    names = [t.get("name") for t in tasks]
+    guard = AWS / "pgbackrest-pass-guard.sh"
+    if not guard.is_file():
+        return "P.6 a_missing_cipher_pass_is_not_replaced_when_the_backup_repository_exists", [f"{guard.relative_to(ROOT)} does not exist"]
+    if names.count(CIPHER) != 1:
+        return "P.6 a_missing_cipher_pass_is_not_replaced_when_the_backup_repository_exists", [f"pilot.yml has no single task {CIPHER!r}"]
+    if GUARD not in names:
+        problems.append(f"pilot.yml has no task {GUARD!r} before {CIPHER!r}")
+    elif names.index(GUARD) > names.index(CIPHER):
+        problems.append(f"pilot.yml runs {GUARD!r} after {CIPHER!r}")
+    else:
+        task = tasks[names.index(GUARD)]
+        cmd = json.dumps(task)
+        if "pgbackrest-pass-guard.sh" not in cmd or "database_backup_bucket" not in cmd:
+            problems.append(f"the guard task does not run pgbackrest-pass-guard.sh on the backup bucket: {cmd}")
+    fake = Path(tempfile.mkdtemp())
+    bin = fake / "bin"
+    bin.mkdir()
+    docker = bin / "docker"
+    docker.write_text(r"""#!/bin/sh
+printf 'docker %s\n' "$*" >> "$FAKE/log"
+case "$*" in
+  *"s3api list-objects-v2"*) [ ! -e "$FAKE/fail" ] || exit 254; cat "$FAKE/count" ;;
+  *) exit 2 ;;
+esac
+""")
+    docker.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin}:{os.environ['PATH']}", "FAKE": str(fake)}
+    present = fake / "pgbackrest.env"
+    missing = fake / "absent.env"
+    present.write_text("PGBACKREST_REPO1_CIPHER_PASS=x\n")
+    cases = (("the file is there", present, "1", False, 0, ""),
+             ("the repository is empty", missing, "0", False, 0, ""),
+             ("the repository holds a stanza", missing, "1", False, 1, "restore the original database backup cipher pass"),
+             ("the bucket cannot be listed", missing, "0", True, 1, "cannot tell whether its backup repository already exists"))
+    for label, path, count, fail, want, says in cases:
+        (fake / "log").write_text("")
+        (fake / "count").write_text(count + "\n")
+        if fail:
+            (fake / "fail").touch()
+        else:
+            (fake / "fail").unlink(missing_ok=True)
+        r = subprocess.run(["bash", str(guard), str(path), "bucket", "us-west-2", "pgbackrest/"], env=env, capture_output=True, text=True)
+        said = r.stdout + r.stderr
+        if (r.returncode == 0) != (want == 0) or says not in said:
+            problems.append(f"{label}: guard exited {r.returncode}, want {want}, saying {says!r}: {said[-300:]}")
+        log = (fake / "log").read_text() if (fake / "log").exists() else ""
+        if path == present and "s3api" in log:
+            problems.append(f"{label}: the guard listed the bucket though the file is there")
+    return "P.6 a_missing_cipher_pass_is_not_replaced_when_the_backup_repository_exists", problems
+
+
 def main():
-    results = [call_log(), recipients(), play_options()]
+    results = [call_log(), recipients(), play_options(), stanza_after_the_restart(), stanza_says_why_it_cannot_run(), cipher_pass_guard()]
     failed = [name for name, problems in results if problems]
     for name, problems in results:
         if problems:
@@ -118,6 +235,9 @@ def main():
     print(f"PASS P.1 a_call_log_read_while_the_stub_writes_gives_only_finished_calls: a docker.calls whose last line has no newline yet reads as the calls before it, and a whole log reads every call")
     print("PASS P.2 the_age_recipients_are_full_age1_lines_comments_and_blanks_ignored_and_the_file_owner_only: age-recipients.py verifies each recipient's Bech32 checksum, age prefix and lower case, ignores comments and blanks, and the file is not group or world writable")
     print("PASS P.3 no_wrapper_option_can_skip_the_first_recipients_import: pilot-play.sh and pilot-rollout.sh pass no --start-at-task, --tags or --skip-tags")
+    print("PASS P.4 an_upgrade_gets_the_stanza_after_the_running_container_is_the_new_image: pilot.yml flushes the stack restart just before the stanza task, so the old stock container cannot answer it")
+    print("PASS P.5 the_stanza_task_says_when_the_running_container_has_no_pgbackrest: database-backup.sh refuses a stock container with its own message and creates the stanza once pgbackrest is there")
+    print("PASS P.6 a_missing_cipher_pass_is_not_replaced_when_the_backup_repository_exists: pilot.yml refuses to make a new pgbackrest.env when the backup bucket already holds the repository, and only makes one when the bucket is empty")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ import copy
 import json
 import sys
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 SMOKE = ROOT / "check" / "pilot_custody_smoke.py"
@@ -274,6 +275,118 @@ def e10(s, a, passed, p):
     expect(p, "E.10", s.line("E.10", s.mainnet(1, "FAIL M.1: LaunchTime changed\n")), "FAIL E.10")
 
 
+class Reading:
+    def __init__(self, usage, deposits, sends, after=None, late=None, later=None):
+        self.usage = usage
+        self.deposits = deposits
+        self.sends = sends
+        self.gen = usage["position"]["generation"]
+        self.before = int(usage["position"]["seq"])
+        self.after = after
+        self.late = late
+        self.later = later
+        self.reads = 0
+        self.read = False
+
+    def watermark(self, limit):
+        if self.read and limit == 1 and self.late is not None:
+            seq = self.late
+        else:
+            seq = self.after if self.read and self.after is not None else self.before
+        return {"gen": self.gen, "seq": seq}
+
+    def api(self, method, target, body=None):
+        query = parse_qs(urlsplit(target).query)
+        limit = int(query.get("limit", ["50"])[0])
+        offset = int(query.get("before", ["0"])[0])
+        page = self.deposits[offset:offset + limit]
+        following = offset + len(page)
+        return {"account": self.usage["account"], "deposits": page,
+                "next": str(following) if following < len(self.deposits) else None, "watermark": self.watermark(limit)}
+
+    def operator_get(self, target):
+        self.read = True
+        self.reads += 1
+        if self.reads > 1 and self.later is not None:
+            return {**self.usage, "position": {**self.usage["position"], "seq": self.later}}
+        return self.usage
+
+    def cli(self, wallet, *args):
+        count = int(args[2])
+        skip = int(args[3]) if len(args) > 3 else 0
+        return self.sends[skip:skip + count]
+
+
+def e11(s, a, passed, p):
+    usage, deposits, sends = a["limits_usage"], a["deposits"], a["funder_transactions"]
+    address = a["deposit_address"]
+    house = a["rail_state"]["house"]["address"]
+    if s.WITHDRAW_SAT != s.DEPOSIT_SAT:
+        p.append(f"WITHDRAW_SAT is {s.WITHDRAW_SAT} sat, not DEPOSIT_SAT {s.DEPOSIT_SAT}: withdrawals do not equal deposits")
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, sends, address, house)), passed["E.11"])
+    expect(p, "E.11", s.line("E.11", s.cap_guard(None, deposits, sends, address, house)), "FAIL E.11:")
+    stale = copy.deepcopy(usage)
+    stale["position"]["seq"] = deposits["watermark"]["seq"] - 1
+    expect(p, "E.11", s.line("E.11", s.cap_guard(stale, deposits, sends, address, house)), "FAIL E.11:")
+    older = copy.deepcopy(usage)
+    older["position"]["generation"] = "00000000000000000000000000000002"
+    expect(p, "E.11", s.line("E.11", s.cap_guard(older, deposits, sends, address, house)), "FAIL E.11:")
+    unmatched = sends + [{"category": "send", "address": "bcrt1qunassignedaddressfornobodyaaaaaaaa",
+                          "amount": "0.00020000", "txid": "cc" * 32, "confirmations": 0}]
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, unmatched, address, house)), "FAIL E.11:")
+    small = sends + [{"category": "send", "address": "bcrt1qunassignedaddressfornobodyaaaaaaaa",
+                      "amount": "0.00015000", "txid": "ee" * 32, "confirmations": 0}]
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, small, address, house)), "FAIL E.11:")
+    funded = sends + [{"category": "send", "address": house, "amount": "0.00080000", "txid": "ff" * 32, "confirmations": 6}]
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, funded, address, house)), passed["E.11"])
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, funded, address, None)), "FAIL E.11:")
+    over_net = copy.deepcopy(usage)
+    over_net["net"] = "10001"
+    expect(p, "E.11", s.line("E.11", s.cap_guard(over_net, deposits, sends, address, house)), "FAIL E.11:")
+    uncredited = sends + [{"category": "send", "address": address, "amount": "0.00020000",
+                           "txid": "dd" * 32, "confirmations": 0}]
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, uncredited, address, house)), "FAIL E.11:")
+    pending = copy.deepcopy(usage)
+    pending["withdrawals"]["account"] = str(s.DEPOSIT_SAT)
+    expect(p, "E.11", s.line("E.11", s.cap_guard(pending, deposits, sends, address, house)), "FAIL E.11:")
+    exchange = copy.deepcopy(usage)
+    exchange["withdrawals"]["exchange"] = "10001"
+    expect(p, "E.11", s.line("E.11", s.cap_guard(exchange, deposits, sends, address, house)), "FAIL E.11:")
+    low = copy.deepcopy(usage)
+    low["house"] = str(2 * s.FEE_CAP_SAT - 1)
+    expect(p, "E.11", s.line("E.11", s.cap_guard(low, deposits, sends, address, house)), "FAIL E.11:")
+    no_day = copy.deepcopy(usage)
+    no_day["limits"]["day"] = None
+    expect(p, "E.11", s.line("E.11", s.cap_guard(no_day, deposits, sends, address, house)), "FAIL E.11:")
+
+    credited = [{"txid": f"{n:064x}", "state": "credited", "amount": "0.00020000"} for n in range(150)]
+    credited[-1]["txid"] = "dd" * 32
+    credited[-1]["k"] = 3
+    one = [{"category": "send", "address": address, "amount": "0.00020000", "txid": "dd" * 32, "vout": 3, "confirmations": 6}]
+    expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, credited, one), address, house)), passed["E.11"])
+    received = [{"category": "receive", "address": "bcrt1qreceiveonly", "amount": "0.00001000", "txid": f"{n:064x}",
+                 "confirmations": 6} for n in range(s.WALLET_PAGE)]
+    old = {"category": "send", "address": address, "amount": "0.00020000", "txid": "ab" * 32, "confirmations": 0}
+    expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, [], received + [old]), address, house)), "FAIL E.11:")
+    seq = int(usage["position"]["seq"])
+    expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, [], [], after=seq + 1), address, house)), "FAIL E.11:")
+    expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, [], [], after=seq), address, house)), passed["E.11"])
+
+    tx = a["deposits"]["deposits"][0]["txid"]
+    credited_send = {"category": "send", "address": address, "amount": "0.00020000", "txid": tx, "vout": 1, "confirmations": 6}
+    second = {"category": "send", "address": address, "amount": "0.00020000", "txid": tx, "vout": 0, "confirmations": 0}
+    change = {"category": "send", "address": "bcrt1qfunderchange", "amount": "-0.00009000", "txid": tx, "vout": 2, "confirmations": 0}
+    back = {"category": "receive", "address": "bcrt1qfunderchange", "amount": "0.00009000", "txid": tx, "vout": 2, "confirmations": 0}
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, [credited_send, second, change, back], address, house)),
+           "FAIL E.11: the net deposits 0 plus pending 20000 plus 40000 pass the net cap 50000")
+    elsewhere = {"category": "send", "address": "bcrt1qunassignedaddressfornobodyaaaaaaaa",
+                 "amount": "0.00020000", "txid": tx, "vout": 0, "confirmations": 0}
+    expect(p, "E.11", s.line("E.11", s.cap_guard(usage, deposits, [credited_send, elsewhere], address, house)),
+           f"FAIL E.11: an unmatched funder send {tx} to {elsewhere['address']} of 0.00020000 sat")
+    expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, [], [], late=seq + 1), address, house)), "FAIL E.11:")
+    expect(p, "E.11", s.line("E.11", s.Live.cap_usage(Reading(usage, [], [], later=seq + 1), address, house)), "FAIL E.11:")
+
+
 def main():
     if not SMOKE.is_file():
         sys.exit(f"FAIL: {SMOKE.relative_to(ROOT)} is missing")
@@ -283,7 +396,7 @@ def main():
     a = json.loads(ANSWERS.read_text())
     passed = {n: f"PASS {n} {name}" for n, name in s.NAMES.items()}
     for number, family in (("E.1", e1), ("E.2", e2), ("E.3", e3), ("E.4", e4), ("E.5", e5), ("E.6", e6), ("E.7", e7), ("E.8", e8),
-                           ("E.9", e9), ("E.10", e10)):
+                           ("E.9", e9), ("E.10", e10), ("E.11", e11)):
         p = []
         try:
             family(s, a, passed, p)
