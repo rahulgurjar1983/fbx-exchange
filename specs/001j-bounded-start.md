@@ -309,6 +309,70 @@ another. Rebuilding now refuses a row whose generation is not its records' as a 
 `a_start_whose_last_row_names_another_generation_is_refused` (fbx-io `bounded_start`) go red
 without it.
 
+**A definition retry never grows and always makes progress (#390, queue slice 04, Codex round 4
+P1).** A segment definition whose answer is uncertain (unanswered, the session's timeout, or a
+lost connection) may have committed. Before any retry the archiver reads the durable definition
+at the range's first record: present, it puts that one, so a committed range is never replaced
+by a smaller one. Absent, it retries the same range once, then halves it, down to one record.
+The retry range is kept by the archiver across steps, keyed by its first record, so the next
+step resumes from the smaller range instead of choosing a new end from the advancing head. A
+step stops retrying once `RECORDS_OUTAGE` (5 s) has passed, after it has stored the next range.
+So a range whose definition always outlasts the 2.5 s statement bound cannot use up every step
+on the same two attempts: each step tries a range no larger than the last, and a prefix that
+fits commits. Every step first reads the last defined segment, so a range that committed while
+its reply was lost moves the first record on and the stale retry is dropped.
+
+**A session's attempt is durable, so a restart resumes from half of it (Codex round 5 P1).** The
+kept range lives in the process, and a range-dependent query can outlast the writer's server
+`transaction_timeout` (`WRITER_TRANSACTION_BOUND`, 2 s) before the client bound
+(`STATEMENT_BOUND`, 2.5 s): the rows a definition rebuilds from (`db.rs` `build`) and
+`fbx_define_segment`'s count over the range (`V1__journal.sql`) are each one implicit transaction
+under the writer role's `transaction_timeout`. The server then ends the session with `25P04`
+(`error.rs`, `is_transaction_timeout`), the read-back cannot run, and the writer stops
+(`writer.rs` `archive_noting`). A new session would choose the same oversized range and stop
+again, forever. So migration V24 adds a one-row table `definition_attempt` (first, last, epoch),
+written only through the lease-checked `fbx_note_definition_attempt(epoch, first, last)`, which
+keeps the smaller `last` when `first` is unchanged, so the row never grows for one first record.
+Before its first definition, and before every retry, a session notes the range it is about to
+try. A session's first definition reads the row: when it names the same first record, that
+range was tried and left no segment (the step starts at the last defined segment's end), so the
+session tries half of it, never more than the size bound allows. A restart loop therefore halves
+the range once per restart and a prefix that fits commits within `log2` of its length restarts.
+Ordinary sessions are unchanged: their noted range commits and moves the first record on, so the
+row no longer applies, and a session that never defines writes nothing.
+
+**What segment boundaries may depend on (Codex round 6 P2).** A note commits before its
+definition is sent, and a stop after the note (a crash, a lost reply to the note, a takeover)
+cannot be told apart from a definition the server ended, so the next session halves that range
+too. Boundaries, and so the journal's `segment_confirmed` records, may therefore depend on
+uncertain definition failures and on interruptions between a note and its definition. They never
+depend on the number of clean sessions: a clean session's noted range commits, which moves the
+first record past the note, and a session that defines nothing writes no note. Why that is safe:
+the archive protocol accepts any contiguous cut. `fbx_define_segment` refuses only a segment
+that does not start right after the last one or does not hold every record in it in one
+generation (`V1__journal.sql:162-170`); the walk checks that each segment starts after the one
+before and chains to its end hash, whatever its length (`archive.rs` `unjoined`, and
+`fbx_journal::walk`, `walk.rs:465`); replay checks a `segment_confirmed` against the previous
+confirmed segment and the oldest unconfirmed outcome, not against a length (`replay.rs`
+`confirm_again`, line 632). The worst case is one-record segments while every session is
+interrupted at that step; once a definition commits, `first` moves past the row's first record,
+the row no longer applies, and full ranges under the size bound resume. The row is read by the writer role (SELECT, as `segment`); a recovery cut
+leaves it naming a first record past the cut or, if equal, a range the next definition cuts to
+its generation's end. Considered and not chosen: counting sessions from the epochs the rows keep
+(no migration, but it halves after any session that ended without archiving, so segment
+boundaries, and the journal, depended on session history: fbx-server's
+`a_format_2_journal_of_every_kind_replays_to_one_state_from_the_launch_the_upgrades_snapshot_and_the_newest`
+went red); a client bound under the server's (the statement keeps running after the client
+gives up, and the server still ends the session unless a cancel lands first, which a loaded
+host does not guarantee). Build or buy: PostgreSQL has no per-statement memory of a timed-out
+range, and the archive protocol is this repo's own, so this is hand-rolled.
+`a_range_that_always_outlasts_the_bound_shrinks_across_steps_until_a_prefix_commits` and
+`a_range_the_server_always_ends_shrinks_across_restarts_until_a_prefix_commits` (fbx-io `archive`) go red without it.
+`interrupted_notes_shrink_one_range_to_one_record_and_full_ranges_resume_after_it_commits` and
+`clean_restarts_leave_the_same_segment_boundaries_as_one_session` (fbx-io `archive`) are
+regressions for the contract above: no code changes with them, and they pass on the code they
+follow.
+
 ### 4.3 Answering while starting (slice 2)
 
 From bind until `App::start` returns, every listener answers every route 503 `starting`, "the
