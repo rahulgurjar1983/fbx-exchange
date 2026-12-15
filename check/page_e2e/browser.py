@@ -1360,16 +1360,19 @@ def password_change(run):
     passed("password_change_shows_a_429_as_too_many_requests: the screen stays and says to wait")
 
     upstream = []
+    submission_start = []
     accepted_at = []
 
     def answered_by_kratos(route):
+        sent = time.monotonic()
         answer = route.fetch()
         try:
             state = answer.json().get("state")
         except Exception:
             state = None
         upstream.append((answer.status, state))
-        if (answer.status, state) == (200, "success"):
+        if (answer.status, state) == (200, "success") and not accepted_at:
+            submission_start.append(sent)
             accepted_at.append(time.monotonic())
 
     def lose(route):
@@ -1404,9 +1407,9 @@ def password_change(run):
 
     heading(other, "Sign in")
     expect(status_line(other)).to_have_text("your session ended; sign in again")
-    later = [status for at, status in other_reads if at > accepted_at[0]]
-    if not later or later[0] != 401:
-        fail(f"the other signed-in page's reads after the first accepted change answered {later[:3]}, not 401 at the next read")
+    problem = clients.other_session_reads_problem(other_reads, submission_start[0], accepted_at[0])
+    if problem:
+        fail(problem)
     if other.request.get("/v1/session").status != 401:
         fail("another session of the identity still reads /v1/session after the password change")
 
