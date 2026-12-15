@@ -1,0 +1,10 @@
+{
+  "from": "41b029009d875af0faba167d5ab18090bb6685b1",
+  "expected_changed_tasks": ["The stack's settings", "The stack's files", "Restart the stack"],
+  "expected_migrations": {"journal": [], "identity": []},
+  "expected_new_settings": ["FBX_COMPRESSED_SNAPSHOTS"],
+  "expected_changed_files": ["compose.pilot.yaml"],
+  "sign_up": "invited",
+  "account_open_max": 20,
+  "compressed_snapshots": true
+}
