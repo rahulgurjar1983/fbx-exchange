@@ -25,8 +25,9 @@ use fbx_io::{ArchiveReader, JournalBounds, JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
     Custody, CustodyEvent, Feed, Generation, Identity, Limits, MarketLimits, OperatorKey,
-    OperatorSignature, Position, ProofAttempt, Record, RecordFormat, SNAPSHOT_FORMAT_2, Segment,
-    SegmentKey, Spender, Stop, UtcMicros, walk,
+    OperatorSignature, PilotBlock, PilotEvent, PilotKind, PilotSignature, Position, ProofAttempt,
+    Record, RecordFormat, RecordHash, SNAPSHOT_FORMAT_2, Segment, SegmentKey, Spender, Stop,
+    UtcMicros, walk,
 };
 use fbx_server::{AccountOpenMax, BookOpenMax, Landing, Request, Writer};
 use fbx_test_db::Dropped;
@@ -1292,8 +1293,8 @@ async fn journal_recovered_with_creation(
     } else {
         RecordFormat::One
     };
-    let (_, recovery) =
-        Chain::recover(g2, parent, format, orphaned, now_micros()).expect("a recovery record");
+    let (_, recovery) = Chain::recover(g2, parent, format, orphaned, now_micros(), None)
+        .expect("a recovery record");
     let recovery_seq = recovery.position.seq();
     db.append(&[recovery]).await.expect("append");
     drop(db);
@@ -4728,6 +4729,8 @@ async fn the_start_cannot_serve_until_its_sweep_has_run() {
 async fn once_the_writer_stops_no_key_is_made_revoked_cleared_or_confirmed() {
     let p = page_server(true).await;
     let (key, id) = p.key("trade").await;
+    let (status, v) = p.s.call(&key, "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!(status, 200, "the account is funded: {v}");
     let (status, v) = p.s.call(&key, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 200, "{v}");
     connect(&env("FBX_TEST_DATABASE_URL"))
@@ -6072,6 +6075,7 @@ async fn after_a_recovery_an_orphaned_creation_is_revoked_and_no_record_is_writt
     let archive = walk(
         &r.s.parts.store.list().await.expect("the bucket"),
         Checkpoint::before_launch(G1),
+        None,
     );
     assert_eq!(archive.stop, Stop::End);
     assert_eq!(
@@ -6544,6 +6548,52 @@ async fn custody_address_writer(p: &Parts) -> Writer {
     custody_writer_with_extra_rails(p, false).await
 }
 
+async fn funded_faucet_writer(p: &Parts) -> Writer {
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("lease");
+    let keys = operator_keys().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    let custody = Custody::new(
+        vec![fbx_journal::Rail {
+            id: "BTC/bitcoin-regtest".to_owned(),
+            minimum: 10_000,
+            token: None,
+        }],
+        keys,
+    )
+    .expect("custody terms")
+    .with_faucet_assets(vec![Asset::Btc])
+    .expect("a BTC faucet");
+    let mut writer = Writer::start_format_2(
+        db,
+        p.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+        custody,
+    )
+    .await
+    .expect("launch");
+    let house = "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa";
+    writer
+        .house_address("BTC/bitcoin-regtest", house.to_owned(), now_micros())
+        .await
+        .expect("house address");
+    writer
+        .credit(
+            "BTC/bitcoin-regtest",
+            writer_identity(10_000_000, 1, house, None),
+            Block {
+                hash: [1; 32],
+                height: 1,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("house funded");
+    writer
+}
+
 async fn custody_writer_with_extra_rails(p: &Parts, extra: bool) -> Writer {
     let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
@@ -6950,6 +7000,7 @@ async fn recovered_deposit_address_stays_pending_until_new_generation_is_verifie
         RecordFormat::Two,
         Vec::new(),
         now_micros(),
+        None,
     )
     .expect("recovery");
     let checkpoint = Checkpoint::new(recovery.position, recovery.hash().expect("hash"));
@@ -7274,7 +7325,7 @@ async fn address_waiting_for_archive_is_pending_after_recovery() {
         wait_for_lease().await;
         let mut db = JournalDb::connect(&recovered.journal_url, "recovery", recovered.lease).await.expect("lease");
         let generation = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
-        let (_, recovery) = Chain::recover(generation, parent, RecordFormat::Two, Vec::new(), now_micros()).expect("recovery");
+        let (_, recovery) = Chain::recover(generation, parent, RecordFormat::Two, Vec::new(), now_micros(), None).expect("recovery");
         db.append(&[recovery]).await.expect("append");
         drop(db);
         wait_for_lease().await;
@@ -7383,6 +7434,7 @@ async fn recover_waiting_journal(
         RecordFormat::Two,
         Vec::new(),
         now_micros(),
+        None,
     )
     .expect("recovery");
     db.append(&[recovery]).await.expect("append recovery");
@@ -10743,9 +10795,15 @@ async fn segmented_journal(p: &Parts) -> Segmented {
         .await
         .expect("the lease is free");
     let recovered = off_the_hour();
-    let (_, recovery) =
-        Chain::recover(SEGMENT_G2, parent, RecordFormat::Two, Vec::new(), recovered)
-            .expect("a recovery record");
+    let (_, recovery) = Chain::recover(
+        SEGMENT_G2,
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        recovered,
+        None,
+    )
+    .expect("a recovery record");
     db.append(&[recovery]).await.expect("append the recovery");
     drop(db);
     expire_segment_leases(&p.journal_admin).await;
@@ -15551,6 +15609,29 @@ async fn custody_get(s: &Server, uri: &str) -> (u16, Value) {
     .await
 }
 
+async fn custody_get_body(s: &Server, uri: &str) -> (u16, String) {
+    use axum::body::Body as HttpBody;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(HttpBody::empty())
+        .expect("request");
+    let response = fbx_api::internal::custody_api(s.app.service_handle())
+        .oneshot(request)
+        .await
+        .expect("response");
+    let status = response.status().as_u16();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
+}
+
 async fn custody_post(s: &Server, uri: &str, body: &Value) -> (u16, Value) {
     internal_call(
         fbx_api::internal::custody_api(s.app.service_handle()),
@@ -17119,6 +17200,267 @@ async fn watch_includes_unprepared_authorizations_and_survives_restore() {
         "after a restore the repeat answers its record and fence",
     )
     .await;
+}
+
+const W27_SENT_AT: usize = 32;
+const W27_ID: u64 = 27;
+const STRANGER_SPEND: [u8; 32] = [0x99; 32];
+
+/// Withdrawal 27's live send, killed by `spender`: a proof no journaled attempt of the writer
+/// relates to.
+fn w27_failure_proof(spender: [u8; 32]) -> Vec<ProofAttempt> {
+    vec![ProofAttempt {
+        attempt: 1,
+        spenders: vec![Spender {
+            block: Block {
+                hash: [0x88; 32],
+                height: 870_008,
+            },
+            txid: spender,
+        }],
+    }]
+}
+
+/// Both operators' `attempt_resolved` of withdrawal 27's attempt 1, signed for the fixture's
+/// launch.
+fn w27_resolution_event(
+    launch: RecordHash,
+    generation: Generation,
+    outcome: &str,
+    occurrence: u64,
+    nonce: &str,
+) -> CustodyEvent {
+    let kind = |operators: Vec<PilotSignature>| PilotKind::AttemptResolved {
+        attempt: 1,
+        block: PilotBlock {
+            hash: "ab".repeat(32),
+            height: 870_009,
+        },
+        evidence: "both operators read the chain".to_owned(),
+        id: W27_ID,
+        nonce: nonce.to_owned(),
+        occurrence,
+        operators,
+        outcome: outcome.to_owned(),
+    };
+    let message = CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(Vec::new()))))
+        .mainnet_signed_message(launch, generation)
+        .expect("a signed mainnet kind");
+    let mut signatures: Vec<PilotSignature> = [0, 1]
+        .map(|n| {
+            let key = pilot_operator(n);
+            PilotSignature {
+                operator: OperatorKey::from_bytes(key.verifying_key().to_bytes()).to_string(),
+                signature: hex(&key.sign(&message).to_bytes()),
+            }
+        })
+        .into_iter()
+        .collect();
+    signatures.sort_by(|a, b| a.operator.cmp(&b.operator));
+    CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(signatures))))
+}
+
+/// A pilot-rules journal replayed to withdrawal 27's send, then a contradictory failure, then,
+/// when given, both operators' resolution. Replays it through a fresh writer, serves the custody
+/// listener and gives the watch answer and the resolution record's position.
+async fn watch_with_resolution(
+    p: Parts,
+    resolution: Option<(&str, u64, &str)>,
+) -> (Value, Option<Position>) {
+    let (mut writer, records) = pilot_writer(&p, W27_SENT_AT).await;
+    let now = UtcMicros::new(PILOT_NOW);
+    writer
+        .failed(W27_ID, w27_failure_proof(STRANGER_SPEND), 0, now)
+        .await
+        .expect("the contradictory failure is journaled");
+    let position = match resolution {
+        Some((outcome, occurrence, nonce)) => {
+            let launch = writer.launch_hash().await.expect("the launch hash");
+            let event = w27_resolution_event(
+                launch,
+                records[0].position.generation(),
+                outcome,
+                occurrence,
+                nonce,
+            );
+            Some(
+                writer
+                    .pilot_inventory(event, now)
+                    .await
+                    .expect("both operators' resolution is journaled"),
+            )
+        }
+        None => None,
+    };
+    writer.release().await.expect("a clean stop");
+    let writer = pilot_writer_after_serving(&p, now).await;
+    let (s, _clock) = pilot_server(p, writer).await;
+    (watched(&s, "BTC/bitcoin").await, position)
+}
+
+fn resolution_position(position: Position) -> Value {
+    json!({
+        "generation": format!("{:032x}", position.generation().get()),
+        "seq": position.seq(),
+    })
+}
+
+/// A custody client's view of a withdrawal before `resolutions` existed.
+#[derive(Debug, serde::Deserialize)]
+struct OldWatched {
+    id: u64,
+    state: String,
+    attempts: Vec<Value>,
+    outcomes: Vec<Value>,
+    failures: Vec<Value>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OldWatch {
+    dispositions: Vec<Value>,
+    withdrawals: Vec<OldWatched>,
+}
+
+#[tokio::test]
+async fn watch_exposes_a_not_paid_two_key_resolution_that_older_clients_parse() {
+    let p = parts().await;
+    let (watch, position) = watch_with_resolution(p, Some(("not_paid", 1, &"2".repeat(32)))).await;
+    let position = position.expect("the resolution's journal position");
+    let w27 = watched_withdrawal(&watch, W27_ID);
+    assert_eq!(w27["state"], "failed", "{w27}");
+    assert_eq!(
+        w27["resolutions"],
+        json!([{
+            "attempt": 1,
+            "occurrence": 1,
+            "decision": "not_paid",
+            "position": resolution_position(position),
+            "two_key": true,
+            "live": true,
+        }]),
+        "{w27}"
+    );
+    let old: OldWatch = serde_json::from_value(watch.clone()).expect("an older client parses it");
+    let parsed = old
+        .withdrawals
+        .iter()
+        .find(|w| w.id == W27_ID)
+        .expect("withdrawal 27");
+    assert_eq!(parsed.state, "failed");
+    assert_eq!(
+        parsed.attempts.len(),
+        w27["attempts"].as_array().expect("attempts").len()
+    );
+    assert_eq!(
+        parsed.outcomes.len(),
+        w27["outcomes"].as_array().expect("outcomes").len()
+    );
+    assert_eq!(
+        parsed.failures.len(),
+        w27["failures"].as_array().expect("failures").len()
+    );
+    assert_eq!(
+        old.dispositions.len(),
+        watch["dispositions"]
+            .as_array()
+            .expect("dispositions")
+            .len()
+    );
+}
+
+#[tokio::test]
+async fn watch_exposes_a_paid_two_key_resolution() {
+    let p = parts().await;
+    let (watch, position) = watch_with_resolution(p, Some(("paid", 1, &"3".repeat(32)))).await;
+    let position = position.expect("the resolution's journal position");
+    let w27 = watched_withdrawal(&watch, W27_ID);
+    assert_eq!(w27["state"], "completed", "{w27}");
+    assert_eq!(
+        w27["resolutions"],
+        json!([{
+            "attempt": 1,
+            "occurrence": 1,
+            "decision": "paid",
+            "position": resolution_position(position),
+            "two_key": true,
+            "live": true,
+        }]),
+        "{w27}"
+    );
+    assert_eq!(
+        w27["outcomes"].as_array().map(Vec::len),
+        Some(1),
+        "the paid resolution books one completion: {w27}"
+    );
+}
+
+#[tokio::test]
+async fn watch_has_no_resolution_until_both_operators_decide() {
+    let p = parts().await;
+    let (watch, position) = watch_with_resolution(p, None).await;
+    assert!(position.is_none());
+    let w27 = watched_withdrawal(&watch, W27_ID);
+    assert_eq!(w27["state"], "ambiguous", "{w27}");
+    assert_eq!(w27.get("resolutions"), None, "{w27}");
+    let mut keys: Vec<&str> = w27
+        .as_object()
+        .expect("a withdrawal")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "attempts",
+            "authorizations",
+            "failures",
+            "id",
+            "outcomes",
+            "state"
+        ],
+        "an unresolved withdrawal keeps the old field set: {w27}"
+    );
+}
+
+/// Whether a record is an operator's `attempt_resolved`.
+fn is_resolution(record: &Record) -> bool {
+    match &record.body {
+        Body::Custody(CustodyEvent::Pilot(event)) => {
+            matches!(**event, PilotEvent::Kind(PilotKind::AttemptResolved { .. }))
+        }
+        _ => false,
+    }
+}
+
+#[tokio::test]
+async fn watch_answer_for_a_journal_without_resolutions_is_byte_for_byte_unchanged() {
+    let p = parts().await;
+    let records = pilot_records();
+    let cut = records
+        .iter()
+        .position(is_resolution)
+        .expect("the mainnet fixture resolves an attempt");
+    let (writer, _) = pilot_writer(&p, cut).await;
+    let (s, _clock) = pilot_server(p, writer).await;
+    for (rail, expected) in [
+        (
+            "BTC/bitcoin",
+            include_str!("fixtures/watch_without_resolutions_btc.json"),
+        ),
+        (
+            "USDT/ethereum",
+            include_str!("fixtures/watch_without_resolutions_usdt.json"),
+        ),
+    ] {
+        let (status, body) = custody_get_body(&s, &format!("/internal/v1/watch?rail={rail}")).await;
+        assert_eq!(status, 200, "{rail}: {body}");
+        assert_eq!(
+            body,
+            expected.trim_end_matches('\n'),
+            "a journal without resolutions keeps its pre-change answer, {rail}"
+        );
+    }
 }
 
 async fn start_with_backup(p: &Parts, writer: Writer, backup: BackupSource) -> Result<App, String> {
@@ -19147,8 +19489,6 @@ async fn startup_archive_walk_breach_keeps_operator_rail_resume_refused() {
 }
 
 async fn operator_resume_after_walk(corrupt: bool) {
-    use fbx_journal::{PilotEvent, PilotKind};
-
     let p = parts().await;
     let (cut, _) = pilot_records()
         .into_iter()
@@ -20554,18 +20894,41 @@ async fn markets_name_a_closing_mainnet_rail_closing() {
 }
 
 #[tokio::test]
-async fn markets_on_a_certification_journal_name_the_mode_its_rails_and_the_faucet() {
+async fn markets_withhold_a_faucet_the_houses_cannot_pay_and_keep_one_they_can() {
     let p = parts().await;
     let writer = custody_address_writer(&p).await;
     let s = served_rails(writer, p).await;
     let (status, m) = s.call_unsigned("GET", "/v1/markets").await;
     assert_eq!(status, 200, "{m}");
     assert_eq!(m["mode"], "certification", "{m}");
-    assert_eq!(m["faucet"], true, "{m}");
+    assert_eq!(
+        m["faucet"], false,
+        "no house can pay the terms' faucet: {m}"
+    );
     assert_eq!(
         m["rails"],
         json!([{"asset": "BTC", "network": "bitcoin-regtest", "state": "open", "minimum": "0.0001",
                 "finality": {"confirmations": 6}}]),
+    );
+
+    let p = parts().await;
+    let writer = funded_faucet_writer(&p).await;
+    let s = served_rails(writer, p).await;
+    let (status, m) = s.call_unsigned("GET", "/v1/markets").await;
+    assert_eq!(status, 200, "{m}");
+    assert_eq!(
+        m["faucet"], true,
+        "the BTC house covers the BTC faucet: {m}"
+    );
+
+    let p = parts().await;
+    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    until_archived(&s).await;
+    let (status, m) = s.call_unsigned("GET", "/v1/markets").await;
+    assert_eq!(status, 200, "{m}");
+    assert_eq!(
+        m["faucet"], true,
+        "a format-1 journal pays from its baseline: {m}"
     );
 }
 

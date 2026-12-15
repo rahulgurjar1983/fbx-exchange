@@ -370,6 +370,10 @@ impl Verifier {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the checkpoint's checks read as one piece"
+    )]
     async fn bind_saved(&self, saved: &Checkpoint, page: &Definitions) -> Binding {
         if saved.bucket != self.backup.name || saved.generation != page.generation {
             return Binding::Restart;
@@ -468,6 +472,7 @@ impl Verifier {
             bytes,
             end: held,
             rails,
+            snapshot: saved.snapshot,
         })
     }
 
@@ -507,15 +512,18 @@ impl Verifier {
             definition.end_hash,
         );
         let mut segments = BTreeMap::new();
-        let from = match previous {
+        let (from, held) = match previous {
             Some(held) => {
                 segments.insert(held.key, held.bytes.clone());
-                held.end
+                (held.end, held.snapshot)
             }
-            None => JournalCheckpoint::before_launch(definition.generation),
+            None => (
+                JournalCheckpoint::before_launch(definition.generation),
+                None,
+            ),
         };
         segments.insert(key, bytes.clone());
-        let walked = walk(&segments, from);
+        let walked = walk(&segments, from, held);
         let count = definition
             .last_seq
             .checked_sub(definition.first_seq)
@@ -550,6 +558,7 @@ impl Verifier {
                 bytes,
                 end,
                 rails,
+                snapshot: walked.snapshot,
             },
             found_launch,
         ))
@@ -842,6 +851,7 @@ impl WalkState {
                 launch,
                 generation: active,
                 rails: Some(held.rails.clone()),
+                snapshot: held.snapshot,
                 last: SegmentEnd {
                     key: held.key,
                     last_seq: definition.last_seq,
@@ -887,6 +897,7 @@ struct Previous {
     bytes: Vec<u8>,
     end: JournalCheckpoint,
     rails: Vec<String>,
+    snapshot: Option<u32>,
 }
 
 /// What a pass found (spec 1n sections 2 and 3).

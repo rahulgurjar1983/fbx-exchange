@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use fbx_core::AccountId;
 use fbx_journal::{
     Asset, AssetLimits, Body, Chain, Checkpoint, Custody, Generation, Limits, MarketLimits,
-    Opening, OperatorKey, Rail, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros,
-    hard_maximum, walk,
+    Opening, OperatorKey, Position, Rail, Record, RecordFormat, Segment, SegmentKey, Stop,
+    UtcMicros, hard_maximum, walk,
 };
 use serde_json::Value;
 
@@ -651,7 +651,7 @@ fn the_walk_follows_an_upgrade_into_its_generation_and_refuses_a_record_of_anoth
     records.push(upgrade);
     records.push(sample(&mut upgraded, 3));
     records.push(sample(&mut upgraded, 4));
-    let w = walk(&store(&records), Checkpoint::before_launch(g1));
+    let w = walk(&store(&records), Checkpoint::before_launch(g1), None);
     assert_eq!(w.stop, Stop::End);
     assert_eq!(w.records, records);
     assert!(w.records[3..].iter().all(|r| r.format == RecordFormat::Two));
@@ -660,9 +660,10 @@ fn the_walk_follows_an_upgrade_into_its_generation_and_refuses_a_record_of_anoth
     let mut odd = Chain::resume(
         format_1_in_2[4].clone().position_checkpoint(),
         RecordFormat::One,
+        None,
     );
     format_1_in_2[5] = sample(&mut odd, 4);
-    let w = walk(&store(&format_1_in_2), Checkpoint::before_launch(g1));
+    let w = walk(&store(&format_1_in_2), Checkpoint::before_launch(g1), None);
     assert!(matches!(w.stop, Stop::Mismatch(_)), "{:?}", w.stop);
     assert_eq!(w.records.len(), 5);
 }
@@ -692,20 +693,34 @@ fn a_recovery_after_the_upgrade_keeps_format_2() {
     records.push(upgrade);
     records.push(sample(&mut upgraded, 2));
     let parent = upgraded.head();
-    let (_, recovery) =
-        Chain::recover(g3, parent, RecordFormat::Two, vec![], UtcMicros::new(20)).expect("recover");
+    let (_, recovery) = Chain::recover(
+        g3,
+        parent,
+        RecordFormat::Two,
+        vec![],
+        UtcMicros::new(20),
+        None,
+    )
+    .expect("recover");
     assert_eq!(recovery.format, RecordFormat::Two);
     let mut kept = records.clone();
     kept.push(recovery);
-    let w = walk(&store(&kept), Checkpoint::before_launch(g1));
+    let w = walk(&store(&kept), Checkpoint::before_launch(g1), None);
     assert_eq!(w.stop, Stop::End);
     assert_eq!(w.records.len(), 5);
 
-    let (_, recovery_1) =
-        Chain::recover(g3, parent, RecordFormat::One, vec![], UtcMicros::new(20)).expect("recover");
+    let (_, recovery_1) = Chain::recover(
+        g3,
+        parent,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(20),
+        None,
+    )
+    .expect("recover");
     let mut wrong = records;
     wrong.push(recovery_1);
-    let w = walk(&store(&wrong), Checkpoint::before_launch(g1));
+    let w = walk(&store(&wrong), Checkpoint::before_launch(g1), None);
     assert!(
         matches!(w.stop, Stop::Mismatch(_)),
         "a format-1 recovery after the upgrade: {:?}",
@@ -726,9 +741,9 @@ fn a_walk_from_a_format_2_checkpoint_refuses_a_format_1_record_after_it() {
     records.push(upgrade);
     records.push(sample(&mut upgraded, 2));
     let from = records[3].clone().position_checkpoint();
-    let mut odd = Chain::resume(from, RecordFormat::One);
+    let mut odd = Chain::resume(from, RecordFormat::One, None);
     records.push(sample(&mut odd, 3));
-    let w = walk(&store(&records), from);
+    let w = walk(&store(&records), from, None);
     assert!(matches!(w.stop, Stop::Mismatch(_)), "{:?}", w.stop);
     assert!(w.records.is_empty(), "{:?}", w.records);
 }
@@ -765,7 +780,7 @@ fn the_walk_refuses_an_upgrade_from_a_format_2_tail_or_into_a_used_generation() 
     records.push(sample(&mut upgraded, 2));
     let mut twice = records.clone();
     twice.push(forged_upgrade(upgraded.head(), g3, custody.clone()));
-    let w = walk(&store(&twice), Checkpoint::before_launch(g1));
+    let w = walk(&store(&twice), Checkpoint::before_launch(g1), None);
     assert_eq!(
         w.records.len(),
         4,
@@ -781,6 +796,7 @@ fn the_walk_refuses_an_upgrade_from_a_format_2_tail_or_into_a_used_generation() 
         RecordFormat::One,
         vec![],
         UtcMicros::new(5),
+        None,
     )
     .expect("recover");
     records.push(recovery);
@@ -788,7 +804,7 @@ fn the_walk_refuses_an_upgrade_from_a_format_2_tail_or_into_a_used_generation() 
         .upgrade(g1, UtcMicros::new(10), custody)
         .expect("an upgrade naming the launch's generation");
     records.push(back);
-    let w = walk(&store(&records), Checkpoint::before_launch(g1));
+    let w = walk(&store(&records), Checkpoint::before_launch(g1), None);
     assert_eq!(
         w.records.len(),
         3,
@@ -814,14 +830,14 @@ fn a_walk_from_a_trusted_checkpoint_without_its_segment_holds_the_format_it_is_g
         .expect("upgrade");
     let after = vec![upgrade, sample(&mut upgraded, 2)];
     let only_after = store(&after);
-    let w = fbx_journal::walk_from(&only_after, trusted, RecordFormat::One);
+    let w = fbx_journal::walk_from(&only_after, trusted, RecordFormat::One, None);
     assert_eq!(w.stop, Stop::End, "a format-1 checkpoint takes its upgrade");
     assert_eq!(w.records, after);
 
     let from_2 = upgraded.head();
-    let mut odd = Chain::resume(from_2, RecordFormat::One);
+    let mut odd = Chain::resume(from_2, RecordFormat::One, None);
     let mixed = vec![sample(&mut odd, 3)];
-    let w = fbx_journal::walk_from(&store(&mixed), from_2, RecordFormat::Two);
+    let w = fbx_journal::walk_from(&store(&mixed), from_2, RecordFormat::Two, None);
     assert!(matches!(w.stop, Stop::Mismatch(_)), "{:?}", w.stop);
     assert!(w.records.is_empty());
 }
@@ -905,9 +921,8 @@ fn an_upgrade_and_a_launch_carry_rule_version_2_and_certifications_markets_and_t
     }
 }
 
-#[test]
-fn a_snapshot_record_names_encoding_4_only_under_format_2() {
-    let terms = Custody::new(
+fn test_custody() -> Custody {
+    Custody::new(
         vec![Rail {
             id: "BTC/bitcoin-regtest".to_owned(),
             minimum: 10_000,
@@ -918,33 +933,138 @@ fn a_snapshot_record_names_encoding_4_only_under_format_2() {
             OperatorKey::from_bytes([3; 32]),
         ],
     )
-    .expect("custody terms");
-    let snapshot = |chain: &Chain, format: u32| Body::Snapshot {
+    .expect("custody terms")
+}
+
+fn snapshot_of(chain: &Chain, format: u32) -> Body {
+    Body::Snapshot {
         covers: chain.head().position,
         digest: [7; 32],
         format,
-    };
+    }
+}
+
+#[test]
+fn a_snapshot_record_names_encoding_4_or_5_only_under_format_2() {
+    let terms = test_custody();
     let (two, _) = Chain::launch_format_2(Generation::new(2), UtcMicros::new(1), 2, terms)
         .expect("a format-2 launch");
-    for (format, taken) in [(4, true), (5, false), (0, false)] {
+    for (format, taken) in [
+        (1, false),
+        (2, false),
+        (3, false),
+        (4, true),
+        (5, true),
+        (0, false),
+        (6, false),
+    ] {
         assert_eq!(
             two.clone()
-                .append(UtcMicros::new(2), None, snapshot(&two, format))
+                .append(UtcMicros::new(2), None, snapshot_of(&two, format))
                 .is_ok(),
             taken,
             "snapshot.format {format} under format 2"
         );
     }
     let (one, _) = Chain::launch(Generation::new(1), UtcMicros::new(1), 1).expect("launch");
-    for (format, taken) in [(3, true), (4, false)] {
+    for (format, taken) in [(3, true), (4, false), (5, false)] {
         assert_eq!(
             one.clone()
-                .append(UtcMicros::new(2), None, snapshot(&one, format))
+                .append(UtcMicros::new(2), None, snapshot_of(&one, format))
                 .is_ok(),
             taken,
             "snapshot.format {format} under format 1"
         );
     }
+}
+
+#[test]
+fn a_journal_holding_the_switch_parses_in_fbx_journal() {
+    let generation = Generation::new(2);
+    let (mut chain, launch) =
+        Chain::launch_format_2(generation, UtcMicros::new(1), 2, test_custody())
+            .expect("a format-2 launch");
+    let mut records = vec![launch];
+    records.push(sample(&mut chain, 1));
+    let switch = chain
+        .append(UtcMicros::new(3), None, snapshot_of(&chain, 5))
+        .expect("a switch record");
+    records.push(switch.clone());
+    let w = walk(
+        &store(&records),
+        Checkpoint::before_launch(generation),
+        None,
+    );
+    assert_eq!(w.stop, Stop::End);
+    assert_eq!(w.records, records);
+    assert!(
+        matches!(w.records[2].body, Body::Snapshot { format: 5, .. }),
+        "{:?}",
+        w.records[2].body
+    );
+    let line = switch.to_line().expect("encodes");
+    assert!(
+        matches!(
+            Record::parse_line(&line)
+                .expect("a switch line parses")
+                .body,
+            Body::Snapshot { format: 5, .. }
+        ),
+        "{line}"
+    );
+
+    let (mut control, launch) =
+        Chain::launch_format_2(generation, UtcMicros::new(1), 2, test_custody())
+            .expect("a format-2 launch");
+    let mut controls = vec![launch];
+    controls.push(sample(&mut control, 1));
+    let four = control
+        .append(UtcMicros::new(3), None, snapshot_of(&control, 4))
+        .expect("an encoding-4 control");
+    controls.push(four);
+    let w = walk(
+        &store(&controls),
+        Checkpoint::before_launch(generation),
+        None,
+    );
+    assert_eq!(w.stop, Stop::End);
+    assert_eq!(w.records, controls);
+}
+
+#[test]
+fn an_encoding_4_record_after_an_encoding_5_one_is_refused() {
+    let generation = Generation::new(2);
+    let (mut chain, launch) =
+        Chain::launch_format_2(generation, UtcMicros::new(1), 2, test_custody())
+            .expect("a format-2 launch");
+    let switch = chain
+        .append(UtcMicros::new(2), None, snapshot_of(&chain, 5))
+        .expect("a switch record");
+    let older = chain
+        .append(UtcMicros::new(3), None, snapshot_of(&chain, 4))
+        .expect_err("an encoding-4 record after the switch");
+    assert!(older.to_string().contains("older than"), "{older}");
+
+    let four = Record {
+        position: Position::new(switch.position.generation(), switch.position.seq() + 1),
+        format: RecordFormat::Two,
+        time: UtcMicros::new(3),
+        account: None,
+        prev: switch.hash().expect("hashes"),
+        body: Body::Snapshot {
+            covers: switch.position,
+            digest: [9; 32],
+            format: 4,
+        },
+    };
+    let records = vec![launch, switch, four];
+    let w = walk(
+        &store(&records),
+        Checkpoint::before_launch(generation),
+        None,
+    );
+    assert!(matches!(w.stop, Stop::Mismatch(_)), "{:?}", w.stop);
+    assert_eq!(w.records.len(), 2);
 }
 
 #[test]

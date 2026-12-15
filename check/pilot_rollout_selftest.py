@@ -962,8 +962,10 @@ def canned(phase, commit):
                   "TESTER_ACCOUNTS_WITH_OPEN_ORDERS 1\nKRATOS_SESSIONS active 1\nJOURNAL_ACCOUNTS_OPENED 19 faucet_claims_total 3 faucet_claims_by_tester_accounts 3\n"
                   "EXCH x 2026-12-08T22:42:27Z 0\nUNIT active\nDONE\n",
         "settings": f"T x\nHOST_ENV_NAMES {settings}\nPHASE_ENV_NAMES FBX_PHASE_A\nEXCH_ENV_NAMES {settings},FBX_LISTEN\n"
-                    f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\nSET FBX_BOOK_OPEN_MAX 2\n"
-                    "VALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\nSET FBX_COMPRESSED_SNAPSHOTS 0\nVALUE FBX_COMPRESSED_SNAPSHOTS - -\n"
+                    f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\nSET FBX_ACCOUNT_ORDER_MAX 0\nSET FBX_ORDER_WINDOW 0\nSET FBX_BOOK_OPEN_MAX 2\n"
+                    "VALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\n"
+                    "VALUE FBX_ACCOUNT_ORDER_MAX - -\nVALUE FBX_ORDER_WINDOW - -\n"
+                    "SET FBX_COMPRESSED_SNAPSHOTS 0\nVALUE FBX_COMPRESSED_SNAPSHOTS - -\n"
                     "SET FBX_POSTGRES_IMAGE 0\nSET FBX_DATABASE_BACKUP_BUCKET 0\nSET FBX_DATABASE_BACKUP_REGION 0\nSET FBX_DATABASE_BACKUP_ENDPOINT 0\nSET FBX_DATA_DIR 0\n"
                     + f"VALUE_HOST FBX_POSTGRES_IMAGE {refs['fbx-postgres']}\nVALUE_PHASE FBX_POSTGRES_IMAGE -\nVALUE_EXCH FBX_POSTGRES_IMAGE -\n"
                     + "VALUE_HOST FBX_DATABASE_BACKUP_BUCKET fbx-pilot-database-backup-688090942172-us-west-2-an\nVALUE_PHASE FBX_DATABASE_BACKUP_BUCKET -\nVALUE_EXCH FBX_DATABASE_BACKUP_BUCKET -\n"
@@ -1559,6 +1561,8 @@ def roll_w8_and_compare(rig):
         ("exchange-setting-new", 31, "after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN,FBX_SURPRISE"),
         ("setting-set-twice", 31, "after", "settings", "SET FBX_HOLDER 0", "SET FBX_HOLDER 1"),
         ("account-open-max-set", 31, "after", "settings", "SET FBX_ACCOUNT_OPEN_MAX 0", "SET FBX_ACCOUNT_OPEN_MAX 1"),
+        ("account-order-max-set", 31, "after", "settings", "SET FBX_ACCOUNT_ORDER_MAX 0", "SET FBX_ACCOUNT_ORDER_MAX 1"),
+        ("order-window-set", 31, "after", "settings", "SET FBX_ORDER_WINDOW 0", "SET FBX_ORDER_WINDOW 1"),
         ("book-open-max-set", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 2", "SET FBX_BOOK_OPEN_MAX 3"),
         ("book-open-max-unread", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 2\n", ""),
         ("book-open-max-value-changed-same-count", 34, "after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190", "VALUE FBX_BOOK_OPEN_MAX 10000 10000"),
@@ -3975,16 +3979,21 @@ def roll_p16_input(rig):
         problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not none")
     if spec.get("expected_migrations") != {"journal": [], "identity": []}:
         problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not none")
-    migrations = changed_since(P16_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"])
+    migrations = changed_since(P16_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"], target or "HEAD")
     if migrations.returncode != 0 or migrations.stdout.strip():
         problems.append(f"there are migrations since {P16_FROM}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
-    inputs = changed_since(P16_FROM, P16_PLAY_INPUTS)
+    inputs = changed_since(P16_FROM, P16_PLAY_INPUTS, target or "HEAD")
     if inputs.returncode != 0 or inputs.stdout.strip():
-        problems.append(f"a play input changed since {P16_FROM}, so the play could report a changed task the input leaves out: {inputs.stdout.strip() or inputs.stderr.strip()}")
+        problems.append(f"a play input changed in the commit that holds p16's input, since {P16_FROM}, so the play could report a changed task the input leaves out: {inputs.stdout.strip() or inputs.stderr.strip()}")
     if spec.get("account_open_max") != P16_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
         problems.append(f"the input should keep account_open_max {P16_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
     if "compressed_snapshots" in spec:
         problems.append(f"the input should leave compressed_snapshots out for this rollout: {spec}")
+    for frm, to, paths, what in ((P15_FROM, target, P16_PLAY_INPUTS, "a play input"), (P15_FROM, P16_FROM, ["deploy/database-backup.sh"], "the backup script"),
+                                 (P14_FROM, P16_FROM, ["crates/fbx-io/migrations"], "a journal migration")):
+        seen = changed_since(frm, paths, to)
+        if seen.returncode != 0 or not seen.stdout.strip():
+            problems.append(f"{what} changed from {frm} to {to}, so a p16 input written for that pair must be refused, but the check saw none: {seen.stdout.strip() or seen.stderr.strip()}")
     play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n in P16_HANDLERS else 'TASK'} [{n}] ***\nchanged: [pilot]\n" for n in P16_CHANGED)
     play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=68 changed={len(P16_CHANGED)} unreachable=0 failed=0 skipped=14 rescued=0 ignored=0\n"
     no_images = {**spec, "expected_changed_tasks": [n for n in spec.get("expected_changed_tasks", []) if n != "The stack's settings"]}
@@ -4505,15 +4514,25 @@ def roll_book_and_account_limits_are_rollout_inputs(rig):
                            held + (("after", "settings", "VALUE FBX_ACCOUNT_OPEN_MAX - -", "VALUE FBX_ACCOUNT_OPEN_MAX 20 20"),))
     if rc != 0:
         problems.append(f"a host that runs the input's account_open_max 20 should pass U7: {rc} {out[-200:]}")
+    for key, value in (("account_order_max", 2000), ("order_window", 345600)):
+        plays, rc, out = u7_of(limit_rig(rig.tmp, f"{key}-named", **{key: value}))
+        if not plays or f"{key}={value}" not in plays[0].split() or rc != 34 or f"FBX_{key.upper()}" not in out:
+            problems.append(f"{key} {value} should go to the play, and a host without it should stop U7 with 34 naming it: {rc} {plays} {out[-200:]}")
+        kept = (("after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190", f"VALUE FBX_BOOK_OPEN_MAX 190 190\nVALUE FBX_{key.upper()} {value} {value}"),)
+        plays, rc, out = u7_of(limit_rig(rig.tmp, f"{key}-kept", **{key: value}), kept)
+        if rc != 0:
+            problems.append(f"a host that runs the input's {key} {value} should pass U7: {rc} {out[-200:]}")
     for key, says, values in (("book_open_max", "a whole number from 1 to 10000", (0, 10001, "190", 1.5, True, None, -1)),
-                              ("account_open_max", "a whole number from 1 to 200", (0, 201, "20", 2.0, False, None))):
+                              ("account_open_max", "a whole number from 1 to 200", (0, 201, "20", 2.0, False, None)),
+                              ("account_order_max", "a whole number from 1 to 2000", (0, 2001, "2000", 2.0, False, None)),
+                              ("order_window", "a whole number from 1 to 345600", (0, 345601, "345600", 1.5, True, None, -1))):
         for v in values:
             r = limit_rig(rig.tmp, f"bad-{key}-{abs(hash(repr(v)))}", **{key: v})
             rc, out, err = r.go()
             if rc == 0 or f"has a {key} of {json.dumps(v)}; it is {says}" not in out + err or r.record("r") \
                     or any(l.startswith(("ssh ", "pilot-play.sh", "hostscript")) for l in r.log().splitlines()):
                 problems.append(f"{key} {v!r} should be refused before any step, naming {key}: {rc} {(out + err)[-200:]}")
-    check("R.30", "the_book_and_account_limits_are_reviewed_inputs_the_play_and_u7_follow", problems)
+    check("R.30", "the_book_and_account_limits_and_the_place_budget_are_reviewed_inputs_the_play_and_u7_follow", problems)
 
 
 def roll_compressed_snapshots_are_a_rollout_input(rig):

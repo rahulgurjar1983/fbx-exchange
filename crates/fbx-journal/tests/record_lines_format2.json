@@ -405,6 +405,23 @@
      "hash": "798803aa396311c34bb2dc5fafc72a52e80b634d8c1bb2428550f26d45063463"
     }
    ]
+  },
+  {
+   "name": "a format-2 launch holding the switch to encoding 5",
+   "lines": [
+    {
+     "line": "{\"account\":null,\"body\":{\"assets\":[{\"asset\":\"BTC\",\"scale\":8},{\"asset\":\"ETH\",\"scale\":18},{\"asset\":\"TRX\",\"scale\":6},{\"asset\":\"USDT\",\"scale\":6}],\"limits\":{\"BTC\":{\"ceiling\":\"2100000000000000\",\"day\":\"5000000\",\"exchange_day\":null,\"net\":null},\"ETH\":{\"ceiling\":\"1000000000000000000000000000\",\"day\":null,\"exchange_day\":null,\"net\":null},\"TRX\":{\"ceiling\":\"1000000000000000000\",\"day\":null,\"exchange_day\":null,\"net\":null},\"USDT\":{\"ceiling\":\"1000000000000000000\",\"day\":\"5000000000\",\"exchange_day\":null,\"net\":null}},\"markets\":{\"BTC-USDT\":{\"max_lots\":10000,\"max_open\":200,\"max_price\":10000000000,\"max_value\":\"1000000000000\",\"min_price\":1}},\"operators\":[\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\"],\"rails\":[{\"minimum\":\"10000\",\"rail\":\"BTC/bitcoin-regtest\",\"token\":null},{\"minimum\":\"0\",\"rail\":\"ETH/ethereum-anvil\",\"token\":null},{\"minimum\":\"1000000\",\"rail\":\"USDT/ethereum-anvil\",\"token\":\"0x5FbDB2315678afecb367f032d93F642f64180aa3\"}],\"rule_version\":2},\"fmt\":2,\"gen\":\"d3c2b1a0f9e8d7c6b5a4938271605f4e\",\"kind\":\"launch\",\"prev\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"time\":\"2026-11-05T03:00:00.000000Z\"}",
+     "hash": "0548a8d20639dd3a898de1dcd6e595b120383ee1777a2708a3d38315fc290c81"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"base\":\"BTC\",\"book\":\"BTC-USDT\",\"exercise_style\":null,\"expiry\":null,\"instrument_id\":null,\"lot\":10000,\"max_lots\":10000000,\"option_type\":null,\"product\":\"spot\",\"quote\":\"USDT\",\"rule_version\":2,\"settlement\":\"USDT\",\"settlement_style\":null,\"strike\":null,\"tick\":10000},\"fmt\":2,\"gen\":\"d3c2b1a0f9e8d7c6b5a4938271605f4e\",\"kind\":\"book_listed\",\"prev\":\"0548a8d20639dd3a898de1dcd6e595b120383ee1777a2708a3d38315fc290c81\",\"seq\":2,\"time\":\"2026-11-05T03:00:00.000000Z\"}",
+     "hash": "798803aa396311c34bb2dc5fafc72a52e80b634d8c1bb2428550f26d45063463"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"covers_gen\":\"d3c2b1a0f9e8d7c6b5a4938271605f4e\",\"covers_seq\":2,\"digest\":\"abababababababababababababababababababababababababababababababab\",\"format\":5},\"fmt\":2,\"gen\":\"d3c2b1a0f9e8d7c6b5a4938271605f4e\",\"kind\":\"snapshot\",\"prev\":\"798803aa396311c34bb2dc5fafc72a52e80b634d8c1bb2428550f26d45063463\",\"seq\":3,\"time\":\"2026-11-05T03:00:00.000000Z\"}",
+     "hash": "ad9a089c2c44e98c1d5837deea28b5101875670fbe0ef8f383a6f8e1b2192595"
+    }
+   ]
   }
  ]
 }

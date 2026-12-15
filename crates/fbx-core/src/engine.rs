@@ -684,6 +684,82 @@ impl Engine {
         self.accounts.get(&account)?.answers.get(&client_id)
     }
 
+    /// The reason a new order would be refused, changing nothing: the checks of `check_and_open`
+    /// without opening the order. `replacing` skips the open-order limit for the order a modify
+    /// replaces. `None` when the engine would take the order.
+    ///
+    /// The live writer asks this before it journals a place, so a place it refuses leaves no
+    /// record and no remembered answer (plan 1zz R); replay never asks it. The account and batch
+    /// state [`Engine::place`] answers first (no such account, an outcome's queued requests still
+    /// applying) are the caller's to check: a queued modify applies while they do.
+    #[must_use]
+    pub fn refusal(
+        &self,
+        place: &Place,
+        reference: Option<Price>,
+        replacing: bool,
+    ) -> Option<Reject> {
+        if self.frozen.contains(&place.account) {
+            return Some(Reject::Frozen);
+        }
+        if place.lots.get() == 0 {
+            return Some(Reject::ZeroSize);
+        }
+        if place.lots > self.config.max_lots {
+            return Some(Reject::TooLarge);
+        }
+        if place.price < self.config.min_price || place.price > self.config.max_price {
+            return Some(Reject::PriceRange);
+        }
+        if cost(place.price, place.lots).is_none_or(|v| v > self.config.max_value) {
+            return Some(Reject::ValueTooLarge);
+        }
+        let Some(reference) = reference else {
+            return Some(Reject::NoReference);
+        };
+        match outside_collar(place.side, place.price, reference, self.config.collar) {
+            Ok(false) => {}
+            Ok(true) => return Some(Reject::Collar),
+            Err(reject) => return Some(reject),
+        }
+        let mut open = 0usize;
+        for l in self.live.values().filter(|l| l.account == place.account) {
+            open = open.saturating_add(1);
+            let crosses = match place.side {
+                Side::Buy => l.open.side == Side::Sell && place.price >= l.open.price,
+                Side::Sell => l.open.side == Side::Buy && place.price <= l.open.price,
+            };
+            if crosses {
+                return Some(Reject::SelfTrade);
+            }
+        }
+        if !replacing && open >= self.config.max_open_per_account {
+            return Some(Reject::TooManyOpen);
+        }
+        let fee = match place.side {
+            Side::Buy => self.config.taker_fee,
+            Side::Sell => 0,
+        };
+        let Some(account) = self.accounts.get(&place.account) else {
+            return Some(Reject::UnknownAccount);
+        };
+        let funds = &account.funds;
+        let affordable = match place.side {
+            Side::Buy => cost(place.price, place.lots)
+                .and_then(|c| c.checked_add(fee))
+                .is_some_and(|total| {
+                    funds.usdt_available.checked_sub(total).is_some()
+                        && funds.usdt_reserved.checked_add(total).is_some()
+                }),
+            Side::Sell => sats(place.lots).is_some_and(|s| {
+                let s = u128::from(s);
+                funds.btc_available.checked_sub(s).is_some()
+                    && funds.btc_reserved.checked_add(s).is_some()
+            }),
+        };
+        (!affordable).then_some(Reject::Funds)
+    }
+
     /// Cancels an order: at once if it is not sealed, else queued until the outcome (rule 5).
     pub fn cancel(&mut self, account: AccountId, order: OrderId, at: Seq) -> Answer {
         if self.draining() {
@@ -1155,38 +1231,8 @@ impl Engine {
         reference: Option<Price>,
         replacing: bool,
     ) -> Result<OrderId, Reject> {
-        if self.frozen.contains(&place.account) {
-            return Err(Reject::Frozen);
-        }
-        if place.lots.get() == 0 {
-            return Err(Reject::ZeroSize);
-        }
-        if place.lots > self.config.max_lots {
-            return Err(Reject::TooLarge);
-        }
-        if place.price < self.config.min_price || place.price > self.config.max_price {
-            return Err(Reject::PriceRange);
-        }
-        if cost(place.price, place.lots).is_none_or(|v| v > self.config.max_value) {
-            return Err(Reject::ValueTooLarge);
-        }
-        let reference = reference.ok_or(Reject::NoReference)?;
-        if outside_collar(place.side, place.price, reference, self.config.collar)? {
-            return Err(Reject::Collar);
-        }
-        let mut open = 0usize;
-        for l in self.live.values().filter(|l| l.account == place.account) {
-            open = open.saturating_add(1);
-            let crosses = match place.side {
-                Side::Buy => l.open.side == Side::Sell && place.price >= l.open.price,
-                Side::Sell => l.open.side == Side::Buy && place.price <= l.open.price,
-            };
-            if crosses {
-                return Err(Reject::SelfTrade);
-            }
-        }
-        if !replacing && open >= self.config.max_open_per_account {
-            return Err(Reject::TooManyOpen);
+        if let Some(reject) = self.refusal(place, reference, replacing) {
+            return Err(reject);
         }
         let fee = match place.side {
             Side::Buy => self.config.taker_fee,

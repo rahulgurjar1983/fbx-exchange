@@ -62,6 +62,10 @@
       FBX_OPEN_REGISTRATION={{ 'true' if (invites_enforced | default(true)) in [false, 'false'] else 'false' }}
       {% if account_open_max is defined %}FBX_ACCOUNT_OPEN_MAX={{ account_open_max }}
       {% endif %}
+      {% if account_order_max is defined %}FBX_ACCOUNT_ORDER_MAX={{ account_order_max }}
+      {% endif %}
+      {% if order_window is defined %}FBX_ORDER_WINDOW={{ order_window }}
+      {% endif %}
       FBX_BOOK_OPEN_MAX={{ pilot_book_open_max }}
       {% if (compressed_snapshots | default(false) | string | lower) == 'true' %}FBX_COMPRESSED_SNAPSHOTS=true
       {% endif %}

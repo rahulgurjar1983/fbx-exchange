@@ -303,6 +303,7 @@ pub fn recover(parent: &[Record], generation: Generation, n: u64) -> Vec<Record>
         RecordFormat::One,
         vec![],
         UtcMicros::new(at),
+        None,
     )
     .expect("recover");
     let mut out = vec![recovery];

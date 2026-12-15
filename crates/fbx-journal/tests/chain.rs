@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use fbx_core::{AccountId, Price};
 use fbx_journal::{
-    Body, Chain, Checkpoint, Generation, Position, Record, RecordFormat, RecordHash, Segment,
-    SegmentKey, SkipReason, Stop, UtcMicros, walk,
+    Body, Chain, Checkpoint, Custody, Generation, OperatorKey, Position, Rail, Record,
+    RecordFormat, RecordHash, Segment, SegmentKey, SkipReason, Stop, UtcMicros, walk,
 };
 use serde::Deserialize;
 
@@ -111,6 +111,7 @@ fn the_writer_builds_the_published_lines() {
         RecordFormat::One,
         vec![orphan],
         UtcMicros::new(T0 + 3_600_000_000),
+        None,
     )
     .expect("recover");
     built.push(recovery);
@@ -538,7 +539,7 @@ fn a_segment_round_trips_and_checks_itself() {
 #[test]
 fn a_walk_from_before_launch_reads_the_whole_chain() {
     let (_, records) = build(25);
-    let w = walk(&store(&records, 10), Checkpoint::before_launch(G1));
+    let w = walk(&store(&records, 10), Checkpoint::before_launch(G1), None);
     assert_eq!(seqs(&w.records), seqs(&records));
     assert_eq!(
         w.end,
@@ -553,7 +554,7 @@ fn a_walk_from_before_launch_reads_the_whole_chain() {
 fn a_walk_from_a_checkpoint_reads_only_what_follows() {
     let (_, records) = build(25);
     let from = Checkpoint::new(records[9].position, records[9].hash().expect("hash"));
-    let w = walk(&store(&records, 10), from);
+    let w = walk(&store(&records, 10), from, None);
     assert_eq!(seqs(&w.records), seqs(&records[10..]));
 }
 
@@ -565,7 +566,7 @@ fn a_walk_stops_at_a_missing_segment() {
         .parse()
         .expect("key");
     s.remove(&middle).expect("present");
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(w.end.position, Position::new(G1, 10));
     assert_eq!(w.stop, Stop::Gap(Position::new(G1, 11)));
     assert_eq!(
@@ -592,7 +593,7 @@ fn a_changed_byte_stops_the_walk_before_its_segment_and_names_it() {
         .position(|w| w == needle)
         .expect("a value to change");
     bytes[at + needle.len() - 3] = b'9';
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(w.end.position, Position::new(G1, 10));
     assert_eq!(w.stop, Stop::Mismatch(middle));
 }
@@ -611,6 +612,7 @@ fn recovered(
         RecordFormat::One,
         orphaned,
         UtcMicros::new(T0 + at),
+        None,
     )
     .expect("recover");
     let mut out = vec![first];
@@ -632,7 +634,7 @@ fn a_recovery_continues_numbering_and_the_walk_follows_it() {
     let mut s = store(&g1[..10], 10);
     s.extend(store(&g1[20..], 10));
     s.extend(store(&g2, 10));
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     let mut want = seqs(&g1[..10]);
     want.extend(seqs(&g2));
     assert_eq!(seqs(&w.records), want);
@@ -645,7 +647,7 @@ fn a_recovery_branching_inside_a_segment_stops_the_walk_there() {
     let g2 = recovered(&g1[14], G2, vec![], 9_000_000, 5);
     let mut s = store(&g1, 10);
     s.extend(store(&g2, 10));
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(seqs(&w.records), seqs(&g1[..15]));
     assert_eq!(w.stop, Stop::BadBranch(G2));
 }
@@ -661,18 +663,19 @@ fn a_recovery_with_the_wrong_parent_hash_or_no_first_record_is_off_the_chain() {
         RecordFormat::One,
         vec![],
         UtcMicros::new(T0 + 9_000_000),
+        None,
     )
     .expect("recover");
     bad[0] = first;
     let mut s = store(&g1, 10);
     s.extend(store(&bad[..1], 1));
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(seqs(&w.records), seqs(&g1));
 
     let headless = recovered(&g1[9], G3, vec![], 9_000_000, 12);
     let mut s = store(&g1, 10);
     s.extend(store(&headless[10..], 10));
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(seqs(&w.records), seqs(&g1));
 }
 
@@ -687,7 +690,7 @@ fn of_two_recoveries_at_one_point_the_one_naming_the_other_wins() {
     let mut s = store(&g1, 10);
     s.extend(store(&g2, 10));
     s.extend(store(&g3, 10));
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     let mut want = seqs(&g1);
     want.extend(seqs(&g3));
     assert_eq!(seqs(&w.records), want);
@@ -703,7 +706,7 @@ fn of_two_recoveries_naming_neither_the_later_wins_and_the_walk_says_so() {
     let mut s = store(&g1, 10);
     s.extend(store(&g2, 10));
     s.extend(store(&g3, 10));
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     let mut want = seqs(&g1);
     want.extend(seqs(&g2));
     assert_eq!(seqs(&w.records), want);
@@ -718,7 +721,7 @@ fn a_second_recovery_after_the_first_was_lost_starts_from_the_first_point() {
     let mut s = store(&g1, 10);
     s.extend(store(&g2[10..], 10));
     s.extend(store(&g3, 10));
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     let mut want = seqs(&g1);
     want.extend(seqs(&g3));
     assert_eq!(seqs(&w.records), want);
@@ -742,7 +745,7 @@ fn a_segment_from_another_chain_is_not_followed() {
         .expect("key");
     let replacement = store(&forged, 10).remove(&middle).expect("present");
     s.insert(middle, replacement);
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(w.end.position, Position::new(G1, 10));
     assert_eq!(w.stop, Stop::Mismatch(middle));
 }
@@ -762,7 +765,7 @@ fn a_recovery_whose_parent_segment_overlaps_another_is_not_followed() {
     s.insert(inner.key(), inner.bytes().to_vec());
     s.extend(store(&g2, 10));
     let from = Checkpoint::new(g1[9].position, g1[9].hash().expect("hash"));
-    let w = walk(&s, from);
+    let w = walk(&s, from, None);
     assert_eq!(w.stop, Stop::Overlap(key(G1, 1), key(G1, 5)));
     assert!(w.records.is_empty());
 }
@@ -791,8 +794,15 @@ fn only_their_constructors_make_launch_and_recovery_records() {
             },
         )
         .expect_err("a recovery appended to a running chain");
-    Chain::recover(G1, head, RecordFormat::One, vec![], UtcMicros::new(T0 + 2))
-        .expect_err("a recovery must start a new generation");
+    Chain::recover(
+        G1,
+        head,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 2),
+        None,
+    )
+    .expect_err("a recovery must start a new generation");
 }
 
 #[test]
@@ -858,11 +868,11 @@ fn overlapping_segments_stop_the_walk() {
     let mut s = store(&records, 10);
     let inner = Segment::cut(&records[4..6]).expect("cut");
     s.insert(inner.key(), inner.bytes().to_vec());
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(w.stop, Stop::Overlap(key(G1, 1), key(G1, 5)));
     assert!(w.records.is_empty());
     let from = Checkpoint::new(records[6].position, records[6].hash().expect("hash"));
-    let w = walk(&s, from);
+    let w = walk(&s, from, None);
     assert_eq!(w.stop, Stop::Overlap(key(G1, 1), key(G1, 5)));
     assert_eq!(w.end, from);
 }
@@ -874,7 +884,7 @@ fn a_branch_at_the_starting_checkpoint_is_followed_and_earlier_segments_are_list
     let mut s = store(&g1, 10);
     s.extend(store(&g2, 10));
     let from = Checkpoint::new(g1[19].position, g1[19].hash().expect("hash"));
-    let w = walk(&s, from);
+    let w = walk(&s, from, None);
     assert_eq!(seqs(&w.records), seqs(&g2));
     assert_eq!(w.stop, Stop::End);
     assert_eq!(w.unreached, vec![key(G1, 1), key(G1, 11), key(G1, 21)]);
@@ -891,7 +901,7 @@ fn a_branch_from_a_segment_of_another_history_is_not_followed() {
     let g2 = recovered(&forged[19], G2, vec![], 9_000_000, 5);
     let mut s = store(&g1, 10);
     s.extend(store(&g2, 10));
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(seqs(&w.records), seqs(&g1));
 }
 
@@ -906,13 +916,14 @@ fn a_recovery_naming_another_parent_is_refused_even_as_the_first_record_read() {
         RecordFormat::One,
         vec![],
         UtcMicros::new(T0 + 9_000_000),
+        None,
     )
     .expect("recover");
     assert_eq!(recovery.position, Position::new(G1, 6));
     let mut s = store(&g1[..5], 5);
     s.extend(store(&[recovery], 1));
     let from = Checkpoint::new(g1[4].position, h5);
-    let w = walk(&s, from);
+    let w = walk(&s, from, None);
     assert_eq!(w.stop, Stop::Mismatch(key(G1, 6)));
     assert!(w.records.is_empty());
 }
@@ -924,12 +935,12 @@ fn the_active_segments_alone_hold_the_whole_chain() {
     let g2 = recovered(&g1[19], G2, vec![g1_tail], 9_000_000, 25);
     let mut s = store(&g1, 10);
     s.extend(store(&g2, 10));
-    let full = walk(&s, Checkpoint::before_launch(G1));
+    let full = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(full.unreached, vec![g1_tail]);
     let active: BTreeMap<SegmentKey, Vec<u8>> =
         full.active.iter().map(|k| (*k, s[k].clone())).collect();
     assert!(!active.contains_key(&g1_tail));
-    let again = walk(&active, Checkpoint::before_launch(G1));
+    let again = walk(&active, Checkpoint::before_launch(G1), None);
     assert_eq!(seqs(&again.records), seqs(&full.records));
     let g3 = recovered(
         full.records.last().expect("a record"),
@@ -940,7 +951,7 @@ fn the_active_segments_alone_hold_the_whole_chain() {
     );
     let mut later = active.clone();
     later.extend(store(&g3, 10));
-    let after = walk(&later, Checkpoint::before_launch(G1));
+    let after = walk(&later, Checkpoint::before_launch(G1), None);
     let mut want = seqs(&full.records);
     want.extend(seqs(&g3));
     assert_eq!(seqs(&after.records), want);
@@ -953,7 +964,7 @@ fn a_recovery_naming_the_starting_checkpoint_is_followed_without_its_parent_obje
     let mut s = store(&g1[10..], 10);
     s.extend(store(&g2, 10));
     let from = Checkpoint::new(g1[9].position, g1[9].hash().expect("hash"));
-    let w = walk(&s, from);
+    let w = walk(&s, from, None);
     assert_eq!(seqs(&w.records), seqs(&g2));
 }
 
@@ -964,10 +975,10 @@ fn an_overlap_before_the_starting_checkpoint_does_not_stop_the_walk() {
     let inner = Segment::cut(&g1[4..6]).expect("cut");
     s.insert(inner.key(), inner.bytes().to_vec());
     let from = Checkpoint::new(g1[19].position, g1[19].hash().expect("hash"));
-    let w = walk(&s, from);
+    let w = walk(&s, from, None);
     assert_eq!(seqs(&w.records), seqs(&g1[20..]));
     let at = Checkpoint::new(g1[5].position, g1[5].hash().expect("hash"));
-    let w = walk(&s, at);
+    let w = walk(&s, at, None);
     assert_eq!(w.stop, Stop::Overlap(key(G1, 1), key(G1, 5)));
     assert_eq!(w.unreached, s.keys().copied().collect::<Vec<_>>());
 }
@@ -979,8 +990,8 @@ fn a_trusted_checkpoint_inside_a_present_segment_does_not_make_a_branch_there() 
     let mut s = store(&g1, 10);
     s.extend(store(&g2, 10));
     let from = Checkpoint::new(g1[4].position, g1[4].hash().expect("hash"));
-    let from_inside = walk(&s, from);
-    let full = walk(&s, Checkpoint::before_launch(G1));
+    let from_inside = walk(&s, from, None);
+    let full = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(seqs(&full.records), seqs(&g1[..5]));
     assert_eq!(full.stop, Stop::BadBranch(G2));
     assert!(from_inside.records.is_empty());
@@ -998,7 +1009,7 @@ fn a_corrupt_object_at_the_starting_checkpoint_is_not_trusted_away() {
     let at = bytes.len() - 3;
     bytes[at] = b'x';
     let from = Checkpoint::new(g1[9].position, g1[9].hash().expect("hash"));
-    let w = walk(&s, from);
+    let w = walk(&s, from, None);
     assert!(w.records.is_empty());
     assert_eq!(w.stop, Stop::Mismatch(first));
 }
@@ -1016,7 +1027,7 @@ fn a_corrupt_earlier_object_is_not_trusted_away() {
     let inner = Segment::cut(&g1[4..6]).expect("cut");
     s.insert(inner.key(), inner.bytes().to_vec());
     let from = Checkpoint::new(g1[9].position, g1[9].hash().expect("hash"));
-    let w = walk(&s, from);
+    let w = walk(&s, from, None);
     assert!(w.records.is_empty());
     assert_eq!(w.stop, Stop::Mismatch(key(G1, 1)));
 }
@@ -1030,7 +1041,7 @@ fn a_damaged_recovery_segment_stops_the_walk_instead_of_the_old_tail_running_on(
     let at = bad.len() - 3;
     bad[at] = b'x';
     s.insert(key(G2, 11), bad);
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(seqs(&w.records), seqs(&g1[..10]));
     assert_eq!(w.stop, Stop::Mismatch(key(G2, 11)));
 }
@@ -1044,7 +1055,7 @@ fn a_recovery_segment_with_bad_utf8_after_its_first_record_stops_the_walk() {
     let at = bad.len() - 3;
     bad[at] = 0xff;
     s.insert(key(G2, 11), bad);
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(seqs(&w.records), seqs(&g1[..10]));
     assert_eq!(w.stop, Stop::Mismatch(key(G2, 11)));
 }
@@ -1060,7 +1071,7 @@ fn a_damaged_newer_recovery_is_not_passed_over_for_an_older_one() {
     let at = bad.len() - 3;
     bad[at] = b'x';
     s.insert(key(G3, 11), bad);
-    let w = walk(&s, Checkpoint::before_launch(G1));
+    let w = walk(&s, Checkpoint::before_launch(G1), None);
     assert_eq!(seqs(&w.records), seqs(&g1));
     assert_eq!(w.stop, Stop::Mismatch(key(G3, 11)));
 }
@@ -1074,7 +1085,7 @@ fn an_unreadable_earlier_object_is_not_hidden_by_a_later_segment() {
     bad[at] = b'x';
     s.insert(key(G1, 1), bad);
     let from = Checkpoint::new(g1[9].position, g1[9].hash().expect("hash"));
-    let w = walk(&s, from);
+    let w = walk(&s, from, None);
     assert!(w.records.is_empty());
     assert_eq!(w.stop, Stop::Mismatch(key(G1, 1)));
 }
@@ -1084,7 +1095,7 @@ fn a_full_walk_does_not_rescan_the_parsed_prefix_at_each_segment() {
     let (chain, records) = build(12_000);
     let archive = store(&records, 1);
     let started = std::time::Instant::now();
-    let checked = walk(&archive, Checkpoint::before_launch(G1));
+    let checked = walk(&archive, Checkpoint::before_launch(G1), None);
     let elapsed = started.elapsed();
     assert_eq!(checked.stop, Stop::End);
     assert_eq!(checked.end, chain.head());
@@ -1802,4 +1813,127 @@ fn a_references_presence_follows_its_record() {
         1,
     ))
     .expect("a no_reference modify refusal with null");
+}
+
+fn switch_custody() -> Custody {
+    Custody::new(
+        vec![Rail {
+            id: "BTC/bitcoin-regtest".to_owned(),
+            minimum: 10_000,
+            token: None,
+        }],
+        [
+            OperatorKey::from_bytes([1; 32]),
+            OperatorKey::from_bytes([3; 32]),
+        ],
+    )
+    .expect("custody terms")
+}
+
+fn snapshot_body(chain: &Chain, encoding: u32) -> Body {
+    Body::Snapshot {
+        covers: chain.head().position,
+        digest: [7; 32],
+        format: encoding,
+    }
+}
+
+#[test]
+fn a_resumed_chain_after_the_switch_refuses_an_encoding_4_record() {
+    let (mut chain, _) = Chain::launch_format_2(G2, UtcMicros::new(T0), 2, switch_custody())
+        .expect("a format-2 launch");
+    chain
+        .append(UtcMicros::new(T0 + 1), None, snapshot_body(&chain, 5))
+        .expect("a switch record");
+    let mut resumed = Chain::resume(chain.head(), RecordFormat::Two, Some(5));
+    let older = resumed.append(UtcMicros::new(T0 + 2), None, snapshot_body(&resumed, 4));
+    assert!(
+        older.is_err(),
+        "a resumed chain after the switch wrote an encoding-4 record"
+    );
+    let mut same = Chain::resume(chain.head(), RecordFormat::Two, Some(4));
+    same.append(UtcMicros::new(T0 + 2), None, snapshot_body(&same, 4))
+        .expect("an encoding 4 after an encoding 4");
+}
+
+#[test]
+fn a_recovery_after_the_switch_refuses_an_encoding_4_record() {
+    let (mut chain, _) = Chain::launch_format_2(G2, UtcMicros::new(T0), 2, switch_custody())
+        .expect("a format-2 launch");
+    chain
+        .append(UtcMicros::new(T0 + 1), None, snapshot_body(&chain, 5))
+        .expect("a switch record");
+    let parent = chain.head();
+    let (mut recovered, recovery) = Chain::recover(
+        G3,
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        UtcMicros::new(T0 + 2),
+        Some(5),
+    )
+    .expect("a recovery");
+    assert_eq!(recovery.format, RecordFormat::Two);
+    let older = recovered.append(UtcMicros::new(T0 + 3), None, snapshot_body(&recovered, 4));
+    assert!(
+        older.is_err(),
+        "a recovered chain after the switch wrote an encoding-4 record"
+    );
+}
+
+#[test]
+fn a_recovery_cut_before_the_switch_keeps_the_older_encoding() {
+    let (mut chain, _) = Chain::launch_format_2(G2, UtcMicros::new(T0), 2, switch_custody())
+        .expect("a format-2 launch");
+    let parent = chain.head();
+    chain
+        .append(UtcMicros::new(T0 + 1), None, snapshot_body(&chain, 5))
+        .expect("a switch record the recovery cuts off");
+    let (mut recovered, _) = Chain::recover(
+        G3,
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        UtcMicros::new(T0 + 2),
+        None,
+    )
+    .expect("a recovery before the switch");
+    recovered
+        .append(UtcMicros::new(T0 + 3), None, snapshot_body(&recovered, 4))
+        .expect("an encoding 4 after a recovery cut before the switch");
+}
+
+#[test]
+fn a_walk_from_a_checkpoint_after_the_switch_refuses_an_encoding_4_record() {
+    let (mut chain, launch) = Chain::launch_format_2(G2, UtcMicros::new(T0), 2, switch_custody())
+        .expect("a format-2 launch");
+    let switch = chain
+        .append(UtcMicros::new(T0 + 1), None, snapshot_body(&chain, 5))
+        .expect("a switch record");
+    let from = chain.head();
+    let older = Record {
+        position: Position::new(switch.position.generation(), switch.position.seq() + 1),
+        format: RecordFormat::Two,
+        time: UtcMicros::new(T0 + 2),
+        account: None,
+        prev: switch.hash().expect("a hash"),
+        body: Body::Snapshot {
+            covers: switch.position,
+            digest: [9; 32],
+            format: 4,
+        },
+    };
+    let mut store = BTreeMap::new();
+    for segment in [
+        Segment::cut(&[launch, switch]).expect("a cut segment"),
+        Segment::cut(std::slice::from_ref(&older)).expect("a cut segment"),
+    ] {
+        store.insert(segment.key(), segment.bytes().to_vec());
+    }
+    let w = walk(&store, from, Some(5));
+    assert!(
+        matches!(w.stop, Stop::Mismatch(_)),
+        "a walk from a checkpoint after the switch: {:?}",
+        w.stop
+    );
 }
