@@ -197,7 +197,7 @@ resource "aws_cloudwatch_metric_alarm" "database_backup_full_age" {
 resource "aws_cloudwatch_metric_alarm" "database_backup_disk_exhaustion" {
   provider            = aws.primary
   alarm_name          = "fbx-pilot-database-backup-disk-exhaustion"
-  alarm_description   = "At the current WAL growth the host's free disk lasts under 12 hours, or the host stopped reporting; restore S3 or CA access (docs/pilot-runbook.md) before it fills"
+  alarm_description   = "At the recent WAL growth the host's free disk lasts under 12 hours, or the host stopped reporting; restore S3 or CA access (docs/pilot-runbook.md) before it fills"
   namespace           = "FBX/DatabaseBackup"
   metric_name         = "WalExhaustionHours"
   statistic           = "Minimum"
