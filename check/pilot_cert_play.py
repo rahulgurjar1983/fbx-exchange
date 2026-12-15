@@ -304,7 +304,8 @@ def packages_without_upstream(host, ok):
     if not ok:
         problems.append("the right volume case failed, so no package step ran")
     else:
-        if host.sh("getent hosts snapshot.ubuntu.com", check=False).stdout.split()[:1] != ["127.0.0.1"]:
+        answers = {line.split()[0] for line in host.sh("getent ahosts snapshot.ubuntu.com", check=False).stdout.splitlines() if line.split()}
+        if not answers or not answers <= {"127.0.0.1", "::1"}:
             problems.append("snapshot.ubuntu.com is reachable from the test host, so the package step was not tested without it")
         for pin in json.loads(APT_PINS.read_text())["packages"]:
             got = host.sh(f"dpkg-query -W -f '${{Version}}' {pin['name']}", check=False)
