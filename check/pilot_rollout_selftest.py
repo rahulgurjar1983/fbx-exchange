@@ -4232,6 +4232,170 @@ def roll_p17_input(rig):
     check("L.18", P17_NAME, problems)
 
 
+P18_INPUT = AWS / "rollout" / "inputs" / "p18-20261215.json"
+P18_FROM = "41b029009d875af0faba167d5ab18090bb6685b1"
+P18_CHANGED = ["The stack's settings", "The stack's files", "Restart the stack"]
+P18_HANDLERS = ("Restart the stack",)
+P18_ACCOUNT_OPEN_MAX = 20
+P18_PLAY_CHANGED = ["deploy/aws/ansible/pilot-inputs.yml", "deploy/aws/ansible/pilot-phase.yml", "deploy/aws/compose.pilot.yaml"]
+P18_COMPOSE_ADDED = ["FBX_ACCOUNT_ORDER_MAX:", "FBX_ORDER_WINDOW:"]
+P18_NAME = "p18s_input_starts_at_the_release_p17_meant_to_leave_turns_compressed_snapshots_on_and_names_the_stack_file_train_1_changed"
+
+
+def p18_git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+
+
+def p18_target(root):
+    found = p18_git(root, "log", "-1", "--format=%H", "--", str(P18_INPUT.relative_to(ROOT)))
+    return found.stdout.strip() if found.returncode == 0 else ""
+
+
+def p18_diff(root, target, path):
+    shown = p18_git(root, "diff", P18_FROM, target, "--", path)
+    lines = shown.stdout.splitlines()
+    added = [l[1:].strip() for l in lines if l.startswith("+") and not l.startswith("+++")]
+    removed = [l[1:].strip() for l in lines if l.startswith("-") and not l.startswith("---")]
+    return shown.returncode, added, removed
+
+
+def p18_trace(root, target):
+    problems = []
+    migrations = p18_git(root, "diff", "--name-only", P18_FROM, target, "--", "crates/fbx-io/migrations", "crates/fbx-api/migrations")
+    if migrations.returncode != 0 or migrations.stdout.strip():
+        problems.append(f"there are migrations from {P18_FROM} to {target}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
+    inputs = p18_git(root, "diff", "--name-only", P18_FROM, target, "--", *P16_PLAY_INPUTS)
+    if inputs.returncode != 0 or sorted(inputs.stdout.split()) != sorted(P18_PLAY_CHANGED):
+        problems.append(f"the play inputs that changed from {P18_FROM} to {target} are {inputs.stdout.split() or inputs.stderr.strip()}, not the traced {P18_PLAY_CHANGED}")
+    rc, added, removed = p18_diff(root, target, "deploy/aws/compose.pilot.yaml")
+    if rc != 0 or added != P18_COMPOSE_ADDED or removed:
+        problems.append(f"compose.pilot.yaml from {P18_FROM} to {target} adds {added} and removes {removed}, not only the pass-through names {P18_COMPOSE_ADDED}, which stay unset while the input leaves their limits out")
+    rc, added, removed = p18_diff(root, target, "deploy/aws/ansible/pilot-phase.yml")
+    guarded = [l for l in added if "account_order_max is defined" in l or "order_window is defined" in l or l == "{% endif %}"]
+    if rc != 0 or removed or guarded != added or len(added) != 4:
+        problems.append(f"pilot-phase.yml from {P18_FROM} to {target} changes more than the two settings written only when the input names them: added {added}, removed {removed}")
+    rc, added, removed = p18_diff(root, target, "deploy/aws/ansible/pilot-inputs.yml")
+    names = [l for l in added if l.startswith("- name:")]
+    asserts = [l for l in added if l == "ansible.builtin.assert:"]
+    if rc != 0 or removed or not names or len(names) != len(asserts):
+        problems.append(f"pilot-inputs.yml from {P18_FROM} to {target} adds tasks that are not asserts, which never report changed: added {added}, removed {removed}")
+    repos = [re.findall(r"(?m)^repos=.*$", p18_git(root, "show", f"{rev}:deploy/aws/pilot-rollout.sh").stdout) for rev in (P18_FROM, target)]
+    if not repos[0] or repos[0] != repos[1]:
+        problems.append(f"the rollout's image repositories differ from {P18_FROM} to {target}: {repos}")
+    for rev in (P18_FROM, target):
+        if p18_git(root, "grep", "-qE", "^pub const SNAPSHOT_COMPRESSED_BYTES_MAX:", rev, "--", "crates/fbx-budget/src/lib.rs").returncode != 0:
+            problems.append(f"{rev} does not hold the .z readers (no pub const SNAPSHOT_COMPRESSED_BYTES_MAX in its crates/fbx-budget/src/lib.rs), so U1 and W8 refuse compression on")
+    return problems
+
+
+def p18_later_commits(work, target):
+    problems = []
+    clone = work / "clone"
+    work.mkdir(parents=True, exist_ok=True)
+    cloned = subprocess.run(["git", "clone", "-q", str(ROOT), str(clone)], capture_output=True, text=True)
+    if cloned.returncode != 0:
+        return [f"could not clone the checkout to try later commits: {cloned.stderr.strip()}"]
+
+    def commit(path, content, message):
+        (clone / path).parent.mkdir(parents=True, exist_ok=True)
+        (clone / path).write_text(content)
+        p18_git(clone, "add", "-f", path)
+        p18_git(clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message)
+
+    held = p18_target(clone)
+    if held != target:
+        return [f"the clone's commit holding p18's input is {held!r}, not {target}"]
+    want = p18_trace(ROOT, target)
+    commit("crates/fbx-io/migrations/V999__p18_later.sql", "SELECT 1;\n", "a later journal migration")
+    commit("deploy/aws/ansible/pilot-unit.yml", "- later\n", "a later play input")
+    commit("deploy/aws/compose.pilot.yaml", "services: {}\n", "a later stack file")
+    if p18_trace(clone, held) != want:
+        problems.append(f"commits after the one holding p18's input changed what its guards see: {p18_trace(clone, held)}")
+    commit(str(P18_INPUT.relative_to(ROOT)), P18_INPUT.read_text() + "\n", "the input's commit moves on")
+    moved = p18_target(clone)
+    seen = p18_trace(clone, moved)
+    for what in ("there are migrations", "the play inputs that changed", "compose.pilot.yaml from"):
+        if moved == held or not any(p.startswith(what) for p in seen):
+            problems.append(f"a change before the input's commit {moved} must be seen ({what}), but the guards saw {seen}")
+    return problems
+
+
+def p18_rig(tmp, name, spec):
+    r = p17_rig(tmp, name, spec=spec)
+    play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n in P18_HANDLERS else 'TASK'} [{n}] ***\nchanged: [pilot]\n" for n in P18_CHANGED)
+    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=68 changed={len(P18_CHANGED)} unreachable=0 failed=0 skipped=14 rescued=0 ignored=0\n"
+    (r.fake / "play-output").write_text(play)
+    after = r.fake / "host" / "after" / "settings.txt"
+    old = f"FILE_SHA compose.pilot.yaml {FILES['compose.pilot.yaml']}\n"
+    after.write_text(after.read_text().replace(old, "FILE_SHA compose.pilot.yaml 5e18a0c3d2f1e18a\n"))
+    return r
+
+
+def roll_p18_input(rig):
+    problems = []
+    if not P18_INPUT.is_file():
+        check("L.19", P18_NAME, [f"{P18_INPUT.relative_to(ROOT)} does not exist: rollout p18 of train 1 onto the release the pilot runs has no reviewed input"])
+        return
+    spec = json.loads(P18_INPUT.read_text())
+    validated = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "input.py"), str(P18_INPUT)], capture_output=True, text=True)
+    if validated.returncode != 0:
+        problems.append(f"the input selftest refuses p18: {(validated.stdout + validated.stderr)[-300:]}")
+    target = p18_target(ROOT)
+    if re.fullmatch(r"[0-9a-f]{40}", target) is None:
+        check("L.19", P18_NAME, problems + [f"p18's input has no commit in this checkout: {target!r}"])
+        return
+    if spec.get("from") != P18_FROM:
+        problems.append(f"p18's input starts from {spec.get('from')}, not the release the pilot runs, {P18_FROM}")
+    tasks, handlers = play_names()
+    names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
+    for name in spec.get("expected_changed_tasks", []):
+        if name not in names:
+            problems.append(f"the input expects the task {name!r}, which pilot.yml does not have")
+    if sorted(spec.get("expected_changed_tasks", [])) != sorted(P18_CHANGED):
+        problems.append(f"the input expects the changed tasks {spec.get('expected_changed_tasks')}, not the traced {P18_CHANGED}")
+    by_name = {t.get("name"): t for t in tasks}
+    files = json.dumps(by_name.get("The stack's files") or {})
+    if "compose.pilot.yaml" not in files or "Restart the stack" not in files:
+        problems.append("pilot.yml's \"The stack's files\" no longer copies compose.pilot.yaml and notifies the restart, so the input's reason to expect it changed is gone")
+    if spec.get("expected_new_settings") != ["FBX_COMPRESSED_SNAPSHOTS"]:
+        problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not [\"FBX_COMPRESSED_SNAPSHOTS\"]")
+    if spec.get("expected_changed_files") != ["compose.pilot.yaml"]:
+        problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not [\"compose.pilot.yaml\"]")
+    if spec.get("expected_migrations") != {"journal": [], "identity": []}:
+        problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not none")
+    if spec.get("account_open_max") != P18_ACCOUNT_OPEN_MAX or spec.get("sign_up") != "invited" or any(k in spec for k in ("book_open_max", "account_order_max", "order_window")):
+        problems.append(f"the input should keep account_open_max {P18_ACCOUNT_OPEN_MAX} as live, leave book_open_max, account_order_max and order_window to the play and keep sign-up invited: {spec}")
+    if spec.get("compressed_snapshots") is not True:
+        problems.append(f"the input should turn compressed_snapshots on: {spec}")
+    problems += p18_trace(ROOT, target)
+    cases = (("p18's input", spec, True, ""),
+             ("an input without the stack's files", {**spec, "expected_changed_tasks": [n for n in spec.get("expected_changed_tasks", []) if n != "The stack's files"]}, False, "The stack's files"),
+             ("an input without the changed stack file", {**spec, "expected_changed_files": []}, False, "compose.pilot.yaml changed"),
+             ("an input naming the order budget as new", {**spec, "expected_new_settings": ["FBX_ACCOUNT_ORDER_MAX", "FBX_COMPRESSED_SNAPSHOTS"]}, False, "FBX_ACCOUNT_ORDER_MAX"))
+    for i, (label, given, want_pass, names_it) in enumerate(cases):
+        r = p18_rig(rig.tmp, f"p18-{i}", given)
+        rc, out, err = r.go(step="probe")
+        if rc != 0 or any(f"PROBE {name} PASS" not in out for name in ("facts", "settings", "snapshots", "sessions", "pgstate", "record", "chain", "backup")):
+            problems.append(f"{label}: the probe refused the host before the rollout: {rc} {(out + err)[-400:]}")
+            continue
+        bad = run_to_w8(r)
+        if bad:
+            problems.append(f"{label}: {bad}")
+            continue
+        r.go(step="W8")
+        plays = [l.split() for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]
+        rc, out, err = r.go(step="U7")
+        compared = r.config / "pilot-rollout-r" / "compare.txt"
+        said = text(compared) if compared.exists() else ""
+        if want_pass and (rc != 0 or not plays or f"account_open_max={P18_ACCOUNT_OPEN_MAX}" not in plays[0] or "compressed_snapshots=true" not in plays[0]
+                          or any(a.startswith(("book_open_max", "account_order_max", "order_window")) for a in plays[0])):
+            problems.append(f"{label}: W8 should pass account_open_max={P18_ACCOUNT_OPEN_MAX} and compressed_snapshots=true and no other limit, and U7 should pass on a host changed as traced: {rc} {plays} {(out + err + said)[-400:]}")
+        if not want_pass and (rc == 0 or names_it not in out + err + said):
+            problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err + said)[-300:]}")
+    problems += p18_later_commits(rig.tmp / "p18-later", target)
+    check("L.19", P18_NAME, problems)
+
+
 LIVE_NAME = "the_live_pilot_release_names_the_newest_inputs_from_or_a_commit_that_holds_that_input_and_no_input_names"
 
 
@@ -4306,7 +4470,7 @@ def pilot_release_pointer(rig):
     problems += pointer_problems(raw, chain, pointer_record(), commit_holds)
     newest = max(chain)
     path, frm = chain[newest]
-    older = sorted(n for n in chain if n < newest)
+    older = sorted(n for n in chain if n < newest and chain[n][1] != frm)
     fake_holds = lambda pointer, name: 0
     if pointer_problems(frm, chain, None, fake_holds):
         problems.append(f"a pointer still naming the newest input's from {frm} should pass before that rollout runs")
@@ -4967,7 +5131,7 @@ def main():
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
-                roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input, roll_p16_input, roll_p17_input,
+                roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input, roll_p16_input, roll_p17_input, roll_p18_input,
                 pilot_release_pointer, deploy_records_checkout_has_history,
                 roll_u7_checks_the_backup_runs_where_the_play_places_it,
                 roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
