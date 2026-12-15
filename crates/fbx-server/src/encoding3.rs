@@ -712,6 +712,7 @@ impl BookWire {
                 .into_iter()
                 .map(|(b, p)| (b, p.position()))
                 .collect(),
+            pruned: false,
             sealed: self.sealed.map(Pos::position),
             reference: self.reference.map(Price::new),
             placed: self
