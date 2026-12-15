@@ -32,7 +32,7 @@ impl Archiver {
     /// and the next step puts it. Each present object must hold the bytes its rows give under
     /// an adequate compliance lock. A missing one is expired only by the rule of
     /// [`SegmentStore::expired_at`] at `now`, the trusted time the writer starts at, counted from
-    /// the next segment's definition (plan 1j section 4.2). Before every statement and get it
+    /// its last record (plan 1j section 4.2). Before every statement and get it
     /// checks the lease `db` holds at a tenth of its length (fbx-exchange spec 2), so no gap
     /// between renewals holds more than one of them.
     ///
@@ -256,7 +256,7 @@ impl Archiver {
     /// breach, so the walk is done only at `upto`. A segment whose rows no longer
     /// give its defined end, whose object holds other bytes or an inadequate lock, or that is
     /// missing before its expiry is a breach; one missing past [`SegmentStore::expired_at`] at
-    /// `now`, a trusted time, counted from the next segment's definition, is counted as expired.
+    /// `now`, a trusted time, counted from its last record, is counted as expired.
     ///
     /// # Errors
     ///
@@ -396,20 +396,20 @@ impl Held {
     }
 }
 
-/// Whether a missing segment is past the bucket's expiry at `now`, counted from the latest time
-/// its put can have been made: the later of its last record's time and `next`, when the next
-/// segment was defined (the archiver defines it only after this one's put). With no next
-/// segment that time is unknown, and the segment is never expired.
+/// Whether a missing segment is past the bucket's expiry at `now`, counted from the earliest time
+/// its put can have been made: its last record's time, which any put of it follows. `next` is when
+/// the next segment was defined, the latest the put can have been made (the archiver defines it
+/// only after this one's put); a segment with no next segment is never expired.
 fn expired(
     segment: &Segment,
     next: Option<UtcMicros>,
     store: &SegmentStore,
     now: UtcMicros,
 ) -> Result<bool, IoError> {
-    let Some(next) = next else {
+    if next.is_none() {
         return Ok(false);
-    };
-    Ok(store.expired_at(last_time(segment)?.max(next), now))
+    }
+    Ok(store.expired_at(last_time(segment)?, now))
 }
 
 enum Object {
