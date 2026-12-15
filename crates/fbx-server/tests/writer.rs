@@ -171,6 +171,30 @@ impl World {
         db.release().await.expect("the forger gives the lease back");
     }
 
+    /// Replaces `from`, found once in the journal's last line, with `to`, and its hash with the new
+    /// line's, as only a database owner could: a line no chain would write, for replay to refuse.
+    async fn rewrite_last_line(&self, from: &str, to: &str) {
+        let admin = connect(&self.admin_url).await;
+        let line: String = admin
+            .query_one(
+                "SELECT line FROM public.journal ORDER BY seq DESC LIMIT 1",
+                &[],
+            )
+            .await
+            .expect("the last line")
+            .get(0);
+        assert_eq!(line.matches(from).count(), 1, "{from} once in {line}");
+        let changed = admin
+            .execute(
+                "UPDATE public.journal SET line = $1, hash = sha256(convert_to($1, 'UTF8')) \
+                 WHERE seq = (SELECT max(seq) FROM public.journal)",
+                &[&line.replace(from, to)],
+            )
+            .await
+            .expect("the owner rewrites the last line");
+        assert_eq!(changed, 1, "one line rewritten");
+    }
+
     async fn forge_seal(&self, book: &str) {
         self.forge_seal_as(book, RecordFormat::One, 1, T0 + 60_000_000)
             .await;
@@ -10445,7 +10469,7 @@ async fn a_format_2_writer_snapshots_in_encoding_4_and_the_snapshot_ends_an_outs
 
 #[tokio::test]
 async fn replay_refuses_a_format_2_snapshot_record_of_an_older_encoding_or_other_bytes() {
-    for format in [4, 5] {
+    for (format, digest) in [(4, [0; 32]), (5, [0; 32]), (2, [0; 32]), (1, [0; 32])] {
         let w = world().await;
         let mut writer = funded_writer(&w, 100_000).await;
         writer
@@ -10457,18 +10481,27 @@ async fn replay_refuses_a_format_2_snapshot_record_of_an_older_encoding_or_other
             .release()
             .await
             .expect("a clean stop gives the lease back");
-        w.forge_in(
-            RecordFormat::Two,
-            vec![(
-                None,
-                Body::Snapshot {
-                    covers,
-                    digest: [0; 32],
-                    format,
-                },
-            )],
-        )
-        .await;
+        let snapshot = |format| Body::Snapshot {
+            covers,
+            digest,
+            format,
+        };
+        if format < 4 {
+            let db = JournalDb::connect(&w.writer_url, "reader", LEASE)
+                .await
+                .expect("the lease is free");
+            let tail = db.tail().await.expect("tail").expect("a journal");
+            db.release().await.expect("the reader gives the lease back");
+            Chain::resume(tail, RecordFormat::Two, None)
+                .append(UtcMicros::new(T0 + 9_000_000), None, snapshot(format))
+                .expect_err("a format-2 chain writes no snapshot record of an older encoding");
+        }
+        w.forge_in(RecordFormat::Two, vec![(None, snapshot(format.max(4)))])
+            .await;
+        if format < 4 {
+            w.rewrite_last_line("\"format\":4", &format!("\"format\":{format}"))
+                .await;
+        }
         assert!(
             w.start_format_2_with("b", signed_custody(deposit_rails()))
                 .await
