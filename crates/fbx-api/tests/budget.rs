@@ -206,6 +206,11 @@ async fn open_two(writer: &mut Writer, at: u64) {
     }
 }
 
+/// Places, each with its cancel, between two archives in the long-replay test: about 400
+/// records a segment, as a writer archiving every [`fbx_budget::ARCHIVE_EVERY`] cuts small
+/// segments, so no one segment's definition holds the whole journal under a statement bound.
+const PLACES_PER_ARCHIVE: u64 = 100;
+
 const U: Threshold = Threshold::Unit;
 const C: Threshold = Threshold::Commit;
 
@@ -547,6 +552,9 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
             )
             .await
             .expect("a cancel");
+        if k % PLACES_PER_ARCHIVE == 0 {
+            first.archive().await.expect("archived");
+        }
     }
     first.archive().await.expect("archived");
     let records = first.records().await.expect("records").len();
@@ -572,6 +580,8 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
     expected.extend([
         (U, Op::Statement),
         (U, Op::Statement),
+        (U, Op::Statement),
+        (U, Op::BucketGet),
         (U, Op::Statement),
         (U, Op::BucketGet),
         (U, Op::BucketList),
