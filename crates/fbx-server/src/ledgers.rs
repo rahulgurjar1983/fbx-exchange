@@ -1304,7 +1304,9 @@ impl Ledgers {
     }
 
     /// Checks the rail conditions of a `suspense_credited` of the disposition (spec 1m section
-    /// 5); the enrolment of the crediting account is checked too.
+    /// 5); the enrolment of the crediting account is checked too. In a pilot-rules journal an
+    /// entry that arrived at a seat's deposit address goes only to that seat (spec 1m section 2;
+    /// plan 1zt, issue #334): bindings are never replaced, so the address names its seat.
     pub(crate) fn credit_out_gate(
         &self,
         identity: &Identity,
@@ -1321,6 +1323,14 @@ impl Ledgers {
         let Kind::Suspense(reason, _) = disposition.kind else {
             return Ok(());
         };
+        if self.is_pilot_rules()
+            && reason != SuspenseReason::UnassignedAddress
+            && self.address_account(network(&disposition.rail), &identity.to) != Some(account)
+        {
+            return Err(WriterError::refused(
+                "a suspense entry with a bound seat is credited only to that seat",
+            ));
+        }
         self.suspense_credit_gate(account, &disposition.rail, reason)
     }
 
