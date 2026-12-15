@@ -3761,8 +3761,8 @@ def p15_tie(spec, pointer):
     return []
 
 
-def changed_since(rev, paths):
-    return subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", rev, "HEAD", "--", *paths],
+def changed_since(rev, paths, to="HEAD"):
+    return subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", rev, to, "--", *paths],
                           capture_output=True, text=True, check=False)
 
 
@@ -4021,6 +4021,206 @@ def roll_p16_input(rig):
         if not want_pass and (rc == 0 or names_it not in out + err + said):
             problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
     check("L.15", P16_NAME, problems)
+
+
+P17_INPUT = AWS / "rollout" / "inputs" / "p17-20261214.json"
+P17_FROM = "41b029009d875af0faba167d5ab18090bb6685b1"
+P17_CHANGED = ["The stack's settings", "Restart the stack"]
+P17_HANDLERS = ("Restart the stack",)
+P17_ACCOUNT_OPEN_MAX = 20
+P17_HOST_ENV = "FBX_A,FBX_B,FBX_POSTGRES_IMAGE,FBX_DATABASE_BACKUP_BUCKET,FBX_DATABASE_BACKUP_REGION,FBX_DATABASE_BACKUP_ENDPOINT"
+P17_NAME = "p17s_input_starts_at_the_release_p16_deployed_turns_compressed_snapshots_on_and_names_only_the_tasks_that_change"
+
+
+def p17_target():
+    found = subprocess.run(["git", "-C", str(ROOT), "log", "-1", "--format=%H", "--", str(P17_INPUT)],
+                           capture_output=True, text=True)
+    return found.stdout.strip() if found.returncode == 0 else ""
+
+
+def p17_tie(spec, pointer, target):
+    if spec.get("from") != P17_FROM:
+        return [f"p17's input starts from {spec.get('from')}, not the release p16 deployed, {P17_FROM}"]
+    if pointer in (P17_FROM, target):
+        return []
+    return [f"the pointer {pointer} is neither the release p17 started from, {P17_FROM}, nor the commit that holds its input, {target}"]
+
+
+def holds_readers(rev):
+    return subprocess.run(["git", "-C", str(ROOT), "grep", "-qE", "^pub const SNAPSHOT_COMPRESSED_BYTES_MAX:", rev, "--",
+                           "crates/fbx-budget/src/lib.rs"], capture_output=True, text=True).returncode == 0
+
+
+def p17_host(tag, lease, compressed):
+    files = {}
+    for name, content in canned("after", tag).items():
+        if name == "settings":
+            content = content.replace("HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", f"HOST_ENV_NAMES {P17_HOST_ENV}")
+            content = content.replace("VALUE FBX_ACCOUNT_OPEN_MAX - -", f"VALUE FBX_ACCOUNT_OPEN_MAX {P17_ACCOUNT_OPEN_MAX} {P17_ACCOUNT_OPEN_MAX}")
+            content = content.replace("LEASE 13|", f"LEASE {lease}|")
+            if compressed == "true":
+                content = content.replace(f"HOST_ENV_NAMES {P17_HOST_ENV}", f"HOST_ENV_NAMES {P17_HOST_ENV},FBX_COMPRESSED_SNAPSHOTS")
+                content = content.replace("EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN",
+                                          "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_COMPRESSED_SNAPSHOTS,FBX_OPEN_REGISTRATION,FBX_LISTEN")
+                content = content.replace("SET FBX_COMPRESSED_SNAPSHOTS 0", "SET FBX_COMPRESSED_SNAPSHOTS 2")
+                content = content.replace("VALUE FBX_COMPRESSED_SNAPSHOTS - -", "VALUE FBX_COMPRESSED_SNAPSHOTS true true")
+        elif name == "pgstate":
+            content = content.replace("LEASE 13|", f"LEASE {lease}|")
+        elif name == "facts":
+            content = content.replace("FACT lease 13|", f"FACT lease {lease}|")
+            if compressed == "true":
+                content = content.replace("FACT compressed_snapshots unset", "FACT compressed_snapshots true")
+        files[name] = content
+    return files
+
+
+def p17_play():
+    play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n in P17_HANDLERS else 'TASK'} [{n}] ***\nchanged: [pilot]\n"
+                                                  for n in P17_CHANGED)
+    return play + f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=68 changed={len(P17_CHANGED)} unreachable=0 failed=0 skipped=14 rescued=0 ignored=0\n"
+
+
+def p17_rig(tmp, name, spec=None):
+    r = RollRig(tmp / name)
+    (r.repo / "compose.pilot-backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
+    (r.repo / "fbx-pilot.service").write_text(
+        "[Service]\nExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml up -d --no-build --remove-orphans\n")
+    (r.repo / "ansible" / "pilot-phase.yml").write_text(
+        "FBX_DATABASE_BACKUP_BUCKET=x\nFBX_DATABASE_BACKUP_REGION=x\nFBX_DATABASE_BACKUP_ENDPOINT=x\n")
+    (r.root / "deploy").mkdir(exist_ok=True)
+    (r.root / "deploy" / "compose.yaml").write_text("services:\n  exchange:\n    environment:\n      FBX_DATA_DIR: ${FBX_DATA_DIR}\n")
+    (r.root / "deploy" / "compose.backup.yaml").write_text("services:\n  postgres:\n    image: ${FBX_POSTGRES_IMAGE}\n")
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the release p16 deployed, with the .z readers")
+    frm = r.git("rev-parse", "HEAD").strip()
+    (r.repo / "pilot-release").write_text(frm + "\n")
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the p17 release")
+    r.git("push", "-q", "origin", "main")
+    r.commit = r.git("rev-parse", "HEAD").strip()
+    r.input.write_text(json.dumps({**(spec or json.loads(P17_INPUT.read_text())), "from": frm}))
+    (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+    (r.fake / "play-output").write_text(p17_play())
+    for phase, tag, lease, compressed in (("before", frm, 13, "unset"), ("after", r.commit, 14, "true")):
+        for file, content in p17_host(tag, lease, compressed).items():
+            (r.fake / "host" / phase / f"{file}.txt").write_text(content)
+    r.frm = frm
+    return r
+
+
+def p17_later_commits(work):
+    problems = []
+    clone = work / "clone"
+    work.mkdir(parents=True, exist_ok=True)
+    cloned = subprocess.run(["git", "clone", "-q", str(ROOT), str(clone)], capture_output=True, text=True)
+    if cloned.returncode != 0:
+        return [f"could not clone the checkout to try later commits: {cloned.stderr.strip()}"]
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@t", *args], capture_output=True, text=True)
+
+    def commit(path, text, message):
+        target = clone / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        git("add", "-f", path)
+        git("commit", "-qm", message)
+
+    saved = globals()["ROOT"], globals()["P17_INPUT"]
+    globals()["ROOT"], globals()["P17_INPUT"] = clone, clone / saved[1].relative_to(saved[0])
+    try:
+        held = p17_target()
+        commit("crates/fbx-io/src/p17_later.rs", "pub const LATER: u8 = 1;\n", "a later change under crates")
+        commit("deploy/aws/ansible/p17_later.yml", "- later\n", "a later play file")
+        for paths, what in ((["crates"], "crates/"), (P16_PLAY_INPUTS, "a play input")):
+            seen = changed_since(P17_FROM, paths, held)
+            if seen.returncode != 0 or seen.stdout.strip():
+                problems.append(f"a commit after the one holding p17's input changed {what} and the guard still saw {seen.stdout.strip() or seen.stderr.strip()}")
+        commit("crates/fbx-io/src/p17_before.rs", "pub const BEFORE: u8 = 1;\n", "a change under crates before the input's commit")
+        commit("deploy/aws/rollout/inputs/p17-20261214.json", P17_INPUT.read_text() + "\n", "the input's commit moves on")
+        moved = p17_target()
+        if moved == held:
+            problems.append("the target did not move to the commit that last touched the input")
+        seen = changed_since(P17_FROM, ["crates"], moved)
+        if seen.returncode != 0 or not seen.stdout.strip():
+            problems.append(f"a change under crates before the input's commit must be seen up to {moved}, but the check saw none: {seen.stdout.strip() or seen.stderr.strip()}")
+    finally:
+        globals()["ROOT"], globals()["P17_INPUT"] = saved
+    return problems
+
+
+def roll_p17_input(rig):
+    problems = []
+    if not P17_INPUT.is_file():
+        check("L.18", P17_NAME, [f"{P17_INPUT.relative_to(ROOT)} does not exist: rollout p17 from the release p16 deployed has no reviewed input"])
+        return
+    spec = json.loads(P17_INPUT.read_text())
+    validated = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "input.py"), str(P17_INPUT)], capture_output=True, text=True)
+    if validated.returncode != 0:
+        problems.append(f"the input selftest refuses p17: {(validated.stdout + validated.stderr)[-300:]}")
+    target = p17_target()
+    if re.fullmatch(r"[0-9a-f]{40}", target) is None:
+        problems.append(f"p17's input has no commit in this checkout: {target!r}")
+    for planted, given, ties in ((P17_FROM, spec, True), (target, spec, True), (P16_FROM, spec, False), ("5" * 40, spec, False),
+                                 ("5" * 40, {**spec, "from": "5" * 40}, False), (target, {**spec, "from": P16_FROM}, False)):
+        if (not p17_tie(given, planted, target)) != ties:
+            problems.append(f"a fixture pointer of {planted} with p17's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
+    tasks, handlers = play_names()
+    names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
+    for name in spec.get("expected_changed_tasks", []):
+        if name not in names:
+            problems.append(f"the input expects the task {name!r}, which pilot.yml does not have")
+    if sorted(spec.get("expected_changed_tasks", [])) != sorted(P17_CHANGED):
+        problems.append(f"the input expects the changed tasks {spec.get('expected_changed_tasks')}, not the traced {P17_CHANGED}")
+    by_name = {t.get("name"): t for t in tasks}
+    settings = json.dumps(by_name.get("The stack's settings") or {})
+    if "FBX_COMPRESSED_SNAPSHOTS" not in settings or "Restart the stack" not in settings:
+        problems.append("pilot.yml's \"The stack's settings\" no longer writes FBX_COMPRESSED_SNAPSHOTS and notifies the restart, so the input's reason to expect it changed is gone")
+    restart = json.dumps(next((h for h in handlers if h.get("name") == "Restart the stack"), {}))
+    if "restarted" not in restart:
+        problems.append("pilot.yml's \"Restart the stack\" handler no longer restarts, so the input's reason to expect it changed is gone")
+    if spec.get("expected_new_settings") != ["FBX_COMPRESSED_SNAPSHOTS"]:
+        problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not [\"FBX_COMPRESSED_SNAPSHOTS\"]")
+    if spec.get("expected_changed_files") != []:
+        problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not none")
+    if spec.get("expected_migrations") != {"journal": [], "identity": []}:
+        problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not none")
+    migrations = changed_since(P17_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"], target or "HEAD")
+    if migrations.returncode != 0 or migrations.stdout.strip():
+        problems.append(f"there are migrations since {P17_FROM}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
+    inputs = changed_since(P17_FROM, P16_PLAY_INPUTS + ["crates"], target or "HEAD")
+    if inputs.returncode != 0 or inputs.stdout.strip():
+        problems.append(f"a play input or crates/ changed in the commit that holds p17's input, since {P17_FROM}, so the play could report a changed task the input leaves out: {inputs.stdout.strip() or inputs.stderr.strip()}")
+    if spec.get("account_open_max") != P17_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
+        problems.append(f"the input should keep account_open_max {P17_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
+    if spec.get("compressed_snapshots") is not True:
+        problems.append(f"the input should turn compressed_snapshots on: {spec}")
+    for rev in (P17_FROM, target):
+        if not holds_readers(rev):
+            problems.append(f"{rev} does not hold the .z readers (no pub const SNAPSHOT_COMPRESSED_BYTES_MAX in its crates/fbx-budget/src/lib.rs), so U1 and W8 refuse compression on")
+    no_settings = {**spec, "expected_changed_tasks": [n for n in spec.get("expected_changed_tasks", []) if n != "The stack's settings"]}
+    for label, given, want_pass, names_it in (("p17's input", spec, True, ""), ("an input without the settings task", no_settings, False, "The stack's settings")):
+        r = p17_rig(rig.tmp, label.split()[0].replace("'", ""), spec=given)
+        rc, out, err = r.go(step="probe")
+        if rc != 0 or any(f"PROBE {name} PASS" not in out for name in ("facts", "settings", "snapshots", "sessions", "pgstate", "record", "chain", "backup")):
+            problems.append(f"{label}: the probe refused the host before the rollout: {rc} {(out + err)[-400:]}")
+            continue
+        bad = run_to_w8(r)
+        if bad:
+            problems.append(f"{label}: {bad}")
+            continue
+        r.go(step="W8")
+        plays = [l.split() for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]
+        rc, out, err = r.go(step="U7")
+        compared = r.config / "pilot-rollout-r" / "compare.txt"
+        said = text(compared) if compared.exists() else ""
+        if want_pass and (rc != 0 or not plays or f"account_open_max={P17_ACCOUNT_OPEN_MAX}" not in plays[0]
+                          or "compressed_snapshots=true" not in plays[0] or any("book_open_max" in a for a in plays[0])):
+            problems.append(f"{label}: W8 should pass account_open_max={P17_ACCOUNT_OPEN_MAX} and compressed_snapshots=true and no book_open_max, and U7 should pass on a host changed as traced: {rc} {plays} {(out + err + said)[-400:]}")
+        if not want_pass and (rc == 0 or names_it not in out + err + said):
+            problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
+    problems += p17_later_commits(rig.tmp / "p17-later")
+    check("L.18", P17_NAME, problems)
 
 
 LIVE_NAME = "the_live_pilot_release_names_the_newest_inputs_from_or_a_commit_that_holds_that_input_and_no_input_names"
@@ -4748,7 +4948,7 @@ def main():
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
-                roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input, roll_p16_input,
+                roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input, roll_p16_input, roll_p17_input,
                 pilot_release_pointer, deploy_records_checkout_has_history,
                 roll_u7_checks_the_backup_runs_where_the_play_places_it,
                 roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
