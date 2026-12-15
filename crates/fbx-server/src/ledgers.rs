@@ -75,6 +75,9 @@ pub(crate) struct Ledgers {
     house_client_ids: BTreeMap<u64, Position>,
     daily: BTreeMap<(AccountId, Asset), (u64, u128)>,
     exchange_daily: BTreeMap<Asset, (u64, u128)>,
+    /// Each account's newest UTC day and its `deposit_credited` sum in an asset (plan 1zs
+    /// section 3.2): the later of the record's day and the day kept, for BTC and USDT.
+    deposit_daily: BTreeMap<(AccountId, Asset), (u64, u128)>,
     net: BTreeMap<Asset, i128>,
     outflow: BTreeMap<Asset, i128>,
     cursors: HashMap<(String, Feed), (Block, Position)>,
@@ -464,6 +467,10 @@ pub struct LimitsUsage {
     pub daily: u128,
     /// Every account's withdrawals of the day, what `request_check` holds.
     pub exchange_daily: u128,
+    /// The account's credits of the day, what `over_deposit_day` holds.
+    pub credit: u128,
+    /// The asset's `deposit_day` in force: `None` in the four-key form and for a gas asset.
+    pub deposit_day: Option<u128>,
     /// The asset's house balance.
     pub house: i128,
     /// The asset's limits in force.
@@ -769,12 +776,6 @@ pub(crate) const HOUSE_CANCEL_LATER: &str =
 pub(crate) const REHEARSAL_LATER: &str =
     "a rehearsal journal waits for plan 1zr's later slices: its snapshot (S5)";
 
-/// Why the writer refuses plan 1zs's five-key `limits` (with `deposit_day`) until the slice that
-/// books it (plan 1zs section 4, slice 1). Slice 0 reads and writes the form; the writer that
-/// enforces it comes later.
-pub(crate) const DEPOSIT_DAY_LATER: &str =
-    "a limits map with deposit_day waits for plan 1zs's slice 1";
-
 /// The refusal of a pilot-rules `deposit_address` that is not signed by both operators.
 pub(crate) const SEAT_SIGNED: &str =
     "a pilot-rules deposit address carries both operators' signatures";
@@ -992,6 +993,16 @@ fn same_day(kept: Option<(u64, u128)>, day: u64) -> u128 {
     kept.filter(|(d, _)| *d == day).map_or(0, |(_, sum)| sum)
 }
 
+/// An asset's slot in a limits map, in the order [`Limits::deposit_days`] keeps them.
+const fn asset_slot(asset: Asset) -> usize {
+    match asset {
+        Asset::Btc => 0,
+        Asset::Eth => 1,
+        Asset::Trx => 2,
+        Asset::Usdt => 3,
+    }
+}
+
 /// The UTC day of a record's time: the day a withdrawal request counts toward, and the day a
 /// faucet claim is for.
 #[must_use]
@@ -1167,10 +1178,46 @@ fn inventory_proof(rail: &str, evidence: &str) -> bool {
 }
 
 fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
-    for (asset, maximum) in [(Asset::Btc, 50_000), (Asset::Usdt, 50_000_000)] {
+    let Some(days) = limits.deposit_days() else {
+        for (asset, maximum) in [(Asset::Btc, 50_000), (Asset::Usdt, 50_000_000)] {
+            let limits = limits.get(asset);
+            for cap in [limits.day, limits.exchange_day, limits.net] {
+                if cap.is_none_or(|value| value > maximum || (exact && value != maximum)) {
+                    return Err(WriterError::refused(
+                        "mainnet pilot caps are missing or outside their allowed bounds",
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    };
+    let slot = |asset| match asset {
+        Asset::Btc => 0,
+        Asset::Eth => 1,
+        Asset::Trx => 2,
+        Asset::Usdt => 3,
+    };
+    for (asset, launch, maximum) in [
+        (
+            Asset::Btc,
+            [180_000, 1_800_000, 1_800_000, 90_000],
+            [270_000, 2_700_000, 2_700_000, 450_000],
+        ),
+        (
+            Asset::Usdt,
+            [100_000_000, 1_000_000_000, 1_000_000_000, 50_000_000],
+            [100_000_000, 1_000_000_000, 1_000_000_000, 250_000_000],
+        ),
+    ] {
         let limits = limits.get(asset);
-        for cap in [limits.day, limits.exchange_day, limits.net] {
-            if cap.is_none_or(|value| value > maximum || (exact && value != maximum)) {
+        let caps = [
+            days[slot(asset)],
+            limits.day,
+            limits.exchange_day,
+            limits.net,
+        ];
+        for (i, cap) in caps.iter().enumerate() {
+            if cap.is_none_or(|value| value > maximum[i] || (exact && value != launch[i])) {
                 return Err(WriterError::refused(
                     "mainnet pilot caps are missing or outside their allowed bounds",
                 ));
@@ -1183,9 +1230,6 @@ fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
 pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
     if terms.is_rehearsal() {
         return Err(WriterError::refused(REHEARSAL_LATER));
-    }
-    if terms.limits().has_deposit_day() {
-        return Err(WriterError::refused(DEPOSIT_DAY_LATER));
     }
     if terms.is_mainnet() {
         if !launch {
@@ -2476,6 +2520,7 @@ impl Ledgers {
             house_client_ids: BTreeMap::new(),
             daily: BTreeMap::new(),
             exchange_daily: BTreeMap::new(),
+            deposit_daily: BTreeMap::new(),
             net: BTreeMap::new(),
             outflow: BTreeMap::new(),
             cursors: HashMap::new(),
@@ -2610,8 +2655,20 @@ impl Ledgers {
         let CustodyEvent::LimitsChanged { limits, nonce, .. } = event else {
             return Err(WriterError::refused("not a limits_changed"));
         };
-        if limits.has_deposit_day() {
-            return Err(WriterError::refused(DEPOSIT_DAY_LATER));
+        if limits.has_deposit_day() && !self.is_pilot_rules() {
+            return Err(WriterError::refused(
+                "a limits map with deposit_day exists only in a pilot-rules journal",
+            ));
+        }
+        if self.limits.has_deposit_day() && !limits.has_deposit_day() {
+            return Err(WriterError::refused(
+                "a limits map cannot drop deposit_day once the journal has it",
+            ));
+        }
+        if !self.limits.has_deposit_day() && limits.has_deposit_day() {
+            return Err(WriterError::refused(
+                "a four-key journal refuses a five-key limits_changed until plan 1zs's slice 15",
+            ));
         }
         self.verify_signed(event, generation)?;
         if self.nonces.contains(nonce) {
@@ -2688,6 +2745,63 @@ impl Ledgers {
                 .is_none_or(|n| i128::try_from(cap).is_ok_and(|cap| n > cap)),
             (Some(_), None) => true,
         }
+    }
+
+    /// The asset's `deposit_day` in force (plan 1zs section 3.2): `None` in the four-key form and
+    /// for a gas asset.
+    fn deposit_day(&self, asset: Asset) -> Option<u128> {
+        self.limits
+            .deposit_days()
+            .and_then(|days| days[asset_slot(asset)])
+    }
+
+    /// The UTC day a credit counts toward and the sum already there: the later of `day` and the
+    /// day kept, with the kept sum when they are the same day. Days only move forward.
+    fn deposit_day_sum(&self, account: AccountId, asset: Asset, day: u64) -> (u64, u128) {
+        match self.deposit_daily.get(&(account, asset)) {
+            Some(&(kept, sum)) if kept >= day => (kept, sum),
+            _ => (day, 0),
+        }
+    }
+
+    /// Whether crediting `amount` of `asset` to `account` would pass the `deposit_day` in force
+    /// for the day the credit counts toward; an amount past 2^126 always would.
+    fn over_deposit_day(
+        &self,
+        account: AccountId,
+        asset: Asset,
+        amount: Option<u128>,
+        day: u64,
+    ) -> bool {
+        let Some(cap) = self.deposit_day(asset) else {
+            return false;
+        };
+        let Some(amount) = amount else {
+            return true;
+        };
+        let (_, sum) = self.deposit_day_sum(account, asset, day);
+        sum.checked_add(amount).is_none_or(|sum| sum > cap)
+    }
+
+    /// Counts a credit of `amount` toward `account`'s day for `asset` while a `deposit_day` is in
+    /// force; a four-key journal refuses a five-key change until slice 15 and a five-key journal
+    /// launches with `deposit_day` in force, so no credit precedes it.
+    fn credited_today(
+        &mut self,
+        account: AccountId,
+        asset: Asset,
+        amount: u128,
+        day: u64,
+    ) -> Result<(), WriterError> {
+        if !matches!(asset, Asset::Btc | Asset::Usdt) || self.deposit_day(asset).is_none() {
+            return Ok(());
+        }
+        let (counted, sum) = self.deposit_day_sum(account, asset, day);
+        let next = sum.checked_add(amount).ok_or_else(|| {
+            WriterError::unexpected(format!("{asset:?}'s day's credited sum out of range"))
+        })?;
+        self.deposit_daily.insert((account, asset), (counted, next));
+        Ok(())
     }
 
     fn net_by(&mut self, asset: Asset, by: i128) -> Result<(), WriterError> {
@@ -2835,6 +2949,8 @@ impl Ledgers {
         &self,
         identity: &Identity,
         occurrence: u64,
+        account: AccountId,
+        day: u64,
     ) -> Result<(Asset, u128), WriterError> {
         let d = self
             .dispositions
@@ -2884,11 +3000,20 @@ impl Ledgers {
                 "a credit out past the asset's net deposit cap",
             ));
         }
+        if self.over_deposit_day(account, asset, Some(amount), day) {
+            return Err(WriterError::refused(
+                "a credit out past the receiving account's deposits for the UTC day",
+            ));
+        }
         Ok((asset, amount))
     }
 
     /// Books a credit out [`Self::credit_out_check`] checked: the entry leaves suspense for
     /// `account`, and its record answers any repeat.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the credit out folds the entry, its seat, its record and the day it counts on"
+    )]
     pub(crate) fn credited_out(
         &mut self,
         identity: &Identity,
@@ -2897,6 +3022,7 @@ impl Ledgers {
         asset: Asset,
         amount: u128,
         position: Position,
+        day: u64,
     ) -> Result<(), WriterError> {
         let less = i128::try_from(amount)
             .ok()
@@ -2905,6 +3031,7 @@ impl Ledgers {
         let s = self.suspense.entry(asset).or_insert(0);
         *s = add(*s, less)?;
         self.net_by(asset, signed(amount)?)?;
+        self.credited_today(account, asset, amount, day)?;
         if let Some(d) = self.dispositions.get_mut(identity) {
             d.credited_to = Some(account);
         }
@@ -3037,6 +3164,8 @@ impl Ledgers {
             net: self.net(asset),
             daily: same_day(self.daily.get(&(account, asset)).copied(), day),
             exchange_daily: same_day(self.exchange_daily.get(&asset).copied(), day),
+            credit: self.deposit_day_sum(account, asset, day).1,
+            deposit_day: self.deposit_day(asset),
             house: self.house(asset),
             limits: self.limits.get(asset),
         }
@@ -4975,6 +5104,7 @@ impl Ledgers {
         identity: &Identity,
         asset: Asset,
         inventory_origin: Option<bool>,
+        day: u64,
     ) -> Result<Kind, WriterError> {
         let other = self.terms.rails().iter().find(|r| {
             r.id != rail.id && network(&r.id) == network(rail_id) && r.token == identity.token
@@ -5015,7 +5145,9 @@ impl Ledgers {
                         Kind::Suspense(SuspenseReason::BelowMinimum, asset)
                     } else if inventory_origin == Some(false) {
                         Kind::Suspense(SuspenseReason::UnknownOrigin, asset)
-                    } else if self.over_net(asset, units(identity)) {
+                    } else if self.over_net(asset, units(identity))
+                        || self.over_deposit_day(*account, asset, units(identity), day)
+                    {
                         Kind::Suspense(SuspenseReason::OverLimit, asset)
                     } else if self.is_pilot_rules()
                         && (self.flagged(rail_id, RailFlag::Paused)
@@ -5086,7 +5218,14 @@ impl Ledgers {
                     .all(|address| self.active_wallet(rail_id, address, time))
         });
         let asset = rail_asset(rail_id).ok_or_else(|| WriterError::refused("an unknown asset"))?;
-        let kind = self.transfer_kind(rail_id, rail, identity, asset, inventory_origin)?;
+        let kind = self.transfer_kind(
+            rail_id,
+            rail,
+            identity,
+            asset,
+            inventory_origin,
+            utc_day(time),
+        )?;
         let kind = match kind {
             Kind::Credited(_, asset) | Kind::Suspense(_, asset) | Kind::House(asset) => self
                 .quarantine(asset, units(identity))
@@ -5167,6 +5306,7 @@ impl Ledgers {
         new: NewDisposition,
         block: Block,
         position: Position,
+        day: u64,
     ) -> Result<(), WriterError> {
         let NewDisposition {
             kind,
@@ -5193,7 +5333,10 @@ impl Ledgers {
                 let h = self.house.entry(asset).or_insert(0);
                 *h = add(*h, amount)?;
             }
-            Kind::Credited(_, asset) => self.net_by(asset, amount)?,
+            Kind::Credited(account, asset) => {
+                self.net_by(asset, amount)?;
+                self.credited_today(account, asset, amount.unsigned_abs(), day)?;
+            }
             Kind::Foreign | Kind::Quarantined(..) => {}
         }
         if let Some(asset) = asset {
@@ -8545,10 +8688,10 @@ mod tests {
             .expect("removed");
         assert!(!ledgers.active_wallet("USDT/ethereum", USDT_WALLET, record_at(48).time));
         ledgers
-            .credit_out_check(&over, plan.occurrence)
+            .credit_out_check(&over, plan.occurrence, AccountId::new(0xa001), 0)
             .expect("the verdict at disposition survives the wallet's removal");
         ledgers
-            .credit_out_check(&stopped, stopped_plan.occurrence)
+            .credit_out_check(&stopped, stopped_plan.occurrence, AccountId::new(0xa001), 0)
             .expect("the verdict survives the pause that ended");
     }
 
@@ -8581,7 +8724,7 @@ mod tests {
         ledgers.inventory_tick(active);
         assert!(ledgers.active_wallet("USDT/ethereum", USDT_STRANGER, active));
         let error = ledgers
-            .credit_out_check(&stranger, 1)
+            .credit_out_check(&stranger, 1, AccountId::new(0xa001), 0)
             .expect_err("a stranger's entry stays a stranger's");
         assert!(
             error.to_string().contains("active owner inventory"),
@@ -8605,7 +8748,7 @@ mod tests {
         };
         book_disposition(ledgers, &unknown, new, block, 18);
         let error = ledgers
-            .credit_out_check(&unknown, 1)
+            .credit_out_check(&unknown, 1, AccountId::new(0xa001), 0)
             .expect_err("unknown origin is never credited");
         assert!(error.to_string().contains("never credited"), "{error}");
 
@@ -8638,7 +8781,7 @@ mod tests {
             };
             book_disposition(ledgers, &identity, new, block, 18);
             let error = ledgers
-                .credit_out_check(&identity, 1)
+                .credit_out_check(&identity, 1, AccountId::new(0xa001), 0)
                 .expect_err("only over_limit and rail_stopped are credited out");
             let needle = if reason == SuspenseReason::WrongAsset {
                 "wrong_asset"
@@ -8663,6 +8806,7 @@ mod tests {
                 new,
                 block,
                 record_at(at).position,
+                utc_day(record_at(at).time),
             )
             .expect("booked");
     }
@@ -8811,7 +8955,14 @@ mod tests {
             );
             assert_eq!(new.inventory_origin, Some(index != 18), "record {index}");
             ledgers
-                .dispose(rail, identity.clone(), new, block, record.position)
+                .dispose(
+                    rail,
+                    identity.clone(),
+                    new,
+                    block,
+                    record.position,
+                    utc_day(record.time),
+                )
                 .expect("record {index} books");
         }
     }

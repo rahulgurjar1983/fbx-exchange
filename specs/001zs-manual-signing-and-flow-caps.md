@@ -334,6 +334,12 @@ a rehearsal journal's snapshot carries it too, 1zr section 5) gains two fields, 
 (uint), `amount`]: the sum for the UTC day of the account's newest credit of the asset; no entry
 before its first credit). The top-level `limits` stays four members wide, so test-journal snapshots
 do not change. A restore checks both against replay, as it does `daily` (spec 1c section 6).
+A credit counts toward `deposit_daily` only while a `deposit_day` is in force. Until slice 15 a
+four-key journal refuses a five-key `limits_changed`: a restore from a four-key snapshot does not
+carry the UTC day's earlier credits, so an upgrade could neither count them in a restore nor keep
+a restore and a full replay in agreement. Every five-key journal launches with `deposit_day` in
+force, so no credit can precede it. The refusal is a check in the writer, not a procedure. The
+usage read reports the kept day's sum even when asked for an earlier day, as enforcement uses it.
 
 **Line checker and vectors.** `check/journal_lines.py` gains: the five-key pilot-rules `limits` grammar
 and the four-key grammar with `deposit_day` refused in every other journal; step 4 of the classification; the credit
@@ -522,19 +528,25 @@ while it is true and the launch path takes a mainnet or rehearsal journal's term
 - **Encoding 4: the two fields come with plan 1zr's four.** The `pilot` map's two new keys
   and each authorization's `time` and `time_high` are required exactly when plan 1zr's four keys
   are present, and refused without them. A map without all six is spec 1m's form, which the Rust
-  encoder writes until 1zr's S5. A map with 1zr's four and not 1zs's two is refused, and so is one
-  with 1zs's two and not 1zr's four, so the one format gate cannot be built half.
-- **The journal crate reads and writes both forms; the writer refuses the new one.**
+  encoder writes while a journal's limits are four-key. Slice 1 takes a five-key launch before the
+  snapshot carries `deposit_day` and `deposit_daily`, so a five-key journal's 1m form would drop
+  both. The writer therefore refuses every snapshot of a five-key journal until slice 15, as it
+  refuses a house operation's until 1zr's S5 (`crates/fbx-server/src/snapshot.rs`). A map with
+  1zr's four and not 1zs's two is refused, and so is one with 1zs's two and not 1zr's four, so the
+  one format gate cannot be built half.
+- **The journal crate reads and writes both forms; slice 1 takes the new one.**
   `Limits` keeps the five-key form beside the four-key form without a change to `AssetLimits`;
   a launch or upgrade whose terms are not pilot-rules but carry `deposit_day` is refused by the
-  crate. `check_pilot_launch` and `change_limits` refuse a `limits` map with `deposit_day`,
-  naming slice 1 (`DEPOSIT_DAY_LATER`, `crates/fbx-server/src/ledgers.rs`), as the writer
-  refuses every plan 1zr record until its slice. A `format_upgrade` never carries `deposit_day`,
-  whatever its rails (it is never a pilot-rules record): the crate and the checker both refuse it
-  by the `deposit_day` check. **Known gap:** `Record::parse_line` has no journal context, so it
-  reads a five-key `limits_changed` in any journal; the line checker refuses one outside a
-  pilot-rules journal. The guard on the write path is the writer's own refusal
-  (`DEPOSIT_DAY_LATER` in `change_limits`, and from slice 1 the journal's terms), not the parser.
+  crate. From slice 1 `check_pilot_launch` takes a five-key pilot-rules launch at 3.3's exact
+  values, and `change_limits` takes a five-key change within the maxima from a five-key journal,
+  refuses a five-key change from a four-key journal until slice 15, and refuses a map that
+  drops `deposit_day` from a journal whose limits have it. A four-key journal keeps spec 1m's
+  form and its 50,000 pins until slice 15 regenerates the vectors. A `format_upgrade` never
+  carries `deposit_day`, whatever its rails (it is never a pilot-rules record): the crate and
+  the checker both refuse it by the `deposit_day` check. **Known gap:** `Record::parse_line`
+  has no journal context, so it reads a five-key `limits_changed` in any journal; the line
+  checker refuses one outside a pilot-rules journal. The guard on the write path is the
+  writer's own refusal, not the parser.
 
 ### Slice 1: the writer's caps (fbx-journal, fbx-server, fbx-api), 3 days
 
@@ -546,7 +558,8 @@ Tests: `a_mainnet_launch_with_the_new_caps_is_taken_and_one_above_is_refused`;
 `a_second_usdt_credit_past_100_in_a_utc_day_goes_to_over_limit`;
 `the_day_rolls_over_at_utc_midnight_by_record_time`;
 `a_limits_changed_above_the_maximum_is_refused`; `a_btc_reset_lowers_and_restores_deposit_day`;
-`a_snapshot_restore_keeps_deposit_daily`; `a_rehearsal_journal_enforces_deposit_day`. They fail today because no `deposit_day` exists and
+`a_snapshot_restore_keeps_deposit_daily`; `a_rehearsal_journal_enforces_deposit_day`;
+`a_four_key_journal_refuses_a_five_key_change`. They fail today because no `deposit_day` exists and
 `check_pilot_caps` refuses anything above 50,000 (`ledgers.rs:986-997`). The tests that pin 50,000
 today (`ledgers.rs:4684-4706`, `crates/fbx-api/tests/launch_terms/mod.rs:80-83`) are replaced in the
 tests commit by these, because this plan changes the rule they test; that is a spec change, not a

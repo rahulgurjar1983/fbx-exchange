@@ -30,6 +30,11 @@ pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
             "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)",
         ));
     }
+    if book.limits_have_deposit_day() {
+        return Err(WriterError::refused(
+            "a snapshot of a five-key deposit-day journal waits for plan 1zs's slice 15: its pilot map's deposit_day and deposit_daily",
+        ));
+    }
     let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;
     encoding4::encode_state(&state).map_err(WriterError::unexpected)
 }
