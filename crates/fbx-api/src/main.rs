@@ -60,6 +60,14 @@
 //!   the most open orders the live writer lets the whole book hold (plan 1zu section 13). A new
 //!   order past it is refused `book_full` and nothing is written; replay never applies it.
 //!   Unset, the book holds up to `BOOK_OPEN_MAX`.
+//! - Optional: `FBX_ACCOUNT_ORDER_MAX`, a whole number from 1 to 2,000
+//!   (`fbx_budget::ACCOUNT_ORDER_MAX`): the most accepted places one account may have within
+//!   `FBX_ORDER_WINDOW` records (plan 1zz R). A new order past it with a fresh client id is
+//!   refused `too_many_orders` and nothing is written; the count is book state, so a restart
+//!   gives the same count. Unset, 2,000 applies.
+//! - Optional: `FBX_ORDER_WINDOW`, a whole number of journal records from 1 to 345,600
+//!   (`fbx_budget::ORDER_WINDOW`): how far back an accepted place counts against
+//!   `FBX_ACCOUNT_ORDER_MAX` (plan 1zz R). Unset, 345,600 applies.
 //! - Optional: `FBX_COMPRESSED_SNAPSHOTS`, `true` or `false` (default `false`): `true` writes each
 //!   hourly snapshot compressed with zstd at `snapshots/<generation>/<seq>.z`, `false` at the
 //!   old key (plan 1zz S1b). The journal's records are the same either way and a start reads
@@ -288,6 +296,8 @@ struct Settings {
     open_registration: bool,
     account_open_max: Option<AccountOpenMax>,
     book_open_max: Option<BookOpenMax>,
+    account_order_max: usize,
+    order_window: u64,
     compressed_snapshots: bool,
 }
 
@@ -372,6 +382,30 @@ fn book_open_max(value: &str) -> Result<BookOpenMax, String> {
             fbx_budget::BOOK_OPEN_MAX
         )
     })
+}
+
+fn account_order_max(value: &str) -> Result<usize, String> {
+    let max: usize = number("FBX_ACCOUNT_ORDER_MAX", value)?;
+    if (1..=fbx_budget::ACCOUNT_ORDER_MAX).contains(&max) {
+        Ok(max)
+    } else {
+        Err(format!(
+            "FBX_ACCOUNT_ORDER_MAX must be a whole number from 1 to {}, not {value:?}",
+            fbx_budget::ACCOUNT_ORDER_MAX
+        ))
+    }
+}
+
+fn order_window(value: &str) -> Result<u64, String> {
+    let window: u64 = number("FBX_ORDER_WINDOW", value)?;
+    if (1..=fbx_budget::ORDER_WINDOW).contains(&window) {
+        Ok(window)
+    } else {
+        Err(format!(
+            "FBX_ORDER_WINDOW must be a whole number from 1 to {}, not {value:?}",
+            fbx_budget::ORDER_WINDOW
+        ))
+    }
 }
 
 fn lease_ms(value: &str) -> Result<u64, String> {
@@ -766,6 +800,16 @@ impl Settings {
                 .as_deref()
                 .map(book_open_max)
                 .transpose()?,
+            account_order_max: setting("FBX_ACCOUNT_ORDER_MAX")?
+                .as_deref()
+                .map(account_order_max)
+                .transpose()?
+                .unwrap_or(fbx_budget::ACCOUNT_ORDER_MAX),
+            order_window: setting("FBX_ORDER_WINDOW")?
+                .as_deref()
+                .map(order_window)
+                .transpose()?
+                .unwrap_or(fbx_budget::ORDER_WINDOW),
             compressed_snapshots: match setting("FBX_COMPRESSED_SNAPSHOTS")?.as_deref() {
                 None | Some("false") => false,
                 Some("true") => true,
@@ -885,7 +929,7 @@ async fn check_records(args: &[&str]) -> Result<ExitCode, String> {
             return Ok(ExitCode::FAILURE);
         }
     };
-    let w = walk(&segments, Checkpoint::before_launch(launch));
+    let w = walk(&segments, Checkpoint::before_launch(launch), None);
     println!(
         "segments: {} read, {} not on the chain",
         w.active.len(),
@@ -2173,13 +2217,16 @@ fn followers(
     (watched, feed)
 }
 
-/// The live writer's limits on new orders from the settings, `FBX_ACCOUNT_OPEN_MAX` and
-/// `FBX_BOOK_OPEN_MAX` (plan 1zu sections 10 and 13); replay never applies them.
+/// The live writer's limits on new orders from the settings, `FBX_ACCOUNT_OPEN_MAX`,
+/// `FBX_BOOK_OPEN_MAX`, `FBX_ACCOUNT_ORDER_MAX` and `FBX_ORDER_WINDOW` (plan 1zu sections 10 and
+/// 13; plan 1zz R); replay never applies them.
 fn live_limits(writer: &mut Writer, s: &Settings) {
     writer.set_account_open_max(s.account_open_max);
     if let Some(max) = s.book_open_max {
         writer.set_book_open_max(max);
     }
+    writer.set_account_order_max(Some(s.account_order_max));
+    writer.set_order_window(s.order_window);
 }
 
 /// Sets the live writer's limits and snapshot form from the settings and prints what its start

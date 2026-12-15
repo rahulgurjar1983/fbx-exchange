@@ -391,7 +391,7 @@ async fn load(
     crate::writer::check(db, Threshold::Unit).await?;
     let used = db.generations_through(covers.seq()).await?;
     let (chain, book) = replay_after(
-        Chain::resume(head, first.format),
+        Chain::resume(head, first.format, Some(format)),
         book,
         after,
         &mut Lease(db),

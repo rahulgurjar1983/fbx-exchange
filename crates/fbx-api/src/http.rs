@@ -2737,14 +2737,16 @@ type Band = (
     Venue,
 );
 
-/// Whether the journal is mainnet, and its BTC and USDT rails as `/v1/markets` shows them: each
-/// with its network, state, minimum and finality, and on a mainnet journal the owner-wallet delay
-/// (plan 1zp section 2). Nothing about any account.
-type Venue = (bool, Vec<Value>);
+/// Whether the journal is mainnet, whether its houses cover the faucet's credits, and its BTC
+/// and USDT rails as `/v1/markets` shows them: each with its network, state, minimum and
+/// finality, and on a mainnet journal the owner-wallet delay (plan 1zp section 2). Nothing about
+/// any account.
+type Venue = (bool, bool, Vec<Value>);
 
 fn venue_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Venue {
     let writer = service.writer();
     let mainnet = writer.mainnet();
+    let faucet = !mainnet && writer.faucet_payable();
     let rails = writer
         .custody_rails()
         .iter()
@@ -2766,7 +2768,7 @@ fn venue_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Venue {
             Some(row)
         })
         .collect();
-    (mainnet, rails)
+    (mainnet, faucet, rails)
 }
 
 const MICROS_PER_HOUR: u64 = 3_600_000_000;
@@ -5060,6 +5062,7 @@ impl From<Refusal> for ApiError {
                     }
                     fbx_server::Reason::BookFull => (StatusCode::CONFLICT, "book_full"),
                     fbx_server::Reason::TooManyOpen => (StatusCode::CONFLICT, "too_many_open"),
+                    fbx_server::Reason::TooManyOrders => (StatusCode::CONFLICT, "too_many_orders"),
                     fbx_server::Reason::QueueFull => (StatusCode::CONFLICT, "queue_full"),
                 };
                 Self::new(status, code, code)
@@ -5852,7 +5855,7 @@ async fn markets_answer(st: &AppState) -> Response {
         Ok(read) => read,
         Err(e) => return st.error(e),
     };
-    let (reference, collar, (mainnet, rails)) = st.band.borrow().clone();
+    let (reference, collar, (mainnet, faucet, rails)) = st.band.borrow().clone();
     let mut body = markets_json(&latest);
     let listing = fbx_journal::format_1_listing();
     if let Value::Object(map) = &mut body {
@@ -5904,7 +5907,7 @@ async fn markets_answer(st: &AppState) -> Response {
                 "mode".to_owned(),
                 json!(if mainnet { "mainnet" } else { "certification" }),
             ),
-            ("faucet".to_owned(), json!(st.config.faucet && !mainnet)),
+            ("faucet".to_owned(), json!(st.config.faucet && faucet)),
             ("rails".to_owned(), Value::Array(rails)),
         ]);
     }

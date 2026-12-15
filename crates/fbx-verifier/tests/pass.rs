@@ -5,9 +5,12 @@ mod support;
 #[path = "verifier/audit.rs"]
 mod audit;
 
-use fbx_journal::{Generation, RecordHash};
+use fbx_journal::{
+    Body, Chain, Custody, Generation, OperatorKey, Position, Rail, Record, RecordFormat,
+    RecordHash, UtcMicros,
+};
 use fbx_verifier::{Checkpoint, Failure, PageRequest, Stop, Verdict, VersionProblem};
-use support::{G1, G2, G3, Source, config, g1, g1_at, head, now, recover, weak_config, world};
+use support::{G1, G2, G3, Source, T0, config, g1, g1_at, head, now, recover, weak_config, world};
 
 fn path(dir: &tempfile::TempDir) -> std::path::PathBuf {
     dir.path().join("checkpoint.json")
@@ -889,4 +892,96 @@ async fn a_foreign_rail_in_a_later_segment_stops_the_pass() {
         Verdict::Stopped(Stop::Mismatch(support::cut(&records, 21, 21).key()))
     );
     assert!(pass.verified_at.is_none());
+}
+
+fn switch_records() -> Vec<Record> {
+    let custody = Custody::new(
+        vec![Rail {
+            id: "BTC/bitcoin-regtest".to_owned(),
+            minimum: 10_000,
+            token: None,
+        }],
+        [
+            OperatorKey::from_bytes([1; 32]),
+            OperatorKey::from_bytes([3; 32]),
+        ],
+    )
+    .expect("custody terms");
+    let (mut chain, launch) =
+        Chain::launch_format_2(G1, UtcMicros::new(T0), 2, custody).expect("a format-2 launch");
+    let listed = chain
+        .append(UtcMicros::new(T0 + 1), None, Body::BookListed)
+        .expect("a listing");
+    let switch = chain
+        .append(
+            UtcMicros::new(T0 + 2),
+            None,
+            Body::Snapshot {
+                covers: chain.head().position,
+                digest: [7; 32],
+                format: 5,
+            },
+        )
+        .expect("a switch record");
+    let older = Record {
+        position: Position::new(switch.position.generation(), switch.position.seq() + 1),
+        format: RecordFormat::Two,
+        time: UtcMicros::new(T0 + 3),
+        account: None,
+        prev: switch.hash().expect("a hash"),
+        body: Body::Snapshot {
+            covers: switch.position,
+            digest: [9; 32],
+            format: 4,
+        },
+    };
+    vec![launch, listed, switch, older]
+}
+
+#[tokio::test]
+async fn a_walk_past_the_switch_refuses_an_encoding_4_record_in_a_later_segment() {
+    let mut w = world().await;
+    let records = switch_records();
+    w.append_and_define(&records, &[(1, 3), (4, 4)]).await;
+    w.upload(&records, 1, 3).await;
+    let later = w.upload(&records, 4, 4).await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let pass = w
+        .storage
+        .verifier(config())
+        .pass(&Source::new(&w.db), &path(&dir), Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Mismatch(later.key())),
+        "a segment after the switch held an encoding-4 record"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_at_the_switch_refuses_an_encoding_4_record_in_the_next_segment() {
+    let mut w = world().await;
+    let records = switch_records();
+    w.append_and_define(&records, &[(1, 3), (4, 4)]).await;
+    w.upload(&records, 1, 3).await;
+    let later = support::cut(&records, 4, 4);
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let verifier = w.storage.verifier(config());
+    let first = verifier
+        .pass(&Source::new(&w.db), &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(first.verdict, Verdict::Stopped(Stop::Missing(later.key())));
+    w.upload(&records, 4, 4).await;
+    let second = verifier
+        .pass(&Source::new(&w.db), &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(
+        second.verdict,
+        Verdict::Stopped(Stop::Mismatch(later.key())),
+        "a restart from the switch's checkpoint held an encoding-4 record"
+    );
 }

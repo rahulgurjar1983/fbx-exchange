@@ -14,7 +14,7 @@ use fbx_api::{
     Clock, ClockHealth, FixedFeed, ManualClock, Quote, Service, ServiceConfig, check_trust,
 };
 use fbx_budget::{Op, PATHS, Threshold, threshold};
-use fbx_core::engine::{Place, TimeInForce};
+use fbx_core::engine::{Place, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, Price, Side};
 use fbx_io::trace::{Event, Trace};
 use fbx_io::{JournalDb, SegmentStore, install};
@@ -205,6 +205,11 @@ async fn open_two(writer: &mut Writer, at: u64) {
             .expect("faucet");
     }
 }
+
+/// Places, each with its cancel, between two archives in the long-replay test: about 400
+/// records a segment, as a writer archiving every [`fbx_budget::ARCHIVE_EVERY`] cuts small
+/// segments, so no one segment's definition holds the whole journal under a statement bound.
+const PLACES_PER_ARCHIVE: u64 = 100;
 
 const U: Threshold = Threshold::Unit;
 const C: Threshold = Threshold::Commit;
@@ -528,7 +533,7 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
     open_two(&mut first, T0).await;
     let places = u64::try_from(fbx_budget::REPLAY_CHUNK).expect("a small count") + 1;
     for k in 1..=places {
-        first
+        let handled = first
             .handle(
                 place(A, k, Side::Buy, 10_000_000),
                 UtcMicros::new(T0 + SECOND),
@@ -536,6 +541,20 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
             )
             .await
             .expect("a place");
+        let Reply::Accepted { order } = handled.answer.reply else {
+            panic!("a place is accepted, not {:?}", handled.answer.reply);
+        };
+        first
+            .handle(
+                Request::Cancel { account: A, order },
+                UtcMicros::new(T0 + SECOND),
+                Some(Price::new(10_000_000)),
+            )
+            .await
+            .expect("a cancel");
+        if k % PLACES_PER_ARCHIVE == 0 {
+            first.archive().await.expect("archived");
+        }
     }
     first.archive().await.expect("archived");
     let records = first.records().await.expect("records").len();
@@ -561,6 +580,8 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
     expected.extend([
         (U, Op::Statement),
         (U, Op::Statement),
+        (U, Op::Statement),
+        (U, Op::BucketGet),
         (U, Op::Statement),
         (U, Op::BucketGet),
         (U, Op::BucketList),

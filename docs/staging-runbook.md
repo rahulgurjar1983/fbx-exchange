@@ -43,6 +43,24 @@ It prints nothing. That is normal.
    and another waited 4.6 hours for its first confirmation. Plan for an hour or more.
 4. When it says **Credited**, your BTC balance goes up.
 
+## If a deposit is held
+
+A deposit can arrive but not be credited: it is over the exchange's deposit cap, below the
+minimum, sent from an address that is not yours, or on a route that is closed. It appears under
+**Funds**, in **Funds history**, with its transaction id and the words:
+
+> Needs operator review: ... not credited (...). The coins are held, not lost; contact us and the
+> operators will credit them or send them back.
+
+Your available balance does not change. Do not send it again. Give us the transaction id from
+that line.
+
+## Test coins come from us, not the page
+
+This copy has no **Claim faucet** button. Its faucet would pay from a house this copy does not
+have, so a claim could only come back empty. Ask us to send testnet4 coins to your deposit
+address instead.
+
 ## 4. Withdraw
 
 1. Under **Withdraw**, paste an address from your testnet4 wallet and an amount of at least 0.0001
@@ -86,3 +104,10 @@ deploy/staging/wipe.sh testnet4 --sweep <that address>
 If the journey stops because the chain did not confirm within its wait, it exits 3 and names the step,
 the txid and the address. Run it again with the same evidence folder: it signs in again as the account
 kept in the stack's state and holds the deposit and withdrawal already sent, so it sends no second one.
+
+The regtest page check (`check/staging_page.py`) keeps `over-cap.png`,
+`over-cap-restart.png` and `outcome.json` in `~/.local/state/fbx-staging-page-evidence/<launch>`
+(or the folder named by `FBX_STAGING_EVIDENCE`, or its one argument) even though it wipes the
+journal. `outcome.json` holds the txid, the `over_limit` reason, the amount and the unchanged
+available balance; the screenshots show the held line after a reload and after the exchange
+restarts, with no Claim faucet.

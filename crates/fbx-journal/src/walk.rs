@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::hash::Checkpoint;
+use crate::kinds::{SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::record::{Body, Record, RecordFormat};
 use crate::segment::{Segment, SegmentKey};
@@ -42,6 +43,9 @@ pub struct Walk {
     /// Several recoveries branched at one point and none named all the others as orphaned, so
     /// the latest by its record's time was taken. An integrity breach to page on.
     pub ambiguous: bool,
+    /// The latest snapshot encoding the walk accepted, or the one it started with; once it
+    /// holds 5 an encoding-4 record is refused (spec 001zz section 5, S2).
+    pub snapshot: Option<u32>,
 }
 
 struct Branch {
@@ -315,11 +319,23 @@ fn follows(
     end: Checkpoint,
     format: Option<RecordFormat>,
     rails: Option<&[String]>,
+    snapshot: Option<u32>,
 ) -> bool {
     record.prev == end.hash
         && !starts_wrongly(record, end)
         && in_format(record, format)
         && on_its_rails(record, rails)
+        && !older_encoding_after_switch(record, snapshot)
+}
+
+/// Whether `record` names an encoding older than one the walk already accepted: once a chain
+/// holds an encoding-5 record, an encoding-4 one is refused (spec 001zz section 5, S2).
+fn older_encoding_after_switch(record: &Record, snapshot: Option<u32>) -> bool {
+    matches!(
+        &record.body,
+        Body::Snapshot { format, .. }
+            if snapshot == Some(SNAPSHOT_FORMAT_5) && *format == SNAPSHOT_FORMAT_2
+    )
 }
 
 fn in_format(record: &Record, format: Option<RecordFormat>) -> bool {
@@ -433,6 +449,12 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
 
 /// Walks the active chain from `from` through `segments`, keyed as stored.
 ///
+/// `snapshot` is the latest snapshot encoding the chain wrote before `from`, or `None` before
+/// its first snapshot; the walk refuses an encoding older than it. A caller walking from before
+/// launch passes `None`; one continuing a chain that may have switched must pass what it held.
+/// For a caller that verifies one segment at a time, the segment holding `from` may be the only
+/// one it still holds, so the state cannot be read from `segments`.
+///
 /// It reads records in sequence order. At a position where a later generation's recovery or
 /// upgrade record names it as parent with the matching hash, the walk moves to that generation;
 /// when several do, it takes the one whose first record names every other's generation as
@@ -440,8 +462,12 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
 /// parent's; a record that does not ends the walk as a mismatch. It ends at the first missing,
 /// failing or overlapping segment.
 #[must_use]
-pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk {
-    walk_with(segments, from, None)
+pub fn walk(
+    segments: &BTreeMap<SegmentKey, Vec<u8>>,
+    from: Checkpoint,
+    snapshot: Option<u32>,
+) -> Walk {
+    walk_with(segments, from, None, snapshot)
 }
 
 /// Walks as [`walk`] does from a checkpoint whose record is of `format`.
@@ -454,14 +480,20 @@ pub fn walk_from(
     segments: &BTreeMap<SegmentKey, Vec<u8>>,
     from: Checkpoint,
     format: RecordFormat,
+    snapshot: Option<u32>,
 ) -> Walk {
-    walk_with(segments, from, Some(format))
+    walk_with(segments, from, Some(format), snapshot)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the chain loop and its branch handling read as one piece"
+)]
 fn walk_with(
     segments: &BTreeMap<SegmentKey, Vec<u8>>,
     from: Checkpoint,
     known: Option<RecordFormat>,
+    held: Option<u32>,
 ) -> Walk {
     let mut store = Store::new(segments);
     let overlaps = store.overlaps();
@@ -473,11 +505,13 @@ fn walk_with(
         active: Vec::new(),
         unreached: Vec::new(),
         ambiguous: false,
+        snapshot: held,
     };
     let mut reached: BTreeSet<SegmentKey> = BTreeSet::new();
     let mut generation = from.position.generation();
     let mut format = known.or_else(|| store.format_at(from.position));
     let mut rails = store.rails_at(from.position);
+    let mut snapshot = held;
     let before: Vec<SegmentKey> = store
         .by_generation
         .get(&generation)
@@ -540,13 +574,20 @@ fn walk_with(
         };
         for record in &records[start..] {
             let hash = record.hash().ok();
-            let Some(hash) = hash.filter(|_| follows(record, walk.end, format, rails.as_deref()))
+            let Some(hash) =
+                hash.filter(|_| follows(record, walk.end, format, rails.as_deref(), snapshot))
             else {
                 walk.stop = Stop::Mismatch(key);
                 break 'chain;
             };
             format = Some(record.format);
             rails = rails_set_by(record).or(rails);
+            if let Body::Snapshot {
+                format: encoding, ..
+            } = &record.body
+            {
+                snapshot = Some(snapshot.map_or(*encoding, |seen| seen.max(*encoding)));
+            }
             reached.insert(key);
             walk.end = Checkpoint::new(record.position, hash);
             walk.records.push(record.clone());
@@ -561,6 +602,7 @@ fn walk_with(
         .copied()
         .collect();
     walk.active = reached.into_iter().collect();
+    walk.snapshot = snapshot;
     walk
 }
 

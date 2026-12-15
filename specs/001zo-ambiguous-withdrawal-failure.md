@@ -56,7 +56,10 @@ signed).
    `not_paid` one is not reopened, and the failure it made is not reversed by a
    `withdrawal_failure_reversed`: both operators decided it, so one custody report cannot take
    the hold back or free the attempt again (Codex review 1, P1); a correction is the
-   operators' `house_adjusted`.
+   operators' `house_adjusted`. The custody listener's `watch` view reports the resolution
+   explicitly, in `resolutions`: the decision, the `attempt_resolved` record's position, and
+   that both operators signed it, so the service does not infer it from whether a proof relates
+   (spec 1o section 3).
 5. Test journals are unchanged: no real money, and spec 3a-3's test-journal rule fails an attempt
    a stranger's spend killed.
 

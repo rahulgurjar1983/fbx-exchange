@@ -228,7 +228,7 @@
       "post": {
         "operationId": "placeOrder",
         "summary": "Place a limit order",
-        "description": "Places one limit order in the open batch. `client_id` is yours: a repeat of the same `client_id` returns the first answer and places nothing new, so a lost answer is safe to ask again. The price must be inside the band `GET /v1/markets` gives (`collar`, `no_reference` when there is no reference price), the funds must cover the reserve (`funds`), and a buy and a sell of the same account may not cross (`self_trade`). A rejection is 409 with the reject name as `code`.",
+        "description": "Places one limit order in the open batch. `client_id` is yours: a repeat of the same `client_id` returns the first answer and places nothing new, so a lost answer is safe to ask again. The price must be inside the band `GET /v1/markets` gives (`collar`, `no_reference` when there is no reference price), the funds must cover the reserve (`funds`), and a buy and a sell of the same account may not cross (`self_trade`). An order the exchange would refuse is refused before anything is recorded or remembered, so a repeat of that `client_id` is judged again; an account that already has the most accepted orders in the window gets `too_many_orders`. A rejection is 409 with the reject name as `code`.",
         "tags": [
           "Trading"
         ],
@@ -1687,6 +1687,7 @@
               "timestamp",
               "too_large",
               "too_many_open",
+              "too_many_orders",
               "unavailable",
               "unknown_account",
               "unknown_order",
@@ -3224,6 +3225,12 @@
         409
       ],
       "meaning": "The account already has the most open orders it may have."
+    },
+    "too_many_orders": {
+      "status": [
+        409
+      ],
+      "meaning": "The account already has the most accepted orders the exchange takes in its window. Nothing was written; this new client id may be sent again later."
     },
     "unavailable": {
       "status": [

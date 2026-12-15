@@ -6,6 +6,11 @@ manual signing, the flow caps, the holdings stop phases, the lifetime budget and
 where the two differ, plan 1zs wins. It amends spec 1c (record format 2) and fbx-custody's spec 3 (testnet
 custody). Both stay as they are for test journals.
 
+**Amended 2026-12-13 by the certification profile** (sections 1-5, 7-9 and Done-when 33): a
+disposable, two-asset, owner-only launch that holds real money only after both rails are proved, with
+a one-shot budget and a post-launch narrowing of the caps. Plan 1zs's launch values and Variant M
+stand unchanged.
+
 ## Why
 
 The pilot moves real money: at most US$100, only Rahul's. The approved specs keep real money out
@@ -71,6 +76,34 @@ broadcast (plan 1zs R1x); the 10 and 5 second rules bind the custody service onl
   writer and replay refuse, for any account not enrolled: an order, a deposit address, a credit and
   a withdrawal. A seat is one of `retail-1`, `retail-2`, `maker` and `auditor`; each seat has at most
   one account.
+- **The certification profile.** A mainnet journal, or the profile's pilot-rules rehearsal journal
+  (plan 1zr section 3), may be launched as the **certification profile**:
+  two customer assets, BTC and USDT, with ETH only as gas; exactly one enrolled account, Rahul's own,
+  in one seat; signup closed; trading disabled for the journal's lifetime; and both rails proved
+  before any mainnet transfer, house funding included (section 4). It is the same journal form as the
+  pilot, so its launch keeps plan 1zs's exact launch values (the caps paragraph above; plan 1zs
+  section 3.3); the profile narrows them after the launch, never at it (section 3). The owner's
+  account is the one `pilot_account_enrolled`; the operators enrol no other, and the preflight refuses
+  to fund a journal that holds another. The invite file is empty, so every registration is refused
+  `invite` (spec 1l); the owner's account is made before it is emptied, and the preflight refuses to
+  fund while that file is non-empty. **The profile's designation is the launch, not a record's
+  position.** Format 2's `launch` gains the optional key `certification_profile` (`true`), as
+  `pilot_rules` is optional (plan 1zr section 3); it is taken only in a pilot-rules journal — a
+  mainnet rail set or one of plan 1zr section 3's rehearsal rail sets — never in an ordinary test
+  journal, and it designates the journal as the profile. Replay derives it from the launch, and
+  encoding 4's `pilot` section carries it (a journal's rails do not tell a profile from an
+  ordinary pilot, so it is explicit), so a snapshot restore and the tail keep it. Trading is
+  disabled for the journal's lifetime: `market_halt` is recorded on as the first record after
+  `book_listed`, before any order and before any `seal`; the writer and replay refuse every
+  `market_halt on:false` in a journal whose `launch` carries `certification_profile`, forever, also
+  after a restart (plan 1zt section 2). The preflight refuses to fund such a journal without that
+  first-record halt, or with an order or a `seal` (plan 1zt section 2), so no batch ever trades. An
+  ordinary journal whose halt happens to be that first record is not the profile, and keeps its
+  usual resume. This is a one-shot launch whose funds and fees are in section 3.
+  **Use gate.** The owner approves this amendment — the narrower profile and its acceptance
+  table — and section 8's residual treatment before the profile is used; the approval names the
+  launch hash and is recorded with it, and the preflight refuses to start without it. The
+  approval of 2026-11-13 predates this amendment and is not this approval.
 
 ## 2. Rahul's wallets: one inventory
 
@@ -146,8 +179,20 @@ active.
   any suspense arrival with a bound seat can be credited only to that seat (plan 1zt, issue #334);
   `below_minimum`, `unassigned` and `wrong_asset` stay in suspense for spec 3e like
   `unknown_origin`.
+- **A cap bounds credits, not arrivals.** The certification profile's narrowed caps (section 3)
+  change what an address credits; they do not limit what someone may send to an address already
+  shown, and they never refuse a transfer on the chain (section 3's funding stop already says
+  this). An arrival from an active inventory address above `deposit_day` or `net` is `over_limit`
+  suspense; one from any other origin is `unknown_origin`; both are recorded and wait. So the
+  profile's one owner deposit is credited up to the narrowed cap; a second send before the
+  owner's withdrawal is `over_limit` because N is at `net`, while after a withdrawal has freed N
+  and a later UTC day has reset `deposit_day` it can be credited (plan 1zs section 3.2). The caps
+  therefore bound credits, not "once": the one-shot budget is the owner's action and the
+  preflight's one-time authorization (section 3), not a cap. House funding to a house address is
+  plan 1c's `house_funded`, not this rule; this rule is for a seat's deposit address.
 - **The snapshot.** Encoding 4 gains `owner_wallets` (with each entry's state and `active_at`),
-  `enrolled`, every live `attempt_authorized`, and each rail's three flags (section 5). As spec 1c did, the schema, the
+  `enrolled`, every live `attempt_authorized`, `certification_profile` (present exactly for the
+  profile, section 1), and each rail's three flags (section 5). As spec 1c did, the schema, the
   Python encoder, its state file and the line checker change first, as the step-0 gate.
 
 ## 3. Holdings and the US$100 target
@@ -166,6 +211,95 @@ active.
   not code (plan 1zs section 3.6).
 - **Gas.** The ETH house is funded only up to 0.01 ETH, and a gas top-up to a deposit address is
   1.5 times the sweep's estimated fee. ETH counts in holdings like the rest.
+- **The certification profile's budget.** The profile of section 1 is funded once, with no
+  replenishment: at most 30,000 sat of BTC, of which one customer deposit is 10,000 sat (the rail's
+  minimum) and the remaining 20,000 sat is the house fee allowance (`python3 -c
+  "print(30000-10000)"`); one USDT deposit of 5 USDT, 5,000,000 micro-USDT (`python3 -c
+  "print(5*10**6)"`); and at most 0.003 ETH of exchange gas, 3,000,000,000,000,000 wei (`python3
+  -c "print(int(0.003*10**18))"`), budgeted separately from the two assets. This is the profile's
+  funding budget in place of plan 1zs's US$300 lifetime budget and its phase-2 procedure; the
+  holdings stop of this section is unchanged and applies as written. The narrow caps bound credits,
+  not "once": a second deposit before the owner's withdrawal is `over_limit` at N's `net`, but a
+  withdrawal frees N and a later UTC day resets `deposit_day`, so the one-shot budget is the
+  owner's action and the transfer admission below, not a cap (section 2). Before any funds are
+  admitted, both operator keys sign one `limits_changed` lowering `deposit_day`, `net`, `day` and
+  `exchange_day` to 10,000 sat and 5,000,000 micro-USDT (plan 1zs section 3.3's maxima still bound
+  it, and the launch values are untouched). The preflight refuses to admit funds until that change
+  is in force. **The authorization is journaled and one-time.** That one `limits_changed` is its
+  evidence: the preflight writes it once, only when every gate above passes, and never a second; it
+  authorizes the profile to hold funds and is not written per transfer. A **funding** is a
+  `house_funded` on a profile rail or any arrival at the profile's seat address (credited, or held
+  in suspense as `over_limit`, `unknown_origin` or `rail_stopped`). **Each intended house funding
+  after the authorization is admitted against the committed budget, not by a new narrowing.** The
+  preflight replays the journal, sums the fundings already recorded per asset plus every open
+  reservation, and admits the next transfer only while the committed total above still covers it;
+  a house funding that would pass the one-shot budget is refused before it is sent, and no second
+  narrowing or authorization is written. **A funding in flight is durable evidence.** Before it
+  broadcasts a house funding, the preflight writes that transfer to its own durable reservation
+  file — `asset`, `rail`, `amount`, `destination` and the exact transaction identity (`txid`, or
+  the Ethereum transaction hash), fsynced before the send — as plan 1zs section 3.6 keeps the
+  budget's reservations. It admits no next funding on that asset while any reservation for it is
+  open, and it reconciles each open reservation against the chain on every start and before it
+  admits another funding on the asset: a seen arrival writes the `house_funded` and closes it; a
+  transaction proven never broadcast closes it; a conflicting spend closes it only once that
+  conflict is final (Bitcoin's 6 confirmations, Ethereum's finalized cut, section 4), because an
+  unfinalized conflict can be reorged out and let the original land after another funding is
+  admitted; anything it cannot tell is fail-closed and admits nothing. A reservation therefore
+  stays open, and admits no next funding on its asset, until the original has landed or can no
+  longer land. **An arrival is always recorded.** A `house_funded` is the chain's disposition, so
+  the writer records it whenever the chain shows it, even when the total then passes the budget;
+  passing refuses every later funding, never the arrival. The seat's BTC and USDT deposits are
+  external transfers to a shown address: they do not consult the preflight, the writer records
+  them, section 2 bounds them, and the owner's action — never send more — is the boundary.
+  **On restart** the preflight reads the journal by replay and its reservation file: exactly one
+  `limits_changed` narrowing, the `house_funded` records and the open reservations are the durable
+  authorization, evidence and count, so it resumes admitting each remaining house funding the
+  committed total still covers only after it reconciles every reservation. If it cannot establish
+  exactly one narrowing, cannot read its reservations — a missing file is unknown, not empty — or
+  cannot tell what has been funded, it refuses the authorization or the transfer it was about to
+  admit (fail-closed).
+  Before it starts it reserves the fees per sender, because a global sum can pass while the sender
+  that must pay the next fee has too little. Let `F` be the max fee per gas the adapter will set
+  (plan 1zr check 6). The top-up to the seat is `1.5 × 90,000 × F`; the sweep spends `90,000 × F`
+  of it, leaving `45,000 × F` stranded at the seat, which no code returns (section 8's residual
+  funds). The house covers the top-up value and its own gas (`21,000 × F`), the USDT withdrawal's
+  gas (`90,000 × F`) and the recovery cancel's gas (`21,000 × F`), `267,000 × F` in all
+  (`python3 -c "print((int(1.5*90000)+21000+90000+21000)*10**10)"` is 2,670,000,000,000,000 wei at
+  10 gwei, under 3,000,000,000,000,000; the stranded
+  `python3 -c "print(int(1.5*90000*10**10)-90000*10**10)"` is 450,000,000,000,000 wei). The seat
+  needs `90,000 × F` (`python3 -c "print(90000*10**10)"` is 900,000,000,000,000 wei), which the
+  top-up must cover. **Before the first transfer, house funding included, the house is not yet
+  funded, so the preflight checks the committed funding, not a balance an unfunded house cannot
+  hold.** The committed 0.003 ETH must cover the house's `267,000 × F`, whose top-up value leaves
+  the seat at least the `90,000 × F` its sweep spends, and the committed BTC allowance must cover
+  its fees; a committed total the estimates do not cover refuses the start and makes no transfer.
+  At 10 gwei the 0.003 ETH budget leaves 0.00033 ETH after the four (`python3 -c
+  "print(3*10**15-(int(1.5*90000)+21000+90000+21000)*10**10)"` is 330,000,000,000,000 wei), and a
+  higher F that passes `267,000 × F` past the budget is refused, never started. **A landed house
+  funding does not block the next one.** A house funding is admitted against the committed total
+  above, not against a balance it is meant to raise, so a partial house funding never blocks the
+  next intended funding. **Before a forward operational transfer — the top-up, a sweep or the
+  withdrawal — the preflight checks the sender's actual balance** against the reserve the
+  operations that remain still need, counted from completed operations: before the top-up is final
+  the house owes the top-up value, its gas, the withdrawal and the cancel, `267,000 × F`; once the
+  top-up is final it owes the withdrawal and the cancel, `111,000 × F`; once the withdrawal is
+  final it owes the cancel alone, `21,000 × F`. **A recovery cancel is checked against its own fee
+  alone.** The preflight checks only that the house holds the cancel's `21,000 × F`
+  (`python3 -c "print(21000*10**10)"` is 210,000,000,000,000 wei at 10 gwei), never the reserve the
+  operations that remain still need, and admits the cancel whatever its state: a pending top-up or
+  withdrawal does not block it, because a live attempt must stay cancellable while its gas exists.
+  The seat, once its top-up is final, owes its sweep,
+  `90,000 × F`; the `45,000 × F` the top-up leaves over is not a reserve. At 10 gwei the house
+  holds 0.00144 ETH after the top-up (`python3 -c
+  "print(3*10**15-(int(1.5*90000)+21000)*10**10)"`), which covers the `111,000 × F` it then owes
+  (`python3 -c "print((90000+21000)*10**10)"` is 1,110,000,000,000,000 wei); a landed balance short
+  of the still-owed reserve refuses the next forward operational transfer, for example because the
+  owner sent less than committed. A global sum is not enough.
+  The top-up is the 1.5 times sweep estimate above, not plan 1zr's 0.01 ETH ceiling. Plan 1zr's
+  recovery paths draw from the same reserve, but a recovery cancel needs only its own fee as above;
+  a path the reserve cannot cover leaves the attempt unsent with its hold in place. If the
+  committed sum passes its funds the profile does not start; if a landed sum does, it makes no
+  next forward operational transfer.
 
 ## 4. Custody on mainnet
 
@@ -236,6 +370,21 @@ These amend fbx-custody's spec 3.
   unreachable. With one explorer down, the other alone is used. A node whose tip has not moved for
   90 minutes pauses the rail even when the explorers agree with it (a stalled chain is rare enough
   to need a person).
+- **The certification profile's rails and fees.** Before any mainnet transfer, house funding
+  included, both rails must be working with production configuration: the BTC rail by W11's two
+  full green runs of plan 1zb section 16.3 on testnet4 (one deposit and one withdrawal), and the
+  USDT rail by plan 1zr section 9's Sepolia rehearsal on the build that includes plan 1zr's S6 (a
+  deposit, a top-up, a sweep and a withdrawal), and the preflight refuses the first mainnet send
+  until both are green. Variant M stands unchanged (plan 1zs section 1, decision 1): the owner
+  signs every withdrawal and every cancel on the hardware wallet, and no spending key is on any
+  server. No BTC transaction pays more than 5,000 sat, refused before signing by the adapter's fee
+  check (plan 1zs section 2.3 item 4); a fee spike that makes a transaction pass the cap leaves the
+  funds in place and reported, never a higher fee. The ETH budget of section 3 covers the
+  gas top-up to the deposit address, the USDT sweep to the house, the USDT withdrawal and one
+  recovery cancel (section 5's safety cancel or plan 1zs's sixty-minute cancel); plan 1zr's
+  recovery paths draw from the same reserve. The preflight reserves per sender as section 3 states
+  — the house against the top-up value, its gas, the withdrawal and the cancel; the seat's top-up
+  against the sweep — and refuses to start when either passes its funds.
 
 ## 5. Rail states
 
@@ -276,6 +425,10 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
   signed one is signed over its tag, the launch hash and every body field but `operators`.
 - **Other stops.** A `limits_changed` with `day` and `exchange_day` at 0 stops new withdrawals;
   stopping the writer stops trading.
+- **The certification profile's rails.** The three flags are unchanged. The funding stop and its
+  US$100 threshold are unchanged too, and apply as written; a reconciliation difference still
+  pauses and pages. Trading is disabled for the journal's lifetime (section 1), so no batch ever
+  makes the closing order checks of section 9 apply; the profile closes over one seat.
 
 ## 6. Threat model
 
@@ -308,6 +461,9 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
   house address (which takes all Bitcoin change) derive the same, check the Bitcoin wallet sees the same coins, and sign a test
   transaction without broadcasting it. A drill is evidence that the backups worked on that day, not
   a guarantee for later; so once a quarter Rahul also opens each `age` key.
+- **The certification profile's keys.** The profile uses the same two operator keys, the same
+  hardware wallet, and the same `age` backups and restore drill as this section (plan 1zs decision
+  1). The drill still runs before funding; the profile adds no key and no signer.
 
 ## 8. What spec 3e's controls become
 
@@ -316,6 +472,12 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
   is room; `unknown_origin` funds wait for 3e.
 - The travel rule: money moves only between Rahul's own wallets, so none applies; not built.
 - A provider holding the keys: replaced by our own keys under the caps; needed before production.
+- **The certification profile's residual house funds.** What is left of the 20,000 sat house fee
+  allowance, of the 0.003 ETH gas, and any unswept USDT are **residual house funds**. No code
+  returns them (spec 3e is not built), so section 9's last reconciliation lists them and the owner
+  approves, before the profile is used, that they stay reported as section 9's remainders. They are
+  the owner's own money; the profile is used once and not replenished, and its journal keeps
+  section 9's retention.
 
 ## 9. Closing the pilot
 
@@ -339,6 +501,12 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
    wait for spec 3e. The pilot accepts that.
 5. The last reconciliation of each asset shows exactly those amounts. Then every rail is paused.
    The journal and its archive stay for seven years, like any other.
+6. **The certification profile closes in one pass.** One seat and no orders (section 1), so step 2
+   is empty. Both deposits are credited whole at the narrowed caps (section 3): withdraw the
+   10,000-sat BTC deposit to an active inventory address, and sweep the 5 USDT to the house and
+   withdraw it to the inventory. An arrival above a cap is `over_limit` suspense and stays for
+   spec 3e, as in step 3. Then list the residual house funds of section 8 and pause; no
+   replenishment follows. Its budget and fees are section 3's, and its rail gates are section 4's.
 
 ## Build or buy
 
@@ -437,9 +605,35 @@ is in the line checker, its self-test and the vectors before any Rust.
     instance id.
 32. **The node rules fire.** A diverging hash pauses at once; behind, both explorers down and a stalled
     tip each pause after their time.
-33. **The whole pilot works on testnet.** In certification, every seat runs its journey with
-    production configuration, both assets, trading, withdrawals, a reconciliation, a restart and a
-    restore, before any real money.
+33. **The certification profile is accepted by its table.** The profile of sections 1-5 and 7-9
+    holds real money only when every row below passes, on the pilot-rules rehearsal journal first
+    (plan 1zb section 16.3, which carries `certification_profile`) and then on the mainnet
+    journal. The owner approves this amendment and section 8's residual treatment before the
+    rehearsal; the approval names the launch hash, and the preflight refuses to start without it.
+    On the rehearsal, the BTC rail runs W11's deposit and withdrawal on testnet4 and the USDT rail
+    runs plan 1zr section 9's Sepolia journey (deposit, top-up, sweep and withdrawal) with
+    production configuration, a reconciliation, a restart and a restore; trading is disabled
+    (section 1), so no seat journey and no order runs. A mainnet
+    journal launched other than as the profile keeps this item's original rehearsal before any real
+    money. Each downstream test fails without its code.
+
+    | Profile rule | Refused or done by | Downstream test |
+    | --- | --- | --- |
+    | One account, the owner's, in one seat | preflight refusal; the operators enrol no other | `the_certification_profile_enrols_one_account` |
+    | Signup closed | preflight refusal (a non-empty invite file); the page's `invite` refusal | `the_certification_profile_refuses_an_open_invite_file` |
+    | The profile is designated by the launch, not a halt's position | writer and replay: a `market_halt on:false` is refused only where the `launch` carries `certification_profile` (the mainnet journal or its pilot-rules rehearsal journal); an ordinary journal keeps its resume | `an_ordinary_journal_that_halts_after_book_listed_can_resume`, `a_certification_profile_refuses_a_market_halt_resume` |
+    | The owner approves this amendment and section 8's residual treatment before use | preflight refusal without the recorded approval | `the_certification_profile_requires_the_owners_approval` |
+    | Trading disabled for the journal's lifetime | writer and replay refuse every `market_halt on:false` in a launch that carries `certification_profile` (the halt is the first record after `book_listed`); preflight refusal of funding without it, or with an order or `seal` | `a_certification_profile_refuses_a_market_halt_resume`, `a_certification_profile_without_an_active_halt_is_refused_funding`, `a_certification_profile_with_an_order_or_seal_is_refused_funding` |
+    | Both rails proved before any mainnet transfer, house funding included | preflight refusal: the first mainnet send waits for W11's BTC deposit and withdrawal and plan 1zr's Sepolia USDT journey | `a_mainnet_transfer_before_the_rehearsal_deposit_and_withdrawal_is_refused` |
+    | The launch keeps plan 1zs's values; the narrowing comes after launch | writer refusal (a launch at other values); preflight refusal (no funds before the change); both keys sign | `the_certification_profile_keeps_the_plan_1zs_launch_values` |
+    | `deposit_day`, `net`, `day`, `exchange_day` at 10,000 sat and 5,000,000 micro-USDT | writer and replay: a credit takes the narrower cap; both keys sign | `the_certification_limits_are_10000_sat_and_5000000_micro_usdt` |
+    | One 10,000-sat BTC deposit, 30,000 sat total with the house allowance | writer: a second BTC credit before the owner's withdrawal is `over_limit` (N at `net`); after a withdrawal and a later UTC day it can be credited, so the one-shot budget is the owner's action and the transfer admission, not a cap | `a_certification_second_btc_credit_before_a_withdrawal_is_over_limit`, `a_certification_credit_after_a_withdrawal_and_a_new_day_is_credited` |
+    | One 5 USDT deposit | writer: a second USDT credit before the owner's withdrawal is `over_limit`; the rollover and withdrawal rule is BTC's | `a_certification_second_usdt_credit_before_a_withdrawal_is_over_limit` |
+    | At most 0.003 ETH, covering top-up, sweep, withdrawal, recovery cancel and plan 1zr's recovery paths | preflight refusal before start unless the committed ETH covers the house (the top-up value, 1.5× the sweep fee, with 45,000×F stranded at the seat, plus its gas, the withdrawal and the cancel) and the seat's top-up covers the sweep; a house funding is admitted against the committed budget, so a partial one does not block the next; before a forward operational transfer (top-up, sweep, withdrawal) the sender's actual balance is checked against the reserve the remaining operations still need (the house 267,000×F before the top-up, 111,000×F after it, 21,000×F after the withdrawal; the seat 90,000×F after its top-up); a recovery cancel is checked against its own 21,000×F alone, whatever remains, so it is admitted while the house covers it; a shortfall makes no next operational transfer | `the_certification_eth_reservation_covers_each_sender` |
+    | No BTC fee above 5,000 sat | adapter refusal before signing | `a_certification_btc_fee_above_5000_sat_is_refused` |
+    | No replenishment | preflight refusal: the one journaled narrowing is the one-time authorization; each remaining house funding is admitted against the recorded `house_funded` plus open reservations, and an open reservation blocks the next funding on its asset until the original has landed or can no longer land (a conflicting spend only once final), also after a restart; a second narrowing and any funding past the one-shot budget are refused before it is sent; an arrival is always recorded; an external transfer to a shown address is recorded and bounded by section 2, and the owner sends none | `a_certification_replenishment_is_refused`, `a_certification_second_funding_is_refused_after_a_restart`, `a_certification_funding_in_flight_blocks_the_next_after_a_restart`, `a_certification_conflicting_spend_closes_the_reservation_only_when_final` |
+    | A cap bounds credits, not arrivals to a shown address | writer: the credit is `over_limit`, the arrival is recorded | `an_arrival_above_the_certification_cap_goes_to_suspense` |
+    | Fees estimated against the funds before start | preflight refusal before start when the BTC fees pass the 20,000-sat allowance or the committed ETH does not cover the house's outflow and the seat's top-up; before a forward operational transfer, the sender's actual balance against the reserve the remaining operations still need, and a recovery cancel against its own fee alone | `the_certification_preflight_refuses_when_fees_exceed_the_funds`, `the_certification_preflight_checks_committed_funding_before_start` |
 34. **The per-account deposit cap holds** (plan 1zs slices 0 and 1). A credit past `deposit_day` for
     its UTC day is `over_limit`, is credited out only with room on the day of the credit out, and
     replay and a snapshot restore agree.

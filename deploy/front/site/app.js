@@ -25,6 +25,7 @@
     funds: "not enough balance",
     self_trade: "it would trade with your own order",
     too_many_open: "you have too many open orders",
+    too_many_orders: "you have placed the most orders the exchange takes in its window",
     unknown_account: "the account is not open",
     account_exists: "the account is already open",
     unknown_order: "no such order",
@@ -107,6 +108,7 @@
   const NEW_ADDRESS = "This is a new address. Type its last 4 characters to confirm.";
   const UNKNOWN_SENDER = "it came from a wallet that is not on the owner's list. Contact us.";
   const UNKNOWN_STATUS = `Received, not credited: ${UNKNOWN_SENDER}`;
+  const SUSPENSE_HELD = "The coins are held, not lost; contact us and the operators will credit them or send them back.";
   const AMBIGUOUS = "Under review: custody reported this withdrawal as failed, but we could not confirm it. The amount stays held until the operators check the chain. It is not lost.";
   let MODE = null;
   const mainnet = () => MODE === "mainnet";
@@ -180,6 +182,7 @@
     faucet_closed: "The faucet is closed on this exchange; test funds come from the operator.",
     book_full: "The book is full for now; try again later.",
     too_many_open: "You have the most open orders an account may hold; cancel one first.",
+    too_many_orders: "You have the most orders an account may place in the window; try again later.",
     queue_full: "Too many requests are waiting for the batch's outcome; try again in a moment.",
   };
   const FUNDS_REFUSED = "The exchange refused this request.";
@@ -1685,15 +1688,15 @@
           el("h4", { text: `Withdraw BTC on ${fundsName()}` }),
           el("p", { text: mainnet() ? REAL_OWNERS : "Testnet coins only. Testnet coins have no value." }),
           el("div", { id: "withdraw" }),
-          el("p", { id: "funds-limits", "aria-label": "Withdrawal limits" })),
-        el("section", { "aria-label": "Funds history" },
-          el("h4", { text: "Funds history" }),
-          el("p", { id: "pending-more" }),
-          el("ul", { id: "deposits", "aria-label": "Deposits", ...(mainnet() ? { class: "list" } : {}) }),
-          el("button", { type: "button", id: "deposits-older", text: "Show older", hidden: "", on: { click: showOlder } }),
-          el("p", { id: "w-cancel" }),
-          el("ul", { id: "withdrawals", "aria-label": "Withdrawals", ...(mainnet() ? { class: "list" } : {}) }),
-          el("button", { type: "button", id: "withdrawals-older", text: "Show older", hidden: "", on: { click: showOlderWithdrawals } }))),
+          el("p", { id: "funds-limits", "aria-label": "Withdrawal limits" }))),
+      el("section", { "aria-label": "Funds history" },
+        el("h4", { text: "Funds history" }),
+        el("p", { id: "pending-more" }),
+        el("ul", { id: "deposits", "aria-label": "Deposits", ...(mainnet() ? { class: "list" } : {}) }),
+        el("button", { type: "button", id: "deposits-older", text: "Show older", hidden: "", on: { click: showOlder } }),
+        el("p", { id: "w-cancel" }),
+        el("ul", { id: "withdrawals", "aria-label": "Withdrawals", ...(mainnet() ? { class: "list" } : {}) }),
+        el("button", { type: "button", id: "withdrawals-older", text: "Show older", hidden: "", on: { click: showOlderWithdrawals } })),
       el("p", { id: "funds-freshness", "aria-label": "Funds freshness" }),
       el("p", { id: "funds-stale" }));
   }
@@ -1749,13 +1752,6 @@
       f.polling = false;
     }
     if (s !== mine || s.funds !== f) return;
-    if (good === "closed") {
-      if (f.staleTimer) clearTimeout(f.staleTimer);
-      f.staleTimer = null;
-      setText("funds-freshness", "");
-      setText("funds-stale", "");
-      return;
-    }
     if (good) {
       f.goodAt = utcNow();
       f.interval = FUNDS_POLL_MS;
@@ -1799,23 +1795,8 @@
     f.railsAt = utcNow();
     f.railsStale = false;
     renderRails(f);
-    if (!supportedRail(f.rails)) return "closed";
-    if (!f.address || f.address.state !== "ready") {
-      const a = await request("GET", `/v1/deposit-address?asset=${FUNDS_ASSET}&network=${fundsNetwork()}`);
-      if (s !== mine || s.funds !== f) return false;
-      if (a.status === 400 && a.data && a.data.code === "rail") {
-        f.address = { state: "closed" };
-      } else if (fundsRead(a)) {
-        if (a.data.account !== mine.account) {
-          sessionEnded();
-          return false;
-        }
-        f.address = a.data;
-      } else {
-        return false;
-      }
-      renderAddress(f);
-    }
+    const addressRead = supportedRail(f.rails) && (!f.address || f.address.state !== "ready")
+      ? request("GET", `/v1/deposit-address?asset=${FUNDS_ASSET}&network=${fundsNetwork()}`).catch(() => null) : null;
     const d = await request("GET", `/v1/deposits?limit=${FUNDS_PAGE}`);
     if (s !== mine || s.funds !== f || !fundsRead(d)) return false;
     if (d.data.account !== mine.account) {
@@ -1830,6 +1811,20 @@
       return false;
     }
     acceptWithdrawals(f, w.data);
+    if (addressRead) {
+      const a = await addressRead;
+      if (s !== mine || s.funds !== f) return false;
+      if (a && a.status === 400 && a.data && a.data.code === "rail") {
+        f.address = { state: "closed" };
+      } else if (a && fundsRead(a)) {
+        if (a.data.account !== mine.account) {
+          sessionEnded();
+          return false;
+        }
+        f.address = a.data;
+      }
+      renderAddress(f);
+    }
     syncWithdraw(f);
     resolveFromHistory(mine, f);
     return true;
@@ -2017,7 +2012,7 @@
     if (pending) status = `Pending, ${n === 1 ? "1 confirmation" : `${String(n)} confirmations`}; not spendable yet`;
     else if (d.state === "credited") status = "Credited";
     else if (d.state === "suspense" && d.reason === "unknown_origin") status = UNKNOWN_STATUS;
-    else if (d.state === "suspense") status = `Received, not credited (${wordFor(SUSPENSE, d.reason)}); the operators review it`;
+    else if (d.state === "suspense") status = `Received, not credited (${wordFor(SUSPENSE, d.reason)}); the operators review it. ${SUSPENSE_HELD}`;
     else if (d.state === "removed") status = "Removed: the block was replaced; it may come back as pending";
     else status = "Recorded";
     return fundsRow("Deposit", d.amount, d.asset, status, pending ? "pending" : block, d.txid);
@@ -2035,7 +2030,7 @@
     } else if (d.state === "suspense") {
       words = mainnet() && d.reason === "unknown_origin"
         ? `Received, not credited: ${amount}; ${UNKNOWN_SENDER}`
-        : `Needs operator review: ${amount}, not credited (${wordFor(SUSPENSE, d.reason)}).`;
+        : `Needs operator review: ${amount}, not credited (${wordFor(SUSPENSE, d.reason)}). ${SUSPENSE_HELD}`;
     } else if (d.state === "removed") {
       words = `Removed: ${amount}. The block was replaced; it may come back as pending.`;
     } else {

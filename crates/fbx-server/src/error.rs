@@ -54,6 +54,9 @@ pub enum Reason {
     /// The requests waiting for the sealed batch's outcome would pass the most the live writer
     /// lets wait, [`fbx_budget::QUEUED_MAX`] (spec 1zu section 12).
     QueueFull,
+    /// The account has the most accepted places the live writer takes in its window
+    /// [`fbx_budget::ORDER_WINDOW`], `FBX_ACCOUNT_ORDER_MAX` (plan 1zz R).
+    TooManyOrders,
 }
 
 #[derive(Debug)]

@@ -261,7 +261,7 @@ w8() {
   if [ -n "${2:-}" ]; then
     from="$(python3 -I "$here/rollout/input.py" "$2" from)" || refuse "the input file $2 is not acceptable"
     signup="$(python3 -I "$here/rollout/input.py" "$2" sign_up)" || refuse "the input file $2 is not acceptable"
-    for limit in book_open_max account_open_max; do
+    for limit in book_open_max account_open_max account_order_max order_window; do
       named="$(python3 -I "$here/rollout/input.py" "$2" "$limit")" || refuse "the input file $2 is not acceptable"
       [ -z "$named" ] || open_args+=("$limit=$named")
     done

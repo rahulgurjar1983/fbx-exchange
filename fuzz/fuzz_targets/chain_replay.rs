@@ -20,7 +20,7 @@ fuzz_target!(|plan: Plan| {
         .iter()
         .map(|(key, (bytes, _))| (*key, bytes.clone()))
         .collect();
-    let replay = walk(&stored, Checkpoint::before_launch(journal.first));
+    let replay = walk(&stored, Checkpoint::before_launch(journal.first), None);
     assert_eq!(replay.stop, Stop::End, "a whole journal replays to its end");
     assert_eq!(
         replay.records, journal.records,

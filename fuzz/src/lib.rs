@@ -296,6 +296,7 @@ impl Plan {
                         chain.format(),
                         Vec::new(),
                         at,
+                        chain.snapshot_encoding(),
                     )
                     .expect("a recovery at the head is written");
                     generations.push(Generation::new(id));

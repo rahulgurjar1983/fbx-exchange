@@ -32,8 +32,8 @@ use fbx_api::retention::{archive_expiry_for, environment_named, retention_for};
 use fbx_api::{BackupPosition, VerifiedRun};
 use fbx_io::{Archiver, IoError, JournalDb, SegmentStore, is_mainnet};
 use fbx_journal::{
-    Chain, Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey, UtcMicros,
-    walk,
+    Body, Chain, Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey,
+    UtcMicros, walk,
 };
 use tokio_postgres::{Client, NoTls};
 
@@ -662,6 +662,10 @@ async fn still_one_database(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the cut's checks and the one transaction read as one piece"
+)]
 async fn under_lease(
     s: &Settings,
     proof: &Identity,
@@ -689,7 +693,7 @@ async fn under_lease(
     let launch = launch.position.generation();
     still_one_database(proof, admin, launch_hash).await?;
     let segments = store.list().await.map_err(|e| storage(&e))?;
-    let walked = walk(&segments, Checkpoint::before_launch(launch));
+    let walked = walk(&segments, Checkpoint::before_launch(launch), None);
     let (at_record, at_hash) = record_at(db, s.at)
         .await?
         .ok_or_else(|| refused(format!("the journal holds no record at {}", s.at)))?;
@@ -735,6 +739,15 @@ async fn under_lease(
         )));
     }
     let parent = Checkpoint::new(at_record.position, at_hash);
+    let snapshot = walked
+        .records
+        .iter()
+        .take_while(|r| r.position.seq() <= parent.position.seq())
+        .filter_map(|r| match &r.body {
+            Body::Snapshot { format, .. } => Some(*format),
+            _ => None,
+        })
+        .max();
     let orphaned = orphans(&segments, launch, parent);
     let (_, recovery) = Chain::recover(
         s.generation,
@@ -742,6 +755,7 @@ async fn under_lease(
         at_record.format,
         orphaned.clone(),
         system_now(),
+        snapshot,
     )
     .map_err(|e| refused(format!("the recovery record: {e}")))?;
     let expected = Checkpoint::new(

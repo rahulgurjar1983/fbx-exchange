@@ -778,10 +778,13 @@ def lost_places(run, page, opened):
     release_history()
     if seen["dropped"][-1].get("code") != "funds":
         fail(f"the oversized buy was not rejected for funds: {seen['dropped'][-1]}")
-    expect(status_line(page)).to_contain_text("rejected: not enough balance")
-    passed("a buy over the page's available balance warns and is not sent; with a larger balance read the page sends it, and a lost place that was rejected is found through its client id in the history, with its reason")
+    expect(status_line(page)).to_contain_text("outcome unknown")
     page.unroute("**/v1/orders")
+    with page.expect_response(lambda r: r.url == BASE + "/v1/orders" and r.request.method == "POST"):
+        write(page, page.get_by_role("button", name="Retry"))
+    expect(status_line(page)).to_contain_text("rejected: not enough balance")
     page.unroute(HISTORY)
+    passed("a buy over the page's available balance warns and is not sent; with a larger balance read the page sends it, and a lost place the exchange refused at admission left no record, so Retry sends the same order number again and the exchange refuses it again")
 
     used = first
     page.evaluate(f"window.__forcedIds.push({used})")

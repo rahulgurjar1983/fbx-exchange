@@ -39,6 +39,18 @@
     fail_msg: "book_open_max must be a whole number from 1 to 10000, not {{ book_open_max | default('') | to_json }}"
     quiet: true
 
+- name: account_order_max, when given, is a whole number from 1 to 2000, so a typo can never refuse every order (plan 1zz R)
+  ansible.builtin.assert:
+    that: account_order_max is not defined or (account_order_max | string) is match('^([1-9]|[1-9][0-9]|[1-9][0-9]{2}|1[0-9]{3}|2000)$')
+    fail_msg: "account_order_max must be a whole number from 1 to 2000, not {{ account_order_max | default('') | to_json }}"
+    quiet: true
+
+- name: order_window, when given, is a whole number from 1 to 345600, so a typo can never age out every place (plan 1zz R)
+  ansible.builtin.assert:
+    that: order_window is not defined or (order_window | string) is match('^([1-9]|[1-9][0-9]|[1-9][0-9]{2}|[1-9][0-9]{3}|[1-9][0-9]{4}|[1-2][0-9]{5}|3[0-3][0-9]{4}|34[0-4][0-9]{3}|345[0-5][0-9]{2}|345600)$')
+    fail_msg: "order_window must be a whole number from 1 to 345600, not {{ order_window | default('') | to_json }}"
+    quiet: true
+
 - name: compressed_snapshots, when given, is true or false, so a typo can never turn compressed snapshots on (plan 1zz S1b)
   ansible.builtin.assert:
     that: compressed_snapshots is not defined or (compressed_snapshots | string) in ['true', 'false', 'True', 'False']
