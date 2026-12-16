@@ -17,6 +17,8 @@ fails=0
 cases=0
 all="check deploy-cert deploy-host deploy-node deploy-records docker-smoke fuzz-smoke page-funds page-main quick selftests upgrade-rehearsal"
 full_pr="check deploy-cert deploy-host deploy-node deploy-records docker-smoke fuzz-smoke page-funds page-main quick selftests"
+core_pr="check docker-smoke page-main page-funds fuzz-smoke"
+records_pr="check docker-smoke page-main page-funds fuzz-smoke deploy-cert"
 
 g() { git -C "$repo" -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
 
@@ -132,7 +134,40 @@ fresh; put specs/x.md; put newtool/run.sh; head="$(commit unknown-and-docs)"
 pr "(g) an unknown path beside a docs file: FULL" "$full_pr"
 
 fresh; put crates/fbx-core/src/lib.rs changed; head="$(commit core)"
-pr "fbx-core, matching and money: FULL" "$full_pr"
+pr "fbx-core, matching and money: the crate jobs, no deploy suite and no self-tests" "$core_pr"
+
+fresh; put crates/fbx-core/src/engine.rs; head="$(commit core-engine)"
+pr "fbx-core's engine: the crate jobs, not the node, cert, records or host suite" "$core_pr"
+
+fresh; put crates/fbx-verifier/src/verifier.rs; head="$(commit verifier)"
+pr "fbx-verifier, which the exchange image does not hold: the crate jobs" "$core_pr"
+
+fresh; put crates/fbx-operator/src/lib.rs; head="$(commit operator)"
+pr "fbx-operator: the crate jobs" "$core_pr"
+
+fresh; put crates/fbx-new/src/lib.rs; head="$(commit new-crate)"
+pr "a new crate: the crate jobs" "$core_pr"
+
+fresh; put crates/fbx-budget/tests/budget.rs; head="$(commit budget-test)"
+pr "a test of fbx-budget: the crate jobs" "$core_pr"
+
+fresh; put crates/fbx-budget/src/lib.rs; head="$(commit budget)"
+pr "fbx-budget's timings and limits, which the records suite and the rollout read: FULL" "$full_pr"
+
+fresh; put crates/fbx-server/src/writer.rs; head="$(commit writer)"
+pr "fbx-server's writer, which the cert suite starts from this commit: the crate jobs and the cert suite" "$records_pr"
+
+fresh; put crates/fbx-journal/src/record.rs; head="$(commit record)"
+pr "fbx-journal's record formats: the crate jobs and the cert suite" "$records_pr"
+
+fresh; put crates/fbx-io/src/archive.rs; head="$(commit archive)"
+pr "fbx-io's archive: the crate jobs and the cert suite" "$records_pr"
+
+fresh; put crates/fbx-core/src/lib.rs changed; put crates/fbx-api/src/http.rs changed; head="$(commit core-and-api)"
+pr "fbx-core and fbx-api together: the union, still no deploy suite" "$core_pr"
+
+fresh; put crates/fbx-server/src/writer.rs; put deploy/pilot/ansible/node.yml; head="$(commit writer-and-node)"
+pr "fbx-server and deploy/pilot together: the union" "$records_pr deploy-node"
 
 fresh; put crates/fbx-api/src/internal_tls.rs; head="$(commit custody-tls)"
 pr "the custody link in fbx-api: FULL" "$full_pr"
@@ -198,10 +233,13 @@ fresh; head="$base"
 pr "a head equal to its base: FULL" "$full_pr"
 
 fresh; g mv deploy/front/site/app.css crates/app.css; head="$(commit rename-out)"
-pr "a rename from the page into crates/: both paths, FULL" "$full_pr"
+pr "a rename from the page into crates/: both paths, the union" "$core_pr"
 
 fresh; g mv crates/fbx-core/src/lib.rs specs/lib.rs; head="$(commit rename-in)"
-pr "a rename from fbx-core into specs/: both paths, FULL" "$full_pr"
+pr "a rename from fbx-core into specs/: both paths, the union" "$core_pr"
+
+fresh; g mv crates/fbx-io/migrations/V20__bounded_generation_check.sql specs/V20.sql; head="$(commit rename-migration)"
+pr "a rename of a migration out of crates/: both paths, FULL" "$full_pr"
 
 fresh; for i in $(seq 1 350); do put "specs/many/page-$i.md"; done; head="$(commit many-docs)"
 pr "350 docs files: the docs class" ""
@@ -275,4 +313,4 @@ if [ "$fails" != 0 ]; then
   echo "$fails of $cases cases failed" >&2
   exit 1
 fi
-echo "PASS: ci_changes.sh selects jobs by change class from the merge base, a mixed pull request takes the union, an unknown path, a class A path, the workflow, a push to main's own class and every other event as stated, renames both ways, a missing commit or bad table fails, and every tracked path maps to one class ($cases cases)"
+echo "PASS: ci_changes.sh selects jobs by change class from the merge base, a mixed pull request takes the union, a crate path the crate jobs and a records crate the cert suite too, an unknown path, a migration, fbx-budget's lib.rs, the workflow, a push to main's own class and every other event as stated, renames both ways, a missing commit or bad table fails, and every tracked path maps to one class ($cases cases)"

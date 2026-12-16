@@ -389,6 +389,7 @@ LIGHT_PLANTS = {
 TABLE = """[classes]
 docs = []
 rust = ["check"]
+core = ["check"]
 deploy = ["deploy-records"]
 main = ["check"]
 full = ["check", "deploy-records"]
@@ -396,9 +397,11 @@ full = ["check", "deploy-records"]
 [paths]
 "specs" = "docs"
 "README.md" = "docs"
-"crates" = "full"
+"crates" = "core"
 "crates/fbx-api" = "rust"
 "crates/fbx-api/migrations" = "full"
+"crates/fbx-io/migrations" = "full"
+"crates/fbx-budget/src/lib.rs" = "full"
 "crates/fbx-api/src/internal_tls.rs" = "full"
 "crates/fbx-api/src/retention.rs" = "full"
 "deploy/aws" = "deploy"
@@ -425,12 +428,17 @@ TABLE_PLANTS = {
     "the class table itself in a lower class": TABLE + '"check/ci_classes.toml" = "docs"\n',
     "every check script in a lower class": TABLE + '"check" = "rust"\n',
     "Cargo.lock in a lower class, so cargo audit and deny would not run": TABLE + '"Cargo.lock" = "rust"\n',
-    "a migration in a lower class": TABLE + '"crates/fbx-io" = "rust"\n',
+    "a migration in a lower class": TABLE.replace('"crates/fbx-io/migrations" = "full"\n', '"crates/fbx-io/migrations" = "rust"\n'),
     "an fbx-api migration in a lower class": TABLE.replace('"crates/fbx-api/migrations" = "full"\n', ""),
-    "fbx-core in a lower class": TABLE + '"crates/fbx-core" = "rust"\n',
-    "fbx-journal's record formats in a lower class": TABLE + '"crates/fbx-journal/src" = "rust"\n',
+    "a migration under a crate in the crate class": TABLE.replace('"crates/fbx-io/migrations" = "full"\n', ""),
+    "fbx-budget's timings, which the deploy suites read, in the crate class": TABLE.replace('"crates/fbx-budget/src/lib.rs" = "full"\n', ""),
+    "fbx-core in a class without the crate jobs": TABLE + '"crates/fbx-core" = "docs"\n',
+    "fbx-journal's record formats in a class without the crate jobs": TABLE + '"crates/fbx-journal/src" = "docs"\n',
+    "fbx-server's ledgers in a class without the crate jobs": TABLE + '"crates/fbx-server" = "deploy"\n',
+    "fbx-io's archive in a class without the crate jobs": TABLE + '"crates/fbx-io/src" = "docs"\n',
     "the custody link in a lower class": TABLE.replace('"crates/fbx-api/src/internal_tls.rs" = "full"\n', ""),
-    "a new crate in a lower class": TABLE.replace('"crates" = "full"', '"crates" = "rust"'),
+    "a new crate in a class without the crate jobs": TABLE.replace('"crates" = "core"', '"crates" = "deploy"'),
+    "the crate class without the crate jobs": TABLE.replace('core = ["check"]', "core = []"),
     "an unknown top-level path in a lower class": TABLE + '"new-top-level" = "docs"\n',
     "a class table that does not parse": TABLE + "[paths\n",
 }
