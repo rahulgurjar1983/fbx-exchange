@@ -26,16 +26,21 @@ of its changed paths' classes, from the merge base, renames as two paths.
 | page-stack | `check/page_e2e.py`, `check/page_e2e/`, `check/page_e2e.compose.yaml` (the identity check imports them) | page jobs, `docker-smoke` |
 | rust | crate READMEs, `crates/fbx-test-db`, `clippy.toml` | `check` |
 | api | `crates/fbx-api` except below | `check`, `docker-smoke`, `page-main`, `page-funds` |
+| core (owner trial, 2026-12-16) | `crates/` other than below: `fbx-core`, `fbx-verifier`, `fbx-operator`, `fbx-budget` but its `src/lib.rs`, any new crate | `check`, `docker-smoke`, `page-main`, `page-funds`, `fuzz-smoke` |
+| records (owner trial, 2026-12-16) | `crates/fbx-server`, `crates/fbx-journal`, `crates/fbx-io` but its migrations | core's jobs and `deploy-cert`, which builds the exchange and starts its writer (`check/pilot_custody_tls.py:65`, `check/pilot_launch_terms_start.py:110`) |
 | fuzz | `fuzz/` | `fuzz-smoke` |
 | deploy-records / -node / -cert | each suite's own scripts | that suite's job alone |
 | pilot-node, pilot-cert, deploy | `deploy/pilot`, `deploy/pilot-cert` and `specs/001zb…`, shared pilot helpers | the suites that read them |
 | aws | `deploy/aws` | the three suites, `docker-smoke`, `page-main`, `selftests` |
 | runbook | `docs/pilot-runbook.md` (a Rust test and the records suite read it) | `check`, `deploy-records` |
-| full | `.github`, all other `check/` (the `ci_*` scripts included), `Cargo.*`, `rust-toolchain.toml`, `.cargo`, `deny.toml`, `Dockerfile`, `deploy/` other than above, `crates/` other than above (fbx-core, fbx-journal, fbx-io, fbx-server, fbx-budget, fbx-verifier, every migration, fbx-api's custody link, retention, recovery and launch terms), any unknown path | all |
+| full | `.github`, all other `check/` (the `ci_*` scripts included), `Cargo.*`, `rust-toolchain.toml`, `.cargo`, `deny.toml`, `Dockerfile`, `deploy/` other than above, `crates/fbx-budget/src/lib.rs` (the records suite and the rollout read its retention and limits), every migration, fbx-api's custody link, retention, recovery and launch terms, any unknown path | all |
 
 How the API rule was decided: the browser suite reads refusal codes from `fbx-api`, `fbx-server`,
 `fbx-core` and `fbx-journal` (`check/page_e2e.py:225-251`), so the page calls `fbx-api` and the
-others are class A anyway; any `fbx-api` change runs the browser. The page and deploy carve-outs come
+others are class A anyway; any `fbx-api` change runs the browser. The owner's trial of 2026-12-16 ("CI is overkill") narrows the other crates: `deploy-node`
+(`check/pilot_node.sh`), `deploy-records` (`check/pilot_deploy.sh infra`) and `selftests` build and run no crate code,
+and `deploy-host` runs the built image only for `key create` (`check/pilot_play.py:447`), code in `fbx-api`, whose class
+already skips it. A rollout still needs a FULL run on `main` (`check/ci_release_evidence.py`). The page and deploy carve-outs come
 from which suite's scripts name which files (`git grep` over `check/`, `deploy/`, `crates/`, run
 2026-12-03); when two suites read a path, both run.
 
