@@ -468,6 +468,27 @@ fn a_five_key_snapshot_waits_for_slice_15() {
     );
 }
 
+#[test]
+fn a_five_key_encoding_5_snapshot_waits_for_slice_15() {
+    let terms = five_key_terms(90_000, 50_000_000, 180_000, 100_000_000);
+    let position = pilot_record_at(0).position;
+    let mut book = crate::book::Book::new();
+    book.start_custody(terms, true, position)
+        .expect("the five-key launch is taken");
+    book.switch_pruned();
+    let refused = crate::snapshot::encode_5(
+        fbx_journal::Checkpoint::new(position, pilot_record_at(0).hash().expect("hash")),
+        &book,
+    )
+    .expect_err("a five-key encoding-5 snapshot waits for slice 15");
+    assert!(
+        refused
+            .to_string()
+            .contains("waits for plan 1zs's slice 15"),
+        "{refused}"
+    );
+}
+
 #[tokio::test]
 async fn a_four_key_journal_refuses_a_five_key_change() {
     let t = pilot_record_at(15).time;
