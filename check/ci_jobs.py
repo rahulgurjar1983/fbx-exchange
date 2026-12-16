@@ -60,7 +60,7 @@ FULL_PATHS = [
     "crates/fbx-api/migrations/V99__next.sql", "crates/fbx-api/src/internal_tls.rs", "crates/fbx-api/src/retention.rs",
     "crates/fbx-budget/src/lib.rs", "new-top-level/file",
 ]
-CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds"]
+CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds", "deploy-cert", "fuzz-smoke"]
 CRATE_PATHS = [
     "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs", "crates/fbx-server/src/ledgers.rs",
     "crates/fbx-io/src/archive.rs", "crates/fbx-new/src/lib.rs",
@@ -419,7 +419,7 @@ def class_table_problems(jobs, root):
         got, entry = ci_classes.classify(path, paths)
         missing = sorted((set(CRATE_JOBS) & decided) - set(classes[got]))
         if missing:
-            found.append(f"{CLASS_TABLE}: {path} is class {got!r} by the entry {entry!r}, which leaves out {missing}, jobs that build and test the crates")
+            found.append(f"{CLASS_TABLE}: {path} is class {got!r} by the entry {entry!r}, which leaves out {missing}, jobs that build, test or start the crates")
     return found
 
 
