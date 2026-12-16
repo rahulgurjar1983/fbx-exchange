@@ -26,8 +26,7 @@ of its changed paths' classes, from the merge base, renames as two paths.
 | page-stack | `check/page_e2e.py`, `check/page_e2e/`, `check/page_e2e.compose.yaml` (the identity check imports them) | page jobs, `docker-smoke` |
 | rust | crate READMEs, `crates/fbx-test-db`, `clippy.toml` | `check` |
 | api | `crates/fbx-api` except below | `check`, `docker-smoke`, `page-main`, `page-funds` |
-| core (owner trial, 2026-12-16) | `crates/` other than below: `fbx-core`, `fbx-verifier`, `fbx-operator`, `fbx-budget` but its `src/lib.rs`, any new crate | `check`, `docker-smoke`, `page-main`, `page-funds`, `fuzz-smoke` |
-| records (owner trial, 2026-12-16) | `crates/fbx-server`, `crates/fbx-journal`, `crates/fbx-io` but its migrations | core's jobs and `deploy-cert`, which builds the exchange and starts its writer (`check/pilot_custody_tls.py:65`, `check/pilot_launch_terms_start.py:110`) |
+| core (owner trial, 2026-12-16) | `crates/` other than below and above, any new crate | `check`, `docker-smoke`, `page-main`, `page-funds`, `fuzz-smoke`, `deploy-cert` (it builds `fbx-exchange`, which links fbx-api, fbx-budget, fbx-core, fbx-io, fbx-journal and fbx-server, and starts its writer: `check/pilot_custody_tls.py:65`, `check/pilot_launch_terms_start.py:110`) |
 | fuzz | `fuzz/` | `fuzz-smoke` |
 | deploy-records / -node / -cert | each suite's own scripts | that suite's job alone |
 | pilot-node, pilot-cert, deploy | `deploy/pilot`, `deploy/pilot-cert` and `specs/001zb…`, shared pilot helpers | the suites that read them |
@@ -40,7 +39,9 @@ How the API rule was decided: the browser suite reads refusal codes from `fbx-ap
 others are class A anyway; any `fbx-api` change runs the browser. The owner's trial of 2026-12-16 ("CI is overkill") narrows the other crates: `deploy-node`
 (`check/pilot_node.sh`), `deploy-records` (`check/pilot_deploy.sh infra`) and `selftests` build and run no crate code,
 and `deploy-host` runs the built image only for `key create` (`check/pilot_play.py:447`), code in `fbx-api`, whose class
-already skips it. A rollout still needs a FULL run on `main` (`check/ci_release_evidence.py`). The page and deploy carve-outs come
+already skips it. The review of PR #425 accepts losing that image build and `key create` run on crate paths outside fbx-api's key code.
+A rollout still needs a FULL run on `main` (`check/ci_release_evidence.py`); a rollout of a journal or snapshot format change
+also needs a green `upgrade-snapshots` workflow run, since FULL runs the upgrade rehearsal with `--plants` only. The page and deploy carve-outs come
 from which suite's scripts name which files (`git grep` over `check/`, `deploy/`, `crates/`, run
 2026-12-03); when two suites read a path, both run.
 
