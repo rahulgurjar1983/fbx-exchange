@@ -181,18 +181,6 @@ pub const DEFAULT_LEASE: Duration = ms(15_000);
 pub const MAX_LEASE: Duration = ms(3_600_000);
 /// The client bound on each journal statement.
 pub const STATEMENT_BOUND: Duration = ms(2_500);
-/// The client bound on reading a committed segment back from the journal, rebuilding its bytes
-/// from the rows (plan 1j section 4.2).
-///
-/// A segment body is at most [`SEGMENT_BODY_MAX`], so the rebuild is bounded work. The definition
-/// that committed it rebuilt the same bytes inside [`STATEMENT_BOUND`]; a read-back runs later,
-/// possibly under heavier load, and a range that committed must never be retried smaller, so it
-/// gets twice that budget. The session reads under this bound too, raised from
-/// [`WRITER_TRANSACTION_BOUND`], because the server ends a session whose transaction outlasts its
-/// `transaction_timeout` and would otherwise stop the read before the client gives up on it. The
-/// read writes nothing, so one that outlasts the lease cannot cause a double write
-/// (fbx-exchange spec 2).
-pub const SEGMENT_READ_BOUND: Duration = STATEMENT_BOUND.saturating_add(STATEMENT_BOUND);
 /// The client bound on each API database read.
 pub const LOOKUP_BOUND: Duration = ms(2_500);
 /// The bound on one request through the `/auth/` proxy, all its calls to Kratos together; under

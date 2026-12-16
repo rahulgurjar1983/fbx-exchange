@@ -143,16 +143,14 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<S
                     format('COMMENT ON ROLE %I IS %L', $1::text, $5::text),
                     format('ALTER ROLE %I SET transaction_timeout = %L', $1::text, $3::text),
                     format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), $1::text),
-                    format('GRANT SELECT ON public.journal, public.segment, public.archive_walk, \
-                            public.definition_attempt TO %I', $1::text),
+                    format('GRANT SELECT ON public.journal, public.segment, public.archive_walk TO %I', $1::text),
                     format('GRANT EXECUTE ON FUNCTION public.fbx_acquire(text, bigint), \
                             public.fbx_renew(bigint, bigint), public.fbx_release(bigint), \
                             public.fbx_append(bigint, text[]), \
                             public.fbx_define_segment(bigint, bigint, bigint), \
                             public.fbx_custody_lease(bigint, uuid, boolean), \
                             public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text), \
-                            public.fbx_latch_archive_breach(bigint, bigint, bytea, text), \
-                            public.fbx_note_definition_attempt(bigint, bigint, bigint) TO %I', $1::text)",
+                            public.fbx_latch_archive_breach(bigint, bigint, bytea, text) TO %I', $1::text)",
             &[
                 &role,
                 &password,
@@ -165,36 +163,6 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<S
     let statements: Vec<String> = (0..row.len()).map(|i| row.get(i)).collect();
     admin.batch_execute(&statements.join("; ")).await?;
     Ok(schema)
-}
-
-/// How [`JournalDb::define_segment`] fails for a test, so an uncertain reply can be injected.
-#[cfg(feature = "test-util")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DefinitionFault {
-    /// Rebuild the segment, then fail before the definition is sent: no row is written.
-    BeforeCommit,
-    /// Append these records, rebuild the segment, then fail before the definition is sent: the
-    /// head moves while the definition is timed out, and no row is written.
-    BeforeCommitAfterAppending(Vec<Record>),
-    /// Fail the next this many definitions this way, so a range is retried before it is halved.
-    BeforeCommitFor(u32),
-    /// Every definition of more than this many records rebuilds its segment, waits out the
-    /// statement bound and fails unanswered with no row written, as a rebuild too slow for the
-    /// host would; a range this size or smaller is defined as usual. It stays set.
-    OutlastsTheBoundAbove(u64),
-    /// Every definition of more than this many records runs a query that outlasts the session's
-    /// `transaction_timeout`, so the server ends the session, as a range-dependent query too slow
-    /// for the host would; a range this size or smaller is defined as usual. It stays set.
-    ServerEndsAbove(u64),
-    /// Stop before the definition is sent, after the archiver noted the attempt, as a crash, a
-    /// lost reply to the note or a takeover right after it would: no row is written and the
-    /// failure is not uncertain, so the archiver does not retry.
-    StopAfterNote,
-    /// Define the segment, then fail as a reply lost after the commit: the row is written.
-    AfterCommit,
-    /// Define the segment, then fail as a reply lost after the commit and hide the row from the
-    /// next read: the retry learns it committed only from the chain break.
-    AfterCommitUnseen,
 }
 
 /// A writer's transaction left open by [`JournalDb::renewal_held_for_test`].
@@ -238,11 +206,6 @@ pub struct JournalDb {
     trace: Option<Trace>,
     segment_body_max: usize,
     bounds: JournalBounds,
-    unusable: std::sync::atomic::AtomicBool,
-    #[cfg(feature = "test-util")]
-    definition_fault: Option<DefinitionFault>,
-    #[cfg(feature = "test-util")]
-    hide_segment_read: std::sync::atomic::AtomicBool,
 }
 
 impl JournalDb {
@@ -378,11 +341,6 @@ impl JournalDb {
             trace: None,
             segment_body_max: Self::default_segment_body_max(),
             bounds,
-            unusable: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(feature = "test-util")]
-            definition_fault: None,
-            #[cfg(feature = "test-util")]
-            hide_segment_read: std::sync::atomic::AtomicBool::new(false),
         };
         Ok((db, asked))
     }
@@ -415,12 +373,6 @@ impl JournalDb {
     #[must_use]
     pub const fn default_segment_body_max() -> usize {
         fbx_budget::SEGMENT_BODY_MAX
-    }
-
-    /// Fails the next [`JournalDb::define_segment`] as the given uncertain reply would.
-    #[cfg(feature = "test-util")]
-    pub fn fail_next_definition_for_test(&mut self, fault: DefinitionFault) {
-        self.definition_fault = Some(fault);
     }
 
     /// Sets a smaller segment body limit for this writer and its archiver.
@@ -473,9 +425,6 @@ impl JournalDb {
     ///
     /// Fails with [`IoError::is_fenced`] if the lease is lost, and on a database error.
     pub async fn check(&mut self, threshold: Duration) -> Result<bool, IoError> {
-        if self.unusable.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(Self::not_reusable());
-        }
         let due = self.renewed.elapsed() >= threshold;
         self.log(Event::Check {
             threshold,
@@ -745,72 +694,9 @@ impl JournalDb {
     /// the lease is lost, with [`IoError::is_chain_break`] unless the segment starts right after
     /// the last defined one (or at the journal's first record) and holds every record in it in
     /// one generation, and on a database error, including when the segment is already defined.
-    /// A call whose client-side bound runs out may still have committed, so the archiver reads
-    /// [`JournalDb::segment`] before defining the range again (plan 1j section 4.2).
     pub async fn define_segment(&mut self, first: u64, last: u64) -> Result<Segment, IoError> {
         self.statement();
-        #[cfg(feature = "test-util")]
-        let fault = self.definition_fault.take();
-        #[cfg(feature = "test-util")]
-        match fault.as_ref() {
-            Some(DefinitionFault::BeforeCommit) => {
-                build(&self.client, first, last).await?;
-                return Err(IoError::unanswered(self.bounds.statement));
-            }
-            Some(DefinitionFault::BeforeCommitAfterAppending(records)) => {
-                self.append(records).await?;
-                build(&self.client, first, last).await?;
-                return Err(IoError::unanswered(self.bounds.statement));
-            }
-            Some(DefinitionFault::BeforeCommitFor(times)) => {
-                if *times > 1 {
-                    self.definition_fault =
-                        Some(DefinitionFault::BeforeCommitFor(times.saturating_sub(1)));
-                }
-                build(&self.client, first, last).await?;
-                return Err(IoError::unanswered(self.bounds.statement));
-            }
-            Some(DefinitionFault::OutlastsTheBoundAbove(records)) => {
-                self.definition_fault = Some(DefinitionFault::OutlastsTheBoundAbove(*records));
-                if last.saturating_sub(first) >= *records {
-                    build(&self.client, first, last).await?;
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "a rebuild too slow for the host takes the whole statement bound"
-                    )]
-                    tokio::time::sleep(self.bounds.statement).await;
-                    return Err(IoError::unanswered(self.bounds.statement));
-                }
-            }
-            Some(DefinitionFault::ServerEndsAbove(records)) => {
-                self.definition_fault = Some(DefinitionFault::ServerEndsAbove(*records));
-                if last.saturating_sub(first) >= *records {
-                    let slow = format!(
-                        "SELECT pg_sleep_for('{}')",
-                        interval(
-                            self.bounds
-                                .transaction
-                                .saturating_add(self.bounds.transaction)
-                        )
-                    );
-                    bounded(self.bounds.statement, async {
-                        self.client
-                            .batch_execute(&slow)
-                            .await
-                            .map_err(IoError::from_database)
-                    })
-                    .await?;
-                    return Err(IoError::unanswered(self.bounds.statement));
-                }
-            }
-            Some(DefinitionFault::StopAfterNote) => {
-                return Err(IoError::invalid(
-                    "the process stopped after noting the attempt",
-                ));
-            }
-            Some(DefinitionFault::AfterCommit | DefinitionFault::AfterCommitUnseen) | None => {}
-        }
-        let defined = bounded(self.bounds.statement, async {
+        bounded(self.bounds.statement, async {
             let segment = build(&self.client, first, last).await?;
             if !segment_fits(segment.bytes().len(), self.segment_body_max) {
                 return Err(IoError::invalid("segment exceeds the body limit"));
@@ -824,147 +710,18 @@ impl JournalDb {
                 .map_err(IoError::from_database)?;
             Ok(segment)
         })
-        .await;
-        #[cfg(feature = "test-util")]
-        if defined.is_ok() {
-            match fault.as_ref() {
-                Some(DefinitionFault::AfterCommit) => {
-                    return Err(IoError::unanswered(self.bounds.statement));
-                }
-                Some(DefinitionFault::AfterCommitUnseen) => {
-                    self.hide_segment_read
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    return Err(IoError::unanswered(self.bounds.statement));
-                }
-                _ => {}
-            }
-        }
-        defined
+        .await
     }
 
     /// Rebuilds the defined segment starting at `first` from its rows.
     ///
-    /// Its client bound is [`fbx_budget::SEGMENT_READ_BOUND`], not the statement bound: a
-    /// committed segment can be up to [`fbx_budget::SEGMENT_BODY_MAX`] bytes and must never be
-    /// retried smaller, so a read-back that ran under the statement bound could time out on every
-    /// read after a heavy load and keep the archiver from acknowledging (plan 1j section 4.2).
-    /// The bound is a proof, not a guess: a committed segment's own definition rebuilt these exact
-    /// bytes from these rows inside [`fbx_budget::STATEMENT_BOUND`] on this host, or the
-    /// definition could not have committed; the read-back repeats that one query and parse with
-    /// twice the budget, so a range that committed has the same work and more time to answer.
-    ///
-    /// The session's own `transaction_timeout` is raised to that bound for the read and put back
-    /// after it, because the server ends a session whose transaction outlasts the writer's bound,
-    /// and the writer's bound would otherwise abort the read and stop the session before the
-    /// client can give up on it. The read writes nothing, so one that outlasts the lease cannot
-    /// cause a double write. The restoration is bounded too, at the same read bound: a connection
-    /// that goes silent during the read would otherwise hold the queued `SET` forever and keep
-    /// the archiver from reporting the timeout, restarting, or acknowledging. If the setting
-    /// cannot be put back, the session is marked unusable and [`JournalDb::check`] and this
-    /// method refuse it, so a transaction is never run under the read bound.
-    ///
     /// # Errors
     ///
     /// Fails on a database error, or if the rows no longer give the defined generation, last
-    /// number and end hash; and with [`IoError::is_unavailable`] once the session's setting could
-    /// not be restored.
+    /// number and end hash.
     pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
-        if self.unusable.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(Self::not_reusable());
-        }
-        #[cfg(feature = "test-util")]
-        if self
-            .hide_segment_read
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            return Ok(None);
-        }
         self.statement();
-        let restore = format!(
-            "SET transaction_timeout = '{}'",
-            interval(self.bounds.transaction)
-        );
-        let read = bounded(fbx_budget::SEGMENT_READ_BOUND, async {
-            self.client
-                .batch_execute(&format!(
-                    "SET transaction_timeout = '{}'",
-                    interval(fbx_budget::SEGMENT_READ_BOUND)
-                ))
-                .await?;
-            segment_at(&self.client, first).await
-        })
-        .await;
-        let restored = bounded(fbx_budget::SEGMENT_READ_BOUND, async {
-            self.client
-                .batch_execute(&restore)
-                .await
-                .map_err(IoError::from_database)
-        })
-        .await;
-        match restored {
-            Ok(()) => read,
-            Err(e) => {
-                self.unusable
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                Err(e)
-            }
-        }
-    }
-
-    fn not_reusable() -> IoError {
-        IoError::unavailable(
-            "the session's transaction_timeout could not be restored after a committed \
-             read-back; the session is not reused",
-        )
-    }
-
-    /// The range a session last noted it was about to define, or `None` before any (plan 1j
-    /// section 4.2). When its first record is the next one to define, that attempt left no
-    /// segment.
-    ///
-    /// # Errors
-    ///
-    /// Fails on a database error or a malformed row.
-    pub async fn definition_attempt(&self) -> Result<Option<(u64, u64)>, IoError> {
-        self.statement();
-        bounded(self.bounds.statement, async {
-            let row = self
-                .client
-                .query_one(
-                    "SELECT first, last FROM definition_attempt WHERE id = 1",
-                    &[],
-                )
-                .await?;
-            let first = seq_value(row.get(0))?;
-            if first == 0 {
-                return Ok(None);
-            }
-            Ok(Some((first, seq_value(row.get(1))?)))
-        })
-        .await
-    }
-
-    /// Notes, under the lease, that this session is about to define records `first` to `last`,
-    /// before the definition is sent, so a session the server ends mid-definition leaves the
-    /// range for the next session to halve (plan 1j section 4.2). For an unchanged first record
-    /// the row keeps the smaller last, so it never grows.
-    ///
-    /// # Errors
-    ///
-    /// Fails with [`IoError::is_fenced`] if the lease is lost, and on a database error.
-    pub async fn note_definition_attempt(&self, first: u64, last: u64) -> Result<(), IoError> {
-        self.statement();
-        bounded(self.bounds.statement, async {
-            self.client
-                .execute(
-                    "SELECT fbx_note_definition_attempt($1, $2, $3)",
-                    &[&self.epoch, &seq_param(first)?, &seq_param(last)?],
-                )
-                .await
-                .map_err(IoError::from_database)?;
-            Ok(())
-        })
-        .await
+        bounded(self.bounds.statement, segment_at(&self.client, first)).await
     }
 
     /// The last record from `first` that fits in one bounded segment of its generation.
