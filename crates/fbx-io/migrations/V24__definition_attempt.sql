@@ -5,6 +5,8 @@ CREATE TABLE public.definition_attempt (
     epoch bigint NOT NULL CHECK (epoch >= 0)
 );
 
+-- additive: seeds the one row of definition_attempt, a table this migration creates; the
+-- previous release never reads or writes it.
 INSERT INTO public.definition_attempt (id, first, last, epoch) VALUES (1, 0, 0, 0);
 
 CREATE FUNCTION public.fbx_note_definition_attempt(p_epoch bigint, p_first bigint, p_last bigint) RETURNS void
@@ -26,5 +28,7 @@ BEGIN
 END;
 $$;
 
+-- additive: keeps the new table private, as V19 does for archive_walk; the previous release
+-- never reads or writes it.
 REVOKE ALL ON public.definition_attempt FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.fbx_note_definition_attempt(bigint, bigint, bigint) FROM PUBLIC;
