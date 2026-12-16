@@ -63,7 +63,7 @@ FULL_PATHS = [
 CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds", "deploy-cert", "fuzz-smoke"]
 CRATE_PATHS = [
     "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs", "crates/fbx-server/src/ledgers.rs",
-    "crates/fbx-io/src/archive.rs", "crates/fbx-new/src/lib.rs",
+    "crates/fbx-io/src/archive.rs", "crates/fbx-api/src/service.rs", "crates/fbx-api/src/http.rs", "crates/fbx-new/src/lib.rs",
 ]
 
 
