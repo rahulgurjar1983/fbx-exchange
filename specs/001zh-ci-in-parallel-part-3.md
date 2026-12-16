@@ -25,8 +25,7 @@ of its changed paths' classes, from the merge base, renames as two paths.
 | page-pilot | `deploy/front/site/index.html`, `icon.svg`, `vendor/` (the records suite's `check/pilot_front.py:41`, `:280` serves and fingerprints them) | page jobs, `deploy-records` |
 | page-stack | `check/page_e2e.py`, `check/page_e2e/`, `check/page_e2e.compose.yaml` (the identity check imports them) | page jobs, `docker-smoke` |
 | rust | crate READMEs, `crates/fbx-test-db`, `clippy.toml` | `check` |
-| api | `crates/fbx-api` except below | `check`, `docker-smoke`, `page-main`, `page-funds` |
-| core (owner trial, 2026-12-16) | `crates/` other than below and above, any new crate | `check`, `docker-smoke`, `page-main`, `page-funds`, `fuzz-smoke`, `deploy-cert` (it builds `fbx-exchange`, which links fbx-api, fbx-budget, fbx-core, fbx-io, fbx-journal and fbx-server, and starts its writer: `check/pilot_custody_tls.py:65`, `check/pilot_launch_terms_start.py:110`) |
+| core (owner trial, 2026-12-16) | `crates/` other than below and above, `crates/fbx-api` included, any new crate | `check`, `docker-smoke`, `page-main`, `page-funds`, `fuzz-smoke`, `deploy-cert` (it builds `fbx-exchange`, which links fbx-api, fbx-budget, fbx-core, fbx-io, fbx-journal and fbx-server, and starts its writer: `check/pilot_custody_tls.py:65`, `check/pilot_launch_terms_start.py:110`) |
 | fuzz | `fuzz/` | `fuzz-smoke` |
 | deploy-records / -node / -cert | each suite's own scripts | that suite's job alone |
 | pilot-node, pilot-cert, deploy | `deploy/pilot`, `deploy/pilot-cert` and `specs/001zb…`, shared pilot helpers | the suites that read them |
@@ -36,12 +35,16 @@ of its changed paths' classes, from the merge base, renames as two paths.
 
 How the API rule was decided: the browser suite reads refusal codes from `fbx-api`, `fbx-server`,
 `fbx-core` and `fbx-journal` (`check/page_e2e.py:225-251`), so the page calls `fbx-api` and the
-others are class A anyway; any `fbx-api` change runs the browser. The owner's trial of 2026-12-16 ("CI is overkill") narrows the other crates: `deploy-node`
+others are class A anyway; any `fbx-api` change runs the browser. `fbx-api` is in the crate class whole, not split by
+file: 14 of its 25 source files name custody (`git grep -li custody -- 'crates/fbx-api/src/*.rs' 'crates/fbx-api/src/bin/*.rs' | wc -l`),
+deposits and withdrawals run through `http.rs`, `service.rs`, `main.rs`, `keys.rs` and `reference.rs`
+(`git grep -lE 'fn custody_|withdraw|deposit' -- 'crates/fbx-api/src/*.rs'`), and split by file, a new file
+would fall to the narrower class. So a change to its custody lease (`service.rs`) runs `fuzz-smoke` and `deploy-cert` too. The owner's trial of 2026-12-16 ("CI is overkill") narrows the other crates: `deploy-node`
 (`check/pilot_node.sh`), `deploy-records` (`check/pilot_deploy.sh infra`) and `selftests` build and run no crate code,
-and `deploy-host` runs the built image only for `key create` (`check/pilot_play.py:447`), code in `fbx-api`, whose class
-already skips it. The review of PR #425 accepts losing that image build and `key create` run on crate paths outside fbx-api's key code.
-A rollout still needs a FULL run on `main` (`check/ci_release_evidence.py`); a rollout of a journal or snapshot format change
-also needs a green `upgrade-snapshots` workflow run, since FULL runs the upgrade rehearsal with `--plants` only. The page and deploy carve-outs come
+and `deploy-host` runs the built image only for `key create` (`check/pilot_play.py:447`), code in `fbx-api`, whose old class
+skipped it on `main` before this plan. The review of PR #425 accepts losing that image build and `key create` run on crate paths.
+A rollout still needs a FULL run on `main` and a green `upgrade-snapshots` run (`check/ci_release_evidence.py`, section 4),
+since FULL runs the upgrade rehearsal with `--plants` only. The page and deploy carve-outs come
 from which suite's scripts name which files (`git grep` over `check/`, `deploy/`, `crates/`, run
 2026-12-03); when two suites read a path, both run.
 
@@ -81,10 +84,24 @@ Push to `main`: `changes`, `docs`, `quick`. FULL runs nightly at 23:17 UTC and o
 
 Rule: commit T may be rolled out when T is on `main`, and the latest completed FULL run of `ci.yml`
 on `main` whose commit E is T or an ancestor of T succeeded with every FULL job green, and every path
-changed from E to T is class `docs` or `page` (the owner's class C). Otherwise dispatch FULL on T
-first. `check/ci_release_evidence.sh <sha>` answers `yes:`/`no:` with reasons (exit 0/1, 2 when the
+changed from E to T is class `docs` or `page` (the owner's class C), and the latest completed
+`upgrade-snapshots` run (`.github/workflows/upgrade-snapshots.yml`, scheduled or manual) on `main` whose
+commit S is T or an ancestor of T succeeded with its `upgrade-snapshots` job green, and no path changed from
+S to T is a journal or snapshot format path. Otherwise dispatch FULL, or `gh workflow run upgrade-snapshots.yml --ref main`, on T
+first.
+
+Journal and snapshot format paths, listed once as `FORMAT_PATHS` in `check/ci_release_evidence.py`, each a
+file or a directory prefix: `crates/fbx-journal` (record kinds, chain, segments), `crates/fbx-server/src`
+(the writer, snapshot encodings 3 and 4, restore, replay, and the book and ledgers a snapshot holds),
+`crates/fbx-io/src` (archive, store, restore), `crates/fbx-budget/src/lib.rs` (snapshot thresholds and
+replay chunks) and `Cargo.lock` (the hashing and compression crates the encodings use). The script has no
+"from" commit (the commit the pilot runs), so it cannot tell whether this rollout changes a format; the rule
+asks it of every rollout instead, which is the smallest sound one: the snapshot rehearsal starts the release
+the pilot runs (`deploy/aws/pilot-release`) and then S, so a green run on S with no format path changed
+since covers T. Its cost is one rehearsal (up to 280 min) after a format change, before the daily run at 09:41 UTC. `check/ci_release_evidence.sh <sha>` answers `yes:`/`no:` with reasons (exit 0/1, 2 when the
 API cannot answer), from `gh api`; its selftest runs it on recorded answers
-(`check/fixtures/ci_release_evidence/`, recorded 2026-12-03, varied in the selftest). Wiring it into
+(`check/fixtures/ci_release_evidence/`, recorded 2026-12-03, varied in the selftest; the
+`upgrade-snapshots` runs are those answers with that workflow's path and job). Wiring it into
 `deploy/aws/pilot-rollout.sh` follows in section 9.
 
 Build versus buy (2026-12-03): GitHub environments offer reviewers and wait timers; a custom
@@ -134,6 +151,14 @@ to pass a failed, cancelled or wrongly skipped selected job.
 3. P2, `test_db_leftovers.sh` no longer runs after the selftests. REBUTTED: on `main` it ran right
    after the Rust tests and before "spec checks" (`git show origin/main:.github/workflows/ci.yml`,
    lines 94-95 and 112), as it does now in `check`; no context was lost.
+
+Codex review of PR #425, round 2 (`~/claude/fbx-next/queue/out/cinarrow/codex2.txt`):
+
+4. P2, `fbx-api` (its custody lease in `service.rs`) skips `fuzz-smoke` and `deploy-cert`, and the
+   crate guard samples no `fbx-api` path. ACCEPTED: `fbx-api` is in the crate class (section 2), and
+   `check/ci_jobs.py` samples `crates/fbx-api/src/service.rs` and `http.rs` among the class A crate paths.
+5. P2, the `upgrade-snapshots` condition is stated, not enforced. ACCEPTED: `ci_release_evidence.py`
+   requires it (section 4).
 
 ## 8. Capacity, measured 2026-12-03
 
@@ -256,7 +281,7 @@ Codex review, round 1 (`~/claude/fbx-next/design-review-2026-11-18/ci-aux-codex1
 |---|---|---|
 | Classes and their fail-safes, examples (a)-(g), every tracked path in one class | `check/ci_changes_selftest.sh` | on `main`'s code: no `ci_classes.py` |
 | Workflow shape, gate expression, class table rules, (h) by construction | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` | on `main`'s code: the new plants pass |
-| Release evidence rule | `python3 -I check/ci_release_evidence_selftest.py` | no script |
+| Release evidence rule, FULL and `upgrade-snapshots` | `python3 -I check/ci_release_evidence_selftest.py`, `python3 -I check/pilot_rollout_selftest.py` E.1 | no script; without the snapshot rule, a target with no green `upgrade-snapshots` run or a format path changed since is a yes |
 | Live | this PR (FULL by its own rule) and two throwaway PRs (app.css; a spec) | — |
 
 Risks, stated: a reader the audit missed (a check that reads a path in a lower class) is caught only
