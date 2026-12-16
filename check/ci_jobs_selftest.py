@@ -443,6 +443,23 @@ TABLE_PLANTS = {
     "a class table that does not parse": TABLE + "[paths\n",
 }
 
+CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds", "deploy-cert", "fuzz-smoke"]
+REAL_WORKFLOW = (HERE.parent / ".github" / "workflows" / "ci.yml").read_text()
+REAL_TABLE = (HERE / "ci_classes.toml").read_text()
+
+
+def without_crate_job(job):
+    lines = REAL_TABLE.splitlines(keepends=True)
+    out = []
+    for line in lines:
+        if line.startswith("core = ["):
+            line = line.replace(f'"{job}", ', "").replace(f', "{job}"', "")
+        out.append(line)
+    return "".join(out)
+
+
+CRATE_PLANTS = {f"the crate class without {job}, which a class A crate path needs": without_crate_job(job) for job in CRATE_JOBS}
+
 COMPOSITE_GOOD = f"""
 runs:
   using: composite
@@ -563,10 +580,23 @@ def main():
         if r.returncode == 0:
             fails += 1
             print("FAIL a gated workflow with no class table is taken")
+        r = run_tree(REAL_WORKFLOW, None, "yml", tmp, REAL_TABLE)
+        if r.returncode != 0:
+            fails += 1
+            print(f"FAIL the repo's workflow with its class table is refused: {r.stdout}{r.stderr}")
+        for what, table in CRATE_PLANTS.items():
+            if table == REAL_TABLE:
+                fails += 1
+                print(f"FAIL the plant {what!r} changes nothing")
+                continue
+            r = run_tree(REAL_WORKFLOW, None, "yml", tmp, table)
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
     if fails:
         sys.exit(f"{fails} failed")
-    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LANE_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + 2
-    print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, and two scheduled DL380 workflows, one per filing command")
+    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LANE_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + len(CRATE_PLANTS) + 2
+    print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, the repo's own workflow and class table with every crate job in the crate class, and two scheduled DL380 workflows, one per filing command")
 
 
 if __name__ == "__main__":
