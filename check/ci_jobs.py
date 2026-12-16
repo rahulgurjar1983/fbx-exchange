@@ -57,9 +57,13 @@ FULL_PATHS = [
     ".github/workflows/ci.yml", ".github/workflows/new.yml", "check/ci_changes.sh", "check/ci_classes.py", "check/ci_classes.toml",
     "check/ci_jobs.py", "check/ci_slot.sh", "check/ci_tools.sh", "check/new_helper.py", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml",
     ".cargo/config.toml", "deny.toml", "Dockerfile", "deploy/compose.yaml", "crates/fbx-io/migrations/V99__next.sql",
-    "crates/fbx-api/migrations/V99__next.sql", "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs",
-    "crates/fbx-server/src/ledgers.rs", "crates/fbx-io/src/archive.rs", "crates/fbx-api/src/internal_tls.rs",
-    "crates/fbx-api/src/retention.rs", "crates/fbx-new/src/lib.rs", "new-top-level/file",
+    "crates/fbx-api/migrations/V99__next.sql", "crates/fbx-api/src/internal_tls.rs", "crates/fbx-api/src/retention.rs",
+    "crates/fbx-budget/src/lib.rs", "new-top-level/file",
+]
+CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds"]
+CRATE_PATHS = [
+    "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs", "crates/fbx-server/src/ledgers.rs",
+    "crates/fbx-io/src/archive.rs", "crates/fbx-new/src/lib.rs",
 ]
 
 
@@ -411,6 +415,11 @@ def class_table_problems(jobs, root):
         got, entry = ci_classes.classify(path, paths)
         if got != ci_classes.FULL:
             found.append(f"{CLASS_TABLE}: {path} is class {got!r} by the entry {entry!r}, not full")
+    for path in CRATE_PATHS:
+        got, entry = ci_classes.classify(path, paths)
+        missing = sorted((set(CRATE_JOBS) & decided) - set(classes[got]))
+        if missing:
+            found.append(f"{CLASS_TABLE}: {path} is class {got!r} by the entry {entry!r}, which leaves out {missing}, jobs that build and test the crates")
     return found
 
 
@@ -546,7 +555,7 @@ def main():
         sys.exit(f"{len(fails)} failed")
     print(
         f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, but {sorted(ALWAYS)} of a pull request workflow on {LIGHT!r} with no heavy step, its {sorted(AUX_JOBS)} and every scheduled job on {AUX!r}, each gated job's cargo capped at {CARGO_CAP}, with a time limit and may not fail softly, a scheduled one with a schedule, a queue and least permissions, "
-        f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job and {len(FULL_PATHS)} class A paths full, "
+        f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job, {len(FULL_PATHS)} paths full and {len(CRATE_PATHS)} class A crate paths running {CRATE_JOBS}, "
         f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
     )
