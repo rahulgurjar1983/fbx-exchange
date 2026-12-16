@@ -112,7 +112,10 @@ fresh; put specs/001a-plan.md changed; put README.md changed; put docs/guide.md 
 pr "specs, README and docs: the docs class" ""
 
 fresh; put crates/fbx-api/src/http.rs changed; head="$(commit api)"
-pr "(c) crates/fbx-api/src/http.rs: Rust and the browser" "check docker-smoke page-main page-funds"
+pr "(c) crates/fbx-api/src/http.rs, its deposit and withdrawal routes: the crate jobs and the cert suite" "$core_pr"
+
+fresh; put crates/fbx-api/src/service.rs changed; head="$(commit api-service)"
+pr "fbx-api's custody lease in service.rs: the crate jobs, fuzz-smoke and the cert suite among them" "$core_pr"
 
 fresh; put crates/fbx-io/migrations/V21__next.sql; head="$(commit migration)"
 pr "(d) crates/fbx-io/migrations/V21.sql: FULL" "$full_pr"
@@ -121,7 +124,7 @@ fresh; put .github/workflows/ci.yml changed; head="$(commit workflow)"
 pr "(e) .github/workflows/ci.yml: FULL" "$full_pr"
 
 fresh; put deploy/front/site/app.css changed; put crates/fbx-api/src/http.rs changed; put specs/x.md; head="$(commit mixed)"
-pr "(f) a mixed page, API and docs change: the union" "check docker-smoke page-main page-funds"
+pr "(f) a mixed page, API and docs change: the union" "$core_pr"
 
 fresh; put deploy/front/site/app.css changed; put fuzz/README.md changed; head="$(commit mixed-fuzz)"
 pr "(f) a mixed page and fuzz change: the union" "page-main page-funds fuzz-smoke"

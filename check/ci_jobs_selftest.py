@@ -398,7 +398,6 @@ full = ["check", "deploy-records"]
 "specs" = "docs"
 "README.md" = "docs"
 "crates" = "core"
-"crates/fbx-api" = "rust"
 "crates/fbx-api/migrations" = "full"
 "crates/fbx-io/migrations" = "full"
 "crates/fbx-budget/src/lib.rs" = "full"
@@ -436,6 +435,9 @@ TABLE_PLANTS = {
     "fbx-journal's record formats in a class without the crate jobs": TABLE + '"crates/fbx-journal/src" = "docs"\n',
     "fbx-server's ledgers in a class without the crate jobs": TABLE + '"crates/fbx-server" = "deploy"\n',
     "fbx-io's archive in a class without the crate jobs": TABLE + '"crates/fbx-io/src" = "docs"\n',
+    "fbx-api in a class without the crate jobs": TABLE + '"crates/fbx-api" = "deploy"\n',
+    "fbx-api's custody lease in a class without the crate jobs": TABLE + '"crates/fbx-api/src/service.rs" = "docs"\n',
+    "fbx-api's deposit and withdrawal routes in a class without the crate jobs": TABLE + '"crates/fbx-api/src/http.rs" = "deploy"\n',
     "the custody link in a lower class": TABLE.replace('"crates/fbx-api/src/internal_tls.rs" = "full"\n', ""),
     "a new crate in a class without the crate jobs": TABLE.replace('"crates" = "core"', '"crates" = "deploy"'),
     "the crate class without the crate jobs": TABLE.replace('core = ["check"]', "core = []"),
@@ -459,6 +461,7 @@ def without_crate_job(job):
 
 
 CRATE_PLANTS = {f"the crate class without {job}, which a class A crate path needs": without_crate_job(job) for job in CRATE_JOBS}
+CRATE_PLANTS["fbx-api, its custody lease among it, in the Rust class"] = REAL_TABLE + '"crates/fbx-api" = "rust"\n'
 
 COMPOSITE_GOOD = f"""
 runs:

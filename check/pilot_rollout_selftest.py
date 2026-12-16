@@ -136,6 +136,7 @@ print(json.dumps(answers[sys.argv[2]]))
 EVIDENCE_FILES = ("ci_release_evidence.sh", "ci_release_evidence.py", "ci_classes.py", "ci_classes.toml")
 GH_REPO = "repos/{owner}/{repo}"
 GH_RUNS = f"{GH_REPO}/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100"
+GH_SNAPSHOT_RUNS = f"{GH_REPO}/actions/workflows/upgrade-snapshots.yml/runs?branch=main&status=completed&per_page=100"
 
 
 def full_jobs():
@@ -143,12 +144,16 @@ def full_jobs():
     return ["changes", "docs", "ci-gate", *tomllib.loads((ROOT / "check" / "ci_classes.toml").read_text())["classes"]["full"]]
 
 
-def evidence(green=True, sha=COMMIT):
+def evidence(green=True, sha=COMMIT, snapshots=True):
     runs = [{"id": 7, "event": "schedule", "head_branch": "main", "head_sha": sha, "path": ".github/workflows/ci.yml",
              "status": "completed", "conclusion": "success", "created_at": "2026-12-03T23:17:00Z"}] if green else []
+    snapshot_runs = [{"id": 8, "event": "schedule", "head_branch": "main", "head_sha": sha, "path": ".github/workflows/upgrade-snapshots.yml",
+                      "status": "completed", "conclusion": "success", "created_at": "2026-12-04T09:41:00Z"}] if snapshots else []
     return {f"{GH_REPO}/compare/{sha}...main": {"status": "identical", "files": []},
             GH_RUNS: {"total_count": len(runs), "workflow_runs": runs},
+            GH_SNAPSHOT_RUNS: {"total_count": len(snapshot_runs), "workflow_runs": snapshot_runs},
             f"{GH_REPO}/actions/runs/7/jobs?per_page=100": {"jobs": [{"name": n, "conclusion": "success"} for n in full_jobs()]},
+            f"{GH_REPO}/actions/runs/8/jobs?per_page=100": {"jobs": [{"name": "upgrade-snapshots", "conclusion": "success"}]},
             f"{GH_REPO}/compare/{sha}...{sha}": {"status": "identical", "files": []}}
 
 
@@ -853,6 +858,10 @@ def rollout_needs_ci_evidence(rig):
     begin = [l for l in rig.record("yes") if l["event"] == "begin"]
     if rc != 0 or not begin or begin[0].get("evidence") != "yes" or f"push-images.sh {COMMIT} pilot" not in rig.log():
         problems.append(f"with a green FULL run on the commit W1 did not proceed and record evidence yes: {rc} {begin} {err[-300:]}")
+    (rig.fake / "gh.json").write_text(json.dumps(evidence(snapshots=False)))
+    rc, _, err = rig.run("no-snapshots", "W1", COMMIT)
+    if rc == 0 or "no CI evidence" not in err or "no completed upgrade-snapshots run" not in err or rig.record("no-snapshots"):
+        problems.append(f"with a green FULL run and no upgrade-snapshots run W1 did not refuse, naming the script's reason: {rc} {rig.record('no-snapshots')} {err[-300:]}")
     (rig.fake / "gh.json").write_text(json.dumps(evidence(green=False)))
     for step in ("W1", "W8"):
         rc, _, err = rig.run(f"no-{step.lower()}", step, COMMIT)
