@@ -77,10 +77,10 @@ fn certification_markets() -> Value {
 
 fn pilot_limits() -> Value {
     json!({
-        "BTC": {"ceiling": "2100000000000000", "day": "50000", "exchange_day": "50000", "net": "50000"},
+        "BTC": {"ceiling": "2100000000000000", "day": "1800000", "exchange_day": "1800000", "net": "90000"},
         "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
         "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
-        "USDT": {"ceiling": "1000000000000000000", "day": "50000000", "exchange_day": "50000000", "net": "50000000"},
+        "USDT": {"ceiling": "1000000000000000000", "day": "1000000000", "exchange_day": "1000000000", "net": "50000000"},
     })
 }
 

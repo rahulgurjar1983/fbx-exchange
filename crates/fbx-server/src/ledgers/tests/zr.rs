@@ -51,7 +51,7 @@ fn find(records: &[Record], kind: &str, also: &str) -> usize {
 
 /// The mainnet vectors' first `prefix` records written again on a fresh chain, then `planted`
 /// appended at the last one's time, so the planted records' hashes follow the journal's own.
-fn mainnet_with(prefix: usize, planted: &[(Option<AccountId>, Body)]) -> Vec<Record> {
+pub(super) fn mainnet_with(prefix: usize, planted: &[(Option<AccountId>, Body)]) -> Vec<Record> {
     let records = pilot_records();
     let launch = &records[0];
     let Body::Launch {
@@ -90,7 +90,7 @@ fn mainnet_with(prefix: usize, planted: &[(Option<AccountId>, Body)]) -> Vec<Rec
 
 /// `record` with its body changed by `change` and, when it carries `operators`, signed again by
 /// the operator secrets `signers` picks (an index past the two is a stranger's key).
-fn changed(
+pub(super) fn changed(
     record: &Record,
     signers: &[usize],
     change: impl FnOnce(&mut serde_json::Value),

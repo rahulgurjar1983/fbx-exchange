@@ -6,7 +6,7 @@ use fbx_core::{AccountId, OrderId, Price};
 use fbx_io::JournalDb;
 use fbx_journal::{
     Body, Chain, CustodyEvent, Generation, Position, Record, RecordFormat, RecordedOutcome,
-    SNAPSHOT_FORMAT_2, SegmentKey,
+    SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SegmentKey,
 };
 
 use crate::book::{Book, Confirmed, Tx};
@@ -166,7 +166,7 @@ pub(crate) async fn replay_after(
             pace.pace(Op::ReplayChunk).await?;
             in_chunk = 0;
         }
-        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT || format == SNAPSHOT_FORMAT_2)
+        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT || format == SNAPSHOT_FORMAT_2 || format == SNAPSHOT_FORMAT_5)
         {
             pace.pace(Op::Decode).await?;
             in_chunk = REPLAY_CHUNK;
@@ -722,7 +722,9 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
             tx.push(None, r.body.clone())?;
         }
         Body::Snapshot { format, .. }
-            if chain.format() == RecordFormat::Two && *format != SNAPSHOT_FORMAT_2 =>
+            if chain.format() == RecordFormat::Two
+                && *format != SNAPSHOT_FORMAT_2
+                && *format != SNAPSHOT_FORMAT_5 =>
         {
             return Err(WriterError::replay(
                 r.position,
@@ -746,6 +748,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
             let bytes = match *format {
                 snapshot::FORMAT => snapshot::encode(head, book)?,
                 SNAPSHOT_FORMAT_2 => snapshot::encode_4(head, book)?,
+                SNAPSHOT_FORMAT_5 => snapshot::encode_5(head, book)?,
                 other => {
                     return Err(WriterError::replay(
                         r.position,
@@ -762,6 +765,9 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                     format: *format,
                 },
             )?;
+            if *format == SNAPSHOT_FORMAT_5 {
+                book.switch_pruned();
+            }
         }
         Body::ClockSample { .. } => {
             tx.push(r.account, r.body.clone())?;

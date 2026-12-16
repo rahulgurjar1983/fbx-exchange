@@ -1,0 +1,4 @@
+services:
+  exchange:
+    environment:
+      FBX_LAUNCH_BESIDE: "${FBX_LAUNCH_BESIDE:?the switch stages name every generation the bucket lists}"

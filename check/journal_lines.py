@@ -1405,6 +1405,7 @@ class Replay:
             checks["an unknown_origin entry is never credited (spec 1m section 2)"] = entry["reason"] != "unknown_origin"
             checks["in a mainnet journal only an over_limit or rail_stopped entry whose origin was active owner inventory at its position is credited out (spec 1m section 2)"] = entry["reason"] in ("over_limit", "rail_stopped") and entry["inventory_origin"]
             checks["no credit on a paused rail (spec 1m section 5)"] = "paused" not in self.flags_of(entry["rail"])
+            checks["a suspense entry with a bound seat is credited only to that seat (spec 1m section 2; plan 1zt, issue #334)"] = self.addresses.get((account, entry["rail"])) == json.loads(name)["to"]
             if entry["reason"] == "rail_stopped":
                 checks["a rail_stopped entry is credited out only on a rail neither paused nor closing (spec 1m section 5)"] = not self.flags_of(entry["rail"]) & {"paused", "closing"}
         checks["a suspense_credited keeps the asset's net deposits within its net in force (section 3)"] = self.fits_net(entry["asset"], entry["amount"])

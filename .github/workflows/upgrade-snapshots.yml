@@ -20,7 +20,7 @@ jobs:
   upgrade-snapshots:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, fbx-aux]
-    timeout-minutes: 300
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         timeout-minutes: 5
@@ -39,6 +39,9 @@ jobs:
       - name: the snapshot forms across releases, started a lead before the hour, three hourly snapshots and an hour's tail (plan 1zz S1, U17-U22)
         timeout-minutes: 280
         run: python3 -I check/upgrade_rehearsal.py --snapshots
+      - name: the encoding-5 switch fixture, the older reader's refusal, the missing object and a recovery on either side (plan 1zz S2a, U23-U26)
+        timeout-minutes: 60
+        run: python3 -I check/upgrade_rehearsal.py --switch
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         timeout-minutes: 5
