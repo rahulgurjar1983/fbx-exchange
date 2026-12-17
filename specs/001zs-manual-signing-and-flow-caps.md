@@ -552,18 +552,29 @@ while it is true and the launch path takes a mainnet or rehearsal journal's term
   at 30 minutes give a restore an age of 30 minutes where full replay gives 61: the restored
   writer took a preparation full replay refuses (measured on q/12 at e5bbb379 with a probe test,
   `cargo +1.96.0 test -p fbx-server --test writer`: "the high-water time is 61 minutes" panicked
-  on an accepted preparation). So `snapshot::encode_4` and `snapshot::encode_5` refuse, naming
-  slice 15, while a
-  withdrawal that is open or may reopen holds an unprepared `send` or `bump` authorization or a
-  recovery preparation. Those are the only states in which `time_high` decides anything: the
+  on an accepted preparation). **A written snapshot is one a restore rebuilds exactly (owner
+  decision A, 2026-12-18).** The writer and replay tick every transaction's time, so an
+  authorization's high-water time is never below the covered record's time; a restore rebuilds it
+  as the latest of the custody records since the authorization and the covered record, so the two
+  are equal exactly when the high-water time is the covered record's time. So
+  `snapshot::encode_4` and `snapshot::encode_5` (one shared check) refuse, naming slice 15, only
+  while a withdrawal that is open or may reopen holds a recovery preparation, or an unprepared
+  `send` or `bump` authorization whose high-water time is past the covered record's time (a clock
+  step back since a later record). A recovery preparation is refused because a restore rebuilds
+  its high-water time from custody records alone and cannot tell it from an ordinary preparation.
+  Otherwise the snapshot is written, unprepared authorizations included (spec 1o item 36). The
   high-water time stops at a preparation and at a withdrawal's end (`inventory_tick` skips a
   closed withdrawal), and a closed withdrawal opens again only by `withdrawal_reopened`, which
   `reopen_check` (`crates/fbx-server/src/ledgers.rs`) takes only of a completed withdrawal's live
-  completion or of a not-paid resolution not yet reopened. Neither has a time limit, so a closed
-  withdrawal that may reopen still holds the clock; one that cannot (a failure or a cancel with
-  no not-paid resolution, the usual end of an expired send) does not. It is a refusal like
-  the house operation's until 1zr's S5. A prepared attempt within its age needs no time after
-  its preparation, so the mainnet vectors' whole journal still snapshots.
+  completion or of a not-paid resolution not yet reopened. **What ends the refusal.** A step-back
+  hold ends at the first transaction whose time reaches the high-water time (after the step's
+  own size), or when the attempt is prepared, or when its withdrawal ends and cannot reopen. A
+  recovery preparation's hold ends only when its withdrawal can no longer reopen: its final
+  completion stays live until a `withdrawal_reopened` or a later end, and nothing bounds that, so
+  that hold **can last indefinitely** and the tail after the last snapshot grows with it
+  (`fbx_budget::START_BOUND` is measured with one hour of tail, spec 1j; a start is slower, not
+  refused). Slice 15 removes it by carrying `time_high`. It is a refusal like the house
+  operation's until 1zr's S5.
 - **The refusal never fires in a deployable journal (review 4, 2026-12-15).** Every
   authorization is a pilot-rules record (`attempt_authorized` exists only in a mainnet or
   rehearsal journal: the line checker's `PILOT_KINDS`, and `inventory_transition` refuses it
@@ -583,33 +594,34 @@ while it is true and the launch path takes a mainnet or rehearsal journal's term
   pilot runbook runs it before upgrading any pilot-rules journal. No such journal exists today.
   It also fails naming each encoding-4 or encoding-5 `snapshot` record written while a `send` or
   `bump` authorization was not yet prepared: full replay writes that snapshot again through the
-  same refusal, so after the upgrade replay refuses the journal (review 12b, 2026-12-18). The scan
-  takes every such authorization, closed withdrawal or not, so it can fail where replay would
-  not; it never passes one replay refuses. A preparation past 60 minutes, which a recovery
-  preparation always is, is already named by its first check.
-- **A restore passes over a snapshot that cannot carry the clock (review 12b, 2026-12-18).**
-  The writer's refusal covers new snapshots only. A snapshot an older writer wrote could hold an
-  unprepared `send` or `bump`, and a restore would rebuild its high-water time from custody
-  records alone and take a preparation full replay refuses. So `restore4::restore`, which both
-  encoding 4 and encoding 5 restore through, passes over a snapshot whose withdrawal that is open
-  or may reopen holds a `send` or `bump` authorization that is unprepared or prepared but never
-  sent (a recovery preparation is never sent, and from the snapshot alone a restore cannot tell
-  one from an ordinary unsent preparation). The writer then tries an older snapshot, or replays
-  from the launch, which computes every age from the records: it refuses, it never guesses a
-  time. No shipped writer could make such a snapshot: every release the pilot has run (each sha
-  in `deploy/aws/pilot-release` and the rollout inputs, 2026-12-08 to 50eb643a) refuses a
-  mainnet launch in `launch_terms::read`, refuses a rehearsal journal in `check_pilot_launch`,
-  and refuses every pilot-rules launch in `pilot_launch_refusal`; before 2026-11-24 `fbx-api`
-  launched record format 1 journals only (`Writer::start_stamped`). `attempt_authorized` exists
-  only in a pilot-rules journal, so no deployed journal holds one.
+  same refusal, which refuses one written across a clock step back (review 12b, 2026-12-18). The
+  scan takes every such authorization, step back or not and closed withdrawal or not, so it can
+  fail where replay would not; it never passes one replay refuses. A preparation past 60 minutes,
+  which a recovery preparation always is, is already named by its first check.
+- **A restore takes a snapshot the writer could write, and passes over one it could not (review
+  12b, owner decision A, 2026-12-18).** `restore4::restore`, which both encoding 4 and encoding 5
+  restore through, applies the writer's check to the state it rebuilt: a recovery preparation it
+  can see (its rebuilt high-water time already past 60 minutes), or an unprepared `send` or
+  `bump` whose rebuilt high-water time is past the covered record's time (a custody record later
+  than the covered record), makes it pass the snapshot over, and the writer tries an older one or
+  replays from the launch. It assumes the snapshot was written under the writer's check: a step
+  back seen only in records of other kinds, or a recovery preparation whose rebuilt time does not
+  show it, is invisible to a restore. No shipped writer could write a snapshot that breaks the
+  assumption: every release the pilot has run (each sha in `deploy/aws/pilot-release` and the
+  rollout inputs, 2026-12-08 to 50eb643a) refuses a mainnet launch in `launch_terms::read`,
+  refuses a rehearsal journal in `check_pilot_launch`, and refuses every pilot-rules launch in
+  `pilot_launch_refusal`; before 2026-11-24 `fbx-api` launched record format 1 journals only
+  (`Writer::start_stamped`). `attempt_authorized` exists only in a pilot-rules journal.
 - **Restore's clock is a separate defect (queue brief `rst`).** The same sparse scan misses
   record times that activate a pending owner wallet, on `origin/main` too. Its fix, and lifting
   the time part of this refusal, is the high-water time carried in the snapshot (slice 15's
   encoding), not derived from the snapshot's last record.
   Slice 15 writes `time` and `time_high` and lifts this refusal and the restore's.
-  `a_restore_computes_the_same_age` restores encoding 4 and encoding 5 through `restore4` from a
-  cut after a record at 61 minutes and a step back to 30, and requires the restore to refuse
-  every preparation full replay refuses; slice 15 keeps it.
+  `a_restore_computes_the_same_age` requires both encoders to refuse a cut after a record at 61
+  minutes and a step back to 30, and, for a cut whose high-water time is its own time, writes
+  encoding 4 and encoding 5 with the writer's encoders, restores each through `restore4`, and
+  requires the same authorization times and the same refusal of a preparation at 61 minutes as
+  full replay; slice 15 keeps it.
 - **The journal crate reads and writes both forms; slice 1 takes the new one.**
   `Limits` keeps the five-key form beside the four-key form without a change to `AssetLimits`;
   a launch or upgrade whose terms are not pilot-rules but carry `deposit_day` is refused by the
@@ -647,8 +659,9 @@ Wrong builds: the same as slice 0, against Rust.
 
 R1, R1x, R2 and R3 in `prepare_event_check` (`ledgers.rs:2718`), the authorization check (`authorize`, `:1472-1560`) and
 `request_check` (`:2418`); each authorization's `time` and `time_high` in state. Encoding 4 and
-encoding 5 carry them from slice 15; until then both refuse a snapshot while an age can still
-decide (the slice 0 bullet "Until slice 15 the writer refuses a snapshot").
+encoding 5 carry them from slice 15; until then a written snapshot is one a restore rebuilds
+exactly: both refuse one only across a clock step back or with a recovery preparation (the
+slice 0 bullet "Until slice 15 the writer refuses a snapshot").
 `UNPREPARED_AGE_WRITER_LATER` turns `False` in the same commit.
 
 Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
@@ -666,6 +679,8 @@ Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
 `a_restore_computes_the_same_age`;
 `a_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared`;
 `an_encoding_5_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared`;
+`a_snapshot_is_written_while_an_unprepared_authorizations_clock_is_the_covered_records`;
+`a_restore_passes_over_a_snapshot_whose_custody_records_show_a_step_back`;
 `a_snapshot_waits_for_slice_15_after_a_recovery_preparation`;
 `a_snapshot_is_written_once_an_expired_withdrawal_ends_and_cannot_reopen`;
 `a_pilot_rules_launch_waits_for_slice_15s_authorization_times`. They fail today: nothing reads an authorization's age
