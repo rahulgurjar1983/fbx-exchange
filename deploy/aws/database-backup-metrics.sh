@@ -46,10 +46,10 @@ if not fulls:
 print(int(time.time() - max(fulls)))
 ' <<<"$info")" || full_age=""
 fi
-metrics="MetricName=WalExhaustionHours,Value=$exhaustion"
-[ "$check_rc" = 0 ] && metrics="MetricName=WalAgeSeconds,Value=0,Unit=Seconds $metrics"
-[ -n "$full_age" ] && metrics="$metrics MetricName=FullAgeSeconds,Value=$full_age,Unit=Seconds"
+metrics=("MetricName=WalExhaustionHours,Value=$exhaustion")
+[ "$check_rc" = 0 ] && metrics=("MetricName=WalAgeSeconds,Value=0,Unit=Seconds" "${metrics[@]}")
+[ -n "$full_age" ] && metrics+=("MetricName=FullAgeSeconds,Value=$full_age,Unit=Seconds")
 docker run --rm "$cli" cloudwatch put-metric-data --region us-east-1 --namespace FBX/DatabaseBackup \
-  --metric-data "$metrics"
+  --metric-data "${metrics[@]}"
 echo "WalExhaustionHours $exhaustion from ${first} KB to ${second} KB of WAL in ${elapsed} s, ${free_kb} KB free; pgbackrest check exited $check_rc; FullAgeSeconds ${full_age:-unknown}"
 exit "$check_rc"
