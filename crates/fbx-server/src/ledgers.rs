@@ -1983,6 +1983,25 @@ impl Ledgers {
         })
     }
 
+    /// Refuses a restored state whose authorization ages a restore cannot know (plan 1zs section
+    /// 2.4): a withdrawal that is open or may reopen holds a send or bump authorization that is
+    /// unprepared, or prepared and never sent, as a recovery preparation is. Encoding 4 and 5
+    /// carry no `time_high` until slice 15, so such a snapshot is passed over, never guessed.
+    pub(crate) fn authorization_ages_known(&self) -> Result<(), String> {
+        let unknown = self.withdrawals.values().any(|w| {
+            !w.is_house_operation()
+                && (w.is_open() || w.may_reopen())
+                && w.authorized.iter().any(|(n, a)| {
+                    (a.kind == "send" || a.kind == "bump")
+                        && w.attempts.get(n).is_none_or(|p| p.sent.is_none())
+                })
+        });
+        if unknown {
+            return Err("it holds a send or bump authorization whose age a restore cannot know until plan 1zs's slice 15 snapshots its time_high".to_owned());
+        }
+        Ok(())
+    }
+
     /// The house address of `network`: the journal's one house address on it, which its two
     /// rails share (plan 1zr section 4, "House pair").
     fn house_of(&self, network: &str) -> Option<String> {

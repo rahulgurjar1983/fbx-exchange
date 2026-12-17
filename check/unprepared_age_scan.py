@@ -17,8 +17,14 @@ WITH r AS (
     (SELECT max(r.t) FROM r WHERE r.seq BETWEEN a.seq AND coalesce(p.seq, (SELECT max(seq) FROM public.journal))) - a.t AS age
   FROM a LEFT JOIN p USING (id, attempt)
 )
-SELECT id, attempt, authorized, coalesce(prepared::text, ''), floor(extract(epoch FROM age) / 60)::bigint
-FROM aged WHERE age > interval '60 minutes' ORDER BY authorized;
+SELECT 'age', id, attempt, authorized, coalesce(prepared::text, ''), floor(extract(epoch FROM age) / 60)::bigint
+FROM aged WHERE age > interval '60 minutes'
+UNION ALL
+SELECT 'snapshot', a.id, a.attempt, a.seq, s.seq::text, 0
+FROM r s JOIN a ON a.seq < s.seq
+WHERE s.kind = 'snapshot' AND (s.j->'body'->>'format') IN ('2', '5')
+  AND NOT EXISTS (SELECT FROM p WHERE p.id = a.id AND p.attempt = a.attempt AND p.seq < s.seq)
+ORDER BY 1, 4, 5;
 """
 
 
@@ -36,14 +42,16 @@ def main():
     if run.returncode != 0:
         sys.exit(f"FAIL: psql exited {run.returncode}: {run.stderr.strip()}")
     rows = [line.split("\t") for line in run.stdout.splitlines() if line]
-    for withdrawal, attempt, authorized, prepared, minutes in rows:
-        if prepared:
+    for check, withdrawal, attempt, authorized, prepared, minutes in rows:
+        if check == "snapshot":
+            print(f"FAIL snapshot at seq {prepared}: written while withdrawal {withdrawal} attempt {attempt} was authorized and unprepared (authorized at seq {authorized}); replay under plan 1zs refuses this snapshot record until slice 15")
+        elif prepared:
             print(f"FAIL withdrawal {withdrawal} attempt {attempt}: prepared at seq {prepared}, {minutes} minutes after its authorization at seq {authorized}; replay under plan 1zs R1 refuses it after the upgrade")
         else:
             print(f"FAIL withdrawal {withdrawal} attempt {attempt}: unprepared {minutes} minutes of record time after its authorization at seq {authorized}; after the upgrade R2 and R3 hold its rail until a cancel")
     if rows:
         sys.exit(f"{len(rows)} failed")
-    print("PASS: no send or bump of a withdrawal is prepared, or left unprepared, more than 60 minutes of record time after its authorization")
+    print("PASS: no send or bump of a withdrawal is prepared, or left unprepared, more than 60 minutes of record time after its authorization, and no encoding-4 or encoding-5 snapshot record was written while one was unprepared")
 
 
 if __name__ == "__main__":
