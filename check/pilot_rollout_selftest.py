@@ -5284,16 +5284,38 @@ case "$*" in
     sed -n "$((n + 1))p" "$FAKE/wal-kb" | awk '{ printf "%s\t/var/lib/postgresql/data/pg_wal\n", $1 }'
     if [ -e "$FAKE/du-vanished" ] && [ "$n" = 0 ]; then exit 1; fi ;;
   *"psql "*) exit 3 ;;
-  *"put-metric-data"*) ;;
+  *"put-metric-data"*)
+    after=0
+    data=0
+    for a in "$@"; do
+      if [ "$after" = 1 ]; then
+        case "$a" in
+          --*) after=2 ;;
+          *)
+            names="$(printf '%s\n' "$a" | grep -o 'MetricName=' | wc -l)"
+            twice="$(printf '%s\n' "$a" | tr ',' '\n' | sed 's/=.*//' | sort | uniq -d | head -n 1)"
+            if [ "$names" != 1 ] || [ -n "$twice" ]; then
+              printf 'Error parsing parameter --metric-data: Second instance of key "%s" encountered for input:\n%s\n' "${twice:-MetricName}" "$a" >&2
+              exit 252
+            fi
+            data=$((data + 1))
+            printf 'datum %s\n' "$a" >> "$FAKE/log" ;;
+        esac
+      fi
+      [ "$a" = --metric-data ] && after=1
+    done
+    [ "$data" -gt 0 ] || { echo "argument --metric-data: expected at least one argument" >&2; exit 252; } ;;
   *) exit 2 ;;
 esac
 """)
     docker.chmod(0o755)
     env = {**os.environ, "PATH": f"{bin}:{os.environ['PATH']}", "FAKE": str(d), "FBX_WAL_SAMPLE_SECONDS": "60"}
-    cases = (("an archive failure with WAL growing 16 MiB a minute", 1, 1, "8388608", ("0", "16384"), 8.53),
-             ("archiving healthy with no WAL growth", 0, 0, "8388608", ("16384", "16384"), 100000.0),
-             ("a checkpoint that shrank the WAL", 1, 0, "8388608", ("32768", "16384"), 100000.0))
-    for label, check_rc, info_rc, free_kb, sizes, hours in cases:
+    all_three = ["FullAgeSeconds", "WalAgeSeconds", "WalExhaustionHours"]
+    cases = (("an archive failure with WAL growing 16 MiB a minute", 1, 1, "8388608", ("0", "16384"), 8.53, ["WalExhaustionHours"]),
+             ("archiving healthy with no WAL growth", 0, 0, "8388608", ("16384", "16384"), 100000.0, all_three),
+             ("a checkpoint that shrank the WAL", 1, 0, "8388608", ("32768", "16384"), 100000.0, ["FullAgeSeconds", "WalExhaustionHours"]),
+             ("archiving healthy with no full backup known", 0, 1, "8388608", ("16384", "16384"), 100000.0, ["WalAgeSeconds", "WalExhaustionHours"]))
+    for label, check_rc, info_rc, free_kb, sizes, hours, names in cases:
         (d / "check-rc").write_text(f"{check_rc}\n")
         (d / "info-rc").write_text(f"{info_rc}\n")
         (d / "free").write_text(free_kb + "\n")
@@ -5317,6 +5339,10 @@ esac
             problems.append(f"{label}: the rate must not come from Postgres cumulative counters: {log[-300:]}")
         if (check_rc == 0) != ("MetricName=WalAgeSeconds" in log):
             problems.append(f"{label}: WalAgeSeconds is published only when the check passed: {log[-300:]}")
+        sent = sorted(m.group(1) for m in re.finditer(r"^datum MetricName=([A-Za-z]+),", log, re.M))
+        if sent != names:
+            problems.append(f"{label}: the AWS CLI should get the metrics {names}, each as its own --metric-data argument, not {sent}: "
+                            f"{r.returncode} {log[-300:]} {(r.stdout + r.stderr)[-300:]}")
     (d / "check-rc").write_text("1\n")
     (d / "info-rc").write_text("1\n")
     (d / "free").write_text("8388608\n")
