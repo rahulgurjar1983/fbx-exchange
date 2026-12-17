@@ -18,6 +18,9 @@ import upgrade_rehearsal as ur
 
 FROM = "a" * 40
 TO = "b" * 40
+SWITCH_GEN = "d3c2b1a0f9e8d7c6b5a4938271605f4e"
+OLDER_REFUSAL = (f"fbx-exchange: the writer: replay at {SWITCH_GEN}:3: a snapshot record of encoding 5 inside a record format 2 generation; "
+                 f"snapshots passed over: {SWITCH_GEN}:2: format 5 has no decoder here")
 fails = []
 total = 0
 
@@ -320,12 +323,12 @@ def staged():
 
 
 def switch_staged():
-    gen = "d3c2b1a0f9e8d7c6b5a4938271605f4e"
+    gen = SWITCH_GEN
     at = f"{gen}:2"
     stage = lambda text: {"line": text, "served_s": 3.5, "serving": True}
-    return {"bound_s": 60.0, "switch_at": at, "stages": {
+    return {"bound_s": 60.0, "switch_at": at, "switch_record": f"{gen}:3", "stages": {
         "switch": stage(f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off"),
-        "old": {"log": "listening FBX_LISTEN 127.0.0.1:8080\nfbx-exchange: journal: a snapshot encoding that never was: 5\n",
+        "old": {"log": f"listening FBX_LISTEN 127.0.0.1:8080\n{OLDER_REFUSAL}\n",
                 "served": False, "exit_code": 1, "restarts": 2},
         "missing": stage(f"start: from the launch, 1 passed over: {at} (the object is missing); compressed snapshots off"),
         "before_cut": stage("start: from the launch, 0 passed over; compressed snapshots off"),
@@ -393,9 +396,13 @@ def switch_stages():
     switch_plant("the older reader logged the refusal and still served", ["U24"], lambda f: f["stages"]["old"].update(served=True))
     switch_plant("the older reader logged the refusal and never exited", ["U24"], lambda f: f["stages"]["old"].update(exit_code=0, restarts=0))
     switch_plant("the older reader refused another encoding", ["U24"], lambda f: f["stages"]["old"].update(
-        log="fbx-exchange: journal: a snapshot encoding that never was: 6\n"))
+        log=OLDER_REFUSAL.replace("encoding 5", "encoding 6") + "\n"))
+    switch_plant("the older reader refused at another record than the switch", ["U24"], lambda f: f["stages"]["old"].update(
+        log=OLDER_REFUSAL.replace(f"replay at {SWITCH_GEN}:3", f"replay at {SWITCH_GEN}:4") + "\n"))
+    switch_plant("the older reader gave the grammar's refusal, which is for encoding 5 in a record format 1 generation", ["U24"],
+                 lambda f: f["stages"]["old"].update(log="fbx-exchange: journal: a snapshot encoding that never was: 5\n"))
     switch_plant("the refusal words in a line the exchange did not stop on", ["U24"], lambda f: f["stages"]["old"].update(
-        log="archive walk: a snapshot encoding that never was: 5\n"))
+        log=OLDER_REFUSAL.replace("fbx-exchange: the writer: ", "archive walk: ") + "\n"))
     switch_plant("the missing object raised no pass-over", ["U25"], lambda f: f["stages"]["missing"].update(
         line="start: from the launch, 0 passed over; compressed snapshots off"))
     switch_plant("the missing object named another position", ["U25"], lambda f: f["stages"]["missing"].update(
@@ -472,7 +479,7 @@ def older_reader(timeline):
 
 
 def the_older_reader_is_judged_on_its_refusal_and_its_exit():
-    refusal = "fbx-exchange: journal: a snapshot encoding that never was: 5\n"
+    refusal = OLDER_REFUSAL + "\n"
     started = "start: from the launch, 0 passed over; compressed snapshots off\n"
     why, calls = older_reader([
         {"log": "", "state": ("true", 0, 0), "status": None},
@@ -498,6 +505,35 @@ def the_older_reader_is_judged_on_its_refusal_and_its_exit():
     need(why, "an older reader that refuses once and starts its writer on a later attempt after its restart fails U24")
     why, _ = older_reader([{"log": refusal, "state": ("true", 0, 0), "status": None}])
     need(why, "an older reader that names the refusal but never exits within the wait fails U24")
+
+
+def the_older_reader_is_the_pinned_release_before_s2a():
+    sha = getattr(ur, "PRE_S2A_READER", "")
+    need(re.fullmatch(r"[0-9a-f]{40}", sha) is not None, f"U24's older reader is pinned to one full commit: {sha!r}")
+    if not sha:
+        return
+    rc = subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", sha, "HEAD"], capture_output=True, check=False).returncode
+    need(rc == 0, f"the pinned older reader {sha} is an ancestor of HEAD in this clone (exit {rc})")
+    shown = subprocess.run(["git", "-C", str(ROOT), "show", f"{sha}:crates/fbx-server/src/replay.rs"], capture_output=True, text=True, check=False)
+    need(shown.returncode == 0 and "a snapshot record of encoding {format} inside a record format 2 generation" in shown.stdout,
+         "the pinned older reader's replay holds the refusal U24 requires")
+    need(shown.returncode == 0 and "SNAPSHOT_FORMAT_5" not in shown.stdout,
+         "the pinned older reader's replay has no encoding 5: it is a release before S2a")
+    calls = []
+    real = ur.export_tree, ur.build
+    ur.export_tree = lambda s, dest: calls.append(("export", s, dest))
+    ur.build = lambda tree, context, tag, dockerfile=None: calls.append(("build", tree, context, tag, dockerfile))
+    try:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            images = ur.build_older_reader(Path(tmp), "fbx-rehearsal-x")
+            tree = Path(tmp) / "older"
+            want = [("export", sha, tree), ("build", tree, tree, "fbx-rehearsal-build:older-exchange-fbx-rehearsal-x", tree / "Dockerfile")]
+    except AttributeError as e:
+        images, want = None, [str(e)]
+    finally:
+        ur.export_tree, ur.build = real
+    need(calls == want and images == {"fbx-exchange": "fbx-rehearsal-build:older-exchange-fbx-rehearsal-x"},
+         f"the switch stages build the older reader's exchange from the pinned commit, not the pilot's release: {calls} {images}")
 
 
 def a_recovery_line_chains_from_its_parent():
@@ -815,7 +851,7 @@ def the_archive_walk_reset_must_change_its_one_row():
 
 
 def the_older_readers_log_keeps_its_streams_apart():
-    refusal = "fbx-exchange: journal: a snapshot encoding that never was: 5"
+    refusal = OLDER_REFUSAL
     why, _ = older_reader([
         {"log": "", "state": ("true", 0, 0), "status": None},
         {"log": "listening FBX_LISTEN 127.0.0.1:8080", "stderr": refusal + "\n", "state": ("false", 1, 0), "status": None}])
@@ -976,6 +1012,7 @@ def main():
     switch_stages()
     the_older_reader_is_judged_on_its_refusal_and_its_exit()
     the_fallback_fixture_holds_an_encoding_4_snapshot_then_the_switch()
+    the_older_reader_is_the_pinned_release_before_s2a()
     a_recovery_line_chains_from_its_parent()
     newest_snapshot_reads_the_record_line()
     snapshot_hour_alignment()
