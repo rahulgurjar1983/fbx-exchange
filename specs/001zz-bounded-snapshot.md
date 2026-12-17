@@ -819,6 +819,16 @@ With S2, growth is orders only. At pilot load orders are below the measurement's
   snapshot the old one wrote (restored_from is set) and its next snapshot restores", and for S2,
   U17, "a journal holding the old release's encoding-4 snapshots replays in full under the new
   release". Each run is old release → S1a → S1b (→ S2a → S2b), with a restart between each.
+- Switch rehearsal (`check/upgrade_rehearsal.py --switch`, U23-U27). U24 shows why the readers go
+  first: a release built before S2a's reader refuses a journal holding the switch and never starts
+  its writer. The pilot's release cannot show this once the pilot runs S2a (p19, `50eb643a`), since
+  S2a reads the switch. So U24's older reader is pinned to `431560dc`, the pilot's release before
+  S2a (p18). The switch is an encoding-5 snapshot record in a record format 2 generation, the only
+  place a writer makes one (`writer.rs:1400-1406`). Slice R's grammar already accepts encoding 5
+  there (`kinds.rs:282`), so `431560dc` refuses in replay, at the switch record: "replay at
+  <switch>: a snapshot record of encoding 5 inside a record format 2 generation"
+  (its `replay.rs:724-733`). U24 requires that line. The grammar's "a snapshot encoding that never
+  was: 5" is the refusal for encoding 5 in a record format 1 generation, which no writer makes.
 - Rollout: U5 stays at 20,000 rows; it is the alarm that S1 must beat.
 
 ## 7. Decisions for the owner
