@@ -29,11 +29,6 @@ pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterErr
 /// `time` and `time_high`, for the same reason.
 pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
     writable_in_encoding_4(book)?;
-    if book.holds_expiry_clock() {
-        return Err(WriterError::refused(
-            "a snapshot of an unprepared send or bump or a recovery preparation waits for plan 1zs's slice 15: its authorizations' time and time_high",
-        ));
-    }
     let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;
     encoding4::encode_state(&state).map_err(WriterError::unexpected)
 }
@@ -48,12 +43,19 @@ pub(crate) fn encode_5(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
 }
 
 /// Refuses a state encoding 4's form cannot hold yet, which encoding 5 shares: a house
-/// operation until plan 1zr's S5 writes the `pilot` map, and a five-key deposit-day journal
-/// until plan 1zs's slice 15 writes `deposit_day` and `deposit_daily`.
+/// operation until plan 1zr's S5 writes the `pilot` map, an unprepared send or bump or a
+/// recovery preparation until plan 1zs's slice 15 writes each authorization's `time` and
+/// `time_high`, and a five-key deposit-day journal until slice 15 writes `deposit_day` and
+/// `deposit_daily`.
 fn writable_in_encoding_4(book: &Book) -> Result<(), WriterError> {
     if book.holds_house_operation() {
         return Err(WriterError::refused(
             "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)",
+        ));
+    }
+    if book.holds_expiry_clock() {
+        return Err(WriterError::refused(
+            "a snapshot of an unprepared send or bump or a recovery preparation waits for plan 1zs's slice 15: its authorizations' time and time_high",
         ));
     }
     if book.limits_have_deposit_day() {
