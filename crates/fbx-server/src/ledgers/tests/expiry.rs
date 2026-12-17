@@ -466,6 +466,23 @@ async fn a_mined_expired_send_is_prepared_from_chain_bytes_while_paused_and_comp
 }
 
 #[tokio::test]
+async fn an_encoding_5_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared() {
+    let records = journal(29, &[]);
+    let (chain, mut book) = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("the journal replays to its unprepared authorization");
+    book.switch_pruned();
+    let refused = crate::snapshot::encode_5(chain.head(), &book)
+        .expect_err("an unprepared authorization's high-water time waits for slice 15's encoding");
+    assert!(
+        refused.to_string().contains(
+            "a snapshot of an unprepared send or bump or a recovery preparation waits for plan 1zs's slice 15"
+        ),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
 async fn a_snapshot_waits_for_slice_15_after_a_recovery_preparation() {
     let time = record_at(29).time;
     let at = after(time, 61);
