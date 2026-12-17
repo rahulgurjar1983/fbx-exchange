@@ -581,12 +581,35 @@ while it is true and the launch path takes a mainnet or rehearsal journal's term
   unprepared `send` or `bump` past 60 minutes holds its rail under R2 and R3.
   `check/unprepared_age_scan.py` reads the journal with `psql` and fails naming each one; the
   pilot runbook runs it before upgrading any pilot-rules journal. No such journal exists today.
+  It also fails naming each encoding-4 or encoding-5 `snapshot` record written while a `send` or
+  `bump` authorization was not yet prepared: full replay writes that snapshot again through the
+  same refusal, so after the upgrade replay refuses the journal (review 12b, 2026-12-18). The scan
+  takes every such authorization, closed withdrawal or not, so it can fail where replay would
+  not; it never passes one replay refuses. A preparation past 60 minutes, which a recovery
+  preparation always is, is already named by its first check.
+- **A restore passes over a snapshot that cannot carry the clock (review 12b, 2026-12-18).**
+  The writer's refusal covers new snapshots only. A snapshot an older writer wrote could hold an
+  unprepared `send` or `bump`, and a restore would rebuild its high-water time from custody
+  records alone and take a preparation full replay refuses. So `restore4::restore`, which both
+  encoding 4 and encoding 5 restore through, passes over a snapshot whose withdrawal that is open
+  or may reopen holds a `send` or `bump` authorization that is unprepared or prepared but never
+  sent (a recovery preparation is never sent, and from the snapshot alone a restore cannot tell
+  one from an ordinary unsent preparation). The writer then tries an older snapshot, or replays
+  from the launch, which computes every age from the records: it refuses, it never guesses a
+  time. No shipped writer could make such a snapshot: every release the pilot has run (each sha
+  in `deploy/aws/pilot-release` and the rollout inputs, 2026-12-08 to 50eb643a) refuses a
+  mainnet launch in `launch_terms::read`, refuses a rehearsal journal in `check_pilot_launch`,
+  and refuses every pilot-rules launch in `pilot_launch_refusal`; before 2026-11-24 `fbx-api`
+  launched record format 1 journals only (`Writer::start_stamped`). `attempt_authorized` exists
+  only in a pilot-rules journal, so no deployed journal holds one.
 - **Restore's clock is a separate defect (queue brief `rst`).** The same sparse scan misses
   record times that activate a pending owner wallet, on `origin/main` too. Its fix, and lifting
   the time part of this refusal, is the high-water time carried in the snapshot (slice 15's
   encoding), not derived from the snapshot's last record.
-  Slice 15 writes `time` and `time_high`, lifts this refusal, and runs
-  `a_restore_computes_the_same_age` from encoding 4 and encoding 5.
+  Slice 15 writes `time` and `time_high` and lifts this refusal and the restore's.
+  `a_restore_computes_the_same_age` restores encoding 4 and encoding 5 through `restore4` from a
+  cut after a record at 61 minutes and a step back to 30, and requires the restore to refuse
+  every preparation full replay refuses; slice 15 keeps it.
 - **The journal crate reads and writes both forms; slice 1 takes the new one.**
   `Limits` keeps the five-key form beside the four-key form without a change to `AssetLimits`;
   a launch or upgrade whose terms are not pilot-rules but carry `deposit_day` is refused by the
