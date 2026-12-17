@@ -402,47 +402,134 @@ fn a_negative_age_is_zero() {
         .expect("an age before the authorization is zero, not negative");
 }
 
+/// A journal database holding `records`, as a writer's lease reaches it: its own database on
+/// the test server, dropped when the guard goes.
+async fn journal_db(records: &[Record]) -> (fbx_io::JournalDb, fbx_test_db::Dropped) {
+    let base = std::env::var("FBX_TEST_DATABASE_URL")
+        .expect("FBX_TEST_DATABASE_URL must name a PostgreSQL 17 superuser URL");
+    let tag: u64 = rand::random();
+    let name = format!("fbx_test_{tag:016x}");
+    let (root, connection) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
+        .await
+        .expect("PostgreSQL accepts the connection");
+    tokio::spawn(connection);
+    root.batch_execute(&format!("CREATE DATABASE {name}"))
+        .await
+        .expect("a test database");
+    let dropped = fbx_test_db::Dropped::new(&base, &name);
+    let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+    let admin_url = format!("{prefix}/{name}");
+    let (mut admin, connection) = tokio_postgres::connect(&admin_url, tokio_postgres::NoTls)
+        .await
+        .expect("the database owner connects");
+    tokio::spawn(connection);
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    fbx_io::install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    fbx_test_db::freeze_lease_clock(&admin_url).await;
+    let (scheme, rest) = admin_url.split_once("://").expect("a URL");
+    let (_, host) = rest.split_once('@').expect("credentials");
+    let mut db = fbx_io::JournalDb::connect(
+        &format!("{scheme}://{role}:{password}@{host}"),
+        "restore",
+        fbx_budget::DEFAULT_LEASE,
+    )
+    .await
+    .expect("the lease is free");
+    db.append(records)
+        .await
+        .expect("the journal takes its records");
+    (db, dropped)
+}
+
+fn clock_sample() -> Body {
+    Body::ClockSample {
+        offset_ns: 0,
+        error_ns: 1,
+    }
+}
+
 #[tokio::test]
 async fn a_restore_computes_the_same_age() {
     let time = record_at(28).time;
     let records = journal(
         29,
-        &[(
-            after(time, 61),
-            record_at(29).account,
-            record_at(29).body.clone(),
-        )],
+        &[
+            (after(time, 61), None, clock_sample()),
+            (after(time, 30), None, clock_sample()),
+            (
+                after(time, 30),
+                record_at(29).account,
+                record_at(29).body.clone(),
+            ),
+        ],
     );
-    let (chain, book) = crate::replay::replay(&records[..29], &mut Free)
+    let cut = 31;
+    let refused = crate::replay::replay(&records, &mut Free)
         .await
-        .expect("the journal replays to the snapshot's cut");
-    let at = crate::encoding4::state(chain.head(), &book).expect("the cut's state");
-    let bytes = crate::encoding4::encode_state(&at).expect("the cut state encodes");
-    let decoded = crate::encoding4::decode(&bytes).expect("the snapshot decodes");
-    let (head, mut restored) = crate::encoding4::parts(&decoded).expect("the snapshot restores");
-    restored
-        .ledgers
-        .as_mut()
-        .expect("the restored book holds ledgers")
-        .fill_from(book.ledgers.clone().expect("the cut's ledgers"))
-        .expect("the snapshot agrees with the journal");
-    let used = records[..29]
-        .iter()
-        .map(|r| r.position.generation())
-        .collect();
-    let refused = crate::replay::replay_after(
-        fbx_journal::Chain::resume(head, fbx_journal::RecordFormat::Two, None),
-        restored,
-        &records[29..],
-        &mut Free,
-        used,
-    )
-    .await
-    .expect_err("a restore computes the authorization's age from the snapshot");
+        .expect_err("full replay keeps the 61-minute high-water time across the step back");
     assert!(
         refused.to_string().contains("more than 60 minutes"),
         "{refused}"
     );
+    let (chain, book) = crate::replay::replay(&records[..cut], &mut Free)
+        .await
+        .expect("the journal replays to the snapshot's cut, after the step back");
+    let (_, mut pruned) = crate::replay::replay(&records[..cut], &mut Free)
+        .await
+        .expect("the journal replays to the snapshot's cut again");
+    pruned.switch_pruned();
+    let objects = [
+        (
+            "encoding 4",
+            crate::encoding4::decode(
+                &crate::encoding4::encode_state(
+                    &crate::encoding4::state(chain.head(), &book).expect("the cut's state"),
+                )
+                .expect("the cut's state encodes"),
+            )
+            .expect("encoding 4 decodes"),
+        ),
+        (
+            "encoding 5",
+            crate::encoding4::decode_5(
+                &crate::encoding4::encode_state_5(
+                    &crate::encoding4::state_5(chain.head(), &pruned).expect("the cut's state"),
+                )
+                .expect("the cut's state encodes"),
+            )
+            .expect("encoding 5 decodes"),
+        ),
+    ];
+    let (mut db, _dropped) = journal_db(&records).await;
+    for (what, object) in objects {
+        match crate::restore4::restore(&mut db, &object)
+            .await
+            .expect("the journal database answers")
+        {
+            Err(why) => assert!(why.contains("time_high"), "{what}: {why}"),
+            Ok((head, restored)) => {
+                let used = records[..cut]
+                    .iter()
+                    .map(|r| r.position.generation())
+                    .collect();
+                let taken = crate::replay::replay_after(
+                    fbx_journal::Chain::resume(head, fbx_journal::RecordFormat::Two, None),
+                    restored,
+                    &records[cut..],
+                    &mut Free,
+                    used,
+                )
+                .await;
+                assert!(
+                    taken.is_err(),
+                    "{what}: a restore took the preparation full replay refuses"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

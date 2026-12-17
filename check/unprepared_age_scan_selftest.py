@@ -48,6 +48,17 @@ def planted_unprepared(records):
     return out
 
 
+def planted_snapshot(records, after_kind, format):
+    out = []
+    for line in records:
+        out.append(line)
+        record = json.loads(line)
+        if record["kind"] == after_kind and record["body"]["id"] == 37:
+            snapshot = {"account": None, "body": {"covers_gen": record["gen"], "covers_seq": len(out), "digest": "00" * 32, "format": format}, "fmt": 2, "gen": record["gen"], "kind": "snapshot", "prev": "00" * 32, "time": record["time"]}
+            out.append(json.dumps(snapshot, separators=(",", ":")))
+    return out
+
+
 def load(name, records):
     docker("exec", "-i", name, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-c", "DROP TABLE IF EXISTS public.journal")
     docker("exec", "-i", name, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-c", TABLE)
@@ -95,13 +106,22 @@ def main():
         unprepared = scan(*psql)
         if unprepared.returncode == 0 or "FAIL withdrawal 37 attempt 1: unprepared" not in unprepared.stdout:
             failures.append(f"an unprepared send past 60 minutes of record time was not flagged: rc {unprepared.returncode}, {unprepared.stdout + unprepared.stderr!r}")
+        for format in (2, 5):
+            load(name, planted_snapshot(records, "attempt_authorized", format))
+            held = scan(*psql)
+            if held.returncode == 0 or "FAIL snapshot at seq 40: written while withdrawal 37 attempt 1 was authorized and unprepared" not in held.stdout:
+                failures.append(f"an encoding-{format} snapshot record written while a send was authorized and unprepared was not flagged: rc {held.returncode}, {held.stdout + held.stderr!r}")
+            load(name, planted_snapshot(records, "withdrawal_prepared", format))
+            prepared = scan(*psql)
+            if prepared.returncode != 0 or not prepared.stdout.startswith("PASS"):
+                failures.append(f"an encoding-{format} snapshot record written after the send's preparation was flagged: rc {prepared.returncode}, {prepared.stdout + prepared.stderr!r}")
     finally:
         docker("rm", "-f", name, check=False)
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}")
         sys.exit(1)
-    print("PASS: the unprepared-age scan fails hard without psql or a journal table, passes the mainnet vectors' journal, and flags a preparation 64 minutes after its authorization and an unprepared send past 60 minutes of record time")
+    print("PASS: the unprepared-age scan fails hard without psql or a journal table, passes the mainnet vectors' journal, flags a preparation 64 minutes after its authorization and an unprepared send past 60 minutes of record time, and flags an encoding-2 or encoding-5 snapshot record written while a send was authorized and unprepared")
 
 
 if __name__ == "__main__":
