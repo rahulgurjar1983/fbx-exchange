@@ -619,8 +619,8 @@ impl Book {
             .is_some_and(Ledgers::holds_house_operation)
     }
 
-    /// Whether an authorization's high-water time can still decide, which encoding 4 cannot
-    /// write until plan 1zs's slice 15 (section 2.4).
+    /// Whether a restore could not rebuild an authorization's age from this state, which
+    /// encoding 4 and 5 cannot carry until plan 1zs's slice 15 (section 2.4).
     pub(crate) fn holds_expiry_clock(&self) -> bool {
         self.ledgers
             .as_ref()

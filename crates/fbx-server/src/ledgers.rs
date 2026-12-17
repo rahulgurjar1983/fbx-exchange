@@ -1968,36 +1968,37 @@ impl Ledgers {
             .any(Withdrawal::is_house_operation)
     }
 
-    /// Whether an authorization's high-water time can still decide (plan 1zs section 2.4): a
-    /// withdrawal that is open or may reopen holds an unprepared send or bump, or a recovery
-    /// preparation. Encoding 4 cannot write `time_high` until slice 15, and a restore rebuilds
-    /// it only from custody records.
+    /// Whether a restore could not rebuild this state's authorization ages (plan 1zs section
+    /// 2.4): a written snapshot is one a restore rebuilds exactly. A restore takes each
+    /// high-water time as the latest of the custody records since its authorization and the
+    /// covered record, which equals the writer's when the high-water time is the covered record's
+    /// time. So a withdrawal that is open or may reopen holds the clock when it has a recovery
+    /// preparation, or an unprepared send or bump whose high-water time is past the last record's
+    /// time (a clock step back since a later record).
     pub(crate) fn holds_expiry_clock(&self) -> bool {
+        let covered = self.key_state.last_record_time;
         self.withdrawals.iter().any(|(id, w)| {
             !w.is_house_operation()
                 && (w.is_open() || w.may_reopen())
                 && w.authorized.iter().any(|(n, a)| {
                     (a.kind == "send" || a.kind == "bump")
-                        && (!w.attempts.contains_key(n) || self.attempt_is_recovery(*id, w, *n))
+                        && (self.attempt_is_recovery(*id, w, *n)
+                            || (!w.attempts.contains_key(n)
+                                && self
+                                    .auth_times
+                                    .get(&(*id, *n))
+                                    .is_some_and(|(_, high)| covered.is_none_or(|c| *high > c))))
                 })
         })
     }
 
-    /// Refuses a restored state whose authorization ages a restore cannot know (plan 1zs section
-    /// 2.4): a withdrawal that is open or may reopen holds a send or bump authorization that is
-    /// unprepared, or prepared and never sent, as a recovery preparation is. Encoding 4 and 5
-    /// carry no `time_high` until slice 15, so such a snapshot is passed over, never guessed.
+    /// Refuses a restored state the writer would not have written (plan 1zs section 2.4), by
+    /// [`Ledgers::holds_expiry_clock`] on the rebuilt times. It assumes the snapshot was written
+    /// under that check: a step back seen only in records of other kinds, or a recovery
+    /// preparation whose rebuilt time does not show it, is invisible here.
     pub(crate) fn authorization_ages_known(&self) -> Result<(), String> {
-        let unknown = self.withdrawals.values().any(|w| {
-            !w.is_house_operation()
-                && (w.is_open() || w.may_reopen())
-                && w.authorized.iter().any(|(n, a)| {
-                    (a.kind == "send" || a.kind == "bump")
-                        && w.attempts.get(n).is_none_or(|p| p.sent.is_none())
-                })
-        });
-        if unknown {
-            return Err("it holds a send or bump authorization whose age a restore cannot know until plan 1zs's slice 15 snapshots its time_high".to_owned());
+        if self.holds_expiry_clock() {
+            return Err("it holds a send or bump authorization whose age a restore cannot rebuild until plan 1zs's slice 15 snapshots its time_high".to_owned());
         }
         Ok(())
     }
