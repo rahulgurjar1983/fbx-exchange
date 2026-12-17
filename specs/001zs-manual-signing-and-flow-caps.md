@@ -552,7 +552,8 @@ while it is true and the launch path takes a mainnet or rehearsal journal's term
   at 30 minutes give a restore an age of 30 minutes where full replay gives 61: the restored
   writer took a preparation full replay refuses (measured on q/12 at e5bbb379 with a probe test,
   `cargo +1.96.0 test -p fbx-server --test writer`: "the high-water time is 61 minutes" panicked
-  on an accepted preparation). So `snapshot::encode_4` refuses, naming slice 15, while a
+  on an accepted preparation). So `snapshot::encode_4` and `snapshot::encode_5` refuse, naming
+  slice 15, while a
   withdrawal that is open or may reopen holds an unprepared `send` or `bump` authorization or a
   recovery preparation. Those are the only states in which `time_high` decides anything: the
   high-water time stops at a preparation and at a withdrawal's end (`inventory_tick` skips a
@@ -622,7 +623,9 @@ Wrong builds: the same as slice 0, against Rust.
 ### Slice 2: the unprepared age (fbx-server), 3 days
 
 R1, R1x, R2 and R3 in `prepare_event_check` (`ledgers.rs:2718`), the authorization check (`authorize`, `:1472-1560`) and
-`request_check` (`:2418`); each authorization's `time` and `time_high` in state and encoding 4.
+`request_check` (`:2418`); each authorization's `time` and `time_high` in state. Encoding 4 and
+encoding 5 carry them from slice 15; until then both refuse a snapshot while an age can still
+decide (the slice 0 bullet "Until slice 15 the writer refuses a snapshot").
 `UNPREPARED_AGE_WRITER_LATER` turns `False` in the same commit.
 
 Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
@@ -639,6 +642,7 @@ Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
 `expiry_survives_a_clock_step_back`; `two_live_nonces_need_two_cancels`; `a_negative_age_is_zero`;
 `a_restore_computes_the_same_age`;
 `a_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared`;
+`an_encoding_5_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared`;
 `a_snapshot_waits_for_slice_15_after_a_recovery_preparation`;
 `a_snapshot_is_written_once_an_expired_withdrawal_ends_and_cannot_reopen`;
 `a_pilot_rules_launch_waits_for_slice_15s_authorization_times`. They fail today: nothing reads an authorization's age
