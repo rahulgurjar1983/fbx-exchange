@@ -523,9 +523,12 @@ async fn a_restore_computes_the_same_age() {
                     used,
                 )
                 .await;
+                let Err(refused) = taken else {
+                    panic!("{what}: a restore took the preparation full replay refuses")
+                };
                 assert!(
-                    taken.is_err(),
-                    "{what}: a restore took the preparation full replay refuses"
+                    refused.to_string().contains("more than 60 minutes"),
+                    "{what}: {refused}"
                 );
             }
         }
