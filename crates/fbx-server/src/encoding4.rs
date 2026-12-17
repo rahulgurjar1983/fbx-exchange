@@ -16,10 +16,14 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use state::{parts, state};
+pub(crate) use state::{parts, state, state_5};
 
 /// The encoding's number in `snapshot.format`.
 pub(crate) const FORMAT: u32 = 4;
+
+/// The pruned encoding's number in `snapshot.format`: encoding 4 with `book.batches` cut to K
+/// (spec 001zz section 5, S2).
+pub(crate) const FORMAT_5: u32 = 5;
 
 const MAX53: i128 = (1 << 53) - 1;
 const MAX64: i128 = 18_446_744_073_709_551_615;
@@ -746,13 +750,17 @@ fn last_clear(v: &Value) -> Enc {
     Ok(out)
 }
 
-fn book(v: &Value) -> Enc {
+fn book(v: &Value, format: u32) -> Enc {
+    let keep = (format == FORMAT_5).then(|| kept_batches(get(v, "engine")));
     cmap(
         v,
         &[
             ("engine", &engine),
-            ("batches", &|b: &Value| {
-                keyed_pairs(b, &batch, &batch_entry, "batches")
+            ("batches", &|b: &Value| match &keep {
+                None => keyed_pairs(b, &batch, &batch_entry, "batches"),
+                Some(keep) => {
+                    keyed_pairs(&projected_batches(b, keep), &batch, &batch_entry, "batches")
+                }
             }),
             ("sealed", &|s: &Value| null_or(s, position)),
             ("reference", &|r: &Value| null_or(r, price)),
@@ -1908,11 +1916,13 @@ fn key_map(v: &Value) -> Enc {
 }
 
 /// Encodes a state, every check of the schema's types applied, as the oracle's `snapshot`.
-fn snapshot(v: &Value) -> Enc {
+fn snapshot(v: &Value, format: u32) -> Enc {
     let mainnet = matches!(v, Value::Map(m) if m.contains_key("pilot"));
     let custody_field = |x: &Value| custody(x, mainnet);
+    let book_field = |x: &Value| book(x, format);
+    let format_field = |x: &Value| fixed_int(x, i128::from(format), "format");
     let mut fields: Vec<Field<'_>> = vec![
-        ("format", &|x: &Value| fixed_int(x, 4, "format")),
+        ("format", &format_field),
         ("position", &position),
         ("hash", &|h: &Value| hexbytes(h, 32, "hash")),
         ("rule_version", &|x: &Value| {
@@ -1928,7 +1938,7 @@ fn snapshot(v: &Value) -> Enc {
         ("markets", &|m: &Value| null_or(m, markets)),
         ("markets_next", &|m: &Value| null_or(m, markets)),
         ("terms", &terms),
-        ("book", &book),
+        ("book", &book_field),
         ("custody", &custody_field),
         ("keys", &key_map),
         ("confirmed", &confirmed),
@@ -1959,42 +1969,94 @@ pub(crate) fn number(v: &Value) -> i128 {
     int(v).unwrap_or(0)
 }
 
+/// K(state): the batches a live order, the sealed batch and the orders it seals, and the
+/// rotation numbers name (spec 001zz section 5, S2).
+fn kept_batches(eng: &Value) -> BTreeSet<i128> {
+    let mut keep = BTreeSet::new();
+    for l in list(get(eng, "live")) {
+        let open = get(list(l).get(1).unwrap_or(&Value::Null), "open");
+        if let Some(b) = int(get(open, "batch")) {
+            keep.insert(b);
+        }
+    }
+    for r in list(get(eng, "rotation")) {
+        if let Some(b) = list(r).get(1).and_then(int) {
+            keep.insert(b);
+        }
+    }
+    let sealed = get(eng, "sealed");
+    if *sealed != Value::Null {
+        if let Some(b) = int(get(sealed, "batch")) {
+            keep.insert(b);
+        }
+        for o in list(get(sealed, "orders")) {
+            if let Some(b) = int(get(o, "batch")) {
+                keep.insert(b);
+            }
+        }
+    }
+    keep
+}
+
+/// Encoding 5's `batches`: the entries whose key is in K, as the oracle's `projected` writes
+/// them. The keys that stay keep their order, so positions are never rewritten.
+fn projected_batches(b: &Value, keep: &BTreeSet<i128>) -> Value {
+    Value::Array(
+        list(b)
+            .iter()
+            .filter(|p| {
+                list(p)
+                    .first()
+                    .and_then(int)
+                    .is_some_and(|k| keep.contains(&k))
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
 /// Every batch the book names has a `batches` entry, looked up in a set of the keys built once.
-fn batches_named(bk: &Value) -> Result<(), String> {
+/// Encoding 5 requires entries only for K's members (spec 001zz section 5, S2).
+fn batches_named(bk: &Value, format: u32) -> Result<(), String> {
     let eng = get(bk, "engine");
     let known: BTreeSet<&Value> = list(get(bk, "batches"))
         .iter()
         .filter_map(|p| list(p).first())
         .collect();
-    let mut named: Vec<Value> = Vec::new();
-    for l in list(get(eng, "live")) {
-        named.push(get(get(list(l).get(1).unwrap_or(&Value::Null), "open"), "batch").clone());
-    }
-    for g in list(get(eng, "gone")) {
-        named.push(
-            list(list(g).get(1).unwrap_or(&Value::Null))
-                .get(2)
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
-    }
-    for r in list(get(eng, "rotation")) {
-        named.push(list(r).get(1).cloned().unwrap_or(Value::Null));
-    }
-    for acc in list(get(eng, "accounts")) {
-        for a in list(get(list(acc).get(1).unwrap_or(&Value::Null), "answers")) {
-            named.push(get(list(a).get(1).unwrap_or(&Value::Null), "batch").clone());
+    let named: Vec<Value> = if format == FORMAT_5 {
+        kept_batches(eng).into_iter().map(Value::Int).collect()
+    } else {
+        let mut named: Vec<Value> = Vec::new();
+        for l in list(get(eng, "live")) {
+            named.push(get(get(list(l).get(1).unwrap_or(&Value::Null), "open"), "batch").clone());
         }
-    }
-    let sealed = get(eng, "sealed");
-    if *sealed != Value::Null {
-        named.push(get(sealed, "batch").clone());
-        named.extend(
-            list(get(sealed, "orders"))
-                .iter()
-                .map(|o| get(o, "batch").clone()),
-        );
-    }
+        for g in list(get(eng, "gone")) {
+            named.push(
+                list(list(g).get(1).unwrap_or(&Value::Null))
+                    .get(2)
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        }
+        for r in list(get(eng, "rotation")) {
+            named.push(list(r).get(1).cloned().unwrap_or(Value::Null));
+        }
+        for acc in list(get(eng, "accounts")) {
+            for a in list(get(list(acc).get(1).unwrap_or(&Value::Null), "answers")) {
+                named.push(get(list(a).get(1).unwrap_or(&Value::Null), "batch").clone());
+            }
+        }
+        let sealed = get(eng, "sealed");
+        if *sealed != Value::Null {
+            named.push(get(sealed, "batch").clone());
+            named.extend(
+                list(get(sealed, "orders"))
+                    .iter()
+                    .map(|o| get(o, "batch").clone()),
+            );
+        }
+        named
+    };
     for b in &named {
         need(*b == Value::Null || known.contains(b), || {
             format!("batch {} has no batches entry", repr(b))
@@ -2091,9 +2153,9 @@ fn placed_consistent(bk: &Value) -> Result<(), String> {
 }
 
 /// The book's own rules, as encoding 3 holds them (the oracle's `consistent`).
-fn consistent(state: &Value) -> Result<(), String> {
+fn consistent(state: &Value, format: u32) -> Result<(), String> {
     let bk = get(state, "book");
-    batches_named(bk)?;
+    batches_named(bk, format)?;
     sealed_consistent(bk)?;
     placed_consistent(bk)
 }
@@ -3547,8 +3609,17 @@ fn markets_consistent(state: &Value) -> Result<(), String> {
 /// Encodes a state, refusing one that breaks any rule of the schema, as the oracle does: the
 /// types first, then the book's, the custody state's, the limits' and the market limits' rules.
 pub(crate) fn encode_state(v: &Value) -> Enc {
-    let bytes = snapshot(v)?;
-    consistent(v)?;
+    encode_state_as(v, FORMAT)
+}
+
+/// [`encode_state`] in encoding 5: the same rules, with `book.batches` projected to K.
+pub(crate) fn encode_state_5(v: &Value) -> Enc {
+    encode_state_as(v, FORMAT_5)
+}
+
+fn encode_state_as(v: &Value, format: u32) -> Enc {
+    let bytes = snapshot(v, format)?;
+    consistent(v, format)?;
     custody_consistent(v)?;
     limits_consistent(v)?;
     markets_consistent(v)?;
@@ -3559,16 +3630,26 @@ pub(crate) fn encode_state(v: &Value) -> Enc {
 /// shapes, exactly the bytes [`encode_state`] makes of what they hold, and the state must pass
 /// every rule. The error names the first check failed, for the page.
 pub(crate) fn decode(bytes: &[u8]) -> Result<Value, String> {
+    decode_as(bytes, FORMAT)
+}
+
+/// [`decode`] in encoding 5: bytes holding a batch outside K are refused, since the projection
+/// they would name is not what they hold.
+pub(crate) fn decode_5(bytes: &[u8]) -> Result<Value, String> {
+    decode_as(bytes, FORMAT_5)
+}
+
+fn decode_as(bytes: &[u8], format: u32) -> Result<Value, String> {
     let mut at = 0_usize;
     let v = read(bytes, &mut at, 0)?;
     need(at == bytes.len(), || {
         "unreadable: bytes after the object".to_owned()
     })?;
-    let again = snapshot(&v)?;
+    let again = snapshot(&v, format)?;
     need(again == bytes, || {
-        "not encoding 4's canonical bytes for the state it holds".to_owned()
+        format!("not encoding {format}'s canonical bytes for the state it holds")
     })?;
-    encode_state(&v)?;
+    encode_state_as(&v, format)?;
     Ok(v)
 }
 

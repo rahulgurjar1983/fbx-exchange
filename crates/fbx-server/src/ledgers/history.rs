@@ -190,7 +190,7 @@ impl Ledgers {
                 inventory_origin: None,
             };
             return self
-                .dispose(rail, identity.clone(), new, block, at)
+                .dispose(rail, identity.clone(), new, block, at, utc_day(r.time))
                 .map_err(text);
         }
         if let Some((id, occurrence, f)) = landing(event) {
@@ -247,9 +247,19 @@ impl Ledgers {
                 occurrence,
                 ..
             } => {
-                let (asset, amount) = self.credit_out_check(identity, *occurrence).map_err(text)?;
-                self.credited_out(identity, *occurrence, account()?, asset, amount, at)
+                let (asset, amount) = self
+                    .credit_out_check(identity, *occurrence, account()?, utc_day(r.time))
                     .map_err(text)?;
+                self.credited_out(
+                    identity,
+                    *occurrence,
+                    account()?,
+                    asset,
+                    amount,
+                    at,
+                    utc_day(r.time),
+                )
+                .map_err(text)?;
             }
             CustodyEvent::Pilot(_)
             | CustodyEvent::HouseFunded { .. }
@@ -356,7 +366,9 @@ impl Ledgers {
                 };
                 match self.classify(&rail, &identity, block, Some(origin), r.time)? {
                     Classified::Repeat(_) => Ok(()),
-                    Classified::New(new) => self.dispose(&rail, identity, new, block, at),
+                    Classified::New(new) => {
+                        self.dispose(&rail, identity, new, block, at, utc_day(r.time))
+                    }
                 }
             }
             PilotEvent::Prepared { .. } => {

@@ -11,7 +11,7 @@ use fbx_journal::{
     Stop, UtcMicros, ledger_of, walk,
 };
 
-use super::{Value, decode, encode_state, parts, snapshot, state};
+use super::{FORMAT, Value, decode, encode_state, parts, snapshot, state};
 use crate::book::{Book, Tx};
 use crate::ledgers::ChainReading;
 use crate::replay::{Pace, replay, replay_after};
@@ -249,7 +249,7 @@ fn mainnet_rails_require_pilot_state() {
 
 fn fixture_bytes(state: &str, expected: &str) {
     let value = json(state);
-    let bytes = super::snapshot(&value).expect("fixture encodes");
+    let bytes = super::snapshot(&value, super::FORMAT).expect("fixture encodes");
     assert_eq!(hex(&bytes), expected.lines().next().expect("fixture hex"));
 }
 
@@ -291,7 +291,7 @@ fn mainnet_snapshot_rejects_malformed_pilot_fields() {
         panic!("wallet map")
     };
     wallet.remove("state");
-    super::snapshot(&missing).expect_err("missing wallet field");
+    super::snapshot(&missing, super::FORMAT).expect_err("missing wallet field");
     let mut duplicate = original.clone();
     let Value::Map(root) = &mut duplicate else {
         panic!("root")
@@ -303,7 +303,7 @@ fn mainnet_snapshot_rejects_malformed_pilot_fields() {
         panic!("authorizations")
     };
     auth.push(auth[0].clone());
-    super::snapshot(&duplicate).expect_err("duplicate authorization");
+    super::snapshot(&duplicate, super::FORMAT).expect_err("duplicate authorization");
     super::origin(&json(r#"["zzzzzzzzzzzzzzzzzzzz","aaaaaaaaaaaaaaaaaaaa"]"#))
         .expect_err("unsorted origin");
 }
@@ -1117,7 +1117,7 @@ async fn replayed_mainnet_book_matches_snapshot_at_cut() {
         )),
         "the replay gives the early fixture's state"
     );
-    let bytes = snapshot(&early).expect("the early state encodes");
+    let bytes = snapshot(&early, FORMAT).expect("the early state encodes");
     assert_eq!(
         decode(&bytes).expect("the early bytes decode"),
         early,
@@ -1135,7 +1135,7 @@ async fn replayed_mainnet_book_matches_snapshot_at_cut() {
         )),
         "the replay gives the record-48 fixture's state"
     );
-    let bytes = snapshot(&cut).expect("the record-48 state encodes");
+    let bytes = snapshot(&cut, FORMAT).expect("the record-48 state encodes");
     assert_eq!(
         hex(&bytes),
         include_str!("../../../../check/snapshot_encoding_4_mainnet.hex")
@@ -1162,7 +1162,7 @@ async fn restored_mainnet_book_replays_the_same_tail() {
         .await
         .expect("the journal replays to the cut");
     let cut = state(cut_chain.head(), &cut_book).expect("the cut's state");
-    let bytes = snapshot(&cut).expect("the cut state encodes");
+    let bytes = snapshot(&cut, FORMAT).expect("the cut state encodes");
     let (head, mut book) =
         parts(&decode(&bytes).expect("the snapshot decodes")).expect("the snapshot restores");
     assert_eq!(head, cut_chain.head(), "the snapshot covers the cut's head");
@@ -1212,7 +1212,7 @@ async fn restore_rejects_pilot_state_that_disagrees_with_journal() {
         .expect("the published snapshot agrees with the journal");
 
     let refused = |name: &str, planted: &Value, part: &str| {
-        let bytes = snapshot(planted).unwrap_or_else(|e| panic!("{name}: encodes: {e}"));
+        let bytes = snapshot(planted, FORMAT).unwrap_or_else(|e| panic!("{name}: encodes: {e}"));
         decode(&bytes).unwrap_or_else(|e| panic!("{name}: schema-valid: {e}"));
         let Err(error) = parts(planted)
             .unwrap_or_else(|e| panic!("{name}: restores: {e}"))
@@ -1273,7 +1273,7 @@ async fn restored_and_replayed(records: &[Record], cut: usize, end: usize) -> (C
         .await
         .expect("the journal replays to the cut");
     let at = state(chain.head(), &book).expect("the cut's state");
-    let bytes = snapshot(&at).expect("the cut state encodes");
+    let bytes = snapshot(&at, FORMAT).expect("the cut state encodes");
     let (head, mut restored) =
         parts(&decode(&bytes).expect("the snapshot decodes")).expect("the snapshot restores");
     restored
@@ -1524,7 +1524,7 @@ async fn check_published_cuts(records: &[Record]) {
         .await
         .expect("the record-48 cut replays");
     let cut = state(chain.head(), &book).expect("the record-48 cut's state");
-    let bytes = snapshot(&cut).expect("the record-48 state encodes");
+    let bytes = snapshot(&cut, FORMAT).expect("the record-48 state encodes");
     assert_eq!(
         hex(&bytes),
         include_str!("../../../../check/snapshot_encoding_4_mainnet.hex")
@@ -2075,7 +2075,7 @@ fn the_indexed_checks_accept_and_refuse_exactly_as_the_scans_did() {
     for case in 0..5_000 {
         let state = generated_state(&mut rng);
         let book = field(&state, "book");
-        let named = super::batches_named(book);
+        let named = super::batches_named(book, FORMAT);
         assert_eq!(
             named,
             scanned_batches_named(book),

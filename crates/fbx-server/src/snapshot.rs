@@ -1,7 +1,8 @@
 use fbx_budget::{Op, Threshold};
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{
-    Body, Chain, Checkpoint, MAX_JSON_INT, Position, Record, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMATS,
+    Body, Chain, Checkpoint, MAX_JSON_INT, Position, Record, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5,
+    SNAPSHOT_FORMATS,
 };
 use sha2::{Digest, Sha256};
 
@@ -27,11 +28,7 @@ pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterErr
 /// send or bump or a recovery preparation until plan 1zs's slice 15 writes each authorization's
 /// `time` and `time_high`, for the same reason.
 pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
-    if book.holds_house_operation() {
-        return Err(WriterError::refused(
-            "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)",
-        ));
-    }
+    writable_in_encoding_4(book)?;
     if book.holds_expiry_clock() {
         return Err(WriterError::refused(
             "a snapshot of an unprepared send or bump or a recovery preparation waits for plan 1zs's slice 15: its authorizations' time and time_high",
@@ -39,6 +36,32 @@ pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
     }
     let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;
     encoding4::encode_state(&state).map_err(WriterError::unexpected)
+}
+
+/// Encodes a record format 2 writer's state in encoding 5: encoding 4's state with
+/// `book.batches` projected to K (spec 001zz section 5, S2). A writer writes it only once its
+/// book is pruned; S2a never makes the switch itself.
+pub(crate) fn encode_5(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    writable_in_encoding_4(book)?;
+    let state = encoding4::state_5(head, book).map_err(WriterError::unexpected)?;
+    encoding4::encode_state_5(&state).map_err(WriterError::unexpected)
+}
+
+/// Refuses a state encoding 4's form cannot hold yet, which encoding 5 shares: a house
+/// operation until plan 1zr's S5 writes the `pilot` map, and a five-key deposit-day journal
+/// until plan 1zs's slice 15 writes `deposit_day` and `deposit_daily`.
+fn writable_in_encoding_4(book: &Book) -> Result<(), WriterError> {
+    if book.holds_house_operation() {
+        return Err(WriterError::refused(
+            "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)",
+        ));
+    }
+    if book.limits_have_deposit_day() {
+        return Err(WriterError::refused(
+            "a snapshot of a five-key deposit-day journal waits for plan 1zs's slice 15: its pilot map's deposit_day and deposit_daily",
+        ));
+    }
+    Ok(())
 }
 
 /// The zstd level a compressed snapshot is written at (plan 1zz S1b): 16.7 times smaller than
@@ -280,7 +303,7 @@ pub(crate) async fn restore(
         else {
             continue;
         };
-        if format != FORMAT && format != SNAPSHOT_FORMAT_2 {
+        if format != FORMAT && format != SNAPSHOT_FORMAT_2 && format != SNAPSHOT_FORMAT_5 {
             let why = if SNAPSHOT_FORMATS.contains(&format) {
                 format!(
                     "encoding {format} is passed over: this writer decodes only encoding {FORMAT}"
@@ -379,6 +402,11 @@ async fn load(
             Ok(state) => restore4::restore(db, &state).await?,
             Err(why) => Err(why),
         }
+    } else if format == SNAPSHOT_FORMAT_5 {
+        match encoding4::decode_5(&bytes) {
+            Ok(state) => restore4::restore(db, &state).await?,
+            Err(why) => Err(why),
+        }
     } else {
         encoding3::decode(&bytes).and_then(encoding3::Object::into_parts)
     };
@@ -431,6 +459,8 @@ fn undecodable(format: u32, bytes: &[u8]) -> Option<String> {
         encoding3::decode(bytes).err()
     } else if format == encoding4::FORMAT {
         encoding4::decode(bytes).err()
+    } else if format == encoding4::FORMAT_5 {
+        encoding4::decode_5(bytes).err()
     } else {
         None
     }

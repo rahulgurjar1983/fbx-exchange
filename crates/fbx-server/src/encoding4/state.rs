@@ -4,13 +4,22 @@ use fbx_core::engine::EngineConfig;
 use fbx_journal::{Checkpoint, Generation, Position, RecordHash};
 
 use super::build::{hex, int, map, position, text};
-use super::{FORMAT, Value, asset_list, book as book_bytes, get, number, read, text_str};
+use super::{FORMAT, FORMAT_5, Value, asset_list, book as book_bytes, get, number, read, text_str};
 use crate::book::{Book, Confirmed};
 use crate::encoding3;
 use crate::ledgers::Ledgers;
 
 /// The writer's whole state at `head` as an encoding-4 state: refused before record format 2.
 pub(crate) fn state(head: Checkpoint, book: &Book) -> Result<Value, String> {
+    state_as(head, book, FORMAT)
+}
+
+/// [`state`] in encoding 5, whose encoder projects `book.batches` to K.
+pub(crate) fn state_5(head: Checkpoint, book: &Book) -> Result<Value, String> {
+    state_as(head, book, FORMAT_5)
+}
+
+fn state_as(head: Checkpoint, book: &Book, format: u32) -> Result<Value, String> {
     let ledgers = book
         .ledgers
         .as_ref()
@@ -21,7 +30,7 @@ pub(crate) fn state(head: Checkpoint, book: &Book) -> Result<Value, String> {
     let book_value = read(&bytes, &mut at, 0)?;
     let null_or = |p: Option<fbx_journal::Position>| p.map_or(Value::Null, position);
     Ok(map([
-        ("format", int(FORMAT)),
+        ("format", int(format)),
         ("position", position(head.position)),
         ("hash", hex(head.hash.as_bytes())),
         ("rule_version", int(book.open_version)),
@@ -97,7 +106,9 @@ pub(crate) fn parts(v: &Value) -> Result<(Checkpoint, Book), String> {
         at,
         RecordHash::from_bytes(bytes::<32>(get(v, "hash"), "hash")?),
     );
-    let mut book = encoding3::book_from_bytes(&book_bytes(get(v, "book"))?, EngineConfig::spec1())?;
+    let mut book =
+        encoding3::book_from_bytes(&book_bytes(get(v, "book"), FORMAT)?, EngineConfig::spec1())?;
+    book.pruned = number(get(v, "format")) == i128::from(FORMAT_5);
     let ledgers = Ledgers::from_encoding_4(v, &book.engine)?;
     book.engine.set_config(ledgers.config());
     for account in ledgers.debtors() {

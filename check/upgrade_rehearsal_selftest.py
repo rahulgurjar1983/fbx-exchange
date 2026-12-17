@@ -18,6 +18,9 @@ import upgrade_rehearsal as ur
 
 FROM = "a" * 40
 TO = "b" * 40
+SWITCH_GEN = "d3c2b1a0f9e8d7c6b5a4938271605f4e"
+OLDER_REFUSAL = (f"fbx-exchange: the writer: replay at {SWITCH_GEN}:3: a snapshot record of encoding 5 inside a record format 2 generation; "
+                 f"snapshots passed over: {SWITCH_GEN}:2: format 5 has no decoder here")
 fails = []
 total = 0
 
@@ -319,6 +322,21 @@ def staged():
                        "below": {"line": None, "served_s": 9.0, "state_same": True, "rows_read": 240}}}
 
 
+def switch_staged():
+    gen = SWITCH_GEN
+    at = f"{gen}:2"
+    stage = lambda text: {"line": text, "served_s": 3.5, "serving": True}
+    return {"bound_s": 60.0, "switch_at": at, "switch_record": f"{gen}:3", "stages": {
+        "switch": stage(f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off"),
+        "old": {"log": f"listening FBX_LISTEN 127.0.0.1:8080\n{OLDER_REFUSAL}\n",
+                "served": False, "exit_code": 1, "restarts": 2},
+        "missing": stage(f"start: from the launch, 1 passed over: {at} (the object is missing); compressed snapshots off"),
+        "before_cut": stage("start: from the launch, 0 passed over; compressed snapshots off"),
+        "after_cut": stage(f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off"),
+        "fallback": stage(f"start: from the snapshot at {gen}:2, 1 passed over: {gen}:3 (the object is missing); compressed snapshots off")},
+        "fallback_older": f"{gen}:2", "fallback_switch": f"{gen}:3"}
+
+
 def snapshot_plant(name, expect, change):
     f = staged()
     change(f)
@@ -348,6 +366,195 @@ def snapshot_stages():
     snapshot_plant("the rolled-back S1a wrote no snapshot", ["U20"], lambda f: f.update(keys_rolled=[]))
     snapshot_plant("the old release replayed from the launch", ["U22"], lambda f: f["stages"]["below"].update(rows_read=25600))
     snapshot_plant("the old release's rows read unmeasured", ["U22"], lambda f: f["stages"]["below"].update(rows_read=None))
+
+
+def switch_plant(name, expect, change):
+    f = switch_staged()
+    change(f)
+    got = sorted(i for i, why in ur.judge_switch(f).items() if why)
+    need(got == sorted(expect), f"switch plant {name}: red {got}, want {sorted(expect)}")
+
+
+def switch_stages():
+    f = switch_staged()
+    need(sorted(ur.judge_switch(f)) == sorted(ur.SWITCH_CHECK_IDS), "the switch judge answers for every switch check")
+    need(all(not why for why in ur.judge_switch(f).values()), f"the switch control turns no check red: {ur.judge_switch(f)}")
+    need(not set(ur.SWITCH_CHECK_IDS) & (set(ur.CHECK_IDS) | set(ur.SNAPSHOT_CHECK_IDS)),
+         "the switch checks have their own ids")
+    at = f["switch_at"]
+    switch_plant("the new reader from the launch", ["U23"], lambda f: f["stages"]["switch"].update(
+        line="start: from the launch, 1 passed over: x (y); compressed snapshots off"))
+    switch_plant("the new reader passed the switch over", ["U23"], lambda f: f["stages"]["switch"].update(
+        line=f"start: from the snapshot at {at}, 1 passed over: x (y); compressed snapshots off"))
+    switch_plant("the new reader slower than the bound", ["U23"], lambda f: f["stages"]["switch"].update(served_s=61.0))
+    switch_plant("the new reader never served", ["U23"], lambda f: f["stages"]["switch"].update(serving=False))
+    switch_plant("the older reader logged the snapshot words and served", ["U24"], lambda f: f["stages"]["old"].update(
+        log="snapshot: encoding 5 seen, format 5 has no encoder here, passed over\nlistening FBX_LISTEN 127.0.0.1:8080\n",
+        served=True, exit_code=0, restarts=0))
+    switch_plant("the older reader logged the snapshot words but no refusal", ["U24"], lambda f: f["stages"]["old"].update(
+        log="snapshot: encoding 5: no encoder for snapshot format 5\nfbx-exchange: database: connection refused\n"))
+    switch_plant("the older reader logged the refusal and still served", ["U24"], lambda f: f["stages"]["old"].update(served=True))
+    switch_plant("the older reader logged the refusal and never exited", ["U24"], lambda f: f["stages"]["old"].update(exit_code=0, restarts=0))
+    switch_plant("the older reader refused another encoding", ["U24"], lambda f: f["stages"]["old"].update(
+        log=OLDER_REFUSAL.replace("encoding 5", "encoding 6") + "\n"))
+    switch_plant("the older reader refused at another record than the switch", ["U24"], lambda f: f["stages"]["old"].update(
+        log=OLDER_REFUSAL.replace(f"replay at {SWITCH_GEN}:3", f"replay at {SWITCH_GEN}:4") + "\n"))
+    switch_plant("the older reader gave the grammar's refusal, which is for encoding 5 in a record format 1 generation", ["U24"],
+                 lambda f: f["stages"]["old"].update(log="fbx-exchange: journal: a snapshot encoding that never was: 5\n"))
+    switch_plant("the refusal words in a line the exchange did not stop on", ["U24"], lambda f: f["stages"]["old"].update(
+        log=OLDER_REFUSAL.replace("fbx-exchange: the writer: ", "archive walk: ") + "\n"))
+    switch_plant("the missing object raised no pass-over", ["U25"], lambda f: f["stages"]["missing"].update(
+        line="start: from the launch, 0 passed over; compressed snapshots off"))
+    switch_plant("the missing object named another position", ["U25"], lambda f: f["stages"]["missing"].update(
+        line="start: from the launch, 1 passed over: x (the object is missing); compressed snapshots off"))
+    switch_plant("the missing object's reader slower than the bound", ["U25"], lambda f: f["stages"]["missing"].update(served_s=61.0))
+    switch_plant("the cut before the switch started from a snapshot", ["U26"], lambda f: f["stages"]["before_cut"].update(
+        line=f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off"))
+    switch_plant("the cut after the switch dropped it", ["U26"], lambda f: f["stages"]["after_cut"].update(
+        line="start: from the launch, 1 passed over: x (y); compressed snapshots off"))
+    switch_plant("the cut after the switch slower than the bound", ["U26"], lambda f: f["stages"]["after_cut"].update(served_s=61.0))
+    switch_plant("the cut before the switch never served", ["U26"], lambda f: f["stages"]["before_cut"].update(serving=False))
+    older, switch = f["fallback_older"], f["fallback_switch"]
+    need("U27" in ur.SWITCH_CHECK_IDS, "the fallback across the switch has its own check")
+    switch_plant("the fallback replayed from the launch", ["U27"], lambda f: f["stages"]["fallback"].update(
+        line=f"start: from the launch, 2 passed over: {switch} (the object is missing); {older} (the object is missing); compressed snapshots off"))
+    switch_plant("the fallback read the switch's object", ["U27"], lambda f: f["stages"]["fallback"].update(
+        line=f"start: from the snapshot at {switch}, 0 passed over; compressed snapshots off"))
+    switch_plant("the fallback passed the switch over for another reason", ["U27"], lambda f: f["stages"]["fallback"].update(
+        line=f"start: from the snapshot at {older}, 1 passed over: {switch} (its digest differs); compressed snapshots off"))
+    switch_plant("the fallback slower than the bound", ["U27"], lambda f: f["stages"]["fallback"].update(served_s=61.0))
+    switch_plant("the fallback never served", ["U27"], lambda f: f["stages"]["fallback"].update(serving=False))
+
+
+def the_fallback_fixture_holds_an_encoding_4_snapshot_then_the_switch():
+    records, older, gen, older_seq, switch_seq = ur.fallback_fixture()
+    bodies = [json.loads(r["line"]) for r in records]
+    need([b["kind"] for b in bodies] == ["launch", "book_listed", "snapshot", "snapshot"],
+         f"the fallback journal is the launch, the listing, a snapshot and the switch: {[b['kind'] for b in bodies]}")
+    need(all(__import__("hashlib").sha256(r["line"].encode()).hexdigest() == r["hash"] for r in records)
+         and all(bodies[k]["prev"] == records[k - 1]["hash"] for k in range(1, len(records))),
+         "each fallback line hashes to its published hash and chains to the one before")
+    first, second = bodies[2]["body"], bodies[3]["body"]
+    need(first["format"] == 4 and first["covers_seq"] == older_seq == 2 and first["covers_gen"] == gen,
+         f"the older snapshot is encoding 4 of the listing: {first}")
+    need(second["format"] == 5 and second["covers_seq"] == switch_seq == 3 and bodies[3]["seq"] == 4,
+         f"the switch is encoding 5 of the older snapshot's record: {second}")
+    need(__import__("hashlib").sha256(older).hexdigest() == first["digest"],
+         "the older object is the one its record names")
+    switched, _, _, _, _ = ur.switch_fixture()
+    need([r["line"] for r in records[:2]] == [r["line"] for r in switched[:2]],
+         "the fallback journal starts with the switch fixture's launch and listing")
+
+
+def older_reader(timeline):
+    clock, calls = Clock(), []
+
+    def at():
+        return timeline[min(int(clock.now - 1000.0), len(timeline) - 1)]
+
+    def docker(*args, timeout=600, input=None):
+        calls.append(args)
+        if args[0] == "logs":
+            return subprocess.CompletedProcess(args, 0, at()["log"], at().get("stderr", ""))
+        if args[0] == "inspect":
+            running, code, restarts = at()["state"]
+            return subprocess.CompletedProcess(args, 0, f"{running}|{code}|{restarts}\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.env, r.stack, r.exchange = {}, SimpleNamespace(env=None), "fbx-rehearsal-x-exchange-1"
+    r.compose = lambda *args, timeout=600: calls.append(("compose", *args)) or subprocess.CompletedProcess(args, 0, "", "")
+    r.tag = lambda name, ref: None
+    r.serving = lambda: at()["status"]
+    r.monotonic, r.sleep = clock.monotonic, clock.sleep
+    real = ur.docker, ur.time.monotonic, ur.time.sleep
+    ur.docker, ur.time.monotonic, ur.time.sleep = docker, clock.monotonic, clock.sleep
+    try:
+        stage = r.switch_refusal({"fbx-exchange": "x"}, "the older reader")
+    finally:
+        ur.docker, ur.time.monotonic, ur.time.sleep = real
+    f = switch_staged()
+    f["stages"]["old"] = stage
+    return ur.judge_switch(f)["U24"], calls
+
+
+def the_older_reader_is_judged_on_its_refusal_and_its_exit():
+    refusal = OLDER_REFUSAL + "\n"
+    started = "start: from the launch, 0 passed over; compressed snapshots off\n"
+    why, calls = older_reader([
+        {"log": "", "state": ("true", 0, 0), "status": None},
+        {"log": refusal, "state": ("false", 1, 0), "status": None}])
+    need(not why, f"an older reader that names the refusal and exits without starting its writer passes U24: {why}")
+    ups = [c for c in calls if c[:2] == ("compose", "up")]
+    need(len(ups) == 1 and ups[0][-1] == "exchange" and "front" not in ups[0] and "--force-recreate" in ups[0],
+         f"the older reader is recreated alone: a front cannot join the namespace of a process that exits: {ups}")
+    why, _ = older_reader([
+        {"log": refusal, "state": ("true", 0, 0), "status": None},
+        {"log": refusal + started, "state": ("true", 0, 0), "status": None},
+        {"log": refusal + started, "state": ("false", 1, 1), "status": None}])
+    need(why, "an older reader that logs the refusal first and then starts its writer fails U24")
+    why, _ = older_reader([
+        {"log": "snapshot: encoding 5, format 5: no encoder\n" + started, "state": ("true", 0, 0), "status": None}])
+    need(why, "an older reader that logs the snapshot words and starts its writer fails U24")
+    why, _ = older_reader([
+        {"log": "", "state": ("true", 0, 0), "status": None},
+        {"log": refusal, "state": ("false", 1, 0), "status": None},
+        {"log": refusal, "state": ("true", 1, 1), "status": None},
+        {"log": refusal, "state": ("true", 0, 1), "status": None}] + [
+        {"log": refusal + "listening FBX_LISTEN 127.0.0.1:8080\n" + started, "state": ("true", 0, 1), "status": None}] * 3)
+    need(why, "an older reader that refuses once and starts its writer on a later attempt after its restart fails U24")
+    why, _ = older_reader([{"log": refusal, "state": ("true", 0, 0), "status": None}])
+    need(why, "an older reader that names the refusal but never exits within the wait fails U24")
+
+
+def the_older_reader_is_the_pinned_release_before_s2a():
+    sha = getattr(ur, "PRE_S2A_READER", "")
+    need(re.fullmatch(r"[0-9a-f]{40}", sha) is not None, f"U24's older reader is pinned to one full commit: {sha!r}")
+    if not sha:
+        return
+    rc = subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", sha, "HEAD"], capture_output=True, check=False).returncode
+    need(rc == 0, f"the pinned older reader {sha} is an ancestor of HEAD in this clone (exit {rc})")
+    shown = subprocess.run(["git", "-C", str(ROOT), "show", f"{sha}:crates/fbx-server/src/replay.rs"], capture_output=True, text=True, check=False)
+    need(shown.returncode == 0 and "a snapshot record of encoding {format} inside a record format 2 generation" in shown.stdout,
+         "the pinned older reader's replay holds the refusal U24 requires")
+    need(shown.returncode == 0 and "SNAPSHOT_FORMAT_5" not in shown.stdout,
+         "the pinned older reader's replay has no encoding 5: it is a release before S2a")
+    calls = []
+    real = ur.export_tree, ur.build
+    ur.export_tree = lambda s, dest: calls.append(("export", s, dest))
+    ur.build = lambda tree, context, tag, dockerfile=None: calls.append(("build", tree, context, tag, dockerfile))
+    try:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            images = ur.build_older_reader(Path(tmp), "fbx-rehearsal-x")
+            tree = Path(tmp) / "older"
+            want = [("export", sha, tree), ("build", tree, tree, "fbx-rehearsal-build:older-exchange-fbx-rehearsal-x", tree / "Dockerfile")]
+    except AttributeError as e:
+        images, want = None, [str(e)]
+    finally:
+        ur.export_tree, ur.build = real
+    need(calls == want and images == {"fbx-exchange": "fbx-rehearsal-build:older-exchange-fbx-rehearsal-x"},
+         f"the switch stages build the older reader's exchange from the pinned commit, not the pilot's release: {calls} {images}")
+
+
+def a_recovery_line_chains_from_its_parent():
+    parent_line = json.dumps({"account": None, "body": {"base": "BTC", "book": "BTC-USDT", "exercise_style": None,
+                                                       "expiry": None, "instrument_id": None, "lot": 10000, "max_lots": 10000000,
+                                                       "option_type": None, "product": "spot", "quote": "USDT", "rule_version": 2,
+                                                       "settlement": "USDT", "settlement_style": None, "strike": None, "tick": 10000},
+                              "fmt": 2, "gen": "d3c2b1a0f9e8d7c6b5a4938271605f4e", "kind": "book_listed",
+                              "prev": "05" + "00" * 31, "seq": 2, "time": "2026-11-05T03:00:00.000000Z"},
+                             separators=(",", ":"), sort_keys=True)
+    parent = {"line": parent_line, "hash": __import__("hashlib").sha256(parent_line.encode()).hexdigest()}
+    rec = ur.recovery_line(parent, "51" * 16)
+    body = json.loads(rec["line"])
+    need(body["kind"] == "region_loss_recovery" and body["prev"] == parent["hash"] and body["seq"] == 3,
+         "a recovery line is at the parent's next sequence and names the parent's hash as its prev")
+    need(body["body"]["parent_gen"] == "d3c2b1a0f9e8d7c6b5a4938271605f4e" and body["gen"] == "51" * 16
+         and body["body"]["parent_hash"] == parent["hash"] and body["body"]["parent_seq"] == 2,
+         "a recovery line names its parent's generation, hash and sequence in a new generation")
+    need(body["time"] == "2026-11-05T03:00:01.000000Z", "a recovery line is a second after its parent")
+    need(rec["hash"] == __import__("hashlib").sha256(rec["line"].encode()).hexdigest(),
+         "a recovery line's published hash is its line's")
 
 
 def newest_snapshot_reads_the_record_line():
@@ -422,8 +629,233 @@ def restage_recreates_the_front_with_the_exchange():
     r.start_said = lambda: "start: x"
     r.restage({"fbx-exchange": "x"}, True, "S1b")
     ups = [c for c in calls if c[:1] == ("up",)]
-    need(len(ups) == 1 and "--force-recreate" in ups[0] and {"exchange", "front"} <= set(ups[0]),
-         f"a restage recreates the front with the exchange, since the front lives in the exchange's network namespace: {calls}")
+    need(len(ups) == 2 and ups[0][-1] == "exchange" and "front" not in ups[0] and ups[1][-1] == "front"
+         and all("--force-recreate" in u for u in ups),
+         f"a restage recreates the exchange and then the front, which joins the new exchange's network namespace: {calls}")
+
+
+def a_switch_reader_starts_on_the_fixture_without_asking_the_stopped_exchange_for_users():
+    asked = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.env, r.stack = {}, SimpleNamespace(env=None)
+    r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
+    r.tag = lambda name, ref: None
+    r.users_state = lambda: asked.append("users") or (_ for _ in ()).throw(ConnectionRefusedError(111, "Connection refused"))
+    r.markets = lambda: (200, {})
+    r.serving = lambda: 200
+    r.started_at = lambda: __import__("time").time()
+    r.start_said = lambda: "start: x"
+    try:
+        stage = r.switch_reader({"fbx-exchange": "x"}, "the switch fixture")
+    except ConnectionRefusedError:
+        stage = None
+    need(stage is not None and not asked and stage.get("serving") is True and stage.get("line") == "start: x",
+         f"a switch reader starts on the fixture journal, which holds no users, without measuring the exchange the load stopped: asked {asked}, stage {stage}")
+
+
+def a_switch_load_leaves_no_earlier_journal_in_the_database_or_the_bucket():
+    events = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.project, r.env, r.stack = "fbx-rehearsal-x", {}, SimpleNamespace(env=None)
+    r.pil = SimpleNamespace(FILES=["-f", "deploy/compose.yaml"])
+    r.compose = lambda *args, timeout=600: events.append(("compose", *args)) or subprocess.CompletedProcess(args, 0, "", "")
+
+    def psql(db, sql):
+        events.append(("psql", sql))
+        return "7" if "fbx_acquire" in sql else "1" if "RETURNING" in sql else ""
+
+    def docker(*args, timeout=600, input=None):
+        events.append(("docker", *args))
+        if args[:1] == ("inspect",):
+            return subprocess.CompletedProcess(args, 0, "MINIO_ROOT_USER=u\nMINIO_ROOT_PASSWORD=p\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    r.psql = psql
+    real = ur.docker
+    ur.docker = docker
+    try:
+        r.switch_load([{"line": "{}", "hash": "00"}])
+    finally:
+        ur.docker = real
+    sql = " ".join(e[1] for e in events if e[0] == "psql")
+    cleared = [e for e in events if e[0] == "docker" and "rm" in e and "--recursive" in e and "--force" in e
+               and any(str(a).rstrip("/").endswith("local/fbx-journal") for a in e)]
+    need(re.search(r"TRUNCATE[^;]*\bjournal\b[^;]*\bsegment\b|TRUNCATE[^;]*\bsegment\b[^;]*\bjournal\b", sql) is not None,
+         f"a switch load empties the journal and its segment definitions together: {sql}")
+    need("archive_walk" in sql, f"a switch load resets the archive walk, which names the earlier journal's position: {sql}")
+    need("DELETE FROM archive_walk" not in sql and re.search(
+        r"UPDATE archive_walk SET through = 0, through_generation = NULL, through_hash = NULL, breach_first = NULL, "
+        r"breach_generation = NULL, breach = NULL WHERE id = 1", sql) is not None,
+         f"a switch load keeps the archive walk's one row (V19 inserts it; the walk reads it with query_one) and sets it to the launch: {sql}")
+    need(len(cleared) == 1, f"a switch load hides every earlier object in the bucket, so the fixture's journal has archived nothing beside another: {events}")
+    order = [e[0] + (":append" if e[0] == "psql" and "fbx_append" in e[1] else "") for e in events]
+    need("psql:append" in order and cleared and events.index(cleared[0]) < order.index("psql:append"),
+         f"the bucket is cleared before the fixture is appended: {order}")
+
+
+def a_start_that_never_serves_fails_naming_the_exchanges_last_lines():
+    clock = Clock()
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.env, r.stack, r.exchange = {}, SimpleNamespace(env=None), "fbx-rehearsal-x-exchange-1"
+    r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
+    r.tag = lambda name, ref: None
+    r.markets = lambda: (None, None)
+    r.serving = lambda: None
+    real = ur.docker, ur.time.monotonic, ur.time.sleep
+    logs = lambda *args, timeout=600, input=None: subprocess.CompletedProcess(
+        args, 0, "listening FBX_LISTEN 127.0.0.1:8080\n", "fbx-exchange: the launch names custody rails this exchange has no settings for\n")
+    ur.docker, ur.time.monotonic, ur.time.sleep = logs, clock.monotonic, clock.sleep
+    said = ""
+    try:
+        r.restage({"fbx-exchange": "x"}, False, "the switch fixture", users=False)
+    except SystemExit as e:
+        said = str(e)
+    finally:
+        ur.docker, ur.time.monotonic, ur.time.sleep = real
+    need("never served" in said and "custody rails this exchange has no settings for" in said,
+         f"a start that never serves fails naming the exchange's last log lines: {said!r}")
+
+
+def a_retimed_fixture_ends_now_and_still_chains_and_names_its_objects():
+    import hashlib
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 14, 19, 30, 0, 250000, tzinfo=timezone.utc).timestamp()
+    stamp = lambda line: datetime.strptime(json.loads(line)["time"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc).timestamp()
+    records, obj, at, gen, seq = ur.switch_fixture()
+    fallback, older, fgen, older_seq, switch_seq = ur.fallback_fixture()
+    doc = json.loads(ur.FALLBACK_FIXTURE.read_text())
+    for name, journal, objects in (("switch", records, {seq: obj}),
+                                   ("fallback", fallback, {older_seq: older, switch_seq: bytes.fromhex(doc["switch"]["object"])})):
+        new, moved = ur.retimed(journal, objects, now)
+        bodies = [json.loads(r["line"]) for r in new]
+        need(len(new) == len(journal) and [b["seq"] for b in bodies] == [json.loads(r["line"])["seq"] for r in journal],
+             f"{name}: a retimed fixture keeps every record in order")
+        need(all(hashlib.sha256(r["line"].encode()).hexdigest() == r["hash"] for r in new)
+             and all(bodies[k]["prev"] == new[k - 1]["hash"] for k in range(1, len(new))),
+             f"{name}: each retimed line hashes to its hash and chains to the one before")
+        need(all(json.dumps(b, sort_keys=True, separators=(",", ":")) == r["line"] for b, r in zip(bodies, new)),
+             f"{name}: each retimed line is canonical JSON")
+        shifts = {round(stamp(n["line"]) - stamp(o["line"]), 6) for n, o in zip(new, journal)}
+        need(len(shifts) == 1 and float(next(iter(shifts))).is_integer(),
+             f"{name}: every record moves by one whole number of seconds: {shifts}")
+        need(0 < now - stamp(new[-1]["line"]) <= 5, f"{name}: the retimed journal ends just before now: {now - stamp(new[-1]['line'])} s")
+        launch_us = int(round(stamp(new[0]["line"]) * 1_000_000))
+        for b in bodies:
+            if b["kind"] != "snapshot":
+                continue
+            k = b["body"]["covers_seq"]
+            o = moved[k]
+            need(hashlib.sha256(o).hexdigest() == b["body"]["digest"], f"{name}: the snapshot of {k} names its retimed object's digest")
+            need(bytes.fromhex(new[k - 1]["hash"]) in o and bytes.fromhex(journal[k - 1]["hash"]) not in o,
+                 f"{name}: the object of {k} holds its covered record's new hash, not the old one")
+            need(b"launched_at\x1b" + launch_us.to_bytes(8, "big") in o, f"{name}: the object of {k} holds the retimed launch time")
+
+
+def a_switch_load_names_every_generation_the_bucket_lists_as_beside():
+    records, _, _, gen, _ = ur.switch_fixture()
+    listing = ("[2026-12-14 20:33:00 UTC]     0B 52acaaa0c27cb5ae4e40b21939bb9ff6/\n"
+               "[2026-12-14 20:33:00 UTC]     0B snapshots/\n")
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.project, r.env, r.stack = "fbx-rehearsal-x", {}, SimpleNamespace(env=None)
+    r.pil = SimpleNamespace(FILES=["-f", "deploy/compose.yaml"])
+    r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
+    r.psql = lambda db, sql: "7" if "fbx_acquire" in sql else "1" if "RETURNING" in sql else ""
+
+    def docker(*args, timeout=600, input=None):
+        if args[:1] == ("inspect",):
+            return subprocess.CompletedProcess(args, 0, "MINIO_ROOT_USER=u\nMINIO_ROOT_PASSWORD=p\n", "")
+        if "ls" in args:
+            return subprocess.CompletedProcess(args, 0, listing, "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    real = ur.docker
+    ur.docker = docker
+    try:
+        r.switch_load(records)
+        r.switch_load(records)
+    finally:
+        ur.docker = real
+    want = ",".join(sorted({"52acaaa0c27cb5ae4e40b21939bb9ff6", gen}))
+    need(r.env.get("FBX_LAUNCH_BESIDE") == want and r.stack.env is r.env,
+         f"a switch load names every generation the bucket lists, and the fixture's own, as FBX_LAUNCH_BESIDE (MinIO lists a prefix whose objects are all delete markers): {r.env.get('FBX_LAUNCH_BESIDE')!r}, want {want!r}")
+    extra = str(ur.HERE / "upgrade_rehearsal.switch.compose.yaml")
+    need(r.pil.FILES.count(extra) == 1 and r.pil.FILES[r.pil.FILES.index(extra) - 1] == "-f",
+         f"the switch stages add their compose file once: {r.pil.FILES}")
+    text = (ur.HERE / "upgrade_rehearsal.switch.compose.yaml").read_text() if Path(extra).exists() else ""
+    need(re.search(r"^  exchange:\n    environment:\n      FBX_LAUNCH_BESIDE: \"\$\{FBX_LAUNCH_BESIDE:\?[^}]+\}\"$", text, re.M) is not None,
+         f"the switch compose file passes FBX_LAUNCH_BESIDE to the exchange and refuses it unset: {text!r}")
+
+
+def each_switch_stage_that_reads_the_switch_object_has_it_put_after_its_load():
+    events = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.clock = lambda: 1_797_000_000.0
+    r.switch_load = lambda records: events.append(("load", len(records)))
+    r.switch_object = lambda obj, generation, seq, put=True: events.append(("put" if put else "rm", seq))
+    stage = {"line": "", "served_s": 1.0, "serving": True}
+    r.switch_reader = lambda images, label: events.append(("read", label)) or dict(stage)
+    r.switch_refusal = lambda images, label: events.append(("read", label)) or {"log": "", "served": False, "exit_code": 1, "restarts": 1}
+    with contextlib.redirect_stdout(io.StringIO()):
+        r.switch_stages({}, {}, 60.0)
+    _, _, _, _, seq = ur.switch_fixture()
+    for label in ("the switch fixture", "a recovery cut after the switch"):
+        at = events.index(("read", label))
+        before = events[:at]
+        loads = [k for k, e in enumerate(before) if e[0] == "load"]
+        puts = [k for k, e in enumerate(before) if e == ("put", seq)]
+        rms = [k for k, e in enumerate(before) if e == ("rm", seq)]
+        need(loads and puts and puts[-1] > loads[-1] and (not rms or puts[-1] > rms[-1]),
+             f"{label}: the switch object is put after the last load, which hides every object, and after any removal: {before}")
+
+
+def retiming_refuses_a_time_it_does_not_shift():
+    records, obj, at, gen, seq = ur.switch_fixture()
+    now = 1_797_000_000.0
+    stamp = (1_797_000_000 * 1_000_000).to_bytes(8, "big")
+    for name, journal, objects in (
+            ("an object time other than launched_at", records, {seq: obj.replace(b"recovered_at\xf6", b"recovered_at\x1b" + stamp)}),
+            ("a record body time", [records[0], {"line": records[1]["line"].replace('"tick":10000', '"tick":10000,"listed_at":"2026-11-05T03:00:00.000000Z"'), "hash": ""}] + records[2:],
+             {seq: obj})):
+        try:
+            ur.retimed(journal, objects, now)
+            said = None
+        except SystemExit as e:
+            said = str(e)
+        need(said is not None and "time" in said, f"retiming fails hard on {name}, which it does not know how to shift: {said!r}")
+
+
+def the_retimed_sample_is_what_retiming_makes_now():
+    sample = json.loads(ur.RETIMED_SAMPLE.read_text()) if ur.RETIMED_SAMPLE.exists() else {}
+    made = ur.retimed_sample(sample.get("now", 0))
+    need(sample and made == sample,
+         "check/switch_retimed_sample.json is ur.retimed_sample at its own now; the writer test "
+         "the_retimed_switch_fixtures_are_what_the_writer_writes_at_the_shifted_time pins it to the writer's bytes")
+
+
+def the_archive_walk_reset_must_change_its_one_row():
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.project, r.env, r.stack = "fbx-rehearsal-x", {}, SimpleNamespace(env=None)
+    r.pil = SimpleNamespace(FILES=["-f", "deploy/compose.yaml"])
+    r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, 0, "", "")
+    r.psql = lambda db, sql: "7" if "fbx_acquire" in sql else ""
+    real = ur.docker
+    ur.docker = lambda *args, timeout=600, input=None: subprocess.CompletedProcess(args, 0, "MINIO_ROOT_USER=u\nMINIO_ROOT_PASSWORD=p\n", "")
+    try:
+        r.switch_load([{"line": "{}", "hash": "00"}])
+        said = None
+    except SystemExit as e:
+        said = str(e)
+    finally:
+        ur.docker = real
+    need(said is not None and "archive walk" in said, f"a switch load fails clearly when the archive walk reset changes no row: {said!r}")
+
+
+def the_older_readers_log_keeps_its_streams_apart():
+    refusal = OLDER_REFUSAL
+    why, _ = older_reader([
+        {"log": "", "state": ("true", 0, 0), "status": None},
+        {"log": "listening FBX_LISTEN 127.0.0.1:8080", "stderr": refusal + "\n", "state": ("false", 1, 0), "status": None}])
+    need(not why, f"a stdout line without a final newline does not swallow the refusal on stderr: {why}")
 
 
 def a_counted_start_excludes_the_rehearsals_own_reads():
@@ -433,8 +865,8 @@ def a_counted_start_excludes_the_rehearsals_own_reads():
     r.env, r.stack = {}, SimpleNamespace(env=None)
 
     def compose(*args, timeout=600):
-        events.append(args[0])
-        if args[:1] == ("up",):
+        events.append(args[0] if args[0] != "up" or "exchange" in args else "up front")
+        if args[:1] == ("up",) and "exchange" in args:
             rows["read"] += 200
         return subprocess.CompletedProcess(args, 0, "", "")
 
@@ -508,11 +940,13 @@ def scheduled_snapshots_run():
     wf = wf_path.read_text()
     need(re.search(r'^  schedule:\n    - cron: "[0-9]+ [0-9]+ \* \* \*"$', wf, re.M) is not None, "the workflow runs daily on a cron")
     need("python3 -I check/upgrade_rehearsal.py --snapshots" in wf, "the workflow runs the rehearsal's snapshot stages")
+    need("python3 -I check/upgrade_rehearsal.py --switch" in wf, "the workflow runs the rehearsal's switch stages")
     need("python3 -I check/upgrade_rehearsal_selftest.py" in wf, "the workflow runs this selftest first")
     need("github.ref == 'refs/heads/main'" in wf, "the workflow runs on main only")
     need("pull_request" not in wf, "no pull request starts it")
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     need("--snapshots" not in ci, "the pull request workflow never runs the snapshot stages")
+    need("--switch" not in ci, "the pull request workflow never runs the switch stages")
 
 
 def records_a_real_play():
@@ -575,10 +1009,25 @@ def main():
     probes_name_the_refusal_body()
     a_refusal_is_printed_whole()
     snapshot_stages()
+    switch_stages()
+    the_older_reader_is_judged_on_its_refusal_and_its_exit()
+    the_fallback_fixture_holds_an_encoding_4_snapshot_then_the_switch()
+    the_older_reader_is_the_pinned_release_before_s2a()
+    a_recovery_line_chains_from_its_parent()
     newest_snapshot_reads_the_record_line()
     snapshot_hour_alignment()
     restage_recreates_the_front_with_the_exchange()
     rollback_waits_for_the_largest_tail_the_hour_allows()
+    a_switch_reader_starts_on_the_fixture_without_asking_the_stopped_exchange_for_users()
+    a_switch_load_leaves_no_earlier_journal_in_the_database_or_the_bucket()
+    a_start_that_never_serves_fails_naming_the_exchanges_last_lines()
+    a_retimed_fixture_ends_now_and_still_chains_and_names_its_objects()
+    a_switch_load_names_every_generation_the_bucket_lists_as_beside()
+    each_switch_stage_that_reads_the_switch_object_has_it_put_after_its_load()
+    retiming_refuses_a_time_it_does_not_shift()
+    the_retimed_sample_is_what_retiming_makes_now()
+    the_archive_walk_reset_must_change_its_one_row()
+    the_older_readers_log_keeps_its_streams_apart()
     a_counted_start_excludes_the_rehearsals_own_reads()
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     scheduled_snapshots_run()
