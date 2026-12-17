@@ -389,6 +389,7 @@ LIGHT_PLANTS = {
 TABLE = """[classes]
 docs = []
 rust = ["check"]
+core = ["check"]
 deploy = ["deploy-records"]
 main = ["check"]
 full = ["check", "deploy-records"]
@@ -396,9 +397,10 @@ full = ["check", "deploy-records"]
 [paths]
 "specs" = "docs"
 "README.md" = "docs"
-"crates" = "full"
-"crates/fbx-api" = "rust"
+"crates" = "core"
 "crates/fbx-api/migrations" = "full"
+"crates/fbx-io/migrations" = "full"
+"crates/fbx-budget/src/lib.rs" = "full"
 "crates/fbx-api/src/internal_tls.rs" = "full"
 "crates/fbx-api/src/retention.rs" = "full"
 "deploy/aws" = "deploy"
@@ -425,15 +427,41 @@ TABLE_PLANTS = {
     "the class table itself in a lower class": TABLE + '"check/ci_classes.toml" = "docs"\n',
     "every check script in a lower class": TABLE + '"check" = "rust"\n',
     "Cargo.lock in a lower class, so cargo audit and deny would not run": TABLE + '"Cargo.lock" = "rust"\n',
-    "a migration in a lower class": TABLE + '"crates/fbx-io" = "rust"\n',
+    "a migration in a lower class": TABLE.replace('"crates/fbx-io/migrations" = "full"\n', '"crates/fbx-io/migrations" = "rust"\n'),
     "an fbx-api migration in a lower class": TABLE.replace('"crates/fbx-api/migrations" = "full"\n', ""),
-    "fbx-core in a lower class": TABLE + '"crates/fbx-core" = "rust"\n',
-    "fbx-journal's record formats in a lower class": TABLE + '"crates/fbx-journal/src" = "rust"\n',
+    "a migration under a crate in the crate class": TABLE.replace('"crates/fbx-io/migrations" = "full"\n', ""),
+    "fbx-budget's timings, which the deploy suites read, in the crate class": TABLE.replace('"crates/fbx-budget/src/lib.rs" = "full"\n', ""),
+    "fbx-core in a class without the crate jobs": TABLE + '"crates/fbx-core" = "docs"\n',
+    "fbx-journal's record formats in a class without the crate jobs": TABLE + '"crates/fbx-journal/src" = "docs"\n',
+    "fbx-server's ledgers in a class without the crate jobs": TABLE + '"crates/fbx-server" = "deploy"\n',
+    "fbx-io's archive in a class without the crate jobs": TABLE + '"crates/fbx-io/src" = "docs"\n',
+    "fbx-api in a class without the crate jobs": TABLE + '"crates/fbx-api" = "deploy"\n',
+    "fbx-api's custody lease in a class without the crate jobs": TABLE + '"crates/fbx-api/src/service.rs" = "docs"\n',
+    "fbx-api's deposit and withdrawal routes in a class without the crate jobs": TABLE + '"crates/fbx-api/src/http.rs" = "deploy"\n',
     "the custody link in a lower class": TABLE.replace('"crates/fbx-api/src/internal_tls.rs" = "full"\n', ""),
-    "a new crate in a lower class": TABLE.replace('"crates" = "full"', '"crates" = "rust"'),
+    "a new crate in a class without the crate jobs": TABLE.replace('"crates" = "core"', '"crates" = "deploy"'),
+    "the crate class without the crate jobs": TABLE.replace('core = ["check"]', "core = []"),
     "an unknown top-level path in a lower class": TABLE + '"new-top-level" = "docs"\n',
     "a class table that does not parse": TABLE + "[paths\n",
 }
+
+CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds", "deploy-cert", "fuzz-smoke"]
+REAL_WORKFLOW = (HERE.parent / ".github" / "workflows" / "ci.yml").read_text()
+REAL_TABLE = (HERE / "ci_classes.toml").read_text()
+
+
+def without_crate_job(job):
+    lines = REAL_TABLE.splitlines(keepends=True)
+    out = []
+    for line in lines:
+        if line.startswith("core = ["):
+            line = line.replace(f'"{job}", ', "").replace(f', "{job}"', "")
+        out.append(line)
+    return "".join(out)
+
+
+CRATE_PLANTS = {f"the crate class without {job}, which a class A crate path needs": without_crate_job(job) for job in CRATE_JOBS}
+CRATE_PLANTS["fbx-api, its custody lease among it, in the Rust class"] = REAL_TABLE + '"crates/fbx-api" = "rust"\n'
 
 COMPOSITE_GOOD = f"""
 runs:
@@ -555,10 +583,23 @@ def main():
         if r.returncode == 0:
             fails += 1
             print("FAIL a gated workflow with no class table is taken")
+        r = run_tree(REAL_WORKFLOW, None, "yml", tmp, REAL_TABLE)
+        if r.returncode != 0:
+            fails += 1
+            print(f"FAIL the repo's workflow with its class table is refused: {r.stdout}{r.stderr}")
+        for what, table in CRATE_PLANTS.items():
+            if table == REAL_TABLE:
+                fails += 1
+                print(f"FAIL the plant {what!r} changes nothing")
+                continue
+            r = run_tree(REAL_WORKFLOW, None, "yml", tmp, table)
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
     if fails:
         sys.exit(f"{fails} failed")
-    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LANE_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + 2
-    print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, and two scheduled DL380 workflows, one per filing command")
+    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LANE_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + len(CRATE_PLANTS) + 2
+    print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, the repo's own workflow and class table with every crate job in the crate class, and two scheduled DL380 workflows, one per filing command")
 
 
 if __name__ == "__main__":
