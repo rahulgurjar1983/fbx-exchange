@@ -64,7 +64,8 @@ FALLBACK_FIXTURE = HERE / "switch_fallback_fixture.json"
 RETIMED_SAMPLE = HERE / "switch_retimed_sample.json"
 TIME_KEY = re.compile(r"_at$|time|scheduled|until|expir")
 SWITCH_GENERATION = "51" * 16
-OLD_REFUSAL = re.compile(r"fbx-exchange: .*\ba snapshot encoding that never was: 5")
+PRE_S2A_READER = "431560dc8efe5f6056be168fec22f87339803cff"
+OLDER_REFUSAL = "fbx-exchange: the writer: replay at {}: a snapshot record of encoding 5 inside a record format 2 generation"
 REFUSAL_WAIT_S = 300
 STAGES = ("s1a", "s1b", "s1b_again", "rollback")
 BUCKET_SNAPSHOTS = "/data/fbx-journal/snapshots"
@@ -253,6 +254,11 @@ def switch_fixture():
     return records, bytes.fromhex(doc["object"]), at, switch["covers_gen"], switch["covers_seq"]
 
 
+def switch_record():
+    line = json.loads(json.loads(SWITCH_FIXTURE.read_text())["journal"][2]["line"])
+    return f"{line['gen']}:{line['seq']}"
+
+
 def fallback_fixture():
     doc = json.loads(FALLBACK_FIXTURE.read_text())
     older = doc["older"]
@@ -388,6 +394,10 @@ def recovery_line(parent, generation):
     return {"line": line, "hash": hashlib.sha256(line.encode()).hexdigest()}
 
 
+def older_refusal(switch_record):
+    return re.compile(re.escape(OLDER_REFUSAL.format(switch_record)) + r"(; .*)?")
+
+
 def judge_switch(f):
     out = {i: [] for i in SWITCH_CHECK_IDS}
     bound = f["bound_s"]
@@ -401,8 +411,9 @@ def judge_switch(f):
     if not switch["serving"]:
         out["U23"].append("it never served /v1/status")
     old = f["stages"]["old"]
-    if not any(OLD_REFUSAL.fullmatch(line) for line in old["log"].splitlines()):
-        out["U24"].append(f"the older release's log has no line {OLD_REFUSAL.pattern!r}: {old['log'][-300:]!r}")
+    refusal = older_refusal(f["switch_record"])
+    if not any(refusal.fullmatch(line) for line in old["log"].splitlines()):
+        out["U24"].append(f"the older release's log has no line {refusal.pattern!r}: {old['log'][-300:]!r}")
     if old["served"]:
         out["U24"].append("the older release started its writer (a start line) on a journal holding the switch")
     if old["exit_code"] == 0 and old["restarts"] == 0:
@@ -492,6 +503,15 @@ def build(tree, context, tag, dockerfile=None):
     if r.returncode != 0:
         die(f"docker build {tag} exited {r.returncode}: {(r.stdout + r.stderr)[-1500:]}")
     say(f"built {tag} in {time.monotonic() - t0:.0f} s")
+
+
+def build_older_reader(tmp, project):
+    tree = tmp / "older"
+    tree.mkdir()
+    export_tree(PRE_S2A_READER, tree)
+    tag = f"fbx-rehearsal-build:older-exchange-{project}"
+    build(tree, tree, tag, tree / "Dockerfile")
+    return {"fbx-exchange": tag}
 
 
 def export_tree(sha, dest):
@@ -1086,7 +1106,7 @@ class Rehearsal:
             stage["exit_code"] = int(state[1]) if exited else stage["exit_code"]
             stage["restarts"] = int(state[2])
             stage["served"] = any(line.startswith("start: ") for line in stage["log"].splitlines())
-            refused = any(OLD_REFUSAL.fullmatch(line) for line in stage["log"].splitlines())
+            refused = any(older_refusal(switch_record()).fullmatch(line) for line in stage["log"].splitlines())
             if self.monotonic() >= deadline:
                 break
             self.sleep(1)
@@ -1094,15 +1114,15 @@ class Rehearsal:
         say(f"{label}: refusal line {'seen' if refused else 'not seen'}, served {stage['served']}, exit {stage['exit_code']}, restarts {stage['restarts']}")
         return stage
 
-    def switch_stages(self, from_images, to_images, bound):
+    def switch_stages(self, older_images, to_images, bound):
         records, obj, at, generation, seq = switch_fixture()
         records, moved = retimed(records, {seq: obj}, self.clock())
         obj = moved[seq]
-        f = {"bound_s": bound, "switch_at": at, "stages": {}}
+        f = {"bound_s": bound, "switch_at": at, "switch_record": switch_record(), "stages": {}}
         self.switch_load(records)
         self.switch_object(obj, generation, seq)
         f["stages"]["switch"] = self.switch_reader(to_images, "the switch fixture")
-        f["stages"]["old"] = self.switch_refusal(from_images, "the older reader")
+        f["stages"]["old"] = self.switch_refusal(older_images, "the older reader")
         self.switch_object(obj, generation, seq, put=False)
         f["stages"]["missing"] = self.switch_reader(to_images, "the switch object missing")
         self.switch_load(records[:2] + [recovery_line(records[1], SWITCH_GENERATION)])
@@ -1248,6 +1268,11 @@ def main():
         from_images = {"fbx-exchange": f"{pre}from-exchange-{project}", "fbx-front": f"{pre}from-front-{project}",
                        "fbx-minio": f"{pre}minio-{project}", "fbx-chrony": f"{pre}chrony-{project}"}
         to_images = {"fbx-exchange": f"{pre}to-exchange-{project}", "fbx-front": f"{pre}to-front-{project}"}
+        older_images = {}
+        if args.switch:
+            if git(ROOT, "merge-base", "--is-ancestor", PRE_S2A_READER, head)[0] != 0:
+                die(f"the older reader {PRE_S2A_READER} is not an ancestor of {head} in this clone; fetch the history")
+            older_images = build_older_reader(tmp, project)
         secrets_dir, fixture, invites_dir, keys = tmp / "secrets", tmp / "fixture", tmp / "invites", tmp / "keys"
         for d in (fixture, invites_dir, keys):
             d.mkdir(mode=0o700)
@@ -1277,7 +1302,7 @@ def main():
                 if red:
                     die(f"the snapshot stages turned {red} red")
             if args.switch:
-                red = r.switch_stages(from_images, to_images, bound)
+                red = r.switch_stages(older_images, to_images, bound)
                 if red:
                     die(f"the switch stages turned {red} red")
         finally:
@@ -1287,7 +1312,7 @@ def main():
                 rollout_play_truth.record(args.record, Path(args.play_log).read_text(), Path(args.settings_before).read_text(),
                                           Path(args.settings_after).read_text())
                 say(f"recorded the play's changed tasks and the before and after settings in {args.record}")
-            for ref in [*from_images.values(), *to_images.values()]:
+            for ref in [*from_images.values(), *to_images.values(), *older_images.values()]:
                 docker("rmi", ref)
             r.teardown()
     say(f"RESULT PASS: from {from_sha[:12]} to {to[:12]}, {len(CHECK_IDS)} checks green" + (f", {len(PLANTS)} planted breaks red as declared" if args.plants else "")
