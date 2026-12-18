@@ -122,7 +122,7 @@ PILOT_LAUNCH = {"BTC": {"deposit_day": 180_000, "day": 1_800_000, "exchange_day"
 PILOT_MAXIMUM = {"BTC": {"deposit_day": 270_000, "day": 2_700_000, "exchange_day": 2_700_000, "net": 450_000}, "USDT": {"deposit_day": 100_000_000, "day": 1_000_000_000, "exchange_day": 1_000_000_000, "net": 250_000_000}}
 UNPREPARED_MAX = datetime.timedelta(minutes=60)
 DEPOSIT_DAY_MAINNET_LATER = True
-UNPREPARED_AGE_WRITER_LATER = True
+UNPREPARED_AGE_WRITER_LATER = False
 SEATS = ("auditor", "maker", "retail-1", "retail-2")
 PAUSE_CAUSES = ("node", "operator", "provider", "uncertain_send", "usdt_check")
 TRANSFER = bytes.fromhex("a9059cbb")
@@ -887,6 +887,9 @@ ZS = {
     "deposit_day": "a credit keeps its account's credits of the asset on the record's UTC day within the deposit_day in force (plan 1zs section 3.2)",
     "credit_out": "a suspense_credited keeps the account's credits of the asset on its UTC day within the deposit_day in force (plan 1zs section 3.2)",
     "age": "a send or bump is prepared at most 60 minutes after its authorization's time (plan 1zs R1)",
+    "r1x": "an expired send or bump is prepared only while its rail is paused, without a live completion, at one live nonce, and followed in its transaction by its final completion (plan 1zs R1x)",
+    "r1x_sent": "a recovery preparation is never sent (plan 1zs R1x)",
+    "r1x_broadcast": "a recovery preparation is never broadcast (plan 1zs R1x)",
     "r2": "while a withdrawal has an expired attempt only a cancel is authorized (plan 1zs R2)",
     "r3": "a withdrawal_requested on a rail with an expired attempt is refused with reason limit (plan 1zs R3)",
 }
@@ -972,6 +975,8 @@ class Replay:
         self.paused = set()
         self.snapshot_seq = 0
         self.expect = []
+        self.r1x_wait = None
+        self.r1x_block = None
         self.chain = None
         self.enrolled = {}
         self.seats = {}
@@ -1047,6 +1052,8 @@ class Replay:
 
     def balance(self, checks, record):
         body, account = record["body"], record["account"]
+        if self.r1x_block is not None:
+            checks[ZS["r1x"]] = record.get("time") == self.r1x_block
         key = (account, body["asset"])
         order = (account in LEDGERS, account, body["asset"])
         checks["a balance block is by user accounts, then ledger accounts, each rising, then asset (section 3)"] = self.last_key is None or order > self.last_key
@@ -1090,6 +1097,19 @@ class Replay:
         self.cause = kind
         self.move_rule = None
         self.pending_book = body.get("book") if isinstance(body, dict) else None
+        self.r1x_block = None
+        if self.r1x_wait is not None:
+            want_id, want_attempt, want_time = self.r1x_wait
+            self.r1x_wait = None
+            checks[ZS["r1x"]] = (
+                kind == "withdrawal_completed"
+                and isinstance(body, dict)
+                and body.get("id") == want_id
+                and body.get("attempt") == want_attempt
+                and record.get("time") == want_time
+            )
+            if checks[ZS["r1x"]]:
+                self.r1x_block = want_time
         if self.expect:
             want = self.expect.pop(0)
             checks[f"a reopening of a withdrawal with a live paid-twice record writes {want[0]} next, in its transaction (section 4)"] = (
@@ -1472,16 +1492,25 @@ class Replay:
             return
         attempt = body["attempt"]
         newest = max(w.attempts) if w.attempts else 0
+        recovery = False
         if gen.mainnet:
             terms = w.authorized.get(attempt)
-            checks["a mainnet withdrawal_prepared is its withdrawal's newest authorized attempt (spec 1m section 2)"] = terms is not None and attempt == max(w.authorized)
-            checks["withdrawal_prepared from requested (a send, attempt 1, or a cancel over an earlier authorized attempt), in_flight, or sending after a refused broadcast or as a cancel (the state machine, spec 1m section 2)"] = self.may_prepare(w, body["kind"], attempt, True)
-            checks["while a rail is paused only a cancel is authorized or prepared (spec 1m section 5)"] = body["kind"] == "cancel" or "paused" not in self.flags_of(w.rail)
+            expired = (
+                terms is not None
+                and body["kind"] != "cancel"
+                and not w.house
+                and attempt in w.auth_high
+                and self.attempt_age(w, attempt) > UNPREPARED_MAX
+            )
+            recovery = expired and self.r1x_allowed(w, attempt)
+            checks["a mainnet withdrawal_prepared is its withdrawal's newest authorized attempt (spec 1m section 2)"] = terms is not None and (attempt == max(w.authorized) or recovery)
+            checks["withdrawal_prepared from requested (a send, attempt 1, or a cancel over an earlier authorized attempt), in_flight, or sending after a refused broadcast or as a cancel (the state machine, spec 1m section 2)"] = self.may_prepare(w, body["kind"], attempt, True) or recovery
+            checks["while a rail is paused only a cancel is authorized or prepared (spec 1m section 5)"] = body["kind"] == "cancel" or "paused" not in self.flags_of(w.rail) or recovery
             houses = {a for r, a, _ in self.house_addresses if r == w.rail}
             problems = ["no authorization"] if terms is None else (["its kind is not its authorization's"] if terms["kind"] != body["kind"] else terms_problems(w.rail, body["tx"], terms, body["change"], houses, gen.zr))
             checks[f"a withdrawal_prepared's signed bytes carry exactly its authorization's terms (spec 1m section 2) ({'; '.join(problems) or 'ok'})"] = not problems
             if not w.house:
-                checks["a mainnet withdrawal_prepared's destination is an active owner wallet at its time, except a cancel (spec 1m section 5)"] = body["kind"] == "cancel" or self.active_wallet(w.rail, w.to)
+                checks["a mainnet withdrawal_prepared's destination is an active owner wallet at its time, except a cancel (spec 1m section 5)"] = body["kind"] == "cancel" or recovery or self.active_wallet(w.rail, w.to)
             parsed = parsed_tx(w.rail, body["tx"], None if gen.zr else 1)
             checks["a mainnet withdrawal_prepared's txid is computed from its tx: Bitcoin's double SHA-256 without witnesses, Ethereum's Keccak-256 (spec 1m section 2)"] = parsed is None or parsed["txid"] == body["txid"]
             if is_ethereum(w.rail):
@@ -1490,12 +1519,15 @@ class Replay:
                     self.zr_terms(checks, w, body["kind"], terms, parsed, gen)
             self.fenced(checks, body["fence"])
             if terms is not None and body["kind"] != "cancel" and not w.house and attempt in w.auth_high:
-                checks[ZS["age"]] = self.attempt_age(w, attempt) <= UNPREPARED_MAX
+                checks[ZS["age"]] = not expired or recovery
+                if recovery:
+                    checks[ZS["r1x"]] = True
+                    self.r1x_wait = (body["id"], attempt, record["time"])
         else:
             checks["an attempt is one past the withdrawal's last prepared attempt"] = attempt == newest + 1
             checks["withdrawal_prepared from requested (a send, attempt 1), in_flight, or sending after a refused broadcast (the state machine)"] = self.may_prepare(w, body["kind"], attempt, False)
-        checks["no attempt on a paused asset's rails (section 4, reconciliation)"] = asset_of(w.rail) not in self.paused or (gen.mainnet and body["kind"] == "cancel")
-        w.attempts[attempt] = {"kind": body["kind"], "txid": body["txid"], "network_fee": int(body["network_fee"]), "sent": False}
+        checks["no attempt on a paused asset's rails (section 4, reconciliation)"] = asset_of(w.rail) not in self.paused or (gen.mainnet and body["kind"] == "cancel") or recovery
+        w.attempts[attempt] = {"kind": body["kind"], "txid": body["txid"], "network_fee": int(body["network_fee"]), "sent": False, "recovery": recovery}
         if gen.zr and is_ethereum(w.rail):
             parsed = parsed_tx(w.rail, body["tx"], None)
             if parsed is not None:
@@ -1537,6 +1569,7 @@ class Replay:
         checks["withdrawal_sent from sending, naming the newest prepared attempt not yet sent (the state machine)"] = w.state == "sending" and unsent and body["attempt"] == max(unsent)
         a = w.attempts.get(body["attempt"])
         checks["withdrawal_sent's txid is its attempt's"] = a is not None and a["txid"] == body["txid"]
+        checks[ZS["r1x_sent"]] = not (a is not None and a.get("recovery", False))
         if a:
             a["sent"] = True
         w.state = "in_flight"
@@ -1546,6 +1579,7 @@ class Replay:
         if not w:
             return
         checks["a broadcast follows its attempt's withdrawal_prepared"] = body["attempt"] in w.attempts
+        checks[ZS["r1x_broadcast"]] = not w.attempts.get(body["attempt"], {}).get("recovery", False)
         if gen.mainnet:
             results = w.broadcasts.get(body["attempt"], [])
             checks["a mainnet withdrawal_broadcast changes its attempt's result: one equal to the attempt's newest journaled result is refused (spec 1m; the writer answers it with that record)"] = not results or results[-1] != body["result"]
@@ -1590,10 +1624,25 @@ class Replay:
     def attempt_age(self, w, attempt):
         return w.auth_high[attempt] - w.auth_time[attempt]
 
+    def r1x_allowed(self, w, attempt):
+        if "paused" not in self.flags_of(w.rail):
+            return False
+        if any(c["live"] for c in w.completions):
+            return False
+        if is_ethereum(w.rail):
+            nonces = {w.authorized[n]["inputs_or_nonce"] for n in self.live_attempts(w)}
+            if len(nonces) > 1:
+                return False
+        return True
+
     def expired(self, w):
         return [
             n for n, t in w.authorized.items()
-            if t["kind"] in ("send", "bump") and n in w.auth_high and n not in w.attempts and self.attempt_age(w, n) > UNPREPARED_MAX
+            if t["kind"] in ("send", "bump") and n in w.auth_high
+            and (
+                (n not in w.attempts and self.attempt_age(w, n) > UNPREPARED_MAX)
+                or w.attempts.get(n, {}).get("recovery", False)
+            )
         ]
 
     def rail_expired(self):
@@ -2694,6 +2743,8 @@ def run(journal, items):
         checks = {}
         journal.replay.finish(checks, journal.tail[1])
         checks["the journal does not end inside a reopening's transaction"] = not journal.replay.expect
+        checks[ZS["r1x"]] = journal.replay.r1x_wait is None
+        journal.replay.r1x_wait = None
         for name, ok in checks.items():
             fails += not ok
             print(f"{'PASS' if ok else 'FAIL'} {journal.name} end: {name}")

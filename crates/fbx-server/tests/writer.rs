@@ -11522,6 +11522,59 @@ async fn try_mainnet_writer_with(
     .await
 }
 
+#[tokio::test]
+async fn a_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared() {
+    let w = world().await;
+    let records = mainnet_journal();
+    let authorized = records[28].time;
+    let at = |minutes: u64| UtcMicros::new(authorized.get() + minutes * 60 * 1_000_000);
+    let mut replayed = mainnet_writer(&w, 29).await;
+    replayed
+        .clock_sample(at(61), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a record 61 minutes after the authorization");
+    replayed
+        .clock_sample(at(30), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a record after a clock step back to 30 minutes");
+    let head = replayed.head();
+    let refused = replayed
+        .snapshot(at(30))
+        .await
+        .expect_err("a snapshot of an unprepared authorization waits for slice 15");
+    assert!(
+        refused
+            .to_string()
+            .contains("waits for plan 1zs's slice 15"),
+        "{refused}"
+    );
+    assert!(
+        !replayed.is_stopped(),
+        "a refused snapshot leaves the writer running"
+    );
+    assert_eq!(replayed.head(), head, "a refused snapshot writes nothing");
+    replayed
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut restarted = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("a restart replays from the launch");
+    assert_eq!(restarted.restored_from(), None, "no snapshot was written");
+    let Body::Custody(preparation) = records[29].body.clone() else {
+        panic!("the fixture's preparation");
+    };
+    let refused = restarted
+        .prepared(preparation, at(30))
+        .await
+        .expect_err("the high-water time stays at 61 minutes after the step back and the restart");
+    assert!(
+        refused.to_string().contains("more than 60 minutes"),
+        "{refused}"
+    );
+}
+
 /// A limit buy by `a001` with a client id it has not used, under its own sell at 10 200 000.
 fn pilot_buy() -> Request {
     place(PILOT_A001, 2, Side::Buy, 10_100_000, 1)
@@ -18080,6 +18133,55 @@ async fn the_writer_launches_no_pilot_rules_journal() {
                 && refused
                     .to_string()
                     .contains("a pilot-rules journal cannot launch until plan 1zr's slice S6"),
+            "{what}: {refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pilot_rules_launch_waits_for_slice_15s_authorization_times() {
+    let rehearsal: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_pilot_eth.json"
+    ))
+    .expect("the pilot-eth vectors");
+    let rehearsal_launch = Record::parse_line(
+        rehearsal["journals"][1]["lines"][0]["line"]
+            .as_str()
+            .expect("line"),
+    )
+    .expect("the rehearsal launch");
+    for (what, launch) in [
+        ("a mainnet journal", mainnet_journal().remove(0)),
+        ("a rehearsal journal", rehearsal_launch),
+    ] {
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &launch.body
+        else {
+            panic!("{what} launches with terms")
+        };
+        let w = world().await;
+        let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
+            .await
+            .expect("the lease is free");
+        let Err(refused) = Writer::start_format_2(
+            db,
+            w.store.clone(),
+            launch.position.generation(),
+            launch.time,
+            TEST_CLOCK_ERROR_NS,
+            terms.clone(),
+        )
+        .await
+        else {
+            panic!("{what} launched")
+        };
+        assert!(
+            refused.is_refused()
+                && refused.to_string().contains(
+                    "until plan 1zs's slice 15 snapshots each authorization's time and time_high"
+                ),
             "{what}: {refused}"
         );
     }

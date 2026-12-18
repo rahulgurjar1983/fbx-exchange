@@ -619,6 +619,14 @@ impl Book {
             .is_some_and(Ledgers::holds_house_operation)
     }
 
+    /// Whether a restore could not rebuild an authorization's age from this state, which
+    /// encoding 4 and 5 cannot carry until plan 1zs's slice 15 (section 2.4).
+    pub(crate) fn holds_expiry_clock(&self) -> bool {
+        self.ledgers
+            .as_ref()
+            .is_some_and(Ledgers::holds_expiry_clock)
+    }
+
     /// Whether the limits in force carry plan 1zs's five-key form, whose snapshot encoding 4
     /// cannot write until slice 15 (plan 1zs section 3.2).
     pub(crate) fn limits_have_deposit_day(&self) -> bool {
@@ -637,6 +645,15 @@ impl Book {
         self.ledgers
             .as_ref()
             .is_some_and(|ledgers| ledgers.active_wallet(rail, address, time))
+    }
+
+    /// Whether `event` is a recovery preparation of its withdrawal at `time` (plan 1zs R1x).
+    pub(crate) fn recovery_preparation(
+        &self,
+        event: &CustodyEvent,
+        time: UtcMicros,
+    ) -> Result<bool, WriterError> {
+        self.custody()?.recovery_preparation(event, time)
     }
 
     /// The open batch's rule version, the market limits in force, and those waiting for the
@@ -1323,6 +1340,12 @@ impl Book {
         if let Some(first) = self.custody()?.requested_at(account, client_id) {
             return Ok(first);
         }
+        if self.custody()?.is_pilot_rules() && self.custody()?.rail_expired(rail, tx.time) {
+            return Err(WriterError::refused_as(
+                Reason::Limit,
+                "a request on a rail with an expired attempt",
+            ));
+        }
         if ledger_of(account).is_some() {
             return Err(WriterError::refused("a withdrawal by no user's account"));
         }
@@ -1388,6 +1411,40 @@ impl Book {
         tx: &mut Tx,
         event: &CustodyEvent,
     ) -> Result<Position, WriterError> {
+        if self.custody()?.recovery_preparation(event, tx.time)? {
+            return Err(WriterError::refused(
+                "a recovery preparation is taken only with its final completion",
+            ));
+        }
+        self.prepare_inner(tx, event, None)
+    }
+
+    /// Writes a recovery preparation and its final completion together (plan 1zs R1x): an
+    /// expired send or bump read from the chain while its rail is paused, journaled with the
+    /// completion that ends the withdrawal, so no reader sees bytes that are not final.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
+    /// `landing` is that attempt's completion.
+    pub(crate) fn prepare_recovery(
+        &mut self,
+        tx: &mut Tx,
+        event: &CustodyEvent,
+        landing: Landing,
+    ) -> Result<Position, WriterError> {
+        if !self.custody()?.recovery_preparation(event, tx.time)? {
+            return Err(WriterError::refused("not a recovery preparation"));
+        }
+        self.prepare_inner(tx, event, Some(landing))
+    }
+
+    fn prepare_inner(
+        &mut self,
+        tx: &mut Tx,
+        event: &CustodyEvent,
+        landing: Option<Landing>,
+    ) -> Result<Position, WriterError> {
         let base = match event {
             CustodyEvent::Pilot(pilot) => match pilot.as_ref() {
                 fbx_journal::PilotEvent::Prepared { base, fence } => {
@@ -1438,6 +1495,7 @@ impl Book {
         else {
             return Err(WriterError::refused("not a withdrawal_prepared"));
         };
+        self.ledgers_mut()?.inventory_tick(tx.time);
         let account = match self.custody()?.prepare_check(*id, *attempt, *kind)? {
             Step::Repeat(first) => {
                 self.custody()?.prepare_repeat_check(event)?;
@@ -1453,6 +1511,9 @@ impl Book {
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?
             .prepared(event, position)?;
+        if let Some(landing) = landing {
+            self.complete(tx, *id, landing)?;
+        }
         Ok(position)
     }
 
