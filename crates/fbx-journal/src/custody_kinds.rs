@@ -1178,6 +1178,21 @@ impl CustodyEvent {
         Ok(event)
     }
 
+    /// A record of plan 1zr in its pilot-rules form (plan 1zr section 4) from its kind and its
+    /// body as the journal holds it: what the writer writes when it books a receipt's gas.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a body that is not in a plan 1zr kind's pilot-rules form, or one its grammar
+    /// refuses.
+    pub fn pilot_rules(kind: &str, body: &Value) -> Result<Self, JournalError> {
+        match PilotEvent::parse(kind, body) {
+            Some(Ok(event @ PilotEvent::Zr(_))) => Ok(Self::Pilot(Box::new(event))),
+            Some(Err(e)) => Err(e),
+            Some(Ok(_)) | None => Err(JournalError::new("not a plan 1zr record", kind)),
+        }
+    }
+
     /// The record's body as the journal writes it, `operators` included.
     ///
     /// # Errors

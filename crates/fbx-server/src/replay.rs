@@ -396,6 +396,7 @@ fn pilot_again(
     } else if zr.is_some_and(|kind| {
         [
             "withdrawal_completed",
+            "withdrawal_paid_twice",
             "withdrawal_failed",
             "attempt_execution_failed",
         ]

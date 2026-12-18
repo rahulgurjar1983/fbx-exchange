@@ -1290,14 +1290,20 @@ class Replay:
         network = network_of(rail)
         owner = self.address_owner.get((network, destination))
         sweep = self.withdrawals.get(body["sweep"])
-        others = 0
+        others = topped = spent = 0
         for w in self.withdrawals.values():
+            live = w.amount * ((1 if w.state in OPEN else 0) + len(w.live(w.completions)) + len(w.live(w.paid_twice)))
             if w.kind == "top_up" and w.sweep == body["sweep"]:
-                others += w.amount * ((1 if w.state in OPEN else 0) + len(w.live(w.completions)) + len(w.live(w.paid_twice)))
+                others += live
+            served = self.withdrawals.get(w.sweep) if w.kind == "top_up" else None
+            if served is not None and served.kind == "sweep" and served.source == destination:
+                topped += live
+            if w.kind == "sweep" and w.source == destination:
+                spent += self.seat_spent(w)
         checks[ZR["top_up"]] = (
             owner is not None and asset_of(owner[1]) == "USDT" and network_of(owner[1]) == network
             and sweep is not None and sweep.kind == "sweep" and sweep.state in OPEN and sweep.source == destination
-            and 1 <= amount and amount + others <= TOP_UP_CAP
+            and 1 <= amount and amount + others <= TOP_UP_CAP and amount + max(0, topped - spent) <= TOP_UP_CAP
         )
         house = self.house_of(network)
         self.withdrawals[record["seq"]] = Withdrawal(account, {"rail": rail, "to": destination, "amount": body["amount"], "fee": "0", "client_id": body["client_id"]}, "top_up", house, None, body["sweep"])
@@ -1545,10 +1551,14 @@ class Replay:
             if network_of(w.rail) != network:
                 continue
             if w.kind == "top_up" and w.to == seat:
-                held += w.amount * len(w.live(w.completions))
+                held += w.amount * len(w.live(w.completions) + w.live(w.paid_twice))
             elif w.kind == "sweep" and w.source == seat:
-                held -= sum(e["network_fee"] for e in w.live(w.completions) + w.live(w.executions) + w.live(w.failures))
+                held -= self.seat_spent(w)
         return held
+
+    def seat_spent(self, w):
+        not_paid = [r for r in w.live(w.resolutions) if r["outcome"] == "not_paid"]
+        return sum(e["network_fee"] for e in w.live(w.completions) + w.live(w.paid_twice) + w.live(w.executions) + not_paid + w.live(w.failures))
 
     def zr_terms(self, checks, w, kind, terms, parsed, gen):
         checks[ZR["chain"]] = parsed["chain"] == gen.chain_id(w.rail)
