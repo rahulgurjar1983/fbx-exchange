@@ -6079,8 +6079,27 @@ mod tests {
         );
         crate::replay::replay(&mainnet[..first], &mut Free)
             .await
+            .expect("the records before the first gas record replay");
+        let (_, booked) = crate::replay::replay(&mainnet[..first.saturating_add(2)], &mut Free)
+            .await
+            .expect("slice 13 books the first gas record with its house balance");
+        assert_eq!(
+            booked.ledgers.as_ref().expect("custody").house(Asset::Eth),
+            999_370_000_000_000_000,
+            "the ETH house paid the top-up's gas used times its effective price, not its bound"
+        );
+        let later = mainnet
+            .iter()
+            .position(|r| {
+                r.to_line()
+                    .expect("line")
+                    .contains("\"kind\":\"withdrawal_reopened\"")
+            })
+            .expect("a record of slice 14");
+        crate::replay::replay(&mainnet[..later], &mut Free)
+            .await
             .expect("the records before the first record of a later slice replay");
-        let refused = crate::replay::replay(&mainnet[..=first], &mut Free)
+        let refused = crate::replay::replay(&mainnet[..=later], &mut Free)
             .await
             .expect_err("a record of a later slice in a mainnet journal");
         assert!(refused.to_string().contains(ZR_LATER), "{refused}");
