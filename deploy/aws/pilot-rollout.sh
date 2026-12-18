@@ -826,7 +826,7 @@ runs_from() {
   done < <(running_pairs)
 }
 u1() {
-  local facts line
+  local facts line said
   roll_args "$@"
   idle_box
   [ -z "$(git -C "$root" status --porcelain)" ] || refuse "the checkout has changes; the rollout runs a clean checkout"
@@ -835,6 +835,7 @@ u1() {
   [ -z "$(git -C "$root" rev-list "$commit..origin/main")" ] || refuse "main has moved past $commit; re-read the diff and rehearse what main now holds"
   evidence "$commit" >/dev/null
   [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
+  said="$(python3 -I "$here/rollout/tasks.py" "$input" "$commit" 2>&1)" || refuse "the input's expected_changed_tasks do not match the diff from $from to $commit: $(tr '\n' ' ' <<<"$said")"
   facts="$(host_script facts "$id")"
   readers_first "$facts"
   if [ "$(sign_up_of "$input")" = open ]; then
@@ -842,6 +843,11 @@ u1() {
     [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
   fi
   runs_from "$facts"
+  while read -r tag excepted; do
+    [ "$tag" = EXCEPTED ] || continue
+    echo "U1 does not judge the task $(python3 -I -c 'import json, sys; e = json.loads(sys.argv[1]); print(json.dumps(e["task"]), "because", e["reason"])' "$excepted") (expected_task_exceptions)"
+    note U1 exception ",\"excepted\":$excepted"
+  done <<<"$said"
   pass "the box is idle, the checkout is clean at $commit, main has not moved, CI evidence is yes, and the host runs $from"
 }
 u2() {
@@ -1059,6 +1065,7 @@ u12() {
   {
     echo "Rollout $id: the pilot moved from $from to $commit. Roll-forward only; nothing was rolled back or wiped."
     echo "CI evidence: $(grep -F '"step":"W8","event":"begin"' "$record" | tail -1 | sed -nE 's/.*"evidence":"([a-z]+)".*/\1/p')"
+    echo "-- tasks U1 did not judge, expected_task_exceptions: $(python3 -I -c 'import json, sys; seen = {}; [seen.setdefault(e["excepted"]["task"], e["excepted"]["reason"]) for e in map(json.loads, open(sys.argv[1])) if e["step"] == "U1" and e["event"] == "exception"]; print("; ".join(f"{t}: {r}" for t, r in sorted(seen.items())) or "none")' "$record")"
     echo "-- backup"; grep -h '^BACKUP_' "$rolldir/backup.txt"
     echo "-- images W1 pushed and the host now runs"; cat "$rolldir/w1-images.env"
     echo "-- before and after"

@@ -1020,6 +1020,7 @@ class RollRig(Rig):
         shutil.copytree(AWS / "rollout", self.repo / "rollout", dirs_exist_ok=True) if (AWS / "rollout").is_dir() else None
         (self.repo / "rollout" / "routes.py").parent.mkdir(exist_ok=True)
         (self.repo / "rollout" / "routes.py").write_text("import os, sys\nsys.exit(int(open(os.path.join(os.environ['FAKE'], 'routes-rc')).read()) if os.path.exists(os.path.join(os.environ['FAKE'], 'routes-rc')) else 0)\n")
+        (self.repo / "rollout" / "tasks.py").write_text("import sys\nsys.exit(0 if len(sys.argv) == 3 else 'usage: tasks.py <input file> <commit>')\n")
         (root / "check").mkdir(exist_ok=True)
         (root / "check" / "pilot_rollout_smoke.py").write_text("import os, sys\nopen(os.path.join(os.environ['FAKE'], 'smoke-args'), 'w').write(' '.join(sys.argv[1:]))\nsys.exit(int(open(os.path.join(os.environ['FAKE'], 'smoke-rc')).read()) if os.path.exists(os.path.join(os.environ['FAKE'], 'smoke-rc')) else 0)\n")
         for kind, default in (("closed", 403), ("open", 400)):
@@ -4703,6 +4704,336 @@ def deploy_records_checkout_has_history(rig):
     check("L.17", "the_deploy_records_checkout_fetches_the_history_this_selftest_compares_against", problems)
 
 
+TASKS_HISTORY = (("p18-20261215", "431560dc8efe5f6056be168fec22f87339803cff"), ("p19-20261216", "50eb643a3ba1cdd424430969fa6db00e9ccfe6b1"),
+                 ("p20-20261217", "04fa8af187c2fd982e6b500c5179cdeccef85b92"))
+P21_TASKS_INPUT = AWS / "rollout" / "inputs" / "p21-20261218.json"
+P21_TARGET = "2c55531ea5acdcdec1f74f6ba49dabc9e3aacdc3"
+SMOKE_TASK = "The smoke and reset scripts"
+WIPE_TASK = "The script that wipes the host's state"
+GIT_IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid"}
+
+
+def rollout_tasks():
+    import importlib.util
+    sys.dont_write_bytecode = True
+    found = importlib.util.spec_from_file_location("rollout_tasks", AWS / "rollout" / "tasks.py")
+    module = importlib.util.module_from_spec(found)
+    found.loader.exec_module(module)
+    return module
+
+
+def play_files(dest):
+    tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "deploy", "check/fbx_request.py"], capture_output=True, text=True, check=True).stdout.split()
+    for rel in tracked:
+        if (ROOT / rel).is_file() and not (dest / rel).exists():
+            (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / rel, dest / rel)
+
+
+def in_repo(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, env={**os.environ, **GIT_IDENT}).stdout.strip()
+
+
+def commit_all(repo, message):
+    in_repo(repo, "add", "-A")
+    in_repo(repo, "commit", "-q", "-m", message)
+    return in_repo(repo, "rev-parse", "HEAD")
+
+
+def held(commit):
+    return subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{commit}^{{commit}}"], capture_output=True).returncode == 0
+
+
+def refusal(tasks, *args):
+    try:
+        return f"no refusal: {tasks.check(*args)}"
+    except tasks.Refused as e:
+        return str(e)
+
+
+def input_tasks_follow_the_diff(rig):
+    problems = []
+    tasks = rollout_tasks()
+    chain = input_chain()
+    for name, target in TASKS_HISTORY:
+        spec = json.loads((AWS / "rollout" / "inputs" / f"{name}.json").read_text())
+        number = int(name[1:].split("-")[0])
+        if number + 1 in chain and chain[number + 1][1] != target:
+            problems.append(f"{name}'s target {target} is not the next input's from {chain[number + 1][1]}")
+        missing = [c for c in (spec["from"], target) if not held(c)]
+        if missing:
+            problems.append(f"{name}: the commits {missing} are not in this checkout; this check needs them (the deploy-records checkout fetches the full history)")
+            continue
+        said = tasks.check(ROOT, spec, target)
+        if said:
+            problems.append(f"{name}, which rolled out from {spec['from']} to {target}, should pass: {said}")
+    p21 = json.loads(P21_TASKS_INPUT.read_text())
+    missing = [c for c in (p21["from"], P21_TARGET) if not held(c)]
+    if missing:
+        problems.append(f"p21: the commits {missing} are not in this checkout; this check needs them (the deploy-records checkout fetches the full history)")
+    else:
+        said = tasks.check(ROOT, p21, P21_TARGET)
+        if len(said) != 1 or SMOKE_TASK not in said[0] or "no changed source" not in said[0]:
+            problems.append(f"p21's input, from {p21['from']} to {P21_TARGET}, should be refused for listing {SMOKE_TASK!r} with no changed source, and for nothing else: {said}")
+        without = {**p21, "expected_changed_tasks": [n for n in p21["expected_changed_tasks"] if n != SMOKE_TASK]}
+        said = tasks.check(ROOT, without, P21_TARGET)
+        if said:
+            problems.append(f"p21's input without {SMOKE_TASK!r} should pass for {p21['from']} to {P21_TARGET}: {said}")
+    repo = rig.tmp / "play"
+    repo.mkdir()
+    play_files(repo)
+    in_repo(repo, "init", "-q", "-b", "main")
+    first = commit_all(repo, "the release running")
+    wipe = repo / "deploy" / "aws" / "pilot-wipe.sh"
+    wipe.write_text(wipe.read_text() + "true\n")
+    second = commit_all(repo, "the wipe script changes")
+    base = {"from": first, "expected_changed_tasks": ["The stack's settings", "Restart the stack"]}
+    said = tasks.check(repo, base, second)
+    if not any(WIPE_TASK in s and "must change" in s and "deploy/aws/pilot-wipe.sh" in s for s in said):
+        problems.append(f"an input that omits {WIPE_TASK!r}, whose source deploy/aws/pilot-wipe.sh changed, should be refused naming it: {said}")
+    said = tasks.check(repo, {**base, "expected_changed_tasks": [*base["expected_changed_tasks"], WIPE_TASK]}, second)
+    if said:
+        problems.append(f"an input that lists {WIPE_TASK!r}, whose source changed, should pass: {said}")
+    said = tasks.check(repo, {**base, "expected_changed_tasks": [*base["expected_changed_tasks"], WIPE_TASK, "The stack's files"]}, second)
+    if len(said) != 1 or "The stack's files" not in said[0] or "cannot change" not in said[0]:
+        problems.append(f"an input that lists 'The stack's files', none of whose sources changed, should be refused naming it: {said}")
+    said = tasks.check(repo, {**base, "expected_changed_tasks": [*base["expected_changed_tasks"], WIPE_TASK, "A task the play never had"]}, second)
+    if len(said) != 1 or "A task the play never had" not in said[0]:
+        problems.append(f"an input that lists a task the play does not have should be refused naming it: {said}")
+    book = repo / "deploy" / "aws" / "ansible" / "pilot.yml"
+    marker = f"    - name: {WIPE_TASK}\n"
+    if marker not in book.read_text():
+        problems.append(f"pilot.yml has no task {WIPE_TASK!r} to put a new task before")
+    else:
+        book.write_text(book.read_text().replace(marker, "    - name: A task nobody classed\n      ansible.builtin.file:\n        path: /opt/fbx/new\n        state: directory\n\n" + marker))
+        third = commit_all(repo, "a new task")
+        said = tasks.check(repo, {**base, "expected_changed_tasks": [*base["expected_changed_tasks"], WIPE_TASK]}, third)
+        if not any("A task nobody classed" in s and "does not class" in s for s in said):
+            problems.append(f"a play with a task the classification does not hold should be refused naming it: {said}")
+    table = {**tasks.classes(), WIPE_TASK: {"class": "never", "why": "a wrong class"}}
+    said = refusal(tasks, repo, {**base, "expected_changed_tasks": [*base["expected_changed_tasks"], WIPE_TASK]}, second, table)
+    if WIPE_TASK not in said or "classed never" not in said:
+        problems.append(f"a copy task classed never should be refused, since the play can report it changed: {said}")
+    said = refusal(tasks, repo, {**base, "from": "5" * 40}, second)
+    if "not in this checkout" not in said:
+        problems.append(f"a from commit the checkout does not hold should fail the check, not pass or skip it: {said}")
+    spec_file = rig.tmp / "unheld.json"
+    spec_file.write_text(json.dumps({**json.loads(P21_TASKS_INPUT.read_text()), "from": "5" * 40}))
+    r = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "tasks.py"), str(spec_file), "HEAD"], capture_output=True, text=True)
+    if r.returncode == 0 or "not in this checkout" not in r.stdout + r.stderr:
+        problems.append(f"tasks.py should exit non-zero naming a from commit the checkout does not hold: {r.returncode} {(r.stdout + r.stderr)[-300:]}")
+    parent = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD^1", "HEAD"], capture_output=True, text=True)
+    if parent.returncode != 0 or len(parent.stdout.split()) != 2:
+        problems.append(f"this checkout holds no parent of HEAD, so the input files this change adds or changes cannot be listed: {parent.stderr.strip()}")
+    else:
+        before, head = parent.stdout.split()
+        changed = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "--diff-filter=AM", before, head, "--", "deploy/aws/rollout/inputs"],
+                                 capture_output=True, text=True)
+        if changed.returncode != 0:
+            problems.append(f"git diff {before} {head} failed: {changed.stderr.strip()}")
+        for rel in changed.stdout.split():
+            try:
+                said = tasks.check(ROOT, json.loads((ROOT / rel).read_text()), head)
+            except tasks.Refused as e:
+                said = [str(e)]
+            problems += [f"{rel}, added or changed by {head}: {s}" for s in said]
+    check("L.20", "an_inputs_changed_tasks_hold_every_task_whose_source_changed_from_its_from_and_none_that_cannot_change", problems)
+
+
+KRATOS_TASK = "Kratos's pilot configuration"
+UNREAD_STRUCTURES = (
+    ("roles", "  hosts: pilot\n", "  hosts: pilot\n  roles:\n    - fbx\n"),
+    ("pre_tasks", "  hosts: pilot\n", "  hosts: pilot\n  pre_tasks:\n    - name: An early task\n      ansible.builtin.debug:\n        msg: early\n"),
+    ("post_tasks", "  hosts: pilot\n", "  hosts: pilot\n  post_tasks:\n    - name: A late task\n      ansible.builtin.debug:\n        msg: late\n"),
+    *((key, f"    - name: {WIPE_TASK}\n", f"    - name: A structure\n      {body}\n\n    - name: {WIPE_TASK}\n") for key, body in (
+        ("include_tasks", "ansible.builtin.include_tasks: other.yml"),
+        ("include_role", "ansible.builtin.include_role:\n        name: fbx"),
+        ("import_role", "ansible.builtin.import_role:\n        name: fbx"),
+        ("import_playbook", "ansible.builtin.import_playbook: other.yml"),
+        ("block", "block:\n        - name: An inner task\n          ansible.builtin.debug:\n            msg: inner"),
+        ("rescue", "rescue:\n        - name: An inner task\n          ansible.builtin.debug:\n            msg: inner"),
+        ("always", "always:\n        - name: An inner task\n          ansible.builtin.debug:\n            msg: inner"))),
+    ("a second play", "  handlers:\n", "  handlers:\n    - name: Restart nothing\n      ansible.builtin.debug:\n        msg: none\n\n- name: A second play\n  hosts: pilot\n  tasks:\n    - name: A task of the second play\n      ansible.builtin.debug:\n        msg: second\n\n  handlers:\n"),
+    ("a second play (a bare dash)", "  handlers:\n", "  handlers:\n    - name: Restart nothing\n      ansible.builtin.debug:\n        msg: none\n\n-\n  name: A second play\n  hosts: pilot\n  tasks:\n    - name: A task of the second play\n      ansible.builtin.debug:\n        msg: second\n\n  handlers:\n", "a second play"),
+    ("a play key the reader does not know", "  hosts: pilot\n", "  hosts: pilot\n  serial: 1\n", "serial"),
+    ("a play-level line that is no key", "  hosts: pilot\n", "  hosts: pilot\n  - stray\n", "- stray"),
+)
+
+
+def input_says(tmp, label, spec):
+    path = tmp / f"{label}.json"
+    path.write_text(json.dumps(spec))
+    r = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "input.py"), str(path)], capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+
+def input_task_exceptions(rig):
+    problems = []
+    tasks = rollout_tasks()
+    repo = rig.tmp / "play"
+    repo.mkdir()
+    play_files(repo)
+    in_repo(repo, "init", "-q", "-b", "main")
+    first = commit_all(repo, "the release running")
+    template = repo / "deploy" / "aws" / "kratos.pilot.yml.j2"
+    template.write_text(template.read_text() + "{# a note that renders nothing #}\n")
+    second = commit_all(repo, "a Jinja comment")
+    base = {"from": first, "expected_changed_tasks": ["The stack's settings", "Restart the stack"]}
+    said = tasks.check(repo, base, second)
+    if len(said) != 1 or KRATOS_TASK not in said[0] or "must change" not in said[0] or "expected_task_exceptions" not in said[0]:
+        problems.append(f"a Jinja comment in {template.name} should refuse an input that omits {KRATOS_TASK!r}, and the refusal should name expected_task_exceptions: {said}")
+    excepted = {**base, "expected_task_exceptions": {KRATOS_TASK: "a Jinja comment; the rendered file is the same"}}
+    said = tasks.check(repo, excepted, second)
+    if said:
+        problems.append(f"an input that names {KRATOS_TASK!r} in expected_task_exceptions should pass the Jinja comment: {said}")
+    repaired = {"from": second, "expected_changed_tasks": ["The stack's settings", WIPE_TASK, "Restart the stack"]}
+    said = tasks.check(repo, repaired, second)
+    if len(said) != 1 or WIPE_TASK not in said[0] or "cannot change" not in said[0] or "expected_task_exceptions" not in said[0]:
+        problems.append(f"an input that lists {WIPE_TASK!r}, none of whose sources changed, should be refused naming it and expected_task_exceptions: {said}")
+    said = tasks.check(repo, {**repaired, "expected_task_exceptions": {WIPE_TASK: "the host's copy has the wrong mode; the copy repairs it"}}, second)
+    if said:
+        problems.append(f"an input that names {WIPE_TASK!r} in expected_task_exceptions should pass when the host's copy is repaired: {said}")
+    said = tasks.check(repo, {**excepted, "expected_task_exceptions": {**excepted["expected_task_exceptions"], "A task the play never had": "a reason"}}, second)
+    if len(said) != 1 or "A task the play never had" not in said[0] or "expected_task_exceptions" not in said[0]:
+        problems.append(f"an exception naming a task the play does not have should be refused naming it: {said}")
+    spec = json.loads(P21_TASKS_INPUT.read_text())
+    for label, value, ok in (("a reason", {SMOKE_TASK: "the host's copy is repaired"}, True), ("an empty reason", {SMOKE_TASK: ""}, False),
+                             ("a blank reason", {SMOKE_TASK: "  "}, False), ("an empty name", {"": "a reason"}, False),
+                             ("a list", [SMOKE_TASK], False), ("a number as the reason", {SMOKE_TASK: 1}, False)):
+        rc, out = input_says(rig.tmp, label.replace(" ", "-"), {**spec, "expected_task_exceptions": value})
+        if ok and rc != 0:
+            problems.append(f"input.py should take expected_task_exceptions with {label}: {rc} {out[-300:]}")
+        if not ok and (rc == 0 or "expected_task_exceptions" not in out):
+            problems.append(f"input.py should refuse expected_task_exceptions with {label}, naming the field: {rc} {out[-300:]}")
+    rc, out = input_says(rig.tmp, "old", spec)
+    if rc != 0:
+        problems.append(f"an input without expected_task_exceptions should stay valid: {rc} {out[-300:]}")
+    book = repo / "deploy" / "aws" / "ansible" / "pilot.yml"
+    plain = book.read_text()
+    for key, old, new, *says in UNREAD_STRUCTURES:
+        if old not in plain:
+            problems.append(f"pilot.yml has no {old.strip()!r} to add {key} at")
+            continue
+        book.write_text(plain.replace(old, new, 1))
+        mutated = commit_all(repo, f"the play uses {key}")
+        said = refusal(tasks, repo, {**base, "expected_changed_tasks": [*base["expected_changed_tasks"], KRATOS_TASK]}, mutated)
+        if (says[0] if says else key) not in said or "pilot.yml" not in said or said.startswith("no refusal"):
+            problems.append(f"a play that uses {key} should fail the check, naming {key} and pilot.yml: {said}")
+        book.write_text(plain)
+        commit_all(repo, f"the play stops using {key}")
+    marker = f"    - name: {WIPE_TASK}\n"
+    book.write_text(plain.replace(marker, "    -\n      name: A bare-dash task nobody classed\n      ansible.builtin.debug:\n        msg: bare\n\n" + marker, 1))
+    bare = commit_all(repo, "a task written with a bare dash")
+    said = refusal(tasks, repo, {**base, "expected_changed_tasks": [*base["expected_changed_tasks"], KRATOS_TASK]}, bare)
+    if "A bare-dash task nobody classed" not in said or "does not class" not in said:
+        problems.append(f"a task written as a bare dash and an indented name should be read, and refused as unclassed naming it: {said}")
+    book.write_text(plain)
+    commit_all(repo, "the bare-dash task goes")
+    check("L.21", "an_input_may_except_a_named_task_with_a_reason_and_the_reader_refuses_play_structure_it_does_not_read", problems)
+
+
+def append_to(path, text):
+    path.write_text(path.read_text() + text)
+
+
+def tasks_rig(tmp, name, change, spec):
+    r = RollRig(tmp / name)
+    shutil.copy(AWS / "rollout" / "tasks.py", r.repo / "rollout" / "tasks.py")
+    play_files(r.root)
+    frm = commit_all(r.root, "the release running")
+    change(r)
+    (r.repo / "pilot-release").write_text(frm + "\n")
+    r.commit = commit_all(r.root, "the release")
+    r.git("push", "-q", "origin", "main")
+    (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+    r.input.write_text(json.dumps({**json.loads(r.input.read_text()), "from": frm, **spec}))
+    for phase in ("before", "after"):
+        for file, content in canned(phase, r.commit).items():
+            for repo in REPO_VARS:
+                content = content.replace(digest(repo, FROM_SHA), digest(repo, frm))
+            (r.fake / "host" / phase / f"{file}.txt").write_text(content)
+    return r
+
+
+def u1_stopped_before_the_host(r, *says):
+    rc, out, err = r.go(step="U1")
+    if rc == 0 or any(s not in out + err for s in says) or "facts" in r.ssh_names() or r.began("r", "U2"):
+        return f"exit {rc}, host scripts run {r.ssh_names()}: {(out + err)[-400:]}"
+    return None
+
+
+def u1_passed(r):
+    rc, out, err = r.go(step="U1")
+    end = [l for l in r.record("r") if l["event"] == "end"]
+    if rc != 0 or not end or end[-1].get("step") != "U1" or end[-1].get("exit") != 0:
+        return f"exit {rc} {end[-1:]}: {(out + err)[-400:]}"
+    return None
+
+
+def roll_u1_refuses_tasks_the_diff_contradicts(rig):
+    problems = []
+    wipe = lambda r: append_to(r.repo / "pilot-wipe.sh", "true\n")
+    bad = u1_stopped_before_the_host(tasks_rig(rig.tmp, "omits", wipe, {"expected_changed_tasks": CHANGED}), WIPE_TASK, "must change")
+    if bad:
+        problems.append(f"U1 should stop naming {WIPE_TASK!r}, whose source changed, before it reads the host: {bad}")
+    bad = u1_passed(tasks_rig(rig.tmp, "lists", wipe, {"expected_changed_tasks": [*CHANGED, WIPE_TASK]}))
+    if bad:
+        problems.append(f"U1 should pass an input that lists {WIPE_TASK!r}, whose source changed: {bad}")
+    check("R.42", "u1_refuses_an_input_whose_changed_tasks_the_diff_from_its_from_contradicts_before_it_reads_the_host", problems)
+
+
+def roll_task_exceptions_reach_the_log_and_the_record(rig):
+    problems = []
+    reason = "a Jinja comment; the rendered file is the same"
+    comment = lambda r: append_to(r.repo / "kratos.pilot.yml.j2", "{# a note that renders nothing #}\n")
+    r = tasks_rig(rig.tmp, "noted", comment, {"expected_changed_tasks": CHANGED, "expected_task_exceptions": {KRATOS_TASK: reason}})
+    rc, out, err = r.go(step="U1")
+    if rc != 0 or KRATOS_TASK not in out or reason not in out:
+        problems.append(f"U1's output should name the excepted task {KRATOS_TASK!r} and its reason: {rc} {(out + err)[-400:]}")
+    for clock in ("5000000", "5001000", "5003000", "5006000"):
+        (r.fake / "clock").write_text(clock + "\n")
+        rc, out, err = r.go()
+    body = text(r.config / "rollout-r.txt")
+    if rc != 0 or "expected_task_exceptions" not in body or f"{KRATOS_TASK}: {reason}" not in body:
+        problems.append(f"the rollout record should carry the excepted task and its reason: {rc} {(out + err)[-300:]} {body[-500:]}")
+    plain = tasks_rig(rig.tmp, "plain", lambda r: None, {"expected_changed_tasks": CHANGED})
+    for clock in ("5000000", "5001000", "5003000", "5006000"):
+        (plain.fake / "clock").write_text(clock + "\n")
+        rc, out, err = plain.go()
+    body = text(plain.config / "rollout-r.txt")
+    if rc != 0 or "expected_task_exceptions: none" not in body:
+        problems.append(f"the rollout record of an input without exceptions should say none: {rc} {(out + err)[-300:]} {body[-500:]}")
+    check("R.44", "u1_prints_each_task_exception_with_its_reason_and_the_rollout_record_carries_them", problems)
+
+
+def roll_u1_takes_task_exceptions_and_refuses_unread_play_structure(rig):
+    problems = []
+    comment = lambda r: append_to(r.repo / "kratos.pilot.yml.j2", "{# a note that renders nothing #}\n")
+    bad = u1_stopped_before_the_host(tasks_rig(rig.tmp, "comment", comment, {"expected_changed_tasks": CHANGED}), KRATOS_TASK, "expected_task_exceptions")
+    if bad:
+        problems.append(f"U1 should stop naming {KRATOS_TASK!r} and expected_task_exceptions after a Jinja comment, before it reads the host: {bad}")
+    reason = {KRATOS_TASK: "a Jinja comment; the rendered file is the same"}
+    bad = u1_passed(tasks_rig(rig.tmp, "comment-excepted", comment, {"expected_changed_tasks": CHANGED, "expected_task_exceptions": reason}))
+    if bad:
+        problems.append(f"U1 should pass the Jinja comment when the input names {KRATOS_TASK!r} in expected_task_exceptions: {bad}")
+    repaired = {"expected_changed_tasks": [*CHANGED, WIPE_TASK]}
+    bad = u1_stopped_before_the_host(tasks_rig(rig.tmp, "repair", lambda r: None, repaired), WIPE_TASK, "cannot change", "expected_task_exceptions")
+    if bad:
+        problems.append(f"U1 should stop an input that lists {WIPE_TASK!r} with no changed source, naming expected_task_exceptions, before it reads the host: {bad}")
+    bad = u1_passed(tasks_rig(rig.tmp, "repair-excepted", lambda r: None, {**repaired, "expected_task_exceptions": {WIPE_TASK: "the host's copy has the wrong mode"}}))
+    if bad:
+        problems.append(f"U1 should pass {WIPE_TASK!r} named in expected_task_exceptions: {bad}")
+    bad = u1_stopped_before_the_host(tasks_rig(rig.tmp, "empty-reason", lambda r: None, {"expected_changed_tasks": CHANGED, "expected_task_exceptions": {WIPE_TASK: ""}}), "expected_task_exceptions")
+    if bad:
+        problems.append(f"U1 should refuse an exception with an empty reason before it reads the host: {bad}")
+    key, old, new = UNREAD_STRUCTURES[0][:3]
+    book = lambda r: (r.repo / "ansible" / "pilot.yml").write_text((r.repo / "ansible" / "pilot.yml").read_text().replace(old, new, 1))
+    bad = u1_stopped_before_the_host(tasks_rig(rig.tmp, "roles", book, {"expected_changed_tasks": CHANGED}), key, "pilot.yml")
+    if bad:
+        problems.append(f"U1 should stop a play that uses {key}, before it reads the host: {bad}")
+    check("R.43", "u1_takes_a_named_task_exception_with_a_reason_and_refuses_play_structure_it_does_not_read_before_it_reads_the_host", problems)
+
+
 def roll_u7_checks_the_backup_runs_where_the_play_places_it(rig):
     problems = []
     ok = p14_rig(rig.tmp, "backup-ok")
@@ -5389,7 +5720,8 @@ def main():
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input, roll_p16_input, roll_p17_input, roll_p18_input,
-                pilot_release_pointer, deploy_records_checkout_has_history,
+                pilot_release_pointer, deploy_records_checkout_has_history, input_tasks_follow_the_diff, roll_u1_refuses_tasks_the_diff_contradicts,
+                input_task_exceptions, roll_u1_takes_task_exceptions_and_refuses_unread_play_structure, roll_task_exceptions_reach_the_log_and_the_record,
                 roll_u7_checks_the_backup_runs_where_the_play_places_it,
                 roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
                 host_facts_reports_the_postgres_image_whatever_its_registry,
