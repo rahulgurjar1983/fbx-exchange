@@ -2061,3 +2061,307 @@ async fn a_restore_rebuilds_the_seat_balance_a_sweep_cancel_needs() {
     crate::snapshot::encode_4(chain.head(), &book)
         .expect_err("no snapshot holds a seat balance until S5");
 }
+
+const KILLED: &str =
+    "a failure proof names the attempts a failed execution killed, with its transaction";
+const CHECKER_SEAT: &str = "a sweep's cancel needs its seat to cover the cancel's own fee";
+const CHECKER_KILLED: &str = "a failure proof names attempts killed by a failed execution";
+
+/// The checks the independent checker, `check/journal_lines.py`, fails for `records` run as a
+/// pilot-eth journal beside the repository's own vector files (plan 1zr section 7). It fails hard
+/// when python3 cannot run the checker, and when the checker's exit code and its failures differ.
+fn checker_fails(records: &[Record]) -> Vec<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("the repository root");
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fbx-journal/tests/record_lines_pilot_eth.json"
+    ))
+    .expect("fixture");
+    let lines: Vec<serde_json::Value> = records
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "hash": r.hash().expect("a hash").to_string(),
+                "line": r.to_line().expect("a line"),
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "journals": [{"lines": lines, "name": "slice13"}],
+        "operator_secrets": vectors["operator_secrets"],
+    });
+    let path =
+        std::env::temp_dir().join(format!("fbx-checker-{:016x}.json", rand::random::<u64>()));
+    std::fs::write(&path, doc.to_string()).expect("the journal file is written");
+    let tests = root.join("crates/fbx-journal/tests");
+    let out = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(root.join("check/journal_lines.py"))
+        .args(
+            [
+                "record_lines.json",
+                "record_lines_format2.json",
+                "record_lines_mainnet.json",
+                "record_lines_faucet.json",
+            ]
+            .map(|name| tests.join(name)),
+        )
+        .arg(&path)
+        .output()
+        .expect("python3 runs the checker");
+    std::fs::remove_file(&path).expect("the journal file is removed");
+    let stdout = String::from_utf8(out.stdout).expect("the checker writes UTF-8");
+    let fails: Vec<String> = stdout
+        .lines()
+        .filter(|line| line.starts_with("FAIL "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        out.status.success(),
+        fails.is_empty(),
+        "the checker's exit code follows its failures: {fails:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fails
+}
+
+/// Asserts the writer and the checker both take `script`'s journal.
+async fn both_take(script: &Script, what: &str) {
+    taken(&script.records, what).await;
+    assert_eq!(
+        checker_fails(&script.records),
+        Vec::<String>::new(),
+        "{what}"
+    );
+}
+
+/// Asserts the writer refuses `script`'s journal for `writer` and the checker's first failed
+/// check is the one named `checker`; the balances after a refused record may fail after it.
+async fn both_refuse(script: &Script, writer: &str, checker: &str) {
+    refused_with(&script.records, writer).await;
+    let fails = checker_fails(&script.records);
+    assert!(
+        fails.first().is_some_and(|f| f.contains(checker)),
+        "the checker's first refusal is {checker}: {fails:?}"
+    );
+}
+
+/// A withdrawal of seat 1 whose first send at the house's nonce 0 reverted, a second send at
+/// nonce 1, and the house's mined cancel at nonce 1: the first send's transaction and the cancel.
+fn killed_withdrawal() -> (Script, Op, Tx, Tx) {
+    let mut s = Script::credited();
+    let withdrawal = s.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    s.send_with(&withdrawal, 1, "send", 0, &first);
+    s.execution(&withdrawal, 1, &first.id, 45_000);
+    s.send_with(&withdrawal, 2, "send", 1, &withdraw_tx(1, WITHDRAWN));
+    let stop = cancel_tx(HOUSE_KEY, 1, HOUSE);
+    s.authorize(&withdrawal, 3, "cancel", HOUSE, 1);
+    s.prepare(&withdrawal, 3, "cancel", &stop);
+    s.broadcast(&withdrawal, 3);
+    s.sent(&withdrawal, 3, &stop.id);
+    (s, withdrawal, first, stop)
+}
+
+impl Script {
+    /// A withdrawal's failure with its spenders' gas, the hold back and the ETH house's fee.
+    fn fail_withdrawal(&mut self, op: &Op, proof: &serde_json::Value, network_fee: u128) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_failed",
+            serde_json::json!({
+                "id": op.id,
+                "network_fee": network_fee.to_string(),
+                "occurrence": 1,
+                "proof": proof,
+            }),
+        );
+        self.user_balance(CREDITED, 0);
+        self.eth = self
+            .eth
+            .checked_sub(network_fee)
+            .expect("the house holds the fee");
+        self.eth_balance(self.eth);
+    }
+}
+
+/// A spender that is a failed execution's own transaction, in its block, its gas already booked.
+fn executed_spender(txid: &str) -> serde_json::Value {
+    serde_json::json!({
+        "block": {"hash": "ab".repeat(32), "height": 26_404_100},
+        "gas": null,
+        "txid": txid,
+    })
+}
+
+#[tokio::test]
+async fn a_failure_proof_names_the_attempt_a_failed_execution_killed() {
+    let (s, withdrawal, first, stop) = killed_withdrawal();
+    let cancel = spender(&stop.id, Some(21_000));
+    let mut omits = s.clone();
+    omits.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([{"attempt": 2, "spenders": [cancel.clone()]}]),
+        fee(21_000),
+    );
+    both_refuse(&omits, KILLED, CHECKER_KILLED).await;
+    let mut other_spender = s.clone();
+    other_spender.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([
+            {"attempt": 1, "spenders": [cancel.clone()]},
+            {"attempt": 2, "spenders": [cancel.clone()]},
+        ]),
+        fee(21_000),
+    );
+    both_refuse(&other_spender, KILLED, CHECKER_KILLED).await;
+
+    let mut full = s.clone();
+    full.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([
+            {"attempt": 1, "spenders": [executed_spender(&first.id)]},
+            {"attempt": 2, "spenders": [cancel]},
+        ]),
+        fee(21_000),
+    );
+    both_take(
+        &full,
+        "a failure naming the reverted send with its own transaction",
+    )
+    .await;
+    let book = taken(&full.records, "the failure").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(l.withdrawals[&withdrawal.id].state, State::Failed);
+    assert_eq!(held(&book), None, "the hold is released");
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED - fee(45_000) - fee(21_000)).expect("small"),
+        "the ETH house paid the revert's and the cancel's gas, each once"
+    );
+}
+
+#[tokio::test]
+async fn the_writer_and_the_checker_agree_on_the_sweep_cancel_seat_gate() {
+    let (mut exact, sweep, cancel) = sweep_with_cancel(Some(CANCEL_FEE));
+    exact.prepare(&sweep, 2, "cancel", &cancel);
+    both_take(&exact, "a cancel its seat's top-up covers exactly").await;
+    let (mut short, sweep, cancel) = sweep_with_cancel(Some(CANCEL_FEE - 1));
+    short.prepare(&sweep, 2, "cancel", &cancel);
+    both_refuse(&short, SEAT_SHORT, CHECKER_SEAT).await;
+    let (mut none, sweep, cancel) = sweep_with_cancel(None);
+    none.prepare(&sweep, 2, "cancel", &cancel);
+    both_refuse(&none, SEAT_SHORT, CHECKER_SEAT).await;
+}
+
+#[tokio::test]
+async fn receipts_replay_alike_through_the_writer_and_the_checker() {
+    let mut below = Script::credited();
+    let sweep = below.sweep(1, SEAT_1, CREDITED);
+    let top_up = below.top_up(2, &sweep, SEAT_1, 5_000_000_000_000_000);
+    let gas = below.send_top_up(&top_up, 0);
+    let withdrawal = below.withdrawal(3, WITHDRAWN);
+    let paid = withdraw_tx(1, WITHDRAWN);
+    below.send_with(&withdrawal, 1, "send", 1, &paid);
+    below.complete_gas(&top_up, 1, &gas, 21_000, PRICE, 0);
+    below.complete_withdrawal(&withdrawal, 1, &paid.id, 50_000);
+    let token = below.send_sweep(&sweep, SEAT_KEY, 0);
+    below.complete_gas(&sweep, 1, &token, 50_000, PRICE, 0);
+    both_take(&below, "completions whose fees are below their bounds").await;
+
+    let mut reverted = Script::credited();
+    let only = reverted.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    reverted.send_with(&only, 1, "send", 0, &first);
+    reverted.execution(&only, 1, &first.id, 45_000);
+    both_take(&reverted, "a revert that paid positive gas").await;
+
+    let (mut failed, withdrawal, first, stop) = killed_withdrawal();
+    failed.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([
+            {"attempt": 1, "spenders": [executed_spender(&first.id)]},
+            {"attempt": 2, "spenders": [spender(&stop.id, Some(21_000))]},
+        ]),
+        fee(21_000),
+    );
+    both_take(&failed, "a revert, then a failure naming the dead attempt").await;
+}
+
+#[tokio::test]
+async fn a_restore_refuses_a_journal_the_writer_would_not_snapshot() {
+    let mut s = Script::credited();
+    let only = s.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    s.send_with(&only, 1, "send", 0, &first);
+    s.execution(&only, 1, &first.id, 45_000);
+    let (chain, book) = crate::replay::replay(&s.records, &mut Free)
+        .await
+        .expect("a withdrawal's reverted send");
+    crate::encoding4::encode_state(
+        &crate::encoding4::state(chain.head(), &book).expect("the cut's state"),
+    )
+    .expect_err("encoding 4 cannot carry a failed execution's gas");
+
+    let mut t = Script::credited();
+    let sweep = t.sweep(1, SEAT_1, CREDITED);
+    let (chain, mut book) = crate::replay::replay(&t.records, &mut Free)
+        .await
+        .expect("a sweep requested");
+    let refused = crate::snapshot::encode_4(chain.head(), &book)
+        .expect_err("the writer writes no snapshot of a house operation");
+    let ledgers = book.ledgers.as_mut().expect("custody");
+    ledgers.withdrawals.remove(&sweep.id);
+    ledgers.house_client_ids.clear();
+    let silent = crate::encoding4::decode(
+        &crate::encoding4::encode_state(
+            &crate::encoding4::state(chain.head(), &book).expect("the cut's state"),
+        )
+        .expect("the state without its house operation encodes"),
+    )
+    .expect("the object decodes");
+    let (mut db, _dropped) = super::expiry::journal_db(&t.records).await;
+    let Err(why) = crate::restore4::restore(&mut db, &silent)
+        .await
+        .expect("the journal database answers")
+    else {
+        panic!("a restore took a state that drops the journal's house operation: {refused}")
+    };
+    assert!(why.contains("plan 1zr"), "{why}");
+}
+
+#[tokio::test]
+async fn a_snapshot_record_over_a_hold_fails_replay_by_name() {
+    let mut s = Script::credited();
+    let only = s.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    s.send_with(&only, 1, "send", 0, &first);
+    s.execution(&only, 1, &first.id, 45_000);
+    let covers = s.records.last().expect("records").position;
+    let record = s
+        .chain
+        .append(
+            s.time,
+            None,
+            Body::Snapshot {
+                covers,
+                digest: [0; 32],
+                format: fbx_journal::SNAPSHOT_FORMAT_2,
+            },
+        )
+        .expect("a snapshot record appends");
+    s.records.push(record);
+    refused_with(
+        &s.records,
+        "a snapshot of a receipt's gas waits for plan 1zr's later slices",
+    )
+    .await;
+
+    let mut t = Script::credited();
+    let sweep = t.sweep(1, SEAT_1, CREDITED);
+    let token = t.send_sweep(&sweep, SEAT_KEY, 0);
+    t.complete_at_bound(&sweep, 1, &token, SWEEP_FEE);
+    refused_with(&t.records, GAS_NEEDED).await;
+}

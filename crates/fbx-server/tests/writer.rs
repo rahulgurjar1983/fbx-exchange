@@ -11522,6 +11522,71 @@ async fn try_mainnet_writer_with(
     .await
 }
 
+/// The pilot-eth vectors' mainnet journal up to its first record of S4's reversal slice: house
+/// operations, and completions booked from their receipts' gas.
+fn pilot_eth_forward() -> Vec<Record> {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_pilot_eth.json"
+    ))
+    .expect("the pilot-eth fixture");
+    doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("a record"))
+        .take_while(|r| {
+            !r.to_line()
+                .expect("a line")
+                .contains("\"kind\":\"withdrawal_reopened\"")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_journal_holding_receipt_gas_starts_slow_and_a_refused_snapshot_never_stops_the_writer() {
+    let w = world().await;
+    let records = pilot_eth_forward();
+    let mut writer = try_mainnet_writer_with(&w, &records, &[])
+        .await
+        .expect("a start replays a journal holding house operations and receipt gas");
+    let head = writer.head();
+    let watch = writer.watch("ETH/ethereum");
+    let refused = writer
+        .snapshot(UtcMicros::new(PILOT_NOW))
+        .await
+        .expect_err("no snapshot until plan 1zr's S5");
+    assert!(
+        refused
+            .to_string()
+            .contains("waits for plan 1zr's later slices: its pilot map (S5)"),
+        "{refused}"
+    );
+    assert!(
+        !writer.is_stopped(),
+        "a refused snapshot leaves the writer running"
+    );
+    assert_eq!(writer.head(), head, "a refused snapshot writes nothing");
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, "again", LEASE)
+        .await
+        .expect("the lease is free");
+    let restarted = Writer::start(
+        db,
+        w.store.clone(),
+        records[0].position.generation(),
+        UtcMicros::new(PILOT_NOW),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a restart replays from the launch");
+    assert_eq!(restarted.restored_from(), None, "no snapshot was written");
+    assert_eq!(restarted.head(), head);
+    assert_eq!(restarted.watch("ETH/ethereum"), watch);
+}
+
 #[tokio::test]
 async fn a_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared() {
     let w = world().await;
