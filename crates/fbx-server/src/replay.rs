@@ -345,29 +345,39 @@ fn recovery_landing(
             "a recovery preparation is taken only with its final completion",
         )
     };
-    let Some(next) = rest.first() else {
+    let Some(Body::Custody(event)) = rest.first().map(|next| &next.body) else {
         return Err(refusal());
     };
-    let Body::Custody(CustodyEvent::WithdrawalCompleted {
-        id: completed_id,
-        attempt: completed_attempt,
+    let (completed_id, landing) = if let CustodyEvent::WithdrawalCompleted {
+        id,
+        attempt,
         block,
         network_fee,
         txid,
         ..
-    }) = &next.body
-    else {
+    } = event
+    {
+        (
+            *id,
+            Landing {
+                attempt: *attempt,
+                txid: *txid,
+                block: *block,
+                network_fee: *network_fee,
+            },
+        )
+    } else if let Some(zr) =
+        crate::ledgers::zr_of(event).filter(|zr| zr.kind() == "withdrawal_completed")
+    {
+        let receipt = crate::ledgers::receipt_of(zr).map_err(|_e| refusal())?;
+        (receipt.id, receipt.landing)
+    } else {
         return Err(refusal());
     };
-    if *completed_id != id || *completed_attempt != attempt {
+    if completed_id != id || landing.attempt != attempt {
         return Err(refusal());
     }
-    Ok(Landing {
-        attempt,
-        txid: *txid,
-        block: *block,
-        network_fee: *network_fee,
-    })
+    Ok(landing)
 }
 
 /// Writes a pilot record again through the writer's call for it: a mainnet preparation, a
@@ -396,6 +406,7 @@ fn pilot_again(
     } else if zr.is_some_and(|kind| {
         [
             "withdrawal_completed",
+            "withdrawal_paid_twice",
             "withdrawal_failed",
             "attempt_execution_failed",
         ]

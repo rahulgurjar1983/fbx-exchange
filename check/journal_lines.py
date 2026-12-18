@@ -21,7 +21,7 @@ LINES_MAINNET = TESTS / "record_lines_mainnet.json"
 LINES_FAUCET = TESTS / "record_lines_faucet.json"
 LINES_PILOT_ETH = TESTS / "record_lines_pilot_eth.json"
 STAGES = ("S1", "S2", "final")
-MAINNET_FILE_STAGE = "S2"
+MAINNET_FILE_STAGE = "final"
 VECTORS = TESTS / "seal_commitment.json"
 COMMITMENTS = {v["commitment"] for v in json.loads(VECTORS.read_text())}
 LIMIT = 2**53 - 1
@@ -872,6 +872,7 @@ ZR = {
     "faucet": "a rehearsal launch carries no faucet (plan 1zr section 3)",
     "spender_gas": "a failure proof's spenders carry gas on an Ethereum rail and no gas on a Bitcoin rail (plan 1zr section 4)",
     "stage": "a staged mainnet journal holds only the forms its stage has reached (plan 1zr section 9)",
+    "receipt_once": "a not_paid resolution books its receipt's gas once (plan 1zr check 8)",
 }
 OPEN = ("requested", "sending", "in_flight")
 
@@ -1290,14 +1291,20 @@ class Replay:
         network = network_of(rail)
         owner = self.address_owner.get((network, destination))
         sweep = self.withdrawals.get(body["sweep"])
-        others = 0
+        others = topped = spent = 0
         for w in self.withdrawals.values():
+            live = w.amount * ((1 if w.state in OPEN else 0) + len(w.live(w.completions)) + len(w.live(w.paid_twice)))
             if w.kind == "top_up" and w.sweep == body["sweep"]:
-                others += w.amount * ((1 if w.state in OPEN else 0) + len(w.live(w.completions)) + len(w.live(w.paid_twice)))
+                others += live
+            served = self.withdrawals.get(w.sweep) if w.kind == "top_up" else None
+            if served is not None and served.kind == "sweep" and served.source == destination:
+                topped += live
+            if w.kind == "sweep" and w.source == destination:
+                spent += self.seat_spent(w)
         checks[ZR["top_up"]] = (
             owner is not None and asset_of(owner[1]) == "USDT" and network_of(owner[1]) == network
             and sweep is not None and sweep.kind == "sweep" and sweep.state in OPEN and sweep.source == destination
-            and 1 <= amount and amount + others <= TOP_UP_CAP
+            and 1 <= amount and amount + others <= TOP_UP_CAP and amount + max(0, topped - spent) <= TOP_UP_CAP
         )
         house = self.house_of(network)
         self.withdrawals[record["seq"]] = Withdrawal(account, {"rail": rail, "to": destination, "amount": body["amount"], "fee": "0", "client_id": body["client_id"]}, "top_up", house, None, body["sweep"])
@@ -1545,10 +1552,14 @@ class Replay:
             if network_of(w.rail) != network:
                 continue
             if w.kind == "top_up" and w.to == seat:
-                held += w.amount * len(w.live(w.completions))
+                held += w.amount * len(w.live(w.completions) + w.live(w.paid_twice))
             elif w.kind == "sweep" and w.source == seat:
-                held -= sum(e["network_fee"] for e in w.live(w.completions) + w.live(w.executions) + w.live(w.failures))
+                held -= self.seat_spent(w)
         return held
+
+    def seat_spent(self, w):
+        not_paid = [r for r in w.live(w.resolutions) if r["outcome"] == "not_paid"]
+        return sum(e["network_fee"] for e in w.live(w.completions) + w.live(w.paid_twice) + w.live(w.executions) + not_paid + w.live(w.failures))
 
     def zr_terms(self, checks, w, kind, terms, parsed, gen):
         checks[ZR["chain"]] = parsed["chain"] == gen.chain_id(w.rail)
@@ -1715,12 +1726,11 @@ class Replay:
         live = w.live(w.completions, attempt=body["attempt"], occurrence=body["occurrence"])
         failed = [r for r in w.live(w.resolutions, attempt=body["attempt"], occurrence=body["occurrence"]) if r["outcome"] == "not_paid"]
         failed += w.live(w.executions, attempt=body["attempt"], occurrence=body["occurrence"])
-        if gen.gas:
+        if gen.mainnet:
             checks["withdrawal_reopened names a live completion from completed, a live resolution or a live failed execution (the state machine, plan 1zr check 9)"] = (w.state == "completed" and bool(live)) or bool(failed)
+        if gen.gas:
             self.move_rule = ZR["reopen"]
-        elif gen.mainnet:
-            checks["withdrawal_reopened names a live completion from completed, or a live resolution (the state machine, spec 1m section 4)"] = (w.state == "completed" and bool(live)) or bool(failed)
-        else:
+        if not gen.mainnet:
             checks["withdrawal_reopened from completed, naming its live completion (the state machine)"] = w.state == "completed" and bool(live)
         if failed:
             entry = failed[0]
@@ -1979,7 +1989,7 @@ class Replay:
                 any(e["attempt"] == o["attempt"] and at_cut(e) for e in w.completions + w.paid_twice + w.resolutions + w.executions) or failure_booked(w, o["attempt"])
                 for o in body["final_unjournaled_out"] for w in [self.withdrawals.get(o["id"])] if w is not None and fee_coin(w.rail) == asset
             )
-        elif gen.mainnet:
+        if gen.mainnet:
             checks["no out entry names an attempt a live resolution names: its outflow is booked (spec 1m section 4)"] = not any(
                 any(r["attempt"] == o["attempt"] and r["started_at"] <= cut["seq"] and (r["ended_at"] is None or cut["seq"] < r["ended_at"]) for r in self.withdrawals[o["id"]].resolutions) for o in body["final_unjournaled_out"] if o["id"] in self.withdrawals
             )
@@ -2130,13 +2140,23 @@ class Replay:
         live = w.live(w.failures)
         named = bool(live) and any(e["attempt"] == attempt for e in w.failure_proofs[live[0]["occurrence"]])
         paid = body["outcome"] == "paid"
-        checks["a resolution of an ambiguous withdrawal names an attempt its live failure's proof names, and a paid one a prepared send or bump (plan 1zo)"] = named and (not paid or (a is not None and a["kind"] in ("send", "bump")))
+        gassed = "gas" in body
+        prepared = a is not None and a["kind"] in ("send", "bump")
+        checks["a resolution of an ambiguous withdrawal names an attempt its live failure's proof names, and a paid one a prepared send or bump (plan 1zo)"] = named and (not (paid or gassed) or prepared)
         checks["no second resolution while one of the attempt is live (spec 1m section 4)"] = not w.live(w.resolutions, attempt=attempt)
         checks["no resolution of an attempt a live paid-twice record names"] = not w.live(w.paid_twice, attempt=attempt)
         checks["a resolution's occurrence is one past its attempt's last completion, paid-twice or resolution (spec 1m section 4)"] = body["occurrence"] == max(w.occurrences(attempt), default=0) + 1
-        if not named or (paid and a is None):
+        if gassed:
+            checks[ZR["one_live"]] = not w.booked(attempt)
+            self.gas_check(checks, a, body["gas"], int(body["network_fee"]))
+        if not named or ((paid or gassed) and not prepared):
             return
-        fee = a["network_fee"] if paid else 0
+        if gassed:
+            fee = int(body["network_fee"])
+            charged = live[0]["network_fee"] != 0 and a["txid"] in live[0].get("booked", ())
+            checks[ZR["receipt_once"]] = paid or not charged
+        else:
+            fee = a["network_fee"] if paid else 0
         entry = {"attempt": attempt, "occurrence": body["occurrence"], "live": True, "network_fee": fee, "outcome": body["outcome"], "before": "ambiguous", "touched": w.touched, "started_at": record["seq"], "ended_at": None}
         w.resolutions.append(entry)
         total = w.amount + w.fee
@@ -2153,7 +2173,7 @@ class Replay:
             entry["after"] = "failed"
             w.state = "failed"
             self.move(account, asset_of(w.rail), available=total, held=-total)
-            self.settle(checks, w, account, 1, 0, live[0]["network_fee"])
+            self.settle(checks, w, account, 1, 0, live[0]["network_fee"] + fee)
 
     def live_attempts(self, w):
         if not is_ethereum(w.rail):
@@ -2266,9 +2286,10 @@ class Replay:
             self.resolve_ambiguous(checks, record, body, account, w, attempt, a)
             return
         if gen.gas:
-            checks["an attempt_resolved names an operation on an Ethereum rail (plan 1zr check 8)"] = is_ethereum(w.rail)
+            checks["a Bitcoin withdrawal is resolved only while it is ambiguous; any other resolution names an operation on an Ethereum rail (plan 1zo; plan 1zr check 8)"] = is_ethereum(w.rail)
             checks[ZR["one_live"]] = not w.booked(attempt)
-            self.gas_check(checks, a, body["gas"], int(body["network_fee"]))
+            if "gas" in body:
+                self.gas_check(checks, a, body["gas"], int(body["network_fee"]))
         else:
             checks["only a USDT/ethereum send is resolved: an uncertain send is a status-1 receipt with odd evidence (spec 1m section 4)"] = w.rail == "USDT/ethereum"
         ok = w.state in ("sending", "in_flight") and a is not None and a["kind"] in ("send", "bump")
@@ -2284,7 +2305,7 @@ class Replay:
         checks["a resolution's occurrence is one past its attempt's last completion, paid-twice or resolution (spec 1m section 4)"] = body["occurrence"] == max(w.occurrences(attempt), default=0) + 1
         if not ok:
             return
-        fee = int(body["network_fee"]) if gen.gas else a["network_fee"]
+        fee = int(body["network_fee"]) if gen.gas and "gas" in body else a["network_fee"]
         entry = {"attempt": attempt, "occurrence": body["occurrence"], "live": True, "network_fee": fee, "outcome": body["outcome"], "before": w.state, "touched": w.touched, "started_at": record["seq"], "ended_at": None, "block": body["block"]}
         w.resolutions.append(entry)
         if w.house:
@@ -2318,7 +2339,9 @@ def custody_checks(j, record, gen):
         checks[ZR["stage"]] = gen.gas
         if not gen.gas:
             return checks, False
-    if gen.zr and kind in ZR_SCHEMAS and (gen.gas or kind not in GAS_KINDS):
+    resolved = j.replay.withdrawals.get(body.get("id")) if kind == "attempt_resolved" and isinstance(body, dict) and is_int(body.get("id"), 1, LIMIT) else None
+    bitcoin_resolution = resolved is not None and not is_ethereum(resolved.rail)
+    if gen.zr and kind in ZR_SCHEMAS and (gen.gas or kind not in GAS_KINDS) and not bitcoin_resolution:
         schema = ZR_SCHEMAS[kind]
     else:
         schema = MAINNET_SCHEMAS.get(kind, SCHEMAS[kind]) if gen.mainnet else SCHEMAS[kind]

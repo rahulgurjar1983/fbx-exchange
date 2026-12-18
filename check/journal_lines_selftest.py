@@ -1003,7 +1003,7 @@ def mainnet_specs():
         mk("withdrawal_prepared", {"attempt": 1, "change": 1, "expiry": None, "fence": 2, "id": btc_id, "kind": "send", "network_fee": "1410", "tx": btc_tx, "txid": btc_txid}, at(1506), SEAT_A, "btc prepared"),
         mk("withdrawal_broadcast", {"attempt": 1, "id": btc_id, "reason": None, "result": "broadcast"}, at(1507), SEAT_A, "btc broadcast"),
         mk("withdrawal_sent", {"attempt": 1, "id": btc_id, "txid": btc_txid}, at(1507), SEAT_A, "btc sent"),
-        mk("withdrawal_completed", {"attempt": 1, "block": block("btc 2", 870007), "id": btc_id, "network_fee": "1410", "occurrence": 1, "txid": btc_txid}, at(1530), SEAT_A, "btc completed"),
+        mk("withdrawal_completed", {"attempt": 1, "block": block("btc 2", 870007), "gas": None, "id": btc_id, "network_fee": "1410", "occurrence": 1, "txid": btc_txid}, at(1530), SEAT_A, "btc completed"),
         balance(SEAT_A, "BTC", 10000, at(1530), name="btc completed balance"),
         balance(house["BTC"], "BTC", -1410, at(1530), name="btc completed house"),
         wallet("owner_wallet_removed", "BTC/bitcoin", a["W3"], "remove W3", at(1531), "remove W3"),
@@ -1014,7 +1014,7 @@ def mainnet_specs():
         mk("withdrawal_broadcast", {"attempt": 1, "id": usdt_id, "reason": None, "result": "broadcast"}, at(1542), SEAT_A, "usdt broadcast"),
         mk("withdrawal_sent", {"attempt": 1, "id": usdt_id, "txid": usdt_txid}, at(1542), SEAT_A, "usdt sent"),
         mk("rail_paused", {"cause": "uncertain_send", "nonce": label_hex("nonce pause uncertain", 32), "operators": [], "rail": "USDT/ethereum"}, at(1560), name="pause uncertain"),
-        signed("attempt_resolved", "resolved", at(1570), "resolved", attempt=1, block=block("eth 4", 26403760), evidence="receipt status 1 in block 26403760; Transfer log and the token balances of the house and the destination agree on both providers", id=usdt_id, occurrence=1, outcome="paid") | {"account": SEAT_A},
+        signed("attempt_resolved", "resolved", at(1570), "resolved", attempt=1, block=block("eth 4", 26403760), gas=gas(60000, 40 * GWEI), network_fee="2400000000000000", evidence="receipt status 1 in block 26403760; Transfer log and the token balances of the house and the destination agree on both providers", id=usdt_id, occurrence=1, outcome="paid") | {"account": SEAT_A},
         balance(SEAT_A, "USDT", 35000000, at(1570), name="resolved balance"),
         balance(house["ETH"], "ETH", -2400000000000000, at(1570), name="resolved house"),
         mk("deposit_suspense", {"asset": "USDT", "block": block("eth 5", 26403765), "identity": STOPPED_USDT, "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum", "reason": "rail_stopped"}, at(1575), suspense, "stopped"),
@@ -1050,9 +1050,14 @@ def mainnet_doc(specs):
     seqs = {s["name"]: n for n, s in enumerate(specs, 1) if s.get("name")}
     items, gen, launch_hash, indices = [], GEN_1, "", {}
     tags = dict(jl.MAINNET_TAGS, **jl.ZR_TAGS)
+    rails, terms, booked = {}, {}, set()
     for n, spec in enumerate(specs, 1):
         kind = spec["kind"]
         body = resolve(copy.deepcopy(spec["body"]), seqs)
+        if not spec.get("legacy"):
+            final_form(jl, kind, body, rails, terms, booked)
+        if kind == "withdrawal_requested":
+            rails[n] = body["rail"]
         if kind in ("deposit_address", "house_address") and "index" not in body and spec.get("form") != "S1":
             ethereum = network_of(body["rail"]).startswith("ethereum")
             if kind == "house_address":
@@ -1086,6 +1091,42 @@ def mainnet_doc(specs):
             launch_hash = items[-1]["hash"]
     name = "a mainnet pilot journal: three mainnet rails under the pilot caps, every spec 1m record kind, and a region-loss recovery"
     return {"operator_secrets": SECRETS, "journals": [{"name": name, "lines": items}]}
+
+
+def final_form(jl, kind, body, rails, terms, booked):
+    """Gives a spec 1m record the plan 1zr form a pilot-rules journal takes (plan 1zr section 4):
+    Ethereum receipts carry gas at the attempt's bound, Bitcoin completions and paid-twice
+    records null gas, an Ethereum failure's spenders their gas. A record that names its gas, or
+    a spec marked legacy, is left as written."""
+    if not isinstance(body, dict) or not isinstance(body.get("id"), int):
+        return
+    rail = rails.get(body["id"], "")
+    ethereum = rail.split("/")[-1].startswith("ethereum")
+    key = (body["id"], body.get("attempt"))
+    if kind == "withdrawal_prepared" and ethereum and isinstance(body.get("tx"), str):
+        parsed = jl.ethereum_tx(bytes.fromhex(body["tx"])) if all(c in "0123456789abcdef" for c in body["tx"]) and len(body["tx"]) % 2 == 0 else None
+        if parsed is not None:
+            terms[key] = (parsed["gas"], parsed["cap"], body.get("txid"))
+    elif kind in ("withdrawal_completed", "withdrawal_paid_twice", "attempt_resolved") and "gas" not in body:
+        bound = terms.get(key)
+        if not ethereum:
+            if kind != "attempt_resolved":
+                body["gas"] = None
+        elif bound is not None:
+            body["gas"] = {"effective_price": str(bound[1]), "used": str(bound[0])}
+            if kind == "attempt_resolved":
+                body["network_fee"] = str(bound[0] * bound[1])
+        booked.add(key)
+    elif kind == "withdrawal_reopened":
+        booked.discard(key)
+    elif kind == "withdrawal_failed" and ethereum and isinstance(body.get("proof"), list):
+        ours = {t[2]: (a, t) for (i, a), t in terms.items() if i == body["id"]}
+        for entry in body["proof"]:
+            for spender in entry.get("spenders", []) if isinstance(entry, dict) else []:
+                if isinstance(spender, dict) and "gas" not in spender:
+                    mine = ours.get(spender.get("txid"))
+                    unbooked = mine is not None and (body["id"], mine[0]) not in booked
+                    spender["gas"] = {"effective_price": str(mine[1][1]), "used": str(mine[1][0])} if unbooked else None
 
 
 def render(doc):
@@ -1237,6 +1278,7 @@ def mainnet_plants():
     ]
     paid_house = lambda value, name=None: balance(eth_house, "ETH", value, at(1571), name=name)
     usdt_cancel = lambda nonce: ethereum_tx(nonce, a["eth house"], b"")
+    resolved_1 = {"attempt": 1, "spenders": [{"block": block("eth 4", 26403760), "gas": None, "txid": ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000000))[1]}]}
     eth_proof = lambda attempt, txid: {"attempt": attempt, "spenders": [{"block": block(f"eth spend {attempt}", 26403800 + attempt), "txid": txid}]}
     send_2 = [usdt_auth(2, "send", 1), usdt_prepared(2, "send", usdt_send_2, usdt_send_2_id, fee), mk("withdrawal_broadcast", {"attempt": 2, "id": Seq("usdt request"), "reason": None, "result": "broadcast"}, at(1586), SEAT_A), mk("withdrawal_sent", {"attempt": 2, "id": Seq("usdt request"), "txid": usdt_send_2_id}, at(1586), SEAT_A, "sent 2")]
     reopened_1 = [reopen_usdt(1), paid_house(0)]
@@ -1249,6 +1291,10 @@ def mainnet_plants():
         mk("withdrawal_failed", {"id": Seq("btc request"), "network_fee": "0", "occurrence": 1, "proof": [{"attempt": n, "spenders": [{"block": block("btc spend", 870008), "txid": label_hex("a spend not ours")}]} for n in attempts]}, at(1508), SEAT_A),
     ]
     btc_without_completion = drop("btc completed", "btc completed balance", "btc completed house", "order", "order balance", "gain", "gain balance")
+    usdt_reconciliation = lambda cut: mk("reconciliation", {
+        "asset": "USDT", "cut": {"gen": GEN_1, "seq": Seq(cut)}, "difference": "0", "final_unjournaled_in": [], "final_unjournaled_out": [{"amount": "10000000", "attempt": 1, "id": Seq("usdt request")}],
+        "foreign": [], "heights": [{"block": block("eth 10", 26403795), "rail": "USDT/ethereum"}], "holdings": "40000000", "owed": "50000000",
+    }, at(1572))
     eth_reconciliation = lambda cut, owed: mk("reconciliation", {
         "asset": "ETH", "cut": {"gen": GEN_1, "seq": Seq(cut)}, "difference": str(fee - owed), "final_unjournaled_in": [], "final_unjournaled_out": [{"amount": str(fee), "attempt": 1, "id": Seq("usdt request")}],
         "foreign": [], "heights": [{"block": block("eth 10", 26403795), "rail": "ETH/ethereum"}], "holdings": "0", "owed": str(owed),
@@ -1353,21 +1399,22 @@ def mainnet_plants():
         "an Ethereum send reusing a dead nonce": (mutated(*not_paid, after("stopped out", usdt_auth(2, "send", 0))), "an authorized attempt conflicts with every live earlier attempt", [jl.ZR["above"]]),
         "an Ethereum bump at a dead nonce": (mutated(*not_paid, after("stopped out", usdt_auth(2, "bump", 0))), "an authorized attempt conflicts with every live earlier attempt"),
         "a Bitcoin failure whose proof misses an authorized attempt never prepared": (mutated(btc_without_completion, after("btc sent", btc_auth(2, "bump", SPENT), *btc_failed([1]))), "a mainnet failure's proof names every live authorized send and bump"),
-        "an Ethereum failure whose proof names a dead attempt": (mutated(*not_paid, after("stopped out", *send_2[:2], usdt_auth(3, "cancel", 1), usdt_prepared(3, "cancel", cancel_1, cancel_1_id, fee), usdt_failed([eth_proof(1, cancel_1_id), eth_proof(2, cancel_1_id)], fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))), "a mainnet failure's proof names every live authorized send and bump", ["a format-2 balance record is caused by the record before it", "the balance is the one before plus its cause's move"]),
+        "an Ethereum failure whose proof names a dead attempt": (mutated(*not_paid, after("stopped out", *send_2[:2], usdt_auth(3, "cancel", 1), usdt_prepared(3, "cancel", cancel_1, cancel_1_id, fee), usdt_failed([eth_proof(1, cancel_1_id), eth_proof(2, cancel_1_id)], fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))), ZR_NAMES["killed"], [ZR_NAMES["once"], "a format-2 balance record is caused by the record before it", "the balance is the one before plus its cause's move"]),
         "a resolution of a revived attempt while a later nonce is live": (mutated(*not_paid, after("stopped out", *send_2, *reopened_1, pause("USDT/ethereum", "pause k", "uncertain_send"), *resolve(1, 2, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
         "a resolution of the later attempt while a revived nonce is live": (mutated(*not_paid, after("stopped out", *send_2, *reopened_1, pause("USDT/ethereum", "pause k", "uncertain_send"), *resolve(2, 1, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
         "a resolution of a revived attempt after a recovery between the send and the reopening": (mutated(*not_paid, after("stopped out", *send_2, mk("region_loss_recovery", {}, at(1587), gen=label_hex("mainnet generation 3", 32)), *reopened_1, *resolve(1, 2, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
-        "a reconciliation listing an attempt resolved at its cut but reopened afterward": (mutated(*not_paid, after("resolved house", reopen_usdt(1), paid_house(0, "reopened house"), eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names"),
+        "a reconciliation listing an attempt resolved at its cut but reopened afterward": (mutated(*not_paid, after("resolved house", reopen_usdt(1), paid_house(0, "reopened house"), eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names", ["no out entry names an attempt whose gas a record live at the cut had booked"]),
         "different Ethereum house addresses across rails": (mutated(fields("house eth", address=eth_address("another house"))), "one house address per Ethereum network", [jl.ZR["signer"]]),
-        "a reconciliation listing an attempt a live paid resolution names": (mutated(after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names"),
-        "a reconciliation listing an attempt a live not_paid resolution names": (mutated(*not_paid, after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names"),
+        "a USDT reconciliation listing the principal of an attempt a live paid resolution names": (mutated(after("resolved", usdt_reconciliation("resolved house"))), "no out entry names an attempt a live resolution names"),
+        "a reconciliation listing an attempt a live paid resolution names": (mutated(after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names", ["no out entry names an attempt whose gas a record live at the cut had booked"]),
+        "a reconciliation listing an attempt a live not_paid resolution names": (mutated(*not_paid, after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names", ["no out entry names an attempt whose gas a record live at the cut had booked"]),
         "a paid resolution's balance off by one": (mutated(fields("resolved balance", available="35000001")), "the balance is the one before plus its cause's move"),
         "a not_paid resolution's balance off by one": (mutated(*not_paid, fields("resolved house", available=str(1 - fee))), "the balance is the one before plus its cause's move"),
-        "a reopened not_paid resolution's balance off by one": (mutated(*not_paid, after("resolved", reopen_usdt(1), paid_house(1))), "the balance is the one before plus its cause's move"),
-        "a reopened paid resolution's balance off by one": (mutated(*paid_reopened, fields("reopened house", available="1")), "the balance is the one before plus its cause's move"),
-        "an EIP-1559 preparation whose priority fee is above its max fee": (mutated(usdt_rebuilt(tip=41 * 10**9)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
-        "an EIP-1559 preparation with a gas limit below 21,000": (mutated(usdt_rebuilt(gas=20999)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
-        "a second resolution while a not_paid one is live": (mutated(*not_paid, after("resolved", signed("attempt_resolved", "resolved again", at(1571), attempt=1, block=block("eth 4", 26403760), evidence="read again", id=Seq("usdt request"), occurrence=2, outcome="not_paid") | {"account": SEAT_A}, paid_house(-2 * fee))), "no second resolution while one of the attempt is live", ["the resolved attempt is live and every other live attempt"]),
+        "a reopened not_paid resolution's balance off by one": (mutated(*not_paid, after("resolved", reopen_usdt(1), paid_house(1))), "the balance is the one before plus its cause's move", [ZR_NAMES["reopen"]]),
+        "a reopened paid resolution's balance off by one": (mutated(*paid_reopened, fields("reopened house", available="1")), "the balance is the one before plus its cause's move", [ZR_NAMES["reopen"]]),
+        "an EIP-1559 preparation whose priority fee is above its max fee": (mutated(usdt_rebuilt(tip=41 * 10**9)), "authorization's terms (spec 1m section 2) (tx is not one whole", ["network_fee is gas used times effective price, within the bound"]),
+        "an EIP-1559 preparation with a gas limit below 21,000": (mutated(usdt_rebuilt(gas=20999)), "authorization's terms (spec 1m section 2) (tx is not one whole", ["network_fee is gas used times effective price, within the bound"]),
+        "a second resolution while a not_paid one is live": (mutated(*not_paid, after("resolved", signed("attempt_resolved", "resolved again", at(1571), attempt=1, block=block("eth 4", 26403760), evidence="read again", id=Seq("usdt request"), occurrence=2, outcome="not_paid") | {"account": SEAT_A}, paid_house(-2 * fee))), "no second resolution while one of the attempt is live", ["the resolved attempt is live and every other live attempt", "an attempt has at most one live completion, paid-twice record, resolution or failed execution"]),
         "a Bitcoin authorization on a coin a prepared attempt of another withdrawal holds": (mutated(after("btc sent", *btc_request_2(at(1507), 0, 30000), btc_auth_2(at(1507))), fields("btc completed balance", available="0", held="10000"), drop("order", "order balance")), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
         "a Bitcoin authorization on a coin an authorized, never prepared attempt of another withdrawal holds": (mutated(*only_authorized, after("btc authorized", *btc_request_2(at(1506), 0, 30000), btc_auth_2(at(1506)))), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
         "an Ethereum authorization at a nonce a prepared attempt of another withdrawal holds": (mutated(after("add W6", *usdt_request_n(2, 3, 45000000, 1000000), usdt_auth_n(2, 1), usdt_prepared_n, *usdt_request_n(3, 4, 44000000, 2000000), usdt_auth_n(3, 1))), jl.ZR["per_sender"]),
@@ -1379,7 +1426,7 @@ def mainnet_plants():
                 *send_2[:2],
                 usdt_auth(3, "cancel", 1),
                 usdt_prepared(3, "cancel", cancel_1, cancel_1_id, fee),
-                usdt_failed([eth_proof(2, cancel_1_id)], fee),
+                usdt_failed([resolved_1, eth_proof(2, cancel_1_id)], fee),
                 balance(SEAT_A, "USDT", 46000000, at(1589)),
                 paid_house(-2 * fee),
                 reopen_usdt(1),
@@ -1421,10 +1468,10 @@ def mainnet_plants():
         ), "an authorized attempt conflicts with every live earlier attempt"),
         "a Bitcoin preparation with another txid": (mutated(fields("btc prepared", txid=label_hex("not this transaction")), fields("btc sent", txid=label_hex("not this transaction")), fields("btc completed", txid=label_hex("not this transaction"))), "txid is computed from its tx"),
         "an Ethereum preparation with another txid": (mutated(fields("usdt prepared", txid=label_hex("not this transaction")), fields("usdt sent", txid=label_hex("not this transaction"))), "txid is computed from its tx"),
-        "an Ethereum preparation whose network_fee is off by one wei": (mutated(fields("usdt prepared", network_fee=str(fee + 1)), fields("resolved house", available=str(-fee - 1))), "network_fee is its tx's gas limit times its max fee per gas"),
+        "an Ethereum preparation whose network_fee is off by one wei": (mutated(fields("usdt prepared", network_fee=str(fee + 1)), fields("resolved house", available=str(-fee - 1))), "network_fee is its tx's gas limit times its max fee per gas", ["the balance is the one before plus its cause's move"]),
         "a resolution on a rail that is not paused": (mutated(drop("pause uncertain", "stopped", "stopped balance", "stopped out", "stopped out balance", "stopped out suspense", "resume usdt"), fields("credit out balance", available="45000000")), "an attempt is resolved only while its rail is paused"),
-        "a reopening that names no resolution": (mutated(before("pause uncertain", reopen_usdt(1))), "withdrawal_reopened names a live completion from completed, or a live resolution"),
-        "a reopening of a resolution with the wrong occurrence": (mutated(after("resolved", reopen_usdt(2))), "withdrawal_reopened names a live completion from completed, or a live resolution"),
+        "a reopening that names no resolution": (mutated(before("pause uncertain", reopen_usdt(1))), "withdrawal_reopened names a live completion from completed, a live resolution or a live failed execution"),
+        "a reopening of a resolution with the wrong occurrence": (mutated(after("resolved", reopen_usdt(2))), "withdrawal_reopened names a live completion from completed, a live resolution or a live failed execution"),
         "a re-resolution after a reopening that reuses the occurrence": (mutated(
             fields("resolved", outcome="not_paid"), drop("resolved balance"),
             after("resolved", reopen_usdt(1), balance(eth_house, "ETH", 0, at(1571)), resolution("resolved again", 1), balance(SEAT_A, "USDT", 35000000, at(1571)), balance(eth_house, "ETH", -fee, at(1571))),
@@ -1447,12 +1494,12 @@ def mainnet_plants():
         "a Bitcoin preparation with the witness marker and empty witnesses": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 8590)], empty_witness=True)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
         "a Bitcoin preparation with an output above 21,000,000 BTC": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 21_000_000 * 10**8 + 1)])), "authorization's terms (spec 1m section 2) (tx is not one whole"),
         "a Bitcoin preparation whose outputs sum above 21,000,000 BTC": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 21_000_000 * 10**8 - 10000)])), "authorization's terms (spec 1m section 2) (tx is not one whole"),
-        "an EIP-1559 preparation with an access list": (mutated(usdt_rebuilt(access=[[bytes(20), []]])), "authorization's terms (spec 1m section 2) (tx is not one whole"),
-        "an EIP-1559 preparation with y parity 2": (mutated(usdt_rebuilt(parity=2)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
-        "an EIP-1559 preparation with r 0": (mutated(usdt_rebuilt(r=0)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
-        "an EIP-1559 preparation with s in the upper half": (mutated(usdt_rebuilt(s=jl.SECP256K1_ORDER - 1)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
-        "an EIP-1559 preparation with a leading zero byte in its nonce": (mutated(usdt_rebuilt(raw_nonce=b"\x00\x01")), "authorization's terms (spec 1m section 2) (tx is not one whole"),
-        "an EIP-1559 preparation with a trailing byte": (mutated(usdt_rebuilt(tail=b"\x00")), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "an EIP-1559 preparation with an access list": (mutated(usdt_rebuilt(access=[[bytes(20), []]])), "authorization's terms (spec 1m section 2) (tx is not one whole", ["network_fee is gas used times effective price, within the bound"]),
+        "an EIP-1559 preparation with y parity 2": (mutated(usdt_rebuilt(parity=2)), "authorization's terms (spec 1m section 2) (tx is not one whole", ["network_fee is gas used times effective price, within the bound"]),
+        "an EIP-1559 preparation with r 0": (mutated(usdt_rebuilt(r=0)), "authorization's terms (spec 1m section 2) (tx is not one whole", ["network_fee is gas used times effective price, within the bound"]),
+        "an EIP-1559 preparation with s in the upper half": (mutated(usdt_rebuilt(s=jl.SECP256K1_ORDER - 1)), "authorization's terms (spec 1m section 2) (tx is not one whole", ["network_fee is gas used times effective price, within the bound"]),
+        "an EIP-1559 preparation with a leading zero byte in its nonce": (mutated(usdt_rebuilt(raw_nonce=b"\x00\x01")), "authorization's terms (spec 1m section 2) (tx is not one whole", ["network_fee is gas used times effective price, within the bound"]),
+        "an EIP-1559 preparation with a trailing byte": (mutated(usdt_rebuilt(tail=b"\x00")), "authorization's terms (spec 1m section 2) (tx is not one whole", ["network_fee is gas used times effective price, within the bound"]),
         "a limits_changed whose BTC net is null": (mutated(edit("limits", lambda s: s["body"]["limits"]["BTC"].update(net=None))), "are never null and at most 50,000 satoshis"),
         "a limits_changed whose USDT exchange_day is above the pilot's 50 USDT": (mutated(edit("limits", lambda s: s["body"]["limits"]["USDT"].update(exchange_day="50000001"))), "are never null and at most 50,000 satoshis"),
         "a launch whose USDT/ethereum token is not Tether's contract": (mutated(edit("launch", lambda s: s["body"]["rails"][2].update(token="0xdac17f958d2ee523a2206206994597c13d831ec8"))), "Tether's pinned contract", ["deposit_credited's token is its rail's token", "deposit_suspense's token is its rail's token", jl.ZR["token"]]),
@@ -1524,7 +1571,7 @@ def mainnet_plants():
         "a USDT preparation sending one micro-USDT more": (mutated(rebuilt("usdt prepared", ["usdt sent"], ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000001)))), "an Ethereum withdrawal's transaction is the authorized token transfer"),
         "a USDT preparation at another nonce": (mutated(rebuilt("usdt prepared", ["usdt sent"], ethereum_tx(1, TETHER, usdt_transfer(a["W2"], 10000000)))), "signed bytes carry exactly its authorization's terms"),
         "a USDT preparation for another chain": (mutated(usdt_rebuilt(chain=5)), jl.ZR["chain"]),
-        "a resolution of a Bitcoin withdrawal": (mutated(*btc_resolution), "only a USDT/ethereum send is resolved"),
+        "a resolution of a Bitcoin withdrawal": (mutated(*btc_resolution), "a Bitcoin withdrawal is resolved only while it is ambiguous"),
         "a deposit address on a paused rail": (mutated(after("pause uncertain", address_b_usdt(at(1560)))), "a new deposit address only on an open rail"),
         "a credit on a paused rail": (mutated(before("stopped", *credit_and_removal("credit paused", SEAT_A, "USDT/ethereum", a["deposit A usdt"], TETHER, a["W2"], 1000000, 35000000, at(1574), "USDT"))), "no credit on a paused or closing rail"),
         "a suspense credit on a paused rail": (mutated(before("credit out", pause("USDT/ethereum", "pause c"))), "no credit on a paused rail"),
@@ -1565,7 +1612,7 @@ def mainnet_plants():
         "an Ethereum send at a new nonce after a not_paid resolution": mutated(*not_paid, after("stopped out", *send_2)),
         "a Bitcoin second send that shares an outpoint": mutated(after("btc sent", btc_auth(2, "send", SPENT))),
         "a Bitcoin failure proving an authorized attempt never prepared dead too": mutated(btc_without_completion, after("btc sent", btc_auth(2, "bump", SPENT), *cancel_at(3), *relating((1, 2)))),
-        "an Ethereum failure after a not_paid resolution, a new send and a cancel at its nonce": mutated(*not_paid, after("stopped out", *send_2[:2], usdt_auth(3, "cancel", 1), usdt_prepared(3, "cancel", cancel_1, cancel_1_id, fee), usdt_failed([eth_proof(2, cancel_1_id)], fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))),
+        "an Ethereum failure after a not_paid resolution, a new send and a cancel at its nonce": mutated(*not_paid, after("stopped out", *send_2[:2], usdt_auth(3, "cancel", 1), usdt_prepared(3, "cancel", cancel_1, cancel_1_id, fee), usdt_failed([resolved_1, eth_proof(2, cancel_1_id)], fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))),
         "a revived nonce and a later one, each cancelled, then a failure with both proofs": mutated(*not_paid, after("stopped out", *send_2, *reopened_1, *eth_cancels, usdt_failed([eth_proof(1, cancel_0_id), eth_proof(2, cancel_1_id)], 2 * fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))),
         "a revived nonce, the later attempt completed, then the revived one paid twice": mutated(*not_paid, after("stopped out", *send_2, *reopened_1,
             mk("withdrawal_completed", {"attempt": 2, "block": block("eth 11", 26403796), "id": Seq("usdt request"), "network_fee": str(fee), "occurrence": 1, "txid": usdt_send_2_id}, at(1589), SEAT_A),
@@ -1614,7 +1661,7 @@ GENERIC_ALSO = {
     "deposit_credited": ["a format-2 balance record is caused by the record before it", "a user goes below zero only through", "a withdrawal request is at most the account's available", "an over_limit entry's address is bound", "the balance is the one before plus its cause's move"],
     "deposit_suspense": ["a format-2 balance record is caused by the record before it", "suspense_credited names a live, uncredited suspense entry", "the balance is the one before plus its cause's move"],
     "rail_paused": ["rail_resumed names a paused rail"],
-    "withdrawal_prepared": ["a broadcast follows its attempt's withdrawal_prepared", "a format-2 balance record is caused by the record before it", "a suspense_credited keeps the asset's net deposits within its net in force", "attempt_resolved names a prepared send or bump", "the balance is the one before plus its cause's move", "withdrawal_sent from sending, naming the newest prepared attempt", "withdrawal_sent's txid is its attempt's"],
+    "withdrawal_prepared": ["a broadcast follows its attempt's withdrawal_prepared", "a format-2 balance record is caused by the record before it", "a suspense_credited keeps the asset's net deposits within its net in force", "attempt_resolved names a prepared send or bump", "the balance is the one before plus its cause's move", "withdrawal_sent from sending, naming the newest prepared attempt", "withdrawal_sent's txid is its attempt's", "network_fee is gas used times effective price, within the bound"],
 }
 
 
@@ -2171,7 +2218,7 @@ def pilot_eth_plants():
         "a bump at the nonce a failed execution killed": (main, [end_with("withdrawal sent"), appended_with_house(w_failed)], [appended_with_house(lambda h: w_failed_bump(h)[2:])], ZR["exec"], ["an authorized attempt conflicts with every live earlier attempt"]),
         "a reopened sweep completion returning 2 x gas": (main, [end_with("sweep 1 reopened")], [shifted("sweep 1 reopened balance", s1)], ZR["reopen"], ["the balance is the one before plus its cause's move"]),
         "a sweep completion debiting the USDT house": (main, [end_with("sweep 1 completed")], [after("sweep 1 completed", balance(U, "USDT", -20000000, at(1520)))], ZR["principal"], balance_check),
-        "a sweep's amount in the USDT reconciliation": (main, [usdt_recon()], [lambda specs: specs[-1]["body"].update(final_unjournaled_out=[{"amount": "5000000", "attempt": 1, "id": Seq("sweep 3")}], holdings="20000000")], ZR["recon"]),
+        "a sweep's amount in the USDT reconciliation": (main, [usdt_recon()], [lambda specs: specs[-1]["body"].update(final_unjournaled_out=[{"amount": "5000000", "attempt": 1, "id": Seq("sweep 3")}], holdings="20000000")], ZR["recon"], ["no out entry names an attempt a live resolution names"]),
         "a pilot-rules deposit address signed by one operator and a stranger": (main, [end_with("address B usdt")], [put("address B usdt", signers=[0, 9])], ZR["signed"], ["both of the generation's operator keys sign"]),
         "a pilot-rules deposit address reusing a nonce": (main, [end_with("address B usdt")], [edit("address B usdt", lambda s: s["body"].update(nonce=label_hex("nonce address A usdt", 32)))], ZR["signed"]),
         "a pilot-rules deposit address signed for another seat": (main, [end_with("address B usdt")], [put("address B usdt", signed_for=SEAT_A)], ZR["signed"], ["each deposit_address signature verifies against its operator key"]),
@@ -2645,10 +2692,12 @@ def stage_form(form, parts=("seat", "house", "completion", "resolution")):
             spec["form"] = "S1"
         if form == "S1" and "house" in parts and spec["kind"] == "house_address":
             spec["form"] = "S1"
-        if form == "final" and "completion" in parts and spec["kind"] == "withdrawal_completed":
-            spec["body"]["gas"] = None
-        if form == "final" and "resolution" in parts and spec["kind"] == "attempt_resolved":
-            spec["body"].update(gas=gas(60000, 40 * GWEI), network_fee="2400000000000000")
+        if not (form == "final" and "completion" in parts) and spec["kind"] == "withdrawal_completed":
+            del spec["body"]["gas"]
+            spec["legacy"] = True
+        if not (form == "final" and "resolution" in parts) and spec["kind"] == "attempt_resolved":
+            del spec["body"]["gas"], spec["body"]["network_fee"]
+            spec["legacy"] = True
     return specs
 
 

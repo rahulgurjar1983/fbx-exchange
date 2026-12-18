@@ -318,7 +318,7 @@ impl Ledgers {
                 self.bind(account, &rail, &address, at);
                 Ok(())
             }
-            PilotEvent::Zr(_) => Err(WriterError::refused(crate::ledgers::ZR_LATER)),
+            PilotEvent::Zr(zr) => self.book_receipt(r, pilot, zr),
             PilotEvent::Deposit { base, origin } => {
                 let (rail, block, identity) = match base.as_ref() {
                     CustodyEvent::DepositCredited {
@@ -389,6 +389,38 @@ impl Ledgers {
                 self.inventory_transition(&event, at, r.time)
             }
         }
+    }
+
+    /// Books a plan 1zr resolution, and a completion or paid-twice record whose `gas` is null
+    /// (a Bitcoin receipt), as the writer books them; a record with receipt gas, and any other
+    /// plan 1zr record but an address, is refused, as the writer writes no snapshot over one
+    /// (plan 1zr section 9, S4 build choices).
+    fn book_receipt(
+        &mut self,
+        r: &Record,
+        pilot: &fbx_journal::PilotEvent,
+        zr: &fbx_journal::ZrEvent,
+    ) -> Result<(), WriterError> {
+        let at = r.position;
+        if zr.kind() == "attempt_resolved" {
+            let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
+            let hash = self.pilot_hash()?;
+            self.consume_pilot_signature(&event, hash, at.generation())?;
+            return self.inventory_transition(&event, at, r.time);
+        }
+        if !matches!(zr.kind(), "withdrawal_completed" | "withdrawal_paid_twice") {
+            return Err(WriterError::refused(crate::ledgers::ZR_LATER));
+        }
+        let receipt = crate::ledgers::receipt_of(zr)?;
+        if receipt.gas.is_some() {
+            return Err(WriterError::refused(crate::ledgers::ZR_LATER));
+        }
+        if zr.kind() == "withdrawal_completed" {
+            self.completed(receipt.id, receipt.occurrence, receipt.landing, at)?;
+        } else {
+            self.paid(receipt.id, receipt.occurrence, receipt.landing, at)?;
+        }
+        Ok(())
     }
 
     fn book_other(&mut self, r: &Record, event: &CustodyEvent) -> Result<(), WriterError> {
@@ -537,6 +569,9 @@ impl Ledgers {
         self.removals = history.removals;
         self.credits_out = history.credits_out;
         self.withdrawals = history.withdrawals;
+        self.executions = history.executions;
+        self.receipt_gas = history.receipt_gas;
+        self.gas_failures = history.gas_failures;
         self.auth_times = history.auth_times;
         self.client_ids = history.client_ids;
         self.cursors = history.cursors;
