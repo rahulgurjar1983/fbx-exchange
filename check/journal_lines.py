@@ -966,6 +966,7 @@ class Replay:
         self.client_ids = set()
         self.daily = {}
         self.deposit_daily = {}
+        self.clock_high = None
         self.aging = {}
         self.cursors = {}
         self.nonces = set()
@@ -2011,6 +2012,7 @@ class Replay:
             self.paused.discard(asset)
 
     def tick(self, time):
+        self.clock_high = instant(time) if self.clock_high is None else max(self.clock_high, instant(time))
         for w in self.wallets.values():
             if w["state"] in ("pending", "active"):
                 w["high"] = max(w["high"], instant(time))
@@ -2885,6 +2887,7 @@ def snapshot_pilot_checks(journal, state):
         "snapshot authorizations match replay": p["authorizations"] == auths,
         "snapshot fence matches replay": p["highest_fence"] == (replay.fence or None),
         "snapshot deposit_day and deposit_daily match replay": (p["deposit_day"], p["deposit_daily"]) == deposit_day,
+        "snapshot clock_high matches replay": p["clock_high"] == (None if replay.clock_high is None else since_epoch(replay.clock_high)),
         "snapshot resolutions match replay": set(withdrawals) == set(resolutions) and all(withdrawals[k]["resolutions"] == v for k, v in resolutions.items()),
         "snapshot broadcasts match replay": set(withdrawals) == set(broadcasts) and all((withdrawals[k]["broadcasts"], withdrawals[k]["newest_broadcast"]) == v for k, v in broadcasts.items()),
         "snapshot origins match replay": expected_origins == origins,

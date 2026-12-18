@@ -710,7 +710,7 @@ def deposit_day_fields():
         out = array(xs, entry)
         rising(xs, lambda x: (x[0], x[1]), "deposit_daily")
         return out
-    return [("deposit_day", per_asset), ("deposit_daily", daily)]
+    return [("clock_high", lambda x: null_or(x, time)), ("deposit_day", per_asset), ("deposit_daily", daily)]
 
 
 def disposition(v, mainnet=False):
@@ -1043,6 +1043,9 @@ def deposit_day_consistent(state):
     need(all(a not in LEDGERS for a in accounts), "deposit_daily: an account is a ledger")
     need(all(e[3] > 0 for e in p["deposit_daily"]), "deposit_daily: a zero amount has no entry")
     need(all(a[2]["time"] <= a[2]["time_high"] for a in p["authorizations"]), "time_high: before its authorization's time")
+    need(p["clock_high"] is not None or not (p["authorizations"] or p["owner_wallets"]), "clock_high: null beside an authorization or a wallet")
+    marks = [a[2]["time_high"] for a in p["authorizations"]] + [w["time_high"] for _, _, w in p["owner_wallets"]]
+    need(all(m <= p["clock_high"] for m in marks), "time_high: above the journal's clock_high")
     for _, _, w in p["owner_wallets"]:
         need(w["time_high"] >= w["added_time"], "owner_wallets: time_high before its added_time")
         need(w["state"] != "pending" or w["time_high"] < w["active_at"], "owner_wallets: a pending wallet's time_high reaches its active_at")

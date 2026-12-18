@@ -464,6 +464,14 @@ fn a_negative_age_is_zero() {
 /// A journal database holding `records`, as a writer's lease reaches it: its own database on
 /// the test server, dropped when the guard goes.
 pub(super) async fn journal_db(records: &[Record]) -> (fbx_io::JournalDb, fbx_test_db::Dropped) {
+    let (db, dropped, _, _) = journal_db_urls(records).await;
+    (db, dropped)
+}
+
+/// [`journal_db`], with the database owner's URL and the writer's.
+async fn journal_db_urls(
+    records: &[Record],
+) -> (fbx_io::JournalDb, fbx_test_db::Dropped, String, String) {
     let base = std::env::var("FBX_TEST_DATABASE_URL")
         .expect("FBX_TEST_DATABASE_URL must name a PostgreSQL 17 superuser URL");
     let tag: u64 = rand::random();
@@ -490,17 +498,14 @@ pub(super) async fn journal_db(records: &[Record]) -> (fbx_io::JournalDb, fbx_te
     fbx_test_db::freeze_lease_clock(&admin_url).await;
     let (scheme, rest) = admin_url.split_once("://").expect("a URL");
     let (_, host) = rest.split_once('@').expect("credentials");
-    let mut db = fbx_io::JournalDb::connect(
-        &format!("{scheme}://{role}:{password}@{host}"),
-        "restore",
-        fbx_budget::DEFAULT_LEASE,
-    )
-    .await
-    .expect("the lease is free");
+    let writer_url = format!("{scheme}://{role}:{password}@{host}");
+    let mut db = fbx_io::JournalDb::connect(&writer_url, "restore", fbx_budget::DEFAULT_LEASE)
+        .await
+        .expect("the lease is free");
     db.append(records)
         .await
         .expect("the journal takes its records");
-    (db, dropped)
+    (db, dropped, admin_url, writer_url)
 }
 
 fn clock_sample() -> Body {
@@ -1088,7 +1093,7 @@ async fn a_snapshot_with_an_unprepared_authorization_is_written_and_restored() {
 
 /// `object` with the pilot map entry `list` keyed `keys` changed by `change`, written again
 /// through encoding 4's own checks.
-fn planted(
+fn planted_raw(
     object: &crate::encoding4::Value,
     list: &str,
     keys: &[crate::encoding4::Value],
@@ -1116,6 +1121,18 @@ fn planted(
         panic!("an entry map")
     };
     change(fields);
+    object
+}
+
+/// `object` with the pilot map entry `list` keyed `keys` changed by `change`, written again
+/// through encoding 4's own checks.
+fn planted(
+    object: &crate::encoding4::Value,
+    list: &str,
+    keys: &[crate::encoding4::Value],
+    change: impl FnOnce(&mut BTreeMap<String, crate::encoding4::Value>),
+) -> crate::encoding4::Value {
+    let object = planted_raw(object, list, keys, change);
     crate::encoding4::decode(&crate::encoding4::encode_state(&object).expect("the plant encodes"))
         .expect("the plant decodes")
 }
@@ -1297,14 +1314,15 @@ async fn written(records: &[Record]) -> crate::encoding4::Value {
         .expect("it decodes")
 }
 
-/// `object` with authorization (`id`, `attempt`)'s `time_high` or `time` set to `time`.
+/// `object` with authorization (27, 1)'s `time_high` or `time` set to `time`, not written
+/// again, so a restore sees what encoding 4's own checks would refuse.
 fn authorization_mark(
     object: &crate::encoding4::Value,
     key: &str,
     time: UtcMicros,
 ) -> crate::encoding4::Value {
     use crate::encoding4::Value;
-    planted(
+    planted_raw(
         object,
         "authorizations",
         &[Value::Int(27), Value::Int(1)],
@@ -1322,8 +1340,36 @@ fn minus(time: UtcMicros, micros: u64) -> UtcMicros {
     UtcMicros::new(time.get().checked_sub(micros).expect("a time"))
 }
 
+/// Asserts encoding 4 refuses `plant` naming `clock_high`, and a restore refuses it for
+/// `fragment`.
+async fn refused_past_the_clock(
+    records: &[Record],
+    what: &str,
+    plant: &crate::encoding4::Value,
+    fragment: &str,
+) {
+    let encoded =
+        crate::encoding4::encode_state(plant).expect_err(&format!("{what}: encoding 4 refuses it"));
+    assert!(encoded.contains("clock_high"), "{what}: {encoded}");
+    let why = restore_of(records, plant)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{what}: a restore took it"));
+    assert!(why.contains(fragment), "{what}: {why}");
+}
+
+/// The journal's clock high-water a snapshot object carries.
+fn clock_high_of(object: &crate::encoding4::Value) -> UtcMicros {
+    let crate::encoding4::Value::Int(n) =
+        crate::encoding4::get(crate::encoding4::get(object, "pilot"), "clock_high")
+    else {
+        panic!("the pilot map carries clock_high")
+    };
+    UtcMicros::new(u64::try_from(*n).expect("a time"))
+}
+
 #[tokio::test]
-async fn an_authorizations_time_high_above_the_journals_ceiling_is_refused() {
+async fn an_authorizations_time_high_above_the_journals_clock_is_refused() {
     let time = record_at(28).time;
     let records = journal(
         29,
@@ -1333,6 +1379,7 @@ async fn an_authorizations_time_high_above_the_journals_ceiling_is_refused() {
         ],
     );
     let object = written(&records).await;
+    assert_eq!(clock_high_of(&object), after(time, 61));
     let inside = authorization_mark(&object, "time_high", after(time, 45));
     let book = restore_of(&records, &inside)
         .await
@@ -1342,33 +1389,33 @@ async fn an_authorizations_time_high_above_the_journals_ceiling_is_refused() {
         Some(&(time, after(time, 45))),
         "the restore takes the carried mark"
     );
-    for (what, plant, fragment) in [
-        (
-            "time_high one above the latest record time since the authorization",
-            authorization_mark(&object, "time_high", plus(after(time, 61), 1)),
-            "above",
-        ),
+    refused_past_the_clock(
+        &records,
+        "time_high one above the journal's clock high-water",
+        &authorization_mark(&object, "time_high", plus(after(time, 61), 1)),
+        "above",
+    )
+    .await;
+    for (what, plant) in [
         (
             "time one after the authorization record's",
             authorization_mark(&object, "time", plus(time, 1)),
-            "not the journal's",
         ),
         (
             "time one before the authorization record's",
             authorization_mark(&object, "time", minus(time, 1)),
-            "not the journal's",
         ),
     ] {
         let why = restore_of(&records, &plant)
             .await
             .err()
             .unwrap_or_else(|| panic!("{what}: a restore took it"));
-        assert!(why.contains(fragment), "{what}: {why}");
+        assert!(why.contains("not the journal's"), "{what}: {why}");
     }
 }
 
 #[tokio::test]
-async fn a_recovery_mark_above_the_journals_ceiling_is_refused() {
+async fn a_recovery_mark_above_the_journals_clock_is_refused() {
     let time = record_at(29).time;
     let at = after(time, 61);
     let account = record_at(29).account;
@@ -1383,49 +1430,192 @@ async fn a_recovery_mark_above_the_journals_ceiling_is_refused() {
         ],
     );
     let object = written(&records).await;
+    assert_eq!(clock_high_of(&object), at);
     restore_of(&records, &authorization_mark(&object, "time_high", at))
         .await
         .expect("the recovery preparation's own mark restores");
-    let why = restore_of(
+    refused_past_the_clock(
         &records,
+        "a recovery mark one above the journal's clock high-water",
         &authorization_mark(&object, "time_high", plus(at, 1)),
+        "above",
     )
-    .await
-    .expect_err("a recovery mark past the preparation's record time is refused");
-    assert!(why.contains("time_high") && why.contains("above"), "{why}");
+    .await;
 }
 
 #[tokio::test]
-async fn a_wallets_time_high_is_the_journals_exactly() {
+async fn a_wallets_time_high_above_the_journals_clock_is_refused() {
     use crate::encoding4::Value;
     let records = stepped_wallets();
     let object = written(&records).await;
     let high = after(record_at(10).time, 24 * 60 + 28);
+    assert_eq!(clock_high_of(&object), high);
     let wallet = wallets(&restore_of(&records, &object).await.expect("restored"))
         .into_iter()
         .find(|((rail, _), _)| rail == "USDT/ethereum")
         .map(|((rail, address), _)| [Value::Text(rail), Value::Text(address)])
         .expect("the USDT wallet");
-    for (what, mark) in [
+    let mark = |time: UtcMicros| {
+        planted_raw(&object, "owner_wallets", &wallet, |w| {
+            w.insert("time_high".to_owned(), Value::Int(time.get().into()));
+        })
+    };
+    let inside = restore_of(&records, &mark(minus(high, 1)))
+        .await
+        .expect("a wallet's time_high inside the band restores");
+    assert!(
+        wallets(&inside)
+            .values()
+            .all(|w| w.state == WalletStatus::Active),
+        "the wallets stay active"
+    );
+    refused_past_the_clock(
+        &records,
+        "a wallet's time_high one above the journal's clock high-water",
+        &mark(plus(high, 1)),
+        "above",
+    )
+    .await;
+}
+
+/// `object` with the pilot map's `clock_high` set to `time`.
+fn with_clock_high(object: &crate::encoding4::Value, time: UtcMicros) -> crate::encoding4::Value {
+    use crate::encoding4::Value;
+    let mut object = object.clone();
+    let Value::Map(root) = &mut object else {
+        panic!("a snapshot map")
+    };
+    let Some(Value::Map(pilot)) = root.get_mut("pilot") else {
+        panic!("a pilot map")
+    };
+    pilot.insert("clock_high".to_owned(), Value::Int(time.get().into()));
+    object
+}
+
+#[tokio::test]
+async fn a_clock_high_below_the_journals_records_is_refused() {
+    let time = record_at(28).time;
+    let (_, usdt_pause) = zr::changed(&record_at(42), &[], |body| {
+        body["rail"] = "USDT/ethereum".into();
+        body["cause"] = "node".into();
+    });
+    let records = journal(
+        29,
+        &[
+            (after(time, 61), None, usdt_pause),
+            (after(time, 30), None, clock_sample()),
+        ],
+    );
+    let object = written(&records).await;
+    assert_eq!(clock_high_of(&object), after(time, 61));
+    restore_of(&records, &with_clock_high(&object, after(time, 70)))
+        .await
+        .expect("a clock_high above every record the restore reads rests on the digest");
+    let why = restore_of(
+        &records,
+        &with_clock_high(&object, minus(after(time, 61), 1)),
+    )
+    .await
+    .expect_err("a clock_high below the custody record at 61 minutes is refused");
+    assert!(why.contains("clock_high") && why.contains("below"), "{why}");
+}
+
+/// The journal rows a restore of `object` reads, counted by the database: the restore on its own
+/// session, every other session ended before and after.
+async fn rows_a_restore_reads(records: &[Record], object: &crate::encoding4::Value) -> i64 {
+    let (db, _dropped, admin_url, writer_url) = journal_db_urls(records).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let (admin, connection) = tokio_postgres::connect(&admin_url, tokio_postgres::NoTls)
+        .await
+        .expect("the database owner connects");
+    let driven = tokio::spawn(connection);
+    admin
+        .batch_execute("ANALYZE public.journal")
+        .await
+        .expect("analyze");
+    drop(admin);
+    let _ = driven.await;
+    let before = fbx_test_db::journal_rows_read(&admin_url).await;
+    let mut db = fbx_io::JournalDb::connect(&writer_url, "counted", fbx_budget::DEFAULT_LEASE)
+        .await
+        .expect("the lease is free");
+    crate::restore4::restore(&mut db, object)
+        .await
+        .expect("the journal database answers")
+        .unwrap_or_else(|why| panic!("the snapshot is restored: {why}"));
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    fbx_test_db::journal_rows_read(&admin_url)
+        .await
+        .checked_sub(before)
+        .expect("a count")
+}
+
+/// `prefix` vector records, then `count` clock samples a second apart from `from`, then one
+/// clock sample stepped back to `last`.
+fn stretched(
+    prefix: usize,
+    planted: &[(UtcMicros, Option<AccountId>, Body)],
+    from: UtcMicros,
+    count: u64,
+    last: UtcMicros,
+) -> Vec<Record> {
+    let mut all = planted.to_vec();
+    all.extend((0..count).map(|i| {
         (
-            "one above the latest record time since its add",
-            plus(high, 1),
+            plus(from, i.checked_mul(1_000_000).expect("a time")),
+            None,
+            clock_sample(),
+        )
+    }));
+    all.push((last, None, clock_sample()));
+    journal(prefix, &all)
+}
+
+#[tokio::test]
+async fn a_restore_reads_no_more_rows_for_a_longer_journal() {
+    let added = record_at(10).time;
+    let active = after(added, 24 * 60 + 10);
+    let sent = record_at(31).time;
+    let bumps: Vec<(UtcMicros, Option<AccountId>, Body)> = (2..=6)
+        .map(|n: u64| {
+            let (account, bump) = zr::changed(&record_at(28), &[], |body| {
+                body["attempt"] = n.into();
+                body["kind"] = "bump".into();
+            });
+            (after(sent, n), account, bump)
+        })
+        .collect();
+    for (what, prefix, planted, from, last) in [
+        (
+            "three owner wallets active since the journal's start",
+            14,
+            Vec::new(),
+            active,
+            after(added, 60),
         ),
         (
-            "one below the latest record time since its add",
-            minus(high, 1),
+            "five unprepared bumps whose marks are above the scan's",
+            32,
+            bumps,
+            after(sent, 10),
+            after(sent, 9),
         ),
     ] {
-        let plant = planted(&object, "owner_wallets", &wallet, |w| {
-            w.insert("time_high".to_owned(), Value::Int(mark.get().into()));
-        });
-        let why = restore_of(&records, &plant)
-            .await
-            .err()
-            .unwrap_or_else(|| panic!("{what}: a restore took it"));
+        let mut read = Vec::new();
+        for count in [500, 2_500] {
+            let records = stretched(prefix, &planted, from, count, last);
+            let object = written(&records).await;
+            read.push(rows_a_restore_reads(&records, &object).await);
+        }
         assert!(
-            why.contains("time_high") && why.contains("not the journal's"),
-            "{what}: {why}"
+            read[1] <= read[0].saturating_add(50),
+            "{what}: a restore read {} journal rows with 500 clock samples and {} with 2,500",
+            read[0],
+            read[1]
         );
     }
 }
