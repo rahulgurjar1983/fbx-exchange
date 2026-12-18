@@ -14,6 +14,7 @@ KINDS = ("repo", "never", "host")
 READ_ONLY = ("assert", "set_fact", "stat", "slurp", "find", "service_facts", "meta")
 REPO_VARS = {"aws": "deploy/aws", "deploy": "deploy"}
 UNREAD_PLAY = ("roles", "pre_tasks", "post_tasks")
+PLAY_KEYS = ("name", "hosts", "become", "force_handlers", "vars", "tasks", "handlers")
 UNREAD_TASK = ("block", "rescue", "always", "include_tasks", "include_role", "import_role", "import_playbook", "roles")
 EXCEPT = ("; if the host will not follow the diff here, name the task in the input's expected_task_exceptions with the reason, "
           "and U1 will not judge it")
@@ -52,6 +53,10 @@ def unquote(value):
     return value
 
 
+def entry(line, indent):
+    return lead(line) == indent and (line[indent:].startswith("- ") or line[indent:].rstrip() == "-")
+
+
 def entries(lines, indent, where):
     out = []
     for line in lines:
@@ -59,7 +64,7 @@ def entries(lines, indent, where):
             if out:
                 out[-1].append("")
             continue
-        if lead(line) == indent and line[indent:].startswith("- "):
+        if entry(line, indent):
             out.append([line])
         elif lead(line) > indent and out:
             out[-1].append(line)
@@ -156,12 +161,18 @@ def play(root, rev):
             raise Refused(f"{PLAY}/{SITE} at {rev} has the line {line!r}, not an import_playbook")
         book = unquote(m.group(1))
         lines = read(book).splitlines()
-        if len([ln for ln in lines if ln.startswith("- ")]) != 1:
+        if len([ln for ln in lines if entry(ln, 0)]) != 1:
             raise Refused(f"{book} at {rev} holds a second play, which tasks.py does not read")
         for line in lines:
+            if not line.strip() or lead(line) > 2 or entry(line, 0):
+                continue
             m = re.fullmatch(r"  (\w+):.*", line)
-            if m and m.group(1) in UNREAD_PLAY:
+            if m is None:
+                raise Refused(f"{book} at {rev} has the line {line!r}, neither a play nor a play key, which tasks.py does not read")
+            if m.group(1) in UNREAD_PLAY:
                 raise Refused(f"{book} at {rev} uses {m.group(1)}, which tasks.py does not read, so its tasks could change unchecked")
+            if m.group(1) not in PLAY_KEYS:
+                raise Refused(f"{book} at {rev} uses the play key {m.group(1)}, which tasks.py does not know")
         for key in ("tasks", "handlers"):
             if key == "handlers" and f"  {key}:" not in lines:
                 continue
@@ -292,6 +303,8 @@ def main():
             print(f"FAIL: {problem}")
         sys.exit(1)
     print(f"ok: the input's expected_changed_tasks hold every task the diff from {spec['from']} to {sys.argv[2]} must change and none it cannot")
+    for name, reason in sorted(spec.get("expected_task_exceptions", {}).items()):
+        print(f"EXCEPTED {json.dumps({'task': name, 'reason': reason})}")
 
 
 if __name__ == "__main__":
