@@ -681,9 +681,13 @@ moves `MAINNET_FILE_STAGE` to `final`.
   re-included revert takes the next occurrence.
 - **Resolutions in plan 1zr's form** (check 8) name any operation on an Ethereum rail, carry
   the receipt's gas within the attempt's terms, and book that fee: `paid` as a completion,
-  `not_paid` as a failed execution. A house operation's resolution in record format 2's form
-  is refused. While the mainnet vectors stay at stage S2 (below), a withdrawal's resolution in
-  record format 2's form is still taken, as the S2 vectors hold one.
+  `not_paid` as a failed execution. On an Ethereum rail of a pilot-rules journal that is the
+  only form the writer and the checker take (section 4); record format 2's form is refused
+  beside any record, so no Ethereum resolution can charge its bound. An `ambiguous`
+  withdrawal's resolution (plan 1zo) with a receipt is checked the same way: `paid` books the
+  receipt's fee, not the bound, and `not_paid` books it beside the failure's fee, refused when
+  that failure already charged the attempt's own transaction, so each gas is booked once. A
+  Bitcoin resolution keeps record format 2's form until the owner answers open question 5.
 - **A `not_paid` resolution's killed attempts** join the failure proof rule slice 13 built: a
   proof names every send or bump at the resolved nonce, with the resolved attempt's own
   transaction in the resolution's block as its one spender and `gas` null.
@@ -692,8 +696,11 @@ moves `MAINNET_FILE_STAGE` to `final`.
   reverses a live paid-twice record writes the completion of that attempt in plan 1zr's form
   with the paid-twice record's gas.
 - **Bitcoin receipts in plan 1zr's form** carry `gas` null and book the prepared fee, a
-  completion and a paid-twice record alike; gas on a Bitcoin receipt, and a Bitcoin failure
-  whose spenders carry gas, are refused by the checks that name them.
+  completion and a paid-twice record alike, and that is the one Bitcoin form a pilot-rules
+  journal takes: the writer's own completion and paid-twice calls write it, and a reopening
+  that completes a second payment in place writes it by the rail, not by whether gas was kept.
+  Gas on a Bitcoin receipt, and a Bitcoin failure whose spenders carry gas, are refused by the
+  checks that name them.
 - **What a seat holds and spends.** The sweepable amount and both top-up caps count a live
   paid-twice record of a sweep or top-up as checks 1 and 2 state. A seat's gas, which the
   sweep-cancel gate and the per-source cap net, is every live completion, paid-twice record,
@@ -701,20 +708,23 @@ moves `MAINNET_FILE_STAGE` to `final`.
   paid-twice record adds its amount to the seat. The checker now states the per-source cap
   (S3 review conditions) with the same netting, and a test runs the same journals through
   both at the cap and 1 wei past it.
-- **The snapshot hold grows** (S4 build choices above): the gas of a resolution and of a
-  paid-twice record joins the receipt gas the writer holds a snapshot for until S5, because
-  encoding 4 restores a resolution only at its prepared bound (`crates/fbx-server/src/encoding4.rs`,
-  "resolution fee differs from prepared attempt"). A restore applies the same predicate.
-- **`MAINNET_FILE_STAGE` stays `S2`.** Tried on this branch: with the mainnet vectors
-  regenerated in the final form (the Bitcoin completion's `gas` null, the resolution's gas at
-  its bound) the oracle takes them, but `python3 -I check/journal_lines_selftest.py` fails 173
-  judgements, every one on `snapshot_encoding_4_mainnet_state.json` ("snapshot position and
-  hash match replay"). That fixture and its `.hex`, and the writer tests that snapshot the
-  mainnet vectors, can follow the final form only once a snapshot may hold a resolution's gas,
-  which is S5's `pilot` map (queue slice 15). And a Bitcoin `ambiguous` withdrawal's resolution
-  (plan 1zo) has no final form: the checker requires `gas` on every pilot-rules
-  `attempt_resolved`, and Bitcoin has none (open question 5). So S5 moves the stage, with the
-  fixtures, after the owner answers question 5.
+- **The snapshot hold grows, and a restore sees it.** A resolution whose receipt fee is below
+  its prepared bound, an `ambiguous` withdrawal's resolution with a receipt, and a paid-twice
+  record's gas join the receipt gas the writer holds a snapshot for until S5: encoding 4
+  restores a resolution only at its bound (`crates/fbx-server/src/encoding4.rs`, "resolution
+  fee differs from prepared attempt"). A resolution at its bound is not held: its gas used is
+  then the attempt's gas limit and its price the max fee, so encoding 4 loses nothing. A
+  restore books the journal's history up to the cut with the writer's functions, a plan 1zr
+  resolution and a Bitcoin receipt with null gas among them, and takes the failed executions,
+  receipt gas and gas failures that history holds, so `snapshot_hold` judges the same state
+  the writer's does. Slice 13's hold had no hole: its restore refused every plan 1zr record
+  before the cut by name, but its `snapshot_hold` call saw empty maps.
+- **`MAINNET_FILE_STAGE` is `final`.** `record_lines_mainnet.json` is regenerated with the
+  Bitcoin completion's `gas` null and the resolution's gas at its bound
+  (`python3 -I check/journal_lines_selftest.py --write-mainnet`); the record-48 snapshot
+  fixture takes the new head hash and `check/snapshot_encoding_4.py` writes its `.hex` again.
+  The checker picks a resolution's form by its operation's rail, so every journal checks at
+  `final`, and the staged forms remain only as the selftest's test of the mainnet file.
 
 Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
 Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
@@ -750,8 +760,7 @@ S0 to S2), sender recovery (1 day) and the API (S6), which the plan did not pric
 5. **A Bitcoin resolution's form.** Plan 1zo resolves an `ambiguous` withdrawal on any rail, but
    a pilot-rules `attempt_resolved` must carry Ethereum gas. Should a resolution on a Bitcoin
    rail carry `gas` null and `network_fee` its prepared fee, as a Bitcoin completion does?
-   Recommended: yes; the checker and the writer then take one form on every rail and the
-   mainnet vectors can move to `final`.
+   Recommended: yes; the checker and the writer then take the plan 1zr form on every rail.
 
 ## 12. Not verified
 
