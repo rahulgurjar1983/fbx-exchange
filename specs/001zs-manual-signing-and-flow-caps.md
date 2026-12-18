@@ -553,28 +553,41 @@ while it is true and the launch path takes a mainnet or rehearsal journal's term
   writer took a preparation full replay refuses (measured on q/12 at e5bbb379 with a probe test,
   `cargo +1.96.0 test -p fbx-server --test writer`: "the high-water time is 61 minutes" panicked
   on an accepted preparation). **A written snapshot is one a restore rebuilds exactly (owner
-  decision A, 2026-12-18).** The writer and replay tick every transaction's time, so an
-  authorization's high-water time is never below the covered record's time; a restore rebuilds it
-  as the latest of the custody records since the authorization and the covered record, so the two
-  are equal exactly when the high-water time is the covered record's time. So
-  `snapshot::encode_4` and `snapshot::encode_5` (one shared check) refuse, naming slice 15, only
-  while a withdrawal that is open or may reopen holds a recovery preparation, or an unprepared
-  `send` or `bump` authorization whose high-water time is past the covered record's time (a clock
-  step back since a later record). A recovery preparation is refused because a restore rebuilds
-  its high-water time from custody records alone and cannot tell it from an ordinary preparation.
-  Otherwise the snapshot is written, unprepared authorizations included (spec 1o item 36). The
-  high-water time stops at a preparation and at a withdrawal's end (`inventory_tick` skips a
-  closed withdrawal), and a closed withdrawal opens again only by `withdrawal_reopened`, which
-  `reopen_check` (`crates/fbx-server/src/ledgers.rs`) takes only of a completed withdrawal's live
-  completion or of a not-paid resolution not yet reopened. **What ends the refusal.** A step-back
-  hold ends at the first transaction whose time reaches the high-water time (after the step's
-  own size), or when the attempt is prepared, or when its withdrawal ends and cannot reopen. A
-  recovery preparation's hold ends only when its withdrawal can no longer reopen: its final
-  completion stays live until a `withdrawal_reopened` or a later end, and nothing bounds that, so
-  that hold **can last indefinitely** and the tail after the last snapshot grows with it
-  (`fbx_budget::START_BOUND` is measured with one hour of tail, spec 1j; a start is slower, not
-  refused). Slice 15 removes it by carrying `time_high`. It is a refusal like the house
-  operation's until 1zr's S5.
+  decision A, 2026-12-18; review 12b round 3).** The writer and replay tick every
+  transaction's time into each unprepared `send` or `bump` of an open withdrawal; a restore ticks
+  only the custody records it scans and the covered record, books a record before ticking its
+  time, and ticks no closed withdrawal. A restore's value cannot be computed from the state
+  alone (the custody records' times are not in it), so `snapshot::encode_4` and
+  `snapshot::encode_5` (one shared check, `Ledgers::holds_expiry_clock`) write a snapshot only
+  in states where the rebuilt value provably equals the true one, and otherwise refuse, naming
+  slice 15:
+  - an open withdrawal's unprepared `send` or `bump`: written only when its high-water time is
+    the covered record's time. Every rebuilt tick is one the writer also made, so the rebuilt
+    value is at most the true one, and the restore's last tick is the covered record's time, so
+    it is at least that: equal. A clock step back since a later record is refused. Two open
+    withdrawals are ticked by the same transactions, so each meets the rule or the snapshot is
+    refused; a `bump` beside an earlier attempt is one more unprepared authorization under it.
+  - a closed withdrawal that may reopen (`withdrawal_reopened` takes a live completion or a
+    not-paid resolution) and holds an unprepared `send` or `bump`: refused. Its high-water time
+    stopped when it closed, at the latest transaction while it was open, which may be a record of
+    another kind the restore never sees.
+  - a recovery preparation, in a withdrawal in any state: refused. Its classification is its
+    high-water time at the preparation, which the writer ticks before booking it and a restore
+    after, so a restore can rebuild it as an ordinary preparation; `broadcast_check` reads it in
+    any state.
+  - a prepared ordinary attempt: written. Both stop its high-water time at the preparation, the
+    rebuilt value is at most the true one, so both class it ordinary; nothing else reads it.
+  - an unprepared authorization of a withdrawal that ended and cannot reopen: written. It can
+    never be prepared, sent or broadcast, and no request or authorization reads it.
+  Otherwise the snapshot is written, unprepared authorizations included (spec 1o item 36).
+  **What ends the refusal.** A step-back hold ends at the first transaction whose time reaches
+  the high-water time (after the step's own size), or when the attempt is prepared, or when its
+  withdrawal ends and cannot reopen. A closed withdrawal's hold ends when it can no longer
+  reopen. A recovery preparation's hold **never ends** until slice 15: once a journal holds one,
+  it writes no encoding-4 or encoding-5 snapshot again, and the tail after the last snapshot grows
+  with it (`fbx_budget::START_BOUND` is measured with one hour of tail, spec 1j; a start is slower,
+  not refused). Slice 15 removes every hold by carrying `time_high` and the recovery mark. It is
+  a refusal like the house operation's until 1zr's S5.
 - **The refusal never fires in a deployable journal (review 4, 2026-12-15).** Every
   authorization is a pilot-rules record (`attempt_authorized` exists only in a mainnet or
   rehearsal journal: the line checker's `PILOT_KINDS`, and `inventory_transition` refuses it
@@ -594,20 +607,22 @@ while it is true and the launch path takes a mainnet or rehearsal journal's term
   pilot runbook runs it before upgrading any pilot-rules journal. No such journal exists today.
   It also fails naming each encoding-4 or encoding-5 `snapshot` record written while a `send` or
   `bump` authorization was not yet prepared: full replay writes that snapshot again through the
-  same refusal, which refuses one written across a clock step back (review 12b, 2026-12-18). The
-  scan takes every such authorization, step back or not and closed withdrawal or not, so it can
-  fail where replay would not; it never passes one replay refuses. A preparation past 60 minutes,
-  which a recovery preparation always is, is already named by its first check.
+  same refusal, which may refuse it (review 12b, 2026-12-18). The scan takes every such
+  authorization, step back or not and closed withdrawal or not, so it can flag a snapshot
+  record replay accepts; it never passes one replay refuses. A preparation past 60 minutes, which
+  a recovery preparation always is, is already named by its first check. When it flags a
+  snapshot record, the operator replays the journal from its launch with the new release on a
+  copy (the upgrade rehearsal): if replay takes it, the flag was conservative and the upgrade
+  goes ahead; if replay refuses, the journal waits for slice 15.
 - **A restore takes a snapshot the writer could write, and passes over one it could not (review
   12b, owner decision A, 2026-12-18).** `restore4::restore`, which both encoding 4 and encoding 5
-  restore through, applies the writer's check to the state it rebuilt: a recovery preparation it
-  can see (its rebuilt high-water time already past 60 minutes), or an unprepared `send` or
-  `bump` whose rebuilt high-water time is past the covered record's time (a custody record later
-  than the covered record), makes it pass the snapshot over, and the writer tries an older one or
-  replays from the launch. It assumes the snapshot was written under the writer's check: a step
-  back seen only in records of other kinds, or a recovery preparation whose rebuilt time does not
-  show it, is invisible to a restore. No shipped writer could write a snapshot that breaks the
-  assumption: every release the pilot has run (each sha in `deploy/aws/pilot-release` and the
+  restore through, applies `Ledgers::holds_expiry_clock` to the state it rebuilt and passes the
+  snapshot over when it holds, and the writer tries an older one or replays from the launch. On
+  rebuilt times it sees a closed withdrawal that may reopen exactly, an open one's step back
+  only when a custody record shows it, and a recovery preparation only when its rebuilt time
+  shows it. It assumes the snapshot was written under the writer's check. No shipped writer
+  could write one that breaks the assumption: every release the pilot has run (each sha in
+  `deploy/aws/pilot-release` and the
   rollout inputs, 2026-12-08 to 50eb643a) refuses a mainnet launch in `launch_terms::read`,
   refuses a rehearsal journal in `check_pilot_launch`, and refuses every pilot-rules launch in
   `pilot_launch_refusal`; before 2026-11-24 `fbx-api` launched record format 1 journals only
@@ -681,6 +696,8 @@ Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
 `an_encoding_5_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared`;
 `a_snapshot_is_written_while_an_unprepared_authorizations_clock_is_the_covered_records`;
 `a_restore_passes_over_a_snapshot_whose_custody_records_show_a_step_back`;
+`a_closed_withdrawal_that_may_reopen_keeps_its_unprepared_bumps_clock`;
+`a_recovery_preparation_holds_the_clock_after_its_withdrawal_ends`;
 `a_snapshot_waits_for_slice_15_after_a_recovery_preparation`;
 `a_snapshot_is_written_once_an_expired_withdrawal_ends_and_cannot_reopen`;
 `a_pilot_rules_launch_waits_for_slice_15s_authorization_times`. They fail today: nothing reads an authorization's age

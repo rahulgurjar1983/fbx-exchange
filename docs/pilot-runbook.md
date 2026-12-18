@@ -790,7 +790,10 @@ python3 -I check/unprepared_age_scan.py -- docker exec -i <postgres container> p
 ```
 
 It must print one `PASS` line and exit 0. Each `FAIL withdrawal <id> attempt <n>` line names a
-withdrawal to resolve before the upgrade; do not upgrade over one. It fails hard when psql or the
+withdrawal to resolve before the upgrade; do not upgrade over one. A `FAIL snapshot at seq <n>`
+line is conservative: it can flag a snapshot record the new release's replay accepts. Then run the
+upgrade rehearsal (replay the journal from its launch with the new release on a copy); if replay
+takes the journal, upgrade; if it refuses, the journal waits for plan 1zs's slice 15. It fails hard when psql or the
 journal table is missing. The AWS pilot's test journal holds no authorization (only a pilot-rules
 journal may), so it passes by construction; no pilot-rules journal is deployed today.
 
