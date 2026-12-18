@@ -13,6 +13,10 @@ SITE = "pilot-site.yml"
 KINDS = ("repo", "never", "host")
 READ_ONLY = ("assert", "set_fact", "stat", "slurp", "find", "service_facts", "meta")
 REPO_VARS = {"aws": "deploy/aws", "deploy": "deploy"}
+UNREAD_PLAY = ("roles", "pre_tasks", "post_tasks")
+UNREAD_TASK = ("block", "rescue", "always", "include_tasks", "include_role", "import_role", "import_playbook", "roles")
+EXCEPT = ("; if the host will not follow the diff here, name the task in the input's expected_task_exceptions with the reason, "
+          "and U1 will not judge it")
 
 
 class Refused(Exception):
@@ -119,6 +123,9 @@ def tasks_of(blocks, indent, where, read, out):
         if len(names) != 1 or not unquote(names[0]):
             raise Refused(f"{where} has a task without one name: {block[0].strip()!r}")
         name = unquote(names[0])
+        for _, key, _ in found:
+            if key.removeprefix("ansible.builtin.") in UNREAD_TASK:
+                raise Refused(f"{where} uses {key} in the task {name!r}, which tasks.py does not read, so the tasks under it could change unchecked")
         if len(modules) != 1:
             raise Refused(f"{where} has the task {name!r} without one ansible.builtin module")
         i, module, value = modules[0]
@@ -149,6 +156,12 @@ def play(root, rev):
             raise Refused(f"{PLAY}/{SITE} at {rev} has the line {line!r}, not an import_playbook")
         book = unquote(m.group(1))
         lines = read(book).splitlines()
+        if len([ln for ln in lines if ln.startswith("- ")]) != 1:
+            raise Refused(f"{book} at {rev} holds a second play, which tasks.py does not read")
+        for line in lines:
+            m = re.fullmatch(r"  (\w+):.*", line)
+            if m and m.group(1) in UNREAD_PLAY:
+                raise Refused(f"{book} at {rev} uses {m.group(1)}, which tasks.py does not read, so its tasks could change unchecked")
         for key in ("tasks", "handlers"):
             if key == "handlers" and f"  {key}:" not in lines:
                 continue
@@ -250,13 +263,17 @@ def derive(root, frm, commit, table=None):
 def check(root, spec, commit, table=None):
     must, cannot, names, problems = derive(root, spec["from"], commit, table)
     listed = spec["expected_changed_tasks"]
+    excepted = spec.get("expected_task_exceptions", {})
+    for name in sorted(excepted):
+        if name not in names:
+            problems.append(f"the input's expected_task_exceptions names the task {name!r}, which the play at {commit} does not have")
     for name in listed:
         if name not in names:
             problems.append(f"the input lists the task {name!r}, which the play at {commit} does not have")
-        elif name in cannot:
-            problems.append(f"the input lists the task {name!r}, which cannot change: {cannot[name]}")
-    for name in sorted(set(must) - set(listed)):
-        problems.append(f"the input does not list the task {name!r}, which must change: {must[name]}")
+        elif name in cannot and name not in excepted:
+            problems.append(f"the input lists the task {name!r}, which cannot change: {cannot[name]}{EXCEPT}")
+    for name in sorted(set(must) - set(listed) - set(excepted)):
+        problems.append(f"the input does not list the task {name!r}, which must change: {must[name]}{EXCEPT}")
     return problems
 
 

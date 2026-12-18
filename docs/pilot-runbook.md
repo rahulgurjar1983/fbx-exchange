@@ -815,6 +815,9 @@ and CI on a pull request that adds or changes an input, check `expected_changed_
 diff from `from` to the commit (`deploy/aws/rollout/tasks.py`). A task whose source files changed must
 be listed; a task none of whose sources changed, or one the play never reports changed, must not be.
 Each play task is classed in `deploy/aws/rollout/tasks.json`, and an unclassed task fails the check.
+The CI check runs on the pull request that adds the input. When the host will not follow the diff (a
+template comment that renders nothing, or a host copy with the wrong mode that the play repairs), name
+the task in the optional `expected_task_exceptions`, mapped to the reason; U1 then does not judge it.
 
 The journal's first record pins the commit and the input's sha256. A later run under the same id
 with another commit or input stops at once with exit 42 and names both; a new commit takes a new id.
