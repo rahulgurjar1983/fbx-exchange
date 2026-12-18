@@ -286,6 +286,39 @@ fn a_snapshot_is_written_once_an_expired_withdrawal_ends_and_cannot_reopen() {
     );
 }
 
+#[tokio::test]
+async fn a_recovery_preparation_holds_the_clock_after_its_withdrawal_ends() {
+    let time = record_at(29).time;
+    let at = after(time, 61);
+    let account = record_at(29).account;
+    let records = journal(
+        29,
+        &[
+            (time, None, pause()),
+            (at, account, record_at(29).body.clone()),
+            (at, account, record_at(32).body.clone()),
+            (at, record_at(33).account, record_at(33).body.clone()),
+            (at, record_at(34).account, record_at(34).body.clone()),
+        ],
+    );
+    let (_, mut book) = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("R1x takes the mined send and its completion together");
+    let l = book.ledgers.as_mut().expect("the journal holds ledgers");
+    let w = l.withdrawals.get_mut(&27).expect("withdrawal");
+    w.state = State::Failed;
+    w.completions.clear();
+    w.resolutions.clear();
+    assert!(
+        !w.is_open() && !w.may_reopen(),
+        "the withdrawal has ended and cannot reopen"
+    );
+    assert!(
+        l.holds_expiry_clock(),
+        "a restore could rebuild its recovery preparation as ordinary, and a broadcast of it is checked in any state"
+    );
+}
+
 #[test]
 fn a_recovery_preparation_from_in_flight_to_a_since_removed_wallet_is_taken() {
     let (mut l, prep, time) = btc_send();
@@ -569,6 +602,101 @@ async fn a_restore_computes_the_same_age() {
         .expect_err("a restored writer refuses what full replay refuses");
         assert!(
             refused.to_string().contains("more than 60 minutes"),
+            "{what}: {refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_closed_withdrawal_that_may_reopen_keeps_its_unprepared_bumps_clock() {
+    let sent = record_at(31).time;
+    let (account, bump) = zr::changed(&record_at(28), &[], |body| {
+        body["attempt"] = 2.into();
+        body["kind"] = "bump".into();
+    });
+    let completed = after(sent, 11);
+    let records = journal(
+        32,
+        &[
+            (after(sent, 1), account, bump),
+            (after(sent, 101), None, clock_sample()),
+            (completed, record_at(32).account, record_at(32).body.clone()),
+            (completed, record_at(33).account, record_at(33).body.clone()),
+            (completed, record_at(34).account, record_at(34).body.clone()),
+            (after(sent, 201), None, clock_sample()),
+        ],
+    );
+    let (chain, book) = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("a bump is authorized in flight, and attempt 1 completes after a step back");
+    let w = book
+        .ledgers
+        .as_ref()
+        .expect("the journal holds ledgers")
+        .withdrawals
+        .get(&27)
+        .expect("withdrawal");
+    assert!(
+        !w.is_open() && w.may_reopen() && !w.attempts.contains_key(&2),
+        "the completed withdrawal may reopen and holds the unprepared bump"
+    );
+    let (_, mut pruned) = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("the journal replays again");
+    pruned.switch_pruned();
+    let unguarded = [
+        (
+            "encoding 4",
+            crate::encoding4::decode(
+                &crate::encoding4::encode_state(
+                    &crate::encoding4::state(chain.head(), &book).expect("the cut's state"),
+                )
+                .expect("the cut's state encodes"),
+            )
+            .expect("encoding 4 decodes"),
+        ),
+        (
+            "encoding 5",
+            crate::encoding4::decode_5(
+                &crate::encoding4::encode_state_5(
+                    &crate::encoding4::state_5(chain.head(), &pruned).expect("the cut's state"),
+                )
+                .expect("the cut's state encodes"),
+            )
+            .expect("encoding 5 decodes"),
+        ),
+    ];
+    let (mut db, _dropped) = journal_db(&records).await;
+    for (what, object) in unguarded {
+        match crate::restore4::restore(&mut db, &object)
+            .await
+            .expect("the journal database answers")
+        {
+            Err(why) => assert!(why.contains("time_high"), "{what}: {why}"),
+            Ok((_, restored)) => assert_eq!(
+                auth_times(&restored),
+                auth_times(&book),
+                "{what}: a restore took a snapshot whose authorization times it rebuilt differently"
+            ),
+        }
+    }
+    for (what, refused) in [
+        (
+            "encoding 4",
+            crate::snapshot::encode_4(chain.head(), &book).err(),
+        ),
+        (
+            "encoding 5",
+            crate::snapshot::encode_5(chain.head(), &pruned).err(),
+        ),
+    ] {
+        let refused = refused.unwrap_or_else(|| {
+            panic!("{what}: a closed withdrawal that may reopen with an unprepared bump is written")
+        });
+        assert!(
+            refused
+                .to_string()
+                .contains("waits for plan 1zs's slice 15"),
             "{what}: {refused}"
         );
     }
