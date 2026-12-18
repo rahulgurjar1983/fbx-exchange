@@ -717,7 +717,8 @@ receipt's gas, and still launches no pilot-rules journal; neither can strand a j
 
 - **Two key groups, plan 1zs's first (changes slice 0's "one format gate").** The `pilot` map's
   plan 1zs group is `deposit_day` and `deposit_daily`, each `authorizations` entry's `time` and
-  `time_high`, and each `owner_wallets` entry's `time_high` (below). Part 1 makes the group
+  `time_high`, each `owner_wallets` entry's `time_high` (below) and the map's `clock_high`
+  (round 2, below). Part 1 makes the group
   required in every `pilot` map, in the Rust encoder, the Rust decoder and both oracles
   (`check/snapshot_encoding_4.py`, `check/snapshot_encoding_5.py`); spec 1m's form (no group) is
   refused. Plan 1zr's four keys stay all or none, and are taken only beside the plan 1zs group;
@@ -748,32 +749,41 @@ receipt's gas, and still launches no pilot-rules journal; neither can strand a j
   is at least `active_at`; both oracles and the Rust decoder check this. A single journal-wide
   maximum is not used: a record before the add can be later than `active_at` after a step back of
   more than 24 hours.
-- **The restore checks each carried value against the journal (review round 1, 2026-12-19).**
-  The ceiling of a mark is the latest record `time` the journal holds from the record that
-  starts the mark (the authorization, or the wallet's newest add or confirmation) through the
-  record that ends it (the attempt's `withdrawal_prepared`, else the record the snapshot
-  covers), read by one indexed range query on `journal.seq` (`JournalDb::max_time_between`).
-  Every time the writer took into the mark is a record time in that range, so the true mark is
-  at most the ceiling; the custody-record scan gives a floor. Per value:
+- **The restore checks each carried value against the journal (review rounds 1 and 2,
+  2026-12-19).** Round 1 bounded each mark by the latest record time in its own range, read by
+  a query over that range; round 2 found that work grows with the journal (an owner wallet
+  active since the launch scans the whole journal at every start). So the `pilot` map carries
+  one more value of plan 1zs's group, `clock_high`: the latest record `time` the journal holds
+  through the snapshot's position (the writer's journal-wide high-water, null before any record
+  is ticked), and every mark is bounded by it. No range query remains: a restore reads only the
+  rows it read before this slice. Per value:
+  - `clock_high`: at least the latest time of the records the restore reads (every custody
+    record and the covered record); above that, it rests on the snapshot digest (below).
   - authorization `time`: equality with the scanned `attempt_authorized` record's time.
-  - authorization `time_high`, and the recovery mark it carries: a two-sided band, at least the
-    scan's and at most the ceiling. Equality would need the withdrawal's open intervals and each
-    closing kind's tick order replayed over every record in the range; the band does not.
-  - owner wallet `time_high` of a pending or active wallet: equality with the ceiling, since
-    such a wallet took every record time since its newest add or confirmation; of a suspended or
-    removed wallet: the band, since its mark stopped at a record the restore does not name.
+  - authorization `time_high`, and the recovery mark it carries: a band, at least the scan's
+    and at most `clock_high`.
+  - owner wallet `time_high`: a band, at least the scan's and at most `clock_high`. It is not
+    `clock_high` itself even for an active wallet: a record before the wallet's add can be later
+    than every record since, after a clock step back (the `rst` brief), so equality with the
+    journal-wide value would refuse valid snapshots.
   - `deposit_day`: equality with the limits in force at the snapshot's position.
   - `deposit_daily`: equality with what the scanned credits give.
-  `an_authorizations_time_high_above_the_journals_ceiling_is_refused` and the tests beside it plant each
-  mark one above its ceiling (refused), a wallet's one below (refused) and an authorization's
-  inside the band (restored).
+  The decoder and both oracles also refuse any authorization or wallet `time_high` above
+  `clock_high`, and a null `clock_high` beside an authorization or a wallet.
+  `an_authorizations_time_high_above_the_journals_clock_is_refused`,
+  `a_recovery_mark_above_the_journals_clock_is_refused`,
+  `a_wallets_time_high_above_the_journals_clock_is_refused` and
+  `a_clock_high_below_the_journals_records_is_refused` plant each value one past its bound
+  (refused) and one inside it (restored); `a_restore_reads_no_more_rows_for_a_longer_journal`
+  counts the journal rows a restore reads and requires the same count with a short and a long
+  stretch of non-custody records.
 - **Why the band is safe.** A value inside the band is one the journal's records could have
   given; which one the writer took is fixed by the snapshot record, whose digest the writer
   journaled under its lease in the hash chain. A restore takes only bytes with that digest, and
   full replay (the drill, the upgrade rehearsal) writes the snapshot again and compares the
-  digest, so a wrong mark in a named object is a broken digest, as a wrong engine balance is:
-  the restore checks a balance only against the newest `balance` record and trusts the digest
-  for the rest.
+  digest, so a wrong mark or a wrong `clock_high` in a named object is a broken digest, as a
+  wrong engine balance is: the restore checks a balance only against the newest `balance`
+  record and trusts the digest for the rest.
 - **The recovery mark is `time_high`.** A recovery preparation is one whose authorization's
   frozen `time_high` is over 60 minutes past its `time`; carrying both carries the mark, so a
   restored writer refuses its broadcast in any state as full replay does.
@@ -788,8 +798,11 @@ receipt's gas, and still launches no pilot-rules journal; neither can strand a j
   `limits_changed`. These come with part 2, which also regenerates the vectors.
 
 Tests (part 1): `a_restore_keeps_an_authorizations_high_water_time_after_a_clock_step_back`,
-`an_authorizations_time_high_above_the_journals_ceiling_is_refused`,
-`a_recovery_mark_above_the_journals_ceiling_is_refused`, `a_wallets_time_high_is_the_journals_exactly`,
+`an_authorizations_time_high_above_the_journals_clock_is_refused`,
+`a_recovery_mark_above_the_journals_clock_is_refused`,
+`a_wallets_time_high_above_the_journals_clock_is_refused`,
+`a_clock_high_below_the_journals_records_is_refused`,
+`a_restore_reads_no_more_rows_for_a_longer_journal`,
 `a_restore_after_a_clock_step_back_keeps_a_pending_wallet_active`,
 `a_snapshot_with_an_unprepared_authorization_is_written_and_restored`,
 `a_snapshot_whose_high_water_time_is_below_the_journals_is_refused`,

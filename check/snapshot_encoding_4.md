@@ -115,13 +115,16 @@ times are microseconds since the epoch, as in encoding 3.
 | `deposit_daily` | Plan 1zs. Arrays [`account`, `asset` (`BTC` or `USDT`), map `day` (uint), `amount`], by account then asset: the account's credits of the asset on the UTC day of its newest credit (plan 1zs section 3.2). No entry before its first credit. |
 
 **Plan 1zs's form.** Plan 1zs's group is required in every `pilot` map (plan 1zs section 4,
-"Slice 15, part 1"): the keys `deposit_day` and `deposit_daily`; on each `authorizations` entry
+"Slice 15, part 1"): the keys `clock_high`, `deposit_day` and `deposit_daily`; on each `authorizations` entry
 `time` (the `attempt_authorized` record's time) and then `time_high` (its high-water time, plan 1zs
 section 2.4: the latest record `time` from the authorization up to `position`, or up to the
 attempt's `withdrawal_prepared` if it came first), between `position` and `live`, so a restore
 computes each attempt's age as replay does; and on each `owner_wallets` entry `time_high`, between
 `added_time` and `recovery`: the latest record `time` from its newest add or confirmation up to
-`position`, taken while the wallet is pending or active. An authorization's `time_high` is at
+`position`, taken while the wallet is pending or active. The map's `clock_high` (`time` or null, just before
+`deposit_day`) is the latest record `time` of the journal up to `position`, null before any;
+every authorization's and wallet's `time_high` is at most it, and it is null only when the map
+holds no authorization and no wallet. An authorization's `time_high` is at
 least its `time`. A pending wallet's `time_high` is below its `active_at`, an active one's at least
 its `active_at`, and every wallet's at least its `added_time`. `deposit_day` holds exactly `BTC`
 and `USDT` in a journal whose limits carry `deposit_day`, and is empty in a four-key journal, whose
