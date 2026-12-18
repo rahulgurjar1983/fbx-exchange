@@ -1726,12 +1726,11 @@ class Replay:
         live = w.live(w.completions, attempt=body["attempt"], occurrence=body["occurrence"])
         failed = [r for r in w.live(w.resolutions, attempt=body["attempt"], occurrence=body["occurrence"]) if r["outcome"] == "not_paid"]
         failed += w.live(w.executions, attempt=body["attempt"], occurrence=body["occurrence"])
-        if gen.gas:
+        if gen.mainnet:
             checks["withdrawal_reopened names a live completion from completed, a live resolution or a live failed execution (the state machine, plan 1zr check 9)"] = (w.state == "completed" and bool(live)) or bool(failed)
+        if gen.gas:
             self.move_rule = ZR["reopen"]
-        elif gen.mainnet:
-            checks["withdrawal_reopened names a live completion from completed, or a live resolution (the state machine, spec 1m section 4)"] = (w.state == "completed" and bool(live)) or bool(failed)
-        else:
+        if not gen.mainnet:
             checks["withdrawal_reopened from completed, naming its live completion (the state machine)"] = w.state == "completed" and bool(live)
         if failed:
             entry = failed[0]
@@ -1990,7 +1989,7 @@ class Replay:
                 any(e["attempt"] == o["attempt"] and at_cut(e) for e in w.completions + w.paid_twice + w.resolutions + w.executions) or failure_booked(w, o["attempt"])
                 for o in body["final_unjournaled_out"] for w in [self.withdrawals.get(o["id"])] if w is not None and fee_coin(w.rail) == asset
             )
-        elif gen.mainnet:
+        if gen.mainnet:
             checks["no out entry names an attempt a live resolution names: its outflow is booked (spec 1m section 4)"] = not any(
                 any(r["attempt"] == o["attempt"] and r["started_at"] <= cut["seq"] and (r["ended_at"] is None or cut["seq"] < r["ended_at"]) for r in self.withdrawals[o["id"]].resolutions) for o in body["final_unjournaled_out"] if o["id"] in self.withdrawals
             )
