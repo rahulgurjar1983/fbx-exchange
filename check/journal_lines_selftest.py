@@ -1652,6 +1652,7 @@ ZR_NAMES = {
     "recon": "reconciliation lists house operations' gas, never their principal (plan 1zr check 12)",
     "reopen": 'a reopening returns exactly what it booked, once (plan 1zr check 9)',
     "revived": 'a reopened failed execution re-reserves its nonce in every state (plan 1zr check 9)',
+    "seat_gate": "a sweep's cancel needs its seat to cover the cancel's own fee (plan 1zr section 4, the sweep-cancel sender gate)",
     "signed": "a pilot-rules deposit address carries both operators' signatures (plan 1zr section 4)",
     "signer": "an Ethereum preparation's signer is the operation's sender (plan 1zr check 5a)",
     "source": "a sweep's source is a bound deposit address on its rail (plan 1zr check 1)",
@@ -2098,6 +2099,10 @@ def pilot_eth_plants():
         mk("top_up_requested", {"amount": str(10**15), "client_id": 7, "destination": SA, "rail": "ETH/ethereum", "sweep": Seq("sweep 2")}, at(1532), E, "top-up 3"),
         attempt("send", "top-up 3", E, 1, SA, 10**15, nonce, at(1532)),
     ]
+    seat_cancel = [
+        attempt("cancel", "sweep 2", U, 2, SA, 0, 1, at(1534)),
+        prepared("cancel", "sweep 2", U, 2, "sweep 2 seat cancel", 1, 1, SA, at(1534), "sweep 2 seat cancel prepared", gas=21000, cap=40 * GWEI),
+    ]
     killed = lambda first: lambda house: [
         attempt("send", "sweep 2", U, 2, H, 3000000, 2, at(1535)),
         prepared("send", "sweep 2", U, 2, "sweep 2 second", 1, 2, TETHER, at(1535), data=usdt_transfer(H, 3000000)),
@@ -2177,6 +2182,7 @@ def pilot_eth_plants():
         "a Bitcoin failure proof whose spender carries gas": (main, [append(*btc_failure(False))], [lambda specs: specs.__delitem__(slice(len(specs) - len(btc_failure(False)), None)), append(*btc_failure(True))], ZR["spender_gas"]),
         "an Ethereum failure proof whose spender has no gas": (main, [end_with("top-up 2 failed")], [edit("top-up 2 failed", lambda s: [sp.pop("gas") for e in s["body"]["proof"] for sp in e["spenders"]])], ZR["spender_gas"]),
         "a reconciliation listing gas a live failure booked at its cut": (main, [eth_recon(False)], [lambda specs: specs.pop(), eth_recon(True)], "no out entry names an attempt whose gas a record live at the cut had booked"),
+        "a sweep's cancel whose seat cannot pay its fee": (main, [end_with("sweep 2 sent"), append(*seat_cancel)], [recipe_of("sweep 2 seat cancel prepared", cap=164 * GWEI)], ZR["seat_gate"]),
         "a later operation's send at a reopened failed execution's nonce": (main, [end_with("sweep 2 execution failed"), appended_with_house(revived(2))], [end_with("sweep 2 execution failed"), appended_with_house(revived(1))], ZR["revived"]),
     }
     refused = {what: (spec[0], spec[1], spec[2], spec[3], spec[4] if len(spec) > 4 else []) for what, spec in refused.items()}

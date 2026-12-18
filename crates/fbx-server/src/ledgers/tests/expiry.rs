@@ -438,7 +438,7 @@ fn a_negative_age_is_zero() {
 
 /// A journal database holding `records`, as a writer's lease reaches it: its own database on
 /// the test server, dropped when the guard goes.
-async fn journal_db(records: &[Record]) -> (fbx_io::JournalDb, fbx_test_db::Dropped) {
+pub(super) async fn journal_db(records: &[Record]) -> (fbx_io::JournalDb, fbx_test_db::Dropped) {
     let base = std::env::var("FBX_TEST_DATABASE_URL")
         .expect("FBX_TEST_DATABASE_URL must name a PostgreSQL 17 superuser URL");
     let tag: u64 = rand::random();
