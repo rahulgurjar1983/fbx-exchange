@@ -43,7 +43,8 @@ pub(crate) fn encode_5(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
 }
 
 /// Refuses a state encoding 4's form cannot hold yet, which encoding 5 shares: a house
-/// operation until plan 1zr's S5 writes the `pilot` map, a state whose authorization ages a
+/// operation or a record booked from a receipt's gas until plan 1zr's S5 writes the `pilot` map
+/// and the gas it carries, a state whose authorization ages a
 /// restore could not rebuild ([`Book::holds_expiry_clock`]) until plan 1zs's slice 15 writes each
 /// authorization's `time` and `time_high`, and a five-key deposit-day journal until slice 15
 /// writes `deposit_day` and `deposit_daily`.
@@ -51,6 +52,11 @@ fn writable_in_encoding_4(book: &Book) -> Result<(), WriterError> {
     if book.holds_house_operation() {
         return Err(WriterError::refused(
             "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)",
+        ));
+    }
+    if book.holds_receipt_gas() {
+        return Err(WriterError::refused(
+            "a snapshot of a receipt's gas waits for plan 1zr's later slices: its pilot map (S5)",
         ));
     }
     if book.holds_expiry_clock() {

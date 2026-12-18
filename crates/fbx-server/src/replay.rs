@@ -370,6 +370,45 @@ fn recovery_landing(
     })
 }
 
+/// Writes a pilot record again through the writer's call for it: a mainnet preparation, a
+/// signed seat address, a plan 1zr record booked from a receipt (plan 1zr section 4), or any
+/// other pilot record.
+fn pilot_again(
+    book: &mut Book,
+    tx: &mut Tx,
+    r: &Record,
+    event: &CustodyEvent,
+    rest: &[Record],
+) -> Result<(), WriterError> {
+    let again = |e: WriterError| WriterError::replay(r.position, e);
+    let zr = crate::ledgers::zr_of(event).map(fbx_journal::ZrEvent::kind);
+    if let CustodyEvent::Pilot(pilot) = event
+        && matches!(pilot.as_ref(), fbx_journal::PilotEvent::Prepared { .. })
+    {
+        prepared_again(book, tx, r, event, rest).map_err(again)
+    } else if zr == Some("deposit_address") {
+        let account = r
+            .account
+            .ok_or_else(|| WriterError::replay(r.position, "a deposit_address of no account"))?;
+        book.signed_address(tx, account, event.clone())
+            .map(|_| ())
+            .map_err(again)
+    } else if zr.is_some_and(|kind| {
+        [
+            "withdrawal_completed",
+            "withdrawal_failed",
+            "attempt_execution_failed",
+        ]
+        .contains(&kind)
+    }) {
+        book.receipt(tx, event.clone()).map(|_| ()).map_err(again)
+    } else {
+        book.pilot_inventory(tx, event.clone())
+            .map(|_| ())
+            .map_err(again)
+    }
+}
+
 /// Writes a custody record again through the writer's own call for it (record format 2,
 /// section 5), so replay refuses any the writer would not write.
 fn custody_again(
@@ -381,25 +420,7 @@ fn custody_again(
 ) -> Result<(), WriterError> {
     let again = |e: WriterError| WriterError::replay(r.position, e);
     match event {
-        CustodyEvent::Pilot(pilot)
-            if matches!(pilot.as_ref(), fbx_journal::PilotEvent::Prepared { .. }) =>
-        {
-            prepared_again(book, tx, r, event, rest).map_err(again)
-        }
-        CustodyEvent::Pilot(_)
-            if crate::ledgers::zr_of(event).is_some_and(|zr| zr.kind() == "deposit_address") =>
-        {
-            let account = r.account.ok_or_else(|| {
-                WriterError::replay(r.position, "a deposit_address of no account")
-            })?;
-            book.signed_address(tx, account, event.clone())
-                .map(|_| ())
-                .map_err(again)
-        }
-        CustodyEvent::Pilot(_) => book
-            .pilot_inventory(tx, event.clone())
-            .map(|_| ())
-            .map_err(again),
+        CustodyEvent::Pilot(_) => pilot_again(book, tx, r, event, rest),
         CustodyEvent::KeyCreated { .. }
         | CustodyEvent::KeyScopesChanged { .. }
         | CustodyEvent::KeyRevoked { .. } => key_again(book, tx, r, event),
