@@ -748,15 +748,32 @@ receipt's gas, and still launches no pilot-rules journal; neither can strand a j
   is at least `active_at`; both oracles and the Rust decoder check this. A single journal-wide
   maximum is not used: a record before the add can be later than `active_at` after a step back of
   more than 24 hours.
-- **The restore takes the carried marks, checked one way.** The restore's custody-record scan
-  gives each authorization's time exactly and a high-water time at most the true one, and the
-  same for each wallet. The restore refuses an object whose `time` differs from the scan's or
-  whose `time_high` is below the scan's (`a_snapshot_whose_high_water_time_is_below_the_journals_is_refused`),
-  then takes the object's marks, marks a pending wallet active when its `time_high` reaches
-  `active_at`, and compares the rest with the scan as before. A mark above the scan's is bounded by
-  the journal named digest and replay, which writes the snapshot again (record format 2, section
-  6). The scan stays a scan of custody records only; no new column, index or full read of the
-  journal.
+- **The restore checks each carried value against the journal (review round 1, 2026-12-19).**
+  The ceiling of a mark is the latest record `time` the journal holds from the record that
+  starts the mark (the authorization, or the wallet's newest add or confirmation) through the
+  record that ends it (the attempt's `withdrawal_prepared`, else the record the snapshot
+  covers), read by one indexed range query on `journal.seq` (`JournalDb::max_time_between`).
+  Every time the writer took into the mark is a record time in that range, so the true mark is
+  at most the ceiling; the custody-record scan gives a floor. Per value:
+  - authorization `time`: equality with the scanned `attempt_authorized` record's time.
+  - authorization `time_high`, and the recovery mark it carries: a two-sided band, at least the
+    scan's and at most the ceiling. Equality would need the withdrawal's open intervals and each
+    closing kind's tick order replayed over every record in the range; the band does not.
+  - owner wallet `time_high` of a pending or active wallet: equality with the ceiling, since
+    such a wallet took every record time since its newest add or confirmation; of a suspended or
+    removed wallet: the band, since its mark stopped at a record the restore does not name.
+  - `deposit_day`: equality with the limits in force at the snapshot's position.
+  - `deposit_daily`: equality with what the scanned credits give.
+  `an_authorizations_time_high_above_the_journals_ceiling_is_refused` and the tests beside it plant each
+  mark one above its ceiling (refused), a wallet's one below (refused) and an authorization's
+  inside the band (restored).
+- **Why the band is safe.** A value inside the band is one the journal's records could have
+  given; which one the writer took is fixed by the snapshot record, whose digest the writer
+  journaled under its lease in the hash chain. A restore takes only bytes with that digest, and
+  full replay (the drill, the upgrade rehearsal) writes the snapshot again and compares the
+  digest, so a wrong mark in a named object is a broken digest, as a wrong engine balance is:
+  the restore checks a balance only against the newest `balance` record and trusts the digest
+  for the rest.
 - **The recovery mark is `time_high`.** A recovery preparation is one whose authorization's
   frozen `time_high` is over 60 minutes past its `time`; carrying both carries the mark, so a
   restored writer refuses its broadcast in any state as full replay does.
@@ -771,6 +788,8 @@ receipt's gas, and still launches no pilot-rules journal; neither can strand a j
   `limits_changed`. These come with part 2, which also regenerates the vectors.
 
 Tests (part 1): `a_restore_keeps_an_authorizations_high_water_time_after_a_clock_step_back`,
+`an_authorizations_time_high_above_the_journals_ceiling_is_refused`,
+`a_recovery_mark_above_the_journals_ceiling_is_refused`, `a_wallets_time_high_is_the_journals_exactly`,
 `a_restore_after_a_clock_step_back_keeps_a_pending_wallet_active`,
 `a_snapshot_with_an_unprepared_authorization_is_written_and_restored`,
 `a_snapshot_whose_high_water_time_is_below_the_journals_is_refused`,
