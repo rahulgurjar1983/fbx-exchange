@@ -920,6 +920,31 @@ impl JournalDb {
         Ok(self.lines(RECORD_AT, &[&seq_param(seq)?]).await?.pop())
     }
 
+    /// The latest record `time` from `first` through `last`, if a record is there: one indexed
+    /// range read, the ceiling of a high-water time a snapshot carries (plan 1zs section 4,
+    /// slice 15 part 1). Record times are fixed-width UTC text, so their text order is their
+    /// time order.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a time that is not a record time.
+    pub async fn max_time_between(
+        &self,
+        first: u64,
+        last: u64,
+    ) -> Result<Option<UtcMicros>, IoError> {
+        self.statement();
+        let latest: Option<String> = bounded(self.bounds.statement, async {
+            Ok(self
+                .client
+                .query_one(MAX_TIME_BETWEEN, &[&seq_param(first)?, &seq_param(last)?])
+                .await?
+                .get(0))
+        })
+        .await?;
+        Ok(latest.map(|t| UtcMicros::parse(&t)).transpose()?)
+    }
+
     /// How many records from `first` through `last` are of a generation other than
     /// `generation`: one indexed range read (record format 2, section 4: every position of a
     /// `segment_confirmed` range is of the key's generation).
@@ -1500,6 +1525,8 @@ const KIND_PAGE: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 A
 const NEWEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
                               AND seq <= $3 ORDER BY seq DESC LIMIT 1";
 const RECORD_AT: &str = "SELECT line FROM journal WHERE seq = $1";
+const MAX_TIME_BETWEEN: &str = "SELECT max(line::jsonb ->> 'time') FROM journal \
+                                WHERE seq >= $1 AND seq <= $2";
 const RECORDS_PAGE: &str = "SELECT line FROM journal WHERE seq > $1 ORDER BY seq LIMIT $2";
 const GENERATION_STARTS: &str = "SELECT generation, seq, kind FROM journal \
                                  WHERE kind IN ('launch', 'region_loss_recovery', 'format_upgrade')";

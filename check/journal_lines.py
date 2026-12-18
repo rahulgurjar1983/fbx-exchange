@@ -78,6 +78,7 @@ ATTEMPT_KINDS = {
     "withdrawal_paid_twice", "withdrawal_paid_twice_reversed", "withdrawal_failed", "withdrawal_failure_reversed", "attempt_resolved", "attempt_execution_failed",
 }
 CUSTODY_KINDS |= ZR_KINDS
+PRE_TICK_KINDS = PILOT_KINDS | ZR_KINDS | {"withdrawal_prepared", "withdrawal_requested", "deposit_credited", "deposit_suspense", "suspense_credited", "deposit_address", "house_address"}
 KEY_KINDS = {"key_created", "key_scopes_changed", "key_revoked"}
 NO_BOOK = KEY_KINDS | {"launch", "clock_sample", "region_loss_recovery", "account_opened", "faucet_credit", "cancel_all", "rotation", "snapshot"} | CUSTODY_KINDS
 LISTING = {
@@ -121,6 +122,7 @@ PILOT_CAPS = {"BTC": 50_000, "USDT": 50_000_000}
 PILOT_LAUNCH = {"BTC": {"deposit_day": 180_000, "day": 1_800_000, "exchange_day": 1_800_000, "net": 90_000}, "USDT": {"deposit_day": 100_000_000, "day": 1_000_000_000, "exchange_day": 1_000_000_000, "net": 50_000_000}}
 PILOT_MAXIMUM = {"BTC": {"deposit_day": 270_000, "day": 2_700_000, "exchange_day": 2_700_000, "net": 450_000}, "USDT": {"deposit_day": 100_000_000, "day": 1_000_000_000, "exchange_day": 1_000_000_000, "net": 250_000_000}}
 UNPREPARED_MAX = datetime.timedelta(minutes=60)
+OPEN_STATES = ("requested", "sending", "in_flight")
 DEPOSIT_DAY_MAINNET_LATER = True
 UNPREPARED_AGE_WRITER_LATER = False
 SEATS = ("auditor", "maker", "retail-1", "retail-2")
@@ -1643,6 +1645,8 @@ class Replay:
             waiting = [n for n in w.auth_high if n not in w.attempts]
             if not waiting:
                 del self.aging[seq]
+            if w.state not in OPEN_STATES:
+                continue
             for n in waiting:
                 w.auth_high[n] = max(w.auth_high[n], at)
 
@@ -2659,7 +2663,8 @@ def journal_checks(j, record, item):
     fmt = gen.fmt
     r = j.replay
     r.chain = j.active
-    if fmt == 2 and gen.mainnet and is_str(record.get("time"), TIME):
+    ticks = fmt == 2 and gen.mainnet and is_str(record.get("time"), TIME)
+    if ticks and kind in PRE_TICK_KINDS:
         r.tick(record["time"])
         r.advance_time(record)
     if gen.mainnet and kind == "faucet_credit":
@@ -2754,6 +2759,9 @@ def journal_checks(j, record, item):
             j.snapshot_encoding = 5
     if fmt == 2 and kind != "balance" and replayable:
         r.record(checks, record, gen)
+    if ticks:
+        r.tick(record["time"])
+        r.advance_time(record)
     if kind == "region_loss_recovery":
         checks["recovery chains from its parent"] = record["prev"] == body.get("parent_hash") == j.hashes.get((body.get("parent_gen"), body.get("parent_seq")))
         checks["recovery continues the parent's numbers"] = isinstance(body.get("parent_seq"), int) and record["seq"] == body["parent_seq"] + 1
