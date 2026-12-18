@@ -7795,7 +7795,13 @@ mod tests {
         occurrence: u64,
         seq: u64,
     ) -> Result<(), WriterError> {
-        let mut record = record_at(43);
+        let mut line: serde_json::Value =
+            serde_json::from_str(&record_at(43).to_line().expect("line")).expect("json");
+        let fields = line["body"].as_object_mut().expect("a body");
+        fields.remove("gas");
+        fields.remove("network_fee");
+        let mut record =
+            Record::parse_line(&line.to_string()).expect("record format 2's form parses");
         let Body::Custody(CustodyEvent::Pilot(pilot)) = &mut record.body else {
             panic!("pilot")
         };

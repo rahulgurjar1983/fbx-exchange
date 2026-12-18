@@ -17423,12 +17423,15 @@ async fn watch_has_no_resolution_until_both_operators_decide() {
     );
 }
 
-/// Whether a record is an operator's `attempt_resolved`.
+/// Whether a record is an operator's `attempt_resolved`, in record format 2's form or plan
+/// 1zr's (the mainnet vectors' Ethereum resolution carries its gas).
 fn is_resolution(record: &Record) -> bool {
     match &record.body {
-        Body::Custody(CustodyEvent::Pilot(event)) => {
-            matches!(**event, PilotEvent::Kind(PilotKind::AttemptResolved { .. }))
-        }
+        Body::Custody(CustodyEvent::Pilot(event)) => match &**event {
+            PilotEvent::Kind(PilotKind::AttemptResolved { .. }) => true,
+            PilotEvent::Zr(zr) => zr.kind() == "attempt_resolved",
+            _ => false,
+        },
         _ => false,
     }
 }
