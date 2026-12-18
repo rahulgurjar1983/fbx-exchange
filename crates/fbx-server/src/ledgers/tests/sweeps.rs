@@ -3741,3 +3741,107 @@ async fn a_bitcoin_second_payment_completes_in_place_with_null_gas() {
         "the checker refuses a Bitcoin completion without its null gas"
     );
 }
+
+/// The mainnet vectors up to their Bitcoin withdrawal's completion, sent and in flight, then
+/// `tail`, each as the writer would have to write it.
+fn bitcoin_in_flight_with(tail: &[(Option<AccountId>, Body)]) -> Vec<Record> {
+    let records = pilot_records();
+    let at = records
+        .iter()
+        .position(|r| {
+            r.to_line()
+                .expect("line")
+                .contains("\"kind\":\"withdrawal_completed\"")
+        })
+        .expect("the mainnet vectors complete a Bitcoin withdrawal");
+    super::zr::mainnet_with(at, tail)
+}
+
+/// The id of the mainnet vectors' Bitcoin withdrawal: its request's sequence number.
+fn bitcoin_withdrawal_id() -> u64 {
+    pilot_records()
+        .iter()
+        .find_map(|r| {
+            let line: serde_json::Value =
+                serde_json::from_str(&r.to_line().expect("line")).expect("json");
+            (line["kind"] == "withdrawal_requested" && line["body"]["rail"] == "BTC/bitcoin")
+                .then_some(line["seq"].as_u64().expect("a seq"))
+        })
+        .expect("the vectors request a Bitcoin withdrawal")
+}
+
+/// Both operators' `attempt_resolved` of the Bitcoin withdrawal in record format 2's form, from
+/// the vectors' resolution re-signed.
+fn bitcoin_resolution(outcome: &str) -> (Option<AccountId>, Body) {
+    let records = pilot_records();
+    let template = records
+        .iter()
+        .find(|r| {
+            r.to_line()
+                .expect("line")
+                .contains("\"kind\":\"attempt_resolved\"")
+        })
+        .expect("the vectors resolve an attempt");
+    let id = bitcoin_withdrawal_id();
+    super::zr::changed(template, &[0, 1], |body| {
+        let fields = body.as_object_mut().expect("a body");
+        fields.remove("gas");
+        fields.remove("network_fee");
+        body["id"] = id.into();
+        body["outcome"] = outcome.into();
+        body["block"] = serde_json::json!({"hash": "e2".repeat(32), "height": 870_009});
+        body["nonce"] = "0f0e0d0c0b0a09080706050403020100".into();
+    })
+}
+
+#[tokio::test]
+async fn a_bitcoin_resolution_is_taken_only_for_an_ambiguous_withdrawal() {
+    let id = bitcoin_withdrawal_id();
+    let account = Some(AccountId::new(SEAT_ACCOUNT));
+    let ambiguous = planted(
+        account,
+        "withdrawal_failed",
+        serde_json::json!({
+            "id": id,
+            "network_fee": "0",
+            "occurrence": 1,
+            "proof": [{"attempt": 1, "spenders": [
+                {"block": {"hash": "e3".repeat(32), "height": 870_008}, "txid": "5e".repeat(32)},
+            ]}],
+        }),
+    );
+    let released = planted(
+        account,
+        "balance",
+        serde_json::json!({
+            "asset": "BTC", "available": "30000", "book": null, "held": "0", "reserved": "0",
+        }),
+    );
+    let control = bitcoin_in_flight_with(&[ambiguous, bitcoin_resolution("not_paid"), released]);
+    let book = taken(
+        &control,
+        "an ambiguous Bitcoin withdrawal resolved in record format 2's form",
+    )
+    .await;
+    assert_eq!(
+        book.ledgers.as_ref().expect("custody").withdrawals[&id].state,
+        State::Failed
+    );
+    assert_eq!(
+        checker_fails(&control),
+        Vec::<String>::new(),
+        "the final-stage checker takes the same records"
+    );
+    let plant = bitcoin_in_flight_with(&[bitcoin_resolution("paid")]);
+    refused_with(
+        &plant,
+        "a Bitcoin withdrawal is resolved only while it is ambiguous",
+    )
+    .await;
+    assert!(
+        checker_fails(&plant)
+            .iter()
+            .any(|f| f.contains("a Bitcoin withdrawal is resolved only while it is ambiguous")),
+        "the checker refuses a Bitcoin resolution of a withdrawal that is not ambiguous"
+    );
+}

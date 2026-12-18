@@ -1566,7 +1566,7 @@ def mainnet_plants():
         "a USDT preparation sending one micro-USDT more": (mutated(rebuilt("usdt prepared", ["usdt sent"], ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000001)))), "an Ethereum withdrawal's transaction is the authorized token transfer"),
         "a USDT preparation at another nonce": (mutated(rebuilt("usdt prepared", ["usdt sent"], ethereum_tx(1, TETHER, usdt_transfer(a["W2"], 10000000)))), "signed bytes carry exactly its authorization's terms"),
         "a USDT preparation for another chain": (mutated(usdt_rebuilt(chain=5)), jl.ZR["chain"]),
-        "a resolution of a Bitcoin withdrawal": (mutated(*btc_resolution), "an attempt_resolved names an operation on an Ethereum rail"),
+        "a resolution of a Bitcoin withdrawal": (mutated(*btc_resolution), "a Bitcoin withdrawal is resolved only while it is ambiguous"),
         "a deposit address on a paused rail": (mutated(after("pause uncertain", address_b_usdt(at(1560)))), "a new deposit address only on an open rail"),
         "a credit on a paused rail": (mutated(before("stopped", *credit_and_removal("credit paused", SEAT_A, "USDT/ethereum", a["deposit A usdt"], TETHER, a["W2"], 1000000, 35000000, at(1574), "USDT"))), "no credit on a paused or closing rail"),
         "a suspense credit on a paused rail": (mutated(before("credit out", pause("USDT/ethereum", "pause c"))), "no credit on a paused rail"),
