@@ -44,7 +44,7 @@ def main():
     rows = [line.split("\t") for line in run.stdout.splitlines() if line]
     for check, withdrawal, attempt, authorized, prepared, minutes in rows:
         if check == "snapshot":
-            print(f"FAIL snapshot at seq {prepared}: written while withdrawal {withdrawal} attempt {attempt} was authorized and unprepared (authorized at seq {authorized}); replay under plan 1zs refuses this snapshot record if the clock stepped back before it, until slice 15")
+            print(f"FAIL snapshot at seq {prepared}: written while withdrawal {withdrawal} attempt {attempt} was authorized and unprepared (authorized at seq {authorized}); replay under plan 1zs may refuse this snapshot record until slice 15; this flag is conservative, so run the upgrade rehearsal and upgrade only if its replay takes the journal")
         elif prepared:
             print(f"FAIL withdrawal {withdrawal} attempt {attempt}: prepared at seq {prepared}, {minutes} minutes after its authorization at seq {authorized}; replay under plan 1zs R1 refuses it after the upgrade")
         else:

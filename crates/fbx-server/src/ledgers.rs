@@ -1968,26 +1968,27 @@ impl Ledgers {
             .any(Withdrawal::is_house_operation)
     }
 
-    /// Whether a restore could not rebuild this state's authorization ages (plan 1zs section
-    /// 2.4): a written snapshot is one a restore rebuilds exactly. A restore takes each
-    /// high-water time as the latest of the custody records since its authorization and the
-    /// covered record, which equals the writer's when the high-water time is the covered record's
-    /// time. So a withdrawal that is open or may reopen holds the clock when it has a recovery
-    /// preparation, or an unprepared send or bump whose high-water time is past the last record's
-    /// time (a clock step back since a later record).
+    /// Whether a restore could rebuild this state's authorization times differently (plan 1zs
+    /// section 2.4): a written snapshot is one a restore rebuilds exactly. A restore ticks only
+    /// custody records and the covered record into open withdrawals, after booking each, so it is
+    /// exact only for an open withdrawal's unprepared send or bump whose high-water time is the
+    /// covered record's time. It holds for any other unprepared send or bump of a withdrawal that
+    /// is open or may reopen, and for a recovery preparation in any withdrawal.
     pub(crate) fn holds_expiry_clock(&self) -> bool {
         let covered = self.key_state.last_record_time;
         self.withdrawals.iter().any(|(id, w)| {
+            let open = w.is_open();
             !w.is_house_operation()
-                && (w.is_open() || w.may_reopen())
                 && w.authorized.iter().any(|(n, a)| {
                     (a.kind == "send" || a.kind == "bump")
                         && (self.attempt_is_recovery(*id, w, *n)
                             || (!w.attempts.contains_key(n)
-                                && self
-                                    .auth_times
-                                    .get(&(*id, *n))
-                                    .is_some_and(|(_, high)| covered.is_none_or(|c| *high > c))))
+                                && (w.may_reopen()
+                                    || (open
+                                        && self
+                                            .auth_times
+                                            .get(&(*id, *n))
+                                            .is_none_or(|(_, high)| Some(*high) != covered)))))
                 })
         })
     }
