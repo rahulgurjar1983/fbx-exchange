@@ -6797,21 +6797,27 @@ mod tests {
             999_370_000_000_000_000,
             "the ETH house paid the top-up's gas used times its effective price, not its bound"
         );
-        let later = mainnet
-            .iter()
-            .position(|r| {
-                r.to_line()
-                    .expect("line")
-                    .contains("\"kind\":\"withdrawal_reopened\"")
-            })
-            .expect("a record of slice 14");
-        crate::replay::replay(&mainnet[..later], &mut Free)
+        assert!(
+            mainnet.iter().any(|r| r
+                .to_line()
+                .expect("line")
+                .contains("\"kind\":\"withdrawal_reopened\"")),
+            "the vectors hold slice 14's reorged sweep"
+        );
+        let (_, whole) = crate::replay::replay(&mainnet, &mut Free)
             .await
-            .expect("the records before the first record of a later slice replay");
-        let refused = crate::replay::replay(&mainnet[..=later], &mut Free)
-            .await
-            .expect_err("a record of a later slice in a mainnet journal");
-        assert!(refused.to_string().contains(ZR_LATER), "{refused}");
+            .expect("slice 14 books the vectors' reopening, resolution, failure, removal and reconciliation");
+        let l = whole.ledgers.as_ref().expect("custody");
+        assert_eq!(
+            l.house(Asset::Eth),
+            991_055_000_000_000_000,
+            "the ETH house paid every receipt's gas once and got back the reorged completion's"
+        );
+        assert_eq!(
+            l.house(Asset::Usdt),
+            0,
+            "no house operation moved principal"
+        );
         let rehearsal = pilot_eth_journal(1);
         let refused = crate::replay::replay(&rehearsal[..2], &mut Free)
             .await
