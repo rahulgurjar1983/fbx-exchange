@@ -862,6 +862,7 @@ ZR = {
     "once": "a failure proof counts each spender's gas once (plan 1zr section 4)",
     "killed": "a failure proof names attempts killed by a failed execution or a not_paid resolution (plan 1zr section 4)",
     "revived": "a reopened failed execution re-reserves its nonce in every state (plan 1zr check 9)",
+    "seat_gate": "a sweep's cancel needs its seat to cover the cancel's own fee (plan 1zr section 4, the sweep-cancel sender gate)",
     "paused": "a house operation is refused while its rail is paused (plan 1zr checks 1 and 2)",
     "one_live": "an attempt has at most one live completion, paid-twice record, resolution or failed execution (plan 1zr check 7)",
     "names": "attempt_execution_failed names a live prepared send or bump of an operation sending or in flight, with its txid (plan 1zr check 7)",
@@ -1517,6 +1518,8 @@ class Replay:
                 checks["an Ethereum withdrawal_prepared's network_fee is its tx's gas limit times its max fee per gas (spec 1m section 2)"] = parsed is None or parsed["fee"] == int(body["network_fee"])
                 if gen.zr and parsed is not None and terms is not None:
                     self.zr_terms(checks, w, body["kind"], terms, parsed, gen)
+                if gen.zr and w.kind == "sweep" and body["kind"] == "cancel":
+                    checks[ZR["seat_gate"]] = self.seat_eth(network_of(w.rail), w.source) >= int(body["network_fee"])
             self.fenced(checks, body["fence"])
             if terms is not None and body["kind"] != "cancel" and not w.house and attempt in w.auth_high:
                 checks[ZS["age"]] = not expired or recovery
@@ -1535,6 +1538,17 @@ class Replay:
         if gen.mainnet:
             self.prepared_txids.add(body["txid"])
         w.state = "sending"
+
+    def seat_eth(self, network, seat):
+        held = 0
+        for w in self.withdrawals.values():
+            if network_of(w.rail) != network:
+                continue
+            if w.kind == "top_up" and w.to == seat:
+                held += w.amount * len(w.live(w.completions))
+            elif w.kind == "sweep" and w.source == seat:
+                held -= sum(e["network_fee"] for e in w.live(w.completions) + w.live(w.executions) + w.live(w.failures))
+        return held
 
     def zr_terms(self, checks, w, kind, terms, parsed, gen):
         checks[ZR["chain"]] = parsed["chain"] == gen.chain_id(w.rail)

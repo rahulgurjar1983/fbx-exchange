@@ -49,16 +49,7 @@ pub(crate) fn encode_5(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
 /// authorization's `time` and `time_high`, and a five-key deposit-day journal until slice 15
 /// writes `deposit_day` and `deposit_daily`.
 fn writable_in_encoding_4(book: &Book) -> Result<(), WriterError> {
-    if book.holds_house_operation() {
-        return Err(WriterError::refused(
-            "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)",
-        ));
-    }
-    if book.holds_receipt_gas() {
-        return Err(WriterError::refused(
-            "a snapshot of a receipt's gas waits for plan 1zr's later slices: its pilot map (S5)",
-        ));
-    }
+    book.snapshot_hold().map_err(WriterError::refused)?;
     if book.holds_expiry_clock() {
         return Err(WriterError::refused(
             "a snapshot of an unprepared send or bump or a recovery preparation waits for plan 1zs's slice 15: its authorizations' time and time_high",

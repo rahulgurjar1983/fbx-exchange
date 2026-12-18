@@ -611,20 +611,9 @@ impl Book {
         Ok(at)
     }
 
-    /// Whether the custodies hold a house operation, which encoding 4 cannot write until S5
-    /// (plan 1zr section 5).
-    pub(crate) fn holds_house_operation(&self) -> bool {
-        self.ledgers
-            .as_ref()
-            .is_some_and(Ledgers::holds_house_operation)
-    }
-
-    /// Whether the custodies hold a record booked from a receipt's gas, which encoding 4 cannot
-    /// write until S5 (plan 1zr section 5).
-    pub(crate) fn holds_receipt_gas(&self) -> bool {
-        self.ledgers
-            .as_ref()
-            .is_some_and(Ledgers::holds_receipt_gas)
+    /// Refuses a state encoding 4 cannot hold until plan 1zr's S5 ([`Ledgers::snapshot_hold`]).
+    pub(crate) fn snapshot_hold(&self) -> Result<(), String> {
+        self.ledgers.as_ref().map_or(Ok(()), Ledgers::snapshot_hold)
     }
 
     /// Whether a restore could not rebuild an authorization's age from this state, which

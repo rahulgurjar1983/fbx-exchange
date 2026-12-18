@@ -441,6 +441,11 @@ const LIVE_OUTCOME: &str = "a failed execution of an attempt with a live outcome
 /// Why the writer refuses a failure whose spenders' gas is not section 4's.
 const SPENDER_GAS: &str = "a failure's spender gas is our unbooked attempt's, counted once";
 
+/// Why the writer refuses a failure proof that omits an attempt a failed execution killed, or
+/// names it with another spender than that execution's transaction.
+const KILLED: &str =
+    "a failure proof names the attempts a failed execution killed, with its transaction";
+
 /// Why the writer refuses a sweep's cancel its seat address cannot pay for.
 const SEAT_SHORT: &str = "a sweep's cancel needs its seat to cover the cancel's own fee";
 
@@ -4774,6 +4779,25 @@ impl Ledgers {
         !self.executions.is_empty() || !self.receipt_gas.is_empty() || !self.gas_failures.is_empty()
     }
 
+    /// Refuses a state encoding 4 cannot hold until plan 1zr's S5 writes section 5's `pilot` map
+    /// (section 9, S4 build choices): a house operation, or a record booked from a receipt's gas.
+    /// The writer's snapshot and a restore apply it alike.
+    pub(crate) fn snapshot_hold(&self) -> Result<(), String> {
+        if self.holds_house_operation() {
+            return Err(
+                "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)"
+                    .to_owned(),
+            );
+        }
+        if self.holds_receipt_gas() {
+            return Err(
+                "a snapshot of a receipt's gas waits for plan 1zr's later slices: its pilot map (S5)"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     /// Whether an operation's outcomes carry receipt gas: on an Ethereum rail of a pilot-rules
     /// journal (plan 1zr section 4, check 6).
     fn wants_gas(&self, w: &Withdrawal) -> bool {
@@ -5399,15 +5423,55 @@ impl Ledgers {
         self.net_by(s.asset, amount.saturating_mul(sign).saturating_neg())
     }
 
+    /// The authorized sends and bumps of operation `id` a live failed execution killed, each with
+    /// the spender a failure proof names for it: that execution's own transaction in its block
+    /// (plan 1zr section 4, `withdrawal_failed`).
+    fn killers(&self, id: u64, w: &Withdrawal) -> BTreeMap<u64, fbx_journal::Spender> {
+        let mut killed = BTreeMap::new();
+        for e in self
+            .executions
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.ended.is_none())
+        {
+            let Some(spent) = w.authorized.get(&e.attempt) else {
+                continue;
+            };
+            for (n, a) in &w.authorized {
+                if (a.kind == "send" || a.kind == "bump")
+                    && resources_overlap(&a.input, &spent.input)
+                {
+                    killed.insert(
+                        *n,
+                        fbx_journal::Spender {
+                            block: e.block,
+                            txid: e.txid,
+                        },
+                    );
+                }
+            }
+        }
+        killed
+    }
+
     /// Whether every spender of every entry of `proof` is one of our own prepared attempts on
     /// the withdrawal's network that is not a send or bump of the withdrawal and whose
-    /// authorized outpoints or nonce overlap the entry's attempt's (plan 1zo). A test journal's
-    /// proofs always relate.
-    fn relates(&self, w: &Withdrawal, proof: &[ProofAttempt]) -> bool {
+    /// authorized outpoints or nonce overlap the entry's attempt's (plan 1zo), or, for an attempt
+    /// a live failed execution killed, that execution's own transaction. A test journal's proofs
+    /// always relate.
+    fn relates(&self, id: u64, w: &Withdrawal, proof: &[ProofAttempt]) -> bool {
         if !self.is_pilot_rules() {
             return true;
         }
+        let killed = self.killers(id, w);
         proof.iter().all(|entry| {
+            if killed
+                .get(&entry.attempt)
+                .is_some_and(|spender| entry.spenders == [*spender])
+            {
+                return true;
+            }
             let Some(mine) = w.authorized.get(&entry.attempt) else {
                 return false;
             };
@@ -5470,7 +5534,7 @@ impl Ledgers {
         gas: Option<&BTreeMap<[u8; 32], Option<Gas>>>,
     ) -> Result<(Outcomes, bool), WriterError> {
         let w = self.withdrawal(id)?;
-        let relates = self.relates(w, proof);
+        let relates = self.relates(id, w, proof);
         if let Some(live) = w.failures.iter().find(|f| f.ended.is_none()) {
             if live.proof == proof && live.network_fee == network_fee {
                 return Ok((Outcomes::Repeat(live.position), false));
@@ -5501,7 +5565,24 @@ impl Ledgers {
                 .map(|(n, _)| *n)
                 .collect()
         };
-        if proof.iter().map(|p| p.attempt).collect::<Vec<_>>() != paying {
+        let killed = self.killers(id, w);
+        for (n, spender) in &killed {
+            if proof
+                .iter()
+                .find(|p| p.attempt == *n)
+                .is_none_or(|p| p.spenders != [*spender])
+            {
+                return Err(WriterError::refused(KILLED));
+            }
+        }
+        if !proof.windows(2).all(|p| p[0].attempt < p[1].attempt)
+            || proof
+                .iter()
+                .map(|p| p.attempt)
+                .filter(|n| !killed.contains_key(n))
+                .collect::<Vec<_>>()
+                != paying
+        {
             return Err(WriterError::refused(
                 "a proof that does not name every prepared send and bump",
             ));
@@ -5551,7 +5632,7 @@ impl Ledgers {
         network_fee: u128,
         position: Position,
     ) -> Result<Option<(Settles, u128)>, WriterError> {
-        let relates = self.relates(self.withdrawal(id)?, proof);
+        let relates = self.relates(id, self.withdrawal(id)?, proof);
         let w = self.withdrawal_mut(id)?;
         for f in w.failures.iter_mut().filter(|f| f.ended.is_none()) {
             f.ended = Some(position);

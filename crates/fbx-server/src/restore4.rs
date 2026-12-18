@@ -19,8 +19,10 @@ use crate::error::WriterError;
 use crate::ledgers::Ledgers;
 use crate::writer::{RULE_VERSION, check};
 
-/// Every custody kind of section 4's table: the records a restore reads back.
-const CUSTODY_KINDS: [&str; 38] = [
+/// Every custody kind of section 4's table and plan 1zr's three new kinds: the records a restore
+/// reads back, so a restore over a house operation or a failed execution is refused as replay's
+/// history refuses it.
+const CUSTODY_KINDS: [&str; 41] = [
     "key_created",
     "key_scopes_changed",
     "key_revoked",
@@ -59,6 +61,9 @@ const CUSTODY_KINDS: [&str; 38] = [
     "rail_closing",
     "funding_stop",
     "region_loss_recovery",
+    "sweep_requested",
+    "top_up_requested",
+    "attempt_execution_failed",
 ];
 
 type Restored = Result<Result<(Checkpoint, Book), String>, WriterError>;
@@ -146,6 +151,7 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
     if let Err(why) = ledgers
         .fill_from(scratch)
         .and_then(|()| ledgers.authorization_ages_known())
+        .and_then(|()| ledgers.snapshot_hold())
     {
         return Ok(Err(why));
     }
