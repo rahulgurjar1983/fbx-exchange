@@ -706,6 +706,84 @@ Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
 Wrong builds: age from the writer's wall clock at the call instead of record times; R3 per account
 instead of per rail; R1 on a cancel.
 
+### Slice 15, part 1: the clock and the day in the snapshot (queue slices 15 and `rst`, 2026-12-19)
+
+Slice 15 is built in two parts. Part 1 carries what a snapshot needs for every clock-derived
+answer and for the day's credits, and lifts the holds of slices 2 (queue 12) and 1 (queue 11b).
+Part 2 carries plan 1zr's house operations, failed executions and receipt gas (1zr's S5), lifts
+1zr's S3 and S4 holds, and with them the launch refusal that names slice 15. Until part 2 the
+writer still refuses a snapshot of a journal holding a house operation or a record booked from a
+receipt's gas, and still launches no pilot-rules journal; neither can strand a journal, as before.
+
+- **Two key groups, plan 1zs's first (changes slice 0's "one format gate").** The `pilot` map's
+  plan 1zs group is `deposit_day` and `deposit_daily`, each `authorizations` entry's `time` and
+  `time_high`, and each `owner_wallets` entry's `time_high` (below). Part 1 makes the group
+  required in every `pilot` map, in the Rust encoder, the Rust decoder and both oracles
+  (`check/snapshot_encoding_4.py`, `check/snapshot_encoding_5.py`); spec 1m's form (no group) is
+  refused. Plan 1zr's four keys stay all or none, and are taken only beside the plan 1zs group;
+  part 2 makes them required. Slice 0 tied the two groups so that a map with 1zr's four could not
+  drop `deposit_day`; requiring 1zs's group first, and 1zr's only beside it, keeps that guarantee.
+  The selftest's control "spec 1m's pilot map" becomes a plant refused by name, and its plant
+  "plan 1zs's two without plan 1zr's four" becomes the control the encoder takes.
+- **Old objects.** A `pilot` map exists only in a pilot-rules journal's snapshot, and no
+  pilot-rules journal has ever launched: every release the pilot has run refuses a pilot-rules
+  launch (`pilot_launch_refusal`, and before it `launch_terms::read` and `check_pilot_launch`).
+  So no stored object and no journaled snapshot digest names a `pilot` map, and a test journal's
+  bytes do not change: `snapshot_encoding_4.hex` and the four `snapshot_encoding_5_*.hex` fixtures
+  stay byte for byte, and replay, which writes every encoding-4 and encoding-5 snapshot record
+  again and compares its digest, takes the pilot's journal as before. No new encoding number is
+  needed; the published mainnet fixtures are regenerated in the new form.
+- **`deposit_day` in a four-key journal** is the empty array, and `deposit_daily` is then empty
+  too: no credit counts while no `deposit_day` is in force. A five-key journal's `deposit_day` has
+  exactly `BTC` and `USDT`. A restore rebuilds the limits' `deposit_day` from it and checks it, and
+  `deposit_daily`, against the journal as it checks `limits` and `daily`. A snapshot's limits are
+  held to spec 1m's 50,000 pins when its `deposit_day` is empty and to section 3.3's maxima when it
+  is not, in both oracles and the Rust decoder, as the line checker holds the journal's. This
+  lifts slice 1's refusal of every snapshot of a five-key journal.
+- **An owner wallet's `time_high` (queue brief `rst`).** Each owner wallet carries its high-water
+  time: the latest record `time` from its newest `owner_wallet_added` or `owner_wallet_confirmed`
+  through the snapshot's position, taken by every record while the wallet is pending or active,
+  and not while it is suspended or removed. A pending wallet becomes active when its `time_high`
+  reaches `active_at`, so a pending wallet's `time_high` is below `active_at` and an active one's
+  is at least `active_at`; both oracles and the Rust decoder check this. A single journal-wide
+  maximum is not used: a record before the add can be later than `active_at` after a step back of
+  more than 24 hours.
+- **The restore takes the carried marks, checked one way.** The restore's custody-record scan
+  gives each authorization's time exactly and a high-water time at most the true one, and the
+  same for each wallet. The restore refuses an object whose `time` differs from the scan's or
+  whose `time_high` is below the scan's (`a_snapshot_whose_high_water_time_is_below_the_journals_is_refused`),
+  then takes the object's marks, marks a pending wallet active when its `time_high` reaches
+  `active_at`, and compares the rest with the scan as before. A mark above the scan's is bounded by
+  the journal named digest and replay, which writes the snapshot again (record format 2, section
+  6). The scan stays a scan of custody records only; no new column, index or full read of the
+  journal.
+- **The recovery mark is `time_high`.** A recovery preparation is one whose authorization's
+  frozen `time_high` is over 60 minutes past its `time`; carrying both carries the mark, so a
+  restored writer refuses its broadcast in any state as full replay does.
+- **What is lifted.** `Ledgers::holds_expiry_clock`, `Ledgers::authorization_ages_known` and
+  `Book::limits_have_deposit_day` are removed: the writer writes, and a restore takes, a snapshot
+  across a clock step back, beside a closed withdrawal that may reopen, after a recovery
+  preparation, and of a five-key journal. Restore applies `Ledgers::snapshot_hold` (1zr's holds,
+  until part 2) to the state it rebuilt, as the writer does.
+- **Not in part 1.** `DEPOSIT_DAY_MAINNET_LATER` stays `True` and the mainnet vectors keep the
+  four-key form; the rehearsal journal stays refused at replay and snapshot (`REHEARSAL_LATER`),
+  so `a_rehearsal_journal_enforces_deposit_day` waits; a four-key journal still refuses a five-key
+  `limits_changed`. These come with part 2, which also regenerates the vectors.
+
+Tests (part 1): `a_restore_keeps_an_authorizations_high_water_time_after_a_clock_step_back`,
+`a_restore_after_a_clock_step_back_keeps_a_pending_wallet_active`,
+`a_snapshot_with_an_unprepared_authorization_is_written_and_restored`,
+`a_snapshot_whose_high_water_time_is_below_the_journals_is_refused`,
+`a_restore_and_a_full_replay_agree_on_every_clock_derived_state`,
+`a_snapshot_restore_keeps_deposit_daily`, `a_restore_computes_the_same_age` (its first half now
+requires both encoders to write the stepped cut and a restore to take it), and the writer's
+`a_damaged_newest_snapshot_falls_back_and_pays_once`. The slice 2 tests that asserted a hold
+"until slice 15" now assert the snapshot is written and restored with the same times.
+
+Wrong builds: restore the scan's `time_high` instead of the carried one; take a carried
+`time_high` below the scan's; tick the restore with a journal-wide maximum; drop `deposit_daily`
+from the restore; keep a wallet pending whose carried `time_high` reaches `active_at`.
+
 ### Slice 3: the caps on the page's read (fbx-api, class B), 0.5 day
 
 `rails_answer` (`crates/fbx-api/src/http.rs:4335-4356`) adds `account_deposit_day_limit` and, in the

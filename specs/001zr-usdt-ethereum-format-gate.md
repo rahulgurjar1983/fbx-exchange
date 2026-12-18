@@ -726,6 +726,14 @@ moves `MAINNET_FILE_STAGE` to `final`.
   The checker picks a resolution's form by its operation's rail, so every journal checks at
   `final`, and the staged forms remain only as the selftest's test of the mainnet file.
 
+**S5 is built in two parts (queue slice 15, 2026-12-19).** Part 1 (plan 1zs section 4, "Slice
+15, part 1") makes plan 1zs's key group of the `pilot` map required and lifts plan 1zs's holds;
+this plan's four keys stay all or none and are taken only beside that group. Part 2 writes the
+four keys from the Rust encoder, lifts the S3 and S4 holds (a house operation, a record booked
+from a receipt's gas) and runs S5's tests, `house_operations_survive_restart_and_snapshot` and
+`a_snapshot_with_a_wrong_sweepable_or_nonce_is_refused`. Until part 2 those holds stand as
+stated above.
+
 Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
 Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
 S0 to S2), sender recovery (1 day) and the API (S6), which the plan did not price. The manual adapter itself is not here.

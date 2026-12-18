@@ -100,7 +100,7 @@ times are microseconds since the epoch, as in encoding 3.
 
 | Key | Type |
 | --- | --- |
-| `owner_wallets` | pairs [`rail`, `address`, wallet], sorted by rail then address. Each wallet map has `state` (text: `pending`, `active`, `suspended`, `removed`), `active_at` (`time`), `added_time` (`time` of its current add), `recovery` (generation bytes or null), and `events` (array of signed-record maps). Each event map has `kind` (text `added`, `removed`, or `confirmed`), `position` and `recovery` (generation bytes for a confirmation, null otherwise); events are ordered by sequence and retain all signed add, removal and confirmation positions. Recovery is set on the wallet exactly when suspended. |
+| `owner_wallets` | pairs [`rail`, `address`, wallet], sorted by rail then address. Each wallet map has `state` (text: `pending`, `active`, `suspended`, `removed`), `active_at` (`time`), `added_time` (`time` of its current add), `time_high` (`time`: plan 1zs's group, below), `recovery` (generation bytes or null), and `events` (array of signed-record maps). Each event map has `kind` (text `added`, `removed`, or `confirmed`), `position` and `recovery` (generation bytes for a confirmation, null otherwise); events are ordered by sequence and retain all signed add, removal and confirmation positions. Recovery is set on the wallet exactly when suspended. |
 | `enrolled` | pairs [`seat`, `account`] by seat, seats and accounts unique. Seats are `auditor`, `maker`, `retail-1`, `retail-2`. |
 | `rail_flags` | pairs [`rail`, map], one per rail sorted by rail. The map has `paused`, `closing`, `funding_stop`, all bool, in that order. |
 | `house_records` | arrays [`rail`, `address`, `asset`, `position`], by the first three fields, exactly the entries in `custody.house_addresses` and the position of each signed `house_address`. |
@@ -114,16 +114,24 @@ times are microseconds since the epoch, as in encoding 3.
 | `deposit_day` | Plan 1zs. Pairs [`asset` (`BTC` or `USDT`), `amount`], by asset: each asset's `deposit_day` in force (plan 1zs section 3.2). |
 | `deposit_daily` | Plan 1zs. Arrays [`account`, `asset` (`BTC` or `USDT`), map `day` (uint), `amount`], by account then asset: the account's credits of the asset on the UTC day of its newest credit (plan 1zs section 3.2). No entry before its first credit. |
 
-**Plan 1zs's form.** The last two keys come with plan 1zr's four and not without them: a map
-with all six, or a map with none of them (spec 1m's form). With them, each `authorizations` entry
-carries `time` (the `attempt_authorized` record's time) and then `time_high` (its high-water time,
-plan 1zs section 2.4: the latest record `time` from the authorization up to `position`, or up to the
-attempt's `withdrawal_prepared` if it came first), between `position`
-and `live`, so a restore computes each attempt's age as replay does. `time_high` is at least its
-entry's `time`. A map with plan 1zr's four and not plan 1zs's two, or plan 1zs's two and not plan
-1zr's four, is refused: the two plans share one format gate (plan 1zs section 0). The Rust encoder
-writes spec 1m's form until plan 1zr's S5 makes the six-key form the only one. The top-level `limits` stays
-four members wide, so a test journal's snapshot does not change.
+**Plan 1zs's form.** Plan 1zs's group is required in every `pilot` map (plan 1zs section 4,
+"Slice 15, part 1"): the keys `deposit_day` and `deposit_daily`; on each `authorizations` entry
+`time` (the `attempt_authorized` record's time) and then `time_high` (its high-water time, plan 1zs
+section 2.4: the latest record `time` from the authorization up to `position`, or up to the
+attempt's `withdrawal_prepared` if it came first), between `position` and `live`, so a restore
+computes each attempt's age as replay does; and on each `owner_wallets` entry `time_high`, between
+`added_time` and `recovery`: the latest record `time` from its newest add or confirmation up to
+`position`, taken while the wallet is pending or active. An authorization's `time_high` is at
+least its `time`. A pending wallet's `time_high` is below its `active_at`, an active one's at least
+its `active_at`, and every wallet's at least its `added_time`. `deposit_day` holds exactly `BTC`
+and `USDT` in a journal whose limits carry `deposit_day`, and is empty in a four-key journal, whose
+`deposit_daily` is then empty. The snapshot's `BTC` and `USDT` `day`, `exchange_day` and `net`
+are at most spec 1m's 50,000 pins when `deposit_day` is empty, and at most plan 1zs section 3.3's
+maxima, with each `deposit_day`, when it is not. A map without the group (spec 1m's form) is refused; no stored
+object has one, since no pilot-rules journal has launched. Plan 1zr's four keys come all together
+or not at all, and only beside plan 1zs's group: a map with plan 1zr's four and not plan 1zs's
+two is refused. The top-level `limits` stays four members wide, so a test journal's snapshot does
+not change.
 
 **Plan 1zr's form.** The last four keys come together or not at all. With them, `gas` is appended
 to every `completions` and `paid_twice` entry (a map `effective_price`, `used`, both `amount`,
@@ -133,8 +141,8 @@ Ethereum rail (every house operation, and a withdrawal whose rail's network is `
 `ethereum-*`) each failure proof spender is the map `block`, `gas` (a gas map, or null for a
 spender that is not one of our unbooked attempts), `txid`, in that order. A Bitcoin withdrawal's
 spender keeps `block`, `txid`. Without
-them the map is spec 1m's form above, which the Rust writer encodes until plan 1zr's slice S5; S5
-makes the plan 1zr form the only mainnet and rehearsal form. A rehearsal journal's snapshot carries
+them the map is plan 1zs's form above, which the Rust writer encodes until plan 1zr's slice S5
+(slice 15 part 2); S5 makes the plan 1zr form the only mainnet and rehearsal form. A rehearsal journal's snapshot carries
 the `pilot` map as a mainnet one does. Fixture: `snapshot_encoding_4_pilot_eth_state.json`, encoded
 to `snapshot_encoding_4_pilot_eth.hex`; `snapshot_encoding_4_selftest.py` checks both bytes and the
 plants that break each rule above.
