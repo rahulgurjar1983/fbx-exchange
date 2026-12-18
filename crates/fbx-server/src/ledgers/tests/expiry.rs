@@ -1619,3 +1619,57 @@ async fn a_restore_reads_no_more_rows_for_a_longer_journal() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_null_clock_high_is_refused_and_a_step_back_keeps_the_high_water() {
+    use crate::encoding4::Value;
+    let listed = record_at(9).time;
+    let high = after(listed, 300);
+    let records = journal(
+        10,
+        &[
+            (high, None, clock_sample()),
+            (after(listed, 60), None, clock_sample()),
+        ],
+    );
+    let cut = 11;
+    let object = written(&records[..cut]).await;
+    assert_eq!(
+        clock_high_of(&object),
+        high,
+        "a map with no authorization and no wallet"
+    );
+    let mut null = object.clone();
+    let Value::Map(root) = &mut null else {
+        panic!("a snapshot map")
+    };
+    let Some(Value::Map(pilot)) = root.get_mut("pilot") else {
+        panic!("a pilot map")
+    };
+    pilot.insert("clock_high".to_owned(), Value::Null);
+    let encoded =
+        crate::encoding4::encode_state(&null).expect_err("encoding 4 refuses a null clock_high");
+    assert!(encoded.contains("time"), "{encoded}");
+    let why = restore_of(&records, &null)
+        .await
+        .expect_err("a restore refuses a null clock_high over a record with a time");
+    assert!(why.contains("clock_high"), "{why}");
+    let (mut db, _dropped) = journal_db(&records).await;
+    let (head, book) = restored(&mut db, "encoding 4", &object).await;
+    let (chain, book) = tail(head, book, &records, cut)
+        .await
+        .expect("the stepped-back record replays");
+    let again = crate::encoding4::state(chain.head(), &book).expect("the state");
+    assert_eq!(
+        clock_high_of(&again),
+        high,
+        "a record stepped back leaves the journal-wide high-water"
+    );
+    let (_, full) = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("the journal replays");
+    assert_eq!(
+        again,
+        crate::encoding4::state(chain.head(), &full).expect("the replayed state")
+    );
+}

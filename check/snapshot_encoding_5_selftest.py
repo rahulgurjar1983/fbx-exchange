@@ -137,6 +137,7 @@ def main():
             ("an active wallet whose time_high is before its active_at", lambda s: wallet(s).update(time_high=wallet(s)["active_at"] - 1), "an active wallet's time_high is before its active_at"),
             ("an authorization's time_high above the journal's clock_high", lambda s: s["pilot"]["authorizations"][0][2].update(time_high=s["pilot"]["clock_high"] + 1), "above the journal's clock_high"),
             ("a pilot map without clock_high", lambda s: s["pilot"].pop("clock_high"), "pilot: keys"),
+            ("a null clock_high", lambda s: s["pilot"].update(clock_high=None), "time: None is not"),
             ("a deposit_day for BTC alone", lambda s: s["pilot"].update(deposit_day=[["BTC", 180000]]), "deposit_day: not exactly BTC and USDT"),
         ]:
             planted = copy.deepcopy(pilot)

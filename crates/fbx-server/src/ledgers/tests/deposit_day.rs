@@ -473,6 +473,7 @@ fn a_five_key_snapshot_is_written() {
     book.start_custody(terms, true, position)
         .expect("the five-key launch is taken");
     book.set_pilot_launch_hash(pilot_record_at(0).hash().expect("hash"));
+    book.note_record_time(pilot_record_at(0).time);
     let written = crate::snapshot::encode_4(
         fbx_journal::Checkpoint::new(position, pilot_record_at(0).hash().expect("hash")),
         &book,
@@ -490,6 +491,7 @@ fn a_five_key_encoding_5_snapshot_is_written() {
     book.start_custody(terms, true, position)
         .expect("the five-key launch is taken");
     book.set_pilot_launch_hash(pilot_record_at(0).hash().expect("hash"));
+    book.note_record_time(pilot_record_at(0).time);
     book.switch_pruned();
     let written = crate::snapshot::encode_5(
         fbx_journal::Checkpoint::new(position, pilot_record_at(0).hash().expect("hash")),

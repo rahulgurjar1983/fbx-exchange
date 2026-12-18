@@ -602,7 +602,7 @@ def pilot_rules_tests(out):
         "a wallet whose time_high is before its added_time": (lambda s: wallet(s, 0).update(time_high=wallet(s, 0)["added_time"] - 1), "time_high before its added_time"),
         "a wallet's time_high above the journal's clock_high": (lambda s: wallet(s, 1).update(time_high=s["pilot"]["clock_high"] + 1), "above the journal's clock_high"),
         "an authorization's time_high above the journal's clock_high": (lambda s: s["pilot"]["authorizations"][0][2].update(time_high=s["pilot"]["clock_high"] + 1), "above the journal's clock_high"),
-        "a null clock_high beside authorizations and wallets": (lambda s: s["pilot"].update(clock_high=None), "clock_high: null beside"),
+        "a null clock_high": (lambda s: s["pilot"].update(clock_high=None), "time: None is not"),
         "a pilot map without clock_high": (lambda s: s["pilot"].pop("clock_high"), "pilot: keys"),
         "a day's credits while no deposit_day is in force": (lambda s: s["pilot"]["deposit_daily"].append(["0000000000000000000000000000a001", "USDT", {"day": 20000}, 1]), "an entry while no deposit_day is in force"),
     }
