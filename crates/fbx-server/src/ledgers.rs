@@ -109,6 +109,9 @@ struct KeyState {
     /// Each owner wallet's high-water time (plan 1zs section 4, slice 15 part 1): the latest
     /// record time from its newest add or confirmation, taken while it is pending or active.
     wallet_high: BTreeMap<(String, String), UtcMicros>,
+    /// The latest record time the journal holds (plan 1zs section 4, slice 15 part 1): every
+    /// authorization's and owner wallet's high-water time is at most it.
+    clock_high: Option<UtcMicros>,
     last_record_time: Option<UtcMicros>,
     highest_fence: u64,
     broadcast_positions: BTreeMap<(u64, u64), (BroadcastResult, Position)>,
@@ -1783,6 +1786,7 @@ impl Ledgers {
             return;
         }
         self.key_state.last_record_time = Some(time);
+        self.key_state.clock_high = Some(self.key_state.clock_high.map_or(time, |h| h.max(time)));
         let KeyState {
             wallets,
             wallet_high,

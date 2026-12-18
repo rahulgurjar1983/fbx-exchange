@@ -3,60 +3,13 @@
 //! keys, their positions and the history an encoding-4 object drops come out exactly as a replay
 //! makes them.
 
-use fbx_journal::{Block, CustodyEvent, Identity, Record, UtcMicros};
+use fbx_journal::{Block, CustodyEvent, Identity, Record};
 
 use super::{
-    Classified, Kind, Landing, Ledgers, NewDisposition, WalletEventKind, WalletStatus, rail_asset,
-    utc_day,
+    Classified, Kind, Landing, Ledgers, NewDisposition, WalletStatus, rail_asset, utc_day,
 };
 use crate::encoding4::Value;
 use crate::error::WriterError;
-
-/// A carried high-water time, the floor the custody-record scan gives it, and the records whose
-/// latest time is its ceiling (plan 1zs section 4, slice 15 part 1).
-pub(crate) struct MarkRange {
-    /// What carries it, for the refusal.
-    pub(crate) what: String,
-    /// The snapshot's value.
-    pub(crate) carried: UtcMicros,
-    /// The scan's value, at most the true one.
-    pub(crate) scanned: UtcMicros,
-    /// The first record of its range.
-    pub(crate) first: u64,
-    /// The last record of its range.
-    pub(crate) last: u64,
-    /// Whether the true value is the ceiling itself, not only at most it.
-    pub(crate) exact: bool,
-}
-
-impl MarkRange {
-    /// Refuses the carried value outside `[scanned, ceiling]`, or other than `ceiling` when
-    /// the true value is the ceiling.
-    pub(crate) fn check(&self, ceiling: Option<UtcMicros>) -> Result<(), String> {
-        let what = &self.what;
-        if self.carried < self.scanned {
-            return Err(format!(
-                "its time_high of {what} is below what the journal's records give"
-            ));
-        }
-        let Some(ceiling) = ceiling else {
-            return Err(format!(
-                "its time_high of {what} names no record of the journal"
-            ));
-        };
-        if self.exact && self.carried != ceiling {
-            return Err(format!(
-                "its time_high of {what} is not the journal's latest record time since its add or confirmation"
-            ));
-        }
-        if self.carried > ceiling {
-            return Err(format!(
-                "its time_high of {what} is above the journal's latest record time in its range"
-            ));
-        }
-        Ok(())
-    }
-}
 
 /// The rail, transfer, kind, occurrence and block of a disposition record, if `event` is one.
 fn disposition(
@@ -638,6 +591,21 @@ impl Ledgers {
     /// are a subset of the records that moved it. A pending wallet whose taken `time_high`
     /// reaches its `active_at` is active, as replay has it.
     fn take_marks(&mut self, object: &Self) -> Result<(), String> {
+        let clock = object.key_state.clock_high;
+        if let (Some(floor), Some(carried)) = (self.key_state.clock_high, clock)
+            && carried < floor
+        {
+            return Err(
+                "its clock_high is below the latest time of the journal's records it reads"
+                    .to_owned(),
+            );
+        }
+        let above = |what: String, high| {
+            if clock.is_none_or(|c| high > c) {
+                return Err(format!("its time_high of {what} is above its clock_high"));
+            }
+            Ok(())
+        };
         for (key, (time, high)) in &mut self.auth_times {
             let (carried, carried_high) = object
                 .auth_times
@@ -656,6 +624,7 @@ impl Ledgers {
                     key.0, key.1
                 ));
             }
+            above(format!("authorization {}/{}", key.0, key.1), carried_high)?;
             *high = carried_high;
         }
         let state = &mut *self.key_state;
@@ -673,68 +642,14 @@ impl Ledgers {
                     key.0, key.1
                 ));
             }
+            above(format!("owner wallet {} {}", key.0, key.1), carried)?;
             state.wallet_high.insert(key.clone(), carried);
             if wallet.state == WalletStatus::Pending && wallet.active_at <= carried {
                 wallet.state = WalletStatus::Active;
             }
         }
+        state.clock_high = clock;
         Ok(())
-    }
-
-    /// Each high-water time `object` carries that the journal bounds from above (plan 1zs
-    /// section 4, slice 15 part 1), with this history's scanned floor: an authorization's from
-    /// its record through its preparation, else through `through`, and an owner wallet's from
-    /// its newest add or confirmation through `through`, exact for a pending or active wallet.
-    pub(crate) fn mark_ranges(&self, object: &Self, through: u64) -> Vec<MarkRange> {
-        let mut out = Vec::new();
-        for (id, w) in &self.withdrawals {
-            for (n, a) in &w.authorized {
-                let (Some((_, scanned)), Some((_, carried))) = (
-                    self.auth_times.get(&(*id, *n)),
-                    object.auth_times.get(&(*id, *n)),
-                ) else {
-                    continue;
-                };
-                out.push(MarkRange {
-                    what: format!("authorization {id}/{n}"),
-                    carried: *carried,
-                    scanned: *scanned,
-                    first: a.position.seq(),
-                    last: w.attempts.get(n).map_or(through, |p| p.prepared.seq()),
-                    exact: false,
-                });
-            }
-        }
-        for (key, w) in &self.key_state.wallets {
-            let (Some(carried), Some(start)) = (
-                object.key_state.wallet_high.get(key),
-                w.events
-                    .iter()
-                    .rev()
-                    .find(|e| e.kind != WalletEventKind::Removed),
-            ) else {
-                continue;
-            };
-            let state = object
-                .key_state
-                .wallets
-                .get(key)
-                .map_or(w.state, |o| o.state);
-            out.push(MarkRange {
-                what: format!("owner wallet {} {}", key.0, key.1),
-                carried: *carried,
-                scanned: self
-                    .key_state
-                    .wallet_high
-                    .get(key)
-                    .copied()
-                    .unwrap_or(w.added),
-                first: start.position.seq(),
-                last: through,
-                exact: matches!(state, WalletStatus::Pending | WalletStatus::Active),
-            });
-        }
-        out
     }
 
     /// The parts of encoding 4's custody map that hold keys rather than money.

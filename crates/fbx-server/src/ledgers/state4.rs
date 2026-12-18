@@ -546,6 +546,10 @@ impl Ledgers {
             );
         }
         self.restore_authorizations(p)?;
+        let clock = get(p, "clock_high");
+        self.key_state.clock_high = (*clock != Value::Null)
+            .then(|| u64_of(clock).map(UtcMicros::new))
+            .transpose()?;
         self.restore_deposit_day(p)?;
         let fence = get(p, "highest_fence");
         self.key_state.highest_fence = (*fence != Value::Null)
@@ -849,6 +853,12 @@ impl Ledgers {
             ("authorizations", self.authorizations_value()?),
             ("highest_fence", self.highest_fence_value()),
             ("launch_hash", self.launch_hash_value()?),
+            (
+                "clock_high",
+                self.key_state
+                    .clock_high
+                    .map_or(Value::Null, |t| int(t.get())),
+            ),
             ("deposit_day", self.deposit_day_value()?),
             ("deposit_daily", self.deposit_daily_value()?),
         ]))

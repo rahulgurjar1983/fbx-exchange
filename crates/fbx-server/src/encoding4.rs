@@ -1673,6 +1673,7 @@ fn pilot(v: &Value) -> Enc {
                 null_or(x, |n| uint(n, 1, MAX53, "highest fence"))
             }),
             ("launch_hash", &|x| hexbytes(x, 32, "launch hash")),
+            ("clock_high", &|x| null_or(x, time)),
             ("deposit_day", &deposit_day),
             ("deposit_daily", &deposit_daily),
         ],
@@ -2545,7 +2546,19 @@ fn deposit_day_consistent(p: &Value) -> Result<(), String> {
             number(get(a, "time")) <= number(get(a, "time_high"))
         }),
         || "time_high: before its authorization's time".to_owned(),
-    )
+    )?;
+    let clock = get(p, "clock_high");
+    let marks: Vec<i128> = list(get(p, "authorizations"))
+        .iter()
+        .chain(list(get(p, "owner_wallets")))
+        .map(|e| number(get(pair(e).1, "time_high")))
+        .collect();
+    need(*clock != Value::Null || marks.is_empty(), || {
+        "clock_high: null beside an authorization or a wallet".to_owned()
+    })?;
+    need(marks.iter().all(|m| *m <= number(clock)), || {
+        "time_high: above the journal's clock_high".to_owned()
+    })
 }
 
 fn owner_wallets_consistent(

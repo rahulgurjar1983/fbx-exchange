@@ -148,9 +148,8 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
         return Ok(Err("no record at the position it covers".to_owned()));
     };
     scratch.inventory_tick(head_record.time);
-    let bounded = marks_bounded(db, &scratch, ledgers, through).await?;
-    if let Err(why) = bounded
-        .and_then(|()| ledgers.fill_from(scratch))
+    if let Err(why) = ledgers
+        .fill_from(scratch)
         .and_then(|()| ledgers.snapshot_hold())
     {
         return Ok(Err(why));
@@ -170,29 +169,6 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
         return Ok(Err(why));
     }
     Ok(Ok((head, book)))
-}
-
-/// Each high-water time `object` carries, between the floor `scratch`'s scan gives it and the
-/// latest record time of its range (plan 1zs section 4, slice 15 part 1): one range read for a
-/// mark above its floor or one the journal fixes exactly.
-async fn marks_bounded(
-    db: &mut JournalDb,
-    scratch: &Ledgers,
-    object: &Ledgers,
-    through: u64,
-) -> Result<Result<(), String>, WriterError> {
-    for mark in scratch.mark_ranges(object, through) {
-        let ceiling = if mark.exact || mark.carried > mark.scanned {
-            check(db, Threshold::Unit).await?;
-            db.max_time_between(mark.first, mark.last).await?
-        } else {
-            Some(mark.scanned)
-        };
-        if let Err(why) = mark.check(ceiling) {
-            return Ok(Err(why));
-        }
-    }
-    Ok(Ok(()))
 }
 
 /// The generation's first record at or before `through`: the newest `format_upgrade`, else the
