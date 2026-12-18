@@ -299,6 +299,77 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
     Ok(tx)
 }
 
+/// Writes a preparation again, and an R1x recovery preparation only with its final completion
+/// in the same transaction (plan 1zs section 2.4).
+fn prepared_again(
+    book: &mut Book,
+    tx: &mut Tx,
+    r: &Record,
+    event: &CustodyEvent,
+    rest: &[Record],
+) -> Result<(), WriterError> {
+    if book.recovery_preparation(event, tx.time)? {
+        let (id, attempt) = recovery_preparation_target(event)?;
+        let landing = recovery_landing(rest, r.position, id, attempt)?;
+        book.prepare_recovery(tx, event, landing).map(|_| ())
+    } else {
+        book.prepare(tx, event).map(|_| ())
+    }
+}
+
+/// The withdrawal and attempt a recovery preparation names (plan 1zs R1x).
+fn recovery_preparation_target(event: &CustodyEvent) -> Result<(u64, u64), WriterError> {
+    let CustodyEvent::Pilot(pilot) = event else {
+        return Err(WriterError::refused("not a preparation"));
+    };
+    let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_ref() else {
+        return Err(WriterError::refused("not a preparation"));
+    };
+    let CustodyEvent::WithdrawalPrepared { id, attempt, .. } = base.as_ref() else {
+        return Err(WriterError::refused("not a preparation"));
+    };
+    Ok((*id, *attempt))
+}
+
+/// The landing a recovery preparation's transaction must hold next (plan 1zs R1x): a
+/// `withdrawal_completed` of the same attempt, so no reader sees bytes that are not final.
+fn recovery_landing(
+    rest: &[Record],
+    at: Position,
+    id: u64,
+    attempt: u64,
+) -> Result<Landing, WriterError> {
+    let refusal = || {
+        WriterError::replay(
+            at,
+            "a recovery preparation is taken only with its final completion",
+        )
+    };
+    let Some(next) = rest.first() else {
+        return Err(refusal());
+    };
+    let Body::Custody(CustodyEvent::WithdrawalCompleted {
+        id: completed_id,
+        attempt: completed_attempt,
+        block,
+        network_fee,
+        txid,
+        ..
+    }) = &next.body
+    else {
+        return Err(refusal());
+    };
+    if *completed_id != id || *completed_attempt != attempt {
+        return Err(refusal());
+    }
+    Ok(Landing {
+        attempt,
+        txid: *txid,
+        block: *block,
+        network_fee: *network_fee,
+    })
+}
+
 /// Writes a custody record again through the writer's own call for it (record format 2,
 /// section 5), so replay refuses any the writer would not write.
 fn custody_again(
@@ -306,13 +377,14 @@ fn custody_again(
     tx: &mut Tx,
     r: &Record,
     event: &CustodyEvent,
+    rest: &[Record],
 ) -> Result<(), WriterError> {
     let again = |e: WriterError| WriterError::replay(r.position, e);
     match event {
         CustodyEvent::Pilot(pilot)
             if matches!(pilot.as_ref(), fbx_journal::PilotEvent::Prepared { .. }) =>
         {
-            book.prepare(tx, event).map(|_| ()).map_err(again)
+            prepared_again(book, tx, r, event, rest).map_err(again)
         }
         CustodyEvent::Pilot(_)
             if crate::ledgers::zr_of(event).is_some_and(|zr| zr.kind() == "deposit_address") =>
@@ -772,7 +844,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
         Body::ClockSample { .. } => {
             tx.push(r.account, r.body.clone())?;
         }
-        Body::Custody(event) => custody_again(book, &mut tx, r, event)?,
+        Body::Custody(event) => custody_again(book, &mut tx, r, event, rest)?,
         Body::SealSkipped { scheduled, reason } => {
             book.check_scheduled(*scheduled)
                 .map_err(|_e| WriterError::replay(r.position, "a scheduled time that goes back"))?;

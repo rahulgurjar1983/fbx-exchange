@@ -365,6 +365,20 @@ fn nonzero(m: &BTreeMap<Asset, i128>) -> Value {
     )
 }
 
+/// An authorization's `time` and high-water time, when the snapshot carries them (plan 1zs
+/// section 2.4).
+fn authorization_times(a: &Value) -> Result<Option<(UtcMicros, UtcMicros)>, String> {
+    let time = get(a, "time");
+    let high = get(a, "time_high");
+    if *time == Value::Null || *high == Value::Null {
+        return Ok(None);
+    }
+    Ok(Some((
+        UtcMicros::new(u64_of(time)?),
+        UtcMicros::new(u64_of(high)?),
+    )))
+}
+
 impl Ledgers {
     /// The custody state and the generation's terms in encoding 4's JSON form.
     pub(crate) fn encoding_4(&self) -> Result<Parts, String> {
@@ -552,6 +566,9 @@ impl Ledgers {
                     position: position_of(get(a, "position"))?,
                 },
             );
+            if let Some(times) = authorization_times(a)? {
+                self.auth_times.insert((id, n), times);
+            }
         }
         let fence = get(p, "highest_fence");
         self.key_state.highest_fence = (*fence != Value::Null)
