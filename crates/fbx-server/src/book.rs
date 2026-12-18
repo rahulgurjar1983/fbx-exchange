@@ -481,9 +481,14 @@ impl Book {
                 | PilotKind::RailClosing { .. }
                 | PilotKind::FundingStop { .. },
             ) => None,
-            PilotEvent::Kind(
-                PilotKind::AttemptAuthorized { id, .. } | PilotKind::AttemptResolved { id, .. },
-            ) => Some(self.custody()?.withdrawal_account(*id)?),
+            PilotEvent::Kind(PilotKind::AttemptAuthorized { id, .. }) => {
+                Some(self.custody()?.withdrawal_account(*id)?)
+            }
+            PilotEvent::Kind(PilotKind::AttemptResolved { id, .. }) => {
+                self.custody()?
+                    .refuse_without_gas(*id, crate::ledgers::ETH_RESOLUTION_GAS_NEEDED)?;
+                Some(self.custody()?.withdrawal_account(*id)?)
+            }
             PilotEvent::HouseAddress { base, .. } => match base.as_ref() {
                 CustodyEvent::HouseAddress { asset, .. } => Some(ledger_id(Ledger::House, *asset)),
                 CustodyEvent::Pilot(_)
@@ -1609,20 +1614,11 @@ impl Book {
         match self.custody()?.complete_check(id, landing)? {
             Outcomes::Repeat(first) => Ok(first),
             Outcomes::New(account, occurrence) => {
-                self.write_completion(tx, id, account, occurrence, landing)
+                let receipt =
+                    self.null_gas(|| crate::ledgers::zr_completion(id, occurrence, landing, None))?;
+                self.write_completion_as(tx, id, account, occurrence, landing, receipt)
             }
         }
-    }
-
-    fn write_completion(
-        &mut self,
-        tx: &mut Tx,
-        id: u64,
-        account: AccountId,
-        occurrence: u64,
-        landing: Landing,
-    ) -> Result<Position, WriterError> {
-        self.write_completion_as(tx, id, account, occurrence, landing, None)
     }
 
     /// Writes a completion and its balances; with a receipt, its plan 1zr record, whose network
@@ -1818,7 +1814,23 @@ impl Book {
             Outcomes::Repeat(first) => return Ok(first),
             Outcomes::New(account, occurrence) => (account, occurrence),
         };
-        self.write_paid_twice(tx, id, account, occurrence, landing, amount, None)
+        let receipt =
+            self.null_gas(|| crate::ledgers::zr_paid_twice(id, occurrence, landing, amount, None))?;
+        self.write_paid_twice(tx, id, account, occurrence, landing, amount, receipt)
+    }
+
+    /// The plan 1zr form a pilot-rules journal writes for a Bitcoin receipt, whose `gas` is null
+    /// (plan 1zr section 4); `None` in any other journal, which keeps record format 2's form. An
+    /// Ethereum receipt never reaches here in a pilot-rules journal: its gas is required first.
+    fn null_gas(
+        &self,
+        event: impl FnOnce() -> Result<CustodyEvent, WriterError>,
+    ) -> Result<Option<(Option<Gas>, CustodyEvent)>, WriterError> {
+        if self.custody()?.is_pilot_rules() {
+            Ok(Some((None, event()?)))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Writes a paid-twice record and what it moves; with a receipt, its plan 1zr record. A house
@@ -1928,13 +1940,13 @@ impl Book {
                 .custody()
                 .and_then(|l| l.occurrence(id, paid))
                 .map_err(WriterError::after_change)?;
-            let receipt = match self.custody()?.receipt_gas_of(id, paid, paid_occurrence) {
-                Some(gas) => {
-                    let event = crate::ledgers::zr_completion(id, next, landing, Some(gas))
-                        .map_err(WriterError::after_change)?;
-                    Some((Some(gas), event))
-                }
-                None => None,
+            let receipt = if self.custody()?.is_pilot_rules() {
+                let gas = self.custody()?.receipt_gas_of(id, paid, paid_occurrence);
+                let event = crate::ledgers::zr_completion(id, next, landing, gas)
+                    .map_err(WriterError::after_change)?;
+                Some((gas, event))
+            } else {
+                None
             };
             self.write_completion_as(tx, id, account, next, landing, receipt)
                 .map_err(WriterError::after_change)?;

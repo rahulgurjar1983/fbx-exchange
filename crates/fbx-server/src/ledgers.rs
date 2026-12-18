@@ -442,6 +442,20 @@ const REVIVED: &str = "a nonce is reserved per sender: a reopened failed executi
 const RESOLUTION_GAS_NEEDED: &str =
     "a house operation's resolution carries its receipt gas (plan 1zr check 8)";
 
+/// The refusal of a resolution in record format 2's form on an Ethereum rail of a pilot-rules
+/// journal (plan 1zr section 4, `attempt_resolved`).
+pub(crate) const ETH_RESOLUTION_GAS_NEEDED: &str =
+    "an Ethereum resolution of a pilot-rules journal carries its gas";
+
+/// The refusal of a resolution with receipt gas on a Bitcoin rail: a Bitcoin resolution keeps
+/// record format 2's form until the owner answers plan 1zr's open question 5.
+const BITCOIN_RESOLUTION: &str =
+    "a Bitcoin resolution carries no gas until plan 1zr's open question 5 is answered";
+
+/// The refusal of a `not_paid` resolution with a receipt whose transaction's gas its ambiguous
+/// failure already charged.
+const RECEIPT_ONCE: &str = "a not_paid resolution books its receipt's gas once";
+
 /// The refusal of a paid-twice record in record format 2's form where plan 1zr requires receipt
 /// gas.
 pub(crate) const PAID_GAS_NEEDED: &str =
@@ -999,6 +1013,22 @@ pub(crate) fn zr_completion(
         "txid": hex(&landing.txid),
     });
     CustodyEvent::pilot_rules("withdrawal_completed", &body).map_err(WriterError::refused)
+}
+
+/// The plan 1zr `withdrawal_paid_twice` of `landing` for `amount` at `occurrence`, with `gas`,
+/// null when `None` (plan 1zr section 4).
+pub(crate) fn zr_paid_twice(
+    id: u64,
+    occurrence: u64,
+    landing: Landing,
+    amount: u128,
+    gas: Option<Gas>,
+) -> Result<CustodyEvent, WriterError> {
+    let mut body = zr_completion(id, occurrence, landing, gas)?
+        .body_value()
+        .map_err(WriterError::refused)?;
+    body["amount"] = amount.to_string().into();
+    CustodyEvent::pilot_rules("withdrawal_paid_twice", &body).map_err(WriterError::refused)
 }
 
 /// Reads a plan 1zr `withdrawal_failed`: a spender `txid` named under several attempts carries
@@ -4573,8 +4603,11 @@ impl Ledgers {
         if w.is_house_operation() && receipt.is_none() {
             return Err(WriterError::refused(RESOLUTION_GAS_NEEDED));
         }
+        if receipt.is_some() && !ethereum_network(network(&w.rail)) {
+            return Err(WriterError::refused(BITCOIN_RESOLUTION));
+        }
         if w.state == State::Ambiguous {
-            self.resolve_ambiguous(id, attempt, occurrence, outcome, block, position)?;
+            self.resolve_ambiguous(id, attempt, occurrence, outcome, block, receipt, position)?;
             if let Some((gas, _)) = receipt {
                 self.note_receipt_gas(id, attempt, occurrence, gas);
             }
@@ -4613,12 +4646,13 @@ impl Ledgers {
             "not_paid" => false,
             _ => return Err(WriterError::refused("invalid resolution outcome")),
         };
+        let bound = a.network_fee;
         let network_fee = match receipt {
             Some((gas, fee)) => {
                 receipt_within(a, gas, fee)?;
                 fee
             }
-            None => a.network_fee,
+            None => bound,
         };
         let hash = hash_of(&block.hash)?;
         let landing = Landing {
@@ -4630,7 +4664,9 @@ impl Ledgers {
             },
             network_fee,
         };
-        if let Some((gas, _)) = receipt {
+        if let Some((gas, fee)) = receipt
+            && fee != bound
+        {
             self.note_receipt_gas(id, attempt, occurrence, gas);
         }
         let w = self.withdrawal_mut(id)?;
@@ -4669,7 +4705,14 @@ impl Ledgers {
     /// a prepared send or bump and books it as a completion, `not_paid` makes the live failure
     /// the withdrawal's failure: the hold returns and the fee coin's house pays that failure's
     /// network fee, as a failure that relates would (the resolution's own fee is 0). Either
-    /// ends the ambiguity.
+    /// ends the ambiguity. With a receipt (plan 1zr check 8, on an Ethereum rail) the attempt is
+    /// a prepared send or bump whatever the outcome, the receipt's gas is within its terms and
+    /// its occurrence counts failed executions: `paid` books the receipt's fee in place of the
+    /// bound, and `not_paid` books it beside the failure's fee, once ([`Self::ambiguous_fee`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a resolution's record fields, as its record carries them"
+    )]
     fn resolve_ambiguous(
         &mut self,
         id: u64,
@@ -4677,6 +4720,7 @@ impl Ledgers {
         occurrence: u64,
         outcome: &str,
         block: &fbx_journal::PilotBlock,
+        receipt: Option<(Gas, u128)>,
         position: Position,
     ) -> Result<(), WriterError> {
         let w = self.withdrawal(id)?;
@@ -4699,14 +4743,15 @@ impl Ledgers {
             .attempts
             .get(&attempt)
             .filter(|a| matches!(a.kind, AttemptKind::Send | AttemptKind::Bump));
-        if paid && prepared.is_none() {
+        if (paid || receipt.is_some()) && prepared.is_none() {
             return Err(WriterError::refused(
                 "resolution requires a prepared send or bump",
             ));
         }
-        if w.resolutions
-            .iter()
-            .any(|r| r.attempt == attempt && r.ended.is_none())
+        if (self.gas_booked(id, w, attempt) && receipt.is_some())
+            || w.resolutions
+                .iter()
+                .any(|r| r.attempt == attempt && r.ended.is_none())
             || w.paid_twice
                 .iter()
                 .any(|r| r.attempt == attempt && r.ended.is_none())
@@ -4715,9 +4760,15 @@ impl Ledgers {
                 "resolution of an attempt with a live outcome",
             ));
         }
-        if occurrence != Self::next_occurrence(w, attempt)? {
+        let next = if receipt.is_some() {
+            self.occurrence_after_executions(id, w, attempt)?
+        } else {
+            Self::next_occurrence(w, attempt)?
+        };
+        if occurrence != next {
             return Err(WriterError::refused("resolution occurrence is not next"));
         }
+        let own = self.ambiguous_fee(id, w, prepared, paid, receipt)?;
         let block = Block {
             hash: hash_of(&block.hash)?,
             height: block.height,
@@ -4726,11 +4777,7 @@ impl Ledgers {
             attempt,
             txid: prepared.map_or([0; 32], |a| a.txid),
             block,
-            network_fee: if paid {
-                prepared.map_or(0, |a| a.network_fee)
-            } else {
-                0
-            },
+            network_fee: own,
         };
         let w = self.withdrawal_mut(id)?;
         let touched = w.touched;
@@ -4757,6 +4804,8 @@ impl Ledgers {
                 landing.network_fee
             } else {
                 failure_fee
+                    .checked_add(landing.network_fee)
+                    .ok_or_else(|| WriterError::refused("network fees out of range"))?
             },
         )?;
         if paid {
@@ -4770,6 +4819,45 @@ impl Ledgers {
         }
         self.hold_by(settles.account, settles.asset, held, false)?;
         self.settle(settles, 1)
+    }
+
+    /// The fee an ambiguous withdrawal's resolution books of its own: in record format 2's form
+    /// the prepared bound when `paid` and nothing when not; with a receipt its gas, within the
+    /// attempt's terms. A `not_paid` receipt is refused when the live failure, whose fee it books
+    /// beside, already charged the attempt's own transaction's gas.
+    fn ambiguous_fee(
+        &self,
+        id: u64,
+        w: &Withdrawal,
+        prepared: Option<&Attempt>,
+        paid: bool,
+        receipt: Option<(Gas, u128)>,
+    ) -> Result<u128, WriterError> {
+        let Some((gas, fee)) = receipt else {
+            return Ok(if paid {
+                prepared.map_or(0, |a| a.network_fee)
+            } else {
+                0
+            });
+        };
+        let a = prepared
+            .ok_or_else(|| WriterError::refused("resolution requires a prepared send or bump"))?;
+        receipt_within(a, gas, fee)?;
+        let charged = w
+            .failures
+            .iter()
+            .find(|f| f.ended.is_none())
+            .is_some_and(|f| {
+                self.gas_failures.contains(&(id, f.occurrence))
+                    && f.network_fee != 0
+                    && f.proof
+                        .iter()
+                        .any(|e| e.spenders.iter().any(|s| s.txid == a.txid))
+            });
+        if !paid && charged {
+            return Err(WriterError::refused(RECEIPT_ONCE));
+        }
+        Ok(fee)
     }
 
     /// The hold a resolution returned to the account: a `not_paid` resolution of an
@@ -4805,6 +4893,7 @@ impl Ledgers {
                 .iter()
                 .find(|f| f.ended.is_none())
                 .map_or(0, |f| f.network_fee)
+                .saturating_add(r.network_fee)
         } else {
             r.network_fee
         };

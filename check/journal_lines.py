@@ -21,7 +21,7 @@ LINES_MAINNET = TESTS / "record_lines_mainnet.json"
 LINES_FAUCET = TESTS / "record_lines_faucet.json"
 LINES_PILOT_ETH = TESTS / "record_lines_pilot_eth.json"
 STAGES = ("S1", "S2", "final")
-MAINNET_FILE_STAGE = "S2"
+MAINNET_FILE_STAGE = "final"
 VECTORS = TESTS / "seal_commitment.json"
 COMMITMENTS = {v["commitment"] for v in json.loads(VECTORS.read_text())}
 LIMIT = 2**53 - 1
@@ -872,6 +872,7 @@ ZR = {
     "faucet": "a rehearsal launch carries no faucet (plan 1zr section 3)",
     "spender_gas": "a failure proof's spenders carry gas on an Ethereum rail and no gas on a Bitcoin rail (plan 1zr section 4)",
     "stage": "a staged mainnet journal holds only the forms its stage has reached (plan 1zr section 9)",
+    "receipt_once": "a not_paid resolution books its receipt's gas once (plan 1zr check 8)",
 }
 OPEN = ("requested", "sending", "in_flight")
 
@@ -2140,13 +2141,23 @@ class Replay:
         live = w.live(w.failures)
         named = bool(live) and any(e["attempt"] == attempt for e in w.failure_proofs[live[0]["occurrence"]])
         paid = body["outcome"] == "paid"
-        checks["a resolution of an ambiguous withdrawal names an attempt its live failure's proof names, and a paid one a prepared send or bump (plan 1zo)"] = named and (not paid or (a is not None and a["kind"] in ("send", "bump")))
+        gassed = "gas" in body
+        prepared = a is not None and a["kind"] in ("send", "bump")
+        checks["a resolution of an ambiguous withdrawal names an attempt its live failure's proof names, and a paid one a prepared send or bump (plan 1zo)"] = named and (not (paid or gassed) or prepared)
         checks["no second resolution while one of the attempt is live (spec 1m section 4)"] = not w.live(w.resolutions, attempt=attempt)
         checks["no resolution of an attempt a live paid-twice record names"] = not w.live(w.paid_twice, attempt=attempt)
         checks["a resolution's occurrence is one past its attempt's last completion, paid-twice or resolution (spec 1m section 4)"] = body["occurrence"] == max(w.occurrences(attempt), default=0) + 1
-        if not named or (paid and a is None):
+        if gassed:
+            checks[ZR["one_live"]] = not w.booked(attempt)
+            self.gas_check(checks, a, body["gas"], int(body["network_fee"]))
+        if not named or ((paid or gassed) and not prepared):
             return
-        fee = a["network_fee"] if paid else 0
+        if gassed:
+            fee = int(body["network_fee"])
+            charged = live[0]["network_fee"] != 0 and a["txid"] in live[0].get("booked", ())
+            checks[ZR["receipt_once"]] = paid or not charged
+        else:
+            fee = a["network_fee"] if paid else 0
         entry = {"attempt": attempt, "occurrence": body["occurrence"], "live": True, "network_fee": fee, "outcome": body["outcome"], "before": "ambiguous", "touched": w.touched, "started_at": record["seq"], "ended_at": None}
         w.resolutions.append(entry)
         total = w.amount + w.fee
@@ -2163,7 +2174,7 @@ class Replay:
             entry["after"] = "failed"
             w.state = "failed"
             self.move(account, asset_of(w.rail), available=total, held=-total)
-            self.settle(checks, w, account, 1, 0, live[0]["network_fee"])
+            self.settle(checks, w, account, 1, 0, live[0]["network_fee"] + fee)
 
     def live_attempts(self, w):
         if not is_ethereum(w.rail):
@@ -2278,7 +2289,8 @@ class Replay:
         if gen.gas:
             checks["an attempt_resolved names an operation on an Ethereum rail (plan 1zr check 8)"] = is_ethereum(w.rail)
             checks[ZR["one_live"]] = not w.booked(attempt)
-            self.gas_check(checks, a, body["gas"], int(body["network_fee"]))
+            if "gas" in body:
+                self.gas_check(checks, a, body["gas"], int(body["network_fee"]))
         else:
             checks["only a USDT/ethereum send is resolved: an uncertain send is a status-1 receipt with odd evidence (spec 1m section 4)"] = w.rail == "USDT/ethereum"
         ok = w.state in ("sending", "in_flight") and a is not None and a["kind"] in ("send", "bump")
@@ -2294,7 +2306,7 @@ class Replay:
         checks["a resolution's occurrence is one past its attempt's last completion, paid-twice or resolution (spec 1m section 4)"] = body["occurrence"] == max(w.occurrences(attempt), default=0) + 1
         if not ok:
             return
-        fee = int(body["network_fee"]) if gen.gas else a["network_fee"]
+        fee = int(body["network_fee"]) if gen.gas and "gas" in body else a["network_fee"]
         entry = {"attempt": attempt, "occurrence": body["occurrence"], "live": True, "network_fee": fee, "outcome": body["outcome"], "before": w.state, "touched": w.touched, "started_at": record["seq"], "ended_at": None, "block": body["block"]}
         w.resolutions.append(entry)
         if w.house:
@@ -2328,7 +2340,9 @@ def custody_checks(j, record, gen):
         checks[ZR["stage"]] = gen.gas
         if not gen.gas:
             return checks, False
-    if gen.zr and kind in ZR_SCHEMAS and (gen.gas or kind not in GAS_KINDS):
+    resolved = j.replay.withdrawals.get(body.get("id")) if kind == "attempt_resolved" and isinstance(body, dict) and is_int(body.get("id"), 1, LIMIT) else None
+    bitcoin_resolution = resolved is not None and not is_ethereum(resolved.rail)
+    if gen.zr and kind in ZR_SCHEMAS and (gen.gas or kind not in GAS_KINDS) and not bitcoin_resolution:
         schema = ZR_SCHEMAS[kind]
     else:
         schema = MAINNET_SCHEMAS.get(kind, SCHEMAS[kind]) if gen.mainnet else SCHEMAS[kind]
