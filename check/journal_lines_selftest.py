@@ -3213,6 +3213,9 @@ def main():
                 print(f"FAIL {what} is refused: {named}")
             else:
                 CONFIRMED["mainnet taken"] += 1
+        for failure in expiry_clock_problems():
+            fails += 1
+            print(f"FAIL the unprepared age's clock: {failure}")
         for failure in secp_problems():
             fails += 1
             print(f"FAIL secp256k1: {failure}")
@@ -3258,6 +3261,38 @@ def main():
     if fails:
         sys.exit(f"{fails} failed")
     print(f"PASS: each of the {len(modules()[0].STAGES)} stages of the mainnet vectors takes its own form and refuses every other form and every mix of two forms by their fields, and stage S2 refuses each new kind and a house account on an attempt kind ({CONFIRMED['stage']} judgements); RFC 8032's test vectors 1 and 2 sign and verify; BIP 350's addresses and Keccak-256 check; the journal line oracle takes the published vectors and refuses {CONFIRMED['refused']} planted journals, each by the check that names its breach, and takes {CONFIRMED['taken']} journals that bend no rule; of the spec 1m mainnet journal it refuses {CONFIRMED['mainnet refused']} planted journals, each by exactly the checks it names ({CONFIRMED['more than one check']} name more than one), and takes {CONFIRMED['mainnet taken']}; of the plan 1zr pilot-eth journals it refuses {CONFIRMED['pilot-eth refused']} planted journals, each after its valid control is taken, by exactly the checks it names, and takes {CONFIRMED['pilot-eth taken']}; anvil's test keys derive their addresses and RFC 6979 signs as published; a format-1 account whose random id starts with ff stays a user account")
+
+
+def expiry_clock_problems():
+    jl = modules()[0]
+    problems = []
+    r = jl.Replay()
+    w = jl.Withdrawal("0000000000000000000000000000a001", {"rail": "BTC/bitcoin", "to": "bc1q", "amount": "20000", "fee": "0"})
+    w.state = "in_flight"
+    w.authorized[2] = {"kind": "bump"}
+    w.auth_time[2] = w.auth_high[2] = jl.instant("2026-11-21T01:00:00.000000Z")
+    r.aging[27] = w
+    def at(t):
+        return {"time": f"2026-11-21T{t}:00.000000Z"}
+    r.advance_time(at("01:10"))
+    if w.auth_high[2] != jl.instant(at("01:10")["time"]):
+        problems.append("an open withdrawal's unprepared bump does not take a later record's time")
+    w.state = "completed"
+    r.advance_time(at("02:41"))
+    if w.auth_high[2] != jl.instant(at("01:10")["time"]):
+        problems.append("a closed withdrawal's unprepared bump took a record's time after it closed, as the writer does not (ledgers.rs inventory_tick)")
+    w.state = "in_flight"
+    r.advance_time(at("01:20"))
+    if w.auth_high[2] != jl.instant(at("01:20")["time"]):
+        problems.append("a reopened withdrawal's unprepared bump does not take a record's time again")
+    pre_tick = getattr(jl, "PRE_TICK_KINDS", None)
+    if pre_tick is None:
+        return problems + ["the checker names no kinds that tick their time before they are booked"]
+    if "withdrawal_completed" in pre_tick or "withdrawal_failed" in pre_tick:
+        problems.append("a completion or failure that closes a withdrawal ticks its own time first, which the writer does not")
+    if "attempt_resolved" not in pre_tick or "withdrawal_prepared" not in pre_tick:
+        problems.append("a resolution or a preparation does not tick its time before it is booked, as the writer does")
+    return problems
 
 
 def reuse_nonce(doc):

@@ -11660,6 +11660,40 @@ fn landing_of(record: &Record) -> Landing {
     }
 }
 
+/// The money after one payment of the BTC withdrawal `unpaid` held, with `fee`: the hold is
+/// gone and the journal owes the held amount and the fee less, once.
+fn paid_once(
+    writer: &mut Writer,
+    unpaid: &(String, u128, i128),
+    fee: u128,
+) -> (String, u128, i128) {
+    let once = btc_money(writer);
+    assert_eq!(once.1, 0, "the payment takes the hold");
+    assert_eq!(
+        unpaid.2.checked_sub(once.2),
+        i128::try_from(unpaid.1.checked_add(fee).expect("an amount")).ok(),
+        "the journal owes the held amount and the network fee less, once"
+    );
+    once
+}
+
+/// What a BTC withdrawal's payment moves: a001's engine funds and BTC hold, and what the
+/// journal owes in BTC.
+fn btc_money(writer: &mut Writer) -> (String, u128, i128) {
+    let funds = format!(
+        "{:?}",
+        writer
+            .engine()
+            .state()
+            .accounts
+            .get(&PILOT_A001)
+            .map(|a| a.funds)
+    );
+    let held = writer.held(PILOT_A001, Asset::Btc);
+    let owed = writer.cut(Asset::Btc).expect("the BTC cut").owed;
+    (funds, held, owed)
+}
+
 /// `other`'s store holding `w`'s object at `older` as `w` wrote it, and damaged objects under
 /// both keys at `newer`.
 async fn older_kept_newer_damaged(w: &World, other: &World, older: Position, newer: Position) {
@@ -11718,6 +11752,7 @@ async fn a_damaged_newest_snapshot_falls_back_and_pays_once() {
         .snapshot(at(4))
         .await
         .expect("the older snapshot, of an unprepared authorization after a step back");
+    let unpaid = btc_money(&mut writer);
     let Body::Custody(preparation) = records[29].body.clone() else {
         panic!("the fixture's preparation");
     };
@@ -11739,6 +11774,7 @@ async fn a_damaged_newest_snapshot_falls_back_and_pays_once() {
         .await
         .expect("the completion pays the withdrawal");
     let newer = writer.snapshot(at(24)).await.expect("the newer snapshot");
+    let once = paid_once(&mut writer, &unpaid, landing.network_fee);
     let before = mainnet_reads(&writer, &records, PILOT_NOW);
     let count = writer.records().await.expect("records").len();
     writer
@@ -11775,6 +11811,11 @@ async fn a_damaged_newest_snapshot_falls_back_and_pays_once() {
         "the restarted writer answers as the one that paid"
     );
     assert_eq!(
+        btc_money(&mut restarted),
+        once,
+        "the restore and its tail book the payment once"
+    );
+    assert_eq!(
         restarted
             .completed(27, landing, at(24))
             .await
@@ -11782,6 +11823,7 @@ async fn a_damaged_newest_snapshot_falls_back_and_pays_once() {
         paid,
         "the repeat answers the first completion"
     );
+    assert_eq!(btc_money(&mut restarted), once, "the repeat moves no money");
     assert_eq!(
         restarted.records().await.expect("records").len(),
         count,

@@ -1274,3 +1274,158 @@ async fn a_restore_and_a_full_replay_agree_on_every_clock_derived_state() {
         }
     }
 }
+
+/// `object` restored against `records`' journal: `Ok` with the restored book, or the reason a
+/// restore passed it over.
+async fn restore_of(
+    records: &[Record],
+    object: &crate::encoding4::Value,
+) -> Result<crate::book::Book, String> {
+    let (mut db, _dropped) = journal_db(records).await;
+    crate::restore4::restore(&mut db, object)
+        .await
+        .expect("the journal database answers")
+        .map(|(_, book)| book)
+}
+
+/// The encoding-4 object the writer writes at the end of `records`.
+async fn written(records: &[Record]) -> crate::encoding4::Value {
+    let (chain, book) = crate::replay::replay(records, &mut Free)
+        .await
+        .expect("the journal replays");
+    crate::encoding4::decode(&crate::snapshot::encode_4(chain.head(), &book).expect("written"))
+        .expect("it decodes")
+}
+
+/// `object` with authorization (`id`, `attempt`)'s `time_high` or `time` set to `time`.
+fn authorization_mark(
+    object: &crate::encoding4::Value,
+    key: &str,
+    time: UtcMicros,
+) -> crate::encoding4::Value {
+    use crate::encoding4::Value;
+    planted(
+        object,
+        "authorizations",
+        &[Value::Int(27), Value::Int(1)],
+        |a| {
+            a.insert(key.to_owned(), Value::Int(time.get().into()));
+        },
+    )
+}
+
+fn plus(time: UtcMicros, micros: u64) -> UtcMicros {
+    UtcMicros::new(time.get().checked_add(micros).expect("a time"))
+}
+
+fn minus(time: UtcMicros, micros: u64) -> UtcMicros {
+    UtcMicros::new(time.get().checked_sub(micros).expect("a time"))
+}
+
+#[tokio::test]
+async fn an_authorizations_time_high_above_the_journals_ceiling_is_refused() {
+    let time = record_at(28).time;
+    let records = journal(
+        29,
+        &[
+            (after(time, 61), None, clock_sample()),
+            (after(time, 30), None, clock_sample()),
+        ],
+    );
+    let object = written(&records).await;
+    let inside = authorization_mark(&object, "time_high", after(time, 45));
+    let book = restore_of(&records, &inside)
+        .await
+        .expect("a time_high inside the band restores");
+    assert_eq!(
+        auth_times(&book).get(&(27, 1)),
+        Some(&(time, after(time, 45))),
+        "the restore takes the carried mark"
+    );
+    for (what, plant, fragment) in [
+        (
+            "time_high one above the latest record time since the authorization",
+            authorization_mark(&object, "time_high", plus(after(time, 61), 1)),
+            "above",
+        ),
+        (
+            "time one after the authorization record's",
+            authorization_mark(&object, "time", plus(time, 1)),
+            "not the journal's",
+        ),
+        (
+            "time one before the authorization record's",
+            authorization_mark(&object, "time", minus(time, 1)),
+            "not the journal's",
+        ),
+    ] {
+        let why = restore_of(&records, &plant)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{what}: a restore took it"));
+        assert!(why.contains(fragment), "{what}: {why}");
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_mark_above_the_journals_ceiling_is_refused() {
+    let time = record_at(29).time;
+    let at = after(time, 61);
+    let account = record_at(29).account;
+    let records = journal(
+        29,
+        &[
+            (time, None, pause()),
+            (at, account, record_at(29).body.clone()),
+            (at, account, record_at(32).body.clone()),
+            (at, record_at(33).account, record_at(33).body.clone()),
+            (at, record_at(34).account, record_at(34).body.clone()),
+        ],
+    );
+    let object = written(&records).await;
+    restore_of(&records, &authorization_mark(&object, "time_high", at))
+        .await
+        .expect("the recovery preparation's own mark restores");
+    let why = restore_of(
+        &records,
+        &authorization_mark(&object, "time_high", plus(at, 1)),
+    )
+    .await
+    .expect_err("a recovery mark past the preparation's record time is refused");
+    assert!(why.contains("time_high") && why.contains("above"), "{why}");
+}
+
+#[tokio::test]
+async fn a_wallets_time_high_is_the_journals_exactly() {
+    use crate::encoding4::Value;
+    let records = stepped_wallets();
+    let object = written(&records).await;
+    let high = after(record_at(10).time, 24 * 60 + 28);
+    let wallet = wallets(&restore_of(&records, &object).await.expect("restored"))
+        .into_iter()
+        .find(|((rail, _), _)| rail == "USDT/ethereum")
+        .map(|((rail, address), _)| [Value::Text(rail), Value::Text(address)])
+        .expect("the USDT wallet");
+    for (what, mark) in [
+        (
+            "one above the latest record time since its add",
+            plus(high, 1),
+        ),
+        (
+            "one below the latest record time since its add",
+            minus(high, 1),
+        ),
+    ] {
+        let plant = planted(&object, "owner_wallets", &wallet, |w| {
+            w.insert("time_high".to_owned(), Value::Int(mark.get().into()));
+        });
+        let why = restore_of(&records, &plant)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{what}: a restore took it"));
+        assert!(
+            why.contains("time_high") && why.contains("not the journal's"),
+            "{what}: {why}"
+        );
+    }
+}
