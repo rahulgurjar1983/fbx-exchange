@@ -24,9 +24,9 @@ pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterErr
 ///
 /// A journal that holds a house operation is refused until S5 writes section 5's `pilot` map:
 /// no such journal can snapshot today, since a mainnet journal may not launch and a rehearsal
-/// journal is refused, so the refusal cannot strand one. Until plan 1zs's slice 15 writes each
-/// authorization's `time` and `time_high`, a written snapshot is one a restore rebuilds exactly:
-/// one held across a clock step back or with a recovery preparation is refused.
+/// journal is refused, so the refusal cannot strand one. Each authorization's `time` and
+/// `time_high`, each owner wallet's `time_high` and the day's credits are written (plan 1zs
+/// section 4, slice 15 part 1), so a restore rebuilds every clock-derived answer exactly.
 pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
     writable_in_encoding_4(book)?;
     let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;
@@ -44,23 +44,9 @@ pub(crate) fn encode_5(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
 
 /// Refuses a state encoding 4's form cannot hold yet, which encoding 5 shares: a house
 /// operation or a record booked from a receipt's gas until plan 1zr's S5 writes the `pilot` map
-/// and the gas it carries, a state whose authorization ages a
-/// restore could not rebuild ([`Book::holds_expiry_clock`]) until plan 1zs's slice 15 writes each
-/// authorization's `time` and `time_high`, and a five-key deposit-day journal until slice 15
-/// writes `deposit_day` and `deposit_daily`.
+/// and the gas it carries ([`Book::snapshot_hold`]).
 fn writable_in_encoding_4(book: &Book) -> Result<(), WriterError> {
-    book.snapshot_hold().map_err(WriterError::refused)?;
-    if book.holds_expiry_clock() {
-        return Err(WriterError::refused(
-            "a snapshot of an unprepared send or bump or a recovery preparation waits for plan 1zs's slice 15: its authorizations' time and time_high",
-        ));
-    }
-    if book.limits_have_deposit_day() {
-        return Err(WriterError::refused(
-            "a snapshot of a five-key deposit-day journal waits for plan 1zs's slice 15: its pilot map's deposit_day and deposit_daily",
-        ));
-    }
-    Ok(())
+    book.snapshot_hold().map_err(WriterError::refused)
 }
 
 /// The zstd level a compressed snapshot is written at (plan 1zz S1b): 16.7 times smaller than

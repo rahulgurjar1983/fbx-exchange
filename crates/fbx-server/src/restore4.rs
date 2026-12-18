@@ -150,7 +150,6 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
     scratch.inventory_tick(head_record.time);
     if let Err(why) = ledgers
         .fill_from(scratch)
-        .and_then(|()| ledgers.authorization_ages_known())
         .and_then(|()| ledgers.snapshot_hold())
     {
         return Ok(Err(why));
@@ -401,6 +400,11 @@ async fn markets_at(
                 "its limits of {asset:?} are not the limits in force at its position"
             )));
         }
+    }
+    if ledgers.limits().deposit_days() != limits.deposit_days() {
+        return Ok(Err(
+            "its deposit_day is not the deposit_day in force at its position".to_owned(),
+        ));
     }
     Ok(Ok(()))
 }

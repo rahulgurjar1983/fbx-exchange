@@ -5,7 +5,9 @@
 
 use fbx_journal::{Block, CustodyEvent, Identity, Record};
 
-use super::{Classified, Kind, Landing, Ledgers, NewDisposition, rail_asset, utc_day};
+use super::{
+    Classified, Kind, Landing, Ledgers, NewDisposition, WalletStatus, rail_asset, utc_day,
+};
 use crate::encoding4::Value;
 use crate::error::WriterError;
 
@@ -527,7 +529,8 @@ impl Ledgers {
     /// the object restored into `self` holds, and then takes from it what the object does not
     /// carry: every record's position, each disposition's rail and reason, and the removals and
     /// credits out of earlier occurrences. The error names the first part that differs.
-    pub(crate) fn fill_from(&mut self, history: Self) -> Result<(), String> {
+    pub(crate) fn fill_from(&mut self, mut history: Self) -> Result<(), String> {
+        history.take_marks(self)?;
         let ours = self.history_parts()?;
         let theirs = history.history_parts()?;
         if ours.len() != theirs.len() {
@@ -561,6 +564,9 @@ impl Ledgers {
         if self.key_value() != history.key_value() {
             return Err("its keys differ from what the journal records give".to_owned());
         }
+        if self.deposit_daily_value()? != history.deposit_daily_value()? {
+            return Err("its deposit_daily differs from the journal's credits".to_owned());
+        }
         self.key_state = history.key_state;
         self.bindings = history.bindings;
         self.owners = history.owners;
@@ -576,6 +582,55 @@ impl Ledgers {
         self.client_ids = history.client_ids;
         self.cursors = history.cursors;
         self.reconciled = history.reconciled;
+        Ok(())
+    }
+
+    /// Takes the high-water times `object` carries (plan 1zs section 4, slice 15 part 1): each
+    /// authorization's and each owner wallet's, refusing one whose `time` differs from what
+    /// this history gives or whose `time_high` is below it, since the history's custody records
+    /// are a subset of the records that moved it. A pending wallet whose taken `time_high`
+    /// reaches its `active_at` is active, as replay has it.
+    fn take_marks(&mut self, object: &Self) -> Result<(), String> {
+        for (key, (time, high)) in &mut self.auth_times {
+            let (carried, carried_high) = object
+                .auth_times
+                .get(key)
+                .copied()
+                .ok_or_else(|| format!("authorization {}/{} has no time", key.0, key.1))?;
+            if carried != *time {
+                return Err(format!(
+                    "its time of authorization {}/{} is not the journal's",
+                    key.0, key.1
+                ));
+            }
+            if carried_high < *high {
+                return Err(format!(
+                    "its time_high of authorization {}/{} is below what the journal's records give",
+                    key.0, key.1
+                ));
+            }
+            *high = carried_high;
+        }
+        let state = &mut *self.key_state;
+        for (key, wallet) in &mut state.wallets {
+            let scanned = state.wallet_high.get(key).copied().unwrap_or(wallet.added);
+            let carried = object
+                .key_state
+                .wallet_high
+                .get(key)
+                .copied()
+                .ok_or_else(|| format!("owner wallet {} {} has no time_high", key.0, key.1))?;
+            if carried < scanned {
+                return Err(format!(
+                    "its time_high of owner wallet {} {} is below what the journal's records give",
+                    key.0, key.1
+                ));
+            }
+            state.wallet_high.insert(key.clone(), carried);
+            if wallet.state == WalletStatus::Pending && wallet.active_at <= carried {
+                wallet.state = WalletStatus::Active;
+            }
+        }
         Ok(())
     }
 
