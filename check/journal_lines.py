@@ -2287,7 +2287,7 @@ class Replay:
             self.resolve_ambiguous(checks, record, body, account, w, attempt, a)
             return
         if gen.gas:
-            checks["an attempt_resolved names an operation on an Ethereum rail (plan 1zr check 8)"] = is_ethereum(w.rail)
+            checks["a Bitcoin withdrawal is resolved only while it is ambiguous; any other resolution names an operation on an Ethereum rail (plan 1zo; plan 1zr check 8)"] = is_ethereum(w.rail)
             checks[ZR["one_live"]] = not w.booked(attempt)
             if "gas" in body:
                 self.gas_check(checks, a, body["gas"], int(body["network_fee"]))

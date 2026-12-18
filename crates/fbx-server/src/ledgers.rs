@@ -452,6 +452,10 @@ pub(crate) const ETH_RESOLUTION_GAS_NEEDED: &str =
 const BITCOIN_RESOLUTION: &str =
     "a Bitcoin resolution carries no gas until plan 1zr's open question 5 is answered";
 
+/// The refusal of a Bitcoin resolution of a withdrawal that is not `ambiguous` (plan 1zo; spec
+/// 1m section 4 resolves only uncertain Ethereum sends).
+const BITCOIN_NOT_AMBIGUOUS: &str = "a Bitcoin withdrawal is resolved only while it is ambiguous";
+
 /// The refusal of a `not_paid` resolution with a receipt whose transaction's gas its ambiguous
 /// failure already charged.
 const RECEIPT_ONCE: &str = "a not_paid resolution books its receipt's gas once";
@@ -817,8 +821,12 @@ pub(crate) enum Cancel {
 }
 
 /// Refuses a resolution of an operation that is not sending or in flight on its form's rails:
-/// with receipt gas any Ethereum rail (plan 1zr check 8), else USDT/ethereum (spec 1m).
+/// with receipt gas any Ethereum rail (plan 1zr check 8), else USDT/ethereum (spec 1m); a
+/// Bitcoin withdrawal is resolved only while it is ambiguous (plan 1zo).
 fn resolvable(w: &Withdrawal, gassed: bool) -> Result<(), WriterError> {
+    if network(&w.rail) == "bitcoin" {
+        return Err(WriterError::refused(BITCOIN_NOT_AMBIGUOUS));
+    }
     let on_rail = if gassed {
         ethereum_network(network(&w.rail))
     } else {
