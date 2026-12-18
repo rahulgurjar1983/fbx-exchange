@@ -634,6 +634,41 @@ five conditions; each is built as follows, tests first.
   the SHA-256 of the file. A changed file, an added statement of another kind, or another
   migration that redefines a function fails. Existing grandfathered entries are unchanged.
 
+**S4 build choices, forward transitions (queue slice 13, 2026-12-18).** S4 is built in two
+parts: slice 13 books what moves an operation forward (actual gas, failed executions, a house
+operation's cancel and failure, reconciliation); slice 14 books the reversals and resolutions and
+moves `MAINNET_FILE_STAGE` to `final`.
+
+- **The snapshot hold, and what lifts it.** S3 already refuses a snapshot of a journal that holds
+  a house operation "until S5 writes section 5's `pilot` map" (line 531 above). Section 5 also
+  puts the receipt `gas` of completions and the failed executions into that map, which encoding 4
+  does not carry today. So the writer refuses a snapshot, in encoding 4 and 5 alike, while the
+  journal holds a house operation or any record booked from a receipt's gas (a completion with
+  `gas`, an `attempt_execution_failed`, a failure whose spenders carry `gas`). S5 (queue slice 15,
+  "lift the snapshot refusals") lifts both holds when it writes those fields. The hold is allowed
+  for the reason line 531 gives: no journal can reach it before S6, because the writer launches no
+  pilot-rules journal (line 620; `the_writer_launches_no_pilot_rules_journal`). The hold never
+  stops a writer: a refused snapshot leaves the writer running and writes nothing, and a start
+  then replays from the launch, as plan 1zs's slice 15 hold of unprepared authorizations does. A
+  restore applies the same predicate to the state it rebuilds, so a restore never takes a state
+  the writer would not snapshot.
+- **No journal holds an S3 completion followed by a snapshot.** S3's writer refused that snapshot
+  (the house-operation hold above), and S3's completion of a house operation at its prepared bound
+  is now refused on an Ethereum rail of a pilot-rules journal, which must carry `gas` (check 6).
+  A replay of a journal holding either fails with that named refusal.
+- **A failure proof names the attempts a failed execution killed** (section 4, changed kinds):
+  every authorized `send` or `bump` at the nonce of a live failed execution, with that
+  execution's own transaction and block as its one spender and `gas` null (already booked). A
+  proof that omits one is refused. The same rule for a `not_paid` resolution waits for slice 14,
+  which books resolutions of house operations; until then 1c's form stands for resolutions.
+- **The sweep-cancel sender gate** (funding review, 001m section 3). A sweep's cancel is signed
+  and paid by the seat, so its preparation is refused unless the seat's ETH as the journal records
+  it covers the cancel's own prepared fee: every live completion of a top-up paying the seat adds
+  the top-up's amount, and every live completion, failed execution and failure of a sweep from the
+  seat takes off its network fee. No house balance is checked for it. The writer and
+  `check/journal_lines.py` both state it, and a test runs the same journal through both at exact
+  cover and 1 wei short.
+
 Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
 Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
 S0 to S2), sender recovery (1 day) and the API (S6), which the plan did not price. The manual adapter itself is not here.
