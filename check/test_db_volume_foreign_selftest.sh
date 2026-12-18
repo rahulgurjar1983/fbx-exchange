@@ -9,7 +9,7 @@ producer=""
 finish() {
   if [ -n "$producer" ]; then kill "$producer" 2>/dev/null || true; wait "$producer" 2>/dev/null || true; fi
   docker volume ls -q --filter "name=^${tag}-" | xargs -r docker volume rm >/dev/null 2>&1 || true
-  rm -f "$made"
+  rm -f "$made" "$made.next"
 }
 trap finish EXIT
 
@@ -18,7 +18,8 @@ trap finish EXIT
   while :; do
     n=$((n + 1))
     docker volume create "${tag}-${n}" >/dev/null
-    echo "$n" >"$made"
+    echo "$n" >"$made.next"
+    mv "$made.next" "$made"
     sleep 0.2
   done
 ) &
