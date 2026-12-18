@@ -592,11 +592,11 @@ impl Ledgers {
     /// reaches its `active_at` is active, as replay has it.
     fn take_marks(&mut self, object: &Self) -> Result<(), String> {
         let clock = object.key_state.clock_high;
-        if let (Some(floor), Some(carried)) = (self.key_state.clock_high, clock)
-            && carried < floor
+        if let Some(floor) = self.key_state.clock_high
+            && clock.is_none_or(|carried| carried < floor)
         {
             return Err(
-                "its clock_high is below the latest time of the journal's records it reads"
+                "its clock_high is null or below the latest time of the journal's records it reads"
                     .to_owned(),
             );
         }
