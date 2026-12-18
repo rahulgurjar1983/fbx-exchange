@@ -754,11 +754,17 @@ receipt's gas, and still launches no pilot-rules journal; neither can strand a j
   a query over that range; round 2 found that work grows with the journal (an owner wallet
   active since the launch scans the whole journal at every start). So the `pilot` map carries
   one more value of plan 1zs's group, `clock_high`: the latest record `time` the journal holds
-  through the snapshot's position (the writer's journal-wide high-water, null before any record
-  is ticked), and every mark is bounded by it. No range query remains: a restore reads only the
+  through the snapshot's position (the writer's journal-wide high-water), and every mark is
+  bounded by it. No range query remains: a restore reads only the
   rows it read before this slice. Per value:
-  - `clock_high`: at least the latest time of the records the restore reads (every custody
-    record and the covered record); above that, it rests on the snapshot digest (below).
+  - `clock_high`: never null, and at least the latest time of the records the restore reads
+    (every custody record and the covered record); above that, it rests on the snapshot digest
+    (below). Null cannot occur in a true snapshot (review round 3): every snapshot covers a
+    record, every record has a time, and replay ticks every record, the launch included; so the
+    restore refuses null outright, whatever else the map holds, and the decoder and both oracles
+    take only a time. The writer's own launch path does not tick its launch, but it launches no
+    pilot-rules journal (`pilot_launch_refusal`); plan 1zr's S6, which lifts that refusal, must
+    tick the launch so a snapshot right after it is written.
   - authorization `time`: equality with the scanned `attempt_authorized` record's time.
   - authorization `time_high`, and the recovery mark it carries: a band, at least the scan's
     and at most `clock_high`.
@@ -769,7 +775,10 @@ receipt's gas, and still launches no pilot-rules journal; neither can strand a j
   - `deposit_day`: equality with the limits in force at the snapshot's position.
   - `deposit_daily`: equality with what the scanned credits give.
   The decoder and both oracles also refuse any authorization or wallet `time_high` above
-  `clock_high`, and a null `clock_high` beside an authorization or a wallet.
+  `clock_high`. No check above is skipped when a side is null or absent: the restore refuses an
+  authorization or wallet the scan holds that the object lacks, a missing mark is a decoder
+  refusal, and `deposit_day` and `deposit_daily` compare as whole values, empty included
+  (`a_null_clock_high_is_refused_and_a_step_back_keeps_the_high_water`).
   `an_authorizations_time_high_above_the_journals_clock_is_refused`,
   `a_recovery_mark_above_the_journals_clock_is_refused`,
   `a_wallets_time_high_above_the_journals_clock_is_refused` and

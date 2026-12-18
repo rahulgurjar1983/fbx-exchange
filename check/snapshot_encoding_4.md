@@ -121,10 +121,9 @@ section 2.4: the latest record `time` from the authorization up to `position`, o
 attempt's `withdrawal_prepared` if it came first), between `position` and `live`, so a restore
 computes each attempt's age as replay does; and on each `owner_wallets` entry `time_high`, between
 `added_time` and `recovery`: the latest record `time` from its newest add or confirmation up to
-`position`, taken while the wallet is pending or active. The map's `clock_high` (`time` or null, just before
-`deposit_day`) is the latest record `time` of the journal up to `position`, null before any;
-every authorization's and wallet's `time_high` is at most it, and it is null only when the map
-holds no authorization and no wallet. An authorization's `time_high` is at
+`position`, taken while the wallet is pending or active. The map's `clock_high` (`time`, just before
+`deposit_day`, never null: every snapshot covers a record) is the latest record `time` of the
+journal up to `position`; every authorization's and wallet's `time_high` is at most it. An authorization's `time_high` is at
 least its `time`. A pending wallet's `time_high` is below its `active_at`, an active one's at least
 its `active_at`, and every wallet's at least its `added_time`. `deposit_day` holds exactly `BTC`
 and `USDT` in a journal whose limits carry `deposit_day`, and is empty in a four-key journal, whose
