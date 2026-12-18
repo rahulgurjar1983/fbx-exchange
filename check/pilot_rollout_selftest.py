@@ -4854,6 +4854,9 @@ UNREAD_STRUCTURES = (
         ("rescue", "rescue:\n        - name: An inner task\n          ansible.builtin.debug:\n            msg: inner"),
         ("always", "always:\n        - name: An inner task\n          ansible.builtin.debug:\n            msg: inner"))),
     ("a second play", "  handlers:\n", "  handlers:\n    - name: Restart nothing\n      ansible.builtin.debug:\n        msg: none\n\n- name: A second play\n  hosts: pilot\n  tasks:\n    - name: A task of the second play\n      ansible.builtin.debug:\n        msg: second\n\n  handlers:\n"),
+    ("a second play (a bare dash)", "  handlers:\n", "  handlers:\n    - name: Restart nothing\n      ansible.builtin.debug:\n        msg: none\n\n-\n  name: A second play\n  hosts: pilot\n  tasks:\n    - name: A task of the second play\n      ansible.builtin.debug:\n        msg: second\n\n  handlers:\n", "a second play"),
+    ("a play key the reader does not know", "  hosts: pilot\n", "  hosts: pilot\n  serial: 1\n", "serial"),
+    ("a play-level line that is no key", "  hosts: pilot\n", "  hosts: pilot\n  - stray\n", "- stray"),
 )
 
 
@@ -4907,17 +4910,25 @@ def input_task_exceptions(rig):
         problems.append(f"an input without expected_task_exceptions should stay valid: {rc} {out[-300:]}")
     book = repo / "deploy" / "aws" / "ansible" / "pilot.yml"
     plain = book.read_text()
-    for key, old, new in UNREAD_STRUCTURES:
+    for key, old, new, *says in UNREAD_STRUCTURES:
         if old not in plain:
             problems.append(f"pilot.yml has no {old.strip()!r} to add {key} at")
             continue
         book.write_text(plain.replace(old, new, 1))
         mutated = commit_all(repo, f"the play uses {key}")
         said = refusal(tasks, repo, {**base, "expected_changed_tasks": [*base["expected_changed_tasks"], KRATOS_TASK]}, mutated)
-        if key not in said or "pilot.yml" not in said or said.startswith("no refusal"):
+        if (says[0] if says else key) not in said or "pilot.yml" not in said or said.startswith("no refusal"):
             problems.append(f"a play that uses {key} should fail the check, naming {key} and pilot.yml: {said}")
         book.write_text(plain)
         commit_all(repo, f"the play stops using {key}")
+    marker = f"    - name: {WIPE_TASK}\n"
+    book.write_text(plain.replace(marker, "    -\n      name: A bare-dash task nobody classed\n      ansible.builtin.debug:\n        msg: bare\n\n" + marker, 1))
+    bare = commit_all(repo, "a task written with a bare dash")
+    said = refusal(tasks, repo, {**base, "expected_changed_tasks": [*base["expected_changed_tasks"], KRATOS_TASK]}, bare)
+    if "A bare-dash task nobody classed" not in said or "does not class" not in said:
+        problems.append(f"a task written as a bare dash and an indented name should be read, and refused as unclassed naming it: {said}")
+    book.write_text(plain)
+    commit_all(repo, "the bare-dash task goes")
     check("L.21", "an_input_may_except_a_named_task_with_a_reason_and_the_reader_refuses_play_structure_it_does_not_read", problems)
 
 
@@ -4971,6 +4982,30 @@ def roll_u1_refuses_tasks_the_diff_contradicts(rig):
     check("R.42", "u1_refuses_an_input_whose_changed_tasks_the_diff_from_its_from_contradicts_before_it_reads_the_host", problems)
 
 
+def roll_task_exceptions_reach_the_log_and_the_record(rig):
+    problems = []
+    reason = "a Jinja comment; the rendered file is the same"
+    comment = lambda r: append_to(r.repo / "kratos.pilot.yml.j2", "{# a note that renders nothing #}\n")
+    r = tasks_rig(rig.tmp, "noted", comment, {"expected_changed_tasks": CHANGED, "expected_task_exceptions": {KRATOS_TASK: reason}})
+    rc, out, err = r.go(step="U1")
+    if rc != 0 or KRATOS_TASK not in out or reason not in out:
+        problems.append(f"U1's output should name the excepted task {KRATOS_TASK!r} and its reason: {rc} {(out + err)[-400:]}")
+    for clock in ("5000000", "5001000", "5003000", "5006000"):
+        (r.fake / "clock").write_text(clock + "\n")
+        rc, out, err = r.go()
+    body = text(r.config / "rollout-r.txt")
+    if rc != 0 or "expected_task_exceptions" not in body or f"{KRATOS_TASK}: {reason}" not in body:
+        problems.append(f"the rollout record should carry the excepted task and its reason: {rc} {(out + err)[-300:]} {body[-500:]}")
+    plain = tasks_rig(rig.tmp, "plain", lambda r: None, {"expected_changed_tasks": CHANGED})
+    for clock in ("5000000", "5001000", "5003000", "5006000"):
+        (plain.fake / "clock").write_text(clock + "\n")
+        rc, out, err = plain.go()
+    body = text(plain.config / "rollout-r.txt")
+    if rc != 0 or "expected_task_exceptions: none" not in body:
+        problems.append(f"the rollout record of an input without exceptions should say none: {rc} {(out + err)[-300:]} {body[-500:]}")
+    check("R.44", "u1_prints_each_task_exception_with_its_reason_and_the_rollout_record_carries_them", problems)
+
+
 def roll_u1_takes_task_exceptions_and_refuses_unread_play_structure(rig):
     problems = []
     comment = lambda r: append_to(r.repo / "kratos.pilot.yml.j2", "{# a note that renders nothing #}\n")
@@ -4991,7 +5026,7 @@ def roll_u1_takes_task_exceptions_and_refuses_unread_play_structure(rig):
     bad = u1_stopped_before_the_host(tasks_rig(rig.tmp, "empty-reason", lambda r: None, {"expected_changed_tasks": CHANGED, "expected_task_exceptions": {WIPE_TASK: ""}}), "expected_task_exceptions")
     if bad:
         problems.append(f"U1 should refuse an exception with an empty reason before it reads the host: {bad}")
-    key, old, new = UNREAD_STRUCTURES[0]
+    key, old, new = UNREAD_STRUCTURES[0][:3]
     book = lambda r: (r.repo / "ansible" / "pilot.yml").write_text((r.repo / "ansible" / "pilot.yml").read_text().replace(old, new, 1))
     bad = u1_stopped_before_the_host(tasks_rig(rig.tmp, "roles", book, {"expected_changed_tasks": CHANGED}), key, "pilot.yml")
     if bad:
@@ -5686,7 +5721,7 @@ def main():
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p13_input, roll_p14_input, roll_p15_input, roll_p16_input, roll_p17_input, roll_p18_input,
                 pilot_release_pointer, deploy_records_checkout_has_history, input_tasks_follow_the_diff, roll_u1_refuses_tasks_the_diff_contradicts,
-                input_task_exceptions, roll_u1_takes_task_exceptions_and_refuses_unread_play_structure,
+                input_task_exceptions, roll_u1_takes_task_exceptions_and_refuses_unread_play_structure, roll_task_exceptions_reach_the_log_and_the_record,
                 roll_u7_checks_the_backup_runs_where_the_play_places_it,
                 roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
                 host_facts_reports_the_postgres_image_whatever_its_registry,
