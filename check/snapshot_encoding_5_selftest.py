@@ -13,6 +13,7 @@ FIXTURES = {
     "open": ("snapshot_encoding_5_open_state.json", "snapshot_encoding_5_open.hex"),
     "sealed": ("snapshot_encoding_5_sealed_state.json", "snapshot_encoding_5_sealed.hex"),
     "rotation": ("snapshot_encoding_5_rotation_state.json", "snapshot_encoding_5_rotation.hex"),
+    "switch": ("snapshot_encoding_5_switch_state.json", "snapshot_encoding_5_switch.hex"),
 }
 
 

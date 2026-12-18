@@ -985,3 +985,94 @@ async fn a_restart_at_the_switch_refuses_an_encoding_4_record_in_the_next_segmen
         "a restart from the switch's checkpoint held an encoding-4 record"
     );
 }
+
+const SWITCH_FIXTURE: &str = include_str!("../../../check/switch_fixture.json");
+
+struct SwitchFixture {
+    records: Vec<Record>,
+    object: Vec<u8>,
+}
+
+fn switch_fixture() -> SwitchFixture {
+    let value: serde_json::Value =
+        serde_json::from_str(SWITCH_FIXTURE).expect("the switch fixture parses");
+    let records = value["journal"]
+        .as_array()
+        .expect("the fixture's journal")
+        .iter()
+        .map(|item| {
+            let text = item["line"].as_str().expect("a record line");
+            let record = Record::parse_line(text).expect("the fixture's record parses");
+            assert_eq!(
+                record.hash().expect("a record hash").to_string(),
+                item["hash"].as_str().expect("a record hash"),
+                "the fixture's line hashes to its published hash"
+            );
+            record
+        })
+        .collect::<Vec<_>>();
+    let object =
+        hex::decode(value["object"].as_str().expect("the object's hex")).expect("the object's hex");
+    let digest = hex::decode(value["sha256"].as_str().expect("the object's digest"))
+        .expect("the object's digest");
+    let digest = <[u8; 32]>::try_from(digest.as_slice()).expect("a SHA-256");
+    let Body::Snapshot {
+        covers,
+        digest: named,
+        format,
+    } = &records[2].body
+    else {
+        panic!("the fixture's third record is the switch")
+    };
+    assert_eq!(*format, 5, "the fixture's switch is encoding 5");
+    assert_eq!(
+        *covers, records[1].position,
+        "the switch covers the listing"
+    );
+    assert_eq!(
+        *named, digest,
+        "the switch names the fixture object's digest"
+    );
+    SwitchFixture { records, object }
+}
+
+fn snapshot_key(at: Position) -> String {
+    format!("snapshots/{:032x}/{:020}", at.generation().get(), at.seq())
+}
+
+#[tokio::test]
+async fn the_verifier_walks_a_journal_holding_the_switch() {
+    let mut w = world().await;
+    let fixture = switch_fixture();
+    let records = &fixture.records;
+    let Body::Snapshot { covers, .. } = &records[2].body else {
+        panic!("a switch record")
+    };
+    w.storage
+        .put_both(&snapshot_key(*covers), &fixture.object)
+        .await;
+    w.append_and_define(records, &[(1, 2), (3, 4)]).await;
+    w.upload(records, 1, 2).await;
+    w.upload(records, 3, 4).await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let pass = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &checkpoint, Some(now()))
+            .await
+            .expect("a pass")
+    };
+    assert_eq!(
+        pass.verdict,
+        Verdict::Complete { advanced: true },
+        "the verifier walked a journal holding the switch"
+    );
+    let held = Checkpoint::read(&checkpoint).expect("the checkpoint at the head");
+    assert_eq!(
+        held.snapshot,
+        Some(5),
+        "the checkpoint carries the encoding the chain held"
+    );
+}

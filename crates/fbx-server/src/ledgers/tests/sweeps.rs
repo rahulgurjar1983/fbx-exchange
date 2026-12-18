@@ -33,8 +33,23 @@ const RESERVED: &str = "a nonce is reserved per sender";
 const CONSUMED: &str = "a send's nonce is above the sender's consumed nonces";
 const TOKEN: &str = "the token is the rail's";
 const NETWORK: &str = "a top-up's network is its sweep's network";
-const CANCEL_LATER: &str = "a house operation's cancel waits for plan 1zr's slice S4";
 const SMALL: u128 = 1_000_000;
+const MAX_FEE: u128 = 40_000_000_000;
+const PRICE: u128 = 30_000_000_000;
+const CANCEL_FEE: u128 = 840_000_000_000_000;
+const WITHDRAWN: u128 = 5_000_000;
+const SEAT_ACCOUNT: u128 = 0xa001;
+const GAS_NEEDED: &str = "an Ethereum completion of a pilot-rules journal carries its gas";
+const FAIL_GAS_NEEDED: &str =
+    "an Ethereum failure of a pilot-rules journal carries each spender's gas";
+const ABOVE_LIMIT: &str = "gas used above the attempt's gas limit";
+const ABOVE_PRICE: &str = "an effective price above the attempt's max fee per gas";
+const SEAT_SHORT: &str = "a sweep's cancel needs its seat to cover the cancel's own fee";
+const HOUSE_GAS_ONLY: &str = "reconciliation lists house operations' gas, never their principal";
+const BOOKED_AT_CUT: &str =
+    "an out entry names an attempt whose gas a record live at the cut booked";
+const LIVE_OUTCOME: &str = "a failed execution of an attempt with a live outcome";
+const SPENDER_GAS: &str = "a failure's spender gas is our unbooked attempt's, counted once";
 
 fn house_ledger(asset: Asset) -> AccountId {
     fbx_journal::ledger_id(fbx_journal::Ledger::House, asset)
@@ -47,15 +62,46 @@ fn suspense_ledger(asset: Asset) -> AccountId {
 #[derive(Clone)]
 struct Op {
     id: u64,
-    house: Asset,
+    account: AccountId,
     destination: String,
     amount: u128,
 }
 
 impl Op {
     fn account(&self) -> AccountId {
-        house_ledger(self.house)
+        self.account
     }
+}
+
+fn fee(used: u128) -> u128 {
+    used.checked_mul(PRICE).expect("a small fee")
+}
+
+fn gas_json(used: u128, price: u128) -> serde_json::Value {
+    serde_json::json!({"effective_price": price.to_string(), "used": used.to_string()})
+}
+
+fn spender(txid: &str, gas: Option<u128>) -> serde_json::Value {
+    serde_json::json!({
+        "block": {"hash": "7f".repeat(32), "height": 26_404_300},
+        "gas": gas.map_or(serde_json::Value::Null, |used| gas_json(used, PRICE)),
+        "txid": txid,
+    })
+}
+
+fn withdraw_tx(nonce: u64, amount: u128) -> Tx {
+    eth_tx(
+        HOUSE_KEY,
+        nonce,
+        TETHER,
+        0,
+        &erc20_transfer(OWNER_WALLET, amount),
+        60_000,
+    )
+}
+
+fn cancel_tx(key: &str, nonce: u64, sender: &str) -> Tx {
+    eth_tx(key, nonce, sender, 0, &[], 21_000)
 }
 
 #[derive(Clone)]
@@ -248,7 +294,7 @@ impl Script {
         );
         Op {
             id,
-            house: Asset::Usdt,
+            account: house_ledger(Asset::Usdt),
             destination: HOUSE.to_owned(),
             amount,
         }
@@ -268,7 +314,7 @@ impl Script {
         );
         Op {
             id,
-            house: Asset::Eth,
+            account: house_ledger(Asset::Eth),
             destination: destination.to_owned(),
             amount,
         }
@@ -354,12 +400,27 @@ impl Script {
     }
 
     fn complete_showing(&mut self, op: &Op, attempt: u64, txid: &str, fee: u128, extra: u128) {
+        assert_eq!(fee % MAX_FEE, 0, "a bound of whole gas at the max fee");
+        self.complete_gas(op, attempt, txid, fee / MAX_FEE, MAX_FEE, extra);
+    }
+
+    fn complete_gas(
+        &mut self,
+        op: &Op,
+        attempt: u64,
+        txid: &str,
+        used: u128,
+        price: u128,
+        extra: u128,
+    ) {
+        let fee = used.checked_mul(price).expect("a small fee");
         self.push(
             Some(op.account()),
             "withdrawal_completed",
             serde_json::json!({
                 "attempt": attempt,
                 "block": {"hash": "11".repeat(32), "height": 26_404_001},
+                "gas": gas_json(used, price),
                 "id": op.id,
                 "network_fee": fee.to_string(),
                 "occurrence": 1,
@@ -372,6 +433,134 @@ impl Script {
             .checked_sub(extra)
             .expect("the house holds the fee");
         self.eth_balance(eth);
+    }
+
+    fn complete_at_bound(&mut self, op: &Op, attempt: u64, txid: &str, fee: u128) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_completed",
+            serde_json::json!({
+                "attempt": attempt,
+                "block": {"hash": "11".repeat(32), "height": 26_404_001},
+                "id": op.id,
+                "network_fee": fee.to_string(),
+                "occurrence": 1,
+                "txid": txid,
+            }),
+        );
+    }
+
+    fn user_balance(&mut self, available: u128, held: u128) {
+        self.push(
+            Some(AccountId::new(SEAT_ACCOUNT)),
+            "balance",
+            serde_json::json!({
+                "asset": "USDT",
+                "available": available.to_string(),
+                "book": null,
+                "held": held.to_string(),
+                "reserved": "0",
+            }),
+        );
+    }
+
+    fn withdrawal(&mut self, client: u64, amount: u128) -> Op {
+        let account = AccountId::new(SEAT_ACCOUNT);
+        let id = self.push(
+            Some(account),
+            "withdrawal_requested",
+            serde_json::json!({
+                "amount": amount.to_string(),
+                "client_id": client,
+                "fee": "0",
+                "rail": "USDT/ethereum",
+                "to": OWNER_WALLET,
+            }),
+        );
+        self.user_balance(
+            CREDITED.checked_sub(amount).expect("within the credit"),
+            amount,
+        );
+        Op {
+            id,
+            account,
+            destination: OWNER_WALLET.to_owned(),
+            amount,
+        }
+    }
+
+    fn complete_withdrawal(&mut self, op: &Op, attempt: u64, txid: &str, used: u128) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_completed",
+            serde_json::json!({
+                "attempt": attempt,
+                "block": {"hash": "12".repeat(32), "height": 26_404_002},
+                "gas": gas_json(used, PRICE),
+                "id": op.id,
+                "network_fee": fee(used).to_string(),
+                "occurrence": 1,
+                "txid": txid,
+            }),
+        );
+        self.user_balance(
+            CREDITED.checked_sub(op.amount).expect("within the credit"),
+            0,
+        );
+        self.eth = self
+            .eth
+            .checked_sub(fee(used))
+            .expect("the house holds the fee");
+        self.eth_balance(self.eth);
+    }
+
+    fn execution_body(
+        op: &Op,
+        attempt: u64,
+        txid: &str,
+        used: u128,
+        price: u128,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "attempt": attempt,
+            "block": {"hash": "ab".repeat(32), "height": 26_404_100},
+            "gas": gas_json(used, price),
+            "id": op.id,
+            "network_fee": used.checked_mul(price).expect("a small fee").to_string(),
+            "occurrence": 1,
+            "txid": txid,
+        })
+    }
+
+    fn execution(&mut self, op: &Op, attempt: u64, txid: &str, used: u128) {
+        self.push(
+            Some(op.account()),
+            "attempt_execution_failed",
+            Self::execution_body(op, attempt, txid, used, PRICE),
+        );
+        self.eth = self
+            .eth
+            .checked_sub(fee(used))
+            .expect("the house holds the fee");
+        self.eth_balance(self.eth);
+    }
+
+    fn fail_with(&mut self, op: &Op, proof: &serde_json::Value, network_fee: u128) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_failed",
+            serde_json::json!({
+                "id": op.id,
+                "network_fee": network_fee.to_string(),
+                "occurrence": 1,
+                "proof": proof,
+            }),
+        );
+        self.eth = self
+            .eth
+            .checked_sub(network_fee)
+            .expect("the house holds the fee");
+        self.eth_balance(self.eth);
     }
 
     fn suspense_to(&mut self, to: &str, amount: u128) {
@@ -797,7 +986,13 @@ async fn a_sweep_cancel_self_sends_from_its_source() {
     s.send_sweep(&sweep, SEAT_KEY, 0);
     let mut at_source = s.clone();
     at_source.authorize(&sweep, 2, "cancel", SEAT_1, 0);
-    refused_with(&at_source.records, CANCEL_LATER).await;
+    assert_cancel_taken(
+        &at_source,
+        &sweep,
+        SEAT_1,
+        "a sweep's cancel self-sending from its source",
+    )
+    .await;
     for destination in [HOUSE, OWNER_WALLET, OUTSIDE] {
         let mut planted = s.clone();
         planted.authorize(&sweep, 2, "cancel", destination, 0);
@@ -810,14 +1005,46 @@ async fn a_sweep_cancel_self_sends_from_its_source() {
     t.send_top_up(&top_up, 0);
     let mut at_house = t.clone();
     at_house.authorize(&top_up, 2, "cancel", HOUSE, 0);
-    refused_with(&at_house.records, CANCEL_LATER).await;
+    assert_cancel_taken(
+        &at_house,
+        &top_up,
+        HOUSE,
+        "a top-up's cancel self-sending from the house",
+    )
+    .await;
     let mut to_seat = t.clone();
     to_seat.authorize(&top_up, 2, "cancel", SEAT_1, 0);
     refused_with(&to_seat.records, OWN_ADDRESS).await;
 }
 
+/// Replays `script`, whose last record authorizes attempt 2 of `op` as a cancel to `sender`, and
+/// checks that the writer took it: the cancel is the newest authorization, it names the sender
+/// with nothing, the operation is still open, and no money moved.
+async fn assert_cancel_taken(script: &Script, op: &Op, sender: &str, what: &str) {
+    let book = taken(&script.records, what).await;
+    let l = book.ledgers.as_ref().expect("custody");
+    let w = &l.withdrawals[&op.id];
+    let cancel = &w.authorized[&2];
+    assert_eq!(
+        (
+            cancel.kind.as_str(),
+            cancel.destination.as_str(),
+            cancel.amount.as_str()
+        ),
+        ("cancel", sender, "0"),
+        "{what}: the cancel names the sender with nothing"
+    );
+    assert!(w.is_open(), "{what}: the operation stays open");
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(script.eth).expect("small"),
+        "{what}: a cancel's authorization moves nothing"
+    );
+    assert_eq!(l.house(Asset::Usdt), 0, "{what}: no principal moved");
+}
+
 #[tokio::test]
-async fn a_cancel_nothing_can_close_is_never_started() {
+async fn a_house_operation_takes_a_cancel_while_sending_or_in_flight() {
     let mut s = Script::credited();
     let sweep = s.sweep(1, SEAT_1, CREDITED);
     let tx = sweep_tx(SEAT_KEY, 0, HOUSE, CREDITED);
@@ -825,12 +1052,12 @@ async fn a_cancel_nothing_can_close_is_never_started() {
     s.prepare(&sweep, 1, "send", &tx);
     let mut sending = s.clone();
     sending.authorize(&sweep, 2, "cancel", SEAT_1, 0);
-    refused_with(&sending.records, CANCEL_LATER).await;
+    assert_cancel_taken(&sending, &sweep, SEAT_1, "a cancel of a sending sweep").await;
     s.broadcast(&sweep, 1);
     s.sent(&sweep, 1, &tx.id);
     let mut in_flight = s.clone();
     in_flight.authorize(&sweep, 2, "cancel", SEAT_1, 0);
-    refused_with(&in_flight.records, CANCEL_LATER).await;
+    assert_cancel_taken(&in_flight, &sweep, SEAT_1, "a cancel of an in-flight sweep").await;
     s.complete(&sweep, 1, &tx.id, SWEEP_FEE);
     taken(
         &s.records,
@@ -844,7 +1071,13 @@ async fn a_cancel_nothing_can_close_is_never_started() {
     let gas = t.send_top_up(&top_up, 0);
     let mut cancelled = t.clone();
     cancelled.authorize(&top_up, 2, "cancel", HOUSE, 0);
-    refused_with(&cancelled.records, CANCEL_LATER).await;
+    assert_cancel_taken(
+        &cancelled,
+        &top_up,
+        HOUSE,
+        "a cancel of an in-flight top-up",
+    )
+    .await;
     t.complete(&top_up, 1, &gas, TOP_UP_FEE);
     taken(
         &t.records,
@@ -975,68 +1208,180 @@ async fn a_house_operation_is_refused_while_its_rail_is_paused() {
 }
 
 #[tokio::test]
-async fn a_house_operation_waits_for_what_only_the_later_slices_book() {
-    let later = crate::ledgers::ZR_LATER;
+async fn a_house_operation_books_its_failure_resolution_reopening_and_second_payment() {
     let mut s = Script::credited();
     let sweep = s.sweep(1, SEAT_1, CREDITED);
     let token = s.send_sweep(&sweep, SEAT_KEY, 0);
-    let account = Some(sweep.account());
-    let mut failed = s.clone();
-    failed.push(
-        account,
-        "withdrawal_failed",
-        serde_json::json!({
-            "id": sweep.id,
-            "network_fee": SWEEP_FEE.to_string(),
-            "occurrence": 1,
-            "proof": [{
-                "attempt": 1,
-                "spenders": [{
-                    "block": {"hash": "66".repeat(32), "height": 26_404_003},
-                    "txid": "77".repeat(32),
-                }],
-            }],
-        }),
+    let (mut failed, cancelled, cancel) = sweep_with_cancel(Some(CANCEL_FEE));
+    failed.prepare(&cancelled, 2, "cancel", &cancel);
+    failed.broadcast(&cancelled, 2);
+    failed.sent(&cancelled, 2, &cancel.id);
+    failed.fail_with(
+        &cancelled,
+        &serde_json::json!([{"attempt": 1, "spenders": [spender(&cancel.id, Some(21_000))]}]),
+        fee(21_000),
     );
-    refused_with(&failed.records, later).await;
+    let book = taken(&failed.records, "a sweep failed by its seat's mined cancel").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(l.withdrawals[&cancelled.id].state, State::Failed);
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(failed.eth).expect("small"),
+        "the ETH house paid the cancel's gas once"
+    );
+    assert_eq!(l.house(Asset::Usdt), 0, "a failed sweep moves no principal");
     let mut execution = s.clone();
-    execution.vector("attempt_execution_failed", "\"attempt\":1");
-    refused_with(&execution.records, later).await;
+    execution.execution(&sweep, 1, &token, 45_000);
+    let book = taken(&execution.records, "a sweep's reverted send").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(l.withdrawals[&sweep.id].state, State::InFlight);
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED - fee(45_000)).expect("small"),
+        "the ETH house paid the reverted send's gas"
+    );
+    assert_eq!(
+        l.house(Asset::Usdt),
+        0,
+        "a reverted sweep moves no principal"
+    );
     let mut paused = s.clone();
     paused.pause("USDT/ethereum", "0123456789abcdef0123456789abcdef");
-    let resolution = signed_resolution(&paused, &sweep);
-    paused.push(account, "attempt_resolved", resolution);
-    refused_with(&paused.records, later).await;
+    paused.resolve(&sweep, &Resolve::paid(1, 50_000, RESOLVED_NONCE), false);
+    let book = taken(
+        &paused.records,
+        "both operators' paid resolution of a sweep",
+    )
+    .await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(l.withdrawals[&sweep.id].state, State::Completed);
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED - fee(50_000)).expect("small"),
+        "the ETH house paid the resolved send's gas, not its bound"
+    );
+    assert_eq!(
+        l.house(Asset::Usdt),
+        0,
+        "a resolved sweep moves no principal"
+    );
 
     let mut control = s.clone();
     control.complete(&sweep, 1, &token, SWEEP_FEE);
     taken(&control.records, "the sweep's completion").await;
     s.complete(&sweep, 1, &token, SWEEP_FEE);
     let mut reopened = s.clone();
-    reopened.push(
-        account,
-        "withdrawal_reopened",
-        serde_json::json!({"attempt": 1, "id": sweep.id, "occurrence": 1}),
+    reopened.reopen(&sweep, 1, 1, SWEEP_FEE);
+    let book = taken(&reopened.records, "a reorged sweep completion").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(l.withdrawals[&sweep.id].state, State::InFlight);
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED).expect("small"),
+        "the reopening returned the completion's gas"
     );
-    refused_with(&reopened.records, later).await;
-    let mut paid_twice = s.clone();
-    paid_twice.push(
-        account,
-        "withdrawal_paid_twice",
-        serde_json::json!({
-            "amount": CREDITED.to_string(),
-            "attempt": 2,
-            "block": {"hash": "44".repeat(32), "height": 26_404_002},
-            "id": sweep.id,
-            "network_fee": SWEEP_FEE.to_string(),
-            "occurrence": 1,
-            "txid": "55".repeat(32),
-        }),
+    assert_eq!(
+        l.sweepable("USDT/ethereum", SEAT_1),
+        0,
+        "the reopened sweep still holds its source's amount"
     );
-    refused_with(&paid_twice.records, later).await;
+    let (mut paid_twice, revived, second) = revived_sweep();
+    paid_twice.paid_twice(&revived, 1, &second, 47_000, 2);
+    let book = taken(
+        &paid_twice.records,
+        "the revived send of a completed sweep mined too",
+    )
+    .await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED - fee(50_000) - fee(47_000)).expect("small"),
+        "the ETH house paid both mined sends' gas"
+    );
+    assert_eq!(
+        l.house(Asset::Usdt),
+        0,
+        "a second payment of a sweep moves no principal"
+    );
+    assert_eq!(
+        l.sweepable("USDT/ethereum", SEAT_1),
+        0,
+        "the sweep holds its source's amount once per payment"
+    );
 }
 
-fn signed_resolution(script: &Script, op: &Op) -> serde_json::Value {
+/// A sweep of seat 1's whole credit whose first send at nonce 0 reverted, whose second send at
+/// nonce 1 completed, and whose revert was then reorged away, reviving the first send: the
+/// script, the sweep and the first send's transaction id.
+fn revived_sweep() -> (Script, Op, String) {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let first = s.send_sweep(&sweep, SEAT_KEY, 0);
+    s.execution(&sweep, 1, &first, 45_000);
+    let second = sweep_tx(SEAT_KEY, 1, HOUSE, CREDITED);
+    s.send_with(&sweep, 2, "send", 1, &second);
+    s.complete_gas(&sweep, 2, &second.id, 50_000, PRICE, 0);
+    s.reopen(&sweep, 1, 1, fee(45_000));
+    (s, sweep, first)
+}
+
+const RESOLVED_NONCE: &str = "89abcdef0123456789abcdef01234567";
+
+/// What a resolution names: its attempt and occurrence, its outcome, the receipt's gas used at
+/// [`PRICE`], and its signed nonce.
+struct Resolve<'a> {
+    attempt: u64,
+    occurrence: u64,
+    outcome: &'a str,
+    used: u128,
+    nonce: &'a str,
+    price: u128,
+    gassed: bool,
+}
+
+impl<'a> Resolve<'a> {
+    fn paid(attempt: u64, used: u128, nonce: &'a str) -> Self {
+        Self {
+            attempt,
+            occurrence: 1,
+            outcome: "paid",
+            used,
+            nonce,
+            price: PRICE,
+            gassed: true,
+        }
+    }
+
+    /// The same resolution with its receipt at `price` per gas.
+    fn at(self, price: u128) -> Self {
+        Self { price, ..self }
+    }
+
+    /// The same resolution in record format 2's form: no `gas`, no `network_fee`.
+    fn old(self) -> Self {
+        Self {
+            gassed: false,
+            ..self
+        }
+    }
+
+    /// What the resolution's receipt charged: its gas used times its price.
+    fn fee(&self) -> u128 {
+        self.used.checked_mul(self.price).expect("a small fee")
+    }
+
+    fn not_paid(attempt: u64, used: u128, nonce: &'a str) -> Self {
+        Self {
+            outcome: "not_paid",
+            ..Self::paid(attempt, used, nonce)
+        }
+    }
+}
+
+/// Both operators' `attempt_resolved` of `op` in its pilot-rules form (plan 1zr section 4): the
+/// receipt's gas and its product as the network fee. With `stranger`, a key outside the journal
+/// signs in place of the first operator.
+fn resolution_body(script: &Script, op: &Op, r: &Resolve, stranger: bool) -> serde_json::Value {
     let vectors = pilot_eth_journal(0);
     let template = vectors
         .iter()
@@ -1049,15 +1394,22 @@ fn signed_resolution(script: &Script, op: &Op) -> serde_json::Value {
     let template: serde_json::Value =
         serde_json::from_str(&template.to_line().expect("line")).expect("json");
     let mut body = serde_json::json!({
-        "attempt": 1,
+        "attempt": r.attempt,
         "block": {"hash": "88".repeat(32), "height": 26_404_200},
-        "evidence": "receipt status 1 in block 26404200",
+        "evidence": "receipt in block 26404200 read on both providers",
+        "gas": gas_json(r.used, r.price),
         "id": op.id,
-        "nonce": "89abcdef0123456789abcdef01234567",
-        "occurrence": 1,
+        "network_fee": r.fee().to_string(),
+        "nonce": r.nonce,
+        "occurrence": r.occurrence,
         "operators": template["body"]["operators"].clone(),
-        "outcome": "paid",
+        "outcome": r.outcome,
     });
+    if !r.gassed {
+        let fields = body.as_object_mut().expect("a body");
+        fields.remove("gas");
+        fields.remove("network_fee");
+    }
     let unsigned = Record::parse_line(
         &serde_json::json!({
             "account": format!("{:032x}", op.account().get()),
@@ -1089,12 +1441,17 @@ fn signed_resolution(script: &Script, op: &Op) -> serde_json::Value {
         .as_array()
         .expect("secrets")
         .iter()
-        .map(|secret| {
-            let key = ed25519_dalek::SigningKey::from_bytes(
-                &bytes_of(&format!("0x{}", secret.as_str().expect("hex")))
-                    .try_into()
-                    .expect("32 bytes"),
-            );
+        .enumerate()
+        .map(|(n, secret)| {
+            let key = if stranger && n == 0 {
+                ed25519_dalek::SigningKey::from_bytes(&[0x42; 32])
+            } else {
+                ed25519_dalek::SigningKey::from_bytes(
+                    &bytes_of(&format!("0x{}", secret.as_str().expect("hex")))
+                        .try_into()
+                        .expect("32 bytes"),
+                )
+            };
             serde_json::json!({
                 "operator": hex(key.verifying_key().as_bytes()),
                 "signature": hex(&key.sign(&message).to_bytes()),
@@ -1247,4 +1604,2311 @@ async fn a_sweeps_top_ups_stay_within_the_cap_the_line_checker_states() {
     let mut beyond = s.clone();
     beyond.top_up(4, &second, SEAT_1, SWEEP_FEE * 3 + 1);
     refused_with(&beyond.records, TOP_UP_TERMS).await;
+}
+
+/// A sweep of seat 1's whole credit, sent at the seat's nonce 0 after a completed top-up of
+/// `top_up` wei (none when `None`), with a cancel authorized at that nonce, and the cancel's
+/// transaction: a zero-value self-send from the seat at 21,000 gas and the max fee.
+fn sweep_with_cancel(top_up: Option<u128>) -> (Script, Op, Tx) {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    if let Some(amount) = top_up {
+        let gas = s.top_up(2, &sweep, SEAT_1, amount);
+        let tx = s.send_top_up(&gas, 0);
+        s.complete(&gas, 1, &tx, TOP_UP_FEE);
+    }
+    s.send_sweep(&sweep, SEAT_KEY, 0);
+    s.authorize(&sweep, 2, "cancel", SEAT_1, 0);
+    (s, sweep, cancel_tx(SEAT_KEY, 0, SEAT_1))
+}
+
+fn held(book: &crate::book::Book) -> Option<u128> {
+    book.ledgers
+        .as_ref()
+        .expect("custody")
+        .held
+        .get(&(AccountId::new(SEAT_ACCOUNT), Asset::Usdt))
+        .copied()
+}
+
+#[tokio::test]
+async fn a_completion_books_actual_gas_not_the_bound() {
+    let vectors = pilot_eth_journal(0);
+    let reopening = vectors
+        .iter()
+        .position(|r| {
+            r.to_line()
+                .expect("line")
+                .contains("\"kind\":\"withdrawal_reopened\"")
+        })
+        .expect("the vectors reopen a sweep");
+    let book = taken(
+        &vectors[..reopening],
+        "the vectors' top-up and sweep, completed with gas below their bounds",
+    )
+    .await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(
+        l.house(Asset::Eth),
+        997_870_000_000_000_000,
+        "the ETH house paid 21,000 and 50,000 gas at 30 gwei, not 840,000 and 2,400,000 gwei"
+    );
+    assert_eq!(
+        l.outflow.get(&Asset::Eth).copied(),
+        Some(630_000_000_000_000 + 1_500_000_000_000_000)
+    );
+
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let top_up = s.top_up(2, &sweep, SEAT_1, 5_000_000_000_000_000);
+    let gas = s.send_top_up(&top_up, 0);
+    let withdrawal = s.withdrawal(3, WITHDRAWN);
+    let paid = withdraw_tx(1, WITHDRAWN);
+    s.send_with(&withdrawal, 1, "send", 1, &paid);
+    let mut at_bound = s.clone();
+    at_bound.complete_at_bound(&top_up, 1, &gas, TOP_UP_FEE);
+    refused_with(&at_bound.records, GAS_NEEDED).await;
+    let mut over_limit = s.clone();
+    over_limit.complete_gas(&top_up, 1, &gas, 42_000, MAX_FEE / 2, 0);
+    refused_with(&over_limit.records, ABOVE_LIMIT).await;
+    let mut over_price = s.clone();
+    over_price.complete_gas(&top_up, 1, &gas, 21_000, MAX_FEE + 1, 0);
+    refused_with(&over_price.records, ABOVE_PRICE).await;
+    let mut bound_booked = s.clone();
+    bound_booked.complete_gas(&top_up, 1, &gas, 21_000, PRICE, TOP_UP_FEE - fee(21_000));
+    refused_with(&bound_booked.records, "the journal holds").await;
+
+    s.complete_gas(&top_up, 1, &gas, 21_000, PRICE, 0);
+    s.complete_withdrawal(&withdrawal, 1, &paid.id, 50_000);
+    let token = s.send_sweep(&sweep, SEAT_KEY, 0);
+    s.complete_gas(&sweep, 1, &token, 50_000, PRICE, 0);
+    let book = taken(
+        &s.records,
+        "a top-up, a withdrawal and a sweep completed with gas",
+    )
+    .await;
+    let l = book.ledgers.as_ref().expect("custody");
+    let fees = fee(21_000 + 50_000 + 50_000);
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED - fees).expect("small"),
+        "the ETH house paid each receipt's gas once"
+    );
+    assert_eq!(
+        l.outflow.get(&Asset::Eth).copied(),
+        Some(i128::try_from(fees).expect("small"))
+    );
+    assert_eq!(
+        l.outflow.get(&Asset::Usdt).copied(),
+        Some(i128::try_from(WITHDRAWN).expect("small")),
+        "only the withdrawal's principal left the ledgers"
+    );
+    assert_eq!(l.house(Asset::Usdt), 0);
+    assert_eq!(held(&book), None, "the completion consumed the hold");
+}
+
+#[tokio::test]
+async fn a_failed_execution_keeps_the_hold_and_frees_the_nonce() {
+    let mut s = Script::credited();
+    let withdrawal = s.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    s.send_with(&withdrawal, 1, "send", 0, &first);
+    let sweep = s.sweep(2, SEAT_1, CREDITED);
+    let top_up = s.top_up(3, &sweep, SEAT_1, 5_000_000_000_000_000);
+    let mut reserved = s.clone();
+    reserved.send_with(&top_up, 1, "send", 0, &top_up_tx(0, SEAT_1, top_up.amount));
+    refused_with(&reserved.records, RESERVED).await;
+    let mut over_limit = s.clone();
+    over_limit.push(
+        Some(withdrawal.account()),
+        "attempt_execution_failed",
+        Script::execution_body(&withdrawal, 1, &first.id, 60_001, PRICE),
+    );
+    refused_with(&over_limit.records, ABOVE_LIMIT).await;
+
+    s.execution(&withdrawal, 1, &first.id, 45_000);
+    let book = taken(&s.records, "a withdrawal's reverted send").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(held(&book), Some(WITHDRAWN), "the hold stays");
+    assert_eq!(l.withdrawals[&withdrawal.id].state, State::InFlight);
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED - fee(45_000)).expect("small"),
+        "the ETH house paid the reverted send's gas"
+    );
+    assert_eq!(
+        l.outflow.get(&Asset::Usdt).copied().unwrap_or(0),
+        0,
+        "no principal left"
+    );
+
+    let mut again = s.clone();
+    again.push(
+        Some(withdrawal.account()),
+        "attempt_execution_failed",
+        Script::execution_body(&withdrawal, 1, &first.id, 46_000, PRICE),
+    );
+    refused_with(&again.records, LIVE_OUTCOME).await;
+    let mut consumed = s.clone();
+    consumed.send_with(&top_up, 1, "send", 0, &top_up_tx(0, SEAT_1, top_up.amount));
+    refused_with(&consumed.records, CONSUMED).await;
+    let mut house_next = s.clone();
+    house_next.send_with(&top_up, 1, "send", 1, &top_up_tx(1, SEAT_1, top_up.amount));
+    taken(
+        &house_next.records,
+        "another house operation at the next nonce",
+    )
+    .await;
+    let mut same_nonce = s.clone();
+    same_nonce.send_with(&withdrawal, 2, "send", 0, &withdraw_tx(0, WITHDRAWN));
+    refused_with(&same_nonce.records, "authorization does not conflict").await;
+
+    let second = withdraw_tx(1, WITHDRAWN);
+    s.send_with(&withdrawal, 2, "send", 1, &second);
+    let book = taken(&s.records, "a new send at the next nonce after the revert").await;
+    assert_eq!(held(&book), Some(WITHDRAWN), "the hold still stays");
+    s.complete_withdrawal(&withdrawal, 2, &second.id, 50_000);
+    let book = taken(&s.records, "the new send completed").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(held(&book), None, "the completion consumed the hold once");
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED - fee(45_000 + 50_000)).expect("small")
+    );
+    let mut after_completion = s.clone();
+    after_completion.push(
+        Some(withdrawal.account()),
+        "attempt_execution_failed",
+        Script::execution_body(&withdrawal, 2, &second.id, 45_000, PRICE),
+    );
+    refused_with(&after_completion.records, LIVE_OUTCOME).await;
+}
+
+#[tokio::test]
+async fn a_failed_sweep_execution_moves_no_principal_and_frees_the_seat_nonce() {
+    let mut t = Script::credited();
+    let swept = t.sweep(1, SEAT_1, CREDITED);
+    let token = t.send_sweep(&swept, SEAT_KEY, 0);
+    t.execution(&swept, 1, &token, 45_000);
+    let mut more = t.clone();
+    more.sweep(2, SEAT_1, 1);
+    refused_with(&more.records, SWEEPABLE).await;
+    let mut seat_again = t.clone();
+    seat_again.send_with(
+        &swept,
+        2,
+        "send",
+        0,
+        &sweep_tx(SEAT_KEY, 0, HOUSE, CREDITED),
+    );
+    refused_with(&seat_again.records, "authorization does not conflict").await;
+    t.send_with(
+        &swept,
+        2,
+        "send",
+        1,
+        &sweep_tx(SEAT_KEY, 1, HOUSE, CREDITED),
+    );
+    let book = taken(&t.records, "the sweep's next send at the seat's next nonce").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(
+        l.house(Asset::Usdt),
+        0,
+        "a reverted sweep moves no principal"
+    );
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED - fee(45_000)).expect("small")
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_waits_for_s5_after_a_failed_execution() {
+    let mut alone = Script::credited();
+    let only = alone.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    alone.send_with(&only, 1, "send", 0, &first);
+    let (chain, book) = crate::replay::replay(&alone.records, &mut Free)
+        .await
+        .expect("a withdrawal in flight");
+    crate::snapshot::encode_4(chain.head(), &book).expect("a snapshot before the revert");
+    alone.execution(&only, 1, &first.id, 45_000);
+    let (chain, book) = crate::replay::replay(&alone.records, &mut Free)
+        .await
+        .expect("a withdrawal's reverted send, with no house operation");
+    let refused = crate::snapshot::encode_4(chain.head(), &book)
+        .expect_err("a snapshot of a failed execution");
+    assert!(
+        refused
+            .to_string()
+            .contains("a snapshot of a receipt's gas waits for plan 1zr's later slices"),
+        "{refused}"
+    );
+}
+
+fn first_out(op: &Op, amount: u128) -> FinalOut {
+    FinalOut {
+        id: op.id,
+        attempt: 1,
+        amount,
+    }
+}
+
+/// Replays `script` and reconciles `asset` at its head against a chain that holds what the
+/// journal owes less `spent`, with `out` the final attempts the journal does not hold yet, and
+/// returns the difference the writer would write.
+async fn reconcile(
+    script: &Script,
+    asset: Asset,
+    out: Vec<FinalOut>,
+    spent: u128,
+) -> Result<i128, WriterError> {
+    let book = taken(&script.records, "the journal before its reconciliation").await;
+    let at = script.records.last().expect("records").position;
+    let mut l = book.ledgers.clone().expect("custody");
+    let cut = l.cut(asset, at).expect("a cut");
+    let mut heights: Vec<RailHeight> = l
+        .terms
+        .rails()
+        .iter()
+        .filter(|rail| rail_asset(&rail.id) == Some(asset))
+        .map(|rail| RailHeight {
+            rail: rail.id.clone(),
+            block: Block {
+                hash: [7; 32],
+                height: 26_404_500,
+            },
+        })
+        .collect();
+    heights.sort_by(|x, y| x.rail.cmp(&y.rail));
+    let reading = ChainReading {
+        heights,
+        holdings: u128::try_from(cut.owed)
+            .expect("owed is not negative")
+            .checked_sub(spent)
+            .expect("the chain spent less than it held"),
+        final_unjournaled_in: Vec::new(),
+        final_unjournaled_out: out,
+        foreign: Vec::new(),
+    };
+    let CustodyEvent::Reconciliation { difference, .. } = l.reconcile_check(asset, at, reading)?
+    else {
+        panic!("a reconciliation")
+    };
+    Ok(difference)
+}
+
+#[tokio::test]
+async fn reconciliation_counts_house_gas_not_principal() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let top_up = s.top_up(2, &sweep, SEAT_1, 5_000_000_000_000_000);
+    s.send_top_up(&top_up, 0);
+    let gas = fee(21_000);
+    let difference = reconcile(&s, Asset::Eth, vec![first_out(&top_up, gas)], gas)
+        .await
+        .expect("the top-up's gas in the ETH record");
+    assert_eq!(
+        difference, 0,
+        "the gas the chain spent is counted; the top-up's ETH stays ours at the seat"
+    );
+    let with_principal = gas + top_up.amount;
+    let principal = reconcile(
+        &s,
+        Asset::Eth,
+        vec![first_out(&top_up, with_principal)],
+        with_principal,
+    )
+    .await
+    .expect_err("the top-up's principal in the ETH record");
+    assert!(
+        principal.to_string().contains(HOUSE_GAS_ONLY),
+        "{principal}"
+    );
+
+    let mut t = Script::credited();
+    let flying = t.sweep(1, SEAT_1, CREDITED);
+    t.send_sweep(&flying, SEAT_KEY, 0);
+    let difference = reconcile(
+        &t,
+        Asset::Eth,
+        vec![first_out(&flying, fee(50_000))],
+        fee(50_000),
+    )
+    .await
+    .expect("the sweep's gas in the ETH record");
+    assert_eq!(difference, 0);
+    let swept = reconcile(&t, Asset::Usdt, vec![first_out(&flying, flying.amount)], 0)
+        .await
+        .expect_err("a sweep's principal in the USDT record");
+    assert!(swept.to_string().contains(HOUSE_GAS_ONLY), "{swept}");
+}
+
+#[tokio::test]
+async fn reconciliation_refuses_gas_a_live_record_booked_at_the_cut() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let top_up = s.top_up(2, &sweep, SEAT_1, 5_000_000_000_000_000);
+    let gas = s.send_top_up(&top_up, 0);
+    s.complete_gas(&top_up, 1, &gas, 21_000, PRICE, 0);
+    let booked = reconcile(&s, Asset::Eth, vec![first_out(&top_up, fee(21_000))], 0)
+        .await
+        .expect_err("gas a live completion booked at the cut");
+    assert!(booked.to_string().contains(BOOKED_AT_CUT), "{booked}");
+    let difference = reconcile(&s, Asset::Eth, Vec::new(), 0)
+        .await
+        .expect("the completed top-up's gas is in owed");
+    assert_eq!(difference, 0);
+
+    let mut t = Script::credited();
+    let withdrawal = t.withdrawal(1, WITHDRAWN);
+    let sent = withdraw_tx(0, WITHDRAWN);
+    t.send_with(&withdrawal, 1, "send", 0, &sent);
+    t.execution(&withdrawal, 1, &sent.id, 45_000);
+    let executed = reconcile(&t, Asset::Eth, vec![first_out(&withdrawal, fee(45_000))], 0)
+        .await
+        .expect_err("gas a live failed execution booked at the cut");
+    assert!(executed.to_string().contains(BOOKED_AT_CUT), "{executed}");
+}
+
+#[tokio::test]
+async fn a_sweep_cancel_needs_its_seat_to_cover_its_own_fee() {
+    let (mut exact, sweep, cancel) = sweep_with_cancel(Some(CANCEL_FEE));
+    assert_eq!(cancel.fee, CANCEL_FEE, "the cancel's bound");
+    exact.prepare(&sweep, 2, "cancel", &cancel);
+    taken(&exact.records, "a cancel the seat's top-up covers exactly").await;
+    let (mut short, sweep, cancel) = sweep_with_cancel(Some(CANCEL_FEE - 1));
+    short.prepare(&sweep, 2, "cancel", &cancel);
+    refused_with(&short.records, SEAT_SHORT).await;
+    let (mut none, sweep, cancel) = sweep_with_cancel(None);
+    none.prepare(&sweep, 2, "cancel", &cancel);
+    refused_with(&none.records, SEAT_SHORT).await;
+    let (mut wrong_key, sweep, _) = sweep_with_cancel(Some(CANCEL_FEE));
+    wrong_key.prepare(&sweep, 2, "cancel", &cancel_tx(HOUSE_KEY, 0, SEAT_1));
+    refused_with(
+        &wrong_key.records,
+        "an Ethereum preparation's signer is the operation's sender",
+    )
+    .await;
+
+    let spent_by = |top_up: u128| {
+        let mut s = Script::credited();
+        let sweep = s.sweep(1, SEAT_1, CREDITED);
+        let gas = s.top_up(2, &sweep, SEAT_1, top_up);
+        let tx = s.send_top_up(&gas, 0);
+        s.complete(&gas, 1, &tx, TOP_UP_FEE);
+        let token = s.send_sweep(&sweep, SEAT_KEY, 0);
+        s.execution(&sweep, 1, &token, 45_000);
+        s.send_with(
+            &sweep,
+            2,
+            "send",
+            1,
+            &sweep_tx(SEAT_KEY, 1, HOUSE, CREDITED),
+        );
+        s.authorize(&sweep, 3, "cancel", SEAT_1, 1);
+        s.prepare(&sweep, 3, "cancel", &cancel_tx(SEAT_KEY, 1, SEAT_1));
+        s
+    };
+    let covered = spent_by(fee(45_000) + CANCEL_FEE);
+    taken(
+        &covered.records,
+        "a cancel the top-up covers after the reverted send's gas",
+    )
+    .await;
+    let spent = spent_by(fee(45_000) + CANCEL_FEE - 1);
+    refused_with(&spent.records, SEAT_SHORT).await;
+
+    let mut t = Script::credited();
+    let swept = t.sweep(1, SEAT_1, CREDITED);
+    let top_up = t.top_up(2, &swept, SEAT_1, CANCEL_FEE);
+    t.send_top_up(&top_up, 0);
+    t.authorize(&top_up, 2, "cancel", HOUSE, 0);
+    t.prepare(&top_up, 2, "cancel", &cancel_tx(HOUSE_KEY, 0, HOUSE));
+    taken(
+        &t.records,
+        "a top-up's cancel from the house, with no seat gate",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancelled_sweep_fails_with_its_seats_cancel_gas_once() {
+    let (mut s, sweep, cancel) = sweep_with_cancel(Some(2 * CANCEL_FEE));
+    s.prepare(&sweep, 2, "cancel", &cancel);
+    s.broadcast(&sweep, 2);
+    s.sent(&sweep, 2, &cancel.id);
+    let proof = |gas: Option<u128>| serde_json::json!([{"attempt": 1, "spenders": [spender(&cancel.id, gas)]}]);
+    let mut twice = s.clone();
+    twice.fail_with(&sweep, &proof(Some(21_000)), 2 * fee(21_000));
+    refused_with(&twice.records, SPENDER_GAS).await;
+    let mut unbooked = s.clone();
+    unbooked.fail_with(&sweep, &proof(None), 0);
+    refused_with(&unbooked.records, SPENDER_GAS).await;
+    let mut base = s.clone();
+    base.push(
+        Some(sweep.account()),
+        "withdrawal_failed",
+        serde_json::json!({
+            "id": sweep.id,
+            "network_fee": CANCEL_FEE.to_string(),
+            "occurrence": 1,
+            "proof": [{"attempt": 1, "spenders": [{
+                "block": {"hash": "7f".repeat(32), "height": 26_404_300},
+                "txid": cancel.id,
+            }]}],
+        }),
+    );
+    refused_with(&base.records, FAIL_GAS_NEEDED).await;
+
+    s.fail_with(&sweep, &proof(Some(21_000)), fee(21_000));
+    let book = taken(&s.records, "the sweep failed by its mined cancel").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(l.withdrawals[&sweep.id].state, State::Failed);
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED - TOP_UP_FEE - fee(21_000)).expect("small"),
+        "the ETH house paid the top-up and the cancel's gas, each once"
+    );
+    assert_eq!(l.house(Asset::Usdt), 0, "a failed sweep moves no principal");
+    let mut again = s.clone();
+    let next = again.sweep(3, SEAT_1, CREDITED);
+    taken(
+        &again.records,
+        "the failed sweep's amount is sweepable again",
+    )
+    .await;
+    let mut reused = again.clone();
+    reused.send_with(&next, 1, "send", 0, &sweep_tx(SEAT_KEY, 0, HOUSE, CREDITED));
+    refused_with(&reused.records, CONSUMED).await;
+    again.send_with(&next, 1, "send", 1, &sweep_tx(SEAT_KEY, 1, HOUSE, CREDITED));
+    taken(
+        &again.records,
+        "a sweep at the seat's next nonce after its cancel",
+    )
+    .await;
+
+    let mut t = Script::credited();
+    let swept = t.sweep(1, SEAT_1, CREDITED);
+    let top_up = t.top_up(2, &swept, SEAT_1, CANCEL_FEE);
+    t.send_top_up(&top_up, 0);
+    let stop = cancel_tx(HOUSE_KEY, 0, HOUSE);
+    t.authorize(&top_up, 2, "cancel", HOUSE, 0);
+    t.prepare(&top_up, 2, "cancel", &stop);
+    t.broadcast(&top_up, 2);
+    t.sent(&top_up, 2, &stop.id);
+    t.fail_with(
+        &top_up,
+        &serde_json::json!([{"attempt": 1, "spenders": [spender(&stop.id, Some(21_000))]}]),
+        fee(21_000),
+    );
+    let book = taken(&t.records, "a top-up failed by the house's mined cancel").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED - fee(21_000)).expect("small"),
+        "only the cancel's gas left the ETH house"
+    );
+    let mut sweep_cancel = t.clone();
+    sweep_cancel.send_sweep(&swept, SEAT_KEY, 0);
+    sweep_cancel.authorize(&swept, 2, "cancel", SEAT_1, 0);
+    sweep_cancel.prepare(&swept, 2, "cancel", &cancel_tx(SEAT_KEY, 0, SEAT_1));
+    refused_with(&sweep_cancel.records, SEAT_SHORT).await;
+}
+
+#[tokio::test]
+async fn a_restore_rebuilds_the_seat_balance_a_sweep_cancel_needs() {
+    let (mut short, sweep, cancel) = sweep_with_cancel(Some(CANCEL_FEE - 1));
+    short.prepare(&sweep, 2, "cancel", &cancel);
+    let (mut exact, sweep, cancel) = sweep_with_cancel(Some(CANCEL_FEE));
+    exact.prepare(&sweep, 2, "cancel", &cancel);
+    let cut = Script::credited().records.len();
+    let (cut_chain, cut_book) = crate::replay::replay(&short.records[..cut], &mut Free)
+        .await
+        .expect("the journal before any house operation");
+    let bytes = crate::snapshot::encode_4(cut_chain.head(), &cut_book)
+        .expect("a snapshot before any house operation");
+    for (journal, refused) in [(&short, true), (&exact, false)] {
+        let full = crate::replay::replay(&journal.records, &mut Free).await;
+        let value = crate::encoding4::decode(&bytes).expect("the snapshot decodes");
+        let (head, mut book) = crate::encoding4::parts(&value).expect("the snapshot restores");
+        book.ledgers
+            .as_mut()
+            .expect("the restored book holds ledgers")
+            .fill_from(cut_book.ledgers.clone().expect("the cut's ledgers"))
+            .expect("the snapshot agrees with the journal");
+        let used = journal.records[..cut]
+            .iter()
+            .map(|r| r.position.generation())
+            .collect();
+        let restored = crate::replay::replay_after(
+            fbx_journal::Chain::resume(head, fbx_journal::RecordFormat::Two, None),
+            book,
+            &journal.records[cut..],
+            &mut Free,
+            used,
+        )
+        .await;
+        assert_eq!(full.is_err(), refused, "full replay");
+        assert_eq!(
+            restored.is_err(),
+            refused,
+            "the restored tail answers as full replay"
+        );
+        if refused {
+            for answer in [full.err(), restored.err()] {
+                let why = answer.expect("refused").to_string();
+                assert!(why.contains(SEAT_SHORT), "{why}");
+            }
+        }
+    }
+    let mut funded = Script::credited();
+    let swept = funded.sweep(1, SEAT_1, CREDITED);
+    let top_up = funded.top_up(2, &swept, SEAT_1, CANCEL_FEE);
+    let tx = funded.send_top_up(&top_up, 0);
+    funded.complete(&top_up, 1, &tx, TOP_UP_FEE);
+    let (chain, book) = crate::replay::replay(&funded.records, &mut Free)
+        .await
+        .expect("a funded seat");
+    crate::snapshot::encode_4(chain.head(), &book)
+        .expect_err("no snapshot holds a seat balance until S5");
+}
+
+const KILLED: &str =
+    "a failure proof names the attempts a failed execution killed, with its transaction";
+const CHECKER_SEAT: &str = "a sweep's cancel needs its seat to cover the cancel's own fee";
+const CHECKER_KILLED: &str = "a failure proof names attempts killed by a failed execution";
+
+/// The checks the independent checker, `check/journal_lines.py`, fails for `records` run as a
+/// pilot-eth journal beside the repository's own vector files (plan 1zr section 7). It fails hard
+/// when python3 cannot run the checker, and when the checker's exit code and its failures differ.
+fn checker_fails(records: &[Record]) -> Vec<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("the repository root");
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fbx-journal/tests/record_lines_pilot_eth.json"
+    ))
+    .expect("fixture");
+    let lines: Vec<serde_json::Value> = records
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "hash": r.hash().expect("a hash").to_string(),
+                "line": r.to_line().expect("a line"),
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "journals": [{"lines": lines, "name": "slice13"}],
+        "operator_secrets": vectors["operator_secrets"],
+    });
+    let path =
+        std::env::temp_dir().join(format!("fbx-checker-{:016x}.json", rand::random::<u64>()));
+    std::fs::write(&path, doc.to_string()).expect("the journal file is written");
+    let tests = root.join("crates/fbx-journal/tests");
+    let out = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(root.join("check/journal_lines.py"))
+        .args(
+            [
+                "record_lines.json",
+                "record_lines_format2.json",
+                "record_lines_mainnet.json",
+                "record_lines_faucet.json",
+            ]
+            .map(|name| tests.join(name)),
+        )
+        .arg(&path)
+        .output()
+        .expect("python3 runs the checker");
+    std::fs::remove_file(&path).expect("the journal file is removed");
+    let stdout = String::from_utf8(out.stdout).expect("the checker writes UTF-8");
+    let fails: Vec<String> = stdout
+        .lines()
+        .filter(|line| line.starts_with("FAIL "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        out.status.success(),
+        fails.is_empty(),
+        "the checker's exit code follows its failures: {fails:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fails
+}
+
+/// Asserts the writer and the checker both take `script`'s journal.
+async fn both_take(script: &Script, what: &str) {
+    taken(&script.records, what).await;
+    assert_eq!(
+        checker_fails(&script.records),
+        Vec::<String>::new(),
+        "{what}"
+    );
+}
+
+/// Asserts the writer refuses `script`'s journal for `writer` and the checker's first failed
+/// check is the one named `checker`; the balances after a refused record may fail after it.
+async fn both_refuse(script: &Script, writer: &str, checker: &str) {
+    refused_with(&script.records, writer).await;
+    let fails = checker_fails(&script.records);
+    assert!(
+        fails.first().is_some_and(|f| f.contains(checker)),
+        "the checker's first refusal is {checker}: {fails:?}"
+    );
+}
+
+/// A withdrawal of seat 1 whose first send at the house's nonce 0 reverted, a second send at
+/// nonce 1, and the house's mined cancel at nonce 1: the first send's transaction and the cancel.
+fn killed_withdrawal() -> (Script, Op, Tx, Tx) {
+    let mut s = Script::credited();
+    let withdrawal = s.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    s.send_with(&withdrawal, 1, "send", 0, &first);
+    s.execution(&withdrawal, 1, &first.id, 45_000);
+    s.send_with(&withdrawal, 2, "send", 1, &withdraw_tx(1, WITHDRAWN));
+    let stop = cancel_tx(HOUSE_KEY, 1, HOUSE);
+    s.authorize(&withdrawal, 3, "cancel", HOUSE, 1);
+    s.prepare(&withdrawal, 3, "cancel", &stop);
+    s.broadcast(&withdrawal, 3);
+    s.sent(&withdrawal, 3, &stop.id);
+    (s, withdrawal, first, stop)
+}
+
+impl Script {
+    /// A withdrawal's failure with its spenders' gas, the hold back and the ETH house's fee.
+    fn fail_withdrawal(&mut self, op: &Op, proof: &serde_json::Value, network_fee: u128) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_failed",
+            serde_json::json!({
+                "id": op.id,
+                "network_fee": network_fee.to_string(),
+                "occurrence": 1,
+                "proof": proof,
+            }),
+        );
+        self.user_balance(CREDITED, 0);
+        self.eth = self
+            .eth
+            .checked_sub(network_fee)
+            .expect("the house holds the fee");
+        self.eth_balance(self.eth);
+    }
+}
+
+/// A spender that is a failed execution's own transaction, in its block, its gas already booked.
+fn executed_spender(txid: &str) -> serde_json::Value {
+    serde_json::json!({
+        "block": {"hash": "ab".repeat(32), "height": 26_404_100},
+        "gas": null,
+        "txid": txid,
+    })
+}
+
+#[tokio::test]
+async fn a_failure_proof_names_the_attempt_a_failed_execution_killed() {
+    let (s, withdrawal, first, stop) = killed_withdrawal();
+    let cancel = spender(&stop.id, Some(21_000));
+    let mut omits = s.clone();
+    omits.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([{"attempt": 2, "spenders": [cancel.clone()]}]),
+        fee(21_000),
+    );
+    both_refuse(&omits, KILLED, CHECKER_KILLED).await;
+    let mut other_spender = s.clone();
+    other_spender.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([
+            {"attempt": 1, "spenders": [cancel.clone()]},
+            {"attempt": 2, "spenders": [cancel.clone()]},
+        ]),
+        fee(21_000),
+    );
+    both_refuse(&other_spender, KILLED, CHECKER_KILLED).await;
+
+    let mut full = s.clone();
+    full.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([
+            {"attempt": 1, "spenders": [executed_spender(&first.id)]},
+            {"attempt": 2, "spenders": [cancel]},
+        ]),
+        fee(21_000),
+    );
+    both_take(
+        &full,
+        "a failure naming the reverted send with its own transaction",
+    )
+    .await;
+    let book = taken(&full.records, "the failure").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(l.withdrawals[&withdrawal.id].state, State::Failed);
+    assert_eq!(held(&book), None, "the hold is released");
+    assert_eq!(
+        l.house(Asset::Eth),
+        i128::try_from(FUNDED - fee(45_000) - fee(21_000)).expect("small"),
+        "the ETH house paid the revert's and the cancel's gas, each once"
+    );
+}
+
+#[tokio::test]
+async fn the_writer_and_the_checker_agree_on_the_sweep_cancel_seat_gate() {
+    let (mut exact, sweep, cancel) = sweep_with_cancel(Some(CANCEL_FEE));
+    exact.prepare(&sweep, 2, "cancel", &cancel);
+    both_take(&exact, "a cancel its seat's top-up covers exactly").await;
+    let (mut short, sweep, cancel) = sweep_with_cancel(Some(CANCEL_FEE - 1));
+    short.prepare(&sweep, 2, "cancel", &cancel);
+    both_refuse(&short, SEAT_SHORT, CHECKER_SEAT).await;
+    let (mut none, sweep, cancel) = sweep_with_cancel(None);
+    none.prepare(&sweep, 2, "cancel", &cancel);
+    both_refuse(&none, SEAT_SHORT, CHECKER_SEAT).await;
+}
+
+#[tokio::test]
+async fn receipts_replay_alike_through_the_writer_and_the_checker() {
+    let mut below = Script::credited();
+    let sweep = below.sweep(1, SEAT_1, CREDITED);
+    let top_up = below.top_up(2, &sweep, SEAT_1, 5_000_000_000_000_000);
+    let gas = below.send_top_up(&top_up, 0);
+    let withdrawal = below.withdrawal(3, WITHDRAWN);
+    let paid = withdraw_tx(1, WITHDRAWN);
+    below.send_with(&withdrawal, 1, "send", 1, &paid);
+    below.complete_gas(&top_up, 1, &gas, 21_000, PRICE, 0);
+    below.complete_withdrawal(&withdrawal, 1, &paid.id, 50_000);
+    let token = below.send_sweep(&sweep, SEAT_KEY, 0);
+    below.complete_gas(&sweep, 1, &token, 50_000, PRICE, 0);
+    both_take(&below, "completions whose fees are below their bounds").await;
+
+    let mut reverted = Script::credited();
+    let only = reverted.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    reverted.send_with(&only, 1, "send", 0, &first);
+    reverted.execution(&only, 1, &first.id, 45_000);
+    both_take(&reverted, "a revert that paid positive gas").await;
+
+    let (mut failed, withdrawal, first, stop) = killed_withdrawal();
+    failed.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([
+            {"attempt": 1, "spenders": [executed_spender(&first.id)]},
+            {"attempt": 2, "spenders": [spender(&stop.id, Some(21_000))]},
+        ]),
+        fee(21_000),
+    );
+    both_take(&failed, "a revert, then a failure naming the dead attempt").await;
+}
+
+#[tokio::test]
+async fn a_restore_refuses_a_journal_the_writer_would_not_snapshot() {
+    let mut s = Script::credited();
+    let only = s.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    s.send_with(&only, 1, "send", 0, &first);
+    s.execution(&only, 1, &first.id, 45_000);
+    let (chain, book) = crate::replay::replay(&s.records, &mut Free)
+        .await
+        .expect("a withdrawal's reverted send");
+    crate::encoding4::encode_state(
+        &crate::encoding4::state(chain.head(), &book).expect("the cut's state"),
+    )
+    .expect_err("encoding 4 cannot carry a failed execution's gas");
+
+    let mut t = Script::credited();
+    let sweep = t.sweep(1, SEAT_1, CREDITED);
+    let (chain, mut book) = crate::replay::replay(&t.records, &mut Free)
+        .await
+        .expect("a sweep requested");
+    let refused = crate::snapshot::encode_4(chain.head(), &book)
+        .expect_err("the writer writes no snapshot of a house operation");
+    let ledgers = book.ledgers.as_mut().expect("custody");
+    ledgers.withdrawals.remove(&sweep.id);
+    ledgers.house_client_ids.clear();
+    let silent = crate::encoding4::decode(
+        &crate::encoding4::encode_state(
+            &crate::encoding4::state(chain.head(), &book).expect("the cut's state"),
+        )
+        .expect("the state without its house operation encodes"),
+    )
+    .expect("the object decodes");
+    let (mut db, _dropped) = super::expiry::journal_db(&t.records).await;
+    let Err(why) = crate::restore4::restore(&mut db, &silent)
+        .await
+        .expect("the journal database answers")
+    else {
+        panic!("a restore took a state that drops the journal's house operation: {refused}")
+    };
+    assert!(why.contains("plan 1zr"), "{why}");
+}
+
+#[tokio::test]
+async fn a_snapshot_record_over_a_hold_fails_replay_by_name() {
+    let mut s = Script::credited();
+    let only = s.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    s.send_with(&only, 1, "send", 0, &first);
+    s.execution(&only, 1, &first.id, 45_000);
+    let covers = s.records.last().expect("records").position;
+    let record = s
+        .chain
+        .append(
+            s.time,
+            None,
+            Body::Snapshot {
+                covers,
+                digest: [0; 32],
+                format: fbx_journal::SNAPSHOT_FORMAT_2,
+            },
+        )
+        .expect("a snapshot record appends");
+    s.records.push(record);
+    refused_with(
+        &s.records,
+        "a snapshot of a receipt's gas waits for plan 1zr's later slices",
+    )
+    .await;
+
+    let mut t = Script::credited();
+    let sweep = t.sweep(1, SEAT_1, CREDITED);
+    let token = t.send_sweep(&sweep, SEAT_KEY, 0);
+    t.complete_at_bound(&sweep, 1, &token, SWEEP_FEE);
+    refused_with(&t.records, GAS_NEEDED).await;
+}
+
+const REOPENED_ONCE: &str = "a reopening returns exactly what it booked, once";
+const REVIVED: &str = "a reopened failed execution re-reserves its nonce in every state";
+const WRITER_DIFFERS: &str = "but the writer writes";
+const BALANCE_MOVE: &str = "the balance is the one before plus its cause's move";
+const PAUSE_NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+/// The second payment's fields a reopening reverses and completes in its own transaction.
+struct Paid<'a> {
+    attempt: u64,
+    occurrence: u64,
+    txid: &'a str,
+    used: u128,
+}
+
+impl Script {
+    /// A reopening of `op`'s (attempt, occurrence) and the ETH house balance with `refund` back.
+    fn reopen(&mut self, op: &Op, attempt: u64, occurrence: u64, refund: u128) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_reopened",
+            serde_json::json!({"attempt": attempt, "id": op.id, "occurrence": occurrence}),
+        );
+        self.eth = self.eth.checked_add(refund).expect("in range");
+        self.eth_balance(self.eth);
+    }
+
+    /// A reopening of a completion while `paid`'s second payment is live, as the writer writes
+    /// it: the reopening, the second payment's reversal and its completion at `next`, each with
+    /// the ETH house balance.
+    fn reopen_paid_twice(&mut self, op: &Op, attempt: u64, refund: u128, paid: &Paid, next: u64) {
+        self.reopen(op, attempt, 1, refund);
+        self.unpay(op, paid.attempt, paid.occurrence, fee(paid.used));
+        self.push(
+            Some(op.account()),
+            "withdrawal_completed",
+            serde_json::json!({
+                "attempt": paid.attempt,
+                "block": {"hash": "14".repeat(32), "height": 26_404_004},
+                "gas": gas_json(paid.used, PRICE),
+                "id": op.id,
+                "network_fee": fee(paid.used).to_string(),
+                "occurrence": next,
+                "txid": paid.txid,
+            }),
+        );
+        self.eth = self.eth.checked_sub(fee(paid.used)).expect("in range");
+        self.eth_balance(self.eth);
+    }
+
+    /// A failed execution of the same transaction again, re-included in another block at
+    /// `occurrence`.
+    fn execution_at(&mut self, op: &Op, attempt: u64, txid: &str, used: u128, occurrence: u64) {
+        let mut body = Self::execution_body(op, attempt, txid, used, PRICE);
+        body["occurrence"] = occurrence.into();
+        body["block"] = serde_json::json!({"hash": "ac".repeat(32), "height": 26_404_110});
+        self.push(Some(op.account()), "attempt_execution_failed", body);
+        self.eth = self.eth.checked_sub(fee(used)).expect("in range");
+        self.eth_balance(self.eth);
+    }
+
+    /// A completion of a house operation at `occurrence`, with its gas at [`PRICE`].
+    fn complete_at(&mut self, op: &Op, attempt: u64, txid: &str, used: u128, occurrence: u64) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_completed",
+            serde_json::json!({
+                "attempt": attempt,
+                "block": {"hash": "13".repeat(32), "height": 26_404_003},
+                "gas": gas_json(used, PRICE),
+                "id": op.id,
+                "network_fee": fee(used).to_string(),
+                "occurrence": occurrence,
+                "txid": txid,
+            }),
+        );
+        self.eth = self.eth.checked_sub(fee(used)).expect("in range");
+        self.eth_balance(self.eth);
+    }
+
+    /// A house operation's second payment: the gas only, no principal.
+    fn paid_twice(&mut self, op: &Op, attempt: u64, txid: &str, used: u128, occurrence: u64) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_paid_twice",
+            serde_json::json!({
+                "amount": op.amount.to_string(),
+                "attempt": attempt,
+                "block": {"hash": "14".repeat(32), "height": 26_404_004},
+                "gas": gas_json(used, PRICE),
+                "id": op.id,
+                "network_fee": fee(used).to_string(),
+                "occurrence": occurrence,
+                "txid": txid,
+            }),
+        );
+        self.eth = self.eth.checked_sub(fee(used)).expect("in range");
+        self.eth_balance(self.eth);
+    }
+
+    /// A house operation's second payment reversed: its gas back.
+    fn unpay(&mut self, op: &Op, attempt: u64, occurrence: u64, refund: u128) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_paid_twice_reversed",
+            serde_json::json!({"attempt": attempt, "id": op.id, "occurrence": occurrence}),
+        );
+        self.eth = self.eth.checked_add(refund).expect("in range");
+        self.eth_balance(self.eth);
+    }
+
+    /// Both operators' resolution of `op`, which books its gas from the ETH house.
+    fn resolve(&mut self, op: &Op, r: &Resolve, stranger: bool) {
+        let body = resolution_body(self, op, r, stranger);
+        self.push(Some(op.account()), "attempt_resolved", body);
+        self.eth = self.eth.checked_sub(r.fee()).expect("in range");
+        self.eth_balance(self.eth);
+    }
+
+    /// A withdrawal's failure reversed: the hold back and the failure's fee back.
+    fn unfail_withdrawal(&mut self, op: &Op, refund: u128) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_failure_reversed",
+            serde_json::json!({"id": op.id, "occurrence": 1}),
+        );
+        self.user_balance(
+            CREDITED.checked_sub(op.amount).expect("within the credit"),
+            op.amount,
+        );
+        self.eth = self.eth.checked_add(refund).expect("in range");
+        self.eth_balance(self.eth);
+    }
+}
+
+/// Asserts the writer refuses `script`'s journal for `writer` and the checker fails the check
+/// named `checker` among its failures.
+async fn both_refuse_naming(script: &Script, writer: &str, checker: &str) {
+    refused_with(&script.records, writer).await;
+    let fails = checker_fails(&script.records);
+    assert!(
+        fails.iter().any(|f| f.contains(checker)),
+        "the checker fails {checker}: {fails:?}"
+    );
+}
+
+fn eth_house(book: &crate::book::Book) -> i128 {
+    book.ledgers.as_ref().expect("custody").house(Asset::Eth)
+}
+
+fn state_of(book: &crate::book::Book, op: &Op) -> State {
+    book.ledgers.as_ref().expect("custody").withdrawals[&op.id].state
+}
+
+fn wei(n: u128) -> i128 {
+    i128::try_from(n).expect("small")
+}
+
+#[tokio::test]
+async fn a_reorged_failed_execution_returns_its_gas_once() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let tx = sweep_tx(SEAT_KEY, 0, HOUSE, CREDITED);
+    s.authorize(&sweep, 1, "send", HOUSE, 0);
+    s.prepare(&sweep, 1, "send", &tx);
+    s.broadcast(&sweep, 1);
+    s.execution(&sweep, 1, &tx.id, 45_000);
+    let mut twice = s.clone();
+    twice.reopen(&sweep, 1, 1, 2 * fee(45_000));
+    both_refuse_naming(&twice, WRITER_DIFFERS, REOPENED_ONCE).await;
+
+    s.reopen(&sweep, 1, 1, fee(45_000));
+    both_take(&s, "a reorged revert returns its gas").await;
+    let book = taken(&s.records, "the reorged revert").await;
+    assert_eq!(
+        eth_house(&book),
+        wei(FUNDED),
+        "the revert's gas came back once"
+    );
+    assert_eq!(
+        state_of(&book, &sweep),
+        State::Sending,
+        "no later record named the sweep, so it is back in the state the revert replaced"
+    );
+    let mut other = s.clone();
+    other.credit_seat_1_again();
+    let next = other.sweep(2, SEAT_1, SMALL);
+    other.send_with(&next, 1, "send", 0, &sweep_tx(SEAT_KEY, 0, HOUSE, SMALL));
+    both_refuse(&other, REVIVED, REVIVED).await;
+    let mut stale = s.clone();
+    stale.execution_at(&sweep, 1, &tx.id, 46_000, 1);
+    both_refuse_naming(
+        &stale,
+        "a receipt's occurrence is not next",
+        "a failed execution's occurrence is one past",
+    )
+    .await;
+
+    s.execution_at(&sweep, 1, &tx.id, 46_000, 2);
+    both_take(&s, "the revert re-included in another block").await;
+    let book = taken(&s.records, "the re-included revert").await;
+    assert_eq!(eth_house(&book), wei(FUNDED - fee(46_000)));
+    assert_eq!(state_of(&book, &sweep), State::InFlight);
+    let mut again = s.clone();
+    again.reopen(&sweep, 1, 1, fee(45_000));
+    both_refuse_naming(
+        &again,
+        "the writer writes no record here",
+        "a withdrawal_reopened key is once per journal",
+    )
+    .await;
+    s.reopen(&sweep, 1, 2, fee(46_000));
+    both_take(&s, "the re-included revert reorged too").await;
+    let book = taken(&s.records, "both reverts reorged").await;
+    assert_eq!(
+        eth_house(&book),
+        wei(FUNDED),
+        "each revert's gas came back once"
+    );
+    assert_eq!(state_of(&book, &sweep), State::Sending);
+
+    let (c, completed, _) = revived_sweep();
+    both_take(&c, "a reorged revert under a completed sweep").await;
+    let book = taken(&c.records, "the revived send of a completed sweep").await;
+    assert_eq!(
+        state_of(&book, &completed),
+        State::Completed,
+        "a later record named the sweep, so it stays completed"
+    );
+    assert_eq!(eth_house(&book), wei(FUNDED - fee(50_000)));
+    let mut later = c.clone();
+    later.credit_seat_1_again();
+    let next = later.sweep(2, SEAT_1, SMALL);
+    let mut at_revived = later.clone();
+    at_revived.send_with(&next, 1, "send", 0, &sweep_tx(SEAT_KEY, 0, HOUSE, SMALL));
+    both_refuse(&at_revived, REVIVED, REVIVED).await;
+    later.send_with(&next, 1, "send", 2, &sweep_tx(SEAT_KEY, 2, HOUSE, SMALL));
+    both_take(
+        &later,
+        "a later sweep above the revived and consumed nonces",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_reorged_sweep_reopens_and_recompletes_once() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let token = s.send_sweep(&sweep, SEAT_KEY, 0);
+    s.complete_gas(&sweep, 1, &token, 50_000, PRICE, 0);
+    let mut twice = s.clone();
+    twice.reopen(&sweep, 1, 1, 2 * fee(50_000));
+    both_refuse_naming(&twice, WRITER_DIFFERS, REOPENED_ONCE).await;
+
+    s.reopen(&sweep, 1, 1, fee(50_000));
+    both_take(&s, "a reorged sweep completion").await;
+    let book = taken(&s.records, "the reopened sweep").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(state_of(&book, &sweep), State::InFlight);
+    assert_eq!(eth_house(&book), wei(FUNDED));
+    assert_eq!(l.house(Asset::Usdt), 0);
+    assert_eq!(l.outflow.get(&Asset::Eth).copied().unwrap_or(0), 0);
+    let mut stale = s.clone();
+    stale.complete_at(&sweep, 1, &token, 52_000, 1);
+    both_refuse_naming(
+        &stale,
+        "a receipt's occurrence is not next",
+        "a completion's occurrence is one past",
+    )
+    .await;
+
+    s.complete_at(&sweep, 1, &token, 52_000, 2);
+    both_take(&s, "the sweep re-included at its next occurrence").await;
+    let book = taken(&s.records, "the recompleted sweep").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(state_of(&book, &sweep), State::Completed);
+    assert_eq!(eth_house(&book), wei(FUNDED - fee(52_000)));
+    assert_eq!(
+        l.outflow.get(&Asset::Eth).copied(),
+        Some(wei(fee(52_000))),
+        "only the re-included completion's gas left the ledgers"
+    );
+    let mut more = s.clone();
+    more.sweep(2, SEAT_1, 1);
+    refused_with(&more.records, SWEEPABLE).await;
+
+    let (mut p, revived, first) = revived_sweep();
+    p.paid_twice(&revived, 1, &first, 47_000, 2);
+    both_take(&p, "the revived send of a completed sweep mined too").await;
+    let paid = Paid {
+        attempt: 1,
+        occurrence: 2,
+        txid: &first,
+        used: 47_000,
+    };
+    let mut alone = p.clone();
+    alone.reopen(&revived, 2, 1, fee(50_000));
+    alone.credit_seat_1_again();
+    both_refuse_naming(
+        &alone,
+        WRITER_DIFFERS,
+        "writes withdrawal_paid_twice_reversed next",
+    )
+    .await;
+    p.reopen_paid_twice(&revived, 2, fee(50_000), &paid, 3);
+    both_take(
+        &p,
+        "a reopening that reverses the second payment and completes it",
+    )
+    .await;
+    let book = taken(&p.records, "the second payment completed in place").await;
+    assert_eq!(state_of(&book, &revived), State::Completed);
+    assert_eq!(
+        eth_house(&book),
+        wei(FUNDED - fee(47_000)),
+        "only the send still on chain paid gas"
+    );
+}
+
+#[tokio::test]
+async fn an_uncertain_sweep_needs_two_operators_on_a_paused_rail() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let token = s.send_sweep(&sweep, SEAT_KEY, 0);
+    let mut unpaused = s.clone();
+    unpaused.resolve(&sweep, &Resolve::paid(1, 50_000, RESOLVED_NONCE), false);
+    both_refuse_naming(
+        &unpaused,
+        "resolution requires a paused rail",
+        "an attempt is resolved only while its rail is paused",
+    )
+    .await;
+    s.pause("USDT/ethereum", PAUSE_NONCE);
+    let mut one = s.clone();
+    one.resolve(&sweep, &Resolve::paid(1, 50_000, RESOLVED_NONCE), true);
+    both_refuse_naming(
+        &one,
+        "unknown or invalid operator",
+        "both of the generation's operator keys sign",
+    )
+    .await;
+    let mut over = s.clone();
+    over.resolve(&sweep, &Resolve::paid(1, 60_001, RESOLVED_NONCE), false);
+    both_refuse_naming(
+        &over,
+        ABOVE_LIMIT,
+        "network_fee is gas used times effective price",
+    )
+    .await;
+
+    let mut paid = s.clone();
+    paid.resolve(&sweep, &Resolve::paid(1, 50_000, RESOLVED_NONCE), false);
+    both_take(&paid, "both operators' paid resolution of a sweep").await;
+    let book = taken(&paid.records, "the paid resolution").await;
+    assert_eq!(state_of(&book, &sweep), State::Completed);
+    assert_eq!(eth_house(&book), wei(FUNDED - fee(50_000)));
+    assert_eq!(
+        book.ledgers.as_ref().expect("custody").house(Asset::Usdt),
+        0
+    );
+    let mut completed = paid.clone();
+    completed.complete_gas(&sweep, 1, &token, 50_000, PRICE, 0);
+    refused_with(
+        &completed.records,
+        "a completion of a live resolved attempt",
+    )
+    .await;
+    paid.reopen(&sweep, 1, 1, fee(50_000));
+    both_take(&paid, "the resolved sweep's block reorged").await;
+    let book = taken(&paid.records, "the reopened resolution").await;
+    assert_eq!(state_of(&book, &sweep), State::InFlight);
+    assert_eq!(eth_house(&book), wei(FUNDED));
+
+    let mut not_paid = s.clone();
+    not_paid.resolve(&sweep, &Resolve::not_paid(1, 45_000, RESOLVED_NONCE), false);
+    both_take(&not_paid, "both operators' not_paid resolution of a sweep").await;
+    let book = taken(&not_paid.records, "the not_paid resolution").await;
+    assert_eq!(state_of(&book, &sweep), State::InFlight);
+    assert_eq!(eth_house(&book), wei(FUNDED - fee(45_000)));
+
+    let mut t = Script::credited();
+    let swept = t.sweep(1, SEAT_1, CREDITED);
+    let top_up = t.top_up(2, &swept, SEAT_1, 5_000_000_000_000_000);
+    t.send_top_up(&top_up, 0);
+    t.pause("ETH/ethereum", PAUSE_NONCE);
+    t.resolve(&top_up, &Resolve::paid(1, 21_000, RESOLVED_NONCE), false);
+    both_take(
+        &t,
+        "both operators' paid resolution of a top-up on the ETH rail",
+    )
+    .await;
+    let book = taken(&t.records, "the resolved top-up").await;
+    assert_eq!(state_of(&book, &top_up), State::Completed);
+    assert_eq!(
+        eth_house(&book),
+        wei(FUNDED - fee(21_000)),
+        "no principal, the gas only"
+    );
+}
+
+#[tokio::test]
+async fn a_removed_credit_stops_further_sweeps_from_its_address() {
+    let mut s = Script::credited();
+    s.credit_seat_1_again();
+    let sweep = s.sweep(1, SEAT_1, 22_000_000);
+    let token = s.send_sweep(&sweep, SEAT_KEY, 0);
+    s.complete_gas(&sweep, 1, &token, 50_000, PRICE, 0);
+    s.reopen(&sweep, 1, 1, fee(50_000));
+    s.complete_at(&sweep, 1, &token, 52_000, 2);
+    s.vector("deposit_removed", "\"k\":2");
+    s.user_balance(CREDITED, 0);
+    both_take(
+        &s,
+        "a credit removed after its reorged and re-included sweep",
+    )
+    .await;
+    let book = taken(&s.records, "the removal").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(
+        l.sweepable("USDT/ethereum", SEAT_1),
+        0,
+        "the source is below zero"
+    );
+    let mut below = s.clone();
+    below.sweep(2, SEAT_1, 1);
+    both_refuse(&below, SWEEPABLE, SWEEPABLE).await;
+    let mut at_zero = s.clone();
+    at_zero.suspense_to(SEAT_1, 2_000_000);
+    at_zero.sweep(2, SEAT_1, 1);
+    both_refuse(&at_zero, SWEEPABLE, SWEEPABLE).await;
+    s.suspense_to(SEAT_1, 3_000_000);
+    let mut one = s.clone();
+    one.sweep(2, SEAT_1, SMALL);
+    both_take(&one, "a sweep of what the source holds above zero again").await;
+    let mut two = s.clone();
+    two.sweep(2, SEAT_1, SMALL + 1);
+    both_refuse(&two, SWEEPABLE, SWEEPABLE).await;
+}
+
+/// The spender a failure proof names for an attempt a `not_paid` resolution killed: the
+/// resolved attempt's own transaction in the resolution's block, its gas already booked.
+fn resolved_spender(txid: &str) -> serde_json::Value {
+    serde_json::json!({
+        "block": {"hash": "88".repeat(32), "height": 26_404_200},
+        "gas": null,
+        "txid": txid,
+    })
+}
+
+/// A withdrawal of seat 1 whose send at the house's nonce 0 both operators resolved `not_paid`
+/// on a paused rail, then a second send at nonce 1 after the rail resumed, and the house's mined
+/// cancel at nonce 1: the first send's transaction and the cancel.
+fn resolved_withdrawal() -> (Script, Op, Tx, Tx) {
+    let mut s = Script::credited();
+    let withdrawal = s.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    s.send_with(&withdrawal, 1, "send", 0, &first);
+    s.pause("USDT/ethereum", PAUSE_NONCE);
+    s.resolve(
+        &withdrawal,
+        &Resolve::not_paid(1, 45_000, RESOLVED_NONCE),
+        false,
+    );
+    s.vector("rail_resumed", "\"rail\":\"USDT/ethereum\"");
+    s.send_with(&withdrawal, 2, "send", 1, &withdraw_tx(1, WITHDRAWN));
+    let stop = cancel_tx(HOUSE_KEY, 1, HOUSE);
+    s.authorize(&withdrawal, 3, "cancel", HOUSE, 1);
+    s.prepare(&withdrawal, 3, "cancel", &stop);
+    s.broadcast(&withdrawal, 3);
+    s.sent(&withdrawal, 3, &stop.id);
+    (s, withdrawal, first, stop)
+}
+
+#[tokio::test]
+async fn a_failure_proof_names_the_attempt_a_not_paid_resolution_killed() {
+    let (s, withdrawal, first, stop) = resolved_withdrawal();
+    let cancel = spender(&stop.id, Some(21_000));
+    let mut omits = s.clone();
+    omits.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([{"attempt": 2, "spenders": [cancel.clone()]}]),
+        fee(21_000),
+    );
+    both_refuse(&omits, KILLED, CHECKER_KILLED).await;
+    let mut full = s.clone();
+    full.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([
+            {"attempt": 1, "spenders": [resolved_spender(&first.id)]},
+            {"attempt": 2, "spenders": [cancel]},
+        ]),
+        fee(21_000),
+    );
+    both_take(
+        &full,
+        "a failure naming the resolved send with its own transaction",
+    )
+    .await;
+    let book = taken(&full.records, "the failure").await;
+    assert_eq!(held(&book), None, "the hold is released");
+    assert_eq!(
+        eth_house(&book),
+        wei(FUNDED - fee(45_000) - fee(21_000)),
+        "the ETH house paid the resolved send's and the cancel's gas, each once"
+    );
+}
+
+#[tokio::test]
+async fn a_reorged_failed_execution_under_a_failure_restores_the_hold() {
+    let (mut s, withdrawal, first, stop) = killed_withdrawal();
+    s.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([
+            {"attempt": 1, "spenders": [executed_spender(&first.id)]},
+            {"attempt": 2, "spenders": [spender(&stop.id, Some(21_000))]},
+        ]),
+        fee(21_000),
+    );
+    let mut execution_first = s.clone();
+    execution_first.reopen(&withdrawal, 1, 1, fee(45_000));
+    both_take(&execution_first, "the revert reorged under a live failure").await;
+    let book = taken(&execution_first.records, "the reorged revert").await;
+    assert_eq!(
+        state_of(&book, &withdrawal),
+        State::Failed,
+        "the failure stays until its own reversal"
+    );
+    assert_eq!(held(&book), None);
+    let mut twice = execution_first.clone();
+    twice.push(
+        Some(withdrawal.account()),
+        "withdrawal_failure_reversed",
+        serde_json::json!({"id": withdrawal.id, "occurrence": 1}),
+    );
+    twice.user_balance(CREDITED - 2 * WITHDRAWN, 2 * WITHDRAWN);
+    both_refuse_naming(&twice, WRITER_DIFFERS, BALANCE_MOVE).await;
+    execution_first.unfail_withdrawal(&withdrawal, fee(21_000));
+    let mut failure_first = s.clone();
+    failure_first.unfail_withdrawal(&withdrawal, fee(21_000));
+    failure_first.reopen(&withdrawal, 1, 1, fee(45_000));
+    for (script, what) in [
+        (
+            &execution_first,
+            "the revert reorged, then the failure reversed",
+        ),
+        (
+            &failure_first,
+            "the failure reversed, then the revert reorged",
+        ),
+    ] {
+        both_take(script, what).await;
+        let book = taken(&script.records, what).await;
+        assert_eq!(
+            held(&book),
+            Some(WITHDRAWN),
+            "{what}: the hold is back once"
+        );
+        assert_eq!(state_of(&book, &withdrawal), State::InFlight, "{what}");
+        assert_eq!(
+            eth_house(&book),
+            wei(FUNDED),
+            "{what}: the revert's and the cancel's gas each came back once"
+        );
+        let mut top_up = script.clone();
+        let sweep = top_up.sweep(2, SEAT_1, CREDITED);
+        let gas = top_up.top_up(3, &sweep, SEAT_1, 5_000_000_000_000_000);
+        let mut at_revived = top_up.clone();
+        at_revived.send_with(&gas, 1, "send", 0, &top_up_tx(0, SEAT_1, gas.amount));
+        both_refuse(&at_revived, REVIVED, REVIVED).await;
+        top_up.send_with(&gas, 1, "send", 2, &top_up_tx(2, SEAT_1, gas.amount));
+        both_take(&top_up, "a top-up above the withdrawal's live nonces").await;
+    }
+}
+
+#[tokio::test]
+async fn gas_returns_once_whichever_pair_of_reversals_runs() {
+    let (p, revived, first) = revived_sweep();
+    let mut p = p;
+    p.paid_twice(&revived, 1, &first, 47_000, 2);
+    let paid = Paid {
+        attempt: 1,
+        occurrence: 2,
+        txid: &first,
+        used: 47_000,
+    };
+    let mut reopening_first = p.clone();
+    reopening_first.reopen_paid_twice(&revived, 2, fee(50_000), &paid, 3);
+    let mut reversal_first = p.clone();
+    reversal_first.unpay(&revived, 1, 2, fee(47_000));
+    reversal_first.reopen(&revived, 2, 1, fee(50_000));
+    let mut twice = reversal_first.clone();
+    twice.unpay(&revived, 1, 2, fee(47_000));
+    both_refuse_naming(
+        &twice,
+        "the writer writes no record here",
+        "a withdrawal_paid_twice_reversed key is once per journal",
+    )
+    .await;
+
+    let (r, withdrawal, first_send, stop) = resolved_withdrawal();
+    let mut r = r;
+    r.fail_withdrawal(
+        &withdrawal,
+        &serde_json::json!([
+            {"attempt": 1, "spenders": [resolved_spender(&first_send.id)]},
+            {"attempt": 2, "spenders": [spender(&stop.id, Some(21_000))]},
+        ]),
+        fee(21_000),
+    );
+    let mut resolution_first = r.clone();
+    resolution_first.reopen(&withdrawal, 1, 1, fee(45_000));
+    resolution_first.unfail_withdrawal(&withdrawal, fee(21_000));
+    let mut failure_first = r.clone();
+    failure_first.unfail_withdrawal(&withdrawal, fee(21_000));
+    failure_first.reopen(&withdrawal, 1, 1, fee(45_000));
+
+    for (script, op, eth, hold, what) in [
+        (
+            &reopening_first,
+            &revived,
+            FUNDED - fee(47_000),
+            None,
+            "a completion reopened with a live second payment",
+        ),
+        (
+            &reversal_first,
+            &revived,
+            FUNDED,
+            None,
+            "a second payment reversed, then its completion reopened",
+        ),
+        (
+            &resolution_first,
+            &withdrawal,
+            FUNDED,
+            Some(WITHDRAWN),
+            "a not_paid resolution reopened, then its failure reversed",
+        ),
+        (
+            &failure_first,
+            &withdrawal,
+            FUNDED,
+            Some(WITHDRAWN),
+            "a failure reversed, then its not_paid resolution reopened",
+        ),
+    ] {
+        both_take(script, what).await;
+        let book = taken(&script.records, what).await;
+        assert_eq!(
+            eth_house(&book),
+            wei(eth),
+            "{what}: each gas came back once"
+        );
+        assert_eq!(held(&book), hold, "{what}");
+        assert_ne!(state_of(&book, op), State::Failed, "{what}");
+    }
+}
+
+/// A sweep of seat 1's whole credit after a completed top-up of `top_up` wei, whose send at the
+/// seat's nonce 0 both operators resolved `not_paid` on a paused rail, then a second send at
+/// nonce 1 once the rail resumed, and the seat's cancel at nonce 1 prepared.
+fn resolved_sweep_cancel(top_up: u128) -> Script {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let gas = s.top_up(2, &sweep, SEAT_1, top_up);
+    let tx = s.send_top_up(&gas, 0);
+    s.complete(&gas, 1, &tx, TOP_UP_FEE);
+    s.send_sweep(&sweep, SEAT_KEY, 0);
+    s.pause("USDT/ethereum", PAUSE_NONCE);
+    s.resolve(&sweep, &Resolve::not_paid(1, 45_000, RESOLVED_NONCE), false);
+    s.vector("rail_resumed", "\"rail\":\"USDT/ethereum\"");
+    s.send_with(
+        &sweep,
+        2,
+        "send",
+        1,
+        &sweep_tx(SEAT_KEY, 1, HOUSE, CREDITED),
+    );
+    s.authorize(&sweep, 3, "cancel", SEAT_1, 1);
+    s.prepare(&sweep, 3, "cancel", &cancel_tx(SEAT_KEY, 1, SEAT_1));
+    s
+}
+
+#[tokio::test]
+async fn a_sweep_cancel_counts_the_gas_a_not_paid_resolution_took_from_its_seat() {
+    let exact = resolved_sweep_cancel(fee(45_000) + CANCEL_FEE);
+    both_take(
+        &exact,
+        "a cancel the top-up covers after the resolved send's gas",
+    )
+    .await;
+    let short = resolved_sweep_cancel(fee(45_000) + CANCEL_FEE - 1);
+    both_refuse(&short, SEAT_SHORT, CHECKER_SEAT).await;
+}
+
+#[tokio::test]
+async fn a_bitcoin_receipt_carries_null_gas_and_its_prepared_fee() {
+    let records = pilot_records();
+    let at = records
+        .iter()
+        .position(|r| {
+            r.to_line()
+                .expect("line")
+                .contains("\"kind\":\"withdrawal_completed\"")
+        })
+        .expect("the mainnet vectors complete a Bitcoin withdrawal");
+    let completed_with = |gas: serde_json::Value, network_fee: &str| -> Vec<Record> {
+        let mut planted = vec![super::zr::changed(&records[at], &[], |body| {
+            body["gas"] = gas;
+            body["network_fee"] = network_fee.into();
+        })];
+        for r in &records[at + 1..at + 3] {
+            planted.push((r.account, r.body.clone()));
+        }
+        super::zr::mainnet_with(at, &planted)
+    };
+    let null = completed_with(serde_json::Value::Null, "1410");
+    let book = taken(&null, "a Bitcoin completion with null gas").await;
+    assert_eq!(
+        checker_fails(&null),
+        Vec::<String>::new(),
+        "the checker takes the Bitcoin completion with null gas"
+    );
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(
+        l.house(Asset::Btc),
+        -1410,
+        "the BTC house paid the prepared fee"
+    );
+    assert_eq!(
+        l.held.get(&(AccountId::new(SEAT_ACCOUNT), Asset::Btc)),
+        None,
+        "the completion consumed the hold"
+    );
+    let gassed = completed_with(gas_json(21_000, 1), "21000");
+    refused_with(
+        &gassed,
+        "receipt gas only on an Ethereum rail of a pilot-rules journal",
+    )
+    .await;
+    assert!(
+        checker_fails(&gassed)
+            .iter()
+            .any(|f| f.contains("gas is null on a Bitcoin rail")),
+        "the checker refuses gas on a Bitcoin completion"
+    );
+
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let token = s.send_sweep(&sweep, SEAT_KEY, 0);
+    s.push(
+        Some(sweep.account()),
+        "withdrawal_completed",
+        serde_json::json!({
+            "attempt": 1,
+            "block": {"hash": "11".repeat(32), "height": 26_404_001},
+            "gas": null,
+            "id": sweep.id,
+            "network_fee": SWEEP_FEE.to_string(),
+            "occurrence": 1,
+            "txid": token,
+        }),
+    );
+    s.eth_balance(FUNDED - SWEEP_FEE);
+    both_refuse_naming(
+        &s,
+        GAS_NEEDED,
+        "network_fee is gas used times effective price, within the bound",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_writer_and_the_checker_share_one_top_up_cap_per_seat_address() {
+    let mut s = Script::credited();
+    let first = s.sweep(1, SEAT_1, SMALL);
+    let second = s.sweep(2, SEAT_1, SMALL);
+    s.top_up(3, &first, SEAT_1, 6_000_000_000_000_000);
+    let mut rest = s.clone();
+    rest.top_up(4, &second, SEAT_1, 4_000_000_000_000_000);
+    both_take(&rest, "the rest of the seat's cap through another sweep").await;
+    let mut beyond = s.clone();
+    beyond.top_up(4, &second, SEAT_1, 4_000_000_000_000_001);
+    both_refuse(&beyond, TOP_UP_TERMS, TOP_UP_TERMS).await;
+
+    let mut t = Script::credited();
+    let first = t.sweep(1, SEAT_1, SMALL);
+    let second = t.sweep(2, SEAT_1, SMALL);
+    let top_up = t.top_up(3, &first, SEAT_1, CAP);
+    let gas = t.send_top_up(&top_up, 0);
+    t.complete(&top_up, 1, &gas, TOP_UP_FEE);
+    let token = t.send_sweep(&first, SEAT_KEY, 0);
+    t.execution(&first, 1, &token, 45_000);
+    let mut freed = t.clone();
+    freed.top_up(4, &second, SEAT_1, fee(45_000));
+    both_take(&freed, "a top-up of the gas the seat's reverted sweep paid").await;
+    let mut more = t.clone();
+    more.top_up(4, &second, SEAT_1, fee(45_000) + 1);
+    both_refuse(&more, TOP_UP_TERMS, TOP_UP_TERMS).await;
+}
+
+impl Script {
+    /// Both operators' resolution of a user withdrawal: the withdrawal's balance with
+    /// `available` and `held`, then the ETH house paying `house_fee`.
+    fn resolve_withdrawal(
+        &mut self,
+        op: &Op,
+        r: &Resolve,
+        available: u128,
+        held: u128,
+        house_fee: u128,
+    ) {
+        let body = resolution_body(self, op, r, false);
+        self.push(Some(op.account()), "attempt_resolved", body);
+        self.user_balance(available, held);
+        self.eth = self.eth.checked_sub(house_fee).expect("in range");
+        self.eth_balance(self.eth);
+    }
+
+    /// A reopening of a user withdrawal's completion or paid resolution: the hold back and its
+    /// fee back.
+    fn reopen_withdrawal(&mut self, op: &Op, attempt: u64, occurrence: u64, refund: u128) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_reopened",
+            serde_json::json!({"attempt": attempt, "id": op.id, "occurrence": occurrence}),
+        );
+        self.user_balance(
+            CREDITED.checked_sub(op.amount).expect("within the credit"),
+            op.amount,
+        );
+        self.eth = self.eth.checked_add(refund).expect("in range");
+        self.eth_balance(self.eth);
+    }
+}
+
+const BOUND: u128 = 60_000;
+
+/// A withdrawal of seat 1 sent at the house's nonce 0 on a paused rail: the script, the
+/// withdrawal and its send.
+fn uncertain_withdrawal() -> (Script, Op, Tx) {
+    let mut s = Script::credited();
+    let withdrawal = s.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    s.send_with(&withdrawal, 1, "send", 0, &first);
+    s.pause("USDT/ethereum", PAUSE_NONCE);
+    (s, withdrawal, first)
+}
+
+/// What `records[..cut]` restores to through the journal database, with `records[cut..]`
+/// replayed after it; `Err` names why the restore refused.
+async fn restored_then(records: &[Record], cut: usize) -> Result<crate::book::Book, String> {
+    let (chain, book) = crate::replay::replay(&records[..cut], &mut Free)
+        .await
+        .expect("the journal to the cut");
+    let value = crate::encoding4::decode(&crate::encoding4::encode_state(
+        &crate::encoding4::state(chain.head(), &book).expect("the cut's state"),
+    )?)?;
+    let (mut db, _dropped) = super::expiry::journal_db(&records[..cut]).await;
+    let (head, book) = crate::restore4::restore(&mut db, &value)
+        .await
+        .expect("the journal database answers")?;
+    let used = records[..cut]
+        .iter()
+        .map(|r| r.position.generation())
+        .collect();
+    let (_, book) = crate::replay::replay_after(
+        fbx_journal::Chain::resume(head, fbx_journal::RecordFormat::Two, None),
+        book,
+        &records[cut..],
+        &mut Free,
+        used,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(book)
+}
+
+#[tokio::test]
+async fn a_resolution_at_its_bound_restores_as_full_replay_and_one_below_is_held() {
+    let (base, withdrawal, _) = uncertain_withdrawal();
+    let at_bound = Resolve::paid(1, BOUND, RESOLVED_NONCE).at(MAX_FEE);
+    let mut s = base.clone();
+    s.resolve_withdrawal(
+        &withdrawal,
+        &at_bound,
+        CREDITED - WITHDRAWN,
+        0,
+        at_bound.fee(),
+    );
+    let (chain, book) = crate::replay::replay(&s.records, &mut Free)
+        .await
+        .expect("a resolution at its bound");
+    crate::snapshot::encode_4(chain.head(), &book).expect(
+        "encoding 4 holds a resolution at its bound: its gas is the attempt's limit and max fee",
+    );
+    let cut = s.records.len();
+    s.reopen_withdrawal(&withdrawal, 1, 1, at_bound.fee());
+    let restored = restored_then(&s.records, cut)
+        .await
+        .expect("the restore takes the resolution at its bound");
+    let (head, full) = crate::replay::replay(&s.records, &mut Free)
+        .await
+        .expect("the whole journal");
+    let full_state = crate::encoding4::state(head.head(), &full).expect("the full state");
+    let restored_state =
+        crate::encoding4::state(head.head(), &restored).expect("the restored state");
+    assert_eq!(
+        restored_state, full_state,
+        "a restore at the resolution and its reopening replayed after it give full replay's state"
+    );
+    assert_eq!(
+        restored.ledgers.as_ref().expect("custody").snapshot_hold(),
+        full.ledgers.as_ref().expect("custody").snapshot_hold(),
+        "the restored state holds a snapshot exactly when full replay's does"
+    );
+
+    let mut below = base.clone();
+    let under = Resolve::paid(1, 50_000, RESOLVED_NONCE);
+    below.resolve_withdrawal(&withdrawal, &under, CREDITED - WITHDRAWN, 0, under.fee());
+    let (chain, book) = crate::replay::replay(&below.records, &mut Free)
+        .await
+        .expect("a resolution below its bound");
+    let refused = crate::snapshot::encode_4(chain.head(), &book)
+        .expect_err("the writer holds a resolution's gas below its bound");
+    assert!(
+        refused
+            .to_string()
+            .contains("a snapshot of a receipt's gas"),
+        "{refused}"
+    );
+    let cut = below.records.len();
+    let why = restored_then(&below.records, cut)
+        .await
+        .expect_err("no restore takes a resolution's gas below its bound");
+    assert!(
+        why.contains("resolution fee differs from prepared attempt") || why.contains("plan 1zr"),
+        "{why}"
+    );
+}
+
+/// A withdrawal of seat 1 sent at the house's nonce 0, whose failure names a spender the writer
+/// cannot relate to its attempts: it is `ambiguous`, its hold kept, nothing booked (plan 1zo).
+/// With `own`, the spender is the send's own transaction, its gas charged by the failure.
+fn ambiguous_withdrawal(own: bool) -> (Script, Op, Tx) {
+    let mut s = Script::credited();
+    let withdrawal = s.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    s.send_with(&withdrawal, 1, "send", 0, &first);
+    let (txid, gas, network_fee) = if own {
+        (first.id.clone(), Some(21_000), fee(21_000))
+    } else {
+        ("5e".repeat(32), None, 0)
+    };
+    s.push(
+        Some(withdrawal.account()),
+        "withdrawal_failed",
+        serde_json::json!({
+            "id": withdrawal.id,
+            "network_fee": network_fee.to_string(),
+            "occurrence": 1,
+            "proof": [{"attempt": 1, "spenders": [spender(&txid, gas)]}],
+        }),
+    );
+    (s, withdrawal, first)
+}
+
+#[tokio::test]
+async fn an_ambiguous_ethereum_resolution_books_its_own_receipt() {
+    let (s, withdrawal, _) = ambiguous_withdrawal(false);
+    both_take(&s, "an ambiguous failure the writer cannot relate").await;
+    let mut paid = s.clone();
+    let below = Resolve::paid(1, 50_000, RESOLVED_NONCE);
+    paid.resolve_withdrawal(&withdrawal, &below, CREDITED - WITHDRAWN, 0, below.fee());
+    both_take(
+        &paid,
+        "a paid resolution of the ambiguous send with its gas",
+    )
+    .await;
+    let book = taken(&paid.records, "the paid resolution").await;
+    assert_eq!(state_of(&book, &withdrawal), State::Completed);
+    assert_eq!(
+        eth_house(&book),
+        wei(FUNDED - fee(50_000)),
+        "the ETH house paid the receipt's gas, not the bound"
+    );
+    let mut not_paid = s.clone();
+    let reverted = Resolve::not_paid(1, 45_000, RESOLVED_NONCE);
+    not_paid.resolve_withdrawal(&withdrawal, &reverted, CREDITED, 0, reverted.fee());
+    both_take(
+        &not_paid,
+        "a not_paid resolution of the ambiguous send with its gas",
+    )
+    .await;
+    let book = taken(&not_paid.records, "the not_paid resolution").await;
+    assert_eq!(state_of(&book, &withdrawal), State::Failed);
+    assert_eq!(held(&book), None, "the hold came back");
+    assert_eq!(
+        eth_house(&book),
+        wei(FUNDED - fee(45_000)),
+        "the ETH house paid the reverted send's gas once"
+    );
+    let mut over = s.clone();
+    let above = Resolve::paid(1, 60_001, RESOLVED_NONCE);
+    over.resolve_withdrawal(&withdrawal, &above, CREDITED - WITHDRAWN, 0, above.fee());
+    both_refuse_naming(
+        &over,
+        ABOVE_LIMIT,
+        "network_fee is gas used times effective price, within the bound",
+    )
+    .await;
+
+    let (charged, withdrawal, _) = ambiguous_withdrawal(true);
+    both_take(
+        &charged,
+        "an ambiguous failure that charged the send's own gas",
+    )
+    .await;
+    let mut twice = charged.clone();
+    twice.resolve_withdrawal(
+        &withdrawal,
+        &reverted,
+        CREDITED,
+        0,
+        fee(21_000) + reverted.fee(),
+    );
+    both_refuse_naming(
+        &twice,
+        "a not_paid resolution books its receipt's gas once",
+        "a not_paid resolution books its receipt's gas once",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_ethereum_resolution_carries_its_gas_beside_any_record() {
+    let (s, withdrawal, _) = uncertain_withdrawal();
+    let mut old = s.clone();
+    let bound = Resolve::paid(1, BOUND, RESOLVED_NONCE).at(MAX_FEE).old();
+    old.resolve_withdrawal(&withdrawal, &bound, CREDITED - WITHDRAWN, 0, bound.fee());
+    both_refuse_naming(
+        &old,
+        "an Ethereum resolution of a pilot-rules journal carries its gas",
+        "attempt_resolved has exactly its fields",
+    )
+    .await;
+
+    let mut mixed = Script::credited();
+    let withdrawal = mixed.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    mixed.send_with(&withdrawal, 1, "send", 0, &first);
+    mixed.execution(&withdrawal, 1, &first.id, 45_000);
+    mixed.send_with(&withdrawal, 2, "send", 1, &withdraw_tx(1, WITHDRAWN));
+    mixed.pause("USDT/ethereum", PAUSE_NONCE);
+    let mut control = mixed.clone();
+    let second = Resolve::paid(2, 50_000, RESOLVED_NONCE);
+    control.resolve_withdrawal(&withdrawal, &second, CREDITED - WITHDRAWN, 0, second.fee());
+    both_take(
+        &control,
+        "a resolution with its gas after a failed execution",
+    )
+    .await;
+    let book = taken(&control.records, "the resolution after a revert").await;
+    assert_eq!(eth_house(&book), wei(FUNDED - fee(45_000) - fee(50_000)));
+    let bound = Resolve::paid(2, BOUND, RESOLVED_NONCE).at(MAX_FEE).old();
+    mixed.resolve_withdrawal(&withdrawal, &bound, CREDITED - WITHDRAWN, 0, bound.fee());
+    both_refuse_naming(
+        &mixed,
+        "an Ethereum resolution of a pilot-rules journal carries its gas",
+        "attempt_resolved has exactly its fields",
+    )
+    .await;
+}
+
+/// A record body of `kind` for `account`, as a planted line parses it.
+fn planted(
+    account: Option<AccountId>,
+    kind: &str,
+    body: serde_json::Value,
+) -> (Option<AccountId>, Body) {
+    let mut line = serde_json::json!({
+        "account": account.map(|a| format!("{:032x}", a.get())),
+        "fmt": 2,
+        "gen": "0".repeat(32),
+        "kind": kind,
+        "prev": "0".repeat(64),
+        "seq": 1,
+        "time": "2026-11-21T01:03:00.000000Z",
+    });
+    line["body"] = body;
+    let parsed = Record::parse_line(&line.to_string())
+        .unwrap_or_else(|e| panic!("a {kind} record parses: {e}"));
+    (parsed.account, parsed.body)
+}
+
+/// A bump of the mainnet vectors' Bitcoin withdrawal: the same outpoint, the destination's
+/// amount, and 8,000 sat of change to the house, so 2,000 sat of fee; its bytes and txid.
+fn bitcoin_bump(spent: &str, destination: &str, house: &str) -> (String, String) {
+    let script = |address: &str| {
+        address
+            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            .expect("an address")
+            .assume_checked()
+            .script_pubkey()
+    };
+    let tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: spent.parse().expect("a txid"),
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence(0xFFFF_FFFD),
+            witness: bitcoin::Witness::from_slice(&[vec![0x30_u8; 71], vec![0x02_u8; 33]]),
+        }],
+        output: vec![
+            bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(20_000),
+                script_pubkey: script(destination),
+            },
+            bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(8_000),
+                script_pubkey: script(house),
+            },
+        ],
+    };
+    (
+        hex(&bitcoin::consensus::encode::serialize(&tx)),
+        tx.compute_txid().to_string(),
+    )
+}
+
+/// The mainnet vectors up to their Bitcoin withdrawal's completion, then a bump of it
+/// authorized and prepared: the journal, the index of the completion in the vectors, the
+/// withdrawal's id and account, and the bump's txid.
+fn bitcoin_bumped(records: &[Record]) -> (Vec<Record>, usize, u64, Option<AccountId>, String) {
+    let line = |i: usize| -> serde_json::Value {
+        serde_json::from_str(&records[i].to_line().expect("line")).expect("json")
+    };
+    let find = |kind: &str, also: &str| {
+        records
+            .iter()
+            .position(|r| {
+                let text = r.to_line().expect("line");
+                text.contains(&format!("\"kind\":\"{kind}\"")) && text.contains(also)
+            })
+            .unwrap_or_else(|| panic!("the vectors hold a {kind}"))
+    };
+    let at = find("withdrawal_completed", "");
+    let authorized = line(find("attempt_authorized", ""));
+    let auth = &authorized["body"];
+    let id = auth["id"].as_u64().expect("an id");
+    let house = line(find("house_address", "\"rail\":\"BTC/bitcoin\""))["body"]["address"]
+        .as_str()
+        .expect("the house")
+        .to_owned();
+    let destination = auth["destination"]
+        .as_str()
+        .expect("a destination")
+        .to_owned();
+    let (tx, txid) = bitcoin_bump(
+        auth["inputs_or_nonce"][0]["txid"]
+            .as_str()
+            .expect("an outpoint"),
+        &destination,
+        &house,
+    );
+    let account = records[at].account;
+    let prefix = super::zr::mainnet_with(
+        at,
+        &[
+            planted(
+                account,
+                "attempt_authorized",
+                serde_json::json!({
+                    "amount": "20000", "attempt": 2, "destination": destination, "fence": 2,
+                    "id": id, "inputs_or_nonce": auth["inputs_or_nonce"], "kind": "bump",
+                }),
+            ),
+            planted(
+                account,
+                "withdrawal_prepared",
+                serde_json::json!({
+                    "attempt": 2, "change": 1, "expiry": null, "fence": 2, "id": id,
+                    "kind": "bump", "network_fee": "2000", "tx": tx, "txid": txid,
+                }),
+            ),
+        ],
+    );
+    (prefix, at, id, account, txid)
+}
+
+#[tokio::test]
+async fn a_bitcoin_second_payment_completes_in_place_with_null_gas() {
+    let records = pilot_records();
+    let (prefix, at, id, account, txid) = bitcoin_bumped(&records);
+    let completed: serde_json::Value =
+        serde_json::from_str(&records[at].to_line().expect("line")).expect("json");
+    let (mut chain, mut book) = crate::replay::replay(&prefix, &mut Free)
+        .await
+        .expect("the bump is taken");
+    let time = prefix.last().expect("records").time;
+    let mut journal = prefix.clone();
+    let mut old_form = prefix.clone();
+    let mut old_body = completed["body"].clone();
+    old_body.as_object_mut().expect("a body").remove("gas");
+    let mut tail = vec![planted(account, "withdrawal_completed", old_body)];
+    tail.extend(
+        records[at + 1..at + 3]
+            .iter()
+            .map(|r| (r.account, r.body.clone())),
+    );
+    let mut appended = chain.clone();
+    for (who, body) in tail {
+        old_form.push(appended.append(time, who, body).expect("appends"));
+    }
+    for event in [
+        ("withdrawal_completed", completed["body"].clone()),
+        (
+            "withdrawal_paid_twice",
+            serde_json::json!({
+                "amount": "20000", "attempt": 2,
+                "block": {"hash": "e1".repeat(32), "height": 870_008},
+                "gas": null, "id": id, "network_fee": "2000", "occurrence": 1, "txid": txid,
+            }),
+        ),
+    ] {
+        let event = CustodyEvent::pilot_rules(event.0, &event.1).expect("a plan 1zr record");
+        let mut tx = crate::book::Tx::new(chain, time);
+        book.receipt(&mut tx, event).expect("the writer books it");
+        journal.extend(tx.records);
+        chain = tx.chain;
+    }
+    let mut tx = crate::book::Tx::new(chain, time);
+    book.reopen(&mut tx, id, 1, 1)
+        .expect("the completion's block left the chain");
+    let promoted = tx
+        .records
+        .iter()
+        .rev()
+        .map(|r| r.to_line().expect("line"))
+        .find(|text| text.contains("\"kind\":\"withdrawal_completed\""))
+        .expect("the reopening completes the second payment in place");
+    assert!(
+        promoted.contains("\"gas\":null") && promoted.contains("\"attempt\":2"),
+        "a Bitcoin completion in a pilot-rules journal carries null gas: {promoted}"
+    );
+    journal.extend(tx.records);
+    taken(&journal, "a Bitcoin second payment completed in place").await;
+    assert_eq!(
+        checker_fails(&journal),
+        Vec::<String>::new(),
+        "the checker takes the writer's Bitcoin records"
+    );
+    refused_with(&old_form, WRITER_DIFFERS).await;
+    assert!(
+        checker_fails(&old_form)
+            .iter()
+            .any(|f| f.contains("withdrawal_completed has exactly its fields")),
+        "the checker refuses a Bitcoin completion without its null gas"
+    );
+}
+
+/// The mainnet vectors up to their Bitcoin withdrawal's completion, sent and in flight, then
+/// `tail`, each as the writer would have to write it.
+fn bitcoin_in_flight_with(tail: &[(Option<AccountId>, Body)]) -> Vec<Record> {
+    let records = pilot_records();
+    let at = records
+        .iter()
+        .position(|r| {
+            r.to_line()
+                .expect("line")
+                .contains("\"kind\":\"withdrawal_completed\"")
+        })
+        .expect("the mainnet vectors complete a Bitcoin withdrawal");
+    super::zr::mainnet_with(at, tail)
+}
+
+/// The id of the mainnet vectors' Bitcoin withdrawal: its request's sequence number.
+fn bitcoin_withdrawal_id() -> u64 {
+    pilot_records()
+        .iter()
+        .find_map(|r| {
+            let line: serde_json::Value =
+                serde_json::from_str(&r.to_line().expect("line")).expect("json");
+            (line["kind"] == "withdrawal_requested" && line["body"]["rail"] == "BTC/bitcoin")
+                .then_some(line["seq"].as_u64().expect("a seq"))
+        })
+        .expect("the vectors request a Bitcoin withdrawal")
+}
+
+/// Both operators' `attempt_resolved` of the Bitcoin withdrawal in record format 2's form, from
+/// the vectors' resolution re-signed.
+fn bitcoin_resolution(outcome: &str) -> (Option<AccountId>, Body) {
+    let records = pilot_records();
+    let template = records
+        .iter()
+        .find(|r| {
+            r.to_line()
+                .expect("line")
+                .contains("\"kind\":\"attempt_resolved\"")
+        })
+        .expect("the vectors resolve an attempt");
+    let id = bitcoin_withdrawal_id();
+    super::zr::changed(template, &[0, 1], |body| {
+        let fields = body.as_object_mut().expect("a body");
+        fields.remove("gas");
+        fields.remove("network_fee");
+        body["id"] = id.into();
+        body["outcome"] = outcome.into();
+        body["block"] = serde_json::json!({"hash": "e2".repeat(32), "height": 870_009});
+        body["nonce"] = "0f0e0d0c0b0a09080706050403020100".into();
+    })
+}
+
+#[tokio::test]
+async fn a_bitcoin_resolution_is_taken_only_for_an_ambiguous_withdrawal() {
+    let id = bitcoin_withdrawal_id();
+    let account = Some(AccountId::new(SEAT_ACCOUNT));
+    let ambiguous = planted(
+        account,
+        "withdrawal_failed",
+        serde_json::json!({
+            "id": id,
+            "network_fee": "0",
+            "occurrence": 1,
+            "proof": [{"attempt": 1, "spenders": [
+                {"block": {"hash": "e3".repeat(32), "height": 870_008}, "txid": "5e".repeat(32)},
+            ]}],
+        }),
+    );
+    let released = planted(
+        account,
+        "balance",
+        serde_json::json!({
+            "asset": "BTC", "available": "30000", "book": null, "held": "0", "reserved": "0",
+        }),
+    );
+    let control = bitcoin_in_flight_with(&[ambiguous, bitcoin_resolution("not_paid"), released]);
+    let book = taken(
+        &control,
+        "an ambiguous Bitcoin withdrawal resolved in record format 2's form",
+    )
+    .await;
+    assert_eq!(
+        book.ledgers.as_ref().expect("custody").withdrawals[&id].state,
+        State::Failed
+    );
+    assert_eq!(
+        checker_fails(&control),
+        Vec::<String>::new(),
+        "the final-stage checker takes the same records"
+    );
+    let plant = bitcoin_in_flight_with(&[bitcoin_resolution("paid")]);
+    refused_with(
+        &plant,
+        "a Bitcoin withdrawal is resolved only while it is ambiguous",
+    )
+    .await;
+    assert!(
+        checker_fails(&plant)
+            .iter()
+            .any(|f| f.contains("a Bitcoin withdrawal is resolved only while it is ambiguous")),
+        "the checker refuses a Bitcoin resolution of a withdrawal that is not ambiguous"
+    );
+}
+
+/// `script` with a USDT reconciliation cut at its last record, its chain holding what the
+/// journal owes, and `out` listed as final and unjournaled with the difference that makes.
+async fn usdt_reconciled(script: &Script, out: Vec<FinalOut>) -> Script {
+    let book = taken(&script.records, "the journal before its reconciliation").await;
+    let at = script.records.last().expect("records").position;
+    let mut l = book.ledgers.clone().expect("custody");
+    let cut = l.cut(Asset::Usdt, at).expect("a cut");
+    let reading = ChainReading {
+        heights: vec![RailHeight {
+            rail: "USDT/ethereum".to_owned(),
+            block: Block {
+                hash: [7; 32],
+                height: 26_404_500,
+            },
+        }],
+        holdings: u128::try_from(cut.owed).expect("owed is not negative"),
+        final_unjournaled_in: Vec::new(),
+        final_unjournaled_out: Vec::new(),
+        foreign: Vec::new(),
+    };
+    let mut event = l
+        .reconcile_check(Asset::Usdt, at, reading)
+        .expect("a reconciliation with no out entry");
+    if let CustodyEvent::Reconciliation {
+        final_unjournaled_out,
+        difference,
+        ..
+    } = &mut event
+    {
+        for entry in out {
+            *difference = difference
+                .checked_add(i128::try_from(entry.amount).expect("small"))
+                .expect("in range");
+            final_unjournaled_out.push(entry);
+        }
+    }
+    let mut s = script.clone();
+    let record = s
+        .chain
+        .append(s.time, None, Body::Custody(event))
+        .expect("the reconciliation appends");
+    s.records.push(record);
+    s
+}
+
+#[tokio::test]
+async fn a_usdt_reconciliation_never_lists_a_resolved_withdrawals_principal() {
+    let (mut s, withdrawal, _) = uncertain_withdrawal();
+    let paid = Resolve::paid(1, 50_000, RESOLVED_NONCE);
+    s.resolve_withdrawal(&withdrawal, &paid, CREDITED - WITHDRAWN, 0, paid.fee());
+    let control = usdt_reconciled(&s, Vec::new()).await;
+    both_take(&control, "a USDT reconciliation after a paid resolution").await;
+    let listed = usdt_reconciled(&s, vec![first_out(&withdrawal, WITHDRAWN)]).await;
+    refused_with(
+        &listed.records,
+        "an out entry names a resolved attempt at the cut",
+    )
+    .await;
+    let fails = checker_fails(&listed.records);
+    assert!(
+        fails
+            .iter()
+            .any(|f| f.contains("no out entry names an attempt a live resolution names")),
+        "the checker refuses the resolved withdrawal's principal in the USDT record: {fails:?}"
+    );
 }

@@ -13,7 +13,7 @@ use fbx_journal::{
 
 use crate::error::{Reason, WriterError};
 use crate::ledgers::{
-    Cancel, ChainReading, Classified, Cut, Kind, Landing, Ledgers, NewDisposition, Outcomes,
+    Cancel, ChainReading, Classified, Cut, Gas, Kind, Landing, Ledgers, NewDisposition, Outcomes,
     Settles, Step, faucet_credits, rail_asset, units, utc_day,
 };
 use crate::writer::{Markets, RULE_VERSION, Request};
@@ -210,6 +210,9 @@ pub(crate) struct Book {
     pub(crate) engine: Engine,
     /// The seal position of each batch the book has sealed, by batch id.
     pub(crate) batches: BTreeMap<u64, Position>,
+    /// Whether the book has switched to encoding 5 and keeps only the batches K names (spec
+    /// 001zz section 5, S2).
+    pub(crate) pruned: bool,
     /// The sealed batch's seal, while its outcome is pending.
     pub(crate) sealed: Option<Position>,
     /// The sealed batch's frozen reference; after an outcome, the last one.
@@ -360,6 +363,7 @@ impl Book {
         Self {
             engine: Engine::new(EngineConfig::spec1()),
             batches: BTreeMap::new(),
+            pruned: false,
             sealed: None,
             reference: None,
             placed: BTreeMap::new(),
@@ -477,9 +481,14 @@ impl Book {
                 | PilotKind::RailClosing { .. }
                 | PilotKind::FundingStop { .. },
             ) => None,
-            PilotEvent::Kind(
-                PilotKind::AttemptAuthorized { id, .. } | PilotKind::AttemptResolved { id, .. },
-            ) => Some(self.custody()?.withdrawal_account(*id)?),
+            PilotEvent::Kind(PilotKind::AttemptAuthorized { id, .. }) => {
+                Some(self.custody()?.withdrawal_account(*id)?)
+            }
+            PilotEvent::Kind(PilotKind::AttemptResolved { id, .. }) => {
+                self.custody()?
+                    .refuse_without_gas(*id, crate::ledgers::ETH_RESOLUTION_GAS_NEEDED)?;
+                Some(self.custody()?.withdrawal_account(*id)?)
+            }
             PilotEvent::HouseAddress { base, .. } => match base.as_ref() {
                 CustodyEvent::HouseAddress { asset, .. } => Some(ledger_id(Ledger::House, *asset)),
                 CustodyEvent::Pilot(_)
@@ -534,6 +543,10 @@ impl Book {
                 }
                 "sweep_requested" => Some(ledger_id(Ledger::House, Asset::Usdt)),
                 "top_up_requested" => Some(ledger_id(Ledger::House, Asset::Eth)),
+                "attempt_resolved" => {
+                    let (id, _, _) = zr_resolution(zr)?;
+                    Some(self.custody()?.withdrawal_account(id)?)
+                }
                 _ => return Err(WriterError::refused(crate::ledgers::ZR_LATER)),
             },
         };
@@ -544,6 +557,7 @@ impl Book {
                 occurrence,
                 ..
             }) => Some((*id, *attempt, *occurrence)),
+            PilotEvent::Zr(zr) if zr.kind() == "attempt_resolved" => Some(zr_resolution(zr)?),
             PilotEvent::Kind(_)
             | PilotEvent::Deposit { .. }
             | PilotEvent::Prepared { .. }
@@ -607,12 +621,25 @@ impl Book {
         Ok(at)
     }
 
-    /// Whether the custodies hold a house operation, which encoding 4 cannot write until S5
-    /// (plan 1zr section 5).
-    pub(crate) fn holds_house_operation(&self) -> bool {
+    /// Refuses a state encoding 4 cannot hold until plan 1zr's S5 ([`Ledgers::snapshot_hold`]).
+    pub(crate) fn snapshot_hold(&self) -> Result<(), String> {
+        self.ledgers.as_ref().map_or(Ok(()), Ledgers::snapshot_hold)
+    }
+
+    /// Whether a restore could not rebuild an authorization's age from this state, which
+    /// encoding 4 and 5 cannot carry until plan 1zs's slice 15 (section 2.4).
+    pub(crate) fn holds_expiry_clock(&self) -> bool {
         self.ledgers
             .as_ref()
-            .is_some_and(Ledgers::holds_house_operation)
+            .is_some_and(Ledgers::holds_expiry_clock)
+    }
+
+    /// Whether the limits in force carry plan 1zs's five-key form, whose snapshot encoding 4
+    /// cannot write until slice 15 (plan 1zs section 3.2).
+    pub(crate) fn limits_have_deposit_day(&self) -> bool {
+        self.ledgers
+            .as_ref()
+            .is_some_and(|ledgers| ledgers.limits().has_deposit_day())
     }
 
     pub(crate) fn note_record_time(&mut self, time: UtcMicros) {
@@ -625,6 +652,15 @@ impl Book {
         self.ledgers
             .as_ref()
             .is_some_and(|ledgers| ledgers.active_wallet(rail, address, time))
+    }
+
+    /// Whether `event` is a recovery preparation of its withdrawal at `time` (plan 1zs R1x).
+    pub(crate) fn recovery_preparation(
+        &self,
+        event: &CustodyEvent,
+        time: UtcMicros,
+    ) -> Result<bool, WriterError> {
+        self.custody()?.recovery_preparation(event, time)
     }
 
     /// The open batch's rule version, the market limits in force, and those waiting for the
@@ -864,7 +900,7 @@ impl Book {
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?;
         ledgers
-            .dispose(rail, identity, new, block, position)
+            .dispose(rail, identity, new, block, position, utc_day(tx.time))
             .map_err(WriterError::after_change)?;
         match kind {
             Kind::Suspense(_, asset) => {
@@ -1051,6 +1087,42 @@ impl Book {
         if self.sums.is_some() {
             self.sums = Some(BTreeMap::new());
         }
+    }
+
+    /// K(state): the batches a live order, the sealed batch and the orders it seals, and the
+    /// rotation numbers name (spec 001zz section 5, S2).
+    fn kept_batches(&self) -> BTreeSet<u64> {
+        let mut keep = BTreeSet::new();
+        for batch in self.engine.live_batches().flatten() {
+            keep.insert(batch.get());
+        }
+        for (_, batch) in self.engine.rotation().entries() {
+            keep.insert(batch.get());
+        }
+        if let Some(batch) = self.engine.sealed_batch() {
+            keep.insert(batch.get());
+        }
+        for order in self.engine.sealed_orders() {
+            keep.insert(order.batch.get());
+        }
+        keep
+    }
+
+    /// Switches the book to encoding 5: pruned from now on and keeping only K's batches.
+    /// Applying the switch to a book that is already pruned changes nothing (spec 001zz
+    /// section 5, S2).
+    pub(crate) fn switch_pruned(&mut self) {
+        self.pruned = true;
+        self.prune();
+    }
+
+    /// After the switch, drops every batch K does not name.
+    fn prune(&mut self) {
+        if !self.pruned {
+            return;
+        }
+        let keep = self.kept_batches();
+        self.batches.retain(|b, _| keep.contains(b));
     }
 
     /// Keeps each asset's U + S + H + F at `at`, the last record of a transaction a replay wrote
@@ -1275,6 +1347,12 @@ impl Book {
         if let Some(first) = self.custody()?.requested_at(account, client_id) {
             return Ok(first);
         }
+        if self.custody()?.is_pilot_rules() && self.custody()?.rail_expired(rail, tx.time) {
+            return Err(WriterError::refused_as(
+                Reason::Limit,
+                "a request on a rail with an expired attempt",
+            ));
+        }
         if ledger_of(account).is_some() {
             return Err(WriterError::refused("a withdrawal by no user's account"));
         }
@@ -1340,6 +1418,40 @@ impl Book {
         tx: &mut Tx,
         event: &CustodyEvent,
     ) -> Result<Position, WriterError> {
+        if self.custody()?.recovery_preparation(event, tx.time)? {
+            return Err(WriterError::refused(
+                "a recovery preparation is taken only with its final completion",
+            ));
+        }
+        self.prepare_inner(tx, event, None)
+    }
+
+    /// Writes a recovery preparation and its final completion together (plan 1zs R1x): an
+    /// expired send or bump read from the chain while its rail is paused, journaled with the
+    /// completion that ends the withdrawal, so no reader sees bytes that are not final.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
+    /// `landing` is that attempt's completion.
+    pub(crate) fn prepare_recovery(
+        &mut self,
+        tx: &mut Tx,
+        event: &CustodyEvent,
+        landing: Landing,
+    ) -> Result<Position, WriterError> {
+        if !self.custody()?.recovery_preparation(event, tx.time)? {
+            return Err(WriterError::refused("not a recovery preparation"));
+        }
+        self.prepare_inner(tx, event, Some(landing))
+    }
+
+    fn prepare_inner(
+        &mut self,
+        tx: &mut Tx,
+        event: &CustodyEvent,
+        landing: Option<Landing>,
+    ) -> Result<Position, WriterError> {
         let base = match event {
             CustodyEvent::Pilot(pilot) => match pilot.as_ref() {
                 fbx_journal::PilotEvent::Prepared { base, fence } => {
@@ -1390,6 +1502,7 @@ impl Book {
         else {
             return Err(WriterError::refused("not a withdrawal_prepared"));
         };
+        self.ledgers_mut()?.inventory_tick(tx.time);
         let account = match self.custody()?.prepare_check(*id, *attempt, *kind)? {
             Step::Repeat(first) => {
                 self.custody()?.prepare_repeat_check(event)?;
@@ -1405,6 +1518,9 @@ impl Book {
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?
             .prepared(event, position)?;
+        if let Some(landing) = landing {
+            self.complete(tx, *id, landing)?;
+        }
         Ok(position)
     }
 
@@ -1493,43 +1609,193 @@ impl Book {
         id: u64,
         landing: Landing,
     ) -> Result<Position, WriterError> {
+        self.custody()?
+            .refuse_without_gas(id, crate::ledgers::GAS_NEEDED)?;
         match self.custody()?.complete_check(id, landing)? {
             Outcomes::Repeat(first) => Ok(first),
             Outcomes::New(account, occurrence) => {
-                self.write_completion(tx, id, account, occurrence, landing)
+                let receipt =
+                    self.null_gas(|| crate::ledgers::zr_completion(id, occurrence, landing, None))?;
+                self.write_completion_as(tx, id, account, occurrence, landing, receipt)
             }
         }
     }
 
-    fn write_completion(
+    /// Writes a completion and its balances; with a receipt, its plan 1zr record, whose network
+    /// fee is the gas used times the effective price, or the prepared bound when its `gas` is
+    /// null on a Bitcoin rail.
+    fn write_completion_as(
         &mut self,
         tx: &mut Tx,
         id: u64,
         account: AccountId,
         occurrence: u64,
         landing: Landing,
+        receipt: Option<(Option<Gas>, CustodyEvent)>,
     ) -> Result<Position, WriterError> {
-        let position = tx
-            .push(
-                Some(account),
-                Body::Custody(CustodyEvent::WithdrawalCompleted {
+        let (gas, event) = match receipt {
+            Some((gas, event)) => (gas, event),
+            None => (
+                None,
+                CustodyEvent::WithdrawalCompleted {
                     id,
                     attempt: landing.attempt,
                     occurrence,
                     block: landing.block,
                     network_fee: landing.network_fee,
                     txid: landing.txid,
-                }),
-            )
+                },
+            ),
+        };
+        let position = tx
+            .push(Some(account), Body::Custody(event))
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
-        let settles = self
-            .ledgers_mut()?
+        let ledgers = self.ledgers_mut()?;
+        let settles = ledgers
             .completed(id, occurrence, landing, position)
             .map_err(WriterError::after_change)?;
+        if let Some(gas) = gas {
+            ledgers.note_receipt_gas(id, landing.attempt, occurrence, gas);
+        }
         self.balances(&before, tx, false)?;
         self.house_block(tx, settles)?;
         Ok(position)
+    }
+
+    /// Writes a plan 1zr record a pilot-rules journal books from a receipt (plan 1zr section 4):
+    /// a completion or paid-twice record with its actual gas, a failed execution, or a failure
+    /// whose spenders carry gas. On a Bitcoin rail a completion or paid-twice record carries a
+    /// null `gas` and books its prepared fee; on an Ethereum rail a null `gas` is refused. A
+    /// repeat answers its record. A refusal changes nothing.
+    pub(crate) fn receipt(
+        &mut self,
+        tx: &mut Tx,
+        event: CustodyEvent,
+    ) -> Result<Position, WriterError> {
+        if !self.custody()?.terms().is_pilot_rules() {
+            return Err(WriterError::refused(
+                "pilot records require a pilot-rules journal: a pilot-rules kind is refused in a test journal",
+            ));
+        }
+        let zr = crate::ledgers::zr_of(&event)
+            .cloned()
+            .ok_or_else(|| WriterError::refused("not a plan 1zr record"))?;
+        let next = |journaled: u64, occurrence: u64| {
+            if journaled == occurrence {
+                Ok(())
+            } else {
+                Err(WriterError::refused("a receipt's occurrence is not next"))
+            }
+        };
+        match zr.kind() {
+            "withdrawal_completed" => {
+                let r = crate::ledgers::receipt_of(&zr)?;
+                let checked = if let Some(gas) = r.gas {
+                    self.custody()?.complete_gas_check(r.id, r.landing, gas)?
+                } else {
+                    self.custody()?
+                        .refuse_without_gas(r.id, crate::ledgers::GAS_NEEDED)?;
+                    self.custody()?.complete_check(r.id, r.landing)?
+                };
+                match checked {
+                    Outcomes::Repeat(first) => Ok(first),
+                    Outcomes::New(account, occurrence) => {
+                        next(r.occurrence, occurrence)?;
+                        self.write_completion_as(
+                            tx,
+                            r.id,
+                            account,
+                            occurrence,
+                            r.landing,
+                            Some((r.gas, event)),
+                        )
+                    }
+                }
+            }
+            "withdrawal_paid_twice" => self.paid_twice_receipt(tx, &zr, event),
+            "attempt_execution_failed" => {
+                let r = crate::ledgers::receipt_of(&zr)?;
+                let gas = r
+                    .gas
+                    .ok_or_else(|| WriterError::refused("a failed execution carries its gas"))?;
+                match self.custody()?.execution_check(r.id, r.landing, gas)? {
+                    Outcomes::Repeat(first) => Ok(first),
+                    Outcomes::New(account, occurrence) => {
+                        next(r.occurrence, occurrence)?;
+                        let position = tx
+                            .push(Some(account), Body::Custody(event))
+                            .map_err(WriterError::refused)?;
+                        let settles = self
+                            .ledgers_mut()?
+                            .execution_failed(r.id, occurrence, r.landing, gas, position)
+                            .map_err(WriterError::after_change)?;
+                        self.house_block(tx, settles)?;
+                        Ok(position)
+                    }
+                }
+            }
+            "withdrawal_failed" => {
+                let failure = crate::ledgers::gas_failure_of(&zr)?;
+                match self.custody()?.fail_gas_check(&failure)?.0 {
+                    Outcomes::Repeat(first) => Ok(first),
+                    Outcomes::New(account, occurrence) => {
+                        next(failure.occurrence, occurrence)?;
+                        self.write_failure(
+                            tx,
+                            failure.id,
+                            account,
+                            occurrence,
+                            &failure.proof,
+                            failure.network_fee,
+                            Some(event),
+                        )
+                    }
+                }
+            }
+            _ => Err(WriterError::refused(crate::ledgers::ZR_LATER)),
+        }
+    }
+
+    /// Writes a plan 1zr `withdrawal_paid_twice` booked from a receipt ([`Self::receipt`]): with
+    /// its gas on an Ethereum rail, `gas` null on a Bitcoin one. A repeat answers its record.
+    fn paid_twice_receipt(
+        &mut self,
+        tx: &mut Tx,
+        zr: &fbx_journal::ZrEvent,
+        event: CustodyEvent,
+    ) -> Result<Position, WriterError> {
+        let r = crate::ledgers::receipt_of(zr)?;
+        if r.gas.is_none() {
+            self.custody()?
+                .refuse_without_gas(r.id, crate::ledgers::PAID_GAS_NEEDED)?;
+        }
+        let amount = zr
+            .body()
+            .get("amount")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| text.parse::<u128>().ok())
+            .ok_or_else(|| WriterError::refused("a withdrawal_paid_twice without its amount"))?;
+        match self
+            .custody()?
+            .paid_twice_gas_check(r.id, r.landing, amount, r.gas)?
+        {
+            Outcomes::Repeat(first) => Ok(first),
+            Outcomes::New(account, occurrence) => {
+                if r.occurrence != occurrence {
+                    return Err(WriterError::refused("a receipt's occurrence is not next"));
+                }
+                self.write_paid_twice(
+                    tx,
+                    r.id,
+                    account,
+                    occurrence,
+                    r.landing,
+                    amount,
+                    Some((r.gas, event)),
+                )
+            }
+        }
     }
 
     /// Writes `withdrawal_paid_twice`: a second attempt final after the live completion. The
@@ -1542,14 +1808,52 @@ impl Book {
         landing: Landing,
         amount: u128,
     ) -> Result<Position, WriterError> {
+        self.custody()?
+            .refuse_without_gas(id, crate::ledgers::PAID_GAS_NEEDED)?;
         let (account, occurrence) = match self.custody()?.paid_twice_check(id, landing, amount)? {
             Outcomes::Repeat(first) => return Ok(first),
             Outcomes::New(account, occurrence) => (account, occurrence),
         };
-        let position = tx
-            .push(
-                Some(account),
-                Body::Custody(CustodyEvent::WithdrawalPaidTwice {
+        let receipt =
+            self.null_gas(|| crate::ledgers::zr_paid_twice(id, occurrence, landing, amount, None))?;
+        self.write_paid_twice(tx, id, account, occurrence, landing, amount, receipt)
+    }
+
+    /// The plan 1zr form a pilot-rules journal writes for a Bitcoin receipt, whose `gas` is null
+    /// (plan 1zr section 4); `None` in any other journal, which keeps record format 2's form. An
+    /// Ethereum receipt never reaches here in a pilot-rules journal: its gas is required first.
+    fn null_gas(
+        &self,
+        event: impl FnOnce() -> Result<CustodyEvent, WriterError>,
+    ) -> Result<Option<(Option<Gas>, CustodyEvent)>, WriterError> {
+        if self.custody()?.is_pilot_rules() {
+            Ok(Some((None, event()?)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Writes a paid-twice record and what it moves; with a receipt, its plan 1zr record. A house
+    /// operation's moves no principal: only its gas leaves the ETH house (plan 1zr section 4).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a paid-twice record's fields, as the paid_twice call takes them"
+    )]
+    fn write_paid_twice(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        account: AccountId,
+        occurrence: u64,
+        landing: Landing,
+        amount: u128,
+        receipt: Option<(Option<Gas>, CustodyEvent)>,
+    ) -> Result<Position, WriterError> {
+        let (gas, event) = match receipt {
+            Some((gas, event)) => (gas, event),
+            None => (
+                None,
+                CustodyEvent::WithdrawalPaidTwice {
                     id,
                     attempt: landing.attempt,
                     occurrence,
@@ -1557,26 +1861,34 @@ impl Book {
                     block: landing.block,
                     network_fee: landing.network_fee,
                     txid: landing.txid,
-                }),
-            )
+                },
+            ),
+        };
+        let position = tx
+            .push(Some(account), Body::Custody(event))
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
-        let settles = self
-            .ledgers_mut()?
+        let ledgers = self.ledgers_mut()?;
+        let settles = ledgers
             .paid(id, occurrence, landing, position)
             .map_err(WriterError::after_change)?;
-        let taken = take_user(
-            &mut self.engine,
-            account,
-            settles.asset,
-            amount,
-            "a paid-twice",
-        )?;
-        let ledgers = self.ledgers_mut()?;
-        let owed = ledgers
-            .debt(account, settles.asset)
-            .saturating_add(amount.saturating_sub(taken));
-        ledgers.set_debt(account, settles.asset, owed);
+        if let Some(gas) = gas {
+            ledgers.note_receipt_gas(id, landing.attempt, occurrence, gas);
+        }
+        if settles.amount != 0 {
+            let taken = take_user(
+                &mut self.engine,
+                account,
+                settles.asset,
+                settles.amount,
+                "a paid-twice",
+            )?;
+            let ledgers = self.ledgers_mut()?;
+            let owed = ledgers
+                .debt(account, settles.asset)
+                .saturating_add(settles.amount.saturating_sub(taken));
+            ledgers.set_debt(account, settles.asset, owed);
+        }
         self.balances(&before, tx, false)?;
         self.house_block(tx, settles)?;
         Ok(position)
@@ -1628,7 +1940,15 @@ impl Book {
                 .custody()
                 .and_then(|l| l.occurrence(id, paid))
                 .map_err(WriterError::after_change)?;
-            self.write_completion(tx, id, account, next, landing)
+            let receipt = if self.custody()?.is_pilot_rules() {
+                let gas = self.custody()?.receipt_gas_of(id, paid, paid_occurrence);
+                let event = crate::ledgers::zr_completion(id, next, landing, gas)
+                    .map_err(WriterError::after_change)?;
+                Some((gas, event))
+            } else {
+                None
+            };
+            self.write_completion_as(tx, id, account, next, landing, receipt)
                 .map_err(WriterError::after_change)?;
         }
         Ok(position)
@@ -1673,13 +1993,15 @@ impl Book {
             .ledgers_mut()?
             .unpaid(id, attempt, occurrence, position)
             .map_err(WriterError::after_change)?;
-        credit_user(
-            &mut self.engine,
-            account,
-            settles.asset,
-            settles.amount,
-            "a paid-twice reversal",
-        )?;
+        if settles.amount != 0 {
+            credit_user(
+                &mut self.engine,
+                account,
+                settles.asset,
+                settles.amount,
+                "a paid-twice reversal",
+            )?;
+        }
         self.balances(&before, tx, false)?;
         self.house_block(tx, settles)?;
         Ok(position)
@@ -1698,36 +2020,61 @@ impl Book {
         proof: &[ProofAttempt],
         network_fee: u128,
     ) -> Result<Position, WriterError> {
+        self.custody()?
+            .refuse_without_gas(id, crate::ledgers::FAIL_GAS_NEEDED)?;
         let (account, occurrence) = match self.custody()?.fail_check(id, proof, network_fee)?.0 {
             Outcomes::Repeat(first) => return Ok(first),
             Outcomes::New(account, occurrence) => (account, occurrence),
         };
+        self.write_failure(tx, id, account, occurrence, proof, network_fee, None)
+    }
+
+    /// Writes a failure and what it moves; with an event, its plan 1zr record, whose spenders
+    /// carry gas.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a failure's record fields, as the failed call takes them"
+    )]
+    fn write_failure(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        account: AccountId,
+        occurrence: u64,
+        proof: &[ProofAttempt],
+        network_fee: u128,
+        event: Option<CustodyEvent>,
+    ) -> Result<Position, WriterError> {
+        let gassed = event.is_some();
+        let event = event.unwrap_or_else(|| CustodyEvent::WithdrawalFailed {
+            id,
+            occurrence,
+            network_fee,
+            proof: proof.to_vec(),
+        });
         let position = tx
-            .push(
-                Some(account),
-                Body::Custody(CustodyEvent::WithdrawalFailed {
-                    id,
-                    occurrence,
-                    network_fee,
-                    proof: proof.to_vec(),
-                }),
-            )
+            .push(Some(account), Body::Custody(event))
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
-        let Some((settles, hold)) = self
-            .ledgers_mut()?
+        let ledgers = self.ledgers_mut()?;
+        if gassed {
+            ledgers.note_gas_failure(id, occurrence);
+        }
+        let Some((settles, hold)) = ledgers
             .failed(id, occurrence, proof, network_fee, position)
             .map_err(WriterError::after_change)?
         else {
             return Ok(position);
         };
-        credit_user(
-            &mut self.engine,
-            account,
-            settles.asset,
-            hold,
-            "a failure's released hold",
-        )?;
+        if hold != 0 {
+            credit_user(
+                &mut self.engine,
+                account,
+                settles.asset,
+                hold,
+                "a failure's released hold",
+            )?;
+        }
         self.balances(&before, tx, false)?;
         self.house_block(tx, settles)?;
         Ok(position)
@@ -1757,18 +2104,20 @@ impl Book {
             .ledgers_mut()?
             .unfailed(id, occurrence, position)
             .map_err(WriterError::after_change)?;
-        let taken = take_user(
-            &mut self.engine,
-            account,
-            settles.asset,
-            hold,
-            "a failure reversal's hold",
-        )?;
-        let ledgers = self.ledgers_mut()?;
-        let owed = ledgers
-            .debt(account, settles.asset)
-            .saturating_add(hold.saturating_sub(taken));
-        ledgers.set_debt(account, settles.asset, owed);
+        if hold != 0 {
+            let taken = take_user(
+                &mut self.engine,
+                account,
+                settles.asset,
+                hold,
+                "a failure reversal's hold",
+            )?;
+            let ledgers = self.ledgers_mut()?;
+            let owed = ledgers
+                .debt(account, settles.asset)
+                .saturating_add(hold.saturating_sub(taken));
+            ledgers.set_debt(account, settles.asset, owed);
+        }
         self.balances(&before, tx, false)?;
         self.house_block(tx, settles)?;
         Ok(position)
@@ -1827,7 +2176,9 @@ impl Book {
         }
         self.custody()?
             .credit_out_gate(identity, occurrence, account)?;
-        let (asset, amount) = self.custody()?.credit_out_check(identity, occurrence)?;
+        let (asset, amount) =
+            self.custody()?
+                .credit_out_check(identity, occurrence, account, utc_day(tx.time))?;
         if ledger_of(account).is_some() || !self.engine.has_account(account) {
             return Err(WriterError::refused(
                 "a suspense entry is credited only to a user's open account",
@@ -1851,7 +2202,15 @@ impl Book {
             .ledgers
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?;
-        ledgers.credited_out(identity, occurrence, account, asset, amount, position)?;
+        ledgers.credited_out(
+            identity,
+            occurrence,
+            account,
+            asset,
+            amount,
+            position,
+            utc_day(tx.time),
+        )?;
         tx.push(
             Some(ledger_id(Ledger::Suspense, asset)),
             house_balance(asset, ledgers.suspense(asset)),
@@ -2519,6 +2878,9 @@ impl Book {
             RecordedOutcome::NoTrade | RecordedOutcome::Hold(_) => self.reference,
         };
         let answers = self.drain(tx, reference)?;
+        if self.pruned {
+            self.prune();
+        }
         Ok(Settled { outcome, answers })
     }
 
@@ -2730,6 +3092,17 @@ fn take_user(
         }
     }
     .map_err(|r| WriterError::unexpected(format!("{what} the engine refused: {r:?}")))
+}
+
+/// The operation, attempt and occurrence a plan 1zr `attempt_resolved` names.
+fn zr_resolution(zr: &fbx_journal::ZrEvent) -> Result<(u64, u64, u64), WriterError> {
+    let field = |name: &str| {
+        zr.body()
+            .get(name)
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| WriterError::refused(format!("an attempt_resolved without its {name}")))
+    };
+    Ok((field("id")?, field("attempt")?, field("occurrence")?))
 }
 
 /// An account's funds in the engine, what it owes and what it holds for withdrawals, BTC then

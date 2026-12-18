@@ -21,7 +21,7 @@ LINES_MAINNET = TESTS / "record_lines_mainnet.json"
 LINES_FAUCET = TESTS / "record_lines_faucet.json"
 LINES_PILOT_ETH = TESTS / "record_lines_pilot_eth.json"
 STAGES = ("S1", "S2", "final")
-MAINNET_FILE_STAGE = "S2"
+MAINNET_FILE_STAGE = "final"
 VECTORS = TESTS / "seal_commitment.json"
 COMMITMENTS = {v["commitment"] for v in json.loads(VECTORS.read_text())}
 LIMIT = 2**53 - 1
@@ -122,7 +122,7 @@ PILOT_LAUNCH = {"BTC": {"deposit_day": 180_000, "day": 1_800_000, "exchange_day"
 PILOT_MAXIMUM = {"BTC": {"deposit_day": 270_000, "day": 2_700_000, "exchange_day": 2_700_000, "net": 450_000}, "USDT": {"deposit_day": 100_000_000, "day": 1_000_000_000, "exchange_day": 1_000_000_000, "net": 250_000_000}}
 UNPREPARED_MAX = datetime.timedelta(minutes=60)
 DEPOSIT_DAY_MAINNET_LATER = True
-UNPREPARED_AGE_WRITER_LATER = True
+UNPREPARED_AGE_WRITER_LATER = False
 SEATS = ("auditor", "maker", "retail-1", "retail-2")
 PAUSE_CAUSES = ("node", "operator", "provider", "uncertain_send", "usdt_check")
 TRANSFER = bytes.fromhex("a9059cbb")
@@ -862,6 +862,7 @@ ZR = {
     "once": "a failure proof counts each spender's gas once (plan 1zr section 4)",
     "killed": "a failure proof names attempts killed by a failed execution or a not_paid resolution (plan 1zr section 4)",
     "revived": "a reopened failed execution re-reserves its nonce in every state (plan 1zr check 9)",
+    "seat_gate": "a sweep's cancel needs its seat to cover the cancel's own fee (plan 1zr section 4, the sweep-cancel sender gate)",
     "paused": "a house operation is refused while its rail is paused (plan 1zr checks 1 and 2)",
     "one_live": "an attempt has at most one live completion, paid-twice record, resolution or failed execution (plan 1zr check 7)",
     "names": "attempt_execution_failed names a live prepared send or bump of an operation sending or in flight, with its txid (plan 1zr check 7)",
@@ -871,6 +872,7 @@ ZR = {
     "faucet": "a rehearsal launch carries no faucet (plan 1zr section 3)",
     "spender_gas": "a failure proof's spenders carry gas on an Ethereum rail and no gas on a Bitcoin rail (plan 1zr section 4)",
     "stage": "a staged mainnet journal holds only the forms its stage has reached (plan 1zr section 9)",
+    "receipt_once": "a not_paid resolution books its receipt's gas once (plan 1zr check 8)",
 }
 OPEN = ("requested", "sending", "in_flight")
 
@@ -887,6 +889,9 @@ ZS = {
     "deposit_day": "a credit keeps its account's credits of the asset on the record's UTC day within the deposit_day in force (plan 1zs section 3.2)",
     "credit_out": "a suspense_credited keeps the account's credits of the asset on its UTC day within the deposit_day in force (plan 1zs section 3.2)",
     "age": "a send or bump is prepared at most 60 minutes after its authorization's time (plan 1zs R1)",
+    "r1x": "an expired send or bump is prepared only while its rail is paused, without a live completion, at one live nonce, and followed in its transaction by its final completion (plan 1zs R1x)",
+    "r1x_sent": "a recovery preparation is never sent (plan 1zs R1x)",
+    "r1x_broadcast": "a recovery preparation is never broadcast (plan 1zs R1x)",
     "r2": "while a withdrawal has an expired attempt only a cancel is authorized (plan 1zs R2)",
     "r3": "a withdrawal_requested on a rail with an expired attempt is refused with reason limit (plan 1zs R3)",
 }
@@ -972,6 +977,8 @@ class Replay:
         self.paused = set()
         self.snapshot_seq = 0
         self.expect = []
+        self.r1x_wait = None
+        self.r1x_block = None
         self.chain = None
         self.enrolled = {}
         self.seats = {}
@@ -1047,6 +1054,8 @@ class Replay:
 
     def balance(self, checks, record):
         body, account = record["body"], record["account"]
+        if self.r1x_block is not None:
+            checks[ZS["r1x"]] = record.get("time") == self.r1x_block
         key = (account, body["asset"])
         order = (account in LEDGERS, account, body["asset"])
         checks["a balance block is by user accounts, then ledger accounts, each rising, then asset (section 3)"] = self.last_key is None or order > self.last_key
@@ -1090,6 +1099,19 @@ class Replay:
         self.cause = kind
         self.move_rule = None
         self.pending_book = body.get("book") if isinstance(body, dict) else None
+        self.r1x_block = None
+        if self.r1x_wait is not None:
+            want_id, want_attempt, want_time = self.r1x_wait
+            self.r1x_wait = None
+            checks[ZS["r1x"]] = (
+                kind == "withdrawal_completed"
+                and isinstance(body, dict)
+                and body.get("id") == want_id
+                and body.get("attempt") == want_attempt
+                and record.get("time") == want_time
+            )
+            if checks[ZS["r1x"]]:
+                self.r1x_block = want_time
         if self.expect:
             want = self.expect.pop(0)
             checks[f"a reopening of a withdrawal with a live paid-twice record writes {want[0]} next, in its transaction (section 4)"] = (
@@ -1269,14 +1291,20 @@ class Replay:
         network = network_of(rail)
         owner = self.address_owner.get((network, destination))
         sweep = self.withdrawals.get(body["sweep"])
-        others = 0
+        others = topped = spent = 0
         for w in self.withdrawals.values():
+            live = w.amount * ((1 if w.state in OPEN else 0) + len(w.live(w.completions)) + len(w.live(w.paid_twice)))
             if w.kind == "top_up" and w.sweep == body["sweep"]:
-                others += w.amount * ((1 if w.state in OPEN else 0) + len(w.live(w.completions)) + len(w.live(w.paid_twice)))
+                others += live
+            served = self.withdrawals.get(w.sweep) if w.kind == "top_up" else None
+            if served is not None and served.kind == "sweep" and served.source == destination:
+                topped += live
+            if w.kind == "sweep" and w.source == destination:
+                spent += self.seat_spent(w)
         checks[ZR["top_up"]] = (
             owner is not None and asset_of(owner[1]) == "USDT" and network_of(owner[1]) == network
             and sweep is not None and sweep.kind == "sweep" and sweep.state in OPEN and sweep.source == destination
-            and 1 <= amount and amount + others <= TOP_UP_CAP
+            and 1 <= amount and amount + others <= TOP_UP_CAP and amount + max(0, topped - spent) <= TOP_UP_CAP
         )
         house = self.house_of(network)
         self.withdrawals[record["seq"]] = Withdrawal(account, {"rail": rail, "to": destination, "amount": body["amount"], "fee": "0", "client_id": body["client_id"]}, "top_up", house, None, body["sweep"])
@@ -1405,6 +1433,7 @@ class Replay:
             checks["an unknown_origin entry is never credited (spec 1m section 2)"] = entry["reason"] != "unknown_origin"
             checks["in a mainnet journal only an over_limit or rail_stopped entry whose origin was active owner inventory at its position is credited out (spec 1m section 2)"] = entry["reason"] in ("over_limit", "rail_stopped") and entry["inventory_origin"]
             checks["no credit on a paused rail (spec 1m section 5)"] = "paused" not in self.flags_of(entry["rail"])
+            checks["a suspense entry with a bound seat is credited only to that seat (spec 1m section 2; plan 1zt, issue #334)"] = self.addresses.get((account, entry["rail"])) == json.loads(name)["to"]
             if entry["reason"] == "rail_stopped":
                 checks["a rail_stopped entry is credited out only on a rail neither paused nor closing (spec 1m section 5)"] = not self.flags_of(entry["rail"]) & {"paused", "closing"}
         checks["a suspense_credited keeps the asset's net deposits within its net in force (section 3)"] = self.fits_net(entry["asset"], entry["amount"])
@@ -1471,30 +1500,44 @@ class Replay:
             return
         attempt = body["attempt"]
         newest = max(w.attempts) if w.attempts else 0
+        recovery = False
         if gen.mainnet:
             terms = w.authorized.get(attempt)
-            checks["a mainnet withdrawal_prepared is its withdrawal's newest authorized attempt (spec 1m section 2)"] = terms is not None and attempt == max(w.authorized)
-            checks["withdrawal_prepared from requested (a send, attempt 1, or a cancel over an earlier authorized attempt), in_flight, or sending after a refused broadcast or as a cancel (the state machine, spec 1m section 2)"] = self.may_prepare(w, body["kind"], attempt, True)
-            checks["while a rail is paused only a cancel is authorized or prepared (spec 1m section 5)"] = body["kind"] == "cancel" or "paused" not in self.flags_of(w.rail)
+            expired = (
+                terms is not None
+                and body["kind"] != "cancel"
+                and not w.house
+                and attempt in w.auth_high
+                and self.attempt_age(w, attempt) > UNPREPARED_MAX
+            )
+            recovery = expired and self.r1x_allowed(w, attempt)
+            checks["a mainnet withdrawal_prepared is its withdrawal's newest authorized attempt (spec 1m section 2)"] = terms is not None and (attempt == max(w.authorized) or recovery)
+            checks["withdrawal_prepared from requested (a send, attempt 1, or a cancel over an earlier authorized attempt), in_flight, or sending after a refused broadcast or as a cancel (the state machine, spec 1m section 2)"] = self.may_prepare(w, body["kind"], attempt, True) or recovery
+            checks["while a rail is paused only a cancel is authorized or prepared (spec 1m section 5)"] = body["kind"] == "cancel" or "paused" not in self.flags_of(w.rail) or recovery
             houses = {a for r, a, _ in self.house_addresses if r == w.rail}
             problems = ["no authorization"] if terms is None else (["its kind is not its authorization's"] if terms["kind"] != body["kind"] else terms_problems(w.rail, body["tx"], terms, body["change"], houses, gen.zr))
             checks[f"a withdrawal_prepared's signed bytes carry exactly its authorization's terms (spec 1m section 2) ({'; '.join(problems) or 'ok'})"] = not problems
             if not w.house:
-                checks["a mainnet withdrawal_prepared's destination is an active owner wallet at its time, except a cancel (spec 1m section 5)"] = body["kind"] == "cancel" or self.active_wallet(w.rail, w.to)
+                checks["a mainnet withdrawal_prepared's destination is an active owner wallet at its time, except a cancel (spec 1m section 5)"] = body["kind"] == "cancel" or recovery or self.active_wallet(w.rail, w.to)
             parsed = parsed_tx(w.rail, body["tx"], None if gen.zr else 1)
             checks["a mainnet withdrawal_prepared's txid is computed from its tx: Bitcoin's double SHA-256 without witnesses, Ethereum's Keccak-256 (spec 1m section 2)"] = parsed is None or parsed["txid"] == body["txid"]
             if is_ethereum(w.rail):
                 checks["an Ethereum withdrawal_prepared's network_fee is its tx's gas limit times its max fee per gas (spec 1m section 2)"] = parsed is None or parsed["fee"] == int(body["network_fee"])
                 if gen.zr and parsed is not None and terms is not None:
                     self.zr_terms(checks, w, body["kind"], terms, parsed, gen)
+                if gen.zr and w.kind == "sweep" and body["kind"] == "cancel":
+                    checks[ZR["seat_gate"]] = self.seat_eth(network_of(w.rail), w.source) >= int(body["network_fee"])
             self.fenced(checks, body["fence"])
             if terms is not None and body["kind"] != "cancel" and not w.house and attempt in w.auth_high:
-                checks[ZS["age"]] = self.attempt_age(w, attempt) <= UNPREPARED_MAX
+                checks[ZS["age"]] = not expired or recovery
+                if recovery:
+                    checks[ZS["r1x"]] = True
+                    self.r1x_wait = (body["id"], attempt, record["time"])
         else:
             checks["an attempt is one past the withdrawal's last prepared attempt"] = attempt == newest + 1
             checks["withdrawal_prepared from requested (a send, attempt 1), in_flight, or sending after a refused broadcast (the state machine)"] = self.may_prepare(w, body["kind"], attempt, False)
-        checks["no attempt on a paused asset's rails (section 4, reconciliation)"] = asset_of(w.rail) not in self.paused or (gen.mainnet and body["kind"] == "cancel")
-        w.attempts[attempt] = {"kind": body["kind"], "txid": body["txid"], "network_fee": int(body["network_fee"]), "sent": False}
+        checks["no attempt on a paused asset's rails (section 4, reconciliation)"] = asset_of(w.rail) not in self.paused or (gen.mainnet and body["kind"] == "cancel") or recovery
+        w.attempts[attempt] = {"kind": body["kind"], "txid": body["txid"], "network_fee": int(body["network_fee"]), "sent": False, "recovery": recovery}
         if gen.zr and is_ethereum(w.rail):
             parsed = parsed_tx(w.rail, body["tx"], None)
             if parsed is not None:
@@ -1502,6 +1545,21 @@ class Replay:
         if gen.mainnet:
             self.prepared_txids.add(body["txid"])
         w.state = "sending"
+
+    def seat_eth(self, network, seat):
+        held = 0
+        for w in self.withdrawals.values():
+            if network_of(w.rail) != network:
+                continue
+            if w.kind == "top_up" and w.to == seat:
+                held += w.amount * len(w.live(w.completions) + w.live(w.paid_twice))
+            elif w.kind == "sweep" and w.source == seat:
+                held -= self.seat_spent(w)
+        return held
+
+    def seat_spent(self, w):
+        not_paid = [r for r in w.live(w.resolutions) if r["outcome"] == "not_paid"]
+        return sum(e["network_fee"] for e in w.live(w.completions) + w.live(w.paid_twice) + w.live(w.executions) + not_paid + w.live(w.failures))
 
     def zr_terms(self, checks, w, kind, terms, parsed, gen):
         checks[ZR["chain"]] = parsed["chain"] == gen.chain_id(w.rail)
@@ -1536,6 +1594,7 @@ class Replay:
         checks["withdrawal_sent from sending, naming the newest prepared attempt not yet sent (the state machine)"] = w.state == "sending" and unsent and body["attempt"] == max(unsent)
         a = w.attempts.get(body["attempt"])
         checks["withdrawal_sent's txid is its attempt's"] = a is not None and a["txid"] == body["txid"]
+        checks[ZS["r1x_sent"]] = not (a is not None and a.get("recovery", False))
         if a:
             a["sent"] = True
         w.state = "in_flight"
@@ -1545,6 +1604,7 @@ class Replay:
         if not w:
             return
         checks["a broadcast follows its attempt's withdrawal_prepared"] = body["attempt"] in w.attempts
+        checks[ZS["r1x_broadcast"]] = not w.attempts.get(body["attempt"], {}).get("recovery", False)
         if gen.mainnet:
             results = w.broadcasts.get(body["attempt"], [])
             checks["a mainnet withdrawal_broadcast changes its attempt's result: one equal to the attempt's newest journaled result is refused (spec 1m; the writer answers it with that record)"] = not results or results[-1] != body["result"]
@@ -1589,10 +1649,25 @@ class Replay:
     def attempt_age(self, w, attempt):
         return w.auth_high[attempt] - w.auth_time[attempt]
 
+    def r1x_allowed(self, w, attempt):
+        if "paused" not in self.flags_of(w.rail):
+            return False
+        if any(c["live"] for c in w.completions):
+            return False
+        if is_ethereum(w.rail):
+            nonces = {w.authorized[n]["inputs_or_nonce"] for n in self.live_attempts(w)}
+            if len(nonces) > 1:
+                return False
+        return True
+
     def expired(self, w):
         return [
             n for n, t in w.authorized.items()
-            if t["kind"] in ("send", "bump") and n in w.auth_high and n not in w.attempts and self.attempt_age(w, n) > UNPREPARED_MAX
+            if t["kind"] in ("send", "bump") and n in w.auth_high
+            and (
+                (n not in w.attempts and self.attempt_age(w, n) > UNPREPARED_MAX)
+                or w.attempts.get(n, {}).get("recovery", False)
+            )
         ]
 
     def rail_expired(self):
@@ -1651,12 +1726,11 @@ class Replay:
         live = w.live(w.completions, attempt=body["attempt"], occurrence=body["occurrence"])
         failed = [r for r in w.live(w.resolutions, attempt=body["attempt"], occurrence=body["occurrence"]) if r["outcome"] == "not_paid"]
         failed += w.live(w.executions, attempt=body["attempt"], occurrence=body["occurrence"])
-        if gen.gas:
+        if gen.mainnet:
             checks["withdrawal_reopened names a live completion from completed, a live resolution or a live failed execution (the state machine, plan 1zr check 9)"] = (w.state == "completed" and bool(live)) or bool(failed)
+        if gen.gas:
             self.move_rule = ZR["reopen"]
-        elif gen.mainnet:
-            checks["withdrawal_reopened names a live completion from completed, or a live resolution (the state machine, spec 1m section 4)"] = (w.state == "completed" and bool(live)) or bool(failed)
-        else:
+        if not gen.mainnet:
             checks["withdrawal_reopened from completed, naming its live completion (the state machine)"] = w.state == "completed" and bool(live)
         if failed:
             entry = failed[0]
@@ -1915,7 +1989,7 @@ class Replay:
                 any(e["attempt"] == o["attempt"] and at_cut(e) for e in w.completions + w.paid_twice + w.resolutions + w.executions) or failure_booked(w, o["attempt"])
                 for o in body["final_unjournaled_out"] for w in [self.withdrawals.get(o["id"])] if w is not None and fee_coin(w.rail) == asset
             )
-        elif gen.mainnet:
+        if gen.mainnet:
             checks["no out entry names an attempt a live resolution names: its outflow is booked (spec 1m section 4)"] = not any(
                 any(r["attempt"] == o["attempt"] and r["started_at"] <= cut["seq"] and (r["ended_at"] is None or cut["seq"] < r["ended_at"]) for r in self.withdrawals[o["id"]].resolutions) for o in body["final_unjournaled_out"] if o["id"] in self.withdrawals
             )
@@ -2066,13 +2140,23 @@ class Replay:
         live = w.live(w.failures)
         named = bool(live) and any(e["attempt"] == attempt for e in w.failure_proofs[live[0]["occurrence"]])
         paid = body["outcome"] == "paid"
-        checks["a resolution of an ambiguous withdrawal names an attempt its live failure's proof names, and a paid one a prepared send or bump (plan 1zo)"] = named and (not paid or (a is not None and a["kind"] in ("send", "bump")))
+        gassed = "gas" in body
+        prepared = a is not None and a["kind"] in ("send", "bump")
+        checks["a resolution of an ambiguous withdrawal names an attempt its live failure's proof names, and a paid one a prepared send or bump (plan 1zo)"] = named and (not (paid or gassed) or prepared)
         checks["no second resolution while one of the attempt is live (spec 1m section 4)"] = not w.live(w.resolutions, attempt=attempt)
         checks["no resolution of an attempt a live paid-twice record names"] = not w.live(w.paid_twice, attempt=attempt)
         checks["a resolution's occurrence is one past its attempt's last completion, paid-twice or resolution (spec 1m section 4)"] = body["occurrence"] == max(w.occurrences(attempt), default=0) + 1
-        if not named or (paid and a is None):
+        if gassed:
+            checks[ZR["one_live"]] = not w.booked(attempt)
+            self.gas_check(checks, a, body["gas"], int(body["network_fee"]))
+        if not named or ((paid or gassed) and not prepared):
             return
-        fee = a["network_fee"] if paid else 0
+        if gassed:
+            fee = int(body["network_fee"])
+            charged = live[0]["network_fee"] != 0 and a["txid"] in live[0].get("booked", ())
+            checks[ZR["receipt_once"]] = paid or not charged
+        else:
+            fee = a["network_fee"] if paid else 0
         entry = {"attempt": attempt, "occurrence": body["occurrence"], "live": True, "network_fee": fee, "outcome": body["outcome"], "before": "ambiguous", "touched": w.touched, "started_at": record["seq"], "ended_at": None}
         w.resolutions.append(entry)
         total = w.amount + w.fee
@@ -2089,7 +2173,7 @@ class Replay:
             entry["after"] = "failed"
             w.state = "failed"
             self.move(account, asset_of(w.rail), available=total, held=-total)
-            self.settle(checks, w, account, 1, 0, live[0]["network_fee"])
+            self.settle(checks, w, account, 1, 0, live[0]["network_fee"] + fee)
 
     def live_attempts(self, w):
         if not is_ethereum(w.rail):
@@ -2202,9 +2286,10 @@ class Replay:
             self.resolve_ambiguous(checks, record, body, account, w, attempt, a)
             return
         if gen.gas:
-            checks["an attempt_resolved names an operation on an Ethereum rail (plan 1zr check 8)"] = is_ethereum(w.rail)
+            checks["a Bitcoin withdrawal is resolved only while it is ambiguous; any other resolution names an operation on an Ethereum rail (plan 1zo; plan 1zr check 8)"] = is_ethereum(w.rail)
             checks[ZR["one_live"]] = not w.booked(attempt)
-            self.gas_check(checks, a, body["gas"], int(body["network_fee"]))
+            if "gas" in body:
+                self.gas_check(checks, a, body["gas"], int(body["network_fee"]))
         else:
             checks["only a USDT/ethereum send is resolved: an uncertain send is a status-1 receipt with odd evidence (spec 1m section 4)"] = w.rail == "USDT/ethereum"
         ok = w.state in ("sending", "in_flight") and a is not None and a["kind"] in ("send", "bump")
@@ -2220,7 +2305,7 @@ class Replay:
         checks["a resolution's occurrence is one past its attempt's last completion, paid-twice or resolution (spec 1m section 4)"] = body["occurrence"] == max(w.occurrences(attempt), default=0) + 1
         if not ok:
             return
-        fee = int(body["network_fee"]) if gen.gas else a["network_fee"]
+        fee = int(body["network_fee"]) if gen.gas and "gas" in body else a["network_fee"]
         entry = {"attempt": attempt, "occurrence": body["occurrence"], "live": True, "network_fee": fee, "outcome": body["outcome"], "before": w.state, "touched": w.touched, "started_at": record["seq"], "ended_at": None, "block": body["block"]}
         w.resolutions.append(entry)
         if w.house:
@@ -2254,7 +2339,9 @@ def custody_checks(j, record, gen):
         checks[ZR["stage"]] = gen.gas
         if not gen.gas:
             return checks, False
-    if gen.zr and kind in ZR_SCHEMAS and (gen.gas or kind not in GAS_KINDS):
+    resolved = j.replay.withdrawals.get(body.get("id")) if kind == "attempt_resolved" and isinstance(body, dict) and is_int(body.get("id"), 1, LIMIT) else None
+    bitcoin_resolution = resolved is not None and not is_ethereum(resolved.rail)
+    if gen.zr and kind in ZR_SCHEMAS and (gen.gas or kind not in GAS_KINDS) and not bitcoin_resolution:
         schema = ZR_SCHEMAS[kind]
     else:
         schema = MAINNET_SCHEMAS.get(kind, SCHEMAS[kind]) if gen.mainnet else SCHEMAS[kind]
@@ -2693,6 +2780,8 @@ def run(journal, items):
         checks = {}
         journal.replay.finish(checks, journal.tail[1])
         checks["the journal does not end inside a reopening's transaction"] = not journal.replay.expect
+        checks[ZS["r1x"]] = journal.replay.r1x_wait is None
+        journal.replay.r1x_wait = None
         for name, ok in checks.items():
             fails += not ok
             print(f"{'PASS' if ok else 'FAIL'} {journal.name} end: {name}")

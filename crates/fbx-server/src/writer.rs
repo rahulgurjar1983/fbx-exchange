@@ -16,7 +16,7 @@ use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, PilotEvent, PilotKind, Position,
     ProofAttempt, RULE_VERSION_2, Record, RecordFormat, RecordHash, RecordedOutcome,
-    SNAPSHOT_FORMAT_2, Segment, SegmentKey, SkipReason, UtcMicros,
+    SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, Segment, SegmentKey, SkipReason, UtcMicros,
 };
 
 use crate::book::{Admission, Book, Confirmed, Final, Resume, Settled, Tx};
@@ -312,15 +312,25 @@ pub const PUBLISHED_PAGE: i64 = 100;
 pub const PILOT_LAUNCH_LATER: &str =
     "a pilot-rules journal cannot launch until plan 1zr's slice S6";
 
+/// Why the writer launches no pilot-rules journal before plan 1zs's slice 15.
+///
+/// Until its snapshot carries each authorization's `time` and `time_high`, a snapshot holding
+/// an authorization whose age can still decide is refused (plan 1zs section 2.4).
+pub const AUTHORIZATION_TIMES_LATER: &str =
+    "until plan 1zs's slice 15 snapshots each authorization's time and time_high";
+
 /// Refuses terms that would launch a journal under pilot rules. A replay of a journal that
 /// already holds its launch does not come here.
 ///
 /// # Errors
 ///
-/// Refused with [`PILOT_LAUNCH_LATER`] when `terms` run under pilot rules.
+/// Refused with [`PILOT_LAUNCH_LATER`] and [`AUTHORIZATION_TIMES_LATER`] when `terms` run
+/// under pilot rules.
 pub fn pilot_launch_refusal(terms: &Custody) -> Result<(), WriterError> {
     if terms.is_pilot_rules() {
-        return Err(WriterError::refused(PILOT_LAUNCH_LATER));
+        return Err(WriterError::refused(format!(
+            "{PILOT_LAUNCH_LATER}, and {AUTHORIZATION_TIMES_LATER}"
+        )));
     }
     Ok(())
 }
@@ -1398,7 +1408,11 @@ impl Writer {
         self.running()?;
         let head = self.chain.head();
         let (bytes, format) = if self.book.ledgers.is_some() {
-            (snapshot::encode_4(head, &self.book)?, SNAPSHOT_FORMAT_2)
+            if self.book.pruned {
+                (snapshot::encode_5(head, &self.book)?, SNAPSHOT_FORMAT_5)
+            } else {
+                (snapshot::encode_4(head, &self.book)?, SNAPSHOT_FORMAT_2)
+            }
         } else {
             (snapshot::encode(head, &self.book)?, snapshot::FORMAT)
         };
@@ -2092,6 +2106,24 @@ impl Writer {
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| book.prepare(tx, &event))
+            .await
+    }
+
+    /// Writes a recovery preparation and its final completion together (plan 1zs R1x): an
+    /// expired send or bump read from the chain while its rail is paused, taken only with the
+    /// completion that ends the withdrawal, so its bytes can never be broadcast.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
+    /// `landing` is that attempt's final completion; any other failure stops the writer.
+    pub async fn recovery_prepared(
+        &mut self,
+        event: CustodyEvent,
+        landing: Landing,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.prepare_recovery(tx, &event, landing))
             .await
     }
 

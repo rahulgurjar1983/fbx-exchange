@@ -190,7 +190,7 @@ impl Ledgers {
                 inventory_origin: None,
             };
             return self
-                .dispose(rail, identity.clone(), new, block, at)
+                .dispose(rail, identity.clone(), new, block, at, utc_day(r.time))
                 .map_err(text);
         }
         if let Some((id, occurrence, f)) = landing(event) {
@@ -247,9 +247,19 @@ impl Ledgers {
                 occurrence,
                 ..
             } => {
-                let (asset, amount) = self.credit_out_check(identity, *occurrence).map_err(text)?;
-                self.credited_out(identity, *occurrence, account()?, asset, amount, at)
+                let (asset, amount) = self
+                    .credit_out_check(identity, *occurrence, account()?, utc_day(r.time))
                     .map_err(text)?;
+                self.credited_out(
+                    identity,
+                    *occurrence,
+                    account()?,
+                    asset,
+                    amount,
+                    at,
+                    utc_day(r.time),
+                )
+                .map_err(text)?;
             }
             CustodyEvent::Pilot(_)
             | CustodyEvent::HouseFunded { .. }
@@ -308,7 +318,7 @@ impl Ledgers {
                 self.bind(account, &rail, &address, at);
                 Ok(())
             }
-            PilotEvent::Zr(_) => Err(WriterError::refused(crate::ledgers::ZR_LATER)),
+            PilotEvent::Zr(zr) => self.book_receipt(r, pilot, zr),
             PilotEvent::Deposit { base, origin } => {
                 let (rail, block, identity) = match base.as_ref() {
                     CustodyEvent::DepositCredited {
@@ -356,7 +366,9 @@ impl Ledgers {
                 };
                 match self.classify(&rail, &identity, block, Some(origin), r.time)? {
                     Classified::Repeat(_) => Ok(()),
-                    Classified::New(new) => self.dispose(&rail, identity, new, block, at),
+                    Classified::New(new) => {
+                        self.dispose(&rail, identity, new, block, at, utc_day(r.time))
+                    }
                 }
             }
             PilotEvent::Prepared { .. } => {
@@ -377,6 +389,38 @@ impl Ledgers {
                 self.inventory_transition(&event, at, r.time)
             }
         }
+    }
+
+    /// Books a plan 1zr resolution, and a completion or paid-twice record whose `gas` is null
+    /// (a Bitcoin receipt), as the writer books them; a record with receipt gas, and any other
+    /// plan 1zr record but an address, is refused, as the writer writes no snapshot over one
+    /// (plan 1zr section 9, S4 build choices).
+    fn book_receipt(
+        &mut self,
+        r: &Record,
+        pilot: &fbx_journal::PilotEvent,
+        zr: &fbx_journal::ZrEvent,
+    ) -> Result<(), WriterError> {
+        let at = r.position;
+        if zr.kind() == "attempt_resolved" {
+            let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
+            let hash = self.pilot_hash()?;
+            self.consume_pilot_signature(&event, hash, at.generation())?;
+            return self.inventory_transition(&event, at, r.time);
+        }
+        if !matches!(zr.kind(), "withdrawal_completed" | "withdrawal_paid_twice") {
+            return Err(WriterError::refused(crate::ledgers::ZR_LATER));
+        }
+        let receipt = crate::ledgers::receipt_of(zr)?;
+        if receipt.gas.is_some() {
+            return Err(WriterError::refused(crate::ledgers::ZR_LATER));
+        }
+        if zr.kind() == "withdrawal_completed" {
+            self.completed(receipt.id, receipt.occurrence, receipt.landing, at)?;
+        } else {
+            self.paid(receipt.id, receipt.occurrence, receipt.landing, at)?;
+        }
+        Ok(())
     }
 
     fn book_other(&mut self, r: &Record, event: &CustodyEvent) -> Result<(), WriterError> {
@@ -525,6 +569,10 @@ impl Ledgers {
         self.removals = history.removals;
         self.credits_out = history.credits_out;
         self.withdrawals = history.withdrawals;
+        self.executions = history.executions;
+        self.receipt_gas = history.receipt_gas;
+        self.gas_failures = history.gas_failures;
+        self.auth_times = history.auth_times;
         self.client_ids = history.client_ids;
         self.cursors = history.cursors;
         self.reconciled = history.reconciled;

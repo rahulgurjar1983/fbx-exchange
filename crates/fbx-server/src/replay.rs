@@ -6,7 +6,7 @@ use fbx_core::{AccountId, OrderId, Price};
 use fbx_io::JournalDb;
 use fbx_journal::{
     Body, Chain, CustodyEvent, Generation, Position, Record, RecordFormat, RecordedOutcome,
-    SNAPSHOT_FORMAT_2, SegmentKey,
+    SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SegmentKey,
 };
 
 use crate::book::{Book, Confirmed, Tx};
@@ -166,7 +166,7 @@ pub(crate) async fn replay_after(
             pace.pace(Op::ReplayChunk).await?;
             in_chunk = 0;
         }
-        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT || format == SNAPSHOT_FORMAT_2)
+        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT || format == SNAPSHOT_FORMAT_2 || format == SNAPSHOT_FORMAT_5)
         {
             pace.pace(Op::Decode).await?;
             in_chunk = REPLAY_CHUNK;
@@ -299,6 +299,127 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
     Ok(tx)
 }
 
+/// Writes a preparation again, and an R1x recovery preparation only with its final completion
+/// in the same transaction (plan 1zs section 2.4).
+fn prepared_again(
+    book: &mut Book,
+    tx: &mut Tx,
+    r: &Record,
+    event: &CustodyEvent,
+    rest: &[Record],
+) -> Result<(), WriterError> {
+    if book.recovery_preparation(event, tx.time)? {
+        let (id, attempt) = recovery_preparation_target(event)?;
+        let landing = recovery_landing(rest, r.position, id, attempt)?;
+        book.prepare_recovery(tx, event, landing).map(|_| ())
+    } else {
+        book.prepare(tx, event).map(|_| ())
+    }
+}
+
+/// The withdrawal and attempt a recovery preparation names (plan 1zs R1x).
+fn recovery_preparation_target(event: &CustodyEvent) -> Result<(u64, u64), WriterError> {
+    let CustodyEvent::Pilot(pilot) = event else {
+        return Err(WriterError::refused("not a preparation"));
+    };
+    let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_ref() else {
+        return Err(WriterError::refused("not a preparation"));
+    };
+    let CustodyEvent::WithdrawalPrepared { id, attempt, .. } = base.as_ref() else {
+        return Err(WriterError::refused("not a preparation"));
+    };
+    Ok((*id, *attempt))
+}
+
+/// The landing a recovery preparation's transaction must hold next (plan 1zs R1x): a
+/// `withdrawal_completed` of the same attempt, so no reader sees bytes that are not final.
+fn recovery_landing(
+    rest: &[Record],
+    at: Position,
+    id: u64,
+    attempt: u64,
+) -> Result<Landing, WriterError> {
+    let refusal = || {
+        WriterError::replay(
+            at,
+            "a recovery preparation is taken only with its final completion",
+        )
+    };
+    let Some(Body::Custody(event)) = rest.first().map(|next| &next.body) else {
+        return Err(refusal());
+    };
+    let (completed_id, landing) = if let CustodyEvent::WithdrawalCompleted {
+        id,
+        attempt,
+        block,
+        network_fee,
+        txid,
+        ..
+    } = event
+    {
+        (
+            *id,
+            Landing {
+                attempt: *attempt,
+                txid: *txid,
+                block: *block,
+                network_fee: *network_fee,
+            },
+        )
+    } else if let Some(zr) =
+        crate::ledgers::zr_of(event).filter(|zr| zr.kind() == "withdrawal_completed")
+    {
+        let receipt = crate::ledgers::receipt_of(zr).map_err(|_e| refusal())?;
+        (receipt.id, receipt.landing)
+    } else {
+        return Err(refusal());
+    };
+    if completed_id != id || landing.attempt != attempt {
+        return Err(refusal());
+    }
+    Ok(landing)
+}
+
+/// Writes a pilot record again through the writer's call for it: a mainnet preparation, a
+/// signed seat address, a plan 1zr record booked from a receipt (plan 1zr section 4), or any
+/// other pilot record.
+fn pilot_again(
+    book: &mut Book,
+    tx: &mut Tx,
+    r: &Record,
+    event: &CustodyEvent,
+    rest: &[Record],
+) -> Result<(), WriterError> {
+    let again = |e: WriterError| WriterError::replay(r.position, e);
+    let zr = crate::ledgers::zr_of(event).map(fbx_journal::ZrEvent::kind);
+    if let CustodyEvent::Pilot(pilot) = event
+        && matches!(pilot.as_ref(), fbx_journal::PilotEvent::Prepared { .. })
+    {
+        prepared_again(book, tx, r, event, rest).map_err(again)
+    } else if zr == Some("deposit_address") {
+        let account = r
+            .account
+            .ok_or_else(|| WriterError::replay(r.position, "a deposit_address of no account"))?;
+        book.signed_address(tx, account, event.clone())
+            .map(|_| ())
+            .map_err(again)
+    } else if zr.is_some_and(|kind| {
+        [
+            "withdrawal_completed",
+            "withdrawal_paid_twice",
+            "withdrawal_failed",
+            "attempt_execution_failed",
+        ]
+        .contains(&kind)
+    }) {
+        book.receipt(tx, event.clone()).map(|_| ()).map_err(again)
+    } else {
+        book.pilot_inventory(tx, event.clone())
+            .map(|_| ())
+            .map_err(again)
+    }
+}
+
 /// Writes a custody record again through the writer's own call for it (record format 2,
 /// section 5), so replay refuses any the writer would not write.
 fn custody_again(
@@ -306,28 +427,11 @@ fn custody_again(
     tx: &mut Tx,
     r: &Record,
     event: &CustodyEvent,
+    rest: &[Record],
 ) -> Result<(), WriterError> {
     let again = |e: WriterError| WriterError::replay(r.position, e);
     match event {
-        CustodyEvent::Pilot(pilot)
-            if matches!(pilot.as_ref(), fbx_journal::PilotEvent::Prepared { .. }) =>
-        {
-            book.prepare(tx, event).map(|_| ()).map_err(again)
-        }
-        CustodyEvent::Pilot(_)
-            if crate::ledgers::zr_of(event).is_some_and(|zr| zr.kind() == "deposit_address") =>
-        {
-            let account = r.account.ok_or_else(|| {
-                WriterError::replay(r.position, "a deposit_address of no account")
-            })?;
-            book.signed_address(tx, account, event.clone())
-                .map(|_| ())
-                .map_err(again)
-        }
-        CustodyEvent::Pilot(_) => book
-            .pilot_inventory(tx, event.clone())
-            .map(|_| ())
-            .map_err(again),
+        CustodyEvent::Pilot(_) => pilot_again(book, tx, r, event, rest),
         CustodyEvent::KeyCreated { .. }
         | CustodyEvent::KeyScopesChanged { .. }
         | CustodyEvent::KeyRevoked { .. } => key_again(book, tx, r, event),
@@ -722,7 +826,9 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
             tx.push(None, r.body.clone())?;
         }
         Body::Snapshot { format, .. }
-            if chain.format() == RecordFormat::Two && *format != SNAPSHOT_FORMAT_2 =>
+            if chain.format() == RecordFormat::Two
+                && *format != SNAPSHOT_FORMAT_2
+                && *format != SNAPSHOT_FORMAT_5 =>
         {
             return Err(WriterError::replay(
                 r.position,
@@ -746,6 +852,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
             let bytes = match *format {
                 snapshot::FORMAT => snapshot::encode(head, book)?,
                 SNAPSHOT_FORMAT_2 => snapshot::encode_4(head, book)?,
+                SNAPSHOT_FORMAT_5 => snapshot::encode_5(head, book)?,
                 other => {
                     return Err(WriterError::replay(
                         r.position,
@@ -762,11 +869,14 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                     format: *format,
                 },
             )?;
+            if *format == SNAPSHOT_FORMAT_5 {
+                book.switch_pruned();
+            }
         }
         Body::ClockSample { .. } => {
             tx.push(r.account, r.body.clone())?;
         }
-        Body::Custody(event) => custody_again(book, &mut tx, r, event)?,
+        Body::Custody(event) => custody_again(book, &mut tx, r, event, rest)?,
         Body::SealSkipped { scheduled, reason } => {
             book.check_scheduled(*scheduled)
                 .map_err(|_e| WriterError::replay(r.position, "a scheduled time that goes back"))?;

@@ -634,6 +634,98 @@ five conditions; each is built as follows, tests first.
   the SHA-256 of the file. A changed file, an added statement of another kind, or another
   migration that redefines a function fails. Existing grandfathered entries are unchanged.
 
+**S4 build choices, forward transitions (queue slice 13, 2026-12-18).** S4 is built in two
+parts: slice 13 books what moves an operation forward (actual gas, failed executions, a house
+operation's cancel and failure, reconciliation); slice 14 books the reversals and resolutions and
+moves `MAINNET_FILE_STAGE` to `final`.
+
+- **The snapshot hold, and what lifts it.** S3 already refuses a snapshot of a journal that holds
+  a house operation "until S5 writes section 5's `pilot` map" (line 531 above). Section 5 also
+  puts the receipt `gas` of completions and the failed executions into that map, which encoding 4
+  does not carry today. So the writer refuses a snapshot, in encoding 4 and 5 alike, while the
+  journal holds a house operation or any record booked from a receipt's gas (a completion with
+  `gas`, an `attempt_execution_failed`, a failure whose spenders carry `gas`). S5 (queue slice 15,
+  "lift the snapshot refusals") lifts both holds when it writes those fields. The hold is allowed
+  for the reason line 531 gives: no journal can reach it before S6, because the writer launches no
+  pilot-rules journal (line 620; `the_writer_launches_no_pilot_rules_journal`). The hold never
+  stops a writer: a refused snapshot leaves the writer running and writes nothing, and a start
+  then replays from the launch, as plan 1zs's slice 15 hold of unprepared authorizations does. A
+  restore applies the same predicate to the state it rebuilds, so a restore never takes a state
+  the writer would not snapshot.
+- **No journal holds an S3 completion followed by a snapshot.** S3's writer refused that snapshot
+  (the house-operation hold above), and S3's completion of a house operation at its prepared bound
+  is now refused on an Ethereum rail of a pilot-rules journal, which must carry `gas` (check 6).
+  A replay of a journal holding either fails with that named refusal.
+- **A failure proof names the attempts a failed execution killed** (section 4, changed kinds):
+  every authorized `send` or `bump` at the nonce of a live failed execution, with that
+  execution's own transaction and block as its one spender and `gas` null (already booked). A
+  proof that omits one is refused. The same rule for a `not_paid` resolution waits for slice 14,
+  which books resolutions of house operations; until then 1c's form stands for resolutions.
+- **The sweep-cancel sender gate** (funding review, 001m section 3). A sweep's cancel is signed
+  and paid by the seat, so its preparation is refused unless the seat's ETH as the journal records
+  it covers the cancel's own prepared fee: every live completion of a top-up paying the seat adds
+  the top-up's amount, and every live completion, failed execution and failure of a sweep from the
+  seat takes off its network fee. No house balance is checked for it. The writer and
+  `check/journal_lines.py` both state it, and a test runs the same journal through both at exact
+  cover and 1 wei short.
+
+**S4 build choices, reversals and resolutions (queue slice 14, 2026-12-19).**
+
+- **A reopened failed execution** keeps what check 9 needs: each `attempt_execution_failed`
+  holds the operation's state it replaced and the operation's touch count at it, so its
+  reopening returns that state only when no later record named the operation, as 1c's undo of
+  a resolution does. Its gas returns once; a withdrawal's hold does not move. Its attempts and
+  their nonce are live again in every state, `completed` and `failed` included, and another
+  operation of the sender is refused that nonce with the named check `a reopened failed
+  execution re-reserves its nonce in every state`, in the writer and the checker alike. A
+  re-included revert takes the next occurrence.
+- **Resolutions in plan 1zr's form** (check 8) name any operation on an Ethereum rail, carry
+  the receipt's gas within the attempt's terms, and book that fee: `paid` as a completion,
+  `not_paid` as a failed execution. On an Ethereum rail of a pilot-rules journal that is the
+  only form the writer and the checker take (section 4); record format 2's form is refused
+  beside any record, so no Ethereum resolution can charge its bound. An `ambiguous`
+  withdrawal's resolution (plan 1zo) with a receipt is checked the same way: `paid` books the
+  receipt's fee, not the bound, and `not_paid` books it beside the failure's fee, refused when
+  that failure already charged the attempt's own transaction, so each gas is booked once. A
+  Bitcoin resolution keeps record format 2's form until the owner answers open question 5.
+- **A `not_paid` resolution's killed attempts** join the failure proof rule slice 13 built: a
+  proof names every send or bump at the resolved nonce, with the resolved attempt's own
+  transaction in the resolution's block as its one spender and `gas` null.
+- **A house operation's paid-twice record** moves its gas only. In a pilot-rules journal an
+  Ethereum paid-twice record carries its gas, as slice 13 did for completions; a reopening that
+  reverses a live paid-twice record writes the completion of that attempt in plan 1zr's form
+  with the paid-twice record's gas.
+- **Bitcoin receipts in plan 1zr's form** carry `gas` null and book the prepared fee, a
+  completion and a paid-twice record alike, and that is the one Bitcoin form a pilot-rules
+  journal takes: the writer's own completion and paid-twice calls write it, and a reopening
+  that completes a second payment in place writes it by the rail, not by whether gas was kept.
+  Gas on a Bitcoin receipt, and a Bitcoin failure whose spenders carry gas, are refused by the
+  checks that name them.
+- **What a seat holds and spends.** The sweepable amount and both top-up caps count a live
+  paid-twice record of a sweep or top-up as checks 1 and 2 state. A seat's gas, which the
+  sweep-cancel gate and the per-source cap net, is every live completion, paid-twice record,
+  failed execution, `not_paid` resolution and failure of its sweeps; a top-up's live
+  paid-twice record adds its amount to the seat. The checker now states the per-source cap
+  (S3 review conditions) with the same netting, and a test runs the same journals through
+  both at the cap and 1 wei past it.
+- **The snapshot hold grows, and a restore sees it.** A resolution whose receipt fee is below
+  its prepared bound, an `ambiguous` withdrawal's resolution with a receipt, and a paid-twice
+  record's gas join the receipt gas the writer holds a snapshot for until S5: encoding 4
+  restores a resolution only at its bound (`crates/fbx-server/src/encoding4.rs`, "resolution
+  fee differs from prepared attempt"). A resolution at its bound is not held: its gas used is
+  then the attempt's gas limit and its price the max fee, so encoding 4 loses nothing. A
+  restore books the journal's history up to the cut with the writer's functions, a plan 1zr
+  resolution and a Bitcoin receipt with null gas among them, and takes the failed executions,
+  receipt gas and gas failures that history holds, so `snapshot_hold` judges the same state
+  the writer's does. Slice 13's hold had no hole: its restore refused every plan 1zr record
+  before the cut by name, but its `snapshot_hold` call saw empty maps.
+- **`MAINNET_FILE_STAGE` is `final`.** `record_lines_mainnet.json` is regenerated with the
+  Bitcoin completion's `gas` null and the resolution's gas at its bound
+  (`python3 -I check/journal_lines_selftest.py --write-mainnet`); the record-48 snapshot
+  fixture takes the new head hash and `check/snapshot_encoding_4.py` writes its `.hex` again.
+  The checker picks a resolution's form by its operation's rail, so every journal checks at
+  `final`, and the staged forms remain only as the selftest's test of the mainnet file.
+
 Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
 Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
 S0 to S2), sender recovery (1 day) and the API (S6), which the plan did not price. The manual adapter itself is not here.
@@ -665,6 +757,10 @@ S0 to S2), sender recovery (1 day) and the API (S6), which the plan did not pric
 4. **Signed seat addresses.** Both operators sign every pilot-rules `deposit_address`, Bitcoin
    included (section 4). Recommended: yes; it costs four signing sessions and closes the one path
    where a journaled top-up pays an address we do not hold.
+5. **A Bitcoin resolution's form.** Plan 1zo resolves an `ambiguous` withdrawal on any rail, but
+   a pilot-rules `attempt_resolved` must carry Ethereum gas. Should a resolution on a Bitcoin
+   rail carry `gas` null and `network_fee` its prepared fee, as a Bitcoin completion does?
+   Recommended: yes; the checker and the writer then take the plan 1zr form on every rail.
 
 ## 12. Not verified
 

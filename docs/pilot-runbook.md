@@ -699,9 +699,13 @@ export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.i
 ### The database backup disk is filling
 
 The alarm `fbx-pilot-database-backup-disk-exhaustion` fires when the free disk divided by the
-current WAL growth is under 12 hours (`WalExhaustionHours`, pushed by
-`/opt/fbx/deploy/database-backup-metrics.sh` every five minutes). It means pgBackRest cannot push
-WAL to S3, usually because S3 or the CA path is blocked, and PostgreSQL will fill its disk.
+recent WAL growth is under 12 hours (`WalExhaustionHours`). The metric
+`/opt/fbx/deploy/database-backup-metrics.sh` measures the `pg_wal` directory twice, two minutes
+apart, pushes the projection every five minutes, and treats no growth or a checkpoint that shrank
+the directory as 100000 hours, so a healthy archive never alarms. It publishes that projection
+even when `pgbackrest check` fails (and then exits non-zero), so an archive failure still records
+how long the disk has. The alarm means pgBackRest cannot push WAL to S3, usually because S3 or the
+CA path is blocked, and PostgreSQL will fill its disk.
 
 1. Read the fault before changing anything:
    `sudo -n /opt/fbx/deploy/database-backup.sh check`, then
@@ -775,6 +779,24 @@ deploy/aws/pilot-rollout.sh <rollout id> probe
 deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json
 ```
 
+**Before upgrading any pilot-rules journal (a mainnet or rehearsal journal) to a release with
+plan 1zs's unprepared age, scan it.** A preparation more than 60 minutes of record time after its
+authorization fails replay under R1 after the upgrade, so the new writer would not start; an
+unprepared send or bump past 60 minutes holds its rail under R2 and R3 until a cancel. Run, with
+psql reaching the journal's database (the libpq `PG*` variables, or a psql command after `--`):
+
+```
+python3 -I check/unprepared_age_scan.py -- docker exec -i <postgres container> psql -U postgres -d <journal database>
+```
+
+It must print one `PASS` line and exit 0. Each `FAIL withdrawal <id> attempt <n>` line names a
+withdrawal to resolve before the upgrade; do not upgrade over one. A `FAIL snapshot at seq <n>`
+line is conservative: it can flag a snapshot record the new release's replay accepts. Then run the
+upgrade rehearsal (replay the journal from its launch with the new release on a copy); if replay
+takes the journal, upgrade; if it refuses, the journal waits for plan 1zs's slice 15. It fails hard when psql or the
+journal table is missing. The AWS pilot's test journal holds no authorization (only a pilot-rules
+journal may), so it passes by construction; no pilot-rules journal is deployed today.
+
 The input file is reviewed in a pull request before the run. It holds exactly: `from` (the commit in
 `deploy/aws/pilot-release`), `expected_changed_tasks` (the Ansible tasks and handlers W8 may change),
 `expected_migrations` (`journal` and `identity` versions the release adds), `expected_new_settings`
@@ -788,7 +810,14 @@ no key it does not list).
 
 The changed-task truth is recorded, not fixed: the comparison runs at U7, after W8, so a mismatch
 stops the rollout there rather than before it. Extending `check/pilot_play.py` to replay an upgrade
-from the previous release's host state would close that gap.
+from the previous release's host state would close that gap. Part of the gap is closed earlier: U1,
+and CI on a pull request that adds or changes an input, check `expected_changed_tasks` against the
+diff from `from` to the commit (`deploy/aws/rollout/tasks.py`). A task whose source files changed must
+be listed; a task none of whose sources changed, or one the play never reports changed, must not be.
+Each play task is classed in `deploy/aws/rollout/tasks.json`, and an unclassed task fails the check.
+The CI check runs on the pull request that adds the input. When the host will not follow the diff (a
+template comment that renders nothing, or a host copy with the wrong mode that the play repairs), name
+the task in the optional `expected_task_exceptions`, mapped to the reason; U1 then does not judge it.
 
 The journal's first record pins the commit and the input's sha256. A later run under the same id
 with another commit or input stops at once with exit 42 and names both; a new commit takes a new id.
@@ -895,16 +924,22 @@ deploy/aws/pilot-rollout.sh <rollout id> W8R <commit> deploy/aws/rollout/inputs/
 deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json --wait
 ```
 
-W8R refuses unless W8's play changed the input's tasks and failed at `Restart the stack` alone
+W8R refuses unless W8's play changed the input's tasks and failed at `Restart the stack`, at a
+task before it with the forced restart handler running afterwards, or at a task after it
 (`deploy/aws/rollout/recovered.py`; a restart that passed and a front that did not answer is not
 this case, and the owner decides), the file is there and not empty, the host
 runs W1's images (host.env and the exchange, front and net containers) and `/` and `/v1/markets`
-answer 200 past `RECORDS_OUTAGE`. It keeps W8's log and outage lines, adds `OUTAGE /v1/live budget
+answer 200 past `RECORDS_OUTAGE`. A handler block with no result means the handler did not run, and
+W8R refuses; a handler that failed is accepted but recorded as failed, so the record says the
+restart did not complete. It keeps W8's log and outage lines, adds `OUTAGE /v1/live budget
 breached: down from <first non-200>, not back by the end of W8; back by <now> (W8R)`, copies the
-file to `w8-recovery.txt` and journals `W8R recovered` with `"budget":"breached"`. `all` then skips
+file to `w8-recovery.txt` and journals `W8R recovered` with `"budget":"breached"`, the failed task,
+`"handler"` (`after`, `before` or `failed`) and `"skipped"`, every later task the play skipped.
+`all` then skips
 W8, and U7 compares as always: when every family but the play passes it exits 45, which is not a
 pass; `all` goes on only after a 45 that follows W8R, so U8, U9, U10 and F1 to F3 still run. U12's
-record and the `pilot-release` pull request say the restart failed, the budget was breached, U7
+record and the `pilot-release` pull request say where the forced restart ran and which task failed
+(the journal's `"handler"` and failed task), the budget was breached, U7
 did not pass and what was done. Any other failing family stops U7 with its own code as before. U7 refuses outright after a failed W8
 without W8R.
 W8 does not try to foresee this failure before the restart: with every range fixed and outside
@@ -939,12 +974,14 @@ the hand recovery's commands and times in a file, then run
 deploy/aws/pilot-rollout.sh <rollout id> superseded <commit> <input> <file saying what was done> <later rollout id> <later input>
 ```
 
-It refuses unless W8's play failed at `Restart the stack` alone, no W8R and no U12 passed, the file
-is not empty, and the later rollout is pinned to another commit and to the later input, whose
-`from` is this commit, with its U1 passed (it proved the host ran this commit) and its W8 passed or
-recorded by W8R. It keeps W8's log, adds the breached outage line `(superseded by <later id>)`,
-copies the file to `w8-recovery.txt`, writes `~/.config/fbx/rollout-<id>.txt`, journals
-`superseded closed` with `"budget":"breached"` and exits 47: closed, not a pass. It touches no host
+It refuses unless W8's play failed at the same tasks W8R accepts (a handler block with no result is
+still refused), no W8R and no U12 passed, the file is not empty, and the later rollout is pinned to
+another commit and to the later input, whose `from` is this commit, with its U1 passed (it proved
+the host ran this commit) and its W8 passed or recorded by W8R. It keeps W8's log, adds the
+breached outage line `(superseded by <later id>)`, copies the file to `w8-recovery.txt`, writes
+`~/.config/fbx/rollout-<id>.txt` with the failed task, the handler's place and every later skipped
+task, journals `superseded closed` with `"budget":"breached"`, the same sequence and exits 47:
+closed, not a pass. It touches no host
 and opens no pull request; `all` on that rollout refuses afterwards.
 
 The first restart with the fix (rollout p13, input `deploy/aws/rollout/inputs/p13-20261211.json`):
