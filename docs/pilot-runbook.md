@@ -810,7 +810,11 @@ no key it does not list).
 
 The changed-task truth is recorded, not fixed: the comparison runs at U7, after W8, so a mismatch
 stops the rollout there rather than before it. Extending `check/pilot_play.py` to replay an upgrade
-from the previous release's host state would close that gap.
+from the previous release's host state would close that gap. Part of the gap is closed earlier: U1,
+and CI on a pull request that adds or changes an input, check `expected_changed_tasks` against the
+diff from `from` to the commit (`deploy/aws/rollout/tasks.py`). A task whose source files changed must
+be listed; a task none of whose sources changed, or one the play never reports changed, must not be.
+Each play task is classed in `deploy/aws/rollout/tasks.json`, and an unclassed task fails the check.
 
 The journal's first record pins the commit and the input's sha256. A later run under the same id
 with another commit or input stops at once with exit 42 and names both; a new commit takes a new id.

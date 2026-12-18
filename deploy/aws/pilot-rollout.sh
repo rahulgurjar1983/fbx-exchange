@@ -826,7 +826,7 @@ runs_from() {
   done < <(running_pairs)
 }
 u1() {
-  local facts line
+  local facts line said
   roll_args "$@"
   idle_box
   [ -z "$(git -C "$root" status --porcelain)" ] || refuse "the checkout has changes; the rollout runs a clean checkout"
@@ -835,6 +835,7 @@ u1() {
   [ -z "$(git -C "$root" rev-list "$commit..origin/main")" ] || refuse "main has moved past $commit; re-read the diff and rehearse what main now holds"
   evidence "$commit" >/dev/null
   [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
+  said="$(python3 -I "$here/rollout/tasks.py" "$input" "$commit" 2>&1)" || refuse "the input's expected_changed_tasks do not match the diff from $from to $commit: $(tr '\n' ' ' <<<"$said")"
   facts="$(host_script facts "$id")"
   readers_first "$facts"
   if [ "$(sign_up_of "$input")" = open ]; then
