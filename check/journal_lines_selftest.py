@@ -1291,6 +1291,10 @@ def mainnet_plants():
         mk("withdrawal_failed", {"id": Seq("btc request"), "network_fee": "0", "occurrence": 1, "proof": [{"attempt": n, "spenders": [{"block": block("btc spend", 870008), "txid": label_hex("a spend not ours")}]} for n in attempts]}, at(1508), SEAT_A),
     ]
     btc_without_completion = drop("btc completed", "btc completed balance", "btc completed house", "order", "order balance", "gain", "gain balance")
+    usdt_reconciliation = lambda cut: mk("reconciliation", {
+        "asset": "USDT", "cut": {"gen": GEN_1, "seq": Seq(cut)}, "difference": "0", "final_unjournaled_in": [], "final_unjournaled_out": [{"amount": "10000000", "attempt": 1, "id": Seq("usdt request")}],
+        "foreign": [], "heights": [{"block": block("eth 10", 26403795), "rail": "USDT/ethereum"}], "holdings": "40000000", "owed": "50000000",
+    }, at(1572))
     eth_reconciliation = lambda cut, owed: mk("reconciliation", {
         "asset": "ETH", "cut": {"gen": GEN_1, "seq": Seq(cut)}, "difference": str(fee - owed), "final_unjournaled_in": [], "final_unjournaled_out": [{"amount": str(fee), "attempt": 1, "id": Seq("usdt request")}],
         "foreign": [], "heights": [{"block": block("eth 10", 26403795), "rail": "ETH/ethereum"}], "holdings": "0", "owed": str(owed),
@@ -1399,10 +1403,11 @@ def mainnet_plants():
         "a resolution of a revived attempt while a later nonce is live": (mutated(*not_paid, after("stopped out", *send_2, *reopened_1, pause("USDT/ethereum", "pause k", "uncertain_send"), *resolve(1, 2, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
         "a resolution of the later attempt while a revived nonce is live": (mutated(*not_paid, after("stopped out", *send_2, *reopened_1, pause("USDT/ethereum", "pause k", "uncertain_send"), *resolve(2, 1, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
         "a resolution of a revived attempt after a recovery between the send and the reopening": (mutated(*not_paid, after("stopped out", *send_2, mk("region_loss_recovery", {}, at(1587), gen=label_hex("mainnet generation 3", 32)), *reopened_1, *resolve(1, 2, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
-        "a reconciliation listing an attempt resolved at its cut but reopened afterward": (mutated(*not_paid, after("resolved house", reopen_usdt(1), paid_house(0, "reopened house"), eth_reconciliation("resolved house", -fee))), "no out entry names an attempt whose gas a record live at the cut had booked"),
+        "a reconciliation listing an attempt resolved at its cut but reopened afterward": (mutated(*not_paid, after("resolved house", reopen_usdt(1), paid_house(0, "reopened house"), eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names", ["no out entry names an attempt whose gas a record live at the cut had booked"]),
         "different Ethereum house addresses across rails": (mutated(fields("house eth", address=eth_address("another house"))), "one house address per Ethereum network", [jl.ZR["signer"]]),
-        "a reconciliation listing an attempt a live paid resolution names": (mutated(after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt whose gas a record live at the cut had booked"),
-        "a reconciliation listing an attempt a live not_paid resolution names": (mutated(*not_paid, after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt whose gas a record live at the cut had booked"),
+        "a USDT reconciliation listing the principal of an attempt a live paid resolution names": (mutated(after("resolved", usdt_reconciliation("resolved house"))), "no out entry names an attempt a live resolution names"),
+        "a reconciliation listing an attempt a live paid resolution names": (mutated(after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names", ["no out entry names an attempt whose gas a record live at the cut had booked"]),
+        "a reconciliation listing an attempt a live not_paid resolution names": (mutated(*not_paid, after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names", ["no out entry names an attempt whose gas a record live at the cut had booked"]),
         "a paid resolution's balance off by one": (mutated(fields("resolved balance", available="35000001")), "the balance is the one before plus its cause's move"),
         "a not_paid resolution's balance off by one": (mutated(*not_paid, fields("resolved house", available=str(1 - fee))), "the balance is the one before plus its cause's move"),
         "a reopened not_paid resolution's balance off by one": (mutated(*not_paid, after("resolved", reopen_usdt(1), paid_house(1))), "the balance is the one before plus its cause's move", [ZR_NAMES["reopen"]]),
@@ -2213,7 +2218,7 @@ def pilot_eth_plants():
         "a bump at the nonce a failed execution killed": (main, [end_with("withdrawal sent"), appended_with_house(w_failed)], [appended_with_house(lambda h: w_failed_bump(h)[2:])], ZR["exec"], ["an authorized attempt conflicts with every live earlier attempt"]),
         "a reopened sweep completion returning 2 x gas": (main, [end_with("sweep 1 reopened")], [shifted("sweep 1 reopened balance", s1)], ZR["reopen"], ["the balance is the one before plus its cause's move"]),
         "a sweep completion debiting the USDT house": (main, [end_with("sweep 1 completed")], [after("sweep 1 completed", balance(U, "USDT", -20000000, at(1520)))], ZR["principal"], balance_check),
-        "a sweep's amount in the USDT reconciliation": (main, [usdt_recon()], [lambda specs: specs[-1]["body"].update(final_unjournaled_out=[{"amount": "5000000", "attempt": 1, "id": Seq("sweep 3")}], holdings="20000000")], ZR["recon"]),
+        "a sweep's amount in the USDT reconciliation": (main, [usdt_recon()], [lambda specs: specs[-1]["body"].update(final_unjournaled_out=[{"amount": "5000000", "attempt": 1, "id": Seq("sweep 3")}], holdings="20000000")], ZR["recon"], ["no out entry names an attempt a live resolution names"]),
         "a pilot-rules deposit address signed by one operator and a stranger": (main, [end_with("address B usdt")], [put("address B usdt", signers=[0, 9])], ZR["signed"], ["both of the generation's operator keys sign"]),
         "a pilot-rules deposit address reusing a nonce": (main, [end_with("address B usdt")], [edit("address B usdt", lambda s: s["body"].update(nonce=label_hex("nonce address A usdt", 32)))], ZR["signed"]),
         "a pilot-rules deposit address signed for another seat": (main, [end_with("address B usdt")], [put("address B usdt", signed_for=SEAT_A)], ZR["signed"], ["each deposit_address signature verifies against its operator key"]),

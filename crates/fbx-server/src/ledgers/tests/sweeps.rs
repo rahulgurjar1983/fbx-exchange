@@ -3845,3 +3845,70 @@ async fn a_bitcoin_resolution_is_taken_only_for_an_ambiguous_withdrawal() {
         "the checker refuses a Bitcoin resolution of a withdrawal that is not ambiguous"
     );
 }
+
+/// `script` with a USDT reconciliation cut at its last record, its chain holding what the
+/// journal owes, and `out` listed as final and unjournaled with the difference that makes.
+async fn usdt_reconciled(script: &Script, out: Vec<FinalOut>) -> Script {
+    let book = taken(&script.records, "the journal before its reconciliation").await;
+    let at = script.records.last().expect("records").position;
+    let mut l = book.ledgers.clone().expect("custody");
+    let cut = l.cut(Asset::Usdt, at).expect("a cut");
+    let reading = ChainReading {
+        heights: vec![RailHeight {
+            rail: "USDT/ethereum".to_owned(),
+            block: Block {
+                hash: [7; 32],
+                height: 26_404_500,
+            },
+        }],
+        holdings: u128::try_from(cut.owed).expect("owed is not negative"),
+        final_unjournaled_in: Vec::new(),
+        final_unjournaled_out: Vec::new(),
+        foreign: Vec::new(),
+    };
+    let mut event = l
+        .reconcile_check(Asset::Usdt, at, reading)
+        .expect("a reconciliation with no out entry");
+    if let CustodyEvent::Reconciliation {
+        final_unjournaled_out,
+        difference,
+        ..
+    } = &mut event
+    {
+        for entry in out {
+            *difference = difference
+                .checked_add(i128::try_from(entry.amount).expect("small"))
+                .expect("in range");
+            final_unjournaled_out.push(entry);
+        }
+    }
+    let mut s = script.clone();
+    let record = s
+        .chain
+        .append(s.time, None, Body::Custody(event))
+        .expect("the reconciliation appends");
+    s.records.push(record);
+    s
+}
+
+#[tokio::test]
+async fn a_usdt_reconciliation_never_lists_a_resolved_withdrawals_principal() {
+    let (mut s, withdrawal, _) = uncertain_withdrawal();
+    let paid = Resolve::paid(1, 50_000, RESOLVED_NONCE);
+    s.resolve_withdrawal(&withdrawal, &paid, CREDITED - WITHDRAWN, 0, paid.fee());
+    let control = usdt_reconciled(&s, Vec::new()).await;
+    both_take(&control, "a USDT reconciliation after a paid resolution").await;
+    let listed = usdt_reconciled(&s, vec![first_out(&withdrawal, WITHDRAWN)]).await;
+    refused_with(
+        &listed.records,
+        "an out entry names a resolved attempt at the cut",
+    )
+    .await;
+    let fails = checker_fails(&listed.records);
+    assert!(
+        fails
+            .iter()
+            .any(|f| f.contains("no out entry names an attempt a live resolution names")),
+        "the checker refuses the resolved withdrawal's principal in the USDT record: {fails:?}"
+    );
+}
