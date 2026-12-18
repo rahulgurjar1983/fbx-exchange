@@ -556,14 +556,63 @@ def pilot_rules_tests(out):
         r = run(changed, out)
         if r.returncode == 0 or fragment not in r.stdout:
             failures.append(f"pilot-rules plant {name}: {r.stdout.strip()}")
-    spec_1m = json.loads((HERE / "snapshot_encoding_4_mainnet_state.json").read_text())
-    r = run(spec_1m, out)
+    zs_only = json.loads((HERE / "snapshot_encoding_4_mainnet_state.json").read_text())
+    zs_only["pilot"].update(deposit_day=copy.deepcopy(state["pilot"]["deposit_day"]), deposit_daily=[])
+    r = run(zs_only, out)
     if r.returncode != 0:
-        failures.append(f"spec 1m's pilot map, the control for plan 1zs's two without plan 1zr's four, is refused: {r.stdout.strip()}")
-    spec_1m["pilot"].update(deposit_day=copy.deepcopy(state["pilot"]["deposit_day"]), deposit_daily=[])
-    r = run(spec_1m, out)
-    if r.returncode == 0 or "pilot: keys" not in r.stdout:
-        failures.append(f"pilot-rules plant plan 1zs's two without plan 1zr's four: {r.stdout.strip()}")
+        failures.append(f"plan 1zs's group without plan 1zr's four, the slice 15 part 1 form, is refused: {r.stdout.strip()}")
+    zs_only["pilot"]["deposit_daily"] = [["0000000000000000000000000000a001", "USDT", {"day": 20000}, 20000000]]
+    r = run(zs_only, out)
+    if r.returncode != 0:
+        failures.append(f"plan 1zs's group with a day's credits is refused: {r.stdout.strip()}")
+    five_key = copy.deepcopy(zs_only)
+    launch = {"BTC": (1_800_000, 1_800_000, 90_000), "USDT": (1_000_000_000, 1_000_000_000, 50_000_000)}
+    for entry in five_key["limits"]:
+        if entry[0] in launch:
+            entry[2:] = launch[entry[0]]
+    r = run(five_key, out)
+    if r.returncode != 0:
+        failures.append(f"a five-key journal's launch caps are refused: {r.stdout.strip()}")
+    for name, change in {
+        "a five-key BTC net above its maximum": lambda s: next(e for e in s["limits"] if e[0] == "BTC").__setitem__(4, 450_001),
+        "a five-key USDT deposit_day above its maximum": lambda s: s["pilot"]["deposit_day"][1].__setitem__(1, 100_000_001),
+        "five-key caps with no deposit_day": lambda s: s["pilot"].update(deposit_day=[], deposit_daily=[]),
+    }.items():
+        changed = copy.deepcopy(five_key)
+        change(changed)
+        r = run(changed, out)
+        if r.returncode == 0 or "pilot caps" not in r.stdout:
+            failures.append(f"pilot caps plant {name}: {r.stdout.strip()}")
+    published = json.loads((HERE / "snapshot_encoding_4_mainnet_state.json").read_text())
+    def spec_1m(s):
+        for k in ("deposit_day", "deposit_daily"):
+            s["pilot"].pop(k)
+        for _, _, a in s["pilot"]["authorizations"]:
+            a.pop("time")
+            a.pop("time_high")
+        for _, _, w in s["pilot"]["owner_wallets"]:
+            w.pop("time_high")
+    def wallet(s, n):
+        return s["pilot"]["owner_wallets"][n][2]
+    four_key = {
+        "spec 1m's pilot map without plan 1zs's group": (spec_1m, "pilot: keys"),
+        "a wallet without its time_high": (lambda s: wallet(s, 1).pop("time_high"), "owner wallet: keys"),
+        "an active wallet whose time_high is before its active_at": (lambda s: wallet(s, 1).update(time_high=wallet(s, 1)["active_at"] - 1), "an active wallet's time_high is before its active_at"),
+        "a pending wallet whose time_high reaches its active_at": (lambda s: wallet(s, 1).update(state="pending", time_high=wallet(s, 1)["active_at"]), "a pending wallet's time_high reaches its active_at"),
+        "a wallet whose time_high is before its added_time": (lambda s: wallet(s, 0).update(time_high=wallet(s, 0)["added_time"] - 1), "time_high before its added_time"),
+        "a day's credits while no deposit_day is in force": (lambda s: s["pilot"]["deposit_daily"].append(["0000000000000000000000000000a001", "USDT", {"day": 20000}, 1]), "an entry while no deposit_day is in force"),
+    }
+    taken_four = copy.deepcopy(published)
+    taken_four["pilot"]["owner_wallets"][1][2].update(state="pending", time_high=taken_four["pilot"]["owner_wallets"][1][2]["active_at"] - 1)
+    r = run(taken_four, out)
+    if r.returncode != 0:
+        failures.append(f"a pending wallet whose time_high is below its active_at is refused: {r.stdout.strip()}")
+    for name, (change, fragment) in four_key.items():
+        changed = copy.deepcopy(published)
+        change(changed)
+        r = run(changed, out)
+        if r.returncode == 0 or fragment not in r.stdout:
+            failures.append(f"four-key pilot plant {name}: {r.stdout.strip()}")
     return failures
 
 
@@ -902,7 +951,7 @@ def mainnet_tests(out, cases=None):
     ethereum["custody"]["daily"].append([acct, "USDT", {"day": day, "amount": 1000000}])
     ethereum["custody"]["exchange_daily"].append(["USDT", {"day": day, "amount": 1000000}])
     next(a for key, a in ethereum["book"]["engine"]["accounts"] if key == acct)["funds"]["usdt_available"] -= 1000000
-    ethereum["pilot"]["authorizations"].append([30, 1, {"kind": "send", "destination": dest, "amount": 1000000, "inputs_or_nonce": 7, "fence": 3, "position": {"gen": ethereum["position"]["gen"], "seq": 31}, "live": True}])
+    ethereum["pilot"]["authorizations"].append([30, 1, {"kind": "send", "destination": dest, "amount": 1000000, "inputs_or_nonce": 7, "fence": 3, "position": {"gen": ethereum["position"]["gen"], "seq": 31}, "time": ethereum["pilot"]["owner_wallets"][0][2]["time_high"], "time_high": ethereum["pilot"]["owner_wallets"][0][2]["time_high"], "live": True}])
     ethereum["pilot"]["highest_fence"] = 3
     r = taken("Ethereum authorization", ethereum)
     if r.returncode != 0:

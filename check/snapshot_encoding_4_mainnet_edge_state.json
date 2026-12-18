@@ -633,6 +633,7 @@
           "state": "removed",
           "active_at": 1795219380000000,
           "added_time": 1795132980000000,
+          "time_high": 1795224660000000,
           "recovery": null,
           "events": [
             {
@@ -661,6 +662,7 @@
           "state": "active",
           "active_at": 1795219320000000,
           "added_time": 1795132920000000,
+          "time_high": 1795228800000000,
           "recovery": null,
           "events": [
             {
@@ -681,6 +683,7 @@
           "state": "active",
           "active_at": 1795219320000000,
           "added_time": 1795132920000000,
+          "time_high": 1795228800000000,
           "recovery": null,
           "events": [
             {
@@ -779,6 +782,8 @@
             "gen": "4b8c7c5799043a999d058e36513fc1a7",
             "seq": 29
           },
+          "time": 1795223160000000,
+          "time_high": 1795223160000000,
           "live": false
         }
       ],
@@ -795,11 +800,15 @@
             "gen": "4b8c7c5799043a999d058e36513fc1a7",
             "seq": 39
           },
+          "time": 1795225260000000,
+          "time_high": 1795225260000000,
           "live": false
         }
       ]
     ],
     "highest_fence": 3,
-    "launch_hash": "c10361ad5e874502edf0fd98427c98812336e3593e3ba06a7e66ab0e12959651"
+    "launch_hash": "c10361ad5e874502edf0fd98427c98812336e3593e3ba06a7e66ab0e12959651",
+    "deposit_day": [],
+    "deposit_daily": []
   }
 }

@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 
 use super::*;
 
-/// Plan 1zs slice 1: a five-key mainnet journal replays its `deposit_day` cap, and its snapshot
-/// waits for slice 15.
+/// Plan 1zs slice 1: a five-key mainnet journal replays its `deposit_day` cap, and slice 15
+/// writes its snapshot with `deposit_day` and `deposit_daily`.
 const OUTSIDE: &str = "outside their allowed bounds";
 
 /// Spec 1m section 2 and plan 1zt (issue #334): a suspense entry that arrived at a seat's
@@ -448,45 +448,179 @@ async fn a_btc_reset_lowers_and_restores_deposit_day() {
         .expect("a lowered deposit_day refuses the next credit and a restore takes it");
 }
 
-#[test]
-fn a_five_key_snapshot_waits_for_slice_15() {
-    let terms = five_key_terms(90_000, 50_000_000, 180_000, 100_000_000);
-    let position = pilot_record_at(0).position;
-    let mut book = crate::book::Book::new();
-    book.start_custody(terms, true, position)
-        .expect("the five-key launch is taken");
-    let refused = crate::snapshot::encode_4(
-        fbx_journal::Checkpoint::new(position, pilot_record_at(0).hash().expect("hash")),
-        &book,
-    )
-    .expect_err("a five-key snapshot waits for slice 15");
-    assert!(
-        refused
-            .to_string()
-            .contains("waits for plan 1zs's slice 15"),
-        "{refused}"
-    );
+/// The `deposit_day` a snapshot's pilot map carries.
+fn written_deposit_day(object: &crate::encoding4::Value) -> crate::encoding4::Value {
+    crate::encoding4::get(crate::encoding4::get(object, "pilot"), "deposit_day").clone()
+}
+
+/// The five-key launch's `deposit_day`: 0.0018 BTC and 100 USDT.
+fn launch_deposit_day() -> crate::encoding4::Value {
+    use crate::encoding4::Value;
+    Value::Array(vec![
+        Value::Array(vec![Value::Text("BTC".to_owned()), Value::Int(180_000)]),
+        Value::Array(vec![
+            Value::Text("USDT".to_owned()),
+            Value::Int(100_000_000),
+        ]),
+    ])
 }
 
 #[test]
-fn a_five_key_encoding_5_snapshot_waits_for_slice_15() {
+fn a_five_key_snapshot_is_written() {
     let terms = five_key_terms(90_000, 50_000_000, 180_000, 100_000_000);
     let position = pilot_record_at(0).position;
     let mut book = crate::book::Book::new();
     book.start_custody(terms, true, position)
         .expect("the five-key launch is taken");
-    book.switch_pruned();
-    let refused = crate::snapshot::encode_5(
+    book.set_pilot_launch_hash(pilot_record_at(0).hash().expect("hash"));
+    let written = crate::snapshot::encode_4(
         fbx_journal::Checkpoint::new(position, pilot_record_at(0).hash().expect("hash")),
         &book,
     )
-    .expect_err("a five-key encoding-5 snapshot waits for slice 15");
-    assert!(
-        refused
-            .to_string()
-            .contains("waits for plan 1zs's slice 15"),
-        "{refused}"
-    );
+    .expect("a five-key snapshot is written");
+    let object = crate::encoding4::decode(&written).expect("it decodes");
+    assert_eq!(written_deposit_day(&object), launch_deposit_day());
+}
+
+#[test]
+fn a_five_key_encoding_5_snapshot_is_written() {
+    let terms = five_key_terms(90_000, 50_000_000, 180_000, 100_000_000);
+    let position = pilot_record_at(0).position;
+    let mut book = crate::book::Book::new();
+    book.start_custody(terms, true, position)
+        .expect("the five-key launch is taken");
+    book.set_pilot_launch_hash(pilot_record_at(0).hash().expect("hash"));
+    book.switch_pruned();
+    let written = crate::snapshot::encode_5(
+        fbx_journal::Checkpoint::new(position, pilot_record_at(0).hash().expect("hash")),
+        &book,
+    )
+    .expect("a five-key encoding-5 snapshot is written");
+    let object = crate::encoding4::decode_5(&written).expect("it decodes");
+    assert_eq!(written_deposit_day(&object), launch_deposit_day());
+}
+
+/// The writer restored from the encoding-4 snapshot of `records` at `cut`, and the cut's own
+/// replayed book.
+async fn restored_at(
+    records: &[Record],
+    cut: usize,
+    what: &str,
+) -> (
+    fbx_journal::Checkpoint,
+    crate::book::Book,
+    crate::book::Book,
+) {
+    let (cut_chain, cut_book) = crate::replay::replay(&records[..cut], &mut Free)
+        .await
+        .expect("the cut replays again");
+    let object = crate::encoding4::decode(
+        &crate::snapshot::encode_4(cut_chain.head(), &cut_book)
+            .expect("the five-key cut is written"),
+    )
+    .expect("it decodes");
+    let (mut db, _dropped) = super::expiry::journal_db(records).await;
+    let (head, book) = crate::restore4::restore(&mut db, &object)
+        .await
+        .expect("the journal database answers")
+        .unwrap_or_else(|why| panic!("{what}: the snapshot is restored: {why}"));
+    (head, book, cut_book)
+}
+
+#[tokio::test]
+async fn a_snapshot_restore_keeps_deposit_daily() {
+    let t = pilot_record_at(15).time;
+    let first = vec![
+        (t, a001(), deposit_at(20, "100000000", &txid(1))),
+        (t, a001(), balance_at(21, "USDT", "100000000")),
+    ];
+    let over = vec![
+        (
+            t,
+            suspense(Asset::Usdt),
+            deposit_at(22, "5000000", &txid(2)),
+        ),
+        (t, suspense(Asset::Usdt), balance_at(19, "USDT", "5000000")),
+    ];
+    let credited = vec![
+        (t, a001(), deposit_at(20, "5000000", &txid(2))),
+        (t, a001(), balance_at(21, "USDT", "105000000")),
+    ];
+    let cut = 18;
+    for (what, plants, taken) in [
+        ("the second credit sent to over_limit", over, true),
+        (
+            "the second credit credited past deposit_day",
+            credited,
+            false,
+        ),
+    ] {
+        let records = five_key_journal(16, &change(), &[first.clone(), plants].concat());
+        let full = crate::replay::replay(&records, &mut Free).await;
+        assert_eq!(full.is_ok(), taken, "{what}: full replay");
+        let (_, at_cut) = crate::replay::replay(&records[..cut], &mut Free)
+            .await
+            .expect("the journal replays to the cut after the first credit");
+        let daily = at_cut
+            .ledgers
+            .as_ref()
+            .expect("the cut holds ledgers")
+            .deposit_daily
+            .clone();
+        assert_eq!(
+            daily.values().map(|(_, sum)| *sum).collect::<Vec<_>>(),
+            vec![100_000_000],
+            "the cut holds the day's first credit"
+        );
+        let (head, book, cut_book) = restored_at(&records, cut, what).await;
+        assert_eq!(
+            book.ledgers
+                .as_ref()
+                .expect("the restored book holds ledgers")
+                .deposit_daily,
+            daily,
+            "{what}: the restore keeps the day's credits"
+        );
+        assert_eq!(
+            book.ledgers
+                .as_ref()
+                .expect("the restored book holds ledgers")
+                .limits()
+                .deposit_days(),
+            cut_book
+                .ledgers
+                .as_ref()
+                .expect("the cut holds ledgers")
+                .limits()
+                .deposit_days(),
+            "{what}: the restore keeps the deposit_day in force"
+        );
+        let used = records[..cut]
+            .iter()
+            .map(|r| r.position.generation())
+            .collect();
+        let resumed = crate::replay::replay_after(
+            Chain::resume(head, RecordFormat::Two, None),
+            book,
+            &records[cut..],
+            &mut Free,
+            used,
+        )
+        .await;
+        match (full, resumed) {
+            (Ok((_, replayed)), Ok((chain, book))) => assert_eq!(
+                crate::encoding4::state(chain.head(), &book).expect("the restored state"),
+                crate::encoding4::state(chain.head(), &replayed).expect("the replayed state"),
+                "{what}"
+            ),
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{what}"),
+            (a, b) => panic!(
+                "{what}: full replay {:?}, restore and tail {:?}",
+                a.err(),
+                b.err()
+            ),
+        }
+    }
 }
 
 #[tokio::test]

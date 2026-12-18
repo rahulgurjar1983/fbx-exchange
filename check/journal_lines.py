@@ -2008,6 +2008,8 @@ class Replay:
 
     def tick(self, time):
         for w in self.wallets.values():
+            if w["state"] in ("pending", "active"):
+                w["high"] = max(w["high"], instant(time))
             if w["state"] == "pending" and w["active_at"] <= time:
                 w["state"] = "active"
 
@@ -2056,7 +2058,7 @@ class Replay:
         checks["active_at is at least 24 hours after the record's time (spec 1m section 2)"] = instant(body["active_at"]) - instant(record["time"]) >= DAY
         state = self.wallets.get((rail, address), {}).get("state")
         checks["owner_wallet_added moves an address from none or removed to pending; an add while pending, active or suspended is refused (spec 1m section 2)"] = state in (None, "removed")
-        self.wallets[(rail, address)] = {"state": "pending", "active_at": body["active_at"], "added": record["time"], "recovery": None}
+        self.wallets[(rail, address)] = {"state": "pending", "active_at": body["active_at"], "added": record["time"], "high": instant(record["time"]), "recovery": None}
 
     def on_owner_wallet_removed(self, checks, record, body, account, gen):
         self.fresh(checks, body["nonce"])
@@ -2073,6 +2075,7 @@ class Replay:
         checks["owner_wallet_confirmed names a suspended address and the recovery that suspended it (spec 1m section 2)"] = ok
         if ok:
             w["state"] = "active" if w["active_at"] <= record["time"] else "pending"
+            w["high"] = instant(record["time"])
             w["recovery"] = None
 
     def on_region_loss_recovery(self, checks, record, body, account, gen):
@@ -2798,8 +2801,10 @@ def snapshot_pilot_checks(journal, state):
     seqs = {r["seq"]: r for r in records}
     def pos(n):
         return {"gen": seqs[n]["gen"], "seq": n}
+    def since_epoch(at):
+        return (at - datetime.datetime(1970, 1, 1)) // datetime.timedelta(microseconds=1)
     def micros(t):
-        return int((instant(t) - datetime.datetime(1970, 1, 1)).total_seconds() * 1000000)
+        return since_epoch(instant(t))
     wallets = []
     for (rail, addr), w in sorted(replay.wallets.items()):
         events = []
@@ -2808,7 +2813,7 @@ def snapshot_pilot_checks(journal, state):
             if r["kind"] in ("owner_wallet_added", "owner_wallet_removed", "owner_wallet_confirmed") and (b["rail"], b["address"]) == (rail, addr):
                 kind = r["kind"].removeprefix("owner_wallet_")
                 events.append({"kind": kind, "position": pos(r["seq"]), "recovery": b.get("recovery")})
-        wallets.append([rail, addr, {"state": w["state"], "active_at": micros(w["active_at"]), "added_time": micros(w["added"]), "recovery": w["recovery"] if w["state"] == "suspended" else None, "events": events}])
+        wallets.append([rail, addr, {"state": w["state"], "active_at": micros(w["active_at"]), "added_time": micros(w["added"]), "time_high": since_epoch(w["high"]), "recovery": w["recovery"] if w["state"] == "suspended" else None, "events": events}])
     houses = []
     for r in records:
         if r["kind"] == "house_address":
@@ -2822,7 +2827,7 @@ def snapshot_pilot_checks(journal, state):
         live = replay.live_attempts(w) if w.state not in ("completed", "failed", "cancelled") else set()
         for n, a in sorted(w.authorized.items()):
             entry = next(r for r in records if r["kind"] == "attempt_authorized" and r["body"]["id"] == wid and r["body"]["attempt"] == n)
-            auths.append([wid, n, {"kind": a["kind"], "destination": a["destination"], "amount": int(a["amount"]), "inputs_or_nonce": a["inputs_or_nonce"], "fence": a["fence"], "position": pos(entry["seq"]), "live": n in live}])
+            auths.append([wid, n, {"kind": a["kind"], "destination": a["destination"], "amount": int(a["amount"]), "inputs_or_nonce": a["inputs_or_nonce"], "fence": a["fence"], "position": pos(entry["seq"]), "time": since_epoch(w.auth_time[n]), "time_high": since_epoch(w.auth_high[n]), "live": n in live}])
         res = []
         for e in w.resolutions:
             original = seqs[e["started_at"]]
@@ -2840,6 +2845,8 @@ def snapshot_pilot_checks(journal, state):
     p = state["pilot"]
     c = state["custody"]
     withdrawals = dict(c["withdrawals"])
+    caps = [[a, int(replay.deposit_day_cap(a))] for a in ("BTC", "USDT") if replay.deposit_day_cap(a) is not None]
+    deposit_day = (caps, [[account, asset, {"day": day}, amount] for (account, asset), (day, amount) in sorted(replay.deposit_daily.items()) if amount] if caps else [])
     expected_origins = [(identity, d["rail"], d["reason"], d["origin"], d["inventory_origin"]) for identity, d in c["dispositions"]]
     signed = lambda n: [n < 0, abs(n)]
     ledger_balances = [[a, signed(v[0])] for (a, asset), v in sorted(replay.bal.items()) if a in LEDGERS and LEDGERS[a][0] in ("01", "02") and v[0]]
@@ -2869,6 +2876,7 @@ def snapshot_pilot_checks(journal, state):
         "snapshot house records match replay": p["house_records"] == sorted(houses),
         "snapshot authorizations match replay": p["authorizations"] == auths,
         "snapshot fence matches replay": p["highest_fence"] == (replay.fence or None),
+        "snapshot deposit_day and deposit_daily match replay": (p["deposit_day"], p["deposit_daily"]) == deposit_day,
         "snapshot resolutions match replay": set(withdrawals) == set(resolutions) and all(withdrawals[k]["resolutions"] == v for k, v in resolutions.items()),
         "snapshot broadcasts match replay": set(withdrawals) == set(broadcasts) and all((withdrawals[k]["broadcasts"], withdrawals[k]["newest_broadcast"]) == v for k, v in broadcasts.items()),
         "snapshot origins match replay": expected_origins == origins,

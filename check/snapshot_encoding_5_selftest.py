@@ -114,6 +114,35 @@ def main():
             if outcome:
                 failures.append(f"the encoder refuses {name}: {outcome}")
 
+        pilot = load("snapshot_encoding_4_mainnet_state.json")
+        pilot["format"] = 5
+        outcome = taken(ENCODER, pilot, out)
+        if outcome:
+            failures.append(f"the encoder refuses a pilot map with plan 1zs's group: {outcome}")
+        def wallet(state):
+            return state["pilot"]["owner_wallets"][1][2]
+        def spec_1m(state):
+            for k in ("deposit_day", "deposit_daily"):
+                state["pilot"].pop(k)
+            for _, _, a in state["pilot"]["authorizations"]:
+                a.pop("time")
+                a.pop("time_high")
+            for _, _, w in state["pilot"]["owner_wallets"]:
+                w.pop("time_high")
+        for name, change, fragment in [
+            ("spec 1m's pilot map without plan 1zs's group", spec_1m, "pilot: keys"),
+            ("an authorization without its time_high", lambda s: s["pilot"]["authorizations"][0][2].pop("time_high"), "authorization: keys"),
+            ("a wallet without its time_high", lambda s: wallet(s).pop("time_high"), "owner wallet: keys"),
+            ("a pending wallet whose time_high reaches its active_at", lambda s: wallet(s).update(state="pending", time_high=wallet(s)["active_at"]), "a pending wallet's time_high reaches its active_at"),
+            ("an active wallet whose time_high is before its active_at", lambda s: wallet(s).update(time_high=wallet(s)["active_at"] - 1), "an active wallet's time_high is before its active_at"),
+            ("a deposit_day for BTC alone", lambda s: s["pilot"].update(deposit_day=[["BTC", 180000]]), "deposit_day: not exactly BTC and USDT"),
+        ]:
+            planted = copy.deepcopy(pilot)
+            change(planted)
+            outcome = refused(ENCODER, planted, out, fragment)
+            if outcome:
+                failures.append(f"the encoder takes a pilot map with {name}: {outcome}")
+
         four = run(ENCODER_4, load("snapshot_encoding_4_state.json"), out)
         if four.returncode != 0 or out.read_text() != (HERE / "snapshot_encoding_4.hex").read_text():
             failures.append(f"the encoding-4 fixture is no longer byte-identical: {four.stdout.strip()}")
@@ -121,7 +150,7 @@ def main():
         print(f"FAIL: {failure}")
     if failures:
         return 1
-    print(f"PASS: the {len(FIXTURES)} encoding-5 fixtures encode to their fixed bytes; open, sealed and rotation references are kept; gone and answer batches may be absent")
+    print(f"PASS: the {len(FIXTURES)} encoding-5 fixtures encode to their fixed bytes; open, sealed and rotation references are kept; gone and answer batches may be absent; a pilot map needs plan 1zs's group")
     return 0
 
 

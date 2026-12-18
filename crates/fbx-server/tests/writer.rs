@@ -11588,7 +11588,7 @@ async fn a_journal_holding_receipt_gas_starts_slow_and_a_refused_snapshot_never_
 }
 
 #[tokio::test]
-async fn a_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared() {
+async fn a_snapshot_of_an_unprepared_authorization_after_a_step_back_is_written_and_used() {
     let w = world().await;
     let records = mainnet_journal();
     let authorized = records[28].time;
@@ -11602,22 +11602,10 @@ async fn a_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared() {
         .clock_sample(at(30), 0, TEST_CLOCK_ERROR_NS)
         .await
         .expect("a record after a clock step back to 30 minutes");
-    let head = replayed.head();
-    let refused = replayed
+    let covers = replayed
         .snapshot(at(30))
         .await
-        .expect_err("a snapshot of an unprepared authorization waits for slice 15");
-    assert!(
-        refused
-            .to_string()
-            .contains("waits for plan 1zs's slice 15"),
-        "{refused}"
-    );
-    assert!(
-        !replayed.is_stopped(),
-        "a refused snapshot leaves the writer running"
-    );
-    assert_eq!(replayed.head(), head, "a refused snapshot writes nothing");
+        .expect("a snapshot of an unprepared authorization is written");
     replayed
         .release()
         .await
@@ -11625,8 +11613,12 @@ async fn a_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared() {
     let mut restarted = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
-        .expect("a restart replays from the launch");
-    assert_eq!(restarted.restored_from(), None, "no snapshot was written");
+        .expect("a restart restores from the snapshot");
+    assert_eq!(
+        restarted.restored_from(),
+        Some(covers),
+        "the start used the snapshot"
+    );
     let Body::Custody(preparation) = records[29].body.clone() else {
         panic!("the fixture's preparation");
     };
@@ -11637,6 +11629,163 @@ async fn a_snapshot_waits_for_slice_15_while_an_authorization_is_unprepared() {
     assert!(
         refused.to_string().contains("more than 60 minutes"),
         "{refused}"
+    );
+}
+
+/// The landing a mainnet vector's `withdrawal_completed` line names.
+fn landing_of(record: &Record) -> Landing {
+    let line: serde_json::Value =
+        serde_json::from_str(&record.to_line().expect("a line")).expect("json");
+    let bytes = |hex: &serde_json::Value| -> [u8; 32] {
+        let hex = hex.as_str().expect("hex");
+        let raw: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+            .collect();
+        raw.try_into().expect("32 bytes")
+    };
+    let body = &line["body"];
+    Landing {
+        attempt: body["attempt"].as_u64().expect("attempt"),
+        txid: bytes(&body["txid"]),
+        block: Block {
+            hash: bytes(&body["block"]["hash"]),
+            height: body["block"]["height"].as_u64().expect("height"),
+        },
+        network_fee: body["network_fee"]
+            .as_str()
+            .expect("fee")
+            .parse()
+            .expect("a fee"),
+    }
+}
+
+/// `other`'s store holding `w`'s object at `older` as `w` wrote it, and damaged objects under
+/// both keys at `newer`.
+async fn older_kept_newer_damaged(w: &World, other: &World, older: Position, newer: Position) {
+    let stored = if let Some(packed) = w
+        .store
+        .compressed_snapshot(older)
+        .await
+        .expect("the store answers")
+    {
+        other
+            .store
+            .put_compressed_snapshot(older, &packed, UtcMicros::new(T0))
+            .await
+    } else {
+        let plain = w
+            .store
+            .snapshot(older)
+            .await
+            .expect("the store answers")
+            .expect("the older object");
+        other
+            .store
+            .put_snapshot(older, &plain, UtcMicros::new(T0))
+            .await
+    };
+    stored.expect("the older object is copied");
+    other
+        .store
+        .put_compressed_snapshot(newer, b"not a zstd frame", UtcMicros::new(T0))
+        .await
+        .expect("a damaged compressed object");
+    other
+        .store
+        .put_snapshot(newer, b"damaged", UtcMicros::new(T0))
+        .await
+        .expect("a damaged plain object");
+}
+
+#[tokio::test]
+async fn a_damaged_newest_snapshot_falls_back_and_pays_once() {
+    let w = world().await;
+    let other = world().await;
+    let records = mainnet_journal();
+    let authorized = records[28].time;
+    let at = |minutes: u64| UtcMicros::new(authorized.get() + minutes * 60 * 1_000_000);
+    let mut writer = mainnet_writer(&w, 29).await;
+    writer
+        .clock_sample(at(14), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a record 14 minutes after the authorization");
+    writer
+        .clock_sample(at(4), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a record after a clock step back");
+    let older = writer
+        .snapshot(at(4))
+        .await
+        .expect("the older snapshot, of an unprepared authorization after a step back");
+    let Body::Custody(preparation) = records[29].body.clone() else {
+        panic!("the fixture's preparation");
+    };
+    writer
+        .prepared(preparation, at(20))
+        .await
+        .expect("the preparation 20 minutes after the authorization");
+    let Body::Custody(CustodyEvent::WithdrawalSent { txid, .. }) = records[31].body.clone() else {
+        panic!("the fixture's sent record");
+    };
+    writer
+        .broadcast(27, 1, BroadcastResult::Broadcast, None, at(21))
+        .await
+        .expect("the broadcast");
+    writer.sent(27, 1, txid, at(22)).await.expect("the send");
+    let landing = landing_of(&records[32]);
+    let paid = writer
+        .completed(27, landing, at(24))
+        .await
+        .expect("the completion pays the withdrawal");
+    let newer = writer.snapshot(at(24)).await.expect("the newer snapshot");
+    let before = mainnet_reads(&writer, &records, PILOT_NOW);
+    let count = writer.records().await.expect("records").len();
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    older_kept_newer_damaged(&w, &other, older, newer).await;
+    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut restarted = Writer::start(
+        db,
+        other.store.clone(),
+        records[0].position.generation(),
+        UtcMicros::new(PILOT_NOW),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a start falls back to the older snapshot");
+    assert_eq!(
+        restarted.restored_from(),
+        Some(older),
+        "the start falls back to the older snapshot"
+    );
+    assert!(
+        !restarted.passed_over().is_empty()
+            && restarted.passed_over().iter().all(|(p, _)| *p == newer),
+        "{:?}",
+        restarted.passed_over()
+    );
+    assert_eq!(
+        mainnet_reads(&restarted, &records, PILOT_NOW),
+        before,
+        "the restarted writer answers as the one that paid"
+    );
+    assert_eq!(
+        restarted
+            .completed(27, landing, at(24))
+            .await
+            .expect("a repeat of the completion"),
+        paid,
+        "the repeat answers the first completion"
+    );
+    assert_eq!(
+        restarted.records().await.expect("records").len(),
+        count,
+        "the repeat writes nothing: the withdrawal is paid once"
     );
 }
 

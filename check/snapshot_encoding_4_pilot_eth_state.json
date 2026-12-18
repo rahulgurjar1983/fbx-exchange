@@ -582,6 +582,7 @@
           "state": "removed",
           "active_at": 1795219380000000,
           "added_time": 1795132980000000,
+          "time_high": 1795224660000000,
           "recovery": null,
           "events": [
             {
@@ -610,6 +611,7 @@
           "state": "active",
           "active_at": 1795219320000000,
           "added_time": 1795132920000000,
+          "time_high": 1795227300000000,
           "recovery": null,
           "events": [
             {
@@ -630,6 +632,7 @@
           "state": "active",
           "active_at": 1795219320000000,
           "added_time": 1795132920000000,
+          "time_high": 1795227300000000,
           "recovery": null,
           "events": [
             {
