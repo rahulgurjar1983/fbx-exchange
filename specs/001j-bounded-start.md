@@ -406,10 +406,18 @@ transit time; the 500 ms reserve absorbs it, and if the restoration still cannot
 deadline, the session is marked unusable as before. A server `statement_timeout` cancel is the
 same `unanswered` refusal as the client deadline. The read share only fetches the raw rows;
 rebuilding and checking the segment from them is CPU work no timer can interrupt, so it runs after
-the restoration, and the deadline is compared once more after it: a rebuild that finished past
-the bound is the same `unanswered` refusal, on a session already restored and still usable
-(Codex round 3). The raw rows held across the restoration are the segment's lines, at most
-`SEGMENT_BODY_MAX` bytes of line text, as the rebuild held before. Third, the read-back takes the session exclusively
+the restoration, on tokio's blocking pool (`spawn_blocking`, as fbx-api's `auth.rs` reads its
+invites), and the call waits for it only until the deadline, then compares the deadline once
+more (Codex rounds 3 and 4). A rebuild that does not finish by the deadline is the same
+`unanswered` refusal, at the deadline, on a session already restored and still usable; the
+rebuild is abandoned, holds no session and no lock, finishes on its own and its result is
+dropped. Until then it holds the segment's raw lines, at most `SEGMENT_BODY_MAX` bytes of line
+text, and the records and bytes it cuts from them, a small multiple of one segment body. The
+exclusive borrow alone would not stop a pile-up, since a call returns while its rebuild runs on,
+so the session keeps the abandoned rebuild's handle and the next read-back waits for it only until
+its own deadline: if it is still running, that call refuses with the same `unanswered` refusal
+before sending anything. At most one abandoned rebuild is outstanding per session, and every call
+still ends within the 5 s bound. Third, the read-back takes the session exclusively
 (`&mut self`, as `append` and `define_segment` do), so two read-backs on one session cannot
 overlap and one's restoration cannot cut short the other's rebuild; no call site overlapped
 them before, but the type allowed it. Fourth, every statement the session sends passes one choke
@@ -425,7 +433,9 @@ raised timeouts (Codex round 3). The tests are
 `a_read_back_whose_rebuild_starts_late_ends_in_band_when_no_cancel_can_reach_the_server` and
 `the_statements_after_any_read_back_run_uncancelled`,
 `a_dropped_read_back_refuses_an_append_and_a_definition_before_sending` and
-`a_rebuild_that_finishes_past_the_bound_is_refused_on_a_restored_session` (fbx-io
+`a_rebuild_that_finishes_past_the_bound_is_refused_on_a_restored_session`,
+`a_rebuild_that_outlasts_the_bound_is_abandoned_at_it_and_the_session_reused` and
+`a_second_read_back_refuses_while_an_abandoned_rebuild_still_runs` (fbx-io
 `db`), and the `JournalDb::segment` doc test that two overlapping read-backs do not compile.
 `interrupted_notes_shrink_one_range_to_one_record_and_full_ranges_resume_after_it_commits` and
 `clean_restarts_leave_the_same_segment_boundaries_as_one_session` (fbx-io `archive`) are

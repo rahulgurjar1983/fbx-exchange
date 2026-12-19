@@ -918,8 +918,12 @@ impl JournalDb {
     /// the call returns. Either way a read that does not finish fails with the bound's unanswered
     /// refusal, and the restoration, which gets whatever remains, still runs and keeps the session
     /// usable. The read share only fetches the raw rows; the segment is rebuilt and checked after
-    /// the restoration, CPU work no timer can interrupt, and a rebuild that ends past the deadline
-    /// is the same unanswered refusal on a session already restored. The session is marked
+    /// the restoration on tokio's blocking pool, CPU work no timer can interrupt, and the call
+    /// waits for it only until the deadline: a rebuild not done by then is the same unanswered
+    /// refusal at the deadline, on a session already restored, and finishes on its own with its
+    /// result dropped. The session keeps that abandoned rebuild and the next call waits for it
+    /// only until its own deadline, refusing before sending if it still runs, so at most one is
+    /// outstanding per session. The session is marked
     /// unusable before the raise is sent and cleared only once the restoration is confirmed, so a
     /// restoration that fails by the deadline, or a caller that drops this future mid-read or
     /// mid-restore, leaves a session that every statement method refuses before sending: a
