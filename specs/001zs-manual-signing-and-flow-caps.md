@@ -867,13 +867,31 @@ from the restore; keep a wallet pending whose carried `time_high` reaches `activ
 - **Test journals do not change.** `record_lines_format2.json`, `record_lines.json`,
   `snapshot_encoding_4.hex` and the encoding-5 fixtures stay byte for byte. The pilot's journal
   is a test journal, so its encoding and restore do not change.
+- **The mainnet deposit-day journey (review round 1, 2026-12-19).** The switch does not go on
+  without a mainnet vector that uses it. `record_lines_mainnet.json` gains section 3.2's journey,
+  appended after the journal's last record, so every earlier record keeps its position and hash.
+  The journal is then in generation 2, after the region-loss recovery, with BTC closing and USDT
+  open. On the next UTC day (2026-11-22) a `limits_changed` raises USDT's `net` to its maximum, so
+  that `deposit_day` binds before `net`. Seat A takes two USDT credits that reach `deposit_day`
+  exactly (60 and 40 USDT), and a third of 5 USDT that day is `over_limit`. On the UTC day after
+  (2026-11-23) the 5 USDT is credited out, and it counts toward that day. Then the BTC reset: a
+  `limits_changed` lowers BTC's `deposit_day` to 10,000 satoshis, and a BTC arrival of 20,000
+  from an active owner wallet is `over_limit`. Step 4 comes before `rail_stopped`, so it is not
+  `rail_stopped`, although BTC is closing. A last `limits_changed` restores 180,000. The
+  snapshot fixtures sit at records 29 and 48, before the journey, so they do not change. The
+  writer replays the journey in every Rust test that replays the whole vector.
+- **The checker compares the snapshot's limits (review round 1).** `snapshot_pilot_checks`
+  compared `deposit_day` and `deposit_daily` with replay, but not the top-level `limits`. A
+  snapshot with BTC's `day` set to 1 passed every check. It now compares the whole `limits` with
+  the limits in force at the snapshot's record ("snapshot limits match replay"), and a planted
+  case sets BTC's `day` to 1.
 - **Not in part 2a.** Rehearsal journals stay refused (`REHEARSAL_LATER`, whose text now names
-  part 2b). The mainnet deposit-day journey (section 3.2, last paragraph) also waits for part 2b,
-  which builds it from the same generator as `rehearsal_deposit_day`.
+  part 2b).
 
 Tests (part 2a): `a_four_key_pilot_rules_launch_is_refused`,
 `a_snapshot_with_spec_1ms_pins_and_no_deposit_day_is_refused`, `mainnet_launch_enforces_rails_and_caps`
-at section 3.3's maxima, and the line checker's mainnet plants.
+at section 3.3's maxima, the line checker's mainnet plants and the mainnet deposit-day journey, and
+the snapshot plant "snapshot limits match replay".
 
 Wrong builds: keep the 50,000 branch in the decoder (the planted case is taken); keep `not legacy`
 (stage `S1` refuses its own form); take a four-key launch.
@@ -899,8 +917,8 @@ human-readable part `tb` on testnet4 and `bcrt` on regtest"). The places to chan
 - In both oracles, `mainnet_address` (`check/snapshot_encoding_4.py`, `_5.py`) takes only `bc`, and
   "pilot: present exactly for mainnet rails" refuses a rehearsal journal's `pilot` map.
 Then part 2b lifts `REHEARSAL_LATER` at replay and at snapshot, replays `rehearsal_deposit_day`
-through the writer (`a_rehearsal_journal_enforces_deposit_day`), and adds the mainnet
-deposit-day journey to `record_lines_mainnet.json`.
+through the writer (`a_rehearsal_journal_enforces_deposit_day`). The mainnet deposit-day
+journey is part 2a's.
 
 ### Slice 15, part 3: Ethereum state in the snapshot (plan)
 
