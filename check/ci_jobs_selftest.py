@@ -463,6 +463,71 @@ def without_crate_job(job):
 CRATE_PLANTS = {f"the crate class without {job}, which a class A crate path needs": without_crate_job(job) for job in CRATE_JOBS}
 CRATE_PLANTS["fbx-api, its custody lease among it, in the Rust class"] = REAL_TABLE + '"crates/fbx-api" = "rust"\n'
 
+HOSTED_NAME = "hosted-suite"
+HOSTED_TOOLS = "/home/runner/.cache/fbx-ci"
+HOSTED_ON = 'on:\n  push:\n    branches: ["gha/**"]\n'
+HOSTED = f"""{HOSTED_ON}permissions:
+  contents: read
+concurrency:
+  group: hosted-suite-${{{{ github.ref }}}}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: {SHELL}
+env:
+  FBX_CI_TOOLS: {HOSTED_TOOLS}
+jobs:
+  hosted-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@{PIN}
+      - uses: actions/cache@{PIN}
+      - run: check/ci_tools.sh
+      - uses: Swatinem/rust-cache@{PIN}
+      - run: cargo +1.96.0 test -p fbx-io --locked
+"""
+ONLY_GHA = "may run only on push to branches ['gha/**']"
+HOSTED_RUNNER = "not 'ubuntu-24.04'"
+
+HOSTED_PLANTS = {
+    "a hosted workflow that also runs on pull requests": (HOSTED.replace(HOSTED_ON, HOSTED_ON + "  pull_request:\n"), ONLY_GHA),
+    "a hosted workflow that runs on pull_request_target": (HOSTED.replace(HOSTED_ON, HOSTED_ON + "  pull_request_target:\n"), ONLY_GHA),
+    "a hosted workflow that also runs on a push to main": (HOSTED.replace('["gha/**"]', '["gha/**", main]'), ONLY_GHA),
+    "a hosted workflow that runs on every push": (HOSTED.replace(HOSTED_ON, "on: push\n"), ONLY_GHA),
+    "a hosted workflow that runs on a push to any branch but main": (HOSTED.replace('branches: ["gha/**"]', 'branches-ignore: [main]'), ONLY_GHA),
+    "a hosted workflow that also runs on tags": (HOSTED.replace('    branches: ["gha/**"]\n', '    branches: ["gha/**"]\n    tags: ["v*"]\n'), ONLY_GHA),
+    "a hosted workflow that can be started by hand": (HOSTED.replace(HOSTED_ON, HOSTED_ON + "  workflow_dispatch:\n"), ONLY_GHA),
+    "a hosted workflow that is called by another": (HOSTED.replace(HOSTED_ON, HOSTED_ON + "  workflow_call:\n"), ONLY_GHA),
+    "a hosted workflow with an action pinned to a tag": (HOSTED.replace(f"actions/cache@{PIN}", "actions/cache@v6"), "actions/cache is pinned to 'v6', not a full commit SHA"),
+    "a hosted workflow with a cache action pinned to a branch": (HOSTED.replace(f"Swatinem/rust-cache@{PIN}", "Swatinem/rust-cache@v2"), "Swatinem/rust-cache is pinned to 'v2', not a full commit SHA"),
+    "a hosted workflow with contents: write": (HOSTED.replace("permissions:\n  contents: read\n", "permissions:\n  contents: write\n"), "top permissions are {'contents': 'write'}, not contents: read"),
+    "a hosted workflow with write-all": (HOSTED.replace("permissions:\n  contents: read\n", "permissions: write-all\n"), "top permissions are 'write-all', not contents: read"),
+    "a hosted workflow with no top permissions": (HOSTED.replace("permissions:\n  contents: read\n", ""), "top permissions are None, not contents: read"),
+    "a hosted workflow with a second grant": (HOSTED.replace("permissions:\n  contents: read\n", "permissions:\n  contents: read\n  pull-requests: write\n"), "not contents: read"),
+    "a hosted job asking for permissions": (HOSTED.replace("    timeout-minutes: 90\n", "    timeout-minutes: 90\n    permissions:\n      contents: read\n"), "a hosted job may not ask for permissions"),
+    "a hosted job on the fleet's label, where it would run without its slot": (HOSTED.replace("runs-on: ubuntu-24.04", "runs-on: [self-hosted, dl380]"), HOSTED_RUNNER),
+    "a hosted job on the latest image": (HOSTED.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-latest"), HOSTED_RUNNER),
+    "a hosted job using another cache action": (HOSTED + f"      - uses: mozilla-actions/sccache-action@{PIN}\n", "keeps state in a cache this repo does not use"),
+    "a hosted job using the cache restore action": (HOSTED + f"      - uses: actions/cache/restore@{PIN}\n", "keeps state in a cache this repo does not use"),
+    "a hosted job using a setup action": (HOSTED + f"      - uses: actions/setup-python@{PIN}\n", "is a setup action"),
+    "a hosted workflow naming another tool home": (HOSTED.replace(f"FBX_CI_TOOLS: {HOSTED_TOOLS}", "FBX_CI_TOOLS: /srv/tools"), f"env FBX_CI_TOOLS is '/srv/tools', not {HOSTED_TOOLS!r}"),
+    "a hosted job setting the tool home": (HOSTED.replace("    timeout-minutes: 90\n", f"    timeout-minutes: 90\n    env:\n      FBX_CI_TOOLS: {HOSTED_TOOLS}\n"), "env sets FBX_CI_TOOLS, which only check/ci_slot.sh may set"),
+    "a hosted workflow setting the Cargo home": (HOSTED.replace(f"  FBX_CI_TOOLS: {HOSTED_TOOLS}\n", f"  FBX_CI_TOOLS: {HOSTED_TOOLS}\n  CARGO_HOME: /srv/cargo\n"), "env sets CARGO_HOME, which only check/ci_slot.sh may set"),
+    "a hosted job that may fail": (HOSTED.replace("    timeout-minutes: 90\n", "    timeout-minutes: 90\n    continue-on-error: true\n"), "continue-on-error lets a failed job count as passed"),
+    "a hosted step that may fail": (HOSTED.replace("      - run: check/ci_tools.sh\n", "      - run: check/ci_tools.sh\n        continue-on-error: true\n"), "continue-on-error lets a failed step count as passed"),
+    "a hosted job with no time limit": (HOSTED.replace("    timeout-minutes: 90\n", ""), "timeout-minutes is None, not a positive number"),
+    "a hosted workflow with another step shell": (HOSTED.replace(SHELL, "bash -e {0}"), "defaults.run.shell is 'bash -e {0}'"),
+}
+
+FLEET_HOSTED_PLANTS = {
+    "a self-hosted workflow with a job on a hosted runner label": ("ci", GOOD.replace(FLEET, "ubuntu-24.04"), "runs on 'ubuntu-24.04', not ['self-hosted', 'dl380']"),
+    "a self-hosted workflow with a job on the latest hosted image": ("ci", GOOD.replace(FLEET, "ubuntu-latest"), "runs on 'ubuntu-latest', not ['self-hosted', 'dl380']"),
+    "the hosted workflow copied under another name": ("hosted-suite-copy", HOSTED, "runs on 'ubuntu-24.04', not ['self-hosted', 'dl380']"),
+    "the hosted workflow's cache actions in another workflow": ("ci", GOOD + f"      - uses: Swatinem/rust-cache@{PIN}\n", "Swatinem/rust-cache keeps state in a cache this repo does not use"),
+    "the hosted workflow's tool home in another workflow": ("ci", GOOD.replace("jobs:\n", f"env:\n  FBX_CI_TOOLS: {HOSTED_TOOLS}\njobs:\n"), "env sets FBX_CI_TOOLS, which only check/ci_slot.sh may set"),
+}
+
 COMPOSITE_GOOD = f"""
 runs:
   using: composite
@@ -596,10 +661,33 @@ def main():
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
+        hosted = run(HOSTED, tmp, HOSTED_NAME)
+        if hosted.returncode != 0:
+            fails += 1
+            print(f"FAIL a hosted workflow on push to gha/** is refused: {hosted.stdout}{hosted.stderr}")
+        for what, (text, why) in HOSTED_PLANTS.items():
+            if text == HOSTED:
+                fails += 1
+                print(f"FAIL the plant {what!r} changes nothing")
+                continue
+            r = run(text, tmp, HOSTED_NAME)
+            if r.returncode == 0 or why not in r.stdout:
+                fails += 1
+                print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+        for what, (name, text, why) in FLEET_HOSTED_PLANTS.items():
+            r = run(text, tmp, name)
+            if r.returncode == 0 or why not in r.stdout:
+                fails += 1
+                print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+        real = subprocess.run([sys.executable, "-I", str(CHECK), "--root", str(HERE.parent)], capture_output=True, text=True)
+        if real.returncode != 0:
+            fails += 1
+            print(f"FAIL the repo's own tree is refused: {real.stdout}{real.stderr}")
     if fails:
         sys.exit(f"{fails} failed")
     total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LANE_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + len(CRATE_PLANTS) + 2
-    print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, the repo's own workflow and class table with every crate job in the crate class, and two scheduled DL380 workflows, one per filing command")
+    print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, the repo's own workflow and class table with every crate job in the crate class, and two scheduled DL380 workflows, one per filing command; "
+          f"it passes a hosted workflow on push to gha/** and refuses {len(HOSTED_PLANTS)} hosted and {len(FLEET_HOSTED_PLANTS)} fleet plants each for its own reason, and passes the repo's own tree")
 
 
 if __name__ == "__main__":
