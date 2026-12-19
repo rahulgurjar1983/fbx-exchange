@@ -180,12 +180,7 @@ def main():
             outcome = refused(ENCODER, planted, out, fragment)
             if outcome:
                 failures.append(f"plan 1zr plant {name}: {outcome}")
-        try:
-            controls = changes.zr_controls()
-        except AttributeError as e:
-            failures.append(f"plan 1zr controls: the line checker gives no replay values: {e}")
-            controls = {}
-        for name, state in controls.items():
+        for name, state in changes.zr_controls().items():
             state["format"] = 5
             outcome = taken(ENCODER, state, out)
             if outcome:

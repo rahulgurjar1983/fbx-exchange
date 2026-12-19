@@ -2895,6 +2895,7 @@ def snapshot_fixtures():
     keep = ["owner_wallets", "enrolled", "rail_flags", "house_records", "authorizations", "highest_fence", "launch_hash"]
     early["pilot"] = {**{k: early["pilot"][k] for k in keep}, **{k: zr[k] for k in jl.snapshot_encoding_4.PILOT_RULES_KEYS}, **{k: early["pilot"][k] for k in ("clock_high", "deposit_day", "deposit_daily")}}
     out["mainnet_early_zr"] = early
+    out["nonce_control"] = nonce_control()
     return out
 
 
@@ -2926,7 +2927,7 @@ def house_snapshot_problems():
         built = snapshot_fixtures()
     except AttributeError as e:
         return [f"the line checker gives no plan 1zr replay values: {e}"]
-    for fixture in ("house", "rehearsal_house", "mainnet_early_zr"):
+    for fixture in ("house", "rehearsal_house", "mainnet_early_zr", "nonce_control"):
         if json.loads((HERE / f"snapshot_encoding_4_{fixture}_state.json").read_text()) != built[fixture]:
             failures.append(f"snapshot_encoding_4_{fixture}_state.json is not the line checker's replay: run python3 -I check/journal_lines_selftest.py --write-snapshots")
     doc = json.loads(PILOT_ETH.read_text())

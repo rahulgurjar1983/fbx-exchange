@@ -2375,3 +2375,38 @@ fn the_decoder_refuses_each_planted_plan_1zr_state() {
         }
     }
 }
+
+/// Plan 1zs slice 15 part 3, merge A1 (plan 1zr check 5): a live authorization reserves its nonce
+/// per network and sender, so seat A's sweep and the house's user withdrawal each hold nonce 1 on
+/// ethereum-sepolia in the testnet4 and Sepolia journal at its sweep 2's send (values from the
+/// line checker's replay), and the decoder takes that object and gives back its bytes.
+#[test]
+fn a_nonce_is_reserved_per_sender_so_a_seat_and_the_house_may_hold_the_same_one() {
+    use super::{get, list, number, pair};
+    let state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_nonce_control_state.json"
+    ));
+    let held: Vec<(i128, i128)> = list(get(get(&state, "pilot"), "authorizations"))
+        .iter()
+        .filter(|e| *get(pair(e).1, "live") == Value::Bool(true))
+        .map(|e| {
+            (
+                number(&pair(e).0[0]),
+                number(get(pair(e).1, "inputs_or_nonce")),
+            )
+        })
+        .collect();
+    assert!(
+        held.len() == 2 && held[0].1 == held[1].1,
+        "two operations hold one live nonce: {held:?}"
+    );
+    let bytes = unhex_line(include_str!(
+        "../../../../check/snapshot_encoding_4_nonce_control.hex"
+    ));
+    let read = decode(&bytes).unwrap_or_else(|e| panic!("the decoder refuses: {e}"));
+    assert_eq!(read, state, "the bytes hold the oracle's state");
+    assert_eq!(
+        hex(&encode_state(&read).expect("the state encodes")),
+        hex(&bytes)
+    );
+}

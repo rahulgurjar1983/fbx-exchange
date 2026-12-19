@@ -571,10 +571,7 @@ def zr_controls():
     w = next(w for _, w in made["custody"]["withdrawals"] if w["rail"].startswith("BTC/"))
     c = w["completions"][0]
     w["resolutions"].append({"attempt": 1, "occurrence": 1, "outcome": "paid", "block": c["block"], "network_fee": c["network_fee"], "before": "ambiguous", "started_at": {"gen": made["position"]["gen"], "seq": 30}, "ended_at": None, "untouched": True, "gas": None})
-    spec = importlib.util.spec_from_file_location("journal_lines_selftest", HERE / "journal_lines_selftest.py")
-    lines = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(lines)
-    return {"a Bitcoin ambiguous resolution with a null gas": made, "a seat's sweep and the house's withdrawal at one nonce": lines.nonce_control()}
+    return {"a Bitcoin ambiguous resolution with a null gas": made, "a seat's sweep and the house's withdrawal at one nonce": zr_state("nonce_control")}
 
 
 def zr_cases():
@@ -605,12 +602,7 @@ def zr_tests(out):
         r = run(state, out)
         if r.returncode == 0 or fragment not in r.stdout:
             failures.append(f"plan 1zr plant {name}: {r.stdout.strip() or 'taken'}")
-    try:
-        controls = zr_controls()
-    except AttributeError as e:
-        failures.append(f"plan 1zr controls: the line checker gives no replay values: {e}")
-        controls = {}
-    for name, state in controls.items():
+    for name, state in zr_controls().items():
         r = run(state, out)
         if r.returncode != 0:
             failures.append(f"plan 1zr control {name} is refused: {r.stdout.strip()}")
