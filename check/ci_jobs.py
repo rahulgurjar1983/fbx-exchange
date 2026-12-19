@@ -61,13 +61,18 @@ FULL_PATHS = [
     "crates/fbx-budget/src/lib.rs", "new-top-level/file",
 ]
 CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds", "deploy-cert", "fuzz-smoke"]
+HOSTED_FILE = "hosted-suite.yml"
+HOSTED_RUNNER = "ubuntu-24.04"
+HOSTED_TRIGGERS = {"push": {"branches": ["gha/**"]}}
+HOSTED_TOOLS = "/home/runner/.cache/fbx-ci"
+HOSTED_CACHES = {"actions/cache", "swatinem/rust-cache"}
 CRATE_PATHS = [
     "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs", "crates/fbx-server/src/ledgers.rs",
     "crates/fbx-io/src/archive.rs", "crates/fbx-api/src/service.rs", "crates/fbx-api/src/http.rs", "crates/fbx-new/src/lib.rs",
 ]
 
 
-def step_problems(steps, where):
+def step_problems(steps, where, caches=frozenset()):
     found = []
     for step in steps or []:
         uses = step.get("uses") if isinstance(step, dict) else None
@@ -84,7 +89,7 @@ def step_problems(steps, where):
         name = action.lower()
         if name.rsplit("/", 1)[-1].startswith("setup-"):
             found.append(f"{where}: {action} is a setup action, which may refuse a runner that is not a GitHub image")
-        if "cache" in name:
+        if "cache" in name and name not in caches:
             found.append(f"{where}: {action} keeps state in a cache this repo does not use")
         if not SHA.fullmatch(ref):
             found.append(f"{where}: {action} is pinned to {ref!r}, not a full commit SHA")
@@ -427,10 +432,74 @@ def pull_request_problems(jobs, name, root):
     return gate_problems(jobs, name) + changes_problems(jobs, name) + decided_problems(jobs, name) + class_table_problems(jobs, root)
 
 
+def soft_problems(job, where):
+    found = []
+    timeout = job.get("timeout-minutes") if isinstance(job, dict) else None
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+        found.append(f"{where}: timeout-minutes is {timeout!r}, not a positive number")
+    if "continue-on-error" in job:
+        found.append(f"{where}: continue-on-error lets a failed job count as passed")
+    for step in job.get("steps") or []:
+        if isinstance(step, dict) and "continue-on-error" in step:
+            found.append(f"{where} step {step.get('name') or step.get('run') or step.get('uses')!r}: continue-on-error lets a failed step count as passed")
+    return found
+
+
+def image_and_port_problems(job, where):
+    found = []
+    container = job.get("container")
+    if container is not None:
+        found += image_problems(container.get("image") if isinstance(container, dict) else container, f"{where} container")
+        found += port_problems(container, f"{where} container")
+    services = job.get("services") or {}
+    for service, spec in (services.items() if isinstance(services, dict) else [("services", services)]):
+        found += image_problems(spec.get("image") if isinstance(spec, dict) else None, f"{where} service {service}")
+        found += port_problems(spec, f"{where} service {service}")
+    return found
+
+
+def hosted_problems(workflow, jobs, name):
+    found = []
+    top = run_defaults(workflow)
+    if top.get("shell") != STEP_SHELL:
+        found.append(f"{name}: defaults.run.shell is {top.get('shell')!r}, not {STEP_SHELL!r}, so a cancelled step would leave its processes")
+    if "working-directory" in top:
+        found.append(f"{name}: defaults.run.working-directory moves {STEP_SHELL!r} off the checkout")
+    found += knob_problems(workflow, name)
+    env = dict(env_of(workflow))
+    tools = env.pop("FBX_CI_TOOLS", HOSTED_TOOLS)
+    if tools != HOSTED_TOOLS:
+        found.append(f"{name}: env FBX_CI_TOOLS is {tools!r}, not {HOSTED_TOOLS!r}, the hosted runner's tool home")
+    found += env_problems({"env": env}, name)
+    on = triggers(workflow)
+    if on != HOSTED_TRIGGERS:
+        found.append(f"{name}: runs on {on!r}; it may run only on push to branches {HOSTED_TRIGGERS['push']['branches']!r}, so it can never stand in for the required checks")
+    if workflow.get("permissions") != {"contents": "read"}:
+        found.append(f"{name}: top permissions are {workflow.get('permissions')!r}, not contents: read")
+    for job_id, job in jobs.items():
+        where = f"{name} job {job_id}"
+        if not isinstance(job, dict):
+            found.append(f"{where}: is not a mapping")
+            continue
+        found += soft_problems(job, where)
+        if job.get("runs-on") != HOSTED_RUNNER:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {HOSTED_RUNNER!r}")
+        if "permissions" in job:
+            found.append(f"{where}: a hosted job may not ask for permissions")
+        found += image_and_port_problems(job, where)
+        found += env_problems(job, where)
+        found += step_problems(job.get("steps"), where, HOSTED_CACHES)
+        found += knob_problems(job, where)
+        found += shell_problems(job, job.get("steps"), where)
+    return found
+
+
 def workflow_problems(workflow, name, root=ROOT):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
         return [f"{name}: no jobs"]
+    if name == HOSTED_FILE:
+        return hosted_problems(workflow, jobs, name)
     found = []
     top = run_defaults(workflow)
     if top.get("shell") != STEP_SHELL:
@@ -455,14 +524,7 @@ def workflow_problems(workflow, name, root=ROOT):
     gated = "pull_request" in on or "pull_request_target" in on
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
-        timeout = job.get("timeout-minutes") if isinstance(job, dict) else None
-        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
-            found.append(f"{where}: timeout-minutes is {timeout!r}, not a positive number")
-        if "continue-on-error" in job:
-            found.append(f"{where}: continue-on-error lets a failed job count as passed")
-        for step in job.get("steps") or []:
-            if isinstance(step, dict) and "continue-on-error" in step:
-                found.append(f"{where} step {step.get('name') or step.get('run') or step.get('uses')!r}: continue-on-error lets a failed step count as passed")
+        found += soft_problems(job, where)
         if gated and job_id in ALWAYS:
             lane = LIGHT
         elif (gated and job_id in AUX_JOBS) or scheduled:
@@ -478,14 +540,7 @@ def workflow_problems(workflow, name, root=ROOT):
             jobs_set = env_of(job).get("CARGO_BUILD_JOBS")
             if not (isinstance(jobs_set, str) and jobs_set.isdigit() and 1 <= int(jobs_set) <= cap):
                 found.append(f"{where}: env CARGO_BUILD_JOBS is {jobs_set!r}, not a whole number from 1 to {cap}, so its builds could take the threads the other jobs on its server need")
-        container = job.get("container")
-        if container is not None:
-            found += image_problems(container.get("image") if isinstance(container, dict) else container, f"{where} container")
-            found += port_problems(container, f"{where} container")
-        services = job.get("services") or {}
-        for service, spec in (services.items() if isinstance(services, dict) else [("services", services)]):
-            found += image_problems(spec.get("image") if isinstance(spec, dict) else None, f"{where} service {service}")
-            found += port_problems(spec, f"{where} service {service}")
+        found += image_and_port_problems(job, where)
         found += env_problems(job, where)
         grants = job.get("permissions")
         if not (scheduled and isinstance(grants, dict) and grants.get("issues") == "write"):
@@ -557,7 +612,8 @@ def main():
         f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, but {sorted(ALWAYS)} of a pull request workflow on {LIGHT!r} with no heavy step, its {sorted(AUX_JOBS)} and every scheduled job on {AUX!r}, each gated job's cargo capped at {CARGO_CAP}, with a time limit and may not fail softly, a scheduled one with a schedule, a queue and least permissions, "
         f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job, {len(FULL_PATHS)} paths full and {len(CRATE_PATHS)} class A crate paths running {CRATE_JOBS}, "
         f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
-        f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
+        f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned; "
+        f"{HOSTED_FILE} alone runs on {HOSTED_RUNNER!r}, only on {HOSTED_TRIGGERS!r}, with contents: read and no job permissions, its tool home {HOSTED_TOOLS!r}, no slot step, and of the cache actions only {sorted(HOSTED_CACHES)}, pinned like every other action"
     )
 
 
