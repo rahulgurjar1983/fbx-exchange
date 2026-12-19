@@ -2091,6 +2091,40 @@ The cut table is unchanged: same 60 rows, same merges.
 **Not in part 3.** The launch refusal (`PILOT_LAUNCH_LATER`, plan 1zr S6), the internal API's
 routes (S6), the staging rehearsal (plan 1zr R) and every 2b-ii item in 3.6.
 
+**A1 as built (2026-12-19).** Merge A2 and B are planned against what merge A1 holds, which
+differs from the text above in these places:
+1. The appended `rehearsal_sepolia` journey ends with a `house_funded` that returns the ETH house
+   to 997,870,000,000,000,000 wei, so the balance that
+   `the_writer_books_plan_1zr_records_in_mainnet_and_rehearsal_journals` (`ledgers.rs:7125`) pins
+   for the whole journal stays as it is.
+2. Two selftest plants that append to `rehearsal_sepolia`'s end ("a credit after a sweep gave no
+   room back", "a credit up to deposit_day after a sweep") first cut the journal back with
+   `end_with("sweep 1 completed balance")`; their planted journals are byte for byte the ones
+   before A1.
+3. The made-up `snapshot_encoding_4_pilot_eth` fixture is rewritten, not only given `untouched`:
+   3.2's rules refused its ids above the position, its house operations without authorizations,
+   its house gas outside conservation and its execution naming another txid. Its bytes are read
+   only by the encoding-4 selftest, the decoder's fixture test and a zstd round trip
+   (`snapshot.rs:702`) that holds for any bytes.
+4. The reopened and re-included failed execution is sweep 4's (records 84 to 93), not sweep 2's:
+   a completed operation cannot be re-included. `_rehearsal_house` is record 91.
+5. The nonce control is `rehearsal_sepolia` at record 45 (seat A's sweep and the house's
+   withdrawal each live at nonce 1), the fixture `snapshot_encoding_4_nonce_control`, written by
+   `journal_lines_selftest.py --write-snapshots` and read by both oracles' selftests and by
+   `a_nonce_is_reserved_per_sender_so_a_seat_and_the_house_may_hold_the_same_one`. Before A1 the
+   oracle refuses it by "authorizations: unknown withdrawal", not by the reservation text.
+6. The Rust decoder takes no `ambiguous` state, so the control "a Bitcoin ambiguous resolution
+   with a null gas" runs in the two oracles only.
+7. The plant "a house operation whose address is the rail's token" asserts the shared prefix
+   "mainnet address", since the decoder's text goes on "invalid address".
+8. Row 29's checks (house-operation ids below the position, client ids unique) sit in the
+   house-operation check called from the `pilot` checks, so the decoder refuses in the oracle's
+   order.
+Also: the oracle's dump for the Rust tests carries the plan 1zr plants only, since row 37a
+refuses every new-form object in `every_valid_oracle_state_restores_to_a_book_that_gives_it_back`;
+and the seeded append fuzz's pinned counts in `crates/fbx-io/tests/db.rs` are 6,169 and 4,261
+over the appended journeys.
+
 **Size.** About three builder sessions, one per merge (A1 about 1.5 days, A2 about 1 day, B about
 1 day).
 
