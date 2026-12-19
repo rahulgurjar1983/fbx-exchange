@@ -7,6 +7,7 @@ HEAD = re.compile(r"^\s+(Running|Doc-tests)\s+(.+?)\s*$")
 UNIT = re.compile(r"^unittests (\S+) \(\S*/deps/(\w+?)-[0-9a-f]+\)$")
 TARGET = re.compile(r"^(\S+) \(\S*/deps/\w+?-[0-9a-f]+\)$")
 DOCS_DONE = re.compile(r"^all doctests ran in ")
+RUNNING = re.compile(r"^running \d+ tests?$")
 RESULT = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out")
 
 
@@ -21,21 +22,26 @@ def binary(kind, rest):
 
 
 def inventory(text):
-    rows, problems, current, doc, results = [], [], None, False, 0
+    rows, problems, current, doc, results, ran, running = [], [], None, False, 0, 0, False
 
     def close(closed=False):
         if current is None:
             return
         if not (doc and results):
             problems.append(f"{current} printed no test result")
-        elif results > 1 and not closed:
-            problems.append(f"{current} printed {results} test results without rustdoc's closing line, so a later one may belong to a binary whose header is lost")
+        elif ran and not closed:
+            problems.append(f"{current} ran {ran} doctests without rustdoc's closing line, so a result in it may belong to a binary whose header is lost")
 
     for line in ANSI.sub("", text).splitlines():
         head = HEAD.match(line)
         if head:
             close()
-            current, doc, results = binary(head.group(1), head.group(2)), head.group(1) == "Doc-tests", 0
+            current, doc, results, ran, running = binary(head.group(1), head.group(2)), head.group(1) == "Doc-tests", 0, 0, False
+            continue
+        if RUNNING.match(line):
+            if running:
+                problems.append(f"{current or 'a log'} printed a second running line before a test result, so a result may belong to a binary whose header is lost")
+            running = True
             continue
         if DOCS_DONE.match(line) and doc:
             close(closed=True)
@@ -47,10 +53,12 @@ def inventory(text):
         if current is None:
             problems.append("a test result with no test binary before it")
             continue
+        running = False
         results += 1
         name = current if results == 1 else f"{current} ({results})"
         status = result.group(1)
         passed, failed, ignored, _measured, filtered = (int(n) for n in result.groups()[1:])
+        ran += passed + failed + ignored
         if status != "ok" or failed:
             problems.append(f"{name}: {failed} failed")
         if ignored:
