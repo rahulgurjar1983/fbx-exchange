@@ -2410,3 +2410,51 @@ fn a_nonce_is_reserved_per_sender_so_a_seat_and_the_house_may_hold_the_same_one(
         hex(&bytes)
     );
 }
+
+/// Codex round 1 on plan 1zs slice 15 part 3, merge A1: checking an object in plan 1zr's form reads
+/// each failed execution a bounded number of times, however many operations it holds. The object
+/// is the rehearsal house cut with 20,000 more requested sweeps and its ended execution of sweep 68
+/// replaced by 20,000 ended copies; a per-operation scan of the executions would read them 20,000
+/// times each. The work is counted, not timed.
+#[test]
+fn checking_a_large_new_form_object_reads_each_execution_a_bounded_number_of_times() {
+    use super::visits::execution_visits;
+    use super::{get, list, number, pair, text_str};
+    const MORE: i128 = 20_000;
+    let plus = |a: i128, b: i128| a.checked_add(b).expect("in range");
+    let mut state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_rehearsal_house_state.json"
+    ));
+    let at = number(get(get(&state, "position"), "seq"));
+    let seat = text_str(pair(&list(get(get(&state, "custody"), "addresses"))[2]).1).to_owned();
+    let template = json(&format!(
+        r#"{{"kind":"sweep","client_id":0,"rail":"USDT/ethereum-sepolia","address":"{seat}","amount":1000000,"sweep":null,"state":"requested","attempts":[],"broadcasts":[],"completions":[],"paid_twice":[],"failures":[],"newest_broadcast":[],"resolutions":[]}}"#
+    ));
+    let pilot = map_mut(&mut state, "pilot");
+    let houses = array_mut(map_mut(pilot, "house_operations"));
+    for n in 1..=MORE {
+        let mut op = template.clone();
+        *map_mut(&mut op, "client_id") = Value::Int(plus(1_000, n));
+        houses.push(Value::Array(vec![Value::Int(plus(at, n)), op]));
+    }
+    let executions = array_mut(map_mut(pilot, "executions"));
+    let ended = executions
+        .iter()
+        .position(|x| list(x)[0] == Value::Int(68))
+        .expect("sweep 68's ended execution");
+    let copy = executions.remove(ended);
+    for n in 1..=MORE {
+        let mut x = copy.clone();
+        array_mut(&mut x)[2] = Value::Int(n);
+        executions.push(x);
+    }
+    let total = u64::try_from(executions.len()).expect("a count");
+    *map_mut(map_mut(&mut state, "position"), "seq") = Value::Int(plus(plus(at, MORE), 1));
+    let before = execution_visits();
+    encode_state(&state).expect("the large object is taken");
+    let visits = execution_visits().saturating_sub(before);
+    assert!(
+        visits <= total.saturating_mul(16),
+        "the checks read {visits} execution entries for {total} executions and {MORE} more operations"
+    );
+}
