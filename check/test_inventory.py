@@ -7,6 +7,7 @@ HEAD = re.compile(r"^\s+(Running|Doc-tests)\s+(.+?)\s*$")
 UNIT = re.compile(r"^unittests (\S+) \(\S*/deps/(\w+?)-[0-9a-f]+\)$")
 TARGET = re.compile(r"^(\S+) \(\S*/deps/\w+?-[0-9a-f]+\)$")
 DOCS_DONE = re.compile(r"^all doctests ran in ")
+CARGO_ERROR = re.compile(r"^error(\[E\d+\])?: ")
 RUNNING = re.compile(r"^running \d+ tests?$")
 RESULT = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out")
 
@@ -37,6 +38,9 @@ def inventory(text):
         if head:
             close()
             current, doc, results, ran, running = binary(head.group(1), head.group(2)), head.group(1) == "Doc-tests", 0, 0, False
+            continue
+        if CARGO_ERROR.match(line):
+            problems.append(f"cargo reported an error, so a later result may belong to a binary whose header is lost: {line.strip()}")
             continue
         if RUNNING.match(line):
             if running:
