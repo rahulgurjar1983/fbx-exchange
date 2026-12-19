@@ -243,6 +243,8 @@ pub struct JournalDb {
     definition_fault: Option<DefinitionFault>,
     #[cfg(feature = "test-util")]
     hide_segment_read: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "test-util")]
+    read_back_delay: std::sync::Mutex<Option<(Duration, Duration)>>,
 }
 
 impl JournalDb {
@@ -383,6 +385,8 @@ impl JournalDb {
             definition_fault: None,
             #[cfg(feature = "test-util")]
             hide_segment_read: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-util")]
+            read_back_delay: std::sync::Mutex::new(None),
         };
         Ok((db, asked))
     }
@@ -421,6 +425,17 @@ impl JournalDb {
     #[cfg(feature = "test-util")]
     pub fn fail_next_definition_for_test(&mut self, fault: DefinitionFault) {
         self.definition_fault = Some(fault);
+    }
+
+    /// Delays the next [`JournalDb::segment`]: `read` after its own setting is raised and before
+    /// its query, and `restore` before its setting is put back, as a host too loaded to answer
+    /// either at once would.
+    #[cfg(feature = "test-util")]
+    pub fn delay_next_read_back_for_test(&self, read: Duration, restore: Duration) {
+        *self
+            .read_back_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((read, restore));
     }
 
     /// Sets a smaller segment body limit for this writer and its archiver.
@@ -879,6 +894,12 @@ impl JournalDb {
         {
             return Ok(None);
         }
+        #[cfg(feature = "test-util")]
+        let delay = self
+            .read_back_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         self.statement();
         let restore = format!(
             "SET transaction_timeout = '{}'",
@@ -891,10 +912,26 @@ impl JournalDb {
                     interval(fbx_budget::SEGMENT_READ_BOUND)
                 ))
                 .await?;
+            #[cfg(feature = "test-util")]
+            if let Some((read, _)) = delay {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a planted read-back delay, as a loaded host would take"
+                )]
+                tokio::time::sleep(read).await;
+            }
             segment_at(&self.client, first).await
         })
         .await;
         let restored = bounded(fbx_budget::SEGMENT_READ_BOUND, async {
+            #[cfg(feature = "test-util")]
+            if let Some((_, restore)) = delay {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a planted restoration delay, as a loaded host would take"
+                )]
+                tokio::time::sleep(restore).await;
+            }
             self.client
                 .batch_execute(&restore)
                 .await
