@@ -799,6 +799,29 @@ fn a_bitcoin_wallet_evidence_is_a_witness_stack() {
 }
 
 #[test]
+fn an_empty_witness_stack_is_not_bitcoin_evidence() {
+    let records = pilot_eth_journal(2);
+    let btc = &records[find(&records, "owner_wallet_added", "BTC/bitcoin-")];
+    let b = body_of(btc);
+    let text = |key: &str| b[key].as_str().expect(key).to_owned();
+    let refused = rehearsal_ledgers(2)
+        .add_inventory_wallet(
+            &text("rail"),
+            &text("address"),
+            &text("active_at"),
+            "AA==",
+            btc.time,
+        )
+        .expect_err("an empty witness stack signs nothing");
+    assert!(
+        refused
+            .to_string()
+            .contains("invalid owner wallet evidence"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn a_rehearsal_bitcoin_withdrawal_is_authorized_and_prepared_on_its_network() {
     let mainnet = pilot_records();
     let authorized = &mainnet[find(&mainnet, "attempt_authorized", "bc1qjs22")];

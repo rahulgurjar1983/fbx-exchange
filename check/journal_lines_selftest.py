@@ -791,6 +791,9 @@ def codec_problems():
 def network_part_problems():
     jl, bech, _ = modules()
     found = []
+    for evidence, taken in (("AA==", False), ("AAAA", False), (wallet_proof("BTC/bitcoin-regtest", "W1"), True)):
+        if jl.is_wallet_proof("BTC/bitcoin-regtest", evidence) != taken:
+            found.append(f"Bitcoin evidence {evidence[:12]!r} is {'refused' if taken else 'taken'}: evidence is one witness stack of at least one item (plan 1zs slice 15 part 2b, L3)")
     script = b"\x00\x14" + bytes([7] * 20)
     try:
         jl.script_address(script)
@@ -1587,6 +1590,7 @@ def mainnet_plants():
         "an owner wallet on the ETH gas rail": (mutated(fields("add W6", rail="ETH/ethereum")), "an owner wallet is on a user asset's rail"),
         "a Bitcoin owner wallet whose evidence is not base64": (mutated(fields("add W1", evidence="not a signature")), "an owner wallet's evidence is its address's signed message"),
         "a Bitcoin owner wallet whose evidence is an Ethereum signature": (mutated(fields("add W1", evidence=wallet_proof("USDT/ethereum", "add W1"))), "an owner wallet's evidence is its address's signed message"),
+        "a Bitcoin owner wallet whose evidence is an empty witness stack": (mutated(fields("add W1", evidence="AA==")), "an owner wallet's evidence is its address's signed message"),
         "a Bitcoin owner wallet whose evidence is a witness stack with a trailing byte": (mutated(fields("add W1", evidence=base64.b64encode(base64.b64decode(wallet_proof("BTC/bitcoin", "add W1")) + b"\x00").decode())), "an owner wallet's evidence is its address's signed message"),
         "an Ethereum owner wallet whose evidence is upper-case hex": (mutated(edit("add W2", lambda s: s["body"].update(evidence=s["body"]["evidence"].upper().replace("0X", "0x")))), "an owner wallet's evidence is its address's signed message"),
         "active_at one microsecond less than 24 hours after the add": (mutated(fields("add W1", active_at=at(1442, -1))), "active_at is at least 24 hours after"),
