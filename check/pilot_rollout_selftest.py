@@ -3948,6 +3948,20 @@ def p15_host(tag, lease):
     return files
 
 
+def p15_trace(root, to):
+    problems = []
+    migrations = p18_git(root, "diff", "--name-only", P15_FROM, to, "--", "crates/fbx-io/migrations", "crates/fbx-api/migrations")
+    if migrations.returncode != 0 or migrations.stdout.strip():
+        problems.append(f"there are migrations from {P15_FROM} to {to}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
+    image = p18_git(root, "diff", "--name-only", P15_FROM, to, "--", "deploy/postgres/Dockerfile")
+    if image.returncode != 0 or not image.stdout.strip():
+        problems.append(f"deploy/postgres/Dockerfile is unchanged from {P15_FROM} to {to}, so the input's postgres image change is not there")
+    script = p18_git(root, "diff", "--name-only", P15_FROM, to, "--", "deploy/database-backup.sh")
+    if script.returncode != 0 or not script.stdout.strip():
+        problems.append(f"deploy/database-backup.sh is unchanged from {P15_FROM} to {to}, so the input's stanza fix is not there")
+    return problems
+
+
 def p15_later_commits(work):
     clone = work / "clone"
     work.mkdir(parents=True, exist_ok=True)
@@ -4003,15 +4017,7 @@ def roll_p15_input(rig):
         problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not none")
     if spec.get("expected_migrations") != {"journal": [], "identity": []}:
         problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not none")
-    migrations = changed_since(P15_FROM, ["crates/fbx-io/migrations", "crates/fbx-api/migrations"])
-    if migrations.returncode != 0 or migrations.stdout.strip():
-        problems.append(f"there are migrations since {P15_FROM}, so the input's none is wrong: {migrations.stdout.strip() or migrations.stderr.strip()}")
-    image = changed_since(P15_FROM, ["deploy/postgres/Dockerfile"])
-    if image.returncode != 0 or not image.stdout.strip():
-        problems.append(f"deploy/postgres/Dockerfile is unchanged since {P15_FROM}, so the input's postgres image change is not there")
-    script = changed_since(P15_FROM, ["deploy/database-backup.sh"])
-    if script.returncode != 0 or not script.stdout.strip():
-        problems.append(f"deploy/database-backup.sh is unchanged since {P15_FROM}, so the input's stanza fix is not there")
+    problems += p15_trace(ROOT, P15_TARGET)
     if spec.get("account_open_max") != P15_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
         problems.append(f"the input should keep account_open_max {P15_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
     if "compressed_snapshots" in spec:
