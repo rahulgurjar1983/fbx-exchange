@@ -36,9 +36,11 @@ TETHER = "0xdac17f958d2ee523a2206206994597c13d831ec7"
 BECH_SPEC = importlib.util.spec_from_file_location("bech32_bip350", HERE / "bech32_bip350.py")
 BECH32 = importlib.util.module_from_spec(BECH_SPEC)
 BECH_SPEC.loader.exec_module(BECH32)
+NETWORKS_SPEC = importlib.util.spec_from_file_location("networks", HERE / "networks.py")
+NETWORKS = importlib.util.module_from_spec(NETWORKS_SPEC)
+NETWORKS_SPEC.loader.exec_module(NETWORKS)
 MINIMUM = {"BTC": 10000, "USDT": 1000000, "ETH": 0, "TRX": 0}
 HARD_MAXIMUM = {"BTC": 21_000_000 * 10**8, "ETH": 10**27, "TRX": 10**18, "USDT": 10**18}
-FEE_COIN = {"bitcoin": "BTC", "ethereum": "ETH", "tron": "TRX"}
 DISPOSITION = ["credited", "suspense", "house", "foreign", "quarantined"]
 STATES = ["requested", "cancelled", "sending", "in_flight", "completed", "failed", "ambiguous"]
 ATTEMPT_KIND = ["send", "bump", "cancel"]
@@ -935,7 +937,7 @@ def asset_of(r):
 
 
 def fee_coin(r):
-    return FEE_COIN[network_of(r).split("-", 1)[0]]
+    return NETWORKS.fee_coin(network_of(r))
 
 
 def pilot_consistent(state):

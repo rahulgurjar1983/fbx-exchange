@@ -346,10 +346,20 @@ pub fn ethereum_transaction_on_any_chain(raw: &[u8]) -> Option<EthereumTransacti
 /// Returns the mainnet witness address represented by a supported output script.
 #[must_use]
 pub fn bitcoin_script_address(script: &[u8]) -> Option<String> {
-    let (version, program) = match script {
-        [0, 20, rest @ ..] if rest.len() == 20 => (bech32::segwit::VERSION_0, rest),
-        [0x51, 32, rest @ ..] if rest.len() == 32 => (bech32::segwit::VERSION_1, rest),
-        _ => return None,
-    };
-    bech32::segwit::encode(bech32::hrp::BC, version, program).ok()
+    bitcoin_script_address_on(script, "bitcoin")
+}
+
+/// Returns the address a P2WPKH or P2TR output script has on a Bitcoin-family network.
+///
+/// Plan 1zs slice 15 part 2b, rule 4; any other script or network has none.
+#[must_use]
+pub fn bitcoin_script_address_on(script: &[u8], network: &str) -> Option<String> {
+    let network = crate::address::bitcoin_network(network)?;
+    let address =
+        bitcoin::Address::from_script(bitcoin::Script::from_bytes(script), network).ok()?;
+    matches!(
+        address.address_type(),
+        Some(bitcoin::AddressType::P2wpkh | bitcoin::AddressType::P2tr)
+    )
+    .then(|| address.to_string())
 }

@@ -7986,6 +7986,47 @@ async fn withdrawal_request_route_refusals_leave_the_journal_unchanged() {
 }
 
 #[tokio::test]
+async fn a_tron_test_rail_still_validates_its_withdrawal_address() {
+    let s = funded_withdrawal_server().await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    for (name, to, code) in [
+        (
+            "a Tron address passes to the amount",
+            "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+            "amount",
+        ),
+        (
+            "a wrong Tron version",
+            "TZJozAg1ruapycCicgz31GxvYJ1G1qELV7",
+            "address",
+        ),
+        (
+            "a wrong Tron checksum",
+            "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6u",
+            "address",
+        ),
+        (
+            "an Ethereum address on Tron",
+            "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+            "address",
+        ),
+    ] {
+        let mut body = withdrawal("bad");
+        body["asset"] = json!("USDT");
+        body["network"] = json!("tron-nile");
+        body["to"] = json!(to);
+        let before = requested(&s).await;
+        let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some(code)),
+            "{name}: {answer}"
+        );
+        assert_eq!(requested(&s).await, before, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn withdrawal_repeat_and_limit_refusal_after_daily_limit_is_spent() {
     let (s, _, clock) = funded_withdrawal_server_with_freeze(false, false).await;
     let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
