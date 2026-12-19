@@ -387,10 +387,27 @@ share fails with the typed `unanswered` storage refusal ("no answer in 5000 ms")
 client deadline or the server's cancel comes first; the restoration still runs and the session
 stays usable; the archiver reports the failure as its archive error and retries on its next step.
 Only a restoration that itself fails by the deadline marks the session unusable, so
-`JournalDb::check` stops the writer and the next start reconnects, as before. The tests are
+`JournalDb::check` stops the writer and the next start reconnects, as before.
+
+Three rules keep a raised setting from ever reaching another statement (Codex review of the
+deadline change, round 1). First, the session is marked unusable before the raise is sent and
+cleared only once the restoration is confirmed, so a caller that drops the read-back future
+mid-read or mid-restore leaves a session that `check` and the read-back refuse, never one that
+runs a statement under the raised timeouts. Second, when the read share ends the client sends
+PostgreSQL's own cancel request (`CancelToken::cancel_query`) before the restoration, so the
+statement then running is cancelled at the share's end whatever its own `statement_timeout`
+started counting from; a rebuild that began late cannot run past the bound in front of the
+restoration. If the cancel cannot be delivered, the restoration fails by the deadline and the
+session is marked unusable, which is safe. Third, the read-back takes the session exclusively
+(`&mut self`, as `append` and `define_segment` do), so two read-backs on one session cannot
+overlap and one's restoration cannot cut short the other's rebuild; no call site overlapped
+them before, but the type allowed it. The tests are
 `a_read_back_whose_read_outlasts_its_share_keeps_the_session_and_its_setting` and
-`a_read_back_whose_read_and_restoration_together_outlast_the_read_bound_ends_at_it` (fbx-io
-`db`).
+`a_read_back_whose_read_and_restoration_together_outlast_the_read_bound_ends_at_it`,
+`a_read_back_dropped_mid_read_leaves_the_session_unusable`,
+`a_read_back_dropped_mid_restore_leaves_the_session_unusable` and
+`a_read_back_whose_rebuild_starts_late_is_cancelled_at_the_share_and_keeps_the_session` (fbx-io
+`db`), and the `JournalDb::segment` doc test that two overlapping read-backs do not compile.
 `interrupted_notes_shrink_one_range_to_one_record_and_full_ranges_resume_after_it_commits` and
 `clean_restarts_leave_the_same_segment_boundaries_as_one_session` (fbx-io `archive`) are
 regressions for the contract above: no code changes with them, and they pass on the code they
