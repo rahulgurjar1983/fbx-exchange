@@ -3962,6 +3962,10 @@ def p15_trace(root, to):
     return problems
 
 
+def p15_release_guards(root):
+    return p15_trace(root, "HEAD")
+
+
 def p15_later_commits(work):
     clone = work / "clone"
     work.mkdir(parents=True, exist_ok=True)
@@ -4017,7 +4021,7 @@ def roll_p15_input(rig):
         problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not none")
     if spec.get("expected_migrations") != {"journal": [], "identity": []}:
         problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not none")
-    problems += p15_trace(ROOT, P15_TARGET)
+    problems += p15_release_guards(ROOT)
     if spec.get("account_open_max") != P15_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
         problems.append(f"the input should keep account_open_max {P15_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
     if "compressed_snapshots" in spec:
