@@ -1046,44 +1046,42 @@ impl JournalDb {
         let Some((row, last, lines)) = read? else {
             return Ok(None);
         };
-        let mut cutting = spawn_rebuild(
+        let cutting = self.abandoned.insert(spawn_rebuild(
             first,
             row,
             last,
             lines,
             #[cfg(feature = "test-util")]
             rebuild,
-        );
-        let segment = match tokio::time::timeout_at(deadline, &mut cutting).await {
-            Ok(Ok(segment)) => segment?,
-            Ok(Err(_stopped)) => {
-                return Err(IoError::invalid("the segment rebuild did not finish"));
-            }
-            Err(_elapsed) => {
-                self.abandoned = Some(cutting);
-                return Err(IoError::unanswered(bound));
-            }
+        ));
+        let Ok(joined) = tokio::time::timeout_at(deadline, cutting).await else {
+            return Err(IoError::unanswered(bound));
         };
+        self.abandoned = None;
+        let Ok(segment) = joined else {
+            return Err(IoError::invalid("the segment rebuild did not finish"));
+        };
+        let segment = segment?;
         if tokio::time::Instant::now() >= deadline {
             return Err(IoError::unanswered(bound));
         }
         Ok(Some(segment))
     }
 
-    /// Waits until `deadline` for a rebuild an earlier read-back abandoned, and refuses as `bound`
-    /// gave no answer if it still runs then, keeping it, so a session never has two.
+    /// Waits until `deadline` for a rebuild an earlier read-back abandoned, polling it where the
+    /// session keeps it, and refuses as `bound` gave no answer if it still runs then. The session
+    /// lets go of it only once it has finished, so a caller that drops this wait leaves it held
+    /// and a session never has two.
     async fn abandoned_done_by(
         &mut self,
         deadline: tokio::time::Instant,
         bound: Duration,
     ) -> Result<(), IoError> {
-        if let Some(mut previous) = self.abandoned.take()
-            && tokio::time::timeout_at(deadline, &mut previous)
-                .await
-                .is_err()
-        {
-            self.abandoned = Some(previous);
-            return Err(IoError::unanswered(bound));
+        if let Some(previous) = self.abandoned.as_mut() {
+            if tokio::time::timeout_at(deadline, previous).await.is_err() {
+                return Err(IoError::unanswered(bound));
+            }
+            self.abandoned = None;
         }
         Ok(())
     }
