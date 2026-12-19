@@ -958,7 +958,7 @@ STOPPED_USDT = identity(1000000, 4, "ethereum", ADDRESSES["deposit A usdt"], TET
 SPENT = [{"txid": DEPOSIT_BTC["txid"], "vout": 0}]
 
 
-def mainnet_specs():
+def mainnet_specs(tail=True):
     jl, _, ed = modules()
     a = ADDRESSES
     house = {asset: jl.ledger_id("01", asset) for asset in ("BTC", "ETH", "USDT")}
@@ -1041,7 +1041,37 @@ def mainnet_specs():
         wallet("owner_wallet_added", "USDT/ethereum", a["W6"], "add W6", at(1813), "add W6", active_at=at(3253)),
         signed("house_adjusted", "gain", at(1814), "gain", amount="1410", asset="BTC", evidence="the BTC house's network fee, funded from Rahul's own wallet", reason="gain") | {"account": house["BTC"]},
         balance(house["BTC"], "BTC", 0, at(1814), name="gain balance"),
+        *(deposit_day_tail(a, operators, suspense, lowered) if tail else []),
     ])
+
+
+def deposit_day_tail(a, operators, suspense, lowered):
+    jl = modules()[0]
+    suspense_btc = jl.ledger_id("02", "BTC")
+    raised = copy.deepcopy(lowered)
+    raised["USDT"]["net"] = "250000000"
+    btc_lowered = copy.deepcopy(raised)
+    btc_lowered["BTC"]["deposit_day"] = "10000"
+    usdt = lambda amount, k, label: identity(amount, k, "ethereum", a["deposit A usdt"], TETHER, label)
+    day_over = usdt(5000000, 3, "day over")
+    btc_over = identity(20000, 0, "bitcoin", a["deposit A btc"], None, "btc day over")
+    change = lambda label, time, limits: mk("limits_changed", {"limits": limits, "markets": PILOT_MARKETS, "nonce": label_hex("nonce " + label, 32), "operators": []}, time, name=label)
+    return [
+        change("raise usdt net", at(2881), raised),
+        mk("deposit_credited", {"block": block("eth 20", 26403800), "identity": usdt(60000000, 1, "day credit 1"), "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum"}, at(2882), SEAT_A, "day credit 1"),
+        balance(SEAT_A, "USDT", 106000000, at(2882), name="day credit 1 balance"),
+        mk("deposit_credited", {"block": block("eth 21", 26403801), "identity": usdt(40000000, 2, "day credit 2"), "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum"}, at(2883), SEAT_A, "day credit 2"),
+        balance(SEAT_A, "USDT", 146000000, at(2883), name="day credit 2 balance"),
+        mk("deposit_suspense", {"asset": "USDT", "block": block("eth 22", 26403802), "identity": day_over, "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum", "reason": "over_limit"}, at(2884), suspense, "day over"),
+        balance(suspense, "USDT", 10000000, at(2884), name="day over balance"),
+        mk("suspense_credited", {"evidence": "Rahul's own over-limit deposit, credited on the next UTC day", "identity": day_over, "occurrence": 1, "operator": operators[0]}, at(4321), SEAT_A, "day credit out"),
+        balance(SEAT_A, "USDT", 151000000, at(4321), name="day credit out balance"),
+        balance(suspense, "USDT", 5000000, at(4321), name="day credit out suspense"),
+        change("lower btc deposit_day", at(4322), btc_lowered),
+        mk("deposit_suspense", {"asset": "BTC", "block": block("btc 20", 870020), "identity": btc_over, "occurrence": 1, "origin": [a["W1"]], "rail": "BTC/bitcoin", "reason": "over_limit"}, at(4323), suspense_btc, "btc day over"),
+        balance(suspense_btc, "BTC", 20000, at(4323), name="btc day over balance"),
+        change("restore btc deposit_day", at(4324), raised),
+    ]
 
 
 def mainnet_doc(specs):
@@ -1178,6 +1208,15 @@ def drop(*names):
 
 
 def mutated(*steps):
+    def build():
+        specs = mainnet_specs(tail=False)
+        for step in steps:
+            step(specs)
+        return mainnet_doc(specs)
+    return build
+
+
+def tail_mutated(*steps):
     def build():
         specs = mainnet_specs()
         for step in steps:
@@ -1506,6 +1545,8 @@ def mainnet_plants():
         "a limits_changed whose USDT exchange_day is 1 above its 1,000 USDT maximum": (mutated(edit("limits", lambda s: s["body"]["limits"]["USDT"].update(exchange_day="1000000001"))), jl.ZS["maximum"]),
         "a limits_changed whose BTC deposit_day is 1 above its 270,000 satoshi maximum": (mutated(edit("limits", lambda s: s["body"]["limits"]["BTC"].update(deposit_day="270001"))), jl.ZS["maximum"]),
         "a mainnet limits_changed with the four keys": (mutated(edit("limits", lambda s: s["body"].update(limits=PILOT_LIMITS))), jl.ZS["five"]),
+        "a mainnet USDT credit 1 micro-USDT past the day's deposit_day": (tail_mutated(edit("day credit 2", lambda s: s["body"]["identity"].update(amount="40000001")), fields("day credit 2 balance", available="146000001"), fields("day credit out balance", available="151000001")), jl.ZS["deposit_day"]),
+        "a mainnet BTC over_limit entry while the lowered deposit_day has room": (tail_mutated(edit("lower btc deposit_day", lambda s: s["body"]["limits"]["BTC"].update(deposit_day="20000"))), "an over_limit entry's address is bound, its amount at least the minimum"),
         "a launch whose USDT/ethereum token is not Tether's contract": (mutated(edit("launch", lambda s: s["body"]["rails"][2].update(token="0xdac17f958d2ee523a2206206994597c13d831ec8"))), "Tether's pinned contract", ["deposit_credited's token is its rail's token", "deposit_suspense's token is its rail's token", jl.ZR["token"]]),
         "an owner wallet in upper case": (mutated(fields("add W5", address=a["W5"].upper())), "an address on a mainnet rail is canonical"),
         "an owner wallet with the testnet hrp tb": (mutated(fields("add W5", address=w5_testnet)), "an address on a mainnet rail is canonical"),
@@ -1670,7 +1711,7 @@ GENERIC_ALSO = {
 
 
 def mainnet_generic_plants():
-    specs = mainnet_specs()
+    specs = mainnet_specs(tail=False)
     doc = mainnet_doc(specs)
     records = [json.loads(i["line"]) for i in doc["journals"][0]["lines"]]
     kinds = modules()[0].PILOT_KINDS | {"deposit_credited", "deposit_suspense", "withdrawal_prepared", "house_address"}
@@ -2557,6 +2598,7 @@ def snapshot_pilot_problems():
         "snapshot resolutions match replay": lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(untouched=False),
         "snapshot broadcasts match replay": lambda s: s["custody"]["withdrawals"][0][1]["newest_broadcast"][0].__setitem__(1, "unknown"),
         "snapshot origins match replay": lambda s: s["custody"]["dispositions"][0][1].update(inventory_origin=False),
+        "snapshot limits match replay": lambda s: s["limits"][0].__setitem__(2, 1),
     }
     failures = []
     baseline = jl.snapshot_pilot_checks(journal, state)

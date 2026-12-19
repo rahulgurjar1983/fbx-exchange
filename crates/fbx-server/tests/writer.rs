@@ -11333,7 +11333,7 @@ async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the
     assert_eq!(from_snapshot.len(), from_launch.len());
 }
 
-/// The mainnet journal's 70 records, as the fixture holds them.
+/// The mainnet journal's records, as the fixture holds them.
 fn mainnet_journal() -> Vec<Record> {
     let doc: serde_json::Value = serde_json::from_str(include_str!(
         "../../fbx-journal/tests/record_lines_mainnet.json"
