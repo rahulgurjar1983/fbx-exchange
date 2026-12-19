@@ -26,6 +26,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 2 tests
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+all doctests ran in 0.42s; merged doctests compilation took 0.41s
 """
 
 DOCS = """   Doc-tests fbx_io
@@ -46,6 +48,27 @@ all doctests ran in 1.36s; merged doctests compilation took 1.16s
 WITH_STANDALONE = OK + DOCS
 STRAY = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
 
+LOST_HEADER = """   Doc-tests foo
+
+running 1 test
+
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.10s; merged doctests compilation took 0.09s
+"""
+SINGLE = """   Doc-tests foo
+
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+"""
+SINGLE_CLOSED = SINGLE + "\nall doctests ran in 0.10s; merged doctests compilation took 0.09s\n"
+ZERO_DOCS = """   Doc-tests fbx_api
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+"""
 UNCLOSED = """   Doc-tests foo
 
 running 1 test
@@ -79,6 +102,10 @@ BROKEN = {
     "a doc-test section whose second result has no closing line (the lost-header excerpt)": (OK + UNCLOSED, "without rustdoc's closing line"),
     "a doc-test section with two results, then another binary and no closing line": (OK + UNCLOSED + NEXT, "without rustdoc's closing line"),
     "a log that ends inside a doc-test section holding three results": (OK + UNCLOSED + THIRD, "without rustdoc's closing line"),
+    "a doc-test section whose result follows a second running line (the lost-header excerpt)": (OK + LOST_HEADER, "second running line"),
+    "a single-result doc-test section with no closing line, then another binary": (OK + SINGLE + NEXT, "without rustdoc's closing line"),
+    "a log that ends inside a single-result doc-test section": (OK + SINGLE, "without rustdoc's closing line"),
+    "two running lines with no result between in an ordinary binary": (OK.replace("running 40 tests\n", "running 40 tests\nrunning 3 tests\n", 1), "second running line"),
     "a doc-test section that ends with no result": (OK + "   Doc-tests fbx_io\n\nrunning 1 test\nall doctests ran in 1.36s; merged doctests compilation took 1.16s\n", "no test result"),
 }
 
@@ -103,6 +130,9 @@ def main():
     for want in ["| fbx_io: doc-tests | 1 |", "| fbx_io: doc-tests (2) | 1 |", "PASS: 6 test binaries, 47 tests"]:
         if want not in r.stdout:
             fails.append(f"a log with standalone doc-tests lacks {want!r}: {r.stdout}")
+    r = run(OK + SINGLE_CLOSED + ZERO_DOCS + NEXT)
+    if r.returncode != 0 or "| foo: doc-tests | 1 |" not in r.stdout or "| fbx_api: doc-tests | 0 |" not in r.stdout:
+        fails.append(f"a closed single-result doc-test section and an unclosed zero-doctest one are refused: {r.stdout}{r.stderr}")
     r = run(OK + CLOSED + NEXT)
     if r.returncode != 0 or "| foo: doc-tests (2) | 2 |" not in r.stdout:
         fails.append(f"a closed doc-test section with two results is refused: {r.stdout}{r.stderr}")
