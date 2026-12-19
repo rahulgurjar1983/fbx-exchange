@@ -2464,3 +2464,127 @@ fn checking_a_large_new_form_object_reads_each_execution_a_bounded_number_of_tim
         "the checks read {visits} execution entries for {total} executions and {MORE} more operations"
     );
 }
+
+/// Sets `key` in the map `v`, whether or not it holds one.
+fn put(v: &mut Value, key: &str, x: Value) {
+    let Value::Map(m) = v else { panic!("a map") };
+    m.insert(key.to_owned(), x);
+}
+
+/// The rehearsal house cut with a long retry history on sweep 68: 20,000 more authorized and
+/// prepared bumps, 20,000 broadcasts of its last one, an ended not-paid resolution of each, and an
+/// ended failure whose proof names each.
+fn long_retry_state(more: i128) -> Value {
+    use super::{get, list, number, pair};
+    let plus = |a: i128, b: i128| a.checked_add(b).expect("in range");
+    let mut state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_rehearsal_house_state.json"
+    ));
+    let at = number(get(get(&state, "position"), "seq"));
+    let generation = get(get(&state, "position"), "gen").clone();
+    let first = plus(at, 1);
+    let start = plus(first, more);
+    let last = plus(more, 1);
+    let sweep = list(get(get(&state, "pilot"), "house_operations"))
+        .iter()
+        .position(|e| number(&pair(e).0[0]) == 68)
+        .expect("sweep 68");
+    let send = list(get(get(&state, "pilot"), "authorizations"))
+        .iter()
+        .position(|e| number(&pair(e).0[0]) == 68)
+        .expect("sweep 68's send");
+    let position = |seq: i128| {
+        let mut p = json(r#"{"seq":0}"#);
+        put(&mut p, "gen", generation.clone());
+        put(&mut p, "seq", Value::Int(seq));
+        p
+    };
+    let pilot = map_mut(&mut state, "pilot");
+    let auths = array_mut(map_mut(pilot, "authorizations"));
+    let template = auths[send].clone();
+    let tail = auths.split_off(send.checked_add(1).expect("an index"));
+    for n in 2..=last {
+        let mut a = template.clone();
+        let entry = array_mut(&mut a);
+        entry[1] = Value::Int(n);
+        put(&mut entry[2], "kind", Value::Text("bump".to_owned()));
+        put(&mut entry[2], "position", position(plus(first, n)));
+        auths.push(a);
+    }
+    auths.extend(tail);
+    let op = &mut array_mut(&mut array_mut(map_mut(pilot, "house_operations"))[sweep])[1];
+    let prepared = array_mut(map_mut(op, "attempts"))[0].clone();
+    for n in 2..=last {
+        let mut a = prepared.clone();
+        let entry = array_mut(&mut a);
+        entry[0] = Value::Int(n);
+        put(&mut entry[1], "kind", Value::Text("bump".to_owned()));
+        put(&mut entry[1], "txid", Value::Text(format!("{n:064x}")));
+        array_mut(map_mut(op, "attempts")).push(a);
+    }
+    let mut result = "broadcast";
+    for _ in 0..more {
+        result = if result == "broadcast" {
+            "unknown"
+        } else {
+            "broadcast"
+        };
+        array_mut(map_mut(op, "broadcasts")).push(json(&format!(
+            r#"{{"attempt":{last},"result":"{result}","reason":null}}"#
+        )));
+    }
+    array_mut(map_mut(op, "newest_broadcast")).push(json(&format!(r#"[{last},"{result}"]"#)));
+    for n in 2..=last {
+        let mut r = json(&format!(
+            r#"{{"attempt":{n},"occurrence":1,"outcome":"not_paid","block":{{"hash":"{h}","height":26404400}},"network_fee":1500000000000000,"before":"in_flight","untouched":false,"gas":{{"effective_price":30000000000,"used":50000}}}}"#,
+            h = "5d".repeat(32)
+        ));
+        put(&mut r, "started_at", position(start));
+        put(&mut r, "ended_at", position(plus(start, 1)));
+        array_mut(map_mut(op, "resolutions")).push(r);
+    }
+    let spender = format!(
+        r#"{{"block":{{"hash":"{}","height":26404401}},"gas":null,"txid":"{}"}}"#,
+        "5e".repeat(32),
+        "5f".repeat(32)
+    );
+    let proof: Vec<String> = (2..=last)
+        .map(|n| format!(r#"{{"attempt":{n},"spenders":[{spender}]}}"#))
+        .collect();
+    array_mut(map_mut(op, "failures")).push(json(&format!(
+        r#"{{"occurrence":1,"live":false,"proof":[{}],"network_fee":0}}"#,
+        proof.join(",")
+    )));
+    put(
+        map_mut(&mut state, "position"),
+        "seq",
+        Value::Int(plus(start, 1)),
+    );
+    state
+}
+
+/// Codex round 3 on plan 1zs slice 15 part 3, merge A1: checking a house operation with a long
+/// retry history reads each of its attempts, broadcasts, resolutions and proof entries a bounded
+/// number of times; a search per broadcast, per resolution or per proof entry would read them
+/// 20,000 times each. The work is counted by a reader that exists only in this test.
+#[test]
+fn checking_a_long_retry_history_reads_each_entry_a_bounded_number_of_times() {
+    use super::{FORMAT, Reads, encode_state_as};
+    struct Counted(std::cell::Cell<u64>);
+    impl Reads for Counted {
+        fn read(&self, n: usize) {
+            let n = u64::try_from(n).unwrap_or(u64::MAX);
+            self.0.set(self.0.get().saturating_add(n));
+        }
+    }
+    const MORE: i128 = 20_000;
+    let state = long_retry_state(MORE);
+    let entries = u64::try_from(MORE).expect("a count").saturating_mul(4);
+    let counted = Counted(std::cell::Cell::new(0));
+    encode_state_as(&state, FORMAT, &counted).expect("the long retry history is taken");
+    let visits = counted.0.get();
+    assert!(
+        visits <= entries.saturating_mul(16),
+        "the checks read {visits} entries for {entries} attempts, broadcasts, resolutions and proof entries"
+    );
+}
