@@ -1997,30 +1997,40 @@ def pilot_specs(name):
         balance(E, "ETH", house - gas_total(g_s1), at(1520), name="sweep 1 completed balance"),
     ]
     if rehearsal:
-        return copy.deepcopy(common)
+        journey = sepolia_journey(token, chain, journey_specs(house - gas_total(g_s1), chain, credit, net, token, eth_rail, usdt_rail, name))
+        return copy.deepcopy(common + journey + refund(FUND - gas_total(g_t1) - gas_total(g_s1), journey, net, eth_rail))
     house -= gas_total(g_s1b)
-    g_s2f, g_s2, g_w, g_s3, g_c = gas(45000, 30 * GWEI), gas(50000, 30 * GWEI), gas(50000, 30 * GWEI), gas(50000, 25 * GWEI), gas(21000, 55 * GWEI)
-    after_w = house - gas_total(g_s2f) - gas_total(g_s2) - gas_total(g_w)
     return copy.deepcopy(common + [
         mk("withdrawal_reopened", {"attempt": 1, "id": Seq("sweep 1"), "occurrence": 1}, at(1521), U, "sweep 1 reopened"),
         balance(E, "ETH", house + gas_total(g_s1b), at(1521), name="sweep 1 reopened balance"),
         completed("sweep 1", U, 1, "sweep 1", g_s1b, 2, at(1522), "sweep 1 block again", "sweep 1 completed again"),
         balance(E, "ETH", house, at(1522), name="sweep 1 completed again balance"),
+    ] + journey_specs(house, chain, credit, net, token, eth_rail, usdt_rail, name))
+
+
+def journey_specs(house, chain, credit, net, token, eth_rail, usdt_rail, name):
+    jl = modules()[0]
+    H, SA, SB = ANVIL_ADDRESSES[0], ANVIL_ADDRESSES[1], ANVIL_ADDRESSES[2]
+    W2 = eth_address("rahul wallet 2")
+    E, U = jl.ledger_id("01", "ETH"), jl.ledger_id("01", "USDT")
+    g_s2f, g_s2, g_w, g_s3, g_c = gas(45000, 30 * GWEI), gas(50000, 30 * GWEI), gas(50000, 30 * GWEI), gas(50000, 25 * GWEI), gas(21000, 55 * GWEI)
+    after_w = house - gas_total(g_s2f) - gas_total(g_s2) - gas_total(g_w)
+    return [
         credit(3000000, 2, SA, "credit A 2", SEAT_A, at(1530), "credit A 2"),
         balance(SEAT_A, "USDT", 23000000, at(1530)),
         mk("sweep_requested", {"amount": "3000000", "client_id": 3, "rail": usdt_rail, "source": SA}, at(1531), U, "sweep 2"),
         mk("withdrawal_requested", {"amount": "5000000", "client_id": 1, "fee": "0", "rail": usdt_rail, "to": W2}, at(1532), SEAT_A, "withdrawal"),
         balance(SEAT_A, "USDT", 18000000, at(1532), held=5000000),
         attempt("send", "withdrawal", SEAT_A, 1, W2, 5000000, 1, at(1532), "withdrawal authorized"),
-        prepared("send", "withdrawal", SEAT_A, 1, "withdrawal", 0, 1, token, at(1532), "withdrawal prepared", data=usdt_transfer(W2, 5000000)),
+        prepared("send", "withdrawal", SEAT_A, 1, "withdrawal", 0, 1, token, at(1532), "withdrawal prepared", data=usdt_transfer(W2, 5000000), chain=chain),
         *sent("withdrawal", SEAT_A, 1, "withdrawal", at(1532), "withdrawal sent"),
         attempt("send", "sweep 2", U, 1, H, 3000000, 1, at(1533), "sweep 2 authorized"),
-        prepared("send", "sweep 2", U, 1, "sweep 2 first", 1, 1, token, at(1533), "sweep 2 prepared", data=usdt_transfer(H, 3000000)),
+        prepared("send", "sweep 2", U, 1, "sweep 2 first", 1, 1, token, at(1533), "sweep 2 prepared", data=usdt_transfer(H, 3000000), chain=chain),
         *sent("sweep 2", U, 1, "sweep 2 first", at(1533), "sweep 2 sent"),
         mk("attempt_execution_failed", {"attempt": 1, "block": block("sweep 2 reverted", 26404100), "gas": g_s2f, "id": Seq("sweep 2"), "network_fee": str(gas_total(g_s2f)), "occurrence": 1, "txid": txid_of("sweep 2 first")}, at(1534), U, "sweep 2 execution failed"),
         balance(E, "ETH", house - gas_total(g_s2f), at(1534), name="sweep 2 execution failed balance"),
         attempt("send", "sweep 2", U, 2, H, 3000000, 2, at(1535), "sweep 2 again authorized"),
-        prepared("send", "sweep 2", U, 2, "sweep 2 second", 1, 2, token, at(1535), data=usdt_transfer(H, 3000000)),
+        prepared("send", "sweep 2", U, 2, "sweep 2 second", 1, 2, token, at(1535), data=usdt_transfer(H, 3000000), chain=chain),
         *sent("sweep 2", U, 2, "sweep 2 second", at(1535)),
         completed("sweep 2", U, 2, "sweep 2 second", g_s2, 1, at(1536), "sweep 2 block", "sweep 2 completed"),
         balance(E, "ETH", house - gas_total(g_s2f) - gas_total(g_s2), at(1536)),
@@ -2031,7 +2041,7 @@ def pilot_specs(name):
         balance(SEAT_B, "USDT", 10000000, at(1540)),
         mk("sweep_requested", {"amount": "5000000", "client_id": 4, "rail": usdt_rail, "source": SB}, at(1541), U, "sweep 3"),
         attempt("send", "sweep 3", U, 1, H, 5000000, 0, at(1541), "sweep 3 authorized"),
-        prepared("send", "sweep 3", U, 1, "sweep 3", 2, 0, token, at(1541), "sweep 3 prepared", data=usdt_transfer(H, 5000000)),
+        prepared("send", "sweep 3", U, 1, "sweep 3", 2, 0, token, at(1541), "sweep 3 prepared", data=usdt_transfer(H, 5000000), chain=chain),
         *sent("sweep 3", U, 1, "sweep 3", at(1541), "sweep 3 sent"),
         mk("rail_paused", {"cause": "uncertain_send", "nonce": label_hex("nonce pause uncertain sweep", 32), "operators": [], "rail": usdt_rail}, at(1545), name="pause uncertain"),
         signed("attempt_resolved", "resolve sweep 3", at(1546), "sweep 3 resolved", attempt=1, block=block("sweep 3 block", 26404200), evidence="receipt status 1 in block 26404200 with odd logs; the house's token balance agrees on both providers", gas=g_s3, id=Seq("sweep 3"), network_fee=str(gas_total(g_s3)), occurrence=1, outcome="paid") | {"account": U},
@@ -2040,13 +2050,13 @@ def pilot_specs(name):
         mk("sweep_requested", {"amount": "5000000", "client_id": 5, "rail": usdt_rail, "source": SB}, at(1550), U, "sweep 4"),
         mk("top_up_requested", {"amount": str(5 * 10**15), "client_id": 6, "destination": SB, "rail": eth_rail, "sweep": Seq("sweep 4")}, at(1551), E, "top-up 2"),
         attempt("send", "top-up 2", E, 1, SB, 5 * 10**15, 2, at(1551), "top-up 2 authorized"),
-        prepared("send", "top-up 2", E, 1, "top-up 2", 0, 2, SB, at(1551), "top-up 2 prepared", value=5 * 10**15, gas=21000),
+        prepared("send", "top-up 2", E, 1, "top-up 2", 0, 2, SB, at(1551), "top-up 2 prepared", value=5 * 10**15, gas=21000, chain=chain),
         *sent("top-up 2", E, 1, "top-up 2", at(1551), "top-up 2 sent"),
         attempt("bump", "top-up 2", E, 2, SB, 5 * 10**15, 2, at(1552), "top-up 2 bump authorized"),
-        prepared("bump", "top-up 2", E, 2, "top-up 2 bump", 0, 2, SB, at(1552), value=5 * 10**15, gas=21000, cap=50 * GWEI),
+        prepared("bump", "top-up 2", E, 2, "top-up 2 bump", 0, 2, SB, at(1552), value=5 * 10**15, gas=21000, cap=50 * GWEI, chain=chain),
         *sent("top-up 2", E, 2, "top-up 2 bump", at(1552)),
         attempt("cancel", "top-up 2", E, 3, H, 0, 2, at(1553), "top-up 2 cancel authorized"),
-        prepared("cancel", "top-up 2", E, 3, "top-up 2 cancel", 0, 2, H, at(1553), gas=21000, cap=60 * GWEI),
+        prepared("cancel", "top-up 2", E, 3, "top-up 2 cancel", 0, 2, H, at(1553), gas=21000, cap=60 * GWEI, chain=chain),
         *sent("top-up 2", E, 3, "top-up 2 cancel", at(1553), "top-up 2 cancel sent"),
         mk("withdrawal_failed", {"id": Seq("top-up 2"), "network_fee": str(gas_total(g_c)), "occurrence": 1, "proof": [
             {"attempt": n, "spenders": [{"block": block("cancel block", 26404300), "gas": g_c, "txid": txid_of("top-up 2 cancel")}]} for n in (1, 2)
@@ -2059,7 +2069,44 @@ def pilot_specs(name):
             "final_unjournaled_out": [{"amount": str(gas_total(g_s3)), "attempt": 1, "id": Seq("sweep 3")}], "foreign": [],
             "heights": [{"block": block("eth reconciled", 26404400), "rail": eth_rail}], "holdings": str(after_w - gas_total(g_s3)), "owed": str(after_w),
         }, at(1580), name="reconciliation"),
-    ])
+    ]
+
+
+def eth_house_of(specs):
+    e = modules()[0].ledger_id("01", "ETH")
+    return int(next(s for s in reversed(specs) if s["kind"] == "balance" and s["account"] == e)["body"]["available"])
+
+
+def sepolia_journey(token, chain, journey):
+    jl = modules()[0]
+    H = ANVIL_ADDRESSES[0]
+    E, U = jl.ledger_id("01", "ETH"), jl.ledger_id("01", "USDT")
+    before, after = journey[:-3], journey[-3:]
+    house = eth_house_of(before)
+    g_f, g_again = gas(46000, 30 * GWEI), gas(46000, 32 * GWEI)
+    failed = lambda occurrence, g, label, time, name: mk("attempt_execution_failed", {"attempt": 1, "block": block(label, 26404310 + occurrence), "gas": g, "id": Seq("sweep 4"), "network_fee": str(gas_total(g)), "occurrence": occurrence, "txid": txid_of("sweep 4 first")}, time, U, name)
+    return before + [
+        attempt("send", "sweep 4", U, 1, H, 5000000, 1, at(1561), "sweep 4 authorized"),
+        prepared("send", "sweep 4", U, 1, "sweep 4 first", 2, 1, token, at(1561), "sweep 4 prepared", data=usdt_transfer(H, 5000000), chain=chain),
+        *sent("sweep 4", U, 1, "sweep 4 first", at(1561), "sweep 4 sent"),
+        failed(1, g_f, "sweep 4 reverted", at(1562), "sweep 4 execution failed"),
+        balance(E, "ETH", house - gas_total(g_f), at(1562), name="sweep 4 execution failed balance"),
+        mk("withdrawal_reopened", {"attempt": 1, "id": Seq("sweep 4"), "occurrence": 1}, at(1563), U, "sweep 4 execution reopened"),
+        balance(E, "ETH", house, at(1563), name="sweep 4 execution reopened balance"),
+        failed(2, g_again, "sweep 4 reverted again", at(1564), "sweep 4 included again"),
+        balance(E, "ETH", house - gas_total(g_again), at(1564), name="sweep 4 included again balance"),
+    ] + after
+
+
+def refund(target, specs, net, eth_rail):
+    jl = modules()[0]
+    E = jl.ledger_id("01", "ETH")
+    H = ANVIL_ADDRESSES[0]
+    amount = target - eth_house_of(specs)
+    return [
+        mk("house_funded", {"asset": "ETH", "block": block("refund", 26404500), "identity": identity(amount, 1, net, H, None, "refund eth house"), "occurrence": 1, "rail": eth_rail}, at(1590), E, "refund"),
+        balance(E, "ETH", target, at(1590), name="refund balance"),
+    ]
 
 
 DEPOSIT_DAY_NETS = {"BTC": "450000", "USDT": "250000000"}
@@ -2149,7 +2196,32 @@ def deposit_day_specs():
         mk("withdrawal_completed", {"attempt": 1, "block": block("btc withdrawal", 870010), "gas": None, "id": Seq("btc request"), "network_fee": "1410", "occurrence": 1, "txid": send_txid}, at(2900), SEAT_A, "btc completed"),
         balance(SEAT_A, "BTC", 80000, at(2900), name="btc completed balance"),
         balance(jl.ledger_id("01", "BTC"), "BTC", -1410, at(2900), name="btc completed house"),
-    ])
+    ] + anvil_house_pair())
+
+
+def anvil_house_pair():
+    jl = modules()[0]
+    H, SB = ANVIL_ADDRESSES[0], ANVIL_ADDRESSES[2]
+    E, U = jl.ledger_id("01", "ETH"), jl.ledger_id("01", "USDT")
+    g_t, g_s = gas(21000, 30 * GWEI), gas(50000, 30 * GWEI)
+    return [
+        house_record(DD_ETH, H, 0, at(2901), "house eth"),
+        house_record(DD_USDT, H, 0, at(2901), "house usdt"),
+        mk("house_funded", {"asset": "ETH", "block": block("fund", 26403690), "identity": identity(FUND, 0, DD_NET, H, None, "fund eth house"), "occurrence": 1, "rail": DD_ETH}, at(2902), E, "fund"),
+        balance(E, "ETH", FUND, at(2902)),
+        mk("sweep_requested", {"amount": "10000000", "client_id": 1, "rail": DD_USDT, "source": SB}, at(2903), U, "sweep 1"),
+        mk("top_up_requested", {"amount": str(5 * 10**15), "client_id": 2, "destination": SB, "rail": DD_ETH, "sweep": Seq("sweep 1")}, at(2904), E, "top-up 1"),
+        attempt("send", "top-up 1", E, 1, SB, 5 * 10**15, 0, at(2905), "top-up 1 authorized"),
+        prepared("send", "top-up 1", E, 1, "top-up 1", 0, 0, SB, at(2905), "top-up 1 prepared", value=5 * 10**15, gas=21000, chain=31_337),
+        *sent("top-up 1", E, 1, "top-up 1", at(2906), "top-up 1 sent"),
+        completed("top-up 1", E, 1, "top-up 1", g_t, 1, at(2910), "top-up 1 block", "top-up 1 completed"),
+        balance(E, "ETH", FUND - gas_total(g_t), at(2910), name="top-up 1 completed balance"),
+        attempt("send", "sweep 1", U, 1, H, 10000000, 0, at(2911), "sweep 1 authorized"),
+        prepared("send", "sweep 1", U, 1, "sweep 1", 2, 0, SEPOLIA_TOKEN, at(2911), "sweep 1 prepared", data=usdt_transfer(H, 10000000), chain=31_337),
+        *sent("sweep 1", U, 1, "sweep 1", at(2912), "sweep 1 sent"),
+        completed("sweep 1", U, 1, "sweep 1", g_s, 1, at(2920), "sweep 1 block", "sweep 1 completed"),
+        balance(E, "ETH", FUND - gas_total(g_t) - gas_total(g_s), at(2920), name="sweep 1 completed balance"),
+    ]
 
 
 PILOT_JOURNALS = ("mainnet_usdt", "rehearsal_sepolia", "rehearsal_deposit_day")
@@ -2454,7 +2526,7 @@ def deposit_day_plants():
         "an over_limit entry from a stranger's origin past deposit_day": (dd, [end_with("credit B 1")], [append(put_origin(dd_over(5000000, 6, SA, "over A 3", at(1505), "over A 3"), eth_address("a stranger")), balance(suspense, "USDT", 5000000, at(1505)))], "a mainnet over_limit entry comes from an active owner-inventory origin"),
         "a credit out on the UTC day the account's room is used": (dd, [end_with("credit out suspense")], [put("credit out", time=at(1508)), put("credit out balance", time=at(1508)), put("credit out suspense", time=at(1508))], Z["credit_out"]),
         "a credit 1 above deposit_day under a stepped back time": (dd, [end_with("credit out suspense"), append(*stepped(90000000))], resize(96000000), Z["deposit_day"]),
-        "a credit after a sweep gave no room back": (rehearsal, [append(*raise_sepolia())], [append(*over_sepolia())], Z["deposit_day"]),
+        "a credit after a sweep gave no room back": (rehearsal, [end_with("sweep 1 completed balance"), append(*raise_sepolia())], [append(*over_sepolia())], Z["deposit_day"]),
         "a send prepared 61 minutes after its authorization": (main, [append(*bitcoin_withdrawal, send_prepared(59))], [put("btc prepared", time=at(sent_at + 61))], Z["age"]),
         "a recovery preparation without its final completion": (main, [append(*bitcoin_withdrawal, recovery_pause, send_prepared(61), *recovery_completed(61))], [drop("btc recovery completed", "btc recovery balance", "btc recovery house")], Z["r1x"]),
         "a recovery preparation whose final completion is in another transaction": (main, [append(*bitcoin_withdrawal, recovery_pause, send_prepared(61), *recovery_completed(61))], [end_with("btc prepared"), append(*recovery_completed(62))], Z["r1x"]),
@@ -2473,7 +2545,7 @@ def deposit_day_plants():
         "a cancel authorized and prepared long after an unprepared send": (main, [append(*bitcoin_withdrawal, cancel_authorized(120), cancel_prepared(200))]),
         "a mined expired send prepared while paused and completed": (main, [append(*bitcoin_withdrawal, recovery_pause, send_prepared(61), *recovery_completed(61))]),
         "a sweep and a top-up requested on a rail with an expired attempt": (main, [append(*bitcoin_withdrawal, *sweep_state, *house_ops(61))]),
-        "a credit up to deposit_day after a sweep": (rehearsal, [append(*raise_sepolia())]),
+        "a credit up to deposit_day after a sweep": (rehearsal, [end_with("sweep 1 completed balance"), append(*raise_sepolia())]),
         "a send authorized after a clock step back and prepared a minute later": (main, [append(*bitcoin_at(1500), prepared_at(1503))]),
         "a request on the rail after a clock step back while its unprepared send is a minute old": (main, [append(*bitcoin_at(1500), *second_request_at(1503))]),
         "a negative age: a send prepared after a clock step back to before its authorization": (main, [append(*bitcoin_withdrawal, prepared_at(sent_at - 30))]),
@@ -2700,6 +2772,215 @@ def rehearsal_snapshot_problems():
     named = {line.split(" snapshot ")[0] for line in lines if " snapshot snapshot_encoding_4_rehearsal_state.json: " in line}
     if named != {"PASS pilot-eth journal rehearsal_deposit_day"}:
         failures.append(f"the line checker applies the rehearsal fixture to {sorted(named)}, not rehearsal_deposit_day alone")
+    return failures
+
+
+HOUSE_CUTS = (("house", "mainnet_usdt", "sweep 2 execution failed balance"), ("rehearsal_house", "rehearsal_sepolia", "sweep 4 execution reopened balance"))
+EARLY_ZR_CUT = 29
+
+
+def replay_state(journal, seq):
+    """The encoding-4 state of `journal` at `seq` in plan 1zr's form of the `pilot` map, every value
+    taken from the line checker's replay and the records, as the house fixtures are written."""
+    jl = modules()[0]
+    replay = next(s[0] for (g, n), s in journal.states.items() if n == seq)
+    records = sorted((r for (g, n), r in journal.records.items() if n <= seq and (g, n) not in journal.orphaned), key=lambda r: r["seq"])
+    seqs = {r["seq"]: r for r in records}
+    position = {"gen": seqs[seq]["gen"], "seq": seq}
+    gen = journal.generations[position["gen"]]
+    launch = next(r for r in records if r["kind"] == "launch")
+    epoch = datetime.datetime(1970, 1, 1)
+    since = lambda at: (at - epoch) // datetime.timedelta(microseconds=1)
+    micros = lambda time: since(jl.instant(time))
+    pos = lambda n: {"gen": seqs[n]["gen"], "seq": n}
+    zr = jl.replay_zr(journal, replay, records, seqs, pos, micros, position)
+    signed_ = lambda n: [n < 0, abs(n)]
+    wallets = []
+    for (rail, addr), w in sorted(replay.wallets.items()):
+        events = [{"kind": r["kind"].removeprefix("owner_wallet_"), "position": pos(r["seq"]), "recovery": r["body"].get("recovery")} for r in records if r["kind"] in ("owner_wallet_added", "owner_wallet_removed", "owner_wallet_confirmed") and (r["body"]["rail"], r["body"]["address"]) == (rail, addr)]
+        wallets.append([rail, addr, {"state": w["state"], "active_at": micros(w["active_at"]), "added_time": micros(w["added"]), "time_high": since(w["high"]), "recovery": w["recovery"] if w["state"] == "suspended" else None, "events": events}])
+    auths = []
+    for wid, w in sorted(replay.withdrawals.items()):
+        live = replay.live_attempts(w) if w.state not in ("completed", "failed", "cancelled") else set()
+        for n, a in sorted(w.authorized.items()):
+            entry = next(r for r in records if r["kind"] == "attempt_authorized" and r["body"]["id"] == wid and r["body"]["attempt"] == n)
+            auths.append([wid, n, {"kind": a["kind"], "destination": a["destination"], "amount": int(a["amount"]), "inputs_or_nonce": a["inputs_or_nonce"], "fence": a["fence"], "position": pos(entry["seq"]), "time": since(w.auth_time[n]), "time_high": since(w.auth_high[n]), "live": n in live}])
+    caps = [[a, int(replay.deposit_day_cap(a))] for a in ("BTC", "USDT") if replay.deposit_day_cap(a) is not None]
+    dispositions = []
+    for identity, d in sorted(replay.dispositions.items()):
+        body = next(r for r in reversed(records) if r["kind"] in jl.DISPOSITIONS and jl.canonical(r["body"]["identity"]) == identity and r["body"]["occurrence"] == d["occurrence"])["body"]
+        origin = body.get("origin")
+        dispositions.append([identity, {"occurrence": d["occurrence"], "kind": d["kind"], "account": d["account"] if d["kind"] not in ("foreign", "quarantined") else None, "asset": d["asset"] if d["kind"] != "foreign" else None, "block": body["block"], "live": d["live"], "credited_to": d["credited_to"], "rail": d["rail"], "reason": d["reason"], "origin": origin, "inventory_origin": d["inventory_origin"] if origin is not None else None}])
+    users = []
+    for wid, w in sorted(replay.withdrawals.items()):
+        if not w.house:
+            users.append([wid, {"account": w.account, "rail": w.rail, "to": w.to, "amount": w.amount, "fee": w.fee, "client_id": seqs[wid]["body"]["client_id"], "state": w.state, **zr["withdrawals"][wid]}])
+    opened = sorted(r["account"] for r in records if r["kind"] == "account_opened")
+    last_seal = max((r["seq"] for r in records if r["kind"] == "seal"), default=0)
+    def funds(account):
+        btc, usdt = replay.balance_of(account, "BTC"), replay.balance_of(account, "USDT")
+        return {"btc_available": max(btc[0], 0), "btc_reserved": btc[2], "usdt_available": max(usdt[0], 0), "usdt_reserved": usdt[2]}
+    m = lambda x: None if x is None else [[book, v["max_lots"], v["max_open"], v["max_price"], int(v["max_value"]), v["min_price"]] for book, v in sorted(x.items())]
+    return {
+        "format": 4, "position": position, "hash": journal.hashes[(position["gen"], seq)], "rule_version": replay.version, "record_format": 2,
+        "assets": copy.deepcopy(jl.snapshot_encoding_4.ASSETS),
+        "rails": [{"rail": r["rail"], "minimum": int(r["minimum"]), "token": r["token"]} for _, r in sorted(gen.rails.items())],
+        "operators": sorted(launch["body"]["operators"]),
+        "limits": [[a, *replay.limits[a][:4]] for a in sorted(replay.limits)],
+        "markets": m(replay.markets), "markets_next": m(replay.markets_next),
+        "terms": {k: (2 if k == "rule_version" else v) for k, v in jl.snapshot_encoding_4.TERMS},
+        "book": {
+            "engine": {"accounts": [[a, {"funds": funds(a), "faucet_day": None, "answers": []}] for a in opened], "live": [], "gone": [], "rotation": [], "opened_this_batch": sorted(r["account"] for r in records if r["kind"] == "account_opened" and r["seq"] > last_seal), "sealed": None, "queued": [], "fee_account": 0},
+            "batches": [], "sealed": None, "reference": None, "placed": [], "last_clear": None, "last_scheduled": None, "recovered_at": None, "launched_at": micros(launch["time"]),
+        },
+        "custody": {
+            "ledgers": [[a, signed_(v[0])] for (a, asset), v in sorted(replay.bal.items()) if a in jl.LEDGERS and jl.LEDGERS[a][0] in ("01", "02") and v[0]],
+            "held": [[a, asset, v[1]] for (a, asset), v in sorted(replay.bal.items()) if a not in jl.LEDGERS and v[1]],
+            "debt": [[a, asset, -v[0]] for (a, asset), v in sorted(replay.bal.items()) if a not in jl.LEDGERS and v[0] < 0],
+            "fees": [],
+            "daily": [[a, asset, {"day": day, "amount": amount}] for (a, asset), (day, amount) in sorted(replay.daily.items())],
+            "exchange_daily": [[asset, {"day": day, "amount": amount}] for asset, (day, amount) in sorted(replay.exchange_daily.items())],
+            "addresses": [[a, rail, address] for (a, rail), address in sorted(replay.addresses.items())],
+            "house_addresses": [list(h) for h in sorted(replay.house_addresses)],
+            "dispositions": dispositions,
+            "withdrawals": users,
+            "client_ids": sorted([w["account"], w["client_id"], wid] for wid, w in users),
+            "cursors": [[rail, feed, block] for (rail, feed), block in sorted(replay.cursors.items())],
+            "nonces": sorted(replay.nonces),
+            "reconciled": [],
+            "paused": sorted(replay.paused),
+            "baseline": [[a, v] for a, v in sorted(replay.base.items()) if v],
+            "adjusted": [[a, signed_(v)] for a, v in sorted(replay.adjusted.items()) if v],
+            "flow": [[a, v] for a, v in sorted(replay.flow.items()) if v],
+            "net": [[a, signed_(v)] for a, v in sorted(replay.net.items()) if v],
+        },
+        "keys": {"entries": [], "creation_operations": []},
+        "confirmed": {"last": None, "unconfirmed": None},
+        "pilot": {
+            "owner_wallets": wallets,
+            "enrolled": sorted([[seat, account] for account, seat in replay.enrolled.items()]),
+            "rail_flags": [[rail, {flag: flag in replay.flags_of(rail) for flag in ("paused", "closing", "funding_stop")}] for rail in sorted(gen.rails)],
+            "house_records": sorted([r["body"]["rail"], r["body"]["address"], r["body"]["asset"], pos(r["seq"])] for r in records if r["kind"] == "house_address"),
+            "authorizations": auths,
+            "highest_fence": replay.fence or None,
+            "launch_hash": journal.launch_hash,
+            "house_operations": zr["house_operations"], "executions": zr["executions"], "indices": zr["indices"], "sender_nonces": zr["sender_nonces"],
+            "clock_high": since(replay.clock_high),
+            "deposit_day": caps,
+            "deposit_daily": [[account, asset, {"day": day}, amount] for (account, asset), (day, amount) in sorted(replay.deposit_daily.items()) if amount] if caps else [],
+        },
+    }
+
+
+def snapshot_fixtures():
+    """Each new-form fixture's state as the line checker's replay gives it: the two house cuts of
+    the pilot-eth vectors and the mainnet journal's record 29, which keeps the early fixture's
+    values and adds plan 1zr's four keys."""
+    jl = modules()[0]
+    doc = json.loads(PILOT_ETH.read_text())
+    out = {}
+    for fixture, name, label in HOUSE_CUTS:
+        specs = pilot_specs(name)
+        seq = find(specs, label) + 1
+        journal = jl.Journal(f"{fixture} snapshot", stage=jl.MAINNET_FILE_STAGE)
+        with contextlib.redirect_stdout(io.StringIO()):
+            jl.run(journal, doc["journals"][PILOT_JOURNALS.index(name)]["lines"][:seq])
+        out[fixture] = replay_state(journal, seq)
+    mainnet = json.loads(LINES_MAINNET.read_text())
+    journal = jl.Journal("early zr snapshot", stage=jl.MAINNET_FILE_STAGE)
+    with contextlib.redirect_stdout(io.StringIO()):
+        jl.run(journal, mainnet["journals"][0]["lines"][:EARLY_ZR_CUT])
+    early = json.loads((HERE / "snapshot_encoding_4_mainnet_early_state.json").read_text())
+    zr = replay_state(journal, EARLY_ZR_CUT)["pilot"]
+    keep = ["owner_wallets", "enrolled", "rail_flags", "house_records", "authorizations", "highest_fence", "launch_hash"]
+    early["pilot"] = {**{k: early["pilot"][k] for k in keep}, **{k: zr[k] for k in jl.snapshot_encoding_4.PILOT_RULES_KEYS}, **{k: early["pilot"][k] for k in ("clock_high", "deposit_day", "deposit_daily")}}
+    out["mainnet_early_zr"] = early
+    return out
+
+
+def nonce_control():
+    """The testnet4 and Sepolia journal at its sweep 2's send: seat A's sweep and the house's user
+    withdrawal each hold nonce 1 live on ethereum-sepolia (plan 1zr check 5: a nonce per sender)."""
+    jl = modules()[0]
+    doc = json.loads(PILOT_ETH.read_text())
+    name = "rehearsal_sepolia"
+    seq = find(pilot_specs(name), "sweep 2 sent") + 1
+    journal = jl.Journal("nonce control", stage=jl.MAINNET_FILE_STAGE)
+    with contextlib.redirect_stdout(io.StringIO()):
+        jl.run(journal, doc["journals"][PILOT_JOURNALS.index(name)]["lines"][:seq])
+    return replay_state(journal, seq)
+
+
+def write_snapshot_fixtures():
+    for fixture, state in snapshot_fixtures().items():
+        path = HERE / f"snapshot_encoding_4_{fixture}_state.json"
+        path.write_text(json.dumps(state, indent=2) + "\n")
+        r = subprocess.run([sys.executable, "-I", str(HERE / "snapshot_encoding_4.py"), str(path), str(HERE / f"snapshot_encoding_4_{fixture}.hex")], capture_output=True, text=True)
+        print(r.stdout.strip() or r.stderr.strip())
+
+
+def house_snapshot_problems():
+    jl = modules()[0]
+    failures = []
+    try:
+        built = snapshot_fixtures()
+    except AttributeError as e:
+        return [f"the line checker gives no plan 1zr replay values: {e}"]
+    for fixture in ("house", "rehearsal_house", "mainnet_early_zr"):
+        if json.loads((HERE / f"snapshot_encoding_4_{fixture}_state.json").read_text()) != built[fixture]:
+            failures.append(f"snapshot_encoding_4_{fixture}_state.json is not the line checker's replay: run python3 -I check/journal_lines_selftest.py --write-snapshots")
+    doc = json.loads(PILOT_ETH.read_text())
+    zr_checks = ["snapshot house operations match replay", "snapshot executions match replay", "snapshot indices match replay", "snapshot sender nonces match replay", "snapshot receipt gas matches replay"]
+    def op(s, kind, n=0):
+        return [o for _, o in s["pilot"]["house_operations"] if o["kind"] == kind][n]
+    plants = {
+        "house": {
+            "snapshot house operations match replay": lambda s: op(s, "sweep", 1).update(amount=op(s, "sweep", 1)["amount"] + 1),
+            "snapshot executions match replay": lambda s: s["pilot"]["executions"][0][3].update(state_before="sending"),
+            "snapshot indices match replay": lambda s: s["pilot"]["indices"][0].__setitem__(1, s["pilot"]["indices"][0][1] + 1),
+            "snapshot sender nonces match replay": lambda s: s["pilot"]["sender_nonces"][0].__setitem__(2, s["pilot"]["sender_nonces"][0][2] + 1),
+            "snapshot receipt gas matches replay": lambda s: op(s, "sweep")["completions"][-1]["gas"].update(used=op(s, "sweep")["completions"][-1]["gas"]["used"] * 2, effective_price=op(s, "sweep")["completions"][-1]["gas"]["effective_price"] // 2),
+        },
+        "rehearsal_house": {
+            "snapshot house operations match replay": lambda s: op(s, "top_up", 1).update(state="in_flight"),
+            "snapshot executions match replay": lambda s: s["pilot"]["executions"][-1][3].update(untouched=not s["pilot"]["executions"][-1][3]["untouched"]),
+            "snapshot indices match replay": lambda s: s["pilot"]["indices"].clear(),
+            "snapshot sender nonces match replay": lambda s: s["pilot"]["sender_nonces"].pop(),
+            "snapshot receipt gas matches replay": lambda s: op(s, "top_up", 1)["failures"][0]["proof"][0]["spenders"][0].update(gas=None),
+        },
+    }
+    for fixture, name, _ in HOUSE_CUTS:
+        state = json.loads((HERE / f"snapshot_encoding_4_{fixture}_state.json").read_text())
+        journal = jl.Journal(f"{fixture} snapshot", stage=jl.MAINNET_FILE_STAGE)
+        with contextlib.redirect_stdout(io.StringIO()):
+            failed = jl.run(journal, doc["journals"][PILOT_JOURNALS.index(name)]["lines"])
+        if failed:
+            failures.append(f"{name} replay failed before the {fixture} snapshot checks")
+            continue
+        checks = jl.snapshot_pilot_checks(journal, state)
+        missing = [c for c in zr_checks if c not in checks]
+        if missing or not all(checks.values()):
+            failures.append(f"{fixture} snapshot baseline: missing {missing}, failing {[k for k, v in checks.items() if not v]}")
+            continue
+        for expected, plant in plants[fixture].items():
+            changed = copy.deepcopy(state)
+            plant(changed)
+            refused = {k for k, ok in jl.snapshot_pilot_checks(journal, changed).items() if not ok}
+            if refused != {expected}:
+                failures.append(f"{fixture} snapshot plant {expected}: refused by {refused}")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        jl.check_pilot_eth(PILOT_ETH)
+        jl.check_mainnet(LINES_MAINNET)
+    lines = out.getvalue().splitlines()
+    for line in ("PASS house snapshot fixture: encoded bytes and digest match", "PASS rehearsal house snapshot fixture: encoded bytes and digest match"):
+        if line not in lines:
+            failures.append(f"the line checker does not print {line!r}")
+    for journal, fixture in (("pilot-eth journal mainnet_usdt", "house"), ("pilot-eth journal rehearsal_sepolia", "rehearsal_house"), ("mainnet journal 1", "mainnet_early_zr")):
+        for check in zr_checks:
+            line = f"PASS {journal} snapshot snapshot_encoding_4_{fixture}_state.json: {check}"
+            if line not in lines:
+                failures.append(f"the line checker does not print {line!r}")
     return failures
 
 
@@ -3113,7 +3394,7 @@ def main():
     })
     fmt1 = json.loads(LINES.read_text())
     rejected = [i for i, item in enumerate(fmt1) if json.loads(item["line"])["kind"] == "order_rejected"][0]
-    problems = snapshot_pilot_problems() + rehearsal_snapshot_problems() + switch_problems()
+    problems = snapshot_pilot_problems() + rehearsal_snapshot_problems() + house_snapshot_problems() + switch_problems()
     for problem in problems:
         print(f"FAIL {problem}")
     fails = len(problems)
@@ -3452,5 +3733,7 @@ if __name__ == "__main__":
         MAINNET.write_text(render(mainnet_doc(mainnet_specs())))
     elif sys.argv[1:] == ["--write-pilot-eth"]:
         PILOT_ETH.write_text(pilot_eth_rendered())
+    elif sys.argv[1:] == ["--write-snapshots"]:
+        write_snapshot_fixtures()
     else:
         main()

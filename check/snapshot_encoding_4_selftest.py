@@ -387,6 +387,7 @@ def dump(directory):
             cases.append({"name": name, "state": state, "taken": True, "fragment": None, "hex": out.read_text().splitlines()[0]})
     with tempfile.TemporaryDirectory() as work:
         failures = mainnet_tests(Path(work) / "out.hex", cases) + rehearsal_tests(Path(work) / "out.hex", cases)
+        cases.extend(zr_cases())
         if failures:
             for failure in failures:
                 print(f"FAIL: {failure}")
@@ -499,6 +500,121 @@ def decode_snapshot(data):
     ENC.markets_consistent(state)
     ENC.need(encoded == data, "CBOR canonical order and shortest lengths")
     return state
+
+
+ZR_FIXTURES = ("pilot_eth", "house", "rehearsal_house")
+SEAT_LESS = "0x" + "5c" * 20
+
+
+def zr_state(fixture):
+    return json.loads((HERE / f"snapshot_encoding_4_{fixture}_state.json").read_text())
+
+
+def zr_changes():
+    """Plan 1zs slice 15 part 3's plants (3.4, merge A1): each changes one value of a fixture in plan
+    1zr's form, and each is refused by the check its text names."""
+    def op(s, kind, n=0):
+        return [o for _, o in s["pilot"]["house_operations"] if o["kind"] == kind][n]
+    def ops(s):
+        return dict(s["pilot"]["house_operations"])
+    def bitcoin(s):
+        return next(w for _, w in s["custody"]["withdrawals"] if w["rail"].startswith("BTC/"))
+    def live_completion(s):
+        sweep = ops(s)[39]
+        a = dict(sweep["attempts"])[1]
+        sweep["completions"].append({"attempt": 1, "occurrence": 2, "txid": a["txid"], "block": {"hash": "5c" * 32, "height": 26404101}, "network_fee": 1500000000000000, "live": True, "gas": {"effective_price": 30000000000, "used": 50000}})
+    def bitcoin_resolution(s):
+        w = bitcoin(s)
+        c = w["completions"][0]
+        w["resolutions"].append({"attempt": 1, "occurrence": 1, "outcome": "paid", "block": c["block"], "network_fee": c["network_fee"], "before": "sending", "started_at": {"gen": s["position"]["gen"], "seq": 30}, "ended_at": None, "untouched": True, "gas": {"effective_price": 1, "used": 21000}})
+    def execution_above(s):
+        s["pilot"]["executions"][0][3].update(gas={"effective_price": 40000000000, "used": 70000}, network_fee=2800000000000000)
+    def extra_sender(s):
+        s["pilot"]["sender_nonces"].append(["ethereum", SEAT_LESS, 0])
+        s["pilot"]["sender_nonces"].sort()
+    def eth_whole(s):
+        eth = next(l for l in s["custody"]["ledgers"] if l[0] == ENC.ledger_id("01", "ETH"))
+        eth[1][1] += s["pilot"]["executions"][0][3]["network_fee"]
+    def seat_paid(s):
+        auth = next(a for a in s["pilot"]["authorizations"] if a[0] == 39)
+        auth[2]["destination"] = ops(s)[39]["address"]
+    return {
+        "a top-up naming another top-up": ("rehearsal_house", lambda s: op(s, "top_up", 1).update(sweep=[i for i, o in s["pilot"]["house_operations"] if o["kind"] == "top_up"][0]), "a top-up's sweep is not a lower sweep on its network"),
+        "a top-up on another network than its sweep": ("house", lambda s: op(s, "top_up").update(rail="ETH/ethereum-sepolia"), "a top-up's sweep is not a lower sweep on its network"),
+        "a house operation whose address is not a seat address": ("house", lambda s: ops(s)[39].update(address=SEAT_LESS), "house operation: address is not a seat address of its network"),
+        "a house operation whose address is the rail's token": ("house", lambda s: ops(s)[39].update(address=ENC.TETHER), "mainnet address"),
+        "two house operations with one client_id": ("house", lambda s: op(s, "top_up").update(client_id=op(s, "sweep")["client_id"]), "house operations: a client_id repeated"),
+        "an execution naming no operation": ("house", lambda s: s["pilot"]["executions"][0].__setitem__(0, 41), "executions: an execution names no operation the snapshot holds"),
+        "an execution of a cancel attempt": ("house", lambda s: dict(ops(s)[39]["attempts"])[1].update(kind="cancel"), "executions: an execution names no prepared send or bump of its operation"),
+        "a live execution beside a live completion of its attempt": ("house", live_completion, "executions: a live execution of an attempt with a live outcome"),
+        "an execution fee above its attempt's bound": ("house", execution_above, "executions: an execution's network_fee is above its attempt's prepared network_fee"),
+        "indices missing a network": ("house", lambda s: s["pilot"]["indices"].clear(), "indices: not one entry per Ethereum network of the rails"),
+        "indices with an extra network": ("house", lambda s: s["pilot"]["indices"].append(["ethereum-sepolia", 1]), "indices: not one entry per Ethereum network of the rails"),
+        "indices one off": ("house", lambda s: s["pilot"]["indices"][0].__setitem__(1, s["pilot"]["indices"][0][1] + 1), "indices: not one entry per Ethereum network of the rails"),
+        "sender_nonces one off": ("house", lambda s: s["pilot"]["sender_nonces"][0].__setitem__(2, s["pilot"]["sender_nonces"][0][2] + 1), "sender_nonces: not each sender's highest nonce consumed"),
+        "a sender_nonces entry for a sender with nothing consumed": ("house", extra_sender, "sender_nonces: not each sender's highest nonce consumed"),
+        "a completion whose gas product is not its fee": ("house", lambda s: op(s, "top_up")["completions"][0].update(network_fee=op(s, "top_up")["completions"][0]["network_fee"] + 1), "its network fee not its gas product within the attempt's bound"),
+        "a gas map on a Bitcoin completion": ("pilot_eth", lambda s: bitcoin(s)["completions"][0].update(gas={"effective_price": 1, "used": 21000}), "completions: a gas map on a Bitcoin rail"),
+        "a null gas on an Ethereum resolution": ("rehearsal_house", lambda s: next(o for o in [o for _, o in s["pilot"]["house_operations"]] if o["resolutions"])["resolutions"][0].update(gas=None), "gas: None is not a map"),
+        "a gas map on a Bitcoin resolution": ("pilot_eth", bitcoin_resolution, "resolution: a gas map on a Bitcoin rail"),
+        "a failure whose fee is not its spenders' distinct gas": ("rehearsal_house", lambda s: op(s, "top_up", 1)["failures"][0].update(network_fee=op(s, "top_up", 1)["failures"][0]["network_fee"] + 1), "a failure's network fee is not its spenders' distinct gas"),
+        "the ETH house left whole after an execution": ("house", eth_whole, "ETH: U + S + H + F"),
+        "a sweep's send paying a seat": ("house", seat_paid, "authorizations: a house operation's send or bump pays other than its house or its destination"),
+    }
+
+
+def zr_controls():
+    """3.4's two controls, each a state the pilot-rules readers take: a Bitcoin resolution of an
+    ambiguous withdrawal keeps record format 2's form with a null gas, and a seat's sweep holds a
+    live nonce that the house's withdrawal also holds, since a nonce is reserved per sender."""
+    made = zr_state("pilot_eth")
+    w = next(w for _, w in made["custody"]["withdrawals"] if w["rail"].startswith("BTC/"))
+    c = w["completions"][0]
+    w["resolutions"].append({"attempt": 1, "occurrence": 1, "outcome": "paid", "block": c["block"], "network_fee": c["network_fee"], "before": "ambiguous", "started_at": {"gen": made["position"]["gen"], "seq": 30}, "ended_at": None, "untouched": True, "gas": None})
+    spec = importlib.util.spec_from_file_location("journal_lines_selftest", HERE / "journal_lines_selftest.py")
+    lines = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lines)
+    return {"a Bitcoin ambiguous resolution with a null gas": made, "a seat's sweep and the house's withdrawal at one nonce": lines.nonce_control()}
+
+
+def zr_cases():
+    cases = []
+    for name, (fixture, change, fragment) in zr_changes().items():
+        state = zr_state(fixture)
+        change(state)
+        cases.append({"name": f"pilot-rules {name}", "state": state, "taken": False, "fragment": fragment, "hex": None})
+    return cases
+
+
+def zr_tests(out):
+    failures = []
+    for fixture in ZR_FIXTURES:
+        r = run(zr_state(fixture), out)
+        expected = (HERE / f"snapshot_encoding_4_{fixture}.hex").read_text()
+        if r.returncode != 0 or out.read_text() != expected:
+            failures.append(f"the {fixture} fixture does not encode to snapshot_encoding_4_{fixture}.hex: {r.stdout.strip()}")
+            continue
+        try:
+            if decode_snapshot(bytes.fromhex(expected.splitlines()[0])) != zr_state(fixture):
+                failures.append(f"the {fixture} fixture's round trip differs")
+        except (ValueError, ENC.Refused) as e:
+            failures.append(f"the {fixture} fixture's round trip: {e}")
+    for name, (fixture, change, fragment) in zr_changes().items():
+        state = zr_state(fixture)
+        change(state)
+        r = run(state, out)
+        if r.returncode == 0 or fragment not in r.stdout:
+            failures.append(f"plan 1zr plant {name}: {r.stdout.strip() or 'taken'}")
+    try:
+        controls = zr_controls()
+    except AttributeError as e:
+        failures.append(f"plan 1zr controls: the line checker gives no replay values: {e}")
+        controls = {}
+    for name, state in controls.items():
+        r = run(state, out)
+        if r.returncode != 0:
+            failures.append(f"plan 1zr control {name} is refused: {r.stdout.strip()}")
+    return failures
 
 
 def pilot_rules_tests(out):
@@ -1079,6 +1195,7 @@ def main():
         out = Path(work) / "out.hex"
         failures.extend(mainnet_tests(out))
         failures.extend(pilot_rules_tests(out))
+        failures.extend(zr_tests(out))
         failures.extend(rehearsal_tests(out))
         r = run(STATE, out)
         if r.returncode != 0 or out.read_text() != (HERE / "snapshot_encoding_4.hex").read_text():

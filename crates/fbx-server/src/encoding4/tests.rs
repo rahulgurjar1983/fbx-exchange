@@ -2296,3 +2296,82 @@ fn the_rehearsal_plants_are_refused_as_both_oracles_refuse_them() {
         }
     }
 }
+
+fn unhex_line(published: &str) -> Vec<u8> {
+    let hex = published.lines().next().expect("the published bytes");
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("ASCII"), 16).expect("hex"))
+        .collect()
+}
+
+/// Plan 1zs slice 15 part 3, merge A1: the decoder reads each published object in plan 1zr's form
+/// of the `pilot` map (the made-up one and the two house cuts, values from the line checker's
+/// replay) as the oracles' state, and encodes it back to the same bytes.
+#[test]
+fn the_decoder_takes_the_oracles_plan_1zr_fixtures() {
+    for (name, state, published) in [
+        (
+            "pilot_eth",
+            include_str!("../../../../check/snapshot_encoding_4_pilot_eth_state.json"),
+            include_str!("../../../../check/snapshot_encoding_4_pilot_eth.hex"),
+        ),
+        (
+            "house",
+            include_str!("../../../../check/snapshot_encoding_4_house_state.json"),
+            include_str!("../../../../check/snapshot_encoding_4_house.hex"),
+        ),
+        (
+            "rehearsal_house",
+            include_str!("../../../../check/snapshot_encoding_4_rehearsal_house_state.json"),
+            include_str!("../../../../check/snapshot_encoding_4_rehearsal_house.hex"),
+        ),
+    ] {
+        let bytes = unhex_line(published);
+        let read = decode(&bytes).unwrap_or_else(|e| panic!("{name}: the decoder refuses: {e}"));
+        assert_eq!(
+            read,
+            json(state),
+            "{name}: the bytes hold the oracle's state"
+        );
+        assert_eq!(
+            hex(&encode_state(&read).unwrap_or_else(|e| panic!("{name}: {e}"))),
+            hex(&bytes),
+            "{name}: the state encodes back to the same bytes"
+        );
+    }
+}
+
+/// Plan 1zs slice 15 part 3, merge A1 (3.4): each plant of plan 1zr's form in the oracle's dump
+/// is refused with the text both oracles name, by the checks the decoder runs on what it reads;
+/// a plant whose types still encode is refused on its bytes too.
+#[test]
+fn the_decoder_refuses_each_planted_plan_1zr_state() {
+    let cases = oracle_cases();
+    let planted: Vec<&Value> = cases
+        .iter()
+        .filter(|c| {
+            matches!(field(c, "name"), Value::Text(n) if n.starts_with("pilot-rules "))
+                && field(c, "taken") == &Value::Bool(false)
+        })
+        .collect();
+    assert!(
+        planted.len() >= 21,
+        "the oracle plants {} plan 1zr states",
+        planted.len()
+    );
+    for case in planted {
+        let (Value::Text(name), Value::Text(fragment)) =
+            (field(case, "name"), field(case, "fragment"))
+        else {
+            panic!("a plant has a name and a fragment")
+        };
+        let state = field(case, "state");
+        let refused = encode_state(state).expect_err(name);
+        assert!(refused.contains(fragment.as_str()), "{name}: {refused}");
+        if let Ok(bytes) = snapshot(state, FORMAT) {
+            let read = decode(&bytes).expect_err(name);
+            assert!(read.contains(fragment.as_str()), "{name}: {read}");
+        }
+    }
+}
