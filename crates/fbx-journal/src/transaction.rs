@@ -343,11 +343,12 @@ pub fn ethereum_transaction_on_any_chain(raw: &[u8]) -> Option<EthereumTransacti
     })
 }
 
-/// Whether `bytes` are one consensus-encoded witness stack, every byte used: the form of a BIP-322
-/// "simple" signature (plan 1zs slice 15 part 2b, L3).
+/// Whether `bytes` are one consensus-encoded witness stack of at least one item, every byte
+/// used: the form of a BIP-322 "simple" signature (plan 1zs slice 15 part 2b, L3). An empty
+/// stack signs nothing.
 #[must_use]
 pub fn is_witness_stack(bytes: &[u8]) -> bool {
-    bitcoin::consensus::deserialize::<bitcoin::Witness>(bytes).is_ok()
+    bitcoin::consensus::deserialize::<bitcoin::Witness>(bytes).is_ok_and(|w| !w.is_empty())
 }
 
 /// Returns the mainnet witness address represented by a supported output script.

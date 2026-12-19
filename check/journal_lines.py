@@ -227,6 +227,8 @@ def is_wallet_proof(rail, v):
 def is_witness_stack(raw):
     try:
         items, i = varint(raw, 0)
+        if items == 0:
+            return False
         for _ in range(items):
             length, i = varint(raw, i)
             i += length
@@ -2433,7 +2435,7 @@ def custody_checks(j, record, gen):
     if kind in ("owner_wallet_added", "owner_wallet_removed", "owner_wallet_confirmed"):
         checks["an owner wallet is on a user asset's rail (spec 1m section 2)"] = asset_of(rail) in USER_ASSETS
     if kind == "owner_wallet_added":
-        checks["an owner wallet's evidence is its address's signed message: canonical base64 of one consensus-encoded witness stack (BIP-322 simple) for Bitcoin, 0x and 130 lower-case hex (EIP-191) for Ethereum (spec 1m section 2)"] = is_wallet_proof(rail, body["evidence"])
+        checks["an owner wallet's evidence is its address's signed message: canonical base64 of one consensus-encoded witness stack of at least one item (BIP-322 simple) for Bitcoin, 0x and 130 lower-case hex (EIP-191) for Ethereum (spec 1m section 2)"] = is_wallet_proof(rail, body["evidence"])
     if gen.mainnet and kind in ("deposit_credited", "deposit_suspense") and is_ethereum(rail):
         checks["an Ethereum deposit's origin is its one Transfer log's from, an address, never null (spec 1m section 2)"] = len(body["origin"]) == 1 and body["origin"][0] is not None
     if kind in ("house_adjusted", "limits_changed") or kind in PILOT_TAGS or (gen.mainnet and kind == "house_address") or (gen.zr and kind == "deposit_address"):
