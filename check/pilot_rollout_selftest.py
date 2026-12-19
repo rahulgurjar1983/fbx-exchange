@@ -3963,7 +3963,7 @@ def p15_trace(root, to):
 
 
 def p15_release_guards(root):
-    return p15_trace(root, "HEAD")
+    return p15_trace(root, P15_TARGET)
 
 
 def p15_later_commits(work):
