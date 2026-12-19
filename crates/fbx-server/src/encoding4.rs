@@ -3590,6 +3590,111 @@ fn custody_consistent<R: Reads>(state: &Value, reads: &R) -> Result<(), String> 
     conserved(state, &executions)
 }
 
+/// One operation's lists indexed once for the checks that look into them: its prepared attempts by
+/// number (the first entry of a number, as a search from the front finds it; a mainnet operation's
+/// only), its completions by attempt and occurrence in list order, the attempts with a live
+/// paid-twice record, and per attempt its live completions and live resolutions. Every entry read
+/// and every lookup is reported to `reads`.
+struct OperationLists<'a, R> {
+    attempts: BTreeMap<i128, &'a Value>,
+    completions: BTreeMap<(i128, &'a Value), Vec<&'a Value>>,
+    paid_twice: BTreeSet<i128>,
+    live_completions: BTreeMap<i128, usize>,
+    live_completions_at: BTreeMap<(i128, &'a Value), usize>,
+    live_resolutions: BTreeMap<i128, usize>,
+    reads: &'a R,
+}
+
+impl<'a, R: Reads> OperationLists<'a, R> {
+    fn of(w: &'a Value, mainnet: bool, reads: &'a R) -> Self {
+        let mut lists = Self {
+            attempts: BTreeMap::new(),
+            completions: BTreeMap::new(),
+            paid_twice: BTreeSet::new(),
+            live_completions: BTreeMap::new(),
+            live_completions_at: BTreeMap::new(),
+            live_resolutions: BTreeMap::new(),
+            reads,
+        };
+        if mainnet {
+            for a in list(get(w, "attempts")) {
+                reads.read(1);
+                lists
+                    .attempts
+                    .entry(number(&pair(a).0[0]))
+                    .or_insert(pair(a).1);
+            }
+        }
+        for e in list(get(w, "completions")) {
+            reads.read(1);
+            let key = (number(get(e, "attempt")), get(e, "occurrence"));
+            lists.completions.entry(key).or_default().push(e);
+            if live(e) {
+                let n = lists.live_completions.entry(key.0).or_insert(0);
+                *n = n.saturating_add(1);
+                let n = lists.live_completions_at.entry(key).or_insert(0);
+                *n = n.saturating_add(1);
+            }
+        }
+        for e in list(get(w, "paid_twice")) {
+            reads.read(1);
+            if live(e) {
+                lists.paid_twice.insert(number(get(e, "attempt")));
+            }
+        }
+        for r in list(get(w, "resolutions")) {
+            reads.read(1);
+            if *get(r, "ended_at") == Value::Null {
+                let n = lists
+                    .live_resolutions
+                    .entry(number(get(r, "attempt")))
+                    .or_insert(0);
+                *n = n.saturating_add(1);
+            }
+        }
+        lists
+    }
+
+    /// The prepared attempt numbered `n`, as a search of a mainnet operation's attempts finds it.
+    fn attempt(&self, n: i128) -> Option<&'a Value> {
+        self.reads.read(1);
+        self.attempts.get(&n).copied()
+    }
+
+    /// The completions of attempt `n` at `occurrence`, in list order.
+    fn completions_at(&self, n: i128, occurrence: &Value) -> Vec<&'a Value> {
+        self.reads.read(1);
+        self.completions
+            .get(&(n, occurrence))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Whether attempt `n` has a live paid-twice record.
+    fn live_paid_twice(&self, n: i128) -> bool {
+        self.reads.read(1);
+        self.paid_twice.contains(&n)
+    }
+
+    /// Whether attempt `n` has a live completion at an occurrence other than `occurrence`.
+    fn another_live_completion(&self, n: i128, occurrence: &Value) -> bool {
+        self.reads.read(1);
+        let all = self.live_completions.get(&n).copied().unwrap_or(0);
+        let here = self
+            .live_completions_at
+            .get(&(n, occurrence))
+            .copied()
+            .unwrap_or(0);
+        all > here
+    }
+
+    /// How many live resolutions attempt `n` has.
+    fn live_resolutions(&self, n: i128) -> usize {
+        self.reads.read(1);
+        self.live_resolutions.get(&n).copied().unwrap_or(0)
+    }
+}
+
 /// A withdrawal's attempts and the broadcasts and settlements naming them.
 fn attempts_consistent<R: Reads>(
     id: i128,
@@ -3598,17 +3703,13 @@ fn attempts_consistent<R: Reads>(
     mainnet: bool,
     at: i128,
     zr: bool,
-    reads: &R,
+    lists: &OperationLists<'_, R>,
 ) -> Result<(), String> {
     let attempts = list(get(w, "attempts"));
     let count = attempts.len();
     let attempt_at = |e: &Value| {
         if mainnet {
-            return attempts
-                .iter()
-                .inspect(|_| reads.read(1))
-                .find(|a| number(&pair(a).0[0]) == number(get(e, "attempt")))
-                .map(|a| pair(a).1);
+            return lists.attempt(number(get(e, "attempt")));
         }
         usize::try_from(number(get(e, "attempt")))
             .ok()
@@ -3629,7 +3730,7 @@ fn attempts_consistent<R: Reads>(
         })?;
     }
     if mainnet {
-        mainnet_attempts_consistent(id, w, at, zr, reads)?;
+        mainnet_attempts_consistent(id, w, at, zr, lists)?;
     }
     let settlements: Vec<&Value> = list(get(w, "completions"))
         .iter()
@@ -3719,16 +3820,10 @@ fn mainnet_attempts_consistent<R: Reads>(
     w: &Value,
     at: i128,
     zr: bool,
-    reads: &R,
+    lists: &OperationLists<'_, R>,
 ) -> Result<(), String> {
     let attempts = list(get(w, "attempts"));
-    let attempt_at = |e: &Value| {
-        attempts
-            .iter()
-            .inspect(|_| reads.read(1))
-            .find(|a| number(&pair(a).0[0]) == number(get(e, "attempt")))
-            .map(|a| pair(a).1)
-    };
+    let attempt_at = |e: &Value| lists.attempt(number(get(e, "attempt")));
     let mut newest = BTreeMap::new();
     for b in list(get(w, "broadcasts")) {
         let n = number(get(b, "attempt"));
@@ -3770,13 +3865,7 @@ fn mainnet_attempts_consistent<R: Reads>(
             *end == Value::Null || *get(r, "untouched") == Value::Bool(false),
             || format!("withdrawal {id}: ended resolution cannot be untouched"),
         )?;
-        let matches: Vec<_> = list(get(w, "completions"))
-            .iter()
-            .inspect(|_| reads.read(1))
-            .filter(|e| {
-                number(get(e, "attempt")) == n && get(e, "occurrence") == get(r, "occurrence")
-            })
-            .collect();
+        let matches = lists.completions_at(n, get(r, "occurrence"));
         if text_str(get(r, "outcome")) == "paid" {
             need(
                 matches.len() == 1
@@ -3790,37 +3879,20 @@ fn mainnet_attempts_consistent<R: Reads>(
             })?;
         }
         if *end == Value::Null {
+            need(!lists.live_paid_twice(n), || {
+                format!("withdrawal {id}: live resolution overlaps a live paid-twice record")
+            })?;
             need(
-                !list(get(w, "paid_twice"))
-                    .iter()
-                    .inspect(|_| reads.read(1))
-                    .any(|e| number(get(e, "attempt")) == n && live(e)),
-                || format!("withdrawal {id}: live resolution overlaps a live paid-twice record"),
-            )?;
-            need(
-                !list(get(w, "completions"))
-                    .iter()
-                    .inspect(|_| reads.read(1))
-                    .any(|e| {
-                        number(get(e, "attempt")) == n
-                            && live(e)
-                            && get(e, "occurrence") != get(r, "occurrence")
-                    }),
+                !lists.another_live_completion(n, get(r, "occurrence")),
                 || format!("withdrawal {id}: live resolution overlaps another live completion"),
             )?;
         }
     }
     for a in attempts {
         let n = number(&pair(a).0[0]);
-        need(
-            list(get(w, "resolutions"))
-                .iter()
-                .inspect(|_| reads.read(1))
-                .filter(|r| number(get(r, "attempt")) == n && *get(r, "ended_at") == Value::Null)
-                .count()
-                <= 1,
-            || format!("withdrawal {id}: multiple live resolutions for an attempt"),
-        )?;
+        need(lists.live_resolutions(n) <= 1, || {
+            format!("withdrawal {id}: multiple live resolutions for an attempt")
+        })?;
     }
     Ok(())
 }
@@ -3996,6 +4068,8 @@ fn failures_consistent<R: Reads>(
         .map(|(_, n)| n)
         .collect();
     let sends: Vec<i128> = if mainnet { authorized.to_vec() } else { sends };
+    reads.read(sends.len());
+    let authorized_sends: BTreeSet<i128> = sends.iter().copied().collect();
     let ours: BTreeMap<&str, i128> = attempts
         .iter()
         .map(|a| if mainnet { pair(a).1 } else { a })
@@ -4015,9 +4089,10 @@ fn failures_consistent<R: Reads>(
         let named: Vec<i128> = proof.iter().map(|p| number(get(p, "attempt"))).collect();
         if mainnet {
             need(
-                named
-                    .iter()
-                    .all(|n| sends.iter().inspect(|_| reads.read(1)).any(|s| s == n)),
+                named.iter().all(|n| {
+                    reads.read(1);
+                    authorized_sends.contains(n)
+                }),
                 || format!("withdrawal {id}: a failure's proof names an unauthorized send or bump"),
             )?;
         } else if *get(e, "live") == Value::Bool(true) {
@@ -4104,6 +4179,7 @@ fn operation_consistent<R: Reads>(
     let state = text_str(get(w, "state"));
     let mainnet = matches!(snapshot, Value::Map(m) if m.contains_key("pilot"));
     let zr = pilot_rules(snapshot);
+    let lists = OperationLists::of(w, mainnet, executions.reads);
     attempts_consistent(
         id,
         w,
@@ -4111,7 +4187,7 @@ fn operation_consistent<R: Reads>(
         mainnet,
         number(get(get(snapshot, "position"), "seq")),
         zr,
-        executions.reads,
+        &lists,
     )?;
     settled_consistent(id, w, mainnet, executions.of_op(id))?;
     liveness_consistent(id, w, state)?;
