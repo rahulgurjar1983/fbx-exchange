@@ -129,27 +129,27 @@ its `active_at`, and every wallet's at least its `added_time`. `deposit_day` hol
 and `USDT`, since every pilot-rules journal's limits carry `deposit_day` (plan 1zs, slice 15 part
 2a); an empty one is refused. The snapshot's `BTC` and `USDT` `day`, `exchange_day` and `net`, and
 each `deposit_day`, are at most plan 1zs section 3.3's maxima. A map without the group (spec 1m's form) is refused; no stored
-object has one, since no pilot-rules journal has launched. Plan 1zr's four keys come all together
-or not at all, and only beside plan 1zs's group: a map with plan 1zr's four and not plan 1zs's
-two is refused. The top-level `limits` stays four members wide, so a test journal's snapshot does
+object has one, since no pilot-rules journal has launched. Plan 1zr's four keys are required
+beside plan 1zs's group (plan 1zs slice 15 part 3, merge B): a map without either group is refused
+("pilot: keys"). The top-level `limits` stays four members wide, so a test journal's snapshot does
 not change.
 
-**Plan 1zr's form.** The last four keys come together or not at all. With them, `gas` is appended
+**Plan 1zr's form.** The last four keys are required in every `pilot` map. With them, `gas` is appended
 to every `completions` and `paid_twice` entry (a map `effective_price`, `used`, both `amount`,
 `used` at least 21,000 and `effective_price` at least 1, or null on a Bitcoin rail) and to every
 `resolutions` entry (a gas map on an Ethereum rail, null on a Bitcoin rail, where a resolution of an ambiguous withdrawal keeps record format 2's form), in `custody.withdrawals` and in `house_operations` alike; and on an
 Ethereum rail (every house operation, and a withdrawal whose rail's network is `ethereum` or
 `ethereum-*`) each failure proof spender is the map `block`, `gas` (a gas map, or null for a
 spender that is not one of our unbooked attempts), `txid`, in that order. A Bitcoin withdrawal's
-spender keeps `block`, `txid`. Without
-them the map is plan 1zs's form above, which the Rust writer encodes until plan 1zr's slice S5
-(slice 15 part 3); S5 makes the plan 1zr form the only mainnet and rehearsal form. A rehearsal journal's snapshot carries
+spender keeps `block`, `txid`. The Rust writer encodes this form from plan 1zs slice 15 part 3's
+merge B, and it is the only mainnet and rehearsal form: a map without the four keys, the form
+before it, is refused; no stored object has one, since no pilot-rules journal has launched. A rehearsal journal's snapshot carries
 the `pilot` map as a mainnet one does. Fixture: `snapshot_encoding_4_pilot_eth_state.json`, encoded
 to `snapshot_encoding_4_pilot_eth.hex`; `snapshot_encoding_4_selftest.py` checks both bytes and the
 plants that break each rule above.
 
 **Plan 1zr's rules (plan 1zs slice 15 part 3, 3.2).** A reader checks these on the object alone:
-- A house operation's id is below the snapshot's position and is no withdrawal's; its `client_id` is
+- A house operation's id is at most the snapshot's position (a request moves no money, so its record can end a transaction) and is no withdrawal's; its `client_id` is
   unique among house operations; a top-up's `sweep` names a sweep with a lower id on the same
   network; its `address` is canonical for its rail, no token of the snapshot's rails, and a seat
   address (`custody.addresses`) of its network. Its attempts, broadcasts, settlements, failures and

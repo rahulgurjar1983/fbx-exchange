@@ -621,11 +621,6 @@ impl Book {
         Ok(at)
     }
 
-    /// Refuses a state encoding 4 cannot hold until plan 1zr's S5 ([`Ledgers::snapshot_hold`]).
-    pub(crate) fn snapshot_hold(&self) -> Result<(), String> {
-        self.ledgers.as_ref().map_or(Ok(()), Ledgers::snapshot_hold)
-    }
-
     pub(crate) fn note_record_time(&mut self, time: UtcMicros) {
         if let Some(ledgers) = self.ledgers.as_mut() {
             ledgers.inventory_tick(time);
@@ -1732,7 +1727,7 @@ impl Book {
                             occurrence,
                             &failure.proof,
                             failure.network_fee,
-                            Some(event),
+                            Some((event, failure.gas.clone())),
                         )
                     }
                 }
@@ -2013,8 +2008,8 @@ impl Book {
         self.write_failure(tx, id, account, occurrence, proof, network_fee, None)
     }
 
-    /// Writes a failure and what it moves; with an event, its plan 1zr record, whose spenders
-    /// carry gas.
+    /// Writes a failure and what it moves; with a receipt, its plan 1zr record and the gas each
+    /// spender carries, by txid.
     #[expect(
         clippy::too_many_arguments,
         reason = "a failure's record fields, as the failed call takes them"
@@ -2027,22 +2022,27 @@ impl Book {
         occurrence: u64,
         proof: &[ProofAttempt],
         network_fee: u128,
-        event: Option<CustodyEvent>,
+        receipt: Option<(CustodyEvent, crate::ledgers::SpenderGas)>,
     ) -> Result<Position, WriterError> {
-        let gassed = event.is_some();
-        let event = event.unwrap_or_else(|| CustodyEvent::WithdrawalFailed {
-            id,
-            occurrence,
-            network_fee,
-            proof: proof.to_vec(),
-        });
+        let (event, gas) = match receipt {
+            Some((event, gas)) => (event, Some(gas)),
+            None => (
+                CustodyEvent::WithdrawalFailed {
+                    id,
+                    occurrence,
+                    network_fee,
+                    proof: proof.to_vec(),
+                },
+                None,
+            ),
+        };
         let position = tx
             .push(Some(account), Body::Custody(event))
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
         let ledgers = self.ledgers_mut()?;
-        if gassed {
-            ledgers.note_gas_failure(id, occurrence);
+        if let Some(gas) = gas {
+            ledgers.note_gas_failure(id, occurrence, gas);
         }
         let Some((settles, hold)) = ledgers
             .failed(id, occurrence, proof, network_fee, position)
