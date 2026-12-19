@@ -471,6 +471,12 @@ impl Ledgers {
     }
 
     fn restore_pilot(&mut self, p: &Value) -> Result<(), String> {
+        if matches!(p, Value::Map(m) if m.contains_key("house_operations")) {
+            return Err(
+                "a pilot map in plan 1zr's form waits for its restore checks (plan 1zs slice 15 part 3, merge A2)"
+                    .to_owned(),
+            );
+        }
         if !self.terms.is_pilot_rules() {
             return Ok(());
         }

@@ -108,9 +108,9 @@ times are microseconds since the epoch, as in encoding 3.
 | `highest_fence` | null before any authorization or preparation, otherwise the highest fence journaled by either kind, a uint from 1 to 2^53 − 1. It can exceed every authorization's fence. |
 | `launch_hash` | 32 bytes, the launch record's hash, retained for mainnet signature verification. |
 | `house_operations` | Plan 1zr. Pairs [`id` (uint, the request's sequence), map], by id. The map has, in order, `kind` (text `sweep` or `top_up`), `client_id`, `rail` (a `USDT` Ethereum rail for a sweep, an `ETH` one for a top-up), `address` (the sweep's source or the top-up's destination), `amount` (positive), `sweep` (the swept operation's id for a top-up, null for a sweep), `state` (as a withdrawal's), then the attempt fields of a mainnet withdrawal: `attempts`, `broadcasts`, `completions`, `paid_twice`, `failures`, `newest_broadcast`, `resolutions`. |
-| `executions` | Plan 1zr. Arrays [`id`, `attempt`, `occurrence`, map], by id, attempt and occurrence, every `attempt_execution_failed` of any operation, live or reopened. The map has `txid`, `block`, `gas`, `network_fee` (equal to its gas used times effective price), `live` (bool) and `state_before` (text `sending` or `in_flight`: the state the failed execution replaced, which a reopening needs). |
-| `indices` | Plan 1zr. Pairs [`network` (text `ethereum`, `ethereum-sepolia` or `ethereum-anvil`), next index (uint 1 to 2^31)], by network: the index the network's next `deposit_address` takes. |
-| `sender_nonces` | Plan 1zr. Arrays [`network`, `address`, nonce (uint up to 2^53 − 1)], by network then address: each sender's highest nonce consumed by a live final record of ours. |
+| `executions` | Plan 1zr. Arrays [`id`, `attempt`, `occurrence`, map], by id, attempt and occurrence, every `attempt_execution_failed` of any operation, live or reopened. The map has `txid`, `block`, `gas`, `network_fee` (equal to its gas used times effective price), `live` (bool), `state_before` (text `sending` or `in_flight`: the state the failed execution replaced, which a reopening needs) and `untouched` (bool: live and no later record named the operation, as a resolution's). |
+| `indices` | Plan 1zr. Pairs [`network` (an Ethereum-family network of `check/networks.py`), next index (uint 1 to 2^31)], by network: the index the network's next `deposit_address` takes. Exactly one entry per Ethereum-family network of the snapshot's rails, each one plus the `custody.addresses` entries on that network's rails. |
+| `sender_nonces` | Plan 1zr. Arrays [`network`, `address`, nonce (uint up to 2^53 − 1)], by network then address: each sender's highest nonce consumed by a live final record of ours. One entry per sender that has consumed a nonce, none for any other. |
 | `deposit_day` | Plan 1zs. Pairs [`asset` (`BTC` or `USDT`), `amount`], by asset: each asset's `deposit_day` in force (plan 1zs section 3.2). |
 | `deposit_daily` | Plan 1zs. Arrays [`account`, `asset` (`BTC` or `USDT`), map `day` (uint), `amount`], by account then asset: the account's credits of the asset on the UTC day of its newest credit (plan 1zs section 3.2). No entry before its first credit. |
 
@@ -137,7 +137,7 @@ not change.
 **Plan 1zr's form.** The last four keys come together or not at all. With them, `gas` is appended
 to every `completions` and `paid_twice` entry (a map `effective_price`, `used`, both `amount`,
 `used` at least 21,000 and `effective_price` at least 1, or null on a Bitcoin rail) and to every
-`resolutions` entry (a gas map), in `custody.withdrawals` and in `house_operations` alike; and on an
+`resolutions` entry (a gas map on an Ethereum rail, null on a Bitcoin rail, where a resolution of an ambiguous withdrawal keeps record format 2's form), in `custody.withdrawals` and in `house_operations` alike; and on an
 Ethereum rail (every house operation, and a withdrawal whose rail's network is `ethereum` or
 `ethereum-*`) each failure proof spender is the map `block`, `gas` (a gas map, or null for a
 spender that is not one of our unbooked attempts), `txid`, in that order. A Bitcoin withdrawal's
@@ -147,6 +147,30 @@ them the map is plan 1zs's form above, which the Rust writer encodes until plan 
 the `pilot` map as a mainnet one does. Fixture: `snapshot_encoding_4_pilot_eth_state.json`, encoded
 to `snapshot_encoding_4_pilot_eth.hex`; `snapshot_encoding_4_selftest.py` checks both bytes and the
 plants that break each rule above.
+
+**Plan 1zr's rules (plan 1zs slice 15 part 3, 3.2).** A reader checks these on the object alone:
+- A house operation's id is below the snapshot's position and is no withdrawal's; its `client_id` is
+  unique among house operations; a top-up's `sweep` names a sweep with a lower id on the same
+  network; its `address` is canonical for its rail, no token of the snapshot's rails, and a seat
+  address (`custody.addresses`) of its network. Its attempts, broadcasts, settlements, failures and
+  resolutions pass every check a mainnet withdrawal's pass, and it holds nothing.
+- Its authorizations: a sweep's send or bump pays its network's house the sweep's amount, a
+  top-up's pays its destination, and a cancel of either pays zero to the operation's sender (a
+  sweep's source seat, else the network's house). Live authorizations reserve a nonce per
+  network and sender, so a seat's sweep and a house withdrawal may each hold the same nonce.
+- Each execution names an operation the snapshot holds on an Ethereum rail and a prepared send or
+  bump of it with its txid; its fee is at most the attempt's prepared `network_fee`; an ended one
+  is not `untouched`; a live one is the only live outcome of its attempt, and its nonce is dead
+  for the attempt's authorizations. Executions share an attempt's occurrences.
+- Every gas map's product is its record's `network_fee`, at most the attempt's prepared
+  `network_fee`; a failure's `network_fee` is the sum of its distinct spenders' gas, each non-null
+  spender one of our prepared attempts within its bound. A resolution on an Ethereum-family rail
+  is booked from its gas; spec 1m's "`USDT/ethereum` only" and "fee of the prepared attempt" hold
+  only for the form without plan 1zr's keys.
+- `indices` and `sender_nonces` are recomputed from the object and must be equal.
+- Conservation: O counts each live completion's, paid-twice record's, failure's and not-paid
+  resolution's fee of a house operation, and each live execution's fee, in the rail's fee coin; it
+  never counts a house operation's `amount`.
 
 Pilot-rules inventory, seat, house and destination addresses use the canonical address rules of
 spec 1c section 2 for their rail's network (plan 1zs slice 15 part 2b, rules 2, 3 and 5): a

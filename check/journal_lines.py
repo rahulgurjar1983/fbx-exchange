@@ -2813,6 +2813,65 @@ def run(journal, items):
     return fails
 
 
+def gas_ints(g):
+    return None if g is None else {"effective_price": int(g["effective_price"]), "used": int(g["used"])}
+
+
+def operation_value(wid, w, records, seqs, pos, micros):
+    attempts = []
+    for n, a in sorted(w.attempts.items()):
+        body = next(r["body"] for r in records if r["kind"] == "withdrawal_prepared" and r["body"]["id"] == wid and r["body"]["attempt"] == n)
+        attempts.append([n, {"kind": a["kind"], "tx": body["tx"], "txid": a["txid"], "network_fee": a["network_fee"], "change": body["change"], "expiry": None if body["expiry"] is None else micros(body["expiry"]), "sent": a["sent"]}])
+    def settled(entries):
+        out = []
+        for e in entries:
+            b = seqs[e["started_at"]]["body"]
+            out.append({"attempt": e["attempt"], "occurrence": e["occurrence"], "txid": w.attempts[e["attempt"]]["txid"], "block": b["block"], "network_fee": e["network_fee"], "live": e["live"], "gas": gas_ints(b.get("gas"))})
+        return sorted(out, key=lambda x: (x["attempt"], x["occurrence"]))
+    def spender(s):
+        return {"block": s["block"], "gas": gas_ints(s.get("gas")), "txid": s["txid"]} if is_ethereum(w.rail) else {"block": s["block"], "txid": s["txid"]}
+    failures = [{"occurrence": f["occurrence"], "live": f["live"], "proof": [{"attempt": e["attempt"], "spenders": [spender(s) for s in e["spenders"]]} for e in w.failure_proofs[f["occurrence"]]], "network_fee": f["network_fee"]} for f in w.failures]
+    resolutions = []
+    for e in w.resolutions:
+        b = seqs[e["started_at"]]["body"]
+        resolutions.append({"attempt": e["attempt"], "occurrence": e["occurrence"], "outcome": e["outcome"], "block": b["block"], "network_fee": e["network_fee"], "before": e["before"], "started_at": pos(e["started_at"]), "ended_at": None if e["ended_at"] is None else pos(e["ended_at"]), "untouched": e["live"] and w.touched == e["touched"], "gas": gas_ints(b.get("gas"))})
+    history = [{"attempt": r["body"]["attempt"], "result": r["body"]["result"], "reason": r["body"]["reason"]} for r in records if r["kind"] == "withdrawal_broadcast" and r["body"]["id"] == wid]
+    return {
+        "attempts": attempts, "broadcasts": history, "completions": settled(w.completions), "paid_twice": settled(w.paid_twice), "failures": failures,
+        "newest_broadcast": [[n, values[-1]] for n, values in sorted(w.broadcasts.items())], "resolutions": sorted(resolutions, key=lambda x: (x["attempt"], x["occurrence"])),
+    }
+
+
+def replay_zr(journal, replay, records, seqs, pos, micros, position):
+    house, users, executions = [], {}, []
+    for wid, w in sorted(replay.withdrawals.items()):
+        value = operation_value(wid, w, records, seqs, pos, micros)
+        if w.house:
+            house.append([wid, {"kind": w.kind, "client_id": w.client_id, "rail": w.rail, "address": w.source if w.kind == "sweep" else w.to, "amount": w.amount, "sweep": w.sweep, "state": w.state, **value}])
+        else:
+            users[wid] = value
+        for e in w.executions:
+            b = seqs[e["started_at"]]["body"]
+            executions.append([wid, e["attempt"], e["occurrence"], {"txid": b["txid"], "block": b["block"], "gas": gas_ints(b["gas"]), "network_fee": e["network_fee"], "live": e["live"], "state_before": e["before"], "untouched": e["live"] and w.touched == e["touched"]}])
+    networks = sorted({network_of(r) for r in journal.generations[position["gen"]].rails if is_ethereum(r)})
+    indices = [[n, 1 + sum(1 for _, r in replay.addresses if network_of(r) == n)] for n in networks]
+    senders = sorted({(network_of(w.rail), replay.sender_of(w)) for w in replay.withdrawals.values() if is_ethereum(w.rail) and replay.sender_of(w) is not None})
+    nonces = [[n, s, max(replay.consumed(n, s))] for n, s in senders if replay.consumed(n, s)]
+    return {"house_operations": house, "withdrawals": users, "executions": sorted(executions, key=lambda x: x[:3]), "indices": indices, "sender_nonces": nonces}
+
+
+def without_gas(op):
+    out = {k: v for k, v in op.items() if k not in ("completions", "paid_twice", "resolutions", "failures")}
+    for key in ("completions", "paid_twice", "resolutions"):
+        out[key] = [{k: v for k, v in e.items() if k != "gas"} for e in op[key]]
+    out["failures"] = [dict(f, proof=[dict(e, spenders=[{k: v for k, v in s.items() if k != "gas"} for s in e["spenders"]]) for e in f["proof"]]) for f in op["failures"]]
+    return out
+
+
+def gas_view(ops):
+    return {i: ([e.get("gas") for e in op["completions"]], [e.get("gas") for e in op["paid_twice"]], [e.get("gas") for e in op["resolutions"]], [[[s.get("gas") for s in e["spenders"]] for e in f["proof"]] for f in op["failures"]]) for i, op in ops}
+
+
 def snapshot_pilot_checks(journal, state):
     position = state["position"]
     saved = journal.states.get((position["gen"], position["seq"]))
@@ -2850,6 +2909,8 @@ def snapshot_pilot_checks(journal, state):
         for n, a in sorted(w.authorized.items()):
             entry = next(r for r in records if r["kind"] == "attempt_authorized" and r["body"]["id"] == wid and r["body"]["attempt"] == n)
             auths.append([wid, n, {"kind": a["kind"], "destination": a["destination"], "amount": int(a["amount"]), "inputs_or_nonce": a["inputs_or_nonce"], "fence": a["fence"], "position": pos(entry["seq"]), "time": since_epoch(w.auth_time[n]), "time_high": since_epoch(w.auth_high[n]), "live": n in live}])
+        if w.house:
+            continue
         res = []
         for e in w.resolutions:
             original = seqs[e["started_at"]]
@@ -2881,6 +2942,8 @@ def snapshot_pilot_checks(journal, state):
         balances_ok &= data["funds"] == {"btc_available": max(btc[0], 0), "btc_reserved": btc[2], "usdt_available": max(usdt[0], 0), "usdt_reserved": usdt[2]}
     withdrawal_values = {}
     for wid, w in replay.withdrawals.items():
+        if w.house:
+            continue
         request = seqs[wid]["body"]
         attempts = []
         for n, a in sorted(w.attempts.items()):
@@ -2888,7 +2951,18 @@ def snapshot_pilot_checks(journal, state):
             attempts.append([n, {"kind": a["kind"], "tx": body["tx"], "txid": a["txid"], "network_fee": a["network_fee"], "change": body["change"], "expiry": None if body["expiry"] is None else micros(body["expiry"]), "sent": a["sent"]}])
         withdrawal_values[wid] = {"account": w.account, "rail": w.rail, "to": w.to, "amount": w.amount, "fee": w.fee, "client_id": request["client_id"], "state": w.state, "attempts": attempts}
     withdrawal_ok = set(withdrawal_values) == set(withdrawals) and all(all(withdrawals[k][field] == value for field, value in values.items()) for k, values in withdrawal_values.items())
-    return {
+    ungassed = {k: [{f: v for f, v in r.items() if f != "gas"} for r in w["resolutions"]] for k, w in withdrawals.items()}
+    zr = {}
+    if "house_operations" in p:
+        values = replay_zr(journal, replay, records, seqs, pos, micros, position)
+        zr = {
+            "snapshot house operations match replay": [[i, without_gas(o)] for i, o in p["house_operations"]] == [[i, without_gas(o)] for i, o in values["house_operations"]],
+            "snapshot executions match replay": p["executions"] == values["executions"],
+            "snapshot indices match replay": p["indices"] == values["indices"],
+            "snapshot sender nonces match replay": p["sender_nonces"] == values["sender_nonces"],
+            "snapshot receipt gas matches replay": gas_view(c["withdrawals"] + p["house_operations"]) == gas_view(sorted(values["withdrawals"].items()) + values["house_operations"]),
+        }
+    return zr | {
         "snapshot position and hash match replay": journal.hashes.get((position["gen"], position["seq"])) == state["hash"],
         "snapshot opened accounts match replay": state["book"]["engine"]["opened_this_batch"] == opened,
         "snapshot launch hash matches replay": p["launch_hash"] == journal.launch_hash,
@@ -2901,7 +2975,7 @@ def snapshot_pilot_checks(journal, state):
         "snapshot deposit_day and deposit_daily match replay": (p["deposit_day"], p["deposit_daily"]) == deposit_day,
         "snapshot limits match replay": state["limits"] == [[a, *replay.limits[a][:4]] for a in sorted(replay.limits)],
         "snapshot clock_high matches replay": p["clock_high"] == (None if replay.clock_high is None else since_epoch(replay.clock_high)),
-        "snapshot resolutions match replay": set(withdrawals) == set(resolutions) and all(withdrawals[k]["resolutions"] == v for k, v in resolutions.items()),
+        "snapshot resolutions match replay": set(withdrawals) == set(resolutions) and all(ungassed[k] == v for k, v in resolutions.items()),
         "snapshot broadcasts match replay": set(withdrawals) == set(broadcasts) and all((withdrawals[k]["broadcasts"], withdrawals[k]["newest_broadcast"]) == v for k, v in broadcasts.items()),
         "snapshot origins match replay": expected_origins == origins,
         "snapshot ledger, hold and debt balances match replay": (c["ledgers"], c["held"], c["debt"]) == (ledger_balances, held, debt),
@@ -2952,7 +3026,7 @@ def check_mainnet(path):
     fixtures = []
     if path == LINES_MAINNET:
         here = Path(__file__).resolve().parent
-        for name in ("snapshot_encoding_4_mainnet_early_state.json", "snapshot_encoding_4_mainnet_state.json"):
+        for name in ("snapshot_encoding_4_mainnet_early_state.json", "snapshot_encoding_4_mainnet_state.json", "snapshot_encoding_4_mainnet_early_zr_state.json"):
             state = json.loads((here / name).read_text())
             encoded = snapshot_encoding_4.snapshot(state)
             if name == "snapshot_encoding_4_mainnet_state.json":
@@ -2978,6 +3052,15 @@ def check_pilot_eth(path):
         print(f"{'PASS' if valid else 'FAIL'} rehearsal snapshot fixture: encoded bytes and digest match")
         fails += not valid
         named["pilot-eth journal rehearsal_deposit_day"] = [(name, state)]
+        for journal, fixture in (("mainnet_usdt", "house"), ("rehearsal_sepolia", "rehearsal_house")):
+            name = f"snapshot_encoding_4_{fixture}_state.json"
+            state = json.loads((here / name).read_text())
+            encoded = snapshot_encoding_4.snapshot(state)
+            lines = (here / f"snapshot_encoding_4_{fixture}.hex").read_text().splitlines()
+            valid = lines == [encoded.hex(), "sha256 " + hashlib.sha256(encoded).hexdigest()]
+            print(f"{'PASS' if valid else 'FAIL'} {fixture.replace('_', ' ')} snapshot fixture: encoded bytes and digest match")
+            fails += not valid
+            named[f"pilot-eth journal {journal}"] = [(name, state)]
     return fails + run_doc(pilot_eth, [f"pilot-eth journal {j['name']}" for j in pilot_eth["journals"]], named_states=named)
 
 
