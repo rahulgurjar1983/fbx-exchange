@@ -2241,8 +2241,10 @@ async fn one_stored_segment() -> (Journal, Checkpoint) {
 async fn a_competing_writer_cannot_take_the_lease_during_the_change() {
     let (j, end) = one_stored_segment().await;
     let g = fresh_generation();
+    let mut settings = j.fixture_settings(Some(Mode::Primary));
+    settings.push(held_bound());
     let mut held = held(
-        &j.fixture_settings(Some(Mode::Primary)),
+        &settings,
         &cut_at(end.position.seq(), g),
         "hold_before_commit",
     )
@@ -2331,8 +2333,10 @@ async fn a_lost_commit_answer_after_the_commit_is_classed_committed() {
 async fn a_lost_commit_answer_before_the_commit_is_classed_not_committed() {
     let (j, end) = one_stored_segment().await;
     let before = j.contents().await;
+    let mut settings = j.fixture_settings(Some(Mode::Primary));
+    settings.push(held_bound());
     let mut held = held(
-        &j.fixture_settings(Some(Mode::Primary)),
+        &settings,
         &cut_at(end.position.seq(), fresh_generation()),
         "hold_before_commit",
     )
