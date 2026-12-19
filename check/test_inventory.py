@@ -29,8 +29,8 @@ def inventory(text):
             return
         if not (doc and results):
             problems.append(f"{current} printed no test result")
-        elif ran and not closed:
-            problems.append(f"{current} ran {ran} doctests without rustdoc's closing line, so a result in it may belong to a binary whose header is lost")
+        elif not closed and (results > 1 or ran):
+            problems.append(f"{current} holds {results} test result(s) that ran {ran} doctest(s) without rustdoc's closing line: a doc-test section holds more than one result, or any result that ran a doctest, only when that line ends it, so a result in it may belong to a binary whose header is lost")
 
     for line in ANSI.sub("", text).splitlines():
         head = HEAD.match(line)
