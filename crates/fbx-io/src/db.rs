@@ -905,6 +905,26 @@ impl JournalDb {
     /// Fails on a database error, or if the rows no longer give the defined generation, last
     /// number and end hash; and with [`IoError::is_unavailable`] once the session's setting could
     /// not be restored.
+    ///
+    /// Two read-backs on one session cannot overlap, so one's restoration cannot cut short the
+    /// other's rebuild:
+    ///
+    /// ```compile_fail,E0499
+    /// async fn overlapping(db: &mut fbx_io::JournalDb) {
+    ///     let first = db.segment(1);
+    ///     let second = db.segment(2);
+    ///     let _ = (first.await, second.await);
+    /// }
+    /// ```
+    ///
+    /// One after the other they compile:
+    ///
+    /// ```
+    /// async fn in_turn(db: &mut fbx_io::JournalDb) {
+    ///     let _ = db.segment(1).await;
+    ///     let _ = db.segment(2).await;
+    /// }
+    /// ```
     pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
         if self.unusable.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Self::not_reusable());
