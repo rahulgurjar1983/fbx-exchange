@@ -1681,6 +1681,50 @@ async fn a_maximum_size_committed_segment_reads_back_within_the_read_bound() {
 }
 
 #[tokio::test]
+async fn a_read_back_whose_read_and_restoration_together_outlast_the_read_bound_ends_at_it() {
+    let db = fresh().await;
+    let r = records(20);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let each = bound / 5 * 3;
+    assert!(
+        each < bound && each + each > bound,
+        "each delay is inside the bound and the two together are past it: {each:?} of {bound:?}"
+    );
+    w.delay_next_read_back_for_test(each, each);
+    let started = Instant::now();
+    let read = w.segment(1).await;
+    let elapsed = started.elapsed();
+    let cause = read.expect_err("a read and a restoration that together outlast the bound fail");
+    assert!(
+        cause.is_storage()
+            && cause
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {cause}"
+    );
+    assert!(
+        elapsed < bound + bound / 10,
+        "the whole read-back, restoration included, ends at the {bound:?} bound: {elapsed:?}"
+    );
+    let started = Instant::now();
+    let cause = w
+        .segment(1)
+        .await
+        .expect_err("a session whose setting was not put back is not reused");
+    assert!(cause.is_unavailable(), "{cause}");
+    assert!(
+        started.elapsed() < bound / 10,
+        "the unusable session refuses before sending: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn a_read_back_whose_restoration_gets_no_answer_is_not_used_again() {
     let db = fresh().await;
     let r = records(20);
