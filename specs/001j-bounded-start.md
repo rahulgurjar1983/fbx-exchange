@@ -375,10 +375,10 @@ session's `transaction_timeout`, rebuilds the segment from its rows, and puts th
 The whole call, restoration included, ends within `SEGMENT_READ_BOUND` (5 s), one deadline taken
 at entry; the bound is not widened. The read steps may use that deadline minus
 `SEGMENT_RESTORE_RESERVE` (500 ms, inside the 5 s, not added to it), and the restoration gets
-whatever remains, so at least the reserve. The read's own statements also carry a server
-`statement_timeout` of that read share, so a rebuild still running when the client gives up is
-cancelled by the server as a statement, not left running in front of the restoration and not
-ended with the session by `transaction_timeout`. Why 500 ms: a `SET` pair on a healthy session
+whatever remains, so at least the reserve. Each of the read's two statements carries a server
+`statement_timeout` of the read share remaining when it is sent, so the server itself ends a
+rebuild still running at the share's end, as a statement, not left running in front of the
+restoration and not ended with the session by `transaction_timeout`. Why 500 ms: a `SET` pair on a healthy session
 took p50 0.055 ms, p99.9 0.133 ms and at most 0.798 ms over 8,000 tries in the test database on
 the CI host (server 2, load 3), so the reserve is several hundred times the worst measured one
 and leaves the read 4.5 s, still above the 2.5 s `STATEMENT_BOUND` that a committed
@@ -393,12 +393,18 @@ Three rules keep a raised setting from ever reaching another statement (Codex re
 deadline change, round 1). First, the session is marked unusable before the raise is sent and
 cleared only once the restoration is confirmed, so a caller that drops the read-back future
 mid-read or mid-restore leaves a session that `check` and the read-back refuse, never one that
-runs a statement under the raised timeouts. Second, when the read share ends the client sends
-PostgreSQL's own cancel request (`CancelToken::cancel_query`) before the restoration, so the
-statement then running is cancelled at the share's end whatever its own `statement_timeout`
-started counting from; a rebuild that began late cannot run past the bound in front of the
-restoration. If the cancel cannot be delivered, the restoration fails by the deadline and the
-session is marked unusable, which is safe. Third, the read-back takes the session exclusively
+runs a statement under the raised timeouts. Second, the server bounds the read in-band, never
+by an out-of-band cancel (Codex round 2: a cancel request is only sent, not acted on, so a late
+one could land on the restoration or on a later lease renewal or append and stop the writer).
+Before each read statement, the client sets `statement_timeout` to the read share remaining at
+that moment, pipelined with the statement in one round trip, and sends the statement as one
+Parse, Bind and Execute group (`query_typed`), so the server's timer covers the whole statement
+from its first message: a rebuild that began late still ends by the share's end, and nothing
+asynchronous can arrive after the call returns. The residual: the time between the client
+sending a statement and the server starting it pushes the server's end past the share by that
+transit time; the 500 ms reserve absorbs it, and if the restoration still cannot run by the
+deadline, the session is marked unusable as before. A server `statement_timeout` cancel is the
+same `unanswered` refusal as the client deadline. Third, the read-back takes the session exclusively
 (`&mut self`, as `append` and `define_segment` do), so two read-backs on one session cannot
 overlap and one's restoration cannot cut short the other's rebuild; no call site overlapped
 them before, but the type allowed it. The tests are
@@ -406,7 +412,9 @@ them before, but the type allowed it. The tests are
 `a_read_back_whose_read_and_restoration_together_outlast_the_read_bound_ends_at_it`,
 `a_read_back_dropped_mid_read_leaves_the_session_unusable`,
 `a_read_back_dropped_mid_restore_leaves_the_session_unusable` and
-`a_read_back_whose_rebuild_starts_late_is_cancelled_at_the_share_and_keeps_the_session` (fbx-io
+`a_read_back_whose_rebuild_starts_late_is_cancelled_at_the_share_and_keeps_the_session`,
+`a_read_back_whose_rebuild_starts_late_ends_in_band_when_no_cancel_can_reach_the_server` and
+`the_statements_after_any_read_back_run_uncancelled` (fbx-io
 `db`), and the `JournalDb::segment` doc test that two overlapping read-backs do not compile.
 `interrupted_notes_shrink_one_range_to_one_record_and_full_ranges_resume_after_it_commits` and
 `clean_restarts_leave_the_same_segment_boundaries_as_one_session` (fbx-io `archive`) are
