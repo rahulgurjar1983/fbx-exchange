@@ -1559,6 +1559,7 @@ fn wallet(v: &Value) -> Enc {
             }),
             ("active_at", &time),
             ("added_time", &time),
+            ("time_high", &time),
             ("recovery", &|x| null_or(x, generation)),
             ("events", &wallet_events),
         ],
@@ -1601,6 +1602,8 @@ fn authorization(v: &Value) -> Enc {
             ("inputs_or_nonce", &authorization_inputs),
             ("fence", &|x| uint(x, 1, MAX53, "authorization fence")),
             ("position", &position),
+            ("time", &time),
+            ("time_high", &time),
             ("live", &|x| boolean(x, "authorization live")),
         ],
         "authorization",
@@ -1670,9 +1673,52 @@ fn pilot(v: &Value) -> Enc {
                 null_or(x, |n| uint(n, 1, MAX53, "highest fence"))
             }),
             ("launch_hash", &|x| hexbytes(x, 32, "launch hash")),
+            ("clock_high", &time),
+            ("deposit_day", &deposit_day),
+            ("deposit_daily", &deposit_daily),
         ],
         "pilot",
     )
+}
+
+/// Plan 1zs's `deposit_day`: pairs [`asset`, `amount`] for `BTC` and `USDT`.
+fn deposit_day(v: &Value) -> Enc {
+    pairs(
+        v,
+        &[&|a| text_of(a, Some(USER_ASSETS), "deposit_day asset")],
+        &any_amount,
+        "deposit_day",
+    )
+}
+
+/// Plan 1zs's `deposit_daily`: arrays [`account`, `asset`, map `day`, `amount`], by account
+/// then asset.
+fn deposit_daily(v: &Value) -> Enc {
+    let what = "deposit_daily: not an array of [account, asset, map day, amount]";
+    need(
+        items(v).is_some_and(|l| l.iter().all(|x| items(x).is_some_and(|x| x.len() == 4))),
+        || what.to_owned(),
+    )?;
+    rising(
+        v,
+        |x| Value::Array(items(x).map_or_else(Vec::new, |e| e[..2].to_vec())),
+        "deposit_daily",
+    )?;
+    array(v, |x| {
+        let Some([holder, of, day_map, sum]) = items(x).map(Vec::as_slice) else {
+            return Err(what.to_owned());
+        };
+        let mut out = len_head(4, 4)?;
+        out.extend(account(holder)?);
+        out.extend(text_of(of, Some(USER_ASSETS), "deposit_daily asset")?);
+        out.extend(cmap(
+            day_map,
+            &[("day", &|d| uint(d, 0, MAX53, "deposit day"))],
+            "deposit_daily entry",
+        )?);
+        out.extend(any_amount(sum)?);
+        Ok(out)
+    })
 }
 
 fn withdrawal(v: &Value, mainnet: bool) -> Enc {
@@ -2465,7 +2511,48 @@ fn pilot_consistent(state: &Value) -> Result<(), String> {
         )?;
     }
     owner_wallets_consistent(p, &known, &own, at)?;
-    authorizations_consistent(state, !eth.is_empty())
+    authorizations_consistent(state, !eth.is_empty())?;
+    deposit_day_consistent(p)
+}
+
+/// Plan 1zs's group: `deposit_day` for exactly `BTC` and `USDT`, since every pilot-rules journal
+/// launches with it (slice 15 part 2a); a day's entry is a user's and above 0; and each
+/// authorization's `time_high` at least its `time`.
+fn deposit_day_consistent(p: &Value) -> Result<(), String> {
+    let assets: Vec<&str> = list(get(p, "deposit_day"))
+        .iter()
+        .map(|e| key_text(e, 0))
+        .collect();
+    need(assets == ["BTC", "USDT"], || {
+        "deposit_day: not exactly BTC and USDT, by asset".to_owned()
+    })?;
+    let daily = list(get(p, "deposit_daily"));
+    need(
+        daily.iter().all(|e| ledger_of(key_text(e, 0)).is_none()),
+        || "deposit_daily: an account is a ledger".to_owned(),
+    )?;
+    need(
+        daily
+            .iter()
+            .all(|e| list(e).get(3).is_some_and(|n| !equals_zero(n))),
+        || "deposit_daily: a zero amount has no entry".to_owned(),
+    )?;
+    need(
+        list(get(p, "authorizations")).iter().all(|e| {
+            let a = pair(e).1;
+            number(get(a, "time")) <= number(get(a, "time_high"))
+        }),
+        || "time_high: before its authorization's time".to_owned(),
+    )?;
+    let clock = get(p, "clock_high");
+    let marks: Vec<i128> = list(get(p, "authorizations"))
+        .iter()
+        .chain(list(get(p, "owner_wallets")))
+        .map(|e| number(get(pair(e).1, "time_high")))
+        .collect();
+    need(marks.iter().all(|m| *m <= number(clock)), || {
+        "time_high: above the journal's clock_high".to_owned()
+    })
 }
 
 fn owner_wallets_consistent(
@@ -2529,6 +2616,17 @@ fn owner_wallets_consistent(
         }
         need(present == (state != "removed"), || {
             "owner_wallets: state disagrees with signed events".to_owned()
+        })?;
+        let high = number(get(w, "time_high"));
+        let active_at = number(get(w, "active_at"));
+        need(high >= number(get(w, "added_time")), || {
+            "owner_wallets: time_high before its added_time".to_owned()
+        })?;
+        need(state != "pending" || high < active_at, || {
+            "owner_wallets: a pending wallet's time_high reaches its active_at".to_owned()
+        })?;
+        need(state != "active" || high >= active_at, || {
+            "owner_wallets: an active wallet's time_high is before its active_at".to_owned()
         })?;
     }
     Ok(())
@@ -3515,15 +3613,26 @@ fn limits_consistent(state: &Value) -> Result<(), String> {
                 )?;
             }
             if matches!(state, Value::Map(map) if map.contains_key("pilot")) {
-                let cap = if asset_id == "BTC" {
-                    50_000
+                let deposit_day = list(get(get(state, "pilot"), "deposit_day"))
+                    .iter()
+                    .find(|e| key_text(e, 0) == asset_id)
+                    .map(|e| pair(e).1);
+                let caps = if asset_id == "BTC" {
+                    [2_700_000, 2_700_000, 450_000]
                 } else {
-                    50_000_000
+                    [1_000_000_000, 1_000_000_000, 250_000_000]
+                };
+                let top = if asset_id == "BTC" {
+                    270_000
+                } else {
+                    100_000_000
                 };
                 need(
                     [day, exchange_day, net]
                         .iter()
-                        .all(|v| **v != Value::Null && number(v) <= cap),
+                        .zip(caps)
+                        .all(|(v, cap)| **v != Value::Null && number(v) <= cap)
+                        && deposit_day.is_none_or(|d| number(d) <= top),
                     || format!("limits: {asset_id} pilot caps"),
                 )?;
             }

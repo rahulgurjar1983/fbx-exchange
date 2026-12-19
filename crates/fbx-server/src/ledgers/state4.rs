@@ -365,18 +365,12 @@ fn nonzero(m: &BTreeMap<Asset, i128>) -> Value {
     )
 }
 
-/// An authorization's `time` and high-water time, when the snapshot carries them (plan 1zs
-/// section 2.4).
-fn authorization_times(a: &Value) -> Result<Option<(UtcMicros, UtcMicros)>, String> {
-    let time = get(a, "time");
-    let high = get(a, "time_high");
-    if *time == Value::Null || *high == Value::Null {
-        return Ok(None);
-    }
-    Ok(Some((
-        UtcMicros::new(u64_of(time)?),
-        UtcMicros::new(u64_of(high)?),
-    )))
+/// An authorization's `time` and high-water time (plan 1zs section 2.4).
+fn authorization_times(a: &Value) -> Result<(UtcMicros, UtcMicros), String> {
+    Ok((
+        UtcMicros::new(u64_of(get(a, "time"))?),
+        UtcMicros::new(u64_of(get(a, "time_high"))?),
+    ))
 }
 
 impl Ledgers {
@@ -499,8 +493,12 @@ impl Ledgers {
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
+            let key = (text_str(&keys[0]).to_owned(), text_str(&keys[1]).to_owned());
+            self.key_state
+                .wallet_high
+                .insert(key.clone(), UtcMicros::new(u64_of(get(w, "time_high"))?));
             self.key_state.wallets.insert(
-                (text_str(&keys[0]).to_owned(), text_str(&keys[1]).to_owned()),
+                key,
                 InventoryWallet {
                     state: wallet_state_of(get(w, "state"))?,
                     active_at: UtcMicros::new(u64_of(get(w, "active_at"))?),
@@ -547,6 +545,26 @@ impl Ledgers {
                 position_of(at)?,
             );
         }
+        self.restore_authorizations(p)?;
+        let clock = get(p, "clock_high");
+        self.key_state.clock_high = (*clock != Value::Null)
+            .then(|| u64_of(clock).map(UtcMicros::new))
+            .transpose()?;
+        self.restore_deposit_day(p)?;
+        let fence = get(p, "highest_fence");
+        self.key_state.highest_fence = (*fence != Value::Null)
+            .then(|| u64_of(fence))
+            .transpose()?
+            .unwrap_or(0);
+        self.key_state.pilot_launch_hash = Some(RecordHash::from_bytes(bytes::<32>(
+            get(p, "launch_hash"),
+            "launch hash",
+        )?));
+        Ok(())
+    }
+
+    /// Each authorization, with its `time` and `time_high`.
+    fn restore_authorizations(&mut self, p: &Value) -> Result<(), String> {
         for e in list(get(p, "authorizations")) {
             let (keys, a) = pair(e);
             let id = u64_of(&keys[0])?;
@@ -566,19 +584,35 @@ impl Ledgers {
                     position: position_of(get(a, "position"))?,
                 },
             );
-            if let Some(times) = authorization_times(a)? {
-                self.auth_times.insert((id, n), times);
-            }
+            self.auth_times.insert((id, n), authorization_times(a)?);
         }
-        let fence = get(p, "highest_fence");
-        self.key_state.highest_fence = (*fence != Value::Null)
-            .then(|| u64_of(fence))
-            .transpose()?
-            .unwrap_or(0);
-        self.key_state.pilot_launch_hash = Some(RecordHash::from_bytes(bytes::<32>(
-            get(p, "launch_hash"),
-            "launch hash",
-        )?));
+        Ok(())
+    }
+
+    /// The limits' `deposit_day` and each account's day of credits, from plan 1zs's group.
+    fn restore_deposit_day(&mut self, p: &Value) -> Result<(), String> {
+        let mut days = [None; 4];
+        for e in list(get(p, "deposit_day")) {
+            let (keys, cap) = pair(e);
+            let slot = match asset_of(&keys[0])? {
+                Asset::Btc => 0,
+                Asset::Usdt => 3,
+                Asset::Eth | Asset::Trx => return Err("deposit_day: a gas asset".to_owned()),
+            };
+            days[slot] = Some(unsigned(cap)?);
+        }
+        if days.iter().any(Option::is_some) {
+            self.limits = self.limits.with_deposit_day(days);
+        }
+        for e in list(get(p, "deposit_daily")) {
+            let [account, asset, day, sum] = list(e) else {
+                return Err("deposit_daily: an entry of four".to_owned());
+            };
+            self.deposit_daily.insert(
+                (account_of(account)?, asset_of(asset)?),
+                (u64_of(get(day, "day"))?, unsigned(sum)?),
+            );
+        }
         Ok(())
     }
 
@@ -672,6 +706,7 @@ impl Ledgers {
                             ("state", text(wallet_text(w.state))),
                             ("active_at", int(w.active_at.get())),
                             ("added_time", int(w.added.get())),
+                            ("time_high", int(self.wallet_high(rail, address, w).get())),
                             (
                                 "recovery",
                                 w.recovery
@@ -755,6 +790,11 @@ impl Ledgers {
         let mut entries = Vec::new();
         for (id, w) in &self.withdrawals {
             for (n, a) in &w.authorized {
+                let (time, high) = self
+                    .auth_times
+                    .get(&(*id, *n))
+                    .copied()
+                    .ok_or_else(|| format!("authorization {id}/{n} has no time"))?;
                 entries.push((
                     vec![int(*id), int(*n)],
                     map([
@@ -771,6 +811,8 @@ impl Ledgers {
                         ("inputs_or_nonce", inputs_value(&a.input)),
                         ("fence", int(a.fence)),
                         ("position", position(a.position)),
+                        ("time", int(time.get())),
+                        ("time_high", int(high.get())),
                         (
                             "live",
                             Value::Bool(
@@ -811,7 +853,60 @@ impl Ledgers {
             ("authorizations", self.authorizations_value()?),
             ("highest_fence", self.highest_fence_value()),
             ("launch_hash", self.launch_hash_value()?),
+            (
+                "clock_high",
+                self.key_state
+                    .clock_high
+                    .map_or(Value::Null, |t| int(t.get())),
+            ),
+            ("deposit_day", self.deposit_day_value()?),
+            ("deposit_daily", self.deposit_daily_value()?),
         ]))
+    }
+
+    /// Plan 1zs's `deposit_day` in force: `BTC` and `USDT`, since every pilot-rules journal
+    /// launches with it (slice 15 part 2a).
+    fn deposit_day_value(&self) -> Built {
+        let days = self
+            .limits
+            .deposit_days()
+            .ok_or("a pilot-rules journal's limits carry deposit_day (plan 1zs section 3.2)")?;
+        Ok(pairs(
+            [(Asset::Btc, days[0]), (Asset::Usdt, days[3])]
+                .into_iter()
+                .map(|(a, cap)| {
+                    let cap = cap.ok_or_else(|| format!("no deposit_day for {a:?}"))?;
+                    Ok((vec![text(asset(a))], amount(cap)?))
+                })
+                .collect::<Result<_, String>>()?,
+        ))
+    }
+
+    /// Plan 1zs's `deposit_daily`: each account's credits on the day of its newest credit, by
+    /// account then asset as the schema sorts them (`Asset`'s own order puts `USDT` first).
+    pub(super) fn deposit_daily_value(&self) -> Built {
+        let mut entries = self
+            .deposit_daily
+            .iter()
+            .filter(|(_, (_, sum))| *sum > 0)
+            .map(|((acc, a), (day, sum))| {
+                Ok(vec![
+                    account(*acc),
+                    text(asset(*a)),
+                    map([("day", int(*day))]),
+                    amount(*sum)?,
+                ])
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        entries.sort_by(|x, y| {
+            order(
+                &Value::Array(x.iter().take(2).cloned().collect()),
+                &Value::Array(y.iter().take(2).cloned().collect()),
+            )
+        });
+        Ok(Value::Array(
+            entries.into_iter().map(Value::Array).collect(),
+        ))
     }
 
     pub(super) fn dispositions_value(&self) -> Built {

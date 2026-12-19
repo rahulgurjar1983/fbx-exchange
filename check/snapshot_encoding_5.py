@@ -579,8 +579,10 @@ def limits_consistent(state):
             for name, cap in (("exchange_day", exchange_day), ("net", net)):
                 need(cap is None or cap <= HARD_MAXIMUM[asset_id], f"limits: {asset_id}'s {name} {cap} is above its hard maximum")
             if "pilot" in state:
-                cap = 50000 if asset_id == "BTC" else 50000000
-                need(all(x is not None and x <= cap for x in (day, exchange_day, net)), f"limits: {asset_id} pilot caps")
+                deposit_day = dict(state["pilot"]["deposit_day"]).get(asset_id)
+                caps = [PILOT_MAXIMUM[asset_id][k] for k in ("day", "exchange_day", "net")]
+                need(deposit_day is None or deposit_day <= PILOT_MAXIMUM[asset_id]["deposit_day"], f"limits: {asset_id} pilot caps")
+                need(all(x is not None and x <= cap for x, cap in zip((day, exchange_day, net), caps)), f"limits: {asset_id} pilot caps")
         else:
             need(day is None, f"limits: {asset_id} is a gas asset with a day")
             need(exchange_day is None and net is None, f"limits: {asset_id} is a gas asset with an exchange_day or a net")
@@ -705,8 +707,8 @@ def pilot_rules_fields():
     return [("house_operations", lambda x: pairs(x, [seq], house_operation, "house operations")), ("executions", executions), ("indices", indices), ("sender_nonces", sender_nonces)]
 
 
-DEPOSIT_DAY = {"on": False}
 DEPOSIT_DAY_KEYS = ["deposit_day", "deposit_daily"]
+PILOT_MAXIMUM = {"BTC": {"deposit_day": 270_000, "day": 2_700_000, "exchange_day": 2_700_000, "net": 450_000}, "USDT": {"deposit_day": 100_000_000, "day": 1_000_000_000, "exchange_day": 1_000_000_000, "net": 250_000_000}}
 
 
 def deposit_day_fields():
@@ -720,7 +722,7 @@ def deposit_day_fields():
         out = array(xs, entry)
         rising(xs, lambda x: (x[0], x[1]), "deposit_daily")
         return out
-    return [("deposit_day", per_asset), ("deposit_daily", daily)]
+    return [("clock_high", time), ("deposit_day", per_asset), ("deposit_daily", daily)]
 
 
 def disposition(v, mainnet=False):
@@ -781,7 +783,7 @@ def wallet(v):
         need([e["position"]["seq"] for e in es] == sorted(set(e["position"]["seq"] for e in es)), "wallet events: positions not rising and unique")
         need(es[0]["kind"] == "added", "wallet events: first is not added")
         return out
-    return cmap(v, [("state", lambda x: text(x, ["pending", "active", "suspended", "removed"], "wallet state")), ("active_at", time), ("added_time", time), ("recovery", lambda x: null_or(x, generation)), ("events", events)], "owner wallet")
+    return cmap(v, [("state", lambda x: text(x, ["pending", "active", "suspended", "removed"], "wallet state")), ("active_at", time), ("added_time", time), ("time_high", time), ("recovery", lambda x: null_or(x, generation)), ("events", events)], "owner wallet")
 
 
 def pilot(v):
@@ -803,16 +805,12 @@ def pilot(v):
         rising(x, lambda e: (e["txid"], e["vout"]), "authorization outpoints")
         return out
     def authorization(a):
-        fields = [("kind", lambda x: text(x, ATTEMPT_KIND, "authorization kind")), ("destination", address), ("amount", amount), ("inputs_or_nonce", inputs), ("fence", lambda x: uint(x, 1, MAX53, "authorization fence")), ("position", position)]
-        if DEPOSIT_DAY["on"]:
-            fields += [("time", time), ("time_high", time)]
-        fields.append(("live", lambda x: boolean(x, "authorization live")))
+        fields = [("kind", lambda x: text(x, ATTEMPT_KIND, "authorization kind")), ("destination", address), ("amount", amount), ("inputs_or_nonce", inputs), ("fence", lambda x: uint(x, 1, MAX53, "authorization fence")), ("position", position), ("time", time), ("time_high", time), ("live", lambda x: boolean(x, "authorization live"))]
         return cmap(a, fields, "authorization")
     fields = [("owner_wallets", wallets), ("enrolled", enrolled), ("rail_flags", flags), ("house_records", houses), ("authorizations", lambda x: pairs(x, [seq, attempt_number], authorization, "authorizations")), ("highest_fence", lambda x: null_or(x, lambda n: uint(n, 1, MAX53, "highest fence"))), ("launch_hash", lambda h: hexbytes(h, 32, "launch hash"))]
     if PILOT_RULES["on"]:
         fields += pilot_rules_fields()
-    if DEPOSIT_DAY["on"]:
-        fields += deposit_day_fields()
+    fields += deposit_day_fields()
     return cmap(v, fields, "pilot")
 
 
@@ -882,7 +880,6 @@ def keys(v):
 
 def snapshot(v):
     PILOT_RULES["on"] = isinstance(v, dict) and isinstance(v.get("pilot"), dict) and any(k in v["pilot"] for k in PILOT_RULES_KEYS)
-    DEPOSIT_DAY["on"] = PILOT_RULES["on"]
     fields = [
             ("format", fixed(5, "format")),
             ("position", position),
@@ -1041,8 +1038,7 @@ def pilot_consistent(state):
             for a in auths.get(wid, {}).values():
                 expected = network_of(w["rail"]) == "bitcoin" or a["inputs_or_nonce"] not in dead_nonces
                 need(a["live"] == expected, "authorizations: live flag differs from live resolutions")
-    if DEPOSIT_DAY["on"]:
-        deposit_day_consistent(state)
+    deposit_day_consistent(state)
 
 
 def deposit_day_consistent(state):
@@ -1052,6 +1048,12 @@ def deposit_day_consistent(state):
     need(all(a not in LEDGERS for a in accounts), "deposit_daily: an account is a ledger")
     need(all(e[3] > 0 for e in p["deposit_daily"]), "deposit_daily: a zero amount has no entry")
     need(all(a[2]["time"] <= a[2]["time_high"] for a in p["authorizations"]), "time_high: before its authorization's time")
+    marks = [a[2]["time_high"] for a in p["authorizations"]] + [w["time_high"] for _, _, w in p["owner_wallets"]]
+    need(all(m <= p["clock_high"] for m in marks), "time_high: above the journal's clock_high")
+    for _, _, w in p["owner_wallets"]:
+        need(w["time_high"] >= w["added_time"], "owner_wallets: time_high before its added_time")
+        need(w["state"] != "pending" or w["time_high"] < w["active_at"], "owner_wallets: a pending wallet's time_high reaches its active_at")
+        need(w["state"] != "active" or w["time_high"] >= w["active_at"], "owner_wallets: an active wallet's time_high is before its active_at")
 
 
 def custody_consistent(state):

@@ -958,20 +958,20 @@ STOPPED_USDT = identity(1000000, 4, "ethereum", ADDRESSES["deposit A usdt"], TET
 SPENT = [{"txid": DEPOSIT_BTC["txid"], "vout": 0}]
 
 
-def mainnet_specs():
+def mainnet_specs(tail=True):
     jl, _, ed = modules()
     a = ADDRESSES
     house = {asset: jl.ledger_id("01", asset) for asset in ("BTC", "ETH", "USDT")}
     suspense = jl.ledger_id("02", "USDT")
     operators = sorted(ed.secret_to_public(bytes.fromhex(s)).hex() for s in SECRETS)
     rails = [{"minimum": "10000", "rail": "BTC/bitcoin", "token": None}, {"minimum": "0", "rail": "ETH/ethereum", "token": None}, {"minimum": "1000000", "rail": "USDT/ethereum", "token": TETHER}]
-    lowered = copy.deepcopy(PILOT_LIMITS)
+    lowered = copy.deepcopy(PILOT_FIVE_LIMITS)
     lowered["BTC"]["exchange_day"] = "40000"
     btc_tx, btc_txid = bitcoin_tx([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 8590)])
     usdt_tx, usdt_txid = ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000000))
     btc_id, usdt_id = Seq("btc request"), Seq("usdt request")
     return copy.deepcopy([
-        mk("launch", {"assets": jl.ASSETS_2, "limits": PILOT_LIMITS, "markets": PILOT_MARKETS, "operators": operators, "rails": rails, "rule_version": 2}, at(0), name="launch"),
+        mk("launch", {"assets": jl.ASSETS_2, "limits": PILOT_FIVE_LIMITS, "markets": PILOT_MARKETS, "operators": operators, "rails": rails, "rule_version": 2}, at(0), name="launch"),
         mk("book_listed", dict(jl.LISTING, rule_version=2), at(0)),
         mk("account_opened", {}, at(1), SEAT_A),
         signed("pilot_account_enrolled", "enrol A", at(1), "enrol A", account=SEAT_A, seat="retail-1"),
@@ -1041,7 +1041,37 @@ def mainnet_specs():
         wallet("owner_wallet_added", "USDT/ethereum", a["W6"], "add W6", at(1813), "add W6", active_at=at(3253)),
         signed("house_adjusted", "gain", at(1814), "gain", amount="1410", asset="BTC", evidence="the BTC house's network fee, funded from Rahul's own wallet", reason="gain") | {"account": house["BTC"]},
         balance(house["BTC"], "BTC", 0, at(1814), name="gain balance"),
+        *(deposit_day_tail(a, operators, suspense, lowered) if tail else []),
     ])
+
+
+def deposit_day_tail(a, operators, suspense, lowered):
+    jl = modules()[0]
+    suspense_btc = jl.ledger_id("02", "BTC")
+    raised = copy.deepcopy(lowered)
+    raised["USDT"]["net"] = "250000000"
+    btc_lowered = copy.deepcopy(raised)
+    btc_lowered["BTC"]["deposit_day"] = "10000"
+    usdt = lambda amount, k, label: identity(amount, k, "ethereum", a["deposit A usdt"], TETHER, label)
+    day_over = usdt(5000000, 3, "day over")
+    btc_over = identity(20000, 0, "bitcoin", a["deposit A btc"], None, "btc day over")
+    change = lambda label, time, limits: mk("limits_changed", {"limits": limits, "markets": PILOT_MARKETS, "nonce": label_hex("nonce " + label, 32), "operators": []}, time, name=label)
+    return [
+        change("raise usdt net", at(2881), raised),
+        mk("deposit_credited", {"block": block("eth 20", 26403800), "identity": usdt(60000000, 1, "day credit 1"), "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum"}, at(2882), SEAT_A, "day credit 1"),
+        balance(SEAT_A, "USDT", 106000000, at(2882), name="day credit 1 balance"),
+        mk("deposit_credited", {"block": block("eth 21", 26403801), "identity": usdt(40000000, 2, "day credit 2"), "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum"}, at(2883), SEAT_A, "day credit 2"),
+        balance(SEAT_A, "USDT", 146000000, at(2883), name="day credit 2 balance"),
+        mk("deposit_suspense", {"asset": "USDT", "block": block("eth 22", 26403802), "identity": day_over, "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum", "reason": "over_limit"}, at(2884), suspense, "day over"),
+        balance(suspense, "USDT", 10000000, at(2884), name="day over balance"),
+        mk("suspense_credited", {"evidence": "Rahul's own over-limit deposit, credited on the next UTC day", "identity": day_over, "occurrence": 1, "operator": operators[0]}, at(4321), SEAT_A, "day credit out"),
+        balance(SEAT_A, "USDT", 151000000, at(4321), name="day credit out balance"),
+        balance(suspense, "USDT", 5000000, at(4321), name="day credit out suspense"),
+        change("lower btc deposit_day", at(4322), btc_lowered),
+        mk("deposit_suspense", {"asset": "BTC", "block": block("btc 20", 870020), "identity": btc_over, "occurrence": 1, "origin": [a["W1"]], "rail": "BTC/bitcoin", "reason": "over_limit"}, at(4323), suspense_btc, "btc day over"),
+        balance(suspense_btc, "BTC", 20000, at(4323), name="btc day over balance"),
+        change("restore btc deposit_day", at(4324), raised),
+    ]
 
 
 def mainnet_doc(specs):
@@ -1179,6 +1209,15 @@ def drop(*names):
 
 def mutated(*steps):
     def build():
+        specs = mainnet_specs(tail=False)
+        for step in steps:
+            step(specs)
+        return mainnet_doc(specs)
+    return build
+
+
+def tail_mutated(*steps):
+    def build():
         specs = mainnet_specs()
         for step in steps:
             step(specs)
@@ -1248,7 +1287,7 @@ def mainnet_plants():
         "asset": "BTC", "cut": {"gen": GEN_1, "seq": Seq(after_name)}, "difference": "-1", "final_unjournaled_in": [], "final_unjournaled_out": [],
         "foreign": [], "heights": [{"block": block("btc 3", 870010), "rail": "BTC/bitcoin"}], "holdings": "29999", "owed": "30000",
     }, at(1507))
-    lowered_net = copy.deepcopy(PILOT_LIMITS)
+    lowered_net = copy.deepcopy(PILOT_FIVE_LIMITS)
     lowered_net["BTC"]["exchange_day"] = "40000"
     lowered_net["USDT"]["net"] = "35000000"
     lower_net = mk("limits_changed", {"limits": lowered_net, "markets": PILOT_MARKETS, "nonce": label_hex("nonce lower net", 32), "operators": []}, at(1584))
@@ -1450,11 +1489,13 @@ def mainnet_plants():
         "own Bitcoin change journaled as house funding": (mutated(after("btc completed", *house_funding(own_change, at(1530)))), "our own change is not a deposit"),
         "a cancel's output to the house journaled as house funding": (mutated(*only_authorized, after("btc authorized", removal_w1, mk("attempt_authorized", cancel_terms, at(1507), SEAT_A), mk("withdrawal_prepared", cancel_prepared, at(1507), SEAT_A), *house_funding_before(cancel_out, at(1508)))), "our own change is not a deposit"),
         "a credit whose origin holds an input with no address": (mutated(after("credit btc", *no_address(("deposit_credited", "credit", {}), 10000, 30000, SEAT_A))), "a mainnet deposit whose origin holds null, an input that pays from no address, is never credited"),
-        "an over_limit entry whose origin holds an input with no address": (mutated(after("credit btc", *no_address(("deposit_suspense", "over", {"asset": "BTC", "reason": "over_limit"}), 30000, 0, btc_suspense))), "a mainnet over_limit entry comes from an active owner-inventory origin"),
+        "an over_limit entry whose origin holds an input with no address": (mutated(after("credit btc", *no_address(("deposit_suspense", "over", {"asset": "BTC", "reason": "over_limit"}), 70000, 0, btc_suspense))), "a mainnet over_limit entry comes from an active owner-inventory origin"),
         "a null origin on an Ethereum rail": (mutated(fields("unknown", origin=[None])), "an Ethereum deposit's origin is its one Transfer log's from, an address, never null"),
-        "a launch whose USDT net is null": (mutated(edit("launch", lambda s: s["body"]["limits"]["USDT"].update(net=None))), "a mainnet launch's BTC and USDT day, exchange_day and net are exactly"),
-        "a launch whose BTC day is above the pilot's 50,000 satoshis": (mutated(edit("launch", lambda s: s["body"]["limits"]["BTC"].update(day="50001"))), "a mainnet launch's BTC and USDT day, exchange_day and net are exactly"),
-        "a launch whose BTC net is below the pilot's 50,000 satoshis": (mutated(edit("launch", lambda s: s["body"]["limits"]["BTC"].update(net="49999"))), "a mainnet launch's BTC and USDT day, exchange_day and net are exactly"),
+        "a launch whose USDT net is null": (mutated(edit("launch", lambda s: s["body"]["limits"]["USDT"].update(net=None))), jl.ZS["launch"]),
+        "a launch whose BTC day is 1 above the pilot's 1,800,000 satoshis": (mutated(edit("launch", lambda s: s["body"]["limits"]["BTC"].update(day="1800001"))), jl.ZS["launch"]),
+        "a launch whose BTC net is 1 below the pilot's 90,000 satoshis": (mutated(edit("launch", lambda s: s["body"]["limits"]["BTC"].update(net="89999"))), jl.ZS["launch"]),
+        "a launch whose BTC deposit_day is 1 below the pilot's 180,000 satoshis": (mutated(edit("launch", lambda s: s["body"]["limits"]["BTC"].update(deposit_day="179999"))), jl.ZS["launch"]),
+        "a mainnet launch with the four keys": (mutated(edit("launch", lambda s: s["body"].update(limits=PILOT_LIMITS))), jl.ZS["five"]),
         "a Bitcoin change output paying a stranger": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["stranger btc"], 8590)])), "the change output does not pay a house address of the rail"),
         "a Bitcoin change output paying an inventory address": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["W3"], 8590)])), "the change output does not pay a house address of the rail"),
         "a withdrawal cancelled after an authorization": (mutated(after("btc authorized", mk("withdrawal_cancelled", {"id": Seq("btc request")}, at(1506), SEAT_A), balance(SEAT_A, "BTC", 30000, at(1506))), drop("btc prepared", "btc broadcast", "btc sent", "btc completed", "btc completed balance", "btc completed house", "gain", "gain balance"), fields("order balance", available="20000")), "a mainnet withdrawal with an authorized attempt is never cancelled"),
@@ -1500,8 +1541,12 @@ def mainnet_plants():
         "an EIP-1559 preparation with s in the upper half": (mutated(usdt_rebuilt(s=jl.SECP256K1_ORDER - 1)), "authorization's terms (spec 1m section 2) (tx is not one whole", ["network_fee is gas used times effective price, within the bound"]),
         "an EIP-1559 preparation with a leading zero byte in its nonce": (mutated(usdt_rebuilt(raw_nonce=b"\x00\x01")), "authorization's terms (spec 1m section 2) (tx is not one whole", ["network_fee is gas used times effective price, within the bound"]),
         "an EIP-1559 preparation with a trailing byte": (mutated(usdt_rebuilt(tail=b"\x00")), "authorization's terms (spec 1m section 2) (tx is not one whole", ["network_fee is gas used times effective price, within the bound"]),
-        "a limits_changed whose BTC net is null": (mutated(edit("limits", lambda s: s["body"]["limits"]["BTC"].update(net=None))), "are never null and at most 50,000 satoshis"),
-        "a limits_changed whose USDT exchange_day is above the pilot's 50 USDT": (mutated(edit("limits", lambda s: s["body"]["limits"]["USDT"].update(exchange_day="50000001"))), "are never null and at most 50,000 satoshis"),
+        "a limits_changed whose BTC net is null": (mutated(edit("limits", lambda s: s["body"]["limits"]["BTC"].update(net=None))), jl.ZS["maximum"]),
+        "a limits_changed whose USDT exchange_day is 1 above its 1,000 USDT maximum": (mutated(edit("limits", lambda s: s["body"]["limits"]["USDT"].update(exchange_day="1000000001"))), jl.ZS["maximum"]),
+        "a limits_changed whose BTC deposit_day is 1 above its 270,000 satoshi maximum": (mutated(edit("limits", lambda s: s["body"]["limits"]["BTC"].update(deposit_day="270001"))), jl.ZS["maximum"]),
+        "a mainnet limits_changed with the four keys": (mutated(edit("limits", lambda s: s["body"].update(limits=PILOT_LIMITS))), jl.ZS["five"]),
+        "a mainnet USDT credit 1 micro-USDT past the day's deposit_day": (tail_mutated(edit("day credit 2", lambda s: s["body"]["identity"].update(amount="40000001")), fields("day credit 2 balance", available="146000001"), fields("day credit out balance", available="151000001")), jl.ZS["deposit_day"]),
+        "a mainnet BTC over_limit entry while the lowered deposit_day has room": (tail_mutated(edit("lower btc deposit_day", lambda s: s["body"]["limits"]["BTC"].update(deposit_day="20000"))), "an over_limit entry's address is bound, its amount at least the minimum"),
         "a launch whose USDT/ethereum token is not Tether's contract": (mutated(edit("launch", lambda s: s["body"]["rails"][2].update(token="0xdac17f958d2ee523a2206206994597c13d831ec8"))), "Tether's pinned contract", ["deposit_credited's token is its rail's token", "deposit_suspense's token is its rail's token", jl.ZR["token"]]),
         "an owner wallet in upper case": (mutated(fields("add W5", address=a["W5"].upper())), "an address on a mainnet rail is canonical"),
         "an owner wallet with the testnet hrp tb": (mutated(fields("add W5", address=w5_testnet)), "an address on a mainnet rail is canonical"),
@@ -1666,7 +1711,7 @@ GENERIC_ALSO = {
 
 
 def mainnet_generic_plants():
-    specs = mainnet_specs()
+    specs = mainnet_specs(tail=False)
     doc = mainnet_doc(specs)
     records = [json.loads(i["line"]) for i in doc["journals"][0]["lines"]]
     kinds = modules()[0].PILOT_KINDS | {"deposit_credited", "deposit_suspense", "withdrawal_prepared", "house_address"}
@@ -1880,9 +1925,8 @@ def pilot_specs(name):
     W1, W2 = btc("rahul wallet 1"), eth_address("rahul wallet 2")
     E, U = jl.ledger_id("01", "ETH"), jl.ledger_id("01", "USDT")
     rails = [{"minimum": "10000", "rail": btc_rail, "token": None}, {"minimum": "0", "rail": eth_rail, "token": None}, {"minimum": "1000000", "rail": usdt_rail, "token": token}]
-    launch = {"assets": jl.ASSETS_2, "limits": PILOT_LIMITS, "markets": PILOT_MARKETS, "operators": operators, "rails": rails, "rule_version": 2}
+    launch = {"assets": jl.ASSETS_2, "limits": copy.deepcopy(PILOT_FIVE_LIMITS), "markets": PILOT_MARKETS, "operators": operators, "rails": rails, "rule_version": 2}
     if rehearsal:
-        launch["limits"] = copy.deepcopy(PILOT_FIVE_LIMITS)
         launch["pilot_rules"] = True
     credit = lambda amount, k, to, label, account, time, name: mk("deposit_credited", {"block": block(label, 26403700 + k), "identity": identity(amount, k, net, to, token, label), "occurrence": 1, "origin": [W2], "rail": usdt_rail}, time, account, name)
     g_t1, g_s1, g_s1b = gas(21000, 30 * GWEI), gas(50000, 30 * GWEI), gas(52000, 30 * GWEI)
@@ -2554,6 +2598,7 @@ def snapshot_pilot_problems():
         "snapshot resolutions match replay": lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(untouched=False),
         "snapshot broadcasts match replay": lambda s: s["custody"]["withdrawals"][0][1]["newest_broadcast"][0].__setitem__(1, "unknown"),
         "snapshot origins match replay": lambda s: s["custody"]["dispositions"][0][1].update(inventory_origin=False),
+        "snapshot limits match replay": lambda s: s["limits"][0].__setitem__(2, 1),
     }
     failures = []
     baseline = jl.snapshot_pilot_checks(journal, state)
@@ -2764,9 +2809,9 @@ def stage_problems():
 
 def deposit_day_stage_problems():
     jl = modules()[0]
-    four = mainnet_specs()[:2]
-    five = copy.deepcopy(four)
-    five[0]["body"]["limits"] = copy.deepcopy(PILOT_FIVE_LIMITS)
+    five = mainnet_specs()[:2]
+    four = copy.deepcopy(five)
+    four[0]["body"]["limits"] = copy.deepcopy(PILOT_LIMITS)
     forms = {"four": four, "five": five}
     found, saved = [], jl.DEPOSIT_DAY_MAINNET_LATER
     try:
@@ -3213,6 +3258,9 @@ def main():
                 print(f"FAIL {what} is refused: {named}")
             else:
                 CONFIRMED["mainnet taken"] += 1
+        for failure in expiry_clock_problems():
+            fails += 1
+            print(f"FAIL the unprepared age's clock: {failure}")
         for failure in secp_problems():
             fails += 1
             print(f"FAIL secp256k1: {failure}")
@@ -3258,6 +3306,38 @@ def main():
     if fails:
         sys.exit(f"{fails} failed")
     print(f"PASS: each of the {len(modules()[0].STAGES)} stages of the mainnet vectors takes its own form and refuses every other form and every mix of two forms by their fields, and stage S2 refuses each new kind and a house account on an attempt kind ({CONFIRMED['stage']} judgements); RFC 8032's test vectors 1 and 2 sign and verify; BIP 350's addresses and Keccak-256 check; the journal line oracle takes the published vectors and refuses {CONFIRMED['refused']} planted journals, each by the check that names its breach, and takes {CONFIRMED['taken']} journals that bend no rule; of the spec 1m mainnet journal it refuses {CONFIRMED['mainnet refused']} planted journals, each by exactly the checks it names ({CONFIRMED['more than one check']} name more than one), and takes {CONFIRMED['mainnet taken']}; of the plan 1zr pilot-eth journals it refuses {CONFIRMED['pilot-eth refused']} planted journals, each after its valid control is taken, by exactly the checks it names, and takes {CONFIRMED['pilot-eth taken']}; anvil's test keys derive their addresses and RFC 6979 signs as published; a format-1 account whose random id starts with ff stays a user account")
+
+
+def expiry_clock_problems():
+    jl = modules()[0]
+    problems = []
+    r = jl.Replay()
+    w = jl.Withdrawal("0000000000000000000000000000a001", {"rail": "BTC/bitcoin", "to": "bc1q", "amount": "20000", "fee": "0"})
+    w.state = "in_flight"
+    w.authorized[2] = {"kind": "bump"}
+    w.auth_time[2] = w.auth_high[2] = jl.instant("2026-11-21T01:00:00.000000Z")
+    r.aging[27] = w
+    def at(t):
+        return {"time": f"2026-11-21T{t}:00.000000Z"}
+    r.advance_time(at("01:10"))
+    if w.auth_high[2] != jl.instant(at("01:10")["time"]):
+        problems.append("an open withdrawal's unprepared bump does not take a later record's time")
+    w.state = "completed"
+    r.advance_time(at("02:41"))
+    if w.auth_high[2] != jl.instant(at("01:10")["time"]):
+        problems.append("a closed withdrawal's unprepared bump took a record's time after it closed, as the writer does not (ledgers.rs inventory_tick)")
+    w.state = "in_flight"
+    r.advance_time(at("01:20"))
+    if w.auth_high[2] != jl.instant(at("01:20")["time"]):
+        problems.append("a reopened withdrawal's unprepared bump does not take a record's time again")
+    pre_tick = getattr(jl, "PRE_TICK_KINDS", None)
+    if pre_tick is None:
+        return problems + ["the checker names no kinds that tick their time before they are booked"]
+    if "withdrawal_completed" in pre_tick or "withdrawal_failed" in pre_tick:
+        problems.append("a completion or failure that closes a withdrawal ticks its own time first, which the writer does not")
+    if "attempt_resolved" not in pre_tick or "withdrawal_prepared" not in pre_tick:
+        problems.append("a resolution or a preparation does not tick its time before it is booked, as the writer does")
+    return problems
 
 
 def reuse_nonce(doc):

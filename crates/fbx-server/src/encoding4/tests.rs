@@ -308,6 +308,14 @@ fn mainnet_snapshot_rejects_malformed_pilot_fields() {
         .expect_err("unsorted origin");
 }
 
+/// Plan 1zs section 4, slice 15 part 2a: every pilot-rules journal's limits carry `deposit_day`,
+/// so a `pilot` map with spec 1m's 50,000 pins and no `deposit_day` is refused, as both oracles
+/// refuse the same state.
+#[test]
+fn a_snapshot_with_spec_1ms_pins_and_no_deposit_day_is_refused() {
+    mainnet_cases(&["pins with an empty deposit_day"]);
+}
+
 #[test]
 fn test_snapshot_keeps_its_existing_bytes() {
     fixture_bytes(
@@ -1368,8 +1376,8 @@ async fn recovery_restores_parent_inventory_and_flags() {
     );
     assert_eq!(
         field(added, "state"),
-        &Value::Text("pending".to_owned()),
-        "a wallet added after the recovery is pending"
+        &Value::Text("active".to_owned()),
+        "a wallet added after the recovery is active once the deposit-day journey's clock passes its active_at"
     );
     let added = wallet(
         &end,
@@ -1378,8 +1386,8 @@ async fn recovery_restores_parent_inventory_and_flags() {
     );
     assert_eq!(
         field(added, "state"),
-        &Value::Text("pending".to_owned()),
-        "the other wallet added after the recovery is pending"
+        &Value::Text("active".to_owned()),
+        "the other wallet added after the recovery is active once the deposit-day journey's clock passes its active_at"
     );
     let btc = rail_flags(&end, "BTC/bitcoin");
     assert_eq!(field(btc, "closing"), &Value::Bool(true));
@@ -1399,8 +1407,8 @@ async fn recovery_restores_parent_inventory_and_flags() {
 fn check_record_chain(vector: &[MainnetSample]) -> Vec<Record> {
     assert_eq!(
         vector.len(),
-        70,
-        "the fixture holds the journal's 70 records"
+        84,
+        "the fixture holds the journal's 84 records, the deposit-day journey (plan 1zs slice 15 part 2a) last"
     );
     let mut previous: Option<&MainnetSample> = None;
     for (i, sample) in vector.iter().enumerate() {
@@ -1569,7 +1577,10 @@ async fn check_balance_blocks(records: &[Record]) {
         }
         i = i.checked_add(1).expect("a record index");
     }
-    assert_eq!(checked, 17, "every balance record is checked");
+    assert_eq!(
+        checked, 23,
+        "every balance record is checked, the deposit-day journey's six among them"
+    );
 }
 
 /// Every line and hash of the mainnet vector, its segments as the active chain, its published
