@@ -2195,6 +2195,47 @@ the text above in these places:
 8. `a_mainnet_journal_restores_at_every_cut_as_full_replay` is not built in A2: no merge is named
    for it and its wrong builds are B's.
 
+**B as built (2026-12-20).** Merge B differs from the text above in these places:
+1. Two rules of A1's readers were wrong for states the writer now writes, and B corrects them in the
+   decoder and both oracles. A house operation's id may equal the snapshot's position: a
+   `sweep_requested` or `top_up_requested` moves no money, so its record can end a transaction (a
+   withdrawal's request cannot, its balances follow it). And the writer's `live` flag on an
+   authorization now applies the readers' rule that a live failed execution kills every attempt at
+   its nonce (`authorizations_value`).
+2. The rehearsal fixture (`snapshot_encoding_4_rehearsal_state.json`, `rehearsal_deposit_day` at
+   record 40) is regenerated too, from the line checker's replay; row 53 did not name it. The mainnet
+   records 29 and 48 are the line checker's replay; the new `snapshot_encoding_4_mainnet_early.hex`
+   must equal A1's `_mainnet_early_zr.hex`, which `journal_lines_selftest.py` checks and the writer
+   of `--write-snapshots` never rewrites. The edge fixture is hand-made, as since spec 1m: its four
+   keys come from the line checker's replay at its record 56 with its own house address as sender,
+   and each Ethereum outcome takes the gas of the replay's same outcome (occurrence 1's for its
+   made-up occurrence 2).
+3. `fill_from` compares plan 1zr's parts for every pilot-rules state, deriving `indices` and
+   `sender_nonces` when the state carries none (the writer's own ledgers), and adds a `spender gas`
+   part. A pilot map without plan 1zr's group is refused at read (`restore_pilot`), as at decode.
+   From B a completion's gas is part of its operation's value, so a gas plant is refused by the
+   operation's part (`house operations`) before `receipt gas`; A2's two tests say so.
+4. Row 54's house fixtures are checked by `the_house_snapshot_fixtures_are_the_writers_bytes`, not
+   inside `check_published_cuts`. `a_reopened_failed_execution_restores_its_state` is not a test of
+   its own: the every-cut test restores between sweep 4's failed execution and its reopening in
+   `rehearsal_sepolia` and compares the whole state. `a_restored_writer_answers_a_repeated_house_request_with_its_record`
+   is `a_restored_writer_refuses_a_repeated_house_client_id`: the request call that answers is S6's.
+   `a_snapshot_with_a_wrong_sweepable_or_nonce_is_refused` is not built: it passes on A2's code,
+   where the decoder refuses the nonce plant (it recomputes `sender_nonces`) and A2's
+   `a_new_form_object_with_one_wrong_value_is_refused` the amount plant, so it would test nothing B
+   changes. Row 41's wrong build (`fill_from` not taking `house_client_ids`) is not observable: the
+   object's own house operations give the restored writer its client ids.
+5. The every-cut test passes over a cut strictly between a `reconciliation` and the earlier cut it
+   names (records 68 to 89 of `mainnet_usdt`, 64 to 95 of `rehearsal_sepolia`): the writer refuses a
+   reconciliation whose cut is before its newest snapshot, so no journal holds a snapshot there.
+6. `an_old_form_snapshot_that_restores_today_still_restores` keeps its name and loses its assertion
+   that the writer writes plan 1zs's form; it still restores the writer's snapshot after record 44's
+   transaction. The A2 scan-cost test is unchanged: its object, the writer's state without its house
+   operations, still stops the restore at its first comparison after the scan.
+7. Work bounds: the new encoder and reader paths take each outcome's and spender's gas by one
+   `BTreeMap` lookup and walk each list once; no new path scans a list per item, so the decoder's
+   test-only `Reads` counter is unchanged.
+
 **Size.** About three builder sessions, one per merge (A1 about 1.5 days, A2 about 1 day, B about
 1 day).
 
