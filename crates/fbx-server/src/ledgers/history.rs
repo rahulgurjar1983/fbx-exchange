@@ -440,7 +440,7 @@ impl Ledgers {
             }
             "withdrawal_failed" => {
                 let failure = crate::ledgers::gas_failure_of(zr)?;
-                self.note_gas_failure(failure.id, failure.occurrence);
+                self.note_gas_failure(failure.id, failure.occurrence, failure.gas.clone());
                 self.failed(
                     failure.id,
                     failure.occurrence,
@@ -559,24 +559,25 @@ impl Ledgers {
     /// carry: every record's position, each disposition's rail and reason, and the removals and
     /// credits out of earlier occurrences. The error names the first part that differs.
     ///
-    /// An object in plan 1zr's form of the `pilot` map is also compared on its house operations,
-    /// failed executions, `indices`, `sender_nonces` and receipt gas, the carried `indices` and
-    /// `sender_nonces` against what the journal's records derive. An object without that group
-    /// carries none of them, so they are taken from `history` alone (plan 1zs slice 15 part 3,
-    /// 3.2, until merge B).
+    /// A pilot-rules state is also compared on its house operations, failed executions,
+    /// `indices`, `sender_nonces`, receipt gas and spender gas: an object's carried `indices`
+    /// and `sender_nonces`, else the ones its state derives, against what the journal's records
+    /// derive (plan 1zs slice 15 part 3, 3.2).
     pub(crate) fn fill_from(&mut self, mut history: Self) -> Result<(), String> {
         history.take_marks(self)?;
-        let carried = self.carried.take();
-        let (ours, theirs) = match carried {
-            Some(c) => (
-                self.history_parts(Some((c.indices, c.sender_nonces)))?,
-                history.history_parts(Some((
-                    history.indices_value()?,
-                    history.sender_nonces_value(),
-                )))?,
-            ),
-            None => (self.history_parts(None)?, history.history_parts(None)?),
+        let ours_zr = match self.carried.take() {
+            Some(c) => Some((c.indices, c.sender_nonces)),
+            None if self.is_pilot_rules() => {
+                Some((self.indices_value()?, self.sender_nonces_value()))
+            }
+            None => None,
         };
+        let theirs_zr = ours_zr
+            .is_some()
+            .then(|| Ok::<_, String>((history.indices_value()?, history.sender_nonces_value())))
+            .transpose()?;
+        let ours = self.history_parts(ours_zr)?;
+        let theirs = history.history_parts(theirs_zr)?;
         if ours.len() != theirs.len() {
             return Err(
                 "its custody history holds a different number of parts than the journal's"
@@ -735,6 +736,7 @@ impl Ledgers {
             parts.push(("indices", indices));
             parts.push(("sender nonces", sender_nonces));
             parts.push(("receipt gas", self.receipt_gas_value()?));
+            parts.push(("spender gas", self.spender_gas_value()?));
         }
         Ok(parts)
     }

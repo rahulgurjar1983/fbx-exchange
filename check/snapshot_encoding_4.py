@@ -886,7 +886,7 @@ def keys(v):
 
 
 def snapshot(v):
-    PILOT_RULES["on"] = isinstance(v, dict) and isinstance(v.get("pilot"), dict) and any(k in v["pilot"] for k in PILOT_RULES_KEYS)
+    PILOT_RULES["on"] = isinstance(v, dict) and isinstance(v.get("pilot"), dict)
     fields = [
             ("format", fixed(4, "format")),
             ("position", position),
@@ -1084,7 +1084,7 @@ def house_operations_consistent(state, house, tokens):
     need(len(clients) == len(set(clients)), "house operations: a client_id repeated")
     for i, o in sorted(house.items()):
         need(i not in dict(c["withdrawals"]), "house operations: an id is also a withdrawal's")
-        need(i < at, f"house operation {i} is not before the snapshot's position {at}")
+        need(i <= at, f"house operation {i} is after the snapshot's position {at}")
         if o["kind"] == "top_up":
             swept = house.get(o["sweep"])
             need(swept is not None and swept["kind"] == "sweep" and o["sweep"] < i and network_of(swept["rail"]) == network_of(o["rail"]), "house operation: a top-up's sweep is not a lower sweep on its network")
