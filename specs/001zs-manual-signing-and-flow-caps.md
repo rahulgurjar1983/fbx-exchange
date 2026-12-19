@@ -908,14 +908,27 @@ rehearsal before real money needs exactly this: the writer must replay a pilot-r
 Bitcoin testnet4, and CI must replay one on regtest. The launch refusal (`pilot_launch_refusal`,
 `PILOT_LAUNCH_LATER`) is not part 2b's; it stays until plan 1zr's S6 (part 3 and after), and
 `the_writer_launches_no_pilot_rules_journal` and
-`a_pilot_rules_launch_waits_for_slice_15s_authorization_times` keep passing unchanged.
+`a_pilot_rules_launch_waits_for_slice_15s_authorization_times` keep passing unchanged. So the
+staging proof (the staging stack launches and replays a rehearsal journal on testnet4) waits for
+the slice that lifts the launch refusal, plan 1zr's S6 (overseer, 2026-12-19). Part 2b proves
+replay and snapshot in CI only, on the vector journals.
 
 **The rule.**
 
 1. Six network names are pilot-capable. Three are the Bitcoin family: `bitcoin` (mainnet),
    `bitcoin-testnet4` and `bitcoin-regtest`. Three are the Ethereum family: `ethereum` (chain id
    1), `ethereum-sepolia` (11,155,111) and `ethereum-anvil` (31,337). No other name is in either
-   family, so a Tron rail is in neither.
+   family, so a Tron rail is in neither. Being in neither family is not a refusal by itself.
+   Only a pilot-rules path refuses a rail outside both families, and no pilot-rules journal has a
+   Tron rail. Test journals keep their Tron rails. The API's withdrawal route
+   (`crates/fbx-api/src/http.rs:6511`, for any configured `BTC` or `USDT` rail, so `USDT/tron-nile`
+   and `USDT/tron-tre` too) keeps calling `withdrawal_address`. Its Tron branch
+   (`address.rs:47-53`: base58check, 21 bytes, version byte 0x41, behind `starts_with("tron")`)
+   and its EIP-55 Ethereum branch (`address.rs:21-46`) stay as they are. Only its Bitcoin branch
+   (`address.rs:9-19`) takes the predicate. `tron_version_and_checksum`
+   (`crates/fbx-journal/tests/address.rs:80`) must keep passing, and part 2b adds
+   `a_tron_test_rail_still_validates_its_withdrawal_address`, which calls the route on a
+   `USDT/tron-nile` test rail.
 2. A canonical Bitcoin address is a lower-case segwit address of its network: version 0 with a
    20-byte program (P2WPKH) or version 1 with a 32-byte program (P2TR), whose human-readable part
    is `bc` on `bitcoin`, `tb` on `bitcoin-testnet4` and `bcrt` on `bitcoin-regtest`. Every other
@@ -923,8 +936,16 @@ Bitcoin testnet4, and CI must replay one on regtest. The launch refusal (`pilot_
    form is refused, as today on mainnet.
 3. A journal of one network refuses every other network's form. A mainnet journal never takes a
    `tb` or `bcrt` address. A rehearsal journal never takes a `bc` address. A testnet4 journal
-   never takes `bcrt`, and a regtest journal never takes `tb`. Testnet4 shares `tb` with testnet3
-   and signet, so such an address is not told apart from theirs; no journal names those networks.
+   never takes `bcrt`, and a regtest journal never takes `tb`.
+3a. Testnet3, testnet4 and signet all use `tb` (the `bitcoin` crate maps all three to
+   `KnownHrp::Testnets`), so no rule can tell their addresses apart: an address is only a script
+   with a network label, and the three label it the same. This is acceptable for two reasons.
+   The journal names its network (`BTC/bitcoin-testnet4` in its `launch`), so the writer reads
+   every `tb` address as a testnet4 script. And the chain that coins move on is chosen by the
+   custody node, not by the address: the custody service runs `bitcoin-cli -testnet4` against a
+   testnet4 node (`check/pilot_custody_smoke.py:198`), so a `tb` address minted for signet is
+   paid, if at all, on testnet4, where it is the same script. No mainnet value can reach a `tb`
+   address, and mainnet refuses `tb` (rule 3).
 4. An output script becomes an address only under its journal's network: the same P2WPKH script
    is `bc1…` in a mainnet journal and `tb1…` in a testnet4 journal, and a preparation is
    compared with the authorized destination and the house addresses in that form.
@@ -967,8 +988,39 @@ predicate itself is ours, because no library knows this exchange's network names
   part or chain id. `check/journal_lines.py` and both oracles load it the way they load
   `bech32_bip350.py`. It replaces `BECH32_HRP` and `family` in the line checker.
 
-**The inventory (found 2026-12-19 by reading; file:line on the head of `q/15c`).** "Changes" means
-the place must take rule 1's family, not the exact name. "Stays" gives the reason it stays.
+**Mainnet compatibility, read from today's code.** The hand-rolled `canonical_address` calls
+`bech32::segwit::decode` (bech32 0.11.1, `SegwitHrpstring::new`), then requires the `bc` part,
+v0 with 20 bytes or v1 with 32 bytes, and a re-encoding equal to the input. For mainnet it does
+the following today, and the `bitcoin` crate path must give the same answer for each:
+
+| Input | Today | After part 2b |
+| --- | --- | --- |
+| lower-case P2WPKH (`bc1q…`, 20 bytes) or P2TR (`bc1p…`, 32 bytes) | taken as written | taken as written |
+| legacy P2PKH (`1…`) or P2SH (`3…`) | refused: base58 has no `1` separator before valid bech32 characters, so `decode` fails | refused: `address_type()` is `P2pkh` or `P2sh` |
+| all upper case (`BC1Q…`) | refused: `decode` takes it, but the lower-case re-encoding differs | refused: `to_string()` differs |
+| mixed case | refused: `decode` returns `MixedCase` | refused: the parser refuses mixed case |
+| P2WSH (v0, 32 bytes) | refused by the length rule | refused: type `P2wsh` |
+| v1 with 2 bytes (P2A) or other lengths; v2 to v16 | refused by the version and length rule | refused: type `P2a` or none |
+| v0 with a bech32m checksum, or v1 or above with a bech32 checksum | refused: `decode` checks the BIP 350 variant per version | refused: the crate parses with the same `bech32` 0.11 rule |
+| `tb…` or `bcrt…` on mainnet | refused: the part is not `bc` | refused: `require_network(Bitcoin)` |
+
+So part 2b changes no mainnet answer. The test
+`every_mainnet_vector_address_passes_through_the_new_predicate_unchanged` takes every address in
+`record_lines_mainnet.json` and in the three mainnet snapshot fixtures
+(`snapshot_encoding_4_mainnet_state.json`, `_mainnet_early_state.json`, `_mainnet_edge_state.json`).
+It requires `canonical_address` to accept each one with exactly its current text, and every
+output script in the vector's prepared transactions to map to the same text as today's function.
+`each_network_takes_only_its_own_bitcoin_form` pins every refused row above, for each network.
+The mainnet vector holds four distinct P2WPKH addresses and one P2TR address
+(`grep -o 'bc1[pq][a-z0-9]*' crates/fbx-journal/tests/record_lines_mainnet.json | sort -u`), so
+both taken shapes are pinned by real vector text.
+
+**The inventory (found 2026-12-19; file:line on the head of `q/15c`).** The search covered every
+string literal of the six network names, every rail id, `bc`, `tb`, `bcrt` and `0x`, every
+`starts_with`, `startswith`, `split('-')` and `matches!` on a network, and `hrp::` and
+`Network::` in the non-test code of `crates/fbx-journal/src`, `crates/fbx-server/src`,
+`crates/fbx-api/src` and the three Python checkers, with the lint's patterns below. "Changes" means the place must take rule 1's family, not the
+exact name. "Stays" gives the reason it stays. "Data" is a listed table the lint allows.
 
 | # | Place | Today | Becomes |
 | --- | --- | --- | --- |
@@ -994,8 +1046,8 @@ the place must take rule 1's family, not the exact name. "Stays" gives the reaso
 | 20 | `state4.rs:477` `restore_pilot` | `is_mainnet()` | `is_pilot_rules()` |
 | 21 | `state4.rs:913` `dispositions_value` | `is_mainnet()` | `is_pilot_rules()` |
 | 22 | `state4.rs:977` (withdrawals) | `is_mainnet()` | `is_pilot_rules()` |
-| 23 | `state4.rs:1588-1594` (restore's terms) | `Custody::new(rails, operators)`, so `pilot_rules` is lost; `mainnet` from the rails | a `pilot` map on a rehearsal rail set gives `with_pilot_rules()`, applied before `with_limits` (which refuses `deposit_day` outside pilot rules, `custody.rs:632`); the flag is `is_pilot_rules()` |
-| 24 | `fbx-server/src/restore4.rs:184-196` `same_terms` | compares rails and operators | also `is_rehearsal()`, both ways |
+| 23 | `state4.rs:1588-1594` (restore's terms) | `Custody::new(rails, operators)`, so `pilot_rules` is lost; `mainnet` from the rails | (i) keep the flag: a `pilot` map on a rehearsal rail set gives `with_pilot_rules()` on the rebuilt terms, and the local flag is `is_pilot_rules()`. The order against `with_limits` does not matter: `with_limits` (`custody.rs:698-701`) checks only `Limits::check` against the rails, and the launch decoder itself applies the limits first and the flag after (`record.rs:686-701`), with `check_deposit_day_form` last. The restore never calls `check_deposit_day_form` |
+| 24 | `fbx-server/src/restore4.rs:184-196` `same_terms` | compares rails and operators | (ii) also compares `is_rehearsal()` with the launch record's terms, both ways |
 | 25 | `fbx-server/src/encoding4.rs:2256-2261` `rails_consistent` | `pilot` present exactly when a rail is mainnet | rule S1 below |
 | 26 | `encoding4.rs:2492` (house records) | the Ethereum set is exactly `ethereum` | each Ethereum-family network |
 | 27 | `encoding4.rs:2686` `collect_authorizations` | `== "bitcoin"` | Bitcoin family |
@@ -1010,8 +1062,17 @@ the place must take rule 1's family, not the exact name. "Stays" gives the reaso
 | 50 | `journal_lines.py:2419` (check text) | says "bc1" and "Tether's contract" | names the three parts and the journal's tokens (rules 2 and 5); plants naming it follow the new text |
 | 51 | `journal_lines.py:115`, `204-209`, `215`, `225`, `425`, `431` (`BECH32_HRP`, `family`, `family(..) == "bitcoin"`) | right by family, spelled with the name | `check/networks.py` calls, the same answers |
 | 52 | `snapshot_encoding_4.py:657`, `668`; `_5.py:672`, `683` (`split("-", 1)[0] == "ethereum"`) | right by family, spelled with the name | `check/networks.py` calls, the same answers |
+| 53 | `fbx-journal/src/custody_kinds/zr.rs:152` (a house operation's rail) | `network.split('-').next() != Some("ethereum")`: right by family | `network_family` is `Ethereum` |
+| 54 | `ledgers.rs:1124-1128` (chain id) and `ledgers.rs:1133-1135` `ethereum_network` | the three Ethereum names and a prefix test | move into `network_family` |
+| 55 | `ledgers.rs:1084-1087`, `encoding4.rs:2218-2220`, `journal_lines.py:133`, `487`, `snapshot_encoding_4.py:41`, `929`, `_5.py:41`, `938` (`fee_coin`, `FEE_COIN`) | by family via `split('-')`, with Tron | Bitcoin and Ethereum from the predicate; Tron by its prefix, as today (fee coins are not a pilot rule) |
+| 56 | `journal_lines.py:114` `CHAIN_IDS` | the three chain ids | moves into `check/networks.py` |
+| 57 | `fbx-api/src/internal_protocol.rs:994` (a credit's origin) | `starts_with("ethereum")`: an Ethereum origin is one address | `network_family` is `Ethereum`, the same rule as row 7 |
+| 58 | `address.rs:21`, `47` (`withdrawal_address`) | `starts_with("ethereum")`, `starts_with("tron")` | Ethereum from the predicate; Tron stays as is (rule 1) |
+| s5 | `fbx-api/src/http.rs:2802-2804` `finality` | already by family, for the page | stays: a display answer, not a pilot rule; the lint does not scan `http.rs` (below) |
+| s6 | `custody.rs:1008`, `ledgers.rs:1501`, `4176`, `4182`, `journal_lines.py:120`, `409`, `420`, `snapshot_encoding_4.py:754`, `_5.py:769` (`"0x"`) | the Ethereum hex form | stays: the same on every Ethereum network |
+| s7 | `fbx-api/src/internal_protocol.rs:74-79` `network_ok`, `custody_kinds.rs:1846-1851` `check_network`, `encoding4.rs:984-990` `is_network` | the grammar of a network name | stays: no family meaning, and no name literal |
+| d1 | `custody.rs:13-45`, `encoding4.rs:60-72`, `journal_lines.py:107-113`, `snapshot_encoding_4.py:30-34`, `687`, `691`, `_5.py:30-34`, `702`, `706` | rail-id and network-name tables | data: allowed by name in the lint |
 | s1 | `ledgers.rs:828`, `encoding4.rs:2997`, `snapshot_encoding_4.py:1113`, `snapshot_encoding_5.py:1122`, `journal_lines.py:2303` | spec 1m's ungassed resolution only on `USDT/ethereum` | stays: a rehearsal resolution carries gas (plan 1zr form), and a snapshot holding one is held until part 3 (`snapshot_hold`) |
-| s2 | `ledgers.rs:1085`, `encoding4.rs:2219` `fee_coin` | split on `-` | stays: already by family |
 | s3 | `encoding4.rs:60`, `1195`; `snapshot_encoding_4.py:513`; `_5.py` the same | mainnet and test rails are not mixed | stays |
 | s4 | `custody.rs:559`, `encoding4.rs:1201`, `snapshot_encoding_4.py:515`, `_5.py:530`, `journal_lines.py:614` | `USDT/ethereum` names Tether's constant | stays: a mainnet-only pin |
 
@@ -1021,26 +1082,37 @@ test journal's replay and bytes cannot change, although the test fixture
 `snapshot_encoding_4_state.json` uses the regtest rails.
 
 **How a reviewer proves the inventory complete.** Tests alone cannot: a missed `== "bitcoin"` in
-`live` or `killers` gives the same answer for a plain send and completion. So part 2b adds
-`check/network_literals.py`, modeled on `check/timing_literals.py` (comments and `#[cfg(test)]`
-modules blanked, `tests/` folders skipped), with `check/network_literals_selftest.sh`. It scans
-the readers of a pilot-rules journal: `crates/fbx-journal/src`, `crates/fbx-server/src`,
-`check/journal_lines.py`, `check/snapshot_encoding_4.py` and `check/snapshot_encoding_5.py`. It
-fails on a comparison of a network with a family name (`== "bitcoin"`, `!= "bitcoin"`,
-`== "ethereum"`, `!= "ethereum"`), a fixed segwit part (`hrp::BC`, `hrp::TB`, `hrp::BCRT`,
-`"bc"`, `"tb"`, `"bcrt"`), and `is_mainnet()` outside `crates/fbx-journal/src/custody.rs`. Its
-only allowed lines are `network_family` and `check/networks.py`, which it does not scan. The
-selftest plants each pattern once and requires a failure. CI runs both beside
-`timing_literals.py`, and the README gains one Verify row ("Every network test names a family").
-Outside that scope, three uses were read and are right as they are: `fbx-api/src/http.rs:2802-2804`
-already tests by family, and `fbx-api/src/launch_terms.rs:124` and `fbx-io/src/db.rs:1640` mean
-mainnet only. Before the lint lands, the reviewer's command is
+`live` or `killers` gives the same answer for a plain send and completion. A list of forbidden
+comparisons cannot either: it misses `== 'bitcoin'`, `"bitcoin" == network`,
+`matches!(network, "bitcoin")`, `starts_with("bitcoin")` and `split('-')` forms (Codex review,
+2026-12-19). So the lint is an allowlist. Part 2b adds `check/network_literals.py`, modeled on
+`check/timing_literals.py` (comments blanked, `#[cfg(test)]` modules blanked, `tests/` folders
+and `tests.rs` files skipped), with `check/network_literals_selftest.sh`.
+1. It scans `crates/fbx-journal/src`, `crates/fbx-server/src`, `crates/fbx-api/src`,
+   `check/journal_lines.py`, `check/snapshot_encoding_4.py` and `check/snapshot_encoding_5.py`.
+2. It finds every string literal, in either quote style, whose text is one of the six network
+   names, a rail id (`BTC/…`, `ETH/…`, `USDT/…`, `TRX/…`), a family prefix (`bitcoin`,
+   `ethereum`, `bitcoin-`, `ethereum-`, `tron`, `tron-`) or a segwit part (`bc`, `tb`, `bcrt`,
+   `bc1`, `tb1`, `bcrt1`). It also finds `hrp::BC`, `hrp::TB`, `hrp::BCRT`, `Network::Bitcoin`,
+   `Network::Testnet4`, `Network::Testnet`, `Network::Signet`, `Network::Regtest`, and
+   `is_mainnet()`.
+3. Each hit fails unless its file and line range is on the lint's allowlist. The list holds the
+   predicate (`network_family` in `crates/fbx-journal/src/address.rs`, and `check/networks.py`,
+   which the lint does not scan), the data tables of row d1, the rows marked "stays" (s1, s3 to
+   s7), Tron's branch of `withdrawal_address`, `is_mainnet()` in `custody.rs` and its callers
+   that mean mainnet (`fbx-api/src/launch_terms.rs:124`; `fbx-io` is not scanned), and
+   `http.rs:2802-2804`. Each entry names its row in this table. An entry that no longer matches
+   a hit also fails, so the list cannot go stale.
+4. The selftest plants each form once in a scratch copy and requires a failure: `== "bitcoin"`,
+   `== 'bitcoin'`, `"bitcoin" == network`, `!= "ethereum"`, `matches!(network, "bitcoin")`,
+   `Some("bitcoin")` in a match, `starts_with("bitcoin-")`, `startswith("ethereum")`,
+   `split('-').next() == Some("ethereum")`, `"BTC/bitcoin-regtest"` outside a table, `"bcrt"`,
+   `hrp::BC` and `Network::Regtest`. It also plants a stale allowlist entry.
+CI runs both beside `timing_literals.py`, and the README gains one Verify row ("Every network
+name in the journal's readers is in the predicate or a listed table").
 
-`rtk proxy grep -rnE '[=!]= *"(bitcoin|ethereum)"|hrp::(BC|TB|BCRT)\b|"(bc|tb|bcrt)"|is_mainnet\(\)' crates/fbx-journal/src crates/fbx-server/src check/journal_lines.py check/snapshot_encoding_4.py check/snapshot_encoding_5.py`
-
-and every line it prints must be in a test, the predicate, or a row marked "stays" above. On
-2026-12-19 its non-test lines are all in rows 1 to 52, plus `ethereum_network`
-(`ledgers.rs:1134`, which moves into `network_family`) and `is_pilot_rules` (`custody.rs:651`).
+On 2026-12-19 a search with these patterns finds 83 literal hits in non-test code, plus the
+rail-id tables. Every hit is in rows 1 to 58, s1 to s7 or d1.
 
 **What lifts `REHEARSAL_LATER`.** At replay, `check_pilot_launch` drops the refusal and holds a
 rehearsal launch to the exact pilot caps, as a mainnet one (row 9). At snapshot, `encoding_4`
@@ -1122,8 +1194,16 @@ the preparation (the script reads as `bc1…`). So it needs every part of rows 1
 - Every carried value has a restore check that is never skipped on a null side. Part 2b carries
   one new fact, "this is a rehearsal journal", by the map's presence. The restore compares it with
   the launch both ways: a map on a test journal's object is refused, and no map on a rehearsal
-  journal's object is refused. Each has a planted case
-  (`a_rehearsal_flag_differing_from_the_launch_is_refused`).
+  journal's object is refused. Two plants isolate the two places. With (i) missing, a true
+  rehearsal snapshot restores as a test journal and then differs from full replay
+  (`a_restored_rehearsal_keeps_its_pilot_rules`: the restored ledgers' `is_rehearsal()` and the
+  next pilot-rules record's answer equal full replay's). With (ii) missing, a rehearsal
+  journal's object with its `pilot` map removed is taken, because the decoder reads it as a test
+  journal on the regtest rails and nothing compares it with the launch
+  (`a_rehearsal_flag_differing_from_the_launch_is_refused`). The first fails only without (i).
+  The second fails only without (ii): with (i) missing, the object still rebuilds as a test
+  journal's and (ii) still refuses it. The reverse plant (a test journal's object carrying a
+  `pilot` map) needs both places and is kept as a third case.
 - Restore work does not grow with journal length. The new check reads only the generation's
   first record, which the restore already reads. `a_restore_reads_no_more_rows_for_a_longer_journal`
   stays green, and the rehearsal restore test uses its row counter.
@@ -1139,33 +1219,65 @@ the preparation (the script reads as `bc1…`). So it needs every part of rows 1
 
 **Tests (part 2b), each failing before its code.** `a_rehearsal_journal_enforces_deposit_day`;
 `the_writer_books_plan_1zr_records_in_mainnet_and_rehearsal_journals` (the flip);
-`each_network_takes_only_its_own_bitcoin_form` (a table over the three networks, the four
-segwit shapes, upper case and the other networks' forms, for `canonical_address`);
+`each_network_takes_only_its_own_bitcoin_form` (a table over the three networks and every row of
+the mainnet compatibility table, for `canonical_address`);
+`every_mainnet_vector_address_passes_through_the_new_predicate_unchanged`;
 `a_script_reads_as_its_networks_address` (`bitcoin_script_address`);
+`a_tron_test_rail_still_validates_its_withdrawal_address`;
+`a_rehearsal_bitcoin_withdrawal_is_authorized_and_prepared_on_its_network` (rows 4, 11, 13, 14);
+`a_rehearsal_owner_wallet_takes_its_networks_address_and_base64_evidence` (rows 1, 8, 17);
+`a_rehearsal_house_pair_shares_one_address` (row 10);
+`a_rehearsal_ethereum_origin_is_one_address` (rows 7 and 57);
 `a_rehearsal_snapshot_restores_to_the_replayed_state` (regtest at the S3 cut; testnet4 at the S4
 cut); `the_rehearsal_snapshot_fixture_is_the_writers_bytes`;
-`a_rehearsal_flag_differing_from_the_launch_is_refused`;
-`a_pilot_map_on_rails_that_are_not_pilot_capable_is_refused`;
-`a_rehearsal_house_pair_shares_one_address` (row 10);
-`a_rehearsal_ethereum_origin_is_one_address` (row 7). Also the line checker's new plants and the
-fixture checks, both oracles' selftest plants, and `check/network_literals_selftest.sh`.
+`a_restored_rehearsal_keeps_its_pilot_rules` (row 23);
+`a_rehearsal_flag_differing_from_the_launch_is_refused` (row 24);
+`a_pilot_map_on_rails_that_are_not_pilot_capable_is_refused`. Also the line checker's new plants
+and fixture checks, both oracles' selftest plants, and `check/network_literals_selftest.sh`.
+Rows 5, 12, 15 and 16 (liveness, recovery and killers) have no test of their own: a plain send
+gives the same answer either way. The lint proves them.
 
-**Build order.** One commit of tests, then one of code, per step:
-1. `network_family`, `canonical_address`, `bitcoin_script_address`, `check/networks.py` and the
-   line checker's rows 48 to 51, with their unit tests and plants.
-2. The writer's rows 4 to 17 and the replay lift (row 9), the vector append, the flip and
+**The cut: two merges, and no state on main where a rehearsal replays but cannot snapshot**
+(Codex review P1, 2026-12-19). The launch refusal stops a new pilot-rules launch, but a writer
+started on a database that already holds a rehearsal journal replays it and goes on writing. If
+replay were lifted before snapshot, that journal could grow with no snapshot. So both lifts land
+in one merge.
+
+Part 2b-i. `REHEARSAL_LATER` still refuses at replay and at snapshot, unchanged. One commit of
+tests, then one of code:
+1. `network_family`, `check/networks.py`, `canonical_address` and `bitcoin_script_address`
+   through the `bitcoin` crate (rows 1 to 3, 53, 54, 56, 58), and the line checker's rows 48 to
+   51 and 55.
+2. The writer's family rows (4 to 8, 10 to 17) and the API's row 57.
+Every test of 2b-i is red before its code and green after, without the lift. The unit tests call
+`canonical_address`, `bitcoin_script_address` and `withdrawal_address` directly. The writer tests
+start `Ledgers` from the rehearsal vectors' terms with `Ledgers::start`, as
+`rehearsal_withdrawal` does today (`crates/fbx-server/src/ledgers/tests/zr.rs:415-440`). That
+path never calls `check_pilot_launch` or `encoding_4`, so the refusal does not stand in the way.
+For example, `a_rehearsal_bitcoin_withdrawal_is_authorized_and_prepared_on_its_network` is
+refused today at `authorize` ("authorization resource or house address", `ledgers.rs:2466-2468`, because `bitcoin` is false on regtest), and
+passes once rows 11, 13 and 14 are in. The line checker's plants run on the vectors as today.
+
+Part 2b-ii. One commit of tests, then one of code:
+3. Both lifts together: row 9 at replay, row 18 at snapshot; rows 19 to 47 and 52; restore's
+   (i) and (ii); the vector append, the rehearsal fixture, the flip and
    `a_rehearsal_journal_enforces_deposit_day`.
-3. The snapshot: rows 18 to 47 and 52, the fixture and the restore tests.
-4. `check/network_literals.py`, its selftest, the CI step and the README row. It lands last
-   because it fails until steps 1 to 3 are in.
+4. `check/network_literals.py`, its selftest, the CI step and the README row. The lint lands in
+   2b-ii because the decoder and oracle rows (26 to 47, 52) can only go red-then-green with a
+   rehearsal `pilot` map, which exists only once the snapshot is lifted. A lint that ran in 2b-i
+   would fail on them.
+Restore's flag (rows 23 and 24) is in 2b-ii too, against the coordinator's sketch: its two tests
+need a rehearsal snapshot object written by the writer, and `encoding_4` refuses one until the
+lift.
 
 **Risks and pitfalls.**
 - A mainnet journal taking `tb` or `bcrt`, or the reverse. Rule 3's planted cases cover each
   direction in each reader.
 - A missed exact-name test, so a regtest rail falls into the Ethereum branch. The lint covers
   it.
-- `with_limits` before `with_pilot_rules` in the restore refuses every rehearsal snapshot
-  (`custody.rs:632`).
+- The restore has two separate places to get the flag right, and each can be missed alone:
+  (i) rebuilding the terms from the object (row 23) and (ii) comparing them with the launch
+  (row 24). Each has its own failing plant (see the lessons).
 - The `bitcoin` crate's parser takes upper case and P2PKH, P2SH, P2WSH and P2A forms. Without
   the round trip and type check, it widens the mainnet rule. `each_network_takes_only_its_own_bitcoin_form`
   pins each case.
@@ -1183,11 +1295,8 @@ fixture checks, both oracles' selftest plants, and `check/network_literals_selft
 pilot-rules launch (plan 1zr S6). The staging deployment itself. The writer and the custody
 adapter's testnet4 flows beyond replay.
 
-**Size.** About two builder sessions: steps 1 and 2 are one (about 1 day), and steps 3 and 4
-are the other (about 1 day). If cut, part 2b-i is steps 1 and 2. It lifts the refusal at replay
-only, and `encoding_4` keeps refusing a rehearsal journal, naming part 2b-ii. That cannot strand
-a journal, because no rehearsal journal can launch (`pilot_launch_refusal`). Part 2b-ii is steps
-3 and 4.
+**Size.** About two builder sessions: part 2b-i is one (about 1 day), and part 2b-ii is the
+other (about 1 day, the larger half). Each is one merge.
 
 ### Slice 15, part 3: Ethereum state in the snapshot (plan)
 
