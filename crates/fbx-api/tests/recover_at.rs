@@ -654,7 +654,9 @@ impl Journal {
             settings.retain(|(k, _)| k != name);
             settings.push(((*name).to_owned(), value.clone()));
         }
-        spawn(&settings)
+        let mut x = spawn(&settings);
+        x.chrony = Some(chrony_dir);
+        x
     }
 
     /// Writes house address `n` and gives the exchange's answer. A house address is the same
@@ -840,6 +842,26 @@ impl Journal {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the exchange never took the test's checkpoint");
+    }
+
+    /// Waits until the exchange's verified run answers `503 backup`: with the fake chronyc
+    /// hanging, its reads fail and the clock is not trusted, so nothing is inside (spec 1o
+    /// section 1).
+    async fn clock_untrusted(&self, x: &mut Exchange) {
+        for _ in 0..300 {
+            let (status, answer) = self.verified_run(x).await;
+            if status == 503 && answer["code"] == "backup" {
+                return;
+            }
+            assert_eq!(status, 200, "{answer}");
+            x.alive().await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "reads again every 100 ms until a failed clock read makes the run untrusted"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the verified run never answered 503 backup while chronyc hung");
     }
 
     /// Waits until the bucket holds the unbroken run through `seq`.
@@ -1036,6 +1058,7 @@ const LISTEN_SETTINGS: [&str; 4] = [
 struct Exchange {
     child: Child,
     journal: String,
+    chrony: Option<PathBuf>,
     announced: Vec<(
         &'static str,
         tokio::sync::watch::Receiver<Option<SocketAddr>>,
@@ -1080,11 +1103,19 @@ fn spawn(settings: &[(String, String)]) -> Exchange {
     Exchange {
         child,
         journal,
+        chrony: None,
         announced,
     }
 }
 
 impl Exchange {
+    /// Sets how the test's fake chronyc answers each read from now on (`answer`, `slow` or
+    /// `hang`).
+    fn clock_mode(&self, mode: &str) {
+        let dir = self.chrony.as_deref().expect("the test's fake chronyc");
+        write(dir, "mode", &format!("{mode}\n"));
+    }
+
     async fn died(&mut self) -> Option<String> {
         let exit = self.child.try_wait().expect("the child")?;
         let mut stderr = String::new();
@@ -1784,6 +1815,28 @@ async fn a_stored_segment_beyond_the_cut_is_orphaned_under_a_verifier_position()
         j.objects().await.contains_key(&past.to_string()),
         "nothing in the bucket is deleted"
     );
+}
+
+#[tokio::test]
+async fn a_posted_checkpoint_is_served_again_once_the_clock_is_trusted() {
+    let (j, checkpoint, _, _, _) = two_stored_segments().await;
+    let mut x = j.exchange(Mode::Verifier).await;
+    x.serving().await;
+    j.post_checkpoint(&mut x, checkpoint).await;
+    x.clock_mode("hang");
+    j.clock_untrusted(&mut x).await;
+    x.clock_mode("answer");
+    let (status, run) = j.verified_run(&mut x).await;
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(
+        (run["seq"].as_u64(), run["hash"].as_str()),
+        (
+            Some(checkpoint.position.seq()),
+            Some(checkpoint.hash.to_string().as_str())
+        ),
+        "the exchange answers the checkpoint the test posted: {run}"
+    );
+    x.stop().await;
 }
 
 #[tokio::test]
