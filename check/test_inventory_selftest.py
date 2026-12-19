@@ -46,6 +46,22 @@ all doctests ran in 1.36s; merged doctests compilation took 1.16s
 WITH_STANDALONE = OK + DOCS
 STRAY = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
 
+UNCLOSED = """   Doc-tests foo
+
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+"""
+CLOSED = UNCLOSED + "all doctests ran in 0.10s; merged doctests compilation took 0.09s\n"
+NEXT = """     Running tests/after.rs (target/debug/deps/after-0123456789abcdef)
+
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+"""
+THIRD = "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+
 ESC = "\x1b"
 COLOURED = OK.replace("     Running", f"{ESC}[1m{ESC}[92m     Running{ESC}[0m").replace("   Doc-tests", f"{ESC}[1m{ESC}[92m   Doc-tests{ESC}[0m").replace("test result: ok.", f"test result: {ESC}[32mok{ESC}[0m.")
 
@@ -60,6 +76,9 @@ BROKEN = {
     "a standalone doc-test that failed": (WITH_STANDALONE.replace("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s", "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s"), "failed"),
     "a result after the doc-tests ended": (WITH_STANDALONE + STRAY, "no test binary before it"),
     "a second result after a binary's own": (OK.replace("finished in 0.20s\n", "finished in 0.20s\n" + STRAY, 1), "no test binary before it"),
+    "a doc-test section whose second result has no closing line (the lost-header excerpt)": (OK + UNCLOSED, "without rustdoc's closing line"),
+    "a doc-test section with two results, then another binary and no closing line": (OK + UNCLOSED + NEXT, "without rustdoc's closing line"),
+    "a log that ends inside a doc-test section holding three results": (OK + UNCLOSED + THIRD, "without rustdoc's closing line"),
     "a doc-test section that ends with no result": (OK + "   Doc-tests fbx_io\n\nrunning 1 test\nall doctests ran in 1.36s; merged doctests compilation took 1.16s\n", "no test result"),
 }
 
@@ -84,6 +103,9 @@ def main():
     for want in ["| fbx_io: doc-tests | 1 |", "| fbx_io: doc-tests (2) | 1 |", "PASS: 6 test binaries, 47 tests"]:
         if want not in r.stdout:
             fails.append(f"a log with standalone doc-tests lacks {want!r}: {r.stdout}")
+    r = run(OK + CLOSED + NEXT)
+    if r.returncode != 0 or "| foo: doc-tests (2) | 2 |" not in r.stdout:
+        fails.append(f"a closed doc-test section with two results is refused: {r.stdout}{r.stderr}")
     r = run(COLOURED)
     if r.returncode != 0 or "PASS: 4 test binaries, 45 tests" not in r.stdout:
         fails.append(f"a clean coloured log is refused: {r.stdout}{r.stderr}")
