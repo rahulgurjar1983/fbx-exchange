@@ -731,7 +731,9 @@ moves `MAINNET_FILE_STAGE` to `final`.
 this plan's four keys stay all or none and are taken only beside that group. Part 2a flips plan
 1zs's deposit-day switch for mainnet journals. Part 2b builds the `tb` and `bcrt` address forms
 that section 3 names and the S2 build choices left unbuilt, then lifts the rehearsal refusal at
-replay and at snapshot (the refusal names part 2b until then). Part 3 writes the four keys from
+replay and at snapshot (the refusal names part 2b until then); its plan is plan 1zs section 4,
+"Slice 15, part 2b", which also makes the writer, the decoder and both oracles refuse every rail
+token as an address, as the line checker does, and leaves the launch refusal for S6. Part 3 writes the four keys from
 the Rust encoder, lifts the S3 and S4 holds (a house operation, a record booked from a receipt's
 gas) and runs S5's tests, `house_operations_survive_restart_and_snapshot` and
 `a_snapshot_with_a_wrong_sweepable_or_nonce_is_refused`. Until part 3 those holds stand as
