@@ -69,6 +69,7 @@ running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 """
+ZERO_TWICE = ZERO_DOCS + "\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
 UNCLOSED = """   Doc-tests foo
 
 running 1 test
@@ -106,6 +107,9 @@ BROKEN = {
     "a single-result doc-test section with no closing line, then another binary": (OK + SINGLE + NEXT, "without rustdoc's closing line"),
     "a log that ends inside a single-result doc-test section": (OK + SINGLE, "without rustdoc's closing line"),
     "two running lines with no result between in an ordinary binary": (OK.replace("running 40 tests\n", "running 40 tests\nrunning 3 tests\n", 1), "second running line"),
+    "a zero-doctest section holding a second result with no closing line (a lost zero-test header)": (OK + ZERO_TWICE + NEXT, "without rustdoc's closing line"),
+    "a log that ends inside a zero-doctest section holding two results": (OK + ZERO_TWICE, "without rustdoc's closing line"),
+    "a doc-test header with nothing after it": (OK + "   Doc-tests foo\n", "no test result"),
     "a doc-test section that ends with no result": (OK + "   Doc-tests fbx_io\n\nrunning 1 test\nall doctests ran in 1.36s; merged doctests compilation took 1.16s\n", "no test result"),
 }
 
@@ -133,6 +137,9 @@ def main():
     r = run(OK + SINGLE_CLOSED + ZERO_DOCS + NEXT)
     if r.returncode != 0 or "| foo: doc-tests | 1 |" not in r.stdout or "| fbx_api: doc-tests | 0 |" not in r.stdout:
         fails.append(f"a closed single-result doc-test section and an unclosed zero-doctest one are refused: {r.stdout}{r.stderr}")
+    r = run(OK + ZERO_DOCS)
+    if r.returncode != 0 or "| fbx_api: doc-tests | 0 |" not in r.stdout:
+        fails.append(f"a log that ends with an unclosed zero-doctest section is refused: {r.stdout}{r.stderr}")
     r = run(OK + CLOSED + NEXT)
     if r.returncode != 0 or "| foo: doc-tests (2) | 2 |" not in r.stdout:
         fails.append(f"a closed doc-test section with two results is refused: {r.stdout}{r.stderr}")
