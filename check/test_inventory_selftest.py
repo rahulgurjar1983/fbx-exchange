@@ -110,6 +110,7 @@ BROKEN = {
     "a zero-doctest section holding a second result with no closing line (a lost zero-test header)": (OK + ZERO_TWICE + NEXT, "without rustdoc's closing line"),
     "a log that ends inside a zero-doctest section holding two results": (OK + ZERO_TWICE, "without rustdoc's closing line"),
     "a doc-test header with nothing after it": (OK + "   Doc-tests foo\n", "no test result"),
+    "a crashed binary whose next header is lost": (OK + "     Running unittests src/lib.rs (target/debug/deps/alpha-0123456789abcdef)\nerror: test failed, to rerun pass `--lib`\n\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n", "cargo reported an error"),
     "a doc-test section that ends with no result": (OK + "   Doc-tests fbx_io\n\nrunning 1 test\nall doctests ran in 1.36s; merged doctests compilation took 1.16s\n", "no test result"),
 }
 
