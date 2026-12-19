@@ -335,7 +335,7 @@ async fn a_segment_is_defined_once_and_its_bytes_come_only_from_its_rows() {
         reason = "lets writer a's 2 s lease lapse in real time (`PAST_SHORT`) before b takes over"
     )]
     tokio::time::sleep(PAST_SHORT).await;
-    let b = writer(&db, "b", Duration::from_secs(30)).await;
+    let mut b = writer(&db, "b", Duration::from_secs(30)).await;
     let again = b.segment(1).await.expect("read").expect("defined");
     assert_eq!(again.bytes(), defined.bytes());
     assert_eq!(b.segments().await.expect("list"), vec![defined.key()]);

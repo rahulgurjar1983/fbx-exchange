@@ -197,7 +197,7 @@ impl World {
         put.send().await.expect("a new version over a locked key");
     }
 
-    async fn same_bytes_in_governance(&self, db: &JournalDb, key: SegmentKey) {
+    async fn same_bytes_in_governance(&self, db: &mut JournalDb, key: SegmentKey) {
         let segment = db
             .segment(key.first())
             .await
@@ -497,7 +497,7 @@ async fn a_governance_lock_at_the_last_segment_is_an_integrity_breach() {
     let mut db = w.writer().await;
     let mut journal = Journal::new();
     journal.segments(&mut db, &store, 10, true).await;
-    w.same_bytes_in_governance(&db, key(10)).await;
+    w.same_bytes_in_governance(&mut db, key(10)).await;
     let (_, result, events, _) = traced_reconcile(db, &store).await;
     let error = result.expect_err("the same bytes under a governance lock");
     assert!(error.is_integrity_breach(), "{error}");
@@ -922,8 +922,8 @@ async fn the_background_walk_records_other_bytes_in_an_old_segment() {
 async fn the_background_walk_records_a_governance_lock_in_an_old_segment() {
     let w = world().await;
     let store = w.store();
-    let db = planted(50, &store, &w).await;
-    w.same_bytes_in_governance(&db, key(7)).await;
+    let mut db = planted(50, &store, &w).await;
+    w.same_bytes_in_governance(&mut db, key(7)).await;
     let (found, _, refused) = walk_finds(&w, &store, db, 7).await;
     assert!(found.why.contains("retention"), "{found:?}");
     assert!(refused.is_integrity_breach(), "{refused}");
@@ -933,7 +933,7 @@ async fn the_background_walk_records_a_governance_lock_in_an_old_segment() {
 async fn the_background_walk_records_a_short_lock_in_an_old_segment() {
     let w = world().await;
     let store = w.store();
-    let db = planted(50, &store, &w).await;
+    let mut db = planted(50, &store, &w).await;
     let segment = db
         .segment(key(5).first())
         .await
