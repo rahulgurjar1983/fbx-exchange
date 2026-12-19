@@ -1647,7 +1647,7 @@ checkers, and every test text that names "S5" or "its pilot map". "Stays" gives 
 | 35 | `encoding4.rs:3491-3521` `outflow` | withdrawals only | 3.2's conservation | A1 |
 | 36 | `state4.rs:1274-1290` `outcomes_of`, `1415` `resolutions_of` | no gas read | gas read into the object's `receipt_gas` | A2 |
 | 36b | `state4.rs:1384` `failures_of` | no spender gas read | each spender's gas read into row 38's map | B |
-| 37a | `state4.rs:476-479` (the head of `restore_pilot`) | reads plan 1zs's keys and ignores any other | refuses a map that holds plan 1zr's group: "a pilot map in plan 1zr's form waits for its restore checks (plan 1zs slice 15 part 3, merge A2)"; the writer passes the object over (review round 2) | A1 |
+| 37a | `state4.rs:476-479` (the head of `restore_pilot`) | reads plan 1zs's keys and ignores any other | refuses a map that holds plan 1zr's group: "a pilot map in plan 1zr's form waits for its restore checks (plan 1zs slice 15 part 3, merge A2)"; `snapshot::restore` passes the object over (review round 2); a start then replays and fails at the snapshot record (3.5, review round 3) | A1 |
 | 37 | `state4.rs:476-564` `restore_pilot` | row 37a's refusal | the refusal goes; `house_operations` into `withdrawals` and `house_client_ids` before `restore_authorizations` (`548`), `executions`, the carried `indices` and `sender_nonces`; records the form read | A2 |
 | 38 | `ledgers.rs:86`, `5011-5013`; `book.rs:2030-2046` | `gas_failures` a set | each failure's spenders' gas kept by txid | B |
 | 39 | `ledgers.rs:4662-4667` (in `resolve`) | gas kept only below the bound | gas kept for every resolution with a receipt | B |
@@ -1736,12 +1736,13 @@ Merge A1 (both readers, Python and Rust together; the holds stand):
 - `the_decoder_refuses_each_planted_plan_1zr_state`: every plant above, read from
   `check/snapshot_encoding_4_selftest.py --dump` as part 2a does, is refused with the oracle's text.
   Red: refused, but by "pilot: keys", and the test asserts the text.
-- `a_new_form_object_is_passed_over_until_its_restore_checks` (review round 2, row 37a): the store
-  holds `_mainnet_early_zr.hex` for `record_lines_mainnet.json` through record 29. The restore
-  refuses it with row 37a's text, and `Writer::start` passes it over and replays from the launch:
-  `restored_from()` is none, and head and watch equal a replayed writer's. Red: today it is
-  refused at decode ("pilot: keys"), so the asserted reason differs. Decode-level acceptance in A1
-  serves only the agreement of the Rust decoder with the oracles.
+- `a_new_form_object_is_passed_over_until_its_restore_checks` (review round 2, row 37a; review
+  round 3: at the restore function, not at `Writer::start`). The journal database holds
+  `record_lines_mainnet.json` through record 29 and no snapshot record. `restore4::restore` with
+  the decoded `_mainnet_early_zr` object returns the refusal of row 37a's text (an `Ok(Err)`,
+  which `snapshot::restore` reports as passed over). Red: today the decode refuses it ("pilot:
+  keys"), so the asserted reason differs. Decode-level acceptance in A1 serves only the agreement
+  of the Rust decoder with the oracles.
 
 Merge A2 (the restore scan; the holds stand; no value kept that is dropped today):
 - `a_restore_scan_books_every_plan_1zr_record_as_replay_does`: `book_history` over each pilot-eth
@@ -1754,19 +1755,18 @@ Merge A2 (the restore scan; the holds stand; no value kept that is dropped today
   Red: no such part.
 - `a_restore_over_a_long_custody_history_reads_each_custody_record_once` (3.2). Red: the restore
   stops at `ZR_LATER` after the first pages, so its count is not the custody records'.
-- `a_house_object_is_passed_over_while_the_hold_stands_and_the_writer_replays` (review round 1,
-  the rollback case of 3.5): the store holds the `_house` object for `mainnet_usdt` through record
-  51. The restore refuses it by the hold, after `fill_from` (`restore4.rs:151-154`), with the
-  hold's text, and `Writer::start` passes it over and replays from the launch: `restored_from()`
-  is none, and head and watch equal a replayed writer's. Red: after A1 the restore refuses it
-  earlier, by row 37a's text, so the reason asserted differs.
+- `a_house_object_is_refused_by_the_hold_while_it_stands` (review round 1; review round 3: at
+  the restore function). The journal database holds `mainnet_usdt` through record 51 and no
+  snapshot record. `restore4::restore` with the decoded `_house` object returns the hold's text,
+  after `fill_from` (`restore4.rs:151-154`). Red: after A1 it returns row 37a's text first.
 - `a_pilot_rules_launch_waits_only_for_slice_s6` (row 44). Red: the text names slice 15.
 - `a_new_form_object_without_house_operations_restores` (review round 2; A1's
-  `a_new_form_object_is_passed_over_until_its_restore_checks`, flipped and renamed): the same
-  object restores, `restored_from()` is its snapshot, and the restored writer's encoded state
-  equals full replay's at record 29. Red: row 37a's refusal.
-- `a_new_form_object_with_one_wrong_value_is_refused` (review round 2): the restore, not
-  `fill_from` alone, refuses each of two planted `_house` objects by part name. Both plants are
+  `a_new_form_object_is_passed_over_until_its_restore_checks`, flipped and renamed; review round
+  3: at the restore function). Over the same database, `restore4::restore` takes the object. The
+  rest of `record_lines_mainnet.json` is then replayed after it, as `restored_then` does
+  (`sweeps.rs:3331-3356`), and the encoded state equals full replay's. Red: row 37a's refusal.
+- `a_new_form_object_with_one_wrong_value_is_refused` (review round 2): `restore4::restore`, not
+  `fill_from` alone, over a database with no snapshot record, refuses each of two planted `_house` objects by part name. Both plants are
   internally consistent, so the decoder takes them, and both are refused before the hold. The
   first raises a sweep's `amount` by one (the sweepable amount is not carried); the restore
   refuses it by `house operations`. The second gives a completion's gas twice the `used` and half
@@ -1774,8 +1774,9 @@ Merge A2 (the restore scan; the holds stand; no value kept that is dropped today
   `receipt gas`. `indices` and `sender_nonces` need no such plant: the decoder recomputes both
   from the object, so a consistent wrong value needs a wrong address or record, which an older
   part refuses. Red: row 37a's refusal comes first, with another text.
-- `an_old_form_snapshot_that_restores_today_still_restores` (review round 2): the writer's own
-  snapshot of `record_lines_mainnet.json` after record 44 (old form until B; an Ethereum network,
+- `an_old_form_snapshot_that_restores_today_still_restores` (review round 2): through
+  `restored_then` (the running writer's own state, encoded, decoded and restored, with no
+  snapshot record in the database), the snapshot of `record_lines_mainnet.json` after record 44 (old form until B; an Ethereum network,
   so the scan derives `indices`; a consumed house nonce, so it derives `sender_nonces`) restores,
   and restore-then-replay equals full replay. It passes today and after every merge, so it is
   committed with (b) at the start of A2. Wrong build of A2's code: compare the five parts for an
@@ -1812,6 +1813,13 @@ Merge B (keeping the dropped values, the encoder, the required keys and the lift
   replay's. Red: the hold.
 - `a_pilot_map_without_plan_1zrs_keys_is_refused`, in the decoder and both oracles (rows 51 and
   52). Red: today the form is taken.
+- `a_journal_naming_a_new_form_snapshot_restores_from_it` (review round 3; the flip of (b)'s
+  `a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b`). Same database and store.
+  `Writer::start` restores from the object (`restored_from()` covers record 29). The tail replay
+  regenerates the snapshot record with B's encoder, whose bytes row 53 holds equal to
+  `_mainnet_early_zr`, so the digests match. Head and watch equal a replayed writer's. This is
+  the only journal in which a new-form object's digest is one the running release reproduces, and
+  it exists only from B. Red: the replay error.
 - The flips (row 55), each renamed for what it now asserts:
   `a_house_operation_snapshot_waits_for_the_pilot_map` becomes
   `a_house_operation_snapshot_is_written_and_restored`; `a_snapshot_waits_for_s5_after_a_failed_execution`
@@ -1829,8 +1837,9 @@ Merge B (keeping the dropped values, the encoder, the required keys and the lift
   `a_resolution_at_its_bound_restores_as_full_replay_and_one_below_is_held` (`sweeps.rs:3359`)
   stays green unchanged through both, because the gas kept at the bound (row 39) is in B.
 
-(b) Characterisation tests, which pass on today's code and after every merge. They are committed
-in their own commit at the start of A2, before A2's failing tests. Each wrong build below is a
+(b) Characterisation tests, which pass on today's code and after every merge (one, marked, until
+B). They are committed in their own commit at the start of the merge named, before its failing
+tests. Each wrong build below is a
 mutation of the finished code (after B), not of today's, and the builder records that it turns
 the test red (review round 1: a wrong build that is today's code cannot be both):
 - `a_mainnet_journal_restores_at_every_cut_as_full_replay`, over `record_lines_mainnet.json`. It
@@ -1842,6 +1851,17 @@ the test red (review round 1: a wrong build that is today's code cannot be both)
   the scan (`history.rs:579`), so the restored writer encodes no gas for record 44 and differs at
   every cut after it; the encoder writes a gas map for a Bitcoin receipt, which the decoder in
   `restored_then` refuses at every cut after record 33.
+- `a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b` (review round 3). The
+  database holds `record_lines_mainnet.json` through record 29, then a snapshot record that covers
+  record 29 and names the digest of `_mainnet_early_zr`, and the store holds that object.
+  `Writer::start` fails with a replay error (`WriterError::is_replay`) at the snapshot record's
+  position. Its detail is `same`'s "the journal holds … but the writer writes …"
+  (`replay.rs:201-229`). The journal's row count is unchanged. It holds today (the decode refuses
+  the object), in A1 (row 37a passes it over) and in A2 (it would restore, but the tail replay
+  meets the record). In each case replay regenerates the record with the old-form encoder
+  (`replay.rs:850-869`), and the digest differs. It is committed as (b) at the start of A1. Wrong
+  build of A1 or A2: replay that takes a snapshot record without comparing it (`same` skipped
+  for `Body::Snapshot`); the start then succeeds. In B it flips (below).
 - The test journals' bytes: the existing comparisons of `snapshot_encoding_4.hex` and the four
   encoding-5 fixtures, and `check/upgrade_rehearsal.py` from 2c55531e. Wrong builds of the
   finished code: `gas: null` appended in a test journal; a `pilot` map written for a test journal.
@@ -1920,22 +1940,32 @@ comparison), not by reading them (open question 3, accepted).
 - **A test journal**, the pilot's own included: no `pilot` map and no `gas`, so its objects are
   the same bytes under every merge, and any release reads them. `check/upgrade_rehearsal.py`
   proves this from 2c55531e.
-- **A pilot-rules journal and a B object, read by an older release.** A release of A2 decodes
-  it, but its restore refuses it. It refuses a house object by the hold, after `fill_from`
-  (`restore4.rs:151-154`). It refuses a journal with a resolution at its bound (record 44 of the
-  mainnet vectors) by the `receipt gas` part: the object has the gas and A2's scan keeps none. A
-  release of A1 decodes it and passes it over by row 37a, whatever it holds. A release before A1 refuses it at decode ("pilot: keys"). In every refused
-  case the writer passes the object over and replays. `a_house_object_is_passed_over_while_the_hold_stands_and_the_writer_replays` (A2)
-  proves the passing over and the replay.
-- **A pilot-rules journal holding a snapshot record that B wrote, replayed by an older release.**
-  Replay writes each snapshot record again and compares its digest. An older encoder writes plan
-  1zs's form, so the digest differs and the replay fails. The same holds the other way: B cannot
-  replay a pilot-rules snapshot record that an older release wrote. Parts 1 and 2a changed the
-  `pilot` map the same way. It strands nothing, because no pilot-rules journal exists: every
-  release refuses its launch (row s5, `the_writer_launches_no_pilot_rules_journal`), and neither
-  vector file holds a snapshot record
+- **A pilot-rules journal holding a snapshot record of a B object, started by an older release
+  (review round 3, read from the code).** A store object is tried only for a snapshot record that
+  names its digest (`snapshot.rs:271-316`, the object checked against the named digest at `snapshot.rs:472` and `487`, then restored at `387` and `392`). So every B object comes with a B snapshot record, and
+  an older release meets that record whichever way it goes:
+  - Its restore function refuses the object, and `snapshot::restore` passes it over and tries an
+    older snapshot, or none. Under A2 it refuses a house object by the hold after `fill_from`
+    (`restore4.rs:151-154`), and one with a resolution at its bound by the `receipt gas` part.
+    Under A1 row 37a refuses it, and before A1 the decoder refuses it ("pilot: keys"). Either way
+    the start replays from before the record.
+  - Or, under A2, it takes a new-form object that holds nothing A2 refuses, and the tail after the
+    object still begins with the record.
+  - Replay regenerates each snapshot record with the running release's encoder and compares it
+    (`replay.rs:850-869`, `same` at `replay.rs:201-229`). The older encoder writes plan 1zs's
+    form, so the digest differs. For a house journal under A2 it stops earlier: `encode_4`
+    refuses by the hold (`snapshot.rs:44-50`), and the refusal becomes a replay error at the
+    record (`replay.rs:178-183`).
+  - So the start fails with a replay error (`WriterError::is_replay`) at the snapshot record's
+    position, and nothing is appended. It is not a successful replay.
+    `a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b` proves it.
+  The reverse also holds: B cannot replay an old-form snapshot record of a pilot-rules journal
+  that an older release wrote. Parts 1 and 2a changed the `pilot` map the same way. It strands
+  nothing, because no pilot-rules journal exists: every release refuses its launch (row s5,
+  `the_writer_launches_no_pilot_rules_journal`), and neither vector file holds a snapshot record
   (`grep -c '\"kind\":\"snapshot\"' crates/fbx-journal/tests/record_lines_mainnet.json crates/fbx-journal/tests/record_lines_pilot_eth.json`
-  gives 0 and 0). S6 must state that a pilot-rules journal never rolls back below B.
+  gives 0 and 0). Once S6 lets one launch, the rollback floor for a pilot-rules journal is B, and
+  S6 must state it.
 
 #### 3.6 Known problems from part 2b-i
 
@@ -2005,7 +2035,8 @@ Each of these is read from the code on c2555e18:
   stays green unchanged (3.4, 3.5).
 - P2, rollback: 3.5 states each case exactly. A release before the lift refuses a lifted house
   object by the hold after `fill_from` (`restore4.rs:151-154`) and replays.
-  `a_house_object_is_passed_over_while_the_hold_stands_and_the_writer_replays` tests that.
+  `a_house_object_is_refused_by_the_hold_while_it_stands` tests that at the restore function
+  (renamed in review round 3).
 - P2, readers disagreeing: the Rust decoder lands in A1 with the oracles and the fixtures.
 - P2, scan cost: 3.2 now claims only the scan's existing bound. A test over a long custody
   history (1,100 sweep cycles) proves it.
@@ -2029,6 +2060,33 @@ fixed:
   that A2 can take, so A1 adds `_mainnet_early_zr` (row 20): record 29, before any receipt and
   any house operation. Moving A2's validation into A1 is not smaller: about 2,400 lines in one
   merge.
+
+**Review round 3 (Codex, 2026-12-19: one P1).** The pass-over tests could not pass at
+`Writer::start`: a store object is tried only through a snapshot record naming its digest
+(`snapshot.rs:271-316`, the object checked against the named digest at `snapshot.rs:472` and `487`, then restored at `387` and `392`), and replay regenerates that record with the running encoder
+(`replay.rs:850-869`). So an A1 or A2 release fails a journal that names a new-form object, with a
+replay error at the record, and nothing is appended (3.5). The tests changed:
+- `a_new_form_object_is_passed_over_until_its_restore_checks` (A1),
+  `a_new_form_object_without_house_operations_restores` (A2),
+  `a_new_form_object_with_one_wrong_value_is_refused` (A2) and
+  `an_old_form_snapshot_that_restores_today_still_restores` now run at the restore function, over
+  a database with no snapshot record.
+- `a_house_object_is_passed_over_while_the_hold_stands_and_the_writer_replays` is renamed
+  `a_house_object_is_refused_by_the_hold_while_it_stands`, at the restore function. Its
+  `Writer::start` half is dropped: the existing `a_snapshot_record_over_a_hold_fails_replay_by_name`
+  (`sweeps.rs:2448`) already covers a start over such a record.
+- New `a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b` ((b), from A1) states the
+  start-level truth, and B flips it into `a_journal_naming_a_new_form_snapshot_restores_from_it`.
+  That B test is the one journal where a new-form object's digest is reproduced by the running
+  release. Before B no such journal exists.
+- Every other test was checked for the same flaw: a snapshot record written by a later merge's
+  encoder, replayed by an earlier merge. The B tests (`house_operations_survive_restart_and_snapshot`,
+  the flips, `a_journal_naming_a_new_form_snapshot_restores_from_it`) write and replay their
+  records with B's encoder. The cut tests (`a_restore_at_every_cut_of_the_house_journeys_equals_full_replay`,
+  `a_mainnet_journal_restores_at_every_cut_as_full_replay`, the scan-cost test) use `restored_then`
+  or `restore4::restore`, with no snapshot record. None other has the flaw.
+
+The cut table is unchanged: same 60 rows, same merges.
 
 **Not in part 3.** The launch refusal (`PILOT_LAUNCH_LATER`, plan 1zr S6), the internal API's
 routes (S6), the staging rehearsal (plan 1zr R) and every 2b-ii item in 3.6.
