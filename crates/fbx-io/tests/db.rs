@@ -1868,6 +1868,89 @@ async fn a_rebuild_that_finishes_past_the_bound_is_refused_on_a_restored_session
 }
 
 #[tokio::test]
+async fn a_rebuild_that_outlasts_the_bound_is_abandoned_at_it_and_the_session_reused() {
+    let db = fresh().await;
+    let (mut w, r) = a_committed_twenty_record_segment(&db).await;
+    let settings = ["transaction_timeout", "statement_timeout"];
+    let mut before = Vec::new();
+    for setting in settings {
+        before.push(w.timeout_ms_for_test(setting).await);
+    }
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    w.delay_next_rebuild_for_test(bound + bound / 5);
+    let started = Instant::now();
+    let cause = w
+        .segment(1)
+        .await
+        .expect_err("a rebuild that outlasts the bound is refused");
+    let elapsed = started.elapsed();
+    assert!(
+        cause.is_storage()
+            && cause
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {cause}"
+    );
+    assert!(
+        elapsed < bound + bound / 10,
+        "the call returns at the {bound:?} bound, not when the rebuild ends: {elapsed:?}"
+    );
+    let mut after = Vec::new();
+    for setting in settings {
+        after.push(w.timeout_ms_for_test(setting).await);
+    }
+    assert_eq!(
+        after, before,
+        "the session's own {settings:?} were put back before the rebuild"
+    );
+    let again = w
+        .segment(1)
+        .await
+        .expect("the session is reused once the abandoned rebuild ends inside this call's bound");
+    assert_eq!(
+        again.expect("defined").bytes(),
+        Segment::cut(&r).expect("cut").bytes(),
+        "the reused session rebuilds the committed segment"
+    );
+}
+
+#[tokio::test]
+async fn a_second_read_back_refuses_while_an_abandoned_rebuild_still_runs() {
+    let db = fresh().await;
+    let (mut w, _) = a_committed_twenty_record_segment(&db).await;
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    w.delay_next_rebuild_for_test(bound * 2 + bound / 10);
+    let started = Instant::now();
+    let first = w
+        .segment(1)
+        .await
+        .expect_err("a rebuild that outlasts the bound is refused");
+    assert!(first.is_storage(), "{first}");
+    assert!(
+        started.elapsed() < bound + bound / 10,
+        "the first call returns at the bound: {:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    let second = w
+        .segment(1)
+        .await
+        .expect_err("a second read-back refuses while the first's rebuild still runs");
+    assert!(
+        second.is_storage()
+            && second
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {second}"
+    );
+    assert!(
+        started.elapsed() < bound + bound / 10,
+        "the second call also ends within the {bound:?} bound: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn a_read_back_dropped_mid_restore_leaves_the_session_unusable() {
     let db = fresh().await;
     let (mut w, _) = a_committed_twenty_record_segment(&db).await;
