@@ -2415,11 +2415,17 @@ fn a_nonce_is_reserved_per_sender_so_a_seat_and_the_house_may_hold_the_same_one(
 /// each failed execution a bounded number of times, however many operations it holds. The object
 /// is the rehearsal house cut with 20,000 more requested sweeps and its ended execution of sweep 68
 /// replaced by 20,000 ended copies; a per-operation scan of the executions would read them 20,000
-/// times each. The work is counted, not timed.
+/// times each. The work is counted by a reader that exists only in this test, not timed.
 #[test]
 fn checking_a_large_new_form_object_reads_each_execution_a_bounded_number_of_times() {
-    use super::visits::execution_visits;
-    use super::{get, list, number, pair, text_str};
+    use super::{FORMAT, Reads, encode_state_as, get, list, number, pair, text_str};
+    struct Counted(std::cell::Cell<u64>);
+    impl Reads for Counted {
+        fn read(&self, n: usize) {
+            let n = u64::try_from(n).unwrap_or(u64::MAX);
+            self.0.set(self.0.get().saturating_add(n));
+        }
+    }
     const MORE: i128 = 20_000;
     let plus = |a: i128, b: i128| a.checked_add(b).expect("in range");
     let mut state = json(include_str!(
@@ -2450,9 +2456,9 @@ fn checking_a_large_new_form_object_reads_each_execution_a_bounded_number_of_tim
     }
     let total = u64::try_from(executions.len()).expect("a count");
     *map_mut(map_mut(&mut state, "position"), "seq") = Value::Int(plus(plus(at, MORE), 1));
-    let before = execution_visits();
-    encode_state(&state).expect("the large object is taken");
-    let visits = execution_visits().saturating_sub(before);
+    let counted = Counted(std::cell::Cell::new(0));
+    encode_state_as(&state, FORMAT, &counted).expect("the large object is taken");
+    let visits = counted.0.get();
     assert!(
         visits <= total.saturating_mul(16),
         "the checks read {visits} execution entries for {total} executions and {MORE} more operations"
