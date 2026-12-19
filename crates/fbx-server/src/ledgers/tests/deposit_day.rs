@@ -904,3 +904,142 @@ async fn over_limit_credit_out_needs_room_and_the_original_seat() {
         "{refused}"
     );
 }
+
+/// The rehearsal journal's first `prefix` records appended again on a fresh chain from its own
+/// launch, then `plants`, each a record line whose body and account replace a vector record's.
+fn rehearsal_rebuilt(records: &[Record], prefix: usize, plants: &[Value]) -> Vec<Record> {
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &records[0].body
+    else {
+        panic!("a format-2 launch")
+    };
+    let (mut chain, launch) = Chain::launch_format_2(
+        records[0].position.generation(),
+        records[0].time,
+        2,
+        terms.clone(),
+    )
+    .expect("chain");
+    assert_eq!(launch, records[0], "the launch is written again as it was");
+    let mut out = vec![launch];
+    for r in &records[1..prefix] {
+        out.push(
+            chain
+                .append(r.time, r.account, r.body.clone())
+                .expect("append"),
+        );
+    }
+    assert_eq!(
+        out,
+        records[..prefix],
+        "the prefix is written again as it was"
+    );
+    for value in plants {
+        let parsed = Record::parse_line(&value.to_string()).expect("plant");
+        out.push(
+            chain
+                .append(parsed.time, parsed.account, parsed.body.clone())
+                .expect("plant append"),
+        );
+    }
+    out
+}
+
+/// The vector's `over_limit` record at `index` written as a credit to `account`, with that
+/// account's balance record at `available`.
+fn credited_instead(
+    records: &[Record],
+    index: usize,
+    account: AccountId,
+    asset: &str,
+    available: &str,
+) -> Vec<Value> {
+    let mut credit = record_json(&records[index]);
+    credit["kind"] = "deposit_credited".into();
+    credit["account"] = format!("{:032x}", account.get()).into();
+    let body = credit["body"].as_object_mut().expect("a body");
+    body.remove("asset");
+    body.remove("reason");
+    let mut balance = record_json(&records[index.checked_add(1).expect("an index")]);
+    balance["account"] = credit["account"].clone();
+    balance["body"]["asset"] = asset.into();
+    balance["body"]["available"] = available.into();
+    vec![credit, balance]
+}
+
+#[tokio::test]
+async fn a_rehearsal_journal_enforces_deposit_day() {
+    let records = super::pilot_eth_journal(2);
+    let (_, book) = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("the regtest and anvil rehearsal journal replays whole with its balances");
+    let l = book.ledgers.as_ref().expect("custody");
+    assert!(
+        l.is_pilot_rules(),
+        "a rehearsal journal keeps the pilot rules"
+    );
+    let (a, b) = (AccountId::new(0xa001), AccountId::new(0xa002));
+    let funds = |account| book.engine.funds(account);
+    assert_eq!(
+        (
+            funds(a).btc_available,
+            funds(a).usdt_available,
+            funds(b).usdt_available
+        ),
+        (80_000, 65_000_000, 30_000_000),
+        "the line checker's seat balances"
+    );
+    assert_eq!(
+        (
+            l.house(Asset::Btc),
+            l.suspense(Asset::Btc),
+            l.suspense(Asset::Usdt)
+        ),
+        (-1_410, 10_000, 10_000_000),
+        "the line checker's house and suspense"
+    );
+    assert_eq!(
+        l.deposit_daily,
+        BTreeMap::from([
+            ((a, Asset::Btc), (20_779, 100_000)),
+            ((a, Asset::Usdt), (20_779, 5_000_000)),
+            ((b, Asset::Usdt), (20_778, 30_000_000)),
+        ]),
+        "the line checker's deposit_daily"
+    );
+    let over_a_1 = index_of(&records, "deposit_suspense", "\"amount\":\"5000000\"");
+    let over_a_2 = index_of(&records, "deposit_suspense", "\"amount\":\"10000000\"");
+    let btc_over = index_of(&records, "deposit_suspense", "BTC/bitcoin-regtest");
+    for (what, index, asset, available) in [
+        ("the 5 USDT arrival credited", over_a_1, "USDT", "105000000"),
+        (
+            "the 10 USDT arrival after the removal credited",
+            over_a_2,
+            "USDT",
+            "70000000",
+        ),
+        (
+            "the 10,000-satoshi arrival credited",
+            btc_over,
+            "BTC",
+            "110000",
+        ),
+    ] {
+        let planted = rehearsal_rebuilt(
+            &records,
+            index,
+            &credited_instead(&records, index, a, asset, available),
+        );
+        let refused = crate::replay::replay(&planted, &mut Free)
+            .await
+            .expect_err(what);
+        assert!(
+            refused
+                .to_string()
+                .contains("a deposit record that does not carry its classified disposition"),
+            "{what}: {refused}"
+        );
+    }
+}

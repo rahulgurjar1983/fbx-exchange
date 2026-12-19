@@ -1,6 +1,10 @@
 #![doc = "Tests for each network's address forms (plan 1zs slice 15 part 2b)."]
 
-use fbx_journal::canonical_address;
+use fbx_journal::canonical_address_with_tokens;
+
+fn canonical_address(rail: &str, address: &str) -> bool {
+    canonical_address_with_tokens(rail, address, &[])
+}
 
 fn segwit(hrp: bech32::Hrp, version: u8, program: &[u8]) -> String {
     bech32::segwit::encode(
@@ -97,6 +101,35 @@ fn each_network_takes_only_its_own_bitcoin_form() {
         assert!(
             !canonical_address(rail, &segwit(bech32::hrp::TB, 0, &[7; 20])),
             "{rail}"
+        );
+    }
+}
+
+#[test]
+fn the_tokenless_address_form_is_mainnet_only() {
+    for (rail, address) in [
+        ("BTC/bitcoin", segwit(bech32::hrp::BC, 0, &[7; 20])),
+        ("ETH/ethereum", ETHEREUM.to_owned()),
+        ("USDT/ethereum", ETHEREUM.to_owned()),
+    ] {
+        assert!(fbx_journal::canonical_address(rail, &address), "{rail}");
+    }
+    for (rail, address) in [
+        ("BTC/bitcoin-testnet4", segwit(bech32::hrp::TB, 0, &[7; 20])),
+        (
+            "BTC/bitcoin-regtest",
+            segwit(bech32::hrp::BCRT, 0, &[7; 20]),
+        ),
+        ("ETH/ethereum-sepolia", ETHEREUM.to_owned()),
+        ("USDT/ethereum-anvil", ETHEREUM.to_owned()),
+    ] {
+        assert!(
+            canonical_address_with_tokens(rail, &address, &[]),
+            "{rail}: the network-and-token form takes it"
+        );
+        assert!(
+            !fbx_journal::canonical_address(rail, &address),
+            "{rail}: the tokenless form refuses every rail that is not mainnet's"
         );
     }
 }

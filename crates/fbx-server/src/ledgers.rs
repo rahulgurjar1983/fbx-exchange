@@ -7122,7 +7122,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_writer_refuses_plan_1zr_records_and_rehearsals_until_their_slices() {
+    async fn the_writer_books_plan_1zr_records_in_mainnet_and_rehearsal_journals() {
         let mainnet = pilot_eth_journal(0);
         let first = mainnet
             .iter()
@@ -7170,14 +7170,25 @@ mod tests {
             "no house operation moved principal"
         );
         let rehearsal = pilot_eth_journal(1);
-        let refused = crate::replay::replay(&rehearsal[..2], &mut Free)
+        let (_, replayed) = crate::replay::replay(&rehearsal, &mut Free)
             .await
-            .expect_err("a rehearsal journal");
+            .expect("the testnet4 and Sepolia rehearsal journal replays whole");
+        let l = replayed.ledgers.as_ref().expect("custody");
         assert!(
-            refused
-                .to_string()
-                .contains("a rehearsal journal waits for plan 1zr's later slices"),
-            "{refused}"
+            l.is_pilot_rules(),
+            "a rehearsal journal keeps the pilot rules"
+        );
+        assert_eq!(
+            l.house(Asset::Eth),
+            997_870_000_000_000_000,
+            "the line checker's ETH house after the top-up's and the sweep's gas"
+        );
+        assert_eq!(
+            l.bindings
+                .get(&("BTC/bitcoin-testnet4".to_owned(), AccountId::new(0xa001)))
+                .map(|(address, _)| address.as_str()),
+            Some("tb1qgrpwwpudufy6ed46ysxcgcy6njtc4juk2htzrw"),
+            "the line checker's bound tb seat address"
         );
     }
 
@@ -10693,6 +10704,7 @@ mod tests {
 
     mod deposit_day;
     mod expiry;
+    mod rehearsal;
     mod sweeps;
     mod zr;
 }

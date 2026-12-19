@@ -386,7 +386,7 @@ def dump(directory):
                 return 1
             cases.append({"name": name, "state": state, "taken": True, "fragment": None, "hex": out.read_text().splitlines()[0]})
     with tempfile.TemporaryDirectory() as work:
-        failures = mainnet_tests(Path(work) / "out.hex", cases)
+        failures = mainnet_tests(Path(work) / "out.hex", cases) + rehearsal_tests(Path(work) / "out.hex", cases)
         if failures:
             for failure in failures:
                 print(f"FAIL: {failure}")
@@ -628,6 +628,79 @@ def spec_1m_pins(s):
         if entry[0] in SPEC_1M_PINS:
             entry[2:] = SPEC_1M_PINS[entry[0]]
     s["pilot"].update(deposit_day=[], deposit_daily=[])
+
+
+REHEARSAL = HERE / "snapshot_encoding_4_rehearsal_state.json"
+
+
+def rehearsal_changes():
+    def recode(part):
+        def change(address):
+            version, program = ENC.BECH32.decode(address[:address.rindex("1")], address)
+            return ENC.BECH32.encode(part, version, program)
+        return change
+    def rail_of(s, asset):
+        return next(r for r in s["rails"] if r["rail"].startswith(asset + "/"))
+    def token(s):
+        return rail_of(s, "USDT")["token"]
+    def wallet(s, asset):
+        return next(w for w in s["pilot"]["owner_wallets"] if w[0].startswith(asset + "/"))
+    def house(s, address, asset):
+        position = s["pilot"]["house_records"][0][3]
+        entry = [rail_of(s, asset)["rail"], address, asset]
+        s["custody"]["house_addresses"].append(entry)
+        s["custody"]["house_addresses"].sort()
+        s["pilot"]["house_records"].append(entry + [copy.deepcopy(position)])
+        s["pilot"]["house_records"].sort(key=lambda h: h[:3])
+    def btc_house(s, part):
+        for entry in s["custody"]["house_addresses"] + s["pilot"]["house_records"]:
+            if entry[0].startswith("BTC/"):
+                entry[1] = recode(part)(entry[1])
+    def seat(s, address):
+        next(a for a in s["custody"]["addresses"] if a[1].startswith("USDT/"))[2] = address
+    other = "0x" + "77" * 20
+    return {
+        "a mainnet owner wallet": (lambda s: wallet(s, "BTC").__setitem__(1, recode("bc")(wallet(s, "BTC")[1])), "mainnet address"),
+        "a testnet4 owner wallet": (lambda s: wallet(s, "BTC").__setitem__(1, recode("tb")(wallet(s, "BTC")[1])), "mainnet address"),
+        "a testnet4 house address": (lambda s: btc_house(s, "tb"), "mainnet address"),
+        "the rail's token as a house address": (lambda s: house(s, token(s), "USDT"), "mainnet address"),
+        "the rail's token as a seat address": (lambda s: seat(s, token(s)), "mainnet address"),
+        "the rail's token as an owner wallet": (lambda s: wallet(s, "USDT").__setitem__(1, token(s)), "mainnet address"),
+        "two owner wallets swapped": (lambda s: s["pilot"]["owner_wallets"].reverse(), "owner_wallets: keys are not sorted"),
+        "two Ethereum house addresses on one network": (lambda s: (house(s, other, "ETH"), house(s, "0x" + "66" * 20, "USDT")), "Ethereum network has more than one house address"),
+        "an ETH and a USDT house sharing one address": (lambda s: (house(s, other, "ETH"), house(s, other, "USDT")), None),
+        "a pilot map beside a tron-nile rail": (lambda s: (s["rails"].append({"rail": "TRX/tron-nile", "minimum": 0, "token": None}), s["rails"].sort(key=lambda r: r["rail"])), "pilot: only on mainnet or rehearsal rails"),
+    }
+
+
+def rehearsal_tests(out, cases=None):
+    state = json.loads(REHEARSAL.read_text())
+    expected = (HERE / "snapshot_encoding_4_rehearsal.hex").read_text()
+    r = run(state, out)
+    if r.returncode != 0 or out.read_text() != expected:
+        return [f"the rehearsal fixture does not encode to snapshot_encoding_4_rehearsal.hex: {r.stdout.strip()}"]
+    failures = []
+    try:
+        if decode_snapshot(bytes.fromhex(expected.splitlines()[0])) != state:
+            failures.append("rehearsal round trip differs")
+    except (ValueError, ENC.Refused) as e:
+        failures.append(f"rehearsal round trip: {e}")
+    if not ({w[0] for w in state["pilot"]["owner_wallets"]} >= {"BTC/bitcoin-regtest", "USDT/ethereum-anvil"} and state["pilot"]["authorizations"] and state["pilot"]["deposit_daily"]):
+        failures.append("the rehearsal fixture holds no wallet of each family, authorization or deposit_daily")
+    for name, (change, fragment) in rehearsal_changes().items():
+        changed = copy.deepcopy(state)
+        change(changed)
+        r = run(changed, out)
+        if fragment is None:
+            if r.returncode != 0:
+                failures.append(f"rehearsal {name} is refused: {r.stdout.strip()}")
+            elif cases is not None:
+                cases.append({"name": "rehearsal " + name, "state": changed, "taken": True, "fragment": None, "hex": out.read_text().splitlines()[0]})
+        elif r.returncode == 0 or fragment not in r.stdout:
+            failures.append(f"rehearsal plant {name}: {r.stdout.strip() or 'taken'}")
+        elif cases is not None:
+            cases.append({"name": "rehearsal " + name, "state": changed, "taken": False, "fragment": fragment, "hex": None})
+    return failures
 
 
 def mainnet_tests(out, cases=None):
@@ -1006,6 +1079,7 @@ def main():
         out = Path(work) / "out.hex"
         failures.extend(mainnet_tests(out))
         failures.extend(pilot_rules_tests(out))
+        failures.extend(rehearsal_tests(out))
         r = run(STATE, out)
         if r.returncode != 0 or out.read_text() != (HERE / "snapshot_encoding_4.hex").read_text():
             failures.append(f"the fixed state does not encode to the committed snapshot_encoding_4.hex: {r.stdout.strip()}")
