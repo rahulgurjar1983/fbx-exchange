@@ -308,6 +308,14 @@ fn mainnet_snapshot_rejects_malformed_pilot_fields() {
         .expect_err("unsorted origin");
 }
 
+/// Plan 1zs section 4, slice 15 part 2a: every pilot-rules journal's limits carry `deposit_day`,
+/// so a `pilot` map with spec 1m's 50,000 pins and no `deposit_day` is refused, as both oracles
+/// refuse the same state.
+#[test]
+fn a_snapshot_with_spec_1ms_pins_and_no_deposit_day_is_refused() {
+    mainnet_cases(&["pins with an empty deposit_day"]);
+}
+
 #[test]
 fn test_snapshot_keeps_its_existing_bytes() {
     fixture_bytes(

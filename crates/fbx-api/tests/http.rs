@@ -20949,14 +20949,14 @@ async fn rails_tell_a_mainnet_seat_what_it_can_still_withdraw_today() {
     assert_eq!(btc["day"], "2026-11-21", "{v}");
     assert_eq!(
         (&btc["account_day_left"], &btc["exchange_day_left"]),
-        (&json!("0.0003"), &json!("0.0002")),
-        "50,000 and 40,000 satoshis a day, 20,000 withdrawn today: {v}"
+        (&json!("0.0178"), &json!("0.0002")),
+        "1,800,000 and 40,000 satoshis a day (plan 1zs section 3.3), 20,000 withdrawn today: {v}"
     );
     let usdt = rail_of(&v["rails"], "ethereum");
     assert_eq!(
         (&usdt["account_day_left"], &usdt["exchange_day_left"]),
-        (&json!("40"), &json!("40")),
-        "50 USDT a day, 10 withdrawn today: {v}"
+        (&json!("990"), &json!("990")),
+        "1,000 USDT a day (plan 1zs section 3.3), 10 withdrawn today: {v}"
     );
 }
 

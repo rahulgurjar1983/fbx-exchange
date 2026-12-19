@@ -13125,14 +13125,19 @@ async fn an_over_ceiling_arrival_after_a_lowered_ceiling_is_a_plain_quarantine()
         .expect("hash");
     let now = UtcMicros::new(records[0].time.get().checked_add(1_000_000).expect("now"));
     let fixture = *terms.limits();
-    let lowered = fixture.with(
-        Asset::Btc,
-        AssetLimits {
-            ceiling: 20_000,
-            day: Some(20_000),
-            ..fixture.get(Asset::Btc)
-        },
-    );
+    let days = fixture
+        .deposit_days()
+        .expect("a mainnet journal's limits carry deposit_day");
+    let lowered = fixture
+        .with(
+            Asset::Btc,
+            AssetLimits {
+                ceiling: 20_000,
+                day: Some(20_000),
+                ..fixture.get(Asset::Btc)
+            },
+        )
+        .with_deposit_day([Some(20_000), days[1], days[2], days[3]]);
     writer
         .change_limits(
             mainnet_limits_signed_by(&operators(), &lowered, 4, launch, generation),

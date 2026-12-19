@@ -343,12 +343,12 @@ fn a_five_key_limits_map_is_read_and_written_exactly() {
             assert!(refused.contains(refusal), "{what}: {refused}");
         }
     }
-    let four = record_of("launch", 0);
+    let mainnet = record_of("launch", 0);
     assert!(
-        four["body"]["limits"]["BTC"].get("deposit_day").is_none(),
-        "the mainnet vectors keep four keys until plan 1zs's slice 1"
+        mainnet["body"]["limits"]["BTC"]["deposit_day"].is_string(),
+        "the mainnet vectors take five keys from plan 1zs's slice 15 part 2a"
     );
-    round_trips(&four).expect("the four-key launch control");
+    round_trips(&mainnet).expect("the five-key mainnet launch control");
 }
 
 fn without_deposit_day(record: &Value) -> Value {

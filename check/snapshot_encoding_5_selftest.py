@@ -121,6 +121,11 @@ def main():
             failures.append(f"the encoder refuses a pilot map with plan 1zs's group: {outcome}")
         def wallet(state):
             return state["pilot"]["owner_wallets"][1][2]
+        def spec_1m_pins(state):
+            for entry in state["limits"]:
+                if entry[0] in ("BTC", "USDT"):
+                    entry[2:] = [50_000, 40_000, 50_000] if entry[0] == "BTC" else [50_000_000] * 3
+            state["pilot"].update(deposit_day=[], deposit_daily=[])
         def spec_1m(state):
             for k in ("deposit_day", "deposit_daily"):
                 state["pilot"].pop(k)
@@ -139,6 +144,7 @@ def main():
             ("a pilot map without clock_high", lambda s: s["pilot"].pop("clock_high"), "pilot: keys"),
             ("a null clock_high", lambda s: s["pilot"].update(clock_high=None), "time: None is not"),
             ("a deposit_day for BTC alone", lambda s: s["pilot"].update(deposit_day=[["BTC", 180000]]), "deposit_day: not exactly BTC and USDT"),
+            ("spec 1m's pins with an empty deposit_day", spec_1m_pins, "deposit_day: not exactly BTC and USDT"),
         ]:
             planted = copy.deepcopy(pilot)
             change(planted)

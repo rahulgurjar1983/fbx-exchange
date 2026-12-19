@@ -576,7 +576,6 @@ def pilot_rules_tests(out):
     for name, change in {
         "a five-key BTC net above its maximum": lambda s: next(e for e in s["limits"] if e[0] == "BTC").__setitem__(4, 450_001),
         "a five-key USDT deposit_day above its maximum": lambda s: s["pilot"]["deposit_day"][1].__setitem__(1, 100_000_001),
-        "five-key caps with no deposit_day": lambda s: s["pilot"].update(deposit_day=[], deposit_daily=[]),
     }.items():
         changed = copy.deepcopy(five_key)
         change(changed)
@@ -604,7 +603,8 @@ def pilot_rules_tests(out):
         "an authorization's time_high above the journal's clock_high": (lambda s: s["pilot"]["authorizations"][0][2].update(time_high=s["pilot"]["clock_high"] + 1), "above the journal's clock_high"),
         "a null clock_high": (lambda s: s["pilot"].update(clock_high=None), "time: None is not"),
         "a pilot map without clock_high": (lambda s: s["pilot"].pop("clock_high"), "pilot: keys"),
-        "a day's credits while no deposit_day is in force": (lambda s: s["pilot"]["deposit_daily"].append(["0000000000000000000000000000a001", "USDT", {"day": 20000}, 1]), "an entry while no deposit_day is in force"),
+        "spec 1m's pins with an empty deposit_day": (spec_1m_pins, "deposit_day: not exactly BTC and USDT"),
+        "the launch caps with an empty deposit_day": (lambda s: s["pilot"].update(deposit_day=[], deposit_daily=[]), "deposit_day: not exactly BTC and USDT"),
     }
     taken_four = copy.deepcopy(published)
     taken_four["pilot"]["owner_wallets"][1][2].update(state="pending", time_high=taken_four["pilot"]["owner_wallets"][1][2]["active_at"] - 1)
@@ -618,6 +618,16 @@ def pilot_rules_tests(out):
         if r.returncode == 0 or fragment not in r.stdout:
             failures.append(f"four-key pilot plant {name}: {r.stdout.strip()}")
     return failures
+
+
+SPEC_1M_PINS = {"BTC": [50_000, 40_000, 50_000], "USDT": [50_000_000, 50_000_000, 50_000_000]}
+
+
+def spec_1m_pins(s):
+    for entry in s["limits"]:
+        if entry[0] in SPEC_1M_PINS:
+            entry[2:] = SPEC_1M_PINS[entry[0]]
+    s["pilot"].update(deposit_day=[], deposit_daily=[])
 
 
 def mainnet_tests(out, cases=None):
@@ -741,6 +751,15 @@ def mainnet_tests(out, cases=None):
         except (ValueError, ENC.Refused) as e:
             if check not in str(e):
                 failures.append(f"mainnet bytes: {name} refused by {e}, expected {check}")
+    pins = read_cbor(data)
+    spec_1m_pins(pins)
+    planted("pins with an empty deposit_day", pins, "deposit_day: not exactly BTC and USDT")
+    try:
+        decode_snapshot(raw_cbor(pins))
+        failures.append("mainnet bytes: spec 1m's pins with an empty deposit_day accepted")
+    except (ValueError, ENC.Refused) as e:
+        if "deposit_day: not exactly BTC and USDT" not in str(e):
+            failures.append(f"mainnet bytes: spec 1m's pins with an empty deposit_day refused by {e}")
     new_plants = {
         "missing resolution": (lambda s: s["custody"]["withdrawals"][1][1].pop("resolutions"), "withdrawal: keys"),
         "duplicate resolution": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"].append(copy.deepcopy(s["custody"]["withdrawals"][1][1]["resolutions"][0])), "resolutions: entries are not rising"),

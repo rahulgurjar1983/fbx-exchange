@@ -7248,7 +7248,7 @@ mod tests {
         let limits = terms.limits().with(
             Asset::Btc,
             fbx_journal::AssetLimits {
-                day: Some(50_001),
+                day: Some(2_700_001),
                 ..btc
             },
         );
@@ -7261,7 +7261,7 @@ mod tests {
         let lower = terms.limits().with(
             Asset::Btc,
             fbx_journal::AssetLimits {
-                day: Some(49_999),
+                day: Some(2_699_999),
                 ..btc
             },
         );

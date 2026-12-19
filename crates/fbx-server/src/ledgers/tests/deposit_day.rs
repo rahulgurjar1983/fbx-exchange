@@ -8,6 +8,9 @@ use super::*;
 /// writes its snapshot with `deposit_day` and `deposit_daily`.
 const OUTSIDE: &str = "outside their allowed bounds";
 
+/// Plan 1zs section 4, slice 15 part 2a: a pilot-rules journal is never four-key.
+const FOUR_KEY: &str = "a pilot-rules journal's limits carry deposit_day";
+
 /// Spec 1m section 2 and plan 1zt (issue #334): a suspense entry that arrived at a seat's
 /// deposit address is credited out only to that seat.
 const BOUND_SEAT: &str = "a suspense entry with a bound seat is credited only to that seat";
@@ -117,17 +120,24 @@ fn five_key_limits(net_btc: u128, net_usdt: u128, btc_day: u128, usdt_day: u128)
         .with_deposit_day([Some(btc_day), None, None, Some(usdt_day)])
 }
 
-/// The fixture launch's own four-key terms, before any five-key change.
+/// The fixture launch's terms in spec 1m's four-key form, with its 50,000 pins.
 fn four_key_terms() -> Custody {
-    let records = pilot_records();
+    let mut value = record_json(&pilot_record_at(0));
+    value["body"]["limits"] = json!({
+        "BTC": {"ceiling": "2100000000000000", "day": "50000", "exchange_day": "50000", "net": "50000"},
+        "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "USDT": {"ceiling": "1000000000000000000", "day": "50000000", "exchange_day": "50000000", "net": "50000000"},
+    });
+    let launch = Record::parse_line(&value.to_string()).expect("a four-key launch parses");
     let Body::Launch {
         custody: Some(terms),
         ..
-    } = &records[0].body
+    } = launch.body
     else {
         panic!("launch")
     };
-    terms.clone()
+    terms
 }
 
 fn five_key_terms(net_btc: u128, net_usdt: u128, btc_day: u128, usdt_day: u128) -> Custody {
@@ -625,68 +635,18 @@ async fn a_snapshot_restore_keeps_deposit_daily() {
     }
 }
 
+/// Plan 1zs section 4, slice 15 part 2a: every pilot-rules journal launches with `deposit_day`, so
+/// a four-key mainnet launch is refused, when it is checked and when it is replayed.
 #[tokio::test]
-async fn a_four_key_journal_refuses_a_five_key_change() {
-    let t = pilot_record_at(15).time;
-    let at =
-        |seconds: u64| UtcMicros::new(t.get().saturating_add(seconds.saturating_mul(60_000_000)));
-    let records = journal(
-        &four_key_terms(),
-        16,
-        &four_key_limits(),
-        &[
-            (t, a001(), deposit_at(20, "40000000", &txid(21))),
-            (t, a001(), balance_at(21, "USDT", "40000000")),
-            (
-                at(600),
-                None,
-                limits_change(change(), "0f0000000000000000000000000000c1"),
-            ),
-            (at(600), a001(), deposit_at(20, "70000000", &txid(22))),
-            (at(600), a001(), balance_at(21, "USDT", "110000000")),
-        ],
-    );
+async fn a_four_key_pilot_rules_launch_is_refused() {
+    let terms = four_key_terms();
+    let refused = check_pilot_launch(&terms, true).expect_err("a four-key mainnet launch");
+    assert!(refused.to_string().contains(FOUR_KEY), "{refused}");
+    let records = journal(&terms, 16, &four_key_limits(), &[]);
     let refused = crate::replay::replay(&records, &mut Free)
         .await
-        .expect_err("a four-key journal cannot take a five-key limits_changed until slice 15");
-    assert!(
-        refused.to_string().contains(
-            "a four-key journal refuses a five-key limits_changed until plan 1zs's slice 15"
-        ),
-        "{refused}"
-    );
-    let cut = 18;
-    let (cut_chain, cut_book) = crate::replay::replay(&records[..cut], &mut Free)
-        .await
-        .expect("the four-key cut replays");
-    let bytes = crate::snapshot::encode_4(cut_chain.head(), &cut_book)
-        .expect("a four-key journal snapshots");
-    let value = crate::encoding4::decode(&bytes).expect("the snapshot decodes");
-    let (head, mut book) = crate::encoding4::parts(&value).expect("the snapshot restores");
-    book.ledgers
-        .as_mut()
-        .expect("the restored book holds ledgers")
-        .fill_from(cut_book.ledgers.clone().expect("the cut's ledgers"))
-        .expect("the snapshot agrees with the journal");
-    let used = records[..cut]
-        .iter()
-        .map(|r| r.position.generation())
-        .collect();
-    let refused = crate::replay::replay_after(
-        Chain::resume(head, RecordFormat::Two, None),
-        book,
-        &records[cut..],
-        &mut Free,
-        used,
-    )
-    .await
-    .expect_err("the restored tail refuses the five-key change too");
-    assert!(
-        refused.to_string().contains(
-            "a four-key journal refuses a five-key limits_changed until plan 1zs's slice 15"
-        ),
-        "{refused}"
-    );
+        .expect_err("a four-key mainnet journal does not replay");
+    assert!(refused.to_string().contains(FOUR_KEY), "{refused}");
 }
 
 #[tokio::test]
