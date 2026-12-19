@@ -2125,26 +2125,33 @@ refuses every new-form object in `every_valid_oracle_state_restores_to_a_book_th
 and the seeded append fuzz's pinned counts in `crates/fbx-io/tests/db.rs` are 6,169 and 4,261
 over the appended journeys.
 
-**Work bounds (A1 review rounds 1 and 2).** The decoder reads a new-form object's failed
-executions and send authorizations through indexes by operation, built once in O(n log n) with
-`BTreeMap`s (n the entries), so each operation's checks read only their own entries; a test counts
-the reads (200,009 for 20,001 executions beside 20,006 operations, against 1,200,460,020 before)
-through a reader that exists only in the test, and every start and encode reads through `Unread`,
-which notes nothing. Four scans keep the shape they have on main and are left for a follow-up,
-since they cost per operation, not across operations, and an object reaches the decoder only after
-its bytes match the digest a journal record names, and only the writer's role appends records:
-- `attempts_consistent`: each broadcast and settlement finds its attempt by a linear search of the
-  operation's attempts, O(broadcasts x attempts) per operation.
-- `mainnet_attempts_consistent`: each resolution searches the attempts and completions, and each
-  attempt scans the resolutions, O(attempts x resolutions) per operation.
-- `failures_consistent`: each proof entry is looked up in the operation's send and bump
-  authorizations, O(proof entries x authorizations) per failure.
-- `pilot_consistent`: each acting account is looked up in `enrolled`, which the grammar holds to at
-  most four seats, so this one is linear: at most four comparisons per actor.
+**Work bounds (A1 review rounds 1 to 3).** The decoder indexes, once each, in O(n log n) with
+`BTreeMap`s (n the entries): a new-form object's failed executions and send authorizations by
+operation, and each operation's prepared attempts by number (the first of a number, as the old
+search from the front found it), completions by attempt and occurrence, live paid-twice attempts,
+and live completions and resolutions per attempt; a failure's proof is checked against a set of
+the operation's sends. The checks are shared by withdrawals and house operations, so a long retry
+history on one sweep is checked in linear time. Tests count the reads through a reader that exists
+only in the tests (every start and encode uses `Unread`, which notes nothing): 180,008 reads for
+20,001 executions beside 20,006 operations (1,200,460,020 before), and for one sweep with 20,000
+bumps, 20,000 broadcasts of its last, a resolution of each and a failure naming each, 160,078
+reads for its 80,000 entries (1,200,100,050 before). Actor enrolment stays as it is: `enrolled` holds at most
+four seats, which the decoder enforces, so it is at most four comparisons per actor.
+
+These nested loops remain on the decode path, as on main, and no list A1 added reaches them; they
+are for a follow-up:
+- `accounts_consistent`: each `custody.debt` entry finds its engine account by a linear search,
+  O(debt entries x engine accounts); debt has at most one entry per account and user asset.
+- `collect_authorizations`: each user withdrawal's cancel looks for its house address among
+  `custody.house_addresses`, O(user cancels x house addresses); an Ethereum network has one house
+  address, and each Bitcoin one is a `house_address` record both operators sign.
+- `authorization_history`: each Bitcoin withdrawal's attempt is checked to conflict with every
+  earlier attempt, O(attempts^2 x outpoints) per withdrawal, Bitcoin only (house operations are
+  Ethereum); the rule is pairwise.
+- `failures_consistent` on a test journal (no `pilot` map): each failure's proof is compared with
+  the withdrawal's sends, O(failures x sends) per withdrawal.
 No code caps an operation's attempts: each is a lease holder's `attempt_authorized` that the owner
-signs on a device (part A), and R2 allows only a cancel once an attempt expires, so an operation
-holds a few attempts (a send, its bumps and a cancel); its broadcasts change result each time, and
-each resolution needs both operators, so these lists stay of the same order.
+signs on a device (part A), and R2 allows only a cancel once an attempt expires.
 
 **Size.** About three builder sessions, one per merge (A1 about 1.5 days, A2 about 1 day, B about
 1 day).
