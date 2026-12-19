@@ -2261,6 +2261,65 @@ async fn a_competing_writer_cannot_take_the_lease_during_the_change() {
     recovery_is_the_record_after(&j, end, g).await;
 }
 
+/// How far the lease clock moves at each of the fixture's long steps: each step stays inside the
+/// lease, and two of them together pass it.
+const SLOW_STEP: Duration = LEASE.saturating_mul(2).checked_div(3).expect("a step");
+
+#[tokio::test]
+async fn a_recovery_whose_steps_together_outlast_the_lease_keeps_it() {
+    let (j, end) = one_stored_segment().await;
+    fbx_test_db::freeze_lease_clock(&j.admin).await;
+    let g = fresh_generation();
+    let mut settings = j.fixture_settings(Some(Mode::Primary));
+    settings.push(held_bound());
+    settings.push((
+        "FBX_RECOVER_AT_STOP".to_owned(),
+        "hold_each_step".to_owned(),
+    ));
+    let mut child = fixture_command(&settings, &cut_at(end.position.seq(), g))
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("the fixture runs");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut lines = tokio::io::BufReader::new(child.stderr.take().expect("stderr")).lines();
+    let mut seen = Vec::new();
+    let mut steps = 0_u32;
+    while let Some(line) = tokio::time::timeout(HELD_BOUND, lines.next_line())
+        .await
+        .expect("the fixture writes or ends within the deadlock bound")
+        .expect("stderr reads")
+    {
+        if line.starts_with("fbx-recover-at: stop point hold_each_step after ") {
+            fbx_test_db::advance_lease_clock(&j.admin, SLOW_STEP).await;
+            steps += 1;
+            stdin
+                .write_all(b"go\n")
+                .await
+                .expect("the fixture reads on");
+        }
+        seen.push(line);
+    }
+    drop(stdin);
+    let mut out = String::new();
+    stdout.read_to_string(&mut out).await.expect("stdout reads");
+    let exit = tokio::time::timeout(HELD_BOUND, child.wait())
+        .await
+        .expect("the fixture ends within the deadlock bound")
+        .expect("an exit status");
+    let done = Run {
+        code: exit.code(),
+        stdout: out,
+        stderr: seen.join("\n"),
+    };
+    assert!(
+        SLOW_STEP.saturating_mul(steps) > LEASE,
+        "the steps together outlast the lease: {steps} of {SLOW_STEP:?}: {done:?}"
+    );
+    done.report();
+    recovery_is_the_record_after(&j, end, g).await;
+}
+
 #[tokio::test]
 async fn a_failure_mid_change_leaves_the_database_as_before() {
     let (j, checkpoint, _, _, _) = two_stored_segments().await;
