@@ -611,7 +611,7 @@ fn last_time(segment: &Segment) -> Result<fbx_journal::UtcMicros, IoError> {
         .ok_or(IoError::invalid("empty segment"))
 }
 
-async fn defined(db: &JournalDb, first: u64) -> Result<Segment, IoError> {
+async fn defined(db: &mut JournalDb, first: u64) -> Result<Segment, IoError> {
     db.segment(first)
         .await?
         .ok_or_else(|| IoError::chain_break(format!("segment {first} is listed but not defined")))

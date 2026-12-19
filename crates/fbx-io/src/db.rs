@@ -895,10 +895,14 @@ impl JournalDb {
     /// `statement_timeout` of that share, so a rebuild still running when the client gives up is
     /// cancelled by the server as a statement rather than left in front of the restoration or
     /// ended with the session; either way the read fails with the bound's unanswered refusal and
-    /// the restoration, which gets whatever remains, still runs and keeps the session usable. If
-    /// the setting is not put back by the deadline, the session is marked unusable and
-    /// [`JournalDb::check`] and this method refuse it, so a transaction is never run under the
-    /// read bound.
+    /// the restoration, which gets whatever remains, still runs and keeps the session usable.
+    /// When the read share ends first, the client sends the server's cancel request
+    /// (`CancelToken::cancel_query`) before the restoration, so the statement then running ends
+    /// at the share's end even if it started late. The session is marked unusable before the raise is sent and cleared only once the
+    /// restoration is confirmed, so a restoration that fails by the deadline, or a caller that
+    /// drops this future mid-read or mid-restore, leaves a session [`JournalDb::check`] and this
+    /// method refuse: a transaction is never run under the read bound. The call takes the session
+    /// exclusively, so two read-backs cannot overlap.
     ///
     /// # Errors
     ///
@@ -925,7 +929,7 @@ impl JournalDb {
     ///     let _ = db.segment(2).await;
     /// }
     /// ```
-    pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
+    pub async fn segment(&mut self, first: u64) -> Result<Option<Segment>, IoError> {
         if self.unusable.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Self::not_reusable());
         }
@@ -957,7 +961,9 @@ impl JournalDb {
             "SET transaction_timeout = '{}'; RESET statement_timeout",
             interval(self.bounds.transaction)
         );
-        let read = bounded_until(read_deadline, bound, async {
+        self.unusable
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let read = tokio::time::timeout_at(read_deadline, async {
             self.client
                 .batch_execute(&format!(
                     "SET transaction_timeout = '{}'; SET statement_timeout = '{}'",
@@ -975,14 +981,16 @@ impl JournalDb {
             }
             segment_at(&self.client, first).await
         })
-        .await
-        .map_err(|e| {
-            if e.is_query_canceled() {
-                IoError::unanswered(bound)
-            } else {
-                e
+        .await;
+        let read = match read {
+            Ok(Err(e)) if e.is_query_canceled() => Err(IoError::unanswered(bound)),
+            Ok(read) => read,
+            Err(_elapsed) => {
+                let cancel = self.client.cancel_token();
+                let _ = tokio::time::timeout_at(deadline, cancel.cancel_query(NoTls)).await;
+                Err(IoError::unanswered(bound))
             }
-        });
+        };
         let restored = bounded_until(deadline, bound, async {
             #[cfg(feature = "test-util")]
             if let Some((_, restore)) = delay {
@@ -999,12 +1007,12 @@ impl JournalDb {
         })
         .await;
         match restored {
-            Ok(()) => read,
-            Err(e) => {
+            Ok(()) => {
                 self.unusable
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                Err(e)
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                read
             }
+            Err(e) => Err(e),
         }
     }
 
