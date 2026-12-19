@@ -1109,6 +1109,18 @@ and `tests.rs` files skipped), with `check/network_literals_selftest.sh`.
    `Some("bitcoin")` in a match, `starts_with("bitcoin-")`, `startswith("ethereum")`,
    `split('-').next() == Some("ethereum")`, `"BTC/bitcoin-regtest"` outside a table, `"bcrt"`,
    `hrp::BC` and `Network::Regtest`. It also plants a stale allowlist entry.
+5. Review round 1 (Codex, PR #447, P2-2). An entry names a file, the enclosing function (or
+   table), a literal and the exact number of times that literal occurs there. Any other number
+   fails with the entry named, so a new branch in an allowed function (a second
+   `"USDT/ethereum"` in `resolvable`) fails. A string literal is compared by its decoded value,
+   not its spelling: Rust escapes (`\x63`, `\u{63}`, `\n`, `\\`, `\"`, a line continuation) are
+   decoded, and Python's by the parser (`ast.literal_eval`; an f-string's literal parts by
+   `unicode_escape`). So `"bit\x63oin"` is found as `bitcoin`. Decoding was chosen over refusing
+   every escape because the scanned files hold escaped strings that are not network names
+   (format strings with `\n`, for example). The call and path patterns allow whitespace
+   (`is_mainnet ()`, `hrp :: BC`). The selftest plants each of these, and each fails with its own
+   message: an extra occurrence in an allowed function, an escaped spelling in Rust and in Python,
+   the spaced call and the spaced path.
 CI runs both beside `timing_literals.py`, and the README gains one Verify row ("Every network
 name in the journal's readers is in the predicate or a listed table").
 
@@ -1346,6 +1358,31 @@ in the code commit.
   trailing byte, and a non-minimal count are refused with "invalid owner wallet evidence"), and
   the line checker plants "a Bitcoin owner wallet whose evidence is an Ethereum signature" and
   "... a witness stack with a trailing byte".
+  Review round 1 (Codex, PR #447, P2-1) adds two points.
+  - The stack must hold at least one item. An empty stack (`AA==`, the one byte `00`) signs
+    nothing, so the writer and the line checker refuse it as evidence. New tests:
+    `an_empty_witness_stack_is_not_bitcoin_evidence` in the writer, and the line checker's
+    direct check and plant "a Bitcoin owner wallet whose evidence is an empty witness stack".
+  - Why the rule applies at replay with no version gate. A historical `owner_wallet_added` whose
+    evidence was canonical base64 but not a stack (for example `AAAA`, three zero bytes) would
+    now fail replay. No stored journal can hold one, because an owner wallet exists only in a
+    pilot-rules journal and no release has let one be written:
+    (a) a test-rules journal refuses every owner-wallet record: `inventory_transition` returns
+    "pilot records require mainnet" unless the terms are pilot rules
+    (`crates/fbx-server/src/ledgers.rs:2677-2679`, called for every pilot inventory record from
+    `crates/fbx-server/src/book.rs:590`);
+    (b) a mainnet journal's terms reach a writer only through the launch terms file, and
+    `launch_terms::read` refuses any mainnet rail (`crates/fbx-api/src/launch_terms.rs:124-127`,
+    read at `crates/fbx-api/src/main.rs:1849-1861`), as it has since that file was added
+    (`7db13dcb`, #186, 2026-11-24; the line is the same there). A `format_upgrade` cannot name a
+    mainnet rail (`crates/fbx-journal/src/record.rs:735`, `chain.rs:123`) and cannot carry
+    `pilot_rules`, which only a launch's wire form reads (`record.rs:691-699`);
+    (c) a rehearsal journal was refused at launch and at replay from the day `pilot_rules`
+    existed (`4feb8b86`, #332: `check_pilot_launch` at its `ledgers.rs:1040-1044`) until this
+    merge (`REHEARSAL_LATER`), and every launch of pilot-rules terms is still refused by
+    `pilot_launch_refusal` (`crates/fbx-server/src/writer.rs:329-336`, called at `:576` before
+    a launch is written; `PILOT_LAUNCH_LATER`, since `1144bbe1`, #341). Staging launches through
+    the same writer and the same launch terms file, so it is covered by (b) and (c).
 
 Check: 2b-i's 26 rows (1 to 8, 10 to 17, 48 to 51, 53 to 58) plus 2b-ii's 32 rows (9, 18 to 47,
 52) are 58, the inventory's total of changed rows. The "stays" rows (s1, s3 to s7) and the data
