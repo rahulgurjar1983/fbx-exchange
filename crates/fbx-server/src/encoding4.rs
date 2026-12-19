@@ -1733,6 +1733,58 @@ fn pilot(v: &Value, zr: bool) -> Enc {
     cmap(v, &fields, "pilot")
 }
 
+thread_local! {
+    static EXECUTION_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn visited(n: usize) {
+    EXECUTION_VISITS.with(|v| v.set(v.get().saturating_add(u64::try_from(n).unwrap_or(u64::MAX))));
+}
+
+/// A failed execution's attempt, occurrence and map.
+type Entry<'a> = (i128, i128, &'a Value);
+
+/// A `pilot` map's failed executions by operation id, read once, so that each operation's check
+/// reads only its own.
+struct Executions<'a> {
+    by_op: BTreeMap<i128, Vec<Entry<'a>>>,
+}
+
+impl<'a> Executions<'a> {
+    fn of(state: &'a Value) -> Self {
+        let mut by_op: BTreeMap<i128, Vec<Entry<'a>>> = BTreeMap::new();
+        if pilot_rules(state) {
+            for x in list(get(get(state, "pilot"), "executions")) {
+                visited(1);
+                let f = list(x);
+                by_op
+                    .entry(number(&f[0]))
+                    .or_default()
+                    .push((number(&f[1]), number(&f[2]), &f[3]));
+            }
+        }
+        Self { by_op }
+    }
+
+    fn of_op(&self, id: i128) -> &[Entry<'a>] {
+        let entries = self.by_op.get(&id).map_or(&[][..], Vec::as_slice);
+        visited(entries.len());
+        entries
+    }
+}
+
+/// Each operation's send and bump authorizations, in order, read once from the `pilot` map.
+fn authorized_sends(state: &Value) -> BTreeMap<i128, Vec<i128>> {
+    let mut sends: BTreeMap<i128, Vec<i128>> = BTreeMap::new();
+    for e in list(get(get(state, "pilot"), "authorizations")) {
+        let (k, a) = pair(e);
+        if ["send", "bump"].contains(&text_str(get(a, "kind"))) {
+            sends.entry(number(&k[0])).or_default().push(number(&k[1]));
+        }
+    }
+    sends
+}
+
 /// Plan 1zr's keys of the `pilot` map, which come all together or not at all.
 const PILOT_RULES_KEYS: [&str; 4] = ["house_operations", "executions", "indices", "sender_nonces"];
 
@@ -2945,16 +2997,17 @@ fn authorizations_consistent(
     let at = number(get(get(state, "position"), "seq"));
     let ops = Operations::of(state);
     let zr = pilot_rules(state);
+    let executions = Executions::of(state);
     if zr {
         house_operations_consistent(state, &ops.house, tokens)?;
         executions_consistent(p, &ops.all)?;
     }
     let (auths, all_auths) = collect_authorizations(p, c, at, eth_house, &ops, tokens)?;
     authorization_history(p, &ops.all, &auths, all_auths)?;
-    prepared_consistent(p, &ops, &auths, zr)?;
+    prepared_consistent(&ops, &auths, zr, &executions)?;
     if zr {
         indices_consistent(state)?;
-        sender_nonces_consistent(p, &ops, &auths)?;
+        sender_nonces_consistent(p, &ops, &auths, &executions)?;
     }
     Ok(())
 }
@@ -3028,7 +3081,9 @@ fn house_operations_consistent(
 /// one is not untouched, and a live one is its attempt's only live outcome.
 fn executions_consistent(pilot: &Value, operations: &BTreeMap<i128, &Value>) -> Result<(), String> {
     let mut live_seen = BTreeSet::new();
+    let mut indexed: BTreeMap<i128, OperationIndex<'_>> = BTreeMap::new();
     for entry in list(get(pilot, "executions")) {
+        visited(1);
         let fields = list(entry);
         let (xid, attempt_no) = (number(&fields[0]), number(&fields[1]));
         let body = &fields[3];
@@ -3039,10 +3094,11 @@ fn executions_consistent(pilot: &Value, operations: &BTreeMap<i128, &Value>) -> 
             fbx_journal::is_ethereum_network(network_of(text_str(get(op, "rail")))),
             || "executions: an execution of an operation off Ethereum".to_owned(),
         )?;
-        let prepared = list(get(op, "attempts"))
-            .iter()
-            .find(|item| number(&pair(item).0[0]) == attempt_no)
-            .map(|item| pair(item).1)
+        let index = indexed.entry(xid).or_insert_with(|| OperationIndex::of(op));
+        let prepared = index
+            .attempts
+            .get(&attempt_no)
+            .copied()
             .filter(|item| {
                 ["send", "bump"].contains(&text_str(get(item, "kind")))
                     && get(item, "txid") == get(body, "txid")
@@ -3060,20 +3116,44 @@ fn executions_consistent(pilot: &Value, operations: &BTreeMap<i128, &Value>) -> 
             || "executions: an ended execution cannot be untouched".to_owned(),
         )?;
         if live(body) {
-            let booked = list(get(op, "completions"))
-                .iter()
-                .chain(list(get(op, "paid_twice")))
-                .any(|item| number(get(item, "attempt")) == attempt_no && live(item))
-                || list(get(op, "resolutions")).iter().any(|item| {
-                    number(get(item, "attempt")) == attempt_no
-                        && *get(item, "ended_at") == Value::Null
-                });
+            let booked = index.booked.contains(&attempt_no);
             need(!booked && live_seen.insert((xid, attempt_no)), || {
                 "executions: a live execution of an attempt with a live outcome".to_owned()
             })?;
         }
     }
     Ok(())
+}
+
+/// One operation's prepared attempts by number, and the attempts a live completion, paid-twice
+/// record or resolution books, read once for all of its executions.
+struct OperationIndex<'a> {
+    attempts: BTreeMap<i128, &'a Value>,
+    booked: BTreeSet<i128>,
+}
+
+impl<'a> OperationIndex<'a> {
+    fn of(op: &'a Value) -> Self {
+        let mut attempts = BTreeMap::new();
+        for item in list(get(op, "attempts")) {
+            attempts
+                .entry(number(&pair(item).0[0]))
+                .or_insert(pair(item).1);
+        }
+        let booked = list(get(op, "completions"))
+            .iter()
+            .chain(list(get(op, "paid_twice")))
+            .filter(|item| live(item))
+            .map(|item| number(get(item, "attempt")))
+            .chain(
+                list(get(op, "resolutions"))
+                    .iter()
+                    .filter(|item| *get(item, "ended_at") == Value::Null)
+                    .map(|item| number(get(item, "attempt"))),
+            )
+            .collect();
+        Self { attempts, booked }
+    }
 }
 
 /// Plan 1zs slice 15 part 3 (3.1): `indices` holds one entry per Ethereum-family network of the
@@ -3114,6 +3194,7 @@ fn sender_nonces_consistent(
     p: &Value,
     ops: &Operations<'_>,
     auths: &Authorizations<'_>,
+    executions: &Executions<'_>,
 ) -> Result<(), String> {
     let mut used: BTreeMap<(String, String), i128> = BTreeMap::new();
     for (i, w) in &ops.all {
@@ -3133,10 +3214,13 @@ fn sender_nonces_consistent(
                 .filter(|e| *get(e, "ended_at") == Value::Null)
                 .map(|e| number(get(e, "attempt"))),
         );
-        named.extend(list(get(p, "executions")).iter().filter_map(|e| {
-            let f = list(e);
-            (number(&f[0]) == *i && live(&f[3])).then(|| number(&f[1]))
-        }));
+        named.extend(
+            executions
+                .of_op(*i)
+                .iter()
+                .filter(|(_, _, body)| live(body))
+                .map(|(n, _, _)| *n),
+        );
         let ours: BTreeMap<&str, i128> = list(get(w, "attempts"))
             .iter()
             .map(|a| (text_str(get(pair(a).1, "txid")), number(&pair(a).0[0])))
@@ -3385,10 +3469,10 @@ fn authorization_history(
 }
 
 fn prepared_consistent(
-    p: &Value,
     ops: &Operations<'_>,
     auths: &Authorizations<'_>,
     zr: bool,
+    executions: &Executions<'_>,
 ) -> Result<(), String> {
     for (wid, w) in ops.withdrawals.iter().chain(&ops.house) {
         let entries = auths.get(wid);
@@ -3421,11 +3505,10 @@ fn prepared_consistent(
                         dead.insert(number(get(a, "inputs_or_nonce")));
                     }
                 }
-                for x in list(get(p, "executions")).iter().filter(|_| zr) {
-                    let f = list(x);
-                    if number(&f[0]) == *wid && live(&f[3]) {
+                for (n, _, body) in executions.of_op(*wid).iter().filter(|_| zr) {
+                    if live(body) {
                         let a = entries
-                            .and_then(|e| e.get(&number(&f[1])))
+                            .and_then(|e| e.get(n))
                             .ok_or("executions: attempt has no authorization")?;
                         dead.insert(number(get(a, "inputs_or_nonce")));
                     }
@@ -3461,13 +3544,16 @@ fn custody_consistent(state: &Value) -> Result<(), String> {
     let c = get(state, "custody");
     let withdrawals = list(get(c, "withdrawals"));
     let mut holds: BTreeMap<(String, String), BigInt> = BTreeMap::new();
+    let executions = Executions::of(state);
+    let sends = authorized_sends(state);
     for w in withdrawals {
-        withdrawal_consistent(w, &mut holds, state)?;
+        withdrawal_consistent(w, &mut holds, state, &executions, &sends)?;
     }
     if pilot_rules(state) {
         for h in list(get(get(state, "pilot"), "house_operations")) {
             let (keys, w) = pair(h);
-            operation_consistent(number(keys.first().unwrap_or(&Value::Null)), w, state)?;
+            let id = number(keys.first().unwrap_or(&Value::Null));
+            operation_consistent(id, w, state, &executions, &sends)?;
         }
     }
     let given_held: BTreeMap<(String, String), BigInt> = list(get(c, "held"))
@@ -3714,7 +3800,7 @@ fn settled_consistent(
     id: i128,
     w: &Value,
     mainnet: bool,
-    executions: &[Value],
+    executions: &[Entry<'_>],
 ) -> Result<(), String> {
     let mut per_attempt: BTreeMap<i128, Vec<i128>> = BTreeMap::new();
     for e in list(get(w, "completions"))
@@ -3736,14 +3822,8 @@ fn settled_consistent(
                 .or_default()
                 .push(number(get(e, "occurrence")));
         }
-        for x in executions {
-            let f = list(x);
-            if number(&f[0]) == id {
-                per_attempt
-                    .entry(number(&f[1]))
-                    .or_default()
-                    .push(number(&f[2]));
-            }
+        for (n, occ, _) in executions {
+            per_attempt.entry(*n).or_default().push(*occ);
         }
     }
     for (a, mut occ) in per_attempt {
@@ -3860,7 +3940,13 @@ fn spender_gas_consistent(
 }
 
 /// Each failure's proof names the send and bump attempts of its time and its fee is theirs.
-fn failures_consistent(id: i128, w: &Value, state: &Value, mainnet: bool) -> Result<(), String> {
+fn failures_consistent(
+    id: i128,
+    w: &Value,
+    state: &Value,
+    mainnet: bool,
+    authorized: &[i128],
+) -> Result<(), String> {
     let attempts = list(get(w, "attempts"));
     let failures = list(get(w, "failures"));
     let sends: Vec<i128> = attempts
@@ -3877,18 +3963,7 @@ fn failures_consistent(id: i128, w: &Value, state: &Value, mainnet: bool) -> Res
         .filter(|(a, _)| ["send", "bump"].contains(&text_str(get(a, "kind"))))
         .map(|(_, n)| n)
         .collect();
-    let sends: Vec<i128> = if mainnet {
-        list(get(get(state, "pilot"), "authorizations"))
-            .iter()
-            .filter_map(|e| {
-                let (k, a) = pair(e);
-                (number(&k[0]) == id && ["send", "bump"].contains(&text_str(get(a, "kind"))))
-                    .then(|| number(&k[1]))
-            })
-            .collect()
-    } else {
-        sends
-    };
+    let sends: Vec<i128> = if mainnet { authorized.to_vec() } else { sends };
     let ours: BTreeMap<&str, i128> = attempts
         .iter()
         .map(|a| if mainnet { pair(a).1 } else { a })
@@ -3964,6 +4039,8 @@ fn withdrawal_consistent(
     entry: &Value,
     holds: &mut BTreeMap<(String, String), BigInt>,
     snapshot: &Value,
+    executions: &Executions<'_>,
+    sends: &BTreeMap<i128, Vec<i128>>,
 ) -> Result<(), String> {
     let (keys, w) = pair(entry);
     let id = number(keys.first().unwrap_or(&Value::Null));
@@ -3977,12 +4054,18 @@ fn withdrawal_consistent(
         let more = sum([number(get(w, "amount")), number(get(w, "fee"))]);
         holds.insert(key, [held, more].into_iter().sum());
     }
-    operation_consistent(id, w, snapshot)
+    operation_consistent(id, w, snapshot, executions, sends)
 }
 
 /// A withdrawal's or, under plan 1zr's form, a house operation's attempts, settlements,
 /// liveness and failures; a house operation holds nothing and has no fee.
-fn operation_consistent(id: i128, w: &Value, snapshot: &Value) -> Result<(), String> {
+fn operation_consistent(
+    id: i128,
+    w: &Value,
+    snapshot: &Value,
+    executions: &Executions<'_>,
+    sends: &BTreeMap<i128, Vec<i128>>,
+) -> Result<(), String> {
     let state = text_str(get(w, "state"));
     let mainnet = matches!(snapshot, Value::Map(m) if m.contains_key("pilot"));
     let zr = pilot_rules(snapshot);
@@ -3994,14 +4077,15 @@ fn operation_consistent(id: i128, w: &Value, snapshot: &Value) -> Result<(), Str
         number(get(get(snapshot, "position"), "seq")),
         zr,
     )?;
-    settled_consistent(
+    settled_consistent(id, w, mainnet, executions.of_op(id))?;
+    liveness_consistent(id, w, state)?;
+    failures_consistent(
         id,
         w,
+        snapshot,
         mainnet,
-        list(get(get(snapshot, "pilot"), "executions")),
-    )?;
-    liveness_consistent(id, w, state)?;
-    failures_consistent(id, w, snapshot, mainnet)
+        sends.get(&id).map_or(&[][..], Vec::as_slice),
+    )
 }
 
 fn disposition_consistent(entry: &Value, state: &Value) -> Result<(), String> {
@@ -4241,6 +4325,7 @@ fn outflow(state: &Value, a: &str) -> BigInt {
         .iter()
         .filter(|_| pilot_rules(state))
     {
+        visited(1);
         let f = list(x);
         let rail = ops
             .all
@@ -4591,5 +4676,15 @@ fn read(bytes: &[u8], at: &mut usize, depth: u8) -> Result<Value, String> {
             Ok(i128::try_from(n).map_or_else(|_e| Value::Other(n.to_string()), Value::Int))
         }
         _ => Err(format!("unreadable: major type {major}")),
+    }
+}
+
+/// The work counter's reading, for the test that bounds it.
+#[cfg(test)]
+pub(crate) mod visits {
+    /// The failed-execution entries the checks have read on this thread: the work a test bounds,
+    /// so that an object holding many operations and executions is checked in time linear in them.
+    pub(crate) fn execution_visits() -> u64 {
+        super::EXECUTION_VISITS.with(std::cell::Cell::get)
     }
 }
