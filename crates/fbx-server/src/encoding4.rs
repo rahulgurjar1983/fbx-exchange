@@ -1733,10 +1733,11 @@ fn pilot(v: &Value, zr: bool) -> Enc {
     cmap(v, &fields, "pilot")
 }
 
-/// What the checks report as they read a `pilot` map's failed executions: a start and every
-/// encode report to [`Unread`], which notes nothing, and only the test that bounds the work counts.
+/// What the checks report as they read list entries (failed executions, and an operation's
+/// attempts, resolutions and proof entries): a start and every encode report to [`Unread`], which
+/// notes nothing, and only the test that bounds the work counts.
 pub(crate) trait Reads {
-    /// `n` more failed-execution entries were read.
+    /// `n` more list entries were read.
     fn read(&self, n: usize);
 }
 
@@ -3590,13 +3591,14 @@ fn custody_consistent<R: Reads>(state: &Value, reads: &R) -> Result<(), String> 
 }
 
 /// A withdrawal's attempts and the broadcasts and settlements naming them.
-fn attempts_consistent(
+fn attempts_consistent<R: Reads>(
     id: i128,
     w: &Value,
     state: &str,
     mainnet: bool,
     at: i128,
     zr: bool,
+    reads: &R,
 ) -> Result<(), String> {
     let attempts = list(get(w, "attempts"));
     let count = attempts.len();
@@ -3604,6 +3606,7 @@ fn attempts_consistent(
         if mainnet {
             return attempts
                 .iter()
+                .inspect(|_| reads.read(1))
                 .find(|a| number(&pair(a).0[0]) == number(get(e, "attempt")))
                 .map(|a| pair(a).1);
         }
@@ -3626,7 +3629,7 @@ fn attempts_consistent(
         })?;
     }
     if mainnet {
-        mainnet_attempts_consistent(id, w, at, zr)?;
+        mainnet_attempts_consistent(id, w, at, zr, reads)?;
     }
     let settlements: Vec<&Value> = list(get(w, "completions"))
         .iter()
@@ -3711,11 +3714,18 @@ fn resolution_fee_consistent(
     }
 }
 
-fn mainnet_attempts_consistent(id: i128, w: &Value, at: i128, zr: bool) -> Result<(), String> {
+fn mainnet_attempts_consistent<R: Reads>(
+    id: i128,
+    w: &Value,
+    at: i128,
+    zr: bool,
+    reads: &R,
+) -> Result<(), String> {
     let attempts = list(get(w, "attempts"));
     let attempt_at = |e: &Value| {
         attempts
             .iter()
+            .inspect(|_| reads.read(1))
             .find(|a| number(&pair(a).0[0]) == number(get(e, "attempt")))
             .map(|a| pair(a).1)
     };
@@ -3762,6 +3772,7 @@ fn mainnet_attempts_consistent(id: i128, w: &Value, at: i128, zr: bool) -> Resul
         )?;
         let matches: Vec<_> = list(get(w, "completions"))
             .iter()
+            .inspect(|_| reads.read(1))
             .filter(|e| {
                 number(get(e, "attempt")) == n && get(e, "occurrence") == get(r, "occurrence")
             })
@@ -3782,15 +3793,19 @@ fn mainnet_attempts_consistent(id: i128, w: &Value, at: i128, zr: bool) -> Resul
             need(
                 !list(get(w, "paid_twice"))
                     .iter()
+                    .inspect(|_| reads.read(1))
                     .any(|e| number(get(e, "attempt")) == n && live(e)),
                 || format!("withdrawal {id}: live resolution overlaps a live paid-twice record"),
             )?;
             need(
-                !list(get(w, "completions")).iter().any(|e| {
-                    number(get(e, "attempt")) == n
-                        && live(e)
-                        && get(e, "occurrence") != get(r, "occurrence")
-                }),
+                !list(get(w, "completions"))
+                    .iter()
+                    .inspect(|_| reads.read(1))
+                    .any(|e| {
+                        number(get(e, "attempt")) == n
+                            && live(e)
+                            && get(e, "occurrence") != get(r, "occurrence")
+                    }),
                 || format!("withdrawal {id}: live resolution overlaps another live completion"),
             )?;
         }
@@ -3800,6 +3815,7 @@ fn mainnet_attempts_consistent(id: i128, w: &Value, at: i128, zr: bool) -> Resul
         need(
             list(get(w, "resolutions"))
                 .iter()
+                .inspect(|_| reads.read(1))
                 .filter(|r| number(get(r, "attempt")) == n && *get(r, "ended_at") == Value::Null)
                 .count()
                 <= 1,
@@ -3955,12 +3971,13 @@ fn spender_gas_consistent(
 }
 
 /// Each failure's proof names the send and bump attempts of its time and its fee is theirs.
-fn failures_consistent(
+fn failures_consistent<R: Reads>(
     id: i128,
     w: &Value,
     state: &Value,
     mainnet: bool,
     authorized: &[i128],
+    reads: &R,
 ) -> Result<(), String> {
     let attempts = list(get(w, "attempts"));
     let failures = list(get(w, "failures"));
@@ -3997,9 +4014,12 @@ fn failures_consistent(
         let proof = list(get(e, "proof"));
         let named: Vec<i128> = proof.iter().map(|p| number(get(p, "attempt"))).collect();
         if mainnet {
-            need(named.iter().all(|n| sends.contains(n)), || {
-                format!("withdrawal {id}: a failure's proof names an unauthorized send or bump")
-            })?;
+            need(
+                named
+                    .iter()
+                    .all(|n| sends.iter().inspect(|_| reads.read(1)).any(|s| s == n)),
+                || format!("withdrawal {id}: a failure's proof names an unauthorized send or bump"),
+            )?;
         } else if *get(e, "live") == Value::Bool(true) {
             need(named == sends, || {
                 format!(
@@ -4091,6 +4111,7 @@ fn operation_consistent<R: Reads>(
         mainnet,
         number(get(get(snapshot, "position"), "seq")),
         zr,
+        executions.reads,
     )?;
     settled_consistent(id, w, mainnet, executions.of_op(id))?;
     liveness_consistent(id, w, state)?;
@@ -4100,6 +4121,7 @@ fn operation_consistent<R: Reads>(
         snapshot,
         mainnet,
         sends.get(&id).map_or(&[][..], Vec::as_slice),
+        executions.reads,
     )
 }
 
