@@ -251,6 +251,7 @@ pub struct JournalDb {
     segment_body_max: usize,
     bounds: JournalBounds,
     unusable: std::sync::atomic::AtomicBool,
+    abandoned: Option<tokio::task::JoinHandle<Result<Segment, IoError>>>,
     #[cfg(feature = "test-util")]
     plants: Box<Plants>,
 }
@@ -264,6 +265,24 @@ struct Plants {
     hide_segment_read: std::sync::atomic::AtomicBool,
     read_back_delay: std::sync::Mutex<Option<(Duration, Duration)>>,
     rebuild_delay: std::sync::Mutex<Option<Duration>>,
+}
+
+#[cfg(feature = "test-util")]
+impl Plants {
+    /// Takes the delays planted for the next read-back: its read and restoration, and its
+    /// rebuild.
+    fn read_back(&self) -> (Option<(Duration, Duration)>, Option<Duration>) {
+        (
+            self.read_back_delay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+            self.rebuild_delay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        )
+    }
 }
 
 impl JournalDb {
@@ -400,6 +419,7 @@ impl JournalDb {
             segment_body_max: Self::default_segment_body_max(),
             bounds,
             unusable: std::sync::atomic::AtomicBool::new(false),
+            abandoned: None,
             #[cfg(feature = "test-util")]
             plants: Box::default(),
         };
@@ -968,19 +988,7 @@ impl JournalDb {
             return Ok(None);
         }
         #[cfg(feature = "test-util")]
-        let delay = self
-            .plants
-            .read_back_delay
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        #[cfg(feature = "test-util")]
-        let rebuild = self
-            .plants
-            .rebuild_delay
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let (delay, rebuild) = self.plants.read_back();
         self.statement()?;
         let bound = fbx_budget::SEGMENT_READ_BOUND;
         let share = bound.saturating_sub(fbx_budget::SEGMENT_RESTORE_RESERVE);
@@ -990,6 +998,7 @@ impl JournalDb {
         else {
             return Err(IoError::unanswered(bound));
         };
+        self.abandoned_done_by(deadline, bound).await?;
         let restore = format!(
             "SET transaction_timeout = '{}'; RESET statement_timeout",
             interval(self.bounds.transaction)
@@ -1037,19 +1046,46 @@ impl JournalDb {
         let Some((row, last, lines)) = read? else {
             return Ok(None);
         };
-        #[cfg(feature = "test-util")]
-        if let Some(rebuild) = rebuild {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a planted rebuild holds the thread, as CPU work on a loaded host would"
-            )]
-            std::thread::sleep(rebuild);
-        }
-        let segment = matches_row(first, cut_rows(&lines, first, last)?, &row)?;
+        let mut cutting = spawn_rebuild(
+            first,
+            row,
+            last,
+            lines,
+            #[cfg(feature = "test-util")]
+            rebuild,
+        );
+        let segment = match tokio::time::timeout_at(deadline, &mut cutting).await {
+            Ok(Ok(segment)) => segment?,
+            Ok(Err(_stopped)) => {
+                return Err(IoError::invalid("the segment rebuild did not finish"));
+            }
+            Err(_elapsed) => {
+                self.abandoned = Some(cutting);
+                return Err(IoError::unanswered(bound));
+            }
+        };
         if tokio::time::Instant::now() >= deadline {
             return Err(IoError::unanswered(bound));
         }
         Ok(Some(segment))
+    }
+
+    /// Waits until `deadline` for a rebuild an earlier read-back abandoned, and refuses as `bound`
+    /// gave no answer if it still runs then, keeping it, so a session never has two.
+    async fn abandoned_done_by(
+        &mut self,
+        deadline: tokio::time::Instant,
+        bound: Duration,
+    ) -> Result<(), IoError> {
+        if let Some(mut previous) = self.abandoned.take()
+            && tokio::time::timeout_at(deadline, &mut previous)
+                .await
+                .is_err()
+        {
+            self.abandoned = Some(previous);
+            return Err(IoError::unanswered(bound));
+        }
+        Ok(())
     }
 
     fn not_reusable() -> IoError {
@@ -1757,6 +1793,28 @@ async fn rows_within(
     );
     limited?;
     Ok(rows?)
+}
+
+/// Rebuilds and checks the segment from its fetched `row` and `lines` on tokio's blocking pool,
+/// CPU work no timer can interrupt, so the caller can wait for it only until its deadline.
+fn spawn_rebuild(
+    first: u64,
+    row: tokio_postgres::Row,
+    last: u64,
+    lines: Vec<tokio_postgres::Row>,
+    #[cfg(feature = "test-util")] plant: Option<Duration>,
+) -> tokio::task::JoinHandle<Result<Segment, IoError>> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(feature = "test-util")]
+        if let Some(plant) = plant {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a planted rebuild holds its thread, as CPU work under load would"
+            )]
+            std::thread::sleep(plant);
+        }
+        matches_row(first, cut_rows(&lines, first, last)?, &row)
+    })
 }
 
 /// The raw rows [`segment_at`] rebuilds from, its row and the lines of its records, with each
