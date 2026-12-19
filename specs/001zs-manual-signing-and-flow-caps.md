@@ -1514,7 +1514,9 @@ So the `pilot` map of encoding 4 (and 5) is extended in place, as part 1 extende
 #### 3.2 Restore rules: refuse, never repair
 
 The decoder and both oracles check each value on the bytes alone. The restore then checks each
-value against the journal's records. No check is skipped when a side is null or absent.
+value against the journal's records. No check is skipped when a side is null or absent, with
+one stated exception until merge B: an object of the old form, which lacks plan 1zr's whole group
+(review round 2, below).
 
 - **Decoder and oracles (on the object).**
   - `house_operations`: the map rules of 3.1; a top-up's `sweep` names a sweep, on its network,
@@ -1564,6 +1566,25 @@ value against the journal's records. No check is skipped when a side is null or 
   `house_client_ids` and the spenders' gas from the scan. It does not today, so a restored writer
   would answer a repeated `sweep_requested` as new. An operation, execution or gas entry the scan
   holds and the object lacks is refused, and so is the reverse.
+- **The two forms until merge B (review round 2).** The writer writes the old form (plan 1zs's
+  group, no plan 1zr key) until B. An old-form object restores today, and the scan derives an
+  `indices` entry for every Ethereum network even at next index 1, so comparing the new parts with
+  an old-form object would refuse it. So the restore tells the two forms apart, and only by the
+  group. The decoder takes plan 1zr's four keys all together or not at all (row 26, as the oracles'
+  `PILOT_RULES` flag, `snapshot_encoding_4.py:869`). `restore_pilot` records which form it read, by
+  whether the map holds `house_operations`.
+  - **New form** (the four keys present): every part above is compared, `house operations`,
+    `executions`, `indices`, `sender nonces` and `receipt gas`, each to equality, none skipped.
+  - **Old form** (no plan 1zr key), from merge A2 until B: those five parts are not compared. The
+    object holds none of them, so nothing it holds goes unchecked. `fill_from` takes them from the
+    scan. Every value the object does hold is compared as today: users' withdrawals, addresses,
+    authorizations, plan 1zs's group and the rest of `history_parts`. Such an object cannot bring
+    a house operation or kept gas into a restored writer that the writer would not snapshot,
+    because `snapshot_hold` then judges the scan's values after `fill_from` and refuses
+    (`restore4.rs:151-154`).
+  - **From B** the old form is refused at decode ("pilot: keys", row 51). No stored object has it,
+    because no pilot-rules journal has launched (row s5). The legacy branch goes in B with it
+    (row 42b).
 - **Scan cost (review round 1).** The claim is narrower than "no more rows". Today a restore
   over a house journal stops early. The scan fetches the first page of every kind
   (`restore4.rs:225-232`), and booking returns at the first plan 1zr record it refuses
@@ -1608,7 +1629,7 @@ checkers, and every test text that names "S5" or "its pilot map". "Stays" gives 
 | 17 | `journal_lines.py:2899-2954` (`run_doc`, `check_pilot_eth`) | part 2b-ii's one rehearsal fixture | the two new fixtures, each on its own journal | A1 |
 | 18 | `check/journal_lines_selftest.py:1902` (`pilot_eth_doc`, `--write-pilot-eth`) | three journals | the appended journeys (3.4) | A1 |
 | 19 | `crates/fbx-journal/tests/record_lines_pilot_eth.json` | 90, 32 and 33 records (plus 2b-ii's appended Bitcoin steps) | generator output with the appends; earlier records byte for byte | A1 |
-| 20 | new `check/snapshot_encoding_4_house_state.json` and `_house.hex`, `check/snapshot_encoding_4_rehearsal_house_state.json` and `_rehearsal_house.hex`; the made-up `snapshot_encoding_4_pilot_eth_state.json` and `.hex` | two new; the made-up one without `untouched` | 3.4's two cuts, values from the line checker's replay; the made-up one gains `untouched` (open question 1) | A1 |
+| 20 | new `check/snapshot_encoding_4_house_state.json` and `_house.hex`, `check/snapshot_encoding_4_rehearsal_house_state.json` and `_rehearsal_house.hex`, `check/snapshot_encoding_4_mainnet_early_zr_state.json` and `_mainnet_early_zr.hex` (review round 2: record 29 of `record_lines_mainnet.json` in the new form; before any receipt, so it needs no gas); the made-up `snapshot_encoding_4_pilot_eth_state.json` and `.hex` | two new; the made-up one without `untouched` | 3.4's two cuts, values from the line checker's replay; the made-up one gains `untouched` (open question 1) | A1 |
 | 21 | `check/snapshot_encoding_4_selftest.py:505-540` `pilot_rules_tests` | S0's plants | 3.4's plants | A1 |
 | 22 | `check/snapshot_encoding_5_selftest.py:122-138` (its plant list) | no plan 1zr plant | the same plants in encoding 5 | A1 |
 | 23 | `encoding4.rs:1316-1338` `proof`, `1407-1422` `failures` | `block`, `txid` | spender `gas` on an Ethereum rail under pilot rules | A1 |
@@ -1626,13 +1647,15 @@ checkers, and every test text that names "S5" or "its pilot map". "Stays" gives 
 | 35 | `encoding4.rs:3491-3521` `outflow` | withdrawals only | 3.2's conservation | A1 |
 | 36 | `state4.rs:1274-1290` `outcomes_of`, `1415` `resolutions_of` | no gas read | gas read into the object's `receipt_gas` | A2 |
 | 36b | `state4.rs:1384` `failures_of` | no spender gas read | each spender's gas read into row 38's map | B |
-| 37 | `state4.rs:476-564` `restore_pilot` | plan 1zs's keys | `house_operations` into `withdrawals` and `house_client_ids` before `restore_authorizations` (`548`), `executions`, the carried `indices` and `sender_nonces` | A2 |
+| 37a | `state4.rs:476-479` (the head of `restore_pilot`) | reads plan 1zs's keys and ignores any other | refuses a map that holds plan 1zr's group: "a pilot map in plan 1zr's form waits for its restore checks (plan 1zs slice 15 part 3, merge A2)"; the writer passes the object over (review round 2) | A1 |
+| 37 | `state4.rs:476-564` `restore_pilot` | row 37a's refusal | the refusal goes; `house_operations` into `withdrawals` and `house_client_ids` before `restore_authorizations` (`548`), `executions`, the carried `indices` and `sender_nonces`; records the form read | A2 |
 | 38 | `ledgers.rs:86`, `5011-5013`; `book.rs:2030-2046` | `gas_failures` a set | each failure's spenders' gas kept by txid | B |
 | 39 | `ledgers.rs:4662-4667` (in `resolve`) | gas kept only below the bound | gas kept for every resolution with a receipt | B |
 | 40 | `history.rs:396-426` `book_receipt` | `ZR_LATER` for every plan 1zr record but an address, a resolution and a gas-free receipt | books each through the writer's functions | A2 |
 | 41 | `history.rs:532-586` `fill_from` | does not take `house_client_ids` | takes them from the scan | A2 |
 | 41b | `history.rs:578-580` (in `fill_from`) | takes `gas_failures`, a set | takes and compares row 38's spender gas | B |
-| 42 | `history.rs:655-681` `history_parts` | no plan 1zr part | 3.2's four parts and a `receipt gas` part (the object's `receipt_gas` against the scan's, as maps); `withdrawals` only users' | A2 |
+| 42 | `history.rs:655-681` `history_parts`, `history.rs:532-548` `fill_from`'s comparison | no plan 1zr part | 3.2's four parts and a `receipt gas` part (the object's `receipt_gas` against the scan's, as maps), compared for a new-form object and skipped for an old-form one (3.2); `withdrawals` only users' | A2 |
+| 42b | the old-form branch of row 42 | skips the five parts for an old-form object | removed: the decoder refuses the old form from B | B |
 | 43 | `writer.rs:315-336`, `lib.rs:27` | `AUTHORIZATION_TIMES_LATER` beside `PILOT_LAUNCH_LATER` | the constant and its export go; the refusal names S6 alone | A2 |
 | 44 | `crates/fbx-server/tests/writer.rs:18403` `a_pilot_rules_launch_waits_for_slice_15s_authorization_times` | asserts the authorization-times text | renamed `a_pilot_rules_launch_waits_only_for_slice_s6`: the text names S6 and not slice 15 | A2 |
 | 45 | `state4.rs:145-162` `settled`, `188-250` `withdrawal`, `252-276` `resolutions_value`, `278-320` `failures_value` | no gas | gas under pilot rules | B |
@@ -1643,7 +1666,7 @@ checkers, and every test text that names "S5" or "its pilot map". "Stays" gives 
 | 50 | `restore4.rs:151-154` | the restore's hold | removed | B |
 | 51 | `encoding4.rs:1635-1682`, `snapshot_encoding_4.py:868-869`, `snapshot_encoding_5.py:883-884`, `check/snapshot_encoding_4.md:132-134`, `137`, `143-145` | the four keys all or none | required beside plan 1zs's group; a map without them is refused ("pilot: keys") | B |
 | 52 | `snapshot_encoding_4_selftest.py:559-567` and `snapshot_encoding_5_selftest.py:117-121` | plan 1zs's group without plan 1zr's four is the control the encoder takes | that form becomes a plant refused by "pilot: keys" | B |
-| 53 | `check/snapshot_encoding_4_mainnet_state.json`, `_mainnet_early_state.json`, `_mainnet_edge_state.json` and their `.hex` | plan 1zs's form | the four keys and the gas, values from the line checker's replay | B |
+| 53 | `check/snapshot_encoding_4_mainnet_state.json`, `_mainnet_early_state.json`, `_mainnet_edge_state.json` and their `.hex`; `_mainnet_early_zr_state.json` and its `.hex` | plan 1zs's form; the A1 copy of record 29 in the new form | the four keys and the gas, values from the line checker's replay; the regenerated early fixture must equal the A1 copy byte for byte, which a new selftest check compares; the copy stays, so no test that reads it is touched in B | B |
 | 54 | `crates/fbx-server/src/encoding4/tests.rs:1510` `check_published_cuts` | mainnet cuts | also the two house fixtures | B |
 | 55 | hold markers: `ledgers/tests/sweeps.rs:1467`, `1826`, `2120` (its `2174`), `2406`, `2448`, `3359`; `tests/writer.rs:11546` | assert a hold | flipped (3.4) | B |
 | 56 | `README.md` Verify | none | one row: "A pilot-rules snapshot holding house operations restores to full replay" | B |
@@ -1653,11 +1676,11 @@ checkers, and every test text that names "S5" or "its pilot map". "Stays" gives 
 | s4 | `restore4.rs:25-67` `CUSTODY_KINDS` | holds the three kinds | stays | none |
 | s5 | `writer.rs:312` `PILOT_LAUNCH_LATER`; `crates/fbx-api/src/launch_terms.rs:286`; `tests/writer.rs:18354` | the launch refusal | stays until S6 | none |
 
-Check (review round 1): merge A1 holds rows 1 to 35 (35 rows, rows 9 to 15 counted one each).
-A2 holds rows 36, 37, 40, 41, 42, 43, 44 and 47 (8 rows). B holds rows 36b, 38, 39, 41b, 45, 46
-and 48 to 56 (15 rows). That is 58 changed rows (56 before rows 36 and 41 were split), each in
-one merge. Rows s1 to s5 change in none. B holds every row that keeps a value dropped today
-(36b, 38, 39, 41b).
+Check (review round 2): merge A1 holds rows 1 to 35 and 37a (36 rows, rows 9 to 15 counted one
+each). A2 holds rows 36, 37, 40, 41, 42, 43, 44 and 47 (8 rows). B holds rows 36b, 38, 39, 41b,
+42b, 45, 46 and 48 to 56 (16 rows). That is 60 changed rows, each in one merge. Rows 37a and 37,
+and rows 42 and 42b, touch the same function in different merges, each with its own content. Rows
+s1 to s5 change in none. B holds every row that keeps a value dropped today (36b, 38, 39, 41b).
 
 #### 3.4 Tests
 
@@ -1713,6 +1736,12 @@ Merge A1 (both readers, Python and Rust together; the holds stand):
 - `the_decoder_refuses_each_planted_plan_1zr_state`: every plant above, read from
   `check/snapshot_encoding_4_selftest.py --dump` as part 2a does, is refused with the oracle's text.
   Red: refused, but by "pilot: keys", and the test asserts the text.
+- `a_new_form_object_is_passed_over_until_its_restore_checks` (review round 2, row 37a): the store
+  holds `_mainnet_early_zr.hex` for `record_lines_mainnet.json` through record 29. The restore
+  refuses it with row 37a's text, and `Writer::start` passes it over and replays from the launch:
+  `restored_from()` is none, and head and watch equal a replayed writer's. Red: today it is
+  refused at decode ("pilot: keys"), so the asserted reason differs. Decode-level acceptance in A1
+  serves only the agreement of the Rust decoder with the oracles.
 
 Merge A2 (the restore scan; the holds stand; no value kept that is dropped today):
 - `a_restore_scan_books_every_plan_1zr_record_as_replay_does`: `book_history` over each pilot-eth
@@ -1729,9 +1758,29 @@ Merge A2 (the restore scan; the holds stand; no value kept that is dropped today
   the rollback case of 3.5): the store holds the `_house` object for `mainnet_usdt` through record
   51. The restore refuses it by the hold, after `fill_from` (`restore4.rs:151-154`), with the
   hold's text, and `Writer::start` passes it over and replays from the launch: `restored_from()`
-  is none, and head and watch equal a replayed writer's. Red: the restore refuses it earlier, by
-  `ZR_LATER`, so the reason asserted differs.
+  is none, and head and watch equal a replayed writer's. Red: after A1 the restore refuses it
+  earlier, by row 37a's text, so the reason asserted differs.
 - `a_pilot_rules_launch_waits_only_for_slice_s6` (row 44). Red: the text names slice 15.
+- `a_new_form_object_without_house_operations_restores` (review round 2; A1's
+  `a_new_form_object_is_passed_over_until_its_restore_checks`, flipped and renamed): the same
+  object restores, `restored_from()` is its snapshot, and the restored writer's encoded state
+  equals full replay's at record 29. Red: row 37a's refusal.
+- `a_new_form_object_with_one_wrong_value_is_refused` (review round 2): the restore, not
+  `fill_from` alone, refuses each of two planted `_house` objects by part name. Both plants are
+  internally consistent, so the decoder takes them, and both are refused before the hold. The
+  first raises a sweep's `amount` by one (the sweepable amount is not carried); the restore
+  refuses it by `house operations`. The second gives a completion's gas twice the `used` and half
+  the `effective_price`, the same product and fee and within the bounds; the restore refuses it by
+  `receipt gas`. `indices` and `sender_nonces` need no such plant: the decoder recomputes both
+  from the object, so a consistent wrong value needs a wrong address or record, which an older
+  part refuses. Red: row 37a's refusal comes first, with another text.
+- `an_old_form_snapshot_that_restores_today_still_restores` (review round 2): the writer's own
+  snapshot of `record_lines_mainnet.json` after record 44 (old form until B; an Ethereum network,
+  so the scan derives `indices`; a consumed house nonce, so it derives `sender_nonces`) restores,
+  and restore-then-replay equals full replay. It passes today and after every merge, so it is
+  committed with (b) at the start of A2. Wrong build of A2's code: compare the five parts for an
+  old-form object too; the scan's `indices` entry then differs from the object's none, and the
+  restore refuses.
 
 Merge B (keeping the dropped values, the encoder, the required keys and the lift):
 - `a_resolution_at_its_bound_snapshots_with_its_receipt_gas` (review round 1): the writer's
@@ -1818,10 +1867,14 @@ so no fixture lands without the Rust reader that takes it.
 
 - **A, the readers and the scan; the holds stand.** It is over budget as one merge (about 2,400
   lines), so it lands in two parts:
-  - **A1, both readers (35 rows, about 1,450 lines; generated: the appended vectors and the two
-    fixtures, about 2,000 lines).** Both oracles and the Rust decoder take the four keys and the
-    gas together, all or none, with every check of 3.2. The fixtures and journeys land with them.
-    The writer still writes plan 1zs's form, and all three readers still take it.
+  - **A1, both readers (36 rows, about 1,500 lines; generated: the appended vectors and the
+    three fixtures, about 2,800 lines).** Both oracles and the Rust decoder take the four keys and
+    the gas together, all or none, with every check of 3.2. The fixtures and journeys land with
+    them. The writer still writes plan 1zs's form, and all three readers still take it. The
+    restore passes over a new-form object (row 37a).
+  - **Why A1 passes over instead of validating (review round 2).** Moving A2's validation into A1
+    would put about 2,400 hand-written lines (A1's 1,500 and A2's 900) in one merge, past the
+    budget. Passing over costs about 15 lines and one test, and A2 flips it.
   - **A2, the restore scan (8 rows, about 900 lines).** The scan books every plan 1zr record and
     compares each new part. The object reader reads house operations, executions and receipt gas.
     `AUTHORIZATION_TIMES_LATER` goes. Both holds still stand, and no value is kept that is dropped
@@ -1834,20 +1887,29 @@ so no fixture lands without the Rust reader that takes it.
     19, completes with gas at record 25. A family split would leave half of each merge's checks
     without a whole fixture or journey to prove them. Readers then scan is the split where each
     part is proven by the full fixtures and journeys.
-- **B, keeping the dropped values, the encoder, the required keys and the lift (15 rows, about
+- **B, keeping the dropped values, the encoder, the required keys and the lift (16 rows, about
   1,150 lines; generated: the three mainnet fixtures' diffs).** Rows 38, 39, 36b and 41b keep
   the spenders' gas and a resolution's gas at its bound. The encoder writes the four keys and the
   gas. The three readers require them. The holds go, the hold markers flip, and the published
   mainnet fixtures are regenerated.
 
 After each merge, CI is green and no journal is stranded:
-- **After A1.** No Rust writer, restore or test changes behaviour. The appended vectors replay
-  through the Rust tests that read `record_lines_pilot_eth.json` (part 2b's list), and none may
-  be edited to pass. Every journal that snapshots today still does.
-- **After A2.** A journal that snapshots today is booked by the scan as before: it holds no plan
-  1zr record that `book_receipt` refused, since any such record was held by the writer. The scan
-  keeps gas by the writer's rule, so `snapshot_hold` judges the same state as the writer.
-- **After B.** Every journal snapshots.
+- **After A1.** The writer and every old-form restore behave as before. The only new restore
+  behaviour is row 37a: a new-form object, which only the Python fixtures make, is passed over, so
+  nothing unvalidated is taken (review round 2). The oracles and the Rust decoder agree on every
+  fixture byte. The appended vectors replay through the Rust tests that read
+  `record_lines_pilot_eth.json` (part 2b's list), and none may be edited to pass. Every journal
+  that snapshots or restores today still does.
+- **After A2.** An old-form object that restores today still restores: the five new parts are not
+  compared for it (3.2), as `an_old_form_snapshot_that_restores_today_still_restores` shows. A
+  journal that snapshots today is booked by the scan as before: it holds no plan 1zr record that
+  `book_receipt` refused, since any such record was held by the writer. The scan keeps gas by the
+  writer's rule, so `snapshot_hold` judges the same state as the writer. A new-form object is
+  compared on every part. The oracles and the decoder are unchanged from A1, so they still agree.
+- **After B.** Every journal snapshots and restores in the new form, which the writer, the decoder
+  and both oracles all require. The old form is refused, and no stored object has it (row s5).
+  The characterisation tests run on the writer's own snapshots, so they hold the new form and
+  stay green.
 
 Commits in each merge: the failing tests, then the code; in A2 the characterisation commit (b)
 comes first. The line budget counts hand-written code and tests. A reviewer checks generated
@@ -1862,10 +1924,7 @@ comparison), not by reading them (open question 3, accepted).
   it, but its restore refuses it. It refuses a house object by the hold, after `fill_from`
   (`restore4.rs:151-154`). It refuses a journal with a resolution at its bound (record 44 of the
   mainnet vectors) by the `receipt gas` part: the object has the gas and A2's scan keeps none. A
-  release of A1 decodes it but does not read the four keys or the gas (`restore_pilot` reads them
-  only from A2, row 37). It refuses a house object by `ZR_LATER` (`history.rs:413-419`), and takes
-  any other object as the state its own replay gives, since A1 keeps neither the four values nor
-  the gas at the bound. A release before A1 refuses it at decode ("pilot: keys"). In every refused
+  release of A1 decodes it and passes it over by row 37a, whatever it holds. A release before A1 refuses it at decode ("pilot: keys"). In every refused
   case the writer passes the object over and replays. `a_house_object_is_passed_over_while_the_hold_stands_and_the_writer_replays` (A2)
   proves the passing over and the replay.
 - **A pilot-rules journal holding a snapshot record that B wrote, replayed by an older release.**
@@ -1954,6 +2013,22 @@ Each of these is read from the code on c2555e18:
   is observed by the new B test `a_resolution_at_its_bound_snapshots_with_its_receipt_gas`.
 - The cut follows the coordinator's two code merges. The first is split readers then scan, not
   by value family, for the reason in 3.5.
+
+**Review round 2 (Codex, 2026-12-19: REWORK).** Each finding is checked against the code and
+fixed:
+- P1, old-form snapshots under A2: 3.2 now has a rule for the two forms. The form is told only
+  by plan 1zr's group, all or none (row 26; `snapshot_encoding_4.py:869`). An old-form object
+  gets the five new parts from the scan. Every value it does hold is compared. A new-form object
+  is compared on every part. `an_old_form_snapshot_that_restores_today_still_restores` and
+  `a_new_form_object_with_one_wrong_value_is_refused` (A2) prove both. The old-form branch goes
+  in B (row 42b), with the decoder's refusal of the old form.
+- P2, A1 taking objects it cannot check: A1's restore passes over any new-form object (row 37a;
+  `state4.rs:476` reads plan 1zs's keys only and `history.rs:655` compares no plan 1zr part
+  today). `a_new_form_object_is_passed_over_until_its_restore_checks` (A1) tests it, and A2 flips
+  it into `a_new_form_object_without_house_operations_restores`. That needs a new-form object
+  that A2 can take, so A1 adds `_mainnet_early_zr` (row 20): record 29, before any receipt and
+  any house operation. Moving A2's validation into A1 is not smaller: about 2,400 lines in one
+  merge.
 
 **Not in part 3.** The launch refusal (`PILOT_LAUNCH_LATER`, plan 1zr S6), the internal API's
 routes (S6), the staging rehearsal (plan 1zr R) and every 2b-ii item in 3.6.
