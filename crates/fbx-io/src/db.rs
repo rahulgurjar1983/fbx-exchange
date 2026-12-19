@@ -252,10 +252,16 @@ pub struct JournalDb {
     bounds: JournalBounds,
     unusable: std::sync::atomic::AtomicBool,
     #[cfg(feature = "test-util")]
+    plants: Box<Plants>,
+}
+
+/// What a test planted in a [`JournalDb`], behind one box so a test build's session, and every
+/// future that holds one, is no larger than a production one by more than a pointer.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Default)]
+struct Plants {
     definition_fault: Option<DefinitionFault>,
-    #[cfg(feature = "test-util")]
     hide_segment_read: std::sync::atomic::AtomicBool,
-    #[cfg(feature = "test-util")]
     read_back_delay: std::sync::Mutex<Option<(Duration, Duration)>>,
 }
 
@@ -394,11 +400,7 @@ impl JournalDb {
             bounds,
             unusable: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-util")]
-            definition_fault: None,
-            #[cfg(feature = "test-util")]
-            hide_segment_read: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(feature = "test-util")]
-            read_back_delay: std::sync::Mutex::new(None),
+            plants: Box::default(),
         };
         Ok((db, asked))
     }
@@ -436,7 +438,7 @@ impl JournalDb {
     /// Fails the next [`JournalDb::define_segment`] as the given uncertain reply would.
     #[cfg(feature = "test-util")]
     pub fn fail_next_definition_for_test(&mut self, fault: DefinitionFault) {
-        self.definition_fault = Some(fault);
+        self.plants.definition_fault = Some(fault);
     }
 
     /// Delays the next [`JournalDb::segment`]: `read` after its own setting is raised and before
@@ -445,6 +447,7 @@ impl JournalDb {
     #[cfg(feature = "test-util")]
     pub fn delay_next_read_back_for_test(&self, read: Duration, restore: Duration) {
         *self
+            .plants
             .read_back_delay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((read, restore));
@@ -777,7 +780,7 @@ impl JournalDb {
     pub async fn define_segment(&mut self, first: u64, last: u64) -> Result<Segment, IoError> {
         self.statement();
         #[cfg(feature = "test-util")]
-        let fault = self.definition_fault.take();
+        let fault = self.plants.definition_fault.take();
         #[cfg(feature = "test-util")]
         match fault.as_ref() {
             Some(DefinitionFault::BeforeCommit) => {
@@ -791,14 +794,15 @@ impl JournalDb {
             }
             Some(DefinitionFault::BeforeCommitFor(times)) => {
                 if *times > 1 {
-                    self.definition_fault =
+                    self.plants.definition_fault =
                         Some(DefinitionFault::BeforeCommitFor(times.saturating_sub(1)));
                 }
                 build(&self.client, first, last).await?;
                 return Err(IoError::unanswered(self.bounds.statement));
             }
             Some(DefinitionFault::OutlastsTheBoundAbove(records)) => {
-                self.definition_fault = Some(DefinitionFault::OutlastsTheBoundAbove(*records));
+                self.plants.definition_fault =
+                    Some(DefinitionFault::OutlastsTheBoundAbove(*records));
                 if last.saturating_sub(first) >= *records {
                     build(&self.client, first, last).await?;
                     #[expect(
@@ -810,7 +814,7 @@ impl JournalDb {
                 }
             }
             Some(DefinitionFault::ServerEndsAbove(records)) => {
-                self.definition_fault = Some(DefinitionFault::ServerEndsAbove(*records));
+                self.plants.definition_fault = Some(DefinitionFault::ServerEndsAbove(*records));
                 if last.saturating_sub(first) >= *records {
                     let slow = format!(
                         "SELECT pg_sleep_for('{}')",
@@ -859,7 +863,8 @@ impl JournalDb {
                     return Err(IoError::unanswered(self.bounds.statement));
                 }
                 Some(DefinitionFault::AfterCommitUnseen) => {
-                    self.hide_segment_read
+                    self.plants
+                        .hide_segment_read
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                     return Err(IoError::unanswered(self.bounds.statement));
                 }
@@ -902,6 +907,7 @@ impl JournalDb {
         }
         #[cfg(feature = "test-util")]
         if self
+            .plants
             .hide_segment_read
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
@@ -909,6 +915,7 @@ impl JournalDb {
         }
         #[cfg(feature = "test-util")]
         let delay = self
+            .plants
             .read_back_delay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
