@@ -1545,7 +1545,7 @@ async fn a_committed_segments_read_back_outlasts_the_statement_bound() {
     let proxy = stalled_writer_proxy(
         host.to_owned(),
         std::sync::Arc::clone(&armed),
-        Duration::from_millis(900),
+        fbx_budget::SEGMENT_READ_BOUND / 7,
     )
     .await;
     let through = format!("{scheme}://{credentials}@{proxy}/{database}");
