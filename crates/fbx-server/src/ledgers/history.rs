@@ -393,10 +393,10 @@ impl Ledgers {
         }
     }
 
-    /// Books a plan 1zr resolution, and a completion or paid-twice record whose `gas` is null
-    /// (a Bitcoin receipt), as the writer books them; a record with receipt gas, and any other
-    /// plan 1zr record but an address, is refused, as the writer writes no snapshot over one
-    /// (plan 1zr section 9, S4 build choices).
+    /// Books a plan 1zr record that is not an address as the writer books it (plan 1zs slice 15
+    /// part 3, 3.2): a house operation's request, a resolution, a completion or paid-twice record
+    /// with its receipt gas, a failed execution, and a failure whose spenders carry gas. The gas
+    /// is kept by the writer's own rules, so a resolution at its bound keeps none.
     fn book_receipt(
         &mut self,
         r: &Record,
@@ -404,25 +404,54 @@ impl Ledgers {
         zr: &fbx_journal::ZrEvent,
     ) -> Result<(), WriterError> {
         let at = r.position;
-        if zr.kind() == "attempt_resolved" {
-            let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
-            let hash = self.pilot_hash()?;
-            self.consume_pilot_signature(&event, hash, at.generation())?;
-            return self.inventory_transition(&event, at, r.time);
+        match zr.kind() {
+            "sweep_requested" | "top_up_requested" | "attempt_resolved" => {
+                let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
+                if zr.kind() == "attempt_resolved" {
+                    let hash = self.pilot_hash()?;
+                    self.consume_pilot_signature(&event, hash, at.generation())?;
+                }
+                self.inventory_transition(&event, at, r.time)
+            }
+            "withdrawal_completed" | "withdrawal_paid_twice" => {
+                let receipt = crate::ledgers::receipt_of(zr)?;
+                if zr.kind() == "withdrawal_completed" {
+                    self.completed(receipt.id, receipt.occurrence, receipt.landing, at)?;
+                } else {
+                    self.paid(receipt.id, receipt.occurrence, receipt.landing, at)?;
+                }
+                if let Some(gas) = receipt.gas {
+                    self.note_receipt_gas(
+                        receipt.id,
+                        receipt.landing.attempt,
+                        receipt.occurrence,
+                        gas,
+                    );
+                }
+                Ok(())
+            }
+            "attempt_execution_failed" => {
+                let receipt = crate::ledgers::receipt_of(zr)?;
+                let gas = receipt
+                    .gas
+                    .ok_or_else(|| WriterError::refused("a failed execution carries its gas"))?;
+                self.execution_failed(receipt.id, receipt.occurrence, receipt.landing, gas, at)?;
+                Ok(())
+            }
+            "withdrawal_failed" => {
+                let failure = crate::ledgers::gas_failure_of(zr)?;
+                self.note_gas_failure(failure.id, failure.occurrence);
+                self.failed(
+                    failure.id,
+                    failure.occurrence,
+                    &failure.proof,
+                    failure.network_fee,
+                    at,
+                )?;
+                Ok(())
+            }
+            _ => Err(WriterError::refused(crate::ledgers::ZR_LATER)),
         }
-        if !matches!(zr.kind(), "withdrawal_completed" | "withdrawal_paid_twice") {
-            return Err(WriterError::refused(crate::ledgers::ZR_LATER));
-        }
-        let receipt = crate::ledgers::receipt_of(zr)?;
-        if receipt.gas.is_some() {
-            return Err(WriterError::refused(crate::ledgers::ZR_LATER));
-        }
-        if zr.kind() == "withdrawal_completed" {
-            self.completed(receipt.id, receipt.occurrence, receipt.landing, at)?;
-        } else {
-            self.paid(receipt.id, receipt.occurrence, receipt.landing, at)?;
-        }
-        Ok(())
     }
 
     fn book_other(&mut self, r: &Record, event: &CustodyEvent) -> Result<(), WriterError> {
@@ -529,10 +558,25 @@ impl Ledgers {
     /// the object restored into `self` holds, and then takes from it what the object does not
     /// carry: every record's position, each disposition's rail and reason, and the removals and
     /// credits out of earlier occurrences. The error names the first part that differs.
+    ///
+    /// An object in plan 1zr's form of the `pilot` map is also compared on its house operations,
+    /// failed executions, `indices`, `sender_nonces` and receipt gas, the carried `indices` and
+    /// `sender_nonces` against what the journal's records derive. An object without that group
+    /// carries none of them, so they are taken from `history` alone (plan 1zs slice 15 part 3,
+    /// 3.2, until merge B).
     pub(crate) fn fill_from(&mut self, mut history: Self) -> Result<(), String> {
         history.take_marks(self)?;
-        let ours = self.history_parts()?;
-        let theirs = history.history_parts()?;
+        let carried = self.carried.take();
+        let (ours, theirs) = match carried {
+            Some(c) => (
+                self.history_parts(Some((c.indices, c.sender_nonces)))?,
+                history.history_parts(Some((
+                    history.indices_value()?,
+                    history.sender_nonces_value(),
+                )))?,
+            ),
+            None => (self.history_parts(None)?, history.history_parts(None)?),
+        };
         if ours.len() != theirs.len() {
             return Err(
                 "its custody history holds a different number of parts than the journal's"
@@ -575,6 +619,7 @@ impl Ledgers {
         self.removals = history.removals;
         self.credits_out = history.credits_out;
         self.withdrawals = history.withdrawals;
+        self.house_client_ids = history.house_client_ids;
         self.executions = history.executions;
         self.receipt_gas = history.receipt_gas;
         self.gas_failures = history.gas_failures;
@@ -652,8 +697,12 @@ impl Ledgers {
         Ok(())
     }
 
-    /// The parts of encoding 4's custody map that hold keys rather than money.
-    fn history_parts(&self) -> Result<Vec<(&'static str, Value)>, String> {
+    /// The parts of encoding 4's custody map that hold keys rather than money; with `zr`, the
+    /// `indices` and `sender_nonces` to compare, also plan 1zr's parts of the `pilot` map.
+    fn history_parts(
+        &self,
+        zr: Option<(Value, Value)>,
+    ) -> Result<Vec<(&'static str, Value)>, String> {
         let (addresses, houses) = self.addresses_value();
         let (withdrawals, client_ids) = self.withdrawals_value()?;
         let (cursors, nonces, reconciled, _) = self.reconciliation_value();
@@ -662,11 +711,17 @@ impl Ledgers {
             ("house addresses", houses),
             ("dispositions", self.dispositions_value()?),
             ("withdrawals", withdrawals),
+        ];
+        if zr.is_some() {
+            parts.push(("house operations", self.house_operations_value()?));
+            parts.push(("executions", self.executions_value()?));
+        }
+        parts.extend([
             ("client ids", client_ids),
             ("cursors", cursors),
             ("nonces", nonces),
             ("reconciliations", reconciled),
-        ];
+        ]);
         if self.is_pilot_rules() {
             parts.push(("owner wallets", self.owner_wallets_value()?));
             parts.push(("enrolled seats", self.enrolled_value()));
@@ -675,6 +730,11 @@ impl Ledgers {
             parts.push(("authorizations", self.authorizations_value()?));
             parts.push(("highest fence", self.highest_fence_value()));
             parts.push(("launch hash", self.launch_hash_value()?));
+        }
+        if let Some((indices, sender_nonces)) = zr {
+            parts.push(("indices", indices));
+            parts.push(("sender nonces", sender_nonces));
+            parts.push(("receipt gas", self.receipt_gas_value()?));
         }
         Ok(parts)
     }

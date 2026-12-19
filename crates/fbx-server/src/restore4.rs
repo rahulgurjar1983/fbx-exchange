@@ -20,8 +20,7 @@ use crate::ledgers::Ledgers;
 use crate::writer::{RULE_VERSION, check};
 
 /// Every custody kind of section 4's table and plan 1zr's three new kinds: the records a restore
-/// reads back, so a restore over a house operation or a failed execution is refused as replay's
-/// history refuses it.
+/// reads back and books as replay books them.
 const CUSTODY_KINDS: [&str; 41] = [
     "key_created",
     "key_scopes_changed",

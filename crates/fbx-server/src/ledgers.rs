@@ -84,6 +84,10 @@ pub(crate) struct Ledgers {
     receipt_gas: BTreeMap<(u64, u64, u64), Gas>,
     /// The failures whose spenders carry gas, by (operation, occurrence).
     gas_failures: BTreeSet<(u64, u64)>,
+    /// The `indices` and `sender_nonces` an object in plan 1zr's form of the `pilot` map carries,
+    /// from its read until the restore compares them with the journal's ([`Self::fill_from`]);
+    /// `None` for any other object and for the writer's own state.
+    carried: Option<Box<Carried>>,
     daily: BTreeMap<(AccountId, Asset), (u64, u128)>,
     exchange_daily: BTreeMap<Asset, (u64, u128)>,
     /// Each account's newest UTC day and its `deposit_credited` sum in an asset (plan 1zs
@@ -378,6 +382,15 @@ pub struct Landing {
 pub(crate) struct Gas {
     pub(crate) used: u128,
     pub(crate) price: u128,
+}
+
+/// The values an object in plan 1zr's form carries that the writer derives rather than keeps
+/// (plan 1zs slice 15 part 3, 3.1): each Ethereum network's next seat index and each sender's
+/// highest consumed nonce, as the object holds them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Carried {
+    indices: crate::encoding4::Value,
+    sender_nonces: crate::encoding4::Value,
 }
 
 /// A journaled `attempt_execution_failed` (plan 1zr section 4, check 7): the attempt was mined
@@ -2983,6 +2996,7 @@ impl Ledgers {
             executions: BTreeMap::new(),
             receipt_gas: BTreeMap::new(),
             gas_failures: BTreeSet::new(),
+            carried: None,
             daily: BTreeMap::new(),
             exchange_daily: BTreeMap::new(),
             deposit_daily: BTreeMap::new(),
@@ -4259,47 +4273,51 @@ impl Ledgers {
         self.withdrawals
             .iter()
             .filter(|(_, o)| network(&o.rail) == network(&w.rail) && self.sender(o) == sender)
-            .flat_map(|(id, o)| {
-                let executed = self
-                    .executions
-                    .get(id)
-                    .into_iter()
-                    .flatten()
-                    .filter(|e| e.ended.is_none())
-                    .map(|e| e.attempt);
-                let outcomes = o
-                    .completions
-                    .iter()
-                    .chain(&o.paid_twice)
-                    .filter(|e| e.ended.is_none())
-                    .map(|e| e.attempt);
-                let resolutions = o
-                    .resolutions
-                    .iter()
-                    .filter(|r| r.ended.is_none())
-                    .map(|r| r.attempt);
-                let spenders = o
-                    .failures
-                    .iter()
-                    .filter(|f| f.ended.is_none())
-                    .flat_map(|f| f.proof.iter().flat_map(|p| p.spenders.iter()))
-                    .filter_map(|s| {
-                        o.attempts
-                            .iter()
-                            .find(|(_, a)| a.txid == s.txid)
-                            .map(|(n, _)| *n)
-                    });
-                outcomes
-                    .chain(resolutions)
-                    .chain(executed)
-                    .chain(spenders)
-                    .filter_map(|n| match o.authorized.get(&n)?.input {
-                        fbx_journal::InputsOrNonce::Nonce(nonce) => Some(nonce),
-                        fbx_journal::InputsOrNonce::Outpoints(_) => None,
-                    })
-                    .collect::<Vec<_>>()
-            })
+            .flat_map(|(id, o)| self.consumed_by(*id, o))
             .max()
+    }
+
+    /// The nonces operation `id` consumed: those of its attempts with a live completion,
+    /// paid-twice record, resolution or failed execution, or among a live failure's spenders.
+    fn consumed_by(&self, id: u64, o: &Withdrawal) -> Vec<u64> {
+        let executed = self
+            .executions
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.ended.is_none())
+            .map(|e| e.attempt);
+        let outcomes = o
+            .completions
+            .iter()
+            .chain(&o.paid_twice)
+            .filter(|e| e.ended.is_none())
+            .map(|e| e.attempt);
+        let resolutions = o
+            .resolutions
+            .iter()
+            .filter(|r| r.ended.is_none())
+            .map(|r| r.attempt);
+        let spenders = o
+            .failures
+            .iter()
+            .filter(|f| f.ended.is_none())
+            .flat_map(|f| f.proof.iter().flat_map(|p| p.spenders.iter()))
+            .filter_map(|s| {
+                o.attempts
+                    .iter()
+                    .find(|(_, a)| a.txid == s.txid)
+                    .map(|(n, _)| *n)
+            });
+        outcomes
+            .chain(resolutions)
+            .chain(executed)
+            .chain(spenders)
+            .filter_map(|n| match o.authorized.get(&n)?.input {
+                fbx_journal::InputsOrNonce::Nonce(nonce) => Some(nonce),
+                fbx_journal::InputsOrNonce::Outpoints(_) => None,
+            })
+            .collect()
     }
 
     fn bitcoin_terms(
