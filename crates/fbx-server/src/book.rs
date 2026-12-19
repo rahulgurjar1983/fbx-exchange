@@ -626,22 +626,6 @@ impl Book {
         self.ledgers.as_ref().map_or(Ok(()), Ledgers::snapshot_hold)
     }
 
-    /// Whether a restore could not rebuild an authorization's age from this state, which
-    /// encoding 4 and 5 cannot carry until plan 1zs's slice 15 (section 2.4).
-    pub(crate) fn holds_expiry_clock(&self) -> bool {
-        self.ledgers
-            .as_ref()
-            .is_some_and(Ledgers::holds_expiry_clock)
-    }
-
-    /// Whether the limits in force carry plan 1zs's five-key form, whose snapshot encoding 4
-    /// cannot write until slice 15 (plan 1zs section 3.2).
-    pub(crate) fn limits_have_deposit_day(&self) -> bool {
-        self.ledgers
-            .as_ref()
-            .is_some_and(|ledgers| ledgers.limits().has_deposit_day())
-    }
-
     pub(crate) fn note_record_time(&mut self, time: UtcMicros) {
         if let Some(ledgers) = self.ledgers.as_mut() {
             ledgers.inventory_tick(time);

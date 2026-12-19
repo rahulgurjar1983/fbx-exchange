@@ -106,6 +106,12 @@ struct KeyState {
     wallets: BTreeMap<(String, String), InventoryWallet>,
     flags: BTreeMap<String, BTreeSet<RailFlag>>,
     pauses: BTreeMap<String, Vec<(String, Position)>>,
+    /// Each owner wallet's high-water time (plan 1zs section 4, slice 15 part 1): the latest
+    /// record time from its newest add or confirmation, taken while it is pending or active.
+    wallet_high: BTreeMap<(String, String), UtcMicros>,
+    /// The latest record time the journal holds (plan 1zs section 4, slice 15 part 1): every
+    /// authorization's and owner wallet's high-water time is at most it.
+    clock_high: Option<UtcMicros>,
     last_record_time: Option<UtcMicros>,
     highest_fence: u64,
     broadcast_positions: BTreeMap<(u64, u64), (BroadcastResult, Position)>,
@@ -252,17 +258,6 @@ impl Withdrawal {
             self.state,
             State::Requested | State::Sending | State::InFlight
         )
-    }
-
-    /// Whether a `withdrawal_reopened` could open it again ([`Ledgers::reopen_check`]): a
-    /// completed withdrawal's live completion, or a not-paid resolution not yet reopened whose
-    /// failure was not ambiguous.
-    fn may_reopen(&self) -> bool {
-        (self.state == State::Completed && self.completions.iter().any(|o| o.ended.is_none()))
-            || self
-                .resolutions
-                .iter()
-                .any(|r| !r.paid && r.ended.is_none() && r.before != State::Ambiguous)
     }
 
     /// What a house operation still holds against its source's sweepable amount and its sweep's
@@ -1105,10 +1100,9 @@ fn hex(bytes: &[u8]) -> String {
 /// Why the writer refuses a plan 1zr record before the slice that books it.
 pub(crate) const ZR_LATER: &str = "a plan 1zr record waits for that plan's later slices";
 
-/// Why the writer refuses a rehearsal journal until its snapshot carries the `pilot` map (plan
-/// 1zr section 9, S2 build choices).
-pub(crate) const REHEARSAL_LATER: &str =
-    "a rehearsal journal waits for plan 1zr's later slices: its snapshot (S5)";
+/// Why the writer refuses a rehearsal journal until it reads the `tb` and `bcrt` address forms
+/// and its snapshot carries the `pilot` map (plan 1zs section 4, slice 15 part 2b).
+pub(crate) const REHEARSAL_LATER: &str = "a rehearsal journal waits for plan 1zr's later slices: the tb and bcrt address forms and its snapshot (plan 1zs slice 15 part 2b)";
 
 /// The refusal of a pilot-rules `deposit_address` that is not signed by both operators.
 pub(crate) const SEAT_SIGNED: &str =
@@ -1513,17 +1507,9 @@ fn inventory_proof(rail: &str, evidence: &str) -> bool {
 
 fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
     let Some(days) = limits.deposit_days() else {
-        for (asset, maximum) in [(Asset::Btc, 50_000), (Asset::Usdt, 50_000_000)] {
-            let limits = limits.get(asset);
-            for cap in [limits.day, limits.exchange_day, limits.net] {
-                if cap.is_none_or(|value| value > maximum || (exact && value != maximum)) {
-                    return Err(WriterError::refused(
-                        "mainnet pilot caps are missing or outside their allowed bounds",
-                    ));
-                }
-            }
-        }
-        return Ok(());
+        return Err(WriterError::refused(
+            "a pilot-rules journal's limits carry deposit_day (plan 1zs section 3.2)",
+        ));
     };
     let slot = |asset| match asset {
         Asset::Btc => 0,
@@ -1779,7 +1765,17 @@ impl Ledgers {
             return;
         }
         self.key_state.last_record_time = Some(time);
-        for wallet in self.key_state.wallets.values_mut() {
+        self.key_state.clock_high = Some(self.key_state.clock_high.map_or(time, |h| h.max(time)));
+        let KeyState {
+            wallets,
+            wallet_high,
+            ..
+        } = &mut *self.key_state;
+        for (key, wallet) in wallets.iter_mut() {
+            if matches!(wallet.state, WalletStatus::Pending | WalletStatus::Active) {
+                let high = wallet_high.entry(key.clone()).or_insert(wallet.added);
+                *high = (*high).max(time);
+            }
             if wallet.state == WalletStatus::Pending && wallet.active_at <= time {
                 wallet.state = WalletStatus::Active;
             }
@@ -1797,6 +1793,16 @@ impl Ledgers {
                 }
             }
         }
+    }
+
+    /// An owner wallet's high-water time: the latest record time from its newest add or
+    /// confirmation while it was pending or active (plan 1zs section 4, slice 15 part 1).
+    fn wallet_high(&self, rail: &str, address: &str, w: &InventoryWallet) -> UtcMicros {
+        self.key_state
+            .wallet_high
+            .get(&(rail.to_owned(), address.to_owned()))
+            .copied()
+            .unwrap_or(w.added)
     }
 
     pub(crate) fn active_wallet(&self, rail: &str, address: &str, time: UtcMicros) -> bool {
@@ -1959,6 +1965,7 @@ impl Ledgers {
             .wallets
             .get(&key)
             .map_or_else(Vec::new, |w| w.events.clone());
+        self.key_state.wallet_high.insert(key.clone(), time);
         self.key_state.wallets.insert(
             key,
             InventoryWallet {
@@ -2033,6 +2040,9 @@ impl Ledgers {
             WalletStatus::Pending
         };
         wallet.recovery = None;
+        self.key_state
+            .wallet_high
+            .insert((rail.to_owned(), address.to_owned()), time);
         Ok(recovery)
     }
 
@@ -2318,42 +2328,6 @@ impl Ledgers {
         self.withdrawals
             .values()
             .any(Withdrawal::is_house_operation)
-    }
-
-    /// Whether a restore could rebuild this state's authorization times differently (plan 1zs
-    /// section 2.4): a written snapshot is one a restore rebuilds exactly. A restore ticks only
-    /// custody records and the covered record into open withdrawals, after booking each, so it is
-    /// exact only for an open withdrawal's unprepared send or bump whose high-water time is the
-    /// covered record's time. It holds for any other unprepared send or bump of a withdrawal that
-    /// is open or may reopen, and for a recovery preparation in any withdrawal.
-    pub(crate) fn holds_expiry_clock(&self) -> bool {
-        let covered = self.key_state.last_record_time;
-        self.withdrawals.iter().any(|(id, w)| {
-            let open = w.is_open();
-            !w.is_house_operation()
-                && w.authorized.iter().any(|(n, a)| {
-                    (a.kind == "send" || a.kind == "bump")
-                        && (self.attempt_is_recovery(*id, w, *n)
-                            || (!w.attempts.contains_key(n)
-                                && (w.may_reopen()
-                                    || (open
-                                        && self
-                                            .auth_times
-                                            .get(&(*id, *n))
-                                            .is_none_or(|(_, high)| Some(*high) != covered)))))
-                })
-        })
-    }
-
-    /// Refuses a restored state the writer would not have written (plan 1zs section 2.4), by
-    /// [`Ledgers::holds_expiry_clock`] on the rebuilt times. It assumes the snapshot was written
-    /// under that check: a step back seen only in records of other kinds, or a recovery
-    /// preparation whose rebuilt time does not show it, is invisible here.
-    pub(crate) fn authorization_ages_known(&self) -> Result<(), String> {
-        if self.holds_expiry_clock() {
-            return Err("it holds a send or bump authorization whose age a restore cannot rebuild until plan 1zs's slice 15 snapshots its time_high".to_owned());
-        }
-        Ok(())
     }
 
     /// The house address of `network`: the journal's one house address on it, which its two
@@ -3140,11 +3114,6 @@ impl Ledgers {
                 "a limits map cannot drop deposit_day once the journal has it",
             ));
         }
-        if !self.limits.has_deposit_day() && limits.has_deposit_day() {
-            return Err(WriterError::refused(
-                "a four-key journal refuses a five-key limits_changed until plan 1zs's slice 15",
-            ));
-        }
         self.verify_signed(event, generation)?;
         if self.nonces.contains(nonce) {
             return Err(WriterError::refused(
@@ -3259,8 +3228,8 @@ impl Ledgers {
     }
 
     /// Counts a credit of `amount` toward `account`'s day for `asset` while a `deposit_day` is in
-    /// force; a four-key journal refuses a five-key change until slice 15 and a five-key journal
-    /// launches with `deposit_day` in force, so no credit precedes it.
+    /// force; every pilot-rules journal launches with `deposit_day` in force (plan 1zs slice 15
+    /// part 2a), so no credit precedes it.
     fn credited_today(
         &mut self,
         account: AccountId,
@@ -7253,7 +7222,7 @@ mod tests {
         let limits = terms.limits().with(
             Asset::Btc,
             fbx_journal::AssetLimits {
-                day: Some(50_001),
+                day: Some(2_700_001),
                 ..btc
             },
         );
@@ -7266,7 +7235,7 @@ mod tests {
         let lower = terms.limits().with(
             Asset::Btc,
             fbx_journal::AssetLimits {
-                day: Some(49_999),
+                day: Some(2_699_999),
                 ..btc
             },
         );
