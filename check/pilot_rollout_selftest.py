@@ -3972,15 +3972,23 @@ def p15_later_commits(work):
     cloned = subprocess.run(["git", "clone", "-q", str(ROOT), str(clone)], capture_output=True, text=True)
     if cloned.returncode != 0:
         return [f"could not clone the checkout to try later commits: {cloned.stderr.strip()}"]
-    want = p15_trace(ROOT, P15_TARGET)
-    (clone / "crates/fbx-io/migrations/V999__p15_later.sql").write_text("SELECT 1;\n")
-    p18_git(clone, "add", "-f", "crates/fbx-io/migrations/V999__p15_later.sql")
-    p18_git(clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a later journal migration")
+    planted = "crates/fbx-io/migrations/V999__p15_later.sql"
+    (clone / planted).write_text("SELECT 1;\n")
+    added = p18_git(clone, "add", "-f", planted)
+    committed = p18_git(clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a later journal migration")
+    if added.returncode != 0 or committed.returncode != 0:
+        return [f"could not commit the planted migration {planted} in the clone: {added.stderr.strip()} {committed.stderr.strip()}"]
+    head = p18_git(clone, "rev-parse", "HEAD").stdout.strip()
+    holder = p18_git(clone, "log", "-1", "--format=%H", "--", planted).stdout.strip()
+    if not head or holder != head:
+        return [f"the clone's head {head!r} is not the commit that adds {planted} ({holder!r})"]
     problems = []
-    if p15_trace(clone, P15_TARGET) != want:
-        problems.append(f"a migration committed after p15's release {P15_TARGET} changed what its guards see: {p15_trace(clone, P15_TARGET)}")
-    if not any(p.startswith("there are migrations") for p in p15_trace(clone, "HEAD")):
-        problems.append(f"a migration from {P15_FROM} to the clone's head must be seen, but the guards saw {p15_trace(clone, 'HEAD')}")
+    seen = p15_release_guards(clone)
+    if seen:
+        problems.append(f"L.14's guards must pass on a checkout whose head adds the later migration {planted}, but they saw: {seen}")
+    ranged = p15_trace(clone, head)
+    if not any(p.startswith("there are migrations") and "V999__p15_later.sql" in p for p in ranged):
+        problems.append(f"a range from {P15_FROM} to {head} holds {planted}, so the guards must name it, but they saw {ranged}")
     return problems
 
 
