@@ -891,14 +891,13 @@ impl JournalDb {
     /// client can give up on it. The read writes nothing, so one that outlasts the lease cannot
     /// cause a double write. The whole call, restoration included, ends within that one bound,
     /// its deadline taken at entry. The read may use the deadline minus
-    /// [`fbx_budget::SEGMENT_RESTORE_RESERVE`], and its statements carry a server
-    /// `statement_timeout` of that share, so a rebuild still running when the client gives up is
-    /// cancelled by the server as a statement rather than left in front of the restoration or
-    /// ended with the session; either way the read fails with the bound's unanswered refusal and
-    /// the restoration, which gets whatever remains, still runs and keeps the session usable.
-    /// When the read share ends first, the client sends the server's cancel request
-    /// (`CancelToken::cancel_query`) before the restoration, so the statement then running ends
-    /// at the share's end even if it started late. The session is marked unusable before the raise is sent and cleared only once the
+    /// [`fbx_budget::SEGMENT_RESTORE_RESERVE`], and the server bounds it in-band: each of its
+    /// statements runs under a server `statement_timeout` of the read share remaining when it is
+    /// sent, so a rebuild that started late still ends by the share's end as a statement, never
+    /// left in front of the restoration or ended with the session, and no cancel can arrive after
+    /// the call returns. Either way a read that does not finish fails with the bound's unanswered
+    /// refusal, and the restoration, which gets whatever remains, still runs and keeps the session
+    /// usable. The session is marked unusable before the raise is sent and cleared only once the
     /// restoration is confirmed, so a restoration that fails by the deadline, or a caller that
     /// drops this future mid-read or mid-restore, leaves a session [`JournalDb::check`] and this
     /// method refuse: a transaction is never run under the read bound. The call takes the session
@@ -965,11 +964,7 @@ impl JournalDb {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let read = tokio::time::timeout_at(read_deadline, async {
             self.client
-                .batch_execute(&format!(
-                    "SET transaction_timeout = '{}'; SET statement_timeout = '{}'",
-                    interval(bound),
-                    interval(share)
-                ))
+                .batch_execute(&format!("SET transaction_timeout = '{}'", interval(bound)))
                 .await?;
             #[cfg(feature = "test-util")]
             if let Some((read, _)) = delay {
@@ -979,17 +974,13 @@ impl JournalDb {
                 )]
                 tokio::time::sleep(read).await;
             }
-            segment_at(&self.client, first).await
+            segment_within(&self.client, first, read_deadline, bound).await
         })
         .await;
         let read = match read {
             Ok(Err(e)) if e.is_query_canceled() => Err(IoError::unanswered(bound)),
             Ok(read) => read,
-            Err(_elapsed) => {
-                let cancel = self.client.cancel_token();
-                let _ = tokio::time::timeout_at(deadline, cancel.cancel_query(NoTls)).await;
-                Err(IoError::unanswered(bound))
-            }
+            Err(_elapsed) => Err(IoError::unanswered(bound)),
         };
         let restored = bounded_until(deadline, bound, async {
             #[cfg(feature = "test-util")]
@@ -1671,6 +1662,16 @@ pub(crate) async fn segment_at(
     };
     let last = seq_value(row.get(0))?;
     let segment = build(client, first, last).await?;
+    matches_row(first, segment, &row).map(Some)
+}
+
+/// `segment` if it ends at the last number, hash and generation its row `row` names.
+fn matches_row(
+    first: u64,
+    segment: Segment,
+    row: &tokio_postgres::Row,
+) -> Result<Segment, IoError> {
+    let last = seq_value(row.get(0))?;
     let end_hash: &[u8] = row.get(1);
     if segment.last() != last
         || segment.end_hash().as_bytes().as_slice() != end_hash
@@ -1680,7 +1681,70 @@ pub(crate) async fn segment_at(
             "segment {first} no longer matches its rows"
         )));
     }
-    Ok(Some(segment))
+    Ok(segment)
+}
+
+/// The rows of `sql` under a server `statement_timeout` of what is left until `until`
+/// (plan 1j section 4.2).
+///
+/// The setting is pipelined with the statement in one round trip, and the statement is sent as
+/// one Parse, Bind and Execute group, so the server's timer covers all of it and the server
+/// itself ends it by `until`, give or take the time the statement takes to reach it. With
+/// nothing left, it fails as `bound` gave no answer without sending anything.
+async fn rows_within(
+    client: &Client,
+    until: Instant,
+    bound: Duration,
+    sql: &str,
+    params: &[(
+        &(dyn tokio_postgres::types::ToSql + Sync),
+        tokio_postgres::types::Type,
+    )],
+) -> Result<Vec<tokio_postgres::Row>, IoError> {
+    let left = until.saturating_duration_since(Instant::now()).as_millis();
+    if left == 0 {
+        return Err(IoError::unanswered(bound));
+    }
+    let limit = format!("SET statement_timeout = '{left}ms'");
+    let (limited, rows) = tokio::join!(
+        client.batch_execute(&limit),
+        client.query_typed(sql, params)
+    );
+    limited?;
+    Ok(rows?)
+}
+
+/// [`segment_at`] with each statement bounded in-band by [`rows_within`] until `until`.
+async fn segment_within(
+    client: &Client,
+    first: u64,
+    until: Instant,
+    bound: Duration,
+) -> Result<Option<Segment>, IoError> {
+    use tokio_postgres::types::Type;
+    let at = seq_param(first)?;
+    let rows = rows_within(
+        client,
+        until,
+        bound,
+        "SELECT last, end_hash, generation FROM segment WHERE first = $1",
+        &[(&at, Type::INT8)],
+    )
+    .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let last = seq_value(row.get(0))?;
+    let to = seq_param(last)?;
+    let lines = rows_within(
+        client,
+        until,
+        bound,
+        "SELECT line FROM journal WHERE seq BETWEEN $1 AND $2 ORDER BY seq",
+        &[(&at, Type::INT8), (&to, Type::INT8)],
+    )
+    .await?;
+    matches_row(first, cut_rows(&lines, first, last)?, row).map(Some)
 }
 
 pub(crate) async fn segment_page(
@@ -1778,6 +1842,11 @@ async fn build(client: &impl GenericClient, first: u64, last: u64) -> Result<Seg
             &[&seq_param(first)?, &seq_param(last)?],
         )
         .await?;
+    cut_rows(&rows, first, last)
+}
+
+/// The segment of records `first` to `last` from their journal `rows`, each holding one line.
+fn cut_rows(rows: &[tokio_postgres::Row], first: u64, last: u64) -> Result<Segment, IoError> {
     let records = rows
         .iter()
         .map(|r| Record::parse_line(r.get(0)))
