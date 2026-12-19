@@ -2215,10 +2215,10 @@ fn network_of(rail: &str) -> &str {
 }
 
 fn fee_coin(rail: &str) -> &'static str {
-    match network_of(rail).split('-').next() {
-        Some("bitcoin") => "BTC",
-        Some("ethereum") => "ETH",
-        _ => "TRX",
+    match fbx_journal::network_family(network_of(rail)) {
+        Some(fbx_journal::NetworkFamily::Bitcoin(_)) => "BTC",
+        Some(fbx_journal::NetworkFamily::Ethereum { .. }) => "ETH",
+        None => "TRX",
     }
 }
 

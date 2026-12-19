@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bech32_bip350
 import ed25519_rfc8032
+import networks
 import secp256k1_sec1
 import snapshot_encoding_4
 
@@ -111,8 +112,6 @@ RAIL_IDS = {
 MAINNET_RAILS = {"BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"}
 RAIL_IDS |= MAINNET_RAILS
 REHEARSAL_SETS = ({"BTC/bitcoin-testnet4", "ETH/ethereum-sepolia", "USDT/ethereum-sepolia"}, {"BTC/bitcoin-regtest", "ETH/ethereum-anvil", "USDT/ethereum-anvil"})
-CHAIN_IDS = {"ethereum": 1, "ethereum-sepolia": 11_155_111, "ethereum-anvil": 31_337}
-BECH32_HRP = {"bitcoin": "bc", "bitcoin-testnet4": "tb", "bitcoin-regtest": "bcrt"}
 TOP_UP_CAP = 10**16
 INDEX_TOP = 2**31 - 1
 GAS_FLOOR = 21000
@@ -130,7 +129,6 @@ PAUSE_CAUSES = ("node", "operator", "provider", "uncertain_send", "usdt_check")
 TRANSFER = bytes.fromhex("a9059cbb")
 DAY = datetime.timedelta(hours=24)
 MINIMUM = {"BTC": "10000", "USDT": "1000000", "ETH": "0", "TRX": "0"}
-FEE_COIN = {"bitcoin": "BTC", "ethereum": "ETH", "tron": "TRX"}
 
 DECIMAL = re.compile(r"0|[1-9][0-9]*")
 NETWORK = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
@@ -201,28 +199,24 @@ def is_rail_id(v):
     return isinstance(v, str) and v in RAIL_IDS
 
 
-def family(network):
-    return network.split("-", 1)[0]
-
-
 def is_ethereum(rail):
-    return family(network_of(rail)) == "ethereum"
+    return networks.family(network_of(rail)) == "ethereum"
 
 
 def canonical_address(rail, v, tokens=(TETHER,)):
     if not isinstance(v, str):
         return False
-    if family(network_of(rail)) == "bitcoin":
-        hrp = BECH32_HRP.get(network_of(rail))
-        if hrp is None:
-            return False
+    if networks.family(network_of(rail)) == "bitcoin":
+        hrp = networks.bitcoin_part(network_of(rail))
         version, program = bech32_bip350.decode(hrp, v)
         return version is not None and (version, len(program)) in ((0, 20), (1, 32)) and bech32_bip350.encode(hrp, version, program) == v
-    return ETH_ADDRESS.fullmatch(v) is not None and v != ETH_ZERO and v not in tokens
+    if networks.family(network_of(rail)) == "ethereum":
+        return ETH_ADDRESS.fullmatch(v) is not None and v != ETH_ZERO and v not in tokens
+    return False
 
 
 def is_wallet_proof(rail, v):
-    if family(network_of(rail)) != "bitcoin":
+    if networks.family(network_of(rail)) != "bitcoin":
         return is_str(v, EIP_191)
     if not (isinstance(v, str) and 4 <= len(v) <= 1024 and BASE64.fullmatch(v)):
         return False
@@ -338,7 +332,7 @@ def bitcoin_tx(raw):
         return None
 
 
-def script_address(script, hrp="bc"):
+def script_address(script, hrp):
     if len(script) == 22 and script[:2] == b"\x00\x14":
         return bech32_bip350.encode(hrp, 0, script[2:])
     if len(script) == 34 and script[:2] == b"\x51\x20":
@@ -422,14 +416,16 @@ def ethereum_signer(parsed):
 
 def parsed_tx(rail, tx, chain_id=1):
     raw = bytes.fromhex(tx)
-    return bitcoin_tx(raw) if family(network_of(rail)) == "bitcoin" else ethereum_tx(raw, chain_id)
+    return bitcoin_tx(raw) if networks.family(network_of(rail)) == "bitcoin" else ethereum_tx(raw, chain_id)
 
 
 def terms_problems(rail, tx, terms, change, houses, zr=False):
     kind, destination, amount, spent = terms["kind"], terms["destination"], int(terms["amount"]), terms["inputs_or_nonce"]
+    if networks.family(network_of(rail)) is None:
+        return ["the rail's network is in neither family"]
     parsed = parsed_tx(rail, tx, None if zr else 1)
-    if family(network_of(rail)) == "bitcoin":
-        hrp = BECH32_HRP.get(network_of(rail), "bc")
+    if networks.family(network_of(rail)) == "bitcoin":
+        hrp = networks.bitcoin_part(network_of(rail))
         if parsed is None:
             return ["tx is not one whole Bitcoin transaction"]
         inputs, outputs = parsed["inputs"], parsed["outputs"]
@@ -484,7 +480,7 @@ def asset_of(rail):
 
 
 def fee_coin(rail):
-    return FEE_COIN[network_of(rail).split("-", 1)[0]]
+    return networks.fee_coin(network_of(rail))
 
 
 def day_of(time):
@@ -667,7 +663,7 @@ class Generation:
         self.tokens = {TETHER} | {r["token"] for r in self.rails.values() if isinstance(r.get("token"), str)}
 
     def chain_id(self, rail):
-        return CHAIN_IDS.get(network_of(rail))
+        return networks.chain_id(network_of(rail))
 
 
 def identity_problems(v, rail):
@@ -2416,7 +2412,7 @@ def custody_checks(j, record, gen):
     if kind == "withdrawal_broadcast":
         checks["a broadcast reason is text only with refused"] = (body["reason"] is None) or body["result"] == "refused"
     if gen.mainnet and kind in ("deposit_address", "house_address", "owner_wallet_added", "owner_wallet_removed", "owner_wallet_confirmed"):
-        checks["an address on a mainnet rail is canonical: bc1 bech32 P2WPKH or bech32m P2TR in lower case, or 0x and 40 lower-case hex other than the zero address and Tether's contract (spec 1m section 2)"] = canonical_address(rail, body["address"], gen.tokens)
+        checks["an address on a mainnet rail is canonical: in lower case, a bech32 P2WPKH or bech32m P2TR address with its network's part (bc on bitcoin, tb on bitcoin-testnet4, bcrt on bitcoin-regtest), or 0x and 40 lower-case hex other than the zero address and the journal's token contracts (spec 1m section 2, plan 1zs slice 15 part 2b rules 2 and 5)"] = canonical_address(rail, body["address"], gen.tokens)
     if gen.zr and kind in ("sweep_requested", "top_up_requested"):
         target = body["source"] if kind == "sweep_requested" else body["destination"]
         checks[f"{kind}'s address is canonical (plan 1zr section 4)"] = canonical_address(rail, target, gen.tokens)

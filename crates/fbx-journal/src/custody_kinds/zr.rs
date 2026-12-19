@@ -149,7 +149,7 @@ fn request(f: &Map<String, Value>, asset: Asset) -> Result<(), JournalError> {
     let (rail_asset, network) = rail
         .split_once('/')
         .ok_or_else(|| JournalError::new("invalid rail", rail))?;
-    if rail_asset != crate::kinds::asset_id(asset) || network.split('-').next() != Some("ethereum")
+    if rail_asset != crate::kinds::asset_id(asset) || !crate::address::is_ethereum_network(network)
     {
         return Err(JournalError::new(
             "a house operation's rail is an Ethereum rail of its asset",

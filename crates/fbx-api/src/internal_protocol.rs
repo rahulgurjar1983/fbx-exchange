@@ -991,7 +991,7 @@ impl TryFrom<CreditFields> for Credit {
             .rail
             .0
             .split_once('/')
-            .is_some_and(|(_, network)| network.starts_with("ethereum"));
+            .is_some_and(|(_, network)| fbx_journal::is_ethereum_network(network));
         if ethereum
             && fields
                 .origin
