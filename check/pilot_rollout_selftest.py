@@ -3948,6 +3948,24 @@ def p15_host(tag, lease):
     return files
 
 
+def p15_later_commits(work):
+    clone = work / "clone"
+    work.mkdir(parents=True, exist_ok=True)
+    cloned = subprocess.run(["git", "clone", "-q", str(ROOT), str(clone)], capture_output=True, text=True)
+    if cloned.returncode != 0:
+        return [f"could not clone the checkout to try later commits: {cloned.stderr.strip()}"]
+    want = p15_trace(ROOT, P15_TARGET)
+    (clone / "crates/fbx-io/migrations/V999__p15_later.sql").write_text("SELECT 1;\n")
+    p18_git(clone, "add", "-f", "crates/fbx-io/migrations/V999__p15_later.sql")
+    p18_git(clone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a later journal migration")
+    problems = []
+    if p15_trace(clone, P15_TARGET) != want:
+        problems.append(f"a migration committed after p15's release {P15_TARGET} changed what its guards see: {p15_trace(clone, P15_TARGET)}")
+    if not any(p.startswith("there are migrations") for p in p15_trace(clone, "HEAD")):
+        problems.append(f"a migration from {P15_FROM} to the clone's head must be seen, but the guards saw {p15_trace(clone, 'HEAD')}")
+    return problems
+
+
 def roll_p15_input(rig):
     problems = []
     if not P15_INPUT.is_file():
@@ -3998,6 +4016,7 @@ def roll_p15_input(rig):
         problems.append(f"the input should keep account_open_max {P15_ACCOUNT_OPEN_MAX} as live, leave book_open_max to the play and keep sign-up invited: {spec}")
     if "compressed_snapshots" in spec:
         problems.append(f"the input should leave compressed_snapshots out for this rollout: {spec}")
+    problems += p15_later_commits(rig.tmp / "p15-later")
     play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n in P15_HANDLERS else 'TASK'} [{n}] ***\nchanged: [pilot]\n" for n in P15_CHANGED)
     play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=70 changed={len(P15_CHANGED)} unreachable=0 failed=0 skipped=14 rescued=0 ignored=0\n"
     no_timers = {**spec, "expected_changed_tasks": [n for n in spec.get("expected_changed_tasks", []) if n != "The backup and sealing timers run with the stack"]}
