@@ -263,6 +263,7 @@ struct Plants {
     definition_fault: Option<DefinitionFault>,
     hide_segment_read: std::sync::atomic::AtomicBool,
     read_back_delay: std::sync::Mutex<Option<(Duration, Duration)>>,
+    rebuild_delay: std::sync::Mutex<Option<Duration>>,
 }
 
 impl JournalDb {
@@ -451,6 +452,18 @@ impl JournalDb {
             .read_back_delay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((read, restore));
+    }
+
+    /// Blocks the thread for `delay` while the next [`JournalDb::segment`] rebuilds the segment
+    /// from its rows, as rebuilding a large segment on a loaded host would: CPU work that no
+    /// timer can interrupt.
+    #[cfg(feature = "test-util")]
+    pub fn delay_next_rebuild_for_test(&self, delay: Duration) {
+        *self
+            .plants
+            .rebuild_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(delay);
     }
 
     /// Sets a smaller segment body limit for this writer and its archiver.
@@ -947,6 +960,13 @@ impl JournalDb {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        #[cfg(feature = "test-util")]
+        let rebuild = self
+            .plants
+            .rebuild_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         self.statement();
         let bound = fbx_budget::SEGMENT_READ_BOUND;
         let share = bound.saturating_sub(fbx_budget::SEGMENT_RESTORE_RESERVE);
@@ -974,7 +994,15 @@ impl JournalDb {
                 )]
                 tokio::time::sleep(read).await;
             }
-            segment_within(&self.client, first, read_deadline, bound).await
+            segment_within(
+                &self.client,
+                first,
+                read_deadline,
+                bound,
+                #[cfg(feature = "test-util")]
+                rebuild,
+            )
+            .await
         })
         .await;
         let read = match read {
@@ -1720,6 +1748,7 @@ async fn segment_within(
     first: u64,
     until: Instant,
     bound: Duration,
+    #[cfg(feature = "test-util")] rebuild: Option<Duration>,
 ) -> Result<Option<Segment>, IoError> {
     use tokio_postgres::types::Type;
     let at = seq_param(first)?;
@@ -1744,6 +1773,14 @@ async fn segment_within(
         &[(&at, Type::INT8), (&to, Type::INT8)],
     )
     .await?;
+    #[cfg(feature = "test-util")]
+    if let Some(rebuild) = rebuild {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a planted rebuild that holds the thread, as CPU work on a loaded host would"
+        )]
+        std::thread::sleep(rebuild);
+    }
     matches_row(first, cut_rows(&lines, first, last)?, row).map(Some)
 }
 
