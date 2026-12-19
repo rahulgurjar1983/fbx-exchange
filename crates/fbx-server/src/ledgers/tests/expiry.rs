@@ -10,6 +10,16 @@ fn after(time: UtcMicros, n: u64) -> UtcMicros {
     UtcMicros::new(time.get().saturating_add(minutes(n)))
 }
 
+/// Whether a `withdrawal_reopened` could open it again ([`Ledgers::reopen_check`]): a
+/// completed withdrawal's live completion, or a not-paid resolution not yet reopened whose
+/// failure was not ambiguous.
+fn may_reopen(w: &Withdrawal) -> bool {
+    (w.state == State::Completed && w.completions.iter().any(|o| o.ended.is_none()))
+        || w.resolutions
+            .iter()
+            .any(|r| !r.paid && r.ended.is_none() && r.before != State::Ambiguous)
+}
+
 /// The mainnet vectors' first `prefix` records written again on a fresh chain, then `planted`
 /// appended at the times given, so the planted records' hashes follow the journal's own.
 fn journal(prefix: usize, planted: &[(UtcMicros, Option<AccountId>, Body)]) -> Vec<Record> {
@@ -334,7 +344,7 @@ async fn a_recovery_preparation_keeps_its_mark_in_the_snapshot_after_its_withdra
     w.completions.clear();
     w.resolutions.clear();
     assert!(
-        !w.is_open() && !w.may_reopen(),
+        !w.is_open() && !may_reopen(w),
         "the withdrawal has ended and cannot reopen"
     );
     let (written, high) = written_times(l, 27, 1);
@@ -675,7 +685,7 @@ async fn a_closed_withdrawal_that_may_reopen_keeps_its_unprepared_bumps_clock() 
         .get(&27)
         .expect("withdrawal");
     assert!(
-        !w.is_open() && w.may_reopen() && !w.attempts.contains_key(&2),
+        !w.is_open() && may_reopen(w) && !w.attempts.contains_key(&2),
         "the completed withdrawal may reopen and holds the unprepared bump"
     );
     let (_, mut pruned) = crate::replay::replay(&records, &mut Free)
