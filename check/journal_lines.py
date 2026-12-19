@@ -123,7 +123,7 @@ PILOT_LAUNCH = {"BTC": {"deposit_day": 180_000, "day": 1_800_000, "exchange_day"
 PILOT_MAXIMUM = {"BTC": {"deposit_day": 270_000, "day": 2_700_000, "exchange_day": 2_700_000, "net": 450_000}, "USDT": {"deposit_day": 100_000_000, "day": 1_000_000_000, "exchange_day": 1_000_000_000, "net": 250_000_000}}
 UNPREPARED_MAX = datetime.timedelta(minutes=60)
 OPEN_STATES = ("requested", "sending", "in_flight")
-DEPOSIT_DAY_MAINNET_LATER = True
+DEPOSIT_DAY_MAINNET_LATER = False
 UNPREPARED_AGE_WRITER_LATER = False
 SEATS = ("auditor", "maker", "retail-1", "retail-2")
 PAUSE_CAUSES = ("node", "operator", "provider", "uncertain_send", "usdt_check")
@@ -663,7 +663,7 @@ class Generation:
         self.pilot_rules = pilot_rules
         self.legacy = legacy
         self.launch_hash = launch_hash
-        self.deposit_day = not legacy and (self.rehearsal or (self.mainnet_rails and not DEPOSIT_DAY_MAINNET_LATER))
+        self.deposit_day = self.rehearsal or (self.mainnet_rails and not DEPOSIT_DAY_MAINNET_LATER)
         self.tokens = {TETHER} | {r["token"] for r in self.rails.values() if isinstance(r.get("token"), str)}
 
     def chain_id(self, rail):

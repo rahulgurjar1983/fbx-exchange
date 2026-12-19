@@ -1112,10 +1112,9 @@ fn hex(bytes: &[u8]) -> String {
 /// Why the writer refuses a plan 1zr record before the slice that books it.
 pub(crate) const ZR_LATER: &str = "a plan 1zr record waits for that plan's later slices";
 
-/// Why the writer refuses a rehearsal journal until its snapshot carries the `pilot` map (plan
-/// 1zr section 9, S2 build choices).
-pub(crate) const REHEARSAL_LATER: &str =
-    "a rehearsal journal waits for plan 1zr's later slices: its snapshot (S5)";
+/// Why the writer refuses a rehearsal journal until it reads the `tb` and `bcrt` address forms
+/// and its snapshot carries the `pilot` map (plan 1zs section 4, slice 15 part 2b).
+pub(crate) const REHEARSAL_LATER: &str = "a rehearsal journal waits for plan 1zr's later slices: the tb and bcrt address forms and its snapshot (plan 1zs slice 15 part 2b)";
 
 /// The refusal of a pilot-rules `deposit_address` that is not signed by both operators.
 pub(crate) const SEAT_SIGNED: &str =
@@ -1520,17 +1519,9 @@ fn inventory_proof(rail: &str, evidence: &str) -> bool {
 
 fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
     let Some(days) = limits.deposit_days() else {
-        for (asset, maximum) in [(Asset::Btc, 50_000), (Asset::Usdt, 50_000_000)] {
-            let limits = limits.get(asset);
-            for cap in [limits.day, limits.exchange_day, limits.net] {
-                if cap.is_none_or(|value| value > maximum || (exact && value != maximum)) {
-                    return Err(WriterError::refused(
-                        "mainnet pilot caps are missing or outside their allowed bounds",
-                    ));
-                }
-            }
-        }
-        return Ok(());
+        return Err(WriterError::refused(
+            "a pilot-rules journal's limits carry deposit_day (plan 1zs section 3.2)",
+        ));
     };
     let slot = |asset| match asset {
         Asset::Btc => 0,
@@ -3135,11 +3126,6 @@ impl Ledgers {
                 "a limits map cannot drop deposit_day once the journal has it",
             ));
         }
-        if !self.limits.has_deposit_day() && limits.has_deposit_day() {
-            return Err(WriterError::refused(
-                "a four-key journal refuses a five-key limits_changed until plan 1zs's slice 15",
-            ));
-        }
         self.verify_signed(event, generation)?;
         if self.nonces.contains(nonce) {
             return Err(WriterError::refused(
@@ -3254,8 +3240,8 @@ impl Ledgers {
     }
 
     /// Counts a credit of `amount` toward `account`'s day for `asset` while a `deposit_day` is in
-    /// force; a four-key journal refuses a five-key change until slice 15 and a five-key journal
-    /// launches with `deposit_day` in force, so no credit precedes it.
+    /// force; every pilot-rules journal launches with `deposit_day` in force (plan 1zs slice 15
+    /// part 2a), so no credit precedes it.
     fn credited_today(
         &mut self,
         account: AccountId,

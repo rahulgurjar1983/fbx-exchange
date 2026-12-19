@@ -2515,21 +2515,18 @@ fn pilot_consistent(state: &Value) -> Result<(), String> {
     deposit_day_consistent(p)
 }
 
-/// Plan 1zs's group: `deposit_day` for exactly `BTC` and `USDT`, or empty in a four-key
-/// journal whose `deposit_daily` is then empty; a day's entry is a user's and above 0; and each
+/// Plan 1zs's group: `deposit_day` for exactly `BTC` and `USDT`, since every pilot-rules journal
+/// launches with it (slice 15 part 2a); a day's entry is a user's and above 0; and each
 /// authorization's `time_high` at least its `time`.
 fn deposit_day_consistent(p: &Value) -> Result<(), String> {
     let assets: Vec<&str> = list(get(p, "deposit_day"))
         .iter()
         .map(|e| key_text(e, 0))
         .collect();
-    need(assets.is_empty() || assets == ["BTC", "USDT"], || {
-        "deposit_day: not exactly BTC and USDT, by asset, nor empty".to_owned()
+    need(assets == ["BTC", "USDT"], || {
+        "deposit_day: not exactly BTC and USDT, by asset".to_owned()
     })?;
     let daily = list(get(p, "deposit_daily"));
-    need(!assets.is_empty() || daily.is_empty(), || {
-        "deposit_daily: an entry while no deposit_day is in force".to_owned()
-    })?;
     need(
         daily.iter().all(|e| ledger_of(key_text(e, 0)).is_none()),
         || "deposit_daily: an account is a ledger".to_owned(),
@@ -3620,11 +3617,10 @@ fn limits_consistent(state: &Value) -> Result<(), String> {
                     .iter()
                     .find(|e| key_text(e, 0) == asset_id)
                     .map(|e| pair(e).1);
-                let caps = match (deposit_day, asset_id == "BTC") {
-                    (None, true) => [50_000; 3],
-                    (None, false) => [50_000_000; 3],
-                    (Some(_), true) => [2_700_000, 2_700_000, 450_000],
-                    (Some(_), false) => [1_000_000_000, 1_000_000_000, 250_000_000],
+                let caps = if asset_id == "BTC" {
+                    [2_700_000, 2_700_000, 450_000]
+                } else {
+                    [1_000_000_000, 1_000_000_000, 250_000_000]
                 };
                 let top = if asset_id == "BTC" {
                     270_000

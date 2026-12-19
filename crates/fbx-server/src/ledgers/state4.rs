@@ -864,12 +864,13 @@ impl Ledgers {
         ]))
     }
 
-    /// Plan 1zs's `deposit_day` in force: `BTC` and `USDT` in a five-key journal, empty in a
-    /// four-key one.
+    /// Plan 1zs's `deposit_day` in force: `BTC` and `USDT`, since every pilot-rules journal
+    /// launches with it (slice 15 part 2a).
     fn deposit_day_value(&self) -> Built {
-        let Some(days) = self.limits.deposit_days() else {
-            return Ok(Value::Array(Vec::new()));
-        };
+        let days = self
+            .limits
+            .deposit_days()
+            .ok_or("a pilot-rules journal's limits carry deposit_day (plan 1zs section 3.2)")?;
         Ok(pairs(
             [(Asset::Btc, days[0]), (Asset::Usdt, days[3])]
                 .into_iter()
@@ -881,21 +882,31 @@ impl Ledgers {
         ))
     }
 
-    /// Plan 1zs's `deposit_daily`: each account's credits on the day of its newest credit.
+    /// Plan 1zs's `deposit_daily`: each account's credits on the day of its newest credit, by
+    /// account then asset as the schema sorts them (`Asset`'s own order puts `USDT` first).
     pub(super) fn deposit_daily_value(&self) -> Built {
-        self.deposit_daily
+        let mut entries = self
+            .deposit_daily
             .iter()
             .filter(|(_, (_, sum))| *sum > 0)
             .map(|((acc, a), (day, sum))| {
-                Ok(Value::Array(vec![
+                Ok(vec![
                     account(*acc),
                     text(asset(*a)),
                     map([("day", int(*day))]),
                     amount(*sum)?,
-                ]))
+                ])
             })
-            .collect::<Result<Vec<_>, String>>()
-            .map(Value::Array)
+            .collect::<Result<Vec<_>, String>>()?;
+        entries.sort_by(|x, y| {
+            order(
+                &Value::Array(x.iter().take(2).cloned().collect()),
+                &Value::Array(y.iter().take(2).cloned().collect()),
+            )
+        });
+        Ok(Value::Array(
+            entries.into_iter().map(Value::Array).collect(),
+        ))
     }
 
     pub(super) fn dispositions_value(&self) -> Built {

@@ -565,11 +565,8 @@ def limits_consistent(state):
                 need(cap is None or cap <= HARD_MAXIMUM[asset_id], f"limits: {asset_id}'s {name} {cap} is above its hard maximum")
             if "pilot" in state:
                 deposit_day = dict(state["pilot"]["deposit_day"]).get(asset_id)
-                if deposit_day is None:
-                    caps = [50000 if asset_id == "BTC" else 50000000] * 3
-                else:
-                    caps = [PILOT_MAXIMUM[asset_id][k] for k in ("day", "exchange_day", "net")]
-                    need(deposit_day <= PILOT_MAXIMUM[asset_id]["deposit_day"], f"limits: {asset_id} pilot caps")
+                caps = [PILOT_MAXIMUM[asset_id][k] for k in ("day", "exchange_day", "net")]
+                need(deposit_day is None or deposit_day <= PILOT_MAXIMUM[asset_id]["deposit_day"], f"limits: {asset_id} pilot caps")
                 need(all(x is not None and x <= cap for x, cap in zip((day, exchange_day, net), caps)), f"limits: {asset_id} pilot caps")
         else:
             need(day is None, f"limits: {asset_id} is a gas asset with a day")
@@ -1037,8 +1034,7 @@ def pilot_consistent(state):
 
 def deposit_day_consistent(state):
     p = state["pilot"]
-    need([a for a, _ in p["deposit_day"]] in (["BTC", "USDT"], []), "deposit_day: not exactly BTC and USDT, by asset, nor empty")
-    need(p["deposit_day"] or not p["deposit_daily"], "deposit_daily: an entry while no deposit_day is in force")
+    need([a for a, _ in p["deposit_day"]] == ["BTC", "USDT"], "deposit_day: not exactly BTC and USDT, by asset")
     accounts = [e[0] for e in p["deposit_daily"]]
     need(all(a not in LEDGERS for a in accounts), "deposit_daily: an account is a ledger")
     need(all(e[3] > 0 for e in p["deposit_daily"]), "deposit_daily: a zero amount has no entry")
