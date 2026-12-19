@@ -3355,6 +3355,50 @@ async fn restored_then(records: &[Record], cut: usize) -> Result<crate::book::Bo
     Ok(book)
 }
 
+/// Plan 1zs slice 15 part 3, merge A2 (characterisation): the writer's snapshot of the mainnet
+/// journal after record 44's transaction (its resolution and the two balances, through record 46)
+/// is in plan 1zs's form of the `pilot` map, and it restores, with the
+/// rest of the journal replayed after it giving full replay's state. The journal there has an
+/// Ethereum rail, so a restore scan derives an `indices` entry, and a live outcome on it at a
+/// house nonce, so it derives a `sender_nonces` entry; the object carries neither.
+#[tokio::test]
+async fn an_old_form_snapshot_that_restores_today_still_restores() {
+    let records = pilot_records();
+    let cut = 46;
+    let (chain, book) = crate::replay::replay(&records[..cut], &mut Free)
+        .await
+        .expect("the mainnet journal through record 44's transaction");
+    let state = crate::encoding4::state(chain.head(), &book).expect("the cut's state");
+    let crate::encoding4::Value::Map(pilot) = crate::encoding4::get(&state, "pilot") else {
+        panic!("a mainnet journal's state holds its pilot map")
+    };
+    assert!(
+        pilot.contains_key("clock_high") && !pilot.contains_key("house_operations"),
+        "the writer writes plan 1zs's form until merge B"
+    );
+    let ledgers = book.ledgers.as_ref().expect("custody");
+    assert!(
+        ledgers.withdrawals.values().any(|w| {
+            ethereum_network(network(&w.rail))
+                && w.resolutions
+                    .iter()
+                    .any(|r| r.ended.is_none() && w.authorized.contains_key(&r.attempt))
+        }),
+        "a live resolution on an Ethereum rail consumed a house nonce"
+    );
+    let restored = restored_then(&records, cut)
+        .await
+        .unwrap_or_else(|why| panic!("the old-form snapshot restores: {why}"));
+    let (head, full) = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("the whole mainnet journal");
+    assert_eq!(
+        crate::encoding4::state(head.head(), &restored).expect("the restored state"),
+        crate::encoding4::state(head.head(), &full).expect("the full state"),
+        "restore after record 44's transaction then replay gives full replay's state"
+    );
+}
+
 #[tokio::test]
 async fn a_resolution_at_its_bound_restores_as_full_replay_and_one_below_is_held() {
     let (base, withdrawal, _) = uncertain_withdrawal();
