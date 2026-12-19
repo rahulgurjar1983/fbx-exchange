@@ -43,6 +43,18 @@ pub(crate) async fn bounded<T>(
         .unwrap_or_else(|_e| Err(IoError::unanswered(bound)))
 }
 
+/// Runs `work` until `deadline`, one step of a call whose whole `bound` started earlier: past the
+/// deadline it fails as the whole call gave no answer in `bound`.
+async fn bounded_until<T>(
+    deadline: tokio::time::Instant,
+    bound: Duration,
+    work: impl Future<Output = Result<T, IoError>>,
+) -> Result<T, IoError> {
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .unwrap_or_else(|_e| Err(IoError::unanswered(bound)))
+}
+
 /// The journal database's three time bounds, given to [`JournalDb`] once at connect (spec 1s
 /// section 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -872,10 +884,11 @@ impl JournalDb {
     /// after it, because the server ends a session whose transaction outlasts the writer's bound,
     /// and the writer's bound would otherwise abort the read and stop the session before the
     /// client can give up on it. The read writes nothing, so one that outlasts the lease cannot
-    /// cause a double write. The restoration is bounded too, at the same read bound: a connection
-    /// that goes silent during the read would otherwise hold the queued `SET` forever and keep
-    /// the archiver from reporting the timeout, restarting, or acknowledging. If the setting
-    /// cannot be put back, the session is marked unusable and [`JournalDb::check`] and this
+    /// cause a double write. The whole call, restoration included, ends within that one bound:
+    /// its deadline is taken at entry and the read and the restoration each get what remains of
+    /// it, so a read and a restoration that are each slow cannot together outlast it, and a
+    /// connection that goes silent cannot hold the queued `SET` past it. If the setting is not put
+    /// back by the deadline, the session is marked unusable and [`JournalDb::check`] and this
     /// method refuse it, so a transaction is never run under the read bound.
     ///
     /// # Errors
@@ -901,11 +914,15 @@ impl JournalDb {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         self.statement();
+        let bound = fbx_budget::SEGMENT_READ_BOUND;
+        let Some(deadline) = tokio::time::Instant::now().checked_add(bound) else {
+            return Err(IoError::unanswered(bound));
+        };
         let restore = format!(
             "SET transaction_timeout = '{}'",
             interval(self.bounds.transaction)
         );
-        let read = bounded(fbx_budget::SEGMENT_READ_BOUND, async {
+        let read = bounded_until(deadline, bound, async {
             self.client
                 .batch_execute(&format!(
                     "SET transaction_timeout = '{}'",
@@ -923,7 +940,7 @@ impl JournalDb {
             segment_at(&self.client, first).await
         })
         .await;
-        let restored = bounded(fbx_budget::SEGMENT_READ_BOUND, async {
+        let restored = bounded_until(deadline, bound, async {
             #[cfg(feature = "test-util")]
             if let Some((_, restore)) = delay {
                 #[expect(
