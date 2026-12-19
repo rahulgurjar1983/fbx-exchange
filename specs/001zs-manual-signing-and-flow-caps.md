@@ -1010,7 +1010,8 @@ So part 2b changes no mainnet answer. The test
 (`snapshot_encoding_4_mainnet_state.json`, `_mainnet_early_state.json`, `_mainnet_edge_state.json`).
 It requires `canonical_address` to accept each one with exactly its current text, and every
 output script in the vector's prepared transactions to map to the same text as today's function.
-`each_network_takes_only_its_own_bitcoin_form` pins every refused row above, for each network.
+`the_mainnet_address_rules_are_unchanged` pins every row above on mainnet, and
+`each_network_takes_only_its_own_bitcoin_form` pins the same rows on testnet4 and regtest.
 The mainnet vector holds four distinct P2WPKH addresses and one P2TR address
 (`grep -o 'bc1[pq][a-z0-9]*' crates/fbx-journal/tests/record_lines_mainnet.json | sort -u`), so
 both taken shapes are pinned by real vector text.
@@ -1217,58 +1218,88 @@ the preparation (the script reads as `bc1…`). So it needs every part of rows 1
   swaps two `owner_wallets` entries is refused by the decoder and both oracles. The Rust encoder
   must write the oracle's bytes, so its `BTreeMap` order is held to the oracle's.
 
-**Tests (part 2b), each failing before its code.** `a_rehearsal_journal_enforces_deposit_day`;
-`the_writer_books_plan_1zr_records_in_mainnet_and_rehearsal_journals` (the flip);
-`each_network_takes_only_its_own_bitcoin_form` (a table over the three networks and every row of
-the mainnet compatibility table, for `canonical_address`);
-`every_mainnet_vector_address_passes_through_the_new_predicate_unchanged`;
-`a_script_reads_as_its_networks_address` (`bitcoin_script_address`);
-`a_tron_test_rail_still_validates_its_withdrawal_address`;
-`a_rehearsal_bitcoin_withdrawal_is_authorized_and_prepared_on_its_network` (rows 4, 11, 13, 14);
-`a_rehearsal_owner_wallet_takes_its_networks_address_and_base64_evidence` (rows 1, 8, 17);
-`a_rehearsal_house_pair_shares_one_address` (row 10);
-`a_rehearsal_ethereum_origin_is_one_address` (rows 7 and 57);
-`a_rehearsal_snapshot_restores_to_the_replayed_state` (regtest at the S3 cut; testnet4 at the S4
-cut); `the_rehearsal_snapshot_fixture_is_the_writers_bytes`;
-`a_restored_rehearsal_keeps_its_pilot_rules` (row 23);
-`a_rehearsal_flag_differing_from_the_launch_is_refused` (row 24);
-`a_pilot_map_on_rails_that_are_not_pilot_capable_is_refused`. Also the line checker's new plants
-and fixture checks, both oracles' selftest plants, and `check/network_literals_selftest.sh`.
-Rows 5, 12, 15 and 16 (liveness, recovery and killers) have no test of their own: a plain send
-gives the same answer either way. The lint proves them.
+**Tests (part 2b).** Two kinds.
+
+(a) Tests that fail before their change. Each names what makes it red today:
+- `each_network_takes_only_its_own_bitcoin_form` (the compatibility table's rows on testnet4 and
+  regtest, for `canonical_address`): red because a `tb` or `bcrt` P2WPKH is refused today
+  (`custody.rs:998` sends every network but `bitcoin` to the Ethereum form).
+- `a_script_reads_as_its_networks_address`: red because a P2WPKH script reads as `bc1…` on
+  regtest (`transaction.rs:354`).
+- `a_rehearsal_bitcoin_withdrawal_is_authorized_and_prepared_on_its_network` (rows 4, 11, 13,
+  14): red at `authorize` ("authorization resource or house address", `ledgers.rs:2466-2468`).
+- `a_rehearsal_owner_wallet_takes_its_networks_address_and_base64_evidence` (rows 1, 8, 17): red
+  because a `bcrt` W1 is refused as "invalid inventory rail or address" (`ledgers.rs:1928-1931`),
+  and with that fixed its base64 evidence as "invalid owner wallet evidence"
+  (`ledgers.rs:1933-1934`, `inventory_proof` wants 0x off exactly `bitcoin`).
+- `a_rehearsal_house_pair_shares_one_address` (row 10): red because a second, different house
+  address on `ethereum-sepolia` is taken (`ledgers.rs:2084` tests only `ethereum`).
+- `a_rehearsal_ethereum_origin_is_one_address` (rows 7 and 57): red because a two-entry origin
+  on `ethereum-anvil` is taken (`ledgers.rs:1431`).
+- `a_rehearsal_journal_enforces_deposit_day` and
+  `the_writer_books_plan_1zr_records_in_mainnet_and_rehearsal_journals`: red at the launch
+  (`REHEARSAL_LATER`).
+- `a_rehearsal_snapshot_restores_to_the_replayed_state` (regtest at the S3 cut, testnet4 at the
+  S4 cut) and `the_rehearsal_snapshot_fixture_is_the_writers_bytes`: red at `encoding_4`
+  (`REHEARSAL_LATER`).
+- `a_restored_rehearsal_keeps_its_pilot_rules` (row 23) and
+  `a_rehearsal_flag_differing_from_the_launch_is_refused` (row 24): red as the lessons say.
+- `a_pilot_map_on_a_rehearsal_rail_set_is_taken` (rule S1): red because the presence check
+  refuses any `pilot` map without a mainnet rail today (`encoding4.rs:2256-2261`). Its companion
+  `a_pilot_map_on_rails_that_are_not_pilot_capable_is_refused` (a `tron-nile` state) is refused
+  today too, with "pilot: present exactly for mainnet rails". It is red only on the new text,
+  "pilot: only on mainnet or rehearsal rails", so it counts as a guard and not as proof of S1.
+- The line checker's new plants and fixture checks, both oracles' selftest plants, and
+  `check/network_literals_selftest.sh`: each red before its check exists.
+
+(b) Characterisation tests for the parser swap, which pass on today's code:
+- `the_mainnet_address_rules_are_unchanged` (every row of the compatibility table on mainnet);
+- `every_mainnet_vector_address_passes_through_the_new_predicate_unchanged`;
+- `a_tron_test_rail_still_validates_its_withdrawal_address`.
+They are the one allowed exception to "every test a change touches fails without its code".
+Their job is to prove that the swap to the `bitcoin` crate changes nothing, so they must pass
+before it and after it. They are committed in their own commit, before the tests commit of (a)
+and before the swap. To show they are not fakes, the builder runs each against a deliberately
+wrong build and records that it fails: one that accepts upper case, one that refuses P2TR, one
+that accepts P2WSH or P2PKH, and one that drops `withdrawal_address`'s Tron branch.
+
+Rows 5, 12, 15 and 16 (liveness, recovery and killers) and the "same answers" rows 51, 53 to 56
+and 58 have no test of their own: a plain send gives the same answer either way. Existing tests
+must stay green over them, and the lint in 2b-ii proves no exact name is left.
 
 **The cut: two merges, and no state on main where a rehearsal replays but cannot snapshot**
 (Codex review P1, 2026-12-19). The launch refusal stops a new pilot-rules launch, but a writer
 started on a database that already holds a rehearsal journal replays it and goes on writing. If
 replay were lifted before snapshot, that journal could grow with no snapshot. So both lifts land
-in one merge.
+in one merge. Every row of the inventory, and every part of a row, belongs to exactly one merge.
 
-Part 2b-i. `REHEARSAL_LATER` still refuses at replay and at snapshot, unchanged. One commit of
-tests, then one of code:
+Part 2b-i (26 rows). `REHEARSAL_LATER` still refuses at replay and at snapshot, unchanged.
+Commits: the characterisation tests (b), then the failing tests of (a) for 2b-i, then the code.
 1. `network_family`, `check/networks.py`, `canonical_address` and `bitcoin_script_address`
-   through the `bitcoin` crate (rows 1 to 3, 53, 54, 56, 58), and the line checker's rows 48 to
-   51 and 55.
-2. The writer's family rows (4 to 8, 10 to 17) and the API's row 57.
-Every test of 2b-i is red before its code and green after, without the lift. The unit tests call
-`canonical_address`, `bitcoin_script_address` and `withdrawal_address` directly. The writer tests
-start `Ledgers` from the rehearsal vectors' terms with `Ledgers::start`, as
+   through the `bitcoin` crate: rows 1 to 3, 53, 54, 56 and 58. The line checker: rows 48 to 51.
+2. The writer: rows 4 to 8 and 10 to 17. The API: row 57.
+3. Row 55 whole, in all four readers: the writer's and decoder's `fee_coin`, the line checker's
+   and both oracles' `FEE_COIN` and `fee_coin`.
+Every (a) test of 2b-i is red before its code and green after, without the lift. The unit tests
+call `canonical_address`, `bitcoin_script_address` and `withdrawal_address` directly. The writer
+tests start `Ledgers` from the rehearsal vectors' terms with `Ledgers::start`, as
 `rehearsal_withdrawal` does today (`crates/fbx-server/src/ledgers/tests/zr.rs:415-440`). That
 path never calls `check_pilot_launch` or `encoding_4`, so the refusal does not stand in the way.
-For example, `a_rehearsal_bitcoin_withdrawal_is_authorized_and_prepared_on_its_network` is
-refused today at `authorize` ("authorization resource or house address", `ledgers.rs:2466-2468`, because `bitcoin` is false on regtest), and
-passes once rows 11, 13 and 14 are in. The line checker's plants run on the vectors as today.
 
-Part 2b-ii. One commit of tests, then one of code:
-3. Both lifts together: row 9 at replay, row 18 at snapshot; rows 19 to 47 and 52; restore's
-   (i) and (ii); the vector append, the rehearsal fixture, the flip and
-   `a_rehearsal_journal_enforces_deposit_day`.
-4. `check/network_literals.py`, its selftest, the CI step and the README row. The lint lands in
+Part 2b-ii (32 rows). Commits: the failing tests, then the code.
+4. Both lifts together: row 9 at replay and row 18 at snapshot. Then rows 19 to 47 (restore's
+   (i) is row 23 and (ii) is row 24) and row 52. Then the vector append, the rehearsal fixture,
+   the flip and `a_rehearsal_journal_enforces_deposit_day`.
+5. `check/network_literals.py`, its selftest, the CI step and the README row. The lint lands in
    2b-ii because the decoder and oracle rows (26 to 47, 52) can only go red-then-green with a
    rehearsal `pilot` map, which exists only once the snapshot is lifted. A lint that ran in 2b-i
    would fail on them.
-Restore's flag (rows 23 and 24) is in 2b-ii too, against the coordinator's sketch: its two tests
-need a rehearsal snapshot object written by the writer, and `encoding_4` refuses one until the
-lift.
+Restore's flag (rows 23 and 24) is in 2b-ii, against the coordinator's sketch: its two tests need
+a rehearsal snapshot object written by the writer, and `encoding_4` refuses one until the lift.
+
+Check: 2b-i's 26 rows (1 to 8, 10 to 17, 48 to 51, 53 to 58) plus 2b-ii's 32 rows (9, 18 to 47,
+52) are 58, the inventory's total of changed rows. The "stays" rows (s1, s3 to s7) and the data
+tables (d1) change in neither merge.
 
 **Risks and pitfalls.**
 - A mainnet journal taking `tb` or `bcrt`, or the reverse. Rule 3's planted cases cover each
@@ -1279,7 +1310,7 @@ lift.
   (i) rebuilding the terms from the object (row 23) and (ii) comparing them with the launch
   (row 24). Each has its own failing plant (see the lessons).
 - The `bitcoin` crate's parser takes upper case and P2PKH, P2SH, P2WSH and P2A forms. Without
-  the round trip and type check, it widens the mainnet rule. `each_network_takes_only_its_own_bitcoin_form`
+  the round trip and type check, it widens the mainnet rule. `the_mainnet_address_rules_are_unchanged`
   pins each case.
 - Appending to `rehearsal_deposit_day` changes `record_lines_pilot_eth.json`. Every test that
   reads that file must still pass: `crates/fbx-journal/tests/pilot_eth_lines.rs`,
