@@ -631,3 +631,313 @@ async fn the_restore_history_refuses_a_seat_address_replay_refuses() {
     );
     refused_with(&planted, "a second address for (account, rail)").await;
 }
+
+/// Ledgers started from the terms of the rehearsal vectors' journal `journal`: 1 runs on
+/// testnet4 and Sepolia, 2 on regtest and anvil.
+fn rehearsal_ledgers(journal: usize) -> Ledgers {
+    let launch = &pilot_eth_journal(journal)[0];
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &launch.body
+    else {
+        panic!("launch")
+    };
+    assert!(terms.is_rehearsal(), "the rehearsal vectors' terms");
+    let mut l =
+        Ledgers::start(terms.clone(), &Engine::new(EngineConfig::spec1())).expect("ledgers");
+    l.set_pilot_launch_hash(launch.hash().expect("hash"));
+    l
+}
+
+fn body_of(record: &Record) -> serde_json::Value {
+    let line: serde_json::Value =
+        serde_json::from_str(&record.to_line().expect("line")).expect("json");
+    line["body"].clone()
+}
+
+fn active_wallet(time: UtcMicros) -> InventoryWallet {
+    InventoryWallet {
+        state: WalletStatus::Active,
+        added: time,
+        active_at: time,
+        recovery: None,
+        events: Vec::new(),
+    }
+}
+
+#[test]
+fn a_rehearsal_owner_wallet_takes_its_networks_address_and_base64_evidence() {
+    let records = pilot_eth_journal(2);
+    let btc = &records[find(&records, "owner_wallet_added", "bcrt1")];
+    let usdt = &records[find(&records, "owner_wallet_added", "USDT/ethereum-anvil")];
+    let (b, u) = (body_of(btc), body_of(usdt));
+    let text = |v: &serde_json::Value, key: &str| v[key].as_str().expect(key).to_owned();
+    let (rail, address) = (text(&b, "rail"), text(&b, "address"));
+    assert_eq!(rail, "BTC/bitcoin-regtest");
+    let mut l = rehearsal_ledgers(2);
+    l.add_inventory_wallet(
+        &rail,
+        &address,
+        &text(&b, "active_at"),
+        &text(&b, "evidence"),
+        btc.time,
+    )
+    .expect("a bcrt owner wallet with base64 evidence");
+    let added = l
+        .key_state
+        .wallets
+        .get_mut(&(rail.clone(), address.clone()))
+        .expect("the wallet");
+    added.state = WalletStatus::Suspended;
+    added.recovery = Some(Generation::new(1));
+    l.confirm_inventory_wallet(&rail, &address, "1", btc.time)
+        .expect("its confirmation reads the bcrt form");
+    l.remove_inventory_wallet(&rail, &address)
+        .expect("its removal reads the bcrt form");
+    let usdt_rail = text(&u, "rail");
+    l.add_inventory_wallet(
+        &usdt_rail,
+        &text(&u, "address"),
+        &text(&u, "active_at"),
+        &text(&u, "evidence"),
+        usdt.time,
+    )
+    .expect("an anvil owner wallet with 0x evidence");
+    let token = l
+        .rail(&usdt_rail)
+        .expect("rail")
+        .token
+        .clone()
+        .expect("a token");
+    for (form, rail, address, evidence, reason) in [
+        (
+            "the mainnet form",
+            rail.as_str(),
+            "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme",
+            text(&b, "evidence"),
+            "invalid inventory rail or address",
+        ),
+        (
+            "the testnet4 form",
+            rail.as_str(),
+            "tb1qjs22q3axflnc3p46jayf92vp7ejtr4mr9zl4q2",
+            text(&b, "evidence"),
+            "invalid inventory rail or address",
+        ),
+        (
+            "evidence that is not base64 on a Bitcoin wallet",
+            rail.as_str(),
+            "bcrt1qgrpwwpudufy6ed46ysxcgcy6njtc4jukg7j058",
+            "not base64!".to_owned(),
+            "invalid owner wallet evidence",
+        ),
+        (
+            "base64 evidence on an Ethereum wallet",
+            usdt_rail.as_str(),
+            "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+            text(&b, "evidence"),
+            "invalid owner wallet evidence",
+        ),
+        (
+            "the rail's own token",
+            usdt_rail.as_str(),
+            token.as_str(),
+            text(&u, "evidence"),
+            "invalid inventory rail or address",
+        ),
+    ] {
+        let refused = rehearsal_ledgers(2)
+            .add_inventory_wallet(rail, address, &text(&b, "active_at"), &evidence, btc.time)
+            .expect_err(form);
+        assert!(refused.to_string().contains(reason), "{form}: {refused}");
+    }
+}
+
+#[test]
+fn a_bitcoin_wallet_evidence_is_a_witness_stack() {
+    use base64::Engine as _;
+    let codec = base64::engine::general_purpose::STANDARD;
+    for journal in [1, 2] {
+        let records = pilot_eth_journal(journal);
+        let btc = &records[find(&records, "owner_wallet_added", "BTC/bitcoin-")];
+        let usdt = &records[find(&records, "owner_wallet_added", "USDT/ethereum-")];
+        let (b, u) = (body_of(btc), body_of(usdt));
+        let text = |v: &serde_json::Value, key: &str| v[key].as_str().expect(key).to_owned();
+        let (rail, address, active_at) =
+            (text(&b, "rail"), text(&b, "address"), text(&b, "active_at"));
+        rehearsal_ledgers(journal)
+            .add_inventory_wallet(&rail, &address, &active_at, &text(&b, "evidence"), btc.time)
+            .expect("the vectors' witness stack");
+        let stack = codec.decode(text(&b, "evidence")).expect("base64");
+        let ethereum = text(&u, "evidence");
+        assert_eq!(ethereum.len(), 132, "an EIP-191 signature");
+        assert!(
+            codec
+                .decode(&ethereum)
+                .is_ok_and(|raw| codec.encode(raw) == ethereum),
+            "the EIP-191 form is canonical base64 too"
+        );
+        let trailing = codec.encode([stack.as_slice(), &[0]].concat());
+        let non_minimal = codec.encode([&[0xfd_u8, 2, 0][..], &stack[1..]].concat());
+        for (form, evidence) in [
+            ("an Ethereum signature", ethereum),
+            ("a witness stack with a trailing byte", trailing),
+            ("a witness stack with a non-minimal item count", non_minimal),
+        ] {
+            let refused = rehearsal_ledgers(journal)
+                .add_inventory_wallet(&rail, &address, &active_at, &evidence, btc.time)
+                .expect_err(form);
+            assert!(
+                refused
+                    .to_string()
+                    .contains("invalid owner wallet evidence"),
+                "{form}: {refused}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_witness_stack_is_not_bitcoin_evidence() {
+    let records = pilot_eth_journal(2);
+    let btc = &records[find(&records, "owner_wallet_added", "BTC/bitcoin-")];
+    let b = body_of(btc);
+    let text = |key: &str| b[key].as_str().expect(key).to_owned();
+    let refused = rehearsal_ledgers(2)
+        .add_inventory_wallet(
+            &text("rail"),
+            &text("address"),
+            &text("active_at"),
+            "AA==",
+            btc.time,
+        )
+        .expect_err("an empty witness stack signs nothing");
+    assert!(
+        refused
+            .to_string()
+            .contains("invalid owner wallet evidence"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_rehearsal_bitcoin_withdrawal_is_authorized_and_prepared_on_its_network() {
+    let mainnet = pilot_records();
+    let authorized = &mainnet[find(&mainnet, "attempt_authorized", "bc1qjs22")];
+    let prepared = &mainnet[find(&mainnet, "withdrawal_prepared", "\"change\":1")];
+    let Body::Custody(CustodyEvent::Pilot(pilot)) = &authorized.body else {
+        panic!("a pilot record")
+    };
+    let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::AttemptAuthorized {
+        id,
+        amount,
+        fence,
+        inputs_or_nonce,
+        ..
+    }) = pilot.as_ref()
+    else {
+        panic!("an authorization")
+    };
+    let Body::Custody(preparation) = &prepared.body else {
+        panic!("custody")
+    };
+    let rail = "BTC/bitcoin-testnet4";
+    let wallet = "tb1qjs22q3axflnc3p46jayf92vp7ejtr4mr9zl4q2";
+    let house = "tb1q7qjvwcn0ae943qldvawkmhaatfvtgxes5alg3m";
+    let mut l = rehearsal_ledgers(1);
+    insert_withdrawal(&mut l, *id, rail, Asset::Btc, AttemptKind::Send, &[]);
+    let w = l.withdrawals.get_mut(id).expect("withdrawal");
+    w.state = State::Requested;
+    w.attempts.clear();
+    w.to = wallet.to_owned();
+    w.amount = amount.parse().expect("an amount");
+    w.held = w.amount;
+    l.key_state.wallets.insert(
+        (rail.to_owned(), wallet.to_owned()),
+        active_wallet(authorized.time),
+    );
+    l.houses.insert(
+        (rail.to_owned(), house.to_owned()),
+        Position::new(Generation::new(0), 0),
+    );
+    let event = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Kind(
+        fbx_journal::PilotKind::AttemptAuthorized {
+            amount: amount.clone(),
+            attempt: 1,
+            destination: wallet.to_owned(),
+            fence: *fence,
+            id: *id,
+            inputs_or_nonce: inputs_or_nonce.clone(),
+            kind: "send".to_owned(),
+        },
+    )));
+    l.inventory_transition(&event, authorized.position, authorized.time)
+        .expect("outpoints authorize a testnet4 withdrawal");
+    assert!(
+        live_authorization(l.withdrawal(*id).expect("withdrawal"), 1),
+        "the authorization is live until the withdrawal ends"
+    );
+    l.prepare_event_check(preparation, prepared.time)
+        .expect("the transaction pays the tb wallet and sends its change to the tb house");
+}
+
+#[test]
+fn a_rehearsal_house_pair_shares_one_address() {
+    let mut l = rehearsal_ledgers(1);
+    let at = Position::new(Generation::new(0), 6);
+    let house = |rail: &str, address: &str, asset| CustodyEvent::HouseAddress {
+        rail: rail.to_owned(),
+        address: address.to_owned(),
+        asset,
+    };
+    l.add_mainnet_house_address(&house("ETH/ethereum-sepolia", HOUSE, Asset::Eth), at)
+        .expect("the ETH house");
+    let refused = l
+        .add_mainnet_house_address(
+            &house(
+                "USDT/ethereum-sepolia",
+                "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+                Asset::Usdt,
+            ),
+            at,
+        )
+        .expect_err("a second house address on Sepolia");
+    assert!(
+        refused
+            .to_string()
+            .contains("different house addresses on one Ethereum network"),
+        "{refused}"
+    );
+    l.add_mainnet_house_address(&house("USDT/ethereum-sepolia", HOUSE, Asset::Usdt), at)
+        .expect("the pair shares one address");
+}
+
+#[test]
+fn a_rehearsal_ethereum_origin_is_one_address() {
+    let one = [Some(
+        "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b".to_owned(),
+    )];
+    let two = [
+        Some("0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b".to_owned()),
+        Some("0x3be124f372021865d8e1c19cc2c721baf7aa25ed".to_owned()),
+    ];
+    for rail in [
+        "USDT/ethereum",
+        "USDT/ethereum-sepolia",
+        "USDT/ethereum-anvil",
+        "ETH/ethereum-anvil",
+    ] {
+        check_origin(rail, &one).expect(rail);
+        let refused = check_origin(rail, &two).expect_err(rail);
+        assert!(
+            refused
+                .to_string()
+                .contains("an Ethereum deposit's origin is its one Transfer log's from"),
+            "{rail}: {refused}"
+        );
+    }
+    for rail in ["BTC/bitcoin", "BTC/bitcoin-testnet4", "BTC/bitcoin-regtest"] {
+        check_origin(rail, &two).expect("a Bitcoin origin names its inputs");
+    }
+}

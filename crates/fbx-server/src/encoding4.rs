@@ -2215,10 +2215,10 @@ fn network_of(rail: &str) -> &str {
 }
 
 fn fee_coin(rail: &str) -> &'static str {
-    match network_of(rail).split('-').next() {
-        Some("bitcoin") => "BTC",
-        Some("ethereum") => "ETH",
-        _ => "TRX",
+    match fbx_journal::network_family(network_of(rail)) {
+        Some(fbx_journal::NetworkFamily::Bitcoin(_)) => "BTC",
+        Some(fbx_journal::NetworkFamily::Ethereum { .. }) => "ETH",
+        None => "TRX",
     }
 }
 
@@ -2249,17 +2249,36 @@ pub(crate) fn key_text(entry: &Value, i: usize) -> &str {
     text_str(pair(entry).0.get(i).unwrap_or(&Value::Null))
 }
 
-/// The rails follow section 2 and every rail the custody state names is one of them.
-fn rails_consistent(state: &Value) -> Result<(), String> {
-    let c = get(state, "custody");
+/// Rule S1 of plan 1zs slice 15 part 2b: every mainnet snapshot carries the `pilot` map, a
+/// rehearsal rail set's may, and no other rails' does.
+fn pilot_presence_consistent(state: &Value) -> Result<(), String> {
     let rails_given = list(get(state, "rails"));
     let is_mainnet = rails_given
         .iter()
         .any(|r| MAINNET_RAILS.contains(&text_str(get(r, "rail"))));
     let has_pilot = matches!(state, Value::Map(map) if map.contains_key("pilot"));
-    need(has_pilot == is_mainnet, || {
+    need(!is_mainnet || has_pilot, || {
         "pilot: present exactly for mainnet rails".to_owned()
     })?;
+    let mut ids: Vec<&str> = rails_given
+        .iter()
+        .map(|r| text_str(get(r, "rail")))
+        .collect();
+    ids.sort_unstable();
+    let rehearsal = fbx_journal::REHEARSAL_RAILS.iter().any(|set| {
+        let mut set = set.to_vec();
+        set.sort_unstable();
+        ids == set
+    });
+    need(!has_pilot || is_mainnet || rehearsal, || {
+        "pilot: only on mainnet or rehearsal rails".to_owned()
+    })
+}
+
+/// The rails follow section 2 and every rail the custody state names is one of them.
+fn rails_consistent(state: &Value) -> Result<(), String> {
+    let c = get(state, "custody");
+    let rails_given = list(get(state, "rails"));
     for r in rails_given {
         let id = text_str(get(r, "rail"));
         need(number(get(r, "minimum")) == minimum(asset_of(id)), || {
@@ -2427,10 +2446,27 @@ fn positions_consistent(state: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The journal's token contracts as the snapshot names them: every rail's `token` (plan 1zs
+/// slice 15 part 2b, rule 5; Tether's contract is refused by the predicate itself).
+fn snapshot_tokens(state: &Value) -> Vec<&str> {
+    list(get(state, "rails"))
+        .iter()
+        .map(|r| get(r, "token"))
+        .filter(|t| **t != Value::Null)
+        .map(text_str)
+        .collect()
+}
+
+/// Whether a rail's network is in the Bitcoin family (plan 1zs slice 15 part 2b, rule 1).
+fn bitcoin_rail(rail: &str) -> bool {
+    fbx_journal::bitcoin_network(network_of(rail)).is_some()
+}
+
 fn pilot_consistent(state: &Value) -> Result<(), String> {
     let p = get(state, "pilot");
     let c = get(state, "custody");
     let at = number(get(get(state, "position"), "seq"));
+    let tokens = snapshot_tokens(state);
     let known: BTreeSet<&str> = list(get(state, "rails"))
         .iter()
         .map(|r| text_str(get(r, "rail")))
@@ -2480,21 +2516,26 @@ fn pilot_consistent(state: &Value) -> Result<(), String> {
             "house records: asset differs from rail".to_owned()
         })?;
         need(
-            fbx_journal::canonical_address(rail, text_str(&fields[1])),
+            fbx_journal::canonical_address_with_tokens(rail, text_str(&fields[1]), &tokens),
             || "mainnet address: invalid address".to_owned(),
         )?;
         need(number(get(&fields[3], "seq")) <= at, || {
             "house records: position after snapshot".to_owned()
         })?;
     }
-    let eth: BTreeSet<&str> = list(get(p, "house_records"))
+    let eth: BTreeSet<(&str, &str)> = list(get(p, "house_records"))
         .iter()
-        .filter(|h| network_of(key_text(h, 0)) == "ethereum")
-        .map(|h| text_str(&list(h)[1]))
+        .filter(|h| fbx_journal::is_ethereum_network(network_of(key_text(h, 0))))
+        .map(|h| (network_of(key_text(h, 0)), text_str(&list(h)[1])))
         .collect();
-    need(eth.len() <= 1, || {
-        "house records: Ethereum network has more than one house address".to_owned()
-    })?;
+    need(
+        eth.iter()
+            .map(|(network, _)| network)
+            .collect::<BTreeSet<_>>()
+            .len()
+            == eth.len(),
+        || "house records: Ethereum network has more than one house address".to_owned(),
+    )?;
     let own: BTreeSet<(&str, &str)> = list(get(c, "addresses"))
         .iter()
         .map(|e| (network_of(key_text(e, 1)), text_str(pair(e).1)))
@@ -2506,12 +2547,16 @@ fn pilot_consistent(state: &Value) -> Result<(), String> {
         .collect();
     for e in list(get(c, "addresses")) {
         need(
-            fbx_journal::canonical_address(key_text(e, 1), text_str(pair(e).1)),
+            fbx_journal::canonical_address_with_tokens(
+                key_text(e, 1),
+                text_str(pair(e).1),
+                &tokens,
+            ),
             || "mainnet address: invalid address".to_owned(),
         )?;
     }
-    owner_wallets_consistent(p, &known, &own, at)?;
-    authorizations_consistent(state, !eth.is_empty())?;
+    owner_wallets_consistent(p, &known, &own, at, &tokens)?;
+    authorizations_consistent(state, !eth.is_empty(), &tokens)?;
     deposit_day_consistent(p)
 }
 
@@ -2560,6 +2605,7 @@ fn owner_wallets_consistent(
     known: &BTreeSet<&str>,
     own: &BTreeSet<(&str, &str)>,
     at: i128,
+    tokens: &[&str],
 ) -> Result<(), String> {
     for e in list(get(p, "owner_wallets")) {
         let rail = key_text(e, 0);
@@ -2569,9 +2615,10 @@ fn owner_wallets_consistent(
             known.contains(rail) && USER_ASSETS.contains(&asset_of(rail)),
             || "owner_wallets: unknown or non-user rail".to_owned(),
         )?;
-        need(fbx_journal::canonical_address(rail, addr), || {
-            "mainnet address: invalid address".to_owned()
-        })?;
+        need(
+            fbx_journal::canonical_address_with_tokens(rail, addr, tokens),
+            || "mainnet address: invalid address".to_owned(),
+        )?;
         need(
             number(get(w, "added_time"))
                 .checked_add(86_400_000_000)
@@ -2632,7 +2679,11 @@ fn owner_wallets_consistent(
     Ok(())
 }
 
-fn authorizations_consistent(state: &Value, eth_house: bool) -> Result<(), String> {
+fn authorizations_consistent(
+    state: &Value,
+    eth_house: bool,
+    tokens: &[&str],
+) -> Result<(), String> {
     let p = get(state, "pilot");
     let c = get(state, "custody");
     let at = number(get(get(state, "position"), "seq"));
@@ -2640,7 +2691,7 @@ fn authorizations_consistent(state: &Value, eth_house: bool) -> Result<(), Strin
         .iter()
         .map(|e| (number(&pair(e).0[0]), pair(e).1))
         .collect();
-    let (auths, all_auths) = collect_authorizations(p, c, at, eth_house, &withdrawals)?;
+    let (auths, all_auths) = collect_authorizations(p, c, at, eth_house, &withdrawals, tokens)?;
     authorization_history(p, &withdrawals, &auths, all_auths)?;
     prepared_consistent(&withdrawals, &auths)
 }
@@ -2653,6 +2704,7 @@ fn collect_authorizations<'a>(
     at: i128,
     eth_house: bool,
     withdrawals: &BTreeMap<i128, &Value>,
+    tokens: &[&str],
 ) -> Result<(Authorizations<'a>, Vec<(i128, i128)>), String> {
     let mut auths: Authorizations<'a> = BTreeMap::new();
     let mut reservations: BTreeMap<(String, String), i128> = BTreeMap::new();
@@ -2680,10 +2732,14 @@ fn collect_authorizations<'a>(
         )?;
         let rail = text_str(get(withdrawal, "rail"));
         need(
-            fbx_journal::canonical_address(rail, text_str(get(authorization, "destination"))),
+            fbx_journal::canonical_address_with_tokens(
+                rail,
+                text_str(get(authorization, "destination")),
+                tokens,
+            ),
             || "mainnet address: invalid address".to_owned(),
         )?;
-        let bitcoin = network_of(rail) == "bitcoin";
+        let bitcoin = bitcoin_rail(rail);
         let resources = get(authorization, "inputs_or_nonce");
         need(
             if bitcoin {
@@ -2769,7 +2825,7 @@ fn authorization_history(
         need(fences.windows(2).all(|x| x[0] <= x[1]), || {
             "authorizations: fence fell".to_owned()
         })?;
-        if network_of(text_str(get(withdrawals[wid], "rail"))) == "bitcoin" {
+        if bitcoin_rail(text_str(get(withdrawals[wid], "rail"))) {
             let mut earlier: Vec<BTreeSet<(String, i128)>> = Vec::new();
             for a in entries.values() {
                 let points: BTreeSet<_> = list(get(a, "inputs_or_nonce"))
@@ -2827,7 +2883,7 @@ fn prepared_consistent(
             })?;
         }
         if !["completed", "failed", "cancelled"].contains(&ws) {
-            let bitcoin = network_of(text_str(get(w, "rail"))) == "bitcoin";
+            let bitcoin = bitcoin_rail(text_str(get(w, "rail")));
             let mut dead = BTreeSet::new();
             if !bitcoin {
                 for r in list(get(w, "resolutions")) {
@@ -2854,6 +2910,7 @@ fn prepared_consistent(
 
 /// The custody state's rules (the oracle's `custody_consistent`).
 fn custody_consistent(state: &Value) -> Result<(), String> {
+    pilot_presence_consistent(state)?;
     if matches!(state, Value::Map(map) if map.contains_key("pilot")) {
         pilot_consistent(state)?;
     }
@@ -3352,8 +3409,7 @@ fn mainnet_disposition_consistent(
             "disposition: origin only for credit or suspense".to_owned()
         })?;
         need(
-            network_of(rail) == "bitcoin"
-                || (list(origin).len() == 1 && list(origin)[0] != Value::Null),
+            bitcoin_rail(rail) || (list(origin).len() == 1 && list(origin)[0] != Value::Null),
             || "disposition: Ethereum origin must be one address".to_owned(),
         )?;
         need(!list(origin).contains(&Value::Null) || !inventory, || {

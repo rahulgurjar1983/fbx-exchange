@@ -16,12 +16,15 @@ mod segment;
 mod transaction;
 mod walk;
 
-pub use address::withdrawal_address;
+pub use address::{
+    NetworkFamily, bitcoin_network, is_ethereum_network, network_family, withdrawal_address,
+};
 pub use chain::Chain;
 pub use commitment::{BOOK_BYTES, Commitment, SEAL_TAG, SealedOrder, SealedState};
 pub use custody::{
     AssetLimits, Custody, FORMAT_2_RAILS, Limits, MAINNET_RAILS, MarketLimits, Opening,
-    OperatorKey, PerAsset, REHEARSAL_RAILS, Rail, TETHER_CONTRACT, canonical_address, hard_maximum,
+    OperatorKey, PerAsset, REHEARSAL_RAILS, Rail, TETHER_CONTRACT, canonical_address,
+    canonical_address_with_tokens, hard_maximum,
 };
 pub use custody_kinds::{
     AMOUNT_BOUND, AdjustReason, AttemptKind, Block, BroadcastResult, CustodyBalance, CustodyEvent,
@@ -44,6 +47,7 @@ pub use record::{
 pub use segment::{Segment, SegmentKey};
 pub use transaction::{
     BitcoinInput, BitcoinOutput, BitcoinTransaction, EthereumTransaction, bitcoin_script_address,
-    bitcoin_transaction, ethereum_transaction, ethereum_transaction_on_any_chain,
+    bitcoin_script_address_on, bitcoin_transaction, ethereum_transaction,
+    ethereum_transaction_on_any_chain, is_witness_stack,
 };
 pub use walk::{Stop, Walk, walk, walk_from};

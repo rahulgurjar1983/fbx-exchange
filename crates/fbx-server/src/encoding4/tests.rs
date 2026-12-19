@@ -2163,3 +2163,136 @@ fn a_snapshot_with_many_batches_and_many_finished_orders_encodes_in_linear_time(
          and decode, the same state without them {base:?}"
     );
 }
+
+/// The records of the pilot-eth vectors' journal `journal`: 1 is the testnet4 and Sepolia
+/// rehearsal, 2 the regtest and anvil one.
+fn pilot_eth_records(journal: usize) -> Vec<Record> {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fbx-journal/tests/record_lines_pilot_eth.json"
+    ))
+    .expect("the pilot-eth fixture");
+    doc["journals"][journal]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("a record"))
+        .collect()
+}
+
+/// The regtest rehearsal journal's cut at its `withdrawal_sent` record (plan 1zs slice 15
+/// part 2b, S3): a live Bitcoin authorization, a `bcrt` house and wallet and `deposit_daily`.
+fn rehearsal_cut(records: &[Record]) -> usize {
+    records
+        .iter()
+        .position(|r| {
+            r.to_line()
+                .expect("line")
+                .contains("\"kind\":\"withdrawal_sent\"")
+        })
+        .expect("the rehearsal journal sends its Bitcoin withdrawal")
+        .checked_add(1)
+        .expect("a cut")
+}
+
+fn rehearsal_state() -> Value {
+    json(include_str!(
+        "../../../../check/snapshot_encoding_4_rehearsal_state.json"
+    ))
+}
+
+#[tokio::test]
+async fn the_rehearsal_snapshot_fixture_is_the_writers_bytes() {
+    let records = pilot_eth_records(2);
+    let end = rehearsal_cut(&records);
+    let (chain, book) = replay(&records[..end], &mut Free)
+        .await
+        .expect("the rehearsal cut replays");
+    let written = crate::snapshot::encode_4(chain.head(), &book)
+        .expect("the writer writes the rehearsal cut's snapshot");
+    assert_eq!(
+        hex(&written),
+        include_str!("../../../../check/snapshot_encoding_4_rehearsal.hex")
+            .lines()
+            .next()
+            .expect("the published bytes"),
+        "the writer's bytes are the published bytes"
+    );
+    let cut = state(chain.head(), &book).expect("the rehearsal cut's state");
+    assert_eq!(
+        cut,
+        rehearsal_state(),
+        "the replay gives the published state"
+    );
+    assert_eq!(
+        decode(&written).expect("the published bytes decode"),
+        cut,
+        "the published bytes read back as the replayed cut"
+    );
+}
+
+#[test]
+fn a_pilot_map_on_a_rehearsal_rail_set_is_taken() {
+    let state = rehearsal_state();
+    let bytes = encode_state(&state).expect("a pilot map on the regtest and anvil rails");
+    assert_eq!(decode(&bytes).expect("round trip"), state);
+}
+
+#[test]
+fn a_pilot_map_on_rails_that_are_not_pilot_capable_is_refused() {
+    let mut state = rehearsal_state();
+    array_mut(map_mut(&mut state, "rails")).insert(
+        2,
+        json(r#"{"rail":"TRX/tron-nile","minimum":0,"token":null}"#),
+    );
+    let error = encode_state(&state).expect_err("a pilot map beside a tron-nile rail");
+    assert!(
+        error.contains("pilot: only on mainnet or rehearsal rails"),
+        "{error}"
+    );
+}
+
+/// Plan 1zs slice 15 part 2b: each planted rehearsal state of the oracle's dump is refused
+/// with the fragment both oracles name, and each taken one is taken.
+#[test]
+fn the_rehearsal_plants_are_refused_as_both_oracles_refuse_them() {
+    let cases = oracle_cases();
+    let rehearsal: Vec<&Value> = cases
+        .iter()
+        .filter(|c| matches!(field(c, "name"), Value::Text(n) if n.starts_with("rehearsal ")))
+        .collect();
+    for name in [
+        "rehearsal a mainnet owner wallet",
+        "rehearsal a testnet4 owner wallet",
+        "rehearsal a testnet4 house address",
+        "rehearsal the rail's token as a house address",
+        "rehearsal the rail's token as a seat address",
+        "rehearsal the rail's token as an owner wallet",
+        "rehearsal two owner wallets swapped",
+        "rehearsal two Ethereum house addresses on one network",
+        "rehearsal an ETH and a USDT house sharing one address",
+        "rehearsal a pilot map beside a tron-nile rail",
+    ] {
+        assert!(
+            rehearsal
+                .iter()
+                .any(|c| field(c, "name") == &Value::Text(name.to_owned())),
+            "the oracle plants {name}"
+        );
+    }
+    for case in rehearsal {
+        let Value::Text(name) = field(case, "name") else {
+            panic!("a name")
+        };
+        let state = field(case, "state");
+        if field(case, "taken") == &Value::Bool(true) {
+            let bytes = encode_state(state).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(decode(&bytes).expect("round trip"), *state, "{name}");
+        } else {
+            let error = encode_state(state).expect_err(name);
+            let Value::Text(fragment) = field(case, "fragment") else {
+                panic!("fragment")
+            };
+            assert!(error.contains(fragment), "{name}: {error}");
+        }
+    }
+}

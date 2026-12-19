@@ -4105,8 +4105,8 @@ const INTENDED_DIFFERENCES: &[&str] =
     &["an_array_v21_refuses_at_its_first_line_and_too_large_to_check_in_the_bound_times_out"];
 const APPEND_FUZZ_SEED: u64 = 0x375_0021_0022;
 const APPEND_FUZZ_ARRAYS: i32 = 20_000;
-const APPEND_FUZZ_V21_ACCEPTS: i64 = 6_141;
-const APPEND_FUZZ_V21_MULTI_LINE_ACCEPTS: i64 = 4_233;
+const APPEND_FUZZ_V21_ACCEPTS: i64 = 6_157;
+const APPEND_FUZZ_V21_MULTI_LINE_ACCEPTS: i64 = 4_249;
 
 #[tokio::test]
 async fn v22_and_v21_agree_on_generated_lines() {

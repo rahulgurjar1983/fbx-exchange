@@ -147,6 +147,8 @@ jobs:
         run: check/test_db_leftovers.sh "$FBX_TEST_PG"
       - name: timings come from the budget
         run: python3 check/timing_literals.py
+      - name: every network name in the journal's readers is in the predicate or a listed table (plan 1zs slice 15 part 2b)
+        run: python3 check/network_literals.py
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh
@@ -232,6 +234,8 @@ jobs:
         run: cargo deny check
       - name: timings come from the budget
         run: python3 check/timing_literals.py
+      - name: every network name in the journal's readers is in the predicate or a listed table (plan 1zs slice 15 part 2b)
+        run: python3 check/network_literals.py
       - name: two checkouts' test environments run side by side
         run: check/test_env_parallel.sh
       - name: the test MinIO keeps a new bucket's Object Lock while buckets are listed (spec 1w, #179)
@@ -300,6 +304,7 @@ jobs:
           python3 -I check/try_host_selftest.py
           check/host_key_selftest.sh
           check/timing_literals_selftest.sh
+          check/network_literals_selftest.sh
           check/production_binary_selftest.sh
           python3 -I check/recovery/rehearsal_selftest.py
           check/recovery/restore_database_selftest.sh

@@ -788,6 +788,34 @@ def codec_problems():
     return found
 
 
+def network_part_problems():
+    jl, bech, _ = modules()
+    found = []
+    for evidence, taken in (("AA==", False), ("AAAA", False), (wallet_proof("BTC/bitcoin-regtest", "W1"), True)):
+        if jl.is_wallet_proof("BTC/bitcoin-regtest", evidence) != taken:
+            found.append(f"Bitcoin evidence {evidence[:12]!r} is {'refused' if taken else 'taken'}: evidence is one witness stack of at least one item (plan 1zs slice 15 part 2b, L3)")
+    script = b"\x00\x14" + bytes([7] * 20)
+    try:
+        jl.script_address(script)
+        found.append("script_address falls back to the bc part when its caller names none (plan 1zs slice 15 part 2b, row 48)")
+    except TypeError:
+        pass
+    for network, part in (("bitcoin", "bc"), ("bitcoin-testnet4", "tb"), ("bitcoin-regtest", "bcrt")):
+        if jl.script_address(script, part) != bech.encode(part, 0, bytes([7] * 20)):
+            found.append(f"a P2WPKH script does not read as its {part} address")
+        address = bech.encode(part, 0, bytes([7] * 20))
+        for other in ("bitcoin", "bitcoin-testnet4", "bitcoin-regtest"):
+            if jl.canonical_address(f"BTC/{other}", address) != (other == network):
+                found.append(f"{address} on BTC/{other}")
+    terms = {"kind": "send", "destination": bech.encode("tb", 0, bytes([7] * 20)), "amount": "1", "inputs_or_nonce": []}
+    problems = jl.terms_problems("BTC/bitcoin-signet", "00", terms, None, set())
+    if not any("in neither family" in p for p in problems):
+        found.append(f"a preparation on a network in neither family is not refused for it (plan 1zs slice 15 part 2b, row 49): {problems}")
+    if jl.canonical_address("USDT/tron-nile", "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"):
+        found.append("an address on a network in neither family is canonical")
+    return found
+
+
 def label_hex(label, n=64):
     return hashlib.sha256(label.encode()).hexdigest()[:n]
 
@@ -811,7 +839,7 @@ def eth_address(label):
 
 def output_script(address):
     _, bech, _ = modules()
-    version, program = bech.decode("bc", address)
+    version, program = bech.decode(address[:address.rindex("1")], address)
     return bytes([0x51 if version else 0, len(program)]) + bytes(program)
 
 
@@ -1295,6 +1323,7 @@ def mainnet_plants():
     enrol_c = signed("pilot_account_enrolled", "enrol C", at(1741), account=NOT_ENROLLED, seat="maker")
     add_w6 = wallet("owner_wallet_added", "USDT/ethereum", eth_address("rahul wallet 7"), "add W7", at(1741), active_at=at(3181))
     w5_testnet = bech.encode("tb", 0, bytes(bech.decode("bc", a["W5"])[1]))
+    w5_regtest = bech.encode("bcrt", 0, bytes(bech.decode("bc", a["W5"])[1]))
     w5_bad = a["W5"][:-1] + ("q" if a["W5"][-1] != "q" else "p")
     address_b_usdt = lambda time: mk("deposit_address", {"address": eth_address("deposit B usdt"), "rail": "USDT/ethereum"}, time, SEAT_B)
     credit_and_removal = lambda rail_label, account, rail, to, token, origin, amount, before_balance, time, asset, reserved=0: [
@@ -1550,6 +1579,7 @@ def mainnet_plants():
         "a launch whose USDT/ethereum token is not Tether's contract": (mutated(edit("launch", lambda s: s["body"]["rails"][2].update(token="0xdac17f958d2ee523a2206206994597c13d831ec8"))), "Tether's pinned contract", ["deposit_credited's token is its rail's token", "deposit_suspense's token is its rail's token", jl.ZR["token"]]),
         "an owner wallet in upper case": (mutated(fields("add W5", address=a["W5"].upper())), "an address on a mainnet rail is canonical"),
         "an owner wallet with the testnet hrp tb": (mutated(fields("add W5", address=w5_testnet)), "an address on a mainnet rail is canonical"),
+        "an owner wallet with the regtest part bcrt, named by the check": (mutated(fields("add W5", address=w5_regtest)), "its network's part (bc on bitcoin, tb on bitcoin-testnet4, bcrt on bitcoin-regtest)"),
         "an owner wallet with a bad bech32 checksum": (mutated(fields("add W5", address=w5_bad)), "an address on a mainnet rail is canonical"),
         "an owner wallet that is a P2WSH script address": (mutated(fields("add W5", address=p2wsh)), "an address on a mainnet rail is canonical"),
         "an owner wallet that is the zero address": (mutated(fields("add W6", address="0x" + "0" * 40)), "an address on a mainnet rail is canonical"),
@@ -1559,6 +1589,9 @@ def mainnet_plants():
         "an owner wallet that is the exchange's own house address": (mutated(fields("add W6", address=a["eth house"])), "not one of our own addresses"),
         "an owner wallet on the ETH gas rail": (mutated(fields("add W6", rail="ETH/ethereum")), "an owner wallet is on a user asset's rail"),
         "a Bitcoin owner wallet whose evidence is not base64": (mutated(fields("add W1", evidence="not a signature")), "an owner wallet's evidence is its address's signed message"),
+        "a Bitcoin owner wallet whose evidence is an Ethereum signature": (mutated(fields("add W1", evidence=wallet_proof("USDT/ethereum", "add W1"))), "an owner wallet's evidence is its address's signed message"),
+        "a Bitcoin owner wallet whose evidence is an empty witness stack": (mutated(fields("add W1", evidence="AA==")), "an owner wallet's evidence is its address's signed message"),
+        "a Bitcoin owner wallet whose evidence is a witness stack with a trailing byte": (mutated(fields("add W1", evidence=base64.b64encode(base64.b64decode(wallet_proof("BTC/bitcoin", "add W1")) + b"\x00").decode())), "an owner wallet's evidence is its address's signed message"),
         "an Ethereum owner wallet whose evidence is upper-case hex": (mutated(edit("add W2", lambda s: s["body"].update(evidence=s["body"]["evidence"].upper().replace("0X", "0x")))), "an owner wallet's evidence is its address's signed message"),
         "active_at one microsecond less than 24 hours after the add": (mutated(fields("add W1", active_at=at(1442, -1))), "active_at is at least 24 hours after"),
         "an add while the address is pending": (mutated(after("add W1", wallet("owner_wallet_added", "BTC/bitcoin", a["W1"], "add W1 again", at(2), active_at=at(1442)))), "owner_wallet_added moves an address from none or removed to pending"),
@@ -2069,6 +2102,9 @@ def deposit_day_specs():
     btc_identity = lambda amount, k, label: identity(amount, k, "bitcoin-regtest", btc("deposit A btc"), None, label)
     btc_in = mk("deposit_credited", {"block": block("btc credit", 870001), "identity": btc_identity(100000, 0, "btc credit"), "occurrence": 1, "origin": [W1], "rail": DD_BTC}, at(2890), SEAT_A, "btc credit")
     btc_over = mk("deposit_suspense", {"asset": "BTC", "block": block("btc over", 870002), "identity": btc_identity(10000, 1, "btc over"), "occurrence": 1, "origin": [W1], "rail": DD_BTC, "reason": "over_limit"}, at(2892), suspense_btc, "btc over")
+    btc_house = btc("btc house")
+    outpoints = [{"txid": btc_identity(100000, 0, "btc credit")["txid"], "vout": 0}]
+    send_tx, send_txid = bitcoin_tx([(outpoints[0]["txid"], 0)], [(W1, 20000), (btc_house, 78590)])
     return copy.deepcopy([
         mk("launch", launch, at(0), name="launch"),
         mk("book_listed", dict(jl.LISTING, rule_version=2), at(0)),
@@ -2103,6 +2139,16 @@ def deposit_day_specs():
         btc_over,
         balance(suspense_btc, "BTC", 10000, at(2892), name="btc over balance"),
         dd_limits_changed("restore btc deposit_day", at(2893), raised),
+        house_record(DD_BTC, btc_house, None, at(2894), "house btc"),
+        mk("withdrawal_requested", {"amount": "20000", "client_id": 1, "fee": "0", "rail": DD_BTC, "to": W1}, at(2895), SEAT_A, "btc request"),
+        balance(SEAT_A, "BTC", 80000, at(2895), held=20000, name="btc request balance"),
+        attempt("send", "btc request", SEAT_A, 1, W1, 20000, outpoints, at(2896), "btc authorized"),
+        mk("withdrawal_prepared", {"attempt": 1, "change": 1, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": "send", "network_fee": "1410", "tx": send_tx, "txid": send_txid}, at(2897), SEAT_A, "btc prepared"),
+        mk("withdrawal_broadcast", {"attempt": 1, "id": Seq("btc request"), "reason": None, "result": "broadcast"}, at(2898), SEAT_A),
+        mk("withdrawal_sent", {"attempt": 1, "id": Seq("btc request"), "txid": send_txid}, at(2898), SEAT_A, "btc sent"),
+        mk("withdrawal_completed", {"attempt": 1, "block": block("btc withdrawal", 870010), "gas": None, "id": Seq("btc request"), "network_fee": "1410", "occurrence": 1, "txid": send_txid}, at(2900), SEAT_A, "btc completed"),
+        balance(SEAT_A, "BTC", 80000, at(2900), name="btc completed balance"),
+        balance(jl.ledger_id("01", "BTC"), "BTC", -1410, at(2900), name="btc completed house"),
     ])
 
 
@@ -2614,6 +2660,49 @@ def snapshot_pilot_problems():
     return failures
 
 
+def rehearsal_snapshot_problems():
+    jl, _, _ = modules()
+    state = json.loads((HERE / "snapshot_encoding_4_rehearsal_state.json").read_text())
+    doc = json.loads(PILOT_ETH.read_text())
+    failures = []
+    for i, name in enumerate(PILOT_JOURNALS):
+        journal = jl.Journal(f"rehearsal snapshot {name}", stage=jl.MAINNET_FILE_STAGE)
+        with contextlib.redirect_stdout(io.StringIO()):
+            failed = jl.run(journal, doc["journals"][i]["lines"])
+        if failed:
+            failures.append(f"{name} replay failed before the rehearsal snapshot checks")
+            continue
+        checks = jl.snapshot_pilot_checks(journal, state)
+        if name == "rehearsal_deposit_day":
+            rehearsal = journal
+            if not all(checks.values()):
+                failures.append(f"rehearsal snapshot baseline: {[k for k, v in checks.items() if not v]}")
+        elif all(checks.values()):
+            failures.append(f"the rehearsal fixture matches {name}'s replay too")
+    plants = {
+        "snapshot owner wallets match replay": lambda s: s["pilot"]["owner_wallets"][0][2].update(state="pending"),
+        "snapshot house records match replay": lambda s: s["pilot"]["house_records"][0][3].update(seq=7),
+        "snapshot authorizations match replay": lambda s: s["pilot"]["authorizations"][0][2].update(fence=1),
+        "snapshot deposit_day and deposit_daily match replay": lambda s: s["pilot"]["deposit_daily"][0].__setitem__(3, 1),
+    }
+    for expected, plant in plants.items():
+        changed = copy.deepcopy(state)
+        plant(changed)
+        refused = {name for name, ok in jl.snapshot_pilot_checks(rehearsal, changed).items() if not ok}
+        if refused != {expected}:
+            failures.append(f"rehearsal snapshot plant {expected}: refused by {refused}")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        jl.check_pilot_eth(PILOT_ETH)
+    lines = out.getvalue().splitlines()
+    if "PASS rehearsal snapshot fixture: encoded bytes and digest match" not in lines:
+        failures.append("the line checker does not compare the rehearsal fixture's bytes")
+    named = {line.split(" snapshot ")[0] for line in lines if " snapshot snapshot_encoding_4_rehearsal_state.json: " in line}
+    if named != {"PASS pilot-eth journal rehearsal_deposit_day"}:
+        failures.append(f"the line checker applies the rehearsal fixture to {sorted(named)}, not rehearsal_deposit_day alone")
+    return failures
+
+
 def faucet_refused(doc, fragment):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "faucet.json"
@@ -3024,11 +3113,11 @@ def main():
     })
     fmt1 = json.loads(LINES.read_text())
     rejected = [i for i, item in enumerate(fmt1) if json.loads(item["line"])["kind"] == "order_rejected"][0]
-    problems = snapshot_pilot_problems() + switch_problems()
+    problems = snapshot_pilot_problems() + rehearsal_snapshot_problems() + switch_problems()
     for problem in problems:
         print(f"FAIL {problem}")
     fails = len(problems)
-    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems() + codec_problems() + faucet_assets_problems():
+    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems() + codec_problems() + network_part_problems() + faucet_assets_problems():
         fails += 1
         print(f"FAIL {problem}")
     with tempfile.TemporaryDirectory() as tmp:

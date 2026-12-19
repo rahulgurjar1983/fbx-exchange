@@ -315,7 +315,7 @@ fn live_authorization(w: &Withdrawal, number: u64) -> bool {
     if matches!(w.state, State::Cancelled(_)) {
         return false;
     }
-    if network(&w.rail) == "bitcoin" {
+    if bitcoin_rail(&w.rail) {
         return !matches!(w.state, State::Completed | State::Failed);
     }
     if resolution_overlaps(w, auth, true) {
@@ -332,7 +332,7 @@ fn reserved_authorization(w: &Withdrawal, number: u64) -> bool {
         return false;
     };
     live_authorization(w, number)
-        || (network(&w.rail) != "bitcoin" && resolution_overlaps(w, auth, true))
+        || (ethereum_network(network(&w.rail)) && resolution_overlaps(w, auth, true))
 }
 
 /// A journaled failure: live until its reversal.
@@ -819,7 +819,7 @@ pub(crate) enum Cancel {
 /// with receipt gas any Ethereum rail (plan 1zr check 8), else USDT/ethereum (spec 1m); a
 /// Bitcoin withdrawal is resolved only while it is ambiguous (plan 1zo).
 fn resolvable(w: &Withdrawal, gassed: bool) -> Result<(), WriterError> {
-    if network(&w.rail) == "bitcoin" {
+    if bitcoin_rail(&w.rail) {
         return Err(WriterError::refused(BITCOIN_NOT_AMBIGUOUS));
     }
     let on_rail = if gassed {
@@ -1081,11 +1081,11 @@ pub(crate) fn gas_failure_of(zr: &fbx_journal::ZrEvent) -> Result<GasFailure, Wr
 
 /// The coin a rail pays its network fees in: the network's own.
 pub(crate) fn fee_coin(rail: &str) -> Result<Asset, WriterError> {
-    match network(rail).split('-').next() {
-        Some("bitcoin") => Ok(Asset::Btc),
-        Some("ethereum") => Ok(Asset::Eth),
-        Some("tron") => Ok(Asset::Trx),
-        _ => Err(WriterError::refused("a rail of no known network")),
+    match fbx_journal::network_family(network(rail)) {
+        Some(fbx_journal::NetworkFamily::Bitcoin(_)) => Ok(Asset::Btc),
+        Some(fbx_journal::NetworkFamily::Ethereum { .. }) => Ok(Asset::Eth),
+        None if network(rail).split('-').next() == Some("tron") => Ok(Asset::Trx),
+        None => Err(WriterError::refused("a rail of no known network")),
     }
 }
 
@@ -1099,10 +1099,6 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Why the writer refuses a plan 1zr record before the slice that books it.
 pub(crate) const ZR_LATER: &str = "a plan 1zr record waits for that plan's later slices";
-
-/// Why the writer refuses a rehearsal journal until it reads the `tb` and `bcrt` address forms
-/// and its snapshot carries the `pilot` map (plan 1zs section 4, slice 15 part 2b).
-pub(crate) const REHEARSAL_LATER: &str = "a rehearsal journal waits for plan 1zr's later slices: the tb and bcrt address forms and its snapshot (plan 1zs slice 15 part 2b)";
 
 /// The refusal of a pilot-rules `deposit_address` that is not signed by both operators.
 pub(crate) const SEAT_SIGNED: &str =
@@ -1121,17 +1117,20 @@ fn mainnet_preparation(event: &CustodyEvent) -> Result<(&CustodyEvent, u64), Wri
 
 /// The chain id of an Ethereum network (plan 1zr section 3).
 fn chain_id(network: &str) -> Option<u64> {
-    match network {
-        "ethereum" => Some(1),
-        "ethereum-sepolia" => Some(11_155_111),
-        "ethereum-anvil" => Some(31_337),
-        _ => None,
+    match fbx_journal::network_family(network) {
+        Some(fbx_journal::NetworkFamily::Ethereum { chain_id }) => Some(chain_id),
+        Some(fbx_journal::NetworkFamily::Bitcoin(_)) | None => None,
     }
 }
 
-/// Whether a network is Ethereum's or one of its test networks.
+/// Whether a network is in the Ethereum family (plan 1zs slice 15 part 2b, rule 1).
 fn ethereum_network(network: &str) -> bool {
-    network == "ethereum" || network.starts_with("ethereum-")
+    fbx_journal::is_ethereum_network(network)
+}
+
+/// Whether a rail's network is in the Bitcoin family (plan 1zs slice 15 part 2b, rule 1).
+fn bitcoin_rail(rail: &str) -> bool {
+    fbx_journal::bitcoin_network(network(rail)).is_some()
 }
 
 /// The plan 1zr record a custody event carries, if it carries one.
@@ -1428,7 +1427,7 @@ fn check_origin(rail: &str, origin: &[Option<String>]) -> Result<(), WriterError
         }
         last = Some(address);
     }
-    if network(rail) == "ethereum" && !(origin.len() == 1 && origin[0].is_some()) {
+    if ethereum_network(network(rail)) && !(origin.len() == 1 && origin[0].is_some()) {
         return Err(WriterError::refused(
             "an Ethereum deposit's origin is its one Transfer log's from, an address, never null",
         ));
@@ -1488,16 +1487,22 @@ pub(crate) fn opening(engine: &Engine) -> Result<Opening, WriterError> {
     })
 }
 
+/// Whether owner-wallet evidence has its rail's form: on Bitcoin a BIP-322 simple signature,
+/// canonical base64 of one consensus-encoded witness stack (plan 1zs slice 15 part 2b, L3); on
+/// Ethereum an EIP-191 signature, 0x and 130 lower-case hex digits.
 fn inventory_proof(rail: &str, evidence: &str) -> bool {
-    if network(rail) == "bitcoin" {
+    if bitcoin_rail(rail) {
         if !(4..=1024).contains(&evidence.len()) {
             return false;
         }
         let codec = base64::engine::general_purpose::STANDARD;
-        return base64::Engine::decode(&codec, evidence)
-            .is_ok_and(|bytes| base64::Engine::encode(&codec, bytes) == evidence);
+        return base64::Engine::decode(&codec, evidence).is_ok_and(|bytes| {
+            base64::Engine::encode(&codec, &bytes) == evidence
+                && fbx_journal::is_witness_stack(&bytes)
+        });
     }
-    evidence.len() == 132
+    ethereum_network(network(rail))
+        && evidence.len() == 132
         && evidence.starts_with("0x")
         && evidence
             .bytes()
@@ -1547,11 +1552,10 @@ fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
     Ok(())
 }
 
+/// Holds a pilot-rules journal, mainnet or rehearsal, to a launch at the pilot's exact caps
+/// (plan 1zr section 3, plan 1zs slice 15 part 2b row 9).
 pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
-    if terms.is_rehearsal() {
-        return Err(WriterError::refused(REHEARSAL_LATER));
-    }
-    if terms.is_mainnet() {
+    if terms.is_pilot_rules() {
         if !launch {
             return Err(WriterError::refused(
                 "a mainnet journal cannot upgrade from format 1",
@@ -1567,6 +1571,18 @@ impl Ledgers {
     /// section 2).
     pub(crate) fn is_pilot_rules(&self) -> bool {
         self.terms.is_pilot_rules()
+    }
+
+    /// Whether an address is canonical on its rail, the journal's token contracts refused
+    /// (plan 1zs slice 15 part 2b, rule 5).
+    fn canonical_address(&self, rail: &str, address: &str) -> bool {
+        let tokens: Vec<&str> = self
+            .terms
+            .rails()
+            .iter()
+            .filter_map(|r| r.token.as_deref())
+            .collect();
+        fbx_journal::canonical_address_with_tokens(rail, address, &tokens)
     }
 
     pub(crate) fn set_pilot_launch_hash(&mut self, hash: RecordHash) {
@@ -1926,7 +1942,7 @@ impl Ledgers {
     ) -> Result<(), WriterError> {
         self.rail(rail)?;
         if !matches!(rail_asset(rail), Some(Asset::Btc | Asset::Usdt))
-            || !fbx_journal::canonical_address(rail, address)
+            || !self.canonical_address(rail, address)
         {
             return Err(WriterError::refused("invalid inventory rail or address"));
         }
@@ -1994,7 +2010,7 @@ impl Ledgers {
 
     fn remove_inventory_wallet(&mut self, rail: &str, address: &str) -> Result<(), WriterError> {
         self.rail(rail)?;
-        if !fbx_journal::canonical_address(rail, address) {
+        if !self.canonical_address(rail, address) {
             return Err(WriterError::refused("invalid inventory address"));
         }
         let wallet = self
@@ -2018,7 +2034,7 @@ impl Ledgers {
         time: UtcMicros,
     ) -> Result<Generation, WriterError> {
         self.rail(rail)?;
-        if !fbx_journal::canonical_address(rail, address) {
+        if !self.canonical_address(rail, address) {
             return Err(WriterError::refused("invalid inventory address"));
         }
         let recovery = u128::from_str_radix(recovery, 16)
@@ -2075,17 +2091,17 @@ impl Ledgers {
         let CustodyEvent::HouseAddress { rail, address, .. } = base else {
             return Err(WriterError::refused("not a house address"));
         };
-        if !fbx_journal::canonical_address(rail, address) {
+        if !self.canonical_address(rail, address) {
             return Err(WriterError::refused("invalid mainnet house address"));
         }
         if self.check_house_address(rail, address)?.is_some() {
             return Err(WriterError::refused("house address already exists"));
         }
-        if network(rail) == "ethereum"
+        if ethereum_network(network(rail))
             && self
                 .houses
                 .keys()
-                .any(|(r, a)| network(r) == "ethereum" && a != address)
+                .any(|(r, a)| network(r) == network(rail) && a != address)
         {
             return Err(WriterError::refused(
                 "different house addresses on one Ethereum network",
@@ -2455,7 +2471,7 @@ impl Ledgers {
         if kind != "cancel" && self.flagged(&w.rail, RailFlag::Paused) {
             return Err(WriterError::refused("authorization on paused rail"));
         }
-        let bitcoin = network(&w.rail) == "bitcoin";
+        let bitcoin = bitcoin_rail(&w.rail);
         match (bitcoin, input) {
             (true, InputsOrNonce::Outpoints(points)) if !points.is_empty() => {}
             (false, InputsOrNonce::Nonce(_))
@@ -3957,7 +3973,7 @@ impl Ledgers {
             && !w.is_house_operation()
             && self.flagged(&w.rail, RailFlag::Paused)
             && !w.completions.iter().any(|o| o.ended.is_none())
-            && (network(&w.rail) == "bitcoin" || self.live_nonces(id, w).len() <= 1)
+            && (bitcoin_rail(&w.rail) || self.live_nonces(id, w).len() <= 1)
     }
 
     /// Whether `kind` is a recovery preparation of `attempt` (plan 1zs R1x): an R1x preparation
@@ -4121,7 +4137,7 @@ impl Ledgers {
                 "preparation destination is not an active owner wallet",
             ));
         }
-        if network(&w.rail) == "bitcoin" {
+        if bitcoin_rail(&w.rail) {
             self.bitcoin_terms(w, auth, *kind, *change, tx, txid)
         } else {
             self.ethereum_terms(w, auth, *kind, *network_fee, tx, txid)?;
@@ -4313,7 +4329,7 @@ impl Ledgers {
             .iter()
             .enumerate()
             .filter(|(_, o)| {
-                fbx_journal::bitcoin_script_address(&o.script).as_deref()
+                fbx_journal::bitcoin_script_address_on(&o.script, network(&w.rail)).as_deref()
                     == Some(auth.destination.as_str())
             })
             .map(|(i, _)| i)
@@ -4333,8 +4349,11 @@ impl Ledgers {
                 && u128::from(parsed.outputs[paid[0]].value) == amount
                 && others == wanted
                 && wanted.first().is_none_or(|i| {
-                    fbx_journal::bitcoin_script_address(&parsed.outputs[*i].script)
-                        .is_some_and(|a| self.houses.contains_key(&(w.rail.clone(), a)))
+                    fbx_journal::bitcoin_script_address_on(
+                        &parsed.outputs[*i].script,
+                        network(&w.rail),
+                    )
+                    .is_some_and(|a| self.houses.contains_key(&(w.rail.clone(), a)))
                 })
         };
         if inputs != authorized || !valid_outputs || parsed.txid != hex(txid) {
@@ -5064,7 +5083,7 @@ impl Ledgers {
     /// nonce.
     fn live(&self, id: u64, w: &Withdrawal, number: u64) -> bool {
         let revived = || {
-            network(&w.rail) != "bitcoin"
+            ethereum_network(network(&w.rail))
                 && matches!(w.state, State::Completed | State::Failed)
                 && w.authorized
                     .get(&number)
@@ -5764,7 +5783,9 @@ impl Ledgers {
         let resolved = w
             .resolutions
             .iter()
-            .filter(|r| resolved && !r.paid && r.ended.is_none() && network(&w.rail) != "bitcoin")
+            .filter(|r| {
+                resolved && !r.paid && r.ended.is_none() && ethereum_network(network(&w.rail))
+            })
             .filter_map(|r| {
                 w.attempts
                     .get(&r.attempt)
@@ -6248,8 +6269,7 @@ impl Ledgers {
         self.rail(rail)?;
         self.require_enrolled(account)?;
         if self.is_pilot_rules()
-            && (!fbx_journal::canonical_address(rail, address)
-                || self.inventory_conflict(rail, address))
+            && (!self.canonical_address(rail, address) || self.inventory_conflict(rail, address))
         {
             return Err(WriterError::refused(
                 "deposit address conflicts with inventory or is not canonical",
@@ -7102,7 +7122,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_writer_refuses_plan_1zr_records_and_rehearsals_until_their_slices() {
+    async fn the_writer_books_plan_1zr_records_in_mainnet_and_rehearsal_journals() {
         let mainnet = pilot_eth_journal(0);
         let first = mainnet
             .iter()
@@ -7150,14 +7170,25 @@ mod tests {
             "no house operation moved principal"
         );
         let rehearsal = pilot_eth_journal(1);
-        let refused = crate::replay::replay(&rehearsal[..2], &mut Free)
+        let (_, replayed) = crate::replay::replay(&rehearsal, &mut Free)
             .await
-            .expect_err("a rehearsal journal");
+            .expect("the testnet4 and Sepolia rehearsal journal replays whole");
+        let l = replayed.ledgers.as_ref().expect("custody");
         assert!(
-            refused
-                .to_string()
-                .contains("a rehearsal journal waits for plan 1zr's later slices"),
-            "{refused}"
+            l.is_pilot_rules(),
+            "a rehearsal journal keeps the pilot rules"
+        );
+        assert_eq!(
+            l.house(Asset::Eth),
+            997_870_000_000_000_000,
+            "the line checker's ETH house after the top-up's and the sweep's gas"
+        );
+        assert_eq!(
+            l.bindings
+                .get(&("BTC/bitcoin-testnet4".to_owned(), AccountId::new(0xa001)))
+                .map(|(address, _)| address.as_str()),
+            Some("tb1qgrpwwpudufy6ed46ysxcgcy6njtc4juk2htzrw"),
+            "the line checker's bound tb seat address"
         );
     }
 
@@ -10673,6 +10704,7 @@ mod tests {
 
     mod deposit_day;
     mod expiry;
+    mod rehearsal;
     mod sweeps;
     mod zr;
 }

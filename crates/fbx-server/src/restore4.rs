@@ -192,6 +192,12 @@ fn same_terms(journal: &Custody, object: &Custody) -> Result<(), String> {
     if journal.operators() != object.operators() {
         return Err("its operators are not the generation's first record's".to_owned());
     }
+    if journal.is_rehearsal() != object.is_rehearsal() {
+        return Err(
+            "its rehearsal flag, the pilot map on rehearsal rails, is not the generation's first record's"
+                .to_owned(),
+        );
+    }
     Ok(())
 }
 

@@ -32,13 +32,16 @@ RAILS = [
     "TRX/tron-tre", "USDT/ethereum-anvil", "USDT/ethereum-sepolia", "USDT/tron-nile", "USDT/tron-tre",
 ]
 MAINNET_RAILS = ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"]
+REHEARSAL_SETS = (["BTC/bitcoin-testnet4", "ETH/ethereum-sepolia", "USDT/ethereum-sepolia"], ["BTC/bitcoin-regtest", "ETH/ethereum-anvil", "USDT/ethereum-anvil"])
 TETHER = "0xdac17f958d2ee523a2206206994597c13d831ec7"
 BECH_SPEC = importlib.util.spec_from_file_location("bech32_bip350", HERE / "bech32_bip350.py")
 BECH32 = importlib.util.module_from_spec(BECH_SPEC)
 BECH_SPEC.loader.exec_module(BECH32)
+NETWORKS_SPEC = importlib.util.spec_from_file_location("networks", HERE / "networks.py")
+NETWORKS = importlib.util.module_from_spec(NETWORKS_SPEC)
+NETWORKS_SPEC.loader.exec_module(NETWORKS)
 MINIMUM = {"BTC": 10000, "USDT": 1000000, "ETH": 0, "TRX": 0}
 HARD_MAXIMUM = {"BTC": 21_000_000 * 10**8, "ETH": 10**27, "TRX": 10**18, "USDT": 10**18}
-FEE_COIN = {"bitcoin": "BTC", "ethereum": "ETH", "tron": "TRX"}
 DISPOSITION = ["credited", "suspense", "house", "foreign", "quarantined"]
 STATES = ["requested", "cancelled", "sending", "in_flight", "completed", "failed", "ambiguous"]
 ATTEMPT_KIND = ["send", "bump", "cancel"]
@@ -669,7 +672,7 @@ def withdrawal(v, mainnet=False):
             ("account", account), ("rail", rail), ("to", address), ("amount", amount), ("fee", amount), ("client_id", client_id),
             ("state", lambda s: text(s, STATES, "state")),
         ]
-    ethereum = isinstance(v, dict) and isinstance(v.get("rail"), str) and "/" in v["rail"] and network_of(v["rail"]).split("-", 1)[0] == "ethereum"
+    ethereum = isinstance(v, dict) and isinstance(v.get("rail"), str) and "/" in v["rail"] and NETWORKS.is_ethereum(network_of(v["rail"]))
     return cmap(v, fields + attempt_fields(mainnet, ethereum), "withdrawal")
 
 
@@ -680,7 +683,7 @@ def house_operation(v):
         ]
     out = cmap(v, fields + attempt_fields(True, True), "house operation")
     need((v["kind"] == "top_up") == (v["sweep"] is not None), "house operation: a top-up names its sweep, a sweep names none")
-    need(asset_of(v["rail"]) == ("USDT" if v["kind"] == "sweep" else "ETH") and network_of(v["rail"]).split("-", 1)[0] == "ethereum", "house operation: not on its asset's Ethereum rail")
+    need(asset_of(v["rail"]) == ("USDT" if v["kind"] == "sweep" else "ETH") and NETWORKS.is_ethereum(network_of(v["rail"])), "house operation: not on its asset's Ethereum rail")
     return out
 
 
@@ -760,14 +763,19 @@ def house_addresses(v):
     return array(v, lambda x: head(4, 3) + rail(x[0]) + address(x[1]) + asset(x[2]))
 
 
-def mainnet_address(r, a):
+def mainnet_address(r, a, tokens=()):
     address(a)
-    if r == "BTC/bitcoin":
-        version, program = BECH32.decode("bc", a)
-        ok = version is not None and (version, len(program)) in ((0, 20), (1, 32)) and BECH32.encode("bc", version, program) == a
+    if NETWORKS.is_bitcoin(network_of(r)):
+        part = NETWORKS.bitcoin_part(network_of(r))
+        version, program = BECH32.decode(part, a)
+        ok = version is not None and (version, len(program)) in ((0, 20), (1, 32)) and BECH32.encode(part, version, program) == a
     else:
-        ok = re.fullmatch(r"0x[0-9a-f]{40}", a) is not None and a not in ("0x" + "0" * 40, TETHER)
+        ok = NETWORKS.is_ethereum(network_of(r)) and re.fullmatch(r"0x[0-9a-f]{40}", a) is not None and a not in ("0x" + "0" * 40, TETHER, *tokens)
     need(ok, "mainnet address: not canonical for its rail")
+
+
+def snapshot_tokens(state):
+    return tuple(r["token"] for r in state["rails"] if r["token"] is not None)
 
 
 def wallet_event(e):
@@ -935,7 +943,7 @@ def asset_of(r):
 
 
 def fee_coin(r):
-    return FEE_COIN[network_of(r).split("-", 1)[0]]
+    return NETWORKS.fee_coin(network_of(r))
 
 
 def pilot_consistent(state):
@@ -949,20 +957,21 @@ def pilot_consistent(state):
     actors += [d["account"] for _, d in c["dispositions"] if d["kind"] == "credited"]
     actors += [o["account"] for _, o in state["book"]["engine"]["live"]]
     need(all(a in enrolled for a in actors), "enrolled: an acting account is not enrolled")
+    tokens = snapshot_tokens(state)
     eth_houses = set()
     for r, a, asset_id, pos in p["house_records"]:
         need(asset_of(r) == asset_id, "house records: asset differs from rail")
-        mainnet_address(r, a)
+        mainnet_address(r, a, tokens)
         need(pos["seq"] <= at, "house records: position after snapshot")
-        if network_of(r) == "ethereum":
-            eth_houses.add(a)
-    need(len(eth_houses) <= 1, "house records: Ethereum network has more than one house address")
+        if NETWORKS.is_ethereum(network_of(r)):
+            eth_houses.add((network_of(r), a))
+    need(len({n for n, _ in eth_houses}) == len(eth_houses), "house records: Ethereum network has more than one house address")
     own = {(network_of(r), a) for _, r, a in c["addresses"]} | {(network_of(r), a) for r, a, _ in c["house_addresses"]}
     for _, r, a in c["addresses"]:
-        mainnet_address(r, a)
+        mainnet_address(r, a, tokens)
     for r, a, w in p["owner_wallets"]:
         need(r in known and asset_of(r) in USER_ASSETS, "owner_wallets: unknown or non-user rail")
-        mainnet_address(r, a)
+        mainnet_address(r, a, tokens)
         need(w["active_at"] >= w["added_time"] + 86400 * 1000000, "owner_wallets: activation delay under 24 hours")
         need((w["state"] == "suspended") == (w["recovery"] is not None), "owner_wallets: recovery exactly when suspended")
         need(w["state"] == "removed" or (network_of(r), a) not in own, "owner_wallets: active inventory overlaps our addresses")
@@ -988,8 +997,8 @@ def pilot_consistent(state):
         need(not a["live"] or w["state"] not in ("completed", "failed", "cancelled"), "authorizations: ended withdrawal has a live attempt")
         need(a["position"]["seq"] > wid and a["position"]["seq"] <= at, "authorizations: position outside withdrawal and snapshot")
         need(p["highest_fence"] is not None and a["fence"] <= p["highest_fence"], "authorizations: fence exceeds highest fence")
-        mainnet_address(w["rail"], a["destination"])
-        bitcoin = network_of(w["rail"]) == "bitcoin"
+        mainnet_address(w["rail"], a["destination"], tokens)
+        bitcoin = NETWORKS.is_bitcoin(network_of(w["rail"]))
         need(isinstance(a["inputs_or_nonce"], list) if bitcoin else type(a["inputs_or_nonce"]) is int, "authorizations: inputs or nonce does not match network")
         if not bitcoin:
             need(bool(eth_houses), "authorizations: Ethereum house address missing")
@@ -1011,7 +1020,7 @@ def pilot_consistent(state):
         need(positions == sorted(set(positions)), "authorizations: positions not rising")
         fences = [a["fence"] for a in entries.values()]
         need(fences == sorted(fences), "authorizations: fence fell")
-        if network_of(withdrawals[wid]["rail"]) == "bitcoin":
+        if NETWORKS.is_bitcoin(network_of(withdrawals[wid]["rail"])):
             earlier = []
             for a in entries.values():
                 outpoints = {(x["txid"], x["vout"]) for x in a["inputs_or_nonce"]}
@@ -1030,13 +1039,13 @@ def pilot_consistent(state):
             need(not prepared, "prepared attempts: requested has a prepared attempt")
         if w["state"] not in ("completed", "failed", "cancelled"):
             dead_nonces = set()
-            if network_of(w["rail"]) == "ethereum":
+            if NETWORKS.is_ethereum(network_of(w["rail"])):
                 for r in w["resolutions"]:
                     need(r["attempt"] in auths.get(wid, {}), "resolutions: attempt has no authorization")
                     if r["outcome"] == "not_paid" and r["ended_at"] is None:
                         dead_nonces.add(auths[wid][r["attempt"]]["inputs_or_nonce"])
             for a in auths.get(wid, {}).values():
-                expected = network_of(w["rail"]) == "bitcoin" or a["inputs_or_nonce"] not in dead_nonces
+                expected = NETWORKS.is_bitcoin(network_of(w["rail"])) or a["inputs_or_nonce"] not in dead_nonces
                 need(a["live"] == expected, "authorizations: live flag differs from live resolutions")
     deposit_day_consistent(state)
 
@@ -1058,8 +1067,10 @@ def deposit_day_consistent(state):
 
 def custody_consistent(state):
     c = state["custody"]
-    is_mainnet = any(r["rail"] in MAINNET_RAILS for r in state["rails"])
-    need(("pilot" in state) == is_mainnet, "pilot: present exactly for mainnet rails")
+    names = sorted(r["rail"] for r in state["rails"])
+    need("pilot" in state or not any(r in MAINNET_RAILS for r in names), "pilot: present exactly for mainnet rails")
+    need("pilot" not in state or all(r in MAINNET_RAILS for r in names) or any(names == sorted(s) for s in REHEARSAL_SETS), "pilot: only on mainnet or rehearsal rails")
+    is_mainnet = "pilot" in state
     if is_mainnet:
         pilot_consistent(state)
     for rail, _address, asset_id in c["house_addresses"]:
@@ -1196,7 +1207,7 @@ def custody_consistent(state):
             need((d["origin"] is None) == (d["inventory_origin"] is None), "disposition: origin verdict must accompany origin")
             if d["origin"] is not None:
                 need(d["kind"] in ("credited", "suspense"), "disposition: origin only for credit or suspense")
-                need(network_of(d["rail"]) == "bitcoin" or len(d["origin"]) == 1 and d["origin"][0] is not None, "disposition: Ethereum origin must be one address")
+                need(NETWORKS.is_bitcoin(network_of(d["rail"])) or len(d["origin"]) == 1 and d["origin"][0] is not None, "disposition: Ethereum origin must be one address")
                 need(None not in d["origin"] or not d["inventory_origin"], "disposition: null origin cannot be inventory")
             if d["kind"] in ("credited", "suspense"):
                 need(d["origin"] is not None, "disposition: credit or suspense missing origin")

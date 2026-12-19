@@ -992,26 +992,50 @@ pub(crate) struct RailWire {
     token: Option<String>,
 }
 
-/// Whether an address has the canonical grammar for a mainnet rail.
+/// Whether an address has the canonical grammar of a mainnet rail.
+///
+/// The mainnet form of [`canonical_address_with_tokens`]: on the three [`MAINNET_RAILS`] the
+/// journal's token set is Tether's contract alone, which this refuses; every other rail is
+/// refused, so no caller can skip a rehearsal journal's tokens (plan 1zs slice 15 part 2b, L1).
 #[must_use]
 pub fn canonical_address(rail: &str, address: &str) -> bool {
-    if rail.split_once('/').map_or("", |(_, network)| network) == "bitcoin" {
-        return bech32::segwit::decode(address).is_ok_and(|(hrp, version, program)| {
-            hrp == bech32::hrp::BC
-                && ((version == bech32::segwit::VERSION_0 && program.len() == 20)
-                    || (version == bech32::segwit::VERSION_1 && program.len() == 32))
-                && bech32::segwit::encode(hrp, version, &program)
-                    .is_ok_and(|encoded| encoded == address)
-        });
+    MAINNET_RAILS.contains(&rail) && canonical_address_with_tokens(rail, address, &[])
+}
+
+/// Whether an address has the canonical grammar of its rail's network, the journal's token
+/// contracts `tokens` refused.
+///
+/// Plan 1zs slice 15 part 2b, rules 2, 3 and 5: on a Bitcoin-family network a lower-case
+/// P2WPKH or P2TR address of that network, on an Ethereum-family network 0x and 40 lower-case
+/// hex digits other than the zero address, Tether's contract and `tokens`; on any other network
+/// nothing.
+#[must_use]
+pub fn canonical_address_with_tokens(rail: &str, address: &str, tokens: &[&str]) -> bool {
+    let network = rail.split_once('/').map_or("", |(_, network)| network);
+    match crate::address::network_family(network) {
+        Some(crate::address::NetworkFamily::Bitcoin(network)) => address
+            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            .ok()
+            .and_then(|parsed| parsed.require_network(network).ok())
+            .is_some_and(|parsed| {
+                matches!(
+                    parsed.address_type(),
+                    Some(bitcoin::AddressType::P2wpkh | bitcoin::AddressType::P2tr)
+                ) && parsed.to_string() == address
+            }),
+        Some(crate::address::NetworkFamily::Ethereum { .. }) => {
+            address.len() == 42
+                && address.starts_with("0x")
+                && address
+                    .bytes()
+                    .skip(2)
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && address != "0x0000000000000000000000000000000000000000"
+                && address != TETHER_CONTRACT
+                && !tokens.contains(&address)
+        }
+        None => false,
     }
-    address.len() == 42
-        && address.starts_with("0x")
-        && address
-            .bytes()
-            .skip(2)
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && address != "0x0000000000000000000000000000000000000000"
-        && address != TETHER_CONTRACT
 }
 
 pub(crate) fn is_address(s: &str) -> bool {
