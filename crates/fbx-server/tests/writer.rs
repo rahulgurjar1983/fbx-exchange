@@ -11542,8 +11542,11 @@ fn pilot_eth_forward() -> Vec<Record> {
         .collect()
 }
 
+/// Plan 1zr S5 (plan 1zs slice 15 part 3, merge B): the writer snapshots a journal holding house
+/// operations and receipt gas, a restart restores from that snapshot, and its head and watch are
+/// the replayed writer's.
 #[tokio::test]
-async fn a_journal_holding_receipt_gas_starts_slow_and_a_refused_snapshot_never_stops_the_writer() {
+async fn house_operations_survive_restart_and_snapshot() {
     let w = world().await;
     let records = pilot_eth_forward();
     let mut writer = try_mainnet_writer_with(&w, &records, &[])
@@ -11551,21 +11554,10 @@ async fn a_journal_holding_receipt_gas_starts_slow_and_a_refused_snapshot_never_
         .expect("a start replays a journal holding house operations and receipt gas");
     let head = writer.head();
     let watch = writer.watch("ETH/ethereum");
-    let refused = writer
+    let covers = writer
         .snapshot(UtcMicros::new(PILOT_NOW))
         .await
-        .expect_err("no snapshot until plan 1zr's S5");
-    assert!(
-        refused
-            .to_string()
-            .contains("waits for plan 1zr's later slices: its pilot map (S5)"),
-        "{refused}"
-    );
-    assert!(
-        !writer.is_stopped(),
-        "a refused snapshot leaves the writer running"
-    );
-    assert_eq!(writer.head(), head, "a refused snapshot writes nothing");
+        .expect("the writer snapshots house operations and receipt gas");
     writer
         .release()
         .await
@@ -11581,10 +11573,17 @@ async fn a_journal_holding_receipt_gas_starts_slow_and_a_refused_snapshot_never_
         TEST_CLOCK_ERROR_NS,
     )
     .await
-    .expect("a restart replays from the launch");
-    assert_eq!(restarted.restored_from(), None, "no snapshot was written");
-    assert_eq!(restarted.head(), head);
+    .expect("a restart restores from the snapshot");
+    assert_eq!(
+        restarted.restored_from(),
+        Some(covers),
+        "restored from the snapshot"
+    );
     assert_eq!(restarted.watch("ETH/ethereum"), watch);
+    assert!(
+        restarted.head().seq() > head.seq(),
+        "the snapshot record follows the head it covers"
+    );
 }
 
 /// The bytes of `check/snapshot_encoding_4_mainnet_early_zr.hex`: the mainnet journal's record 29
@@ -11600,8 +11599,14 @@ fn early_zr_object() -> Vec<u8> {
         .collect()
 }
 
+/// Plan 1zs slice 15 part 3, merge B (review round 3; the flip of
+/// `a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b`): the journal holds the
+/// mainnet journal through record 29 and a snapshot record naming the oracle's record-29 object in
+/// plan 1zr's form, which the store holds. The start restores from it, and the tail replay
+/// regenerates the record with merge B's encoder, whose bytes are the object's, so the digests
+/// match. The head and watch are a replayed writer's.
 #[tokio::test]
-async fn a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b() {
+async fn a_journal_naming_a_new_form_snapshot_restores_from_it() {
     let w = world().await;
     let records = mainnet_journal();
     let records = &records[..29];
@@ -11642,7 +11647,7 @@ async fn a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b() {
     let db = JournalDb::connect(&w.writer_url, "start", LEASE)
         .await
         .expect("the lease is free");
-    let e = Writer::start(
+    let restored = Writer::start(
         db,
         w.store.clone(),
         records[0].position.generation(),
@@ -11650,25 +11655,29 @@ async fn a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b() {
         TEST_CLOCK_ERROR_NS,
     )
     .await
-    .expect_err("the old-form encoder cannot write the record that names the new-form object");
-    assert!(e.is_replay(), "{e}");
-    let text = e.to_string();
-    assert!(
-        text.contains(&named.position.to_string()) && text.contains("but the writer writes"),
-        "{text}"
-    );
-    advance_lease_clock(&w.admin_url, LEASE).await;
-    let db = JournalDb::connect(&w.writer_url, "count", LEASE)
-        .await
-        .expect("the lease is free");
+    .expect("the writer restores from the record-29 object");
     assert_eq!(
-        db.tail().await.expect("tail").expect("a tail").position,
-        named.position,
-        "the failed start appended nothing"
+        restored.restored_from(),
+        Some(covers),
+        "restored from the object"
     );
-    db.release()
+    assert_eq!(
+        restored.head(),
+        named.position,
+        "the head is the snapshot record"
+    );
+    let watch = restored.watch("USDT/ethereum");
+    restored
+        .release()
         .await
         .expect("a clean stop gives the lease back");
+    let other = world().await;
+    let replayed = mainnet_writer(&other, 29).await;
+    assert_eq!(
+        replayed.watch("USDT/ethereum"),
+        watch,
+        "the watch is the replayed writer's"
+    );
 }
 
 #[tokio::test]

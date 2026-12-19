@@ -136,6 +136,7 @@ def main():
                 w.pop("time_high")
         for name, change, fragment in [
             ("spec 1m's pilot map without plan 1zs's group", spec_1m, "pilot: keys"),
+            ("a pilot map without plan 1zr's four, the form before merge B", lambda s: [s["pilot"].pop(k) for k in ("house_operations", "executions", "indices", "sender_nonces")], "pilot: keys"),
             ("an authorization without its time_high", lambda s: s["pilot"]["authorizations"][0][2].pop("time_high"), "authorization: keys"),
             ("a wallet without its time_high", lambda s: wallet(s).pop("time_high"), "owner wallet: keys"),
             ("a pending wallet whose time_high reaches its active_at", lambda s: wallet(s).update(state="pending", time_high=wallet(s)["active_at"]), "a pending wallet's time_high reaches its active_at"),
