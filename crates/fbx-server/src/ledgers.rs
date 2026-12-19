@@ -260,18 +260,6 @@ impl Withdrawal {
         )
     }
 
-    /// Whether a `withdrawal_reopened` could open it again ([`Ledgers::reopen_check`]): a
-    /// completed withdrawal's live completion, or a not-paid resolution not yet reopened whose
-    /// failure was not ambiguous.
-    #[cfg(test)]
-    fn may_reopen(&self) -> bool {
-        (self.state == State::Completed && self.completions.iter().any(|o| o.ended.is_none()))
-            || self
-                .resolutions
-                .iter()
-                .any(|r| !r.paid && r.ended.is_none() && r.before != State::Ambiguous)
-    }
-
     /// What a house operation still holds against its source's sweepable amount and its sweep's
     /// cap: its amount once while it is open and once per live completion or paid-twice record
     /// (plan 1zr section 4, checks 1 and 2).
