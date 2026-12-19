@@ -434,7 +434,8 @@
                 "height": 870007
               },
               "network_fee": 1410,
-              "live": true
+              "live": true,
+              "gas": null
             }
           ],
           "paid_twice": [],
@@ -489,7 +490,11 @@
                 "height": 26403760
               },
               "network_fee": 2400000000000000,
-              "live": false
+              "live": false,
+              "gas": {
+                "effective_price": 40000000000,
+                "used": 60000
+              }
             },
             {
               "attempt": 1,
@@ -500,7 +505,11 @@
                 "height": 26403760
               },
               "network_fee": 2400000000000000,
-              "live": true
+              "live": true,
+              "gas": {
+                "effective_price": 40000000000,
+                "used": 60000
+              }
             }
           ],
           "paid_twice": [],
@@ -530,7 +539,11 @@
                 "gen": "4b8c7c5799043a999d058e36513fc1a7",
                 "seq": 49
               },
-              "untouched": false
+              "untouched": false,
+              "gas": {
+                "effective_price": 40000000000,
+                "used": 60000
+              }
             },
             {
               "attempt": 1,
@@ -547,7 +560,11 @@
                 "seq": 52
               },
               "ended_at": null,
-              "untouched": true
+              "untouched": true,
+              "gas": {
+                "effective_price": 40000000000,
+                "used": 60000
+              }
             }
           ]
         }
@@ -808,6 +825,21 @@
     ],
     "highest_fence": 3,
     "launch_hash": "22be0835b435dec38760cf5a6d7f8c52ddd8e6f60e036165e8bc847fd2c3d2b8",
+    "house_operations": [],
+    "executions": [],
+    "indices": [
+      [
+        "ethereum",
+        2
+      ]
+    ],
+    "sender_nonces": [
+      [
+        "ethereum",
+        "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+        0
+      ]
+    ],
     "clock_high": 1795228800000000,
     "deposit_day": [
       [
