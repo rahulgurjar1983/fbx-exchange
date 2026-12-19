@@ -3399,6 +3399,159 @@ async fn an_old_form_snapshot_that_restores_today_still_restores() {
     );
 }
 
+/// The gas each sweep cycle's two completions use, at an effective price of 1 wei, and the amount
+/// each top-up pays: the sweep's gas, so the seat's outstanding gas returns to 0 every cycle.
+const CYCLE_GAS: u128 = 21_000;
+
+/// Seat 1's credit swept one unit at a time in `cycles` cycles, each after `padding` clock
+/// samples: each a sweep, its top-up of the sweep's gas sent from the house at the next house
+/// nonce and completed with gas, then the sweep sent from the seat at the next seat nonce and
+/// completed with gas.
+fn sweep_cycles(cycles: u64, padding: u64) -> Script {
+    let mut s = Script::credited();
+    for n in 0..cycles {
+        for _ in 0..padding {
+            let sample = s
+                .chain
+                .append(
+                    s.time,
+                    None,
+                    Body::ClockSample {
+                        offset_ns: 0,
+                        error_ns: 1,
+                    },
+                )
+                .expect("a clock sample appends");
+            s.records.push(sample);
+        }
+        let client = n.checked_mul(2).expect("a client id");
+        let sweep = s.sweep(client.checked_add(1).expect("a client id"), SEAT_1, 1);
+        let top_up = s.top_up(
+            client.checked_add(2).expect("a client id"),
+            &sweep,
+            SEAT_1,
+            CYCLE_GAS,
+        );
+        let tx = s.send_top_up(&top_up, n);
+        s.complete_gas(&top_up, 1, &tx, CYCLE_GAS, 1, 0);
+        let token = s.send_sweep(&sweep, SEAT_KEY, n);
+        s.complete_gas(&sweep, 1, &token, CYCLE_GAS, 1, 0);
+    }
+    s
+}
+
+/// What a restore of `records` reads in its scan, the restore run over the writer's state
+/// without its house operations (plan 1zs's form of the `pilot` map cannot carry one) and with
+/// the ETH house as funded, the gas they paid put back so the object balances: the custody
+/// records through the cut by kind, the rows and statements counted
+/// ([`super::expiry::reads_of_a_restore`]), and the restore's answer, which must be its first
+/// comparison with the journal after the scan, the first sweep's authorization time.
+async fn scan_reads(records: &[Record]) -> (BTreeMap<String, usize>, i64, usize) {
+    let (chain, mut book) = crate::replay::replay(records, &mut Free)
+        .await
+        .unwrap_or_else(|e| panic!("the sweep cycles replay: {e}"));
+    let ledgers = book.ledgers.as_mut().expect("custody");
+    let first = *ledgers
+        .withdrawals
+        .iter()
+        .find(|(_, w)| w.is_house_operation())
+        .expect("a house operation")
+        .0;
+    ledgers.withdrawals.retain(|_, w| !w.is_house_operation());
+    ledgers.house_client_ids.clear();
+    ledgers
+        .house
+        .insert(Asset::Eth, i128::try_from(FUNDED).expect("small"));
+    let object = crate::encoding4::decode(
+        &crate::encoding4::encode_state(
+            &crate::encoding4::state(chain.head(), &book).expect("the cut's state"),
+        )
+        .expect("the state encodes"),
+    )
+    .expect("the object decodes");
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    for r in &records[1..] {
+        if matches!(r.body, Body::Custody(_) | Body::RegionLossRecovery { .. }) {
+            let line: serde_json::Value =
+                serde_json::from_str(&r.to_line().expect("line")).expect("json");
+            let n = kinds
+                .entry(line["kind"].as_str().expect("a kind").to_owned())
+                .or_insert(0);
+            *n = n.checked_add(1).expect("a count");
+        }
+    }
+    let (answer, rows, statements) = super::expiry::reads_of_a_restore(records, &object).await;
+    assert_eq!(
+        answer,
+        Err(format!("authorization {first}/1 has no time")),
+        "the restore stops at its first comparison, after the scan"
+    );
+    (kinds, rows, statements)
+}
+
+/// Plan 1zs slice 15 part 3, merge A2 (3.2, scan cost): over a house journal of 1 and of 1,100
+/// sweep cycles, the restore reads the custody records through the cut in exactly one pass of
+/// pages of at most `REPLAY_CHUNK` per kind of its 41 (`restore4::CUSTODY_KINDS`), a short page
+/// ending each kind, so no record is read again; besides the scan's pages it runs three
+/// statements: the newest `format_upgrade`, the oldest `launch` and the record at the cut. And
+/// the rows the database reads for it do not grow with the records of other kinds: the same 10
+/// cycles with 400 clock samples before each, 4,000 in all, read no more than 4 rows per
+/// custody record, far below the samples.
+#[tokio::test]
+async fn a_restore_over_a_long_custody_history_reads_each_custody_record_once() {
+    let chunk = fbx_budget::REPLAY_CHUNK;
+    for cycles in [1, 1_100] {
+        let (kinds, rows, statements) = scan_reads(&sweep_cycles(cycles, 0).records).await;
+        let absent = 41_usize
+            .checked_sub(kinds.len())
+            .expect("every custody kind is one the scan reads");
+        let custody = kinds
+            .values()
+            .try_fold(0_usize, |sum, n| sum.checked_add(*n))
+            .expect("a count");
+        let pages = kinds
+            .values()
+            .try_fold(absent, |sum, n| {
+                n.checked_div(chunk)?.checked_add(1)?.checked_add(sum)
+            })
+            .expect("a count");
+        if cycles > 1 {
+            assert!(
+                kinds.values().filter(|n| **n > chunk).count() >= 3,
+                "the long history passes REPLAY_CHUNK in several kinds: {kinds:?}"
+            );
+        }
+        assert!(
+            rows >= i64::try_from(custody).expect("a count"),
+            "{cycles} cycles: the scan reads each of the {custody} custody records, not {rows} rows"
+        );
+        assert_eq!(
+            statements,
+            pages.checked_add(3).expect("a count"),
+            "{cycles} cycles: the statements are the scan's {pages} pages and the three others"
+        );
+    }
+    let (few_kinds, few, few_statements) = scan_reads(&sweep_cycles(10, 0).records).await;
+    let (many_kinds, many, many_statements) = scan_reads(&sweep_cycles(10, 400).records).await;
+    assert_eq!(
+        few_kinds, many_kinds,
+        "the two journals hold the same custody records"
+    );
+    assert_eq!(
+        few_statements, many_statements,
+        "and the scan reads them in the same pages"
+    );
+    let custody = few_kinds
+        .values()
+        .try_fold(0_i64, |sum, n| sum.checked_add(i64::try_from(*n).ok()?))
+        .expect("a count");
+    let bound = custody.checked_mul(4).expect("a bound");
+    assert!(
+        few <= bound && many <= bound,
+        "the scan reads {few} rows beside few other records and {many} beside 4,000 clock samples, for {custody} custody records: at most {bound}"
+    );
+}
+
 #[tokio::test]
 async fn a_resolution_at_its_bound_restores_as_full_replay_and_one_below_is_held() {
     let (base, withdrawal, _) = uncertain_withdrawal();

@@ -478,7 +478,8 @@ pub(super) async fn journal_db(records: &[Record]) -> (fbx_io::JournalDb, fbx_te
     (db, dropped)
 }
 
-/// [`journal_db`], with the database owner's URL and the writer's.
+/// [`journal_db`], with the database owner's URL and the writer's; the records go in in pages of
+/// `REPLAY_CHUNK`, each append within the statement bound.
 async fn journal_db_urls(
     records: &[Record],
 ) -> (fbx_io::JournalDb, fbx_test_db::Dropped, String, String) {
@@ -512,9 +513,11 @@ async fn journal_db_urls(
     let mut db = fbx_io::JournalDb::connect(&writer_url, "restore", fbx_budget::DEFAULT_LEASE)
         .await
         .expect("the lease is free");
-    db.append(records)
-        .await
-        .expect("the journal takes its records");
+    for chunk in records.chunks(fbx_budget::REPLAY_CHUNK) {
+        db.append(chunk)
+            .await
+            .expect("the journal takes its records");
+    }
     (db, dropped, admin_url, writer_url)
 }
 
@@ -1562,6 +1565,77 @@ async fn rows_a_restore_reads(records: &[Record], object: &crate::encoding4::Val
         .await
         .checked_sub(before)
         .expect("a count")
+}
+
+/// What a restore of `object` reads in its custody scan: its answer, the journal rows the scan
+/// reads and the statements the restore runs (counted by a trace of its session before the
+/// lease is given back). The rows are
+/// counted by the database, the restore on its own session with sequential scans off, every
+/// other session ended before and after; the rows of the restore's three reads outside the scan
+/// (the newest `format_upgrade`, the oldest `launch` and the record at the cut), counted the same
+/// way on their own in the same database, are taken off, since the planner picks their index.
+pub(super) async fn reads_of_a_restore(
+    records: &[Record],
+    object: &crate::encoding4::Value,
+) -> (Result<(), String>, i64, usize) {
+    let (db, _dropped, admin_url, writer_url) = journal_db_urls(records).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let (admin, connection) = tokio_postgres::connect(&admin_url, tokio_postgres::NoTls)
+        .await
+        .expect("the database owner connects");
+    let driven = tokio::spawn(connection);
+    admin
+        .batch_execute(
+            "ANALYZE public.journal; DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET enable_seqscan = off', current_database()); END $$",
+        )
+        .await
+        .expect("analyze, and no sequential scan in later sessions");
+    drop(admin);
+    let _ = driven.await;
+    let before = fbx_test_db::journal_rows_read(&admin_url).await;
+    let trace = fbx_io::trace::Trace::default();
+    let mut db = fbx_io::JournalDb::connect(&writer_url, "counted", fbx_budget::DEFAULT_LEASE)
+        .await
+        .expect("the lease is free")
+        .traced(trace.clone());
+    let answer = crate::restore4::restore(&mut db, object)
+        .await
+        .expect("the journal database answers")
+        .map(|_| ());
+    let statements = trace
+        .events()
+        .iter()
+        .filter(|e| matches!(e, fbx_io::trace::Event::Op(fbx_budget::Op::Statement)))
+        .count();
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let after = fbx_test_db::journal_rows_read(&admin_url).await;
+    let through = records.last().expect("records").position.seq();
+    let db = fbx_io::JournalDb::connect(&writer_url, "counted", fbx_budget::DEFAULT_LEASE)
+        .await
+        .expect("the lease is free");
+    db.newest_of_kind("format_upgrade", 0, through)
+        .await
+        .expect("a read");
+    db.oldest_of_kind("launch", 0, through)
+        .await
+        .expect("a read");
+    db.record_at(through).await.expect("a read");
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let others = fbx_test_db::journal_rows_read(&admin_url)
+        .await
+        .checked_sub(after)
+        .expect("a count");
+    let rows = after
+        .checked_sub(before)
+        .and_then(|all| all.checked_sub(others))
+        .expect("a count");
+    (answer, rows, statements)
 }
 
 /// `prefix` vector records, then `count` clock samples a second apart from `from`, then one
