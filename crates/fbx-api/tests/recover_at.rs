@@ -2247,6 +2247,8 @@ async fn a_competing_writer_cannot_take_the_lease_during_the_change() {
         "hold_before_commit",
     )
     .await;
+    let pid = held.pid.expect("the stop point names the admin session");
+    held_past_the_production_bound(&j.owner().await, pid).await;
     let competitor = JournalDb::connect(&j.url, "a competing writer", LEASE).await;
     assert!(
         competitor.as_ref().is_err_and(fbx_io::IoError::is_held),
@@ -2336,9 +2338,9 @@ async fn a_lost_commit_answer_before_the_commit_is_classed_not_committed() {
     )
     .await;
     let pid = held.pid.expect("the stop point names the admin session");
-    let ended: bool = j
-        .owner()
-        .await
+    let owner = j.owner().await;
+    held_past_the_production_bound(&owner, pid).await;
+    let ended: bool = owner
         .query_one("SELECT pg_terminate_backend($1)", &[&pid])
         .await
         .expect("the backend is ended")
@@ -2447,6 +2449,41 @@ async fn outlives_the_production_bound(owner: &Client, pid: i32) {
             };
             let (older, waiting): (Option<bool>, bool) = (row.get(0), row.get(1));
             assert!(waiting, "the held transaction of {pid} still waits on its lock");
+            if older == Some(true) {
+                return;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls pg_stat_activity every millisecond until the held transaction is older than the production bound"
+            )]
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the held transaction outlives the production bound within the deadlock bound");
+}
+
+/// Waits until the transaction of `pid`, held at a stop point, is older than the production bound
+/// (`fbx_budget::WRITER_TRANSACTION_BOUND`), read on the database's clock, with its session still
+/// open: what the test does next then cannot depend on how fast it reached the stop point.
+async fn held_past_the_production_bound(owner: &Client, pid: i32) {
+    let bound = i64::try_from(fbx_budget::WRITER_TRANSACTION_BOUND.as_millis()).expect("a bound");
+    tokio::time::timeout(HELD_BOUND, async {
+        loop {
+            let older: Option<bool> = owner
+                .query_opt(
+                    "SELECT clock_timestamp() - a.xact_start > $2::bigint * interval '1 millisecond' \
+                     FROM pg_stat_activity a WHERE a.pid = $1",
+                    &[&pid, &bound],
+                )
+                .await
+                .expect("pg_stat_activity")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the held transaction's session {pid} ended inside the production bound"
+                    )
+                })
+                .get(0);
             if older == Some(true) {
                 return;
             }
