@@ -1802,13 +1802,10 @@ fn authorized_sends(state: &Value) -> BTreeMap<i128, Vec<i128>> {
     sends
 }
 
-/// Plan 1zr's keys of the `pilot` map, which come all together or not at all.
-const PILOT_RULES_KEYS: [&str; 4] = ["house_operations", "executions", "indices", "sender_nonces"];
-
-/// Whether a state's `pilot` map is in plan 1zr's form: any of its four keys makes it so, and
-/// the map's key set then requires all four.
+/// Whether a state's `pilot` map is in plan 1zr's form: every `pilot` map is, and its key set
+/// requires all four of plan 1zr's keys (plan 1zs slice 15 part 3, row 51).
 fn pilot_rules(state: &Value) -> bool {
-    matches!(get(state, "pilot"), Value::Map(m) if PILOT_RULES_KEYS.iter().any(|k| m.contains_key(*k)))
+    matches!(get(state, "pilot"), Value::Map(_))
 }
 
 /// The Ethereum-family networks, sorted, as the snapshot's rail table names them.
@@ -3060,8 +3057,8 @@ fn house_operations_consistent(
         need(!withdrawals.contains(i), || {
             "house operations: an id is also a withdrawal's".to_owned()
         })?;
-        need(*i < at, || {
-            format!("house operation {i} is not before the snapshot's position {at}")
+        need(*i <= at, || {
+            format!("house operation {i} is after the snapshot's position {at}")
         })?;
         let r = text_str(get(o, "rail"));
         if text_str(get(o, "kind")) == "top_up" {

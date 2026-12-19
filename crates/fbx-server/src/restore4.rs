@@ -147,10 +147,7 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
         return Ok(Err("no record at the position it covers".to_owned()));
     };
     scratch.inventory_tick(head_record.time);
-    if let Err(why) = ledgers
-        .fill_from(scratch)
-        .and_then(|()| ledgers.snapshot_hold())
-    {
+    if let Err(why) = ledgers.fill_from(scratch) {
         return Ok(Err(why));
     }
     let open_version = book.open_version;
