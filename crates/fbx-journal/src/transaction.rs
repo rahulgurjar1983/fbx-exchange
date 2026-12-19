@@ -343,7 +343,17 @@ pub fn ethereum_transaction_on_any_chain(raw: &[u8]) -> Option<EthereumTransacti
     })
 }
 
+/// Whether `bytes` are one consensus-encoded witness stack, every byte used: the form of a BIP-322
+/// "simple" signature (plan 1zs slice 15 part 2b, L3).
+#[must_use]
+pub fn is_witness_stack(bytes: &[u8]) -> bool {
+    bitcoin::consensus::deserialize::<bitcoin::Witness>(bytes).is_ok()
+}
+
 /// Returns the mainnet witness address represented by a supported output script.
+///
+/// It takes no network, so it writes only the mainnet form; every other network goes through
+/// [`bitcoin_script_address_on`] (plan 1zs slice 15 part 2b, L1).
 #[must_use]
 pub fn bitcoin_script_address(script: &[u8]) -> Option<String> {
     bitcoin_script_address_on(script, "bitcoin")

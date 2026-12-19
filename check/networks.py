@@ -13,6 +13,14 @@ def family(network):
     return NETWORKS.get(network, {}).get("family")
 
 
+def is_bitcoin(network):
+    return family(network) == "bitcoin"
+
+
+def is_ethereum(network):
+    return family(network) == "ethereum"
+
+
 def bitcoin_part(network):
     return NETWORKS.get(network, {}).get("part")
 
