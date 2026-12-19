@@ -2153,6 +2153,48 @@ are for a follow-up:
 No code caps an operation's attempts: each is a lease holder's `attempt_authorized` that the owner
 signs on a device (part A), and R2 allows only a cancel once an attempt expires.
 
+**A2 as built (2026-12-20).** Merge B is planned against what merge A2 holds, which differs from
+the text above in these places:
+1. The restore compares `house operations` and `executions` right after `withdrawals`, before
+   `authorizations`, and `indices`, `sender nonces` and `receipt gas` after `launch hash`. The
+   decoder requires a sweep's send to be authorized for the sweep's amount, so the consistent
+   plant of `a_new_form_object_with_one_wrong_value_is_refused` raises both, and the restore names
+   `house operations` first.
+2. The carried `indices` and `sender_nonces` wait on the restored ledgers (`Ledgers::carried`)
+   until `fill_from` takes them; its presence is the form read. The writer's own state never
+   holds them.
+3. Receipt gas is read by one reader of an operation's completions, paid-twice records and
+   resolutions (`restore_receipt_gas`) beside `outcomes_of` and `resolutions_of`, which keep
+   their signatures.
+4. A failed execution read from an object gets its operation's touch count when `untouched`, and
+   another count when not, as `resolutions_of` does.
+5. `an_old_form_snapshot_that_restores_today_still_restores` cuts after record 44's transaction
+   (record 46): a cut at record 44 ends inside it, and replay refuses it.
+6. The scan-cost journal has one credit, the vectors' 20 USDT to seat 1, swept one unit per
+   cycle, each top-up paying its sweep's gas (21,000 gas at 1 wei), so neither the sweepable
+   amount nor the cap needs a credit per cycle. Plan 1zs's form cannot carry a house operation, so
+   its object is the writer's state without its house operations, and the restore stops at its
+   first comparison after the scan ("authorization {id}/1 has no time"), not at the hold. The
+   counting session runs with sequential scans off, so the rows counted are the rows the
+   statements fetch. The restore's three reads outside the scan (the newest `format_upgrade`,
+   the oldest `launch`, the record at the cut) are counted on their own in the same database and
+   taken off. The statements equal the pages plus those 3, exactly. The rows the database reads
+   for the scan are not exact: its planner walks the `seq` index (the primary key or
+   `journal_recovery_seq`) for some kinds and reads entries of other kinds, 106 rows for 24
+   custody records in one hosted run. Both indexes serve `ORDER BY seq`, so the plan cannot be
+   pinned without dropping them. The exact measure is the page count (overseer, review round 1
+   of A2). The rows are held to not growing with the records of other kinds: the same 10 cycles
+   with and without 400 clock samples before each (4,000 in all) read 214 rows each for 132
+   custody records on server 2, and the test bounds both at 4 rows per custody record. A page
+   query that cannot use the kind index (`kind || '' = $1`) reads 6,519 and 170,519.
+7. Found for merge B: `rebuild_sums` (`state4.rs`) still counts every operation's amount in O and
+   no failed execution's fee. Only an object holding a house operation or an execution meets
+   it, and the hold refuses every such restore in A2. B must count a house operation's gas and
+   never its amount, and each live execution's fee, as the writer does; the cut tests of 3.4
+   observe it.
+8. `a_mainnet_journal_restores_at_every_cut_as_full_replay` is not built in A2: no merge is named
+   for it and its wrong builds are B's.
+
 **Size.** About three builder sessions, one per merge (A1 about 1.5 days, A2 about 1 day, B about
 1 day).
 
