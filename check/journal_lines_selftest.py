@@ -788,6 +788,31 @@ def codec_problems():
     return found
 
 
+def network_part_problems():
+    jl, bech, _ = modules()
+    found = []
+    script = b"\x00\x14" + bytes([7] * 20)
+    try:
+        jl.script_address(script)
+        found.append("script_address falls back to the bc part when its caller names none (plan 1zs slice 15 part 2b, row 48)")
+    except TypeError:
+        pass
+    for network, part in (("bitcoin", "bc"), ("bitcoin-testnet4", "tb"), ("bitcoin-regtest", "bcrt")):
+        if jl.script_address(script, part) != bech.encode(part, 0, bytes([7] * 20)):
+            found.append(f"a P2WPKH script does not read as its {part} address")
+        address = bech.encode(part, 0, bytes([7] * 20))
+        for other in ("bitcoin", "bitcoin-testnet4", "bitcoin-regtest"):
+            if jl.canonical_address(f"BTC/{other}", address) != (other == network):
+                found.append(f"{address} on BTC/{other}")
+    terms = {"kind": "send", "destination": bech.encode("tb", 0, bytes([7] * 20)), "amount": "1", "inputs_or_nonce": []}
+    problems = jl.terms_problems("BTC/bitcoin-signet", "00", terms, None, set())
+    if not any("in neither family" in p for p in problems):
+        found.append(f"a preparation on a network in neither family is not refused for it (plan 1zs slice 15 part 2b, row 49): {problems}")
+    if jl.canonical_address("USDT/tron-nile", "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"):
+        found.append("an address on a network in neither family is canonical")
+    return found
+
+
 def label_hex(label, n=64):
     return hashlib.sha256(label.encode()).hexdigest()[:n]
 
@@ -1295,6 +1320,7 @@ def mainnet_plants():
     enrol_c = signed("pilot_account_enrolled", "enrol C", at(1741), account=NOT_ENROLLED, seat="maker")
     add_w6 = wallet("owner_wallet_added", "USDT/ethereum", eth_address("rahul wallet 7"), "add W7", at(1741), active_at=at(3181))
     w5_testnet = bech.encode("tb", 0, bytes(bech.decode("bc", a["W5"])[1]))
+    w5_regtest = bech.encode("bcrt", 0, bytes(bech.decode("bc", a["W5"])[1]))
     w5_bad = a["W5"][:-1] + ("q" if a["W5"][-1] != "q" else "p")
     address_b_usdt = lambda time: mk("deposit_address", {"address": eth_address("deposit B usdt"), "rail": "USDT/ethereum"}, time, SEAT_B)
     credit_and_removal = lambda rail_label, account, rail, to, token, origin, amount, before_balance, time, asset, reserved=0: [
@@ -1550,6 +1576,7 @@ def mainnet_plants():
         "a launch whose USDT/ethereum token is not Tether's contract": (mutated(edit("launch", lambda s: s["body"]["rails"][2].update(token="0xdac17f958d2ee523a2206206994597c13d831ec8"))), "Tether's pinned contract", ["deposit_credited's token is its rail's token", "deposit_suspense's token is its rail's token", jl.ZR["token"]]),
         "an owner wallet in upper case": (mutated(fields("add W5", address=a["W5"].upper())), "an address on a mainnet rail is canonical"),
         "an owner wallet with the testnet hrp tb": (mutated(fields("add W5", address=w5_testnet)), "an address on a mainnet rail is canonical"),
+        "an owner wallet with the regtest part bcrt, named by the check": (mutated(fields("add W5", address=w5_regtest)), "its network's part (bc on bitcoin, tb on bitcoin-testnet4, bcrt on bitcoin-regtest)"),
         "an owner wallet with a bad bech32 checksum": (mutated(fields("add W5", address=w5_bad)), "an address on a mainnet rail is canonical"),
         "an owner wallet that is a P2WSH script address": (mutated(fields("add W5", address=p2wsh)), "an address on a mainnet rail is canonical"),
         "an owner wallet that is the zero address": (mutated(fields("add W6", address="0x" + "0" * 40)), "an address on a mainnet rail is canonical"),
@@ -3028,7 +3055,7 @@ def main():
     for problem in problems:
         print(f"FAIL {problem}")
     fails = len(problems)
-    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems() + codec_problems() + faucet_assets_problems():
+    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems() + codec_problems() + network_part_problems() + faucet_assets_problems():
         fails += 1
         print(f"FAIL {problem}")
     with tempfile.TemporaryDirectory() as tmp:
