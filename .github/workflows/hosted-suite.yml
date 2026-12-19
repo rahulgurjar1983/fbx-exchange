@@ -33,7 +33,7 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  test:
+  hosted-test:
     name: test ${{ matrix.crate }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -91,7 +91,7 @@ jobs:
           awk '/^test result:/ { p += $4; f += $6; i += $8; b++ } END { printf "binaries %d passed %d failed %d ignored %d\n", b, p, f, i }' "$log" | tee -a "$GITHUB_STEP_SUMMARY"
           grep -E '^test .* \.\.\. FAILED$' "$log" | tee -a "$GITHUB_STEP_SUMMARY" || true
 
-  lint:
+  hosted-lint:
     name: fmt and clippy
     runs-on: ubuntu-24.04
     timeout-minutes: 90
