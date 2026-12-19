@@ -82,11 +82,12 @@ pub(crate) struct Ledgers {
     /// The receipt gas of each completion that carries it, by (operation, attempt, occurrence)
     /// (plan 1zr section 4, check 6).
     receipt_gas: BTreeMap<(u64, u64, u64), Gas>,
-    /// The failures whose spenders carry gas, by (operation, occurrence).
-    gas_failures: BTreeSet<(u64, u64)>,
+    /// The gas each spender of a plan 1zr failure carried, by (operation, occurrence) and then
+    /// by the spender's txid: a gas map for our unbooked attempt, null for any other spender.
+    gas_failures: BTreeMap<(u64, u64), SpenderGas>,
     /// The `indices` and `sender_nonces` an object in plan 1zr's form of the `pilot` map carries,
     /// from its read until the restore compares them with the journal's ([`Self::fill_from`]);
-    /// `None` for any other object and for the writer's own state.
+    /// `None` for the writer's own state.
     carried: Option<Box<Carried>>,
     daily: BTreeMap<(AccountId, Asset), (u64, u128)>,
     exchange_daily: BTreeMap<Asset, (u64, u128)>,
@@ -383,6 +384,10 @@ pub(crate) struct Gas {
     pub(crate) used: u128,
     pub(crate) price: u128,
 }
+
+/// The gas each spender of a plan 1zr failure carried, by its txid: a gas map for our unbooked
+/// attempt, null for any other spender.
+pub(crate) type SpenderGas = BTreeMap<[u8; 32], Option<Gas>>;
 
 /// The values an object in plan 1zr's form carries that the writer derives rather than keeps
 /// (plan 1zs slice 15 part 3, 3.1): each Ethereum network's next seat index and each sender's
@@ -2351,14 +2356,6 @@ impl Ledgers {
         Ok((Operation::TopUp { sweep }, destination.to_owned()))
     }
 
-    /// Whether the journal holds a house operation, which encoding 4 cannot write until S5
-    /// (plan 1zr section 5).
-    pub(crate) fn holds_house_operation(&self) -> bool {
-        self.withdrawals
-            .values()
-            .any(Withdrawal::is_house_operation)
-    }
-
     /// The house address of `network`: the journal's one house address on it, which its two
     /// rails share (plan 1zr section 4, "House pair").
     fn house_of(&self, network: &str) -> Option<String> {
@@ -2995,7 +2992,7 @@ impl Ledgers {
             house_client_ids: BTreeMap::new(),
             executions: BTreeMap::new(),
             receipt_gas: BTreeMap::new(),
-            gas_failures: BTreeSet::new(),
+            gas_failures: BTreeMap::new(),
             carried: None,
             daily: BTreeMap::new(),
             exchange_daily: BTreeMap::new(),
@@ -4597,8 +4594,8 @@ impl Ledgers {
     /// network fee and names any operation on an Ethereum rail: the attempt must have no live
     /// completion, paid-twice record, resolution or failed execution, and the fee its gas within
     /// the attempt's terms; `paid` books as a completion and `not_paid` as a failed execution,
-    /// each with that fee. The receipt's gas is kept, so the writer holds its snapshot until
-    /// plan 1zr's S5 (encoding 4 holds a resolution's fee only at the prepared bound).
+    /// each with that fee. The receipt's gas is kept, at the prepared bound too, so a snapshot
+    /// carries it (plan 1zs slice 15 part 3, row 39).
     #[expect(
         clippy::too_many_arguments,
         reason = "a resolution's record fields, as its record carries them"
@@ -4678,9 +4675,7 @@ impl Ledgers {
             },
             network_fee,
         };
-        if let Some((gas, fee)) = receipt
-            && fee != bound
-        {
+        if let Some((gas, _)) = receipt {
             self.note_receipt_gas(id, attempt, occurrence, gas);
         }
         let w = self.withdrawal_mut(id)?;
@@ -4862,7 +4857,7 @@ impl Ledgers {
             .iter()
             .find(|f| f.ended.is_none())
             .is_some_and(|f| {
-                self.gas_failures.contains(&(id, f.occurrence))
+                self.gas_failures.contains_key(&(id, f.occurrence))
                     && f.network_fee != 0
                     && f.proof
                         .iter()
@@ -5025,34 +5020,15 @@ impl Ledgers {
         self.receipt_gas.get(&(id, attempt, occurrence)).copied()
     }
 
-    /// Keeps that a failure's spenders carried gas.
-    pub(crate) fn note_gas_failure(&mut self, id: u64, occurrence: u64) {
-        self.gas_failures.insert((id, occurrence));
+    /// Keeps the gas each spender of a plan 1zr failure carried, by its txid.
+    pub(crate) fn note_gas_failure(&mut self, id: u64, occurrence: u64, gas: SpenderGas) {
+        self.gas_failures.insert((id, occurrence), gas);
     }
 
-    /// Whether the journal holds a record booked from a receipt's gas, which encoding 4 cannot
-    /// write until plan 1zr's S5 (section 5).
-    pub(crate) fn holds_receipt_gas(&self) -> bool {
-        !self.executions.is_empty() || !self.receipt_gas.is_empty() || !self.gas_failures.is_empty()
-    }
-
-    /// Refuses a state encoding 4 cannot hold until plan 1zr's S5 writes section 5's `pilot` map
-    /// (section 9, S4 build choices): a house operation, or a record booked from a receipt's gas.
-    /// The writer's snapshot and a restore apply it alike.
-    pub(crate) fn snapshot_hold(&self) -> Result<(), String> {
-        if self.holds_house_operation() {
-            return Err(
-                "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)"
-                    .to_owned(),
-            );
-        }
-        if self.holds_receipt_gas() {
-            return Err(
-                "a snapshot of a receipt's gas waits for plan 1zr's later slices: its pilot map (S5)"
-                    .to_owned(),
-            );
-        }
-        Ok(())
+    /// The gas the spenders of failure `occurrence` of operation `id` carried, if its spenders
+    /// carry gas.
+    pub(crate) fn spender_gas_of(&self, id: u64, occurrence: u64) -> Option<&SpenderGas> {
+        self.gas_failures.get(&(id, occurrence))
     }
 
     /// Whether an operation's outcomes carry receipt gas: on an Ethereum rail of a pilot-rules
