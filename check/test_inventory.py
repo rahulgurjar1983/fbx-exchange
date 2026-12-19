@@ -23,9 +23,13 @@ def binary(kind, rest):
 def inventory(text):
     rows, problems, current, doc, results = [], [], None, False, 0
 
-    def close():
-        if current is not None and not (doc and results):
+    def close(closed=False):
+        if current is None:
+            return
+        if not (doc and results):
             problems.append(f"{current} printed no test result")
+        elif results > 1 and not closed:
+            problems.append(f"{current} printed {results} test results without rustdoc's closing line, so a later one may belong to a binary whose header is lost")
 
     for line in ANSI.sub("", text).splitlines():
         head = HEAD.match(line)
@@ -34,7 +38,7 @@ def inventory(text):
             current, doc, results = binary(head.group(1), head.group(2)), head.group(1) == "Doc-tests", 0
             continue
         if DOCS_DONE.match(line) and doc:
-            close()
+            close(closed=True)
             current, doc = None, False
             continue
         result = RESULT.match(line)
