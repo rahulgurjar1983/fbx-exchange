@@ -13,8 +13,8 @@ use fbx_journal::{
 
 use super::{
     Attempt, Authorization, Disposition, Failure, InventoryWallet, Kind, Ledgers, Operation,
-    Outcome, REHEARSAL_LATER, RailFlag, Reconciled, Resolution, State, WalletEvent,
-    WalletEventKind, WalletStatus, Withdrawal, units,
+    Outcome, RailFlag, Reconciled, Resolution, State, WalletEvent, WalletEventKind, WalletStatus,
+    Withdrawal, units,
 };
 use crate::encoding4::build::{amount, asset, block, hex, int, map, pairs, position, signed, text};
 use crate::encoding4::{self, Value, get, list, number, order, pair, signed_value, text_str};
@@ -376,9 +376,6 @@ fn authorization_times(a: &Value) -> Result<(UtcMicros, UtcMicros), String> {
 impl Ledgers {
     /// The custody state and the generation's terms in encoding 4's JSON form.
     pub(crate) fn encoding_4(&self) -> Result<Parts, String> {
-        if self.terms.is_rehearsal() {
-            return Err(REHEARSAL_LATER.to_owned());
-        }
         Ok(Parts {
             listed: self.listed,
             rails: self.rails_value()?,
@@ -390,7 +387,7 @@ impl Ledgers {
             keys: self.key_value(),
             pilot: self
                 .terms
-                .is_mainnet()
+                .is_pilot_rules()
                 .then(|| self.pilot_value())
                 .transpose()?,
         })
@@ -474,7 +471,7 @@ impl Ledgers {
     }
 
     fn restore_pilot(&mut self, p: &Value) -> Result<(), String> {
-        if !self.terms.is_mainnet() {
+        if !self.terms.is_pilot_rules() {
             return Ok(());
         }
         for e in list(get(p, "owner_wallets")) {
@@ -910,7 +907,7 @@ impl Ledgers {
     }
 
     pub(super) fn dispositions_value(&self) -> Built {
-        let mainnet = self.terms.is_mainnet();
+        let mainnet = self.terms.is_pilot_rules();
         Ok(pairs(
             self.dispositions
                 .iter()
@@ -974,7 +971,7 @@ impl Ledgers {
                     let client = client_of.get(id).copied().unwrap_or(0);
                     Ok((
                         vec![int(*id)],
-                        withdrawal(w, client, self.terms.is_mainnet())?,
+                        withdrawal(w, client, self.terms.is_pilot_rules())?,
                     ))
                 })
                 .collect::<Result<_, String>>()?,
@@ -1588,10 +1585,18 @@ impl Ledgers {
             .or(markets)
             .unwrap_or_else(MarketLimits::certification);
         let limits = limits_of(get(v, "limits"), next)?;
+        let pilot = matches!(v, Value::Map(m) if m.contains_key("pilot"));
         let terms = Custody::new(rails, operators)
             .and_then(|t| t.with_limits(limits))
+            .and_then(|t| {
+                if pilot && !t.is_pilot_rules() {
+                    t.with_pilot_rules()
+                } else {
+                    Ok(t)
+                }
+            })
             .map_err(|e| e.to_string())?;
-        let mainnet = terms.is_mainnet();
+        let mainnet = terms.is_pilot_rules();
         let mut ledgers = Self::start(terms, engine).map_err(|e| e.to_string())?;
         ledgers.limits = limits;
         ledgers.markets = markets;

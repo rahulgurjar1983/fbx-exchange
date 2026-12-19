@@ -1100,10 +1100,6 @@ fn hex(bytes: &[u8]) -> String {
 /// Why the writer refuses a plan 1zr record before the slice that books it.
 pub(crate) const ZR_LATER: &str = "a plan 1zr record waits for that plan's later slices";
 
-/// Why the writer refuses a rehearsal journal until it reads the `tb` and `bcrt` address forms
-/// and its snapshot carries the `pilot` map (plan 1zs section 4, slice 15 part 2b).
-pub(crate) const REHEARSAL_LATER: &str = "a rehearsal journal waits for plan 1zr's later slices: the tb and bcrt address forms and its snapshot (plan 1zs slice 15 part 2b)";
-
 /// The refusal of a pilot-rules `deposit_address` that is not signed by both operators.
 pub(crate) const SEAT_SIGNED: &str =
     "a pilot-rules deposit address carries both operators' signatures";
@@ -1491,14 +1487,19 @@ pub(crate) fn opening(engine: &Engine) -> Result<Opening, WriterError> {
     })
 }
 
+/// Whether owner-wallet evidence has its rail's form: on Bitcoin a BIP-322 simple signature,
+/// canonical base64 of one consensus-encoded witness stack (plan 1zs slice 15 part 2b, L3); on
+/// Ethereum an EIP-191 signature, 0x and 130 lower-case hex digits.
 fn inventory_proof(rail: &str, evidence: &str) -> bool {
     if bitcoin_rail(rail) {
         if !(4..=1024).contains(&evidence.len()) {
             return false;
         }
         let codec = base64::engine::general_purpose::STANDARD;
-        return base64::Engine::decode(&codec, evidence)
-            .is_ok_and(|bytes| base64::Engine::encode(&codec, bytes) == evidence);
+        return base64::Engine::decode(&codec, evidence).is_ok_and(|bytes| {
+            base64::Engine::encode(&codec, &bytes) == evidence
+                && fbx_journal::is_witness_stack(&bytes)
+        });
     }
     ethereum_network(network(rail))
         && evidence.len() == 132
@@ -1551,11 +1552,10 @@ fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
     Ok(())
 }
 
+/// Holds a pilot-rules journal, mainnet or rehearsal, to a launch at the pilot's exact caps
+/// (plan 1zr section 3, plan 1zs slice 15 part 2b row 9).
 pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
-    if terms.is_rehearsal() {
-        return Err(WriterError::refused(REHEARSAL_LATER));
-    }
-    if terms.is_mainnet() {
+    if terms.is_pilot_rules() {
         if !launch {
             return Err(WriterError::refused(
                 "a mainnet journal cannot upgrade from format 1",
@@ -7122,7 +7122,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_writer_refuses_plan_1zr_records_and_rehearsals_until_their_slices() {
+    async fn the_writer_books_plan_1zr_records_in_mainnet_and_rehearsal_journals() {
         let mainnet = pilot_eth_journal(0);
         let first = mainnet
             .iter()
@@ -7170,14 +7170,25 @@ mod tests {
             "no house operation moved principal"
         );
         let rehearsal = pilot_eth_journal(1);
-        let refused = crate::replay::replay(&rehearsal[..2], &mut Free)
+        let (_, replayed) = crate::replay::replay(&rehearsal, &mut Free)
             .await
-            .expect_err("a rehearsal journal");
+            .expect("the testnet4 and Sepolia rehearsal journal replays whole");
+        let l = replayed.ledgers.as_ref().expect("custody");
         assert!(
-            refused
-                .to_string()
-                .contains("a rehearsal journal waits for plan 1zr's later slices"),
-            "{refused}"
+            l.is_pilot_rules(),
+            "a rehearsal journal keeps the pilot rules"
+        );
+        assert_eq!(
+            l.house(Asset::Eth),
+            997_870_000_000_000_000,
+            "the line checker's ETH house after the top-up's and the sweep's gas"
+        );
+        assert_eq!(
+            l.bindings
+                .get(&("BTC/bitcoin-testnet4".to_owned(), AccountId::new(0xa001)))
+                .map(|(address, _)| address.as_str()),
+            Some("tb1qgrpwwpudufy6ed46ysxcgcy6njtc4juk2htzrw"),
+            "the line checker's bound tb seat address"
         );
     }
 
@@ -10693,6 +10704,7 @@ mod tests {
 
     mod deposit_day;
     mod expiry;
+    mod rehearsal;
     mod sweeps;
     mod zr;
 }

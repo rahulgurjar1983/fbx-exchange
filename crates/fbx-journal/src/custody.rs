@@ -992,19 +992,23 @@ pub(crate) struct RailWire {
     token: Option<String>,
 }
 
-/// Whether an address has the canonical grammar of its rail's network.
+/// Whether an address has the canonical grammar of a mainnet rail.
+///
+/// The mainnet form of [`canonical_address_with_tokens`]: on the three [`MAINNET_RAILS`] the
+/// journal's token set is Tether's contract alone, which this refuses; every other rail is
+/// refused, so no caller can skip a rehearsal journal's tokens (plan 1zs slice 15 part 2b, L1).
+#[must_use]
+pub fn canonical_address(rail: &str, address: &str) -> bool {
+    MAINNET_RAILS.contains(&rail) && canonical_address_with_tokens(rail, address, &[])
+}
+
+/// Whether an address has the canonical grammar of its rail's network, the journal's token
+/// contracts `tokens` refused.
 ///
 /// Plan 1zs slice 15 part 2b, rules 2, 3 and 5: on a Bitcoin-family network a lower-case
 /// P2WPKH or P2TR address of that network, on an Ethereum-family network 0x and 40 lower-case
-/// hex digits other than the zero address and Tether's contract; on any other network nothing.
-#[must_use]
-pub fn canonical_address(rail: &str, address: &str) -> bool {
-    canonical_address_with_tokens(rail, address, &[])
-}
-
-/// [`canonical_address`], refusing also the journal's token contracts `tokens`.
-///
-/// Plan 1zs slice 15 part 2b, rule 5: no token contract is an Ethereum address of the journal.
+/// hex digits other than the zero address, Tether's contract and `tokens`; on any other network
+/// nothing.
 #[must_use]
 pub fn canonical_address_with_tokens(rail: &str, address: &str, tokens: &[&str]) -> bool {
     let network = rail.split_once('/').map_or("", |(_, network)| network);

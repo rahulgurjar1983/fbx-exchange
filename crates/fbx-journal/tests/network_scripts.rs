@@ -1,6 +1,12 @@
 #![doc = "Tests for each network's output script addresses (plan 1zs slice 15 part 2b)."]
 
-use fbx_journal::{bitcoin_script_address, bitcoin_script_address_on, canonical_address};
+use fbx_journal::{
+    bitcoin_script_address, bitcoin_script_address_on, canonical_address_with_tokens,
+};
+
+fn canonical_address(rail: &str, address: &str) -> bool {
+    canonical_address_with_tokens(rail, address, &[])
+}
 
 fn segwit(hrp: bech32::Hrp, version: u8, program: &[u8]) -> String {
     bech32::segwit::encode(

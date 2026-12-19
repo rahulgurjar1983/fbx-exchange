@@ -1109,6 +1109,18 @@ and `tests.rs` files skipped), with `check/network_literals_selftest.sh`.
    `Some("bitcoin")` in a match, `starts_with("bitcoin-")`, `startswith("ethereum")`,
    `split('-').next() == Some("ethereum")`, `"BTC/bitcoin-regtest"` outside a table, `"bcrt"`,
    `hrp::BC` and `Network::Regtest`. It also plants a stale allowlist entry.
+5. Review round 1 (Codex, PR #447, P2-2). An entry names a file, the enclosing function (or
+   table), a literal and the exact number of times that literal occurs there. Any other number
+   fails with the entry named, so a new branch in an allowed function (a second
+   `"USDT/ethereum"` in `resolvable`) fails. A string literal is compared by its decoded value,
+   not its spelling: Rust escapes (`\x63`, `\u{63}`, `\n`, `\\`, `\"`, a line continuation) are
+   decoded, and Python's by the parser (`ast.literal_eval`; an f-string's literal parts by
+   `unicode_escape`). So `"bit\x63oin"` is found as `bitcoin`. Decoding was chosen over refusing
+   every escape because the scanned files hold escaped strings that are not network names
+   (format strings with `\n`, for example). The call and path patterns allow whitespace
+   (`is_mainnet ()`, `hrp :: BC`). The selftest plants each of these, and each fails with its own
+   message: an extra occurrence in an allowed function, an escaped spelling in Rust and in Python,
+   the spaced call and the spaced path.
 CI runs both beside `timing_literals.py`, and the README gains one Verify row ("Every network
 name in the journal's readers is in the predicate or a listed table").
 
@@ -1297,6 +1309,81 @@ Part 2b-ii (32 rows). Commits: the failing tests, then the code.
 Restore's flag (rows 23 and 24) is in 2b-ii, against the coordinator's sketch: its two tests need
 a rehearsal snapshot object written by the writer, and `encoding_4` refuses one until the lift.
 
+**Three leftovers of part 2b-i that 2b-ii settles** (review of `q/15c` at `c2555e18`, 2026-12-19).
+Each goes in the same 2b-ii commits as the rows: its failing test in the tests commit, its change
+in the code commit.
+- L1. Part 2b-i kept `canonical_address(rail, address)` and `bitcoin_script_address(script)` and
+  added `canonical_address_with_tokens(rail, address, tokens)` and
+  `bitcoin_script_address_on(script, network)` beside them. Every non-test caller moves to the
+  network-and-token forms: the writer already uses them, and the decoder's four callers move
+  under L2 (`rtk proxy grep -rn "canonical_address(\|bitcoin_script_address(" crates/*/src`
+  lists them). The two old names stay only as mainnet forms, because their callers are the
+  characterisation tests of (b), which must pass untouched and name only mainnet rails.
+  `bitcoin_script_address` takes no network, so its type allows only the mainnet form, as
+  today. `canonical_address(rail, address)` takes a rail as text, so its type cannot say
+  mainnet: it is narrowed to refuse every rail that is not one of `MAINNET_RAILS`. On those three
+  rails the journal's token set is Tether's constant alone, which it already refuses, so its
+  mainnet answers do not change. The 2b-i tests that call it on a rehearsal rail
+  (`network_forms.rs`, `network_scripts.rs`) call `canonical_address_with_tokens` instead. New
+  test: `the_tokenless_address_form_is_mainnet_only` (red today: a `bcrt` P2WPKH is taken on
+  `BTC/bitcoin-regtest`).
+- L2. Row 31 in full: the decoder's four callers of `canonical_address` (house records, seat
+  addresses, owner wallets, authorization destinations) refuse the snapshot's token set, Tether's
+  constant and every `rails` token, through `canonical_address_with_tokens`. Both oracles'
+  `mainnet_address` (rows 32 to 39 and 40 to 47) take the same set and the predicate's families
+  from `check/networks.py`. Plants: the rehearsal fixture's rail token as a house address, a seat
+  address and an owner wallet, each refused by the decoder and both oracles with "mainnet
+  address". The fourth caller, an authorization's destination, has no plant of its own: the
+  rehearsal cuts hold only a Bitcoin authorization (an Ethereum withdrawal comes after the first
+  sweep, which part 3 snapshots), so a token there is refused by the Bitcoin form before the token
+  rule. It calls the same predicate with the same token set.
+- L3. Bitcoin owner-wallet evidence. Today it must be canonical base64 of 4 to 1,024 characters.
+  A 132-character `0x` string (Ethereum's EIP-191 form) is canonical base64 too, so it is taken
+  as Bitcoin evidence. The rule: Bitcoin wallet evidence is a BIP-322 "simple" signature, which
+  is the base64 of a consensus-encoded witness stack (BIP 322, "Simple"). Its bytes must decode
+  as one witness stack, item count and item lengths as minimal compact sizes, every byte used.
+  The repo holds no BIP-322 verifier (`rtk proxy grep -rniE "bip.?322" crates check` finds only
+  labels and the check text). The `bitcoin` crate already in the build decodes a witness
+  (`bitcoin::consensus::deserialize::<bitcoin::Witness>`, which refuses trailing bytes and
+  non-minimal sizes), so the writer uses it, through a new `fbx_journal::is_witness_stack`
+  (`fbx-server` depends on `bitcoin` only for its tests). The line checker uses its own `varint`, which the
+  transaction parser already uses and which also refuses non-minimal sizes. A `0x` string fails:
+  its first byte is `0xd3`, a count of 211 items, more than its 99 bytes hold. This is a form
+  check, not a signature check: verifying the signature needs the message and the address's
+  script, which plan 1zs leaves to the operators. Test-rules journals do not change: no test
+  journal holds an `owner_wallet_added`, and every Bitcoin evidence in the vectors already
+  decodes as a witness stack (a scratch script over every `*.json` in `crates/fbx-journal/tests`
+  and `check`, 2026-12-19: six Bitcoin owner-wallet evidences, three distinct, each one stack). New tests:
+  `a_bitcoin_wallet_evidence_is_a_witness_stack` in the writer (the `0x` string, a stack with a
+  trailing byte, and a non-minimal count are refused with "invalid owner wallet evidence"), and
+  the line checker plants "a Bitcoin owner wallet whose evidence is an Ethereum signature" and
+  "... a witness stack with a trailing byte".
+  Review round 1 (Codex, PR #447, P2-1) adds two points.
+  - The stack must hold at least one item. An empty stack (`AA==`, the one byte `00`) signs
+    nothing, so the writer and the line checker refuse it as evidence. New tests:
+    `an_empty_witness_stack_is_not_bitcoin_evidence` in the writer, and the line checker's
+    direct check and plant "a Bitcoin owner wallet whose evidence is an empty witness stack".
+  - Why the rule applies at replay with no version gate. A historical `owner_wallet_added` whose
+    evidence was canonical base64 but not a stack (for example `AAAA`, three zero bytes) would
+    now fail replay. No stored journal can hold one, because an owner wallet exists only in a
+    pilot-rules journal and no release has let one be written:
+    (a) a test-rules journal refuses every owner-wallet record: `inventory_transition` returns
+    "pilot records require mainnet" unless the terms are pilot rules
+    (`crates/fbx-server/src/ledgers.rs:2677-2679`, called for every pilot inventory record from
+    `crates/fbx-server/src/book.rs:590`);
+    (b) a mainnet journal's terms reach a writer only through the launch terms file, and
+    `launch_terms::read` refuses any mainnet rail (`crates/fbx-api/src/launch_terms.rs:124-127`,
+    read at `crates/fbx-api/src/main.rs:1849-1861`), as it has since that file was added
+    (`7db13dcb`, #186, 2026-11-24; the line is the same there). A `format_upgrade` cannot name a
+    mainnet rail (`crates/fbx-journal/src/record.rs:735`, `chain.rs:123`) and cannot carry
+    `pilot_rules`, which only a launch's wire form reads (`record.rs:691-699`);
+    (c) a rehearsal journal was refused at launch and at replay from the day `pilot_rules`
+    existed (`4feb8b86`, #332: `check_pilot_launch` at its `ledgers.rs:1040-1044`) until this
+    merge (`REHEARSAL_LATER`), and every launch of pilot-rules terms is still refused by
+    `pilot_launch_refusal` (`crates/fbx-server/src/writer.rs:329-336`, called at `:576` before
+    a launch is written; `PILOT_LAUNCH_LATER`, since `1144bbe1`, #341). Staging launches through
+    the same writer and the same launch terms file, so it is covered by (b) and (c).
+
 Check: 2b-i's 26 rows (1 to 8, 10 to 17, 48 to 51, 53 to 58) plus 2b-ii's 32 rows (9, 18 to 47,
 52) are 58, the inventory's total of changed rows. The "stays" rows (s1, s3 to s7) and the data
 tables (d1) change in neither merge.
@@ -1318,7 +1405,14 @@ tables (d1) change in neither merge.
   `crates/fbx-operator/tests/operator.rs`, `crates/fbx-api/src/launch_terms.rs`,
   `crates/fbx-server/src/ledgers/tests/sweeps.rs`, `deposit_day.rs` and
   `crates/fbx-server/tests/writer.rs`. None may be edited to pass. A count it pins changes only
-  if this plan names the count.
+  if this plan names the count. One does: `crates/fbx-io/tests/db.rs`'s seeded append fuzz
+  draws its arrays from every vector line (`append_fixtures` in
+  `crates/fbx-io/tests/support/append_cases.rs`), so the ten appended records move
+  `APPEND_FUZZ_V21_ACCEPTS` from 6,141 to 6,157 and `APPEND_FUZZ_V21_MULTI_LINE_ACCEPTS` from
+  4,233 to 4,249 (measured by `v22_and_v21_agree_on_generated_lines` on server 2, 2026-12-19:
+  "6157 V21 accepts, 4249 of them of more than one line"), as part 2a's appended journey moved
+  them from 6,138 and 4,230 (#443). The test's other checks (V21 and V22 agree on every array)
+  stay as they are.
 - `run_doc` applying a fixture to all three pilot-eth journals would fail the two it does not
   belong to.
 

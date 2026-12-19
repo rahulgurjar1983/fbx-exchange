@@ -200,27 +200,43 @@ def is_rail_id(v):
 
 
 def is_ethereum(rail):
-    return networks.family(network_of(rail)) == "ethereum"
+    return networks.is_ethereum(network_of(rail))
 
 
 def canonical_address(rail, v, tokens=(TETHER,)):
     if not isinstance(v, str):
         return False
-    if networks.family(network_of(rail)) == "bitcoin":
+    if networks.is_bitcoin(network_of(rail)):
         hrp = networks.bitcoin_part(network_of(rail))
         version, program = bech32_bip350.decode(hrp, v)
         return version is not None and (version, len(program)) in ((0, 20), (1, 32)) and bech32_bip350.encode(hrp, version, program) == v
-    if networks.family(network_of(rail)) == "ethereum":
+    if networks.is_ethereum(network_of(rail)):
         return ETH_ADDRESS.fullmatch(v) is not None and v != ETH_ZERO and v not in tokens
     return False
 
 
 def is_wallet_proof(rail, v):
-    if networks.family(network_of(rail)) != "bitcoin":
+    if not networks.is_bitcoin(network_of(rail)):
         return is_str(v, EIP_191)
     if not (isinstance(v, str) and 4 <= len(v) <= 1024 and BASE64.fullmatch(v)):
         return False
-    return base64.b64encode(base64.b64decode(v, validate=True)).decode() == v
+    raw = base64.b64decode(v, validate=True)
+    return base64.b64encode(raw).decode() == v and is_witness_stack(raw)
+
+
+def is_witness_stack(raw):
+    try:
+        items, i = varint(raw, 0)
+        if items == 0:
+            return False
+        for _ in range(items):
+            length, i = varint(raw, i)
+            i += length
+            if i > len(raw):
+                return False
+        return i == len(raw)
+    except (IndexError, ValueError, KeyError):
+        return False
 
 
 def is_origin(v):
@@ -416,7 +432,7 @@ def ethereum_signer(parsed):
 
 def parsed_tx(rail, tx, chain_id=1):
     raw = bytes.fromhex(tx)
-    return bitcoin_tx(raw) if networks.family(network_of(rail)) == "bitcoin" else ethereum_tx(raw, chain_id)
+    return bitcoin_tx(raw) if networks.is_bitcoin(network_of(rail)) else ethereum_tx(raw, chain_id)
 
 
 def terms_problems(rail, tx, terms, change, houses, zr=False):
@@ -424,7 +440,7 @@ def terms_problems(rail, tx, terms, change, houses, zr=False):
     if networks.family(network_of(rail)) is None:
         return ["the rail's network is in neither family"]
     parsed = parsed_tx(rail, tx, None if zr else 1)
-    if networks.family(network_of(rail)) == "bitcoin":
+    if networks.is_bitcoin(network_of(rail)):
         hrp = networks.bitcoin_part(network_of(rail))
         if parsed is None:
             return ["tx is not one whole Bitcoin transaction"]
@@ -2419,7 +2435,7 @@ def custody_checks(j, record, gen):
     if kind in ("owner_wallet_added", "owner_wallet_removed", "owner_wallet_confirmed"):
         checks["an owner wallet is on a user asset's rail (spec 1m section 2)"] = asset_of(rail) in USER_ASSETS
     if kind == "owner_wallet_added":
-        checks["an owner wallet's evidence is its address's signed message: canonical base64 (BIP-322 simple) for Bitcoin, 0x and 130 lower-case hex (EIP-191) for Ethereum (spec 1m section 2)"] = is_wallet_proof(rail, body["evidence"])
+        checks["an owner wallet's evidence is its address's signed message: canonical base64 of one consensus-encoded witness stack of at least one item (BIP-322 simple) for Bitcoin, 0x and 130 lower-case hex (EIP-191) for Ethereum (spec 1m section 2)"] = is_wallet_proof(rail, body["evidence"])
     if gen.mainnet and kind in ("deposit_credited", "deposit_suspense") and is_ethereum(rail):
         checks["an Ethereum deposit's origin is its one Transfer log's from, an address, never null (spec 1m section 2)"] = len(body["origin"]) == 1 and body["origin"][0] is not None
     if kind in ("house_adjusted", "limits_changed") or kind in PILOT_TAGS or (gen.mainnet and kind == "house_address") or (gen.zr and kind == "deposit_address"):
@@ -2896,7 +2912,7 @@ def snapshot_pilot_checks(journal, state):
     }
 
 
-def run_doc(doc, names, snapshot_states=(), stage="final"):
+def run_doc(doc, names, snapshot_states=(), stage="final", named_states=None):
     fails = 0
     keys = sorted(ed25519_rfc8032.secret_to_public(bytes.fromhex(s)).hex() for s in doc["operator_secrets"])
     for name, journal in zip(names, doc["journals"]):
@@ -2908,7 +2924,7 @@ def run_doc(doc, names, snapshot_states=(), stage="final"):
         print(f"{'PASS' if ok else 'FAIL'} {name}: its operator keys are the file's two test keys")
         replayed = Journal(name, stage)
         fails += run(replayed, journal["lines"])
-        for label, state in snapshot_states:
+        for label, state in list(snapshot_states) + (named_states or {}).get(name, []):
             checks = snapshot_pilot_checks(replayed, state)
             for check, valid in checks.items():
                 fails += not valid
@@ -2949,8 +2965,20 @@ def check_mainnet(path):
 
 
 def check_pilot_eth(path):
+    fails = 0
     pilot_eth = json.loads(path.read_text())
-    return run_doc(pilot_eth, [f"pilot-eth journal {j['name']}" for j in pilot_eth["journals"]])
+    named = {}
+    if path == LINES_PILOT_ETH:
+        here = Path(__file__).resolve().parent
+        name = "snapshot_encoding_4_rehearsal_state.json"
+        state = json.loads((here / name).read_text())
+        encoded = snapshot_encoding_4.snapshot(state)
+        lines = (here / "snapshot_encoding_4_rehearsal.hex").read_text().splitlines()
+        valid = lines == [encoded.hex(), "sha256 " + hashlib.sha256(encoded).hexdigest()]
+        print(f"{'PASS' if valid else 'FAIL'} rehearsal snapshot fixture: encoded bytes and digest match")
+        fails += not valid
+        named["pilot-eth journal rehearsal_deposit_day"] = [(name, state)]
+    return fails + run_doc(pilot_eth, [f"pilot-eth journal {j['name']}" for j in pilot_eth["journals"]], named_states=named)
 
 
 def checks(args):

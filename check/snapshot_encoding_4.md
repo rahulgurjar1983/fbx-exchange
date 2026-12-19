@@ -91,7 +91,7 @@ The top level is a map, in this order:
 | `custody` | map, below |
 | `keys` | map, below (spec 1k section 1) |
 | `confirmed` | map `last` (`position` or null), `unconfirmed` (`position` or null): section 6's |
-| `pilot` | mainnet only: the map below, appended after `confirmed`. A test journal omits this key entirely, preserving the existing fifteen-key snapshot and its bytes. A mainnet snapshot must include it. |
+| `pilot` | pilot-rules only: the map below, appended after `confirmed`. A test journal omits this key entirely, preserving the existing fifteen-key snapshot and its bytes. A mainnet snapshot must include it; a rehearsal journal's snapshot, on one of the two rehearsal rail sets, includes it; no other rails carry it (plan 1zs slice 15 part 2b, S1). |
 
 ## `pilot`
 
@@ -148,8 +148,12 @@ the `pilot` map as a mainnet one does. Fixture: `snapshot_encoding_4_pilot_eth_s
 to `snapshot_encoding_4_pilot_eth.hex`; `snapshot_encoding_4_selftest.py` checks both bytes and the
 plants that break each rule above.
 
-Mainnet inventory and house addresses use the canonical mainnet address rules of spec 1c section 2;
-Ethereum house entries share one address. Inventory is on user rails, its activation is at least
+Pilot-rules inventory, seat, house and destination addresses use the canonical address rules of
+spec 1c section 2 for their rail's network (plan 1zs slice 15 part 2b, rules 2, 3 and 5): a
+lower-case P2WPKH or P2TR address with the part `bc` on `bitcoin`, `tb` on `bitcoin-testnet4` and
+`bcrt` on `bitcoin-regtest`, or 0x and 40 lower-case hex digits other than the zero address,
+Tether's contract and every `rails` token. The Ethereum house entries of one network share one
+address. Inventory is on user rails, its activation is at least
 24 hours after the current add, and non-removed inventory cannot overlap deposit or house addresses
 on the network. Signed positions are no later than the snapshot. Restoring verifies the positions
 and signed history against the journal.

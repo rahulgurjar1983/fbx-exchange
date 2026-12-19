@@ -152,6 +152,21 @@ def main():
             if outcome:
                 failures.append(f"the encoder takes a pilot map with {name}: {outcome}")
 
+        selftest_4 = importlib.util.spec_from_file_location("snapshot_encoding_4_selftest", HERE / "snapshot_encoding_4_selftest.py")
+        changes = importlib.util.module_from_spec(selftest_4)
+        selftest_4.loader.exec_module(changes)
+        rehearsal = load("snapshot_encoding_4_rehearsal_state.json")
+        rehearsal["format"] = 5
+        outcome = taken(ENCODER, rehearsal, out)
+        if outcome:
+            failures.append(f"the encoder refuses the rehearsal state in encoding 5: {outcome}")
+        for name, (change, fragment) in changes.rehearsal_changes().items():
+            planted = copy.deepcopy(rehearsal)
+            change(planted)
+            outcome = taken(ENCODER, planted, out) if fragment is None else refused(ENCODER, planted, out, fragment)
+            if outcome:
+                failures.append(f"rehearsal {name}: {outcome}")
+
         four = run(ENCODER_4, load("snapshot_encoding_4_state.json"), out)
         if four.returncode != 0 or out.read_text() != (HERE / "snapshot_encoding_4.hex").read_text():
             failures.append(f"the encoding-4 fixture is no longer byte-identical: {four.stdout.strip()}")
@@ -159,7 +174,7 @@ def main():
         print(f"FAIL: {failure}")
     if failures:
         return 1
-    print(f"PASS: the {len(FIXTURES)} encoding-5 fixtures encode to their fixed bytes; open, sealed and rotation references are kept; gone and answer batches may be absent; a pilot map needs plan 1zs's group")
+    print(f"PASS: the {len(FIXTURES)} encoding-5 fixtures encode to their fixed bytes; open, sealed and rotation references are kept; gone and answer batches may be absent; a pilot map needs plan 1zs's group; a rehearsal pilot map is taken with its network's forms and token set")
     return 0
 
 

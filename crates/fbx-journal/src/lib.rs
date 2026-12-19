@@ -48,6 +48,6 @@ pub use segment::{Segment, SegmentKey};
 pub use transaction::{
     BitcoinInput, BitcoinOutput, BitcoinTransaction, EthereumTransaction, bitcoin_script_address,
     bitcoin_script_address_on, bitcoin_transaction, ethereum_transaction,
-    ethereum_transaction_on_any_chain,
+    ethereum_transaction_on_any_chain, is_witness_stack,
 };
 pub use walk::{Stop, Walk, walk, walk_from};

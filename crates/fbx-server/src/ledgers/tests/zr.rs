@@ -755,6 +755,73 @@ fn a_rehearsal_owner_wallet_takes_its_networks_address_and_base64_evidence() {
 }
 
 #[test]
+fn a_bitcoin_wallet_evidence_is_a_witness_stack() {
+    use base64::Engine as _;
+    let codec = base64::engine::general_purpose::STANDARD;
+    for journal in [1, 2] {
+        let records = pilot_eth_journal(journal);
+        let btc = &records[find(&records, "owner_wallet_added", "BTC/bitcoin-")];
+        let usdt = &records[find(&records, "owner_wallet_added", "USDT/ethereum-")];
+        let (b, u) = (body_of(btc), body_of(usdt));
+        let text = |v: &serde_json::Value, key: &str| v[key].as_str().expect(key).to_owned();
+        let (rail, address, active_at) =
+            (text(&b, "rail"), text(&b, "address"), text(&b, "active_at"));
+        rehearsal_ledgers(journal)
+            .add_inventory_wallet(&rail, &address, &active_at, &text(&b, "evidence"), btc.time)
+            .expect("the vectors' witness stack");
+        let stack = codec.decode(text(&b, "evidence")).expect("base64");
+        let ethereum = text(&u, "evidence");
+        assert_eq!(ethereum.len(), 132, "an EIP-191 signature");
+        assert!(
+            codec
+                .decode(&ethereum)
+                .is_ok_and(|raw| codec.encode(raw) == ethereum),
+            "the EIP-191 form is canonical base64 too"
+        );
+        let trailing = codec.encode([stack.as_slice(), &[0]].concat());
+        let non_minimal = codec.encode([&[0xfd_u8, 2, 0][..], &stack[1..]].concat());
+        for (form, evidence) in [
+            ("an Ethereum signature", ethereum),
+            ("a witness stack with a trailing byte", trailing),
+            ("a witness stack with a non-minimal item count", non_minimal),
+        ] {
+            let refused = rehearsal_ledgers(journal)
+                .add_inventory_wallet(&rail, &address, &active_at, &evidence, btc.time)
+                .expect_err(form);
+            assert!(
+                refused
+                    .to_string()
+                    .contains("invalid owner wallet evidence"),
+                "{form}: {refused}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_witness_stack_is_not_bitcoin_evidence() {
+    let records = pilot_eth_journal(2);
+    let btc = &records[find(&records, "owner_wallet_added", "BTC/bitcoin-")];
+    let b = body_of(btc);
+    let text = |key: &str| b[key].as_str().expect(key).to_owned();
+    let refused = rehearsal_ledgers(2)
+        .add_inventory_wallet(
+            &text("rail"),
+            &text("address"),
+            &text("active_at"),
+            "AA==",
+            btc.time,
+        )
+        .expect_err("an empty witness stack signs nothing");
+    assert!(
+        refused
+            .to_string()
+            .contains("invalid owner wallet evidence"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn a_rehearsal_bitcoin_withdrawal_is_authorized_and_prepared_on_its_network() {
     let mainnet = pilot_records();
     let authorized = &mainnet[find(&mainnet, "attempt_authorized", "bc1qjs22")];
