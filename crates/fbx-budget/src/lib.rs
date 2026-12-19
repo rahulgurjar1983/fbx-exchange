@@ -193,6 +193,14 @@ pub const STATEMENT_BOUND: Duration = ms(2_500);
 /// read writes nothing, so one that outlasts the lease cannot cause a double write
 /// (fbx-exchange spec 2).
 pub const SEGMENT_READ_BOUND: Duration = STATEMENT_BOUND.saturating_add(STATEMENT_BOUND);
+/// The part of [`SEGMENT_READ_BOUND`] kept for putting a read-back's session setting back.
+///
+/// It is inside that bound, not added to it (plan 1j section 4.2): the read may use the bound
+/// minus this, and the restoration gets whatever remains. A `SET` pair on a healthy session took
+/// at most 0.798 ms over 8,000 tries on the CI host, so this is several hundred times that, and it
+/// leaves the read 4.5 s, above the [`STATEMENT_BOUND`] a committed definition's rebuild fitted
+/// inside.
+pub const SEGMENT_RESTORE_RESERVE: Duration = ms(500);
 /// The client bound on each API database read.
 pub const LOOKUP_BOUND: Duration = ms(2_500);
 /// The bound on one request through the `/auth/` proxy, all its calls to Kratos together; under

@@ -889,12 +889,16 @@ impl JournalDb {
     /// after it, because the server ends a session whose transaction outlasts the writer's bound,
     /// and the writer's bound would otherwise abort the read and stop the session before the
     /// client can give up on it. The read writes nothing, so one that outlasts the lease cannot
-    /// cause a double write. The whole call, restoration included, ends within that one bound:
-    /// its deadline is taken at entry and the read and the restoration each get what remains of
-    /// it, so a read and a restoration that are each slow cannot together outlast it, and a
-    /// connection that goes silent cannot hold the queued `SET` past it. If the setting is not put
-    /// back by the deadline, the session is marked unusable and [`JournalDb::check`] and this
-    /// method refuse it, so a transaction is never run under the read bound.
+    /// cause a double write. The whole call, restoration included, ends within that one bound,
+    /// its deadline taken at entry. The read may use the deadline minus
+    /// [`fbx_budget::SEGMENT_RESTORE_RESERVE`], and its statements carry a server
+    /// `statement_timeout` of that share, so a rebuild still running when the client gives up is
+    /// cancelled by the server as a statement rather than left in front of the restoration or
+    /// ended with the session; either way the read fails with the bound's unanswered refusal and
+    /// the restoration, which gets whatever remains, still runs and keeps the session usable. If
+    /// the setting is not put back by the deadline, the session is marked unusable and
+    /// [`JournalDb::check`] and this method refuse it, so a transaction is never run under the
+    /// read bound.
     ///
     /// # Errors
     ///
@@ -922,18 +926,23 @@ impl JournalDb {
             .take();
         self.statement();
         let bound = fbx_budget::SEGMENT_READ_BOUND;
-        let Some(deadline) = tokio::time::Instant::now().checked_add(bound) else {
+        let share = bound.saturating_sub(fbx_budget::SEGMENT_RESTORE_RESERVE);
+        let entered = tokio::time::Instant::now();
+        let (Some(deadline), Some(read_deadline)) =
+            (entered.checked_add(bound), entered.checked_add(share))
+        else {
             return Err(IoError::unanswered(bound));
         };
         let restore = format!(
-            "SET transaction_timeout = '{}'",
+            "SET transaction_timeout = '{}'; RESET statement_timeout",
             interval(self.bounds.transaction)
         );
-        let read = bounded_until(deadline, bound, async {
+        let read = bounded_until(read_deadline, bound, async {
             self.client
                 .batch_execute(&format!(
-                    "SET transaction_timeout = '{}'",
-                    interval(fbx_budget::SEGMENT_READ_BOUND)
+                    "SET transaction_timeout = '{}'; SET statement_timeout = '{}'",
+                    interval(bound),
+                    interval(share)
                 ))
                 .await?;
             #[cfg(feature = "test-util")]
@@ -946,7 +955,14 @@ impl JournalDb {
             }
             segment_at(&self.client, first).await
         })
-        .await;
+        .await
+        .map_err(|e| {
+            if e.is_query_canceled() {
+                IoError::unanswered(bound)
+            } else {
+                e
+            }
+        });
         let restored = bounded_until(deadline, bound, async {
             #[cfg(feature = "test-util")]
             if let Some((_, restore)) = delay {
