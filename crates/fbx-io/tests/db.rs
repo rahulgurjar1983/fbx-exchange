@@ -1840,6 +1840,176 @@ async fn a_read_back_whose_rebuild_starts_late_is_cancelled_at_the_share_and_kee
     );
 }
 
+/// A proxy that forwards the first `sessions` connections as they are and treats every later one,
+/// such as a cancel request's own connection, as `later` says: refused when `None`, or with its
+/// first bytes held for the given time.
+async fn later_connections_proxy(
+    to: String,
+    sessions: usize,
+    later: Option<Duration>,
+) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        let mut accepted = 0_usize;
+        while let Ok((client, _)) = listener.accept().await {
+            accepted = accepted.saturating_add(1);
+            if accepted > sessions && later.is_none() {
+                drop(client);
+                continue;
+            }
+            let held = later.filter(|_| accepted > sessions);
+            let Ok(server) = tokio::net::TcpStream::connect(&to).await else {
+                continue;
+            };
+            let ((mut client_read, mut client_write), (mut server_read, mut server_write)) =
+                (client.into_split(), server.into_split());
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+            });
+            tokio::spawn(async move {
+                if let Some(hold) = held {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "holds a later connection's bytes, as a slow network would"
+                    )]
+                    tokio::time::sleep(hold).await;
+                }
+                let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn through_proxy(db: &Db, later: Option<Duration>) -> JournalDb {
+    let (scheme, rest) = db.writer_url.split_once("://").expect("a URL");
+    let (credentials, rest) = rest.split_once('@').expect("credentials");
+    let (host, database) = rest.split_once('/').expect("a database");
+    let proxy = later_connections_proxy(host.to_owned(), 2, later).await;
+    JournalDb::connect(
+        &format!("{scheme}://{credentials}@{proxy}/{database}"),
+        "a",
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("the lease is free")
+}
+
+#[tokio::test]
+async fn a_read_back_whose_rebuild_starts_late_ends_in_band_when_no_cancel_can_reach_the_server() {
+    let db = fresh().await;
+    let mut w = through_proxy(&db, None).await;
+    let r = records(20);
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    let settings = ["transaction_timeout", "statement_timeout"];
+    let mut before = Vec::new();
+    for setting in settings {
+        before.push(w.timeout_ms_for_test(setting).await);
+    }
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let admin = connect(&db.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the rows the rebuild reads");
+    w.delay_next_read_back_for_test(bound / 5, Duration::ZERO);
+    let started = Instant::now();
+    let read = w.segment(1).await;
+    let elapsed = started.elapsed();
+    admin.batch_execute("COMMIT").await.expect("commit");
+    let cause = read.expect_err("a rebuild held past the read share fails");
+    assert!(
+        cause.is_storage()
+            && cause
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {cause}"
+    );
+    assert!(
+        elapsed < bound + bound / 10,
+        "the whole read-back ends at the {bound:?} bound: {elapsed:?}"
+    );
+    let mut after = Vec::new();
+    for setting in settings {
+        after.push(w.timeout_ms_for_test(setting).await);
+    }
+    assert_eq!(after, before, "the session's own {settings:?} are put back");
+    let again = w
+        .segment(1)
+        .await
+        .expect("the server ended the late rebuild by the share itself, so the session is kept");
+    assert_eq!(
+        again.expect("defined").bytes(),
+        Segment::cut(&r).expect("cut").bytes(),
+        "the kept session rebuilds the committed segment"
+    );
+}
+
+#[tokio::test]
+async fn the_statements_after_any_read_back_run_uncancelled() {
+    let db = fresh().await;
+    let reserve = fbx_budget::SEGMENT_RESTORE_RESERVE;
+    let held_cancel = reserve * 2;
+    let release_after = reserve * 3;
+    assert!(
+        release_after > held_cancel && release_after < fbx_budget::WRITER_TRANSACTION_BOUND,
+        "the next append is still waiting when a held cancel would arrive, and inside its own bound"
+    );
+    let mut w = through_proxy(&db, Some(held_cancel)).await;
+    let r = records(20);
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let mut chain = Chain::resume(tail, RecordFormat::One, None);
+    w.segment(1)
+        .await
+        .expect("a read-back that succeeds")
+        .expect("defined");
+    w.check(Duration::ZERO)
+        .await
+        .expect("the lease check right after a read-back that succeeded");
+    w.append(&[sample(&mut chain, 21)])
+        .await
+        .expect("the append right after a read-back that succeeded");
+    for round in 1..=3_u64 {
+        let admin = connect(&db.admin_url).await;
+        admin
+            .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("hold the rows the rebuild reads");
+        let cause = w
+            .segment(1)
+            .await
+            .expect_err("a read-back whose rows are held is refused");
+        assert!(cause.is_storage(), "round {round}: {cause}");
+        let release = tokio::spawn(async move {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "keeps the next append waiting past the time a held cancel would arrive"
+            )]
+            tokio::time::sleep(release_after).await;
+            admin.batch_execute("COMMIT").await.expect("commit");
+        });
+        w.check(Duration::ZERO)
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: the lease check after a slow read: {e}"));
+        w.append(&[sample(&mut chain, 21 + round)])
+            .await
+            .unwrap_or_else(|e| {
+                panic!("round {round}: the append after a slow read is not cancelled: {e}")
+            });
+        release.await.expect("the rows are released");
+    }
+}
+
 #[tokio::test]
 async fn a_read_back_whose_read_and_restoration_together_outlast_the_read_bound_ends_at_it() {
     let db = fresh().await;
