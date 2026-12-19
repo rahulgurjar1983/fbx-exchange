@@ -668,7 +668,13 @@ def pilot_rules_tests(out):
     zs_only["pilot"].update(deposit_day=copy.deepcopy(state["pilot"]["deposit_day"]), deposit_daily=[])
     r = run(zs_only, out)
     if r.returncode != 0:
-        failures.append(f"plan 1zs's group without plan 1zr's four, the slice 15 part 1 form, is refused: {r.stdout.strip()}")
+        failures.append(f"the published mainnet state, with plan 1zs's group and plan 1zr's four, is refused: {r.stdout.strip()}")
+    before_b = copy.deepcopy(zs_only)
+    for k in ENC.PILOT_RULES_KEYS:
+        before_b["pilot"].pop(k)
+    r = run(before_b, out)
+    if r.returncode == 0 or "pilot: keys" not in r.stdout:
+        failures.append(f"plan 1zs's group without plan 1zr's four, the form before merge B, is not refused by pilot: keys: {r.stdout.strip()}")
     zs_only["pilot"]["deposit_daily"] = [["0000000000000000000000000000a001", "USDT", {"day": 20000}, 20000000]]
     r = run(zs_only, out)
     if r.returncode != 0:
@@ -1006,6 +1012,7 @@ def mainnet_tests(out, cases=None):
     rw["completions"][0]["live"] = False
     rw["resolutions"][0].update(ended_at={"gen": reopened["position"]["gen"], "seq": 49}, untouched=False)
     reopened["pilot"]["authorizations"][1][2]["live"] = True
+    reopened["pilot"]["sender_nonces"] = []
     reopened["custody"]["held"] = [[rw["account"], "USDT", rw["amount"]]]
     reopened["custody"]["ledgers"] = [x for x in reopened["custody"]["ledgers"] if not x[0].endswith("455448")]
     next(x for x in reopened["custody"]["net"] if x[0] == "USDT")[1][1] += rw["amount"]

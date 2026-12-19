@@ -595,6 +595,15 @@
     ],
     "highest_fence": 2,
     "launch_hash": "bf72e664f098eb5e3a4c4f45c09f2de654be3d8202a1a7c71ed2cc6bf1bfa2e2",
+    "house_operations": [],
+    "executions": [],
+    "indices": [
+      [
+        "ethereum-anvil",
+        3
+      ]
+    ],
+    "sender_nonces": [],
     "clock_high": 1795306680000000,
     "deposit_day": [
       [
