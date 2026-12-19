@@ -1951,6 +1951,82 @@ async fn a_second_read_back_refuses_while_an_abandoned_rebuild_still_runs() {
 }
 
 #[tokio::test]
+async fn a_read_back_dropped_while_its_rebuild_runs_still_holds_back_the_next() {
+    let db = fresh().await;
+    let (mut w, r) = a_committed_twenty_record_segment(&db).await;
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let dropped_at = bound / 5;
+    w.delay_next_rebuild_for_test(dropped_at + bound + bound / 10);
+    let dropped = tokio::time::timeout(dropped_at, w.segment(1)).await;
+    assert!(
+        dropped.is_err(),
+        "the caller drops the read-back while its rebuild runs"
+    );
+    let started = Instant::now();
+    let second = w
+        .segment(1)
+        .await
+        .expect_err("the next read-back refuses while the dropped call's rebuild still runs");
+    assert!(
+        second.is_storage()
+            && second
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {second}"
+    );
+    assert!(
+        started.elapsed() < bound + bound / 10,
+        "the refusal comes within the {bound:?} bound: {:?}",
+        started.elapsed()
+    );
+    let third = w
+        .segment(1)
+        .await
+        .expect("once that rebuild ends inside this call's bound, the session reads again");
+    assert_eq!(
+        third.expect("defined").bytes(),
+        Segment::cut(&r).expect("cut").bytes(),
+        "the session rebuilds the committed segment"
+    );
+}
+
+#[tokio::test]
+async fn a_read_back_dropped_while_waiting_on_an_abandoned_rebuild_leaves_it_held() {
+    let db = fresh().await;
+    let (mut w, _) = a_committed_twenty_record_segment(&db).await;
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let dropped_at = bound / 5;
+    w.delay_next_rebuild_for_test(bound * 2 + dropped_at + bound / 10);
+    let first = w
+        .segment(1)
+        .await
+        .expect_err("a rebuild that outlasts the bound is refused");
+    assert!(first.is_storage(), "{first}");
+    let dropped = tokio::time::timeout(dropped_at, w.segment(1)).await;
+    assert!(
+        dropped.is_err(),
+        "the caller drops the next read-back while it waits on the abandoned rebuild"
+    );
+    let started = Instant::now();
+    let third = w
+        .segment(1)
+        .await
+        .expect_err("the abandoned rebuild is still held, so the next read-back waits and refuses");
+    assert!(
+        third.is_storage()
+            && third
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {third}"
+    );
+    assert!(
+        started.elapsed() < bound + bound / 10,
+        "the refusal comes within the {bound:?} bound: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn a_read_back_dropped_mid_restore_leaves_the_session_unusable() {
     let db = fresh().await;
     let (mut w, _) = a_committed_twenty_record_segment(&db).await;
