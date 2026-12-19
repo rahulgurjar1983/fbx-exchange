@@ -404,17 +404,28 @@ asynchronous can arrive after the call returns. The residual: the time between t
 sending a statement and the server starting it pushes the server's end past the share by that
 transit time; the 500 ms reserve absorbs it, and if the restoration still cannot run by the
 deadline, the session is marked unusable as before. A server `statement_timeout` cancel is the
-same `unanswered` refusal as the client deadline. Third, the read-back takes the session exclusively
+same `unanswered` refusal as the client deadline. The read share only fetches the raw rows;
+rebuilding and checking the segment from them is CPU work no timer can interrupt, so it runs after
+the restoration, and the deadline is compared once more after it: a rebuild that finished past
+the bound is the same `unanswered` refusal, on a session already restored and still usable
+(Codex round 3). The raw rows held across the restoration are the segment's lines, at most
+`SEGMENT_BODY_MAX` bytes of line text, as the rebuild held before. Third, the read-back takes the session exclusively
 (`&mut self`, as `append` and `define_segment` do), so two read-backs on one session cannot
 overlap and one's restoration cannot cut short the other's rebuild; no call site overlapped
-them before, but the type allowed it. The tests are
+them before, but the type allowed it. Fourth, every statement the session sends passes one choke
+point that refuses an unusable session before sending (`JournalDb::statement`, which every
+statement method already called for its trace, and `check`'s own refusal), so after a dropped
+read-back an append, a definition, a release or any read refuses rather than running under the
+raised timeouts (Codex round 3). The tests are
 `a_read_back_whose_read_outlasts_its_share_keeps_the_session_and_its_setting` and
 `a_read_back_whose_read_and_restoration_together_outlast_the_read_bound_ends_at_it`,
 `a_read_back_dropped_mid_read_leaves_the_session_unusable`,
 `a_read_back_dropped_mid_restore_leaves_the_session_unusable` and
 `a_read_back_whose_rebuild_starts_late_is_cancelled_at_the_share_and_keeps_the_session`,
 `a_read_back_whose_rebuild_starts_late_ends_in_band_when_no_cancel_can_reach_the_server` and
-`the_statements_after_any_read_back_run_uncancelled` (fbx-io
+`the_statements_after_any_read_back_run_uncancelled`,
+`a_dropped_read_back_refuses_an_append_and_a_definition_before_sending` and
+`a_rebuild_that_finishes_past_the_bound_is_refused_on_a_restored_session` (fbx-io
 `db`), and the `JournalDb::segment` doc test that two overlapping read-backs do not compile.
 `interrupted_notes_shrink_one_range_to_one_record_and_full_ranges_resume_after_it_commits` and
 `clean_restarts_leave_the_same_segment_boundaries_as_one_session` (fbx-io `archive`) are
