@@ -126,10 +126,9 @@ computes each attempt's age as replay does; and on each `owner_wallets` entry `t
 journal up to `position`; every authorization's and wallet's `time_high` is at most it. An authorization's `time_high` is at
 least its `time`. A pending wallet's `time_high` is below its `active_at`, an active one's at least
 its `active_at`, and every wallet's at least its `added_time`. `deposit_day` holds exactly `BTC`
-and `USDT` in a journal whose limits carry `deposit_day`, and is empty in a four-key journal, whose
-`deposit_daily` is then empty. The snapshot's `BTC` and `USDT` `day`, `exchange_day` and `net`
-are at most spec 1m's 50,000 pins when `deposit_day` is empty, and at most plan 1zs section 3.3's
-maxima, with each `deposit_day`, when it is not. A map without the group (spec 1m's form) is refused; no stored
+and `USDT`, since every pilot-rules journal's limits carry `deposit_day` (plan 1zs, slice 15 part
+2a); an empty one is refused. The snapshot's `BTC` and `USDT` `day`, `exchange_day` and `net`, and
+each `deposit_day`, are at most plan 1zs section 3.3's maxima. A map without the group (spec 1m's form) is refused; no stored
 object has one, since no pilot-rules journal has launched. Plan 1zr's four keys come all together
 or not at all, and only beside plan 1zs's group: a map with plan 1zr's four and not plan 1zs's
 two is refused. The top-level `limits` stays four members wide, so a test journal's snapshot does
@@ -144,7 +143,7 @@ Ethereum rail (every house operation, and a withdrawal whose rail's network is `
 spender that is not one of our unbooked attempts), `txid`, in that order. A Bitcoin withdrawal's
 spender keeps `block`, `txid`. Without
 them the map is plan 1zs's form above, which the Rust writer encodes until plan 1zr's slice S5
-(slice 15 part 2); S5 makes the plan 1zr form the only mainnet and rehearsal form. A rehearsal journal's snapshot carries
+(slice 15 part 3); S5 makes the plan 1zr form the only mainnet and rehearsal form. A rehearsal journal's snapshot carries
 the `pilot` map as a mainnet one does. Fixture: `snapshot_encoding_4_pilot_eth_state.json`, encoded
 to `snapshot_encoding_4_pilot_eth.hex`; `snapshot_encoding_4_selftest.py` checks both bytes and the
 plants that break each rule above.

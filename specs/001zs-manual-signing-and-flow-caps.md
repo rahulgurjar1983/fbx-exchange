@@ -338,7 +338,9 @@ A credit counts toward `deposit_daily` only while a `deposit_day` is in force. U
 four-key journal refuses a five-key `limits_changed`: a restore from a four-key snapshot does not
 carry the UTC day's earlier credits, so an upgrade could neither count them in a restore nor keep
 a restore and a full replay in agreement. Every five-key journal launches with `deposit_day` in
-force, so no credit can precede it. The refusal is a check in the writer, not a procedure. The
+force, so no credit can precede it. The refusal is a check in the writer, not a procedure. From
+slice 15 part 2a no pilot-rules journal is four-key (the writer refuses a pilot-rules launch
+without `deposit_day`), so this refusal can no longer be reached and is removed. The
 usage read reports the kept day's sum even when asked for an earlier day, as enforcement uses it.
 
 **Line checker and vectors.** `check/journal_lines.py` gains: the five-key pilot-rules `limits` grammar
@@ -708,11 +710,12 @@ instead of per rail; R1 on a cancel.
 
 ### Slice 15, part 1: the clock and the day in the snapshot (queue slices 15 and `rst`, 2026-12-19)
 
-Slice 15 is built in two parts. Part 1 carries what a snapshot needs for every clock-derived
+Slice 15 is built in four parts. Part 1 carries what a snapshot needs for every clock-derived
 answer and for the day's credits, and lifts the holds of slices 2 (queue 12) and 1 (queue 11b).
-Part 2 carries plan 1zr's house operations, failed executions and receipt gas (1zr's S5), lifts
-1zr's S3 and S4 holds, and with them the launch refusal that names slice 15. Until part 2 the
-writer still refuses a snapshot of a journal holding a house operation or a record booked from a
+Part 2a flips the deposit-day switch for mainnet journals. Part 2b takes the rehearsal rails
+(it needs the `tb` and `bcrt` address forms first). Part 3 carries plan 1zr's house operations,
+failed executions and receipt gas (1zr's S5), lifts 1zr's S3 and S4 holds, and with them the
+launch refusal that names slice 15. Until part 3 the writer still refuses a snapshot of a journal holding a house operation or a record booked from a
 receipt's gas, and still launches no pilot-rules journal; neither can strand a journal, as before.
 
 - **Two key groups, plan 1zs's first (changes slice 0's "one format gate").** The `pilot` map's
@@ -722,7 +725,7 @@ receipt's gas, and still launches no pilot-rules journal; neither can strand a j
   required in every `pilot` map, in the Rust encoder, the Rust decoder and both oracles
   (`check/snapshot_encoding_4.py`, `check/snapshot_encoding_5.py`); spec 1m's form (no group) is
   refused. Plan 1zr's four keys stay all or none, and are taken only beside the plan 1zs group;
-  part 2 makes them required. Slice 0 tied the two groups so that a map with 1zr's four could not
+  part 3 makes them required. Slice 0 tied the two groups so that a map with 1zr's four could not
   drop `deposit_day`; requiring 1zs's group first, and 1zr's only beside it, keeps that guarantee.
   The selftest's control "spec 1m's pilot map" becomes a plant refused by name, and its plant
   "plan 1zs's two without plan 1zr's four" becomes the control the encoder takes.
@@ -800,11 +803,11 @@ receipt's gas, and still launches no pilot-rules journal; neither can strand a j
   `Book::limits_have_deposit_day` are removed: the writer writes, and a restore takes, a snapshot
   across a clock step back, beside a closed withdrawal that may reopen, after a recovery
   preparation, and of a five-key journal. Restore applies `Ledgers::snapshot_hold` (1zr's holds,
-  until part 2) to the state it rebuilt, as the writer does.
+  until part 3) to the state it rebuilt, as the writer does.
 - **Not in part 1.** `DEPOSIT_DAY_MAINNET_LATER` stays `True` and the mainnet vectors keep the
   four-key form; the rehearsal journal stays refused at replay and snapshot (`REHEARSAL_LATER`),
   so `a_rehearsal_journal_enforces_deposit_day` waits; a four-key journal still refuses a five-key
-  `limits_changed`. These come with part 2, which also regenerates the vectors.
+  `limits_changed`. Parts 2a and 2b bring these, and 2a regenerates the vectors.
 
 Tests (part 1): `a_restore_keeps_an_authorizations_high_water_time_after_a_clock_step_back`,
 `an_authorizations_time_high_above_the_journals_clock_is_refused`,
@@ -824,6 +827,86 @@ requires both encoders to write the stepped cut and a restore to take it), and t
 Wrong builds: restore the scan's `time_high` instead of the carried one; take a carried
 `time_high` below the scan's; tick the restore with a journal-wide maximum; drop `deposit_daily`
 from the restore; keep a wallet pending whose carried `time_high` reaches `active_at`.
+
+### Slice 15, part 2a: the deposit-day switch for mainnet (2026-12-19)
+
+- **The switch.** `check/journal_lines.py` sets `DEPOSIT_DAY_MAINNET_LATER = False`. Every
+  mainnet journal now takes only the five-key `limits`, with section 3.3's launch values (slice 0:
+  "then a mainnet journal takes the five-key form only"). This holds at every stage of plan
+  1zr's line, so the checker drops the exception for stage `S1` (`not legacy`). The generators
+  write the vectors again: `python3 -I check/journal_lines_selftest.py --write-mainnet` writes
+  `record_lines_mainnet.json`, and `--write-pilot-eth` writes the pilot-eth `mainnet_usdt`
+  journal. Each journey keeps its records in the same order. Its launch takes the five-key
+  launch values, and each `limits_changed` lowers the same caps from them. The two rehearsal
+  journals stay byte for byte.
+- **The writer refuses a four-key pilot-rules launch.** `check_pilot_caps` refuses a limits map
+  without `deposit_day` ("a pilot-rules journal's limits carry deposit_day"). So
+  `check_pilot_launch` refuses a four-key mainnet launch, when it is written and when it is
+  replayed. After that, the four-key refusal of a five-key change (section 3.2, "Until slice
+  15") cannot be reached. A pilot-rules journal launches five-key and cannot drop the key, and
+  every other journal refuses the key. The refusal and the 50,000 branch of `check_pilot_caps`
+  are removed. `a_four_key_journal_refuses_a_five_key_change` becomes
+  `a_four_key_pilot_rules_launch_is_refused`.
+- **The snapshot.** A `pilot` map's `deposit_day` holds exactly `BTC` and `USDT`. An empty one is
+  refused, in the Rust decoder and in both oracles. The snapshot's caps are held to section
+  3.3's maxima only, so the branch for spec 1m's 50,000 pins goes. Each check has a planted case,
+  "spec 1m's pins with an empty deposit_day" (part 1's fixture form). The Rust decoder takes the
+  same planted state from `check/snapshot_encoding_4_selftest.py --dump`.
+- **The fixtures.** The `*_state.json` files are kept by hand. Their new values come from the line
+  checker's replay of the new vectors, never from reasoning. `snapshot_encoding_4_mainnet_state.json`
+  (record 48) and `snapshot_encoding_4_mainnet_early_state.json` (record 29) take `hash`,
+  `launch_hash`, `limits`, `deposit_day` and `deposit_daily` from that record. The line checker
+  compares each of them with its replay. `snapshot_encoding_4_mainnet_edge_state.json` continues
+  record 48 with made-up records, and `snapshot_encoding_4_pilot_eth_state.json` is made up too.
+  Both take `launch_hash`, `limits` and `deposit_day` from record 48, and edge also takes
+  `deposit_daily`. Both keep their made-up `hash`. `check/snapshot_encoding_4.py` writes each
+  `.hex` again.
+- **Tests that pinned 50,000.** `mainnet_launch_enforces_rails_and_caps` takes section 3.3's
+  maxima. Slice 1 already said that tests pinning 50,000 are replaced, because this plan changes
+  that rule. The line checker's mainnet plants now name plan 1zs's checks.
+- **Test journals do not change.** `record_lines_format2.json`, `record_lines.json`,
+  `snapshot_encoding_4.hex` and the encoding-5 fixtures stay byte for byte. The pilot's journal
+  is a test journal, so its encoding and restore do not change.
+- **Not in part 2a.** Rehearsal journals stay refused (`REHEARSAL_LATER`, whose text now names
+  part 2b). The mainnet deposit-day journey (section 3.2, last paragraph) also waits for part 2b,
+  which builds it from the same generator as `rehearsal_deposit_day`.
+
+Tests (part 2a): `a_four_key_pilot_rules_launch_is_refused`,
+`a_snapshot_with_spec_1ms_pins_and_no_deposit_day_is_refused`, `mainnet_launch_enforces_rails_and_caps`
+at section 3.3's maxima, and the line checker's mainnet plants.
+
+Wrong builds: keep the 50,000 branch in the decoder (the planted case is taken); keep `not legacy`
+(stage `S1` refuses its own form); take a four-key launch.
+
+### Slice 15, part 2b: rehearsal rails (plan)
+
+A rehearsal journal is refused at replay and at snapshot (`REHEARSAL_LATER`,
+`crates/fbx-server/src/ledgers.rs` `check_pilot_launch` and `ledgers/state4.rs` `encoding_4`).
+Lifting the refusal alone would only move it: the writer cannot read a `tb` or `bcrt` address.
+Part 2b first builds those forms (plan 1zr section 3, "a canonical Bitcoin address has the
+human-readable part `tb` on testnet4 and `bcrt` on regtest"). The places to change, as found on
+2026-12-19:
+- `fbx_journal::canonical_address` (`crates/fbx-journal/src/custody.rs`) takes only `bc`, and only
+  when the network is exactly `bitcoin`. For `bitcoin-regtest` it falls through to the Ethereum
+  form.
+- `fbx_journal::bitcoin_script_address` (`crates/fbx-journal/src/transaction.rs`) always writes the
+  `bc` part.
+- `inventory_proof` (`ledgers.rs`) expects Ethereum evidence on every network that is not
+  exactly `bitcoin`.
+- Each `network(..) == "bitcoin"` and `network_of(..) == "bitcoin"` test in `ledgers.rs` (withdrawal
+  liveness, change outputs, broadcast checks, live nonces, failures) and in the
+  `crates/fbx-server/src/encoding4.rs` decoder (authorizations, failures, attempts, dispositions).
+- In both oracles, `mainnet_address` (`check/snapshot_encoding_4.py`, `_5.py`) takes only `bc`, and
+  "pilot: present exactly for mainnet rails" refuses a rehearsal journal's `pilot` map.
+Then part 2b lifts `REHEARSAL_LATER` at replay and at snapshot, replays `rehearsal_deposit_day`
+through the writer (`a_rehearsal_journal_enforces_deposit_day`), and adds the mainnet
+deposit-day journey to `record_lines_mainnet.json`.
+
+### Slice 15, part 3: Ethereum state in the snapshot (plan)
+
+Plan 1zr's four keys from the Rust encoder (house operations, executions, indices, sender
+nonces, receipt gas), the S3 and S4 holds lifted, `AUTHORIZATION_TIMES_LATER` and
+`PILOT_LAUNCH_LATER`: plan 1zr section 9, "S5 is built in parts".
 
 ### Slice 3: the caps on the page's read (fbx-api, class B), 0.5 day
 
