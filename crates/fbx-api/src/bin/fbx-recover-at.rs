@@ -20,9 +20,10 @@
 //!
 //! Test seams: `FBX_RECOVER_AT_STOP` names a stop point, and `FBX_RECOVER_AT_BOUND_MS` replaces
 //! the sessions' bound (`fbx_budget::WRITER_TRANSACTION_BOUND`) for a test that holds a commit.
-//! The stop point `hold_each_step` holds after each long step under the lease (the floor, the
-//! bucket's walk, the segment checks, the used generations), waiting for a line on standard input
-//! each time, so a test can move the lease clock on as a slow step would.
+//! The lease is renewed after each long step under it (the floor, the bucket's walk, the segment
+//! checks, the used generations) and again before the change. The stop point `hold_each_step`
+//! holds after each of those steps, waiting for a line on standard input each time, so a test
+//! can move the lease clock on as a slow step would.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -576,13 +577,14 @@ async fn run() -> Result<Report, Failure> {
 }
 
 /// Ends one long step under the lease: at the stop point `hold_each_step`, holds until the test
-/// answers.
-async fn step_done(s: &Settings, step: &str) -> Result<(), Failure> {
+/// answers; then renews the lease, as the exchange checks its lease before each step, so the
+/// steps together may outlast the lease while each stays inside it.
+async fn step_done(s: &Settings, db: &mut JournalDb, step: &str) -> Result<(), Failure> {
     if s.stop == Stop::HoldEachStep {
         eprintln!("fbx-recover-at: stop point hold_each_step after {step}");
         Stop::wait().await?;
     }
-    Ok(())
+    db.renew().await.map_err(|e| storage(&e))
 }
 
 fn storage(e: &IoError) -> Failure {
@@ -700,7 +702,7 @@ async fn under_lease(
         .ok_or_else(|| refused("the journal is empty"))?;
     let active = tail.position.generation();
     let floor = floor_of(s, db, store, active).await?;
-    step_done(s, "the floor").await?;
+    step_done(s, db, "the floor").await?;
     if s.at < floor.position.seq() {
         return Err(refused(format!(
             "the cut {} is below the verified floor {}",
@@ -715,7 +717,7 @@ async fn under_lease(
     still_one_database(proof, admin, launch_hash).await?;
     let segments = store.list().await.map_err(|e| storage(&e))?;
     let walked = walk(&segments, Checkpoint::before_launch(launch), None);
-    step_done(s, "the walk").await?;
+    step_done(s, db, "the walk").await?;
     let (at_record, at_hash) = record_at(db, s.at)
         .await?
         .ok_or_else(|| refused(format!("the journal holds no record at {}", s.at)))?;
@@ -749,13 +751,13 @@ async fn under_lease(
             return Err(refused(format!("the segment {key} spans the cut {}", s.at)));
         }
     }
-    step_done(s, "the segments").await?;
+    step_done(s, db, "the segments").await?;
     let mut used: BTreeSet<Generation> = db
         .generations_through(tail.position.seq())
         .await
         .map_err(|e| storage(&e))?;
     used.extend(segments.keys().map(|key| key.generation()));
-    step_done(s, "the generations").await?;
+    step_done(s, db, "the generations").await?;
     if used.contains(&s.generation) {
         return Err(refused(format!(
             "--generation {:032x} is already used by the journal or the bucket",
