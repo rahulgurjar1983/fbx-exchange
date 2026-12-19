@@ -368,6 +368,29 @@ host does not guarantee). Build or buy: PostgreSQL has no per-statement memory o
 range, and the archive protocol is this repo's own, so this is hand-rolled.
 `a_range_that_always_outlasts_the_bound_shrinks_across_steps_until_a_prefix_commits` and
 `a_range_the_server_always_ends_shrinks_across_restarts_until_a_prefix_commits` (fbx-io `archive`) go red without it.
+
+**A committed segment's read-back ends within one 5 s bound, and a slow read keeps the session
+(CI run 2 on q/04, owner decision 2026-12-19).** The read-back (`db.rs` `segment`) raises the
+session's `transaction_timeout`, rebuilds the segment from its rows, and puts the setting back.
+The whole call, restoration included, ends within `SEGMENT_READ_BOUND` (5 s), one deadline taken
+at entry; the bound is not widened. The read steps may use that deadline minus
+`SEGMENT_RESTORE_RESERVE` (500 ms, inside the 5 s, not added to it), and the restoration gets
+whatever remains, so at least the reserve. The read's own statements also carry a server
+`statement_timeout` of that read share, so a rebuild still running when the client gives up is
+cancelled by the server as a statement, not left running in front of the restoration and not
+ended with the session by `transaction_timeout`. Why 500 ms: a `SET` pair on a healthy session
+took p50 0.055 ms, p99.9 0.133 ms and at most 0.798 ms over 8,000 tries in the test database on
+the CI host (server 2, load 3), so the reserve is several hundred times the worst measured one
+and leaves the read 4.5 s, still above the 2.5 s `STATEMENT_BOUND` that a committed
+definition's own rebuild fitted inside. What a caller sees: a read that does not finish in its
+share fails with the typed `unanswered` storage refusal ("no answer in 5000 ms"), whether the
+client deadline or the server's cancel comes first; the restoration still runs and the session
+stays usable; the archiver reports the failure as its archive error and retries on its next step.
+Only a restoration that itself fails by the deadline marks the session unusable, so
+`JournalDb::check` stops the writer and the next start reconnects, as before. The tests are
+`a_read_back_whose_read_outlasts_its_share_keeps_the_session_and_its_setting` and
+`a_read_back_whose_read_and_restoration_together_outlast_the_read_bound_ends_at_it` (fbx-io
+`db`).
 `interrupted_notes_shrink_one_range_to_one_record_and_full_ranges_resume_after_it_commits` and
 `clean_restarts_leave_the_same_segment_boundaries_as_one_session` (fbx-io `archive`) are
 regressions for the contract above: no code changes with them, and they pass on the code they
