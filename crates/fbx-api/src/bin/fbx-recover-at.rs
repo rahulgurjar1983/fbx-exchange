@@ -20,6 +20,9 @@
 //!
 //! Test seams: `FBX_RECOVER_AT_STOP` names a stop point, and `FBX_RECOVER_AT_BOUND_MS` replaces
 //! the sessions' bound (`fbx_budget::WRITER_TRANSACTION_BOUND`) for a test that holds a commit.
+//! The stop point `hold_each_step` holds after each long step under the lease (the floor, the
+//! bucket's walk, the segment checks, the used generations), waiting for a line on standard input
+//! each time, so a test can move the lease clock on as a slow step would.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -85,6 +88,7 @@ enum Stop {
     None,
     FailAfterDelete,
     HoldBeforeCommit,
+    HoldEachStep,
     LoseCommitAnswer,
     LoseCommitAnswerAndReconnect,
     FailRelease,
@@ -96,6 +100,7 @@ impl Stop {
             None => Self::None,
             Some("fail_after_delete") => Self::FailAfterDelete,
             Some("hold_before_commit") => Self::HoldBeforeCommit,
+            Some("hold_each_step") => Self::HoldEachStep,
             Some("lose_commit_answer") => Self::LoseCommitAnswer,
             Some("lose_commit_answer_and_reconnect") => Self::LoseCommitAnswerAndReconnect,
             Some("fail_release") => Self::FailRelease,
@@ -112,6 +117,7 @@ impl Stop {
             Self::None => "none",
             Self::FailAfterDelete => "fail_after_delete",
             Self::HoldBeforeCommit => "hold_before_commit",
+            Self::HoldEachStep => "hold_each_step",
             Self::LoseCommitAnswer => "lose_commit_answer",
             Self::LoseCommitAnswerAndReconnect => "lose_commit_answer_and_reconnect",
             Self::FailRelease => "fail_release",
@@ -120,6 +126,10 @@ impl Stop {
 
     async fn hold(self, pid: i32) -> Result<(), Failure> {
         eprintln!("fbx-recover-at: stop point {} pid {pid}", self.name());
+        Self::wait().await
+    }
+
+    async fn wait() -> Result<(), Failure> {
         tokio::task::spawn_blocking(|| {
             let mut line = String::new();
             std::io::stdin().read_line(&mut line).map(|_| ())
@@ -565,6 +575,16 @@ async fn run() -> Result<Report, Failure> {
     }
 }
 
+/// Ends one long step under the lease: at the stop point `hold_each_step`, holds until the test
+/// answers.
+async fn step_done(s: &Settings, step: &str) -> Result<(), Failure> {
+    if s.stop == Stop::HoldEachStep {
+        eprintln!("fbx-recover-at: stop point hold_each_step after {step}");
+        Stop::wait().await?;
+    }
+    Ok(())
+}
+
 fn storage(e: &IoError) -> Failure {
     refused(format!("the journal or the bucket: {e}"))
 }
@@ -680,6 +700,7 @@ async fn under_lease(
         .ok_or_else(|| refused("the journal is empty"))?;
     let active = tail.position.generation();
     let floor = floor_of(s, db, store, active).await?;
+    step_done(s, "the floor").await?;
     if s.at < floor.position.seq() {
         return Err(refused(format!(
             "the cut {} is below the verified floor {}",
@@ -694,6 +715,7 @@ async fn under_lease(
     still_one_database(proof, admin, launch_hash).await?;
     let segments = store.list().await.map_err(|e| storage(&e))?;
     let walked = walk(&segments, Checkpoint::before_launch(launch), None);
+    step_done(s, "the walk").await?;
     let (at_record, at_hash) = record_at(db, s.at)
         .await?
         .ok_or_else(|| refused(format!("the journal holds no record at {}", s.at)))?;
@@ -727,11 +749,13 @@ async fn under_lease(
             return Err(refused(format!("the segment {key} spans the cut {}", s.at)));
         }
     }
+    step_done(s, "the segments").await?;
     let mut used: BTreeSet<Generation> = db
         .generations_through(tail.position.seq())
         .await
         .map_err(|e| storage(&e))?;
     used.extend(segments.keys().map(|key| key.generation()));
+    step_done(s, "the generations").await?;
     if used.contains(&s.generation) {
         return Err(refused(format!(
             "--generation {:032x} is already used by the journal or the bucket",
