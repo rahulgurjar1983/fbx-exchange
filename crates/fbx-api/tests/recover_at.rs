@@ -844,6 +844,35 @@ impl Journal {
         panic!("the exchange never took the test's checkpoint");
     }
 
+    /// Waits until the exchange serves a verified position, and gives it. Serving one needs the
+    /// position and a trusted clock reading: while the clock is not trusted nothing is inside, so
+    /// the route answers `503 backup` (spec 1o section 1), and the exchange reads chrony again on
+    /// its own schedule. `503 backup` is therefore "not yet", read again every 100 ms up to 300
+    /// times, as `verified_run_answers_503_until_the_new_generation_is_acknowledged` waits for
+    /// its acknowledgement; past that bound the last answer fails the test.
+    async fn served_run(&self, x: &mut Exchange) -> serde_json::Value {
+        let mut last = serde_json::Value::Null;
+        for _ in 0..300 {
+            let (status, answer) = self.verified_run(x).await;
+            if status == 200 {
+                return answer;
+            }
+            assert_eq!(
+                (status, answer["code"].as_str()),
+                (503, Some("backup")),
+                "the verified run answers 200 or 503 backup: {answer}"
+            );
+            last = answer;
+            x.alive().await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "reads again every 100 ms until a verified position is served"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the exchange never served a verified position after 300 reads: {last}");
+    }
+
     /// Waits until the exchange's verified run answers `503 backup`: with the fake chronyc
     /// hanging, its reads fail and the clock is not trusted, so nothing is inside (spec 1o
     /// section 1).
@@ -1782,8 +1811,7 @@ async fn a_stored_segment_beyond_the_cut_is_orphaned_under_a_verifier_position()
     let mut x = j.exchange(Mode::Verifier).await;
     x.serving().await;
     j.post_checkpoint(&mut x, checkpoint).await;
-    let (status, run) = j.verified_run(&mut x).await;
-    assert_eq!(status, 200, "{run}");
+    let run = j.served_run(&mut x).await;
     assert_eq!(
         (run["seq"].as_u64(), run["hash"].as_str()),
         (
@@ -1826,8 +1854,7 @@ async fn a_posted_checkpoint_is_served_again_once_the_clock_is_trusted() {
     x.clock_mode("hang");
     j.clock_untrusted(&mut x).await;
     x.clock_mode("answer");
-    let (status, run) = j.verified_run(&mut x).await;
-    assert_eq!(status, 200, "{run}");
+    let run = j.served_run(&mut x).await;
     assert_eq!(
         (run["seq"].as_u64(), run["hash"].as_str()),
         (
