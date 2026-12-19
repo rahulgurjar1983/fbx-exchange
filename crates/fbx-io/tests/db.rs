@@ -1681,6 +1681,61 @@ async fn a_maximum_size_committed_segment_reads_back_within_the_read_bound() {
 }
 
 #[tokio::test]
+async fn a_read_back_whose_read_outlasts_its_share_keeps_the_session_and_its_setting() {
+    let db = fresh().await;
+    let r = records(20);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    let settings = ["transaction_timeout", "statement_timeout"];
+    let mut before = Vec::new();
+    for setting in settings {
+        before.push(w.timeout_ms_for_test(setting).await);
+    }
+    let admin = connect(&db.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the rows the rebuild reads");
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let started = Instant::now();
+    let read = w.segment(1).await;
+    let elapsed = started.elapsed();
+    admin.batch_execute("COMMIT").await.expect("commit");
+    let cause = read.expect_err("a read held past the whole bound fails");
+    assert!(
+        cause.is_storage()
+            && cause
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {cause}"
+    );
+    assert!(
+        elapsed < bound + bound / 10,
+        "the whole read-back, restoration included, ends at the {bound:?} bound: {elapsed:?}"
+    );
+    let mut after = Vec::new();
+    for setting in settings {
+        after.push(w.timeout_ms_for_test(setting).await);
+    }
+    assert_eq!(
+        after, before,
+        "the session's own {settings:?} are put back after a slow read"
+    );
+    let again = w
+        .segment(1)
+        .await
+        .expect("a slow read keeps the session, so the next read-back runs on it");
+    assert_eq!(
+        again.expect("defined").bytes(),
+        Segment::cut(&r).expect("cut").bytes(),
+        "the kept session rebuilds the committed segment"
+    );
+}
+
+#[tokio::test]
 async fn a_read_back_whose_read_and_restoration_together_outlast_the_read_bound_ends_at_it() {
     let db = fresh().await;
     let r = records(20);
