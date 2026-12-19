@@ -2887,6 +2887,7 @@ def snapshot_pilot_checks(journal, state):
         "snapshot authorizations match replay": p["authorizations"] == auths,
         "snapshot fence matches replay": p["highest_fence"] == (replay.fence or None),
         "snapshot deposit_day and deposit_daily match replay": (p["deposit_day"], p["deposit_daily"]) == deposit_day,
+        "snapshot limits match replay": state["limits"] == [[a, *replay.limits[a][:4]] for a in sorted(replay.limits)],
         "snapshot clock_high matches replay": p["clock_high"] == (None if replay.clock_high is None else since_epoch(replay.clock_high)),
         "snapshot resolutions match replay": set(withdrawals) == set(resolutions) and all(withdrawals[k]["resolutions"] == v for k, v in resolutions.items()),
         "snapshot broadcasts match replay": set(withdrawals) == set(broadcasts) and all((withdrawals[k]["broadcasts"], withdrawals[k]["newest_broadcast"]) == v for k, v in broadcasts.items()),
