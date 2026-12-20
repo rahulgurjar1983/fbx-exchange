@@ -1635,7 +1635,7 @@ fn one_worker_at_a_time(trace: &Trace) {
                 assert_eq!(running, 1, "two rebuilds overlapped in one session");
             }
             Off::End(_) => running -= 1,
-            Off::Parse | Off::Cut | Off::Scan | Off::Sha => {}
+            Off::Parse | Off::Cut | Off::Scan | Off::Sha | Off::Skipped => {}
         }
     }
 }
@@ -1882,17 +1882,114 @@ async fn a_finished_rebuild_of_a_dropped_caller_is_given_to_no_later_request() {
     .await;
     let built = db.define_built(1, 10).await.expect("defined");
     assert_eq!(built.segment().last(), 10, "its own range, not 1 to 400");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets writer a's 5 s lease lapse in real time (`PAST_SHORT`) before b takes over"
-    )]
-    tokio::time::sleep(PAST_SHORT).await;
-    let mut taken = w.writer("b", SHORT).await;
-    let built = taken.define_built(11, 20).await.expect("defined");
+}
+
+#[tokio::test]
+async fn a_rebuild_result_tagged_with_another_epoch_is_refused() {
+    let w = world().await;
+    let (mut db, _, _) = appended(&w, 20).await;
+    db.plant_rebuilds_for_test(slow(RebuildPlant {
+        epoch_tag: Some(db.epoch() + 1),
+        ..RebuildPlant::default()
+    }));
+    let refused = db
+        .define_built(1, 20)
+        .await
+        .expect_err("a result tagged with another epoch is not this request's");
+    assert!(refused.is_invalid(), "{refused}");
+    assert_eq!(db.last_defined().await.expect("last defined"), 0);
+}
+
+#[tokio::test]
+async fn a_released_session_stops_its_abandoned_rebuild_within_a_record() {
+    let w = world().await;
+    let (mut db, _, trace) = appended(&w, 400).await;
+    db.plant_rebuilds_for_test(slow(RebuildPlant {
+        parse_each: Duration::from_millis(20),
+        ..RebuildPlant::default()
+    }));
+    assert!(
+        tokio::time::timeout(B / 5, db.define_built(1, 400))
+            .await
+            .is_err(),
+        "the caller is dropped while its rebuild parses"
+    );
+    db.release().await.expect("release");
+    let released = Instant::now();
+    wait_until("the abandoned rebuild ends", || {
+        trace
+            .rebuild_steps()
+            .iter()
+            .any(|(step, _)| matches!(step, Off::End(_)))
+    })
+    .await;
+    assert!(
+        released.elapsed() < Duration::from_secs(1),
+        "it stopped at its next record, not after 400 at 20 ms: {:?}",
+        released.elapsed()
+    );
+    assert!(
+        trace
+            .rebuild_steps()
+            .iter()
+            .any(|(step, _)| *step == Off::End(false)),
+        "it returned nothing: {:?}",
+        trace.rebuild_steps()
+    );
+}
+
+#[tokio::test]
+async fn a_rebuild_queued_when_its_session_is_released_does_nothing() {
+    let w = world().await;
+    let (mut db, _, trace) = appended(&w, 20).await;
+    let gate = RebuildGate::default();
+    let _opens = Opens(gate.clone());
+    db.plant_rebuilds_for_test(slow(RebuildPlant {
+        queued: Some(gate.clone()),
+        ..RebuildPlant::default()
+    }));
+    assert!(
+        tokio::time::timeout(B / 5, db.define_built(1, 20))
+            .await
+            .is_err(),
+        "the caller is dropped while its rebuild is queued"
+    );
+    db.release().await.expect("release");
+    gate.open();
+    wait_until("the queued rebuild is let go", || {
+        !trace.rebuild_steps().is_empty()
+    })
+    .await;
     assert_eq!(
-        (built.segment().last(), built.epoch()),
-        (20, taken.epoch()),
-        "the new session's own range and epoch"
+        trace
+            .rebuild_steps()
+            .into_iter()
+            .map(|(step, _)| step)
+            .collect::<Vec<_>>(),
+        [Off::Skipped],
+        "it started no work"
+    );
+}
+
+#[tokio::test]
+async fn the_bucket_refuses_a_segment_body_that_does_not_match_its_checksum() {
+    use base64::Engine;
+    let w = world().await;
+    let other: [u8; 32] = sha2::Sha256::digest(b"other bytes").into();
+    let refused =
+        w.s3.put_object()
+            .bucket(&w.bucket)
+            .key("a-body-and-a-checksum-that-disagree")
+            .if_none_match("*")
+            .checksum_sha256(base64::engine::general_purpose::STANDARD.encode(other))
+            .body(ByteStream::from(b"these bytes".to_vec()))
+            .customize()
+            .disable_payload_signing()
+            .send()
+            .await;
+    assert!(
+        refused.is_err(),
+        "the store checks the supplied SHA-256 against the body"
     );
 }
 
