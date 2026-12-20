@@ -6461,6 +6461,39 @@ async fn a_compressed_snapshots_setting_other_than_true_or_false_stops_the_start
     }
 }
 
+#[tokio::test]
+async fn a_pruned_snapshots_setting_other_than_true_or_false_stops_the_start() {
+    for (value, said) in [
+        ("yes", "true or false"),
+        ("1", "true or false"),
+        ("", "set but empty"),
+    ] {
+        let mut x = exchange_with(SYNCED, &[("FBX_PRUNED_SNAPSHOTS", value)]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_PRUNED_SNAPSHOTS") && stderr.contains(said),
+            "{value:?}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_binary_says_whether_it_prunes_snapshots() {
+    for (value, said) in [(None, "off"), (Some("false"), "off"), (Some("true"), "on")] {
+        let overrides: Vec<(&str, &str)> = value
+            .map(|v| vec![("FBX_PRUNED_SNAPSHOTS", v)])
+            .unwrap_or_default();
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        x.serving().await;
+        let report = x.killed().await;
+        let line = format!("snapshots: pruned {said}");
+        assert!(
+            report.lines().any(|l| l == line),
+            "{value:?} prints {line:?}: {report}"
+        );
+    }
+}
+
 /// A journal launched a few seconds ago, two seals and their outcomes, each put to `bucket`, and
 /// a snapshot of the head written at the old key, as the release before plan 1zz S1 writes it.
 async fn journal_with_a_snapshot(journal_url: &str, bucket: &str) -> fbx_journal::Position {
