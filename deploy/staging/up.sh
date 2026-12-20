@@ -119,6 +119,7 @@ docker volume inspect "$FBX_STAGING_CHAIN_VOLUME" >/dev/null 2>&1 \
 kept=""
 [ ! -f "$state/launch" ] || kept="$(cat "$state/launch")"
 export FBX_STAGING_JOURNAL="$kept" FBX_STAGING_WALLET="fbx-staging-${kept:0:16}"
+deadline_before_services || exit 1
 if [ "$origin_changed" = yes ]; then
   compose up -d --wait --quiet-pull --force-recreate kratos \
     || { compose logs --no-color --tail 40 kratos >&2 || true; fail "the identity service did not restart with the public origin"; }
@@ -151,7 +152,6 @@ fi
 export FBX_STAGING_JOURNAL="$launch" FBX_STAGING_WALLET="fbx-staging-${launch:0:16}"
 compose up -d --wait custody || { compose logs --no-color --tail 40 custody >&2 || true; fail "the custody service did not start"; }
 
-restart_deadline || exit 1
 
 page="$(compose port exchange 8081 | head -n 1)"
 page_at="http://$page"

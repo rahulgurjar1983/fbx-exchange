@@ -94,6 +94,19 @@ arm_timer() {
   systemctl --user show -p TimersCalendar --value "$unit.timer" | grep -qF "OnCalendar=$(utc "$at")"
 }
 
+deadline_before_services() {
+  if [ -f "$state/extended" ]; then
+    compose up -d --wait --quiet-pull postgres \
+      || { echo "FAIL: the journal database of $project did not start, so its extended deadline cannot be checked" >&2; compose stop --timeout 30 >/dev/null 2>&1; return 1; }
+    restart_deadline && return 0
+    compose stop --timeout 30 >/dev/null 2>&1 \
+      || echo "FAIL: docker compose stop did not stop $project either; stop it by hand" >&2
+    echo "FAIL: $project is stopped: its $journal_long_hours h deadline could not be checked and armed; run up.sh $chain again" >&2
+    return 1
+  fi
+  restart_deadline
+}
+
 restart_deadline() {
   local why
   if [ -f "$state/extended" ]; then
