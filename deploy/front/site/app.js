@@ -234,6 +234,7 @@
       liveTimer: null,
       openCount: 0,
       orders: [],
+      receipt: null,
       balance: null,
       heldAt: 0,
       freshTimer: null,
@@ -2775,6 +2776,7 @@
     const empty = document.getElementById("orders-empty");
     if (empty) empty.hidden = n > 0;
     setText("orders-summary", n ? `${n} open order${n === 1 ? "" : "s"} · ${price(orders[0].price)} × ${size(orders[0].lots)}` : "No open orders");
+    followReceipt();
   }
 
   async function readHistory(mine) {
@@ -2892,6 +2894,7 @@
     setText("show-all", `Show all ${s.entries.size}`);
     setText("history-count", `${s.entries.size} entr${s.entries.size === 1 ? "y" : "ies"}, newest first`);
     renderExport();
+    followReceipt();
   }
 
   function orderOf(e) {
@@ -2978,28 +2981,52 @@
     return { title: `Receipt for order ${n}`, records, opening, fills, totals, end: receiptEnd(n, records, opening) };
   }
 
-  function openReceipt(key, n, refused) {
-    if (!trading || document.getElementById("receipt")) return;
+  function receiptBody(n, refused) {
     const r = receiptParts(n, refused);
     const notes = [];
     if (!s.historyWhole) notes.push(RECEIPT_UNREAD);
     if (!r.opening) notes.push("The order's acceptance is not in the history the page has read.");
     if (r.fills && r.fills.length && !r.totals) notes.push("The totals cannot be worked out from these records.");
-    const box = el("dialog", { id: "receipt", class: "receipt", "aria-labelledby": "receipt-title" },
-      el("div", { class: "card-head" }, el("h3", { id: "receipt-title", text: r.title }),
-        el("button", { type: "button", text: "Close", on: { click: () => box.close() } })),
-      ...notes.map((text) => el("p", { class: "hint", text })),
+    return { title: r.title, nodes: [...notes.map((text) => el("p", { class: "hint", text })),
       el("p", { class: "receipt-end", "aria-label": "Outcome", text: r.end }),
       ...(r.totals ? [receiptTotals(r.totals)] : []),
       el("ul", { class: "list what", "aria-label": "Order records" },
-        ...r.records.map((e) => el("li", {}, el("span", { class: "main", text: describe(e) }), el("span", { class: "sub", text: `record ${e.position.seq} · ${e.time}` })))));
+        ...r.records.map((e) => el("li", {}, el("span", { class: "main", text: describe(e) }), el("span", { class: "sub", text: `record ${e.position.seq} · ${e.time}` }))))] };
+  }
+
+  const bodyText = (nodes) => nodes.map((x) => x.textContent).join("\n");
+
+  function openReceipt(key, n, refused) {
+    if (!trading || document.getElementById("receipt")) return;
+    const first = receiptBody(n, refused);
+    const body = el("div", { class: "receipt-body" }, ...first.nodes);
+    const box = el("dialog", { id: "receipt", class: "receipt", "aria-labelledby": "receipt-title" },
+      el("div", { class: "card-head" }, el("h3", { id: "receipt-title", text: first.title }),
+        el("button", { type: "button", text: "Close", on: { click: () => box.close() } })),
+      body);
+    const mine = s;
+    mine.receipt = { n, refused, body, text: bodyText(first.nodes) };
     box.addEventListener("close", () => {
+      if (mine.receipt && mine.receipt.body === body) mine.receipt = null;
       box.remove();
       const node = [...document.querySelectorAll("[data-receipt]")].find((x) => x.dataset.receipt === key);
       if (node) node.focus();
     });
     trading.append(box);
     box.showModal();
+  }
+
+  function followReceipt() {
+    const r = s.receipt;
+    if (!r || r.refused || !r.body.isConnected) return;
+    const next = receiptBody(r.n, null).nodes;
+    const text = bodyText(next);
+    if (text === r.text) return;
+    const box = r.body.parentElement;
+    const top = box.scrollTop;
+    r.body.replaceChildren(...next);
+    r.text = text;
+    box.scrollTop = top;
   }
 
   function oldestFirst() {
