@@ -81,11 +81,15 @@ if [ -n "$images" ]; then
 fi
 rm -rf "$state"
 [ ! -e "$state" ] || fail "$state is still there"
-if systemctl --user is-active --quiet "$timer.timer"; then
-  systemctl --user stop "$timer.timer" || fail "systemctl could not stop the stop timer $timer.timer"
-fi
-systemctl --user reset-failed "$timer.timer" "$timer.service" >/dev/null 2>&1 || true
-! systemctl --user is-active --quiet "$timer.timer" || fail "the stop timer $timer.timer is still active"
+stop_timer() {
+  if systemctl --user is-active --quiet "$1"; then
+    systemctl --user stop "$1" || fail "systemctl could not stop the stop timer $1"
+  fi
+  systemctl --user reset-failed "$1" "${1%.timer}.service" >/dev/null 2>&1 || true
+  ! systemctl --user is-active --quiet "$1" || fail "the stop timer $1 is still active"
+}
+stop_timer "$timer.timer"
+stop_timer "$long_timer.timer"
 docker volume rm "$marker" >/dev/null || fail "docker did not remove the ownership marker $marker"
 docker volume inspect "$FBX_STAGING_CHAIN_VOLUME" >/dev/null 2>&1 || fail "the chain volume $FBX_STAGING_CHAIN_VOLUME is gone"
-echo "PASS: $project wiped: journal, identities, mail, $state, its marker and its stop timer removed; chain volume $FBX_STAGING_CHAIN_VOLUME kept ($marker_chain)"
+echo "PASS: $project wiped: journal, identities, mail, $state, its marker and its stop timers removed; chain volume $FBX_STAGING_CHAIN_VOLUME kept ($marker_chain)"

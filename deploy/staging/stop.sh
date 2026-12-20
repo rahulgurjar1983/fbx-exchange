@@ -12,10 +12,10 @@ own_marker
 [ -d "$state" ] || fail "the state $state is missing"
 stack_env
 now="$(date +%s)"
-if [ "$now" -ge "$deadline" ]; then
-  why="the $journal_limit_hours h journal limit passed at $(utc "$deadline")"
+if [ "$now" -ge "$limit_deadline" ]; then
+  why="the $limit_hours h journal limit passed at $(utc "$limit_deadline")"
 else
-  why="stop.sh ran before the $journal_limit_hours h limit (deadline $(utc "$deadline"))"
+  why="stop.sh ran before the $limit_hours h limit (deadline $(utc "$limit_deadline"))"
 fi
 printf 'the %s stack was stopped at %s: %s (launched %s). Run wipe.sh %s, then up.sh %s.\n' \
   "$chain" "$(utc "$now")" "$why" "$(utc "$marker_launched")" "$chain" "$chain" > "$state/stopped"
