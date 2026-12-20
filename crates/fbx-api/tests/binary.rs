@@ -8322,6 +8322,10 @@ const S6_PATHS: [&str; 3] = [
 ];
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "two journeys over the real listeners: records 19 to 31, then 82 to 92 and a second payment"
+)]
 async fn the_custody_listener_routes_sweeps_top_ups_and_failed_executions() {
     use house_journey::{self as hj, Ids, REHEARSAL};
     let dir = tempfile::tempdir().expect("a directory");

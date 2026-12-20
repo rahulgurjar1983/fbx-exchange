@@ -280,6 +280,10 @@ fn seat(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one journey: two seats queued, each signature plant, two calls at one index, the read again and the repeat"
+)]
 async fn a_stale_index_is_refused_and_read_again() {
     let (s, clock) = Box::pin(rehearsal_with(11, |w| {
         for (account, rail) in [(A001, BTC), (A001, USDT), (A002, USDT)] {
@@ -416,16 +420,16 @@ async fn a_stale_index_is_refused_and_read_again() {
 }
 
 /// Sends two calls at once and answers both.
-async fn together(c: &InProcess<'_>, path: &str, a: &Value, b: &Value) -> [(u16, Value); 2] {
-    let (x, y) = ticking(c.clock, async {
+async fn together(c: &InProcess<'_>, path: &str, one: &Value, other: &Value) -> [(u16, Value); 2] {
+    let (first, second) = ticking(c.clock, async {
         let custody = || fbx_api::internal::custody_api(c.s.app.service_handle());
         tokio::join!(
-            internal_call(custody(), "POST", path, Some(a)),
-            internal_call(custody(), "POST", path, Some(b)),
+            internal_call(custody(), "POST", path, Some(one)),
+            internal_call(custody(), "POST", path, Some(other)),
         )
     })
     .await;
-    [x, y]
+    [first, second]
 }
 
 async fn requests_with(c: &InProcess<'_>, client_id: u64) -> usize {
@@ -553,6 +557,10 @@ async fn a_repeated_house_request_answers_its_record_through_races_restarts_and_
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "three journeys: the failed executions to a second payment, a failed execution in sending, a reopened resolution"
+)]
 async fn a_failed_execution_a_reopening_and_a_second_payment_carry_their_gas() {
     let (s, clock) = Box::pin(rehearsal(81)).await;
     let c = InProcess {
@@ -721,6 +729,10 @@ async fn a_failed_execution_a_reopening_and_a_second_payment_carry_their_gas() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "four journeys, one per receipt route, each with its control and plants"
+)]
 async fn custody_gas_is_bounded_by_each_attempts_prepared_terms() {
     let top_up_gas: u128 = 21_000;
     let (s, clock) = Box::pin(rehearsal(24)).await;
@@ -873,6 +885,10 @@ async fn custody_gas_is_bounded_by_each_attempts_prepared_terms() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "each route at the ambiguous and paused cell, and the relating failure on a copy"
+)]
 async fn custody_reports_confirmations_but_never_ends_an_uncertain_attempt() {
     let stranger = "5a".repeat(32);
     for relating in [false, true] {
@@ -1060,6 +1076,10 @@ fn of_id(list: &Value, id: u64) -> Value {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the rehearsal journal read, then restored, then a test journal read"
+)]
 async fn watch_lists_house_operations_and_failed_executions() {
     let p = parts().await;
     let records = hj::records(REHEARSAL, 98);

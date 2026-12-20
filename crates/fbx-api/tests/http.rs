@@ -17732,6 +17732,10 @@ async fn matrix_test_journal(custody_lease: Duration) -> (Server, Arc<ManualCloc
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one body per call of the matrix's test journal, listed in one match"
+)]
 fn matrix_body(
     path: &str,
     ids: &MatrixIds,
