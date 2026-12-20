@@ -942,32 +942,352 @@ fn a_rehearsal_ethereum_origin_is_one_address() {
     }
 }
 
-/// Plan 1zs slice 15 part 3, merge A1 (row 37a): over the mainnet journal through record 29 and no
-/// snapshot record, the restore passes over the oracle's object of record 29 in plan 1zr's form of
-/// the `pilot` map, which only merge A2's checks can compare with the journal.
-#[tokio::test]
-async fn a_new_form_object_is_passed_over_until_its_restore_checks() {
-    let records = pilot_records();
-    let (mut db, _dropped) = super::expiry::journal_db(&records[..29]).await;
-    let hex = include_str!("../../../../../check/snapshot_encoding_4_mainnet_early_zr.hex")
-        .lines()
-        .next()
-        .expect("the published bytes");
-    let bytes: Vec<u8> = hex
+/// The object a published hex fixture holds: its first line's bytes, decoded.
+fn published(hex: &str) -> crate::encoding4::Value {
+    let line = hex.lines().next().expect("the published bytes");
+    let bytes: Vec<u8> = line
         .as_bytes()
         .chunks(2)
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("ASCII"), 16).expect("hex"))
         .collect();
-    let object = crate::encoding4::decode(&bytes)
-        .expect("the decoder takes the oracle's record-29 object in plan 1zr's form");
-    let Err(why) = crate::restore4::restore(&mut db, &object)
+    crate::encoding4::decode(&bytes).expect("the decoder takes the published fixture")
+}
+
+/// `check/snapshot_encoding_4_house.hex`: the pilot-eth vectors' `mainnet_usdt` at record 51,
+/// in plan 1zr's form of the `pilot` map.
+fn house_object() -> crate::encoding4::Value {
+    published(include_str!(
+        "../../../../../check/snapshot_encoding_4_house.hex"
+    ))
+}
+
+/// The custody records of `records` booked on scratch ledgers started from its launch, as the
+/// restore's scan books them: in journal order, each custody record by `book_history` and a
+/// recovery by its cut, the clock moved by every record read and then by the last one.
+fn scanned(records: &[Record]) -> Ledgers {
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &records[0].body
+    else {
+        panic!("a format-2 launch")
+    };
+    let mut scratch =
+        Ledgers::start(terms.clone(), &Engine::new(EngineConfig::spec1())).expect("ledgers");
+    scratch.set_pilot_launch_hash(records[0].hash().expect("the launch hash"));
+    for r in &records[1..] {
+        match &r.body {
+            Body::Custody(event) => scratch
+                .book_history(r, event)
+                .unwrap_or_else(|why| panic!("the scan books the record at {}: {why}", r.position)),
+            Body::RegionLossRecovery { parent, .. } => {
+                let at = records
+                    .iter()
+                    .find(|p| p.position == parent.position)
+                    .expect("the recovery's parent");
+                scratch.inventory_recovery(at.time, r.position.generation());
+                scratch.region_loss_paused(r.position);
+            }
+            _ => continue,
+        }
+        scratch.inventory_tick(r.time);
+    }
+    scratch.inventory_tick(records.last().expect("records").time);
+    scratch
+}
+
+/// The map ending the entry of `key`'s array of `pilot` whose first items are `first`.
+fn pilot_entry<'a>(
+    object: &'a mut crate::encoding4::Value,
+    key: &str,
+    first: &[i128],
+) -> &'a mut std::collections::BTreeMap<String, crate::encoding4::Value> {
+    use crate::encoding4::Value;
+    let Value::Map(root) = object else {
+        panic!("a snapshot map")
+    };
+    let Some(Value::Map(pilot)) = root.get_mut("pilot") else {
+        panic!("a pilot map")
+    };
+    let Some(Value::Array(entries)) = pilot.get_mut(key) else {
+        panic!("the pilot map's {key}")
+    };
+    let entry = entries
+        .iter_mut()
+        .find(|e| {
+            matches!(e, Value::Array(items)
+                if items.len() > first.len()
+                    && items.iter().zip(first).all(|(item, id)| *item == Value::Int(*id)))
+        })
+        .unwrap_or_else(|| panic!("{key} holds {first:?}"));
+    let Value::Array(items) = entry else {
+        panic!("an entry")
+    };
+    let Some(Value::Map(fields)) = items.last_mut() else {
+        panic!("{key} {first:?} ends with its map")
+    };
+    fields
+}
+
+/// The integer at `key` of `fields`, changed by `change`.
+fn bump(
+    fields: &mut std::collections::BTreeMap<String, crate::encoding4::Value>,
+    key: &str,
+    change: impl FnOnce(i128) -> i128,
+) {
+    let Some(crate::encoding4::Value::Int(n)) = fields.get_mut(key) else {
+        panic!("an integer at {key}")
+    };
+    *n = change(*n);
+}
+
+/// One more than `n`.
+fn one_more(n: i128) -> i128 {
+    n.checked_add(1).expect("a small number")
+}
+
+/// The gas map of `fields`: its `used` doubled and its `effective_price` halved, the same product.
+fn regas(fields: &mut std::collections::BTreeMap<String, crate::encoding4::Value>) {
+    let Some(crate::encoding4::Value::Map(gas)) = fields.get_mut("gas") else {
+        panic!("a gas map")
+    };
+    bump(gas, "used", |n| n.checked_mul(2).expect("a small gas"));
+    bump(gas, "effective_price", |n| {
+        assert_eq!(n.checked_rem(2), Some(0), "an even price");
+        n.checked_div(2).expect("a price")
+    });
+}
+
+/// The completion of `attempt` and `occurrence` among `fields`' completions.
+fn completion(
+    fields: &mut std::collections::BTreeMap<String, crate::encoding4::Value>,
+    attempt: i128,
+    occurrence: i128,
+) -> &mut std::collections::BTreeMap<String, crate::encoding4::Value> {
+    use crate::encoding4::Value;
+    let Some(Value::Array(completions)) = fields.get_mut("completions") else {
+        panic!("completions")
+    };
+    completions
+        .iter_mut()
+        .find_map(|c| match c {
+            Value::Map(m)
+                if m.get("attempt") == Some(&Value::Int(attempt))
+                    && m.get("occurrence") == Some(&Value::Int(occurrence)) =>
+            {
+                Some(m)
+            }
+            _ => None,
+        })
+        .expect("the completion")
+}
+
+/// A plant: the part it changes and how it changes an object.
+type Plant = (&'static str, fn(&mut crate::encoding4::Value));
+
+/// The restore's refusal of an object whose `part` differs from the journal's records.
+fn differs(part: &str) -> String {
+    format!("its custody {part} differ from what the journal's records give")
+}
+
+/// Plan 1zs slice 15 part 3, merge A2 (rows 40 and 42): `book_history` over every custody record of
+/// each pilot-eth journal gives what full replay gives: the history parts the restore compares,
+/// the failed executions, the receipt gas the writer keeps (none for a resolution at its bound),
+/// the failures whose spenders carry gas and the house operations' client ids.
+#[tokio::test]
+async fn a_restore_scan_books_every_plan_1zr_record_as_replay_does() {
+    for journal in 0..3 {
+        let records = pilot_eth_journal(journal);
+        let (_, full) = crate::replay::replay(&records, &mut Free)
+            .await
+            .unwrap_or_else(|e| panic!("journal {journal} replays: {e}"));
+        let full = full.ledgers.expect("custody");
+        let scan = scanned(&records);
+        assert!(
+            !scan.house_client_ids.is_empty() && !scan.receipt_gas.is_empty(),
+            "journal {journal} holds house operations and receipt gas"
+        );
+        assert_eq!(scan.executions, full.executions, "journal {journal}");
+        assert_eq!(scan.receipt_gas, full.receipt_gas, "journal {journal}");
+        assert_eq!(scan.gas_failures, full.gas_failures, "journal {journal}");
+        assert_eq!(
+            scan.house_client_ids, full.house_client_ids,
+            "journal {journal}"
+        );
+        full.clone()
+            .fill_from(scan)
+            .unwrap_or_else(|why| panic!("journal {journal}'s history parts: {why}"));
+    }
+}
+
+/// Plan 1zs slice 15 part 3, merge A2 (row 42): the `_house` object agrees with the scan of
+/// `mainnet_usdt` through record 51 on every part, and an object differing from it in one plan
+/// 1zr value is refused by that value's part.
+#[tokio::test]
+async fn an_object_differing_from_the_journal_in_any_plan_1zr_value_is_refused() {
+    let records = pilot_eth_journal(0);
+    let scan = scanned(&records[..51]);
+    let fill = |object: &crate::encoding4::Value| {
+        let (_, book) = crate::encoding4::parts(object)?;
+        book.ledgers.expect("custody").fill_from(scan.clone())
+    };
+    fill(&house_object()).expect("the house object agrees with the journal's records");
+    let plants: [Plant; 5] = [
+        ("house operations", |o| {
+            bump(
+                pilot_entry(o, "house_operations", &[39]),
+                "amount",
+                one_more,
+            );
+        }),
+        ("executions", |o| {
+            regas(pilot_entry(o, "executions", &[39, 1, 1]));
+        }),
+        ("indices", |o| {
+            let Some(crate::encoding4::Value::Int(n)) = pilot_index(o, "indices", 0).last_mut()
+            else {
+                panic!("an index")
+            };
+            *n = one_more(*n);
+        }),
+        ("sender nonces", |o| {
+            let Some(crate::encoding4::Value::Int(n)) =
+                pilot_index(o, "sender_nonces", 0).last_mut()
+            else {
+                panic!("a nonce")
+            };
+            *n = one_more(*n);
+        }),
+        ("receipt gas", |o| {
+            regas(completion(pilot_entry(o, "house_operations", &[20]), 1, 1));
+        }),
+    ];
+    for (part, plant) in plants {
+        let mut object = house_object();
+        plant(&mut object);
+        assert_eq!(fill(&object).expect_err(part), differs(part));
+    }
+}
+
+/// The items of the entry at `index` of `key`'s array of `pilot`.
+fn pilot_index<'a>(
+    object: &'a mut crate::encoding4::Value,
+    key: &str,
+    index: usize,
+) -> &'a mut Vec<crate::encoding4::Value> {
+    use crate::encoding4::Value;
+    let Value::Map(root) = object else {
+        panic!("a snapshot map")
+    };
+    let Some(Value::Map(pilot)) = root.get_mut("pilot") else {
+        panic!("a pilot map")
+    };
+    let Some(Value::Array(entries)) = pilot.get_mut(key) else {
+        panic!("the pilot map's {key}")
+    };
+    let Some(Value::Array(items)) = entries.get_mut(index) else {
+        panic!("{key} holds an entry at {index}")
+    };
+    items
+}
+
+/// Plan 1zs slice 15 part 3, merge A2 (review rounds 1 and 3): over `mainnet_usdt` through record
+/// 51 and no snapshot record, the restore checks the `_house` object against the journal and then
+/// refuses it by the hold, which stands until merge B.
+#[tokio::test]
+async fn a_house_object_is_refused_by_the_hold_while_it_stands() {
+    let records = pilot_eth_journal(0);
+    let (mut db, _dropped) = super::expiry::journal_db(&records[..51]).await;
+    let Err(why) = crate::restore4::restore(&mut db, &house_object())
         .await
         .expect("the journal database answers")
     else {
-        panic!("the restore took an object in plan 1zr's form before merge A2")
+        panic!("the restore took a house object while the hold stands")
     };
     assert_eq!(
         why,
-        "a pilot map in plan 1zr's form waits for its restore checks (plan 1zs slice 15 part 3, merge A2)"
+        "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)"
+    );
+}
+
+/// Plan 1zs slice 15 part 3, merge A2 (review round 2): two `_house` objects, each consistent on
+/// its own bytes so the decoder takes it, are refused by the restore over `mainnet_usdt` through
+/// record 51 and no snapshot record, each by the part it differs in and before the hold: a sweep's
+/// amount one higher (with its send's authorized amount, as the decoder requires), and a
+/// completion's gas with twice the `used` and half the `effective_price`.
+#[tokio::test]
+async fn a_new_form_object_with_one_wrong_value_is_refused() {
+    let records = pilot_eth_journal(0);
+    let plants: [Plant; 2] = [
+        ("house operations", |o| {
+            bump(
+                pilot_entry(o, "house_operations", &[39]),
+                "amount",
+                one_more,
+            );
+            bump(
+                pilot_entry(o, "authorizations", &[39, 1]),
+                "amount",
+                one_more,
+            );
+        }),
+        ("receipt gas", |o| {
+            regas(completion(pilot_entry(o, "house_operations", &[20]), 1, 1));
+        }),
+    ];
+    for (part, plant) in plants {
+        let mut planted = house_object();
+        plant(&mut planted);
+        let object = crate::encoding4::decode(
+            &crate::encoding4::encode_state(&planted)
+                .unwrap_or_else(|why| panic!("{part}: the plant encodes: {why}")),
+        )
+        .unwrap_or_else(|why| panic!("{part}: the decoder takes the plant: {why}"));
+        let (mut db, _dropped) = super::expiry::journal_db(&records[..51]).await;
+        let Err(why) = crate::restore4::restore(&mut db, &object)
+            .await
+            .expect("the journal database answers")
+        else {
+            panic!("{part}: the restore took a wrong value")
+        };
+        assert_eq!(why, differs(part));
+    }
+}
+
+/// Plan 1zs slice 15 part 3, merge A2 (review rounds 2 and 3; A1's pass-over flipped): over the
+/// mainnet journal through record 29 and no snapshot record, the restore takes the oracle's object
+/// of record 29 in plan 1zr's form of the `pilot` map, and the rest of the journal replayed after
+/// it gives full replay's state.
+#[tokio::test]
+async fn a_new_form_object_without_house_operations_restores() {
+    let records = pilot_records();
+    let (mut db, _dropped) = super::expiry::journal_db(&records[..29]).await;
+    let object = published(include_str!(
+        "../../../../../check/snapshot_encoding_4_mainnet_early_zr.hex"
+    ));
+    let (head, book) = crate::restore4::restore(&mut db, &object)
+        .await
+        .expect("the journal database answers")
+        .unwrap_or_else(|why| panic!("the restore takes the record-29 object: {why}"));
+    let used = records[..29]
+        .iter()
+        .map(|r| r.position.generation())
+        .collect();
+    let (chain, restored) = crate::replay::replay_after(
+        fbx_journal::Chain::resume(head, fbx_journal::RecordFormat::Two, None),
+        book,
+        &records[29..],
+        &mut Free,
+        used,
+    )
+    .await
+    .expect("the rest of the journal replays after the restore");
+    let (full_chain, full) = crate::replay::replay(&records, &mut Free)
+        .await
+        .expect("the whole mainnet journal");
+    assert_eq!(
+        crate::encoding4::state(chain.head(), &restored).expect("the restored state"),
+        crate::encoding4::state(full_chain.head(), &full).expect("the full state"),
+        "restore at record 29 then replay gives full replay's state"
     );
 }

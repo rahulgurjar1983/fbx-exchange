@@ -12,9 +12,9 @@ use fbx_journal::{
 };
 
 use super::{
-    Attempt, Authorization, Disposition, Failure, InventoryWallet, Kind, Ledgers, Operation,
-    Outcome, RailFlag, Reconciled, Resolution, State, WalletEvent, WalletEventKind, WalletStatus,
-    Withdrawal, units,
+    Attempt, Authorization, Carried, Disposition, Execution, Failure, Gas, InventoryWallet, Kind,
+    Ledgers, Operation, Outcome, RailFlag, Reconciled, Resolution, State, WalletEvent,
+    WalletEventKind, WalletStatus, Withdrawal, units,
 };
 use crate::encoding4::build::{amount, asset, block, hex, int, map, pairs, position, signed, text};
 use crate::encoding4::{self, Value, get, list, number, order, pair, signed_value, text_str};
@@ -183,6 +183,14 @@ fn inputs_value(input: &InputsOrNonce) -> Value {
         ),
         InputsOrNonce::Nonce(n) => int(*n),
     }
+}
+
+/// A receipt's gas map (plan 1zr): its `effective_price` and `used`.
+fn gas_value(g: Gas) -> Result<Value, String> {
+    Ok(map([
+        ("effective_price", amount(g.price)?),
+        ("used", amount(g.used)?),
+    ]))
 }
 
 fn withdrawal(w: &Withdrawal, client_id: u64, mainnet: bool) -> Result<Value, String> {
@@ -471,12 +479,6 @@ impl Ledgers {
     }
 
     fn restore_pilot(&mut self, p: &Value) -> Result<(), String> {
-        if matches!(p, Value::Map(m) if m.contains_key("house_operations")) {
-            return Err(
-                "a pilot map in plan 1zr's form waits for its restore checks (plan 1zs slice 15 part 3, merge A2)"
-                    .to_owned(),
-            );
-        }
         if !self.terms.is_pilot_rules() {
             return Ok(());
         }
@@ -548,7 +550,18 @@ impl Ledgers {
                 position_of(at)?,
             );
         }
+        let zr = matches!(p, Value::Map(m) if m.contains_key("house_operations"));
+        if zr {
+            self.restore_house_operations(p)?;
+        }
         self.restore_authorizations(p)?;
+        if zr {
+            self.restore_executions(p)?;
+            self.carried = Some(Box::new(Carried {
+                indices: get(p, "indices").clone(),
+                sender_nonces: get(p, "sender_nonces").clone(),
+            }));
+        }
         let clock = get(p, "clock_high");
         self.key_state.clock_high = (*clock != Value::Null)
             .then(|| u64_of(clock).map(UtcMicros::new))
@@ -563,6 +576,102 @@ impl Ledgers {
             get(p, "launch_hash"),
             "launch hash",
         )?));
+        Ok(())
+    }
+
+    /// Plan 1zr's house operations (plan 1zs slice 15 part 3, row 37): each into the operations
+    /// with its client id and receipt gas, a sweep paying its network's house address.
+    fn restore_house_operations(&mut self, p: &Value) -> Result<(), String> {
+        for e in list(get(p, "house_operations")) {
+            let (keys, h) = pair(e);
+            let id = u64_of(&keys[0])?;
+            let rail = text_str(get(h, "rail"));
+            let asset = super::rail_asset(rail).ok_or("a house operation of no asset")?;
+            let address = text_str(get(h, "address")).to_owned();
+            let (operation, to) = if text_str(get(h, "kind")) == "sweep" {
+                let house = self
+                    .house_of(super::network(rail))
+                    .ok_or("a sweep on a network with no house address")?;
+                (Operation::Sweep { source: address }, house)
+            } else {
+                (
+                    Operation::TopUp {
+                        sweep: u64_of(get(h, "sweep"))?,
+                    },
+                    address,
+                )
+            };
+            let client_id = u64_of(get(h, "client_id"))?;
+            self.house_client_ids
+                .insert(client_id, Position::new(Generation::new(0), id));
+            self.restore_receipt_gas(id, h)?;
+            self.withdrawals.insert(
+                id,
+                Withdrawal {
+                    operation,
+                    account: ledger_id(Ledger::House, asset),
+                    client_id,
+                    to,
+                    ..operation_of(h, true)?
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Plan 1zr's failed executions, each with its operation's touch count when untouched and
+    /// another count when not, so the object's `untouched` is given back.
+    fn restore_executions(&mut self, p: &Value) -> Result<(), String> {
+        for e in list(get(p, "executions")) {
+            let [id, attempt, occurrence, x] = list(e) else {
+                return Err("executions: an entry of four".to_owned());
+            };
+            let id = u64_of(id)?;
+            let touched = self
+                .withdrawals
+                .get(&id)
+                .ok_or_else(|| format!("an execution of operation {id}"))?
+                .touched;
+            let ended = (*get(x, "live") != Value::Bool(true)).then_some(UNPLACED);
+            self.executions.entry(id).or_default().push(Execution {
+                attempt: u64_of(attempt)?,
+                occurrence: u64_of(occurrence)?,
+                txid: bytes::<32>(get(x, "txid"), "txid")?,
+                block: block_of(get(x, "block"))?,
+                gas: gas_of(get(x, "gas"))?.ok_or("an execution without its gas")?,
+                network_fee: unsigned(get(x, "network_fee"))?,
+                before: state_of(get(x, "state_before"))?,
+                touched: if *get(x, "untouched") == Value::Bool(true) {
+                    touched
+                } else {
+                    touched.wrapping_add(1)
+                },
+                position: UNPLACED,
+                ended,
+            });
+        }
+        Ok(())
+    }
+
+    /// The gas of operation `id`'s completions, paid-twice records and resolutions that carry a
+    /// gas map, into the receipt gas (plan 1zs slice 15 part 3, row 36).
+    fn restore_receipt_gas(&mut self, id: u64, w: &Value) -> Result<(), String> {
+        for e in list(get(w, "completions"))
+            .iter()
+            .chain(list(get(w, "paid_twice")))
+            .chain(list(get(w, "resolutions")))
+        {
+            if let Some(gas) = gas_of(get(e, "gas"))? {
+                self.receipt_gas.insert(
+                    (
+                        id,
+                        u64_of(get(e, "attempt"))?,
+                        u64_of(get(e, "occurrence"))?,
+                    ),
+                    gas,
+                );
+            }
+        }
         Ok(())
     }
 
@@ -973,6 +1082,7 @@ impl Ledgers {
         let withdrawals = pairs(
             self.withdrawals
                 .iter()
+                .filter(|(_, w)| !w.is_house_operation())
                 .map(|(id, w)| {
                     let client = client_of.get(id).copied().unwrap_or(0);
                     Ok((
@@ -989,6 +1099,144 @@ impl Ledgers {
                 .collect(),
         );
         Ok((withdrawals, client_ids))
+    }
+
+    /// Plan 1zr's `house_operations`: each house operation by its id, with its kind, client id,
+    /// rail, address (a sweep's source, a top-up's destination), amount, sweep and state, and a
+    /// mainnet withdrawal's attempt fields.
+    pub(super) fn house_operations_value(&self) -> Built {
+        Ok(pairs(
+            self.withdrawals
+                .iter()
+                .filter(|(_, w)| w.is_house_operation())
+                .map(|(id, w)| {
+                    let Value::Map(mut fields) = withdrawal(w, w.client_id, true)? else {
+                        return Err("a house operation's fields".to_owned());
+                    };
+                    for key in ["account", "to", "fee"] {
+                        fields.remove(key);
+                    }
+                    let (kind, address, sweep) = match &w.operation {
+                        Operation::Sweep { source } => ("sweep", source.as_str(), Value::Null),
+                        Operation::TopUp { sweep } => ("top_up", w.to.as_str(), int(*sweep)),
+                        Operation::Withdrawal => return Err("a user withdrawal".to_owned()),
+                    };
+                    fields.insert("kind".to_owned(), text(kind));
+                    fields.insert("address".to_owned(), text(address));
+                    fields.insert("sweep".to_owned(), sweep);
+                    Ok((vec![int(*id)], Value::Map(fields)))
+                })
+                .collect::<Result<_, String>>()?,
+        ))
+    }
+
+    /// Plan 1zr's `executions`: each failed execution as [`id`, `attempt`, `occurrence`, map],
+    /// rising by the three; `untouched` when live and no later record named the operation.
+    pub(super) fn executions_value(&self) -> Built {
+        let mut entries = Vec::new();
+        for (id, executed) in &self.executions {
+            let touched = self.withdrawals.get(id).map(|w| w.touched);
+            for e in executed {
+                entries.push((
+                    (*id, e.attempt, e.occurrence),
+                    map([
+                        ("txid", hex(&e.txid)),
+                        ("block", block(e.block)),
+                        ("gas", gas_value(e.gas)?),
+                        ("network_fee", amount(e.network_fee)?),
+                        ("live", Value::Bool(e.ended.is_none())),
+                        ("state_before", text(state_text(e.before))),
+                        (
+                            "untouched",
+                            Value::Bool(e.ended.is_none() && Some(e.touched) == touched),
+                        ),
+                    ]),
+                ));
+            }
+        }
+        entries.sort_by_key(|(key, _)| *key);
+        Ok(Value::Array(
+            entries
+                .into_iter()
+                .map(|((id, attempt, occurrence), fields)| {
+                    Value::Array(vec![int(id), int(attempt), int(occurrence), fields])
+                })
+                .collect(),
+        ))
+    }
+
+    /// Plan 1zr's `indices`, as the writer derives them (plan 1zs slice 15 part 3, 3.1): each
+    /// Ethereum network of the rails, with one past the number of seat addresses on its rails.
+    pub(super) fn indices_value(&self) -> Built {
+        let networks: BTreeSet<&str> = self
+            .terms
+            .rails()
+            .iter()
+            .map(|r| super::network(&r.id))
+            .filter(|n| super::ethereum_network(n))
+            .collect();
+        Ok(pairs(
+            networks
+                .into_iter()
+                .map(|n| {
+                    let seats = self
+                        .bindings
+                        .keys()
+                        .filter(|(rail, _)| super::network(rail) == n)
+                        .count();
+                    let next = u64::try_from(seats)
+                        .map_err(|_e| "seats past 2^64".to_owned())?
+                        .saturating_add(1);
+                    Ok((vec![text(n)], int(next)))
+                })
+                .collect::<Result<_, String>>()?,
+        ))
+    }
+
+    /// Plan 1zr's `sender_nonces`, as the writer derives them (plan 1zs slice 15 part 3, 3.1):
+    /// each Ethereum network and sender that consumed a nonce, with the highest it consumed.
+    pub(super) fn sender_nonces_value(&self) -> Value {
+        let mut highest: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+        for (id, w) in &self.withdrawals {
+            let on = super::network(&w.rail);
+            if !super::ethereum_network(on) {
+                continue;
+            }
+            let Some(sender) = self.sender(w) else {
+                continue;
+            };
+            if let Some(nonce) = self.consumed_by(*id, w).into_iter().max() {
+                let top = highest.entry((on, sender)).or_insert(nonce);
+                *top = (*top).max(nonce);
+            }
+        }
+        let mut entries: Vec<Value> = highest
+            .into_iter()
+            .map(|((on, sender), nonce)| Value::Array(vec![text(on), text(sender), int(nonce)]))
+            .collect();
+        entries.sort_by(|x, y| {
+            order(
+                &Value::Array(list(x).iter().take(2).cloned().collect()),
+                &Value::Array(list(y).iter().take(2).cloned().collect()),
+            )
+        });
+        Value::Array(entries)
+    }
+
+    /// The receipt gas kept, as [`id`, `attempt`, `occurrence`, gas map] rising by the three.
+    pub(super) fn receipt_gas_value(&self) -> Built {
+        self.receipt_gas
+            .iter()
+            .map(|((id, attempt, occurrence), gas)| {
+                Ok(Value::Array(vec![
+                    int(*id),
+                    int(*attempt),
+                    int(*occurrence),
+                    gas_value(*gas)?,
+                ]))
+            })
+            .collect::<Result<Vec<_>, String>>()
+            .map(Value::Array)
     }
 
     pub(super) fn reconciliation_value(&self) -> (Value, Value, Value, Value) {
@@ -1329,6 +1577,22 @@ fn before_of(v: &Value) -> Result<State, String> {
 }
 
 fn withdrawal_of(v: &Value, mainnet: bool) -> Result<Withdrawal, String> {
+    let operation = operation_of(v, mainnet)?;
+    Ok(Withdrawal {
+        account: account_of(get(v, "account"))?,
+        client_id: u64_of(get(v, "client_id"))?,
+        to: text_str(get(v, "to")).to_owned(),
+        held: operation
+            .amount
+            .checked_add(unsigned(get(v, "fee"))?)
+            .ok_or("a hold past 2^128")?,
+        ..operation
+    })
+}
+
+/// What a user withdrawal and a house operation share: the rail, amount, state and attempt
+/// fields; the account, client id and destination empty and nothing held.
+fn operation_of(v: &Value, mainnet: bool) -> Result<Withdrawal, String> {
     let rail = text_str(get(v, "rail")).to_owned();
     let broadcasts: Vec<(u64, BroadcastResult, Option<String>)> = list(get(v, "broadcasts"))
         .iter()
@@ -1359,18 +1623,15 @@ fn withdrawal_of(v: &Value, mainnet: bool) -> Result<Withdrawal, String> {
     } else {
         (Vec::new(), 0)
     };
-    let amount = unsigned(get(v, "amount"))?;
     Ok(Withdrawal {
         operation: Operation::Withdrawal,
-        account: account_of(get(v, "account"))?,
-        client_id: u64_of(get(v, "client_id"))?,
+        account: AccountId::new(0),
+        client_id: 0,
         asset: super::rail_asset(&rail).ok_or("a withdrawal of no asset")?,
         rail,
-        to: text_str(get(v, "to")).to_owned(),
-        amount,
-        held: amount
-            .checked_add(unsigned(get(v, "fee"))?)
-            .ok_or("a hold past 2^128")?,
+        to: String::new(),
+        amount: unsigned(get(v, "amount"))?,
+        held: 0,
         state: state_of(get(v, "state"))?,
         attempts,
         authorized: BTreeMap::new(),
@@ -1447,6 +1708,17 @@ fn resolutions_of(v: &Value) -> Result<(Vec<Resolution>, u64), String> {
         };
     }
     Ok((parsed.into_iter().map(|(r, _)| r).collect(), touched))
+}
+
+/// A gas map's `used` and `effective_price`; `None` for a null or absent `gas`.
+fn gas_of(v: &Value) -> Result<Option<Gas>, String> {
+    if *v == Value::Null {
+        return Ok(None);
+    }
+    Ok(Some(Gas {
+        used: unsigned(get(v, "used"))?,
+        price: unsigned(get(v, "effective_price"))?,
+    }))
 }
 
 fn hex_bytes(v: &Value) -> Result<Vec<u8>, String> {
@@ -1682,9 +1954,9 @@ impl Ledgers {
         }
         for e in list(get(c, "withdrawals")) {
             let (keys, w) = pair(e);
-            ledgers
-                .withdrawals
-                .insert(u64_of(&keys[0])?, withdrawal_of(w, mainnet)?);
+            let id = u64_of(&keys[0])?;
+            ledgers.restore_receipt_gas(id, w)?;
+            ledgers.withdrawals.insert(id, withdrawal_of(w, mainnet)?);
         }
         for e in list(get(c, "client_ids")) {
             let (keys, id) = pair(e);

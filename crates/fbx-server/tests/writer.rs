@@ -18483,8 +18483,10 @@ async fn the_writer_launches_no_pilot_rules_journal() {
     }
 }
 
+/// Plan 1zs slice 15 part 3, merge A2 (row 44): the launch refusal names plan 1zr's slice S6 alone,
+/// since slice 15 snapshots each authorization's `time` and `time_high`.
 #[tokio::test]
-async fn a_pilot_rules_launch_waits_for_slice_15s_authorization_times() {
+async fn a_pilot_rules_launch_waits_only_for_slice_s6() {
     let rehearsal: serde_json::Value = serde_json::from_str(include_str!(
         "../../fbx-journal/tests/record_lines_pilot_eth.json"
     ))
@@ -18524,9 +18526,10 @@ async fn a_pilot_rules_launch_waits_for_slice_15s_authorization_times() {
         };
         assert!(
             refused.is_refused()
-                && refused.to_string().contains(
-                    "until plan 1zs's slice 15 snapshots each authorization's time and time_high"
-                ),
+                && refused
+                    .to_string()
+                    .contains("a pilot-rules journal cannot launch until plan 1zr's slice S6")
+                && !refused.to_string().contains("slice 15"),
             "{what}: {refused}"
         );
     }
