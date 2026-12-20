@@ -4,7 +4,7 @@ root="$(cd "$(dirname "$0")/.." && pwd -P)"
 bash_exe="$(command -v bash)" || { echo "FAIL: bash is required" >&2; exit 1; }
 faked=(docker openssl curl git systemd-run systemctl)
 linked=(python3 sha256sum mktemp id mkdir chmod rm mv cmp stat cat tr cut grep sed head tail od ls dirname date)
-for script in up wipe stop; do
+for script in up wipe stop extend; do
   [ -f "$root/deploy/staging/$script.sh" ] || { echo "FAIL: deploy/staging/$script.sh is missing" >&2; exit 1; }
 done
 work="$(mktemp -d)"
@@ -246,4 +246,129 @@ if [ "$rc" != 0 ] || [ "$(tr -d '\n' <<<"$keep_out")" != "one=https://first.exam
 else
   pass "a stored origin is used by the next up without the variable, and a new one replaces it"
 fi
+launch_hex="$(printf 'ab%.0s' $(seq 32))"
+other_hex="$(printf 'cd%.0s' $(seq 32))"
+timers() {
+  local dir="$1" t real
+  mkdir -p "$dir"
+  printf '#!%s\necho "docker $*" >> %q\ncase "$*" in\n  "volume inspect"*) [ -s %q ] || exit 1; cat %q ;;\n  *" psql "*) [ ! -f %q ] || exit 1; cat %q ;;\nesac\nexit 0\n' \
+    "$bash_exe" "$work/calls" "$work/marker" "$work/marker" "$work/psql-fails" "$work/psql" > "$dir/docker"
+  printf '#!%s\necho "systemd-run $*" >> %q\n[ ! -f %q ] || exit 1\nunit=""; cal=""\nwhile [ "$#" -gt 0 ]; do case "$1" in --unit) unit="$2"; shift ;; --on-calendar) cal="$2"; shift ;; esac; shift; done\necho "$unit|$cal" >> %q\nexit 0\n' \
+    "$bash_exe" "$work/calls" "$work/run-fails" "$work/armed" > "$dir/systemd-run"
+  printf '#!%s\necho "systemctl $*" >> %q\nshift\ncase "$1" in\n  is-active) grep -q "^${3%%.timer}|" %q ;;\n  show) [ ! -f %q ] || exit 0; grep "^${5%%.timer}|" %q | head -n 1 | sed -E "s/^[^|]*\\|(.*)$/{ OnCalendar=\\1 ; next_elapse=x }/" ;;\n  stop) [ ! -f %q ] || { kill -9 "$PPID"; exit 0; }; grep -v "^${2%%.timer}|" %q > %q.n || true; mv %q.n %q ;;\n  *) exit 0 ;;\nesac\n' \
+    "$bash_exe" "$work/calls" "$work/armed" "$work/show-wrong" "$work/armed" "$work/die-on-stop" "$work/armed" "$work/armed" "$work/armed" "$work/armed" > "$dir/systemctl"
+  chmod +x "$dir/docker" "$dir/systemd-run" "$dir/systemctl"
+  for t in openssl curl git "${linked[@]}"; do
+    real="$(command -v "$t")" || { echo "FAIL: $t is required" >&2; exit 1; }
+    ln -sf "$real" "$dir/$t"
+  done
+}
+timers "$work/timers"
+short_unit=fbx-staging-stop-fbx-staging-check
+long_unit=fbx-staging-stop-fbx-staging-check-long
+launched=$((now - 2 * 3600))
+long_cal="$(date -u -d "@$((launched + 168 * 3600))" '+%Y-%m-%d %H:%M:%S UTC')"
+short_cal="$(date -u -d "@$((launched + 24 * 3600))" '+%Y-%m-%d %H:%M:%S UTC')"
+extend_case() {
+  local answer="$1"
+  rm -rf "$work/state" "$work/psql-fails" "$work/run-fails" "$work/show-wrong" "$work/die-on-stop"
+  mkdir -p "$work/state/fbx-staging-check"
+  printf '%s\n' "$launch_hex" > "$work/state/fbx-staging-check/launch"
+  printf 'regtest\n' > "$work/state/fbx-staging-check/chain"
+  marker fbx-staging-check regtest "$launched"
+  printf '%s|%s\n' "$short_unit" "$short_cal" > "$work/armed"
+  if [ "$answer" = fails ]; then : > "$work/psql-fails"; else printf '%s\n' "$answer" > "$work/psql"; fi
+}
+short_kept() { grep -q "^$short_unit|$short_cal$" "$work/armed" && ! grep -q "^systemctl --user stop $short_unit.timer" "$work/calls"; }
+for case in "none:$launch_hex none" "four:$launch_hex 4" "another-launch:$other_hex 5" "no-answer:fails"; do
+  name="${case%%:*}"
+  extend_case "${case#*:}"
+  run "$work/timers" - extend regtest
+  if [ "$rc" = 0 ] || grep -q '^systemd-run' "$work/calls" || ! short_kept || [ -e "$work/state/fbx-staging-check/extended" ]; then
+    bad "extend.sh with $name: exit $rc, $(said), calls: $(tr '\n' ';' < "$work/calls")"
+  else
+    pass "extend.sh with $name (no committed encoding-5 record of this launch) arms nothing and keeps the 24 h timer: exit $rc"
+  fi
+done
+extend_case "$launch_hex 5"
+: > "$work/run-fails"
+run "$work/timers" - extend regtest
+if [ "$rc" = 0 ] || ! short_kept || [ -e "$work/state/fbx-staging-check/extended" ]; then
+  bad "extend.sh with systemd-run failing: exit $rc, $(said), calls: $(tr '\n' ';' < "$work/calls")"
+else
+  pass "extend.sh with systemd-run failing exits $rc and keeps the 24 h timer armed"
+fi
+extend_case "$launch_hex 5"
+: > "$work/show-wrong"
+run "$work/timers" - extend regtest
+if [ "$rc" = 0 ] || ! short_kept || [ -e "$work/state/fbx-staging-check/extended" ]; then
+  bad "extend.sh with the long timer's calendar unread: exit $rc, $(said), calls: $(tr '\n' ';' < "$work/calls")"
+else
+  pass "extend.sh whose long timer does not show its calendar exits $rc and keeps the 24 h timer armed"
+fi
+extend_case "$launch_hex 5"
+: > "$work/die-on-stop"
+run "$work/timers" - extend regtest
+if [ "$rc" = 0 ] || ! grep -q "^$long_unit|$long_cal$" "$work/armed" || ! grep -q "^$short_unit|" "$work/armed"; then
+  bad "extend.sh killed between arming and stopping: exit $rc, armed: $(tr '\n' ';' < "$work/armed")"
+else
+  pass "extend.sh killed between arming the 168 h timer and stopping the 24 h one leaves both armed"
+fi
+rm -f "$work/die-on-stop"
+run "$work/timers" - extend regtest
+if [ "$rc" != 0 ] || [ "$(grep -c "^$long_unit|" "$work/armed")" != 1 ] || grep -q "^$short_unit|" "$work/armed" \
+  || [ "$(cat "$work/state/fbx-staging-check/extended" 2>/dev/null)" != "$((launched + 168 * 3600))" ]; then
+  bad "extend.sh run again after the kill: exit $rc, $(said), armed: $(tr '\n' ';' < "$work/armed")"
+else
+  pass "extend.sh run again after the kill keeps the one 168 h timer, stops the 24 h one and records the extension"
+fi
+extend_case "$launch_hex 5"
+run "$work/timers" - extend regtest
+first_run="$(grep -n "^systemd-run .*--unit $long_unit" "$work/calls" | head -n 1 | cut -d: -f1)"
+first_stop="$(grep -n "^systemctl --user stop $short_unit.timer" "$work/calls" | head -n 1 | cut -d: -f1)"
+if [ "$rc" != 0 ] || [ -z "$first_run" ] || [ -z "$first_stop" ] || [ "$first_run" -ge "$first_stop" ] \
+  || ! grep -q "^$long_unit|$long_cal$" "$work/armed" || grep -q "^$short_unit|" "$work/armed" || ! grep -q '168 h' "$work/out"; then
+  bad "extend.sh on a switched journal: exit $rc, $(said), calls: $(tr '\n' ';' < "$work/calls")"
+else
+  pass "extend.sh on a journal holding its encoding-5 record arms the 168 h timer at $long_cal, checks it, then stops the 24 h one"
+fi
+for case in "switched:$launch_hex 5:$long_unit" "not-switched:$launch_hex 4:-"; do
+  IFS=: read -r name answer want <<<"$case"
+  extend_case "$answer"
+  printf '%s\n' "$((launched + 168 * 3600))" > "$work/state/fbx-staging-check/extended"
+  : > "$work/armed"
+  set +e
+  out="$(env -i PATH="$work/timers" HOME="$work/home" FBX_STAGING_ROOT="$work/state" \
+    "$bash_exe" -c 'here="$1/deploy/staging"; . "$here/lib.sh"; staging_args regtest; own_marker; restart_deadline' _ "$root" 2>&1)"
+  rc=$?
+  set -e
+  if [ "$want" = - ]; then
+    if [ "$rc" = 0 ] || [ -s "$work/armed" ]; then
+      bad "a restart of an extended journal whose newest record is not encoding 5: exit $rc, '$out', armed: $(tr '\n' ';' < "$work/armed")"
+    else
+      pass "a restart of an extended journal whose newest record is not encoding 5 arms nothing and exits $rc"
+    fi
+  elif [ "$rc" != 0 ] || ! grep -q "^$want|$long_cal$" "$work/armed" || grep -q "^$short_unit|" "$work/armed"; then
+    bad "a restart of an extended, switched journal: exit $rc, '$out', armed: $(tr '\n' ';' < "$work/armed")"
+  else
+    pass "a restart of an extended, switched journal arms the 168 h timer, not the 24 h one"
+  fi
+done
+marker fbx-staging-check regtest "$((now - 25 * 3600))"
+mkdir -p "$work/state/fbx-staging-check"
+printf '%s\n' "$((now - 25 * 3600 + 168 * 3600))" > "$work/state/fbx-staging-check/extended"
+run "$work/all" - up regtest
+if grep -q 'older than' "$work/out"; then
+  bad "up.sh refused an extended journal launched 25 h ago: $(said)"
+else
+  pass "up.sh takes the 168 h limit for an extended journal launched 25 h ago"
+fi
+marker fbx-staging-check regtest "$((now - 169 * 3600))"
+run "$work/all" - up regtest
+if [ "$rc" != 2 ] || ! grep -q 'older than' "$work/out" || [ "$(compose_calls)" != 0 ]; then
+  bad "up.sh with an extended journal launched 169 h ago: exit $rc, $(said)"
+else
+  pass "up.sh refuses an extended journal launched 169 h ago, past the 168 h limit, before any Compose call"
+fi
+rm -rf "$work/state"
 [ "$fails" = 0 ] || exit 1

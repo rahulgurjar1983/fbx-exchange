@@ -49,5 +49,50 @@ def main():
           "wipes the chain it holds coins on")
 
 
+STAGING = ROOT / "deploy" / "staging"
+
+
+def protections():
+    problems = []
+    lib = (STAGING / "lib.sh").read_text()
+    short = re.findall(r"(?m)^journal_limit_hours=([0-9]+)$", lib)
+    long = re.findall(r"(?m)^journal_long_hours=([0-9]+)$", lib)
+    if short != ["24"]:
+        problems.append(f"lib.sh's journal_limit_hours is {short}, not the one 24")
+    if len(long) != 1 or int(long[0]) <= 24:
+        problems.append(f"lib.sh's journal_long_hours is {long}, not one limit over 24")
+    compose = (STAGING / "compose.staging.yaml").read_text()
+    if long and int(long[0]) > 24 and not re.search(r'(?m)^      FBX_PRUNED_SNAPSHOTS: "true"$', compose):
+        problems.append("a limit over 24 h without FBX_PRUNED_SNAPSHOTS: \"true\" for the staging exchange")
+    extend = (STAGING / "extend.sh").read_text() if (STAGING / "extend.sh").exists() else ""
+    if not extend:
+        problems.append("deploy/staging/extend.sh is missing")
+    for need, why in (("journal_switched", "reads the journal for its encoding-5 record"),
+                      ('arm_timer "$long_timer"', "arms the long timer")):
+        if need not in extend:
+            problems.append(f"extend.sh no longer {why}")
+    if 'arm_timer "$long_timer"' in extend and 'systemctl --user stop "$timer.timer"' in extend \
+            and extend.index('arm_timer "$long_timer"') > extend.index('systemctl --user stop "$timer.timer"'):
+        problems.append("extend.sh stops the 24 h timer before it arms the long one")
+    if 'systemctl --user stop "$timer.timer"' not in extend:
+        problems.append("extend.sh never stops the 24 h timer")
+    up = (STAGING / "up.sh").read_text()
+    if "restart_deadline" not in up:
+        problems.append("up.sh arms no deadline timer")
+    wipe = (STAGING / "wipe.sh").read_text()
+    for need, why in (("still hold coins", "refuses while a wallet holds coins"), ("--sweep)", "takes --sweep"),
+                      ('"$long_timer.timer"', "stops the long timer"), ('"$timer.timer"', "stops the 24 h timer")):
+        if need not in wipe:
+            problems.append(f"wipe.sh no longer {why}")
+    if problems:
+        print("FAIL T.3 staging_keeps_its_deadline_timers_and_wallet_protections_and_lifts_the_limit_only_with_pruned_snapshots: "
+              + "; ".join(problems), file=sys.stderr)
+        sys.exit(1)
+    print("PASS T.3 staging_keeps_its_deadline_timers_and_wallet_protections_and_lifts_the_limit_only_with_pruned_snapshots: "
+          "24 h until the journal switched, a longer limit only with FBX_PRUNED_SNAPSHOTS true, the long timer armed before the "
+          "short one stops, and wipe.sh's balance refusal, --sweep and timer stops kept")
+
+
 if __name__ == "__main__":
     main()
+    protections()
