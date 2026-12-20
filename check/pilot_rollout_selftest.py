@@ -976,6 +976,7 @@ def canned(phase, commit):
                     "VALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\n"
                     "VALUE FBX_ACCOUNT_ORDER_MAX - -\nVALUE FBX_ORDER_WINDOW - -\n"
                     "SET FBX_COMPRESSED_SNAPSHOTS 0\nVALUE FBX_COMPRESSED_SNAPSHOTS - -\n"
+                    "SET FBX_PRUNED_SNAPSHOTS 0\nVALUE FBX_PRUNED_SNAPSHOTS - -\n"
                     "SET FBX_POSTGRES_IMAGE 0\nSET FBX_DATABASE_BACKUP_BUCKET 0\nSET FBX_DATABASE_BACKUP_REGION 0\nSET FBX_DATABASE_BACKUP_ENDPOINT 0\nSET FBX_DATA_DIR 0\n"
                     + f"VALUE_HOST FBX_POSTGRES_IMAGE {refs['fbx-postgres']}\nVALUE_PHASE FBX_POSTGRES_IMAGE -\nVALUE_EXCH FBX_POSTGRES_IMAGE -\n"
                     + "VALUE_HOST FBX_DATABASE_BACKUP_BUCKET fbx-pilot-database-backup-688090942172-us-west-2-an\nVALUE_PHASE FBX_DATABASE_BACKUP_BUCKET -\nVALUE_EXCH FBX_DATABASE_BACKUP_BUCKET -\n"
@@ -998,6 +999,7 @@ def canned(phase, commit):
                  + "FACT listeners *:8000,*:8443,127.0.0.1:8080\nFACT listen_settings none\nFACT open_registration false\n"
                  + f"FACT lease {lease}|holder-{lease}\nFACT identity_migrations {'1,9,10' if after else '1,9'}\n"
                  + "FACT exchange_listening FBX_LISTEN 127.0.0.1:8080\nFACT migrations_applied 1\nFACT sqlstate_25p04 0\nFACT compressed_snapshots unset\n"
+                 + "FACT pruned_snapshots unset\nFACT backup_position primary\nFACT newest_snapshot_format 4\n"
                  + image_lines(commit if after else FROM_SHA) + running_lines(commit if after else FROM_SHA) + "DONE\n",
         "backup": "T0 x\nBACKUP_PLAN previous /var/backups/fbx-p9/journal-rows-from-1481000.copy last 3020000 from 3020000 head 3030045 previous_matches yes\n"
                   "BACKUP_CHECK identity_dump ok tables 7\nBACKUP_CHECK kratos_dump ok tables 9\n"
@@ -2381,6 +2383,8 @@ elif "pg_get_functiondef" in sql:
     print("CREATE OR REPLACE FUNCTION public.fbx_append()\n AS $$ x $$")
 elif "pg_stat_user_tables" in sql:
     print("212 seq_tup_read 0")
+elif "->'body'->>'format' FROM journal WHERE kind = 'snapshot'" in sql:
+    print(j.get("newest_format", "4"))
 else:
     sys.exit(f"fake psql: unexpected SQL {sql[:80]}")
 """
@@ -5313,6 +5317,133 @@ def readers_rig(tmp, name, from_readers=True, commit_readers=True, **keys):
     return r
 
 
+SWITCH_READERS = "pub const SNAPSHOT_SWITCH_READERS: u32 = 5;\n"
+NO_SWITCH_READERS = "pub const SNAPSHOT_FORMAT_5: u32 = 5;\n"
+
+
+def switch_rig(tmp, name, from_readers=True, commit_readers=True, **keys):
+    r = limit_rig(tmp, name, **keys)
+    old = r.commit
+    kinds = r.root / "crates" / "fbx-journal" / "src" / "kinds.rs"
+    kinds.parent.mkdir(parents=True, exist_ok=True)
+    marker = {True: SWITCH_READERS, False: NO_SWITCH_READERS}
+    kinds.write_text(marker.get(from_readers, from_readers))
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the release running before the rollout")
+    running = r.git("rev-parse", "HEAD").strip()
+    kinds.write_text(marker.get(commit_readers, commit_readers))
+    (r.repo / "pilot-release").write_text(running + "\n")
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the release the rollout rolls")
+    r.git("push", "-q", "origin", "main")
+    r.commit = r.git("rev-parse", "HEAD").strip()
+    spec = json.loads(r.input.read_text())
+    spec["from"] = running
+    r.input.write_text(json.dumps(spec))
+    (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+    for f in (r.fake / "host").rglob("*.txt"):
+        t = f.read_text()
+        for repo in REPO_VARS:
+            t = t.replace(digest(repo, old), digest(repo, r.commit)).replace(digest(repo, FROM_SHA), digest(repo, running))
+        f.write_text(t)
+    return r
+
+
+PRUNED_ON = (("after", "settings", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_PRUNED_SNAPSHOTS"),
+             ("after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_PRUNED_SNAPSHOTS,FBX_LISTEN"),
+             ("after", "settings", "SET FBX_PRUNED_SNAPSHOTS 0", "SET FBX_PRUNED_SNAPSHOTS 2"),
+             ("after", "facts", "FACT pruned_snapshots unset", "FACT pruned_snapshots true"))
+
+
+def roll_pruned_snapshots_are_a_rollout_input(rig):
+    problems = []
+    plays, rc, out = u7_of(RollRig(rig.tmp / "pruned-default"))
+    if rc != 0 or any("pruned_snapshots" in p for p in plays):
+        problems.append(f"with no pruned_snapshots in the input W8 should pass none and U7 should want it unset: {rc} {plays} {out[-200:]}")
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "pruned-off", pruned_snapshots=False))
+    if rc != 0 or any("pruned_snapshots" in p for p in plays):
+        problems.append(f"pruned_snapshots false should pass none to the play and want it unset: {rc} {plays} {out[-200:]}")
+    named = {"pruned_snapshots": True, "expected_new_settings": ["FBX_OPEN_REGISTRATION", "FBX_PRUNED_SNAPSHOTS"]}
+    plays, rc, out = u7_of(switch_rig(rig.tmp, "pruned-named", **named), PRUNED_ON)
+    if not plays or "pruned_snapshots=true" not in plays[0].split() or rc != 34 or "FBX_PRUNED_SNAPSHOTS" not in out:
+        problems.append(f"pruned_snapshots true should go to the play, and a host whose exchange does not run it should stop U7 with 34 naming it: {rc} {plays} {out[-200:]}")
+    kept = PRUNED_ON + (("after", "settings", "VALUE FBX_PRUNED_SNAPSHOTS - -", "VALUE FBX_PRUNED_SNAPSHOTS true true"),)
+    plays, rc, out = u7_of(switch_rig(rig.tmp, "pruned-kept", **named), kept)
+    if rc != 0:
+        problems.append(f"a host that runs pruned_snapshots true as the input says should pass U7: {rc} {out[-200:]}")
+    plays, rc, out = u7_of(switch_rig(rig.tmp, "pruned-unexpected", pruned_snapshots=True), kept)
+    if rc != 31 or "FBX_PRUNED_SNAPSHOTS" not in out:
+        problems.append(f"pruned_snapshots true without FBX_PRUNED_SNAPSHOTS in expected_new_settings should stop U7 with 31 naming it: {rc} {out[-200:]}")
+    plays, rc, out = u7_of(RollRig(rig.tmp / "pruned-on-without-the-input"),
+                           (("after", "settings", "VALUE FBX_PRUNED_SNAPSHOTS - -", "VALUE FBX_PRUNED_SNAPSHOTS true true"),))
+    if rc != 34 or "FBX_PRUNED_SNAPSHOTS" not in out:
+        problems.append(f"an exchange that prunes while the input does not say so should stop U7 with 34: {rc} {out[-200:]}")
+    for v in ("true", 1, 0, None, "false", ["true"]):
+        r = limit_rig(rig.tmp, f"bad-pruned-{abs(hash(repr(v)))}", pruned_snapshots=v)
+        rc, out, err = r.go()
+        if rc == 0 or f"has a pruned_snapshots of {json.dumps(v)}; it is true or false, and leaving it out means false" not in out + err or r.record("r") \
+                or any(l.startswith(("ssh ", "pilot-play.sh", "hostscript")) for l in r.log().splitlines()):
+            problems.append(f"pruned_snapshots {v!r} should be refused before any step, naming pruned_snapshots: {rc} {(out + err)[-200:]}")
+    check("R.45", "pruned_snapshots_is_a_reviewed_input_the_play_and_u7_follow", problems)
+
+
+def roll_pruned_snapshots_need_the_switch_readers_everywhere(rig):
+    problems = []
+    touched = ("pilot-play.sh", "push-images.sh")
+    stopped = lambda r: r.began("r", "U2") or any(t in r.log() for t in touched)
+    for name, keys, facts, said in (
+            ("on-without-running-readers", {"from_readers": False}, (), "does not hold the switch readers"),
+            ("on-to-a-release-without-readers", {"commit_readers": False}, (), "does not hold the switch readers"),
+            ("on-with-the-verifier", {}, (("FACT backup_position primary", "FACT backup_position verifier"),), "verifier"),
+            ("on-position-unread", {}, (("FACT backup_position primary\n", ""),), "backup_position"),
+            ("on-pruning-unread", {}, (("FACT pruned_snapshots unset\n", ""),), "pruned_snapshots"),
+            ("on-newest-unread", {}, (("FACT newest_snapshot_format 4\n", ""),), "newest_snapshot_format"),
+            ("marker-in-a-comment", {"from_readers": "// pub const SNAPSHOT_SWITCH_READERS: u32 = 5;\n"}, (), "does not hold the switch readers"),
+            ("marker-a-longer-name", {"from_readers": "pub const SNAPSHOT_SWITCH_READERS_OLD: u32 = 5;\n"}, (), "does not hold the switch readers")):
+        r = switch_rig(rig.tmp, f"switch-{name}", pruned_snapshots=True, **keys)
+        for old, new in facts:
+            r.host("before", "facts", lambda t, o=old, w=new: swap(t, o, w))
+        rc, out, err = r.go()
+        if rc == 0 or said not in out + err or stopped(r):
+            problems.append(f"{name}: turning pruned snapshots on should stop at U1 naming {said!r} before anything is touched: {rc} {(out + err)[-300:]}")
+    for name, old, new, said in (("pruning-host", "FACT pruned_snapshots unset", "FACT pruned_snapshots true", "prunes snapshots"),
+                                 ("switched-journal", "FACT newest_snapshot_format 4", "FACT newest_snapshot_format 5", "holds the switch")):
+        r = switch_rig(rig.tmp, f"switch-{name}-to-no-readers", from_readers=True, commit_readers=False)
+        r.host("before", "facts", lambda t, o=old, w=new: swap(t, o, w))
+        rc, out, err = r.go()
+        if rc == 0 or said not in out + err or stopped(r):
+            problems.append(f"{name}: a rollout to a release without the switch readers should stop at U1: {rc} {(out + err)[-300:]}")
+        r = switch_rig(rig.tmp, f"switch-{name}-stale-at-w8", from_readers=True, commit_readers=False)
+        bad = run_to_w8(r)
+        r.host("before", "facts", lambda t, o=old, w=new: swap(t, o, w))
+        rc, out, err = r.go(step="W8")
+        if bad or rc == 0 or said not in out + err or "pilot-play.sh" in r.log():
+            problems.append(f"{name}: W8 should read the host again and refuse a release without the switch readers: {bad} {rc} {(out + err)[-300:]}")
+    r = switch_rig(rig.tmp, "switch-readers-then-on", pruned_snapshots=True,
+                   expected_new_settings=["FBX_OPEN_REGISTRATION", "FBX_PRUNED_SNAPSHOTS"])
+    plays, rc, out = u7_of(r, PRUNED_ON + (("after", "settings", "VALUE FBX_PRUNED_SNAPSHOTS - -", "VALUE FBX_PRUNED_SNAPSHOTS true true"),))
+    if rc != 0 or not plays or plays[0].split()[1] != r.commit or "pruned_snapshots=true" not in plays[0].split():
+        problems.append(f"a rollout from a release with the switch readers may turn pruning on and pass U7: {rc} {plays} {out[-300:]}")
+    for sha, label in (("431560dc8efe5f6056be168fec22f87339803cff", "the pinned pre-S2a reader"),
+                       ("87a96401b693ebbc812ac4c265e42c7e2ad4a335", "the pilot release before slice 15 part 3, merge B")):
+        r = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            problems.append(f"{label} {sha} is not in this clone; fetch the history")
+            continue
+        r = subprocess.run(["git", "-C", str(ROOT), "grep", "-qE", "^pub const SNAPSHOT_SWITCH_READERS:", sha, "--", "crates/fbx-journal/src/kinds.rs"],
+                           capture_output=True, text=True, check=False)
+        if r.returncode != 1:
+            problems.append(f"{label} {sha} holds the switch readers' marker, so the guard would let it read a switched journal (git grep exit {r.returncode})")
+        r = subprocess.run(["git", "-C", str(ROOT), "grep", "-qE", "^pub const SNAPSHOT_FORMAT_5:", sha, "--", "crates/fbx-journal/src/kinds.rs"],
+                           capture_output=True, text=True, check=False)
+        if sha.startswith("431560dc") and r.returncode != 0:
+            problems.append(f"{label} should hold SNAPSHOT_FORMAT_5, which is why it is no marker (git grep exit {r.returncode})")
+    head = (ROOT / "crates" / "fbx-journal" / "src" / "kinds.rs").read_text()
+    if not any(l.startswith("pub const SNAPSHOT_SWITCH_READERS:") for l in head.splitlines()):
+        problems.append("this tree's crates/fbx-journal/src/kinds.rs does not declare SNAPSHOT_SWITCH_READERS")
+    check("R.46", "pruned_snapshots_need_the_switch_readers_in_both_releases_and_no_unreported_verifier_checked_at_u1_and_w8", problems)
+
+
 def roll_compressed_snapshots_need_readers_in_the_running_release(rig):
     problems = []
     touched = ("pilot-play.sh", "push-images.sh")
@@ -5765,6 +5896,7 @@ def main():
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
                 roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
                 roll_compressed_snapshots_need_readers_in_the_running_release,
+                roll_pruned_snapshots_are_a_rollout_input, roll_pruned_snapshots_need_the_switch_readers_everywhere,
                 roll_knows_five_images_and_the_backup_settings, host_settings_name_the_backup_files_and_the_unit,
                 backup_metrics_project_disk_exhaustion,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
