@@ -119,6 +119,16 @@ def main():
         outcome = taken(ENCODER, pilot, out)
         if outcome:
             failures.append(f"the encoder refuses a pilot map with plan 1zs's group: {outcome}")
+        shared = load("snapshot_encoding_4_rehearsal_house_state.json")
+        shared["format"] = 5
+        op = dict(shared["pilot"]["house_operations"])[69]
+        attempts = dict(op["attempts"])
+        attempts[2]["txid"] = attempts[3]["txid"]
+        next(a for a in shared["pilot"]["authorizations"] if a[0] == 69 and a[1] == 2)[2]["inputs_or_nonce"] = 9
+        next(e for e in shared["pilot"]["sender_nonces"] if e[1] == "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266")[2] = 9
+        outcome = taken(ENCODER, shared, out)
+        if outcome:
+            failures.append(f"a spender txid two attempts share does not name the lower-numbered attempt: {outcome}")
         def wallet(state):
             return state["pilot"]["owner_wallets"][1][2]
         def spec_1m_pins(state):

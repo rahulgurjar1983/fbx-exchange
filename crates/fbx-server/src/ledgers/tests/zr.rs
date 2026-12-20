@@ -1633,3 +1633,59 @@ fn a_spender_names_the_first_attempt_with_its_txid() {
         "the spender consumes attempt 1's nonce, not attempt 2's"
     );
 }
+
+/// Plan 1zs slice 15 part 3, merge B (review round 2): a failure spender whose txid two attempts
+/// of an operation share names the lower-numbered attempt in the decoder too, as in the writer
+/// (`a_spender_names_the_first_attempt_with_its_txid`). In `_rehearsal_house`, top-up 69's bump
+/// (attempt 2) takes its cancel's txid (attempt 3, a live failure's spender) and nonce 9: the
+/// object whose house sender has consumed nonce 9 is taken.
+#[test]
+fn the_decoder_names_the_first_attempt_with_a_shared_txid() {
+    use crate::encoding4::Value;
+    let mut object = published(include_str!(
+        "../../../../../check/snapshot_encoding_4_rehearsal_house.hex"
+    ));
+    let txid = |fields: &std::collections::BTreeMap<String, Value>| fields["txid"].clone();
+    let attempts = pilot_entry(&mut object, "house_operations", &[69]);
+    let Some(Value::Array(list)) = attempts.get_mut("attempts") else {
+        panic!("attempts")
+    };
+    let mut by_number = std::collections::BTreeMap::new();
+    for entry in list.iter_mut() {
+        let Value::Array(items) = entry else {
+            panic!("an attempt")
+        };
+        let (Some(Value::Int(n)), Some(Value::Map(fields))) =
+            (items.first().cloned(), items.get_mut(1))
+        else {
+            panic!("[number, map]")
+        };
+        by_number.insert(n, fields);
+    }
+    let cancel = txid(by_number.get(&3).expect("attempt 3"));
+    by_number
+        .get_mut(&2)
+        .expect("attempt 2")
+        .insert("txid".to_owned(), cancel);
+    pilot_entry(&mut object, "authorizations", &[69, 2])
+        .insert("inputs_or_nonce".to_owned(), Value::Int(9));
+    let house = Value::Text("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266".to_owned());
+    let Value::Map(root) = &mut object else {
+        panic!("a snapshot map")
+    };
+    let Some(Value::Map(pilot)) = root.get_mut("pilot") else {
+        panic!("a pilot map")
+    };
+    let Some(Value::Array(nonces)) = pilot.get_mut("sender_nonces") else {
+        panic!("sender_nonces")
+    };
+    for entry in nonces.iter_mut() {
+        if let Value::Array(items) = entry
+            && items.get(1) == Some(&house)
+        {
+            items[2] = Value::Int(9);
+        }
+    }
+    crate::encoding4::encode_state(&object)
+        .expect("the decoder names attempt 2, at nonce 9, for the shared txid");
+}
