@@ -818,7 +818,9 @@ run in the service task's one turn: one `Command` (`CustodySweepAnswer`, `Custod
    listener is 404, and the operators' signed resolution of the same attempt is taken. Wrong
    builds: route `attempt_resolved` on custody; trust the custody CA on the operator listener.
 10. `GET watch` and `GET withdrawals`, pilot-rules journals only (others keep their shape): each
-   entry gains `kind` (`withdrawal`, `sweep`, `top_up`), a sweep `source`, a top-up `sweep`;
+   house operation gains `kind` (`sweep`, `top_up`), a sweep `source`, a top-up `sweep`, and a
+   withdrawal keeps its shape byte for byte (as built: plan 1zo's fixture test pins it, so
+   `withdrawal` is the absent kind and `gas` and `executions` appear only where they exist);
    outcomes and failure spenders gain `gas`; `watch` gains per operation `executions` `[{attempt,
    occurrence, txid, block, gas, network_fee, position, live}]` (`Ledgers::view_of`,
    `watch_answer`). Test 3. Wrong builds: a reopened execution listed live; no `kind`.

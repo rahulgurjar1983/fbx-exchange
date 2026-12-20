@@ -480,8 +480,10 @@ booked, null otherwise), are present-only fields of a pilot-rules journal's call
 journal, checked before the lease; `address_requests` answers `index` (null on a Bitcoin rail) in
 a pilot-rules journal only; the signed `address` call carries `index`, `nonce` and `operators`
 together, and a call equal to the bound record answers it; `watch` and `withdrawals` give each
-entry its `kind` (`withdrawal`, `sweep` with `source`, `top_up` with `sweep`), outcomes and spenders
-their `gas`, and `watch` each operation's `executions`, in a pilot-rules journal only.
+house operation its `kind` (`sweep` with `source`, `top_up` with `sweep`), outcomes and spenders
+whose records carry gas their `gas`, and `watch` each operation with a failed execution its
+`executions`, in a pilot-rules journal only; an entry without any of them keeps the shape it had,
+byte for byte (plan 1zo's guarantee), so an entry without `kind` is a withdrawal.
 
 ## 4. The custody lease
 
