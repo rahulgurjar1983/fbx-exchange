@@ -255,6 +255,20 @@ amendments; the code review checks them. The build starts once PR #414 has merge
   copies the body once into a shared buffer the put clones by reference, and the put sends
   `x-amz-checksum-sha256` from the worker with payload signing disabled (`UNSIGNED-PAYLOAD`), so
   the bucket's own SHA-256 check carries the payload's integrity instead of the signature.
+- Payload signing off for segment puts (owner decision after Codex code review 1, accepted). The
+  put sends `x-amz-checksum-sha256` from the worker and `UNSIGNED-PAYLOAD`. The pinned SigV4
+  signer includes the supplied checksum header in the signed headers, so the signature still
+  binds the body's hash, and the bucket checks the body against that hash before it stores it
+  (`the_bucket_refuses_a_segment_body_that_does_not_match_its_checksum`, against MinIO). What is
+  given up: no direct signature over the payload; the guarantee rests on the bucket verifying
+  the checksum. TLS is not universal: the pilot's S3 endpoints are HTTPS, but other deployments
+  take any configured endpoint and the Compose stack's MinIO is plain HTTP.
+- A session that is released or dropped asks its held rebuild to stop, and a worker checks the
+  flag before it starts, so one queued in a full blocking pool does no work after shutdown
+  (Codex code review 1).
+- If even a one-record definition is late every time, the archive cannot progress; nothing in
+  this plan hides that: the records-outage accounting (`service.rs` `outage_at`, 5 s) reports it
+  as an outage, as it reports any archive that does not advance.
 - Rebuild steps are logged beside a trace's events, not among them, so the existing trace
   equality tests do not depend on task ids. `SegmentStore::put` (still used outside the archive)
   logs its parse there too, so T5a sees a parse left on the caller.
