@@ -77,8 +77,11 @@ def protections():
     if 'systemctl --user stop "$timer.timer"' not in extend:
         problems.append("extend.sh never stops the 24 h timer")
     up = (STAGING / "up.sh").read_text()
-    if "restart_deadline" not in up:
+    first_service = up.find("compose up -d --wait --quiet-pull exchange")
+    if "deadline_before_services" not in up:
         problems.append("up.sh arms no deadline timer")
+    elif first_service < 0 or up.index("deadline_before_services") > first_service:
+        problems.append("up.sh starts the exchange before it arms a deadline")
     wipe = (STAGING / "wipe.sh").read_text()
     for need, why in (("still hold coins", "refuses while a wallet holds coins"), ("--sweep)", "takes --sweep"),
                       ('"$long_timer.timer"', "stops the long timer"), ('"$timer.timer"', "stops the 24 h timer")):

@@ -354,6 +354,47 @@ for case in "switched:$launch_hex 5:$long_unit" "not-switched:$launch_hex 4:-"; 
     pass "a restart of an extended, switched journal arms the 168 h timer, not the 24 h one"
   fi
 done
+before_services() {
+  set +e
+  out="$(env -i PATH="$work/timers" HOME="$work/home" FBX_STAGING_ROOT="$work/state" \
+    "$bash_exe" -c 'here="$1/deploy/staging"; . "$here/lib.sh"; staging_args regtest; own_marker; deadline_before_services' _ "$root" 2>&1)"
+  rc=$?
+  set -e
+}
+stack_stopped() { grep -qE '^docker compose .* stop( |$)' "$work/calls"; }
+for case in "reboot-query-fails:fails:-" "reboot-arm-fails:$launch_hex 5:run-fails"; do
+  IFS=: read -r name answer plant <<<"$case"
+  extend_case "$answer"
+  printf '%s\n' "$((launched + 168 * 3600))" > "$work/state/fbx-staging-check/extended"
+  : > "$work/armed"
+  : > "$work/calls"
+  [ "$plant" = - ] || : > "$work/$plant"
+  before_services
+  if [ "$rc" = 0 ] || ! stack_stopped || grep -qE '^docker compose .* up .*(exchange|custody)' "$work/calls"; then
+    bad "an extended stack after a reboot ($name): exit $rc, '$out', calls: $(tr '\n' ';' < "$work/calls")"
+  else
+    pass "an extended stack after a reboot ($name) starts neither the exchange nor custody, stops the stack and exits $rc"
+  fi
+done
+extend_case "$launch_hex 5"
+printf '%s\n' "$((launched + 168 * 3600))" > "$work/state/fbx-staging-check/extended"
+: > "$work/armed"
+: > "$work/calls"
+before_services
+if [ "$rc" != 0 ] || stack_stopped || ! grep -q "^$long_unit|$long_cal$" "$work/armed"; then
+  bad "an extended, switched stack after a reboot: exit $rc, '$out', armed: $(tr '\n' ';' < "$work/armed")"
+else
+  pass "an extended, switched stack after a reboot arms the 168 h timer before any service but its database starts"
+fi
+extend_case "$launch_hex 4"
+: > "$work/armed"
+: > "$work/calls"
+before_services
+if [ "$rc" != 0 ] || ! grep -q "^$short_unit|$short_cal$" "$work/armed" || grep -q ' psql ' "$work/calls"; then
+  bad "a stack not extended, before its services: exit $rc, '$out', armed: $(tr '\n' ';' < "$work/armed")"
+else
+  pass "a stack not extended arms its 24 h timer before any service starts"
+fi
 marker fbx-staging-check regtest "$((now - 25 * 3600))"
 mkdir -p "$work/state/fbx-staging-check"
 printf '%s\n' "$((now - 25 * 3600 + 168 * 3600))" > "$work/state/fbx-staging-check/extended"
