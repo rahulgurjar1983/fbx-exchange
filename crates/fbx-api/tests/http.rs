@@ -37,6 +37,8 @@ use tokio_postgres::{Client, NoTls};
 
 /// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15, 17, 20 and
 /// 22).
+mod house_journey;
+mod house_routes;
 mod internal_calls;
 
 const TEST_CLOCK_ERROR_NS: u64 = 1_000;
@@ -17793,6 +17795,32 @@ fn matrix_body(
         ),
         "/internal/v1/failure_reversed" => failure_reversed_call(holder, token, ids.w3, 1),
         "/internal/v1/cursor" => cursor_call(holder, token, MATRIX_RAIL, &watch_block(2, 1)),
+        "/internal/v1/sweep" => json!({
+            "holder": holder,
+            "token": token,
+            "rail": MATRIX_RAIL,
+            "source": MATRIX_BOUND,
+            "amount": "1",
+            "client_id": 1,
+        }),
+        "/internal/v1/top_up" => json!({
+            "holder": holder,
+            "token": token,
+            "rail": MATRIX_RAIL,
+            "destination": MATRIX_BOUND,
+            "amount": "1",
+            "client_id": 2,
+            "sweep": ids.w1,
+        }),
+        "/internal/v1/execution_failed" => json!({
+            "holder": holder,
+            "token": token,
+            "id": ids.w1,
+            "attempt": 1,
+            "txid": hex32(4),
+            "block": watch_block(2, 1),
+            "gas": {"effective_price": "1", "used": "21000"},
+        }),
         "/internal/v1/cut" => cut_call(holder, token, "BTC"),
         "/internal/v1/reconcile" => {
             let (seq, owed) = cut.map_or((1, 0), |cut| (cut_seq(cut), owed_of(cut)));
@@ -17883,7 +17911,7 @@ async fn custody_lease_row(s: &Server) -> (i64, Option<String>) {
 }
 
 /// Section 4's custody writes, each fenced by its "Fencing" rule.
-const SECTION_4_FENCED: [&str; 19] = [
+const SECTION_4_FENCED: [&str; 22] = [
     "address",
     "credit",
     "removed",
@@ -17903,6 +17931,9 @@ const SECTION_4_FENCED: [&str; 19] = [
     "rail_pause",
     "funding_stop",
     "authorize",
+    "sweep",
+    "top_up",
+    "execution_failed",
 ];
 
 async fn every_fenced_call_is_refused_for_its_lease(
@@ -18322,7 +18353,9 @@ async fn every_journaled_call_returns_its_record_and_waits_for_its_watermark() {
                     internal_calls::Journal::Test => (true, false),
                     internal_calls::Journal::Mainnet => (false, true),
                     internal_calls::Journal::Both => (true, true),
-                    internal_calls::Journal::Elsewhere => (false, false),
+                    internal_calls::Journal::Elsewhere | internal_calls::Journal::PilotRules => {
+                        (false, false)
+                    }
                 },
                 "{path} ran on the journals the list names"
             );

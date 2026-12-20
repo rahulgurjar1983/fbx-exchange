@@ -54,6 +54,8 @@ hex = "0.4"
 
 [dev-dependencies]
 fbx-api = { path = ".", features = ["test-util"] }
+bitcoin = "0.32"
+sha3 = "0.12"
 ed25519-dalek = "3"
 fbx-operator = { path = "../fbx-operator" }
 fbx-test-db = { path = "../fbx-test-db" }

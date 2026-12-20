@@ -18391,6 +18391,62 @@ async fn an_ambiguous_withdrawal_needs_both_operators_to_resolve() {
     replays_alike(&w, writer).await;
 }
 
+/// Plan 1zr S6, "Custody outcomes on uncertain attempts": custody may report that a prepared
+/// transaction confirmed, so an ambiguous withdrawal completes on its own prepared txid on a
+/// paused rail, and the pause stays; another txid and a reopening are refused.
+#[tokio::test]
+async fn an_ambiguous_bitcoin_withdrawal_completes_on_its_prepared_txid_while_paused() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    writer
+        .rail_pause("BTC/bitcoin", "uncertain_send", 0x5401, pilot_now())
+        .await
+        .expect("the custody service pauses the rail");
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    let landing = |txid: [u8; 32]| Landing {
+        attempt: 1,
+        txid,
+        block: Block {
+            hash: [0x33; 32],
+            height: 870_010,
+        },
+        network_fee: 1_410,
+    };
+    let refused = writer
+        .completed(W27, landing(STRANGER_SPEND), pilot_now())
+        .await;
+    assert!(
+        refused.as_ref().is_err_and(WriterError::is_refused),
+        "a completion names its attempt's own txid: {refused:?}"
+    );
+    let reopened = writer.reopened(W27, 1, 1, pilot_now()).await;
+    assert!(
+        reopened.as_ref().is_err_and(WriterError::is_refused),
+        "no reopening from ambiguous: {reopened:?}"
+    );
+    writer
+        .completed(W27, landing(txid32(W27_SEND_TXID)), pilot_now())
+        .await
+        .expect("the prepared send's confirmation completes it");
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::Completed, funds, 0, owed - 21_410),
+        "the hold leaves as paid and the house pays the send's fee"
+    );
+    assert_eq!(
+        writer
+            .rail_state("BTC/bitcoin")
+            .paused
+            .iter()
+            .map(|(cause, _)| cause.as_str())
+            .collect::<Vec<_>>(),
+        ["uncertain_send"],
+        "a completion lifts no pause"
+    );
+    replays_alike(&w, writer).await;
+}
+
 #[tokio::test]
 async fn an_ambiguous_withdrawal_resolved_paid_by_both_operators_completes() {
     let w = world().await;
@@ -18484,18 +18540,19 @@ async fn the_writer_launches_no_pilot_rules_journal() {
         };
         assert!(
             refused.is_refused()
-                && refused
-                    .to_string()
-                    .contains("a pilot-rules journal cannot launch until plan 1zr's slice S6"),
+                && refused.to_string().contains(
+                    "a pilot-rules journal cannot launch until gate G5, the mainnet launch path"
+                ),
             "{what}: {refused}"
         );
     }
 }
 
-/// Plan 1zs slice 15 part 3, merge A2 (row 44): the launch refusal names plan 1zr's slice S6 alone,
-/// since slice 15 snapshots each authorization's `time` and `time_high`.
+/// Plan 1zs slice 15 part 3, merge A2 (row 44), and plan 1zr S6 row 11: the launch refusal names
+/// gate G5 alone, since slice 15 snapshots each authorization's `time` and `time_high` and S6
+/// does not lift it.
 #[tokio::test]
-async fn a_pilot_rules_launch_waits_only_for_slice_s6() {
+async fn a_pilot_rules_launch_waits_only_for_gate_g5() {
     let rehearsal: serde_json::Value = serde_json::from_str(include_str!(
         "../../fbx-journal/tests/record_lines_pilot_eth.json"
     ))
@@ -18535,9 +18592,9 @@ async fn a_pilot_rules_launch_waits_only_for_slice_s6() {
         };
         assert!(
             refused.is_refused()
-                && refused
-                    .to_string()
-                    .contains("a pilot-rules journal cannot launch until plan 1zr's slice S6")
+                && refused.to_string().contains(
+                    "a pilot-rules journal cannot launch until gate G5, the mainnet launch path"
+                )
                 && !refused.to_string().contains("slice 15"),
             "{what}: {refused}"
         );
