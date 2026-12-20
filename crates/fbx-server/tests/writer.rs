@@ -11587,6 +11587,90 @@ async fn a_journal_holding_receipt_gas_starts_slow_and_a_refused_snapshot_never_
     assert_eq!(restarted.watch("ETH/ethereum"), watch);
 }
 
+/// The bytes of `check/snapshot_encoding_4_mainnet_early_zr.hex`: the mainnet journal's record 29
+/// in plan 1zr's form of the `pilot` map, as the oracle encodes it.
+fn early_zr_object() -> Vec<u8> {
+    let hex = include_str!("../../../check/snapshot_encoding_4_mainnet_early_zr.hex")
+        .lines()
+        .next()
+        .expect("the published bytes");
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b() {
+    let w = world().await;
+    let records = mainnet_journal();
+    let records = &records[..29];
+    let covers = records.last().expect("record 29").position;
+    let object = early_zr_object();
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(records)
+        .await
+        .expect("the mainnet journal to record 29");
+    let mut chain = Chain::resume(
+        db.tail().await.expect("tail").expect("a tail"),
+        RecordFormat::Two,
+        None,
+    );
+    let named = chain
+        .append(
+            records.last().expect("record 29").time,
+            None,
+            Body::Snapshot {
+                covers,
+                digest: digest(&object),
+                format: fbx_journal::SNAPSHOT_FORMAT_2,
+            },
+        )
+        .expect("a snapshot record naming the new-form object");
+    db.append(std::slice::from_ref(&named))
+        .await
+        .expect("the snapshot record");
+    w.store
+        .put_snapshot(covers, &object, UtcMicros::new(T0))
+        .await
+        .expect("put");
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, "start", LEASE)
+        .await
+        .expect("the lease is free");
+    let e = Writer::start(
+        db,
+        w.store.clone(),
+        records[0].position.generation(),
+        UtcMicros::new(PILOT_NOW),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect_err("the old-form encoder cannot write the record that names the new-form object");
+    assert!(e.is_replay(), "{e}");
+    let text = e.to_string();
+    assert!(
+        text.contains(&named.position.to_string()) && text.contains("but the writer writes"),
+        "{text}"
+    );
+    advance_lease_clock(&w.admin_url, LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "count", LEASE)
+        .await
+        .expect("the lease is free");
+    assert_eq!(
+        db.tail().await.expect("tail").expect("a tail").position,
+        named.position,
+        "the failed start appended nothing"
+    );
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+}
+
 #[tokio::test]
 async fn a_snapshot_of_an_unprepared_authorization_after_a_step_back_is_written_and_used() {
     let w = world().await;

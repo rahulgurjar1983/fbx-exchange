@@ -1313,18 +1313,29 @@ fn markets(v: &Value) -> Enc {
     })
 }
 
-fn proof(v: &Value) -> Enc {
+/// A failure's proof. Under plan 1zr's form an Ethereum spender carries its `gas` between
+/// `block` and `txid`: a gas map, or null for a spender that is not one of our unbooked attempts.
+fn proof(v: &Value, gassed: bool) -> Enc {
     need(items(v).is_some_and(|l| !l.is_empty()), || {
         "proof: not a non-empty array".to_owned()
     })?;
     rising(v, |e| get(e, "attempt").clone(), "proof")?;
+    let spender_gas = |g: &Value| null_or(g, gas);
     let spenders = |s: &Value| {
         need(items(s).is_some_and(|l| !l.is_empty()), || {
             "proof: spenders is empty".to_owned()
         })?;
         rising(s, |x| get(x, "txid").clone(), "spenders")?;
         array(s, |x| {
-            cmap(x, &[("block", &block), ("txid", &txid)], "spender")
+            if gassed {
+                cmap(
+                    x,
+                    &[("block", &block), ("gas", &spender_gas), ("txid", &txid)],
+                    "spender",
+                )
+            } else {
+                cmap(x, &[("block", &block), ("txid", &txid)], "spender")
+            }
         })
     };
     array(v, |e| {
@@ -1377,7 +1388,41 @@ fn broadcast(v: &Value) -> Enc {
     )
 }
 
-fn settled(v: &Value, what: &str) -> Enc {
+/// A receipt's gas (plan 1zr): `effective_price` and `used`, `used` at least 21,000 and
+/// `effective_price` at least 1.
+fn gas(v: &Value) -> Enc {
+    let out = cmap(
+        v,
+        &[("effective_price", &any_amount), ("used", &any_amount)],
+        "gas",
+    )?;
+    need(
+        number(get(v, "used")) >= 21_000 && number(get(v, "effective_price")) >= 1,
+        || "gas: used below 21,000 or effective_price below 1".to_owned(),
+    )?;
+    Ok(out)
+}
+
+/// A gas map's product, its used times its effective price; none past `i128`.
+fn gas_fee(g: &Value) -> Option<i128> {
+    int(get(g, "used"))?.checked_mul(int(get(g, "effective_price"))?)
+}
+
+/// A settlement's or resolution's `gas` in plan 1zr's form: a gas map on an Ethereum rail, null
+/// on a Bitcoin rail.
+fn rail_gas(g: &Value, ethereum: bool, what: &str) -> Enc {
+    if ethereum {
+        return gas(g);
+    }
+    need(*g == Value::Null, || {
+        format!("{what}: a gas map on a Bitcoin rail")
+    })?;
+    Ok(vec![0xf6])
+}
+
+/// Completions or paid-twice records; `gassed` is the rail's family under plan 1zr's form, which
+/// appends `gas`, and none before it.
+fn settled(v: &Value, what: &str, gassed: Option<bool>) -> Enc {
     rising(
         v,
         |e| {
@@ -1388,31 +1433,33 @@ fn settled(v: &Value, what: &str) -> Enc {
         },
         what,
     )?;
+    let receipt = |g: &Value| rail_gas(g, gassed == Some(true), what);
     array(v, |e| {
-        cmap(
-            e,
-            &[
-                ("attempt", &attempt_number),
-                ("occurrence", &occurrence),
-                ("txid", &txid),
-                ("block", &block),
-                ("network_fee", &any_amount),
-                ("live", &|b: &Value| boolean(b, "live")),
-            ],
-            what,
-        )
+        let mut fields: Vec<Field<'_>> = vec![
+            ("attempt", &attempt_number),
+            ("occurrence", &occurrence),
+            ("txid", &txid),
+            ("block", &block),
+            ("network_fee", &any_amount),
+            ("live", &|b: &Value| boolean(b, "live")),
+        ];
+        if gassed.is_some() {
+            fields.push(("gas", &receipt));
+        }
+        cmap(e, &fields, what)
     })
 }
 
-fn failures(v: &Value) -> Enc {
+fn failures(v: &Value, gassed: bool) -> Enc {
     rising(v, |e| get(e, "occurrence").clone(), "failures")?;
+    let proven = |x: &Value| proof(x, gassed);
     array(v, |e| {
         cmap(
             e,
             &[
                 ("occurrence", &occurrence),
                 ("live", &|b: &Value| boolean(b, "live")),
-                ("proof", &proof),
+                ("proof", &proven),
                 ("network_fee", &any_amount),
             ],
             "failure",
@@ -1473,27 +1520,28 @@ fn disposition_reason(v: &Value) -> Enc {
         )
     })
 }
-fn resolutions(v: &Value) -> Enc {
+fn resolutions(v: &Value, gassed: Option<bool>) -> Enc {
+    let receipt = |g: &Value| rail_gas(g, gassed == Some(true), "resolution");
     let out = array(v, |e| {
-        cmap(
-            e,
-            &[
-                ("attempt", &attempt_number),
-                ("occurrence", &occurrence),
-                ("outcome", &|x| {
-                    text_of(x, Some(&["paid", "not_paid"]), "resolution outcome")
-                }),
-                ("block", &block),
-                ("network_fee", &any_amount),
-                ("before", &|x| {
-                    text_of(x, Some(&["sending", "in_flight"]), "resolution before")
-                }),
-                ("started_at", &position),
-                ("ended_at", &|x| null_or(x, position)),
-                ("untouched", &|x| boolean(x, "resolution untouched")),
-            ],
-            "resolution",
-        )
+        let mut fields: Vec<Field<'_>> = vec![
+            ("attempt", &attempt_number),
+            ("occurrence", &occurrence),
+            ("outcome", &|x: &Value| {
+                text_of(x, Some(&["paid", "not_paid"]), "resolution outcome")
+            }),
+            ("block", &block),
+            ("network_fee", &any_amount),
+            ("before", &|x: &Value| {
+                text_of(x, Some(&["sending", "in_flight"]), "resolution before")
+            }),
+            ("started_at", &position),
+            ("ended_at", &|x: &Value| null_or(x, position)),
+            ("untouched", &|x: &Value| boolean(x, "resolution untouched")),
+        ];
+        if gassed.is_some() {
+            fields.push(("gas", &receipt));
+        }
+        cmap(e, &fields, "resolution")
     })?;
     rising(
         v,
@@ -1632,53 +1680,269 @@ fn enrolled(v: &Value) -> Enc {
     }
     Ok(out)
 }
-fn pilot(v: &Value) -> Enc {
-    cmap(
+fn pilot(v: &Value, zr: bool) -> Enc {
+    let houses = |x: &Value| pairs(x, &[&seq], &house_operation, "house operations");
+    let mut fields: Vec<Field<'_>> = vec![
+        ("owner_wallets", &|x: &Value| {
+            pairs(x, &[&rail, &address], &wallet, "owner_wallets")
+        }),
+        ("enrolled", &enrolled),
+        ("rail_flags", &|x: &Value| {
+            pairs(
+                x,
+                &[&rail],
+                &|f| {
+                    cmap(
+                        f,
+                        &[
+                            ("paused", &|b| boolean(b, "rail paused")),
+                            ("closing", &|b| boolean(b, "rail closing")),
+                            ("funding_stop", &|b| boolean(b, "rail funding_stop")),
+                        ],
+                        "rail flags",
+                    )
+                },
+                "rail flags",
+            )
+        }),
+        ("house_records", &|x: &Value| {
+            pairs(x, &[&rail, &address, &asset], &position, "house records")
+        }),
+        ("authorizations", &|x: &Value| {
+            pairs(
+                x,
+                &[&seq, &attempt_number],
+                &authorization,
+                "authorizations",
+            )
+        }),
+        ("highest_fence", &|x: &Value| {
+            null_or(x, |n| uint(n, 1, MAX53, "highest fence"))
+        }),
+        ("launch_hash", &|x: &Value| hexbytes(x, 32, "launch hash")),
+    ];
+    if zr {
+        fields.push(("house_operations", &houses));
+        fields.push(("executions", &executions));
+        fields.push(("indices", &indices));
+        fields.push(("sender_nonces", &sender_nonces));
+    }
+    fields.push(("clock_high", &time));
+    fields.push(("deposit_day", &deposit_day));
+    fields.push(("deposit_daily", &deposit_daily));
+    cmap(v, &fields, "pilot")
+}
+
+/// What the checks report as they read list entries (failed executions, and an operation's
+/// attempts, resolutions and proof entries): a start and every encode report to [`Unread`], which
+/// notes nothing, and only the test that bounds the work counts.
+pub(crate) trait Reads {
+    /// `n` more list entries were read.
+    fn read(&self, n: usize);
+}
+
+/// The reader of every start and encode: it notes nothing, so it compiles to nothing.
+pub(crate) struct Unread;
+
+impl Reads for Unread {
+    fn read(&self, _: usize) {}
+}
+
+/// A failed execution's attempt, occurrence and map.
+type Entry<'a> = (i128, i128, &'a Value);
+
+/// A `pilot` map's failed executions by operation id, read once, so that each operation's check
+/// reads only its own; every read is reported to `reads`.
+struct Executions<'a, R> {
+    by_op: BTreeMap<i128, Vec<Entry<'a>>>,
+    reads: &'a R,
+}
+
+impl<'a, R: Reads> Executions<'a, R> {
+    fn of(state: &'a Value, reads: &'a R) -> Self {
+        let mut by_op: BTreeMap<i128, Vec<Entry<'a>>> = BTreeMap::new();
+        if pilot_rules(state) {
+            for x in list(get(get(state, "pilot"), "executions")) {
+                reads.read(1);
+                let f = list(x);
+                by_op
+                    .entry(number(&f[0]))
+                    .or_default()
+                    .push((number(&f[1]), number(&f[2]), &f[3]));
+            }
+        }
+        Self { by_op, reads }
+    }
+
+    fn of_op(&self, id: i128) -> &[Entry<'a>] {
+        let entries = self.by_op.get(&id).map_or(&[][..], Vec::as_slice);
+        self.reads.read(entries.len());
+        entries
+    }
+
+    /// Every failed execution with its operation's id, in the map's order: by id, attempt and
+    /// occurrence.
+    fn all(&self) -> impl Iterator<Item = (i128, &Entry<'a>)> {
+        self.by_op.iter().flat_map(|(id, entries)| {
+            self.reads.read(entries.len());
+            entries.iter().map(move |entry| (*id, entry))
+        })
+    }
+}
+
+/// Each operation's send and bump authorizations, in order, read once from the `pilot` map.
+fn authorized_sends(state: &Value) -> BTreeMap<i128, Vec<i128>> {
+    let mut sends: BTreeMap<i128, Vec<i128>> = BTreeMap::new();
+    for e in list(get(get(state, "pilot"), "authorizations")) {
+        let (k, a) = pair(e);
+        if ["send", "bump"].contains(&text_str(get(a, "kind"))) {
+            sends.entry(number(&k[0])).or_default().push(number(&k[1]));
+        }
+    }
+    sends
+}
+
+/// Plan 1zr's keys of the `pilot` map, which come all together or not at all.
+const PILOT_RULES_KEYS: [&str; 4] = ["house_operations", "executions", "indices", "sender_nonces"];
+
+/// Whether a state's `pilot` map is in plan 1zr's form: any of its four keys makes it so, and
+/// the map's key set then requires all four.
+fn pilot_rules(state: &Value) -> bool {
+    matches!(get(state, "pilot"), Value::Map(m) if PILOT_RULES_KEYS.iter().any(|k| m.contains_key(*k)))
+}
+
+/// The Ethereum-family networks, sorted, as the snapshot's rail table names them.
+fn ethereum_networks() -> Vec<&'static str> {
+    RAILS
+        .iter()
+        .map(|r| network_of(r))
+        .filter(|n| fbx_journal::is_ethereum_network(n))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// A house operation (plan 1zr): a sweep or a top-up, with a mainnet withdrawal's attempt fields
+/// in plan 1zr's form.
+fn house_operation(v: &Value) -> Enc {
+    let attempts = |a: &Value| pairs(a, &[&attempt_number], &attempt, "prepared attempts");
+    let completions = |c: &Value| settled(c, "completions", Some(true));
+    let paid_twice = |p: &Value| settled(p, "paid_twice", Some(true));
+    let failed = |f: &Value| failures(f, true);
+    let resolved = |r: &Value| resolutions(r, Some(true));
+    let out = cmap(
         v,
         &[
-            ("owner_wallets", &|x| {
-                pairs(x, &[&rail, &address], &wallet, "owner_wallets")
+            ("kind", &|k: &Value| {
+                text_of(k, Some(&["sweep", "top_up"]), "house operation kind")
             }),
-            ("enrolled", &enrolled),
-            ("rail_flags", &|x| {
-                pairs(
-                    x,
-                    &[&rail],
-                    &|f| {
-                        cmap(
-                            f,
-                            &[
-                                ("paused", &|b| boolean(b, "rail paused")),
-                                ("closing", &|b| boolean(b, "rail closing")),
-                                ("funding_stop", &|b| boolean(b, "rail funding_stop")),
-                            ],
-                            "rail flags",
-                        )
-                    },
-                    "rail flags",
-                )
-            }),
-            ("house_records", &|x| {
-                pairs(x, &[&rail, &address, &asset], &position, "house records")
-            }),
-            ("authorizations", &|x| {
-                pairs(
-                    x,
-                    &[&seq, &attempt_number],
-                    &authorization,
-                    "authorizations",
-                )
-            }),
-            ("highest_fence", &|x| {
-                null_or(x, |n| uint(n, 1, MAX53, "highest fence"))
-            }),
-            ("launch_hash", &|x| hexbytes(x, 32, "launch hash")),
-            ("clock_high", &time),
-            ("deposit_day", &deposit_day),
-            ("deposit_daily", &deposit_daily),
+            ("client_id", &client_id),
+            ("rail", &rail),
+            ("address", &address),
+            ("amount", &|a: &Value| positive(a, "house operation amount")),
+            ("sweep", &|x: &Value| null_or(x, seq)),
+            ("state", &|s: &Value| text_of(s, Some(STATES), "state")),
+            ("attempts", &attempts),
+            ("broadcasts", &|b: &Value| array(b, broadcast)),
+            ("completions", &completions),
+            ("paid_twice", &paid_twice),
+            ("failures", &failed),
+            ("newest_broadcast", &newest_broadcast),
+            ("resolutions", &resolved),
         ],
-        "pilot",
+        "house operation",
+    )?;
+    need(
+        (text_str(get(v, "kind")) == "top_up") == (*get(v, "sweep") != Value::Null),
+        || "house operation: a top-up names its sweep, a sweep names none".to_owned(),
+    )?;
+    let r = text_str(get(v, "rail"));
+    let asset = if text_str(get(v, "kind")) == "sweep" {
+        "USDT"
+    } else {
+        "ETH"
+    };
+    need(
+        asset_of(r) == asset && fbx_journal::is_ethereum_network(network_of(r)),
+        || "house operation: not on its asset's Ethereum rail".to_owned(),
+    )?;
+    Ok(out)
+}
+
+/// A failed execution (plan 1zr): [`id`, `attempt`, `occurrence`, map], its fee its gas product.
+fn execution(v: &Value) -> Enc {
+    let Some([id, attempt_no, occ, map]) = items(v).map(Vec::as_slice) else {
+        return Err("execution: not [id, attempt, occurrence, map]".to_owned());
+    };
+    let mut out = len_head(4, 4)?;
+    out.extend(seq(id)?);
+    out.extend(attempt_number(attempt_no)?);
+    out.extend(occurrence(occ)?);
+    out.extend(cmap(
+        map,
+        &[
+            ("txid", &txid),
+            ("block", &block),
+            ("gas", &gas),
+            ("network_fee", &any_amount),
+            ("live", &|b: &Value| boolean(b, "live")),
+            ("state_before", &|x: &Value| {
+                text_of(x, Some(&["sending", "in_flight"]), "execution state_before")
+            }),
+            ("untouched", &|b: &Value| boolean(b, "execution untouched")),
+        ],
+        "execution",
+    )?);
+    need(
+        gas_fee(get(map, "gas")) == int(get(map, "network_fee")),
+        || "execution: network_fee is not gas used times effective price".to_owned(),
+    )?;
+    Ok(out)
+}
+
+fn executions(v: &Value) -> Enc {
+    need(items(v).is_some(), || "executions: not an array".to_owned())?;
+    let out = array(v, execution)?;
+    rising(
+        v,
+        |x| Value::Array(list(x).iter().take(3).cloned().collect()),
+        "executions",
+    )?;
+    Ok(out)
+}
+
+fn indices(v: &Value) -> Enc {
+    let networks = ethereum_networks();
+    pairs(
+        v,
+        &[&|n| text_of(n, Some(&networks), "index network")],
+        &|i| uint(i, 1, 1 << 31, "next index"),
+        "indices",
     )
+}
+
+fn sender_nonces(v: &Value) -> Enc {
+    let what = "sender_nonces: not an array of [network, address, nonce]";
+    need(
+        items(v).is_some_and(|l| l.iter().all(|x| items(x).is_some_and(|x| x.len() == 3))),
+        || what.to_owned(),
+    )?;
+    rising(
+        v,
+        |x| Value::Array(list(x).iter().take(2).cloned().collect()),
+        "sender_nonces",
+    )?;
+    let networks = ethereum_networks();
+    array(v, |x| {
+        let Some([network, sender, nonce]) = items(x).map(Vec::as_slice) else {
+            return Err(what.to_owned());
+        };
+        let mut out = len_head(4, 3)?;
+        out.extend(text_of(network, Some(&networks), "sender network")?);
+        out.extend(address(sender)?);
+        out.extend(uint(nonce, 0, MAX53, "consumed nonce")?);
+        Ok(out)
+    })
 }
 
 /// Plan 1zs's `deposit_day`: pairs [`asset`, `amount`] for `BTC` and `USDT`.
@@ -1721,7 +1985,9 @@ fn deposit_daily(v: &Value) -> Enc {
     })
 }
 
-fn withdrawal(v: &Value, mainnet: bool) -> Enc {
+fn withdrawal(v: &Value, mainnet: bool, zr: bool) -> Enc {
+    let ethereum = fbx_journal::is_ethereum_network(network_of(text_str(get(v, "rail"))));
+    let gassed = zr.then_some(ethereum);
     let attempts = |a: &Value| {
         if mainnet {
             pairs(a, &[&attempt_number], &attempt, "prepared attempts")
@@ -1729,6 +1995,10 @@ fn withdrawal(v: &Value, mainnet: bool) -> Enc {
             array(a, attempt)
         }
     };
+    let completions = |c: &Value| settled(c, "completions", gassed);
+    let paid_twice = |p: &Value| settled(p, "paid_twice", gassed);
+    let failed = |f: &Value| failures(f, zr && ethereum);
+    let resolved = |r: &Value| resolutions(r, gassed);
     let mut fields: Vec<Field<'_>> = vec![
         ("account", &account),
         ("rail", &rail),
@@ -1739,13 +2009,13 @@ fn withdrawal(v: &Value, mainnet: bool) -> Enc {
         ("state", &|s: &Value| text_of(s, Some(STATES), "state")),
         ("attempts", &attempts),
         ("broadcasts", &|b: &Value| array(b, broadcast)),
-        ("completions", &|c: &Value| settled(c, "completions")),
-        ("paid_twice", &|p: &Value| settled(p, "paid_twice")),
-        ("failures", &failures),
+        ("completions", &completions),
+        ("paid_twice", &paid_twice),
+        ("failures", &failed),
     ];
     if mainnet {
         fields.push(("newest_broadcast", &newest_broadcast));
-        fields.push(("resolutions", &resolutions));
+        fields.push(("resolutions", &resolved));
     }
     cmap(v, &fields, "withdrawal")
 }
@@ -1827,7 +2097,7 @@ fn signed_by(v: &Value, keys: &[Key<'_>], what: &str) -> Enc {
     pairs(v, keys, &|s: &Value| nonzero_signed(s, what), what)
 }
 
-fn custody(v: &Value, mainnet: bool) -> Enc {
+fn custody(v: &Value, mainnet: bool, zr: bool) -> Enc {
     cmap(
         v,
         &[
@@ -1863,7 +2133,7 @@ fn custody(v: &Value, mainnet: bool) -> Enc {
                 )
             }),
             ("withdrawals", &|x: &Value| {
-                pairs(x, &[&seq], &|w| withdrawal(w, mainnet), "withdrawals")
+                pairs(x, &[&seq], &|w| withdrawal(w, mainnet, zr), "withdrawals")
             }),
             ("client_ids", &|x: &Value| {
                 pairs(x, &[&account, &client_id], &seq, "client_ids")
@@ -1964,7 +2234,9 @@ fn key_map(v: &Value) -> Enc {
 /// Encodes a state, every check of the schema's types applied, as the oracle's `snapshot`.
 fn snapshot(v: &Value, format: u32) -> Enc {
     let mainnet = matches!(v, Value::Map(m) if m.contains_key("pilot"));
-    let custody_field = |x: &Value| custody(x, mainnet);
+    let zr = pilot_rules(v);
+    let custody_field = |x: &Value| custody(x, mainnet, zr);
+    let pilot_field = |x: &Value| pilot(x, zr);
     let book_field = |x: &Value| book(x, format);
     let format_field = |x: &Value| fixed_int(x, i128::from(format), "format");
     let mut fields: Vec<Field<'_>> = vec![
@@ -1990,7 +2262,7 @@ fn snapshot(v: &Value, format: u32) -> Enc {
         ("confirmed", &confirmed),
     ];
     if mainnet {
-        fields.push(("pilot", &pilot));
+        fields.push(("pilot", &pilot_field));
     }
     cmap(v, &fields, "snapshot")
 }
@@ -2462,7 +2734,7 @@ fn bitcoin_rail(rail: &str) -> bool {
     fbx_journal::bitcoin_network(network_of(rail)).is_some()
 }
 
-fn pilot_consistent(state: &Value) -> Result<(), String> {
+fn pilot_consistent<R: Reads>(state: &Value, executions: &Executions<'_, R>) -> Result<(), String> {
     let p = get(state, "pilot");
     let c = get(state, "custody");
     let at = number(get(get(state, "position"), "seq"));
@@ -2556,7 +2828,7 @@ fn pilot_consistent(state: &Value) -> Result<(), String> {
         )?;
     }
     owner_wallets_consistent(p, &known, &own, at, &tokens)?;
-    authorizations_consistent(state, !eth.is_empty(), &tokens)?;
+    authorizations_consistent(state, !eth.is_empty(), &tokens, executions)?;
     deposit_day_consistent(p)
 }
 
@@ -2679,21 +2951,382 @@ fn owner_wallets_consistent(
     Ok(())
 }
 
-fn authorizations_consistent(
+/// The operations a `pilot` map's authorizations may name: the user withdrawals, and under plan
+/// 1zr's form the house operations, with each Ethereum network's house address, which sends a
+/// user withdrawal and a top-up.
+struct Operations<'a> {
+    withdrawals: BTreeMap<i128, &'a Value>,
+    house: BTreeMap<i128, &'a Value>,
+    all: BTreeMap<i128, &'a Value>,
+    houses: BTreeMap<&'a str, &'a str>,
+}
+
+impl<'a> Operations<'a> {
+    fn of(state: &'a Value) -> Self {
+        let p = get(state, "pilot");
+        let by_id = |entries: &'a Value| -> BTreeMap<i128, &'a Value> {
+            list(entries)
+                .iter()
+                .map(|e| (number(&pair(e).0[0]), pair(e).1))
+                .collect()
+        };
+        let withdrawals = by_id(get(get(state, "custody"), "withdrawals"));
+        let house = if pilot_rules(state) {
+            by_id(get(p, "house_operations"))
+        } else {
+            BTreeMap::new()
+        };
+        let mut all = withdrawals.clone();
+        all.extend(house.iter().map(|(k, v)| (*k, *v)));
+        let houses = list(get(p, "house_records"))
+            .iter()
+            .filter(|h| fbx_journal::is_ethereum_network(network_of(key_text(h, 0))))
+            .map(|h| (network_of(key_text(h, 0)), text_str(&list(h)[1])))
+            .collect();
+        Self {
+            withdrawals,
+            house,
+            all,
+            houses,
+        }
+    }
+
+    /// The address an operation's Ethereum transactions are sent from: a sweep's source seat, else
+    /// its network's house address.
+    fn sender<'w>(&'w self, id: i128, w: &'w Value) -> Option<&'w str> {
+        if self.house.contains_key(&id) && text_str(get(w, "kind")) == "sweep" {
+            Some(text_str(get(w, "address")))
+        } else {
+            self.houses
+                .get(network_of(text_str(get(w, "rail"))))
+                .copied()
+        }
+    }
+}
+
+fn authorizations_consistent<R: Reads>(
     state: &Value,
     eth_house: bool,
     tokens: &[&str],
+    executions: &Executions<'_, R>,
 ) -> Result<(), String> {
     let p = get(state, "pilot");
     let c = get(state, "custody");
     let at = number(get(get(state, "position"), "seq"));
-    let withdrawals: BTreeMap<i128, &Value> = list(get(c, "withdrawals"))
+    let ops = Operations::of(state);
+    let zr = pilot_rules(state);
+    if zr {
+        house_operations_consistent(state, &ops.house, tokens)?;
+        executions_consistent(executions, &ops.all)?;
+    }
+    let (auths, all_auths) = collect_authorizations(p, c, at, eth_house, &ops, tokens)?;
+    authorization_history(p, &ops.all, &auths, all_auths)?;
+    prepared_consistent(&ops, &auths, zr, executions)?;
+    if zr {
+        indices_consistent(state)?;
+        sender_nonces_consistent(p, &ops, &auths, executions)?;
+    }
+    Ok(())
+}
+
+/// Plan 1zs slice 15 part 3 (3.2): each house operation's id is below the snapshot's position and
+/// no withdrawal's, its client id unique among house operations, a top-up's sweep a lower sweep
+/// on its network, and its address a canonical seat address of its network and no token.
+fn house_operations_consistent(
+    state: &Value,
+    house: &BTreeMap<i128, &Value>,
+    tokens: &[&str],
+) -> Result<(), String> {
+    let c = get(state, "custody");
+    let at = number(get(get(state, "position"), "seq"));
+    let known: BTreeSet<&str> = list(get(state, "rails"))
         .iter()
-        .map(|e| (number(&pair(e).0[0]), pair(e).1))
+        .map(|r| text_str(get(r, "rail")))
         .collect();
-    let (auths, all_auths) = collect_authorizations(p, c, at, eth_house, &withdrawals, tokens)?;
-    authorization_history(p, &withdrawals, &auths, all_auths)?;
-    prepared_consistent(&withdrawals, &auths)
+    let seats: BTreeSet<(&str, &str)> = list(get(c, "addresses"))
+        .iter()
+        .map(|e| (network_of(key_text(e, 1)), text_str(pair(e).1)))
+        .collect();
+    let withdrawals: BTreeSet<i128> = list(get(c, "withdrawals"))
+        .iter()
+        .map(|e| number(&pair(e).0[0]))
+        .collect();
+    let clients: Vec<&Value> = house.values().map(|o| get(o, "client_id")).collect();
+    need(
+        clients.len() == clients.iter().collect::<BTreeSet<_>>().len(),
+        || "house operations: a client_id repeated".to_owned(),
+    )?;
+    for (i, o) in house {
+        need(!withdrawals.contains(i), || {
+            "house operations: an id is also a withdrawal's".to_owned()
+        })?;
+        need(*i < at, || {
+            format!("house operation {i} is not before the snapshot's position {at}")
+        })?;
+        let r = text_str(get(o, "rail"));
+        if text_str(get(o, "kind")) == "top_up" {
+            let swept = int(get(o, "sweep")).and_then(|s| house.get(&s).map(|w| (s, *w)));
+            need(
+                swept.is_some_and(|(s, w)| {
+                    text_str(get(w, "kind")) == "sweep"
+                        && s < *i
+                        && network_of(text_str(get(w, "rail"))) == network_of(r)
+                }),
+                || {
+                    "house operation: a top-up's sweep is not a lower sweep on its network"
+                        .to_owned()
+                },
+            )?;
+        }
+        need(known.contains(r), || {
+            format!("rail {r} is not one of the snapshot's rails")
+        })?;
+        let addr = text_str(get(o, "address"));
+        need(
+            fbx_journal::canonical_address_with_tokens(r, addr, tokens),
+            || "mainnet address: invalid address".to_owned(),
+        )?;
+        need(seats.contains(&(network_of(r), addr)), || {
+            "house operation: address is not a seat address of its network".to_owned()
+        })?;
+    }
+    Ok(())
+}
+
+/// Plan 1zs slice 15 part 3 (3.2): each failed execution names an operation on an Ethereum rail
+/// and a prepared send or bump of it with its txid, its fee at most the attempt's bound; an ended
+/// one is not untouched, and a live one is its attempt's only live outcome.
+fn executions_consistent<R: Reads>(
+    executions: &Executions<'_, R>,
+    operations: &BTreeMap<i128, &Value>,
+) -> Result<(), String> {
+    let mut live_seen = BTreeSet::new();
+    let mut indexed: BTreeMap<i128, OperationIndex<'_>> = BTreeMap::new();
+    for (xid, &(attempt_no, _, body)) in executions.all() {
+        let op = operations
+            .get(&xid)
+            .ok_or("executions: an execution names no operation the snapshot holds")?;
+        need(
+            fbx_journal::is_ethereum_network(network_of(text_str(get(op, "rail")))),
+            || "executions: an execution of an operation off Ethereum".to_owned(),
+        )?;
+        let index = indexed.entry(xid).or_insert_with(|| OperationIndex::of(op));
+        let prepared = index
+            .attempts
+            .get(&attempt_no)
+            .copied()
+            .filter(|item| {
+                ["send", "bump"].contains(&text_str(get(item, "kind")))
+                    && get(item, "txid") == get(body, "txid")
+            })
+            .ok_or("executions: an execution names no prepared send or bump of its operation")?;
+        need(
+            number(get(body, "network_fee")) <= number(get(prepared, "network_fee")),
+            || {
+                "executions: an execution's network_fee is above its attempt's prepared network_fee"
+                    .to_owned()
+            },
+        )?;
+        need(
+            live(body) || *get(body, "untouched") == Value::Bool(false),
+            || "executions: an ended execution cannot be untouched".to_owned(),
+        )?;
+        if live(body) {
+            let booked = index.booked.contains(&attempt_no);
+            need(!booked && live_seen.insert((xid, attempt_no)), || {
+                "executions: a live execution of an attempt with a live outcome".to_owned()
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// One operation's prepared attempts by number, and the attempts a live completion, paid-twice
+/// record or resolution books, read once for all of its executions.
+struct OperationIndex<'a> {
+    attempts: BTreeMap<i128, &'a Value>,
+    booked: BTreeSet<i128>,
+}
+
+impl<'a> OperationIndex<'a> {
+    fn of(op: &'a Value) -> Self {
+        let mut attempts = BTreeMap::new();
+        for item in list(get(op, "attempts")) {
+            attempts
+                .entry(number(&pair(item).0[0]))
+                .or_insert(pair(item).1);
+        }
+        let booked = list(get(op, "completions"))
+            .iter()
+            .chain(list(get(op, "paid_twice")))
+            .filter(|item| live(item))
+            .map(|item| number(get(item, "attempt")))
+            .chain(
+                list(get(op, "resolutions"))
+                    .iter()
+                    .filter(|item| *get(item, "ended_at") == Value::Null)
+                    .map(|item| number(get(item, "attempt"))),
+            )
+            .collect();
+        Self { attempts, booked }
+    }
+}
+
+/// Plan 1zs slice 15 part 3 (3.1): `indices` holds one entry per Ethereum-family network of the
+/// rails, each one past the seat addresses on that network's rails.
+fn indices_consistent(state: &Value) -> Result<(), String> {
+    let c = get(state, "custody");
+    let networks: BTreeSet<&str> = list(get(state, "rails"))
+        .iter()
+        .map(|r| network_of(text_str(get(r, "rail"))))
+        .filter(|n| fbx_journal::is_ethereum_network(n))
+        .collect();
+    let want: Vec<Value> = networks
+        .iter()
+        .map(|n| {
+            let seats = list(get(c, "addresses"))
+                .iter()
+                .filter(|e| network_of(key_text(e, 1)) == *n)
+                .count();
+            Value::Array(vec![
+                Value::Text((*n).to_owned()),
+                Value::Int(i128::try_from(seats).unwrap_or(i128::MAX).saturating_add(1)),
+            ])
+        })
+        .collect();
+    need(
+        list(get(get(state, "pilot"), "indices")) == want.as_slice(),
+        || {
+            "indices: not one entry per Ethereum network of the rails, each one past its seat addresses"
+            .to_owned()
+        },
+    )
+}
+
+/// Plan 1zs slice 15 part 3 (3.1): `sender_nonces` holds each sender's highest nonce consumed by
+/// a live completion, paid-twice record, resolution or failed execution, or by one of our
+/// attempts among a live failure's spenders, and no sender that consumed none.
+fn sender_nonces_consistent<R: Reads>(
+    p: &Value,
+    ops: &Operations<'_>,
+    auths: &Authorizations<'_>,
+    executions: &Executions<'_, R>,
+) -> Result<(), String> {
+    let mut used: BTreeMap<(String, String), i128> = BTreeMap::new();
+    for (i, w) in &ops.all {
+        let r = text_str(get(w, "rail"));
+        if !fbx_journal::is_ethereum_network(network_of(r)) {
+            continue;
+        }
+        let mut named: Vec<i128> = list(get(w, "completions"))
+            .iter()
+            .chain(list(get(w, "paid_twice")))
+            .filter(|e| live(e))
+            .map(|e| number(get(e, "attempt")))
+            .collect();
+        named.extend(
+            list(get(w, "resolutions"))
+                .iter()
+                .filter(|e| *get(e, "ended_at") == Value::Null)
+                .map(|e| number(get(e, "attempt"))),
+        );
+        named.extend(
+            executions
+                .of_op(*i)
+                .iter()
+                .filter(|(_, _, body)| live(body))
+                .map(|(n, _, _)| *n),
+        );
+        let ours: BTreeMap<&str, i128> = list(get(w, "attempts"))
+            .iter()
+            .map(|a| (text_str(get(pair(a).1, "txid")), number(&pair(a).0[0])))
+            .collect();
+        for f in list(get(w, "failures")).iter().filter(|f| live(f)) {
+            for e in list(get(f, "proof")) {
+                for s in list(get(e, "spenders")) {
+                    if let Some(n) = ours.get(text_str(get(s, "txid"))) {
+                        named.push(*n);
+                    }
+                }
+            }
+        }
+        for n in named {
+            if let Some(a) = auths.get(i).and_then(|x| x.get(&n)) {
+                let key = (
+                    network_of(r).to_owned(),
+                    ops.sender(*i, w).unwrap_or("").to_owned(),
+                );
+                let nonce = number(get(a, "inputs_or_nonce"));
+                let top = used.get(&key).copied().unwrap_or(-1).max(nonce);
+                used.insert(key, top);
+            }
+        }
+    }
+    let want: Vec<Value> = used
+        .into_iter()
+        .map(|((network, sender), nonce)| {
+            Value::Array(vec![
+                Value::Text(network),
+                Value::Text(sender),
+                Value::Int(nonce),
+            ])
+        })
+        .collect();
+    need(list(get(p, "sender_nonces")) == want.as_slice(), || {
+        "sender_nonces: not each sender's highest nonce consumed by a live final record".to_owned()
+    })
+}
+
+/// An authorization's terms: a user withdrawal's send or bump pays its terms and its cancel zero to
+/// a house address; under plan 1zr's form a sweep's send or bump pays its network's house, a
+/// top-up's its destination, and a house operation's cancel zero to its sender.
+fn authorization_terms(
+    c: &Value,
+    ops: &Operations<'_>,
+    wid: i128,
+    withdrawal: &Value,
+    authorization: &Value,
+) -> Result<(), String> {
+    let rail = text_str(get(withdrawal, "rail"));
+    let destination = text_str(get(authorization, "destination"));
+    let house = ops.house.contains_key(&wid);
+    if house && text_str(get(authorization, "kind")) == "cancel" {
+        need(
+            number(get(authorization, "amount")) == 0
+                && ops.sender(wid, withdrawal) == Some(destination),
+            || "authorizations: a house operation's cancel must pay zero to its sender".to_owned(),
+        )?;
+    } else if house {
+        let to = if text_str(get(withdrawal, "kind")) == "sweep" {
+            ops.houses.get(network_of(rail)).copied()
+        } else {
+            Some(text_str(get(withdrawal, "address")))
+        };
+        need(
+            get(authorization, "amount") == get(withdrawal, "amount") && to == Some(destination),
+            || {
+                "authorizations: a house operation's send or bump pays other than its house or its destination"
+                    .to_owned()
+            },
+        )?;
+    } else if text_str(get(authorization, "kind")) == "cancel" {
+        need(
+            number(get(authorization, "amount")) == 0
+                && list(get(c, "house_addresses")).iter().any(|h| {
+                    key_text(h, 0) == rail
+                        && key_text(h, 1) == text_str(get(authorization, "destination"))
+                        && text_str(pair(h).1) == asset_of(rail)
+                }),
+            || "authorizations: cancel must pay zero to a house address".to_owned(),
+        )?;
+    } else {
+        need(
+            get(authorization, "amount") == get(withdrawal, "amount")
+                && get(authorization, "destination") == get(withdrawal, "to"),
+            || "authorizations: send or bump terms differ from withdrawal".to_owned(),
+        )?;
+    }
+    Ok(())
 }
 
 type Authorizations<'a> = BTreeMap<i128, BTreeMap<i128, &'a Value>>;
@@ -2703,17 +3336,18 @@ fn collect_authorizations<'a>(
     c: &Value,
     at: i128,
     eth_house: bool,
-    withdrawals: &BTreeMap<i128, &Value>,
+    ops: &Operations<'_>,
     tokens: &[&str],
 ) -> Result<(Authorizations<'a>, Vec<(i128, i128)>), String> {
     let mut auths: Authorizations<'a> = BTreeMap::new();
-    let mut reservations: BTreeMap<(String, String), i128> = BTreeMap::new();
+    let mut reservations: BTreeMap<(String, String, String), i128> = BTreeMap::new();
     let mut all_auths = Vec::new();
     for e in list(get(p, "authorizations")) {
         let (keys, authorization) = pair(e);
         let wid = number(&keys[0]);
         let attempt_no = number(&keys[1]);
-        let withdrawal = withdrawals
+        let withdrawal = ops
+            .all
             .get(&wid)
             .ok_or("authorizations: unknown withdrawal")?;
         let ws = text_str(get(withdrawal, "state"));
@@ -2754,23 +3388,7 @@ fn collect_authorizations<'a>(
                 "authorizations: Ethereum house address missing".to_owned()
             })?;
         }
-        if text_str(get(authorization, "kind")) == "cancel" {
-            need(
-                number(get(authorization, "amount")) == 0
-                    && list(get(c, "house_addresses")).iter().any(|h| {
-                        key_text(h, 0) == rail
-                            && key_text(h, 1) == text_str(get(authorization, "destination"))
-                            && text_str(pair(h).1) == asset_of(rail)
-                    }),
-                || "authorizations: cancel must pay zero to a house address".to_owned(),
-            )?;
-        } else {
-            need(
-                get(authorization, "amount") == get(withdrawal, "amount")
-                    && get(authorization, "destination") == get(withdrawal, "to"),
-                || "authorizations: send or bump terms differ from withdrawal".to_owned(),
-            )?;
-        }
+        authorization_terms(c, ops, wid, withdrawal, authorization)?;
         auths
             .entry(wid)
             .or_default()
@@ -2785,8 +3403,13 @@ fn collect_authorizations<'a>(
             } else {
                 vec![number(resources).to_string()]
             };
+            let sender = if bitcoin {
+                String::new()
+            } else {
+                ops.sender(wid, withdrawal).unwrap_or("").to_owned()
+            };
             for resource in rs {
-                let key = (network_of(rail).to_owned(), resource);
+                let key = (network_of(rail).to_owned(), sender.clone(), resource);
                 need(reservations.get(&key).is_none_or(|v| *v == wid), || {
                     "authorizations: live resource reserved by another withdrawal".to_owned()
                 })?;
@@ -2861,11 +3484,13 @@ fn authorization_history(
     Ok(())
 }
 
-fn prepared_consistent(
-    withdrawals: &BTreeMap<i128, &Value>,
+fn prepared_consistent<R: Reads>(
+    ops: &Operations<'_>,
     auths: &Authorizations<'_>,
+    zr: bool,
+    executions: &Executions<'_, R>,
 ) -> Result<(), String> {
-    for (wid, w) in withdrawals {
+    for (wid, w) in ops.withdrawals.iter().chain(&ops.house) {
         let entries = auths.get(wid);
         for e in list(get(w, "attempts")) {
             let (k, a) = pair(e);
@@ -2896,6 +3521,14 @@ fn prepared_consistent(
                         dead.insert(number(get(a, "inputs_or_nonce")));
                     }
                 }
+                for (n, _, body) in executions.of_op(*wid).iter().filter(|_| zr) {
+                    if live(body) {
+                        let a = entries
+                            .and_then(|e| e.get(n))
+                            .ok_or("executions: attempt has no authorization")?;
+                        dead.insert(number(get(a, "inputs_or_nonce")));
+                    }
+                }
             }
             for a in entries.into_iter().flat_map(|x| x.values()) {
                 need(
@@ -2909,10 +3542,11 @@ fn prepared_consistent(
 }
 
 /// The custody state's rules (the oracle's `custody_consistent`).
-fn custody_consistent(state: &Value) -> Result<(), String> {
+fn custody_consistent<R: Reads>(state: &Value, reads: &R) -> Result<(), String> {
+    let executions = Executions::of(state, reads);
     pilot_presence_consistent(state)?;
     if matches!(state, Value::Map(map) if map.contains_key("pilot")) {
-        pilot_consistent(state)?;
+        pilot_consistent(state, &executions)?;
     }
     for house in list(get(get(state, "custody"), "house_addresses")) {
         let fields = list(house);
@@ -2927,8 +3561,16 @@ fn custody_consistent(state: &Value) -> Result<(), String> {
     let c = get(state, "custody");
     let withdrawals = list(get(c, "withdrawals"));
     let mut holds: BTreeMap<(String, String), BigInt> = BTreeMap::new();
+    let sends = authorized_sends(state);
     for w in withdrawals {
-        withdrawal_consistent(w, &mut holds, state)?;
+        withdrawal_consistent(w, &mut holds, state, &executions, &sends)?;
+    }
+    if pilot_rules(state) {
+        for h in list(get(get(state, "pilot"), "house_operations")) {
+            let (keys, w) = pair(h);
+            let id = number(keys.first().unwrap_or(&Value::Null));
+            operation_consistent(id, w, state, &executions, &sends)?;
+        }
     }
     let given_held: BTreeMap<(String, String), BigInt> = list(get(c, "held"))
         .iter()
@@ -2945,25 +3587,129 @@ fn custody_consistent(state: &Value) -> Result<(), String> {
     for d in list(get(c, "dispositions")) {
         disposition_consistent(d, state)?;
     }
-    conserved(state)
+    conserved(state, &executions)
+}
+
+/// One operation's lists indexed once for the checks that look into them: its prepared attempts by
+/// number (the first entry of a number, as a search from the front finds it; a mainnet operation's
+/// only), its completions by attempt and occurrence in list order, the attempts with a live
+/// paid-twice record, and per attempt its live completions and live resolutions. Every entry read
+/// and every lookup is reported to `reads`.
+struct OperationLists<'a, R> {
+    attempts: BTreeMap<i128, &'a Value>,
+    completions: BTreeMap<(i128, &'a Value), Vec<&'a Value>>,
+    paid_twice: BTreeSet<i128>,
+    live_completions: BTreeMap<i128, usize>,
+    live_completions_at: BTreeMap<(i128, &'a Value), usize>,
+    live_resolutions: BTreeMap<i128, usize>,
+    reads: &'a R,
+}
+
+impl<'a, R: Reads> OperationLists<'a, R> {
+    fn of(w: &'a Value, mainnet: bool, reads: &'a R) -> Self {
+        let mut lists = Self {
+            attempts: BTreeMap::new(),
+            completions: BTreeMap::new(),
+            paid_twice: BTreeSet::new(),
+            live_completions: BTreeMap::new(),
+            live_completions_at: BTreeMap::new(),
+            live_resolutions: BTreeMap::new(),
+            reads,
+        };
+        if mainnet {
+            for a in list(get(w, "attempts")) {
+                reads.read(1);
+                lists
+                    .attempts
+                    .entry(number(&pair(a).0[0]))
+                    .or_insert(pair(a).1);
+            }
+        }
+        for e in list(get(w, "completions")) {
+            reads.read(1);
+            let key = (number(get(e, "attempt")), get(e, "occurrence"));
+            lists.completions.entry(key).or_default().push(e);
+            if live(e) {
+                let n = lists.live_completions.entry(key.0).or_insert(0);
+                *n = n.saturating_add(1);
+                let n = lists.live_completions_at.entry(key).or_insert(0);
+                *n = n.saturating_add(1);
+            }
+        }
+        for e in list(get(w, "paid_twice")) {
+            reads.read(1);
+            if live(e) {
+                lists.paid_twice.insert(number(get(e, "attempt")));
+            }
+        }
+        for r in list(get(w, "resolutions")) {
+            reads.read(1);
+            if *get(r, "ended_at") == Value::Null {
+                let n = lists
+                    .live_resolutions
+                    .entry(number(get(r, "attempt")))
+                    .or_insert(0);
+                *n = n.saturating_add(1);
+            }
+        }
+        lists
+    }
+
+    /// The prepared attempt numbered `n`, as a search of a mainnet operation's attempts finds it.
+    fn attempt(&self, n: i128) -> Option<&'a Value> {
+        self.reads.read(1);
+        self.attempts.get(&n).copied()
+    }
+
+    /// The completions of attempt `n` at `occurrence`, in list order.
+    fn completions_at(&self, n: i128, occurrence: &Value) -> Vec<&'a Value> {
+        self.reads.read(1);
+        self.completions
+            .get(&(n, occurrence))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Whether attempt `n` has a live paid-twice record.
+    fn live_paid_twice(&self, n: i128) -> bool {
+        self.reads.read(1);
+        self.paid_twice.contains(&n)
+    }
+
+    /// Whether attempt `n` has a live completion at an occurrence other than `occurrence`.
+    fn another_live_completion(&self, n: i128, occurrence: &Value) -> bool {
+        self.reads.read(1);
+        let all = self.live_completions.get(&n).copied().unwrap_or(0);
+        let here = self
+            .live_completions_at
+            .get(&(n, occurrence))
+            .copied()
+            .unwrap_or(0);
+        all > here
+    }
+
+    /// How many live resolutions attempt `n` has.
+    fn live_resolutions(&self, n: i128) -> usize {
+        self.reads.read(1);
+        self.live_resolutions.get(&n).copied().unwrap_or(0)
+    }
 }
 
 /// A withdrawal's attempts and the broadcasts and settlements naming them.
-fn attempts_consistent(
+fn attempts_consistent<R: Reads>(
     id: i128,
     w: &Value,
     state: &str,
     mainnet: bool,
     at: i128,
+    zr: bool,
+    lists: &OperationLists<'_, R>,
 ) -> Result<(), String> {
     let attempts = list(get(w, "attempts"));
     let count = attempts.len();
     let attempt_at = |e: &Value| {
         if mainnet {
-            return attempts
-                .iter()
-                .find(|a| number(&pair(a).0[0]) == number(get(e, "attempt")))
-                .map(|a| pair(a).1);
+            return lists.attempt(number(get(e, "attempt")));
         }
         usize::try_from(number(get(e, "attempt")))
             .ok()
@@ -2984,7 +3730,7 @@ fn attempts_consistent(
         })?;
     }
     if mainnet {
-        mainnet_attempts_consistent(id, w, at)?;
+        mainnet_attempts_consistent(id, w, at, zr, lists)?;
     }
     let settlements: Vec<&Value> = list(get(w, "completions"))
         .iter()
@@ -2997,10 +3743,28 @@ fn attempts_consistent(
                 repr(get(e, "attempt"))
             )
         })?;
-        need(
-            get(a, "txid") == get(e, "txid") && get(a, "network_fee") == get(e, "network_fee"),
-            || format!("withdrawal {id}: a settlement's txid or network fee is not its attempt's"),
-        )?;
+        if zr && *get(e, "gas") != Value::Null {
+            let fee = number(get(e, "network_fee"));
+            need(
+                get(a, "txid") == get(e, "txid")
+                    && gas_fee(get(e, "gas")) == Some(fee)
+                    && fee <= number(get(a, "network_fee")),
+                || {
+                    format!(
+                        "withdrawal {id}: a settlement's txid is not its attempt's, or its network fee not its gas product within the attempt's bound"
+                    )
+                },
+            )?;
+        } else {
+            need(
+                get(a, "txid") == get(e, "txid") && get(a, "network_fee") == get(e, "network_fee"),
+                || {
+                    format!(
+                        "withdrawal {id}: a settlement's txid or network fee is not its attempt's"
+                    )
+                },
+            )?;
+        }
     }
     if let Some(first) = attempts.first().filter(|_| !mainnet) {
         need(text_str(get(first, "kind")) == "send", || {
@@ -3024,14 +3788,42 @@ fn attempts_consistent(
     Ok(())
 }
 
-fn mainnet_attempts_consistent(id: i128, w: &Value, at: i128) -> Result<(), String> {
+/// A resolution's fee: under plan 1zr's form its gas product within its attempt's bound, else
+/// (spec 1m) its prepared attempt's fee.
+fn resolution_fee_consistent(
+    id: i128,
+    r: &Value,
+    prepared: Option<&Value>,
+    zr: bool,
+) -> Result<(), String> {
+    if zr && *get(r, "gas") != Value::Null {
+        let fee = number(get(r, "network_fee"));
+        need(
+            gas_fee(get(r, "gas")) == Some(fee)
+                && prepared.is_some_and(|a| fee <= number(get(a, "network_fee"))),
+            || {
+                format!(
+                    "withdrawal {id}: a resolution's network fee is not its gas product within its attempt's bound"
+                )
+            },
+        )
+    } else {
+        need(
+            prepared.is_some_and(|a| get(r, "network_fee") == get(a, "network_fee")),
+            || format!("withdrawal {id}: resolution fee differs from prepared attempt"),
+        )
+    }
+}
+
+fn mainnet_attempts_consistent<R: Reads>(
+    id: i128,
+    w: &Value,
+    at: i128,
+    zr: bool,
+    lists: &OperationLists<'_, R>,
+) -> Result<(), String> {
     let attempts = list(get(w, "attempts"));
-    let attempt_at = |e: &Value| {
-        attempts
-            .iter()
-            .find(|a| number(&pair(a).0[0]) == number(get(e, "attempt")))
-            .map(|a| pair(a).1)
-    };
+    let attempt_at = |e: &Value| lists.attempt(number(get(e, "attempt")));
     let mut newest = BTreeMap::new();
     for b in list(get(w, "broadcasts")) {
         let n = number(get(b, "attempt"));
@@ -3050,15 +3842,16 @@ fn mainnet_attempts_consistent(id: i128, w: &Value, at: i128) -> Result<(), Stri
     for r in list(get(w, "resolutions")) {
         let n = number(get(r, "attempt"));
         let a = attempt_at(r);
-        need(
+        let rail_ok = if zr {
+            fbx_journal::is_ethereum_network(network_of(text_str(get(w, "rail"))))
+        } else {
             text_str(get(w, "rail")) == "USDT/ethereum"
-                && a.is_some_and(|a| ["send", "bump"].contains(&text_str(get(a, "kind")))),
+        };
+        need(
+            rail_ok && a.is_some_and(|a| ["send", "bump"].contains(&text_str(get(a, "kind")))),
             || format!("withdrawal {id}: resolution requires a prepared Ethereum send or bump"),
         )?;
-        need(
-            a.is_some_and(|a| get(r, "network_fee") == get(a, "network_fee")),
-            || format!("withdrawal {id}: resolution fee differs from prepared attempt"),
-        )?;
+        resolution_fee_consistent(id, r, a, zr)?;
         let start = number(get(get(r, "started_at"), "seq"));
         let end = get(r, "ended_at");
         need(
@@ -3072,12 +3865,7 @@ fn mainnet_attempts_consistent(id: i128, w: &Value, at: i128) -> Result<(), Stri
             *end == Value::Null || *get(r, "untouched") == Value::Bool(false),
             || format!("withdrawal {id}: ended resolution cannot be untouched"),
         )?;
-        let matches: Vec<_> = list(get(w, "completions"))
-            .iter()
-            .filter(|e| {
-                number(get(e, "attempt")) == n && get(e, "occurrence") == get(r, "occurrence")
-            })
-            .collect();
+        let matches = lists.completions_at(n, get(r, "occurrence"));
         if text_str(get(r, "outcome")) == "paid" {
             need(
                 matches.len() == 1
@@ -3091,38 +3879,32 @@ fn mainnet_attempts_consistent(id: i128, w: &Value, at: i128) -> Result<(), Stri
             })?;
         }
         if *end == Value::Null {
+            need(!lists.live_paid_twice(n), || {
+                format!("withdrawal {id}: live resolution overlaps a live paid-twice record")
+            })?;
             need(
-                !list(get(w, "paid_twice"))
-                    .iter()
-                    .any(|e| number(get(e, "attempt")) == n && live(e)),
-                || format!("withdrawal {id}: live resolution overlaps a live paid-twice record"),
-            )?;
-            need(
-                !list(get(w, "completions")).iter().any(|e| {
-                    number(get(e, "attempt")) == n
-                        && live(e)
-                        && get(e, "occurrence") != get(r, "occurrence")
-                }),
+                !lists.another_live_completion(n, get(r, "occurrence")),
                 || format!("withdrawal {id}: live resolution overlaps another live completion"),
             )?;
         }
     }
     for a in attempts {
         let n = number(&pair(a).0[0]);
-        need(
-            list(get(w, "resolutions"))
-                .iter()
-                .filter(|r| number(get(r, "attempt")) == n && *get(r, "ended_at") == Value::Null)
-                .count()
-                <= 1,
-            || format!("withdrawal {id}: multiple live resolutions for an attempt"),
-        )?;
+        need(lists.live_resolutions(n) <= 1, || {
+            format!("withdrawal {id}: multiple live resolutions for an attempt")
+        })?;
     }
     Ok(())
 }
 
-/// Each attempt's completion and paid-twice occurrences are 1 to n.
-fn settled_consistent(id: i128, w: &Value, mainnet: bool) -> Result<(), String> {
+/// Each attempt's completion and paid-twice occurrences are 1 to n; a mainnet attempt's count its
+/// not-paid resolutions too, and under plan 1zr's form its failed executions.
+fn settled_consistent(
+    id: i128,
+    w: &Value,
+    mainnet: bool,
+    executions: &[Entry<'_>],
+) -> Result<(), String> {
     let mut per_attempt: BTreeMap<i128, Vec<i128>> = BTreeMap::new();
     for e in list(get(w, "completions"))
         .iter()
@@ -3142,6 +3924,9 @@ fn settled_consistent(id: i128, w: &Value, mainnet: bool) -> Result<(), String> 
                 .entry(number(get(e, "attempt")))
                 .or_default()
                 .push(number(get(e, "occurrence")));
+        }
+        for (n, occ, _) in executions {
+            per_attempt.entry(*n).or_default().push(*occ);
         }
     }
     for (a, mut occ) in per_attempt {
@@ -3217,8 +4002,55 @@ fn liveness_consistent(id: i128, w: &Value, state: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Plan 1zs slice 15 part 3 (3.2): an Ethereum failure's spenders carry one gas per txid, each
+/// non-null one of our prepared attempts within its bound, and the failure's fee is the sum of
+/// the distinct spenders' gas.
+fn spender_gas_consistent(
+    id: i128,
+    failure: &Value,
+    ours: &BTreeMap<&str, i128>,
+) -> Result<(), String> {
+    let mut gases: BTreeMap<&str, &Value> = BTreeMap::new();
+    for entry in list(get(failure, "proof")) {
+        for spender in list(get(entry, "spenders")) {
+            let txid = text_str(get(spender, "txid"));
+            let gas_map = get(spender, "gas");
+            need(*gases.entry(txid).or_insert(gas_map) == gas_map, || {
+                format!("withdrawal {id}: a spender's gas differs between its proof entries")
+            })?;
+            need(
+                *gas_map == Value::Null
+                    || ours
+                        .get(txid)
+                        .is_some_and(|bound| gas_fee(gas_map).is_some_and(|fee| fee <= *bound)),
+                || {
+                    format!(
+                        "withdrawal {id}: a spender's gas names none of our prepared attempts, or exceeds its bound"
+                    )
+                },
+            )?;
+        }
+    }
+    let distinct = gases
+        .values()
+        .filter(|known| ***known != Value::Null)
+        .map(|known| gas_fee(known).map_or_else(|| BigInt::from(u128::MAX), big))
+        .sum::<BigInt>();
+    need(big(number(get(failure, "network_fee"))) == distinct, || {
+        format!("withdrawal {id}: a failure's network fee is not its spenders' distinct gas")
+    })?;
+    Ok(())
+}
+
 /// Each failure's proof names the send and bump attempts of its time and its fee is theirs.
-fn failures_consistent(id: i128, w: &Value, state: &Value, mainnet: bool) -> Result<(), String> {
+fn failures_consistent<R: Reads>(
+    id: i128,
+    w: &Value,
+    state: &Value,
+    mainnet: bool,
+    authorized: &[i128],
+    reads: &R,
+) -> Result<(), String> {
     let attempts = list(get(w, "attempts"));
     let failures = list(get(w, "failures"));
     let sends: Vec<i128> = attempts
@@ -3235,18 +4067,9 @@ fn failures_consistent(id: i128, w: &Value, state: &Value, mainnet: bool) -> Res
         .filter(|(a, _)| ["send", "bump"].contains(&text_str(get(a, "kind"))))
         .map(|(_, n)| n)
         .collect();
-    let sends: Vec<i128> = if mainnet {
-        list(get(get(state, "pilot"), "authorizations"))
-            .iter()
-            .filter_map(|e| {
-                let (k, a) = pair(e);
-                (number(&k[0]) == id && ["send", "bump"].contains(&text_str(get(a, "kind"))))
-                    .then(|| number(&k[1]))
-            })
-            .collect()
-    } else {
-        sends
-    };
+    let sends: Vec<i128> = if mainnet { authorized.to_vec() } else { sends };
+    reads.read(sends.len());
+    let authorized_sends: BTreeSet<i128> = sends.iter().copied().collect();
     let ours: BTreeMap<&str, i128> = attempts
         .iter()
         .map(|a| if mainnet { pair(a).1 } else { a })
@@ -3265,9 +4088,13 @@ fn failures_consistent(id: i128, w: &Value, state: &Value, mainnet: bool) -> Res
         let proof = list(get(e, "proof"));
         let named: Vec<i128> = proof.iter().map(|p| number(get(p, "attempt"))).collect();
         if mainnet {
-            need(named.iter().all(|n| sends.contains(n)), || {
-                format!("withdrawal {id}: a failure's proof names an unauthorized send or bump")
-            })?;
+            need(
+                named.iter().all(|n| {
+                    reads.read(1);
+                    authorized_sends.contains(n)
+                }),
+                || format!("withdrawal {id}: a failure's proof names an unauthorized send or bump"),
+            )?;
         } else if *get(e, "live") == Value::Bool(true) {
             need(named == sends, || {
                 format!(
@@ -3289,6 +4116,12 @@ fn failures_consistent(id: i128, w: &Value, state: &Value, mainnet: bool) -> Res
                     .map(|s| text_str(get(s, "txid")))
             })
             .collect();
+        if pilot_rules(state)
+            && fbx_journal::is_ethereum_network(network_of(text_str(get(w, "rail"))))
+        {
+            spender_gas_consistent(id, e, &ours)?;
+            continue;
+        }
         let fee = sum(spent.iter().filter_map(|x| ours.get(x).copied()));
         need(
             if mainnet {
@@ -3312,10 +4145,12 @@ fn failures_consistent(id: i128, w: &Value, state: &Value, mainnet: bool) -> Res
     Ok(())
 }
 
-fn withdrawal_consistent(
+fn withdrawal_consistent<R: Reads>(
     entry: &Value,
     holds: &mut BTreeMap<(String, String), BigInt>,
     snapshot: &Value,
+    executions: &Executions<'_, R>,
+    sends: &BTreeMap<i128, Vec<i128>>,
 ) -> Result<(), String> {
     let (keys, w) = pair(entry);
     let id = number(keys.first().unwrap_or(&Value::Null));
@@ -3329,17 +4164,41 @@ fn withdrawal_consistent(
         let more = sum([number(get(w, "amount")), number(get(w, "fee"))]);
         holds.insert(key, [held, more].into_iter().sum());
     }
+    operation_consistent(id, w, snapshot, executions, sends)
+}
+
+/// A withdrawal's or, under plan 1zr's form, a house operation's attempts, settlements,
+/// liveness and failures; a house operation holds nothing and has no fee.
+fn operation_consistent<R: Reads>(
+    id: i128,
+    w: &Value,
+    snapshot: &Value,
+    executions: &Executions<'_, R>,
+    sends: &BTreeMap<i128, Vec<i128>>,
+) -> Result<(), String> {
+    let state = text_str(get(w, "state"));
     let mainnet = matches!(snapshot, Value::Map(m) if m.contains_key("pilot"));
+    let zr = pilot_rules(snapshot);
+    let lists = OperationLists::of(w, mainnet, executions.reads);
     attempts_consistent(
         id,
         w,
         state,
         mainnet,
         number(get(get(snapshot, "position"), "seq")),
+        zr,
+        &lists,
     )?;
-    settled_consistent(id, w, mainnet)?;
+    settled_consistent(id, w, mainnet, executions.of_op(id))?;
     liveness_consistent(id, w, state)?;
-    failures_consistent(id, w, snapshot, mainnet)
+    failures_consistent(
+        id,
+        w,
+        snapshot,
+        mainnet,
+        sends.get(&id).map_or(&[][..], Vec::as_slice),
+        executions.reads,
+    )
 }
 
 fn disposition_consistent(entry: &Value, state: &Value) -> Result<(), String> {
@@ -3543,17 +4402,19 @@ fn inflow(c: &Value, a: &str) -> Result<BigInt, String> {
 }
 
 /// O: the live completions' and paid-twice records' amounts, and every live outcome's network
-/// fee in the rail's fee coin.
-fn outflow(c: &Value, a: &str) -> BigInt {
+/// fee in the rail's fee coin. Under plan 1zr's form a house operation adds its outcomes' fees and
+/// never its amount, and every live failed execution adds its fee.
+fn outflow<R: Reads>(state: &Value, a: &str, executions: &Executions<'_, R>) -> BigInt {
+    let ops = Operations::of(state);
     let mut total: Vec<i128> = Vec::new();
-    for w in list(get(c, "withdrawals")) {
-        let w = pair(w).1;
+    for (id, w) in ops.withdrawals.iter().chain(&ops.house) {
         let r = text_str(get(w, "rail"));
+        let principal = !ops.house.contains_key(id);
         for e in list(get(w, "completions"))
             .iter()
             .chain(list(get(w, "paid_twice")))
         {
-            if live(e) && asset_of(r) == a {
+            if live(e) && asset_of(r) == a && principal {
                 total.push(number(get(w, "amount")));
             }
             if live(e) && fee_coin(r) == a {
@@ -3573,11 +4434,17 @@ fn outflow(c: &Value, a: &str) -> BigInt {
             }
         }
     }
+    for (id, &(_, _, body)) in executions.all() {
+        let rail = ops.all.get(&id).map_or("", |w| text_str(get(w, "rail")));
+        if live(body) && fee_coin(rail) == a {
+            total.push(number(get(body, "network_fee")));
+        }
+    }
     sum(total)
 }
 
 /// Section 4's equation and the gross flow, per asset, on this state.
-fn conserved(state: &Value) -> Result<(), String> {
+fn conserved<R: Reads>(state: &Value, executions: &Executions<'_, R>) -> Result<(), String> {
     let c = get(state, "custody");
     let eng = get(get(state, "book"), "engine");
     for a in ASSET_IDS {
@@ -3596,7 +4463,7 @@ fn conserved(state: &Value) -> Result<(), String> {
             .iter()
             .find(|e| key_text(e, 0) == *a)
             .map_or(0, |e| signed_value(pair(e).1)));
-        let (inflow, outflow) = (inflow(c, a)?, outflow(c, a));
+        let (inflow, outflow) = (inflow(c, a)?, outflow(state, a, executions));
         let left: BigInt = [users(state, a), ledgers, fees].into_iter().sum();
         let right: BigInt = [
             base.clone(),
@@ -3774,18 +4641,18 @@ fn markets_consistent(state: &Value) -> Result<(), String> {
 /// Encodes a state, refusing one that breaks any rule of the schema, as the oracle does: the
 /// types first, then the book's, the custody state's, the limits' and the market limits' rules.
 pub(crate) fn encode_state(v: &Value) -> Enc {
-    encode_state_as(v, FORMAT)
+    encode_state_as(v, FORMAT, &Unread)
 }
 
 /// [`encode_state`] in encoding 5: the same rules, with `book.batches` projected to K.
 pub(crate) fn encode_state_5(v: &Value) -> Enc {
-    encode_state_as(v, FORMAT_5)
+    encode_state_as(v, FORMAT_5, &Unread)
 }
 
-fn encode_state_as(v: &Value, format: u32) -> Enc {
+fn encode_state_as<R: Reads>(v: &Value, format: u32, reads: &R) -> Enc {
     let bytes = snapshot(v, format)?;
     consistent(v, format)?;
-    custody_consistent(v)?;
+    custody_consistent(v, reads)?;
     limits_consistent(v)?;
     markets_consistent(v)?;
     Ok(bytes)
@@ -3814,7 +4681,7 @@ fn decode_as(bytes: &[u8], format: u32) -> Result<Value, String> {
     need(again == bytes, || {
         format!("not encoding {format}'s canonical bytes for the state it holds")
     })?;
-    encode_state_as(&v, format)?;
+    encode_state_as(&v, format, &Unread)?;
     Ok(v)
 }
 

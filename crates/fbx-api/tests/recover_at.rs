@@ -654,7 +654,9 @@ impl Journal {
             settings.retain(|(k, _)| k != name);
             settings.push(((*name).to_owned(), value.clone()));
         }
-        spawn(&settings)
+        let mut x = spawn(&settings);
+        x.chrony = Some(chrony_dir);
+        x
     }
 
     /// Writes house address `n` and gives the exchange's answer. A house address is the same
@@ -840,6 +842,55 @@ impl Journal {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the exchange never took the test's checkpoint");
+    }
+
+    /// Waits until the exchange serves a verified position, and gives it. Serving one needs the
+    /// position and a trusted clock reading: while the clock is not trusted nothing is inside, so
+    /// the route answers `503 backup` (spec 1o section 1), and the exchange reads chrony again on
+    /// its own schedule. `503 backup` is therefore "not yet", read again every 100 ms up to 300
+    /// times, as `verified_run_answers_503_until_the_new_generation_is_acknowledged` waits for
+    /// its acknowledgement; past that bound the last answer fails the test.
+    async fn served_run(&self, x: &mut Exchange) -> serde_json::Value {
+        let mut last = serde_json::Value::Null;
+        for _ in 0..300 {
+            let (status, answer) = self.verified_run(x).await;
+            if status == 200 {
+                return answer;
+            }
+            assert_eq!(
+                (status, answer["code"].as_str()),
+                (503, Some("backup")),
+                "the verified run answers 200 or 503 backup: {answer}"
+            );
+            last = answer;
+            x.alive().await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "reads again every 100 ms until a verified position is served"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the exchange never served a verified position after 300 reads: {last}");
+    }
+
+    /// Waits until the exchange's verified run answers `503 backup`: with the fake chronyc
+    /// hanging, its reads fail and the clock is not trusted, so nothing is inside (spec 1o
+    /// section 1).
+    async fn clock_untrusted(&self, x: &mut Exchange) {
+        for _ in 0..300 {
+            let (status, answer) = self.verified_run(x).await;
+            if status == 503 && answer["code"] == "backup" {
+                return;
+            }
+            assert_eq!(status, 200, "{answer}");
+            x.alive().await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "reads again every 100 ms until a failed clock read makes the run untrusted"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the verified run never answered 503 backup while chronyc hung");
     }
 
     /// Waits until the bucket holds the unbroken run through `seq`.
@@ -1036,6 +1087,7 @@ const LISTEN_SETTINGS: [&str; 4] = [
 struct Exchange {
     child: Child,
     journal: String,
+    chrony: Option<PathBuf>,
     announced: Vec<(
         &'static str,
         tokio::sync::watch::Receiver<Option<SocketAddr>>,
@@ -1080,11 +1132,19 @@ fn spawn(settings: &[(String, String)]) -> Exchange {
     Exchange {
         child,
         journal,
+        chrony: None,
         announced,
     }
 }
 
 impl Exchange {
+    /// Sets how the test's fake chronyc answers each read from now on (`answer`, `slow` or
+    /// `hang`).
+    fn clock_mode(&self, mode: &str) {
+        let dir = self.chrony.as_deref().expect("the test's fake chronyc");
+        write(dir, "mode", &format!("{mode}\n"));
+    }
+
     async fn died(&mut self) -> Option<String> {
         let exit = self.child.try_wait().expect("the child")?;
         let mut stderr = String::new();
@@ -1751,8 +1811,7 @@ async fn a_stored_segment_beyond_the_cut_is_orphaned_under_a_verifier_position()
     let mut x = j.exchange(Mode::Verifier).await;
     x.serving().await;
     j.post_checkpoint(&mut x, checkpoint).await;
-    let (status, run) = j.verified_run(&mut x).await;
-    assert_eq!(status, 200, "{run}");
+    let run = j.served_run(&mut x).await;
     assert_eq!(
         (run["seq"].as_u64(), run["hash"].as_str()),
         (
@@ -1784,6 +1843,27 @@ async fn a_stored_segment_beyond_the_cut_is_orphaned_under_a_verifier_position()
         j.objects().await.contains_key(&past.to_string()),
         "nothing in the bucket is deleted"
     );
+}
+
+#[tokio::test]
+async fn a_posted_checkpoint_is_served_again_once_the_clock_is_trusted() {
+    let (j, checkpoint, _, _, _) = two_stored_segments().await;
+    let mut x = j.exchange(Mode::Verifier).await;
+    x.serving().await;
+    j.post_checkpoint(&mut x, checkpoint).await;
+    x.clock_mode("hang");
+    j.clock_untrusted(&mut x).await;
+    x.clock_mode("answer");
+    let run = j.served_run(&mut x).await;
+    assert_eq!(
+        (run["seq"].as_u64(), run["hash"].as_str()),
+        (
+            Some(checkpoint.position.seq()),
+            Some(checkpoint.hash.to_string().as_str())
+        ),
+        "the exchange answers the checkpoint the test posted: {run}"
+    );
+    x.stop().await;
 }
 
 #[tokio::test]
@@ -2241,12 +2321,16 @@ async fn one_stored_segment() -> (Journal, Checkpoint) {
 async fn a_competing_writer_cannot_take_the_lease_during_the_change() {
     let (j, end) = one_stored_segment().await;
     let g = fresh_generation();
+    let mut settings = j.fixture_settings(Some(Mode::Primary));
+    settings.push(held_bound());
     let mut held = held(
-        &j.fixture_settings(Some(Mode::Primary)),
+        &settings,
         &cut_at(end.position.seq(), g),
         "hold_before_commit",
     )
     .await;
+    let pid = held.pid.expect("the stop point names the admin session");
+    held_past_the_production_bound(&j.owner().await, pid).await;
     let competitor = JournalDb::connect(&j.url, "a competing writer", LEASE).await;
     assert!(
         competitor.as_ref().is_err_and(fbx_io::IoError::is_held),
@@ -2254,6 +2338,65 @@ async fn a_competing_writer_cannot_take_the_lease_during_the_change() {
     );
     held.resume().await;
     held.finish().await.report();
+    recovery_is_the_record_after(&j, end, g).await;
+}
+
+/// How far the lease clock moves at each of the fixture's long steps: each step stays inside the
+/// lease, and two of them together pass it.
+const SLOW_STEP: Duration = LEASE.saturating_mul(2).checked_div(3).expect("a step");
+
+#[tokio::test]
+async fn a_recovery_whose_steps_together_outlast_the_lease_keeps_it() {
+    let (j, end) = one_stored_segment().await;
+    fbx_test_db::freeze_lease_clock(&j.admin).await;
+    let g = fresh_generation();
+    let mut settings = j.fixture_settings(Some(Mode::Primary));
+    settings.push(held_bound());
+    settings.push((
+        "FBX_RECOVER_AT_STOP".to_owned(),
+        "hold_each_step".to_owned(),
+    ));
+    let mut child = fixture_command(&settings, &cut_at(end.position.seq(), g))
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("the fixture runs");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut lines = tokio::io::BufReader::new(child.stderr.take().expect("stderr")).lines();
+    let mut seen = Vec::new();
+    let mut steps = 0_u32;
+    while let Some(line) = tokio::time::timeout(HELD_BOUND, lines.next_line())
+        .await
+        .expect("the fixture writes or ends within the deadlock bound")
+        .expect("stderr reads")
+    {
+        if line.starts_with("fbx-recover-at: stop point hold_each_step after ") {
+            fbx_test_db::advance_lease_clock(&j.admin, SLOW_STEP).await;
+            steps += 1;
+            stdin
+                .write_all(b"go\n")
+                .await
+                .expect("the fixture reads on");
+        }
+        seen.push(line);
+    }
+    drop(stdin);
+    let mut out = String::new();
+    stdout.read_to_string(&mut out).await.expect("stdout reads");
+    let exit = tokio::time::timeout(HELD_BOUND, child.wait())
+        .await
+        .expect("the fixture ends within the deadlock bound")
+        .expect("an exit status");
+    let done = Run {
+        code: exit.code(),
+        stdout: out,
+        stderr: seen.join("\n"),
+    };
+    assert!(
+        SLOW_STEP.saturating_mul(steps) > LEASE,
+        "the steps together outlast the lease: {steps} of {SLOW_STEP:?}: {done:?}"
+    );
+    done.report();
     recovery_is_the_record_after(&j, end, g).await;
 }
 
@@ -2329,16 +2472,18 @@ async fn a_lost_commit_answer_after_the_commit_is_classed_committed() {
 async fn a_lost_commit_answer_before_the_commit_is_classed_not_committed() {
     let (j, end) = one_stored_segment().await;
     let before = j.contents().await;
+    let mut settings = j.fixture_settings(Some(Mode::Primary));
+    settings.push(held_bound());
     let mut held = held(
-        &j.fixture_settings(Some(Mode::Primary)),
+        &settings,
         &cut_at(end.position.seq(), fresh_generation()),
         "hold_before_commit",
     )
     .await;
     let pid = held.pid.expect("the stop point names the admin session");
-    let ended: bool = j
-        .owner()
-        .await
+    let owner = j.owner().await;
+    held_past_the_production_bound(&owner, pid).await;
+    let ended: bool = owner
         .query_one("SELECT pg_terminate_backend($1)", &[&pid])
         .await
         .expect("the backend is ended")
@@ -2447,6 +2592,41 @@ async fn outlives_the_production_bound(owner: &Client, pid: i32) {
             };
             let (older, waiting): (Option<bool>, bool) = (row.get(0), row.get(1));
             assert!(waiting, "the held transaction of {pid} still waits on its lock");
+            if older == Some(true) {
+                return;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls pg_stat_activity every millisecond until the held transaction is older than the production bound"
+            )]
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the held transaction outlives the production bound within the deadlock bound");
+}
+
+/// Waits until the transaction of `pid`, held at a stop point, is older than the production bound
+/// (`fbx_budget::WRITER_TRANSACTION_BOUND`), read on the database's clock, with its session still
+/// open: what the test does next then cannot depend on how fast it reached the stop point.
+async fn held_past_the_production_bound(owner: &Client, pid: i32) {
+    let bound = i64::try_from(fbx_budget::WRITER_TRANSACTION_BOUND.as_millis()).expect("a bound");
+    tokio::time::timeout(HELD_BOUND, async {
+        loop {
+            let older: Option<bool> = owner
+                .query_opt(
+                    "SELECT clock_timestamp() - a.xact_start > $2::bigint * interval '1 millisecond' \
+                     FROM pg_stat_activity a WHERE a.pid = $1",
+                    &[&pid, &bound],
+                )
+                .await
+                .expect("pg_stat_activity")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the held transaction's session {pid} ended inside the production bound"
+                    )
+                })
+                .get(0);
             if older == Some(true) {
                 return;
             }

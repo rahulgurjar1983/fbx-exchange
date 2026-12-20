@@ -1,0 +1,1260 @@
+{
+  "format": 4,
+  "position": {
+    "gen": "39fa8061a07465137210c5f1c3501ce8",
+    "seq": 91
+  },
+  "hash": "a9735a004aaff8148bb437a6ec3c46a1dfe5a1c6aced5a11fbceac2a017519e1",
+  "rule_version": 2,
+  "record_format": 2,
+  "assets": [
+    {
+      "asset": "BTC",
+      "scale": 8
+    },
+    {
+      "asset": "ETH",
+      "scale": 18
+    },
+    {
+      "asset": "TRX",
+      "scale": 6
+    },
+    {
+      "asset": "USDT",
+      "scale": 6
+    }
+  ],
+  "rails": [
+    {
+      "rail": "BTC/bitcoin-testnet4",
+      "minimum": 10000,
+      "token": null
+    },
+    {
+      "rail": "ETH/ethereum-sepolia",
+      "minimum": 0,
+      "token": null
+    },
+    {
+      "rail": "USDT/ethereum-sepolia",
+      "minimum": 1000000,
+      "token": "0xad83cea67955006af9c6f4c478eeacaf4545271a"
+    }
+  ],
+  "operators": [
+    "792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964",
+    "e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683"
+  ],
+  "limits": [
+    [
+      "BTC",
+      2100000000000000,
+      1800000,
+      1800000,
+      90000
+    ],
+    [
+      "ETH",
+      1000000000000000000000000000,
+      null,
+      null,
+      null
+    ],
+    [
+      "TRX",
+      1000000000000000000,
+      null,
+      null,
+      null
+    ],
+    [
+      "USDT",
+      1000000000000000000,
+      1000000000,
+      1000000000,
+      50000000
+    ]
+  ],
+  "markets": [
+    [
+      "BTC-USDT",
+      10000,
+      200,
+      10000000000,
+      1000000000000,
+      1
+    ]
+  ],
+  "markets_next": null,
+  "terms": {
+    "product": "spot",
+    "base": "BTC",
+    "quote": "USDT",
+    "settlement": "USDT",
+    "tick": 10000,
+    "lot": 10000,
+    "max_lots": 10000000,
+    "rule_version": 2,
+    "expiry": null,
+    "strike": null,
+    "option_type": null,
+    "exercise_style": null,
+    "settlement_style": null,
+    "instrument_id": null
+  },
+  "book": {
+    "engine": {
+      "accounts": [
+        [
+          "0000000000000000000000000000a001",
+          {
+            "funds": {
+              "btc_available": 0,
+              "btc_reserved": 0,
+              "usdt_available": 18000000,
+              "usdt_reserved": 0
+            },
+            "faucet_day": null,
+            "answers": []
+          }
+        ],
+        [
+          "0000000000000000000000000000a002",
+          {
+            "funds": {
+              "btc_available": 0,
+              "btc_reserved": 0,
+              "usdt_available": 10000000,
+              "usdt_reserved": 0
+            },
+            "faucet_day": null,
+            "answers": []
+          }
+        ]
+      ],
+      "live": [],
+      "gone": [],
+      "rotation": [],
+      "opened_this_batch": [
+        "0000000000000000000000000000a001",
+        "0000000000000000000000000000a002"
+      ],
+      "sealed": null,
+      "queued": [],
+      "fee_account": 0
+    },
+    "batches": [],
+    "sealed": null,
+    "reference": null,
+    "placed": [],
+    "last_clear": null,
+    "last_scheduled": null,
+    "recovered_at": null,
+    "launched_at": 1795132800000000
+  },
+  "custody": {
+    "ledgers": [
+      [
+        "ff010000000000000000000000455448",
+        [
+          false,
+          991115000000000000
+        ]
+      ]
+    ],
+    "held": [],
+    "debt": [],
+    "fees": [],
+    "daily": [
+      [
+        "0000000000000000000000000000a001",
+        "USDT",
+        {
+          "day": 20778,
+          "amount": 5000000
+        }
+      ]
+    ],
+    "exchange_daily": [
+      [
+        "USDT",
+        {
+          "day": 20778,
+          "amount": 5000000
+        }
+      ]
+    ],
+    "addresses": [
+      [
+        "0000000000000000000000000000a001",
+        "BTC/bitcoin-testnet4",
+        "tb1qgrpwwpudufy6ed46ysxcgcy6njtc4juk2htzrw"
+      ],
+      [
+        "0000000000000000000000000000a001",
+        "USDT/ethereum-sepolia",
+        "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
+      ],
+      [
+        "0000000000000000000000000000a002",
+        "USDT/ethereum-sepolia",
+        "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+      ]
+    ],
+    "house_addresses": [
+      [
+        "BTC/bitcoin-testnet4",
+        "tb1q7qjvwcn0ae943qldvawkmhaatfvtgxes5alg3m",
+        "BTC"
+      ],
+      [
+        "ETH/ethereum-sepolia",
+        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "ETH"
+      ],
+      [
+        "USDT/ethereum-sepolia",
+        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "USDT"
+      ]
+    ],
+    "dispositions": [
+      [
+        "{\"amount\":\"10000000\",\"k\":3,\"network\":\"ethereum-sepolia\",\"to\":\"0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc\",\"token\":\"0xad83cea67955006af9c6f4c478eeacaf4545271a\",\"txid\":\"ffc5f44f5902ef6e97514aa1899df088e952da542b03e51510a45115fb2920bc\"}",
+        {
+          "occurrence": 1,
+          "kind": "credited",
+          "account": "0000000000000000000000000000a002",
+          "asset": "USDT",
+          "block": {
+            "hash": "09e8e43472773ca105e19fe21025dec10dec89a93b503e023cc14756bc33e291",
+            "height": 26403703
+          },
+          "live": true,
+          "credited_to": null,
+          "rail": "USDT/ethereum-sepolia",
+          "reason": null,
+          "origin": [
+            "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b"
+          ],
+          "inventory_origin": true
+        }
+      ],
+      [
+        "{\"amount\":\"1000000000000000000\",\"k\":0,\"network\":\"ethereum-sepolia\",\"to\":\"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266\",\"token\":null,\"txid\":\"ab59204b8ea967ddb7916b67ec2f1468d458f3cc03d6c81484842f2dc48314cb\"}",
+        {
+          "occurrence": 1,
+          "kind": "house",
+          "account": "ff010000000000000000000000455448",
+          "asset": "ETH",
+          "block": {
+            "hash": "3f9b1c02927218513f3a721663c770f0e6b0da721284d1104285d7b74d0013b0",
+            "height": 26403690
+          },
+          "live": true,
+          "credited_to": null,
+          "rail": "ETH/ethereum-sepolia",
+          "reason": null,
+          "origin": null,
+          "inventory_origin": null
+        }
+      ],
+      [
+        "{\"amount\":\"20000000\",\"k\":1,\"network\":\"ethereum-sepolia\",\"to\":\"0x70997970c51812dc3a010c7d01b50e0d17dc79c8\",\"token\":\"0xad83cea67955006af9c6f4c478eeacaf4545271a\",\"txid\":\"6f8c0c8c86cdabbd8e16c7bb5fd7c47cdbd36a2935f6fe6571062486471b5265\"}",
+        {
+          "occurrence": 1,
+          "kind": "credited",
+          "account": "0000000000000000000000000000a001",
+          "asset": "USDT",
+          "block": {
+            "hash": "d5738db5db3120addd287323f4973219d1193055fd0ab7c3fb4e153ce6559614",
+            "height": 26403701
+          },
+          "live": true,
+          "credited_to": null,
+          "rail": "USDT/ethereum-sepolia",
+          "reason": null,
+          "origin": [
+            "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b"
+          ],
+          "inventory_origin": true
+        }
+      ],
+      [
+        "{\"amount\":\"3000000\",\"k\":2,\"network\":\"ethereum-sepolia\",\"to\":\"0x70997970c51812dc3a010c7d01b50e0d17dc79c8\",\"token\":\"0xad83cea67955006af9c6f4c478eeacaf4545271a\",\"txid\":\"be46847e329cd4c8c3a8b808fb4a780cdc6d57ecbac52b430ec1adb496427b90\"}",
+        {
+          "occurrence": 1,
+          "kind": "credited",
+          "account": "0000000000000000000000000000a001",
+          "asset": "USDT",
+          "block": {
+            "hash": "bbe964857cfa7adfae813c2ef1e2b1d7ab69ec0951fdb571d0890905418328cd",
+            "height": 26403702
+          },
+          "live": true,
+          "credited_to": null,
+          "rail": "USDT/ethereum-sepolia",
+          "reason": null,
+          "origin": [
+            "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b"
+          ],
+          "inventory_origin": true
+        }
+      ]
+    ],
+    "withdrawals": [
+      [
+        36,
+        {
+          "account": "0000000000000000000000000000a001",
+          "rail": "USDT/ethereum-sepolia",
+          "to": "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b",
+          "amount": 5000000,
+          "fee": 0,
+          "client_id": 1,
+          "state": "completed",
+          "attempts": [
+            [
+              1,
+              {
+                "kind": "send",
+                "tx": "02f8b383aa36a70184773594008509502f900082ea6094ad83cea67955006af9c6f4c478eeacaf4545271a80b844a9059cbb0000000000000000000000002dab38adbaa3000ba2e16914e86cb6b30445cb6b00000000000000000000000000000000000000000000000000000000004c4b40c001a0a3540fcdb5bbf8dde898547e7c909677cdda83eb809c550f078ddfeceb4de1f0a016479aadb4a476efefb8333ea307af456a95111e2ab7f68e24ce5d3d2e0f3d85",
+                "txid": "364ab362c856bde4e60620b5e856492133c53cd44527f508877f61215dc33ddb",
+                "network_fee": 2400000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ]
+          ],
+          "broadcasts": [
+            {
+              "attempt": 1,
+              "result": "broadcast",
+              "reason": null
+            }
+          ],
+          "completions": [
+            {
+              "attempt": 1,
+              "occurrence": 1,
+              "txid": "364ab362c856bde4e60620b5e856492133c53cd44527f508877f61215dc33ddb",
+              "block": {
+                "hash": "b24ced540575ff35c26e023649abf63245d4a857e36c34b64bbae70b4b21c054",
+                "height": 26404001
+              },
+              "network_fee": 1500000000000000,
+              "live": true,
+              "gas": {
+                "effective_price": 30000000000,
+                "used": 50000
+              }
+            }
+          ],
+          "paid_twice": [],
+          "failures": [],
+          "newest_broadcast": [
+            [
+              1,
+              "broadcast"
+            ]
+          ],
+          "resolutions": []
+        }
+      ]
+    ],
+    "client_ids": [
+      [
+        "0000000000000000000000000000a001",
+        1,
+        36
+      ]
+    ],
+    "cursors": [],
+    "nonces": [
+      "17612b7a0c918e502531449d8f5efe63",
+      "2a9faea831aef867e1baf89973454053",
+      "35fed92d4d7a2c36bd9bfcb5056dc091",
+      "505f7e4eab2843ca281bf96afac56492",
+      "668f472a0984c28346dc3c05d66a791b",
+      "6eac4bd8472c6454992644d152d7bd1f",
+      "7f32eef9c6b9ce1e4329b3c7e74d0882",
+      "991a95de512a86090a535eea916d7fb8",
+      "994d06aa65de824bec97e74de010229d",
+      "bce362878f27a86e10bf73fac96fdc2b",
+      "c722b0c938cc2c46b380ff778760cdb6",
+      "d01b371bbcccb2702a73f7d2664939c2",
+      "d89fb08ed2a1b45fc3e352030abab287"
+    ],
+    "reconciled": [],
+    "paused": [],
+    "baseline": [],
+    "adjusted": [],
+    "flow": [
+      [
+        "ETH",
+        1011645000000000000
+      ],
+      [
+        "USDT",
+        38000000
+      ]
+    ],
+    "net": [
+      [
+        "USDT",
+        [
+          false,
+          28000000
+        ]
+      ]
+    ]
+  },
+  "keys": {
+    "entries": [],
+    "creation_operations": []
+  },
+  "confirmed": {
+    "last": null,
+    "unconfirmed": null
+  },
+  "pilot": {
+    "owner_wallets": [
+      [
+        "BTC/bitcoin-testnet4",
+        "tb1qjs22q3axflnc3p46jayf92vp7ejtr4mr9zl4q2",
+        {
+          "state": "active",
+          "active_at": 1795219320000000,
+          "added_time": 1795132920000000,
+          "time_high": 1795226580000000,
+          "recovery": null,
+          "events": [
+            {
+              "kind": "added",
+              "position": {
+                "gen": "39fa8061a07465137210c5f1c3501ce8",
+                "seq": 10
+              },
+              "recovery": null
+            }
+          ]
+        }
+      ],
+      [
+        "USDT/ethereum-sepolia",
+        "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b",
+        {
+          "state": "active",
+          "active_at": 1795219320000000,
+          "added_time": 1795132920000000,
+          "time_high": 1795226580000000,
+          "recovery": null,
+          "events": [
+            {
+              "kind": "added",
+              "position": {
+                "gen": "39fa8061a07465137210c5f1c3501ce8",
+                "seq": 11
+              },
+              "recovery": null
+            }
+          ]
+        }
+      ]
+    ],
+    "enrolled": [
+      [
+        "retail-1",
+        "0000000000000000000000000000a001"
+      ],
+      [
+        "retail-2",
+        "0000000000000000000000000000a002"
+      ]
+    ],
+    "rail_flags": [
+      [
+        "BTC/bitcoin-testnet4",
+        {
+          "paused": false,
+          "closing": false,
+          "funding_stop": false
+        }
+      ],
+      [
+        "ETH/ethereum-sepolia",
+        {
+          "paused": false,
+          "closing": false,
+          "funding_stop": false
+        }
+      ],
+      [
+        "USDT/ethereum-sepolia",
+        {
+          "paused": false,
+          "closing": false,
+          "funding_stop": false
+        }
+      ]
+    ],
+    "house_records": [
+      [
+        "BTC/bitcoin-testnet4",
+        "tb1q7qjvwcn0ae943qldvawkmhaatfvtgxes5alg3m",
+        "BTC",
+        {
+          "gen": "39fa8061a07465137210c5f1c3501ce8",
+          "seq": 7
+        }
+      ],
+      [
+        "ETH/ethereum-sepolia",
+        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "ETH",
+        {
+          "gen": "39fa8061a07465137210c5f1c3501ce8",
+          "seq": 8
+        }
+      ],
+      [
+        "USDT/ethereum-sepolia",
+        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "USDT",
+        {
+          "gen": "39fa8061a07465137210c5f1c3501ce8",
+          "seq": 9
+        }
+      ]
+    ],
+    "authorizations": [
+      [
+        19,
+        1,
+        {
+          "kind": "send",
+          "destination": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+          "amount": 20000000,
+          "inputs_or_nonce": 0,
+          "fence": 2,
+          "position": {
+            "gen": "39fa8061a07465137210c5f1c3501ce8",
+            "seq": 27
+          },
+          "time": 1795223460000000,
+          "time_high": 1795223460000000,
+          "live": false
+        }
+      ],
+      [
+        20,
+        1,
+        {
+          "kind": "send",
+          "destination": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+          "amount": 5000000000000000,
+          "inputs_or_nonce": 0,
+          "fence": 2,
+          "position": {
+            "gen": "39fa8061a07465137210c5f1c3501ce8",
+            "seq": 21
+          },
+          "time": 1795223100000000,
+          "time_high": 1795223100000000,
+          "live": false
+        }
+      ],
+      [
+        35,
+        1,
+        {
+          "kind": "send",
+          "destination": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+          "amount": 3000000,
+          "inputs_or_nonce": 1,
+          "fence": 2,
+          "position": {
+            "gen": "39fa8061a07465137210c5f1c3501ce8",
+            "seq": 42
+          },
+          "time": 1795224780000000,
+          "time_high": 1795224780000000,
+          "live": false
+        }
+      ],
+      [
+        35,
+        2,
+        {
+          "kind": "send",
+          "destination": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+          "amount": 3000000,
+          "inputs_or_nonce": 2,
+          "fence": 2,
+          "position": {
+            "gen": "39fa8061a07465137210c5f1c3501ce8",
+            "seq": 48
+          },
+          "time": 1795224900000000,
+          "time_high": 1795224900000000,
+          "live": false
+        }
+      ],
+      [
+        36,
+        1,
+        {
+          "kind": "send",
+          "destination": "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b",
+          "amount": 5000000,
+          "inputs_or_nonce": 1,
+          "fence": 2,
+          "position": {
+            "gen": "39fa8061a07465137210c5f1c3501ce8",
+            "seq": 38
+          },
+          "time": 1795224720000000,
+          "time_high": 1795224720000000,
+          "live": false
+        }
+      ],
+      [
+        59,
+        1,
+        {
+          "kind": "send",
+          "destination": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+          "amount": 5000000,
+          "inputs_or_nonce": 0,
+          "fence": 2,
+          "position": {
+            "gen": "39fa8061a07465137210c5f1c3501ce8",
+            "seq": 60
+          },
+          "time": 1795225260000000,
+          "time_high": 1795225260000000,
+          "live": false
+        }
+      ],
+      [
+        68,
+        1,
+        {
+          "kind": "send",
+          "destination": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+          "amount": 5000000,
+          "inputs_or_nonce": 1,
+          "fence": 2,
+          "position": {
+            "gen": "39fa8061a07465137210c5f1c3501ce8",
+            "seq": 84
+          },
+          "time": 1795226460000000,
+          "time_high": 1795226460000000,
+          "live": true
+        }
+      ],
+      [
+        69,
+        1,
+        {
+          "kind": "send",
+          "destination": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+          "amount": 5000000000000000,
+          "inputs_or_nonce": 2,
+          "fence": 2,
+          "position": {
+            "gen": "39fa8061a07465137210c5f1c3501ce8",
+            "seq": 70
+          },
+          "time": 1795225860000000,
+          "time_high": 1795225860000000,
+          "live": false
+        }
+      ],
+      [
+        69,
+        2,
+        {
+          "kind": "bump",
+          "destination": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+          "amount": 5000000000000000,
+          "inputs_or_nonce": 2,
+          "fence": 2,
+          "position": {
+            "gen": "39fa8061a07465137210c5f1c3501ce8",
+            "seq": 74
+          },
+          "time": 1795225920000000,
+          "time_high": 1795225920000000,
+          "live": false
+        }
+      ],
+      [
+        69,
+        3,
+        {
+          "kind": "cancel",
+          "destination": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+          "amount": 0,
+          "inputs_or_nonce": 2,
+          "fence": 2,
+          "position": {
+            "gen": "39fa8061a07465137210c5f1c3501ce8",
+            "seq": 78
+          },
+          "time": 1795225980000000,
+          "time_high": 1795225980000000,
+          "live": false
+        }
+      ]
+    ],
+    "highest_fence": 2,
+    "launch_hash": "9635289fcf1b4378d197e8edaa47c99d1484d7010f47a1870428abe55be5ffa5",
+    "house_operations": [
+      [
+        19,
+        {
+          "kind": "sweep",
+          "client_id": 1,
+          "rail": "USDT/ethereum-sepolia",
+          "address": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+          "amount": 20000000,
+          "sweep": null,
+          "state": "completed",
+          "attempts": [
+            [
+              1,
+              {
+                "kind": "send",
+                "tx": "02f8b383aa36a78084773594008509502f900082ea6094ad83cea67955006af9c6f4c478eeacaf4545271a80b844a9059cbb000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb922660000000000000000000000000000000000000000000000000000000001312d00c001a09f91bd44130f686493fc7670ed310cc1d89fa6dd8e91af702d7e47d2c97d5527a04ab7ad5e1c5a8688cec4ca77ec0f747d25f0a818ab111f16747330845abf2952",
+                "txid": "05a32ae0b21b7e9e54b6239cb599455a2e2dba624122a5bd0cbaadbc47f194a0",
+                "network_fee": 2400000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ]
+          ],
+          "broadcasts": [
+            {
+              "attempt": 1,
+              "result": "broadcast",
+              "reason": null
+            }
+          ],
+          "completions": [
+            {
+              "attempt": 1,
+              "occurrence": 1,
+              "txid": "05a32ae0b21b7e9e54b6239cb599455a2e2dba624122a5bd0cbaadbc47f194a0",
+              "block": {
+                "hash": "e184937e027f4f18fcfcf03935de16e52b33ce8c9246c4ab8e63ddea3b1e3ffc",
+                "height": 26404001
+              },
+              "network_fee": 1500000000000000,
+              "live": true,
+              "gas": {
+                "effective_price": 30000000000,
+                "used": 50000
+              }
+            }
+          ],
+          "paid_twice": [],
+          "failures": [],
+          "newest_broadcast": [
+            [
+              1,
+              "broadcast"
+            ]
+          ],
+          "resolutions": []
+        }
+      ],
+      [
+        20,
+        {
+          "kind": "top_up",
+          "client_id": 2,
+          "rail": "ETH/ethereum-sepolia",
+          "address": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+          "amount": 5000000000000000,
+          "sweep": 19,
+          "state": "completed",
+          "attempts": [
+            [
+              1,
+              {
+                "kind": "send",
+                "tx": "02f87583aa36a78084773594008509502f90008252089470997970c51812dc3a010c7d01b50e0d17dc79c88711c37937e0800080c001a0a46424c20bf3bf716e82916bcb70d55fbbd35c1e06abe0f68ddf126f513e2ac4a05b160d2365d12170b1136c27ae0994765bcee8385eec1f8b0b3e79e858f4e2fa",
+                "txid": "ebe9f8c681bf4c54c9dc63b781ae9eb67158c58508be16ebf6d607ff893e2ba0",
+                "network_fee": 840000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ]
+          ],
+          "broadcasts": [
+            {
+              "attempt": 1,
+              "result": "broadcast",
+              "reason": null
+            }
+          ],
+          "completions": [
+            {
+              "attempt": 1,
+              "occurrence": 1,
+              "txid": "ebe9f8c681bf4c54c9dc63b781ae9eb67158c58508be16ebf6d607ff893e2ba0",
+              "block": {
+                "hash": "31acd7b466f9a88499b3e7ba75baefb85d49df2c6be5aafc47b4090c52531cad",
+                "height": 26404001
+              },
+              "network_fee": 630000000000000,
+              "live": true,
+              "gas": {
+                "effective_price": 30000000000,
+                "used": 21000
+              }
+            }
+          ],
+          "paid_twice": [],
+          "failures": [],
+          "newest_broadcast": [
+            [
+              1,
+              "broadcast"
+            ]
+          ],
+          "resolutions": []
+        }
+      ],
+      [
+        35,
+        {
+          "kind": "sweep",
+          "client_id": 3,
+          "rail": "USDT/ethereum-sepolia",
+          "address": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+          "amount": 3000000,
+          "sweep": null,
+          "state": "completed",
+          "attempts": [
+            [
+              1,
+              {
+                "kind": "send",
+                "tx": "02f8b383aa36a70184773594008509502f900082ea6094ad83cea67955006af9c6f4c478eeacaf4545271a80b844a9059cbb000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb9226600000000000000000000000000000000000000000000000000000000002dc6c0c001a02892f04d8db1fa6d48c5705c87a7d54a4cc5782d6c9a6650cfa3756958ef3a8ea00eaa707785cc609431d4a03e3d7725cd031ccaa486fbf252ebe0f6d31ae77f91",
+                "txid": "e040fa552ff97812bf19a42dad6de2d9addef0b30f6132718985ca233683af5e",
+                "network_fee": 2400000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ],
+            [
+              2,
+              {
+                "kind": "send",
+                "tx": "02f8b383aa36a70284773594008509502f900082ea6094ad83cea67955006af9c6f4c478eeacaf4545271a80b844a9059cbb000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb9226600000000000000000000000000000000000000000000000000000000002dc6c0c001a001585cee19b869b4783a2c94ef52e9011479afbb7ccf7dfa1bf900f4da4b9242a03338c9d995e2d0fbacc61b6f9737721ca27deda4dd104ed22b219d581d6c59e3",
+                "txid": "71f83df3fb84e1833945f7dd3b62ed004ba8aa49ff7d6d9e3f7f40f8f4e5a339",
+                "network_fee": 2400000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ]
+          ],
+          "broadcasts": [
+            {
+              "attempt": 1,
+              "result": "broadcast",
+              "reason": null
+            },
+            {
+              "attempt": 2,
+              "result": "broadcast",
+              "reason": null
+            }
+          ],
+          "completions": [
+            {
+              "attempt": 2,
+              "occurrence": 1,
+              "txid": "71f83df3fb84e1833945f7dd3b62ed004ba8aa49ff7d6d9e3f7f40f8f4e5a339",
+              "block": {
+                "hash": "f6bfa82bd5689b2d6e09137967d63b7b38b10ec5fbaccee79e1250726f46bd38",
+                "height": 26404001
+              },
+              "network_fee": 1500000000000000,
+              "live": true,
+              "gas": {
+                "effective_price": 30000000000,
+                "used": 50000
+              }
+            }
+          ],
+          "paid_twice": [],
+          "failures": [],
+          "newest_broadcast": [
+            [
+              1,
+              "broadcast"
+            ],
+            [
+              2,
+              "broadcast"
+            ]
+          ],
+          "resolutions": []
+        }
+      ],
+      [
+        59,
+        {
+          "kind": "sweep",
+          "client_id": 4,
+          "rail": "USDT/ethereum-sepolia",
+          "address": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+          "amount": 5000000,
+          "sweep": null,
+          "state": "completed",
+          "attempts": [
+            [
+              1,
+              {
+                "kind": "send",
+                "tx": "02f8b383aa36a78084773594008509502f900082ea6094ad83cea67955006af9c6f4c478eeacaf4545271a80b844a9059cbb000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb9226600000000000000000000000000000000000000000000000000000000004c4b40c001a064678726739640dd9bdc722134694043abfe9d01bfba8fe4a50eded4c1a7503ba02a1187271ece0438437ae0914dba09a20159e0f48548d654425530394029064e",
+                "txid": "eb048d46347a9c85ef1e366a65a6651efcdb63afb93a9c8a57cff7dbcf658ed3",
+                "network_fee": 2400000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ]
+          ],
+          "broadcasts": [
+            {
+              "attempt": 1,
+              "result": "broadcast",
+              "reason": null
+            }
+          ],
+          "completions": [
+            {
+              "attempt": 1,
+              "occurrence": 1,
+              "txid": "eb048d46347a9c85ef1e366a65a6651efcdb63afb93a9c8a57cff7dbcf658ed3",
+              "block": {
+                "hash": "1266ad8ea3f73a9e19f635fbd0d79d8add96a459f1530b9cecad98c389acf849",
+                "height": 26404200
+              },
+              "network_fee": 1250000000000000,
+              "live": true,
+              "gas": {
+                "effective_price": 25000000000,
+                "used": 50000
+              }
+            }
+          ],
+          "paid_twice": [],
+          "failures": [],
+          "newest_broadcast": [
+            [
+              1,
+              "broadcast"
+            ]
+          ],
+          "resolutions": [
+            {
+              "attempt": 1,
+              "occurrence": 1,
+              "outcome": "paid",
+              "block": {
+                "hash": "1266ad8ea3f73a9e19f635fbd0d79d8add96a459f1530b9cecad98c389acf849",
+                "height": 26404200
+              },
+              "network_fee": 1250000000000000,
+              "before": "in_flight",
+              "started_at": {
+                "gen": "39fa8061a07465137210c5f1c3501ce8",
+                "seq": 65
+              },
+              "ended_at": null,
+              "untouched": true,
+              "gas": {
+                "effective_price": 25000000000,
+                "used": 50000
+              }
+            }
+          ]
+        }
+      ],
+      [
+        68,
+        {
+          "kind": "sweep",
+          "client_id": 5,
+          "rail": "USDT/ethereum-sepolia",
+          "address": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+          "amount": 5000000,
+          "sweep": null,
+          "state": "in_flight",
+          "attempts": [
+            [
+              1,
+              {
+                "kind": "send",
+                "tx": "02f8b383aa36a70184773594008509502f900082ea6094ad83cea67955006af9c6f4c478eeacaf4545271a80b844a9059cbb000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb9226600000000000000000000000000000000000000000000000000000000004c4b40c001a05cfcaa4260e7144ebbaaa730d5d467808ebce3e654655ca5df4ff0cabf47e35aa0471fe9b1aa1ee18caa1a8c8fd20e70a104d7dfcaeae1e3b147f7c8dd0d1ac0b6",
+                "txid": "4722ae4a64e99664171342bfb05a6d0ad7c32ca8d300a78b8c67ffa2ecca4365",
+                "network_fee": 2400000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ]
+          ],
+          "broadcasts": [
+            {
+              "attempt": 1,
+              "result": "broadcast",
+              "reason": null
+            }
+          ],
+          "completions": [],
+          "paid_twice": [],
+          "failures": [],
+          "newest_broadcast": [
+            [
+              1,
+              "broadcast"
+            ]
+          ],
+          "resolutions": []
+        }
+      ],
+      [
+        69,
+        {
+          "kind": "top_up",
+          "client_id": 6,
+          "rail": "ETH/ethereum-sepolia",
+          "address": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+          "amount": 5000000000000000,
+          "sweep": 68,
+          "state": "failed",
+          "attempts": [
+            [
+              1,
+              {
+                "kind": "send",
+                "tx": "02f87583aa36a70284773594008509502f9000825208943c44cdddb6a900fa2b585dd299e03d12fa4293bc8711c37937e0800080c080a0e26a68758070906ae227ae246879e87b69f4a8d3b1c130ba61ef4729b91cc3d6a009fb339e7a44d50648cce90920810c3c925d2cc75cd9462af311890b6121ccf1",
+                "txid": "33277ec4b54ad0b684464db843ba1ef16b1c03119fc769084f83b21c6c01587f",
+                "network_fee": 840000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ],
+            [
+              2,
+              {
+                "kind": "bump",
+                "tx": "02f87583aa36a7028477359400850ba43b7400825208943c44cdddb6a900fa2b585dd299e03d12fa4293bc8711c37937e0800080c001a0833214dd6afa5a56c9f761508839b16beb67da18e7479f81c76664b1ddf83bf4a03fa1f7fbdbb8efcca0fe7a17e9d62aeef19bc70bafb1139cad4b73e0e729993a",
+                "txid": "0f627bb465a5185fda5f6e6bcb979c370f66ec65820c0151251152c131bb7b31",
+                "network_fee": 1050000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ],
+            [
+              3,
+              {
+                "kind": "cancel",
+                "tx": "02f86e83aa36a7028477359400850df847580082520894f39fd6e51aad88f6f4ce6ab8827279cfffb922668080c080a0fafef85b7e5f1ef16725bc51262c49fba29b4652ab8a4aeb696134e45642525da01e4ae14fbc224926b112865b2aa005ccbfe7924f12c4aed3c226c919257a4a04",
+                "txid": "200eabb3d9b2612eaf70be2b8da31393cc06dcf707c25fea70c93b568bcf486e",
+                "network_fee": 1260000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ]
+          ],
+          "broadcasts": [
+            {
+              "attempt": 1,
+              "result": "broadcast",
+              "reason": null
+            },
+            {
+              "attempt": 2,
+              "result": "broadcast",
+              "reason": null
+            },
+            {
+              "attempt": 3,
+              "result": "broadcast",
+              "reason": null
+            }
+          ],
+          "completions": [],
+          "paid_twice": [],
+          "failures": [
+            {
+              "occurrence": 1,
+              "live": true,
+              "proof": [
+                {
+                  "attempt": 1,
+                  "spenders": [
+                    {
+                      "block": {
+                        "hash": "7f8c4f8efa1134b9d40178fbbe5a259d4558c0f375b6c656e702facacb89c6a2",
+                        "height": 26404300
+                      },
+                      "gas": {
+                        "effective_price": 55000000000,
+                        "used": 21000
+                      },
+                      "txid": "200eabb3d9b2612eaf70be2b8da31393cc06dcf707c25fea70c93b568bcf486e"
+                    }
+                  ]
+                },
+                {
+                  "attempt": 2,
+                  "spenders": [
+                    {
+                      "block": {
+                        "hash": "7f8c4f8efa1134b9d40178fbbe5a259d4558c0f375b6c656e702facacb89c6a2",
+                        "height": 26404300
+                      },
+                      "gas": {
+                        "effective_price": 55000000000,
+                        "used": 21000
+                      },
+                      "txid": "200eabb3d9b2612eaf70be2b8da31393cc06dcf707c25fea70c93b568bcf486e"
+                    }
+                  ]
+                }
+              ],
+              "network_fee": 1155000000000000
+            }
+          ],
+          "newest_broadcast": [
+            [
+              1,
+              "broadcast"
+            ],
+            [
+              2,
+              "broadcast"
+            ],
+            [
+              3,
+              "broadcast"
+            ]
+          ],
+          "resolutions": []
+        }
+      ]
+    ],
+    "executions": [
+      [
+        35,
+        1,
+        1,
+        {
+          "txid": "e040fa552ff97812bf19a42dad6de2d9addef0b30f6132718985ca233683af5e",
+          "block": {
+            "hash": "ad00214ec968bff005111cc520e7f4a6401fd6ba298e533bb9e48105452273a1",
+            "height": 26404100
+          },
+          "gas": {
+            "effective_price": 30000000000,
+            "used": 45000
+          },
+          "network_fee": 1350000000000000,
+          "live": true,
+          "state_before": "in_flight",
+          "untouched": false
+        }
+      ],
+      [
+        68,
+        1,
+        1,
+        {
+          "txid": "4722ae4a64e99664171342bfb05a6d0ad7c32ca8d300a78b8c67ffa2ecca4365",
+          "block": {
+            "hash": "f100a83402e65890d072178b45d899d374c6929f73d6f37055e2532ffd83e59b",
+            "height": 26404311
+          },
+          "gas": {
+            "effective_price": 30000000000,
+            "used": 46000
+          },
+          "network_fee": 1380000000000000,
+          "live": false,
+          "state_before": "in_flight",
+          "untouched": false
+        }
+      ]
+    ],
+    "indices": [
+      [
+        "ethereum-sepolia",
+        3
+      ]
+    ],
+    "sender_nonces": [
+      [
+        "ethereum-sepolia",
+        "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+        0
+      ],
+      [
+        "ethereum-sepolia",
+        "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+        2
+      ],
+      [
+        "ethereum-sepolia",
+        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        2
+      ]
+    ],
+    "clock_high": 1795226580000000,
+    "deposit_day": [
+      [
+        "BTC",
+        180000
+      ],
+      [
+        "USDT",
+        100000000
+      ]
+    ],
+    "deposit_daily": [
+      [
+        "0000000000000000000000000000a001",
+        "USDT",
+        {
+          "day": 20778
+        },
+        23000000
+      ],
+      [
+        "0000000000000000000000000000a002",
+        "USDT",
+        {
+          "day": 20778
+        },
+        10000000
+      ]
+    ]
+  }
+}

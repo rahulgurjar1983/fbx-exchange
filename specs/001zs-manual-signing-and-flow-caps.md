@@ -1423,11 +1423,738 @@ adapter's testnet4 flows beyond replay.
 **Size.** About two builder sessions: part 2b-i is one (about 1 day), and part 2b-ii is the
 other (about 1 day, the larger half). Each is one merge.
 
-### Slice 15, part 3: Ethereum state in the snapshot (plan)
+### Slice 15, part 3: Ethereum state in the snapshot (plan, 2026-12-19)
 
-Plan 1zr's four keys from the Rust encoder (house operations, executions, indices, sender
-nonces, receipt gas), the S3 and S4 holds lifted, `AUTHORIZATION_TIMES_LATER` and
-`PILOT_LAUNCH_LATER`: plan 1zr section 9, "S5 is built in parts".
+Class A (money, the journal, custody). Plan 1zr section 9 gives part 3 the end of S5: "Part 3
+writes the four keys from the Rust encoder, lifts the S3 and S4 holds (a house operation, a
+record booked from a receipt's gas) and runs S5's tests". After part 3 a pilot-rules journal that
+holds sweeps, top-ups, failed executions and receipt gas is written to a snapshot and restored
+from it, and the restore equals full replay for every one of these values, in Rust and in the
+independent Python checker. `PILOT_LAUNCH_LATER` (`crates/fbx-server/src/writer.rs:312`) stays:
+it belongs to plan 1zr's S6. Part 3 is stacked on part 2b-ii, which lifts the rehearsal refusal
+at replay and at snapshot; every file:line below is on the head of `q/15d` (c2555e18, part 2b-i),
+and the builder reads each place again after rebasing on 2b-ii.
+
+**Where the state lives today.** The encoders and decoders named here are in `fbx-server`, not
+`fbx-journal`: `crates/fbx-server/src/encoding4.rs` (the decoder), `crates/fbx-server/src/ledgers/state4.rs`
+(the writer's encoder and the object reader), `crates/fbx-server/src/restore4.rs` (the restore) and
+`crates/fbx-server/src/ledgers/history.rs` (the restore's booking of custody records). Two holds stand:
+`Ledgers::snapshot_hold` (`ledgers.rs:5024-5037`) refuses a snapshot while the journal holds a
+house operation (`holds_house_operation`, `ledgers.rs:2343-2348`) or a record booked from a
+receipt's gas (`holds_receipt_gas`, `ledgers.rs:5017-5019`). The writer applies it before encoding
+(`snapshot.rs:31`, `40` and `44-50`, through `book.rs:624-627`), and the restore applies it after its scan
+(`restore4.rs:151-154`). The restore scan already reads every record of the three plan 1zr kinds
+(`CUSTODY_KINDS`, `restore4.rs:25-67`), but its booking refuses them by `ZR_LATER`
+(`history.rs:413-419`), so a restore over a house operation is refused before the hold.
+
+#### 3.1 The state to add
+
+The `pilot` map's plan 1zr keys were written into the schema in plan 1zr's S0
+(`check/snapshot_encoding_4.md:110-113`, `137-148`) and both oracles encode them today, all four or
+none (`check/snapshot_encoding_4.py:629`, `682-694`, `869`). The Rust decoder does not know them:
+its `pilot` map takes exactly plan 1zs's keys (`encoding4.rs:1635-1682`), and `cmap` refuses any
+other key set (`encoding4.rs:305-324`). Part 3 makes the Rust encoder write them, the Rust decoder
+read them, and all three readers require them in every `pilot` map.
+
+The `pilot` map's canonical order is the schema's table order, which `cmap` writes as given
+(`encoding4.rs:318-322`): `owner_wallets`, `enrolled`, `rail_flags`, `house_records`,
+`authorizations`, `highest_fence`, `launch_hash`, then plan 1zr's four, then plan 1zs's
+`clock_high`, `deposit_day`, `deposit_daily`.
+
+| Value (position) | Encoding and bounds | Rust state today | Records that change it |
+| --- | --- | --- | --- |
+| `house_operations` (8th key) | pairs [`id`, map] rising by id; `id` a uint below the snapshot's sequence. Map in order: `kind` (`sweep` or `top_up`), `client_id` (uint 0 to 2^53 − 1, unique among house operations), `rail` (a `USDT` rail of the Ethereum family for a sweep, an `ETH` one for a top-up), `address` (the sweep's source or the top-up's destination: a canonical address of the rail's network, not a token of the journal, and bound to a seat on that network), `amount` (1 to 2^126), `sweep` (null for a sweep; for a top-up the id of a sweep on the same network with a lower id), `state` (a withdrawal's states), then a mainnet withdrawal's attempt fields with the gas below | `Ledgers::withdrawals` entries whose `operation` is `Sweep` or `TopUp` (`ledgers.rs:207-248`); their client ids in `house_client_ids` (`ledgers.rs:78`) | `sweep_requested`, `top_up_requested`; every attempt kind that names the id; `attempt_execution_failed` (state) |
+| `executions` (9th) | arrays [`id`, `attempt`, `occurrence`, map] rising by the three. Map: `txid` (32 bytes), `block`, `gas`, `network_fee` (gas used times effective price, at most 2^126 and at most the attempt's prepared `network_fee`), `live` (bool), `state_before` (`sending` or `in_flight`), `untouched` (bool: live and no later record named the operation; open question 1) | `executions` (`ledgers.rs:81`, `Execution` at `388-399`, which keeps `before` and `touched`) | `attempt_execution_failed` adds; `withdrawal_reopened` naming it ends it; any later record of the operation clears `untouched` |
+| `indices` (10th) | pairs [`network`, next index] rising by network: exactly one per Ethereum-family network of the snapshot's rails; next index 1 to 2^31, equal to one plus the `custody.addresses` entries on that network's rails | none: derived from the bindings (`check_seat_index`, `ledgers.rs:2394-2420`; plan 1zr S2 build choices: "S5's `indices` must equal that count") | `deposit_address` on an Ethereum rail |
+| `sender_nonces` (11th) | arrays [`network`, `address`, nonce] rising by network then address; nonce 0 to 2^53 − 1; one entry per (network, sender) that has consumed a nonce, none otherwise; the value is the highest consumed nonce | none: derived by `consumed` (`ledgers.rs:4257-4300`) over `sender` (`ledgers.rs:4233-4252`) | live completions, paid-twice records, resolutions, failed executions and our failure spenders; their reopenings and reversals |
+| `gas` on each `completions` and `paid_twice` entry (custody withdrawals and house operations) | a gas map (`used` at least 21,000, `effective_price` at least 1, their product the entry's `network_fee`, at most the attempt's prepared `network_fee`) on an Ethereum rail; null on a Bitcoin rail | `receipt_gas` (`ledgers.rs:84`), kept for every receipt with gas (`book.rs:1642-1644`, `1859-1861`) | `withdrawal_completed`, `withdrawal_paid_twice` |
+| `gas` on each `resolutions` entry | a gas map on an Ethereum rail; null on a Bitcoin rail (schema change, below) | `receipt_gas`, but kept only when the fee is below the bound (`ledgers.rs:4662-4667`) | `attempt_resolved` |
+| `gas` on each Ethereum failure-proof spender | a gas map, or null for a spender that is not our unbooked attempt; the failure's `network_fee` is the sum over distinct non-null spenders | only a set of (id, occurrence) (`gas_failures`, `ledgers.rs:86`; `note_gas_failure`, `ledgers.rs:5011-5013`): the spenders' gas is lost | `withdrawal_failed` |
+
+What is not carried, because the restore derives it from what is: a seat's sweepable amount
+(`sweepable`, `ledgers.rs:2368-2392`), the top-up caps, and a seat's ETH for the sweep-cancel gate.
+`a_restore_rebuilds_the_seat_balance_a_sweep_cancel_needs` (`ledgers/tests/sweeps.rs:2120`)
+already requires the restore to rebuild the last one. House operations' authorizations are already
+in `authorizations`: `authorizations_value` walks every operation (`state4.rs:789-830`).
+
+**Schema changes, from reading the writer against S0's text.**
+- A resolution's `gas` is a gas map on an Ethereum rail and null on a Bitcoin rail. S0 wrote "a
+  gas map" (`check/snapshot_encoding_4.md:140`) and the oracle requires one
+  (`snapshot_encoding_4.py:737-738`), but a pilot-rules journal keeps a Bitcoin resolution of an
+  ambiguous withdrawal in record format 2's form: the writer refuses gas on it
+  (`ledgers.rs:4602-4604`, `BITCOIN_RESOLUTION`). Without the change such a journal could never
+  snapshot.
+- `executions` gains `untouched` (open question 1).
+- `indices` holds one entry per Ethereum-family network of the rails, and `sender_nonces` one per
+  sender with a consumed nonce. S0 left both counts open.
+- The network names in `indices` and `sender_nonces` come from `check/networks.py` (part 2b), not
+  the literal list at `snapshot_encoding_4.py:689` and `691`.
+
+**No new encoding number (the upgrade rule).** An older reader must refuse a new object, never
+misread it.
+1. A `pilot` map exists only in a pilot-rules journal's snapshot, and no pilot-rules journal has
+   launched: every release refuses the launch (`pilot_launch_refusal`, `writer.rs:327-336`), and
+   part 3 keeps that refusal. So no stored object and no journaled snapshot digest names a
+   `pilot` map, as part 1 found for plan 1zs's group.
+2. The pilot's release (2c55531e) refuses the new map by its key set. Its `cmap` requires exact
+   keys (`rtk proxy git show 2c55531e:crates/fbx-server/src/encoding4.rs`, lines 305-324), and its
+   `pilot` map lacks even part 1's `clock_high` (the same file has `launch_hash` at line 1672 and
+   no `clock_high`). Part 2b-ii's release, the one before part 3, refuses it too: four extra keys
+   fail `cmap`, and so does `gas` in a `completions` entry (`encoding4.rs:1380-1406`). A refused
+   object is passed over and the writer replays, so nothing is misread.
+3. Test journals do not change. A test journal has no `pilot` map, and `gas` is written only
+   beside the four keys. So `snapshot_encoding_4.hex` and the four `snapshot_encoding_5_*.hex`
+   fixtures stay byte for byte, and `check/upgrade_rehearsal.py` from 2c55531e (U17 to U27, on the
+   pilot's test journal) passes unchanged. The builder runs it once on the final merge and
+   records the exit code.
+4. Encoding 5 shares the map and the hold (`snapshot.rs:39-43`), so it needs no number either.
+
+So the `pilot` map of encoding 4 (and 5) is extended in place, as part 1 extended it.
+
+#### 3.2 Restore rules: refuse, never repair
+
+The decoder and both oracles check each value on the bytes alone. The restore then checks each
+value against the journal's records. No check is skipped when a side is null or absent, with
+one stated exception until merge B: an object of the old form, which lacks plan 1zr's whole group
+(review round 2, below).
+
+- **Decoder and oracles (on the object).**
+  - `house_operations`: the map rules of 3.1; a top-up's `sweep` names a sweep, on its network,
+    with a lower id; `address` is a seat address of that network (`custody.addresses`) and not a
+    token of the journal's token set (part 2b, rule 5); the operation's attempts, broadcasts,
+    completions, failures and resolutions pass every per-withdrawal check a mainnet withdrawal
+    passes (`custody_consistent`, `encoding4.rs:2856-2894`; `snapshot_encoding_4.py:1052-1180`).
+    Its authorizations follow plan 1zr check 4: a sweep's send or bump pays the house of its
+    network the sweep's amount, a top-up's pays its destination, a cancel of either pays zero to
+    the operation's sender. Today the readers look every authorization up among
+    `custody.withdrawals` and require a cancel to pay a house address
+    (`encoding4.rs:2709`, `2715`; `snapshot_encoding_4.py:990-992`).
+  - Live authorizations reserve a nonce per (network, sender), not per network (plan 1zr check 5).
+    Today the readers key Ethereum reservations by network (`encoding4.rs:2735`;
+    `snapshot_encoding_4.py:996-998`), which refuses a seat's sweep at nonce 0 beside a house
+    withdrawal at nonce 0.
+  - `executions`: each names an operation the snapshot holds, a prepared `send` or `bump`
+    attempt of it, and an occurrence. A live one has no live completion, paid-twice record or
+    resolution of its attempt ("a failed execution of an attempt with a live outcome", the
+    writer's `LIVE_OUTCOME`, `ledgers.rs:421`). `network_fee` is the gas product and at most
+    the attempt's prepared `network_fee`.
+  - Every gas map: product equal to its record's `network_fee`, at most the attempt's prepared
+    `network_fee`; null exactly on a Bitcoin rail. Under pilot rules a resolution's fee is its gas
+    product, on any Ethereum-family rail. This replaces spec 1m's "resolution fee differs from
+    prepared attempt" and "`USDT/ethereum` only" for pilot-rules snapshots
+    (`encoding4.rs:2997-3004`; `snapshot_encoding_4.py:1113-1116`; part 2b's row s1 said these wait
+    for part 3). A failure's `network_fee` is the sum of its distinct non-null spenders' gas.
+  - `indices` and `sender_nonces` are recomputed from the object itself (the seat addresses; the
+    operations, their authorizations' nonces and their live final records) and must be equal.
+  - Conservation counts house-operation gas and executions. O(ETH) gains the fee of every live
+    completion, paid-twice record, failure and `not_paid` resolution of a house operation, and of
+    every live execution; O never counts a house operation's `amount` (plan 1zr section 4,
+    "Conservation"). Today `outflow` reads only `custody.withdrawals` (`encoding4.rs:3491-3521`;
+    `snapshot_encoding_4.py:1235-1245`).
+  - The decoder checks gas against the prepared bound, not each factor against the transaction's
+    gas limit and max fee: that needs the EIP-1559 decode, which the writer did when it booked the
+    record, and the restore's equality with the scan covers it.
+- **Restore (against the journal).** The scan books every plan 1zr record with the writer's own
+  functions, as replay does, instead of refusing it (`history.rs:396-426`). `history_parts`
+  (`history.rs:655-681`) gains, for a pilot-rules journal, `house operations`, `executions`,
+  `indices` and `sender nonces`, and its `withdrawals` part holds only user withdrawals. The gas
+  inside completions, paid-twice records, resolutions and spenders is part of those values. For
+  each part the object's value must equal the scan's, else "its custody {name} differ from what
+  the journal's records give" (`history.rs:542-547`). For `indices` and `sender_nonces` the scan's
+  side is the value its ledgers derive, so a carried value that the object's own state also gives,
+  but the journal does not, is refused. `fill_from` (`history.rs:532-586`) then also takes
+  `house_client_ids` and the spenders' gas from the scan. It does not today, so a restored writer
+  would answer a repeated `sweep_requested` as new. An operation, execution or gas entry the scan
+  holds and the object lacks is refused, and so is the reverse.
+- **The two forms until merge B (review round 2).** The writer writes the old form (plan 1zs's
+  group, no plan 1zr key) until B. An old-form object restores today, and the scan derives an
+  `indices` entry for every Ethereum network even at next index 1, so comparing the new parts with
+  an old-form object would refuse it. So the restore tells the two forms apart, and only by the
+  group. The decoder takes plan 1zr's four keys all together or not at all (row 26, as the oracles'
+  `PILOT_RULES` flag, `snapshot_encoding_4.py:869`). `restore_pilot` records which form it read, by
+  whether the map holds `house_operations`.
+  - **New form** (the four keys present): every part above is compared, `house operations`,
+    `executions`, `indices`, `sender nonces` and `receipt gas`, each to equality, none skipped.
+  - **Old form** (no plan 1zr key), from merge A2 until B: those five parts are not compared. The
+    object holds none of them, so nothing it holds goes unchecked. `fill_from` takes them from the
+    scan. Every value the object does hold is compared as today: users' withdrawals, addresses,
+    authorizations, plan 1zs's group and the rest of `history_parts`. Such an object cannot bring
+    a house operation or kept gas into a restored writer that the writer would not snapshot,
+    because `snapshot_hold` then judges the scan's values after `fill_from` and refuses
+    (`restore4.rs:151-154`).
+  - **From B** the old form is refused at decode ("pilot: keys", row 51). No stored object has it,
+    because no pilot-rules journal has launched (row s5). The legacy branch goes in B with it
+    (row 42b).
+- **Scan cost (review round 1).** The claim is narrower than "no more rows". Today a restore
+  over a house journal stops early. The scan fetches the first page of every kind
+  (`restore4.rs:225-232`), and booking returns at the first plan 1zr record it refuses
+  (`history.rs:413-419`), so later pages are never fetched. After merge A2 the scan books that
+  record and runs on through the rest of the generation's custody records, so it fetches more
+  pages than today's refused restore did. What part 3 keeps is the scan's existing bound. A
+  restore reads each custody record of the generation through the cut once, in pages of at most
+  `REPLAY_CHUNK` (1,000, `crates/fbx-budget/src/lib.rs:122`) per kind. Besides those it makes only
+  the reads before and after the scan that part 3 does not change (`restore4.rs:76-172`). That
+  cost grows with the custody history, as it does today for a journal without house operations.
+  Part 3 adds no query and no range scan. Signer recovery of an Ethereum preparation costs CPU,
+  not rows. `a_restore_over_a_long_custody_history_reads_each_custody_record_once` (merge A2)
+  builds a house journal with a short and a long custody history: 1 and 1,100 sweep cycles
+  (credit, sweep, top-up, both completed with gas), the long one past `REPLAY_CHUNK` in several
+  kinds. It counts the rows and pages the scan reads, with the counter of
+  `a_restore_reads_no_more_rows_for_a_longer_journal` (`ledgers/tests/expiry.rs:1589`). The rows
+  must equal the custody records through the cut. The pages must equal the sum over the 41 kinds of
+  each kind's records divided by `REPLAY_CHUNK`, rounded down, plus one (a short page ends a
+  kind, `restore4.rs:228`). In A2 the restore then stops at the hold, after the scan, so the count is the
+  scan's.
+
+#### 3.3 The inventory (file:line on c2555e18)
+
+The search covered every use of `snapshot_hold`, `holds_house_operation`, `holds_receipt_gas`,
+`receipt_gas`, `gas_failures`, `house_client_ids`, `executions`, `ZR_LATER`,
+`AUTHORIZATION_TIMES_LATER`, `PILOT_RULES`, `house_operations`, `sender_nonces` and `indices` in
+`crates/fbx-server/src`, `crates/fbx-server/tests`, `crates/fbx-api/src` and the three Python
+checkers, and every test text that names "S5" or "its pilot map". "Stays" gives the reason.
+
+| # | Place | Today | Becomes | Merge |
+| --- | --- | --- | --- | --- |
+| 1 | `check/snapshot_encoding_4.md:110-113`, `138-142` (the keys and the gas rules) | S0's text | 3.1's schema changes and 3.2's checks, in words | A1 |
+| 2 | `snapshot_encoding_4.py:663-671` `house_operation` | kind, rail and sweep form only | 3.2's house-operation rules | A1 |
+| 3 | `snapshot_encoding_4.py:674-680` `execution` | gas product only | `untouched`; fee at most the bound | A1 |
+| 4 | `snapshot_encoding_4.py:682-694` `pilot_rules_fields` | literal network list | `check/networks.py`; the one-per-network and one-per-sender counts | A1 |
+| 5 | `snapshot_encoding_4.py:735-740` `resolutions` | gas always a map | map on Ethereum, null on Bitcoin | A1 |
+| 6 | `snapshot_encoding_4.py:934-1050` `pilot_consistent` (with `985-1000`) | authorizations of withdrawals only, reserved by network | house operations' authorizations and terms; reservation per sender; `indices`, `sender_nonces` and `executions` recomputed | A1 |
+| 7 | `snapshot_encoding_4.py:1052-1180` `custody_consistent` (with `1088`, `1113-1116`) | per-withdrawal checks; spec 1m's resolution rule | the same checks on house operations; gas checks; the pilot-rules resolution rule | A1 |
+| 8 | `snapshot_encoding_4.py:1235-1245` (outflow) | withdrawals only | 3.2's conservation | A1 |
+| 9-15 | `check/snapshot_encoding_5.py:678-686`, `689-695`, `697-709`, `750-755`, `943-1059` (with `994-1009`), `1061-1189` (with `1097`, `1122-1125`), `1244-1254` | the same seven | the same | A1 |
+| 16 | `check/journal_lines.py:2800-2895` `snapshot_pilot_checks` | compares no plan 1zr value | five checks: "snapshot house operations match replay", "snapshot executions match replay", "snapshot indices match replay", "snapshot sender nonces match replay", "snapshot receipt gas matches replay" | A1 |
+| 17 | `journal_lines.py:2899-2954` (`run_doc`, `check_pilot_eth`) | part 2b-ii's one rehearsal fixture | the two new fixtures, each on its own journal | A1 |
+| 18 | `check/journal_lines_selftest.py:1902` (`pilot_eth_doc`, `--write-pilot-eth`) | three journals | the appended journeys (3.4) | A1 |
+| 19 | `crates/fbx-journal/tests/record_lines_pilot_eth.json` | 90, 32 and 33 records (plus 2b-ii's appended Bitcoin steps) | generator output with the appends; earlier records byte for byte | A1 |
+| 20 | new `check/snapshot_encoding_4_house_state.json` and `_house.hex`, `check/snapshot_encoding_4_rehearsal_house_state.json` and `_rehearsal_house.hex`, `check/snapshot_encoding_4_mainnet_early_zr_state.json` and `_mainnet_early_zr.hex` (review round 2: record 29 of `record_lines_mainnet.json` in the new form; before any receipt, so it needs no gas); the made-up `snapshot_encoding_4_pilot_eth_state.json` and `.hex` | two new; the made-up one without `untouched` | 3.4's two cuts, values from the line checker's replay; the made-up one gains `untouched` (open question 1) | A1 |
+| 21 | `check/snapshot_encoding_4_selftest.py:505-540` `pilot_rules_tests` | S0's plants | 3.4's plants | A1 |
+| 22 | `check/snapshot_encoding_5_selftest.py:122-138` (its plant list) | no plan 1zr plant | the same plants in encoding 5 | A1 |
+| 23 | `encoding4.rs:1316-1338` `proof`, `1407-1422` `failures` | `block`, `txid` | spender `gas` on an Ethereum rail under pilot rules | A1 |
+| 24 | `encoding4.rs:1380-1406` `settled` | no `gas` | `gas` under pilot rules | A1 |
+| 25 | `encoding4.rs:1476-1509` `resolutions` | no `gas` | `gas` under pilot rules | A1 |
+| 26 | `encoding4.rs:1635-1682` `pilot` | plan 1zs's keys only | plan 1zr's four between `launch_hash` and `clock_high`, all or none | A1 |
+| 27 | `encoding4.rs`, new `house_operation`, `execution`, `indices`, `sender_nonces` beside `withdrawal` (`1724`) | none | the oracle's grammar | A1 |
+| 28 | `encoding4.rs:1965-1996` `snapshot` | `mainnet` from the map's presence | also a pilot-rules flag from the four keys, as the oracle's `869` | A1 |
+| 29 | `encoding4.rs:2378-2428` `positions_consistent` (`2406`, `2412`) | withdrawal ids and client ids | house-operation ids before the position; their client ids unique | A1 |
+| 30 | `encoding4.rs:2430-2520` `pilot_consistent` | plan 1zs's checks | `indices`, `sender_nonces`, `executions` recomputed; house-operation rules | A1 |
+| 31 | `encoding4.rs:2650-2744` `collect_authorizations` (`2709`, `2715`, `2735`) | withdrawals only, reserved by network | house operations, their terms, reservation per sender | A1 |
+| 32 | `encoding4.rs:2856-2894` `custody_consistent` | withdrawals | also house operations | A1 |
+| 33 | `encoding4.rs:2997-3004` (in `mainnet_attempts_consistent`) | spec 1m's resolution rule (part 2b row s1) | the pilot-rules resolution rule | A1 |
+| 34 | `encoding4.rs:3068` `settled_consistent`, `3164` `failures_consistent` | no gas | gas products and sums | A1 |
+| 35 | `encoding4.rs:3491-3521` `outflow` | withdrawals only | 3.2's conservation | A1 |
+| 36 | `state4.rs:1274-1290` `outcomes_of`, `1415` `resolutions_of` | no gas read | gas read into the object's `receipt_gas` | A2 |
+| 36b | `state4.rs:1384` `failures_of` | no spender gas read | each spender's gas read into row 38's map | B |
+| 37a | `state4.rs:476-479` (the head of `restore_pilot`) | reads plan 1zs's keys and ignores any other | refuses a map that holds plan 1zr's group: "a pilot map in plan 1zr's form waits for its restore checks (plan 1zs slice 15 part 3, merge A2)"; `snapshot::restore` passes the object over (review round 2); a start then replays and fails at the snapshot record (3.5, review round 3) | A1 |
+| 37 | `state4.rs:476-564` `restore_pilot` | row 37a's refusal | the refusal goes; `house_operations` into `withdrawals` and `house_client_ids` before `restore_authorizations` (`548`), `executions`, the carried `indices` and `sender_nonces`; records the form read | A2 |
+| 38 | `ledgers.rs:86`, `5011-5013`; `book.rs:2030-2046` | `gas_failures` a set | each failure's spenders' gas kept by txid | B |
+| 39 | `ledgers.rs:4662-4667` (in `resolve`) | gas kept only below the bound | gas kept for every resolution with a receipt | B |
+| 40 | `history.rs:396-426` `book_receipt` | `ZR_LATER` for every plan 1zr record but an address, a resolution and a gas-free receipt | books each through the writer's functions | A2 |
+| 41 | `history.rs:532-586` `fill_from` | does not take `house_client_ids` | takes them from the scan | A2 |
+| 41b | `history.rs:578-580` (in `fill_from`) | takes `gas_failures`, a set | takes and compares row 38's spender gas | B |
+| 42 | `history.rs:655-681` `history_parts`, `history.rs:532-548` `fill_from`'s comparison | no plan 1zr part | 3.2's four parts and a `receipt gas` part (the object's `receipt_gas` against the scan's, as maps), compared for a new-form object and skipped for an old-form one (3.2); `withdrawals` only users' | A2 |
+| 42b | the old-form branch of row 42 | skips the five parts for an old-form object | removed: the decoder refuses the old form from B | B |
+| 43 | `writer.rs:315-336`, `lib.rs:27` | `AUTHORIZATION_TIMES_LATER` beside `PILOT_LAUNCH_LATER` | the constant and its export go; the refusal names S6 alone | A2 |
+| 44 | `crates/fbx-server/tests/writer.rs:18403` `a_pilot_rules_launch_waits_for_slice_15s_authorization_times` | asserts the authorization-times text | renamed `a_pilot_rules_launch_waits_only_for_slice_s6`: the text names S6 and not slice 15 | A2 |
+| 45 | `state4.rs:145-162` `settled`, `188-250` `withdrawal`, `252-276` `resolutions_value`, `278-320` `failures_value` | no gas | gas under pilot rules | B |
+| 46 | `state4.rs:847-865` `pilot_value` | plan 1zs's keys | the four keys in order | B |
+| 47 | `state4.rs:964-989` `withdrawals_value` | every operation, a house operation with client id 0 | user withdrawals only; new `house_operations_value`, `executions_value`, `indices_value`, `sender_nonces_value`, used by row 42 in A2 and by `pilot_value` (row 46) in B. Its output changes only for a state holding a house operation, which the hold refuses until B | A2 |
+| 48 | `ledgers.rs:2343-2348`, `5015-5037` | `holds_house_operation`, `holds_receipt_gas`, `snapshot_hold` | removed | B |
+| 49 | `book.rs:624-627`, `snapshot.rs:31`, `40`, `44-50` | the writer's hold | removed | B |
+| 50 | `restore4.rs:151-154` | the restore's hold | removed | B |
+| 51 | `encoding4.rs:1635-1682`, `snapshot_encoding_4.py:868-869`, `snapshot_encoding_5.py:883-884`, `check/snapshot_encoding_4.md:132-134`, `137`, `143-145` | the four keys all or none | required beside plan 1zs's group; a map without them is refused ("pilot: keys") | B |
+| 52 | `snapshot_encoding_4_selftest.py:559-567` and `snapshot_encoding_5_selftest.py:117-121` | plan 1zs's group without plan 1zr's four is the control the encoder takes | that form becomes a plant refused by "pilot: keys" | B |
+| 53 | `check/snapshot_encoding_4_mainnet_state.json`, `_mainnet_early_state.json`, `_mainnet_edge_state.json` and their `.hex`; `_mainnet_early_zr_state.json` and its `.hex` | plan 1zs's form; the A1 copy of record 29 in the new form | the four keys and the gas, values from the line checker's replay; the regenerated early fixture must equal the A1 copy byte for byte, which a new selftest check compares; the copy stays, so no test that reads it is touched in B | B |
+| 54 | `crates/fbx-server/src/encoding4/tests.rs:1510` `check_published_cuts` | mainnet cuts | also the two house fixtures | B |
+| 55 | hold markers: `ledgers/tests/sweeps.rs:1467`, `1826`, `2120` (its `2174`), `2406`, `2448`, `3359`; `tests/writer.rs:11546` | assert a hold | flipped (3.4) | B |
+| 56 | `README.md` Verify | none | one row: "A pilot-rules snapshot holding house operations restores to full replay" | B |
+| s1 | `ledgers.rs:1101` `ZR_LATER` | used at `ledgers.rs:2178` for a plan 1zr kind the writer does not know | stays | none |
+| s2 | `ledgers.rs:821-837` `resolvable`, `journal_lines.py:2292-2299` | the writer's and checker's resolution rules | stay: already plan 1zr's | none |
+| s3 | `state4.rs:789-830` `authorizations_value` | walks every operation | stays | none |
+| s4 | `restore4.rs:25-67` `CUSTODY_KINDS` | holds the three kinds | stays | none |
+| s5 | `writer.rs:312` `PILOT_LAUNCH_LATER`; `crates/fbx-api/src/launch_terms.rs:286`; `tests/writer.rs:18354` | the launch refusal | stays until S6 | none |
+
+Check (review round 2): merge A1 holds rows 1 to 35 and 37a (36 rows, rows 9 to 15 counted one
+each). A2 holds rows 36, 37, 40, 41, 42, 43, 44 and 47 (8 rows). B holds rows 36b, 38, 39, 41b,
+42b, 45, 46 and 48 to 56 (16 rows). That is 60 changed rows, each in one merge. Rows 37a and 37,
+and rows 42 and 42b, touch the same function in different merges, each with its own content. Rows
+s1 to s5 change in none. B holds every row that keeps a value dropped today (36b, 38, 39, 41b).
+
+#### 3.4 Tests
+
+Every test is named by its outcome. "Red" names what makes it fail on the code before its merge.
+
+**Vectors.** `check/journal_lines_selftest.py --write-pilot-eth` appends, keeping every earlier
+record's position and hash:
+- `rehearsal_sepolia` (testnet4 and Sepolia, chain id 11,155,111, the rail's token) continues
+  after its record 32 with `mainnet_usdt`'s journey from its record 37 in rehearsal form (the
+  three substitutions of plan 1zr section 3): a second credit and sweep, a send that reverts
+  (`attempt_execution_failed`), a re-send at a new nonce, completed with gas; a user USDT
+  withdrawal on Sepolia whose house nonce follows the top-up's; a paused rail, an
+  `attempt_resolved` with gas, the rail resumed; a sweep that fails with spender gas; a
+  `withdrawal_reopened` of the failed execution and its re-inclusion (which `mainnet_usdt` lacks:
+  needed for 1zr's wrong build "restore executions as live after their reopening"); a
+  `deposit_removed` and a `reconciliation`.
+- `rehearsal_deposit_day` (regtest and Anvil, chain id 31,337), after part 2b-ii's Bitcoin
+  steps: a USDT house pair on `ethereum-anvil`, one sweep with its top-up, both completed with
+  gas, so a third network name carries `indices` and `sender_nonces`.
+- `mainnet_usdt` stays byte for byte.
+
+**Fixtures** (Python-encoded; the Rust writer must give the same bytes). `_house`:
+`mainnet_usdt` at record 51, after its failed execution. It holds an open sweep, a live
+execution, a reopened and recompleted top-up and receipt gas. `_rehearsal_house`:
+`rehearsal_sepolia` right after the appended `withdrawal_reopened` of the failed execution (an
+ended execution beside a live one, both nonce sets). Values come from the line checker's replay,
+never from reasoning, as part 2a's fixtures do.
+
+(a) Tests that fail before their merge.
+
+Merge A1 (both readers, Python and Rust together; the holds stand):
+- The line checker's five new comparisons on both fixtures. Red: the checks do not exist. Each
+  has a plant in `journal_lines_selftest.py` that changes one value in a fixture and fails by that
+  check's name.
+- Plants in both encoding selftests, each refused by its own check text: a top-up naming another
+  top-up; a top-up on another network than its sweep; a house operation whose `address` is not a
+  seat address of its network; one whose `address` is the rail's token; two house operations
+  with one `client_id`; an execution naming no operation; an execution of a cancel attempt; a live
+  execution beside a live completion of its attempt; an execution fee above its attempt's bound;
+  `indices` missing a network, with an extra network, or one off; `sender_nonces` one off, and an
+  entry for a sender with nothing consumed; a completion whose gas product is not its fee; a gas
+  map on a Bitcoin completion; a null gas on an Ethereum resolution and a gas map on a Bitcoin
+  one; a failure whose fee is not its spenders' distinct gas; the ETH house left whole after an
+  execution (conservation); a sweep's send paying a seat. Two controls are taken: a Bitcoin
+  ambiguous resolution with null gas, and a seat's sweep at nonce 0 beside a house withdrawal at
+  nonce 0. Each control is red today ("gas: None is not a map"; "live resource reserved by another
+  withdrawal").
+- Both new fixtures encode to their `.hex` and pass the line checker. Red: they do not exist.
+- `the_decoder_takes_the_oracles_plan_1zr_fixtures`: `snapshot_encoding_4_pilot_eth.hex`, `_house.hex`
+  and `_rehearsal_house.hex` decode and encode back to the same bytes. Red: "pilot: keys"
+  (`encoding4.rs:1635-1682`). In the same merge as the fixtures, so the oracles and the Rust
+  decoder agree on every published byte from the merge on (review round 1).
+- `the_decoder_refuses_each_planted_plan_1zr_state`: every plant above, read from
+  `check/snapshot_encoding_4_selftest.py --dump` as part 2a does, is refused with the oracle's text.
+  Red: refused, but by "pilot: keys", and the test asserts the text.
+- `a_new_form_object_is_passed_over_until_its_restore_checks` (review round 2, row 37a; review
+  round 3: at the restore function, not at `Writer::start`). The journal database holds
+  `record_lines_mainnet.json` through record 29 and no snapshot record. `restore4::restore` with
+  the decoded `_mainnet_early_zr` object returns the refusal of row 37a's text (an `Ok(Err)`,
+  which `snapshot::restore` reports as passed over). Red: today the decode refuses it ("pilot:
+  keys"), so the asserted reason differs. Decode-level acceptance in A1 serves only the agreement
+  of the Rust decoder with the oracles.
+
+Merge A2 (the restore scan; the holds stand; no value kept that is dropped today):
+- `a_restore_scan_books_every_plan_1zr_record_as_replay_does`: `book_history` over each pilot-eth
+  journal's custody records gives the history parts, executions and receipt gas of full replay,
+  with the writer's own keeping rule (a resolution at its bound keeps no gas, as
+  `ledgers.rs:4662-4667` today). Red: `ZR_LATER` at the first `sweep_requested` (`history.rs:414`).
+- `an_object_differing_from_the_journal_in_any_plan_1zr_value_is_refused`: `fill_from` with the
+  `_house` object against the scan takes it, and refuses each of five plants by part name (a
+  house operation's amount, an execution's gas, an index, a sender nonce, a completion's gas).
+  Red: no such part.
+- `a_restore_over_a_long_custody_history_reads_each_custody_record_once` (3.2). Red: the restore
+  stops at `ZR_LATER` after the first pages, so its count is not the custody records'.
+- `a_house_object_is_refused_by_the_hold_while_it_stands` (review round 1; review round 3: at
+  the restore function). The journal database holds `mainnet_usdt` through record 51 and no
+  snapshot record. `restore4::restore` with the decoded `_house` object returns the hold's text,
+  after `fill_from` (`restore4.rs:151-154`). Red: after A1 it returns row 37a's text first.
+- `a_pilot_rules_launch_waits_only_for_slice_s6` (row 44). Red: the text names slice 15.
+- `a_new_form_object_without_house_operations_restores` (review round 2; A1's
+  `a_new_form_object_is_passed_over_until_its_restore_checks`, flipped and renamed; review round
+  3: at the restore function). Over the same database, `restore4::restore` takes the object. The
+  rest of `record_lines_mainnet.json` is then replayed after it, as `restored_then` does
+  (`sweeps.rs:3331-3356`), and the encoded state equals full replay's. Red: row 37a's refusal.
+- `a_new_form_object_with_one_wrong_value_is_refused` (review round 2): `restore4::restore`, not
+  `fill_from` alone, over a database with no snapshot record, refuses each of two planted `_house` objects by part name. Both plants are
+  internally consistent, so the decoder takes them, and both are refused before the hold. The
+  first raises a sweep's `amount` by one (the sweepable amount is not carried); the restore
+  refuses it by `house operations`. The second gives a completion's gas twice the `used` and half
+  the `effective_price`, the same product and fee and within the bounds; the restore refuses it by
+  `receipt gas`. `indices` and `sender_nonces` need no such plant: the decoder recomputes both
+  from the object, so a consistent wrong value needs a wrong address or record, which an older
+  part refuses. Red: row 37a's refusal comes first, with another text.
+- `an_old_form_snapshot_that_restores_today_still_restores` (review round 2): through
+  `restored_then` (the running writer's own state, encoded, decoded and restored, with no
+  snapshot record in the database), the snapshot of `record_lines_mainnet.json` after record 44 (old form until B; an Ethereum network,
+  so the scan derives `indices`; a consumed house nonce, so it derives `sender_nonces`) restores,
+  and restore-then-replay equals full replay. It passes today and after every merge, so it is
+  committed with (b) at the start of A2. Wrong build of A2's code: compare the five parts for an
+  old-form object too; the scan's `indices` entry then differs from the object's none, and the
+  restore refuses.
+
+Merge B (keeping the dropped values, the encoder, the required keys and the lift):
+- `a_resolution_at_its_bound_snapshots_with_its_receipt_gas` (review round 1): the writer's
+  snapshot of `record_lines_mainnet.json` after record 44, decoded, holds on that resolution the
+  `gas` of record 44's body. Red: no `gas` is encoded. Wrong build against the finished code:
+  keep resolution gas only below the bound (`ledgers.rs:4662-4667` as today); the encoder then has
+  no gas for record 44, and the test's comparison sees it.
+- `a_failure_snapshots_with_each_spenders_gas`: the `_rehearsal_house` cut's failure, encoded by
+  the writer, holds each spender's gas as the record does. Red: no spender gas is encoded. Wrong
+  build: keep failure gas as a set (`ledgers.rs:86`).
+- `house_operations_survive_restart_and_snapshot` (plan 1zr S5's test; the flip of
+  `a_journal_holding_receipt_gas_starts_slow_and_a_refused_snapshot_never_stops_the_writer`): the
+  writer snapshots `pilot_eth_forward()`, a restart restores from it (`restored_from()` is the
+  snapshot), and head and watch equal the replayed writer's. Red: the hold.
+- `a_snapshot_with_a_wrong_sweepable_or_nonce_is_refused` (plan 1zr S5's test). The sweepable
+  amount is not carried, so the plant changes what gives it: a sweep's `amount` one higher, and
+  separately a `sender_nonces` value one higher, each re-encoded with a fresh digest. The restore
+  refuses each by part name. Red: the hold refuses first, with another reason.
+- `a_restore_at_every_cut_of_the_house_journeys_equals_full_replay`: for every cut from the first
+  house operation to the end of `mainnet_usdt`, `rehearsal_sepolia` and `rehearsal_deposit_day`,
+  restore at the cut and replay the rest (`restored_then`, `sweeps.rs:3331-3356`). The encoded
+  state must equal full replay's. Red: the hold.
+- `the_house_snapshot_fixtures_are_the_writers_bytes` (row 54), and the regenerated mainnet cuts
+  in `check_published_cuts`. Red: the writer writes plan 1zs's form.
+- `a_restored_writer_answers_a_repeated_house_request_with_its_record` (row 41) and
+  `a_restored_writer_refuses_a_consumed_seat_nonce`. Red: the hold.
+- `a_reopened_failed_execution_restores_its_state`: restore between the failed execution and its
+  reopening, then replay the reopening. The state returned and the nonce re-reserved equal full
+  replay's. Red: the hold.
+- `a_pilot_map_without_plan_1zrs_keys_is_refused`, in the decoder and both oracles (rows 51 and
+  52). Red: today the form is taken.
+- `a_journal_naming_a_new_form_snapshot_restores_from_it` (review round 3; the flip of (b)'s
+  `a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b`). Same database and store.
+  `Writer::start` restores from the object (`restored_from()` covers record 29). The tail replay
+  regenerates the snapshot record with B's encoder, whose bytes row 53 holds equal to
+  `_mainnet_early_zr`, so the digests match. Head and watch equal a replayed writer's. This is
+  the only journal in which a new-form object's digest is one the running release reproduces, and
+  it exists only from B. Red: the replay error.
+- The flips (row 55), each renamed for what it now asserts:
+  `a_house_operation_snapshot_waits_for_the_pilot_map` becomes
+  `a_house_operation_snapshot_is_written_and_restored`; `a_snapshot_waits_for_s5_after_a_failed_execution`
+  becomes `a_snapshot_after_a_failed_execution_is_written_and_restored`;
+  `a_restore_rebuilds_the_seat_balance_a_sweep_cancel_needs` keeps its name and takes the
+  snapshot it expected refused (`sweeps.rs:2174`); `a_restore_refuses_a_journal_the_writer_would_not_snapshot`
+  becomes `a_restore_takes_the_house_journal_the_writer_snapshots`;
+  `a_snapshot_record_over_a_hold_fails_replay_by_name` becomes
+  `a_snapshot_record_over_a_house_operation_replays_to_its_digest`;
+  `a_resolution_at_its_bound_restores_as_full_replay_and_one_below_is_held` becomes
+  `a_resolution_at_and_below_its_bound_restores_as_full_replay`. Each is a hold marker whose name
+  says it waits for S5, and plan 1zr section 9 gives part 3 the lift, so the plan directs each
+  flip. No other test asserts a hold (`rtk proxy grep -rn "its pilot map\|until S5" crates`).
+  None flips before B: in A1 and A2 nothing that snapshots today stops snapshotting, and
+  `a_resolution_at_its_bound_restores_as_full_replay_and_one_below_is_held` (`sweeps.rs:3359`)
+  stays green unchanged through both, because the gas kept at the bound (row 39) is in B.
+
+(b) Characterisation tests, which pass on today's code and after every merge (one, marked, until
+B). They are committed in their own commit at the start of the merge named, before its failing
+tests. Each wrong build below is a
+mutation of the finished code (after B), not of today's, and the builder records that it turns
+the test red (review round 1: a wrong build that is today's code cannot be both):
+- `a_mainnet_journal_restores_at_every_cut_as_full_replay`, over `record_lines_mainnet.json`. It
+  has no house operation, a Bitcoin completion with null gas (record 33) and an Ethereum
+  resolution at its bound (record 44), so neither hold applies today, and every cut snapshots and
+  restores. It compares the encoded state of restore-then-replay with full replay's, through the
+  decoder (`restored_then`). After B that encoding holds each receipt's `gas`, so the comparison
+  observes it. Wrong builds of the finished code: `fill_from` does not take `receipt_gas` from
+  the scan (`history.rs:579`), so the restored writer encodes no gas for record 44 and differs at
+  every cut after it; the encoder writes a gas map for a Bitcoin receipt, which the decoder in
+  `restored_then` refuses at every cut after record 33.
+- `a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b` (review round 3). The
+  database holds `record_lines_mainnet.json` through record 29, then a snapshot record that covers
+  record 29 and names the digest of `_mainnet_early_zr`, and the store holds that object.
+  `Writer::start` fails with a replay error (`WriterError::is_replay`) at the snapshot record's
+  position. Its detail is `same`'s "the journal holds … but the writer writes …"
+  (`replay.rs:201-229`). The journal's row count is unchanged. It holds today (the decode refuses
+  the object), in A1 (row 37a passes it over) and in A2 (it would restore, but the tail replay
+  meets the record). In each case replay regenerates the record with the old-form encoder
+  (`replay.rs:850-869`), and the digest differs. It is committed as (b) at the start of A1. Wrong
+  build of A1 or A2: replay that takes a snapshot record without comparing it (`same` skipped
+  for `Body::Snapshot`); the start then succeeds. In B it flips (below).
+- The test journals' bytes: the existing comparisons of `snapshot_encoding_4.hex` and the four
+  encoding-5 fixtures, and `check/upgrade_rehearsal.py` from 2c55531e. Wrong builds of the
+  finished code: `gas: null` appended in a test journal; a `pilot` map written for a test journal.
+
+Wrong builds for (a), each turning at least one named test red: omit `sender_nonces` (plan 1zr's);
+restore executions as live after their reopening (plan 1zr's); encode house operations into
+`custody.withdrawals` with client id 0 (today's `withdrawals_value`); leave `house_client_ids` out
+of `fill_from`; keep resolution gas only below the bound; keep failure gas as a set; reserve nonces
+by network; count a sweep's amount in O; let `fill_from` take the scan's executions without
+comparing them; count `indices` from 0.
+
+#### 3.5 The cut: two code merges, the first in two parts (review round 1)
+
+The rule from part 2b: no merge may let a journal replay that cannot snapshot. Part 3 never
+widens what replays. A journal holding a house operation or receipt gas already replays (plan 1zr
+S3 and S4) and is held from snapshot. That is allowed only because no pilot-rules journal can
+launch, and a held snapshot leaves the writer running (`tests/writer.rs:11546`). Two more rules
+come from review round 1. Nothing that snapshots today may stop snapshotting before the lift. So
+no value dropped today is kept before B: keeping a resolution's gas at its bound would make
+`holds_receipt_gas` (`ledgers.rs:5017-5019`) hold a journal that `sweeps.rs:3359` snapshots and
+restores today. And the Python checker and the Rust decoder must agree on main after every merge,
+so no fixture lands without the Rust reader that takes it.
+
+- **A, the readers and the scan; the holds stand.** It is over budget as one merge (about 2,400
+  lines), so it lands in two parts:
+  - **A1, both readers (36 rows, about 1,500 lines; generated: the appended vectors and the
+    three fixtures, about 2,800 lines).** Both oracles and the Rust decoder take the four keys and
+    the gas together, all or none, with every check of 3.2. The fixtures and journeys land with
+    them. The writer still writes plan 1zs's form, and all three readers still take it. The
+    restore passes over a new-form object (row 37a).
+  - **Why A1 passes over instead of validating (review round 2).** Moving A2's validation into A1
+    would put about 2,400 hand-written lines (A1's 1,500 and A2's 900) in one merge, past the
+    budget. Passing over costs about 15 lines and one test, and A2 flips it.
+  - **A2, the restore scan (8 rows, about 900 lines).** The scan books every plan 1zr record and
+    compares each new part. The object reader reads house operations, executions and receipt gas.
+    `AUTHORIZATION_TIMES_LATER` goes. Both holds still stand, and no value is kept that is dropped
+    today.
+  - **Why not by value family (the coordinator's split).** Python is never split from Rust. A
+    split by family (house operations and executions; nonces and gas) does not fit the code. The
+    four keys and the gas are one all-or-none group (`check/snapshot_encoding_4.md:137`;
+    `snapshot_encoding_4.py:869`), so every fixture carries all of them. And a house operation's
+    journey cannot be booked without its gas records: in `mainnet_usdt` the first sweep, record
+    19, completes with gas at record 25. A family split would leave half of each merge's checks
+    without a whole fixture or journey to prove them. Readers then scan is the split where each
+    part is proven by the full fixtures and journeys.
+- **B, keeping the dropped values, the encoder, the required keys and the lift (16 rows, about
+  1,150 lines; generated: the three mainnet fixtures' diffs).** Rows 38, 39, 36b and 41b keep
+  the spenders' gas and a resolution's gas at its bound. The encoder writes the four keys and the
+  gas. The three readers require them. The holds go, the hold markers flip, and the published
+  mainnet fixtures are regenerated.
+
+After each merge, CI is green and no journal is stranded:
+- **After A1.** The writer and every old-form restore behave as before. The only new restore
+  behaviour is row 37a: a new-form object, which only the Python fixtures make, is passed over, so
+  nothing unvalidated is taken (review round 2). The oracles and the Rust decoder agree on every
+  fixture byte. The appended vectors replay through the Rust tests that read
+  `record_lines_pilot_eth.json` (part 2b's list), and none may be edited to pass. Every journal
+  that snapshots or restores today still does.
+- **After A2.** An old-form object that restores today still restores: the five new parts are not
+  compared for it (3.2), as `an_old_form_snapshot_that_restores_today_still_restores` shows. A
+  journal that snapshots today is booked by the scan as before: it holds no plan 1zr record that
+  `book_receipt` refused, since any such record was held by the writer. The scan keeps gas by the
+  writer's rule, so `snapshot_hold` judges the same state as the writer. A new-form object is
+  compared on every part. The oracles and the decoder are unchanged from A1, so they still agree.
+- **After B.** Every journal snapshots and restores in the new form, which the writer, the decoder
+  and both oracles all require. The old form is refused, and no stored object has it (row s5).
+  The characterisation tests run on the writer's own snapshots, so they hold the new form and
+  stay green.
+
+Commits in each merge: the failing tests, then the code; in A2 the characterisation commit (b)
+comes first. The line budget counts hand-written code and tests. A reviewer checks generated
+vectors and fixtures by regenerating them (`--write-pilot-eth`; the line checker's replay
+comparison), not by reading them (open question 3, accepted).
+
+**Rollback, exactly (review round 1).** Three cases:
+- **A test journal**, the pilot's own included: no `pilot` map and no `gas`, so its objects are
+  the same bytes under every merge, and any release reads them. `check/upgrade_rehearsal.py`
+  proves this from 2c55531e.
+- **A pilot-rules journal holding a snapshot record of a B object, started by an older release
+  (review round 3, read from the code).** A store object is tried only for a snapshot record that
+  names its digest (`snapshot.rs:271-316`, the object checked against the named digest at `snapshot.rs:472` and `487`, then restored at `387` and `392`). So every B object comes with a B snapshot record, and
+  an older release meets that record whichever way it goes:
+  - Its restore function refuses the object, and `snapshot::restore` passes it over and tries an
+    older snapshot, or none. Under A2 it refuses a house object by the hold after `fill_from`
+    (`restore4.rs:151-154`), and one with a resolution at its bound by the `receipt gas` part.
+    Under A1 row 37a refuses it, and before A1 the decoder refuses it ("pilot: keys"). Either way
+    the start replays from before the record.
+  - Or, under A2, it takes a new-form object that holds nothing A2 refuses, and the tail after the
+    object still begins with the record.
+  - Replay regenerates each snapshot record with the running release's encoder and compares it
+    (`replay.rs:850-869`, `same` at `replay.rs:201-229`). The older encoder writes plan 1zs's
+    form, so the digest differs. For a house journal under A2 it stops earlier: `encode_4`
+    refuses by the hold (`snapshot.rs:44-50`), and the refusal becomes a replay error at the
+    record (`replay.rs:178-183`).
+  - So the start fails with a replay error (`WriterError::is_replay`) at the snapshot record's
+    position, and nothing is appended. It is not a successful replay.
+    `a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b` proves it.
+  The reverse also holds: B cannot replay an old-form snapshot record of a pilot-rules journal
+  that an older release wrote. Parts 1 and 2a changed the `pilot` map the same way. It strands
+  nothing, because no pilot-rules journal exists: every release refuses its launch (row s5,
+  `the_writer_launches_no_pilot_rules_journal`), and neither vector file holds a snapshot record
+  (`grep -c '\"kind\":\"snapshot\"' crates/fbx-journal/tests/record_lines_mainnet.json crates/fbx-journal/tests/record_lines_pilot_eth.json`
+  gives 0 and 0). Once S6 lets one launch, the rollback floor for a pilot-rules journal is B, and
+  S6 must state it.
+
+#### 3.6 Known problems from part 2b-i
+
+Each of these is read from the code on c2555e18:
+- `canonical_address(rail, address)` stays and calls `canonical_address_with_tokens(rail,
+  address, &[])` (`crates/fbx-journal/src/custody.rs:1001-1003`), and `bitcoin_script_address(script)`
+  calls `bitcoin_script_address_on(script, "bitcoin")` (`transaction.rs:348-350`). Part 2b's rows 1
+  and 2 asked for the new signatures in place of the old. **Part 2b-ii settles it**: it moves
+  every caller to the network and token forms and removes both two-argument functions. Its
+  allowlist lint would fail on the `"bitcoin"` literal at `transaction.rs:349` anyway. Part 3 adds
+  no call to either old form: its new address checks (a house operation's `address`, a sender's
+  address) use the token form with the snapshot's token set.
+- The decoder's address checks still refuse only Tether's mainnet contract: `encoding4.rs:2483`,
+  `2509`, `2572` and `2683` call the two-argument `canonical_address`. That is part 2b's row 31,
+  assigned to 2b-ii, and **2b-ii settles it**. Part 3 depends on it, because 3.2 refuses a token
+  as a house operation's `address`; an A1 plant covers that case in the oracles and the decoder.
+- A 132-character `0x` string is canonical base64 (`python3 -I -c "import base64; s='0x'+'ab'*65;
+  base64.b64decode(s, validate=True)"` exits 0). So the writer's `inventory_proof`
+  (`ledgers.rs:1494-1502`) and the line checker's wallet proof (`journal_lines.py:223`) take
+  Ethereum-form evidence for a Bitcoin wallet. Part 2b's lessons already ask for "0x evidence on
+  W1" to be refused, so **2b-ii settles it**: Bitcoin evidence must decode to a BIP-322 simple
+  signature, a consensus-encoded witness stack that uses every byte (`bitcoin::consensus::deserialize::<Witness>`
+  in Rust, a compact-size parse in the checker), not just any base64. The snapshot carries no
+  evidence (the `owner_wallets` map has none, `check/snapshot_encoding_4.md:103`), so part 3 has
+  nothing to add.
+
+#### 3.7 Open questions for the overseer (all five recommendations accepted, review round 1)
+
+1. Should `executions` carry `untouched`, as `resolutions` do? Recommendation: yes. The writer
+   keeps the touch count (`Execution.touched`, `ledgers.rs:396`), and plan 1zr's slice 14 says a
+   reopening returns the old state only when no later record named the operation. The Rust
+   restore takes it from the scan anyway. Carrying it lets the Python checker compare it and
+   puts it under the digest. It costs one bool and changes only the made-up pilot-eth fixture.
+2. Resolution `gas` null on a Bitcoin rail (3.1): is this a fix of S0's text, not a new rule?
+   Recommendation: yes. The writer already refuses gas there (`ledgers.rs:4602-4604`), and
+   plan 1zr's open question 5 keeps Bitcoin resolutions in record format 2's form.
+3. Count generated vectors and fixtures outside the 1,500-line budget? Recommendation: yes. Count
+   them separately, and have the reviewer regenerate them. Otherwise A1 must split into two
+   merges, one per fixture, and each would need the line checker change.
+4. Restore at every cut of the three house journeys, or at chosen cuts? Recommendation: every
+   cut, about 150 restores. The builder measures the test's time in its first CI run and reports
+   it. A sample would miss a value that is right only at some positions.
+5. The Anvil append in `rehearsal_deposit_day` (3.4): keep it in part 3? Recommendation: yes.
+   It is the only vector where a third Ethereum network name reaches `indices` and
+   `sender_nonces`, and it adds about ten records.
+
+#### 3.8 Contradictions found while planning
+
+- Plan 1zr section 5 lists `indices` and `sender_nonces` as state. The writer keeps neither; it
+  derives both (plan 1zr's S2 build choices; `ledgers.rs:2394-2420`, `4257-4300`). Part 3 carries
+  them as checked copies, never as the restore's source.
+- `AUTHORIZATION_TIMES_LATER` guards nothing since part 1. Part 1 removed the holds it described
+  (`holds_expiry_clock`, `authorization_ages_known`), and the constant is now only words in
+  `pilot_launch_refusal` (`writer.rs:331-333`), whose launch stays refused by `PILOT_LAUNCH_LATER`.
+  Lifting it changes the message and one test (row 44), nothing else.
+- S0's schema needs three values the writer drops: spender gas (`ledgers.rs:86`), resolution gas at
+  the bound (`ledgers.rs:4662-4667`), and the house client ids after a restore (`history.rs:570-584`).
+  Rows 38, 39 and 41 keep them.
+- Plan 1zr check 5 reserves nonces per sender, but the snapshot readers reserve per network
+  (`encoding4.rs:2735`; `snapshot_encoding_4.py:996-998`). Rows 6, 13 and 31 fix it.
+- Plan 1zr's S5 test `a_snapshot_with_a_wrong_sweepable_or_nonce_is_refused` names a sweepable
+  amount, but no snapshot value carries it. 3.4 plants the value that gives it.
+
+**Review round 1 (Codex, 2026-12-19: REWORK).** Each finding is fixed:
+- P1: B keeps a resolution's gas at its bound and the spenders' gas (rows 38, 39, 36b, 41b moved
+  from the read merge to B). Before B nothing that snapshots today is held, and `sweeps.rs:3359`
+  stays green unchanged (3.4, 3.5).
+- P2, rollback: 3.5 states each case exactly. A release before the lift refuses a lifted house
+  object by the hold after `fill_from` (`restore4.rs:151-154`) and replays.
+  `a_house_object_is_refused_by_the_hold_while_it_stands` tests that at the restore function
+  (renamed in review round 3).
+- P2, readers disagreeing: the Rust decoder lands in A1 with the oracles and the fixtures.
+- P2, scan cost: 3.2 now claims only the scan's existing bound. A test over a long custody
+  history (1,100 sweep cycles) proves it.
+- P2, characterisation: the wrong builds are mutations of the finished code. The at-bound gas
+  is observed by the new B test `a_resolution_at_its_bound_snapshots_with_its_receipt_gas`.
+- The cut follows the coordinator's two code merges. The first is split readers then scan, not
+  by value family, for the reason in 3.5.
+
+**Review round 2 (Codex, 2026-12-19: REWORK).** Each finding is checked against the code and
+fixed:
+- P1, old-form snapshots under A2: 3.2 now has a rule for the two forms. The form is told only
+  by plan 1zr's group, all or none (row 26; `snapshot_encoding_4.py:869`). An old-form object
+  gets the five new parts from the scan. Every value it does hold is compared. A new-form object
+  is compared on every part. `an_old_form_snapshot_that_restores_today_still_restores` and
+  `a_new_form_object_with_one_wrong_value_is_refused` (A2) prove both. The old-form branch goes
+  in B (row 42b), with the decoder's refusal of the old form.
+- P2, A1 taking objects it cannot check: A1's restore passes over any new-form object (row 37a;
+  `state4.rs:476` reads plan 1zs's keys only and `history.rs:655` compares no plan 1zr part
+  today). `a_new_form_object_is_passed_over_until_its_restore_checks` (A1) tests it, and A2 flips
+  it into `a_new_form_object_without_house_operations_restores`. That needs a new-form object
+  that A2 can take, so A1 adds `_mainnet_early_zr` (row 20): record 29, before any receipt and
+  any house operation. Moving A2's validation into A1 is not smaller: about 2,400 lines in one
+  merge.
+
+**Review round 3 (Codex, 2026-12-19: one P1).** The pass-over tests could not pass at
+`Writer::start`: a store object is tried only through a snapshot record naming its digest
+(`snapshot.rs:271-316`, the object checked against the named digest at `snapshot.rs:472` and `487`, then restored at `387` and `392`), and replay regenerates that record with the running encoder
+(`replay.rs:850-869`). So an A1 or A2 release fails a journal that names a new-form object, with a
+replay error at the record, and nothing is appended (3.5). The tests changed:
+- `a_new_form_object_is_passed_over_until_its_restore_checks` (A1),
+  `a_new_form_object_without_house_operations_restores` (A2),
+  `a_new_form_object_with_one_wrong_value_is_refused` (A2) and
+  `an_old_form_snapshot_that_restores_today_still_restores` now run at the restore function, over
+  a database with no snapshot record.
+- `a_house_object_is_passed_over_while_the_hold_stands_and_the_writer_replays` is renamed
+  `a_house_object_is_refused_by_the_hold_while_it_stands`, at the restore function. Its
+  `Writer::start` half is dropped: the existing `a_snapshot_record_over_a_hold_fails_replay_by_name`
+  (`sweeps.rs:2448`) already covers a start over such a record.
+- New `a_journal_naming_a_new_form_snapshot_cannot_start_before_merge_b` ((b), from A1) states the
+  start-level truth, and B flips it into `a_journal_naming_a_new_form_snapshot_restores_from_it`.
+  That B test is the one journal where a new-form object's digest is reproduced by the running
+  release. Before B no such journal exists.
+- Every other test was checked for the same flaw: a snapshot record written by a later merge's
+  encoder, replayed by an earlier merge. The B tests (`house_operations_survive_restart_and_snapshot`,
+  the flips, `a_journal_naming_a_new_form_snapshot_restores_from_it`) write and replay their
+  records with B's encoder. The cut tests (`a_restore_at_every_cut_of_the_house_journeys_equals_full_replay`,
+  `a_mainnet_journal_restores_at_every_cut_as_full_replay`, the scan-cost test) use `restored_then`
+  or `restore4::restore`, with no snapshot record. None other has the flaw.
+
+The cut table is unchanged: same 60 rows, same merges.
+
+**Not in part 3.** The launch refusal (`PILOT_LAUNCH_LATER`, plan 1zr S6), the internal API's
+routes (S6), the staging rehearsal (plan 1zr R) and every 2b-ii item in 3.6.
+
+**A1 as built (2026-12-19).** Merge A2 and B are planned against what merge A1 holds, which
+differs from the text above in these places:
+1. The appended `rehearsal_sepolia` journey ends with a `house_funded` that returns the ETH house
+   to 997,870,000,000,000,000 wei, so the balance that
+   `the_writer_books_plan_1zr_records_in_mainnet_and_rehearsal_journals` (`ledgers.rs:7125`) pins
+   for the whole journal stays as it is.
+2. Two selftest plants that append to `rehearsal_sepolia`'s end ("a credit after a sweep gave no
+   room back", "a credit up to deposit_day after a sweep") first cut the journal back with
+   `end_with("sweep 1 completed balance")`; their planted journals are byte for byte the ones
+   before A1.
+3. The made-up `snapshot_encoding_4_pilot_eth` fixture is rewritten, not only given `untouched`:
+   3.2's rules refused its ids above the position, its house operations without authorizations,
+   its house gas outside conservation and its execution naming another txid. Its bytes are read
+   only by the encoding-4 selftest, the decoder's fixture test and a zstd round trip
+   (`snapshot.rs:702`) that holds for any bytes.
+4. The reopened and re-included failed execution is sweep 4's (records 84 to 93), not sweep 2's:
+   a completed operation cannot be re-included. `_rehearsal_house` is record 91.
+5. The nonce control is `rehearsal_sepolia` at record 45 (seat A's sweep and the house's
+   withdrawal each live at nonce 1), the fixture `snapshot_encoding_4_nonce_control`, written by
+   `journal_lines_selftest.py --write-snapshots` and read by both oracles' selftests and by
+   `a_nonce_is_reserved_per_sender_so_a_seat_and_the_house_may_hold_the_same_one`. Before A1 the
+   oracle refuses it by "authorizations: unknown withdrawal", not by the reservation text.
+6. The Rust decoder takes no `ambiguous` state, so the control "a Bitcoin ambiguous resolution
+   with a null gas" runs in the two oracles only.
+7. The plant "a house operation whose address is the rail's token" asserts the shared prefix
+   "mainnet address", since the decoder's text goes on "invalid address".
+8. Row 29's checks (house-operation ids below the position, client ids unique) sit in the
+   house-operation check called from the `pilot` checks, so the decoder refuses in the oracle's
+   order.
+Also: the oracle's dump for the Rust tests carries the plan 1zr plants only, since row 37a
+refuses every new-form object in `every_valid_oracle_state_restores_to_a_book_that_gives_it_back`;
+and the seeded append fuzz's pinned counts in `crates/fbx-io/tests/db.rs` are 6,169 and 4,261
+over the appended journeys.
+
+**Work bounds (A1 review rounds 1 to 3).** The decoder indexes, once each, in O(n log n) with
+`BTreeMap`s (n the entries): a new-form object's failed executions and send authorizations by
+operation, and each operation's prepared attempts by number (the first of a number, as the old
+search from the front found it), completions by attempt and occurrence, live paid-twice attempts,
+and live completions and resolutions per attempt; a failure's proof is checked against a set of
+the operation's sends. The checks are shared by withdrawals and house operations, so a long retry
+history on one sweep is checked in linear time. Tests count the reads through a reader that exists
+only in the tests (every start and encode uses `Unread`, which notes nothing): 180,008 reads for
+20,001 executions beside 20,006 operations (1,200,460,020 before), and for one sweep with 20,000
+bumps, 20,000 broadcasts of its last, a resolution of each and a failure naming each, 160,078
+reads for its 80,000 entries (1,200,100,050 before). Actor enrolment stays as it is: `enrolled` holds at most
+four seats, which the decoder enforces, so it is at most four comparisons per actor.
+
+These nested loops remain on the decode path, as on main, and no list A1 added reaches them; they
+are for a follow-up:
+- `accounts_consistent`: each `custody.debt` entry finds its engine account by a linear search,
+  O(debt entries x engine accounts); debt has at most one entry per account and user asset.
+- `collect_authorizations`: each user withdrawal's cancel looks for its house address among
+  `custody.house_addresses`, O(user cancels x house addresses); an Ethereum network has one house
+  address, and each Bitcoin one is a `house_address` record both operators sign.
+- `authorization_history`: each Bitcoin withdrawal's attempt is checked to conflict with every
+  earlier attempt, O(attempts^2 x outpoints) per withdrawal, Bitcoin only (house operations are
+  Ethereum); the rule is pairwise.
+- `failures_consistent` on a test journal (no `pilot` map): each failure's proof is compared with
+  the withdrawal's sends, O(failures x sends) per withdrawal.
+No code caps an operation's attempts: each is a lease holder's `attempt_authorized` that the owner
+signs on a device (part A), and R2 allows only a cancel once an attempt expires.
+
+**Size.** About three builder sessions, one per merge (A1 about 1.5 days, A2 about 1 day, B about
+1 day).
 
 ### Slice 3: the caps on the page's read (fbx-api, class B), 0.5 day
 
