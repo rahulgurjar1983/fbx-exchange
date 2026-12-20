@@ -823,9 +823,15 @@ bounded by |K|; one that has not is bounded by row 2's measurement.
 | 8 | Crash at the switch: a stop point half way through `Book::switch_pruned`'s removal of the batches outside K. `Writer::set_sweep_stop` (behind fbx-server's new `test-util` feature, as fbx-io's `with_snapshot_read_bounds`, `store.rs:103`; on only in fbx-server's own dev-dependency, so no production build has it) runs a hook there; the test's hook panics, so the writer dies inside the sweep after the record committed, holding a half-pruned book and the lease. A successor takes the lease after it lapses and starts with the setting on, and again off. In-process, because the binary snapshots only on the wall-clock hour (`service.rs:1885`, `:2084`), which a test cannot wait for | `crates/fbx-server/src/book.rs`, `writer.rs`, `Cargo.toml`, `tests/writer.rs` | `a_writer_that_dies_inside_the_switchs_sweep_leaves_a_journal_any_successor_restores_as_a_full_replay` (the hook ran, the record is in the journal; each successor's engine and next snapshot record equal a replay from the launch, both settings). The step holds the loop, so nothing reads the book between the commit and the end of the sweep | a successor that trusts a stored pruned flag instead of the record; the book served between commit and prune; the stop point reachable without `test-util` |
 
 **As built (2026-12-21).** Rows 1-6 and 8 are built on `q/09`, tests first; row 7 is not (below).
-Row 8 as built: the stop point is `Writer::snapshot_stopping_in_the_sweep`, a public method the
-exchange never calls, not behind a `test-util` feature: `check/lints_deny.py` rule 5 allows no
-`#[cfg]` in fbx-server but `#[cfg(test)]` above a mod.
+Row 8 as built: the stop point is the hook parameter of `Writer::snapshot_with(now, halfway)`;
+`Writer::snapshot`, the exchange's only call, passes a hook that does nothing. Not a `test-util`
+feature: `check/lints_deny.py` rule 5 allows no `#[cfg]` in fbx-server but `#[cfg(test)]` above
+a mod, and fbx-server's own plants (encoding 4's `Reads`, `Unread` in production) are
+crate-private and injected by in-crate unit tests, which cannot drive the journal and bucket the
+crash test needs. Row 1 adds `a_switch_whose_put_is_refused_prunes_nothing_and_the_next_snapshot_switches`
+(other bytes at the switch's key), red against "prune before the commit". Row 6 adds, from Codex
+review round 1, `deadline_before_services`: up.sh arms the deadline before any service, and an
+extended stack whose journal query or long timer fails is stopped.
 Measured after row 2 on server 2, load1 16 to 25 with 3 CI jobs (`agent-work.sh run 2`,
 `snapshot_speed`, 1,000 finished orders; peak includes growing the 2,090,000-entry state):
 
@@ -839,10 +845,11 @@ Measured after row 2 on server 2, load1 16 to 25 with 3 CI jobs (`agent-work.sh 
 
 So a format-2 journal's snapshot step no longer grows with its seals once it switched, and the
 switch itself fits at the pilot's 2.09 M batches; the supported limit at 0.2 (line 128) now binds
-only a format-2 writer with `FBX_PRUNED_SNAPSHOTS` off that has not switched. Row 7 is not built:
-the rehearsal launches record format 1 (`upgrade_rehearsal.py:1290` drops `FBX_LAUNCH_TERMS`), and
-a format-2 launch there needs the terms file, the custody and operator listeners and their TLS, as
-`deploy/staging/compose.staging.yaml` gives the staging exchange; that and the 3 h run remain.
+only a format-2 writer with `FBX_PRUNED_SNAPSHOTS` off that has not switched. Row 7 as built:
+`--prune` launches with launch terms alone (`check/upgrade_prune.compose.yaml`; no custody
+listener: `checked_before_the_lease` asks none) and takes `--from` like the other modes, the
+pilot's release by default; its run is about 3 h of elapsed time (the lead before the hour, then
+three hourly snapshots).
 
 **Rollout order.** Readers are deployed (p19). One image carries rows 1-7 with the setting off
 (S2a behaviour); then a settings rollout with `pruned_snapshots: true` right after a good hourly
