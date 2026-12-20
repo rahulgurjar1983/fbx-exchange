@@ -4270,13 +4270,28 @@ impl Ledgers {
         self.withdrawals
             .iter()
             .filter(|(_, o)| network(&o.rail) == network(&w.rail) && self.sender(o) == sender)
-            .flat_map(|(id, o)| self.consumed_by(*id, o))
+            .flat_map(|(id, o)| self.consumed_by(*id, o, &crate::encoding4::Unread))
             .max()
     }
 
     /// The nonces operation `id` consumed: those of its attempts with a live completion,
     /// paid-twice record, resolution or failed execution, or among a live failure's spenders.
-    fn consumed_by(&self, id: u64, o: &Withdrawal) -> Vec<u64> {
+    /// A spender is found in an index of the operation's attempts by txid, built once, where the
+    /// lowest-numbered attempt with a txid wins, as a scan from the front finds it; each attempt
+    /// indexed and each spender looked up is reported to `reads`.
+    fn consumed_by<R: crate::encoding4::Reads>(
+        &self,
+        id: u64,
+        o: &Withdrawal,
+        reads: &R,
+    ) -> Vec<u64> {
+        let mut by_txid: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        if o.failures.iter().any(|f| f.ended.is_none()) {
+            reads.read(o.attempts.len());
+            for (n, a) in &o.attempts {
+                by_txid.entry(a.txid).or_insert(*n);
+            }
+        }
         let executed = self
             .executions
             .get(&id)
@@ -4301,10 +4316,8 @@ impl Ledgers {
             .filter(|f| f.ended.is_none())
             .flat_map(|f| f.proof.iter().flat_map(|p| p.spenders.iter()))
             .filter_map(|s| {
-                o.attempts
-                    .iter()
-                    .find(|(_, a)| a.txid == s.txid)
-                    .map(|(n, _)| *n)
+                reads.read(1);
+                by_txid.get(&s.txid).copied()
             });
         outcomes
             .chain(resolutions)
