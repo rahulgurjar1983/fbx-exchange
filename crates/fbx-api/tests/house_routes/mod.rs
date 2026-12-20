@@ -1139,7 +1139,11 @@ async fn watch_lists_house_operations_and_failed_executions() {
         (&json!("top_up"), &json!(19)),
         "{top_up}"
     );
-    assert_eq!(of_id(&usdt["withdrawals"], 36)["kind"], json!("withdrawal"));
+    let withdrawal = of_id(&usdt["withdrawals"], 36);
+    assert!(
+        withdrawal.get("kind").is_none() && withdrawal.get("executions").is_none(),
+        "a withdrawal keeps its shape: {withdrawal}"
+    );
     let executions = of_id(&usdt["withdrawals"], 68)["executions"].clone();
     let expect = |seq: u64, live: bool| {
         let body = hj::line(REHEARSAL, seq)["body"].clone();
@@ -1162,10 +1166,24 @@ async fn watch_lists_house_operations_and_failed_executions() {
     );
     for rail in [USDT, ETH] {
         let open = read(&c, format!("/internal/v1/withdrawals?rail={rail}")).await;
+        let house = hj::records(REHEARSAL, 98)
+            .iter()
+            .filter(|r| {
+                let line: Value =
+                    serde_json::from_str(&r.to_line().expect("a line")).expect("json");
+                matches!(
+                    line["kind"].as_str(),
+                    Some("sweep_requested" | "top_up_requested")
+                )
+            })
+            .map(|r| r.position.seq())
+            .collect::<Vec<u64>>();
         for entry in open["withdrawals"].as_array().expect("withdrawals") {
-            assert!(
+            let id = entry["id"].as_u64().expect("an id");
+            assert_eq!(
                 entry["kind"].is_string(),
-                "{rail}: every entry has its kind: {entry}"
+                house.contains(&id),
+                "{rail}: a house operation has its kind, a withdrawal none: {entry}"
             );
         }
     }
