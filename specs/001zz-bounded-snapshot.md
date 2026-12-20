@@ -806,12 +806,12 @@ it. Lines: the run's `SNAPSHOT` lines, reproduced by the scratch commit's `snaps
 
 | # | Change | File | Test that proves it | Wrong build |
 | --- | --- | --- | --- | --- |
-| 1 | `Writer::set_pruned_snapshots(bool)`; on, a format-2 writer with an unpruned book writes encoding 5 and calls `switch_pruned` after the commit, the order replay uses | `crates/fbx-server/src/writer.rs` | `s2b_makes_the_switch_at_its_first_format_2_snapshot` (format 5; batches equal K); `the_live_writers_book_and_a_full_replays_book_are_equal_across_the_switch` (S2's list) with a writer-made switch | prune before the commit (a failed put leaves a pruned book and no record); the switch on a format-1 book; the switch keyed to wall time |
-| 2 | The encoding-5 state projects `book.batches` to K before `encoding3::book_bytes`, so neither the switch nor its replay builds a tree of every batch | `crates/fbx-server/src/encoding4/state.rs` | `the_projected_switch_encodes_the_bytes_the_whole_tree_did` (pinned seed, every encoding-5 fixture and 2,000 generated states, byte-equal to today's path kept as the oracle); `snapshot_speed` default run adds `5` at 2,090,000 under half of `WEDGED` and 1 GiB | projection after the tree is built (the example goes red); K taken from another set than `kept_batches` |
+| 1 | `Writer::set_pruned_snapshots(bool)`; on, a format-2 writer with an unpruned book writes encoding 5 and calls `switch_pruned` after the commit and before `stop.unlatch`, with no await between, the order replay uses (`replay.rs:850-874`); nothing reads the book in between, since the step holds the loop | `crates/fbx-server/src/writer.rs` | `s2b_makes_the_switch_at_its_first_format_2_snapshot` (format 5; batches equal K); `the_live_writers_book_and_a_full_replays_book_are_equal_across_the_switch` (S2's list) with a writer-made switch | prune before the commit (a failed put leaves a pruned book and no record); prune after the unlatch or across an await; the switch on a format-1 book; the switch keyed to wall time |
+| 2 | The encoding-5 state projects `book.batches` to K before `encoding3::book_bytes`, so neither the switch nor its replay builds a tree of every batch | `crates/fbx-server/src/encoding4/state.rs` | `the_projected_switch_encodes_the_bytes_the_whole_tree_did` (pinned seed, every encoding-5 fixture and 2,000 generated states, byte-equal to today's path kept as the oracle); `snapshot_speed` gains the spike's modes as committed code: `5` (the switch of an unpruned book) and `5p` (a pruned book), and its default run adds `5` at 2,090,000 under half of `WEDGED` and 1 GiB | projection after the tree is built (the example goes red); K taken from another set than `kept_batches` |
 | 3 | `FBX_PRUNED_SNAPSHOTS` (`true`/`false`, else refused at start); the `start:` line ends `; pruned snapshots on|off` | `crates/fbx-api/src/main.rs` | `a_pruned_snapshots_setting_other_than_true_or_false_is_refused`; the start-line test | any other value read as off |
 | 4 | Rollback S2b to S2a keeps writing 5 | `crates/fbx-server/tests/writer.rs` | `a_rollback_from_s2b_to_s2a_writes_encoding_5_and_never_4`: real switch, restart with the setting off, a later snapshot is 5 and restores | S2a writing 4 after a writer-made switch |
-| 5 | Rollout input `pruned_snapshots`, as `compressed_snapshots` (5.1): W8, `pilot-play.sh`, `pilot-inputs.yml`, `pilot-phase.yml`, `compose.pilot.yaml`, `settings.sh`, `compare.py`. Readers-first marker: the anchored line `pub const SNAPSHOT_FORMAT_5:` in `crates/fbx-journal/src/kinds.rs`, held by `from` and the rolled commit; with the host on, a rolled commit without it is refused | `deploy/aws/...` | `check/pilot_rollout_selftest.py` R.36 and plants; `pilot_compose.py`; `pilot_play.py` | the marker read from the host; `true` accepted from a release without the marker |
-| 6 | Staging sets `FBX_PRUNED_SNAPSHOTS=true`; `up.sh` refuses to start unless the exchange's `start:` line says `pruned snapshots on`; after the prove-on, `journal_limit_hours` rises (decision below) | `deploy/staging/compose.staging.yaml`, `up.sh`, `lib.sh`, `docs/staging-runbook.md` | `check/staging_safety_selftest.py` T.3: a limit over 24 only with the setting `true` in the compose file; the stop timer, `wipe.sh`'s balance refusal and `--sweep` kept | the limit raised without the setting; the timer or the balance refusal removed |
+| 5 | Rollout input `pruned_snapshots`, as `compressed_snapshots` (5.1): W8, `pilot-play.sh`, `pilot-inputs.yml`, `pilot-phase.yml`, `compose.pilot.yaml`, `settings.sh`, `compare.py`. Readers-first marker: a new anchored line `pub const SNAPSHOT_SWITCH_READERS:` in `crates/fbx-journal/src/kinds.rs`, added by this slice's image, so only a release with the S2a reader and slice 15's encoding-4/5 form holds it (`SNAPSHOT_FORMAT_5` is no marker: 431560dc holds it and refuses encoding 5 in replay; the pilot's 87a96401 lacks #457's form). `true` is refused unless `from`, the rolled commit and the verifier host's running commit (a new U1 host fact; refused while the fact is absent) all hold it; while the host has the setting on, or its newest snapshot record is encoding 5, a rolled commit without it is refused. `fbx-recover-at` ships in the exchange image, so the exchange check covers it; the recovery branch (`feat/g14-recovery`) is not deployed and must rebase past the marker before use on a switched journal | `deploy/aws/...` | `check/pilot_rollout_selftest.py` R.36 with plants at 431560dc and 87a96401 (both refused), a verifier on an old commit (refused), a rollback to 431560dc with the setting on (refused); `pilot_compose.py`; `pilot_play.py` | the marker read from the host; `SNAPSHOT_FORMAT_5` as the marker; the verifier unchecked; a rollback to an old reader allowed with the setting on |
+| 6 | Staging sets `FBX_PRUNED_SNAPSHOTS=true`. The deadline stays launch + 24 h until this journal holds a committed encoding-5 snapshot record: `up.sh` (and a new `extend.sh`, run after the first hourly snapshot) reads the newest snapshot record from the stack's own journal database (read-only, the stack's postgres container), requires format 5 and the launch in `$state/launch`, then stops the 24 h timer, arms launch + 168 h and checks the armed calendar (`systemctl --user show -p TimersCalendar`). Every later `up.sh` recomputes the deadline from that evidence; `stop.sh`'s reason names which limit applied | `deploy/staging/compose.staging.yaml`, `lib.sh`, `up.sh`, new `extend.sh`, `stop.sh`, `docs/staging-runbook.md` | `check/staging_up_selftest.sh` (faked docker, as today): no snapshot record, a newest record of format 4, a failed snapshot (no record), another launch's record, and a restart after the extension: only a format-5 record of this launch gives 168 h, and the timer is re-armed and checked; `check/staging_safety_selftest.py` T.3: the stop timer, `wipe.sh`'s balance refusal and `--sweep` kept | the limit raised by the setting alone; the deadline extended before the record commits; the timer not re-armed or not checked |
 | 7 | Rehearsal `--prune` (U28-U32), launched with custody terms (format 2): U28 the from release (S2a) writes an encoding-4 snapshot; U29 S2b starts from it and its next hourly snapshot record is format 5; U30 restarted, it starts from that object; U31 rolled back to S2a (setting unset) it starts from the encoding-5 object within `START_BOUND` and its next hourly snapshot is 5; U32 each restart keeps every user's orders and balance. Daily in `upgrade-snapshots.yml` | `check/upgrade_rehearsal.py` | its own run, about 3 h elapsed (three hourly snapshots) plus builds | a stage that forges the switch; a rollback below S2a |
 
 Also run unchanged: `the_sweep_keeps_every_batch_the_state_names_and_nothing_else`,
@@ -820,15 +820,17 @@ Also run unchanged: `the_sweep_keeps_every_batch_the_state_names_and_nothing_els
 the supported limit at 0.2 (line 128) is restated: a format-2 journal that made the switch is
 bounded by |K|; one that has not is bounded by row 2's measurement.
 
+| 8 | Crash at the switch: kill the writer right after the switch record commits (the binary, `fbx-api/tests/binary.rs:1301`'s pattern, polling the journal for the format-5 record), then a successor (the standby waiting for the lease) starts with the setting on, and again off | `crates/fbx-api/tests/binary.rs` | `a_writer_killed_after_the_switch_commits_leaves_a_journal_any_successor_restores_as_a_full_replay` (book field by field and the next snapshot's digest equal a replay from the launch, both settings); `a_snapshot_step_answers_nothing_until_the_switch_is_applied` (requests during the step get `records_unavailable`, after it a pruned book). Pruning writes nothing, so a kill at any instant after the commit leaves the same journal as one before the sweep finishes | a successor that trusts a stored pruned flag instead of the record; the book served between commit and prune |
+
 **Rollout order.** Readers are deployed (p19). One image carries rows 1-7 with the setting off
 (S2a behaviour); then a settings rollout with `pruned_snapshots: true` right after a good hourly
 snapshot. On the format-1 pilot both rollouts write nothing new. Rollback S2b to S2a is the setting
 removed and a restart (the manual play of 5.1); U31 rehearses it with a later snapshot. A rollback
 below S2a after a switch is refused by the older release (U24) and is not offered.
 
-**Staging prove-on (elapsed time, not build time).** On the staging host, from the branch tree
-with the raised limit: launch one testnet4 format-2 journal with the setting on; its first hourly
-snapshot is the switch (format 5). Keep the same journal (one launch position, `gens=1`, no wipe
+**Staging prove-on (elapsed time, not build time).** On server 2 (below), from the branch tree
+with rows 1-8: launch one testnet4 format-2 journal with the setting on; its first hourly
+snapshot is the switch (format 5), and only then does `extend.sh` move the deadline to 168 h. Keep the same journal (one launch position, `gens=1`, no wipe
 or relaunch; a reset restarts the clock) past 28 h, when it has made about 201,600 seals
 (`python3 -c 'print(28*7200)'`); pass two more hourly snapshots, each format 5, each step read
 from the log against half of `WEDGED`; restart the exchange and see it start from the newest
@@ -836,8 +838,30 @@ encoding-5 object; withdraw test coins and see Completed. Elapsed: at least 30 h
 confirmations (one first confirmation took 4.6 h on 12-12). Then wipe with `--sweep`. Only then
 does the limit raise merge and longer sessions start.
 
-**Decision for the owner (row 6).** The raised limit: recommended 168 h, the stop timer, explicit
-`wipe.sh` and its balance refusal kept; alternative: no limit, wipe on request only.
+**Decisions (coordinator, 2026-12-21).** The setting `FBX_PRUNED_SNAPSHOTS`; the staging limit
+168 h once the journal switched, timer and wipe protections kept; the pilot input plumbed now.
+Codex round 1 (REWORK: marker, crash boundaries, staging guard) is answered by rows 5, 8 and 6.
+
+**Where the prove-on runs: server 2, safe with named changes.** Read: `deploy/staging/lib.sh`,
+`up.sh`, `stop.sh`, `wipe.sh`, the compose files, `check/ci_cleanup.sh`, `ci_minio_stop.sh`,
+`check/test_env.sh`, `ci_slot.sh`. Probed read-only 2026-12-21 (ssh, `ss -ltnH`, `loginctl`,
+`docker ps`): 127.0.0.1 ports 8080, 8025, 9443, 9444 free; `Linger=yes`; no `fbx-staging` volume
+or project; no `cloudflared`; `/` 77 GB free. What the stack touches: project `fbx-staging` only
+(`lib.sh` refuses another), its own named volumes and a tmpfs volume, no `/dev/shm` path, user
+timer `fbx-staging-stop-fbx-staging`; `wipe.sh` downs only that project and removes only images
+`fbx-*:fbx-staging`. CI's reach: `ci_cleanup.sh` downs only projects whose working directory is
+under the runner's workspace (`:35-46`); `ci_minio_stop.sh` and `test_env.sh` use their own
+`/dev/shm` paths; CI's staging checks fake docker (`staging_up_selftest.sh`), and the regtest
+checks use project `fbx-staging-check`. Named changes: (1) run from a plain clone outside every
+runner workspace and outside `agent-work/w/` (so `ci_cleanup.sh` and `agent-work.sh clean` cannot
+reach it); (2) the stack holds one of the two heavy places for the whole run (a `flock` on
+`heavy-2.lock`, the overseer's call), since its containers sit outside the agent CPU quota;
+(3) the runbook's tunnel line and the public origin point at 192.168.68.101, re-pointed on the
+host that runs `cloudflared`, not on server 2; (4) a new testnet4 chain volume syncs first (prune
+30,000 MB, time not measured) and the funder wallet of server 1 is not there, so test coins come
+from the owner's wallet or a faucet. Credentials on server 2: none beyond the runbook's; `up.sh`
+makes its own secrets, TLS and operator keys in its state folder, and the fbx-custody source
+arrives as a git commit. The step reading under CI load is a harder test than the pilot class.
 
 **Interaction with 001zzb (#458).** Not touched: `crates/fbx-io` archive.rs, db.rs, store.rs.
 Its out-of-scope item, the snapshot step on the service task, is answered here by row 2 and the
