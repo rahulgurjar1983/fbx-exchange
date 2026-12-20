@@ -380,9 +380,11 @@ pub struct Landing {
 /// A receipt's gas (plan 1zr section 4, "Gas"): its `gasUsed` and its `effectiveGasPrice` in
 /// wei, whose product is the network fee the record books.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Gas {
-    pub(crate) used: u128,
-    pub(crate) price: u128,
+pub struct Gas {
+    /// The receipt's `gasUsed`.
+    pub used: u128,
+    /// The receipt's `effectiveGasPrice`, in wei.
+    pub price: u128,
 }
 
 /// The gas each spender of a plan 1zr failure carried, by its txid: a gas map for our unbooked
@@ -693,6 +695,9 @@ pub struct OutcomeView {
     pub network_fee: u128,
     /// Whether no reopening or reversal has ended it.
     pub live: bool,
+    /// In a pilot-rules journal its receipt gas, `None` inside for a null `gas`; `None` in any
+    /// other journal (plan 1zr section 6).
+    pub gas: Option<Option<Gas>>,
 }
 
 /// A journaled failure of a withdrawal.
@@ -706,6 +711,47 @@ pub struct FailureView {
     pub network_fee: u128,
     /// Whether no reversal has ended it.
     pub live: bool,
+    /// In a pilot-rules journal on an Ethereum rail, each spender's gas by txid, `None` inside
+    /// for a null `gas`; `None` otherwise (plan 1zr section 6).
+    pub spender_gas: Option<BTreeMap<[u8; 32], Option<Gas>>>,
+}
+
+/// A journaled `attempt_execution_failed` of an operation (plan 1zr section 6, `watch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionView {
+    /// The attempt it names.
+    pub attempt: u64,
+    /// Its occurrence.
+    pub occurrence: u64,
+    /// The attempt's txid.
+    pub txid: [u8; 32],
+    /// The block the attempt failed in.
+    pub block: Block,
+    /// Its receipt gas.
+    pub gas: Gas,
+    /// Its network fee.
+    pub network_fee: u128,
+    /// The record's journal position.
+    pub position: Position,
+    /// Whether no reopening has ended it.
+    pub live: bool,
+}
+
+/// What an operation is in a pilot-rules journal (plan 1zr section 4, "House operation").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperationKind {
+    /// A user's withdrawal.
+    Withdrawal,
+    /// A sweep from this seat address.
+    Sweep {
+        /// The seat address that signs it.
+        source: String,
+    },
+    /// A top-up of the seat address of this sweep.
+    TopUp {
+        /// The sweep's id.
+        sweep: u64,
+    },
 }
 
 /// A journaled `attempt_resolved` of a withdrawal, as the custody service watches it (plan 1zo).
@@ -771,6 +817,10 @@ pub struct WithdrawalView {
     /// In a mainnet journal, every `attempt_authorized` of it, prepared or not, by attempt
     /// rising; `None` in a test journal, which has none (record format 2, section 5, `watch`).
     pub authorizations: Option<Vec<AuthorizationView>>,
+    /// In a pilot-rules journal, what the operation is; `None` in any other journal.
+    pub kind: Option<OperationKind>,
+    /// In a pilot-rules journal, its failed executions in journal order; `None` otherwise.
+    pub executions: Option<Vec<ExecutionView>>,
 }
 
 /// A journaled `attempt_authorized` of a withdrawal, as the custody service watches it.
@@ -1052,6 +1102,37 @@ pub(crate) fn zr_paid_twice(
     CustodyEvent::pilot_rules("withdrawal_paid_twice", &body).map_err(WriterError::refused)
 }
 
+/// The plan 1zr `attempt_execution_failed` of `landing` at `occurrence` with its receipt `gas`
+/// (plan 1zr section 4, "New kinds").
+pub(crate) fn zr_execution(
+    id: u64,
+    occurrence: u64,
+    landing: Landing,
+    gas: Gas,
+) -> Result<CustodyEvent, WriterError> {
+    let body = zr_completion(id, occurrence, landing, Some(gas))?
+        .body_value()
+        .map_err(WriterError::refused)?;
+    CustodyEvent::pilot_rules("attempt_execution_failed", &body).map_err(WriterError::refused)
+}
+
+/// The plan 1zr `withdrawal_failed` of operation `id` at `occurrence` with `proof`, whose
+/// spenders carry their `gas`, and `network_fee` (plan 1zr section 4, "Changed kinds").
+pub(crate) fn zr_failure(
+    id: u64,
+    occurrence: u64,
+    proof: &serde_json::Value,
+    network_fee: u128,
+) -> Result<CustodyEvent, WriterError> {
+    let body = serde_json::json!({
+        "id": id,
+        "network_fee": network_fee.to_string(),
+        "occurrence": occurrence,
+        "proof": proof,
+    });
+    CustodyEvent::pilot_rules("withdrawal_failed", &body).map_err(WriterError::refused)
+}
+
 /// Reads a plan 1zr `withdrawal_failed`: a spender `txid` named under several attempts carries
 /// the same block and gas each time, and counts once.
 pub(crate) fn gas_failure_of(zr: &fbx_journal::ZrEvent) -> Result<GasFailure, WriterError> {
@@ -1292,6 +1373,7 @@ fn view(id: u64, w: &Withdrawal, mainnet: bool) -> WithdrawalView {
                 block: o.block,
                 network_fee: o.network_fee,
                 live: o.ended.is_none(),
+                gas: None,
             })
             .collect(),
         failures: w
@@ -1302,6 +1384,7 @@ fn view(id: u64, w: &Withdrawal, mainnet: bool) -> WithdrawalView {
                 proof: f.proof.clone(),
                 network_fee: f.network_fee,
                 live: f.ended.is_none(),
+                spender_gas: None,
             })
             .collect(),
         resolutions: w
@@ -1330,6 +1413,8 @@ fn view(id: u64, w: &Withdrawal, mainnet: bool) -> WithdrawalView {
                 })
                 .collect()
         }),
+        kind: None,
+        executions: None,
     }
 }
 
@@ -2406,27 +2491,84 @@ impl Ledgers {
         rail: &str,
         index: Option<u64>,
     ) -> Result<(), WriterError> {
-        let seat_network = network(rail);
-        let next = if ethereum_network(seat_network) {
-            let bound = self
-                .bindings
-                .keys()
-                .filter(|(r, _)| network(r) == seat_network)
-                .count();
-            Some(
-                u64::try_from(bound)
-                    .map_err(WriterError::refused)?
-                    .saturating_add(1),
-            )
-        } else {
-            None
-        };
-        if index != next {
+        if index != self.next_seat_index(rail) {
             return Err(WriterError::refused(
                 "an Ethereum deposit address takes the network's next index from 1",
             ));
         }
         Ok(())
+    }
+
+    /// The index the next seat address on `rail` takes: one past the number of seat bindings on
+    /// the rail's Ethereum network, `None` on a network outside the Ethereum family (plan 1zr
+    /// section 4, "Address bindings"; section 6, `address_requests`).
+    pub(crate) fn next_seat_index(&self, rail: &str) -> Option<u64> {
+        let seat_network = network(rail);
+        ethereum_network(seat_network).then(|| {
+            let bound = self
+                .bindings
+                .keys()
+                .filter(|(r, _)| network(r) == seat_network)
+                .count();
+            u64::try_from(bound).unwrap_or(u64::MAX).saturating_add(1)
+        })
+    }
+
+    /// The journaled request a `sweep_requested` or `top_up_requested` repeats: its `client_id`
+    /// names a journaled house operation of the same kind with the same rail, amount and source,
+    /// or destination and sweep (plan 1zr section 4, "Repeats"). `None` for a new `client_id`.
+    ///
+    /// # Errors
+    ///
+    /// Refused when the `client_id` names a house operation with any other value.
+    pub(crate) fn house_repeat(
+        &self,
+        zr: &fbx_journal::ZrEvent,
+    ) -> Result<Option<Position>, WriterError> {
+        let body = zr.body();
+        let Some(client_id) = body.get("client_id").and_then(serde_json::Value::as_u64) else {
+            return Ok(None);
+        };
+        let Some(at) = self.house_client_ids.get(&client_id) else {
+            return Ok(None);
+        };
+        let text = |name: &str| body.get(name).and_then(serde_json::Value::as_str);
+        let same = self.withdrawals.get(&at.seq()).is_some_and(|w| {
+            text("rail") == Some(w.rail.as_str())
+                && text("amount") == Some(w.amount.to_string().as_str())
+                && match (zr.kind(), &w.operation) {
+                    ("sweep_requested", Operation::Sweep { source }) => {
+                        text("source") == Some(source.as_str())
+                    }
+                    ("top_up_requested", Operation::TopUp { sweep }) => {
+                        text("destination") == Some(w.to.as_str())
+                            && body.get("sweep").and_then(serde_json::Value::as_u64) == Some(*sweep)
+                    }
+                    _ => false,
+                }
+        });
+        if same {
+            Ok(Some(*at))
+        } else {
+            Err(WriterError::refused(
+                "a house operation's client_id a journaled one already holds",
+            ))
+        }
+    }
+
+    /// The occurrence of `attempt`'s live failed execution of operation `id`, if it has one.
+    pub(crate) fn execution_occurrence(
+        &self,
+        id: u64,
+        attempt: u64,
+    ) -> Result<Option<u64>, WriterError> {
+        self.withdrawal(id)?;
+        Ok(self.live_execution(id, attempt).map(|e| e.occurrence))
+    }
+
+    /// Whether operation `id`'s rail is paused (spec 1m section 5).
+    pub(crate) fn operation_paused(&self, id: u64) -> Result<bool, WriterError> {
+        Ok(self.flagged(&self.withdrawal(id)?.rail, RailFlag::Paused))
     }
 
     /// Refuses a house operation until both house records of its network, the USDT rail's and
@@ -5107,6 +5249,42 @@ impl Ledgers {
             for a in list {
                 a.live = a.live && !self.executed(id, w, a.attempt);
             }
+        }
+        if self.is_pilot_rules() {
+            v.kind = Some(match &w.operation {
+                Operation::Withdrawal => OperationKind::Withdrawal,
+                Operation::Sweep { source } => OperationKind::Sweep {
+                    source: source.clone(),
+                },
+                Operation::TopUp { sweep } => OperationKind::TopUp { sweep: *sweep },
+            });
+            for o in &mut v.outcomes {
+                o.gas = Some(
+                    self.receipt_gas
+                        .get(&(id, o.attempt, o.occurrence))
+                        .copied(),
+                );
+            }
+            for f in &mut v.failures {
+                f.spender_gas = self.gas_failures.get(&(id, f.occurrence)).cloned();
+            }
+            v.executions = Some(
+                self.executions
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .map(|e| ExecutionView {
+                        attempt: e.attempt,
+                        occurrence: e.occurrence,
+                        txid: e.txid,
+                        block: e.block,
+                        gas: e.gas,
+                        network_fee: e.network_fee,
+                        position: e.position,
+                        live: e.ended.is_none(),
+                    })
+                    .collect(),
+            );
         }
         v
     }

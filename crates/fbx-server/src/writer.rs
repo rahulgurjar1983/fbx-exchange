@@ -308,9 +308,10 @@ struct Begin {
 pub const PUBLISHED_PAGE: i64 = 100;
 
 /// Why the writer launches no journal that runs under pilot rules, a mainnet or a rehearsal
-/// journal, until plan 1zr's slice S6 lifts it (plan 1zr section 9, S3 review conditions).
+/// journal, until gate G5, the mainnet launch path, lifts it (plan 1zr section 9, S6 build plan,
+/// "Launch scope").
 pub const PILOT_LAUNCH_LATER: &str =
-    "a pilot-rules journal cannot launch until plan 1zr's slice S6";
+    "a pilot-rules journal cannot launch until gate G5, the mainnet launch path";
 
 /// Refuses terms that would launch a journal under pilot rules. A replay of a journal that
 /// already holds its launch does not come here.
@@ -1907,6 +1908,176 @@ impl Writer {
         Ok(position)
     }
 
+    /// The index the next seat address on `rail` takes in a pilot-rules journal: `Some(None)` on
+    /// a Bitcoin rail; `None` in any other journal (plan 1zr section 6, `address_requests`).
+    #[must_use]
+    pub fn next_seat_index(&self, rail: &str) -> Option<Option<u64>> {
+        self.book
+            .ledgers
+            .as_ref()
+            .filter(|l| l.is_pilot_rules())
+            .map(|l| l.next_seat_index(rail))
+    }
+
+    /// Writes a pilot-rules `deposit_address`, the seat's address with its index and both
+    /// operators' signatures, for an account waiting on the rail (plan 1zr section 4, "Address
+    /// bindings"; section 6). A call whose body equals the bound record's answers it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, for an account neither queued
+    /// nor bound, another body for a bound account, a stale index, a signature that is not both
+    /// operators', a used nonce, and every refusal of [`Writer::address`]. Any other failure
+    /// stops the writer.
+    pub async fn signed_address(
+        &mut self,
+        account: AccountId,
+        event: CustodyEvent,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.running()?;
+        let zr = crate::ledgers::zr_of(&event)
+            .filter(|zr| zr.kind() == "deposit_address")
+            .ok_or_else(|| WriterError::refused("not a pilot-rules deposit address"))?;
+        let (rail, _, _) = crate::ledgers::zr_address(zr)?;
+        let queued = self.asks.get(&rail).is_some_and(|s| s.contains(&account));
+        let bound = self
+            .book
+            .ledgers
+            .as_ref()
+            .and_then(|l| l.bound(account, &rail))
+            .map(|(_, position)| *position);
+        if let Some(position) = bound {
+            check(&mut self.db, Threshold::Unit).await?;
+            let record = self
+                .db
+                .record_at(position.seq())
+                .await?
+                .ok_or_else(|| WriterError::unexpected("a binding without its record"))?;
+            let same = record.account == Some(account)
+                && matches!(&record.body, Body::Custody(journaled)
+                    if journaled.body_value().ok() == event.body_value().ok());
+            return if same {
+                Ok(position)
+            } else {
+                Err(WriterError::refused("a second address for (account, rail)"))
+            };
+        }
+        if !queued {
+            return Err(WriterError::refused("an address for an account not queued"));
+        }
+        let position = self
+            .custody_call(now, |book, tx| book.signed_address(tx, account, event))
+            .await?;
+        if let Some(waiting) = self.asks.get_mut(&rail) {
+            waiting.remove(&account);
+        }
+        Ok(position)
+    }
+
+    /// Writes a custody `sweep_requested` or `top_up_requested` (plan 1zr section 6): a journaled
+    /// request with its `client_id` and the same values answers its record, checked and written
+    /// in this one call.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, for a `client_id` a journaled
+    /// house operation holds with other values, and every refusal of plan 1zr's checks 1 and 2.
+    /// Any other failure stops the writer.
+    pub async fn house_request(
+        &mut self,
+        event: CustodyEvent,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.house_request(tx, event))
+            .await
+    }
+
+    /// Writes a custody `completed` with its receipt gas (plan 1zr section 6). A repeat of the
+    /// live completion answers it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, for gas outside the attempt's
+    /// prepared terms, a network fee other than its product, and every refusal of
+    /// [`Writer::completed`]. Any other failure stops the writer.
+    pub async fn completed_with_gas(
+        &mut self,
+        id: u64,
+        landing: Landing,
+        gas: crate::ledgers::Gas,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.complete_with_gas(tx, id, landing, gas))
+            .await
+    }
+
+    /// Writes a custody `paid_twice` with its receipt gas (plan 1zr section 6). A repeat of the
+    /// attempt's live paid-twice record answers it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, for gas outside the attempt's
+    /// prepared terms and every refusal of [`Writer::paid_twice`]. Any other failure stops the
+    /// writer.
+    pub async fn paid_twice_with_gas(
+        &mut self,
+        id: u64,
+        landing: Landing,
+        amount: u128,
+        gas: crate::ledgers::Gas,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.pay_twice_with_gas(tx, id, landing, amount, gas)
+        })
+        .await
+    }
+
+    /// Writes a custody `execution_failed` (plan 1zr section 4, check 7; section 6), answering
+    /// the attempt's live failed execution to a repeat.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, on a paused rail, outside a
+    /// pilot-rules journal's Ethereum rail, for an attempt that is not a prepared send or bump of
+    /// an operation `sending` or `in_flight`, and for gas outside its terms. Any other failure
+    /// stops the writer.
+    pub async fn execution_failed(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        txid: [u8; 32],
+        block: Block,
+        gas: crate::ledgers::Gas,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.execution_failed(tx, id, attempt, txid, block, gas)
+        })
+        .await
+    }
+
+    /// Writes a custody `failed` whose proof's spenders carry their gas (plan 1zr section 6). A
+    /// repeat of the live failure answers it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, for a proof or gas plan 1zr's
+    /// failure checks refuse. Any other failure stops the writer.
+    pub async fn failed_with_gas(
+        &mut self,
+        id: u64,
+        proof: &serde_json::Value,
+        network_fee: u128,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.fail_with_gas(tx, id, proof, network_fee)
+        })
+        .await
+    }
+
     /// Writes `house_address`, an operator's address for the rail's asset's house (record
     /// format 2, section 5). A repeat answers the first record.
     ///
@@ -2256,6 +2427,17 @@ impl Writer {
     pub fn paid_twice_occurrence(&self, id: u64, attempt: u64) -> Result<Option<u64>, WriterError> {
         self.book.ledgers.as_ref().map_or(Ok(None), |ledgers| {
             ledgers.paid_twice_occurrence(id, attempt)
+        })
+    }
+
+    /// The occurrence of `attempt`'s live failed execution, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// Refused when no operation has that id.
+    pub fn execution_occurrence(&self, id: u64, attempt: u64) -> Result<Option<u64>, WriterError> {
+        self.book.ledgers.as_ref().map_or(Ok(None), |ledgers| {
+            ledgers.execution_occurrence(id, attempt)
         })
     }
 

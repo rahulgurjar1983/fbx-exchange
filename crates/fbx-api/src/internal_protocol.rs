@@ -216,7 +216,15 @@ fn proof_value(value: &Value) -> Result<Vec<ProofAttempt>, String> {
         }
         let mut spent: Vec<Spender> = Vec::with_capacity(spenders.len());
         for spender in spenders {
-            fields(spender, &["block", "txid"])?;
+            if fields(spender, &["block", "txid"]).is_err() {
+                fields(spender, &["block", "gas", "txid"])?;
+                match member(spender, "gas")? {
+                    Value::Null => {}
+                    gas => {
+                        gas_value(gas)?;
+                    }
+                }
+            }
             let txid = member(spender, "txid")?
                 .as_str()
                 .and_then(hex_array::<32>)
@@ -235,6 +243,33 @@ fn proof_value(value: &Value) -> Result<Vec<ProofAttempt>, String> {
         });
     }
     Ok(attempts)
+}
+
+/// A receipt's gas with plan 1zr's grammar: `used` at least `GAS_FLOOR`, `effective_price` at
+/// least 1, each a canonical decimal string.
+fn gas_value(value: &Value) -> Result<fbx_server::Gas, String> {
+    fields(value, &["effective_price", "used"])?;
+    let used = amount_value(member(value, "used")?)?;
+    let price = amount_value(member(value, "effective_price")?)?;
+    if used < fbx_journal::GAS_FLOOR || price == 0 {
+        return Err("gas whose used is below 21,000 or whose price is 0".to_owned());
+    }
+    Ok(fbx_server::Gas { used, price })
+}
+
+/// Whether every spender of a proof carries `gas`, or none does: `Some(true)` for all.
+fn spender_gas_kept(value: &Value) -> Result<bool, String> {
+    let mut kept = None;
+    for entry in value.as_array().into_iter().flatten() {
+        for spender in entry["spenders"].as_array().into_iter().flatten() {
+            let has = spender.get("gas").is_some();
+            if kept.is_some_and(|k| k != has) {
+                return Err("spenders that carry gas and spenders that do not".to_owned());
+            }
+            kept = Some(has);
+        }
+    }
+    Ok(kept == Some(true))
 }
 
 fn operators_value(value: &Value) -> Result<[OperatorSignature; 2], String> {
@@ -427,15 +462,142 @@ impl<'de> Deserialize<'de> for IdentityText {
     }
 }
 
-/// A failure proof with its record field grammar.
+/// A failure proof with its record field grammar, and the proof as sent when its spenders carry
+/// `gas` (plan 1zr section 6: a pilot-rules journal's Ethereum failure).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProofText(pub Vec<ProofAttempt>);
+pub struct ProofText(pub Vec<ProofAttempt>, pub Option<Value>);
 
 impl<'de> Deserialize<'de> for ProofText {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
-        proof_value(&value).map(Self).map_err(de::Error::custom)
+        let proof = proof_value(&value).map_err(de::Error::custom)?;
+        let gas = spender_gas_kept(&value)
+            .map_err(de::Error::custom)?
+            .then_some(value);
+        Ok(Self(proof, gas))
     }
+}
+
+/// A receipt's gas (plan 1zr section 4, "Gas").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GasText(pub fbx_server::Gas);
+
+impl<'de> Deserialize<'de> for GasText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        gas_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// A house operation's `client_id`: an integer from 0 to 2^53 - 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientId(pub u64);
+
+impl<'de> Deserialize<'de> for ClientId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Value::deserialize(deserializer)?
+            .as_u64()
+            .filter(|n| *n <= MAX_JSON_INT)
+            .map(Self)
+            .ok_or_else(|| de::Error::custom("a client_id from 0 to 2^53 - 1"))
+    }
+}
+
+/// A fenced sweep request (plan 1zr section 6).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sweep {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The `USDT/*` Ethereum rail.
+    pub rail: Rail,
+    /// The seat address swept.
+    pub source: AddressText,
+    /// The amount, in micro-USDT.
+    pub amount: Amount,
+    /// The request's key in the house operations' one space.
+    pub client_id: ClientId,
+}
+
+impl Sweep {
+    /// The `sweep_requested` record of the request.
+    ///
+    /// # Errors
+    /// Fails for a body the record grammar refuses.
+    pub fn record(&self) -> Result<fbx_journal::CustodyEvent, String> {
+        fbx_journal::CustodyEvent::pilot_rules(
+            "sweep_requested",
+            &serde_json::json!({
+                "amount": self.amount.0.to_string(),
+                "client_id": self.client_id.0,
+                "rail": self.rail.0,
+                "source": self.source.0,
+            }),
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// A fenced top-up request (plan 1zr section 6).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopUp {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The `ETH/*` Ethereum rail.
+    pub rail: Rail,
+    /// The seat address topped up.
+    pub destination: AddressText,
+    /// The amount, in wei.
+    pub amount: Amount,
+    /// The request's key in the house operations' one space.
+    pub client_id: ClientId,
+    /// The id of the sweep it serves.
+    pub sweep: Positive,
+}
+
+impl TopUp {
+    /// The `top_up_requested` record of the request.
+    ///
+    /// # Errors
+    /// Fails for a body the record grammar refuses.
+    pub fn record(&self) -> Result<fbx_journal::CustodyEvent, String> {
+        fbx_journal::CustodyEvent::pilot_rules(
+            "top_up_requested",
+            &serde_json::json!({
+                "amount": self.amount.0.to_string(),
+                "client_id": self.client_id.0,
+                "destination": self.destination.0,
+                "rail": self.rail.0,
+                "sweep": self.sweep.0,
+            }),
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// A fenced failed execution of an attempt (plan 1zr section 6).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionFailed {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The operation's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The attempt's txid.
+    pub txid: Hash32,
+    /// The block whose receipt has status 0.
+    pub block: BlockText,
+    /// The receipt's gas.
+    pub gas: GasText,
 }
 
 /// The two operator signatures a signed call carries.
@@ -1230,6 +1392,9 @@ pub struct Completed {
     pub block: BlockText,
     /// The network fee.
     pub network_fee: Amount,
+    /// The receipt's gas, a field of a pilot-rules journal's call only (plan 1zr section 6).
+    #[serde(default, deserialize_with = "present")]
+    pub gas: Option<GasText>,
 }
 
 /// A fenced reopening of a failed attempt.
@@ -1268,6 +1433,9 @@ pub struct PaidTwice {
     pub amount: Amount,
     /// The network fee.
     pub network_fee: Amount,
+    /// The receipt's gas, a field of a pilot-rules journal's call only (plan 1zr section 6).
+    #[serde(default, deserialize_with = "present")]
+    pub gas: Option<GasText>,
 }
 
 /// A fenced reversal of a second payment.
@@ -1927,12 +2095,21 @@ fn attempts_json(view: &fbx_server::WithdrawalView) -> Value {
     )
 }
 
+fn gas_json(gas: Option<fbx_server::Gas>) -> Value {
+    gas.map_or(Value::Null, |gas| {
+        serde_json::json!({
+            "effective_price": gas.price.to_string(),
+            "used": gas.used.to_string(),
+        })
+    })
+}
+
 fn outcomes_json(view: &fbx_server::WithdrawalView) -> Value {
     Value::Array(
         view.outcomes
             .iter()
             .map(|outcome| {
-                serde_json::json!({
+                let mut json = serde_json::json!({
                     "paid_twice": outcome.paid_twice,
                     "attempt": outcome.attempt,
                     "occurrence": outcome.occurrence,
@@ -1940,6 +2117,46 @@ fn outcomes_json(view: &fbx_server::WithdrawalView) -> Value {
                     "block": block_json(outcome.block),
                     "network_fee": outcome.network_fee.to_string(),
                     "live": outcome.live,
+                });
+                if let Some(gas) = outcome.gas {
+                    json["gas"] = gas_json(gas);
+                }
+                json
+            })
+            .collect(),
+    )
+}
+
+/// An operation's kind and the field that names its counterpart, in a pilot-rules journal.
+fn kind_json(json: &mut Value, view: &fbx_server::WithdrawalView) {
+    match &view.kind {
+        Some(fbx_server::OperationKind::Withdrawal) => json["kind"] = "withdrawal".into(),
+        Some(fbx_server::OperationKind::Sweep { source }) => {
+            json["kind"] = "sweep".into();
+            json["source"] = source.clone().into();
+        }
+        Some(fbx_server::OperationKind::TopUp { sweep }) => {
+            json["kind"] = "top_up".into();
+            json["sweep"] = (*sweep).into();
+        }
+        None => {}
+    }
+}
+
+fn executions_json(executions: &[fbx_server::ExecutionView]) -> Value {
+    Value::Array(
+        executions
+            .iter()
+            .map(|execution| {
+                serde_json::json!({
+                    "attempt": execution.attempt,
+                    "occurrence": execution.occurrence,
+                    "txid": crate::signing::hex(&execution.txid),
+                    "block": block_json(execution.block),
+                    "gas": gas_json(Some(execution.gas)),
+                    "network_fee": execution.network_fee.to_string(),
+                    "position": position_json(execution.position),
+                    "live": execution.live,
                 })
             })
             .collect(),
@@ -1957,10 +2174,14 @@ fn failures_json(view: &fbx_server::WithdrawalView) -> Value {
                         serde_json::json!({
                             "attempt": attempt.attempt,
                             "spenders": attempt.spenders.iter().map(|spender| {
-                                serde_json::json!({
+                                let mut json = serde_json::json!({
                                     "block": block_json(spender.block),
                                     "txid": crate::signing::hex(&spender.txid),
-                                })
+                                });
+                                if let Some(gas) = &failure.spender_gas {
+                                    json["gas"] = gas_json(gas.get(&spender.txid).copied().flatten());
+                                }
+                                json
                             }).collect::<Vec<Value>>(),
                         })
                     }).collect::<Vec<Value>>(),
@@ -2033,6 +2254,10 @@ pub fn watch_answer(watch: &fbx_server::Watch) -> Value {
             if let Some(authorizations) = &view.authorizations {
                 withdrawal["authorizations"] = authorizations_json(authorizations);
             }
+            kind_json(&mut withdrawal, view);
+            if let Some(executions) = &view.executions {
+                withdrawal["executions"] = executions_json(executions);
+            }
             withdrawal
         }).collect::<Vec<Value>>(),
     })
@@ -2044,7 +2269,7 @@ pub fn watch_answer(watch: &fbx_server::Watch) -> Value {
 pub fn withdrawals_answer(views: &[fbx_server::WithdrawalView]) -> Value {
     serde_json::json!({
         "withdrawals": views.iter().map(|view| {
-            serde_json::json!({
+            let mut withdrawal = serde_json::json!({
                 "id": view.id,
                 "account": account_text(view.account),
                 "to": view.to,
@@ -2055,7 +2280,9 @@ pub fn withdrawals_answer(views: &[fbx_server::WithdrawalView]) -> Value {
                 "attempts": attempts_json(view),
                 "outcomes": outcomes_json(view),
                 "failures": failures_json(view),
-            })
+            });
+            kind_json(&mut withdrawal, view);
+            withdrawal
         }).collect::<Vec<Value>>(),
     })
 }
