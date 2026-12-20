@@ -1276,6 +1276,11 @@ impl Ledgers {
     /// Plan 1zr's `sender_nonces`, as the writer derives them (plan 1zs slice 15 part 3, 3.1):
     /// each Ethereum network and sender that consumed a nonce, with the highest it consumed.
     pub(super) fn sender_nonces_value(&self) -> Value {
+        self.sender_nonces_value_as(&crate::encoding4::Unread)
+    }
+
+    /// [`Self::sender_nonces_value`], each entry read reported to `reads`.
+    pub(super) fn sender_nonces_value_as<R: crate::encoding4::Reads>(&self, reads: &R) -> Value {
         let mut highest: BTreeMap<(&str, &str), u64> = BTreeMap::new();
         for (id, w) in &self.withdrawals {
             let on = super::network(&w.rail);
@@ -1285,7 +1290,7 @@ impl Ledgers {
             let Some(sender) = self.sender(w) else {
                 continue;
             };
-            if let Some(nonce) = self.consumed_by(*id, w).into_iter().max() {
+            if let Some(nonce) = self.consumed_by(*id, w, reads).into_iter().max() {
                 let top = highest.entry((on, sender)).or_insert(nonce);
                 *top = (*top).max(nonce);
             }
