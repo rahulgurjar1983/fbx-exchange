@@ -110,7 +110,7 @@ times are microseconds since the epoch, as in encoding 3.
 | `house_operations` | Plan 1zr. Pairs [`id` (uint, the request's sequence), map], by id. The map has, in order, `kind` (text `sweep` or `top_up`), `client_id`, `rail` (a `USDT` Ethereum rail for a sweep, an `ETH` one for a top-up), `address` (the sweep's source or the top-up's destination), `amount` (positive), `sweep` (the swept operation's id for a top-up, null for a sweep), `state` (as a withdrawal's), then the attempt fields of a mainnet withdrawal: `attempts`, `broadcasts`, `completions`, `paid_twice`, `failures`, `newest_broadcast`, `resolutions`. |
 | `executions` | Plan 1zr. Arrays [`id`, `attempt`, `occurrence`, map], by id, attempt and occurrence, every `attempt_execution_failed` of any operation, live or reopened. The map has `txid`, `block`, `gas`, `network_fee` (equal to its gas used times effective price), `live` (bool), `state_before` (text `sending` or `in_flight`: the state the failed execution replaced, which a reopening needs) and `untouched` (bool: live and no later record named the operation, as a resolution's). |
 | `indices` | Plan 1zr. Pairs [`network` (an Ethereum-family network of `check/networks.py`), next index (uint 1 to 2^31)], by network: the index the network's next `deposit_address` takes. Exactly one entry per Ethereum-family network of the snapshot's rails, each one plus the `custody.addresses` entries on that network's rails. |
-| `sender_nonces` | Plan 1zr. Arrays [`network`, `address`, nonce (uint up to 2^53 − 1)], by network then address: each sender's highest nonce consumed by a live final record of ours. One entry per sender that has consumed a nonce, none for any other. |
+| `sender_nonces` | Plan 1zr. Arrays [`network`, `address`, nonce (uint up to 2^53 − 1)], by network then address: each sender's highest nonce consumed by a live final record of ours (a failure spender whose txid two attempts of the operation share is the lower-numbered attempt). One entry per sender that has consumed a nonce, none for any other. |
 | `deposit_day` | Plan 1zs. Pairs [`asset` (`BTC` or `USDT`), `amount`], by asset: each asset's `deposit_day` in force (plan 1zs section 3.2). |
 | `deposit_daily` | Plan 1zs. Arrays [`account`, `asset` (`BTC` or `USDT`), map `day` (uint), `amount`], by account then asset: the account's credits of the asset on the UTC day of its newest credit (plan 1zs section 3.2). No entry before its first credit. |
 
@@ -129,27 +129,27 @@ its `active_at`, and every wallet's at least its `added_time`. `deposit_day` hol
 and `USDT`, since every pilot-rules journal's limits carry `deposit_day` (plan 1zs, slice 15 part
 2a); an empty one is refused. The snapshot's `BTC` and `USDT` `day`, `exchange_day` and `net`, and
 each `deposit_day`, are at most plan 1zs section 3.3's maxima. A map without the group (spec 1m's form) is refused; no stored
-object has one, since no pilot-rules journal has launched. Plan 1zr's four keys come all together
-or not at all, and only beside plan 1zs's group: a map with plan 1zr's four and not plan 1zs's
-two is refused. The top-level `limits` stays four members wide, so a test journal's snapshot does
+object has one, since no pilot-rules journal has launched. Plan 1zr's four keys are required
+beside plan 1zs's group (plan 1zs slice 15 part 3, merge B): a map without either group is refused
+("pilot: keys"). The top-level `limits` stays four members wide, so a test journal's snapshot does
 not change.
 
-**Plan 1zr's form.** The last four keys come together or not at all. With them, `gas` is appended
+**Plan 1zr's form.** The last four keys are required in every `pilot` map. With them, `gas` is appended
 to every `completions` and `paid_twice` entry (a map `effective_price`, `used`, both `amount`,
 `used` at least 21,000 and `effective_price` at least 1, or null on a Bitcoin rail) and to every
 `resolutions` entry (a gas map on an Ethereum rail, null on a Bitcoin rail, where a resolution of an ambiguous withdrawal keeps record format 2's form), in `custody.withdrawals` and in `house_operations` alike; and on an
 Ethereum rail (every house operation, and a withdrawal whose rail's network is `ethereum` or
 `ethereum-*`) each failure proof spender is the map `block`, `gas` (a gas map, or null for a
 spender that is not one of our unbooked attempts), `txid`, in that order. A Bitcoin withdrawal's
-spender keeps `block`, `txid`. Without
-them the map is plan 1zs's form above, which the Rust writer encodes until plan 1zr's slice S5
-(slice 15 part 3); S5 makes the plan 1zr form the only mainnet and rehearsal form. A rehearsal journal's snapshot carries
+spender keeps `block`, `txid`. The Rust writer encodes this form from plan 1zs slice 15 part 3's
+merge B, and it is the only mainnet and rehearsal form: a map without the four keys, the form
+before it, is refused; no stored object has one, since no pilot-rules journal has launched. A rehearsal journal's snapshot carries
 the `pilot` map as a mainnet one does. Fixture: `snapshot_encoding_4_pilot_eth_state.json`, encoded
 to `snapshot_encoding_4_pilot_eth.hex`; `snapshot_encoding_4_selftest.py` checks both bytes and the
 plants that break each rule above.
 
 **Plan 1zr's rules (plan 1zs slice 15 part 3, 3.2).** A reader checks these on the object alone:
-- A house operation's id is below the snapshot's position and is no withdrawal's; its `client_id` is
+- A house operation's id is at most the snapshot's position (a request moves no money, so its record can end a transaction) and is no withdrawal's; its `client_id` is
   unique among house operations; a top-up's `sweep` names a sweep with a lower id on the same
   network; its `address` is canonical for its rail, no token of the snapshot's rails, and a seat
   address (`custody.addresses`) of its network. Its attempts, broadcasts, settlements, failures and

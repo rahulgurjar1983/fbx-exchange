@@ -886,7 +886,7 @@ def keys(v):
 
 
 def snapshot(v):
-    PILOT_RULES["on"] = isinstance(v, dict) and isinstance(v.get("pilot"), dict) and any(k in v["pilot"] for k in PILOT_RULES_KEYS)
+    PILOT_RULES["on"] = isinstance(v, dict) and isinstance(v.get("pilot"), dict)
     fields = [
             ("format", fixed(4, "format")),
             ("position", position),
@@ -1084,7 +1084,7 @@ def house_operations_consistent(state, house, tokens):
     need(len(clients) == len(set(clients)), "house operations: a client_id repeated")
     for i, o in sorted(house.items()):
         need(i not in dict(c["withdrawals"]), "house operations: an id is also a withdrawal's")
-        need(i < at, f"house operation {i} is not before the snapshot's position {at}")
+        need(i <= at, f"house operation {i} is after the snapshot's position {at}")
         if o["kind"] == "top_up":
             swept = house.get(o["sweep"])
             need(swept is not None and swept["kind"] == "sweep" and o["sweep"] < i and network_of(swept["rail"]) == network_of(o["rail"]), "house operation: a top-up's sweep is not a lower sweep on its network")
@@ -1125,7 +1125,9 @@ def sender_nonces_consistent(p, operations, auths, sender):
         named = [e["attempt"] for e in w["completions"] + w["paid_twice"] if e["live"]]
         named += [r["attempt"] for r in w["resolutions"] if r["ended_at"] is None]
         named += [n for xid, n, _, x in p["executions"] if xid == i and x["live"]]
-        ours = {a["txid"]: n for n, a in w["attempts"]}
+        ours = {}
+        for n, a in w["attempts"]:
+            ours.setdefault(a["txid"], n)
         named += [ours[s["txid"]] for f in w["failures"] if f["live"] for e in f["proof"] for s in e["spenders"] if s["txid"] in ours]
         for n in named:
             if n in attempts:

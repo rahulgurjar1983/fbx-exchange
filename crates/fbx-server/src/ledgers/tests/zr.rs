@@ -1158,7 +1158,7 @@ async fn an_object_differing_from_the_journal_in_any_plan_1zr_value_is_refused()
             };
             *n = one_more(*n);
         }),
-        ("receipt gas", |o| {
+        ("house operations", |o| {
             regas(completion(pilot_entry(o, "house_operations", &[20]), 1, 1));
         }),
     ];
@@ -1191,30 +1191,210 @@ fn pilot_index<'a>(
     items
 }
 
-/// Plan 1zs slice 15 part 3, merge A2 (review rounds 1 and 3): over `mainnet_usdt` through record
-/// 51 and no snapshot record, the restore checks the `_house` object against the journal and then
-/// refuses it by the hold, which stands until merge B.
+/// Plan 1zs slice 15 part 3, merge B (the flip of A2's
+/// `a_house_object_is_refused_by_the_hold_while_it_stands`): over `mainnet_usdt` through record 51
+/// and no snapshot record, the restore takes the `_house` object, and the restored writer's state
+/// is the object again.
 #[tokio::test]
-async fn a_house_object_is_refused_by_the_hold_while_it_stands() {
+async fn a_house_object_restores_to_itself() {
     let records = pilot_eth_journal(0);
     let (mut db, _dropped) = super::expiry::journal_db(&records[..51]).await;
-    let Err(why) = crate::restore4::restore(&mut db, &house_object())
+    let object = house_object();
+    let (head, book) = crate::restore4::restore(&mut db, &object)
         .await
         .expect("the journal database answers")
-    else {
-        panic!("the restore took a house object while the hold stands")
-    };
+        .unwrap_or_else(|why| panic!("the restore takes the house object: {why}"));
     assert_eq!(
-        why,
-        "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)"
+        crate::encoding4::state(head, &book).expect("the restored state"),
+        object,
+        "the restored writer's state is the object"
     );
+}
+
+/// Plan 1zs slice 15 part 3, merge B (A2 as built, item 7): the ledgers an object in plan 1zr's
+/// form gives count, in O, a house operation's gas and never its amount, and each live failed
+/// execution's gas, so the restored `_house` writer is conserved as the oracle found the object.
+#[test]
+fn a_restored_house_object_counts_house_gas_and_executions_in_o() {
+    let (_, book) = crate::encoding4::parts(&house_object()).expect("the house object's parts");
+    book.ledgers
+        .as_ref()
+        .expect("custody")
+        .conserved(book.engine.fee_account())
+        .expect("the restored ledgers are conserved");
+}
+
+/// Plan 1zs slice 15 part 3, merge B (row 54): the writer's own snapshots of `mainnet_usdt` at
+/// record 51 and of `rehearsal_sepolia` at record 91 are the line checker's published `_house` and
+/// `_rehearsal_house` fixtures, state and bytes.
+#[tokio::test]
+async fn the_house_snapshot_fixtures_are_the_writers_bytes() {
+    for (journal, cut, fixture) in [
+        (
+            0,
+            51,
+            include_str!("../../../../../check/snapshot_encoding_4_house.hex"),
+        ),
+        (
+            1,
+            91,
+            include_str!("../../../../../check/snapshot_encoding_4_rehearsal_house.hex"),
+        ),
+    ] {
+        let records = pilot_eth_journal(journal);
+        let (chain, book) = crate::replay::replay(&records[..cut], &mut Free)
+            .await
+            .unwrap_or_else(|e| panic!("journal {journal} to record {cut}: {e}"));
+        let bytes = crate::snapshot::encode_4(chain.head(), &book)
+            .unwrap_or_else(|e| panic!("the writer snapshots journal {journal} at {cut}: {e}"));
+        assert_eq!(
+            crate::encoding4::decode(&bytes).expect("the writer's bytes decode"),
+            published(fixture),
+            "journal {journal} at {cut}: the writer's state is the fixture's"
+        );
+        let written = hex(&bytes);
+        assert_eq!(
+            Some(written.as_str()),
+            fixture.lines().next(),
+            "journal {journal} at {cut}: the writer's bytes are the fixture's"
+        );
+    }
+}
+
+/// Plan 1zs slice 15 part 3, merge B (review round 1; row 39): the writer's snapshot of the
+/// mainnet journal after record 44's transaction holds, on record 44's resolution at its bound,
+/// the `gas` of record 44's body.
+#[tokio::test]
+async fn a_resolution_at_its_bound_snapshots_with_its_receipt_gas() {
+    use crate::encoding4::{Value, get, list};
+    let records = pilot_records();
+    let body: serde_json::Value =
+        serde_json::from_str(&records[43].to_line().expect("line")).expect("json");
+    assert_eq!(
+        body["kind"], "attempt_resolved",
+        "record 44 is the resolution"
+    );
+    let gas = &body["body"]["gas"];
+    let (chain, book) = crate::replay::replay(&records[..46], &mut Free)
+        .await
+        .expect("the mainnet journal through record 44's transaction");
+    let state = crate::encoding4::decode(
+        &crate::snapshot::encode_4(chain.head(), &book).expect("the writer's snapshot"),
+    )
+    .expect("the snapshot decodes");
+    let resolution = list(get(get(&state, "custody"), "withdrawals"))
+        .iter()
+        .flat_map(|w| list(get(&list(w)[1], "resolutions")).to_vec())
+        .next()
+        .expect("record 44's resolution");
+    let number = |key: &str| {
+        Value::Int(gas[key].as_str().map_or_else(
+            || i128::from(gas[key].as_u64().expect("a number")),
+            |t| t.parse().expect("a number"),
+        ))
+    };
+    assert_eq!(*get(get(&resolution, "gas"), "used"), number("used"));
+    assert_eq!(
+        *get(get(&resolution, "gas"), "effective_price"),
+        number("effective_price")
+    );
+}
+
+/// Plan 1zs slice 15 part 3, merge B (row 38): the writer's snapshot of `rehearsal_sepolia` at
+/// record 91 holds on each failure spender the gas its `withdrawal_failed` record carries.
+#[tokio::test]
+async fn a_failure_snapshots_with_each_spenders_gas() {
+    use crate::encoding4::{Value, get, list, text_str};
+    let records = pilot_eth_journal(1);
+    let (chain, book) = crate::replay::replay(&records[..91], &mut Free)
+        .await
+        .expect("rehearsal_sepolia to record 91");
+    let state = crate::encoding4::decode(
+        &crate::snapshot::encode_4(chain.head(), &book).expect("the writer's snapshot"),
+    )
+    .expect("the snapshot decodes");
+    let mut snapshot = std::collections::BTreeMap::new();
+    let p = get(&state, "pilot");
+    for w in list(get(p, "house_operations"))
+        .iter()
+        .chain(list(get(get(&state, "custody"), "withdrawals")))
+    {
+        for f in list(get(&list(w)[1], "failures")) {
+            for e in list(get(f, "proof")) {
+                for s in list(get(e, "spenders")) {
+                    snapshot.insert(text_str(get(s, "txid")).to_owned(), get(s, "gas").clone());
+                }
+            }
+        }
+    }
+    let mut journal = std::collections::BTreeMap::new();
+    for r in &records[..91] {
+        let line: serde_json::Value =
+            serde_json::from_str(&r.to_line().expect("line")).expect("json");
+        if line["kind"] != "withdrawal_failed" {
+            continue;
+        }
+        for e in line["body"]["proof"].as_array().expect("proof") {
+            for s in e["spenders"].as_array().expect("spenders") {
+                let gas = match &s["gas"] {
+                    serde_json::Value::Null => Value::Null,
+                    g => crate::encoding4::build::map([
+                        (
+                            "effective_price",
+                            Value::Int(
+                                g["effective_price"]
+                                    .as_str()
+                                    .expect("text")
+                                    .parse()
+                                    .expect("a number"),
+                            ),
+                        ),
+                        (
+                            "used",
+                            Value::Int(
+                                g["used"].as_str().expect("text").parse().expect("a number"),
+                            ),
+                        ),
+                    ]),
+                };
+                journal.insert(s["txid"].as_str().expect("txid").to_owned(), gas);
+            }
+        }
+    }
+    assert!(
+        journal.values().any(|g| *g != Value::Null),
+        "the journal holds a failure whose spender carries gas"
+    );
+    assert_eq!(snapshot, journal, "each spender's gas is the record's");
+}
+
+/// Plan 1zs slice 15 part 3, merge B (rows 51 and 52): the decoder refuses a `pilot` map without
+/// plan 1zr's four keys, the form the writer wrote before merge B, by "pilot: keys".
+#[test]
+fn a_pilot_map_without_plan_1zrs_keys_is_refused() {
+    use crate::encoding4::Value;
+    let mut object = published(include_str!(
+        "../../../../../check/snapshot_encoding_4_mainnet_early_zr.hex"
+    ));
+    let Value::Map(root) = &mut object else {
+        panic!("a snapshot map")
+    };
+    let Some(Value::Map(pilot)) = root.get_mut("pilot") else {
+        panic!("a pilot map")
+    };
+    for key in ["house_operations", "executions", "indices", "sender_nonces"] {
+        pilot.remove(key);
+    }
+    let refused = crate::encoding4::encode_state(&object).expect_err("the form before merge B");
+    assert!(refused.contains("pilot: keys"), "{refused}");
 }
 
 /// Plan 1zs slice 15 part 3, merge A2 (review round 2): two `_house` objects, each consistent on
 /// its own bytes so the decoder takes it, are refused by the restore over `mainnet_usdt` through
 /// record 51 and no snapshot record, each by the part it differs in and before the hold: a sweep's
 /// amount one higher (with its send's authorized amount, as the decoder requires), and a
-/// completion's gas with twice the `used` and half the `effective_price`.
+/// completion's gas with twice the `used` and half the `effective_price`; from merge B a
+/// completion carries its gas, so the restore names its operation's part for both.
 #[tokio::test]
 async fn a_new_form_object_with_one_wrong_value_is_refused() {
     let records = pilot_eth_journal(0);
@@ -1231,7 +1411,7 @@ async fn a_new_form_object_with_one_wrong_value_is_refused() {
                 one_more,
             );
         }),
-        ("receipt gas", |o| {
+        ("house operations", |o| {
             regas(completion(pilot_entry(o, "house_operations", &[20]), 1, 1));
         }),
     ];
@@ -1290,4 +1470,222 @@ async fn a_new_form_object_without_house_operations_restores() {
         crate::encoding4::state(full_chain.head(), &full).expect("the full state"),
         "restore at record 29 then replay gives full replay's state"
     );
+}
+
+/// Plan 1zs slice 15 part 3, merge B (row 41; review round 1): the writer restored from the
+/// `_house` object holds the house operations' client ids at their records' positions, as full
+/// replay does: the object gives each a placeholder position, and `fill_from` takes the
+/// journal's.
+#[tokio::test]
+async fn a_restored_writer_holds_the_house_client_ids_replay_gives() {
+    let records = pilot_eth_journal(0);
+    let (mut db, _dropped) = super::expiry::journal_db(&records[..51]).await;
+    let (_, book) = crate::restore4::restore(&mut db, &house_object())
+        .await
+        .expect("the journal database answers")
+        .unwrap_or_else(|why| panic!("the restore takes the house object: {why}"));
+    let (_, full) = crate::replay::replay(&records[..51], &mut Free)
+        .await
+        .expect("mainnet_usdt to record 51");
+    let restored = &book.ledgers.as_ref().expect("custody").house_client_ids;
+    assert!(!restored.is_empty(), "the journal holds house operations");
+    assert_eq!(
+        restored,
+        &full.ledgers.as_ref().expect("custody").house_client_ids,
+        "the client ids and their records' positions are full replay's"
+    );
+}
+
+/// Counts the entries a derivation reads.
+#[derive(Default)]
+struct Counted(std::cell::Cell<usize>);
+
+impl crate::encoding4::Reads for Counted {
+    fn read(&self, n: usize) {
+        self.0.set(self.0.get().saturating_add(n));
+    }
+}
+
+/// Ledgers holding one user withdrawal on `USDT/ethereum` from the house, with `n` sends, the
+/// i-th at nonce i with txid `txid(i)`, and a live failure whose proof names every send as a
+/// spender; with `twin`, send 2 has send 1's txid.
+fn many_spenders(n: u64, twin: bool) -> Ledgers {
+    let at = Position::new(Generation::new(0), 1);
+    let txid = |i: u64| {
+        let mut t = [0_u8; 32];
+        t[24..].copy_from_slice(&i.to_be_bytes());
+        t
+    };
+    let sent = |i: u64| if twin && i == 2 { txid(1) } else { txid(i) };
+    let mut l = super::pilot_ledgers();
+    l.add_house_address("USDT/ethereum", HOUSE, at);
+    l.withdrawals.insert(
+        1,
+        Withdrawal {
+            operation: Operation::Withdrawal,
+            account: AccountId::new(0xa001),
+            client_id: 1,
+            rail: "USDT/ethereum".to_owned(),
+            asset: Asset::Usdt,
+            to: WALLET.to_owned(),
+            amount: 1,
+            held: 1,
+            state: State::InFlight,
+            attempts: (1..=n)
+                .map(|i| {
+                    (
+                        i,
+                        Attempt {
+                            kind: AttemptKind::Send,
+                            tx: Vec::new(),
+                            txid: sent(i),
+                            network_fee: 1,
+                            change: None,
+                            expiry: None,
+                            prepared: at,
+                            sent: Some(at),
+                            broadcasts: Vec::new(),
+                        },
+                    )
+                })
+                .collect(),
+            authorized: (1..=n)
+                .map(|i| {
+                    (
+                        i,
+                        Authorization {
+                            kind: "send".to_owned(),
+                            destination: WALLET.to_owned(),
+                            amount: "1".to_owned(),
+                            input: fbx_journal::InputsOrNonce::Nonce(i),
+                            fence: 1,
+                            position: at,
+                        },
+                    )
+                })
+                .collect(),
+            broadcasts: Vec::new(),
+            completions: Vec::new(),
+            paid_twice: Vec::new(),
+            failures: vec![Failure {
+                occurrence: 1,
+                proof: vec![fbx_journal::ProofAttempt {
+                    attempt: 1,
+                    spenders: (1..=n)
+                        .map(|i| fbx_journal::Spender {
+                            block: fbx_journal::Block {
+                                hash: [1; 32],
+                                height: 1,
+                            },
+                            txid: sent(i),
+                        })
+                        .collect(),
+                }],
+                network_fee: 0,
+                position: at,
+                ended: None,
+            }],
+            resolutions: Vec::new(),
+            touched: 0,
+            reopenings: BTreeMap::new(),
+        },
+    );
+    l
+}
+
+/// Plan 1zs slice 15 part 3, merge B (review round 1): deriving `sender_nonces`, which the
+/// encoder writes and the restore's comparison derives from both sides, reads each attempt and
+/// each failure spender of an operation once: exactly 2n entries for n sends all named as
+/// spenders, at 1,000 and at 2,000 sends.
+#[test]
+fn deriving_sender_nonces_reads_each_attempt_and_spender_once() {
+    for n in [1_000_u64, 2_000] {
+        let l = many_spenders(n, false);
+        let reads = Counted::default();
+        let derived = l.sender_nonces_value_as(&reads);
+        assert_eq!(
+            crate::encoding4::list(&derived).len(),
+            1,
+            "{n} sends: one sender consumed nonces"
+        );
+        assert_eq!(
+            reads.0.get(),
+            usize::try_from(n.checked_mul(2).expect("a count")).expect("a count"),
+            "{n} sends: each attempt and each spender read once"
+        );
+    }
+}
+
+/// Plan 1zs slice 15 part 3, merge B (review round 1): a spender whose txid two attempts share
+/// is the lower-numbered attempt, as the scan from the front found it, so it consumes that
+/// attempt's nonce.
+#[test]
+fn a_spender_names_the_first_attempt_with_its_txid() {
+    let mut l = many_spenders(2, true);
+    let w = l.withdrawals.get_mut(&1).expect("the withdrawal");
+    w.failures[0].proof[0].spenders.truncate(1);
+    let derived = l.sender_nonces_value();
+    let entries = crate::encoding4::list(&derived);
+    assert_eq!(entries.len(), 1, "one sender");
+    assert_eq!(
+        crate::encoding4::list(&entries[0])[2],
+        crate::encoding4::Value::Int(1),
+        "the spender consumes attempt 1's nonce, not attempt 2's"
+    );
+}
+
+/// Plan 1zs slice 15 part 3, merge B (review round 2): a failure spender whose txid two attempts
+/// of an operation share names the lower-numbered attempt in the decoder too, as in the writer
+/// (`a_spender_names_the_first_attempt_with_its_txid`). In `_rehearsal_house`, top-up 69's bump
+/// (attempt 2) takes its cancel's txid (attempt 3, a live failure's spender) and nonce 9: the
+/// object whose house sender has consumed nonce 9 is taken.
+#[test]
+fn the_decoder_names_the_first_attempt_with_a_shared_txid() {
+    use crate::encoding4::Value;
+    let mut object = published(include_str!(
+        "../../../../../check/snapshot_encoding_4_rehearsal_house.hex"
+    ));
+    let txid = |fields: &std::collections::BTreeMap<String, Value>| fields["txid"].clone();
+    let attempts = pilot_entry(&mut object, "house_operations", &[69]);
+    let Some(Value::Array(list)) = attempts.get_mut("attempts") else {
+        panic!("attempts")
+    };
+    let mut by_number = std::collections::BTreeMap::new();
+    for entry in list.iter_mut() {
+        let Value::Array(items) = entry else {
+            panic!("an attempt")
+        };
+        let (Some(Value::Int(n)), Some(Value::Map(fields))) =
+            (items.first().cloned(), items.get_mut(1))
+        else {
+            panic!("[number, map]")
+        };
+        by_number.insert(n, fields);
+    }
+    let cancel = txid(by_number.get(&3).expect("attempt 3"));
+    by_number
+        .get_mut(&2)
+        .expect("attempt 2")
+        .insert("txid".to_owned(), cancel);
+    pilot_entry(&mut object, "authorizations", &[69, 2])
+        .insert("inputs_or_nonce".to_owned(), Value::Int(9));
+    let house = Value::Text("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266".to_owned());
+    let Value::Map(root) = &mut object else {
+        panic!("a snapshot map")
+    };
+    let Some(Value::Map(pilot)) = root.get_mut("pilot") else {
+        panic!("a pilot map")
+    };
+    let Some(Value::Array(nonces)) = pilot.get_mut("sender_nonces") else {
+        panic!("sender_nonces")
+    };
+    for entry in nonces.iter_mut() {
+        if let Value::Array(items) = entry
+            && items.get(1) == Some(&house)
+        {
+            items[2] = Value::Int(9);
+        }
+    }
+    crate::encoding4::encode_state(&object)
+        .expect("the decoder names attempt 2, at nonce 9, for the shared txid");
 }

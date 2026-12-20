@@ -142,20 +142,27 @@ const fn result_text(r: BroadcastResult) -> &'static str {
     }
 }
 
-fn settled(list: &[Outcome]) -> Result<Value, String> {
+/// The `gas` of an operation's outcome under plan 1zr's form, by its attempt and occurrence.
+type GasOf<'a> = &'a dyn Fn(u64, u64) -> Built;
+
+fn settled(list: &[Outcome], gas: Option<GasOf<'_>>) -> Result<Value, String> {
     let mut sorted: Vec<&Outcome> = list.iter().collect();
     sorted.sort_by_key(|o| (o.attempt, o.occurrence));
     sorted
         .into_iter()
         .map(|o| {
-            Ok(map([
+            let mut fields = vec![
                 ("attempt", int(o.attempt)),
                 ("occurrence", int(o.occurrence)),
                 ("txid", hex(&o.txid)),
                 ("block", block(o.block)),
                 ("network_fee", amount(o.network_fee)?),
                 ("live", Value::Bool(o.ended.is_none())),
-            ]))
+            ];
+            if let Some(gas) = gas {
+                fields.push(("gas", gas(o.attempt, o.occurrence)?));
+            }
+            Ok(map(fields))
         })
         .collect::<Result<_, String>>()
         .map(Value::Array)
@@ -193,8 +200,40 @@ fn gas_value(g: Gas) -> Result<Value, String> {
     ]))
 }
 
-fn withdrawal(w: &Withdrawal, client_id: u64, mainnet: bool) -> Result<Value, String> {
-    let resolutions = resolutions_value(w)?;
+/// An operation's fields; under plan 1zr's form (`zr`, the ledgers and the operation's id) each
+/// outcome carries its gas and, on an Ethereum rail, each failure spender its own.
+fn withdrawal(
+    w: &Withdrawal,
+    client_id: u64,
+    mainnet: bool,
+    zr: Option<(&Ledgers, u64)>,
+) -> Result<Value, String> {
+    let ethereum = super::ethereum_network(super::network(&w.rail));
+    let receipt = |attempt: u64, occurrence: u64| -> Built {
+        let Some((l, id)) = zr.filter(|_| ethereum) else {
+            return Ok(Value::Null);
+        };
+        l.receipt_gas_of(id, attempt, occurrence)
+            .ok_or_else(|| {
+                format!("operation {id}'s outcome {attempt}/{occurrence} has no receipt gas")
+            })
+            .and_then(gas_value)
+    };
+    let spender = |occurrence: u64, txid: &[u8; 32]| -> Built {
+        let Some((l, id)) = zr else {
+            return Ok(Value::Null);
+        };
+        let gas = l
+            .spender_gas_of(id, occurrence)
+            .and_then(|m| m.get(txid))
+            .ok_or_else(|| format!("operation {id}'s failure {occurrence} has no spender gas"))?;
+        null_or(*gas, gas_value)
+    };
+    let receipt: GasOf<'_> = &receipt;
+    let gas = zr.is_some().then_some(receipt);
+    let spender: SpenderGasOf<'_> = &spender;
+    let spenders = zr.filter(|_| ethereum).map(|_| spender);
+    let resolutions = resolutions_value(w, gas)?;
     let (attempts, newest_broadcast) = if mainnet {
         let attempts = pairs(
             w.attempts
@@ -235,7 +274,7 @@ fn withdrawal(w: &Withdrawal, client_id: u64, mainnet: bool) -> Result<Value, St
             ])
         })
         .collect();
-    let failures = failures_value(w)?;
+    let failures = failures_value(w, spenders)?;
     let mut fields = vec![
         ("account", account(w.account)),
         ("rail", text(&w.rail)),
@@ -246,8 +285,8 @@ fn withdrawal(w: &Withdrawal, client_id: u64, mainnet: bool) -> Result<Value, St
         ("state", text(state_text(w.state))),
         ("attempts", attempts),
         ("broadcasts", Value::Array(broadcasts)),
-        ("completions", settled(&w.completions)?),
-        ("paid_twice", settled(&w.paid_twice)?),
+        ("completions", settled(&w.completions, gas)?),
+        ("paid_twice", settled(&w.paid_twice, gas)?),
         ("failures", failures),
     ];
     if mainnet {
@@ -257,14 +296,14 @@ fn withdrawal(w: &Withdrawal, client_id: u64, mainnet: bool) -> Result<Value, St
     Ok(map(fields))
 }
 
-fn resolutions_value(w: &Withdrawal) -> Result<Value, String> {
+fn resolutions_value(w: &Withdrawal, gas: Option<GasOf<'_>>) -> Result<Value, String> {
     let mut sorted: Vec<_> = w.resolutions.iter().collect();
     sorted.sort_by_key(|r| (r.attempt, r.occurrence));
     Ok(Value::Array(
         sorted
             .into_iter()
             .map(|r| {
-                Ok(map([
+                let mut fields = vec![
                     ("attempt", int(r.attempt)),
                     ("occurrence", int(r.occurrence)),
                     ("outcome", text(if r.paid { "paid" } else { "not_paid" })),
@@ -277,49 +316,53 @@ fn resolutions_value(w: &Withdrawal) -> Result<Value, String> {
                         "untouched",
                         Value::Bool(r.ended.is_none() && r.touched == w.touched),
                     ),
-                ]))
+                ];
+                if let Some(gas) = gas {
+                    fields.push(("gas", gas(r.attempt, r.occurrence)?));
+                }
+                Ok(map(fields))
             })
             .collect::<Result<Vec<_>, String>>()?,
     ))
 }
 
-fn failures_value(w: &Withdrawal) -> Result<Value, String> {
+/// The `gas` a failure's spender carries under plan 1zr's form on an Ethereum rail, by the
+/// failure's occurrence and the spender's txid.
+type SpenderGasOf<'a> = &'a dyn Fn(u64, &[u8; 32]) -> Built;
+
+fn failures_value(w: &Withdrawal, spenders: Option<SpenderGasOf<'_>>) -> Result<Value, String> {
     let mut failures: Vec<_> = w.failures.iter().collect();
     failures.sort_by_key(|f| f.occurrence);
     Ok(Value::Array(
         failures
             .into_iter()
             .map(|f| {
+                let proof = f
+                    .proof
+                    .iter()
+                    .map(|p| {
+                        let named = p
+                            .spenders
+                            .iter()
+                            .map(|s| {
+                                let mut fields =
+                                    vec![("block", block(s.block)), ("txid", hex(&s.txid))];
+                                if let Some(gas) = spenders {
+                                    fields.push(("gas", gas(f.occurrence, &s.txid)?));
+                                }
+                                Ok(map(fields))
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
+                        Ok(map([
+                            ("attempt", int(p.attempt)),
+                            ("spenders", Value::Array(named)),
+                        ]))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
                 Ok(map([
                     ("occurrence", int(f.occurrence)),
                     ("live", Value::Bool(f.ended.is_none())),
-                    (
-                        "proof",
-                        Value::Array(
-                            f.proof
-                                .iter()
-                                .map(|p| {
-                                    map([
-                                        ("attempt", int(p.attempt)),
-                                        (
-                                            "spenders",
-                                            Value::Array(
-                                                p.spenders
-                                                    .iter()
-                                                    .map(|s| {
-                                                        map([
-                                                            ("block", block(s.block)),
-                                                            ("txid", hex(&s.txid)),
-                                                        ])
-                                                    })
-                                                    .collect(),
-                                            ),
-                                        ),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                    ),
+                    ("proof", Value::Array(proof)),
                     ("network_fee", amount(f.network_fee)?),
                 ]))
             })
@@ -550,18 +593,16 @@ impl Ledgers {
                 position_of(at)?,
             );
         }
-        let zr = matches!(p, Value::Map(m) if m.contains_key("house_operations"));
-        if zr {
-            self.restore_house_operations(p)?;
+        if !matches!(p, Value::Map(m) if m.contains_key("house_operations")) {
+            return Err("its pilot map lacks plan 1zr's group".to_owned());
         }
+        self.restore_house_operations(p)?;
         self.restore_authorizations(p)?;
-        if zr {
-            self.restore_executions(p)?;
-            self.carried = Some(Box::new(Carried {
-                indices: get(p, "indices").clone(),
-                sender_nonces: get(p, "sender_nonces").clone(),
-            }));
-        }
+        self.restore_executions(p)?;
+        self.carried = Some(Box::new(Carried {
+            indices: get(p, "indices").clone(),
+            sender_nonces: get(p, "sender_nonces").clone(),
+        }));
         let clock = get(p, "clock_high");
         self.key_state.clock_high = (*clock != Value::Null)
             .then(|| u64_of(clock).map(UtcMicros::new))
@@ -654,8 +695,23 @@ impl Ledgers {
     }
 
     /// The gas of operation `id`'s completions, paid-twice records and resolutions that carry a
-    /// gas map, into the receipt gas (plan 1zs slice 15 part 3, row 36).
+    /// gas map, into the receipt gas (plan 1zs slice 15 part 3, row 36), and the gas of each
+    /// failure's spenders where its spenders carry `gas`, by txid (row 36b).
     fn restore_receipt_gas(&mut self, id: u64, w: &Value) -> Result<(), String> {
+        for f in list(get(w, "failures")) {
+            let mut gas = BTreeMap::new();
+            for e in list(get(f, "proof")) {
+                for s in list(get(e, "spenders")) {
+                    if matches!(s, Value::Map(m) if m.contains_key("gas")) {
+                        gas.insert(bytes::<32>(get(s, "txid"), "txid")?, gas_of(get(s, "gas"))?);
+                    }
+                }
+            }
+            if !gas.is_empty() {
+                self.gas_failures
+                    .insert((id, u64_of(get(f, "occurrence"))?), gas);
+            }
+        }
         for e in list(get(w, "completions"))
             .iter()
             .chain(list(get(w, "paid_twice")))
@@ -901,7 +957,20 @@ impl Ledgers {
     pub(super) fn authorizations_value(&self) -> Built {
         let mut entries = Vec::new();
         for (id, w) in &self.withdrawals {
+            let dead: BTreeSet<u64> = self
+                .executions
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.ended.is_none())
+                .filter_map(|e| match w.authorized.get(&e.attempt)?.input {
+                    InputsOrNonce::Nonce(n) => Some(n),
+                    InputsOrNonce::Outpoints(_) => None,
+                })
+                .collect();
             for (n, a) in &w.authorized {
+                let killed =
+                    matches!(a.input, InputsOrNonce::Nonce(nonce) if dead.contains(&nonce));
                 let (time, high) = self
                     .auth_times
                     .get(&(*id, *n))
@@ -931,7 +1000,8 @@ impl Ledgers {
                                 !matches!(
                                     w.state,
                                     State::Completed | State::Failed | State::Cancelled(_)
-                                ) && super::live_authorization(w, *n),
+                                ) && super::live_authorization(w, *n)
+                                    && !killed,
                             ),
                         ),
                     ]),
@@ -965,6 +1035,10 @@ impl Ledgers {
             ("authorizations", self.authorizations_value()?),
             ("highest_fence", self.highest_fence_value()),
             ("launch_hash", self.launch_hash_value()?),
+            ("house_operations", self.house_operations_value()?),
+            ("executions", self.executions_value()?),
+            ("indices", self.indices_value()?),
+            ("sender_nonces", self.sender_nonces_value()),
             (
                 "clock_high",
                 self.key_state
@@ -1087,7 +1161,7 @@ impl Ledgers {
                     let client = client_of.get(id).copied().unwrap_or(0);
                     Ok((
                         vec![int(*id)],
-                        withdrawal(w, client, self.terms.is_pilot_rules())?,
+                        withdrawal(w, client, self.terms.is_pilot_rules(), self.zr(*id))?,
                     ))
                 })
                 .collect::<Result<_, String>>()?,
@@ -1101,6 +1175,11 @@ impl Ledgers {
         Ok((withdrawals, client_ids))
     }
 
+    /// The ledgers and an operation's id for its plan 1zr form under pilot rules.
+    fn zr(&self, id: u64) -> Option<(&Self, u64)> {
+        self.terms.is_pilot_rules().then_some((self, id))
+    }
+
     /// Plan 1zr's `house_operations`: each house operation by its id, with its kind, client id,
     /// rail, address (a sweep's source, a top-up's destination), amount, sweep and state, and a
     /// mainnet withdrawal's attempt fields.
@@ -1110,7 +1189,8 @@ impl Ledgers {
                 .iter()
                 .filter(|(_, w)| w.is_house_operation())
                 .map(|(id, w)| {
-                    let Value::Map(mut fields) = withdrawal(w, w.client_id, true)? else {
+                    let Value::Map(mut fields) = withdrawal(w, w.client_id, true, self.zr(*id))?
+                    else {
                         return Err("a house operation's fields".to_owned());
                     };
                     for key in ["account", "to", "fee"] {
@@ -1196,6 +1276,11 @@ impl Ledgers {
     /// Plan 1zr's `sender_nonces`, as the writer derives them (plan 1zs slice 15 part 3, 3.1):
     /// each Ethereum network and sender that consumed a nonce, with the highest it consumed.
     pub(super) fn sender_nonces_value(&self) -> Value {
+        self.sender_nonces_value_as(&crate::encoding4::Unread)
+    }
+
+    /// [`Self::sender_nonces_value`], each entry read reported to `reads`.
+    pub(super) fn sender_nonces_value_as<R: crate::encoding4::Reads>(&self, reads: &R) -> Value {
         let mut highest: BTreeMap<(&str, &str), u64> = BTreeMap::new();
         for (id, w) in &self.withdrawals {
             let on = super::network(&w.rail);
@@ -1205,7 +1290,7 @@ impl Ledgers {
             let Some(sender) = self.sender(w) else {
                 continue;
             };
-            if let Some(nonce) = self.consumed_by(*id, w).into_iter().max() {
+            if let Some(nonce) = self.consumed_by(*id, w, reads).into_iter().max() {
                 let top = highest.entry((on, sender)).or_insert(nonce);
                 *top = (*top).max(nonce);
             }
@@ -1237,6 +1322,22 @@ impl Ledgers {
             })
             .collect::<Result<Vec<_>, String>>()
             .map(Value::Array)
+    }
+
+    /// The spender gas kept, as [`id`, `occurrence`, txid, gas map or null] rising by the three.
+    pub(super) fn spender_gas_value(&self) -> Built {
+        let mut entries = Vec::new();
+        for ((id, occurrence), spenders) in &self.gas_failures {
+            for (txid, gas) in spenders {
+                entries.push(Value::Array(vec![
+                    int(*id),
+                    int(*occurrence),
+                    hex(txid),
+                    null_or(*gas, gas_value)?,
+                ]));
+            }
+        }
+        Ok(Value::Array(entries))
     }
 
     pub(super) fn reconciliation_value(&self) -> (Value, Value, Value, Value) {
@@ -1992,7 +2093,8 @@ impl Ledgers {
     }
 
     /// U, I and O of section 4's equation, from what the ledgers hold: U the engine's accounts
-    /// plus holds less debt, I the live dispositions that move money in, O the live outcomes.
+    /// plus holds less debt, I the live dispositions that move money in, O the live outcomes,
+    /// a house operation's gas but never its amount, and each live failed execution's gas.
     fn rebuild_sums(&mut self, engine: &Engine) -> Result<(), String> {
         let state = engine.state();
         let mut users: BTreeMap<Asset, i128> = BTreeMap::new();
@@ -2032,7 +2134,7 @@ impl Ledgers {
             )?;
         }
         let mut outflow = BTreeMap::new();
-        for w in self.withdrawals.values() {
+        for (id, w) in &self.withdrawals {
             let coin = super::fee_coin(&w.rail).map_err(|e| e.to_string())?;
             for o in w
                 .completions
@@ -2040,8 +2142,19 @@ impl Ledgers {
                 .chain(&w.paid_twice)
                 .filter(|o| o.ended.is_none())
             {
-                add(&mut outflow, w.asset, signed(w.amount)?)?;
+                if !w.is_house_operation() {
+                    add(&mut outflow, w.asset, signed(w.amount)?)?;
+                }
                 add(&mut outflow, coin, signed(o.network_fee)?)?;
+            }
+            for e in self
+                .executions
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.ended.is_none())
+            {
+                add(&mut outflow, coin, signed(e.network_fee)?)?;
             }
             for f in w
                 .failures

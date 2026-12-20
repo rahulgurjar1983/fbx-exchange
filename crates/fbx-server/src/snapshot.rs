@@ -22,13 +22,11 @@ pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterErr
 
 /// Encodes a record format 2 writer's state in encoding 4 (record format 2, section 6).
 ///
-/// A journal that holds a house operation is refused until S5 writes section 5's `pilot` map:
-/// no such journal can snapshot today, since a mainnet journal may not launch and a rehearsal
-/// journal is refused, so the refusal cannot strand one. Each authorization's `time` and
+/// A pilot-rules journal's `pilot` map carries plan 1zr's house operations, failed executions,
+/// indices and sender nonces, and every receipt's and spender's gas. Each authorization's `time` and
 /// `time_high`, each owner wallet's `time_high` and the day's credits are written (plan 1zs
 /// section 4, slice 15 part 1), so a restore rebuilds every clock-derived answer exactly.
 pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
-    writable_in_encoding_4(book)?;
     let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;
     encoding4::encode_state(&state).map_err(WriterError::unexpected)
 }
@@ -37,16 +35,8 @@ pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
 /// `book.batches` projected to K (spec 001zz section 5, S2). A writer writes it only once its
 /// book is pruned; S2a never makes the switch itself.
 pub(crate) fn encode_5(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
-    writable_in_encoding_4(book)?;
     let state = encoding4::state_5(head, book).map_err(WriterError::unexpected)?;
     encoding4::encode_state_5(&state).map_err(WriterError::unexpected)
-}
-
-/// Refuses a state encoding 4's form cannot hold yet, which encoding 5 shares: a house
-/// operation or a record booked from a receipt's gas until plan 1zr's S5 writes the `pilot` map
-/// and the gas it carries ([`Book::snapshot_hold`]).
-fn writable_in_encoding_4(book: &Book) -> Result<(), WriterError> {
-    book.snapshot_hold().map_err(WriterError::refused)
 }
 
 /// The zstd level a compressed snapshot is written at (plan 1zz S1b): 16.7 times smaller than

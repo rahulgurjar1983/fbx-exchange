@@ -2777,6 +2777,8 @@ def rehearsal_snapshot_problems():
 
 HOUSE_CUTS = (("house", "mainnet_usdt", "sweep 2 execution failed balance"), ("rehearsal_house", "rehearsal_sepolia", "sweep 4 execution reopened balance"))
 EARLY_ZR_CUT = 29
+MAINNET_CUTS = (("mainnet_early", 29), ("mainnet", 48))
+REHEARSAL_CUT = ("rehearsal", "rehearsal_deposit_day", 40)
 
 
 def replay_state(journal, seq):
@@ -2874,8 +2876,9 @@ def replay_state(journal, seq):
 
 def snapshot_fixtures():
     """Each new-form fixture's state as the line checker's replay gives it: the two house cuts of
-    the pilot-eth vectors and the mainnet journal's record 29, which keeps the early fixture's
-    values and adds plan 1zr's four keys."""
+    the pilot-eth vectors, the mainnet journal's records 29 and 48 and the rehearsal journal's
+    record 40 (plan 1zs slice 15 part 3, merge B, row 53), and record 29 again as A1's copy, which
+    must stay byte for byte the early cut."""
     jl = modules()[0]
     doc = json.loads(PILOT_ETH.read_text())
     out = {}
@@ -2887,14 +2890,17 @@ def snapshot_fixtures():
             jl.run(journal, doc["journals"][PILOT_JOURNALS.index(name)]["lines"][:seq])
         out[fixture] = replay_state(journal, seq)
     mainnet = json.loads(LINES_MAINNET.read_text())
-    journal = jl.Journal("early zr snapshot", stage=jl.MAINNET_FILE_STAGE)
+    for fixture, seq in MAINNET_CUTS:
+        journal = jl.Journal(f"{fixture} snapshot", stage=jl.MAINNET_FILE_STAGE)
+        with contextlib.redirect_stdout(io.StringIO()):
+            jl.run(journal, mainnet["journals"][0]["lines"][:seq])
+        out[fixture] = replay_state(journal, seq)
+    out["mainnet_early_zr"] = out["mainnet_early"]
+    fixture, name, seq = REHEARSAL_CUT
+    journal = jl.Journal(f"{fixture} snapshot", stage=jl.MAINNET_FILE_STAGE)
     with contextlib.redirect_stdout(io.StringIO()):
-        jl.run(journal, mainnet["journals"][0]["lines"][:EARLY_ZR_CUT])
-    early = json.loads((HERE / "snapshot_encoding_4_mainnet_early_state.json").read_text())
-    zr = replay_state(journal, EARLY_ZR_CUT)["pilot"]
-    keep = ["owner_wallets", "enrolled", "rail_flags", "house_records", "authorizations", "highest_fence", "launch_hash"]
-    early["pilot"] = {**{k: early["pilot"][k] for k in keep}, **{k: zr[k] for k in jl.snapshot_encoding_4.PILOT_RULES_KEYS}, **{k: early["pilot"][k] for k in ("clock_high", "deposit_day", "deposit_daily")}}
-    out["mainnet_early_zr"] = early
+        jl.run(journal, doc["journals"][PILOT_JOURNALS.index(name)]["lines"][:seq])
+    out[fixture] = replay_state(journal, seq)
     out["nonce_control"] = nonce_control()
     return out
 
@@ -2914,6 +2920,8 @@ def nonce_control():
 
 def write_snapshot_fixtures():
     for fixture, state in snapshot_fixtures().items():
+        if fixture == "mainnet_early_zr":
+            continue
         path = HERE / f"snapshot_encoding_4_{fixture}_state.json"
         path.write_text(json.dumps(state, indent=2) + "\n")
         r = subprocess.run([sys.executable, "-I", str(HERE / "snapshot_encoding_4.py"), str(path), str(HERE / f"snapshot_encoding_4_{fixture}.hex")], capture_output=True, text=True)
@@ -2927,7 +2935,10 @@ def house_snapshot_problems():
         built = snapshot_fixtures()
     except AttributeError as e:
         return [f"the line checker gives no plan 1zr replay values: {e}"]
-    for fixture in ("house", "rehearsal_house", "mainnet_early_zr", "nonce_control"):
+    early, copy_of_early = (HERE / "snapshot_encoding_4_mainnet_early.hex").read_text(), (HERE / "snapshot_encoding_4_mainnet_early_zr.hex").read_text()
+    if early != copy_of_early:
+        failures.append("snapshot_encoding_4_mainnet_early.hex is not byte for byte A1's snapshot_encoding_4_mainnet_early_zr.hex")
+    for fixture in ("house", "rehearsal_house", "mainnet_early", "mainnet", "mainnet_early_zr", "rehearsal", "nonce_control"):
         if json.loads((HERE / f"snapshot_encoding_4_{fixture}_state.json").read_text()) != built[fixture]:
             failures.append(f"snapshot_encoding_4_{fixture}_state.json is not the line checker's replay: run python3 -I check/journal_lines_selftest.py --write-snapshots")
     doc = json.loads(PILOT_ETH.read_text())

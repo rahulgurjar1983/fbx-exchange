@@ -1463,8 +1463,27 @@ fn resolution_body(script: &Script, op: &Op, r: &Resolve, stranger: bool) -> ser
     body
 }
 
+/// The writer snapshots `records`, and restoring that state through the journal database gives
+/// the same state back.
+async fn written_and_restored(records: &[Record], what: &str) {
+    let (chain, book) = crate::replay::replay(records, &mut Free)
+        .await
+        .unwrap_or_else(|e| panic!("{what} replays: {e}"));
+    crate::snapshot::encode_4(chain.head(), &book)
+        .unwrap_or_else(|e| panic!("the writer snapshots {what}: {e}"));
+    let restored = restored_then(records, records.len())
+        .await
+        .unwrap_or_else(|why| panic!("the restore takes {what}: {why}"));
+    assert_eq!(
+        crate::encoding4::state(chain.head(), &restored).expect("the restored state"),
+        crate::encoding4::state(chain.head(), &book).expect("the replayed state"),
+        "{what}: the restored state is the replayed one"
+    );
+}
+
+/// Plan 1zs slice 15 part 3, merge B (the flip of `a_house_operation_snapshot_waits_for_the_pilot_map`).
 #[tokio::test]
-async fn a_house_operation_snapshot_waits_for_the_pilot_map() {
+async fn a_house_operation_snapshot_is_written_and_restored() {
     let free = Script::credited();
     let (chain, book) = crate::replay::replay(&free.records, &mut Free)
         .await
@@ -1473,17 +1492,11 @@ async fn a_house_operation_snapshot_waits_for_the_pilot_map() {
         .expect("a snapshot of a journal with no house operation");
     let mut held = free.clone();
     held.sweep(1, SEAT_1, CREDITED);
-    let (chain, book) = crate::replay::replay(&held.records, &mut Free)
-        .await
-        .expect("a journal with a sweep");
-    let refused = crate::snapshot::encode_4(chain.head(), &book)
-        .expect_err("a snapshot of a house operation");
-    assert!(
-        refused
-            .to_string()
-            .contains("a snapshot of a house operation waits for plan 1zr's later slices"),
-        "{refused}"
-    );
+    Box::pin(written_and_restored(
+        &held.records,
+        "a journal with a sweep",
+    ))
+    .await;
 }
 
 #[tokio::test]
@@ -1822,28 +1835,24 @@ async fn a_failed_sweep_execution_moves_no_principal_and_frees_the_seat_nonce() 
     );
 }
 
+/// Plan 1zs slice 15 part 3, merge B (the flip of `a_snapshot_waits_for_s5_after_a_failed_execution`).
 #[tokio::test]
-async fn a_snapshot_waits_for_s5_after_a_failed_execution() {
+async fn a_snapshot_after_a_failed_execution_is_written_and_restored() {
     let mut alone = Script::credited();
     let only = alone.withdrawal(1, WITHDRAWN);
     let first = withdraw_tx(0, WITHDRAWN);
     alone.send_with(&only, 1, "send", 0, &first);
-    let (chain, book) = crate::replay::replay(&alone.records, &mut Free)
-        .await
-        .expect("a withdrawal in flight");
-    crate::snapshot::encode_4(chain.head(), &book).expect("a snapshot before the revert");
+    Box::pin(written_and_restored(
+        &alone.records,
+        "a withdrawal in flight",
+    ))
+    .await;
     alone.execution(&only, 1, &first.id, 45_000);
-    let (chain, book) = crate::replay::replay(&alone.records, &mut Free)
-        .await
-        .expect("a withdrawal's reverted send, with no house operation");
-    let refused = crate::snapshot::encode_4(chain.head(), &book)
-        .expect_err("a snapshot of a failed execution");
-    assert!(
-        refused
-            .to_string()
-            .contains("a snapshot of a receipt's gas waits for plan 1zr's later slices"),
-        "{refused}"
-    );
+    Box::pin(written_and_restored(
+        &alone.records,
+        "a withdrawal's reverted send",
+    ))
+    .await;
 }
 
 fn first_out(op: &Op, amount: u128) -> FinalOut {
@@ -2170,8 +2179,12 @@ async fn a_restore_rebuilds_the_seat_balance_a_sweep_cancel_needs() {
     let (chain, book) = crate::replay::replay(&funded.records, &mut Free)
         .await
         .expect("a funded seat");
-    crate::snapshot::encode_4(chain.head(), &book)
-        .expect_err("no snapshot holds a seat balance until S5");
+    drop((chain, book));
+    Box::pin(written_and_restored(
+        &funded.records,
+        "a seat funded by a completed top-up",
+    ))
+    .await;
 }
 
 const KILLED: &str =
@@ -2402,56 +2415,39 @@ async fn receipts_replay_alike_through_the_writer_and_the_checker() {
     both_take(&failed, "a revert, then a failure naming the dead attempt").await;
 }
 
+/// Plan 1zs slice 15 part 3, merge B (the flip of `a_restore_refuses_a_journal_the_writer_would_not_snapshot`).
 #[tokio::test]
-async fn a_restore_refuses_a_journal_the_writer_would_not_snapshot() {
+async fn a_restore_takes_the_house_journal_the_writer_snapshots() {
+    let mut t = Script::credited();
+    t.sweep(1, SEAT_1, CREDITED);
+    Box::pin(written_and_restored(&t.records, "a sweep requested")).await;
     let mut s = Script::credited();
     let only = s.withdrawal(1, WITHDRAWN);
     let first = withdraw_tx(0, WITHDRAWN);
     s.send_with(&only, 1, "send", 0, &first);
     s.execution(&only, 1, &first.id, 45_000);
-    let (chain, book) = crate::replay::replay(&s.records, &mut Free)
-        .await
-        .expect("a withdrawal's reverted send");
-    crate::encoding4::encode_state(
-        &crate::encoding4::state(chain.head(), &book).expect("the cut's state"),
-    )
-    .expect_err("encoding 4 cannot carry a failed execution's gas");
-
-    let mut t = Script::credited();
-    let sweep = t.sweep(1, SEAT_1, CREDITED);
-    let (chain, mut book) = crate::replay::replay(&t.records, &mut Free)
-        .await
-        .expect("a sweep requested");
-    let refused = crate::snapshot::encode_4(chain.head(), &book)
-        .expect_err("the writer writes no snapshot of a house operation");
-    let ledgers = book.ledgers.as_mut().expect("custody");
-    ledgers.withdrawals.remove(&sweep.id);
-    ledgers.house_client_ids.clear();
-    let silent = crate::encoding4::decode(
-        &crate::encoding4::encode_state(
-            &crate::encoding4::state(chain.head(), &book).expect("the cut's state"),
-        )
-        .expect("the state without its house operation encodes"),
-    )
-    .expect("the object decodes");
-    let (mut db, _dropped) = super::expiry::journal_db(&t.records).await;
-    let Err(why) = crate::restore4::restore(&mut db, &silent)
-        .await
-        .expect("the journal database answers")
-    else {
-        panic!("a restore took a state that drops the journal's house operation: {refused}")
-    };
-    assert!(why.contains("plan 1zr"), "{why}");
+    Box::pin(written_and_restored(
+        &s.records,
+        "a withdrawal's reverted send",
+    ))
+    .await;
 }
 
+/// Plan 1zs slice 15 part 3, merge B (the flip of `a_snapshot_record_over_a_hold_fails_replay_by_name`).
 #[tokio::test]
-async fn a_snapshot_record_over_a_hold_fails_replay_by_name() {
+async fn a_snapshot_record_over_a_house_operation_replays_to_its_digest() {
     let mut s = Script::credited();
+    s.sweep(2, SEAT_1, CREDITED);
     let only = s.withdrawal(1, WITHDRAWN);
     let first = withdraw_tx(0, WITHDRAWN);
     s.send_with(&only, 1, "send", 0, &first);
     s.execution(&only, 1, &first.id, 45_000);
     let covers = s.records.last().expect("records").position;
+    let (chain, book) = crate::replay::replay(&s.records, &mut Free)
+        .await
+        .expect("a house operation and a failed execution");
+    let bytes = crate::snapshot::encode_4(chain.head(), &book).expect("the writer's snapshot");
+    let digest = crate::snapshot::digest(&bytes);
     let record = s
         .chain
         .append(
@@ -2459,17 +2455,13 @@ async fn a_snapshot_record_over_a_hold_fails_replay_by_name() {
             None,
             Body::Snapshot {
                 covers,
-                digest: [0; 32],
+                digest,
                 format: fbx_journal::SNAPSHOT_FORMAT_2,
             },
         )
         .expect("a snapshot record appends");
     s.records.push(record);
-    refused_with(
-        &s.records,
-        "a snapshot of a receipt's gas waits for plan 1zr's later slices",
-    )
-    .await;
+    taken(&s.records, "a snapshot record naming the writer's digest").await;
 
     let mut t = Script::credited();
     let sweep = t.sweep(1, SEAT_1, CREDITED);
@@ -3357,25 +3349,17 @@ async fn restored_then(records: &[Record], cut: usize) -> Result<crate::book::Bo
 
 /// Plan 1zs slice 15 part 3, merge A2 (characterisation): the writer's snapshot of the mainnet
 /// journal after record 44's transaction (its resolution and the two balances, through record 46)
-/// is in plan 1zs's form of the `pilot` map, and it restores, with the
-/// rest of the journal replayed after it giving full replay's state. The journal there has an
-/// Ethereum rail, so a restore scan derives an `indices` entry, and a live outcome on it at a
-/// house nonce, so it derives a `sender_nonces` entry; the object carries neither.
+/// restores, with the rest of the journal replayed after it giving full replay's state. The
+/// journal there has an Ethereum rail, so a restore scan derives an `indices` entry, and a live
+/// outcome on it at a house nonce, so it derives a `sender_nonces` entry. Its name says what it
+/// held before merge B, when the writer wrote plan 1zs's form; from B the form is plan 1zr's.
 #[tokio::test]
 async fn an_old_form_snapshot_that_restores_today_still_restores() {
     let records = pilot_records();
     let cut = 46;
-    let (chain, book) = crate::replay::replay(&records[..cut], &mut Free)
+    let (_, book) = crate::replay::replay(&records[..cut], &mut Free)
         .await
         .expect("the mainnet journal through record 44's transaction");
-    let state = crate::encoding4::state(chain.head(), &book).expect("the cut's state");
-    let crate::encoding4::Value::Map(pilot) = crate::encoding4::get(&state, "pilot") else {
-        panic!("a mainnet journal's state holds its pilot map")
-    };
-    assert!(
-        pilot.contains_key("clock_high") && !pilot.contains_key("house_operations"),
-        "the writer writes plan 1zs's form until merge B"
-    );
     let ledgers = book.ledgers.as_ref().expect("custody");
     assert!(
         ledgers.withdrawals.values().any(|w| {
@@ -3552,8 +3536,112 @@ async fn a_restore_over_a_long_custody_history_reads_each_custody_record_once() 
     );
 }
 
+/// Plan 1zs slice 15 part 3, merge B (3.4; open question 4, every cut): for every cut of
+/// `mainnet_usdt`, `rehearsal_sepolia` and `rehearsal_deposit_day` from the first house operation
+/// to the end that ends a transaction, the restore at the cut with the rest replayed after it gives
+/// full replay's state. A cut inside a transaction is one replay refuses, and only that refusal is
+/// passed over. So is a cut strictly between a `reconciliation` and the earlier cut it names: the
+/// writer refuses a reconciliation whose cut is before its newest snapshot, so no journal holds a
+/// snapshot there (one such span in each of the two Ethereum journeys).
 #[tokio::test]
-async fn a_resolution_at_its_bound_restores_as_full_replay_and_one_below_is_held() {
+async fn a_restore_at_every_cut_of_the_house_journeys_equals_full_replay() {
+    let mut restores = 0_usize;
+    let mut skipped = 0_usize;
+    for journal in 0..3 {
+        let records = pilot_eth_journal(journal);
+        let first = records
+            .iter()
+            .position(|r| {
+                r.to_line()
+                    .expect("line")
+                    .contains("\"kind\":\"sweep_requested\"")
+            })
+            .expect("a house operation");
+        let (head, full) = crate::replay::replay(&records, &mut Free)
+            .await
+            .unwrap_or_else(|e| panic!("journal {journal} replays: {e}"));
+        let want = crate::encoding4::state(head.head(), &full).expect("the full state");
+        let spans: Vec<(u64, u64)> = records
+            .iter()
+            .filter_map(|r| {
+                let line: serde_json::Value =
+                    serde_json::from_str(&r.to_line().expect("line")).expect("json");
+                (line["kind"] == "reconciliation").then(|| {
+                    (
+                        line["body"]["cut"]["seq"].as_u64().expect("a cut"),
+                        r.position.seq(),
+                    )
+                })
+            })
+            .collect();
+        for cut in first.checked_add(1).expect("a cut")..=records.len() {
+            let at = records[cut.checked_sub(1).expect("a cut")].position.seq();
+            if spans.iter().any(|(from, to)| *from < at && at < *to) {
+                skipped = skipped.checked_add(1).expect("a count");
+                continue;
+            }
+            if let Err(e) = crate::replay::replay(&records[..cut], &mut Free).await {
+                assert!(
+                    e.to_string().contains("the journal ends before"),
+                    "journal {journal} cut {cut}: {e}"
+                );
+                continue;
+            }
+            let back = restored_then(&records, cut)
+                .await
+                .unwrap_or_else(|why| panic!("journal {journal} cut {cut}: {why}"));
+            assert_eq!(
+                crate::encoding4::state(head.head(), &back).expect("the restored state"),
+                want,
+                "journal {journal} cut {cut}: restore then replay gives full replay's state"
+            );
+            restores = restores.checked_add(1).expect("a count");
+        }
+    }
+    assert!(
+        restores > skipped,
+        "the journeys hold {restores} restorable cuts and {skipped} inside a reconciliation's span"
+    );
+}
+
+/// Plan 1zs slice 15 part 3, merge B (row 41): a writer restored after a sweep holds the house
+/// operations' client ids, so a later `sweep_requested` repeating the sweep's `client_id` is
+/// refused as full replay refuses it.
+#[tokio::test]
+async fn a_restored_writer_refuses_a_repeated_house_client_id() {
+    let mut s = Script::credited();
+    s.sweep(1, SEAT_1, 1);
+    let cut = s.records.len();
+    s.sweep(1, SEAT_1, 1);
+    refused_with(&s.records, CLIENT).await;
+    let why = restored_then(&s.records, cut)
+        .await
+        .expect_err("the restored writer refuses the repeated client id");
+    assert!(why.contains(CLIENT), "{why}");
+}
+
+/// Plan 1zs slice 15 part 3, merge B: a writer restored after a seat's sweep completed at the
+/// seat's nonce 0 refuses another sweep's send from the seat at nonce 0, as full replay does.
+#[tokio::test]
+async fn a_restored_writer_refuses_a_consumed_seat_nonce() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, 1);
+    let token = s.send_sweep(&sweep, SEAT_KEY, 0);
+    s.complete(&sweep, 1, &token, SWEEP_FEE);
+    let cut = s.records.len();
+    let second = s.sweep(2, SEAT_1, 1);
+    s.send_sweep(&second, SEAT_KEY, 0);
+    refused_with(&s.records, CONSUMED).await;
+    let why = restored_then(&s.records, cut)
+        .await
+        .expect_err("the restored writer refuses the consumed nonce");
+    assert!(why.contains(CONSUMED), "{why}");
+}
+
+/// Plan 1zs slice 15 part 3, merge B (the flip of
+/// `a_resolution_at_its_bound_restores_as_full_replay_and_one_below_is_held`).
+#[tokio::test]
+async fn a_resolution_at_and_below_its_bound_restores_as_full_replay() {
     let (base, withdrawal, _) = uncertain_withdrawal();
     let at_bound = Resolve::paid(1, BOUND, RESOLVED_NONCE).at(MAX_FEE);
     let mut s = base.clone();
@@ -3585,33 +3673,27 @@ async fn a_resolution_at_its_bound_restores_as_full_replay_and_one_below_is_held
         restored_state, full_state,
         "a restore at the resolution and its reopening replayed after it give full replay's state"
     );
-    assert_eq!(
-        restored.ledgers.as_ref().expect("custody").snapshot_hold(),
-        full.ledgers.as_ref().expect("custody").snapshot_hold(),
-        "the restored state holds a snapshot exactly when full replay's does"
-    );
 
     let mut below = base.clone();
     let under = Resolve::paid(1, 50_000, RESOLVED_NONCE);
     below.resolve_withdrawal(&withdrawal, &under, CREDITED - WITHDRAWN, 0, under.fee());
-    let (chain, book) = crate::replay::replay(&below.records, &mut Free)
-        .await
-        .expect("a resolution below its bound");
-    let refused = crate::snapshot::encode_4(chain.head(), &book)
-        .expect_err("the writer holds a resolution's gas below its bound");
-    assert!(
-        refused
-            .to_string()
-            .contains("a snapshot of a receipt's gas"),
-        "{refused}"
-    );
     let cut = below.records.len();
-    let why = restored_then(&below.records, cut)
+    below.reopen_withdrawal(&withdrawal, 1, 1, under.fee());
+    Box::pin(written_and_restored(
+        &below.records[..cut],
+        "a resolution below its bound",
+    ))
+    .await;
+    let restored = restored_then(&below.records, cut)
         .await
-        .expect_err("no restore takes a resolution's gas below its bound");
-    assert!(
-        why.contains("resolution fee differs from prepared attempt") || why.contains("plan 1zr"),
-        "{why}"
+        .expect("the restore takes the resolution below its bound");
+    let (head, full) = crate::replay::replay(&below.records, &mut Free)
+        .await
+        .expect("the whole journal below the bound");
+    assert_eq!(
+        crate::encoding4::state(head.head(), &restored).expect("the restored state"),
+        crate::encoding4::state(head.head(), &full).expect("the full state"),
+        "a restore at the resolution below its bound and its reopening give full replay's state"
     );
 }
 
