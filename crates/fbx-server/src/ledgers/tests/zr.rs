@@ -1471,3 +1471,132 @@ async fn a_new_form_object_without_house_operations_restores() {
         "restore at record 29 then replay gives full replay's state"
     );
 }
+
+/// Plan 1zs slice 15 part 3, merge B (row 41; review round 1): the writer restored from the
+/// `_house` object holds the house operations' client ids at their records' positions, as full
+/// replay does: the object gives each a placeholder position, and `fill_from` takes the
+/// journal's.
+#[tokio::test]
+async fn a_restored_writer_holds_the_house_client_ids_replay_gives() {
+    let records = pilot_eth_journal(0);
+    let (mut db, _dropped) = super::expiry::journal_db(&records[..51]).await;
+    let (_, book) = crate::restore4::restore(&mut db, &house_object())
+        .await
+        .expect("the journal database answers")
+        .unwrap_or_else(|why| panic!("the restore takes the house object: {why}"));
+    let (_, full) = crate::replay::replay(&records[..51], &mut Free)
+        .await
+        .expect("mainnet_usdt to record 51");
+    let restored = &book.ledgers.as_ref().expect("custody").house_client_ids;
+    assert!(!restored.is_empty(), "the journal holds house operations");
+    assert_eq!(
+        restored,
+        &full.ledgers.as_ref().expect("custody").house_client_ids,
+        "the client ids and their records' positions are full replay's"
+    );
+}
+
+/// Ledgers holding one user withdrawal on `USDT/ethereum` from the house, with `n` sends, the
+/// i-th at nonce i with txid `txid(i)`, and a live failure whose proof names every send as a
+/// spender; with `twin`, send 2 has send 1's txid.
+fn many_spenders(n: u64, twin: bool) -> Ledgers {
+    let at = Position::new(Generation::new(0), 1);
+    let txid = |i: u64| {
+        let mut t = [0_u8; 32];
+        t[24..].copy_from_slice(&i.to_be_bytes());
+        t
+    };
+    let sent = |i: u64| if twin && i == 2 { txid(1) } else { txid(i) };
+    let mut l = super::pilot_ledgers();
+    l.add_house_address("USDT/ethereum", HOUSE, at);
+    l.withdrawals.insert(
+        1,
+        Withdrawal {
+            operation: Operation::Withdrawal,
+            account: AccountId::new(0xa001),
+            client_id: 1,
+            rail: "USDT/ethereum".to_owned(),
+            asset: Asset::Usdt,
+            to: WALLET.to_owned(),
+            amount: 1,
+            held: 1,
+            state: State::InFlight,
+            attempts: (1..=n)
+                .map(|i| {
+                    (
+                        i,
+                        Attempt {
+                            kind: AttemptKind::Send,
+                            tx: Vec::new(),
+                            txid: sent(i),
+                            network_fee: 1,
+                            change: None,
+                            expiry: None,
+                            prepared: at,
+                            sent: Some(at),
+                            broadcasts: Vec::new(),
+                        },
+                    )
+                })
+                .collect(),
+            authorized: (1..=n)
+                .map(|i| {
+                    (
+                        i,
+                        Authorization {
+                            kind: "send".to_owned(),
+                            destination: WALLET.to_owned(),
+                            amount: "1".to_owned(),
+                            input: fbx_journal::InputsOrNonce::Nonce(i),
+                            fence: 1,
+                            position: at,
+                        },
+                    )
+                })
+                .collect(),
+            broadcasts: Vec::new(),
+            completions: Vec::new(),
+            paid_twice: Vec::new(),
+            failures: vec![Failure {
+                occurrence: 1,
+                proof: vec![fbx_journal::ProofAttempt {
+                    attempt: 1,
+                    spenders: (1..=n)
+                        .map(|i| fbx_journal::Spender {
+                            block: fbx_journal::Block {
+                                hash: [1; 32],
+                                height: 1,
+                            },
+                            txid: sent(i),
+                        })
+                        .collect(),
+                }],
+                network_fee: 0,
+                position: at,
+                ended: None,
+            }],
+            resolutions: Vec::new(),
+            touched: 0,
+            reopenings: BTreeMap::new(),
+        },
+    );
+    l
+}
+
+/// Plan 1zs slice 15 part 3, merge B (review round 1): a spender whose txid two attempts share
+/// is the lower-numbered attempt, as the scan from the front found it, so it consumes that
+/// attempt's nonce.
+#[test]
+fn a_spender_names_the_first_attempt_with_its_txid() {
+    let mut l = many_spenders(2, true);
+    let w = l.withdrawals.get_mut(&1).expect("the withdrawal");
+    w.failures[0].proof[0].spenders.truncate(1);
+    let derived = l.sender_nonces_value();
+    let entries = crate::encoding4::list(&derived);
+    assert_eq!(entries.len(), 1, "one sender");
+    assert_eq!(
+        crate::encoding4::list(&entries[0])[2],
+        crate::encoding4::Value::Int(1),
+        "the spender consumes attempt 1's nonce, not attempt 2's"
+    );
+}
