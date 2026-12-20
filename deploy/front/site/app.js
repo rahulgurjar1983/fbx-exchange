@@ -8,6 +8,9 @@
   const CSV_NUMBER = /^-?\d+(\.\d+)?$/;
   const CSV_FORMULA = /^[=+\-@\t\r]/;
   const CSV_NOTHING = "Nothing to export: the page has read no history entries yet.";
+  const ORDER_KINDS = new Set(["fill", "order_cancelled", "order_modified", "order_replaced", "order_expired", "fee_released", "request_queued", "request_refused"]);
+  const ENDINGS = new Set(["order_cancelled", "order_expired", "order_replaced", "cancel_all"]);
+  const RECEIPT_UNREAD = "The page has not read all of your history yet, so this receipt may be missing records of this order.";
   const VIEWS = ["trade", "orders", "history", "funds", "account"];
   const NAV = [["trade", "Trade"], ["orders", "Orders"], ["history", "History"], ["funds", "Funds"], ["account", "Account"]];
   const ICONS = {
@@ -230,6 +233,7 @@
       marketMono: 0,
       liveTimer: null,
       openCount: 0,
+      orders: [],
       balance: null,
       heldAt: 0,
       freshTimer: null,
@@ -2744,14 +2748,26 @@
       ...(queued.length ? [`queued: ${queued.join(", ")}`] : []), `fee reserve ${amounts.usdt(o.fee_reserved)}`].join(" · ");
   }
 
+  function keepFocus(list, fill) {
+    const had = list.contains(document.activeElement) ? document.activeElement.dataset.receipt : undefined;
+    fill();
+    if (!had) return;
+    const node = [...list.querySelectorAll("[data-receipt]")].find((n) => n.dataset.receipt === had);
+    if (node) node.focus({ preventScroll: true });
+  }
+
   function renderOrders(orders) {
     s.openCount = orders.length;
+    s.orders = orders;
     const list = document.getElementById("open-orders");
     if (!list) return;
-    list.replaceChildren(...orders.map((o) => el("li", {},
+    keepFocus(list, () => list.replaceChildren(...orders.map((o) => el("li", {},
       el("span", { class: `tag ${o.side === "sell" ? "sell" : "buy"}`, text: o.side === "sell" ? "Sell" : "Buy" }),
       el("span", { class: "what" }, el("span", { class: "main", text: `${price(o.price)} × ${size(o.lots)} BTC` }), el("span", { class: "sub", text: orderWords(o) })),
-      el("button", { type: "button", text: "Cancel", "aria-label": `Cancel order ${o.id}`, on: { click: () => once(() => cancel(o.id)) } }))));
+      el("span", { class: "row-actions" },
+        el("button", { type: "button", text: "Receipt", "aria-label": `Receipt of order ${o.id}`, "aria-haspopup": "dialog", "data-receipt": `o:${o.id}`,
+          on: { click: () => openReceipt(`o:${o.id}`, o.id, null) } }),
+        el("button", { type: "button", text: "Cancel", "aria-label": `Cancel order ${o.id}`, on: { click: () => once(() => cancel(o.id)) } }))))));
     const n = orders.length;
     setText("orders-count", String(n));
     const box = document.getElementById("cancel-confirm");
@@ -2870,12 +2886,110 @@
     const list = document.getElementById("history-list");
     if (!list) return;
     const shown = [...s.entries.values()].sort((a, b) => b.position.seq - a.position.seq).slice(0, HISTORY_SHOWN);
-    list.replaceChildren(...shown.map((e) => el("li", { text: describe(e) })));
+    keepFocus(list, () => list.replaceChildren(...shown.map(entryItem)));
     const recent = mainnet() ? shown.filter((e) => e.kind !== "balance") : shown;
     document.getElementById("recent").replaceChildren(...recent.slice(0, RECENT_SHOWN).map((e) => el("li", { text: describe(e) })));
     setText("show-all", `Show all ${s.entries.size}`);
     setText("history-count", `${s.entries.size} entr${s.entries.size === 1 ? "y" : "ies"}, newest first`);
     renderExport();
+  }
+
+  function orderOf(e) {
+    const b = e.body || {};
+    if (e.kind === "order_accepted") return e.position.seq;
+    return ORDER_KINDS.has(e.kind) && Number.isSafeInteger(b.order) ? b.order : null;
+  }
+
+  function entryItem(e) {
+    const order = orderOf(e);
+    if (order === null && e.kind !== "order_rejected") return el("li", { text: describe(e) });
+    const key = `h:${e.position.gen}:${e.position.seq}`;
+    return el("li", {}, el("button", { type: "button", class: "entry", "aria-haspopup": "dialog", "data-receipt": key, text: describe(e),
+      on: { click: () => openReceipt(key, order, order === null ? e : null) } }));
+  }
+
+  function namesOrder(e, n) {
+    if (orderOf(e) === n) return true;
+    if (e.kind === "order_replaced" && e.position.seq === n) return true;
+    return e.kind === "cancel_all" && Array.isArray(e.body && e.body.cancelled) && e.body.cancelled.includes(n);
+  }
+
+  function whole(v) {
+    return /^\d+$/.test(String(v)) ? BigInt(String(v)) : null;
+  }
+
+  function fillTotals(fills) {
+    let lots = 0n;
+    let value = 0n;
+    let fee = 0n;
+    for (const f of fills) {
+      const [l, p, c] = [whole(f.body.lots), whole(f.body.price), whole(f.body.fee)];
+      if (l === null || p === null || c === null) return null;
+      lots += l;
+      value += l * p;
+      fee += c;
+    }
+    return { lots, value, fee };
+  }
+
+  function receiptEnd(n, records, opening, totals) {
+    const end = records.find((e) => ENDINGS.has(e.kind) && !(e.kind === "order_replaced" && e.position.seq === n));
+    if (end) {
+      const words = end.kind === "order_cancelled" ? "Cancelled" : end.kind === "cancel_all" ? "Cancelled by Cancel all" : end.kind === "order_expired" ? "Expired" : `Replaced by order ${end.position.seq}`;
+      const asked = opening ? whole(opening.body.lots) : null;
+      const part = totals && totals.lots > 0n && asked !== null ? `, ${size(totals.lots)} of ${size(asked)} BTC filled` : "";
+      return `${words} at ${end.time}${part}`;
+    }
+    const open = s.orders.find((o) => o.id === n);
+    if (open) return `Still open: ${size(open.lots)} BTC left at ${price(open.price)} USDT`;
+    const asked = opening ? whole(opening.body.lots) : null;
+    if (totals && asked !== null && totals.lots > 0n && totals.lots === asked) return "Filled";
+    return "How it ended is not in the history the page has read";
+  }
+
+  function receiptTotals(t) {
+    const average = t.value % t.lots === 0n ? `${price(t.value / t.lots)} USDT`
+      : `not shown: ${amounts.usdt(t.value)} USDT for ${size(t.lots)} BTC is not a whole number of 0.01 USDT per BTC`;
+    const row = (term, label, text) => [el("dt", { text: term }), el("dd", { "aria-label": label, text })];
+    return el("dl", { class: "receipt-totals", "aria-label": "Totals" },
+      ...row("Filled", "Filled quantity", `${size(t.lots)} BTC`), ...row("Value (price × size)", "Total value", `${amounts.usdt(t.value)} USDT`),
+      ...row("Average price", "Average price", average), ...row("Fees", "Total fee", `${amounts.usdt(t.fee)} USDT`));
+  }
+
+  function receiptParts(n, refused) {
+    if (refused) {
+      const b = refused.body || {};
+      return { title: "Receipt for a refused order", records: [refused], opening: refused, end: `Refused: ${refusals.order(b.reason)}`, totals: null };
+    }
+    const records = oldestFirst().filter((e) => namesOrder(e, n));
+    const opening = records.find((e) => (e.kind === "order_accepted" || e.kind === "order_replaced") && e.position.seq === n) || null;
+    const fills = records.filter((e) => e.kind === "fill");
+    const totals = fills.length ? fillTotals(fills) : null;
+    return { title: `Receipt for order ${n}`, records, opening, fills, totals, end: receiptEnd(n, records, opening, totals) };
+  }
+
+  function openReceipt(key, n, refused) {
+    if (!trading || document.getElementById("receipt")) return;
+    const r = receiptParts(n, refused);
+    const notes = [];
+    if (!s.historyWhole) notes.push(RECEIPT_UNREAD);
+    if (!r.opening) notes.push("The order's acceptance is not in the history the page has read.");
+    if (r.fills && r.fills.length && !r.totals) notes.push("The totals cannot be worked out from these records.");
+    const box = el("dialog", { id: "receipt", class: "receipt", "aria-labelledby": "receipt-title" },
+      el("div", { class: "card-head" }, el("h3", { id: "receipt-title", text: r.title }),
+        el("button", { type: "button", text: "Close", on: { click: () => box.close() } })),
+      ...notes.map((text) => el("p", { class: "hint", text })),
+      el("p", { class: "receipt-end", "aria-label": "Outcome", text: r.end }),
+      ...(r.totals ? [receiptTotals(r.totals)] : []),
+      el("ul", { class: "list what", "aria-label": "Order records" },
+        ...r.records.map((e) => el("li", {}, el("span", { class: "main", text: describe(e) }), el("span", { class: "sub", text: `record ${e.position.seq} · ${e.time}` })))));
+    box.addEventListener("close", () => {
+      box.remove();
+      const node = [...document.querySelectorAll("[data-receipt]")].find((x) => x.dataset.receipt === key);
+      if (node) node.focus();
+    });
+    trading.append(box);
+    box.showModal();
   }
 
   function oldestFirst() {
