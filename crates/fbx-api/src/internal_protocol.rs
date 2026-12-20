@@ -1392,8 +1392,9 @@ pub struct Completed {
     pub block: BlockText,
     /// The network fee.
     pub network_fee: Amount,
-    /// The receipt's gas, a field of a pilot-rules journal's call only (plan 1zr section 6).
-    #[serde(default, deserialize_with = "present")]
+    /// The receipt's gas, a field of a pilot-rules journal's call only (plan 1zr section 6); a
+    /// null `gas`, a Bitcoin receipt's record form, is no gas.
+    #[serde(default)]
     pub gas: Option<GasText>,
 }
 
@@ -1433,8 +1434,9 @@ pub struct PaidTwice {
     pub amount: Amount,
     /// The network fee.
     pub network_fee: Amount,
-    /// The receipt's gas, a field of a pilot-rules journal's call only (plan 1zr section 6).
-    #[serde(default, deserialize_with = "present")]
+    /// The receipt's gas, a field of a pilot-rules journal's call only (plan 1zr section 6); a
+    /// null `gas`, a Bitcoin receipt's record form, is no gas.
+    #[serde(default)]
     pub gas: Option<GasText>,
 }
 
