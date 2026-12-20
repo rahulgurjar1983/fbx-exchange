@@ -32,6 +32,7 @@ services:
       FBX_ACCOUNT_ORDER_MAX:
       FBX_ORDER_WINDOW:
       FBX_COMPRESSED_SNAPSHOTS:
+      FBX_PRUNED_SNAPSHOTS:
       FBX_MASTER_KEY_FILE: /run/fbx-secrets/master_key
       FBX_DATA_DIR: /var/lib/fbx
       FBX_CHRONY_HOST: host.docker.internal

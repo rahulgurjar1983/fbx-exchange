@@ -37,7 +37,7 @@ pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};
 pub use kinds::{
     Asset, BOOK, Credit, RecordedOutcome, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SNAPSHOT_FORMATS,
-    reject_name,
+    SNAPSHOT_SWITCH_READERS, reject_name,
 };
 pub use position::{Generation, Position, UtcMicros};
 pub use record::{

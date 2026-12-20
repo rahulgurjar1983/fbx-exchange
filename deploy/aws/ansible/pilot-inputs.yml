@@ -57,6 +57,12 @@
     fail_msg: "compressed_snapshots must be true or false, not {{ compressed_snapshots | default('') | to_json }}"
     quiet: true
 
+- name: pruned_snapshots, when given, is true or false, so a typo can never turn pruned snapshots on (plan 1zz S2b)
+  ansible.builtin.assert:
+    that: pruned_snapshots is not defined or (pruned_snapshots | string) in ['true', 'false', 'True', 'False']
+    fail_msg: "pruned_snapshots must be true or false, not {{ pruned_snapshots | default('') | to_json }}"
+    quiet: true
+
 - name: The book's open-order limit, 190 unless the play names one (spec 1zu section 13)
   ansible.builtin.set_fact:
     pilot_book_open_max: "{{ book_open_max | default(190) }}"

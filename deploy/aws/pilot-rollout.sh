@@ -265,8 +265,10 @@ w8() {
       named="$(python3 -I "$here/rollout/input.py" "$2" "$limit")" || refuse "the input file $2 is not acceptable"
       [ -z "$named" ] || open_args+=("$limit=$named")
     done
-    named="$(python3 -I "$here/rollout/input.py" "$2" compressed_snapshots)" || refuse "the input file $2 is not acceptable"
-    [ -z "$named" ] || open_args+=("compressed_snapshots=$named")
+    for form in compressed_snapshots pruned_snapshots; do
+      named="$(python3 -I "$here/rollout/input.py" "$2" "$form")" || refuse "the input file $2 is not acceptable"
+      [ -z "$named" ] || open_args+=("$form=$named")
+    done
   fi
   if [ -n "$input" ]; then
     facts="$(host_script facts "$id")"
@@ -795,6 +797,28 @@ readers_first() {
   fi
   if [ "$line" = true ]; then
     holds_readers "$commit" || refuse "the host writes compressed snapshots, but $commit does not hold the .z readers (no $readers_marker in its crates/fbx-budget/src/lib.rs), so it could not start from them"
+  fi
+  switch_readers_first "$1"
+}
+switch_marker=SNAPSHOT_SWITCH_READERS
+holds_switch_readers() { git -C "$root" grep -qE "^pub const $switch_marker:" "$1" -- crates/fbx-journal/src/kinds.rs 2>/dev/null; }
+switch_readers_first() {
+  local pruned newest position
+  pruned="$(fact_of "$1" pruned_snapshots)"
+  newest="$(fact_of "$1" newest_snapshot_format)"
+  position="$(fact_of "$1" backup_position)"
+  if [ -n "${input:-}" ] && [ "$(python3 -I "$here/rollout/input.py" "$input" pruned_snapshots)" = true ]; then
+    case "$pruned" in true | unset) ;; *) refuse "the host does not say whether its exchange prunes snapshots (pruned_snapshots: ${pruned:-missing})" ;; esac
+    [[ "$newest" =~ ^([0-9]+|none)$ ]] || refuse "the host does not say which encoding its newest snapshot record has (newest_snapshot_format: ${newest:-missing})"
+    [ "$position" = primary ] || refuse "the input turns pruned snapshots on, but the exchange takes its verified position from the verifier or an unreported source (backup_position: ${position:-missing}); the verifier's release is not reported to this rollout, so it cannot be shown to read the switch (plan 1zz S2b row 5)"
+    holds_switch_readers "$from" || refuse "the input turns pruned snapshots on, but the release running before this rollout, $from, does not hold the switch readers (no $switch_marker in its crates/fbx-journal/src/kinds.rs); roll out a release with them first (plan 1zz S2b row 5)"
+    holds_switch_readers "$commit" || refuse "the input turns pruned snapshots on, but $commit does not hold the switch readers (no $switch_marker in its crates/fbx-journal/src/kinds.rs)"
+  fi
+  if [ "$pruned" = true ]; then
+    holds_switch_readers "$commit" || refuse "the host prunes snapshots, but $commit does not hold the switch readers (no $switch_marker in its crates/fbx-journal/src/kinds.rs), so it could not read the journal once it switched"
+  fi
+  if [ "$newest" = 5 ]; then
+    holds_switch_readers "$commit" || refuse "the host's journal holds the switch (its newest snapshot record is encoding 5), but $commit does not hold the switch readers (no $switch_marker in its crates/fbx-journal/src/kinds.rs), so it could not read it"
   fi
 }
 runs_from() {

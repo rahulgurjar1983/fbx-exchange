@@ -17,7 +17,7 @@ LIMITS = (("FBX_BOOK_OPEN_MAX", "book_open_max"), ("FBX_ACCOUNT_OPEN_MAX", "acco
           ("FBX_ACCOUNT_ORDER_MAX", "account_order_max"), ("FBX_ORDER_WINDOW", "order_window"))
 PLAY_INPUTS = Path(__file__).resolve().parent.parent / "ansible" / "pilot-inputs.yml"
 SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION", "FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX",
-             "FBX_ACCOUNT_ORDER_MAX", "FBX_ORDER_WINDOW", "FBX_COMPRESSED_SNAPSHOTS", "FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION",
+             "FBX_ACCOUNT_ORDER_MAX", "FBX_ORDER_WINDOW", "FBX_COMPRESSED_SNAPSHOTS", "FBX_PRUNED_SNAPSHOTS", "FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION",
              "FBX_DATABASE_BACKUP_ENDPOINT", "FBX_DATA_DIR")
 PLACED = {
     "FBX_POSTGRES_IMAGE": ("host",),
@@ -37,7 +37,7 @@ PLACED = {
     "FBX_LAUNCH_TERMS": ("exch",),
     "FBX_FEED_URL": ("exch",),
 }
-VALUE_PLACED = {"FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_ACCOUNT_ORDER_MAX", "FBX_ORDER_WINDOW", "FBX_COMPRESSED_SNAPSHOTS"}
+VALUE_PLACED = {"FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_ACCOUNT_ORDER_MAX", "FBX_ORDER_WINDOW", "FBX_COMPRESSED_SNAPSHOTS", "FBX_PRUNED_SNAPSHOTS"}
 WHERE = {"host": "host.env", "phase": "the phase env", "exch": "the exchange env"}
 
 
@@ -73,6 +73,7 @@ LEGIT = {
     "FBX_ACCOUNT_ORDER_MAX": ("a whole number from 1 to 2000", _count(2000)),
     "FBX_ORDER_WINDOW": ("a whole number from 1 to 345600", _count(345600)),
     "FBX_COMPRESSED_SNAPSHOTS": ("true or false", lambda v: v in ("true", "false")),
+    "FBX_PRUNED_SNAPSHOTS": ("true or false", lambda v: v in ("true", "false")),
     "FBX_TERMS_COMPOSE": ("empty or a list of -f overlays", _terms),
     "FBX_ARCHIVE_EXPIRY_DAYS": ("a whole number of days", _positive),
     "FBX_HOLDER": ("a name, not empty, 0 or -", _plain),
@@ -349,10 +350,11 @@ def judge(directory, spec, budget):
         if got != [str(want), str(want)]:
             host, exch = (got + ["unread", "unread"])[:2]
             j.fail("limits", f"{name} after W8 is {host} in host.env and {exch} in the exchange, want {want} in both")
-    want = "true true" if spec.get("compressed_snapshots") is True else "- -"
-    got = value(set_a, "VALUE FBX_COMPRESSED_SNAPSHOTS")
-    if got != want:
-        j.fail("limits", f"FBX_COMPRESSED_SNAPSHOTS after W8 is {got or 'unread'} (host.env, exchange), want {want}")
+    for key, name in (("compressed_snapshots", "FBX_COMPRESSED_SNAPSHOTS"), ("pruned_snapshots", "FBX_PRUNED_SNAPSHOTS")):
+        want = "true true" if spec.get(key) is True else "- -"
+        got = value(set_a, f"VALUE {name}")
+        if got != want:
+            j.fail("limits", f"{name} after W8 is {got or 'unread'} (host.env, exchange), want {want}")
     b, a = value(set_b, "DROPINS"), value(set_a, "DROPINS")
     if j.both("settings", "DROPINS", b, a) and b != a:
         j.fail("settings", f"systemd drop-ins {b} -> {a}")

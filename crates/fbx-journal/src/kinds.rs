@@ -77,6 +77,14 @@ pub const SNAPSHOT_FORMAT_2: u32 = 4;
 /// S2).
 pub const SNAPSHOT_FORMAT_5: u32 = 5;
 
+/// Marks a release whose every reader takes a journal holding the switch (spec 001zz S2b).
+///
+/// Such a release reads, replays and writes encoding 5 (S2a) in slice 15's form. The pilot rollout
+/// refuses to turn pruned snapshots on, or to roll a switched journal, onto a release without
+/// this exact declaration in this file (`deploy/aws/pilot-rollout.sh`, `holds_switch_readers`);
+/// `SNAPSHOT_FORMAT_5` is no such mark, since a release that refuses encoding 5 in replay holds it.
+pub const SNAPSHOT_SWITCH_READERS: u32 = SNAPSHOT_FORMAT_5;
+
 /// Whether `items` strictly rise, so an array in a line has one order (record format 1,
 /// section 4, "Arrays").
 fn rising<T: PartialOrd>(items: impl Iterator<Item = T>) -> bool {
