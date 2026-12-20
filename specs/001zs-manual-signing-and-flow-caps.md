@@ -2223,8 +2223,7 @@ the text above in these places:
    `a_snapshot_with_a_wrong_sweepable_or_nonce_is_refused` is not built: it passes on A2's code,
    where the decoder refuses the nonce plant (it recomputes `sender_nonces`) and A2's
    `a_new_form_object_with_one_wrong_value_is_refused` the amount plant, so it would test nothing B
-   changes. Row 41's wrong build (`fill_from` not taking `house_client_ids`) is not observable: the
-   object's own house operations give the restored writer its client ids.
+   changes. Row 41's wrong build is in item 8.
 5. The every-cut test passes over a cut strictly between a `reconciliation` and the earlier cut it
    names (records 68 to 89 of `mainnet_usdt`, 64 to 95 of `rehearsal_sepolia`): the writer refuses a
    reconciliation whose cut is before its newest snapshot, so no journal holds a snapshot there.
@@ -2233,8 +2232,18 @@ the text above in these places:
    transaction. The A2 scan-cost test is unchanged: its object, the writer's state without its house
    operations, still stops the restore at its first comparison after the scan.
 7. Work bounds: the new encoder and reader paths take each outcome's and spender's gas by one
-   `BTreeMap` lookup and walk each list once; no new path scans a list per item, so the decoder's
-   test-only `Reads` counter is unchanged.
+   `BTreeMap` lookup and walk each list once. Review round 1 found one path that did not:
+   deriving `sender_nonces` (the encoder's, and both sides of the restore's comparison) found
+   each failure spender's attempt by scanning the operation's attempts, n² for n spenders. It now
+   indexes the attempts by txid once per operation, the lowest-numbered attempt winning as the
+   scan did, and reports its reads to the test-only `Reads` counter:
+   `deriving_sender_nonces_reads_each_attempt_and_spender_once` pins exactly 2n reads at 1,000 and
+   2,000 sends, and `a_spender_names_the_first_attempt_with_its_txid` pins the duplicate rule.
+8. `house_client_ids` in `fill_from` is not redundant: the object gives each client id a
+   placeholder position (`restore_house_operations`), and `fill_from` takes the records'
+   positions from the scan, which full replay holds and S6's answer to a repeated request needs.
+   `a_restored_writer_holds_the_house_client_ids_replay_gives` turns red when `fill_from` stops
+   taking them (row 41's wrong build).
 
 **Size.** About three builder sessions, one per merge (A1 about 1.5 days, A2 about 1 day, B about
 1 day).
