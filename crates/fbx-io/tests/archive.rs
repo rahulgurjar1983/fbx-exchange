@@ -1019,6 +1019,83 @@ async fn a_lost_definition_whose_read_back_fails_keeps_its_range_for_the_next_st
     );
 }
 
+async fn a_saved_range(w: &World, store: &SegmentStore) -> (JournalDb, Archiver, Vec<Record>) {
+    let r = records(30);
+    let mut db = w.writer("a", Duration::from_secs(30)).await;
+    db.append(&r[..10]).await.expect("append");
+    let mut archiver = Archiver::reconcile(&mut db, store, trusted_now())
+        .await
+        .expect("reconcile");
+    archiver.step(&mut db, store).await.expect("step");
+    db.append(&r[10..20]).await.expect("append");
+    db.fail_next_definition_for_test(DefinitionFault::BeforeCommitAfterAppending(
+        r[20..].to_vec(),
+    ));
+    db.delay_next_read_back_for_test(fbx_budget::SEGMENT_READ_BOUND, Duration::ZERO);
+    archiver
+        .step(&mut db, store)
+        .await
+        .expect_err("the read-back after the lost reply fails, so the range 11 to 20 is saved");
+    (db, archiver, r)
+}
+
+async fn the_saved_range_is_defined(
+    db: &mut JournalDb,
+    archiver: &mut Archiver,
+    store: &SegmentStore,
+    r: &[Record],
+) {
+    assert_eq!(
+        archiver.step(db, store).await.expect("step"),
+        Some(head(r)),
+        "a later step acknowledges every record"
+    );
+    assert_eq!(
+        db.segment_row(11)
+            .await
+            .expect("the row")
+            .map(|(_, last)| last),
+        Some(20),
+        "the saved range is defined, not a larger one from the advanced head"
+    );
+}
+
+#[tokio::test]
+async fn a_step_whose_definition_fails_after_its_note_keeps_the_saved_range() {
+    let w = world().await;
+    let store = w.store();
+    let (mut db, mut archiver, r) = a_saved_range(&w, &store).await;
+    db.fail_next_definition_for_test(DefinitionFault::StopAfterNote);
+    archiver
+        .step(&mut db, &store)
+        .await
+        .expect_err("the definition after the note fails");
+    the_saved_range_is_defined(&mut db, &mut archiver, &store, &r).await;
+}
+
+#[tokio::test]
+async fn a_step_cancelled_during_its_note_keeps_the_saved_range() {
+    let w = world().await;
+    let store = w.store();
+    let (mut db, mut archiver, r) = a_saved_range(&w, &store).await;
+    let admin = connect(&w.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.definition_attempt IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the note's row");
+    let cancelled = tokio::time::timeout(
+        fbx_budget::STATEMENT_BOUND / 5,
+        archiver.step(&mut db, &store),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "the caller drops the step while its note waits"
+    );
+    admin.batch_execute("COMMIT").await.expect("commit");
+    the_saved_range_is_defined(&mut db, &mut archiver, &store, &r).await;
+}
+
 #[tokio::test]
 async fn repeated_definition_timeouts_halve_the_range_and_make_bounded_progress() {
     let w = world().await;
