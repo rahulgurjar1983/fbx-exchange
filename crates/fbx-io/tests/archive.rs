@@ -975,6 +975,51 @@ async fn definition_timeout_with_new_appends_makes_bounded_progress() {
 }
 
 #[tokio::test]
+async fn a_lost_definition_whose_read_back_fails_keeps_its_range_for_the_next_step() {
+    let w = world().await;
+    let store = w.store();
+    let r = records(30);
+    let mut db = w.writer("a", Duration::from_secs(30)).await;
+    db.append(&r[..10]).await.expect("append");
+    let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect("reconcile");
+    assert_eq!(
+        archiver.step(&mut db, &store).await.expect("step"),
+        Some(head(&r[..10])),
+        "the session defines its first segment"
+    );
+    db.append(&r[10..20]).await.expect("append");
+    db.fail_next_definition_for_test(DefinitionFault::BeforeCommitAfterAppending(
+        r[20..].to_vec(),
+    ));
+    db.delay_next_read_back_for_test(fbx_budget::SEGMENT_READ_BOUND, Duration::ZERO);
+    let failed = archiver
+        .step(&mut db, &store)
+        .await
+        .expect_err("the read-back after the lost reply fails");
+    assert!(failed.is_storage(), "{failed}");
+    assert_eq!(
+        db.last_defined().await.expect("last defined"),
+        10,
+        "the lost definition left no row"
+    );
+    assert_eq!(
+        archiver.step(&mut db, &store).await.expect("step"),
+        Some(head(&r)),
+        "the next step acknowledges every record"
+    );
+    assert_eq!(
+        db.segment_row(11)
+            .await
+            .expect("the row")
+            .map(|(_, last)| last),
+        Some(20),
+        "the next step defines the range it had tried, not a larger one from the advanced head"
+    );
+}
+
+#[tokio::test]
 async fn repeated_definition_timeouts_halve_the_range_and_make_bounded_progress() {
     let w = world().await;
     let store = w.store();
