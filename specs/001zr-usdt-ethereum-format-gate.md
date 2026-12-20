@@ -833,7 +833,7 @@ writer takes `Ambiguous` (`complete_gas_check`) but no Rust test drives it. Only
 | `failed`, proof relates | taken: releases the hold | taken, same | taken: next occurrence, releases the hold kept since the ambiguous report, once | as unpaused (safety cancels) |
 | `failed`, proof does not relate | taken: moves nothing, `ambiguous` | taken, same | refused (1zo 3) | as unpaused |
 | `execution_failed` | taken: a prepared send or bump (check 7); the hold stays | taken, same | refused: not sending or in flight | refused (row 3) |
-| `reopened` | taken for a live failed execution of the attempt (check 9), else refused | taken, same | refused (1zo 3) | as unpaused |
+| `reopened` | taken for a live failed execution or a live resolution of the attempt (check 9), else refused | taken, same | refused (1zo 3) | as unpaused |
 
 A completion names a prepared send or bump of that operation by that attempt's own `txid`
 (`prepared_final`, `receipt_final`). Row 3's pause refusal, stricter than 1m, stands as decided. Test 5, `custody_reports_confirmations_but_never_ends_an_uncertain_attempt`
@@ -845,8 +845,20 @@ house down by the gas, `rail_state` still paused); then `paid_twice` of the othe
 `reopened` taken while paused, the reopening to `in_flight`. Writer test
 `an_ambiguous_bitcoin_withdrawal_completes_on_its_prepared_txid_while_paused` on 1c's withdrawal
 27 (`w27_ambiguous`, `tests/writer.rs:18228`). Test 1b adds the control of row 3 in `sending`: a
-prepared send's failed execution before its `sent` is taken, the hold kept. Wrong builds: refuse a completion from `ambiguous`;
+prepared send's failed execution before its `sent` is taken, the hold kept; and of `reopened`: a
+live `not_paid` resolution (both vector operators, paused rail) of an `in_flight` sweep is
+reopened by a reorg, its gas back once. Wrong builds: refuse a completion from `ambiguous`;
 take another attempt's txid; lift the pause on a completion; take `reopened` from `ambiguous`.
+
+**Review record.** Codex (`gpt-6.1-terra`, read-only), four rounds. Round 1, REWORK, five
+findings, all taken: the client-id lookup inside one `custody_call` with race, restart, restore
+and reorg tests (test 4); every new or changed route over the real listener (tests 1, 1c); gas at
+the prepared bound (test 3b); a red test per wrong build (row 7's two-network claim rebutted and
+confirmed); G5 owns the launch. Round 2, two: completion of an uncertain attempt (the table, from
+1zo; test 5) and a shared spender as a control. Round 3, two cells: a relating failure from
+`ambiguous` releases the kept hold; `execution_failed` in `sending`. Round 4, one cell:
+`reopened` follows check 9 in full. At the four-round cap the overseer accepted the plan with
+that amendment (2026-12-21); the hold movements were confirmed.
 
 **Custody gas** is unchecked by replay (section 4): custody can overstate it up to each attempt's
 bound, paid by the ETH house until reconciliation pauses the rail. Test 3b tests that bound.
