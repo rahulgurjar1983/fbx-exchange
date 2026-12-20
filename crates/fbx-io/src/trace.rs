@@ -35,6 +35,8 @@ pub enum Off {
     Sha,
     /// It ended: with a result, or with none because it was cancelled.
     End(bool),
+    /// It never started: it was cancelled while it waited to start.
+    Skipped,
 }
 
 /// A shared log of [`Event`]s, in the order they happened, and of the segment rebuild steps,

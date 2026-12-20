@@ -93,6 +93,11 @@ pub struct RebuildPlant {
     pub until_deadline: bool,
     /// Wait at the start until this gate opens.
     pub gate: Option<RebuildGate>,
+    /// Wait until this gate opens before anything else, as a worker queued in a full blocking
+    /// pool waits to start.
+    pub queued: Option<RebuildGate>,
+    /// Tag the result with this epoch instead of the session's.
+    pub epoch_tag: Option<i64>,
 }
 
 /// A gate a planted rebuild, or a planted pause before a definition is sent, waits on.
@@ -174,6 +179,13 @@ pub(crate) struct Worker {
     done: Arc<AtomicU64>,
 }
 
+impl Drop for Worker {
+    /// A worker let go of with its session stops at its next record, or before it starts.
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl Worker {
     /// Asks the worker to stop at its next record.
     pub(crate) fn cancel(&self) {
@@ -209,6 +221,14 @@ pub(crate) fn spawn(job: Job) -> Worker {
     let (stop, count) = (Arc::clone(&cancel), Arc::clone(&done));
     let handle = tokio::task::spawn_blocking(move || {
         let trace = job.trace.clone();
+        #[cfg(feature = "test-util")]
+        if let Some(gate) = job.plant.as_ref().and_then(|plant| plant.queued.as_ref()) {
+            gate.wait();
+        }
+        if stop.load(Ordering::Relaxed) {
+            note(trace.as_ref(), Off::Skipped);
+            return None;
+        }
         let built = rebuild(&job, &stop, &count);
         note(trace.as_ref(), Off::End(built.is_some()));
         built
@@ -319,6 +339,13 @@ fn rebuild(job: &Job, cancel: &AtomicBool, done: &AtomicU64) -> Option<Result<Bu
         last_time,
         sha256,
         holds_outcome,
+        #[cfg(feature = "test-util")]
+        epoch: job
+            .plant
+            .as_ref()
+            .and_then(|plant| plant.epoch_tag)
+            .unwrap_or(job.epoch),
+        #[cfg(not(feature = "test-util"))]
         epoch: job.epoch,
         body,
     }))

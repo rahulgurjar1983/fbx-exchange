@@ -667,13 +667,18 @@ impl JournalDb {
 
     /// Gives the lease back on a clean stop, so the next writer takes it at once: the lease row
     /// keeps this epoch and holder and expires at `-infinity` (spec 1s section 1). The release
-    /// runs under the statement bound, and the connection is dropped after it either way.
+    /// runs under the statement bound, and the connection is dropped after it either way. A
+    /// rebuild the session still holds is asked to stop first, as it is whenever a session is
+    /// dropped.
     ///
     /// # Errors
     ///
     /// Fails with [`IoError::is_fenced`] if the lease was already lost, and on a database
     /// error.
     pub async fn release(self) -> Result<(), IoError> {
+        if let Some(worker) = &self.slot {
+            worker.cancel();
+        }
         self.statement()?;
         bounded(self.bounds.statement, async {
             self.client
