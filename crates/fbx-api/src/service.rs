@@ -128,16 +128,16 @@ pub enum ZrCall {
         /// The receipt's gas.
         gas: fbx_server::Gas,
     },
-    /// A `completed` with its receipt gas.
+    /// A `completed` whose `gas` field is present: its receipt gas, `None` for a null `gas`.
     Completed {
         /// The operation.
         id: u64,
         /// Where the attempt landed.
         landing: Landing,
         /// The receipt's gas.
-        gas: fbx_server::Gas,
+        gas: Option<fbx_server::Gas>,
     },
-    /// A `paid_twice` with its receipt gas.
+    /// A `paid_twice` whose `gas` field is present: its receipt gas, `None` for a null `gas`.
     PaidTwice {
         /// The operation.
         id: u64,
@@ -146,7 +146,7 @@ pub enum ZrCall {
         /// The amount it moved.
         amount: u128,
         /// The receipt's gas.
-        gas: fbx_server::Gas,
+        gas: Option<fbx_server::Gas>,
     },
     /// A `failed` whose spenders carry their gas.
     Failed {
@@ -1042,21 +1042,25 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 .execution_failed(id, attempt, txid, block, gas, now)
                 .await
                 .map(|position| (position, Some(Live::Execution(id, attempt)))),
-            ZrCall::Completed { id, landing, gas } => self
-                .writer
-                .completed_with_gas(id, landing, gas, now)
-                .await
-                .map(|position| (position, Some(Live::Completion(id, landing.attempt)))),
+            ZrCall::Completed { id, landing, gas } => match gas {
+                Some(gas) => self.writer.completed_with_gas(id, landing, gas, now).await,
+                None => self.writer.completed(id, landing, now).await,
+            }
+            .map(|position| (position, Some(Live::Completion(id, landing.attempt)))),
             ZrCall::PaidTwice {
                 id,
                 landing,
                 amount,
                 gas,
-            } => self
-                .writer
-                .paid_twice_with_gas(id, landing, amount, gas, now)
-                .await
-                .map(|position| (position, Some(Live::PaidTwice(id, landing.attempt)))),
+            } => match gas {
+                Some(gas) => {
+                    self.writer
+                        .paid_twice_with_gas(id, landing, amount, gas, now)
+                        .await
+                }
+                None => self.writer.paid_twice(id, landing, amount, now).await,
+            }
+            .map(|position| (position, Some(Live::PaidTwice(id, landing.attempt)))),
             ZrCall::Failed {
                 id,
                 proof,

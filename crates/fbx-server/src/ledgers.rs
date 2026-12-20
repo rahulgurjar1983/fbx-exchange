@@ -6071,7 +6071,8 @@ impl Ledgers {
         let w = self.withdrawal(id)?;
         let relates = self.relates(id, w, proof);
         if let Some(live) = w.failures.iter().find(|f| f.ended.is_none()) {
-            if live.proof == proof && live.network_fee == network_fee {
+            let same_gas = gas == self.gas_failures.get(&(id, live.occurrence));
+            if live.proof == proof && live.network_fee == network_fee && same_gas {
                 return Ok((Outcomes::Repeat(live.position), false));
             }
             if !(w.state == State::Ambiguous && relates) {

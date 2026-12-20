@@ -788,7 +788,7 @@ async fn completed(
         let call = crate::ZrCall::Completed {
             id,
             landing,
-            gas: gas.0,
+            gas: gas.map(|gas| gas.0),
         };
         return zr_answered(&service, request.holder.0, request.token, call).await;
     }
@@ -841,7 +841,7 @@ async fn paid_twice(
             id: request.id.0,
             landing,
             amount: request.amount.0,
-            gas: gas.0,
+            gas: gas.map(|gas| gas.0),
         };
         return zr_answered(&service, request.holder.0, request.token, call).await;
     }
