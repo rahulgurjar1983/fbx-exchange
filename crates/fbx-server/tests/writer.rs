@@ -21546,3 +21546,70 @@ async fn a_writer_that_dies_inside_the_switchs_sweep_leaves_a_journal_any_succes
         );
     }
 }
+
+#[tokio::test]
+async fn a_switch_whose_put_is_refused_prunes_nothing_and_the_next_snapshot_switches() {
+    let w = world().await;
+    let mut writer = switch_scene(&w).await;
+    writer.set_pruned_snapshots(true);
+    let held = writer.batches_held();
+    let covers = writer.head();
+    w.store
+        .put_snapshot(covers, b"not the switch's object", UtcMicros::new(T0))
+        .await
+        .expect("other bytes at the switch's key");
+    let e = writer
+        .snapshot(UtcMicros::new(T0 + 190_000_000))
+        .await
+        .expect_err("the switch's put finds other bytes");
+    assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
+    assert_eq!(
+        writer.batches_held(),
+        held,
+        "a switch whose record never committed prunes nothing"
+    );
+    let engine = writer.engine().clone();
+    drop(writer);
+    advance_lease_clock(&w.admin_url, PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "scan", LEASE)
+        .await
+        .expect("the stopped writer's lease lapsed");
+    let switched = db
+        .records(1)
+        .await
+        .expect("records")
+        .iter()
+        .any(|r| matches!(r.body, Body::Snapshot { format: 5, .. }));
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    assert!(!switched, "the journal holds no switch");
+    let mut next = w
+        .start_format_2_with("successor", signed_custody(regtest()))
+        .await
+        .expect("a successor starts on the journal without the switch");
+    assert_eq!(next.engine(), &engine, "nothing was dropped");
+    assert_eq!(
+        next.batches_held(),
+        held,
+        "the successor's book is unpruned"
+    );
+    next.set_pruned_snapshots(true);
+    accepted(&mut next, place(A, 14, Side::Buy, 9_400_000, 1)).await;
+    next.snapshot(UtcMicros::new(T0 + 240_000_300))
+        .await
+        .expect("the next snapshot retries the switch");
+    let Body::Snapshot { format, .. } = last_body(&next).await else {
+        panic!("a snapshot record")
+    };
+    assert_eq!(format, 5, "the next snapshot is the switch");
+    assert!(next.batches_held() < held, "and it pruned");
+    let engine = next.engine().clone();
+    let pruned = next.batches_held();
+    next.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let (full, full_held) = full_replay_of(&w).await;
+    assert_eq!(full, engine, "a full replay meets the successor's engine");
+    assert_eq!(full_held, pruned, "and its batch map");
+}
