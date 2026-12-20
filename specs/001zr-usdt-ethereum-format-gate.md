@@ -739,19 +739,16 @@ gas) and runs S5's tests, `house_operations_survive_restart_and_snapshot` and
 `a_snapshot_with_a_wrong_sweepable_or_nonce_is_refused`. Until part 3 those holds stand as
 stated above.
 
-**Slice S6 build plan (queue slice 16, 2026-12-21; revised after Codex review round 1).**
+**Slice S6 build plan (queue slice 16, 2026-12-21; revised after Codex review rounds 1 and 2).**
 Class A. Base: `origin/main` fe204aa8, where the writer books every plan 1zr record on replay but
 no custody call writes one: the writer has no request, failed-execution or receipt-gas call
 (`Book::receipt` is reached only from `replay.rs:415`), `Book::signed_address` only from
 `replay.rs:403`, and `Writer::completed` refuses an Ethereum completion of a pilot-rules journal
-for want of gas (`book.rs:1591`, `GAS_NEEDED`). Each row: request (beside `holder` and `token`),
-answer, authority, repeat rule, refusals, writer call, test, and wrong builds, each turning a
-named test red. Fenced means section 4's lease check, 409 `lease`, after the 400s. A writer
-refusal is 409 `refused` with the writer's reason and writes nothing. Every check and write of a
-row runs in the service task's one turn: the handler sends one `Command` (`CustodySweepAnswer`,
-`CustodyTopUpAnswer`, `CustodyExecutionFailedAnswer`, as `CustodyAddressAnswer` today), the task
-runs the `Service` call, and the writer runs lookup and write inside one `Writer::custody_call`
-closure, so no other command falls between them.
+for want of gas (`book.rs:1591`). Fenced: section 4's lease check, 409 `lease`, after the 400s.
+A writer refusal is 409 `refused` with its reason and writes nothing. Each row's checks and write
+run in the service task's one turn: one `Command` (`CustodySweepAnswer`, `CustodyTopUpAnswer`,
+`CustodyExecutionFailedAnswer`, as `CustodyAddressAnswer` today), and lookup and write inside one
+`Writer::custody_call` closure, so no other command falls between them.
 
 1. `POST /internal/v1/sweep {rail, source, amount, client_id}`, custody only, fenced. Answer
    `{position, first}`. The repeat is matched first, inside `Book::house_request` (new, in
@@ -793,15 +790,12 @@ closure, so no other command falls between them.
    `fail_gas_check` and `write_failure`. Tests 1 and 3b. Wrong build: sum a shared spender twice.
 6. `authorize`, `prepared`, `broadcast`, `sent`, `reopened`, `failure_reversed` and
    `paid_twice_reversed` with a house operation's `id`: no shape change; the writer's calls take
-   one (house operations ride the withdrawal map, S3). Tests 1 and 1b drive each over the
-   listener.
+   one (house operations ride the withdrawal map, S3). Tests 1 and 1b drive each.
 7. `GET address_requests?rail=` gains `index` in a pilot-rules journal: the next index of the
    rail's Ethereum network (new `Writer::next_seat_index`, the count `check_seat_index` makes),
-   `null` on a Bitcoin rail; no field on any other journal. Test 2. Wrong build: count every
-   binding of the journal, the Bitcoin seat's included. No journal holds two Ethereum networks
-   (section 3's rail sets; a mainnet journal has `ethereum` alone), so the per-network rule is
-   proved by a writer unit test, `seat_indices_are_counted_per_ethereum_network`, over a ledger
-   state given a second network's binding, as S3 tested a top-up's network.
+   `null` on a Bitcoin rail; no field elsewhere. Test 2. Wrong build: count the Bitcoin seat too.
+   No journal holds two Ethereum networks, so unit test `seat_indices_are_counted_per_ethereum_network`
+   gives a ledger state a second network's binding, as S3 tested a top-up's network.
 8. `POST address` in a pilot-rules journal takes `{account, rail, address, index, nonce,
    operators}`: all three new fields or none (some is 400; any on another journal is 400). New
    `Writer::signed_address(account, event)`: an account queued or bound, as `Writer::address`;
@@ -811,25 +805,51 @@ closure, so no other command falls between them.
    Wrong builds: compare only the address on a repeat; skip the index; skip a signature.
 9. **No custody credential settles an uncertain attempt.** The custody listener never routes
    `attempt_resolved`, and each new route builds its own kind from a typed request, never a
-   caller-named kind (as `pilot_record`, `internal.rs:994`, does for operators). Test 1c calls
-   the operator resolution route (`internal.rs:188`) with the custody certificate (refused by
-   the handshake) and as `/operator/v1/pilot/attempt_resolved` on the custody listener (404),
-   while the operator's signed resolution of the same attempt is taken. Wrong builds: route
-   `attempt_resolved` on the custody listener; trust the custody CA on the operator listener.
+   caller-named kind (as `pilot_record`, `internal.rs:994`). Test 1c: the custody certificate on
+   the operator resolution route (`internal.rs:188`) fails the handshake, the path on the custody
+   listener is 404, and the operators' signed resolution of the same attempt is taken. Wrong
+   builds: route `attempt_resolved` on custody; trust the custody CA on the operator listener.
 10. `GET watch` and `GET withdrawals`, pilot-rules journals only (others keep their shape): each
    entry gains `kind` (`withdrawal`, `sweep`, `top_up`), a sweep `source`, a top-up `sweep`;
-   outcomes and failure spenders gain `gas`; `watch` gains per operation `executions`
-   `[{attempt, occurrence, txid, block, gas, network_fee, position, live}]`. Built in
-   `Ledgers::view_of` and `watch_answer`. Test 3. Wrong builds: a reopened execution listed live;
-   no `kind`.
-11. `PILOT_LAUNCH_LATER` stays (below); its text changes from "slice S6" to "gate G5, the
-   mainnet launch path", and the tests that read it (`the_writer_launches_no_pilot_rules_journal`,
-   `a_pilot_rules_launch_waits_only_for_slice_s6`, renamed `..._for_gate_g5`) change with it.
+   outcomes and failure spenders gain `gas`; `watch` gains per operation `executions` `[{attempt,
+   occurrence, txid, block, gas, network_fee, position, live}]` (`Ledgers::view_of`,
+   `watch_answer`). Test 3. Wrong builds: a reopened execution listed live; no `kind`.
+11. `PILOT_LAUNCH_LATER` stays; its text names gate G5 instead of S6, with the two tests that
+   read it (`a_pilot_rules_launch_waits_only_for_slice_s6` renamed `..._for_gate_g5`).
 
-**Gas the custody credential asserts.** Replay cannot check a receipt (section 4, "What replay
-cannot check"), so a custody credential can overstate gas up to each attempt's prepared bound;
-the ETH house pays it until reconciliation finds the difference and pauses the rail. The bound
-is the protection, and S6 tests it at the API.
+**Custody outcomes on uncertain attempts.** Custody may report that a prepared transaction
+confirmed; only both operators may declare that it will never confirm. Plan 1zo says so: from
+`ambiguous` a completion of a prepared send or bump, or a relating failure, is taken, and only
+both operators' `attempt_resolved` ends it otherwise, paused or not (1zo, "The rule" 3); a paused
+rail keeps "the status of attempts in flight" and safety cancels (1m section 5). The line checker
+holds the control "an ambiguous failure, then a completion" (`journal_lines_selftest.py:1729`); the
+writer takes `Ambiguous` (`complete_gas_check`) but no Rust test drives it. Only both operators'
+`rail_resumed` lifts a pause.
+
+| Route | Sending | In flight | Ambiguous | Paused rail |
+| --- | --- | --- | --- | --- |
+| `completed` | taken | taken | taken: ends the ambiguous failure | as unpaused; the pause stays |
+| `paid_twice` | refused: no live completion of another attempt | refused, same | refused, same | as unpaused |
+| `failed`, proof relates | taken: hold returns | taken | taken: next occurrence, hold back once | as unpaused (safety cancels) |
+| `failed`, proof does not relate | taken: moves nothing, `ambiguous` | taken, same | refused (1zo 3) | as unpaused |
+| `execution_failed` | refused: not sent | taken | refused: not sending or in flight | refused (row 3) |
+| `reopened` | refused: nothing live | taken, a live failed execution | refused (1zo 3) | as unpaused |
+
+A completion names a prepared send or bump of that operation by that attempt's own `txid`
+(`prepared_final`, `receipt_final`). Row 3 is stricter than 1m's "status of attempts in flight";
+it stands as decided. Test 5, `custody_reports_confirmations_but_never_ends_an_uncertain_attempt`
+(in process): withdrawal 36 of `rehearsal_sepolia` made ambiguous by a stranger's spender, then
+`rail_pause` (`uncertain_send`): `paid_twice`, `execution_failed`, `reopened` and a non-relating
+`failed` refused by name; on a copy, a relating `failed` taken (hold back once); `completed` with
+another attempt's txid and an unprepared txid refused, with its own txid taken (hold leaves, ETH
+house down by the gas, `rail_state` still paused); then `paid_twice` of the other attempt and
+`reopened` taken while paused, the reopening to `in_flight`. Writer test
+`an_ambiguous_bitcoin_withdrawal_completes_on_its_prepared_txid_while_paused` on 1c's withdrawal
+27 (`w27_ambiguous`, `tests/writer.rs:18228`). Wrong builds: refuse a completion from `ambiguous`;
+take another attempt's txid; lift the pause on a completion; take `reopened` from `ambiguous`.
+
+**Custody gas** is unchecked by replay (section 4): custody can overstate it up to each attempt's
+bound, paid by the ETH house until reconciliation pauses the rail. Test 3b tests that bound.
 
 **Tests.** All replay `record_lines_pilot_eth.json` through the writer, as `exchange_on_fixture`
 (`tests/binary.rs:6725`) and `pilot_writer` (`tests/http.rs`) do; written bodies are compared
@@ -862,37 +882,32 @@ named reason, head unchanged; money is asserted as the exact `balance` records.
 - Test 3b, `custody_gas_is_bounded_by_each_attempts_prepared_terms` (in process): for
   `completed`, `paid_twice`, `execution_failed` and each eligible `failed` spender, a control at
   the gas limit and the max fee (ETH house down by exactly `used x price`), then `used` one above
-  the limit, the price one above the max fee, a fee 1 wei off the product, gas on an already
-  booked spender and one spender under two attempts (each refused by name, no balance record).
+  the limit, the price one above the max fee, a fee 1 wei off the product and gas on an already
+  booked spender, each refused by name with no balance record. A spender `txid` under two
+  attempts with the same block and gas is a second control, charged once (section 4, changed
+  kinds; `ledgers.rs` sums distinct spenders); the same spender with another block or gas, and a
+  `network_fee` that counts it twice, are each refused.
 - Test 4, `a_repeated_house_request_answers_its_record_through_races_restarts_and_reorgs` (in
   process): two same-body sweeps sent together (both 200, one `first`, one position), two with
   different amounts together (one 200, one 409), a top-up reusing the sweep's `client_id` (409);
   then a lost answer retried after a writer restart, after a restore from a snapshot taken after
   the sweep, and after the sweep's completion is reopened by a reorg: each answers the original
   position, and the journal holds exactly one request record per `client_id`.
-- Existing guards that cover the new rows: `the_list_is_the_routers`,
-  `every_internal_call_is_registered_only_on_its_listener` (CALLS gains three rows and a
-  `Journal::PilotRules` variant), `every_fenced_call_rejects_a_missing_stale_or_expired_lease`
-  (`SECTION_4_FENCED` gains three names); `tests/internal_protocol.rs` gains each grammar.
+- Guards: `the_list_is_the_routers`, `every_internal_call_is_registered_only_on_its_listener`
+  (CALLS gains three rows, `Journal::PilotRules`), `every_fenced_call_rejects_a_missing_stale_or_expired_lease`
+  (`SECTION_4_FENCED` + 3); `tests/internal_protocol.rs` gains each grammar.
 
-**Section 6 amendments, written in the tests commit.** `failed` on an Ethereum rail of a
-pilot-rules journal takes each spender's `gas` (row 5); `execution_failed` is refused while its
-rail is paused (row 3); a house request's repeat is matched before every other check (row 1).
-Also spec 1o section 3's table and section 4's fenced list, a README Verify row for S6,
-`crates/fbx-api/Cargo.toml` and `Cargo.lock`. Generated or checked files: none.
-`check/openapi_check.py` covers the public routes only (`grep -c internal/v1
-deploy/front/site/openapi.json` gives 0), `check/repodocs.py` reads READMEs and `docs/`, no
-vector changes (so the fbx-io fuzz counts stay), no migration (V21 has the three kinds).
+**Other files.** Section 6 gains rows 1, 3 and 5's rules and the table above; spec 1o section
+3's table and section 4's fenced list; a README Verify row; `crates/fbx-api/Cargo.toml`,
+`Cargo.lock`. Generated or checked files: none (`openapi.json` names no `/internal/` path,
+`grep -c internal/v1` gives 0; no vector change, so the fuzz counts stay; no migration).
 
-**Launch scope.** S6 does not lift `PILOT_LAUNCH_LATER` (`writer.rs:312`) or the setting's
-refusal (`launch_terms.rs`). Gate G5, the mainnet launch path (section 2, "Ordering rule"), owns
-both, with their tests (`the_writer_launches_no_pilot_rules_journal`, the coexistence guard),
-the launch `clock_high` fix, and this statement: once a pilot-rules journal can launch, plan 1zs
-slice 15 part 3's merge B is its rollback floor, since no earlier release replays its snapshot
-records (plan 1zs, 3.5). S6 needs no launch: every row is tested on journals that exist, because
-the writer replays and snapshots rehearsal journals (#447, #457). The binary start on a
-rehearsal prefix is unproven; it is the first step of the tests commit, and if it fails, test 1
-moves to `mainnet_usdt`'s same records.
+**Launch scope.** S6 lifts neither `PILOT_LAUNCH_LATER` (`writer.rs:312`) nor the setting's
+refusal. Gate G5 (section 2) owns both and their tests, the launch `clock_high` fix, and this
+statement: once a pilot-rules journal can launch, plan 1zs slice 15 part 3's merge B is its
+rollback floor (plan 1zs, 3.5). S6 needs no launch: the writer replays and snapshots rehearsal
+journals (#447, #457). The binary start on a rehearsal prefix is unproven and is the tests
+commit's first step; if it fails, test 1 moves to `mainnet_usdt`'s same records.
 
 Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
 Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
