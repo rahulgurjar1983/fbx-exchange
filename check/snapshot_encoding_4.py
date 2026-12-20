@@ -1125,7 +1125,9 @@ def sender_nonces_consistent(p, operations, auths, sender):
         named = [e["attempt"] for e in w["completions"] + w["paid_twice"] if e["live"]]
         named += [r["attempt"] for r in w["resolutions"] if r["ended_at"] is None]
         named += [n for xid, n, _, x in p["executions"] if xid == i and x["live"]]
-        ours = {a["txid"]: n for n, a in w["attempts"]}
+        ours = {}
+        for n, a in w["attempts"]:
+            ours.setdefault(a["txid"], n)
         named += [ours[s["txid"]] for f in w["failures"] if f["live"] for e in f["proof"] for s in e["spenders"] if s["txid"] in ours]
         for n in named:
             if n in attempts:
