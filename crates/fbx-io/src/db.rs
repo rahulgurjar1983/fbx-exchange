@@ -1004,7 +1004,10 @@ impl JournalDb {
         #[cfg(feature = "test-util")]
         let (delay, rebuild) = self.plants.read_back();
         self.statement()?;
-        let bound = self.read_bound();
+        let bound = read_bound(
+            #[cfg(feature = "test-util")]
+            &self.plants,
+        );
         let share = bound.saturating_sub(fbx_budget::SEGMENT_RESTORE_RESERVE);
         let entered = tokio::time::Instant::now();
         let (Some(deadline), Some(read_deadline)) =
@@ -1098,20 +1101,6 @@ impl JournalDb {
             self.abandoned = None;
         }
         Ok(())
-    }
-
-    /// The bound on one read-back: [`fbx_budget::SEGMENT_READ_BOUND`], unless a test set another.
-    fn read_bound(&self) -> Duration {
-        #[cfg(feature = "test-util")]
-        if let Some(bound) = *self
-            .plants
-            .read_bound
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            return bound;
-        }
-        fbx_budget::SEGMENT_READ_BOUND
     }
 
     fn not_reusable() -> IoError {
@@ -1819,6 +1808,19 @@ async fn rows_within(
     );
     limited?;
     Ok(rows?)
+}
+
+/// The bound on one read-back: [`fbx_budget::SEGMENT_READ_BOUND`], unless a test set another.
+fn read_bound(#[cfg(feature = "test-util")] plants: &Plants) -> Duration {
+    #[cfg(feature = "test-util")]
+    if let Some(bound) = *plants
+        .read_bound
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return bound;
+    }
+    fbx_budget::SEGMENT_READ_BOUND
 }
 
 /// Rebuilds and checks the segment from its fetched `row` and `lines` on tokio's blocking pool,
