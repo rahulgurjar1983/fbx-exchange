@@ -90,7 +90,12 @@ task that ran it, so a build that leaves any of them on the service task is red.
 ## 6. The change (after #414 merges)
 
 **Guarantee (the reason for this slice).** Every size-scaled CPU step of the archive path runs off
-the service task; the caller returns at its deadline; nothing is sent after the deadline.
+the service task, except the byte comparison of a 412 answer (one memcmp over at most the body
+limit, measured on server 2 with `sha_speed` on `probe/458`: 4 MiB p50 0.42-0.54 ms, worst 1.23 ms in debug and 0.81 ms in release, 200 passes each). The call's total wait never exceeds its deadline. The definition
+statement is sent with a bound equal to the time remaining to the deadline, computed at the send;
+if nothing remains the call returns `late` and sends nothing. A clock check cannot close the
+window in which the task is descheduled between check and send, so a statement started with a
+sliver left is #414's existing uncertain-outcome path (read-back before retry).
 
 1. **Worker.** One rebuild worker (`spawn_blocking`) does, for one range: parse every line, cut
    the segment (`Segment::cut`, `segment.rs:101`, its per-record loop), scan for an outcome, and
@@ -112,8 +117,9 @@ the service task; the caller returns at its deadline; nothing is sent after the 
    result is never attached to a later request.
 2. **Progress handoff.** The worker publishes records done in an atomic counter in the slot. At its
    deadline the caller reads the counter and returns; it never waits on the worker for the count.
-3. **Timeouts.** After joining, the caller reads the clock; at or past the deadline it does not
-   send the definition. Kinds:
+3. **Timeouts.** After joining, the caller computes the time remaining to the deadline; if none
+   remains it returns `late` and sends nothing, else it sends the definition bounded by exactly
+   that remainder. Kinds:
    - `waited`: the deadline passed while the slot was held by earlier work. The range is kept.
    - `late`: this call's own rebuild of this range missed the deadline. `pace = max(1, done / 2)`.
    - a deadline spent in the row fetch, before any rebuild starts, is #414's unanswered-statement
@@ -159,6 +165,7 @@ writer; `append`/`append_by` stop the writer (uncertain commit); reads retried n
 |---|---|---|
 | T1a | fbx-io: planted rebuild of 2 x B: returns `late` within B + `TICK`; no `fbx_define_segment` in the trace; `segment(first)` is none | rebuild inline in the bounded future (main, #414) |
 | T1b | fbx-io: the plant finishes the rebuild exactly when the deadline passes: not sent | no clock check after join: sends the definition |
+| T1d | fbx-io: a planted gate after the join and before the send holds until the deadline has passed (the test waits on the session's deadline, then opens it): `late`, nothing sent (trace and no row) | the remainder computed before the gate, or a fixed bound at the send: the definition is sent |
 | T1c | fbx-io: definition sent, reply lost (#414 `AfterCommit`): uncertain; read-back returns the row; put once | a sent definition treated as certain: defined again (chain break) |
 | T2 | fbx-server: frozen lease clock; the plant holds the rebuild on a gate; the test moves the clock 2/3 lease, waits up to B + `TICK` for `archive` to return, `keep_lease` renews, moves 2/3 again, `keep_lease` live, then opens the gate | inline rebuild: `archive` returns only after the gate, after 4/3 lease: fenced |
 | T3a-d | fbx-io: definition then read-back, read-back then definition, caller dropped while waiting, never more than one worker per session (plant counter) | separate slots per kind; handle stored after the first await |
@@ -169,6 +176,7 @@ writer; `append`/`append_by` stop the writer (uncertain commit); reads retried n
 | T6b | fbx-io regression, green on #414 after its fix: definition sent, reply lost, `segment(first)` fails; the next try is the reduced range | #414 at c093375d (retry cleared before the read-back) |
 | T7a-b | fbx-io: worker `last_time`, `sha256`, `holds_outcome` equal those computed from `segment.bytes()`, on every record kind in both formats, and for a read-back in a fresh session of a range an earlier session committed; the bucket accepts the checksum | metadata of another range or a stale result |
 | T8 | fbx-io: pace-1 recovery: a `late` forces pace to 1; plant cost F = 0.7 s plus 0.01 ms a record; pace doubles each success until a segment takes 0.833 s or more | a rescaling formula floored to an integer (draft 3): pace stays 1 |
+| T9d | fbx-io: the first caller is dropped while its worker runs; the worker finishes successfully; then a request for a different range, and separately one with a different epoch (a new session after a takeover in the same test), each receives only a result tagged with its own range and epoch, and the old one is dropped (trace) | the slot's completed result attached without the range and epoch check: the old segment is returned |
 | T9a-c | fbx-io: cancel during parse, during cut, during the outcome scan (a gate in each phase); the worker returns nothing (trace), and the next request, for another range, receives a result tagged with its own range and epoch | flag missing in that phase: the next call reports `waited`; result not tag-checked: the old range's segment is put |
 | T10 | fbx-io: deadline while the worker is held mid-chunk: the call returns at B + `TICK` with `done` equal to the counter published before the hold | joining the worker for its count: returns after the hold |
 | T11 | fbx-io: deadline spent in the row fetch (proxy stall): no worker started (counter 0); #414's unanswered path halves through the durable row | classified as `late` or `waited` |
@@ -222,6 +230,18 @@ Rescaling dropped (throughput policy); pace doubles under B/3 (T8 pace-1); cance
 per-record loop with tagged results (T9a-c); progress counter read at the deadline (T10); row-fetch
 deadline is #414's path (T11); restart (T12); T5 asserts positive observations and the SDK header.
 T6b kept as a regression row, green on #414 after its fix.
+
+## Review record
+
+| round | commit | verdict | findings | closed by |
+|---|---|---|---|---|
+| 1 | `b26753cb` | REWORK | P1 shared handle loses the retry; P1 put, checksum and outcome scan still on the task; P2 snapshot CPU; P2 T1-T4 do not prove the guarantees; hashes wrong | draft 2: section 5 inventory, retry saved before read-back, snapshot split out (section 8), deterministic T1-T6, hashes and catch-up arithmetic |
+| 2 | `1e004e99` | REWORK | P1 waiting for the slot shrinks ranges never rebuilt; P2 T6 misses the uncertain write; P2 T5 delay proves nothing | draft 3: `waited` vs `late`, cancellable rebuilds, T4 arithmetic against draft 2, T6b, T5a-c task ids, T7a-b |
+| 3 | `0fcfe426` | REWORK | P1 pace stuck at 1 and oscillation; P1 cancel misses cut and scan, result disposal; P2 progress handoff and row-fetch deadline; P2 T5 passes on an empty trace | draft 4, the overseer's design: cancel in every per-record loop, tagged results, counter read at the deadline, row fetch on #414's path, pace doubling under B/3 with its arithmetic, T8-T12, positive T5 and the SDK header; T6b a regression row (the fix moved to #414) |
+| 4 | `7e9e4892` | REWORK | P2 a clock check before the send leaves a window; P2 a completed abandoned result needs its own test | this commit: guarantee restated (send bounded by the remainder, none left means `late`, a sliver is #414's uncertain path), T1d, T9d; the 412 memcmp exception stated with its measurement |
+
+Decision (overseer, after round 4, the round cap reached): the plan is accepted with these
+amendments; the code review checks them. The build starts once PR #414 has merged.
 
 ## 11. Open questions
 
