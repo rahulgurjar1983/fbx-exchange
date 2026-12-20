@@ -2824,6 +2824,47 @@ def receipt_follows_records_that_arrive_while_it_is_open(page, opened):
     passed(f"an_open_receipt_follows_the_history_as_it_loads_a_cancel_read_while_it_is_open_shows_with_focus_kept_on_close: order {order}")
 
 
+LIST_SPY = """
+() => {
+  const real = document.createElement.bind(document);
+  window.__lists = 0;
+  window.__realCreate = real;
+  document.createElement = (tag, ...rest) => {
+    if (String(tag).toLowerCase() === "ul") window.__lists += 1;
+    return real(tag, ...rest);
+  };
+}
+"""
+
+
+def receipt_is_not_rebuilt_while_nothing_changes(page, opened):
+    place(page, "buy", "94700.00", "0.0001")
+    order = open_id(page, 9_470_000, 1)
+    expect(history_items(page, re.compile(rf"^Fee reserve of order {order} released: "))).to_have_count(1)
+    entry_button(page, f"Order accepted: order {order},").click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    rows = receipt_rows(dialog)
+    rows.first.evaluate("(li) => { li.__kept = true; }")
+    page.evaluate(LIST_SPY)
+    for _ in range(3):
+        with page.expect_response(HISTORY):
+            pass
+        with page.expect_response(re.compile(r".*/v1/orders/open$")):
+            pass
+    built, kept = page.evaluate("() => [window.__lists, document.querySelector('#receipt li').__kept === true]")
+    page.evaluate("() => { document.createElement = window.__realCreate; }")
+    if built or not kept:
+        fail(f"with nothing new for order {order} over three history and open-orders reads, the open receipt built {built} new record lists and its first row was {'kept' if kept else 'replaced'}")
+    answer = page.request.delete(f"/v1/orders/{order}", headers={"Origin": BASE, "X-CSRF-Token": session(page)["csrf"]})
+    if answer.status != 200:
+        fail(f"DELETE /v1/orders/{order} answered {answer.status}: {answer.text()}")
+    expect(rows.locator(".main").filter(has_text=re.compile(rf"^Order {order} cancelled$"))).to_have_count(1)
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    passed(f"an_open_receipt_builds_nothing_and_keeps_its_rows_while_no_record_changes_then_shows_a_new_record: order {order}, 3 quiet reads")
+
+
 def origins(run):
     bad = sorted({r.url for r in run.requests if not r.url.startswith(BASE + "/")})
     if bad:
@@ -3357,6 +3398,7 @@ def main():
         receipt_of_an_expired_order(page, opened)
         receipt_of_an_order_cancelled_by_cancel_all(page, opened)
         receipt_follows_records_that_arrive_while_it_is_open(page, opened)
+        receipt_is_not_rebuilt_while_nothing_changes(page, opened)
         step = history_download_overflow_and_sign_out(page, ctx, email, password, secret, step)
         held = password_change(run)
         refusals(run, page)
