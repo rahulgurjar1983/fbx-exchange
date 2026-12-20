@@ -317,7 +317,12 @@ refused while its operation's rail is paused, where only both operators end an a
 8); a `sweep` or `top_up` whose `client_id` a house operation holds is matched before every other
 check, so a repeat answers even on a paused rail. Custody may report that a prepared transaction
 confirmed; only both operators may declare that it will never confirm (S6 build plan, "Custody
-outcomes on uncertain attempts").
+outcomes on uncertain attempts"). As built after code review round 1: a `gas` field on
+`completed` or `paid_twice` keeps its presence. Present on a journal without pilot rules, even
+null, it is 400 before the lease. In a pilot-rules journal a null `gas` is the record's Bitcoin
+form: taken on a Bitcoin rail (the completion carries `gas` null), refused on an Ethereum rail as
+missing gas, as an absent field is. A repeat answers only an equal body: a failure's spender gas
+is part of it, as a completion's, paid-twice record's and failed execution's gas is.
 
 ## 7. Line checker and vectors (spec 1c section 7)
 
@@ -839,7 +844,7 @@ writer takes `Ambiguous` (`complete_gas_check`) but no Rust test drives it. Only
 | Route | Sending | In flight | Ambiguous | Paused rail |
 | --- | --- | --- | --- | --- |
 | `completed` | taken | taken | taken: ends the ambiguous failure | as unpaused; the pause stays |
-| `paid_twice` | refused: no live completion of another attempt | refused, same | refused, same | as unpaused |
+| `paid_twice` | refused: no live completion of another attempt | refused, same | refused, same: unreachable as taken, since `ambiguous` holds no live completion and a second payment needs one | as unpaused (taken on a paused rail from `completed`: test 1's second journey) |
 | `failed`, proof relates | taken: releases the hold | taken, same | taken: next occurrence, releases the hold kept since the ambiguous report, once | as unpaused (safety cancels) |
 | `failed`, proof does not relate | taken: moves nothing, `ambiguous` | taken, same | refused (1zo 3) | as unpaused |
 | `execution_failed` | taken: a prepared send or bump (check 7); the hold stays | taken, same | refused: not sending or in flight | refused (row 3) |
