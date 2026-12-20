@@ -2724,14 +2724,15 @@ def receipt_of_a_replaced_order(page, opened):
     expect(dialog.get_by_label("Outcome", exact=True)).to_have_text(f"Replaced by order {new} at {record['time']}")
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
-    opening = [t for t in listed_for(page, order) if t.startswith(f"Order {order} replaced")]
+    expect(history_items(page, re.compile(rf"^Fee reserve of order {new} released: "))).to_have_count(1)
+    opening = [t for t in listed_for(page, order) if t.startswith(f"Order {order} replaced")] + listed_for(page, new)
     row = open_rows(page, "94400.00")
     row.get_by_role("button", name=f"Receipt of order {new}", exact=True).click()
     dialog = receipt(page, new)
     expect(dialog).to_be_visible()
     expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Still open: 0.00010000 BTC left at 94400.00 USDT")
     if receipt_lines(dialog) != opening:
-        fail(f"the new order {new}'s receipt lists {receipt_lines(dialog)}, not the replacement that opened it")
+        fail(f"the new order {new}'s receipt lists {receipt_lines(dialog)}, not its History lines {opening}, starting with the replacement that opened it")
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
     write(page, row.get_by_role("button", name="Cancel"))
@@ -2783,6 +2784,44 @@ def receipt_of_an_order_cancelled_by_cancel_all(page, opened):
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
     passed(f"an_order_ended_by_cancel_all_has_a_receipt_that_says_when: order {order}, ended by its {end['kind']} record")
+
+
+def receipt_follows_records_that_arrive_while_it_is_open(page, opened):
+    place(page, "buy", "94600.00", "0.0001")
+    order = open_id(page, 9_460_000, 1)
+    opener = entry_button(page, f"Order accepted: order {order},")
+    expect(opener).to_have_count(1)
+    opener.focus()
+    page.keyboard.press("Enter")
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Still open: 0.00010000 BTC left at 94600.00 USDT")
+    close = dialog.get_by_role("button", name="Close", exact=True)
+    expect(close).to_be_focused()
+    answer = page.request.delete(f"/v1/orders/{order}", headers={"Origin": BASE, "X-CSRF-Token": session(page)["csrf"]})
+    if answer.status != 200:
+        fail(f"DELETE /v1/orders/{order} answered {answer.status}: {answer.text()}")
+    cancelled = re.compile(rf"^Order {order} cancelled$")
+    deadline = time.monotonic() + 30
+    ends = []
+    while not ends:
+        if time.monotonic() > deadline:
+            fail(f"no order_cancelled record of order {order} within 30 s")
+        ends = [e for e in history(page, opened) if e["kind"] == "order_cancelled" and e["body"]["order"] == order]
+        page.wait_for_timeout(100)
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text(f"Cancelled at {ends[0]['time']}")
+    expect(receipt_rows(dialog).locator(".main").filter(has_text=cancelled)).to_have_count(1)
+    expect(close).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    listed = listed_for(page, order)
+    entry_button(page, f"Order accepted: order {order},").click()
+    expect(receipt(page, order)).to_be_visible()
+    if receipt_lines(receipt(page, order)) != listed:
+        fail(f"order {order}'s receipt lists {receipt_lines(receipt(page, order))}, not {listed}")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    passed(f"an_open_receipt_follows_the_history_as_it_loads_a_cancel_read_while_it_is_open_shows_with_focus_kept_on_close: order {order}")
 
 
 def origins(run):
@@ -3317,6 +3356,7 @@ def main():
         receipt_of_a_replaced_order(page, opened)
         receipt_of_an_expired_order(page, opened)
         receipt_of_an_order_cancelled_by_cancel_all(page, opened)
+        receipt_follows_records_that_arrive_while_it_is_open(page, opened)
         step = history_download_overflow_and_sign_out(page, ctx, email, password, secret, step)
         held = password_change(run)
         refusals(run, page)
