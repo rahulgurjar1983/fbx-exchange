@@ -3581,6 +3581,8 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
              'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
              DROP FUNCTION public.fbx_append_v21(bigint, text[]); \
              DROP FUNCTION IF EXISTS public.fbx_latch_archive_breach(bigint, bigint, bytea, text); \
+             DROP FUNCTION IF EXISTS public.fbx_note_definition_attempt(bigint, bigint, bigint); \
+             DROP TABLE IF EXISTS public.definition_attempt; \
              DROP FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text); \
              DROP TABLE public.archive_walk; \
              ALTER TABLE public.segment DROP COLUMN defined_at; \

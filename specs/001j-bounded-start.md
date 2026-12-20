@@ -309,6 +309,139 @@ another. Rebuilding now refuses a row whose generation is not its records' as a 
 `a_start_whose_last_row_names_another_generation_is_refused` (fbx-io `bounded_start`) go red
 without it.
 
+**A definition retry never grows and always makes progress (#390, queue slice 04, Codex round 4
+P1).** A segment definition whose answer is uncertain (unanswered, the session's timeout, or a
+lost connection) may have committed. Before any retry the archiver reads the durable definition
+at the range's first record: present, it puts that one, so a committed range is never replaced
+by a smaller one. Absent, it retries the same range once, then halves it, down to one record.
+The retry range is kept by the archiver across steps, keyed by its first record, so the next
+step resumes from the smaller range instead of choosing a new end from the advancing head. A
+step stops retrying once `RECORDS_OUTAGE` (5 s) has passed, after it has stored the next range.
+So a range whose definition always outlasts the 2.5 s statement bound cannot use up every step
+on the same two attempts: each step tries a range no larger than the last, and a prefix that
+fits commits. Every step first reads the last defined segment, so a range that committed while
+its reply was lost moves the first record on and the stale retry is dropped.
+
+**A session's attempt is durable, so a restart resumes from half of it (Codex round 5 P1).** The
+kept range lives in the process, and a range-dependent query can outlast the writer's server
+`transaction_timeout` (`WRITER_TRANSACTION_BOUND`, 2 s) before the client bound
+(`STATEMENT_BOUND`, 2.5 s): the rows a definition rebuilds from (`db.rs` `build`) and
+`fbx_define_segment`'s count over the range (`V1__journal.sql`) are each one implicit transaction
+under the writer role's `transaction_timeout`. The server then ends the session with `25P04`
+(`error.rs`, `is_transaction_timeout`), the read-back cannot run, and the writer stops
+(`writer.rs` `archive_noting`). A new session would choose the same oversized range and stop
+again, forever. So migration V24 adds a one-row table `definition_attempt` (first, last, epoch),
+written only through the lease-checked `fbx_note_definition_attempt(epoch, first, last)`, which
+keeps the smaller `last` when `first` is unchanged, so the row never grows for one first record.
+Before its first definition, and before every retry, a session notes the range it is about to
+try. A session's first definition reads the row: when it names the same first record, that
+range was tried and left no segment (the step starts at the last defined segment's end), so the
+session tries half of it, never more than the size bound allows. A restart loop therefore halves
+the range once per restart and a prefix that fits commits within `log2` of its length restarts.
+Ordinary sessions are unchanged: their noted range commits and moves the first record on, so the
+row no longer applies, and a session that never defines writes nothing.
+
+**What segment boundaries may depend on (Codex round 6 P2).** A note commits before its
+definition is sent, and a stop after the note (a crash, a lost reply to the note, a takeover)
+cannot be told apart from a definition the server ended, so the next session halves that range
+too. Boundaries, and so the journal's `segment_confirmed` records, may therefore depend on
+uncertain definition failures and on interruptions between a note and its definition. They never
+depend on the number of clean sessions: a clean session's noted range commits, which moves the
+first record past the note, and a session that defines nothing writes no note. Why that is safe:
+the archive protocol accepts any contiguous cut. `fbx_define_segment` refuses only a segment
+that does not start right after the last one or does not hold every record in it in one
+generation (`V1__journal.sql:162-170`); the walk checks that each segment starts after the one
+before and chains to its end hash, whatever its length (`archive.rs` `unjoined`, and
+`fbx_journal::walk`, `walk.rs:465`); replay checks a `segment_confirmed` against the previous
+confirmed segment and the oldest unconfirmed outcome, not against a length (`replay.rs`
+`confirm_again`, line 632). The worst case is one-record segments while every session is
+interrupted at that step; once a definition commits, `first` moves past the row's first record,
+the row no longer applies, and full ranges under the size bound resume. The row is read by the writer role (SELECT, as `segment`); a recovery cut
+leaves it naming a first record past the cut or, if equal, a range the next definition cuts to
+its generation's end. Considered and not chosen: counting sessions from the epochs the rows keep
+(no migration, but it halves after any session that ended without archiving, so segment
+boundaries, and the journal, depended on session history: fbx-server's
+`a_format_2_journal_of_every_kind_replays_to_one_state_from_the_launch_the_upgrades_snapshot_and_the_newest`
+went red); a client bound under the server's (the statement keeps running after the client
+gives up, and the server still ends the session unless a cancel lands first, which a loaded
+host does not guarantee). Build or buy: PostgreSQL has no per-statement memory of a timed-out
+range, and the archive protocol is this repo's own, so this is hand-rolled.
+`a_range_that_always_outlasts_the_bound_shrinks_across_steps_until_a_prefix_commits` and
+`a_range_the_server_always_ends_shrinks_across_restarts_until_a_prefix_commits` (fbx-io `archive`) go red without it.
+
+**A committed segment's read-back ends within one 5 s bound, and a slow read keeps the session
+(CI run 2 on q/04, owner decision 2026-12-19).** The read-back (`db.rs` `segment`) raises the
+session's `transaction_timeout`, rebuilds the segment from its rows, and puts the setting back.
+The whole call, restoration included, ends within `SEGMENT_READ_BOUND` (5 s), one deadline taken
+at entry; the bound is not widened. The read steps may use that deadline minus
+`SEGMENT_RESTORE_RESERVE` (500 ms, inside the 5 s, not added to it), and the restoration gets
+whatever remains, so at least the reserve. Each of the read's two statements carries a server
+`statement_timeout` of the read share remaining when it is sent, so the server itself ends a
+rebuild still running at the share's end, as a statement, not left running in front of the
+restoration and not ended with the session by `transaction_timeout`. Why 500 ms: a `SET` pair on a healthy session
+took p50 0.055 ms, p99.9 0.133 ms and at most 0.798 ms over 8,000 tries in the test database on
+the CI host (server 2, load 3), so the reserve is several hundred times the worst measured one
+and leaves the read 4.5 s, still above the 2.5 s `STATEMENT_BOUND` that a committed
+definition's own rebuild fitted inside. What a caller sees: a read that does not finish in its
+share fails with the typed `unanswered` storage refusal ("no answer in 5000 ms"), whether the
+client deadline or the server's cancel comes first; the restoration still runs and the session
+stays usable; the archiver reports the failure as its archive error and retries on its next step.
+Only a restoration that itself fails by the deadline marks the session unusable, so
+`JournalDb::check` stops the writer and the next start reconnects, as before.
+
+Three rules keep a raised setting from ever reaching another statement (Codex review of the
+deadline change, round 1). First, the session is marked unusable before the raise is sent and
+cleared only once the restoration is confirmed, so a caller that drops the read-back future
+mid-read or mid-restore leaves a session that `check` and the read-back refuse, never one that
+runs a statement under the raised timeouts. Second, the server bounds the read in-band, never
+by an out-of-band cancel (Codex round 2: a cancel request is only sent, not acted on, so a late
+one could land on the restoration or on a later lease renewal or append and stop the writer).
+Before each read statement, the client sets `statement_timeout` to the read share remaining at
+that moment, pipelined with the statement in one round trip, and sends the statement as one
+Parse, Bind and Execute group (`query_typed`), so the server's timer covers the whole statement
+from its first message: a rebuild that began late still ends by the share's end, and nothing
+asynchronous can arrive after the call returns. The residual: the time between the client
+sending a statement and the server starting it pushes the server's end past the share by that
+transit time; the 500 ms reserve absorbs it, and if the restoration still cannot run by the
+deadline, the session is marked unusable as before. A server `statement_timeout` cancel is the
+same `unanswered` refusal as the client deadline. The read share only fetches the raw rows;
+rebuilding and checking the segment from them is CPU work no timer can interrupt, so it runs after
+the restoration, on tokio's blocking pool (`spawn_blocking`, as fbx-api's `auth.rs` reads its
+invites), and the call waits for it only until the deadline, then compares the deadline once
+more (Codex rounds 3 and 4). A rebuild that does not finish by the deadline is the same
+`unanswered` refusal, at the deadline, on a session already restored and still usable; the
+rebuild is abandoned, holds no session and no lock, finishes on its own and its result is
+dropped. Until then it holds the segment's raw lines, at most `SEGMENT_BODY_MAX` bytes of line
+text, and the records and bytes it cuts from them, a small multiple of one segment body. The
+exclusive borrow alone would not stop a pile-up, since a call returns while its rebuild runs on,
+so the session keeps the abandoned rebuild's handle and the next read-back waits for it only until
+its own deadline: if it is still running, that call refuses with the same `unanswered` refusal
+before sending anything. At most one abandoned rebuild is outstanding per session, and every call
+still ends within the 5 s bound. Third, the read-back takes the session exclusively
+(`&mut self`, as `append` and `define_segment` do), so two read-backs on one session cannot
+overlap and one's restoration cannot cut short the other's rebuild; no call site overlapped
+them before, but the type allowed it. Fourth, every statement the session sends passes one choke
+point that refuses an unusable session before sending (`JournalDb::statement`, which every
+statement method already called for its trace, and `check`'s own refusal), so after a dropped
+read-back an append, a definition, a release or any read refuses rather than running under the
+raised timeouts (Codex round 3). The tests are
+`a_read_back_whose_read_outlasts_its_share_keeps_the_session_and_its_setting` and
+`a_read_back_whose_read_and_restoration_together_outlast_the_read_bound_ends_at_it`,
+`a_read_back_dropped_mid_read_leaves_the_session_unusable`,
+`a_read_back_dropped_mid_restore_leaves_the_session_unusable` and
+`a_read_back_whose_rebuild_starts_late_is_cancelled_at_the_share_and_keeps_the_session`,
+`a_read_back_whose_rebuild_starts_late_ends_in_band_when_no_cancel_can_reach_the_server` and
+`the_statements_after_any_read_back_run_uncancelled`,
+`a_dropped_read_back_refuses_an_append_and_a_definition_before_sending` and
+`a_rebuild_that_finishes_past_the_bound_is_refused_on_a_restored_session`,
+`a_rebuild_that_outlasts_the_bound_is_abandoned_at_it_and_the_session_reused` and
+`a_second_read_back_refuses_while_an_abandoned_rebuild_still_runs` (fbx-io
+`db`), and the `JournalDb::segment` doc test that two overlapping read-backs do not compile.
+`interrupted_notes_shrink_one_range_to_one_record_and_full_ranges_resume_after_it_commits` and
+`clean_restarts_leave_the_same_segment_boundaries_as_one_session` (fbx-io `archive`) are
+regressions for the contract above: no code changes with them, and they pass on the code they
+follow.
+
 ### 4.3 Answering while starting (slice 2)
 
 From bind until `App::start` returns, every listener answers every route 503 `starting`, "the

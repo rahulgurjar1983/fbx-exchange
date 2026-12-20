@@ -335,7 +335,7 @@ async fn a_segment_is_defined_once_and_its_bytes_come_only_from_its_rows() {
         reason = "lets writer a's 2 s lease lapse in real time (`PAST_SHORT`) before b takes over"
     )]
     tokio::time::sleep(PAST_SHORT).await;
-    let b = writer(&db, "b", Duration::from_secs(30)).await;
+    let mut b = writer(&db, "b", Duration::from_secs(30)).await;
     let again = b.segment(1).await.expect("read").expect("defined");
     assert_eq!(again.bytes(), defined.bytes());
     assert_eq!(b.segments().await.expect("list"), vec![defined.key()]);
@@ -1526,6 +1526,829 @@ async fn a_segment_definition_keeps_no_transaction_open_while_the_writer_stalls(
             .expect("the writer's session is still open")
             .map(|c| c.position.seq()),
         Some(20)
+    );
+}
+
+#[tokio::test]
+async fn a_committed_segments_read_back_outlasts_the_statement_bound() {
+    let db = fresh().await;
+    let r = records(20);
+    let (scheme, rest) = db.writer_url.split_once("://").expect("a URL");
+    let (credentials, rest) = rest.split_once('@').expect("credentials");
+    let (host, database) = rest.split_once('/').expect("a database");
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bounds = JournalBounds {
+        statement: Duration::from_millis(400),
+        transaction: Duration::from_millis(200),
+        ..JournalBounds::PRODUCTION
+    };
+    let proxy = stalled_writer_proxy(
+        host.to_owned(),
+        std::sync::Arc::clone(&armed),
+        fbx_budget::SEGMENT_READ_BOUND / 7,
+    )
+    .await;
+    let through = format!("{scheme}://{credentials}@{proxy}/{database}");
+    let mut w = JournalDb::connect_with(&through, "a", Duration::from_secs(30), bounds)
+        .await
+        .expect("the lease is free");
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    let expected = Segment::cut(&r).expect("cut");
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let read = w.segment(1).await;
+    armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    let read = read.expect("the committed read-back has its own bound, over the statement bound");
+    assert_eq!(read.expect("defined").bytes(), expected.bytes());
+}
+
+#[tokio::test]
+async fn a_committed_segments_read_back_outlasts_the_writers_server_bound() {
+    let db = fresh().await;
+    let r = records(20);
+    let bounds = JournalBounds {
+        statement: Duration::from_millis(700),
+        transaction: Duration::from_millis(500),
+        ..JournalBounds::PRODUCTION
+    };
+    let mut w = JournalDb::connect_with(&db.writer_url, "a", Duration::from_secs(30), bounds)
+        .await
+        .expect("the lease is free");
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    let expected = Segment::cut(&r).expect("cut");
+    let admin = connect(&db.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the rows the rebuild reads");
+    let release = tokio::spawn(async move {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "holds the rows past the writer's server bound, as a loaded database would"
+        )]
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        admin.batch_execute("COMMIT").await.expect("commit");
+    });
+    let read = w
+        .segment(1)
+        .await
+        .expect("the committed read-back outlasts the writer's server bound");
+    release.await.expect("the rows are released");
+    assert_eq!(
+        read.expect("defined").bytes(),
+        expected.bytes(),
+        "the read-back rebuilds the committed segment"
+    );
+    assert_eq!(
+        w.timeout_ms_for_test("transaction_timeout").await,
+        i64::try_from(bounds.transaction.as_millis()).expect("milliseconds"),
+        "the writer's own server bound is put back after the read"
+    );
+}
+
+#[tokio::test]
+async fn a_maximum_size_committed_segment_reads_back_whole_and_restores_its_session() {
+    let db = fresh().await;
+    let limit = fbx_budget::SEGMENT_BODY_MAX;
+    let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    let mut all = vec![launch];
+    let mut next = 1_u64;
+    for i in 1..=6_u64 {
+        let ids: Vec<u64> = (next..next + 100_000).collect();
+        next = next.saturating_add(100_000);
+        all.push(
+            chain
+                .append(
+                    UtcMicros::new(T0 + i * 1000),
+                    Some(AccountId::new(1)),
+                    Body::CancelAll {
+                        cancelled: ids,
+                        queued: vec![],
+                    },
+                )
+                .expect("append"),
+        );
+    }
+    let bytes: usize = all
+        .iter()
+        .map(|r| r.to_line().expect("line").len() + 1)
+        .sum();
+    assert!(
+        bytes * 10 > limit * 9 && bytes <= limit,
+        "the generated segment is near the body limit: {bytes} of {limit}"
+    );
+    let bounds = JournalBounds {
+        statement: Duration::from_secs(20),
+        transaction: Duration::from_secs(19),
+        ..JournalBounds::PRODUCTION
+    };
+    let mut w = JournalDb::connect_with(&db.writer_url, "a", Duration::from_secs(30), bounds)
+        .await
+        .expect("the lease is free");
+    w.append(&all).await.expect("append");
+    let last = w.generation_end(1).await.expect("generation end");
+    assert_eq!(last, 7, "the whole body fits one segment");
+    let expected = Segment::cut(&all).expect("the largest segment");
+    assert!(expected.bytes().len() <= limit);
+    let raw = connect(&db.admin_url).await;
+    raw.execute(
+        "SELECT public.fbx_define_segment($1, $2, $3)",
+        &[&w.epoch(), &1_i64, &7_i64],
+    )
+    .await
+    .expect("the durable definition commits");
+    w.set_read_bound_for_test(bounds.statement);
+    let settings = ["transaction_timeout", "statement_timeout"];
+    let mut before = Vec::new();
+    for setting in settings {
+        before.push(w.timeout_ms_for_test(setting).await);
+    }
+    let read = w.segment(1).await.expect("the maximum-size read-back");
+    assert_eq!(
+        read.expect("defined").bytes(),
+        expected.bytes(),
+        "the read-back rebuilds the largest committed segment"
+    );
+    let mut after = Vec::new();
+    for setting in settings {
+        after.push(w.timeout_ms_for_test(setting).await);
+    }
+    assert_eq!(
+        after, before,
+        "the session's own {settings:?} are put back after a maximum-size read-back"
+    );
+}
+
+#[tokio::test]
+async fn a_read_back_whose_read_outlasts_its_share_keeps_the_session_and_its_setting() {
+    let db = fresh().await;
+    let r = records(20);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    let settings = ["transaction_timeout", "statement_timeout"];
+    let mut before = Vec::new();
+    for setting in settings {
+        before.push(w.timeout_ms_for_test(setting).await);
+    }
+    let admin = connect(&db.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the rows the rebuild reads");
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let started = Instant::now();
+    let read = w.segment(1).await;
+    let elapsed = started.elapsed();
+    admin.batch_execute("COMMIT").await.expect("commit");
+    let cause = read.expect_err("a read held past the whole bound fails");
+    assert!(
+        cause.is_storage()
+            && cause
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {cause}"
+    );
+    assert!(
+        elapsed < bound + bound / 10,
+        "the whole read-back, restoration included, ends at the {bound:?} bound: {elapsed:?}"
+    );
+    let mut after = Vec::new();
+    for setting in settings {
+        after.push(w.timeout_ms_for_test(setting).await);
+    }
+    assert_eq!(
+        after, before,
+        "the session's own {settings:?} are put back after a slow read"
+    );
+    let again = w
+        .segment(1)
+        .await
+        .expect("a slow read keeps the session, so the next read-back runs on it");
+    assert_eq!(
+        again.expect("defined").bytes(),
+        Segment::cut(&r).expect("cut").bytes(),
+        "the kept session rebuilds the committed segment"
+    );
+}
+
+async fn a_committed_twenty_record_segment(db: &Db) -> (JournalDb, Vec<Record>) {
+    let r = records(20);
+    let mut w = writer(db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    (w, r)
+}
+
+async fn unusable_and_refused_before_sending(w: &mut JournalDb, what: &str) {
+    let started = Instant::now();
+    let cause = w.segment(1).await.expect_err(&format!(
+        "{what}: a session left with raised timeouts is not reused"
+    ));
+    assert!(cause.is_unavailable(), "{what}: {cause}");
+    let checked = w
+        .check(Duration::ZERO)
+        .await
+        .expect_err(&format!("{what}: the lease check refuses the session too"));
+    assert!(checked.is_unavailable(), "{what}: {checked}");
+    assert!(
+        started.elapsed() < fbx_budget::SEGMENT_READ_BOUND / 10,
+        "{what}: the unusable session refuses before sending: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_read_back_dropped_mid_read_leaves_the_session_unusable() {
+    let db = fresh().await;
+    let (mut w, _) = a_committed_twenty_record_segment(&db).await;
+    let admin = connect(&db.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the rows the rebuild reads");
+    let dropped = tokio::time::timeout(fbx_budget::SEGMENT_READ_BOUND / 5, w.segment(1)).await;
+    assert!(dropped.is_err(), "the caller drops the read-back mid-read");
+    admin.batch_execute("COMMIT").await.expect("commit");
+    unusable_and_refused_before_sending(&mut w, "dropped mid-read").await;
+}
+
+async fn journal_and_segment_rows(admin: &Client) -> (i64, i64) {
+    let row = admin
+        .query_one(
+            "SELECT (SELECT count(*) FROM public.journal), (SELECT count(*) FROM public.segment)",
+            &[],
+        )
+        .await
+        .expect("the row counts");
+    (row.get(0), row.get(1))
+}
+
+#[tokio::test]
+async fn a_dropped_read_back_refuses_an_append_and_a_definition_before_sending() {
+    let db = fresh().await;
+    let (mut w, _) = a_committed_twenty_record_segment(&db).await;
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let mut chain = Chain::resume(tail, RecordFormat::One, None);
+    let more = [sample(&mut chain, 21)];
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let admin = connect(&db.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the rows the rebuild reads");
+    let dropped = tokio::time::timeout(bound / 5, w.segment(1)).await;
+    assert!(dropped.is_err(), "the caller drops the read-back mid-read");
+    admin.batch_execute("COMMIT").await.expect("commit");
+    let before = journal_and_segment_rows(&admin).await;
+    let started = Instant::now();
+    let appended = w
+        .append(&more)
+        .await
+        .expect_err("an append on a session left with raised timeouts is refused");
+    assert!(appended.is_unavailable(), "{appended}");
+    let defined = w
+        .define_segment(21, 21)
+        .await
+        .expect_err("a definition on a session left with raised timeouts is refused");
+    assert!(defined.is_unavailable(), "{defined}");
+    assert!(
+        started.elapsed() < bound / 10,
+        "both refuse before sending: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        journal_and_segment_rows(&admin).await,
+        before,
+        "nothing reached the server"
+    );
+}
+
+#[tokio::test]
+async fn a_rebuild_that_finishes_past_the_bound_is_refused_on_a_restored_session() {
+    let db = fresh().await;
+    let (mut w, r) = a_committed_twenty_record_segment(&db).await;
+    let settings = ["transaction_timeout", "statement_timeout"];
+    let mut before = Vec::new();
+    for setting in settings {
+        before.push(w.timeout_ms_for_test(setting).await);
+    }
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    w.delay_next_rebuild_for_test(bound);
+    let cause = w
+        .segment(1)
+        .await
+        .expect_err("a segment rebuilt past the bound is refused, not returned late");
+    assert!(
+        cause.is_storage()
+            && cause
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {cause}"
+    );
+    let mut after = Vec::new();
+    for setting in settings {
+        after.push(w.timeout_ms_for_test(setting).await);
+    }
+    assert_eq!(
+        after, before,
+        "the session's own {settings:?} were put back before the rebuild"
+    );
+    let again = w.segment(1).await.expect("the restored session is reused");
+    assert_eq!(
+        again.expect("defined").bytes(),
+        Segment::cut(&r).expect("cut").bytes(),
+        "the reused session rebuilds the committed segment"
+    );
+}
+
+#[tokio::test]
+async fn a_rebuild_that_outlasts_the_bound_is_abandoned_at_it_and_the_session_reused() {
+    let db = fresh().await;
+    let (mut w, r) = a_committed_twenty_record_segment(&db).await;
+    let settings = ["transaction_timeout", "statement_timeout"];
+    let mut before = Vec::new();
+    for setting in settings {
+        before.push(w.timeout_ms_for_test(setting).await);
+    }
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    w.delay_next_rebuild_for_test(bound + bound / 5);
+    let started = Instant::now();
+    let cause = w
+        .segment(1)
+        .await
+        .expect_err("a rebuild that outlasts the bound is refused");
+    let elapsed = started.elapsed();
+    assert!(
+        cause.is_storage()
+            && cause
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {cause}"
+    );
+    assert!(
+        elapsed < bound + bound / 10,
+        "the call returns at the {bound:?} bound, not when the rebuild ends: {elapsed:?}"
+    );
+    let mut after = Vec::new();
+    for setting in settings {
+        after.push(w.timeout_ms_for_test(setting).await);
+    }
+    assert_eq!(
+        after, before,
+        "the session's own {settings:?} were put back before the rebuild"
+    );
+    let again = w
+        .segment(1)
+        .await
+        .expect("the session is reused once the abandoned rebuild ends inside this call's bound");
+    assert_eq!(
+        again.expect("defined").bytes(),
+        Segment::cut(&r).expect("cut").bytes(),
+        "the reused session rebuilds the committed segment"
+    );
+}
+
+#[tokio::test]
+async fn a_second_read_back_refuses_while_an_abandoned_rebuild_still_runs() {
+    let db = fresh().await;
+    let (mut w, _) = a_committed_twenty_record_segment(&db).await;
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    w.delay_next_rebuild_for_test(bound * 2 + bound / 10);
+    let started = Instant::now();
+    let first = w
+        .segment(1)
+        .await
+        .expect_err("a rebuild that outlasts the bound is refused");
+    assert!(first.is_storage(), "{first}");
+    assert!(
+        started.elapsed() < bound + bound / 10,
+        "the first call returns at the bound: {:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    let second = w
+        .segment(1)
+        .await
+        .expect_err("a second read-back refuses while the first's rebuild still runs");
+    assert!(
+        second.is_storage()
+            && second
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {second}"
+    );
+    assert!(
+        started.elapsed() < bound + bound / 10,
+        "the second call also ends within the {bound:?} bound: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_read_back_dropped_while_its_rebuild_runs_still_holds_back_the_next() {
+    let db = fresh().await;
+    let (mut w, r) = a_committed_twenty_record_segment(&db).await;
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let dropped_at = bound / 5;
+    w.delay_next_rebuild_for_test(dropped_at + bound + bound / 10);
+    let dropped = tokio::time::timeout(dropped_at, w.segment(1)).await;
+    assert!(
+        dropped.is_err(),
+        "the caller drops the read-back while its rebuild runs"
+    );
+    let started = Instant::now();
+    let second = w
+        .segment(1)
+        .await
+        .expect_err("the next read-back refuses while the dropped call's rebuild still runs");
+    assert!(
+        second.is_storage()
+            && second
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {second}"
+    );
+    assert!(
+        started.elapsed() < bound + bound / 10,
+        "the refusal comes within the {bound:?} bound: {:?}",
+        started.elapsed()
+    );
+    let third = w
+        .segment(1)
+        .await
+        .expect("once that rebuild ends inside this call's bound, the session reads again");
+    assert_eq!(
+        third.expect("defined").bytes(),
+        Segment::cut(&r).expect("cut").bytes(),
+        "the session rebuilds the committed segment"
+    );
+}
+
+#[tokio::test]
+async fn a_read_back_dropped_while_waiting_on_an_abandoned_rebuild_leaves_it_held() {
+    let db = fresh().await;
+    let (mut w, _) = a_committed_twenty_record_segment(&db).await;
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let dropped_at = bound / 5;
+    w.delay_next_rebuild_for_test(bound * 2 + dropped_at + bound / 10);
+    let first = w
+        .segment(1)
+        .await
+        .expect_err("a rebuild that outlasts the bound is refused");
+    assert!(first.is_storage(), "{first}");
+    let dropped = tokio::time::timeout(dropped_at, w.segment(1)).await;
+    assert!(
+        dropped.is_err(),
+        "the caller drops the next read-back while it waits on the abandoned rebuild"
+    );
+    let started = Instant::now();
+    let third = w
+        .segment(1)
+        .await
+        .expect_err("the abandoned rebuild is still held, so the next read-back waits and refuses");
+    assert!(
+        third.is_storage()
+            && third
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {third}"
+    );
+    assert!(
+        started.elapsed() < bound + bound / 10,
+        "the refusal comes within the {bound:?} bound: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_read_back_dropped_mid_restore_leaves_the_session_unusable() {
+    let db = fresh().await;
+    let (mut w, _) = a_committed_twenty_record_segment(&db).await;
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    w.delay_next_read_back_for_test(Duration::ZERO, bound / 2);
+    let dropped = tokio::time::timeout(bound / 5, w.segment(1)).await;
+    assert!(
+        dropped.is_err(),
+        "the caller drops the read-back mid-restore"
+    );
+    unusable_and_refused_before_sending(&mut w, "dropped mid-restore").await;
+}
+
+#[tokio::test]
+async fn a_read_back_whose_rebuild_starts_late_is_cancelled_at_the_share_and_keeps_the_session() {
+    let db = fresh().await;
+    let (mut w, r) = a_committed_twenty_record_segment(&db).await;
+    let settings = ["transaction_timeout", "statement_timeout"];
+    let mut before = Vec::new();
+    for setting in settings {
+        before.push(w.timeout_ms_for_test(setting).await);
+    }
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let admin = connect(&db.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the rows the rebuild reads");
+    w.delay_next_read_back_for_test(bound / 5, Duration::ZERO);
+    let started = Instant::now();
+    let read = w.segment(1).await;
+    let elapsed = started.elapsed();
+    admin.batch_execute("COMMIT").await.expect("commit");
+    let cause = read.expect_err("a rebuild held past the read share fails");
+    assert!(
+        cause.is_storage()
+            && cause
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {cause}"
+    );
+    assert!(
+        elapsed < bound + bound / 10,
+        "the whole read-back ends at the {bound:?} bound though its rebuild started late: {elapsed:?}"
+    );
+    let mut after = Vec::new();
+    for setting in settings {
+        after.push(w.timeout_ms_for_test(setting).await);
+    }
+    assert_eq!(after, before, "the session's own {settings:?} are put back");
+    let again = w
+        .segment(1)
+        .await
+        .expect("the late rebuild is cancelled at the share, so the session is kept");
+    assert_eq!(
+        again.expect("defined").bytes(),
+        Segment::cut(&r).expect("cut").bytes(),
+        "the kept session rebuilds the committed segment"
+    );
+}
+
+/// A proxy that forwards the first `sessions` connections as they are and treats every later one,
+/// such as a cancel request's own connection, as `later` says: refused when `None`, or with its
+/// first bytes held for the given time.
+async fn later_connections_proxy(
+    to: String,
+    sessions: usize,
+    later: Option<Duration>,
+) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        let mut accepted = 0_usize;
+        while let Ok((client, _)) = listener.accept().await {
+            accepted = accepted.saturating_add(1);
+            if accepted > sessions && later.is_none() {
+                drop(client);
+                continue;
+            }
+            let held = later.filter(|_| accepted > sessions);
+            let Ok(server) = tokio::net::TcpStream::connect(&to).await else {
+                continue;
+            };
+            let ((mut client_read, mut client_write), (mut server_read, mut server_write)) =
+                (client.into_split(), server.into_split());
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+            });
+            tokio::spawn(async move {
+                if let Some(hold) = held {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "holds a later connection's bytes, as a slow network would"
+                    )]
+                    tokio::time::sleep(hold).await;
+                }
+                let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn through_proxy(db: &Db, later: Option<Duration>) -> JournalDb {
+    let (scheme, rest) = db.writer_url.split_once("://").expect("a URL");
+    let (credentials, rest) = rest.split_once('@').expect("credentials");
+    let (host, database) = rest.split_once('/').expect("a database");
+    let proxy = later_connections_proxy(host.to_owned(), 2, later).await;
+    JournalDb::connect(
+        &format!("{scheme}://{credentials}@{proxy}/{database}"),
+        "a",
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("the lease is free")
+}
+
+#[tokio::test]
+async fn a_read_back_whose_rebuild_starts_late_ends_in_band_when_no_cancel_can_reach_the_server() {
+    let db = fresh().await;
+    let mut w = through_proxy(&db, None).await;
+    let r = records(20);
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    let settings = ["transaction_timeout", "statement_timeout"];
+    let mut before = Vec::new();
+    for setting in settings {
+        before.push(w.timeout_ms_for_test(setting).await);
+    }
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let admin = connect(&db.admin_url).await;
+    admin
+        .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the rows the rebuild reads");
+    w.delay_next_read_back_for_test(bound / 5, Duration::ZERO);
+    let started = Instant::now();
+    let read = w.segment(1).await;
+    let elapsed = started.elapsed();
+    admin.batch_execute("COMMIT").await.expect("commit");
+    let cause = read.expect_err("a rebuild held past the read share fails");
+    assert!(
+        cause.is_storage()
+            && cause
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {cause}"
+    );
+    assert!(
+        elapsed < bound + bound / 10,
+        "the whole read-back ends at the {bound:?} bound: {elapsed:?}"
+    );
+    let mut after = Vec::new();
+    for setting in settings {
+        after.push(w.timeout_ms_for_test(setting).await);
+    }
+    assert_eq!(after, before, "the session's own {settings:?} are put back");
+    let again = w
+        .segment(1)
+        .await
+        .expect("the server ended the late rebuild by the share itself, so the session is kept");
+    assert_eq!(
+        again.expect("defined").bytes(),
+        Segment::cut(&r).expect("cut").bytes(),
+        "the kept session rebuilds the committed segment"
+    );
+}
+
+#[tokio::test]
+async fn the_statements_after_any_read_back_run_uncancelled() {
+    let db = fresh().await;
+    let reserve = fbx_budget::SEGMENT_RESTORE_RESERVE;
+    let held_cancel = reserve * 2;
+    let release_after = reserve * 3;
+    assert!(
+        release_after > held_cancel && release_after < fbx_budget::WRITER_TRANSACTION_BOUND,
+        "the next append is still waiting when a held cancel would arrive, and inside its own bound"
+    );
+    let mut w = through_proxy(&db, Some(held_cancel)).await;
+    let r = records(20);
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let mut chain = Chain::resume(tail, RecordFormat::One, None);
+    w.segment(1)
+        .await
+        .expect("a read-back that succeeds")
+        .expect("defined");
+    w.check(Duration::ZERO)
+        .await
+        .expect("the lease check right after a read-back that succeeded");
+    w.append(&[sample(&mut chain, 21)])
+        .await
+        .expect("the append right after a read-back that succeeded");
+    for round in 1..=3_u64 {
+        let admin = connect(&db.admin_url).await;
+        admin
+            .batch_execute("BEGIN; LOCK TABLE public.journal IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("hold the rows the rebuild reads");
+        let cause = w
+            .segment(1)
+            .await
+            .expect_err("a read-back whose rows are held is refused");
+        assert!(cause.is_storage(), "round {round}: {cause}");
+        let release = tokio::spawn(async move {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "keeps the next append waiting past the time a held cancel would arrive"
+            )]
+            tokio::time::sleep(release_after).await;
+            admin.batch_execute("COMMIT").await.expect("commit");
+        });
+        w.check(Duration::ZERO)
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: the lease check after a slow read: {e}"));
+        w.append(&[sample(&mut chain, 21 + round)])
+            .await
+            .unwrap_or_else(|e| {
+                panic!("round {round}: the append after a slow read is not cancelled: {e}")
+            });
+        release.await.expect("the rows are released");
+    }
+}
+
+#[tokio::test]
+async fn a_read_back_whose_read_and_restoration_together_outlast_the_read_bound_ends_at_it() {
+    let db = fresh().await;
+    let r = records(20);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    let bound = fbx_budget::SEGMENT_READ_BOUND;
+    let each = bound / 5 * 3;
+    assert!(
+        each < bound && each + each > bound,
+        "each delay is inside the bound and the two together are past it: {each:?} of {bound:?}"
+    );
+    w.delay_next_read_back_for_test(each, each);
+    let started = Instant::now();
+    let read = w.segment(1).await;
+    let elapsed = started.elapsed();
+    let cause = read.expect_err("a read and a restoration that together outlast the bound fail");
+    assert!(
+        cause.is_storage()
+            && cause
+                .to_string()
+                .contains(&format!("{} ms", bound.as_millis())),
+        "the read bound's own unanswered refusal: {cause}"
+    );
+    assert!(
+        elapsed < bound + bound / 10,
+        "the whole read-back, restoration included, ends at the {bound:?} bound: {elapsed:?}"
+    );
+    let started = Instant::now();
+    let cause = w
+        .segment(1)
+        .await
+        .expect_err("a session whose setting was not put back is not reused");
+    assert!(cause.is_unavailable(), "{cause}");
+    assert!(
+        started.elapsed() < bound / 10,
+        "the unusable session refuses before sending: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_read_back_whose_restoration_gets_no_answer_is_not_used_again() {
+    let db = fresh().await;
+    let r = records(20);
+    let (scheme, rest) = db.writer_url.split_once("://").expect("a URL");
+    let (credentials, rest) = rest.split_once('@').expect("credentials");
+    let (host, database) = rest.split_once('/').expect("a database");
+    let stalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy = stalling_proxy(host.to_owned(), std::sync::Arc::clone(&stalled)).await;
+    let through = format!("{scheme}://{credentials}@{proxy}/{database}");
+    let bounds = JournalBounds {
+        statement: Duration::from_millis(400),
+        transaction: Duration::from_millis(200),
+        ..JournalBounds::PRODUCTION
+    };
+    let mut w = JournalDb::connect_with(&through, "a", Duration::from_secs(30), bounds)
+        .await
+        .expect("the lease is free");
+    w.append(&r).await.expect("append");
+    w.define_segment(1, 20)
+        .await
+        .expect("the segment is committed");
+    stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = Instant::now();
+    let read = tokio::time::timeout(Duration::from_secs(20), w.segment(1))
+        .await
+        .expect("the read-back gives up when its restoration gets no answer");
+    let _ = read.expect_err("no answer is an error, not a hang");
+    assert!(
+        started.elapsed() < fbx_budget::SEGMENT_READ_BOUND * 2 + Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    let reused = tokio::time::timeout(Duration::from_secs(2), w.segment(1))
+        .await
+        .expect("a session whose setting could not be restored is not reused");
+    let cause = reused.expect_err("the unusable session refuses the read-back");
+    assert!(cause.is_unavailable(), "{cause}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the unusable session refuses before sending: {:?}",
+        started.elapsed()
     );
 }
 

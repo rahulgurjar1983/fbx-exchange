@@ -21,6 +21,11 @@ REVIEWED = {
             "statements": ["revoke function fbx_append_v21", "replace function fbx_append"],
             "reason": "plan 1zy S1 keeps the append signature, grants and record and error contract, and makes its V21 fallback private",
         },
+        "V24": {
+            "sha256": "7027dd6bb68f8774210d94a0c1f67ae0911318a43a230b08279f54cbbec5cdc4",
+            "statements": ["insert into definition_attempt", "revoke table definition_attempt"],
+            "reason": "plan 1zz slice 04 seeds and makes private public.definition_attempt, a table this same migration creates, so the previous release never reads or writes it",
+        },
     },
 }
 MARKER = re.compile(r"^--[ \t]*(additive|contract):[ \t]*(\S.*)$")
@@ -164,17 +169,26 @@ def judged(s, earlier, created, new_functions):
 
 REVOKE_FUNCTION = re.compile(rf"^REVOKE ALL ON FUNCTION ({NAME})\s*\([^)]*\) FROM PUBLIC$", re.I)
 INSERT_KIND = re.compile(r"^INSERT\s+INTO\s+(?:public\.)?record_kind\b", re.I)
+PUBLIC_TABLE = r"(?:public\.)?([A-Za-z_][A-Za-z0-9_$]*)"
+INSERT_TABLE = re.compile(rf"^(?i:INSERT\s+INTO)\s+{PUBLIC_TABLE}(?=[\s(])")
+REVOKE_TABLE = re.compile(rf"^(?i:REVOKE\s+ALL\s+ON)\s+(?:(?i:TABLE)\s+)?{PUBLIC_TABLE}\s+(?i:FROM\s+PUBLIC)$")
 
 
 def kind_of(s):
     if INSERT_KIND.match(s):
         return "insert into record_kind"
+    m = INSERT_TABLE.match(s)
+    if m:
+        return f"insert into {m.group(1).lower()}"
     m = FUNCTION.match(s)
     if m and m.group(1):
         return f"replace function {bare(m.group(2))}"
     m = REVOKE_FUNCTION.match(s)
     if m:
         return f"revoke function {bare(m.group(1))}"
+    m = REVOKE_TABLE.match(s)
+    if m:
+        return f"revoke table {m.group(1).lower()}"
     return None
 
 

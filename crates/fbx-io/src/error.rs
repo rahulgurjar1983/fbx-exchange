@@ -194,6 +194,13 @@ impl IoError {
         matches!(self.kind, Kind::Storage(_))
     }
 
+    /// The server cancelled the statement, as its `statement_timeout` does.
+    #[must_use]
+    pub(crate) fn is_query_canceled(&self) -> bool {
+        matches!(&self.kind, Kind::Database(e)
+            if e.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED))
+    }
+
     /// Another writer holds a live lease.
     #[must_use]
     pub const fn is_held(&self) -> bool {

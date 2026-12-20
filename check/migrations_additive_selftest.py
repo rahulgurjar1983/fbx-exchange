@@ -91,6 +91,23 @@ REVIEWED_V21_EDITS = {
 }
 
 
+KINDS = {
+    "INSERT INTO public.record_kind (kind) VALUES ('a_kind')": "insert into record_kind",
+    "INSERT INTO public.definition_attempt (id, first, last, epoch) VALUES (1, 0, 0, 0)": "insert into definition_attempt",
+    'INSERT INTO "public"."Other" (id) VALUES (1)': None,
+    'INSERT INTO "definition_attempt" (id) VALUES (1)': None,
+    "INSERT INTO other.definition_attempt (id) VALUES (1)": None,
+    "REVOKE ALL ON public.definition_attempt FROM PUBLIC": "revoke table definition_attempt",
+    'REVOKE ALL ON "PUBLIC".definition_attempt FROM PUBLIC': None,
+    'REVOKE ALL ON "public.definition_attempt" FROM PUBLIC': None,
+    "REVOKE ALL ON other.definition_attempt FROM PUBLIC": None,
+    "REVOKE ALL ON TABLE public.definition_attempt FROM PUBLIC": "revoke table definition_attempt",
+    "REVOKE ALL ON FUNCTION public.fbx_note_definition_attempt(bigint, bigint, bigint) FROM PUBLIC": "revoke function fbx_note_definition_attempt",
+    "REVOKE SELECT ON public.definition_attempt FROM PUBLIC": None,
+    "UPDATE public.definition_attempt SET first = 0": None,
+}
+
+
 def edited(tmp, edit=None, add=None):
     root = Path(tmp) / "repo"
     for d in m.DIRS:
@@ -122,6 +139,10 @@ def main():
         fails.append("V21 is not a reviewed exception: it names no statement kinds, reason and file hash")
     if "V21" in m.GRANDFATHERED["crates/fbx-io/migrations"]:
         fails.append("V21 is still grandfathered, so any later edit of it goes unchecked")
+    for statement, want in KINDS.items():
+        got = m.kind_of(statement)
+        if got != want:
+            fails.append(f"the statement kind of '{statement}' is {got!r}, not {want!r}")
     real, checked = m.check(m.ROOT)
     if real or checked != new:
         fails.append(f"the repo as it is: {real}, {checked} checked (want none and {new}: every migration but the {new} new ones is grandfathered or reviewed, and each new one is judged)")

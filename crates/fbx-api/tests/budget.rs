@@ -694,6 +694,8 @@ async fn an_archive_that_confirms_an_outcome_checks_before_its_clock_read_and_it
             st,
             st,
             st,
+            st,
+            st,
             put,
             (Threshold::Renewal, Op::ChronyRead),
             (C, Op::Statement),
