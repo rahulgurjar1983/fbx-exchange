@@ -1094,8 +1094,31 @@ impl Book {
     /// Applying the switch to a book that is already pruned changes nothing (spec 001zz
     /// section 5, S2).
     pub(crate) fn switch_pruned(&mut self) {
+        self.switch_pruned_with(&mut || {});
+    }
+
+    /// [`Book::switch_pruned`], calling `halfway` once half of the batches outside K are gone.
+    pub(crate) fn switch_pruned_with(&mut self, halfway: &mut (dyn FnMut() + Send)) {
         self.pruned = true;
-        self.prune();
+        let keep = self.kept_batches();
+        let gone: Vec<u64> = self
+            .batches
+            .keys()
+            .copied()
+            .filter(|b| !keep.contains(b))
+            .collect();
+        let half = gone.len() / 2;
+        for (n, batch) in gone.into_iter().enumerate() {
+            if n == half {
+                halfway();
+            }
+            self.batches.remove(&batch);
+        }
+    }
+
+    /// The batch entries the book holds.
+    pub(crate) fn batches_held(&self) -> usize {
+        self.batches.len()
     }
 
     /// After the switch, drops every batch K does not name.

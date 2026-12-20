@@ -299,6 +299,7 @@ struct Settings {
     account_order_max: usize,
     order_window: u64,
     compressed_snapshots: bool,
+    pruned_snapshots: bool,
 }
 
 fn launch_beside(
@@ -816,6 +817,15 @@ impl Settings {
                 Some(other) => {
                     return Err(format!(
                         "FBX_COMPRESSED_SNAPSHOTS must be true or false, not {other:?}"
+                    ));
+                }
+            },
+            pruned_snapshots: match setting("FBX_PRUNED_SNAPSHOTS")?.as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "FBX_PRUNED_SNAPSHOTS must be true or false, not {other:?}"
                     ));
                 }
             },
@@ -2234,7 +2244,16 @@ fn live_limits(writer: &mut Writer, s: &Settings) {
 fn started(writer: &mut Writer, s: &Settings) {
     live_limits(writer, s);
     writer.set_compressed_snapshots(s.compressed_snapshots);
+    writer.set_pruned_snapshots(s.pruned_snapshots);
     eprintln!("{}", start_line(writer));
+    eprintln!(
+        "snapshots: pruned {}",
+        if writer.pruned_snapshots() {
+            "on"
+        } else {
+            "off"
+        }
+    );
 }
 
 /// What the start began from and passed over, and how it writes snapshots (plan 1zz S1).
