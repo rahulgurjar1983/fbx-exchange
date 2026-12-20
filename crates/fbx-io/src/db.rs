@@ -265,6 +265,7 @@ struct Plants {
     hide_segment_read: std::sync::atomic::AtomicBool,
     read_back_delay: std::sync::Mutex<Option<(Duration, Duration)>>,
     rebuild_delay: std::sync::Mutex<Option<Duration>>,
+    read_bound: std::sync::Mutex<Option<Duration>>,
 }
 
 #[cfg(feature = "test-util")]
@@ -472,6 +473,19 @@ impl JournalDb {
             .read_back_delay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((read, restore));
+    }
+
+    /// Holds every later [`JournalDb::segment`] of this session to `bound` instead of
+    /// [`fbx_budget::SEGMENT_READ_BOUND`], so a test of what a read-back returns does not depend on
+    /// how fast the host rebuilds a large segment; the release-build speed check
+    /// (`examples/readback_speed.rs`) holds the production bound.
+    #[cfg(feature = "test-util")]
+    pub fn set_read_bound_for_test(&self, bound: Duration) {
+        *self
+            .plants
+            .read_bound
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bound);
     }
 
     /// Blocks the thread for `delay` while the next [`JournalDb::segment`] rebuilds the segment
@@ -990,7 +1004,7 @@ impl JournalDb {
         #[cfg(feature = "test-util")]
         let (delay, rebuild) = self.plants.read_back();
         self.statement()?;
-        let bound = fbx_budget::SEGMENT_READ_BOUND;
+        let bound = self.read_bound();
         let share = bound.saturating_sub(fbx_budget::SEGMENT_RESTORE_RESERVE);
         let entered = tokio::time::Instant::now();
         let (Some(deadline), Some(read_deadline)) =
@@ -1084,6 +1098,20 @@ impl JournalDb {
             self.abandoned = None;
         }
         Ok(())
+    }
+
+    /// The bound on one read-back: [`fbx_budget::SEGMENT_READ_BOUND`], unless a test set another.
+    fn read_bound(&self) -> Duration {
+        #[cfg(feature = "test-util")]
+        if let Some(bound) = *self
+            .plants
+            .read_bound
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return bound;
+        }
+        fbx_budget::SEGMENT_READ_BOUND
     }
 
     fn not_reusable() -> IoError {
