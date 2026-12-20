@@ -241,6 +241,7 @@
       warned: false,
       cursor: null,
       entries: new Map(),
+      revision: 0,
       historyWhole: false,
       csvUrl: null,
       known: new Set(),
@@ -2786,6 +2787,7 @@
       if (s !== mine) return "failed";
       if (r.status === 409 && r.data && r.data.code === "off_chain") {
         s.entries.clear();
+        s.revision += 1;
         s.historyWhole = false;
         dropCsv(s);
         s.known.clear();
@@ -2801,6 +2803,7 @@
         const key = `${e.position.gen}:${e.position.seq}`;
         if (s.entries.has(key)) continue;
         s.entries.set(key, e);
+        s.revision += 1;
         const id = e.body && e.body.client_id;
         if ((e.kind === "order_accepted" || e.kind === "order_rejected") && Number.isSafeInteger(id)) {
           s.known.add(id);
@@ -3005,7 +3008,7 @@
         el("button", { type: "button", text: "Close", on: { click: () => box.close() } })),
       body);
     const mine = s;
-    mine.receipt = { n, refused, body, text: bodyText(first.nodes) };
+    mine.receipt = { n, refused, body, text: bodyText(first.nodes), signal: receiptSignal(n) };
     box.addEventListener("close", () => {
       if (mine.receipt && mine.receipt.body === body) mine.receipt = null;
       box.remove();
@@ -3016,9 +3019,17 @@
     box.showModal();
   }
 
+  function receiptSignal(n) {
+    const open = s.orders.find((o) => o.id === n);
+    return `${s.revision}|${s.historyWhole}|${open ? `${open.lots}@${open.price}` : "-"}`;
+  }
+
   function followReceipt() {
     const r = s.receipt;
     if (!r || r.refused || !r.body.isConnected) return;
+    const signal = receiptSignal(r.n);
+    if (signal === r.signal) return;
+    r.signal = signal;
     const next = receiptBody(r.n, null).nodes;
     const text = bodyText(next);
     if (text === r.text) return;
