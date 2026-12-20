@@ -243,6 +243,31 @@ T6b kept as a regression row, green on #414 after its fix.
 Decision (overseer, after round 4, the round cap reached): the plan is accepted with these
 amendments; the code review checks them. The build starts once PR #414 has merged.
 
+## Build notes (2026-12-21, on main `fe204aa8` with #414 merged)
+
+- Rows already satisfied by #414 as merged, kept as regression rows with no new test: T6b is
+  `a_lost_definition_whose_read_back_fails_keeps_its_range_for_the_next_step`; T1c is
+  `lost_definition_reply_reuses_the_committed_segment`; T12 (restart through the durable row) is
+  `a_range_the_server_always_ends_shrinks_across_restarts_until_a_prefix_commits` (pace starts at
+  the limit, so the durable row alone sets the first try).
+- Found while building, added to section 5: C7, the SDK's SigV4 payload hash of the whole body on
+  the calling task; C8, the copy of the body into the request (`bytes.to_vec()`). The worker now
+  copies the body once into a shared buffer the put clones by reference, and the put sends
+  `x-amz-checksum-sha256` from the worker with payload signing disabled (`UNSIGNED-PAYLOAD`), so
+  the bucket's own SHA-256 check carries the payload's integrity instead of the signature.
+- Rebuild steps are logged beside a trace's events, not among them, so the existing trace
+  equality tests do not depend on task ids. `SegmentStore::put` (still used outside the archive)
+  logs its parse there too, so T5a sees a parse left on the caller.
+- T5c observes the worker's scan on any segment; the outcome is checked against the bytes in T7a
+  (the format-2 vector journal, which holds outcomes).
+- A `late` definition ends its archive step after setting the pace, instead of retrying at once:
+  an uncancellable rebuild (a planted gate, or a SHA-256 pass) can still hold the slot, and a
+  retry would spend a second deadline as `waited`. So each step waits at most one deadline; the
+  next step, 250 ms later, tries the pace. T4's catch-up holds with this (it passes in 75 s
+  including the 12,000-record tail written by the killed writer).
+- The archiver keeps `pace` as a `u32` (a segment has fewer than 2^32 records), which keeps the
+  writer's futures under clippy's `large_futures` bound.
+
 ## 11. Open questions
 
 - Q1: Is about 1000 records per attempt (likely missed seals of the fixture's old launch time)
