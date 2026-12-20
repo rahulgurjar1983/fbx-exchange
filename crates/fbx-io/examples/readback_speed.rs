@@ -8,8 +8,9 @@
 //! five read-backs must rebuild the committed bytes exactly, and the slowest must end inside half
 //! of the bound: the margin for a slower host than the one measuring.
 //!
-//! It needs `FBX_TEST_DATABASE_URL`, a PostgreSQL 17 superuser URL, as the crate's tests do, makes
-//! its own database and drops it. Exits 1 if any read-back is slow, wrong or fails.
+//! It needs `FBX_TEST_DATABASE_URL`, the superuser URL of the test database server the crate's
+//! tests use, makes its own database and drops it. Exits 1 if any read-back is slow, wrong or
+//! fails.
 //!
 //! `cargo run --release --locked -p fbx-io --example readback_speed`
 
