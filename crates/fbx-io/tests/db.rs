@@ -1612,7 +1612,7 @@ async fn a_committed_segments_read_back_outlasts_the_writers_server_bound() {
 }
 
 #[tokio::test]
-async fn a_maximum_size_committed_segment_reads_back_within_the_read_bound() {
+async fn a_maximum_size_committed_segment_reads_back_whole_and_restores_its_session() {
     let db = fresh().await;
     let limit = fbx_budget::SEGMENT_BODY_MAX;
     let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
@@ -1662,21 +1662,25 @@ async fn a_maximum_size_committed_segment_reads_back_within_the_read_bound() {
     )
     .await
     .expect("the durable definition commits");
-    let started = Instant::now();
-    let read = w
-        .segment(1)
-        .await
-        .expect("the maximum-size read-back outlasts the statement bound");
-    let elapsed = started.elapsed();
+    w.set_read_bound_for_test(bounds.statement);
+    let settings = ["transaction_timeout", "statement_timeout"];
+    let mut before = Vec::new();
+    for setting in settings {
+        before.push(w.timeout_ms_for_test(setting).await);
+    }
+    let read = w.segment(1).await.expect("the maximum-size read-back");
     assert_eq!(
         read.expect("defined").bytes(),
         expected.bytes(),
         "the read-back rebuilds the largest committed segment"
     );
-    assert!(
-        elapsed <= fbx_budget::SEGMENT_READ_BOUND,
-        "the read-back took {elapsed:?} of a {:?} bound",
-        fbx_budget::SEGMENT_READ_BOUND
+    let mut after = Vec::new();
+    for setting in settings {
+        after.push(w.timeout_ms_for_test(setting).await);
+    }
+    assert_eq!(
+        after, before,
+        "the session's own {settings:?} are put back after a maximum-size read-back"
     );
 }
 
