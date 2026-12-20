@@ -3202,7 +3202,8 @@ fn indices_consistent(state: &Value) -> Result<(), String> {
 
 /// Plan 1zs slice 15 part 3 (3.1): `sender_nonces` holds each sender's highest nonce consumed by
 /// a live completion, paid-twice record, resolution or failed execution, or by one of our
-/// attempts among a live failure's spenders, and no sender that consumed none.
+/// attempts among a live failure's spenders, and no sender that consumed none. A spender whose
+/// txid two attempts of the operation share is the lower-numbered attempt, as in the writer.
 fn sender_nonces_consistent<R: Reads>(
     p: &Value,
     ops: &Operations<'_>,
@@ -3234,10 +3235,11 @@ fn sender_nonces_consistent<R: Reads>(
                 .filter(|(_, _, body)| live(body))
                 .map(|(n, _, _)| *n),
         );
-        let ours: BTreeMap<&str, i128> = list(get(w, "attempts"))
-            .iter()
-            .map(|a| (text_str(get(pair(a).1, "txid")), number(&pair(a).0[0])))
-            .collect();
+        let mut ours: BTreeMap<&str, i128> = BTreeMap::new();
+        for a in list(get(w, "attempts")) {
+            ours.entry(text_str(get(pair(a).1, "txid")))
+                .or_insert_with(|| number(&pair(a).0[0]));
+        }
         for f in list(get(w, "failures")).iter().filter(|f| live(f)) {
             for e in list(get(f, "proof")) {
                 for s in list(get(e, "spenders")) {
