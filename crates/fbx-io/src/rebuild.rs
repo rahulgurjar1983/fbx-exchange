@@ -246,6 +246,26 @@ fn note(trace: Option<&Trace>, op: Off) {
     }
 }
 
+/// Whether `records` hold a record format 2 outcome, or `None` once `stopped` asks the scan to end.
+fn holds_outcome(job: &Job, records: &[Record], stopped: &dyn Fn() -> bool) -> Option<bool> {
+    let mut holds = false;
+    for record in records {
+        if stopped() {
+            return None;
+        }
+        #[cfg(feature = "test-util")]
+        if let Some(plant) = &job.plant {
+            hold(plant.scan_each);
+        }
+        #[cfg(not(feature = "test-util"))]
+        let _ = job;
+        if record.format == RecordFormat::Two && matches!(record.body, Body::Outcome { .. }) {
+            holds = true;
+        }
+    }
+    Some(holds)
+}
+
 fn rebuild(job: &Job, cancel: &AtomicBool, done: &AtomicU64) -> Option<Result<Built, IoError>> {
     let stopped = || cancel.load(Ordering::Relaxed);
     let trace = job.trace.as_ref();
@@ -308,19 +328,7 @@ fn rebuild(job: &Job, cancel: &AtomicBool, done: &AtomicU64) -> Option<Result<Bu
         None => segment,
     };
     note(trace, Off::Scan);
-    let mut holds_outcome = false;
-    for record in &records {
-        if stopped() {
-            return None;
-        }
-        #[cfg(feature = "test-util")]
-        if let Some(plant) = &job.plant {
-            hold(plant.scan_each);
-        }
-        if record.format == RecordFormat::Two && matches!(record.body, Body::Outcome { .. }) {
-            holds_outcome = true;
-        }
-    }
+    let holds_outcome = holds_outcome(job, &records, &stopped)?;
     note(trace, Off::Sha);
     let sha256: [u8; 32] = Sha256::digest(segment.bytes()).into();
     #[cfg(feature = "test-util")]
