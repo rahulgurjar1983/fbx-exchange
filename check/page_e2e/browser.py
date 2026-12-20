@@ -2278,6 +2278,102 @@ def history_download(run, page, opened):
     passed("with_no_history_entry_read_yet_download_csv_is_disabled_and_says_there_is_nothing_to_export_then_turns_on_when_the_entries_arrive")
 
 
+CSV_LIST_SHOWN = 1000
+CSV_URLS = """
+() => {
+  const real = URL.createObjectURL.bind(URL);
+  window.__csvUrls = [];
+  URL.createObjectURL = (blob) => {
+    const url = real(blob);
+    window.__csvUrls.push(url);
+    return url;
+  };
+}
+"""
+CSV_PROBE = """
+(url) => {
+  const a = document.createElement("a");
+  a.id = "csv-probe";
+  a.href = url;
+  a.download = "probe.csv";
+  a.textContent = "probe";
+  document.body.append(a);
+}
+"""
+
+
+def csv_probe(page, url):
+    page.evaluate(CSV_PROBE, url)
+    try:
+        with page.expect_download(timeout=10_000) as d:
+            page.locator("#csv-probe").click()
+        download = d.value
+    except Exception:
+        return None
+    finally:
+        page.evaluate("() => { const a = document.getElementById('csv-probe'); if (a) a.remove(); }")
+    if download.failure() is not None:
+        return None
+    return download.path().read_bytes().decode("utf-8")
+
+
+def history_download_overflow_and_sign_out(page, ctx, email, password, secret, step):
+    seen = {}
+
+    def overflow(route):
+        answer = route.fetch()
+        body = answer.json()
+        real = body["entries"]
+        if real and "real" not in seen:
+            seen["real"] = real
+            top = max(e["position"]["seq"] for e in real)
+            body["entries"] = real + [{**real[i % len(real)], "position": {"gen": real[i % len(real)]["position"]["gen"], "seq": top + 1 + i}}
+                                      for i in range(CSV_LIST_SHOWN + 1)]
+            seen["top"] = top + CSV_LIST_SHOWN + 1
+        route.fulfill(response=answer, json=body)
+
+    page.route(HISTORY, overflow)
+    page.reload()
+    heading(page, "Trading")
+    button = csv_button(page)
+    deadline = time.monotonic() + 30
+    while "real" not in seen:
+        if time.monotonic() > deadline:
+            fail("the page sent no history read to widen")
+        page.wait_for_timeout(100)
+    n = len(seen["real"]) + CSV_LIST_SHOWN + 1
+    expect(page.locator("#history-count")).to_have_text(f"{n} entries, newest first")
+    expect(page.get_by_role("list", name="History").get_by_role("listitem")).to_have_count(CSV_LIST_SHOWN)
+    expect(button).to_have_accessible_description(
+        f"{n} entries in the file, records {seen['real'][0]['position']['seq']} to {seen['top']}, oldest first; "
+        f"the History list shows the newest {CSV_LIST_SHOWN}")
+    page.unroute(HISTORY)
+    passed(f"when_the_page_holds_more_entries_than_the_history_list_shows_the_line_beside_download_csv_says_the_file_has_them_all_and_the_list_the_newest_{CSV_LIST_SHOWN}: {n} entries")
+
+    other = ctx.new_page()
+    other.goto("/")
+    heading(other, "Trading")
+    other.evaluate(CSV_URLS)
+    expect(csv_button(other)).to_be_enabled()
+    csv_download(other, csv_button(other))
+    urls = other.evaluate("window.__csvUrls")
+    if len(urls) != 1:
+        fail(f"one Download CSV made {len(urls)} object URLs, not 1")
+    live = csv_probe(other, urls[0])
+    if live is None or not live.startswith(CSV_HEADER + "\r\n"):
+        fail(f"the CSV object URL did not download its file before sign-out: {live!r:.200}")
+    other.get_by_role("button", name="Sign out").click()
+    heading(other, "Sign in")
+    after = csv_probe(other, urls[0])
+    if after is not None:
+        fail(f"after sign-out the old CSV object URL still downloads the account's activity: {after[:200]!r}")
+    other.close()
+    passed("signing_out_revokes_the_csv_object_url_so_the_old_link_no_longer_downloads_the_accounts_activity")
+    heading(page, "Sign in")
+    sign_in(page, email, password)
+    return second_factor(page, secret, step)
+
+
 def origins(run):
     bad = sorted({r.url for r in run.requests if not r.url.startswith(BASE + "/")})
     if bad:
@@ -2799,6 +2895,7 @@ def main():
             return
         ctx, page, email, password, secret, step, opened = main_flow(run)
         history_download(run, page, opened)
+        step = history_download_overflow_and_sign_out(page, ctx, email, password, secret, step)
         held = password_change(run)
         refusals(run, page)
         lost_places(run, page, opened)
