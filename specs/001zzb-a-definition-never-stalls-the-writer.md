@@ -1,7 +1,7 @@
 # Plan 1zzb: the archive step never holds the service task past its bound
 
-Status: plan, draft 3, 2026-12-20 (draft 1 `b26753cb`, draft 2 `1e004e99`; Codex plan reviews 1
-and 2: REWORK, answered in section 10). Class A (journal, archive, lease). Issue 458. Read at fbx-exchange `8816fda0`
+Status: plan, draft 4, 2026-12-20 (drafts `b26753cb`, `1e004e99`, `0fcfe426`; Codex plan reviews 1-3:
+REWORK; draft 4 follows the overseer's design after review 3, section 10). Class A (journal, archive, lease). Issue 458. Read at fbx-exchange `8816fda0`
 (origin/main) and `c093375d` (origin/q/04, PR #414, which merges first). No product code changes
 before this plan is approved. Line numbers are at c093375d.
 
@@ -89,70 +89,90 @@ task that ran it, so a build that leaves any of them on the service task is red.
 
 ## 6. The change (after #414 merges)
 
-1. `define_segment` takes one deadline at entry (`STATEMENT_BOUND`). It fetches the rows with one
-   `query_typed` under the deadline, then starts the rebuild with `spawn_rebuild` and stores the
-   handle in the session's one `abandoned` slot **before** any await, so a caller that drops the
-   future leaves the handle in the session. It waits on the handle until the deadline.
-2. After joining, it reads the clock: at or past the deadline it fails as a **pre-write timeout**
-   (a typed `unanswered` with `sent: false`), even though the rebuild finished. Nothing that
-   writes has been sent, so no row exists.
-3. Only then is `fbx_define_segment` sent, under the remaining deadline. Once sent, a failure is
-   uncertain (a dropped query can still commit) and #414's read-before-retry applies.
-4. Every rebuild (definition or read-back) first waits for the slot's previous rebuild, up to its
-   own deadline (`abandoned_done_by`); at most one rebuild per session runs at a time. Every
-   rebuild is cancellable: it parses in chunks of 64 records and checks a cancel flag between
-   chunks; the call sets the flag when its deadline passes, so the slot clears within one chunk
-   (64 x 1.5 ms = 96 ms at the worst measured cost) instead of running a 4 MiB cut to its end. The
-   rebuild reports how many records it had parsed when it stopped.
-5. Two pre-write timeouts, told apart by type: `waited` (the deadline passed while waiting for the
-   slot; this call rebuilt nothing) and `late` (this call's own rebuild of this range missed the
-   deadline, `parsed` records done). Neither sent a write, so neither needs a read-back.
-6. Progress policy in `define()` (`archive.rs` 422 at c093375d). The archiver keeps one `pace`: the
-   number of records one rebuild can cut in half the statement bound, in memory, across segments.
-   - `waited`: the pending range is kept unchanged (`retry` as it was, no note written).
-   - `late`: `pace = max(1, parsed / 2)`; the next range for the same first record is
-     `min(range, pace)`, written to `retry` and to the durable row (`note_definition_attempt`).
-   - success in `t` with `n` records: `pace = clamp(n x (STATEMENT_BOUND / 2) / t, 1, 2 x n)`, so
-     it grows at most twice per segment.
-   - every new segment's range is `min(generation_end range, pace)`; before any rebuild has been
-     timed in this session, `pace` is the full range (as today), and a restart still halves
-     through the durable row (#414).
-   - an uncertain failure (definition sent): `retry` is written (the same range once, then half,
-     as #414) **before** `segment(first)`, so a read-back failure keeps it.
-7. Process-wide policy for blocking tasks: one slot per `JournalDb`; the process has one writer
-   session and one walk reader, so this path adds at most two blocking tasks; the blocking pool
-   (tokio default 512) is never the limit. A timed-out rebuild stops at its next chunk check;
-   shutdown releases the lease first (a statement, unaffected), sets the flag, and the runtime
-   waits at most one chunk. No bound changes; any new constant lives in
-   fbx-budget with its reason and `check/timing_literals.py` passes.
+**Guarantee (the reason for this slice).** Every size-scaled CPU step of the archive path runs off
+the service task; the caller returns at its deadline; nothing is sent after the deadline.
+
+1. **Worker.** One rebuild worker (`spawn_blocking`) does, for one range: parse every line, cut
+   the segment (`Segment::cut`, `segment.rs:101`, its per-record loop), scan for an outcome, and
+   SHA-256 the body. A cancel flag is checked in every per-record loop (parse, cut, scan). The
+   SHA-256 is one pass over at most `SEGMENT_BODY_MAX` (4 MiB) and is not interruptible: measured
+   on server 2 (sha2 0.11, `SEGMENT_BODY_MAX` bytes, 200 passes, example `sha_speed` on
+   `probe/458`), release p50 33 ms, worst 56 ms; debug (the test build) p50 429 ms, worst 515 ms;
+   debug beside 16 busy loops in the 8-CPU agent quota (load 14-15) worst 2.37 s. The slot clears
+   within one record of a cancel plus at most one SHA-256 pass: at the worst per-record cost
+   measured in section 1 (1.5 ms), about 1.5 ms plus the SHA. These are estimates from
+   measurements, not bounds. The SHA never holds the service task; it only delays when the slot
+   frees, which the tests treat as `waited` and size their plants to. A cancelled worker returns nothing. Every result
+   carries the range `(first, last)` and the epoch it was built for, and a caller uses a result
+   only when both equal its own request.
+   Ownership: the session's one slot owns the worker's handle, cancel flag and progress counter
+   from spawn until the handle is joined, and is filled before the call's first await, so a
+   dropped caller leaves it in the session. A later call that finds the slot occupied by earlier
+   work cancels it, joins it within its own deadline and drops whatever it returns; an abandoned
+   result is never attached to a later request.
+2. **Progress handoff.** The worker publishes records done in an atomic counter in the slot. At its
+   deadline the caller reads the counter and returns; it never waits on the worker for the count.
+3. **Timeouts.** After joining, the caller reads the clock; at or past the deadline it does not
+   send the definition. Kinds:
+   - `waited`: the deadline passed while the slot was held by earlier work. The range is kept.
+   - `late`: this call's own rebuild of this range missed the deadline. `pace = max(1, done / 2)`.
+   - a deadline spent in the row fetch, before any rebuild starts, is #414's unanswered-statement
+     path (uncertain, read-back, durable halving), not a new kind.
+   Once the definition is sent, a failure is uncertain and #414's read-before-retry applies (#414
+   now carries the fix that saves the retry range before its read-back).
+4. **Pace**: one number in memory in the archiver. It starts at the segment limit (the range
+   `generation_end` allows); after a restart #414's durable retry row still governs the range in
+   flight, so the first try is the smaller of the two. Each new segment's range is
+   `min(generation_end range, pace)`. On a success whose elapsed time is under one third of
+   `STATEMENT_BOUND` (B/3 = 0.833 s), `pace = min(limit, 2 x pace)`; otherwise it is unchanged.
+   - No stall at 1: a one-record rebuild in 0.7 s is under 0.833 s, so pace doubles to 2, 4, ...
+     until a segment takes 0.833 s or more.
+   - No oscillation under a steady cost. Assumption: a segment of n records takes `F + c n`, with
+     fixed `F >= 0` and per-record `c > 0` the same for consecutive segments. Pace doubles only
+     when `F + c n < B/3`; then the doubled segment takes `F + 2 c n = 2 (F + c n) - F < 2B/3 - F
+     <= 2B/3 < B`, so a doubling is never followed by `late`, and pace never falls under a steady
+     cost: it rises, then stays.
+   - Cost change: if `c` rises to `c'`, one segment is `late` with `done ~ (B - F) / c'` and pace
+     becomes about `(B - F) / (2 c')`, which takes about `F + (B - F) / 2 = (B + F) / 2 < B` when
+     `F < B`: the next one fits. Doubling resumes only below B/3. If `c` falls, pace doubles.
+5. **Blocking tasks, process-wide**: one slot per `JournalDb`; one writer session and one walk
+   reader per process, so this path adds at most two blocking tasks (tokio's pool default 512).
+   Shutdown releases the lease first, then cancels the slot; the runtime waits at most one record
+   plus one SHA-256 pass.
+6. **SDK checksum.** `put_once` today calls `.checksum_algorithm(ChecksumAlgorithm::Sha256)`
+   (`store.rs:572`), which makes the SDK hash the body on the calling task. It is replaced by
+   `.checksum_sha256(base64(worker's sha256))`, the PutObject field that carries a checksum the
+   caller computed; the bucket still verifies it. `put` takes the worker's `last_time` and parses
+   nothing.
+
+No bound changes; any new constant lives in fbx-budget with its reason and
+`check/timing_literals.py` passes.
 
 `bounded()` call sites after a timeout: `define_segment` as above; `segment` (#414) typed
 `unanswered`, session kept; `check`/`renew` error, retried at the next check, fenced stops the
-writer; `append`/`append_by` stop the writer (uncertain commit); reads (`tail`, `segments_from`,
-`last_defined`, `generation_end`, walk) retried next step; `release` drops the connection. The
-writer never seals or confirms on an uncertain session: an uncertain append stops it, and a
-definition failure is only an archive error.
+writer; `append`/`append_by` stop the writer (uncertain commit); reads retried next step;
+`release` drops the connection. The writer never seals or confirms on an uncertain session.
 
 ## 7. Tests (each red on the wrong build named)
 
 | # | test | wrong build that turns it red |
 |---|---|---|
-| T1a | fbx-io: planted rebuild of 2 x `STATEMENT_BOUND`: returns `unanswered{sent:false}` within the bound + `TICK`; trace has no `fbx_define_segment`; `segment(first)` is none | inline rebuild (main, #414): returns after the full delay |
-| T1b | fbx-io: plant completes the rebuild only once the deadline has passed (it waits on the session's deadline, then returns): `sent:false`, no define in the trace | a build that checks only the timeout wrapper, not the clock after join: sends the define |
-| T1c | fbx-io: define sent, reply lost (#414 `AfterCommit`): uncertain; read-back returns the row; put once | treating a sent define as certain: the range is defined again (chain break) |
-| T2 | fbx-server: lease clock frozen; plant holds the rebuild on a gate. The test waits for "rebuild started", moves the clock by 2/3 lease, waits up to `STATEMENT_BOUND` + `TICK` for `archive` to return, calls `keep_lease` (renews), moves the clock by 2/3 lease again, calls `keep_lease` again (live), then opens the gate | inline rebuild: `archive` does not return until the gate opens, which the test does only after both moves (4/3 lease): the check is fenced |
-| T3a | fbx-io: definition rebuild abandoned, then `segment`: the read-back waits for it; trace shows no overlap | separate handles per kind |
-| T3b | fbx-io: read-back abandoned, then `define_segment`: waits for it; no overlap | definition not consulting the slot |
-| T3c | fbx-io: the `define_segment` future dropped while awaiting its rebuild; the next call waits for that rebuild | handle stored after the await (lost on drop) |
-| T3d | fbx-io: plant counts concurrent rebuilds per session: never above 1 across T3a-c | any of the above |
-| T4 | fbx-server: an inherited tail of 12,000 records; plant 1.5 ms of thread-held CPU per record parsed (worst measured, section 2); production 150 records/s by appends between steps; real 15 s lease. Acknowledged reaches record 12,000 within `START_BOUND` (60 s), the writer never stops, and the trace shows no range halved by a `waited` timeout. Arithmetic (this plan): try 1, 12,000 records, `late` at 2.5 s with 1,666 parsed, cancelled within 96 ms; `pace` 833 (1.25 s rebuild); with 0.25 s for define, put and confirm a segment takes about 1.5 s, so 555 records/s, net 405/s over production; backlog at 2.6 s is 12,390, drained by about 33 s (41 s with 0.5 s overhead a segment) | #414 alone: try 1 inline holds the task 18 s > 15 s lease, fenced. Draft 2 (halve on any pre-write timeout, no cancel, no pace): the 18 s abandoned rebuild makes six `waited` calls halve to 187; that commits at about 18.3 s; the next segment starts at the full backlog (about 14,500, 21.8 s); each cycle of about 22 s archives about 190 records while 3,300 arrive, so it never reaches 12,000. Main: never acknowledges any of the tail |
-| T5a | fbx-server: the segment parse `put` used to do: the test-util trace records `tokio::task::try_id()` of every parse of a segment body; after one archive step none equals the id of the task that called `archive` | parse left in `put` (C2): same task id |
-| T5b | the same for the SHA-256 of the body (C3) | checksum left to the SDK on the calling task |
-| T5c | the same for the outcome scan (C4) | `holds_a_format_2_outcome` left on the calling task |
-| T6a | fbx-io: an earlier successful definition in this session, then a planted rebuild longer than `STATEMENT_BOUND` (`late`): the next try for that first record has at most half the parsed count; no read-back is sent | read-back on a pre-write timeout, or `retry` cleared: full range again |
-| T6b | fbx-io: an earlier successful definition; the definition is sent and its reply lost with no commit (plant `SentUncommitted`: the definition call outlasts the client bound and is rolled back), and `delay_next_read_back_for_test` makes `segment(first)` fail unanswered: the next try is the reduced range | #414 at c093375d: `retry` cleared at `archive.rs:442`, read-back error returned at `:458`, `defined_here` true skips the durable row at `:217`: full range |
-| T7a | fbx-io: on a journal holding every record kind in both formats, for each defined segment, the rebuild's `last_time`, `sha256` and `holds_outcome` equal those computed from `segment.bytes()` (parse, SHA-256, scan), and the put is accepted by the bucket's own SHA-256 check | metadata from another range or a stale slot result: mismatch, or the bucket refuses the checksum |
-| T7b | the same for a read-back (`segment(first)`) in a fresh session of a range committed by an earlier session | read-back returning metadata not rebuilt from its own rows |
+| T1a | fbx-io: planted rebuild of 2 x B: returns `late` within B + `TICK`; no `fbx_define_segment` in the trace; `segment(first)` is none | rebuild inline in the bounded future (main, #414) |
+| T1b | fbx-io: the plant finishes the rebuild exactly when the deadline passes: not sent | no clock check after join: sends the definition |
+| T1c | fbx-io: definition sent, reply lost (#414 `AfterCommit`): uncertain; read-back returns the row; put once | a sent definition treated as certain: defined again (chain break) |
+| T2 | fbx-server: frozen lease clock; the plant holds the rebuild on a gate; the test moves the clock 2/3 lease, waits up to B + `TICK` for `archive` to return, `keep_lease` renews, moves 2/3 again, `keep_lease` live, then opens the gate | inline rebuild: `archive` returns only after the gate, after 4/3 lease: fenced |
+| T3a-d | fbx-io: definition then read-back, read-back then definition, caller dropped while waiting, never more than one worker per session (plant counter) | separate slots per kind; handle stored after the first await |
+| T4 | fbx-server: inherited tail 12,000 records; plant 1.5 ms per record; production 150 records/s; real 15 s lease. Acknowledged reaches 12,000 within `START_BOUND` (60 s), the writer never stops. Arithmetic: try 1 is `late` at 2.5 s with 1,666 done; pace 833 (1.25 s, not under B/3, so it stays); with 0.25-0.5 s overhead a segment, 476-555 records/s, net 326-405/s; backlog 12,390 at 2.6 s drains by 33-41 s | #414 alone: try 1 inline holds the task 18 s > 15 s lease, fenced. Draft 2 (halve on any timeout, no cancel): about 190 records per 22 s cycle, never reaches 12,000 |
+| T5a | fbx-server: test-util trace records, for every parse of a segment body, `tokio::task::try_id()` and the thread name; after one archive step the trace holds at least one parse, and every one is on a blocking-pool thread with a task id not the caller's | parse left in `put`: the caller's task id; no parse seen at all also fails |
+| T5b | the same for the SHA-256; and an SDK interceptor (`Intercept::read_before_transmit`) on the test's S3 client sees the PutObject with `x-amz-checksum-sha256` equal to the worker's value and no `x-amz-trailer` or other `x-amz-checksum-*` header | `.checksum_algorithm(Sha256)` kept: the SDK adds its own checksum (trailer or a value not the worker's) |
+| T5c | the same for the outcome scan, on a format-2 segment holding an outcome | scan left in `holds_a_format_2_outcome` on the caller |
+| T6b | fbx-io regression, green on #414 after its fix: definition sent, reply lost, `segment(first)` fails; the next try is the reduced range | #414 at c093375d (retry cleared before the read-back) |
+| T7a-b | fbx-io: worker `last_time`, `sha256`, `holds_outcome` equal those computed from `segment.bytes()`, on every record kind in both formats, and for a read-back in a fresh session of a range an earlier session committed; the bucket accepts the checksum | metadata of another range or a stale result |
+| T8 | fbx-io: pace-1 recovery: a `late` forces pace to 1; plant cost F = 0.7 s plus 0.01 ms a record; pace doubles each success until a segment takes 0.833 s or more | a rescaling formula floored to an integer (draft 3): pace stays 1 |
+| T9a-c | fbx-io: cancel during parse, during cut, during the outcome scan (a gate in each phase); the worker returns nothing (trace), and the next request, for another range, receives a result tagged with its own range and epoch | flag missing in that phase: the next call reports `waited`; result not tag-checked: the old range's segment is put |
+| T10 | fbx-io: deadline while the worker is held mid-chunk: the call returns at B + `TICK` with `done` equal to the counter published before the hold | joining the worker for its count: returns after the hold |
+| T11 | fbx-io: deadline spent in the row fetch (proxy stall): no worker started (counter 0); #414's unanswered path halves through the durable row | classified as `late` or `waited` |
+| T12 | fbx-io: restart with a durable retry row at half the range; fresh pace at the limit: the first try is the row's range; then pace rules apply | pace ignoring the durable row: full range |
 
 Acceptance: `a_restored_mainnet_journal_requires_fresh_operator_pauses` unchanged, 20 runs in a row
 under the section 1 load reproduction on the merged tree.
@@ -196,8 +216,14 @@ routine deploy, nothing visible; evidence in CI and the load reproduction.
 - P2, T5 delay did not prove C2-C4 left the task: T5a-c record the task id at each real
   operation; T7a-b bind the metadata to the exact bytes, including a read-back.
 
+## 10c. Codex plan review 3 (REWORK), answered by the overseer's design
+
+Rescaling dropped (throughput policy); pace doubles under B/3 (T8 pace-1); cancel in every
+per-record loop with tagged results (T9a-c); progress counter read at the deadline (T10); row-fetch
+deadline is #414's path (T11); restart (T12); T5 asserts positive observations and the SDK header.
+T6b kept as a regression row, green on #414 after its fix.
+
 ## 11. Open questions
 
 - Q1: Is about 1000 records per attempt (likely missed seals of the fixture's old launch time)
   expected? Recommended default: out of scope; T4 builds its own tail.
-- Q2: Fix #414's lost `retry` there before it merges, or here? Recommended default: in #414.
