@@ -739,6 +739,124 @@ gas) and runs S5's tests, `house_operations_survive_restart_and_snapshot` and
 `a_snapshot_with_a_wrong_sweepable_or_nonce_is_refused`. Until part 3 those holds stand as
 stated above.
 
+**Slice S6 build plan (queue slice 16, 2026-12-21).** Class A. Base: `origin/main` fe204aa8,
+where the writer books every plan 1zr record on replay but no custody call writes one: the
+writer has no request, failed-execution or receipt-gas call (`Book::receipt` is reached only
+from `replay.rs:415`), `Book::signed_address` only from `replay.rs:403`, and
+`Writer::completed` refuses an Ethereum completion of a pilot-rules journal for want of gas
+(`book.rs:1591`, `GAS_NEEDED`). Each row is one route change: request (beside `holder` and
+`token`), answer, authority, repeat rule, refusals, writer call, test, and a wrong build that
+turns that test red. Fenced means section 4's lease check, 409 `lease`, after the 400s. A
+writer refusal is 409 `refused` with the writer's reason and writes nothing.
+
+1. `POST /internal/v1/sweep {rail, source, amount, client_id}`, custody only, fenced. Answer
+   `{position, first}`. Repeat: matched on `client_id` before every other writer check (as
+   `authorize`, spec 1o): the same rail, source and amount answer the journaled record with
+   `first` false, even while the rail is paused; any other value is refused (`a house
+   operation's client_id a journaled one already holds`). Then the S3 refusals unchanged
+   (house pair, paused, bound source, sweepable). Writer: new `Writer::house_request(event)`,
+   the repeat compared in memory with the operation that `house_client_ids` names, then
+   `Book::pilot_inventory`, which books it today. A test journal: 409 (`pilot records require
+   a pilot-rules journal`). Test 1. Wrong build: answer a different-amount or different-source
+   repeat with the first record.
+2. `POST /internal/v1/top_up {rail, destination, amount, client_id, sweep}`: as row 1, the
+   repeat comparing rail, destination, amount and sweep; `client_id` shares row 1's space.
+   The ETH rail takes no `address`: the destination is the seat's one USDT binding on the
+   network (pitfall: no second index for the second asset). Test 1: a top-up to the index-1
+   seat on the ETH rail is taken, `address` on the ETH rail is refused, and the next index
+   stays 3. Wrong build: give the ETH rail its own binding and index.
+3. `POST /internal/v1/execution_failed {id, attempt, txid, block, gas}`, fenced. Answer
+   `{position, first, occurrence}`. Repeat: check 7's (the live failed execution with the same
+   txid, block and gas answers it; other values are refused). Also refused while the
+   operation's rail is paused (see row 9). Writer: new `Writer::execution_failed`, which takes
+   the occurrence from `Ledgers::execution_check` and builds the record (a new `zr_execution`
+   beside `zr_completion`). Test 1b. Wrong build: book it on a paused rail.
+4. `completed` and `paid_twice` gain `gas {effective_price, used}` (plan 1zr's grammar,
+   `used` at least `GAS_FLOOR`), a present-only field like `credit`'s `origin`. On a journal
+   without pilot rules a body with `gas` is 400, checked before the lease. In a pilot-rules
+   journal the writer refuses a missing gas on an Ethereum rail (`GAS_NEEDED`,
+   `PAID_GAS_NEEDED`), gas on a Bitcoin rail, and a `network_fee` that is not the product.
+   Writer: new `Writer::completed_with_gas` and `paid_twice_with_gas` (the checks
+   `complete_gas_check` and `paid_twice_gas_check` exist; the records are built by
+   `zr_completion` and `zr_paid_twice`). Repeat: the live record with the same fields and gas
+   answers. Tests 1 and 1b. Wrong build: book the prepared bound, or drop `gas` from the record.
+5. `failed`: on an Ethereum rail of a pilot-rules journal each proof spender takes `gas` (gas
+   or null), as section 4's changed kinds give the record. **Section 6 does not say this, but
+   without it `failed` cannot write any Ethereum failure** (`FAIL_GAS_NEEDED`, `book.rs:2003`).
+   Writer: new `Writer::failed_with_gas` over `fail_gas_check` and `write_failure`. Test 1b.
+   Wrong build: sum a shared spender's gas twice.
+6. `authorize`, `prepared`, `broadcast`, `sent`, `reopened`, `failure_reversed` and
+   `paid_twice_reversed` with a house operation's `id`: no shape change; the writer's calls
+   already take one (house operations ride the withdrawal map, S3). Tests 1 and 1b drive each.
+7. `GET address_requests?rail=` gains `index` in a pilot-rules journal: the network's next
+   index on an Ethereum rail (from new `Writer::next_seat_index`, the count
+   `check_seat_index` makes), `null` on a Bitcoin rail; no field on any other journal. Test 2.
+   Wrong build: count bindings across networks.
+8. `POST address` in a pilot-rules journal takes `{account, rail, address, index, nonce,
+   operators}`: all three new fields or none (some is 400; any on another journal is 400).
+   Writer: new `Writer::signed_address(account, event)`: an account queued or bound, as
+   `Writer::address`; bound, it reads the record at the binding's position and answers it with
+   `first` false when the body is equal, refuses otherwise (today `Book::signed_address`
+   refuses every second call). Unbound: `Book::signed_address` (index, then both signatures,
+   then the shared nonce set). A stale index is refused by its named check; the caller reads
+   again. Tests 1 and 2. Wrong builds: compare only the address on a repeat; skip the index.
+9. **No custody route settles an uncertain attempt** (pitfall). The custody listener never
+   routes `attempt_resolved`, and every new route builds its own kind from a typed request,
+   never a caller-named kind (unlike `pilot_record`, `internal.rs:994`). Row 3's pause rule
+   is new: while the rail is paused (as for `uncertain_send`) a failed execution would end an
+   attempt that only both operators may end (check 8), so the custody service waits for the
+   resume. Owner question 1 below. Test 1b. Wrong build: route `attempt_resolved` on the
+   custody listener.
+10. `GET watch` and `GET withdrawals`, pilot-rules journals only (others keep their shape):
+   each entry gains `kind` (`withdrawal`, `sweep`, `top_up`), a sweep `source`, a top-up
+   `sweep`; outcomes gain `gas`; failure spenders gain `gas`; `watch` gains per operation
+   `executions` `[{attempt, occurrence, txid, block, gas, network_fee, position, live}]`.
+   Built in `Ledgers::view_of` and `internal_protocol::watch_answer`. Test 3. Wrong builds:
+   list a reopened failed execution as live; omit `kind`.
+
+**Tests** (all three journeys replay `record_lines_pilot_eth.json` through the writer, as
+`exchange_on_fixture` (`tests/binary.rs:6725`) and `pilot_writer` (`tests/http.rs`) do;
+written bodies are compared with the vectors' bodies, fence and ids excepted):
+- Test 1, `the_custody_listener_routes_sweeps_top_ups_and_failed_executions` (binary, real
+  mTLS listeners): `rehearsal_sepolia` to record 18, then records 19 to 31 through the custody
+  listener (sweep, top-up, both attempts, completions with gas), each write repeated (same
+  body answers, other body refused), each new write with a stale token (409 `lease`), each new
+  path on the operator and public listeners (404), record 13 resent to `address` (answers) and
+  with another nonce (refused).
+- Test 1b, `a_failed_execution_a_reopening_and_a_second_payment_carry_their_gas` (in-process
+  custody router, `ManualClock`, since a takeover to the vectors' fence 2 needs a lease length):
+  from record 81, records 82 to 92 through the router, then the reopening of record 92 and a
+  second send of sweep 68 at a new nonce, signed in the test by seat B's anvil key (dev
+  dependencies `bitcoin` 0.32 and `sha3` 0.12, both already in the tree), completed, after
+  which attempt 1 lands as `paid_twice` with gas; a failed execution on a paused rail refused.
+- Test 2, `a_stale_index_is_refused_and_read_again` (in-process): record 11, seats A and B
+  queued on `USDT/ethereum-sepolia`, both read index 1; A binds record 13; B's body at index 1
+  (signed in the test by both vector operator keys, `fbx-operator`) is refused, B reads 2 and
+  binds record 14; the BTC seat (record 12) leaves the Ethereum index unchanged.
+- Test 3, `watch_lists_house_operations_and_failed_executions` (in-process): the whole
+  `rehearsal_sepolia` and `mainnet_usdt`, then a restore from the writer's snapshot: the same
+  answers; a test journal's answers keep their old shape.
+- Existing guards that cover the new rows: `the_list_is_the_routers`,
+  `every_internal_call_is_registered_only_on_its_listener` (CALLS gains three rows and a
+  `Journal::PilotRules` variant) and `every_fenced_call_rejects_a_missing_stale_or_expired_lease`
+  (`SECTION_4_FENCED` gains three names); `tests/internal_protocol.rs` gains each grammar.
+
+**Files that change beside the code.** Spec 1o section 3's table and section 4's fenced list;
+this section 6 (rows 5 and 9); a README Verify row for S6; `crates/fbx-api/Cargo.toml` dev
+dependencies and `Cargo.lock`. Generated or checked files: none. `check/openapi_check.py`
+covers the public routes only (`deploy/front/site/openapi.json` names no `/internal/` path,
+`grep -c internal/v1` gives 0), `check/repodocs.py` reads READMEs and `docs/`, no vector
+changes (so the fbx-io fuzz counts stay), no migration (V21 has the three kinds).
+
+**Without a pilot-rules launch.** Every row is tested on journals that already exist: the
+writer replays and snapshots rehearsal journals (#447, #457), so `PILOT_LAUNCH_LATER`
+(`writer.rs:312`) and the launch `clock_high` fix stay for G5. What S6 cannot prove is the
+launch itself. The binary start on a rehearsal prefix is unproven; it is the first step of
+the tests commit, and if it fails, test 1 moves to `mainnet_usdt`'s same records.
+
+Owner question 1: refuse `execution_failed` while the operation's rail is paused? Recommended:
+yes; a stricter writer rule, so every journal the writer books still passes the line checker.
+
 Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
 Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
 S0 to S2), sender recovery (1 day) and the API (S6), which the plan did not price. The manual adapter itself is not here.
