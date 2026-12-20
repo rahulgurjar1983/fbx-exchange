@@ -4,6 +4,10 @@
   const MAX_SAFE = 9007199254740991n;
   const HISTORY_SHOWN = 1000;
   const RECENT_SHOWN = 5;
+  const CSV_COLUMNS = ["generation", "sequence", "event", "side", "price_usdt", "quantity_btc", "amount", "asset", "fee_usdt", "order", "time", "details"];
+  const CSV_NUMBER = /^-?\d+(\.\d+)?$/;
+  const CSV_FORMULA = /^[=+\-@\t\r]/;
+  const CSV_NOTHING = "Nothing to export: the page has read no history entries yet.";
   const VIEWS = ["trade", "orders", "history", "funds", "account"];
   const NAV = [["trade", "Trade"], ["orders", "Orders"], ["history", "History"], ["funds", "Funds"], ["account", "Account"]];
   const ICONS = {
@@ -232,6 +236,8 @@
       warned: false,
       cursor: null,
       entries: new Map(),
+      historyWhole: false,
+      csvUrl: null,
       known: new Set(),
       byClient: new Map(),
       pending: new Map(),
@@ -771,8 +777,14 @@
 
   function renew() {
     const old = s;
+    dropCsv(old);
     s = fresh();
     old.end();
+  }
+
+  function dropCsv(state) {
+    if (state.csvUrl) URL.revokeObjectURL(state.csvUrl);
+    state.csvUrl = null;
   }
 
   function learnMode(data) {
@@ -1296,7 +1308,10 @@
           el("ul", { class: "list", id: "recent", "aria-label": "Recent activity" }))),
       card("c-history", "history",
         head("c-history", ["History"], el("span", { class: "hint", id: "history-count" })),
-        el("ul", { class: "list", "aria-label": "History", id: "history-list" })),
+        el("p", { class: "export" },
+          el("button", { type: "button", id: "history-csv", disabled: "", "aria-describedby": "history-csv-hint", text: "Download CSV", on: { click: downloadHistory } }),
+          " ", el("span", { class: "hint", id: "history-csv-hint", text: CSV_NOTHING })),
+        el("ul",{ class: "list", "aria-label": "History", id: "history-list" })),
       fundsPart(),
       card("c-keys", "account",
         head("c-keys", ["API keys"], el("a", { href: "/docs/", text: "API documentation" })),
@@ -2753,6 +2768,8 @@
       if (s !== mine) return "failed";
       if (r.status === 409 && r.data && r.data.code === "off_chain") {
         s.entries.clear();
+        s.historyWhole = false;
+        dropCsv(s);
         s.known.clear();
         s.byClient.clear();
         renderHistory();
@@ -2772,9 +2789,14 @@
           s.byClient.set(id, e);
         }
       }
-      if (r.data.next === null) break;
+      if (r.data.next === null) {
+        s.historyWhole = true;
+        renderHistory();
+        return "done";
+      }
       s.cursor = r.data.next;
     }
+    s.historyWhole = false;
     renderHistory();
     return "done";
   }
@@ -2853,6 +2875,75 @@
     document.getElementById("recent").replaceChildren(...recent.slice(0, RECENT_SHOWN).map((e) => el("li", { text: describe(e) })));
     setText("show-all", `Show all ${s.entries.size}`);
     setText("history-count", `${s.entries.size} entr${s.entries.size === 1 ? "y" : "ies"}, newest first`);
+    renderExport();
+  }
+
+  function oldestFirst() {
+    return [...s.entries.values()].sort((a, b) => a.position.seq - b.position.seq);
+  }
+
+  function renderExport() {
+    const button = document.getElementById("history-csv");
+    if (!button) return;
+    const rows = oldestFirst();
+    button.disabled = rows.length === 0;
+    if (!rows.length) return setText("history-csv-hint", CSV_NOTHING);
+    const n = rows.length;
+    const rest = s.historyWhole ? "" : "; the page has not read the rest of your history yet, so the file stops here";
+    const listed = n > HISTORY_SHOWN ? `; the History list shows the newest ${HISTORY_SHOWN}` : "";
+    setText("history-csv-hint", `${n} entr${n === 1 ? "y" : "ies"} in the file, records ${rows[0].position.seq} to ${rows[n - 1].position.seq}, oldest first${rest}${listed}`);
+  }
+
+  function csvCell(value) {
+    const text = value === undefined || value === null ? "" : String(value);
+    const safe = !CSV_NUMBER.test(text) && CSV_FORMULA.test(text) ? `'${text}` : text;
+    return /[",\r\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
+  }
+
+  function csvText(rows) {
+    return rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+  }
+
+  window.fbxCsv = { cell: csvCell, text: csvText };
+
+  function exactUnits(units, places) {
+    const text = point(String(units), places);
+    return text === "?" ? String(units) : text;
+  }
+
+  function movedOf(e, b) {
+    if (e.kind === "faucet_credit") {
+      const c = b.credits || [];
+      return c.length === 1 && (c[0].asset === "BTC" || c[0].asset === "USDT") ? [exactUnits(c[0].amount, scaleOf(c[0].asset)), c[0].asset] : ["", ""];
+    }
+    if (e.kind === "fee_released") return [exactUnits(b.released, 6), "USDT"];
+    if (e.kind === "balance") return ["", b.asset];
+    const units = b.amount !== undefined ? b.amount : b.identity && b.identity.amount;
+    const asset = b.asset || (typeof b.rail === "string" ? b.rail.split("/")[0] : "");
+    if (units === undefined || units === null || (asset !== "BTC" && asset !== "USDT")) return ["", asset];
+    return [exactUnits(units, scaleOf(asset)), asset];
+  }
+
+  function csvRow(e) {
+    const b = e.body || {};
+    const given = (v) => v !== undefined && v !== null;
+    const [moved, asset] = movedOf(e, b);
+    const order = given(b.order) ? b.order : e.kind === "order_accepted" ? e.position.seq : "";
+    return [e.position.gen, e.position.seq, e.kind, given(b.side) ? b.side : "", given(b.price) ? exactUnits(b.price, 2) : "",
+      given(b.lots) ? size(b.lots) : "", moved, asset, e.kind === "fill" && given(b.fee) ? exactUnits(b.fee, 6) : "", order, e.time, describe(e)];
+  }
+
+  function downloadHistory() {
+    const rows = oldestFirst();
+    if (!rows.length) return;
+    const first = rows[0].position;
+    const last = rows[rows.length - 1].position;
+    dropCsv(s);
+    s.csvUrl = URL.createObjectURL(new Blob([csvText([CSV_COLUMNS, ...rows.map(csvRow)])], { type: "text/csv;charset=utf-8" }));
+    const link = el("a", { href: s.csvUrl, download: `fbx-activity-${first.gen}-${first.seq}-to-${last.gen}-${last.seq}.csv`, hidden: "" });
+    document.body.append(link);
+    link.click();
+    link.remove();
   }
 
   function outcomeOf(e) {
