@@ -188,6 +188,14 @@ pub async fn drive<C: Custody>(
         let Some((path, body)) = call_of(&record, ids, token) else {
             continue;
         };
+        let (status, lease) = c
+            .call(
+                "POST",
+                "/internal/v1/lease",
+                Some(&json!({"holder": HOLDER})),
+            )
+            .await;
+        assert_eq!(status, 200, "the holder renews its lease: {lease}");
         let (status, answer) = c.call("POST", path, Some(&body)).await;
         assert_eq!(status, 200, "record {seq} through {path}: {answer}");
         assert_eq!(
@@ -227,6 +235,14 @@ pub async fn drive<C: Custody>(
 pub async fn collides<C: Custody>(c: &C, path: &str, body: &Value, field: &str, value: Value) {
     let mut other = body.clone();
     other[field] = value;
+    let (status, lease) = c
+        .call(
+            "POST",
+            "/internal/v1/lease",
+            Some(&json!({"holder": HOLDER})),
+        )
+        .await;
+    assert_eq!(status, 200, "the holder renews its lease: {lease}");
     let head = c.head().await;
     let (status, answer) = c.call("POST", path, Some(&other)).await;
     assert_eq!(

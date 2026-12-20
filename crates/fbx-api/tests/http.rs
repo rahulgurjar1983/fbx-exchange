@@ -17678,7 +17678,7 @@ async fn matrix_withdrawals(writer: &mut Writer) -> (u64, u64, u64) {
 /// fit before the writer's next clock sample, the server's own where answers wait on the archive.
 async fn matrix_test_journal(custody_lease: Duration) -> (Server, Arc<ManualClock>, MatrixIds) {
     let p = parts().await;
-    let mut writer = custody_address_writer(&p).await;
+    let mut writer = custody_writer_with_extra_rails(&p, true).await;
     writer
         .handle(Request::OpenAccount(B), now_micros(), None)
         .await
@@ -17802,16 +17802,16 @@ fn matrix_body(
         "/internal/v1/sweep" => json!({
             "holder": holder,
             "token": token,
-            "rail": MATRIX_RAIL,
-            "source": MATRIX_BOUND,
+            "rail": "USDT/ethereum-anvil",
+            "source": "0x00000000000000000000000000000000000b0b01",
             "amount": "1",
             "client_id": 1,
         }),
         "/internal/v1/top_up" => json!({
             "holder": holder,
             "token": token,
-            "rail": MATRIX_RAIL,
-            "destination": MATRIX_BOUND,
+            "rail": "ETH/ethereum-anvil",
+            "destination": "0x00000000000000000000000000000000000b0b01",
             "amount": "1",
             "client_id": 2,
             "sweep": ids.w1,

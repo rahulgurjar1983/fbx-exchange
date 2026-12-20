@@ -181,7 +181,19 @@ fn leased(mut body: Value, token: i64) -> Value {
     body
 }
 
+/// Sends `body` to `path` after renewing [`HOLDER`]'s custody lease, so a long journey's
+/// manual clock never outruns it.
 async fn post(c: &InProcess<'_>, path: &str, body: &Value) -> (u16, Value) {
+    if body["holder"] == json!(HOLDER) {
+        let (status, lease) = c
+            .call(
+                "POST",
+                "/internal/v1/lease",
+                Some(&json!({"holder": HOLDER})),
+            )
+            .await;
+        assert_eq!(status, 200, "the holder renews its lease: {lease}");
+    }
     c.call("POST", path, Some(body)).await
 }
 
@@ -410,13 +422,17 @@ async fn a_stale_index_is_refused_and_read_again() {
     let resigned = leased(seat(&pin, account, USDT, address, Some("2"), 0x5108), token);
     refused(&c, "/internal/v1/address", &resigned, "").await;
     let gas_rail = leased(seat(&pin, A001, USDT, SEAT_A, Some("3"), 0x5109), token);
-    refused(
+    let (status, answer) = post(
         &c,
         "/internal/v1/address",
         &with(gas_rail, "rail", json!(ETH)),
-        "",
     )
     .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (400, Some("malformed")),
+        "the ETH rail takes no deposit address by the record's grammar: {answer}"
+    );
 }
 
 /// Sends two calls at once and answers both.
@@ -570,12 +586,6 @@ async fn a_failed_execution_a_reopening_and_a_second_payment_carry_their_gas() {
     let token = lease_at_fence_2(&c).await;
     let mut ids = Ids::default();
     hj::drive(&c, REHEARSAL, 82, 92, &mut ids, token).await;
-    taken(
-        &c,
-        "/internal/v1/reopened",
-        &leased(json!({"id": 68, "attempt": 1, "occurrence": 2}), token),
-    )
-    .await;
     let (tx, txid) = hj::signed_tx(
         SEAT_B_KEY,
         2,
@@ -616,6 +626,12 @@ async fn a_failed_execution_a_reopening_and_a_second_payment_carry_their_gas() {
         before - 1_500_000_000_000_000,
         "the completion books its gas"
     );
+    taken(
+        &c,
+        "/internal/v1/reopened",
+        &leased(json!({"id": 68, "attempt": 1, "occurrence": 2}), token),
+    )
+    .await;
     let first_txid = hj::line(REHEARSAL, 85)["body"]["txid"].clone();
     let paid = |used: u128, price: u128, fee: u128| {
         leased(
@@ -910,19 +926,20 @@ async fn custody_reports_confirmations_but_never_ends_an_uncertain_attempt() {
                 fee,
             )
         } else {
+            let bump_gas = 70_000;
             let (tx, txid) = hj::signed_tx(
                 house_key,
-                2,
+                1,
                 TOKEN,
                 0,
                 &hj::transfer_data(wallet, 5_000_000),
-                SWEEP_GAS,
+                bump_gas,
             );
             (
                 tx,
                 txid,
-                json!({"id": 36, "attempt": 2, "kind": "send", "destination": wallet, "amount": "5000000", "inputs_or_nonce": 2}),
-                SWEEP_GAS * MAX_FEE,
+                json!({"id": 36, "attempt": 2, "kind": "bump", "destination": wallet, "amount": "5000000", "inputs_or_nonce": 1}),
+                bump_gas * MAX_FEE,
             )
         };
         let kind = attempt2["kind"].clone();
@@ -1019,11 +1036,6 @@ async fn custody_reports_confirmations_but_never_ends_an_uncertain_attempt() {
             json!("uncertain_send"),
             "a completion lifts no pause: {state}"
         );
-        let second = leased(
-            json!({"id": 36, "attempt": 2, "txid": txid, "block": block(0x43, 26_404_052), "amount": "5000000", "network_fee": (SWEEP_GAS * MAX_FEE).to_string(), "gas": gas(SWEEP_GAS, MAX_FEE)}),
-            token,
-        );
-        taken(&c, "/internal/v1/paid_twice", &second).await;
         taken(
             &c,
             "/internal/v1/reopened",

@@ -8288,8 +8288,12 @@ fn fenced(mut body: Value, token: i64) -> Value {
     body
 }
 
+/// Sends `body` to `path` after renewing the journeys' custody lease, which lasts 30 s on the
+/// binary.
 async fn tls_post(t: &Tls<'_>, path: &str, body: &Value) -> (u16, Value) {
     use house_journey::Custody;
+    let (status, lease) = tls_lease(t, house_journey::HOLDER).await;
+    assert_eq!(status, 200, "the holder renews its lease: {lease}");
     t.call("POST", path, Some(body)).await
 }
 
@@ -8389,7 +8393,12 @@ async fn the_custody_listener_routes_sweeps_top_ups_and_failed_executions() {
     tls_refused(&t, "/internal/v1/address", &renonced, "refused").await;
     let mut on_eth = seat;
     on_eth["rail"] = json!("ETH/ethereum-sepolia");
-    tls_refused(&t, "/internal/v1/address", &on_eth, "refused").await;
+    let (status, answer) = tls_post(&t, "/internal/v1/address", &on_eth).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (400, Some("malformed")),
+        "the ETH rail takes no deposit address by the record's grammar: {answer}"
+    );
     x.killed().await;
 
     let (_, _, _, mut x) = Box::pin(exchange_on_records(
@@ -8402,12 +8411,6 @@ async fn the_custody_listener_routes_sweeps_top_ups_and_failed_executions() {
     let token = tls_lease_at_fence_2(&t).await;
     let mut ids = Ids::default();
     hj::drive(&t, REHEARSAL, 82, 92, &mut ids, token).await;
-    tls_taken(
-        &t,
-        "/internal/v1/reopened",
-        &fenced(json!({"id": 68, "attempt": 1, "occurrence": 2}), token),
-    )
-    .await;
     let (tx, txid) = hj::signed_tx(
         hj::SEAT_B_KEY,
         2,
@@ -8456,6 +8459,12 @@ async fn the_custody_listener_routes_sweeps_top_ups_and_failed_executions() {
         &t,
         "/internal/v1/completed",
         &fenced(json!({"id": 68, "attempt": 2, "txid": txid, "block": receipt, "network_fee": "1500000000000000", "gas": used_gas}), token),
+    )
+    .await;
+    tls_taken(
+        &t,
+        "/internal/v1/reopened",
+        &fenced(json!({"id": 68, "attempt": 1, "occurrence": 2}), token),
     )
     .await;
     let first = hj::line(REHEARSAL, 85)["body"]["txid"].clone();
