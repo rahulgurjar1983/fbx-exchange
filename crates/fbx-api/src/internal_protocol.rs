@@ -2121,7 +2121,7 @@ fn outcomes_json(view: &fbx_server::WithdrawalView) -> Value {
                     "live": outcome.live,
                 });
                 if let Some(gas) = outcome.gas {
-                    json["gas"] = gas_json(gas);
+                    json["gas"] = gas_json(Some(gas));
                 }
                 json
             })
@@ -2129,10 +2129,10 @@ fn outcomes_json(view: &fbx_server::WithdrawalView) -> Value {
     )
 }
 
-/// An operation's kind and the field that names its counterpart, in a pilot-rules journal.
+/// A house operation's kind and the field that names its counterpart; a withdrawal keeps its
+/// shape.
 fn kind_json(json: &mut Value, view: &fbx_server::WithdrawalView) {
     match &view.kind {
-        Some(fbx_server::OperationKind::Withdrawal) => json["kind"] = "withdrawal".into(),
         Some(fbx_server::OperationKind::Sweep { source }) => {
             json["kind"] = "sweep".into();
             json["source"] = source.clone().into();

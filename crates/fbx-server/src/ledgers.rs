@@ -695,9 +695,9 @@ pub struct OutcomeView {
     pub network_fee: u128,
     /// Whether no reopening or reversal has ended it.
     pub live: bool,
-    /// In a pilot-rules journal its receipt gas, `None` inside for a null `gas`; `None` in any
-    /// other journal (plan 1zr section 6).
-    pub gas: Option<Option<Gas>>,
+    /// Its receipt gas when the record carries one, an Ethereum receipt of a pilot-rules journal
+    /// (plan 1zr section 6); `None` otherwise, so every other outcome keeps its shape.
+    pub gas: Option<Gas>,
 }
 
 /// A journaled failure of a withdrawal.
@@ -737,11 +737,9 @@ pub struct ExecutionView {
     pub live: bool,
 }
 
-/// What an operation is in a pilot-rules journal (plan 1zr section 4, "House operation").
+/// What a house operation is (plan 1zr section 4, "House operation").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OperationKind {
-    /// A user's withdrawal.
-    Withdrawal,
     /// A sweep from this seat address.
     Sweep {
         /// The seat address that signs it.
@@ -817,9 +815,9 @@ pub struct WithdrawalView {
     /// In a mainnet journal, every `attempt_authorized` of it, prepared or not, by attempt
     /// rising; `None` in a test journal, which has none (record format 2, section 5, `watch`).
     pub authorizations: Option<Vec<AuthorizationView>>,
-    /// In a pilot-rules journal, what the operation is; `None` in any other journal.
+    /// A house operation's kind; `None` for a withdrawal, which keeps its shape.
     pub kind: Option<OperationKind>,
-    /// In a pilot-rules journal, its failed executions in journal order; `None` otherwise.
+    /// Its failed executions in journal order when it has any; `None` otherwise.
     pub executions: Option<Vec<ExecutionView>>,
 }
 
@@ -5251,40 +5249,40 @@ impl Ledgers {
             }
         }
         if self.is_pilot_rules() {
-            v.kind = Some(match &w.operation {
-                Operation::Withdrawal => OperationKind::Withdrawal,
-                Operation::Sweep { source } => OperationKind::Sweep {
+            v.kind = match &w.operation {
+                Operation::Withdrawal => None,
+                Operation::Sweep { source } => Some(OperationKind::Sweep {
                     source: source.clone(),
-                },
-                Operation::TopUp { sweep } => OperationKind::TopUp { sweep: *sweep },
-            });
+                }),
+                Operation::TopUp { sweep } => Some(OperationKind::TopUp { sweep: *sweep }),
+            };
             for o in &mut v.outcomes {
-                o.gas = Some(
-                    self.receipt_gas
-                        .get(&(id, o.attempt, o.occurrence))
-                        .copied(),
-                );
+                o.gas = self
+                    .receipt_gas
+                    .get(&(id, o.attempt, o.occurrence))
+                    .copied();
             }
             for f in &mut v.failures {
                 f.spender_gas = self.gas_failures.get(&(id, f.occurrence)).cloned();
             }
-            v.executions = Some(
-                self.executions
-                    .get(&id)
-                    .into_iter()
-                    .flatten()
-                    .map(|e| ExecutionView {
-                        attempt: e.attempt,
-                        occurrence: e.occurrence,
-                        txid: e.txid,
-                        block: e.block,
-                        gas: e.gas,
-                        network_fee: e.network_fee,
-                        position: e.position,
-                        live: e.ended.is_none(),
-                    })
-                    .collect(),
-            );
+            v.executions = self
+                .executions
+                .get(&id)
+                .filter(|list| !list.is_empty())
+                .map(|list| {
+                    list.iter()
+                        .map(|e| ExecutionView {
+                            attempt: e.attempt,
+                            occurrence: e.occurrence,
+                            txid: e.txid,
+                            block: e.block,
+                            gas: e.gas,
+                            network_fee: e.network_fee,
+                            position: e.position,
+                            live: e.ended.is_none(),
+                        })
+                        .collect()
+                });
         }
         v
     }
