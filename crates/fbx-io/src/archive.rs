@@ -400,7 +400,9 @@ impl Archiver {
 /// a session's first range to half of a noted attempt at the same first record. Each restart in
 /// such a loop tries half the range of the one before, and a prefix that fits commits.
 ///
-/// The next range to try is kept in `retry`, keyed by `first`, across steps: a later step at the
+/// The range just tried is stored in `retry` before the read-back that follows an uncertain
+/// failure, so a read-back that fails leaves it for the next step. The next range to try is kept
+/// in `retry`, keyed by `first`, across steps: a later step at the
 /// same first record resumes from it instead of the larger range the advancing head now allows,
 /// so a range is never retried larger than the last one tried. The caller reads the last defined
 /// segment before every step, so a range that committed moves `first` on and the kept range no
@@ -448,11 +450,18 @@ async fn define(
             unit(db).await?;
         }
         match db.define_segment(first, next.last).await {
-            Ok(segment) => return Ok(segment),
+            Ok(segment) => {
+                *retry = None;
+                return Ok(segment);
+            }
             Err(e) if uncertain(&e) => {
                 uncertain_before = true;
+                *retry = Some(next);
                 match db.segment(first).await {
-                    Ok(Some(segment)) => return Ok(segment),
+                    Ok(Some(segment)) => {
+                        *retry = None;
+                        return Ok(segment);
+                    }
                     Ok(None) => {}
                     Err(read) if read.is_connection() => return Err(e),
                     Err(read) => return Err(read),
@@ -472,6 +481,7 @@ async fn define(
             }
             Err(e) if uncertain_before && e.is_chain_break() => {
                 if let Some(segment) = db.segment(first).await? {
+                    *retry = None;
                     return Ok(segment);
                 }
                 return Err(e);
