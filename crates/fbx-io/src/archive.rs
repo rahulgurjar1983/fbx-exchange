@@ -400,9 +400,11 @@ impl Archiver {
 /// a session's first range to half of a noted attempt at the same first record. Each restart in
 /// such a loop tries half the range of the one before, and a prefix that fits commits.
 ///
-/// The range just tried is stored in `retry` before the read-back that follows an uncertain
-/// failure, so a read-back that fails leaves it for the next step. The next range to try is kept
-/// in `retry`, keyed by `first`, across steps: a later step at the
+/// A range kept in `retry` stays there until a definition commits or a later uncertain failure
+/// stores the range it tried, so a step that fails or is cancelled before then, in its lease
+/// checks, its note or a definition the server refuses, leaves it for the next step; the range
+/// just tried is stored before the read-back that follows an uncertain failure. The next range
+/// to try is kept in `retry`, keyed by `first`, across steps: a later step at the
 /// same first record resumes from it instead of the larger range the advancing head now allows,
 /// so a range is never retried larger than the last one tried. The caller reads the last defined
 /// segment before every step, so a range that committed moves `first` on and the kept range no
@@ -441,7 +443,6 @@ async fn define(
             ..r
         },
     );
-    *retry = None;
     let budget = Instant::now().checked_add(fbx_budget::RECORDS_OUTAGE);
     loop {
         if noting || uncertain_before {
