@@ -1,7 +1,9 @@
 import base64
 import calendar
+import csv
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -2153,6 +2155,129 @@ def history_markup(run, page):
     passed("an order history field carrying markup is shown as text and runs nothing")
 
 
+CSV_HEADER = "generation,sequence,event,side,price_usdt,quantity_btc,amount,asset,fee_usdt,order,time,details"
+CSV_PLANTED = '=HYPERLINK("http://x.test"),1'
+CSV_CELLS = [
+    ("plain", "plain"), ("a,b", '"a,b"'), ('say "hi"', '"say ""hi"""'), ("two\nlines", '"two\nlines"'),
+    ("cr\rin", '"cr\rin"'), ("=1+2", "'=1+2"), ("+1x", "'+1x"), ("-x", "'-x"), ("@SUM(A1)", "'@SUM(A1)"),
+    ("\tx", "'\tx"), ("\rx", "\"'\rx\""), ('=A1,"q"', '"\'=A1,""q"""'), ("-12.5", "-12.5"), ("-3", "-3"),
+    ("0.004000", "0.004000"), ("100000.00", "100000.00"), ("", ""), (None, ""),
+]
+FILL_LINE = re.compile(r"Fill of order (\d+): (\d+\.\d{8}) BTC at (\d+\.\d{2}) USDT, fee (\d+\.\d{6}) USDT")
+
+
+def csv_button(page):
+    show(page, "History")
+    return page.get_by_role("button", name="Download CSV", exact=True)
+
+
+def csv_download(page, button):
+    with page.expect_download() as d:
+        button.focus()
+        page.keyboard.press("Enter")
+    download = d.value
+    return download.suggested_filename, download.path().read_bytes().decode("utf-8")
+
+
+def csv_rows(text):
+    if not text.endswith("\r\n") or "\n" in text.replace("\r\n", ""):
+        fail(f"the CSV's lines do not all end with CRLF: {text[:300]!r}")
+    return list(csv.reader(io.StringIO(text, newline="")))
+
+
+def history_download(run, page, opened):
+    entries = history(page, opened)
+    button = csv_button(page)
+    count = f"{len(entries)} entr{'y' if len(entries) == 1 else 'ies'}"
+    expect(page.locator("#history-count")).to_have_text(f"{count}, newest first")
+    first, last = entries[0]["position"], entries[-1]["position"]
+    expect(button).to_be_enabled()
+    expect(button).to_have_accessible_description(f"{count} in the file, records {first['seq']} to {last['seq']}, oldest first")
+    name, text = csv_download(page, button)
+    if history(page, opened) != entries:
+        fail("the account's history changed while the download check ran")
+    want_name = f"fbx-activity-{first['gen']}-{first['seq']}-to-{last['gen']}-{last['seq']}.csv"
+    if name != want_name:
+        fail(f"the download is named {name!r}, not {want_name!r}")
+    if not text.startswith(CSV_HEADER + "\r\n"):
+        fail(f"the CSV's header row is {text.split(chr(13))[0]!r}, not {CSV_HEADER!r}")
+    rows = csv_rows(text)[1:]
+    if len(rows) != len(entries) or [r[1] for r in rows] != [str(e["position"]["seq"]) for e in entries]:
+        fail(f"the CSV holds {len(rows)} rows, not one per History entry oldest first ({len(entries)})")
+    fill = next(e for e in entries if e["kind"] == "fill")
+    if int(fill["body"]["fee"]) <= 0:
+        fail(f"the journey's fill carries no fee: {fill}")
+    item = history_items(page, f"Fill of order {fill['body']['order']}:").first.inner_text().strip()
+    shown = FILL_LINE.fullmatch(item)
+    if not shown or shown.group(4) != usdt(fill["body"]["fee"]) or item != fill_text(fill["body"]):
+        fail(f"the History list shows the fill as {item!r}")
+    row = next(r for r in rows if r[1] == str(fill["position"]["seq"]))
+    want = [fill["position"]["gen"], str(fill["position"]["seq"]), "fill", "", shown.group(3), shown.group(2), "", "",
+            shown.group(4), shown.group(1), fill["time"], item]
+    if row != want:
+        fail(f"the fill's CSV row is {row}, not {want}")
+    passed(f"pressing_download_csv_by_keyboard_saves_the_history_oldest_first_with_the_exact_header_one_row_per_entry_and_the_fills_amount_and_fee_as_the_list_shows_them: "
+           f"{len(rows)} rows in {name}, fill row {row[4]} USDT x {row[5]} BTC, fee {row[8]} USDT")
+
+    def plant(route):
+        answer = route.fetch()
+        body = answer.json()
+        for e in body["entries"]:
+            if e["kind"] == "order_accepted":
+                e["body"]["side"] = CSV_PLANTED
+        route.fulfill(response=answer, json=body)
+
+    page.route(HISTORY, plant)
+    page.reload()
+    heading(page, "Trading")
+    expect(history_items(page, CSV_PLANTED).first).to_be_visible()
+    _, text = csv_download(page, csv_button(page))
+    page.unroute(HISTORY)
+    accepted = [e for e in entries if e["kind"] == "order_accepted"]
+    planted = [r for r in csv_rows(text)[1:] if r[2] == "order_accepted"]
+    quoted = '"\'' + CSV_PLANTED.replace('"', '""') + '"'
+    if not accepted or len(planted) != len(accepted) or any(r[3] != "'" + CSV_PLANTED for r in planted) or quoted not in text:
+        fail(f"a planted side {CSV_PLANTED!r} was not quoted with its quotes doubled and an apostrophe before the '=': {planted}")
+    passed(f"a_history_field_holding_a_comma_quotes_and_a_leading_equals_is_quoted_with_doubled_quotes_and_an_apostrophe_in_the_csv: {len(planted)} planted rows")
+
+    bad = []
+    for given, want in CSV_CELLS:
+        got = page.evaluate("([g]) => window.fbxCsv.cell(g)", [given])
+        if got != want:
+            bad.append(f"{given!r} gave {got!r}, not {want!r}")
+    if bad:
+        fail(f"the page's CSV cells are not RFC 4180 with formulas neutralised: {bad}")
+    passed(f"the_pages_csv_cell_quotes_commas_quotes_and_line_breaks_and_neutralises_formulas_but_keeps_negative_decimals_numbers: {len(CSV_CELLS)} fixed answers")
+
+    gate = {"open": False, "held": []}
+
+    def hold(route):
+        if gate["open"]:
+            route.continue_()
+        else:
+            gate["held"].append(route)
+
+    held = gate["held"]
+    page.route(HISTORY, hold)
+    page.reload()
+    heading(page, "Trading")
+    button = csv_button(page)
+    deadline = time.monotonic() + 30
+    while not held:
+        if time.monotonic() > deadline:
+            fail("the page sent no history read to hold")
+        page.wait_for_timeout(100)
+    expect(button).to_be_disabled()
+    expect(button).to_have_accessible_description("Nothing to export: the page has read no history entries yet.")
+    gate["open"] = True
+    for route in held:
+        route.continue_()
+    held.clear()
+    expect(button).to_be_enabled()
+    page.unroute(HISTORY)
+    passed("with_no_history_entry_read_yet_download_csv_is_disabled_and_says_there_is_nothing_to_export_then_turns_on_when_the_entries_arrive")
+
+
 def origins(run):
     bad = sorted({r.url for r in run.requests if not r.url.startswith(BASE + "/")})
     if bad:
@@ -2673,6 +2798,7 @@ def main():
             browser.close()
             return
         ctx, page, email, password, secret, step, opened = main_flow(run)
+        history_download(run, page, opened)
         held = password_change(run)
         refusals(run, page)
         lost_places(run, page, opened)
