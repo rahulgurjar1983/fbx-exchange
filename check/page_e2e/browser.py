@@ -2374,6 +2374,226 @@ def history_download_overflow_and_sign_out(page, ctx, email, password, secret, s
     return second_factor(page, secret, step)
 
 
+RECEIPT_UNREAD = "The page has not read all of your history yet, so this receipt may be missing records of this order."
+
+
+def receipt(page, order):
+    return page.get_by_role("dialog", name=f"Receipt for order {order}", exact=True)
+
+
+def receipt_rows(dialog):
+    return dialog.get_by_role("list", name="Order records", exact=True).get_by_role("listitem")
+
+
+def receipt_lines(dialog):
+    return [t.strip() for t in receipt_rows(dialog).locator(".main").all_inner_texts()]
+
+
+def listed_for(page, order):
+    show(page, "History")
+    texts = page.get_by_role("list", name="History").get_by_role("listitem").all_inner_texts()
+    return [t.strip() for t in reversed(texts) if re.search(rf"\b[Oo]rder {order}\b", t)]
+
+
+def entry_button(page, pattern):
+    return history_items(page, pattern).get_by_role("button")
+
+
+def fills_of(entries, order):
+    return [e for e in entries if e["kind"] == "fill" and e["body"]["order"] == order]
+
+
+def fill_totals(fills):
+    lots = sum(int(f["body"]["lots"]) for f in fills)
+    value = sum(int(f["body"]["price"]) * int(f["body"]["lots"]) for f in fills)
+    return lots, value, sum(int(f["body"]["fee"]) for f in fills)
+
+
+def receipt_of_a_filled_order_by_keyboard(page, opened):
+    entries = history(page, opened)
+    order = next(e for e in entries if e["kind"] == "fill")["body"]["order"]
+    accepted = next(e for e in entries if e["kind"] == "order_accepted" and e["position"]["seq"] == order)
+    fills = fills_of(entries, order)
+    listed = listed_for(page, order)
+    opener = entry_button(page, f"Order accepted: order {order},")
+    expect(opener).to_have_count(1)
+    opener.focus()
+    page.keyboard.press("Enter")
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_role("button", name="Close", exact=True)).to_be_focused()
+    lines = receipt_lines(dialog)
+    if lines != listed:
+        fail(f"the receipt of order {order} lists {lines}, not the History lines of that order oldest first {listed}")
+    shown = [t for t in lines if t.startswith(f"Fill of order {order}:")]
+    if shown != [fill_text(f["body"]) for f in fills]:
+        fail(f"the receipt's fill rows {shown} are not the fills the history holds {[fill_text(f['body']) for f in fills]}")
+    expect(receipt_rows(dialog).first.locator(".sub")).to_contain_text(accepted["time"])
+    lots, value, fee = fill_totals(fills)
+    if fee <= 0 or value % lots:
+        fail(f"the journey's filled order needs a fee and one price: {fills}")
+    expect(dialog.get_by_label("Filled quantity", exact=True)).to_have_text(f"{size(lots)} BTC")
+    expect(dialog.get_by_label("Total value", exact=True)).to_have_text(f"{usdt(value)} USDT")
+    expect(dialog.get_by_label("Average price", exact=True)).to_have_text(f"{price(value // lots)} USDT")
+    expect(dialog.get_by_label("Total fee", exact=True)).to_have_text(f"{usdt(fee)} USDT")
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Filled")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(opener).to_be_focused()
+    passed(f"a_filled_orders_receipt_opened_by_keyboard_lists_its_history_lines_and_fills_character_for_character_with_integer_totals_and_escape_returns_focus: "
+           f"order {order}, {len(lines)} rows, {len(fills)} fill(s), {size(lots)} BTC, {usdt(value)} USDT, fee {usdt(fee)} USDT")
+
+
+def receipt_of_an_order_with_no_fills(page, opened):
+    entries = history(page, opened)
+    filled = {e["body"]["order"] for e in entries if e["kind"] == "fill"}
+    cancels = {e["body"]["order"]: e for e in entries if e["kind"] == "order_cancelled"}
+    order = next(e["position"]["seq"] for e in entries
+                 if e["kind"] == "order_accepted" and e["position"]["seq"] in cancels and e["position"]["seq"] not in filled)
+    listed = listed_for(page, order)
+    opener = entry_button(page, re.compile(rf"^Order {order} cancelled$"))
+    expect(opener).to_have_count(1)
+    opener.click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    if receipt_lines(dialog) != listed:
+        fail(f"the receipt of order {order} lists {receipt_lines(dialog)}, not {listed}")
+    expect(dialog.get_by_label("Totals", exact=True)).to_have_count(0)
+    expect(dialog.get_by_label("Filled quantity", exact=True)).to_have_count(0)
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text(f"Cancelled at {cancels[order]['time']}")
+    dialog.get_by_role("button", name="Close", exact=True).click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(opener).to_be_focused()
+    passed(f"an_order_with_no_fills_has_a_receipt_with_no_totals_row_that_says_it_was_cancelled: order {order}, {len(listed)} rows")
+
+
+def receipt_of_a_partly_filled_then_cancelled_order(run, page, opened):
+    status, v = signed(run.seller, "POST", "/v1/orders",
+                       {"client_id": 8_801, "side": "sell", "price": 10_000_000, "lots": 1, "tif": "gtc"})
+    if status != 200 or v.get("reply") != "accepted":
+        fail(f"the second account's sell answered {status}: {v}")
+    place(page, "buy", "100000.00", "0.0002")
+    deadline = time.monotonic() + 30
+    rest = []
+    while not rest:
+        if time.monotonic() > deadline:
+            fail("the page's 0.0002 BTC buy did not rest at 0.0001 BTC after the second account's sell")
+        rest = [o for o in page.request.get("/v1/orders/open").json()["orders"] if o["price"] == 10_000_000 and o["lots"] == 1]
+        page.wait_for_timeout(100)
+    order = rest[0]["id"]
+    expect(history_items(page, f"Fill of order {order}:")).to_have_count(1)
+    row = open_rows(page, "100000.00")
+    opener = row.get_by_role("button", name=f"Receipt of order {order}", exact=True)
+    opener.click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Still open: 0.00010000 BTC left at 100000.00 USDT")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(opener).to_be_focused()
+    write(page, row.get_by_role("button", name="Cancel"))
+    expect(open_rows(page, "100000.00")).to_have_count(0)
+    expect(history_items(page, re.compile(rf"^Order {order} cancelled$"))).to_have_count(1)
+    entries = history(page, opened)
+    fills = fills_of(entries, order)
+    cancelled = next(e for e in entries if e["kind"] == "order_cancelled" and e["body"]["order"] == order)
+    listed = listed_for(page, order)
+    entry_button(page, re.compile(rf"^Order {order} cancelled$")).click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    lines = receipt_lines(dialog)
+    want = [fill_text(f["body"]) for f in fills]
+    if lines != listed or [t for t in lines if t.startswith("Fill of order")] != want or f"Order {order} cancelled" not in lines:
+        fail(f"the receipt of the partly filled then cancelled order {order} lists {lines}, not {listed} with the fills {want} and the cancellation")
+    lots, value, fee = fill_totals(fills)
+    expect(dialog.get_by_label("Filled quantity", exact=True)).to_have_text(f"{size(lots)} BTC")
+    expect(dialog.get_by_label("Total fee", exact=True)).to_have_text(f"{usdt(fee)} USDT")
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text(f"Cancelled at {cancelled['time']}, {size(lots)} of {size(2)} BTC filled")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    passed(f"a_partly_filled_then_cancelled_orders_receipt_shows_still_open_from_open_orders_then_its_fill_and_its_cancellation_from_history: "
+           f"order {order}, {size(lots)} of {size(2)} BTC filled, {len(lines)} rows")
+
+
+def receipt_at_phone_width(page, opened):
+    order = next(e for e in history(page, opened) if e["kind"] == "fill")["body"]["order"]
+    before = page.viewport_size
+    page.set_viewport_size({"width": WIDTHS[0][0], "height": WIDTHS[0][1]})
+    opener = entry_button(page, f"Order accepted: order {order},")
+    opener.click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    found = []
+    for width in (WIDTHS[0][0], *NARROW_PX):
+        page.set_viewport_size({"width": width, "height": WIDTHS[0][1]})
+        found += [f"at {width} px: {c}" for c in small_controls(page)]
+        over, right, left = dialog.evaluate("(d) => [d.scrollWidth - d.clientWidth, d.getBoundingClientRect().right - innerWidth, d.getBoundingClientRect().left]")
+        if over > 0 or right > 0 or left < 0 or sideways(page) > 0:
+            found.append(f"at {width} px the receipt overflows: inner {over} px, right edge {right} px past the screen, left {left} px")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    page.set_viewport_size(before)
+    if found:
+        fail(f"the receipt at phone width: {found}")
+    passed(f"the_receipt_and_the_history_entries_that_open_it_are_at_least_{TARGET_PX}px_targets_and_fit_the_screen_at_{WIDTHS[0][0]}_and_{NARROW_PX[-1]}px")
+
+
+def receipt_without_an_exact_average_and_with_unread_history(page, opened):
+    entries = history(page, opened)
+    order = next(e for e in entries if e["kind"] == "fill")["body"]["order"]
+    real = fills_of(entries, order)
+    seen = {}
+
+    def plant(route):
+        if "next" in seen:
+            route.fulfill(status=200, headers={"Cache-Control": "no-store"},
+                          json={"entries": [], "next": seen["next"], "watermark": seen["watermark"], "generation": seen["generation"]})
+            return
+        answer = route.fetch()
+        body = answer.json()
+        for e in body["entries"]:
+            if "last" not in seen or e["position"]["seq"] > seen["last"]["seq"]:
+                seen["last"] = e["position"]
+        if body["next"] is not None or "last" not in seen:
+            route.fulfill(response=answer, json=body)
+            return
+        last = seen["last"]
+        planted = {**real[0], "position": {"gen": last["gen"], "seq": last["seq"] + 1},
+                   "body": {**real[0]["body"], "lots": 2, "price": int(real[0]["body"]["price"]) + 1, "fee": 0}}
+        seen["planted"] = planted
+        seen["next"] = {"gen": last["gen"], "seq": last["seq"] + 2}
+        seen["watermark"], seen["generation"] = body["watermark"], body["generation"]
+        route.fulfill(response=answer, json={**body, "entries": body["entries"] + [planted], "next": seen["next"]})
+
+    page.route(HISTORY, plant)
+    page.reload()
+    heading(page, "Trading")
+    deadline = time.monotonic() + 30
+    while "planted" not in seen:
+        if time.monotonic() > deadline:
+            fail("the page sent no history read to plant a fill in")
+        page.wait_for_timeout(100)
+    expect(history_items(page, fill_text(seen["planted"]["body"]))).to_have_count(1)
+    lots, value, _ = fill_totals(real + [seen["planted"]])
+    if value % lots == 0:
+        fail(f"the planted fill gives order {order} an exact average: {value} micro-USDT for {lots} lots")
+    entry_button(page, f"Order accepted: order {order},").click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Filled quantity", exact=True)).to_have_text(f"{size(lots)} BTC")
+    expect(dialog.get_by_label("Total value", exact=True)).to_have_text(f"{usdt(value)} USDT")
+    expect(dialog.get_by_label("Average price", exact=True)).to_have_text(
+        f"not shown: {usdt(value)} USDT for {size(lots)} BTC is not a whole number of 0.01 USDT per BTC")
+    expect(dialog.get_by_text(RECEIPT_UNREAD, exact=True)).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    page.unroute(HISTORY)
+    page.reload()
+    heading(page, "Trading")
+    passed(f"a_receipt_whose_average_is_not_a_whole_tick_shows_the_total_value_and_quantity_instead_and_says_when_the_history_was_not_all_read: "
+           f"{usdt(value)} USDT for {size(lots)} BTC")
+
+
 def origins(run):
     bad = sorted({r.url for r in run.requests if not r.url.startswith(BASE + "/")})
     if bad:
@@ -2895,6 +3115,11 @@ def main():
             return
         ctx, page, email, password, secret, step, opened = main_flow(run)
         history_download(run, page, opened)
+        receipt_of_a_filled_order_by_keyboard(page, opened)
+        receipt_of_an_order_with_no_fills(page, opened)
+        receipt_of_a_partly_filled_then_cancelled_order(run, page, opened)
+        receipt_at_phone_width(page, opened)
+        receipt_without_an_exact_average_and_with_unread_history(page, opened)
         step = history_download_overflow_and_sign_out(page, ctx, email, password, secret, step)
         held = password_change(run)
         refusals(run, page)
