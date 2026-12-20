@@ -10,12 +10,18 @@ use aws_sdk_s3::types::{
     ObjectLockRetentionMode, ObjectLockRule,
 };
 use fbx_core::AccountId;
-use fbx_io::{Archiver, DefinitionFault, JournalBounds, JournalDb, Put, SegmentStore, install};
+use fbx_io::trace::{Off, Trace};
+use fbx_io::{
+    Archiver, DefinitionFault, JournalBounds, JournalDb, Put, RebuildGate, RebuildPlant,
+    SegmentStore, install,
+};
 use fbx_journal::{
     Body, Chain, Checkpoint, Generation, Record, RecordFormat, Segment, SegmentKey, UtcMicros, walk,
 };
 use fbx_test_db::Dropped;
 use rand::Rng;
+use sha2::Digest;
+use tokio::time::Instant;
 use tokio_postgres::{Client, NoTls};
 
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
@@ -1107,7 +1113,7 @@ async fn repeated_definition_timeouts_halve_the_range_and_make_bounded_progress(
         .await
         .expect("reconcile");
     db.fail_next_definition_for_test(DefinitionFault::BeforeCommitFor(2));
-    let mut stops = |_: &Segment| true;
+    let mut stops = |_: &fbx_io::Built| true;
     let mut acked = |_: u64| {};
     let stopped = archiver
         .step_until(&mut db, &store, &mut stops, &mut acked)
@@ -1601,4 +1607,418 @@ async fn clean_restarts_leave_the_same_segment_boundaries_as_one_session() {
     );
     assert_eq!(restarted_records, once_records);
     assert_eq!(once_records, records(20));
+}
+
+const B: Duration = fbx_budget::STATEMENT_BOUND;
+
+/// Opens its gate when dropped, so a failed assertion never leaves a planted rebuild blocked and
+/// the runtime waiting for it at shutdown.
+#[derive(Debug)]
+struct Opens(RebuildGate);
+
+impl Drop for Opens {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+fn slow(plant: RebuildPlant) -> Vec<RebuildPlant> {
+    vec![plant, RebuildPlant::default()]
+}
+
+fn one_worker_at_a_time(trace: &Trace) {
+    let mut running = 0_u32;
+    for (step, _) in trace.rebuild_steps() {
+        match step {
+            Off::Start => {
+                running += 1;
+                assert_eq!(running, 1, "two rebuilds overlapped in one session");
+            }
+            Off::End(_) => running -= 1,
+            Off::Parse | Off::Cut | Off::Scan | Off::Sha => {}
+        }
+    }
+}
+
+async fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let waiting = async {
+        while !done() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls a planted gate or the rebuild log every tick until the worker reaches it"
+            )]
+            tokio::time::sleep(fbx_budget::TICK).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .unwrap_or_else(|_| panic!("{what} within 30 s"));
+}
+
+async fn appended(w: &World, n: u64) -> (JournalDb, Vec<Record>, Trace) {
+    let trace = Trace::default();
+    let r = records(n);
+    let mut db = w
+        .writer("a", Duration::from_mins(1))
+        .await
+        .traced(trace.clone());
+    db.append(&r).await.expect("append");
+    (db, r, trace)
+}
+
+#[tokio::test]
+async fn a_definition_whose_rebuild_outlasts_the_bound_returns_late_at_the_bound_and_sends_nothing()
+{
+    let w = world().await;
+    let (mut db, _, _) = appended(&w, 20).await;
+    db.plant_rebuilds_for_test(slow(RebuildPlant {
+        fixed: B + B,
+        ..RebuildPlant::default()
+    }));
+    let asked = Instant::now();
+    let late = db.define_built(1, 20).await.expect_err("late");
+    assert!(late.is_late(), "{late}");
+    assert!(
+        asked.elapsed() < B + fbx_budget::TICK,
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(db.last_defined().await.expect("last defined"), 0);
+}
+
+#[tokio::test]
+async fn a_rebuild_that_finishes_as_the_deadline_passes_sends_nothing() {
+    let w = world().await;
+    let (mut db, _, _) = appended(&w, 20).await;
+    db.plant_rebuilds_for_test(slow(RebuildPlant {
+        until_deadline: true,
+        ..RebuildPlant::default()
+    }));
+    let late = db.define_built(1, 20).await.expect_err("late");
+    assert!(late.is_late(), "{late}");
+    assert_eq!(db.last_defined().await.expect("last defined"), 0);
+}
+
+#[tokio::test]
+async fn a_definition_paused_past_its_deadline_before_its_send_sends_nothing() {
+    let w = world().await;
+    let (mut db, _, _) = appended(&w, 20).await;
+    let gate = RebuildGate::default();
+    let _opens = Opens(gate.clone());
+    db.pause_before_send_for_test(gate.clone());
+    let asked = Instant::now();
+    let opener = async {
+        wait_until("the definition reaches its pause", || gate.reached()).await;
+        wait_until("the deadline passes", || asked.elapsed() > B).await;
+        gate.open();
+    };
+    let (late, ()) = tokio::join!(db.define_built(1, 20), opener);
+    let late = late.expect_err("late");
+    assert!(late.is_late(), "{late}");
+    assert_eq!(db.last_defined().await.expect("last defined"), 0);
+}
+
+#[tokio::test]
+async fn a_read_back_waits_for_a_definition_rebuild_held_in_the_session() {
+    let w = world().await;
+    let (mut db, _, trace) = appended(&w, 20).await;
+    db.define_built(1, 10).await.expect("the first segment");
+    let gate = RebuildGate::default();
+    let _opens = Opens(gate.clone());
+    db.plant_rebuilds_for_test(slow(RebuildPlant {
+        gate: Some(gate.clone()),
+        ..RebuildPlant::default()
+    }));
+    let late = db.define_built(11, 20).await.expect_err("late");
+    assert!(late.is_late(), "{late}");
+    db.set_read_bound_for_test(B);
+    let refused = db.segment_built(1).await.expect_err("the slot is held");
+    assert!(refused.is_storage(), "{refused}");
+    gate.open();
+    let back = db
+        .segment_built(1)
+        .await
+        .expect("read back")
+        .expect("defined");
+    assert_eq!(back.segment().last(), 10);
+    one_worker_at_a_time(&trace);
+}
+
+#[tokio::test]
+async fn a_definition_waits_for_a_read_back_rebuild_held_in_the_session() {
+    let w = world().await;
+    let (mut db, _, trace) = appended(&w, 20).await;
+    db.define_built(1, 10).await.expect("the first segment");
+    let gate = RebuildGate::default();
+    let _opens = Opens(gate.clone());
+    db.plant_rebuilds_for_test(slow(RebuildPlant {
+        gate: Some(gate.clone()),
+        ..RebuildPlant::default()
+    }));
+    db.set_read_bound_for_test(B);
+    let refused = db
+        .segment_built(1)
+        .await
+        .expect_err("the read-back is late");
+    assert!(refused.is_storage(), "{refused}");
+    let asked = Instant::now();
+    let waited = db.define_built(11, 20).await.expect_err("the slot is held");
+    assert!(waited.is_waited(), "{waited}");
+    assert!(
+        asked.elapsed() < B + fbx_budget::TICK,
+        "{:?}",
+        asked.elapsed()
+    );
+    gate.open();
+    let built = db.define_built(11, 20).await.expect("defined");
+    assert_eq!(built.segment().last(), 20);
+    one_worker_at_a_time(&trace);
+}
+
+#[tokio::test]
+async fn a_dropped_definition_leaves_its_rebuild_in_the_session() {
+    let w = world().await;
+    let (mut db, _, trace) = appended(&w, 20).await;
+    let gate = RebuildGate::default();
+    let _opens = Opens(gate.clone());
+    db.plant_rebuilds_for_test(slow(RebuildPlant {
+        gate: Some(gate.clone()),
+        ..RebuildPlant::default()
+    }));
+    assert!(
+        tokio::time::timeout(B / 5, db.define_built(1, 20))
+            .await
+            .is_err(),
+        "the caller drops the definition while its rebuild is held"
+    );
+    let waited = db.define_built(1, 20).await.expect_err("the slot is held");
+    assert!(waited.is_waited(), "{waited}");
+    gate.open();
+    db.define_built(1, 20).await.expect("defined");
+    one_worker_at_a_time(&trace);
+}
+
+async fn cancelled_in(phase: RebuildPlant) {
+    let w = world().await;
+    let (mut db, _, trace) = appended(&w, 400).await;
+    db.plant_rebuilds_for_test(slow(phase));
+    let late = db.define_built(1, 400).await.expect_err("late");
+    assert!(late.is_late(), "{late}");
+    let built = db
+        .define_built(1, 10)
+        .await
+        .expect("the next request is not kept waiting by the cancelled rebuild");
+    assert_eq!(built.segment().last(), 10, "its own range");
+    assert_eq!(built.epoch(), db.epoch(), "its own epoch");
+    let ends: Vec<Off> = trace
+        .rebuild_steps()
+        .into_iter()
+        .map(|(step, _)| step)
+        .filter(|step| matches!(step, Off::End(_)))
+        .collect();
+    assert_eq!(
+        ends,
+        [Off::End(false), Off::End(true)],
+        "the cancelled rebuild returned nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_rebuild_cancelled_while_it_parses_returns_nothing() {
+    cancelled_in(RebuildPlant {
+        parse_each: Duration::from_millis(20),
+        ..RebuildPlant::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_rebuild_cancelled_while_it_cuts_returns_nothing() {
+    cancelled_in(RebuildPlant {
+        cut_each: Duration::from_millis(20),
+        ..RebuildPlant::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_rebuild_cancelled_while_it_scans_returns_nothing() {
+    cancelled_in(RebuildPlant {
+        scan_each: Duration::from_millis(20),
+        ..RebuildPlant::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_finished_rebuild_of_a_dropped_caller_is_given_to_no_later_request() {
+    let w = world().await;
+    let trace = Trace::default();
+    let r = records(400);
+    let mut db = w.writer("a", SHORT).await.traced(trace.clone());
+    db.append(&r).await.expect("append");
+    let gate = RebuildGate::default();
+    let _opens = Opens(gate.clone());
+    db.plant_rebuilds_for_test(slow(RebuildPlant {
+        gate: Some(gate.clone()),
+        ..RebuildPlant::default()
+    }));
+    assert!(
+        tokio::time::timeout(B / 5, db.define_built(1, 400))
+            .await
+            .is_err(),
+        "the caller is dropped while its rebuild is held"
+    );
+    gate.open();
+    wait_until(
+        "the dropped caller's rebuild finishes with a result",
+        || {
+            trace
+                .rebuild_steps()
+                .iter()
+                .any(|(step, _)| *step == Off::End(true))
+        },
+    )
+    .await;
+    let built = db.define_built(1, 10).await.expect("defined");
+    assert_eq!(built.segment().last(), 10, "its own range, not 1 to 400");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets writer a's 5 s lease lapse in real time (`PAST_SHORT`) before b takes over"
+    )]
+    tokio::time::sleep(PAST_SHORT).await;
+    let mut taken = w.writer("b", SHORT).await;
+    let built = taken.define_built(11, 20).await.expect("defined");
+    assert_eq!(
+        (built.segment().last(), built.epoch()),
+        (20, taken.epoch()),
+        "the new session's own range and epoch"
+    );
+}
+
+#[tokio::test]
+async fn a_late_definition_reads_the_records_done_without_waiting_for_its_worker() {
+    let w = world().await;
+    let (mut db, _, _) = appended(&w, 400).await;
+    db.plant_rebuilds_for_test(slow(RebuildPlant {
+        hold_parse_at: Some((100, B + B)),
+        ..RebuildPlant::default()
+    }));
+    let asked = Instant::now();
+    let late = db.define_built(1, 400).await.expect_err("late");
+    assert!(
+        asked.elapsed() < B + fbx_budget::TICK,
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(late.late_done(), Some(100), "{late}");
+}
+
+#[tokio::test]
+async fn a_late_rebuild_at_one_record_lets_the_pace_double_again() {
+    let w = world().await;
+    let store = w.store();
+    let (mut db, r, _) = appended(&w, 40).await;
+    let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect("reconcile");
+    db.plant_rebuilds_for_test(vec![
+        RebuildPlant {
+            parse_each: Duration::from_secs(2),
+            ..RebuildPlant::default()
+        },
+        RebuildPlant {
+            fixed: Duration::from_millis(650),
+            ..RebuildPlant::default()
+        },
+    ]);
+    while archiver.acknowledged() != Some(head(&r)) {
+        let _ = archiver.step(&mut db, &store).await;
+    }
+    let mut sizes = Vec::new();
+    let mut first = 1;
+    while let Some((_, last)) = db.segment_row(first).await.expect("the row") {
+        sizes.push(last - first + 1);
+        first = last + 1;
+    }
+    assert_eq!(
+        sizes,
+        [1, 1, 2, 4, 8, 16, 8],
+        "after a late rebuild at one record, each definition under a third of the bound doubles the pace"
+    );
+}
+
+#[tokio::test]
+async fn the_rebuilt_metadata_is_that_of_the_segment_bytes() {
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_format2.json"
+    ))
+    .expect("vector file");
+    let lines: Vec<Vec<String>> = vec![
+        v["journals"][0]["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|l| l["line"].as_str().expect("a line").to_owned())
+            .collect(),
+    ];
+    let mut seen = Vec::new();
+    for journal in lines {
+        let records: Vec<Record> = journal
+            .iter()
+            .map(|l| Record::parse_line(l).expect("a record"))
+            .collect();
+        let w = world().await;
+        let store = w.store();
+        let mut db = w.writer("a", Duration::from_mins(1)).await;
+        db.append(&records).await.expect("append");
+        let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+            .await
+            .expect("reconcile");
+        let mut stops = |built: &fbx_io::Built| {
+            seen.push(built.clone());
+            false
+        };
+        let mut acked = |_: u64| {};
+        while archiver.acknowledged() != Some(head(&records)) {
+            archiver
+                .step_until(&mut db, &store, &mut stops, &mut acked)
+                .await
+                .expect("the bucket takes every segment with its checksum");
+        }
+        db.release().await.expect("release");
+        let mut again = w.writer("b", Duration::from_mins(1)).await;
+        let mut first = 1;
+        while let Some(built) = again.segment_built(first).await.expect("read back") {
+            first = built.segment().last() + 1;
+            seen.push(built);
+        }
+    }
+    assert!(
+        seen.iter().any(fbx_io::Built::holds_outcome),
+        "a segment with an outcome"
+    );
+    for built in &seen {
+        let segment = built.segment();
+        let parsed = Segment::parse(&segment.key(), segment.bytes()).expect("parse");
+        let sha256: [u8; 32] = sha2::Sha256::digest(segment.bytes()).into();
+        assert_eq!(
+            (
+                built.last_time(),
+                built.sha256(),
+                built.holds_outcome(),
+                built.body().as_ref()
+            ),
+            (
+                parsed.last().expect("a record").time,
+                sha256,
+                parsed.iter().any(
+                    |r| r.format == RecordFormat::Two && matches!(r.body, Body::Outcome { .. })
+                ),
+                segment.bytes()
+            ),
+            "segment {}",
+            segment.key()
+        );
+    }
 }
