@@ -830,22 +830,22 @@ writer takes `Ambiguous` (`complete_gas_check`) but no Rust test drives it. Only
 | --- | --- | --- | --- | --- |
 | `completed` | taken | taken | taken: ends the ambiguous failure | as unpaused; the pause stays |
 | `paid_twice` | refused: no live completion of another attempt | refused, same | refused, same | as unpaused |
-| `failed`, proof relates | taken: hold returns | taken | taken: next occurrence, hold back once | as unpaused (safety cancels) |
+| `failed`, proof relates | taken: releases the hold | taken, same | taken: next occurrence, releases the hold kept since the ambiguous report, once | as unpaused (safety cancels) |
 | `failed`, proof does not relate | taken: moves nothing, `ambiguous` | taken, same | refused (1zo 3) | as unpaused |
-| `execution_failed` | refused: not sent | taken | refused: not sending or in flight | refused (row 3) |
-| `reopened` | refused: nothing live | taken, a live failed execution | refused (1zo 3) | as unpaused |
+| `execution_failed` | taken: a prepared send or bump (check 7); the hold stays | taken, same | refused: not sending or in flight | refused (row 3) |
+| `reopened` | taken for a live failed execution of the attempt (check 9), else refused | taken, same | refused (1zo 3) | as unpaused |
 
 A completion names a prepared send or bump of that operation by that attempt's own `txid`
-(`prepared_final`, `receipt_final`). Row 3 is stricter than 1m's "status of attempts in flight";
-it stands as decided. Test 5, `custody_reports_confirmations_but_never_ends_an_uncertain_attempt`
+(`prepared_final`, `receipt_final`). Row 3's pause refusal, stricter than 1m, stands as decided. Test 5, `custody_reports_confirmations_but_never_ends_an_uncertain_attempt`
 (in process): withdrawal 36 of `rehearsal_sepolia` made ambiguous by a stranger's spender, then
 `rail_pause` (`uncertain_send`): `paid_twice`, `execution_failed`, `reopened` and a non-relating
-`failed` refused by name; on a copy, a relating `failed` taken (hold back once); `completed` with
+`failed` refused by name; on a copy, a relating `failed` taken (the hold released to available once); `completed` with
 another attempt's txid and an unprepared txid refused, with its own txid taken (hold leaves, ETH
 house down by the gas, `rail_state` still paused); then `paid_twice` of the other attempt and
 `reopened` taken while paused, the reopening to `in_flight`. Writer test
 `an_ambiguous_bitcoin_withdrawal_completes_on_its_prepared_txid_while_paused` on 1c's withdrawal
-27 (`w27_ambiguous`, `tests/writer.rs:18228`). Wrong builds: refuse a completion from `ambiguous`;
+27 (`w27_ambiguous`, `tests/writer.rs:18228`). Test 1b adds the control of row 3 in `sending`: a
+prepared send's failed execution before its `sent` is taken, the hold kept. Wrong builds: refuse a completion from `ambiguous`;
 take another attempt's txid; lift the pause on a completion; take `reopened` from `ambiguous`.
 
 **Custody gas** is unchecked by replay (section 4): custody can overstate it up to each attempt's
