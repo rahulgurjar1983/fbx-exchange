@@ -777,8 +777,14 @@
 
   function renew() {
     const old = s;
+    dropCsv(old);
     s = fresh();
     old.end();
+  }
+
+  function dropCsv(state) {
+    if (state.csvUrl) URL.revokeObjectURL(state.csvUrl);
+    state.csvUrl = null;
   }
 
   function learnMode(data) {
@@ -2763,6 +2769,7 @@
       if (r.status === 409 && r.data && r.data.code === "off_chain") {
         s.entries.clear();
         s.historyWhole = false;
+        dropCsv(s);
         s.known.clear();
         s.byClient.clear();
         renderHistory();
@@ -2883,7 +2890,8 @@
     if (!rows.length) return setText("history-csv-hint", CSV_NOTHING);
     const n = rows.length;
     const rest = s.historyWhole ? "" : "; the page has not read the rest of your history yet, so the file stops here";
-    setText("history-csv-hint", `${n} entr${n === 1 ? "y" : "ies"} in the file, records ${rows[0].position.seq} to ${rows[n - 1].position.seq}, oldest first${rest}`);
+    const listed = n > HISTORY_SHOWN ? `; the History list shows the newest ${HISTORY_SHOWN}` : "";
+    setText("history-csv-hint", `${n} entr${n === 1 ? "y" : "ies"} in the file, records ${rows[0].position.seq} to ${rows[n - 1].position.seq}, oldest first${rest}${listed}`);
   }
 
   function csvCell(value) {
@@ -2930,7 +2938,7 @@
     if (!rows.length) return;
     const first = rows[0].position;
     const last = rows[rows.length - 1].position;
-    if (s.csvUrl) URL.revokeObjectURL(s.csvUrl);
+    dropCsv(s);
     s.csvUrl = URL.createObjectURL(new Blob([csvText([CSV_COLUMNS, ...rows.map(csvRow)])], { type: "text/csv;charset=utf-8" }));
     const link = el("a", { href: s.csvUrl, download: `fbx-activity-${first.gen}-${first.seq}-to-${last.gen}-${last.seq}.csv`, hidden: "" });
     document.body.append(link);
