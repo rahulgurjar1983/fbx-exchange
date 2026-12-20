@@ -1496,6 +1496,16 @@ async fn a_restored_writer_holds_the_house_client_ids_replay_gives() {
     );
 }
 
+/// Counts the entries a derivation reads.
+#[derive(Default)]
+struct Counted(std::cell::Cell<usize>);
+
+impl crate::encoding4::Reads for Counted {
+    fn read(&self, n: usize) {
+        self.0.set(self.0.get().saturating_add(n));
+    }
+}
+
 /// Ledgers holding one user withdrawal on `USDT/ethereum` from the house, with `n` sends, the
 /// i-th at nonce i with txid `txid(i)`, and a live failure whose proof names every send as a
 /// spender; with `twin`, send 2 has send 1's txid.
@@ -1581,6 +1591,29 @@ fn many_spenders(n: u64, twin: bool) -> Ledgers {
         },
     );
     l
+}
+
+/// Plan 1zs slice 15 part 3, merge B (review round 1): deriving `sender_nonces`, which the
+/// encoder writes and the restore's comparison derives from both sides, reads each attempt and
+/// each failure spender of an operation once: exactly 2n entries for n sends all named as
+/// spenders, at 1,000 and at 2,000 sends.
+#[test]
+fn deriving_sender_nonces_reads_each_attempt_and_spender_once() {
+    for n in [1_000_u64, 2_000] {
+        let l = many_spenders(n, false);
+        let reads = Counted::default();
+        let derived = l.sender_nonces_value_as(&reads);
+        assert_eq!(
+            crate::encoding4::list(&derived).len(),
+            1,
+            "{n} sends: one sender consumed nonces"
+        );
+        assert_eq!(
+            reads.0.get(),
+            usize::try_from(n.checked_mul(2).expect("a count")).expect("a count"),
+            "{n} sends: each attempt and each spender read once"
+        );
+    }
 }
 
 /// Plan 1zs slice 15 part 3, merge B (review round 1): a spender whose txid two attempts share
