@@ -311,6 +311,14 @@ signatures, and refuses a stale index, so the caller reads again (3b, "Needs ano
 1). The operator route for `attempt_resolved` is gate G4's, not this
 plan's.
 
+Amended by the S6 build plan (section 9): `failed` on an Ethereum rail of a pilot-rules journal
+takes each spender's `gas`, as section 4's changed kinds give the record; `execution_failed` is
+refused while its operation's rail is paused, where only both operators end an attempt (check
+8); a `sweep` or `top_up` whose `client_id` a house operation holds is matched before every other
+check, so a repeat answers even on a paused rail. Custody may report that a prepared transaction
+confirmed; only both operators may declare that it will never confirm (S6 build plan, "Custody
+outcomes on uncertain attempts").
+
 ## 7. Line checker and vectors (spec 1c section 7)
 
 New file **`crates/fbx-journal/tests/record_lines_pilot_eth.json`**, shaped like
