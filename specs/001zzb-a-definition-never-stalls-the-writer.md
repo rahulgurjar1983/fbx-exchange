@@ -1,149 +1,174 @@
-# Plan 1zzb: a slow segment definition never stalls the writer or loses its lease
+# Plan 1zzb: the archive step never holds the service task past its bound
 
-Status: plan, draft 1, 2026-12-20. Class A (journal, archive, lease). Issue 458. Read at
-fbx-exchange `8816fda0` (main) and `e3663935` (`origin/q/04`, PR #414, which merges first). No
-product code changes before this plan is approved.
+Status: plan, draft 2, 2026-12-20 (draft 1 `b26753cb`; Codex plan review 1: REWORK, answered in
+section 10). Class A (journal, archive, lease). Issue 458. Read at fbx-exchange `8816fda0`
+(origin/main) and `c093375d` (origin/q/04, PR #414, which merges first). No product code changes
+before this plan is approved. Line numbers are at c093375d.
+
+Scope: the archive path of the service step (`Service::archive`, `service.rs:2096`). The snapshot
+path has the same kind of risk and is a separate tracked item (section 8); this plan does not claim
+it.
 
 ## 1. Problem, with evidence
 
 `a_restored_mainnet_journal_requires_fresh_operator_pauses` (fbx-api `tests/binary.rs`) failed in
-CI on 2026-12-19 (runs 50504167710 and 50527852454, server 2, load 28-36) with "the markets route
-never answered (200, "")". The CI log holds no stderr. On server 2, the test looped beside the
-whole binary suite (load 10-25) failed 3 times in about 30 runs, always at the last wait (line 7802: the
-restart after `x.killed()`, marker already gone). A diagnostic build (local branch `probe/458`,
-never pushed) printed every unanswered `bounded()` call with its call chain and every archive
-result. In the third failure, after the restart:
+CI on 2026-12-19 (runs 50504167710 and 50527852454, server 2, load 28-36): "the markets route never
+answered (200, "")". The CI log holds no stderr. On server 2, the test looped beside the whole
+binary suite (load 10-25) failed 3 times in about 30 runs, always at line 7802 (the restart after
+`x.killed()`). A diagnostic build (local branch `probe/458`, never pushed) printed every unanswered
+`bounded()` call with its call chain and every failed archive. Third failure, after the restart:
 
-| time from first failure | what the restarted exchange did |
+| from first failure | what the exchange did |
 |---|---|
-| 0 s | `define_segment` unanswered after 2.98 s; acked 35, head 2037, inherited tail to 1036 |
-| +6 s to +78 s | 12 more attempts, every one `define_segment` from record 36, unanswered after 3.5-7.6 s each; head grows by about 1000 records per attempt (2037 to 14038) |
-| +85 s | one attempt took 15.37 s; the next `keep_lease` found the 15 s lease expired; the writer stopped; markets answered 503 `stopped`; exit 1 |
+| 0 s | `define_segment` from record 36 unanswered after 2.98 s; acked 35, head 2037, inherited 1036 |
+| +6 to +78 s | 12 more attempts, all `define_segment` from 36, unanswered after 3.5-7.6 s; head +1000 a try (2037 to 14038) |
+| +85 s | one attempt took 15.37 s; the next `keep_lease` was fenced (15 s lease); writer stopped; exit 1 |
 
-Markets answered 503 `records_unavailable` the whole time, because the inherited tail was never
-archived (`service.rs` `outage_at`). Call chain of every unanswered call:
-`bounded < JournalDb::define_segment < Archiver::step_until < Writer::archive_noting <
-Service::archive < Service::step_with_recovery_gate < http::run`.
+Chain of every unanswered call: `bounded < JournalDb::define_segment < Archiver::step_until <
+Writer::archive_noting < Service::archive < Service::step_with_recovery_gate < http::run`.
 
 ## 2. Mechanism
 
-Two faults, both in the archive step on the service loop's task:
+1. **The same range is retried for ever** (main `archive.rs` `step_until`: always
+   `last_defined + 1 ..= generation_end(first)`). This is #390; #414 retries once, then halves,
+   and keeps the attempt durably (`definition_attempt`).
+2. **CPU work that scales with the segment runs on the service task.** `define_segment`'s `build`
+   (parse every line, `Segment::cut`) runs inside `bounded()`, and `tokio::time::timeout` is
+   checked only when the future yields: measured overruns 2.98-15.37 s against 2.5 s, and no
+   `keep_lease` meanwhile. The recorded times are consistent with CPU but do not isolate it from
+   scheduling; T2 and T4 below plant the CPU deterministically.
 
-1. **The same oversized range is retried for ever.** `step_until` (`archive.rs`) always defines
-   `last_defined + 1 ..= generation_end(first)`, a range up to `SEGMENT_BODY_MAX` (4 MiB). When its
-   definition outlasts `STATEMENT_BOUND` (2.5 s) the next step chooses the same first record and a
-   range at least as large, so on a loaded host it never commits. This is #390, which PR #414
-   fixes (retry once, then halve, the attempt kept durable in `definition_attempt`).
-2. **The definition's rebuild is CPU work inside the bound, on the loop's task.** `define_segment`
-   (`db.rs`) runs `build` (parse every line, `Segment::cut`) inside `bounded()`. `tokio::time::timeout`
-   is only checked when the future yields, so a rebuild that takes 15 s holds the task for 15 s:
-   the bound is overrun by up to 6x (measured 2.98-15.37 s against 2.5 s), and no `keep_lease`
-   runs meanwhile, so the 15 s lease expires (measured). #414 moves the read-back's rebuild
-   (`segment`) to `spawn_blocking`; the definition's rebuild stays inline in #414.
+Refuted (probes on `probe/458`): a session wedged by a timed-out statement. A proxy held 3 s: each
+call fails at its own 2.5 s bound; after release `tail` and `renew` answer in 42-56 ms. A row lock:
+the server ends the session at 2.001 s with `25P04` and the writer already stops on it. A
+format-1 `Writer`: `archive` acknowledged the head 130-170 ms after release.
 
-**Refuted: a wedged session.** The first hypothesis was that a timed-out statement stays queued on
-the PostgreSQL connection and every later call times out. Two probes on `probe/458` refute it:
-
-- fbx-io, `stalling_proxy` (`tests/db.rs`) held for 3 s: `tail` unanswered at 2.501 s, `renew`
-  unanswered at 5.002 s (each fails at its own bound while held); after release, `tail` and
-  `renew` each answered in 42-56 ms, four times in a row. The dropped request's reply is
-  discarded by tokio-postgres and the session is usable.
-- fbx-io, a row lock (`LOCK TABLE journal IN ACCESS EXCLUSIVE MODE` from a second session): the
-  server ends the session at 2.001 s with `25P04` ("transaction outlasted its
-  transaction_timeout"); every later call fails at once with "connection closed". The writer
-  already stops on `is_transaction_timeout` (`writer.rs` `archive_noting`).
-- fbx-server, a format-1 `Writer` through the same proxy: `archive` unanswered twice while held,
-  writer not stopped; after release `archive` acknowledged the head in 130-170 ms. An append held
-  past its bound stops the writer (unchanged, correct: its commit is uncertain).
-
-So no session-level option (server `statement_timeout`, `cancel_token`, reconnect) would have
-changed this failure: the session was healthy; the client spent the bound on its own CPU.
+**Can halving catch up at the measured rate?** Production: head grew 12,001 records in 85 s =
+141 records/s. Cost: full ranges of about 2,000, 5,000 and 13,000 records took 2.98, 3.5 and
+15.37 s, so 0.7-1.5 ms a record under that load. A range fits the 2.5 s bound when it has at most
+2.5 s / 1.5 ms = 1,666 records (worst case). Such a range archives at up to 1,666 / 2.5 s = 666
+records/s, about 4.7 times production, leaving a net drain of at least 525 records/s; the 13,000
+record backlog drains in about 25 s once ranges fit. So halving can catch up, but only if no
+single attempt holds the task past the lease first; that is fault 2. T4 asserts this with a stated
+rate, target and deadline.
 
 ## 3. Build or buy (search recorded 2026-12-20)
 
-Searched: "tokio-postgres dropping query future cancel_token statement_timeout pipelining" and
+Searched "tokio-postgres dropping query future cancel_token statement_timeout pipelining" and
 "PostgreSQL 17 transaction_timeout implicit transaction single statement terminate session".
-Found: tokio-postgres `CancelToken` is racy by its own documentation (a cancel may land after the
-query ended, or on a later statement); PostgreSQL 17 `transaction_timeout` covers a single-statement
-implicit transaction and ends the session (FATAL), as probe 2 measured. Standard mechanism for
-CPU work in async Rust: `tokio::task::spawn_blocking` (already the repo's pattern: fbx-api
-`auth.rs`, #414's read-back). Nothing to buy for the archive protocol; it is this repo's own.
+`CancelToken` is racy by its own documentation; PostgreSQL 17 `transaction_timeout` covers a
+single-statement implicit transaction and ends the session (probe 2). CPU work in async Rust:
+`tokio::task::spawn_blocking`, already the repo's pattern (fbx-api `auth.rs`, #414's read-back).
 
 ## 4. Options
 
-| option | fixes fault 1 | fixes fault 2 | cost |
+| option | fault 1 | fault 2 |
+|---|---|---|
+| A. session `statement_timeout` under the client bound | no | no: the time is client CPU |
+| B. in-band per-statement timeout, as #414's read-back | no | no |
+| C. `cancel_token` on client timeout | no | no; racy (#414 Codex round 2) |
+| D. drop and reconnect on timeout | no | no; a lease take per timeout |
+| E. #414's halving + every size-scaled CPU step of the archive path off the task, awaited to a deadline | yes | yes |
+
+Chosen: **E**.
+
+## 5. Inventory: CPU on the service task in the archive path that scales with segment size
+
+| # | step (at c093375d) | today | change |
 |---|---|---|---|
-| A. session `statement_timeout` just under the client bound | no | no (the time is client CPU) | none, useless here |
-| B. per-statement in-band `statement_timeout`, as #414's read-back | no | no | as A |
-| C. `cancel_token` on client timeout | no | no | racy: a late cancel can hit a renewal or an append (#414 Codex round 2) |
-| D. drop and reconnect on timeout | no | no | needs a new lease take per timeout |
-| E. #414's range halving + the definition's rebuild on `spawn_blocking`, awaited only to its deadline | yes (#414) | yes | small; same pattern as #414's read-back |
+| C1 | `define_segment` `build`: parse lines, `Segment::cut` (`db.rs` 1942) | inline in `bounded()` | off-task (section 6) |
+| C2 | `SegmentStore::put`: `Segment::parse` of the whole body only to read the last time (`store.rs:321-323`) | inline before the first await | the rebuild returns the last time; `put` takes it and parses nothing |
+| C3 | `put_once`: SDK SHA-256 checksum of the body (`store.rs:572`) | SDK, on the task | the rebuild returns the SHA-256; `put_once` passes it as `checksum_sha256` |
+| C4 | `holds_a_format_2_outcome`: parse of the whole body for `stops` (`writer.rs:2834`) | inline | the rebuild returns `holds_outcome` |
+| C5 | read-back `segment` rebuild (`db.rs` 1798 `spawn_rebuild`) | off-task in #414 | shares the handle (section 6) |
+| C6 | 412 path: byte compare of held vs ours (`store.rs:582`) | memcmp of at most 4 MiB | kept: microseconds; listed, not moved |
 
-Chosen: **E**. Fault 1 is closed by #414 as merged; this plan adds only fault 2 on top of it.
+The off-task rebuild returns one `Built { segment, last_time, sha256, holds_outcome }`, so C2-C4
+read fields instead of parsing. A test plant (`delay_next_put_for_test`) holds C2-C4's former
+place, so T5 proves the post-definition path no longer runs size-scaled work on the task.
 
-## 5. The change (after #414 merges)
+## 6. The change (after #414 merges)
 
-1. `define_segment` takes one deadline at entry, `STATEMENT_BOUND` from the call. It fetches the
-   rows (one `query_typed`, as #414's read-back) under that deadline, then rebuilds the segment
-   with #414's `spawn_rebuild` on the blocking pool and waits for it only until the deadline. A
-   rebuild not done by the deadline is kept as the session's abandoned rebuild (#414's
-   `abandoned`), the call fails `unanswered`, and nothing has been sent that writes: no
-   `fbx_define_segment` call was made, so the outcome is certain (no row).
-2. Only after the rebuild returns inside the deadline is `fbx_define_segment` sent, under the
-   remaining deadline. Its reply can still be lost after a commit: #414's read-before-retry
-   (`segment` at the range's first record) already makes that safe.
-3. No bound changes. No new constant unless the deadline split needs one; any new one lives in
-   fbx-budget with its reason, and `check/timing_literals.py` passes.
+1. `define_segment` takes one deadline at entry (`STATEMENT_BOUND`). It fetches the rows with one
+   `query_typed` under the deadline, then starts the rebuild with `spawn_rebuild` and stores the
+   handle in the session's one `abandoned` slot **before** any await, so a caller that drops the
+   future leaves the handle in the session. It waits on the handle until the deadline.
+2. After joining, it reads the clock: at or past the deadline it fails as a **pre-write timeout**
+   (a typed `unanswered` with `sent: false`), even though the rebuild finished. Nothing that
+   writes has been sent, so no row exists.
+3. Only then is `fbx_define_segment` sent, under the remaining deadline. Once sent, a failure is
+   uncertain (a dropped query can still commit) and #414's read-before-retry applies.
+4. `define()` (`archive.rs` 422 at c093375d) on a pre-write timeout: no read-back; it advances
+   `next` (same, then halved) and writes it to `retry` and, through
+   `note_definition_attempt`, to the durable row before returning. On an uncertain failure it
+   writes `retry` before calling `segment(first)`, so a read-back failure keeps the smaller range.
+5. Every rebuild (definition or read-back) first waits for the slot's previous rebuild, up to its
+   own deadline (`abandoned_done_by`); at most one rebuild per session runs at a time.
+6. Process-wide policy for blocking tasks: one slot per `JournalDb`; the process has one writer
+   session and one walk reader, so this path adds at most two blocking tasks; the blocking pool
+   (tokio default 512) is never the limit. A timed-out rebuild keeps running to its end (bounded
+   by one `SEGMENT_BODY_MAX` cut); shutdown releases the lease first (a statement, unaffected) and
+   then the runtime waits for that one rebuild. No bound changes; any new constant lives in
+   fbx-budget with its reason and `check/timing_literals.py` passes.
 
-Call sites of `bounded()` and what each does after a timeout (unchanged except row 1):
-
-| call | after a timeout |
-|---|---|
-| `define_segment` (archive) | certain no-row failure if the rebuild missed the deadline (new); uncertain if the define call was sent, read back before retry (#414) |
-| `segment` read-back | #414: typed `unanswered`, session kept, retried next step |
-| `check` / `renew` (lease) | error; the writer's next check retries; the server lease decides; a fenced renewal stops the writer (unchanged) |
-| `append`, `append_by` | writer stops: the commit is uncertain (unchanged, probe 3) |
-| `tail`, `segments_from`, `last_defined`, `generation_end`, walk reads | read only; retried on the next step (unchanged) |
-| `release` | connection dropped either way (unchanged) |
-
-The writer never seals or confirms on an uncertain session: an uncertain append already stops it;
-a definition failure is an archive error, which never seals.
-
-## 6. Failure cases
-
-- **Rebuild late, define never sent:** certain, no row; the archiver halves next step (#414).
-- **Define sent, reply lost after commit:** #414 reads the durable definition first and puts it.
-- **Timeout during lease renewal:** the loop is no longer blocked by a rebuild, so the next step
-  renews again within the lease; the measured 15.37 s stall cannot recur from this path.
-- **Connection lost / `25P04`:** the writer stops (unchanged); the next start reconnects.
-- **Abandoned rebuild still running at the next call:** #414's `abandoned_done_by` waits for it
-  up to the new deadline, so at most one rebuild per session runs at a time.
+`bounded()` call sites after a timeout: `define_segment` as above; `segment` (#414) typed
+`unanswered`, session kept; `check`/`renew` error, retried at the next check, fenced stops the
+writer; `append`/`append_by` stop the writer (uncertain commit); reads (`tail`, `segments_from`,
+`last_defined`, `generation_end`, walk) retried next step; `release` drops the connection. The
+writer never seals or confirms on an uncertain session: an uncertain append stops it, and a
+definition failure is only an archive error.
 
 ## 7. Tests (each red on the wrong build named)
 
-| # | test (fbx-io unless named) | wrong build that turns it red |
+| # | test | wrong build that turns it red |
 |---|---|---|
-| T1 | `a_definition_whose_rebuild_outlasts_the_bound_returns_within_it_and_writes_no_row`: a planted thread-blocking rebuild delay of 2 x `STATEMENT_BOUND`; the call returns `unanswered` within `STATEMENT_BOUND` + one `TICK`, and `segment(first)` reads none | rebuild inline in the bounded future (main and #414): returns after the full delay |
-| T2 | `a_definition_whose_rebuild_outlasts_the_bound_keeps_the_writer_renewing` (fbx-server): a frozen lease clock moved on by two thirds of the lease while the planted rebuild runs; `archive` then the next `check` keep the lease | the loop task held by the rebuild: the check comes after the lease moved past its end, fenced |
-| T3 | `a_late_rebuild_is_finished_before_the_next_definition_starts`: two calls in a row with the plant; the second waits for the first's abandoned rebuild and no two rebuilds overlap (trace) | a second `spawn_rebuild` without `abandoned_done_by` |
-| T4 | `a_restart_over_a_large_inherited_tail_archives_it_under_load` (fbx-api `binary.rs`): an inherited tail of 2000 records with a planted per-rebuild delay above the bound for ranges over 500 records; markets answers 200 within `START_BOUND` | #414 without this plan: the first full-range attempt stalls the loop past the lease (exit 1); main: never archives |
-| T5 | the probes of section 2 become two fbx-io regression tests: a session held past the bound answers within one `TICK` after release; a server `25P04` leaves the session closed | neither has a code change in this plan: they are kept only if the overseer accepts them as pins of current behaviour (see Q2) |
+| T1a | fbx-io: planted rebuild of 2 x `STATEMENT_BOUND`: returns `unanswered{sent:false}` within the bound + `TICK`; trace has no `fbx_define_segment`; `segment(first)` is none | inline rebuild (main, #414): returns after the full delay |
+| T1b | fbx-io: plant completes the rebuild only once the deadline has passed (it waits on the session's deadline, then returns): `sent:false`, no define in the trace | a build that checks only the timeout wrapper, not the clock after join: sends the define |
+| T1c | fbx-io: define sent, reply lost (#414 `AfterCommit`): uncertain; read-back returns the row; put once | treating a sent define as certain: the range is defined again (chain break) |
+| T2 | fbx-server: lease clock frozen; plant holds the rebuild on a gate. The test waits for "rebuild started", moves the clock by 2/3 lease, waits up to `STATEMENT_BOUND` + `TICK` for `archive` to return, calls `keep_lease` (renews), moves the clock by 2/3 lease again, calls `keep_lease` again (live), then opens the gate | inline rebuild: `archive` does not return until the gate opens, which the test does only after both moves (4/3 lease): the check is fenced |
+| T3a | fbx-io: definition rebuild abandoned, then `segment`: the read-back waits for it; trace shows no overlap | separate handles per kind |
+| T3b | fbx-io: read-back abandoned, then `define_segment`: waits for it; no overlap | definition not consulting the slot |
+| T3c | fbx-io: the `define_segment` future dropped while awaiting its rebuild; the next call waits for that rebuild | handle stored after the await (lost on drop) |
+| T3d | fbx-io: plant counts concurrent rebuilds per session: never above 1 across T3a-c | any of the above |
+| T4 | fbx-server: an inherited tail of 12,000 records; plant 1.5 ms of thread-held CPU per record rebuilt; production 150 records/s (above the measured 141) by appends between steps; real 15 s lease. Acknowledged reaches record 12,000 within `START_BOUND` (60 s) and the writer never stops | #414 alone: first full attempt holds the task 18 s > 15 s lease, fenced; main: never acknowledges past 0 of the tail |
+| T5 | fbx-server: after a successful definition, `delay_next_put_for_test` holds the old parse place for 2/3 lease twice as T2 does; the writer keeps its lease | C2-C4 left inline: fenced |
+| T6 | fbx-io: an earlier successful definition in this session, then a rebuild longer than both `STATEMENT_BOUND` and `SEGMENT_READ_BOUND`: two steps later the range tried is half the first | read-back failure clearing `retry` and `defined_here` skipping the durable row: full range again |
 
-`a_restored_mainnet_journal_requires_fresh_operator_pauses` is unchanged; it passes 20 runs in a
-row under the section 1 load reproduction on the merged tree (the acceptance check).
+Acceptance: `a_restored_mainnet_journal_requires_fresh_operator_pauses` unchanged, 20 runs in a row
+under the section 1 load reproduction on the merged tree.
 
-## 8. Rollout
+## 8. Separate tracked item: snapshot CPU
 
-Merges after #414 on a tree that has it. No migration, no setting, no record kind. Pilot: a
-routine deploy; the pilot's journal is small, so nothing visible changes there; the change shows
-in CI (the binary suite on server 2) and in the load reproduction. Rehearsal: the slice 15
-rehearsal journals (part 2b-ii) replay and archive as before.
+`Writer::snapshot` (`writer.rs:1407`) encodes and hashes the book before a lease check and
+compresses between checks; the service snapshots before archive and `keep_lease`
+(`service.rs:1191-1216`). Measured in plan 1zz (gurjar, release, quiet): format 2 at 2.09 M
+batches encode 6.6 s, zstd 0.54 s; format 1 0.58-0.74 s. Under the 2x load of section 1 a format-2
+encode of that size would near the 15 s lease. Today's pilot books are far smaller. To be filed as
+its own issue (measure the encode on server 2 under load; move encode and compress off the task as
+here). Not claimed by this plan.
 
-## 9. Open questions
+## 9. Rollout
 
-- Q1: Is the 1000-record growth per archive attempt (missed seals of the fixture's old launch
-  time journaled in batches) expected for a mainnet fixture restarted days after its last seal?
-  It makes every range full-size. Recommended default: yes, out of scope here; T4 builds its own
-  tail.
-- Q2: Keep T5 as pins although they pass without code? Recommended default: no; they stay in this
-  plan as evidence only.
+Merges after #414. No migration (the durable row is #414's V24), no setting, no record kind. Pilot:
+routine deploy, nothing visible; evidence in CI and the load reproduction.
+
+## 10. Codex plan review 1 (REWORK), answered
+
+- P1-a, shared handle and lost retry: fixed by section 6 items 4-5 and T6. Is it a defect in #414
+  today? Partly: at c093375d `define()` clears `retry` (`archive.rs:442`) and returns a read-back
+  error without restoring it (`:458`), and the durable row is read only while `defined_here` is
+  false (`:217`). The read-back waits for an abandoned rebuild only from an earlier read-back
+  (`db.rs:1001`), and on an uncommitted range it returns `Ok(None)` without a rebuild
+  (`db.rs:1045-1047`), so in #414 alone the stall lasts until that one earlier rebuild ends:
+  bounded, not indefinite. Recommended in #414 before merge (one line, low risk): set `*retry` before
+  the read-back.
+- P1-b, other size-scaled CPU: section 5 inventory, T5.
+- P2-c, snapshot: scope narrowed; section 8.
+- P2-d, tests: T1a-c, T2 gate design, T3a-d, T4 rate/target/deadline, policy in section 6 item 6.
+- Hashes: corrected above; halving arithmetic in section 2.
+
+## 11. Open questions
+
+- Q1: Is about 1000 records per attempt (likely missed seals of the fixture's old launch time)
+  expected? Recommended default: out of scope; T4 builds its own tail.
+- Q2: Fix #414's lost `retry` there before it merges, or here? Recommended default: in #414.
