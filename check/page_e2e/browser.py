@@ -2374,6 +2374,497 @@ def history_download_overflow_and_sign_out(page, ctx, email, password, secret, s
     return second_factor(page, secret, step)
 
 
+RECEIPT_UNREAD = "The page has not read all of your history yet, so this receipt may be missing records of this order."
+
+
+def receipt(page, order):
+    return page.get_by_role("dialog", name=f"Receipt for order {order}", exact=True)
+
+
+def receipt_rows(dialog):
+    return dialog.get_by_role("list", name="Order records", exact=True).get_by_role("listitem")
+
+
+def receipt_lines(dialog):
+    return [t.strip() for t in receipt_rows(dialog).locator(".main").all_inner_texts()]
+
+
+def listed_for(page, order):
+    show(page, "History")
+    texts = page.get_by_role("list", name="History").get_by_role("listitem").all_inner_texts()
+    return [t.strip() for t in reversed(texts) if re.search(rf"\b[Oo]rder {order}\b", t)]
+
+
+def entry_button(page, pattern):
+    return history_items(page, pattern).get_by_role("button")
+
+
+def fills_of(entries, order):
+    return [e for e in entries if e["kind"] == "fill" and e["body"]["order"] == order]
+
+
+def fill_totals(fills):
+    lots = sum(int(f["body"]["lots"]) for f in fills)
+    value = sum(int(f["body"]["price"]) * int(f["body"]["lots"]) for f in fills)
+    return lots, value, sum(int(f["body"]["fee"]) for f in fills)
+
+
+def receipt_of_a_filled_order_by_keyboard(page, opened):
+    entries = history(page, opened)
+    order = next(e for e in entries if e["kind"] == "fill")["body"]["order"]
+    accepted = next(e for e in entries if e["kind"] == "order_accepted" and e["position"]["seq"] == order)
+    fills = fills_of(entries, order)
+    listed = listed_for(page, order)
+    opener = entry_button(page, f"Order accepted: order {order},")
+    expect(opener).to_have_count(1)
+    opener.focus()
+    page.keyboard.press("Enter")
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_role("button", name="Close", exact=True)).to_be_focused()
+    lines = receipt_lines(dialog)
+    if lines != listed:
+        fail(f"the receipt of order {order} lists {lines}, not the History lines of that order oldest first {listed}")
+    shown = [t for t in lines if t.startswith(f"Fill of order {order}:")]
+    if shown != [fill_text(f["body"]) for f in fills]:
+        fail(f"the receipt's fill rows {shown} are not the fills the history holds {[fill_text(f['body']) for f in fills]}")
+    expect(receipt_rows(dialog).first.locator(".sub")).to_contain_text(accepted["time"])
+    lots, value, fee = fill_totals(fills)
+    if fee <= 0 or value % lots:
+        fail(f"the journey's filled order needs a fee and one price: {fills}")
+    expect(dialog.get_by_label("Filled quantity", exact=True)).to_have_text(f"{size(lots)} BTC")
+    expect(dialog.get_by_label("Total value", exact=True)).to_have_text(f"{usdt(value)} USDT")
+    expect(dialog.get_by_label("Average price", exact=True)).to_have_text(f"{price(value // lots)} USDT")
+    expect(dialog.get_by_label("Total fee", exact=True)).to_have_text(f"{usdt(fee)} USDT")
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Filled")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(opener).to_be_focused()
+    passed(f"a_filled_orders_receipt_opened_by_keyboard_lists_its_history_lines_and_fills_character_for_character_with_integer_totals_and_escape_returns_focus: "
+           f"order {order}, {len(lines)} rows, {len(fills)} fill(s), {size(lots)} BTC, {usdt(value)} USDT, fee {usdt(fee)} USDT")
+
+
+def receipt_of_an_order_with_no_fills(page, opened):
+    entries = history(page, opened)
+    filled = {e["body"]["order"] for e in entries if e["kind"] == "fill"}
+    cancels = {e["body"]["order"]: e for e in entries if e["kind"] == "order_cancelled"}
+    order = next(e["position"]["seq"] for e in entries
+                 if e["kind"] == "order_accepted" and e["position"]["seq"] in cancels and e["position"]["seq"] not in filled)
+    listed = listed_for(page, order)
+    opener = entry_button(page, re.compile(rf"^Order {order} cancelled$"))
+    expect(opener).to_have_count(1)
+    opener.click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    if receipt_lines(dialog) != listed:
+        fail(f"the receipt of order {order} lists {receipt_lines(dialog)}, not {listed}")
+    expect(dialog.get_by_label("Totals", exact=True)).to_have_count(0)
+    expect(dialog.get_by_label("Filled quantity", exact=True)).to_have_count(0)
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text(f"Cancelled at {cancels[order]['time']}")
+    dialog.get_by_role("button", name="Close", exact=True).click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(opener).to_be_focused()
+    passed(f"an_order_with_no_fills_has_a_receipt_with_no_totals_row_that_says_it_was_cancelled: order {order}, {len(listed)} rows")
+
+
+def receipt_of_a_partly_filled_then_cancelled_order(run, page, opened):
+    status, v = signed(run.seller, "POST", "/v1/orders",
+                       {"client_id": 8_801, "side": "sell", "price": 10_000_000, "lots": 1, "tif": "gtc"})
+    if status != 200 or v.get("reply") != "accepted":
+        fail(f"the second account's sell answered {status}: {v}")
+    place(page, "buy", "100000.00", "0.0002")
+    deadline = time.monotonic() + 30
+    rest = []
+    while not rest:
+        if time.monotonic() > deadline:
+            fail("the page's 0.0002 BTC buy did not rest at 0.0001 BTC after the second account's sell")
+        rest = [o for o in page.request.get("/v1/orders/open").json()["orders"] if o["price"] == 10_000_000 and o["lots"] == 1]
+        page.wait_for_timeout(100)
+    order = rest[0]["id"]
+    expect(history_items(page, f"Fill of order {order}:")).to_have_count(1)
+    row = open_rows(page, "100000.00")
+    opener = row.get_by_role("button", name=f"Receipt of order {order}", exact=True)
+    opener.click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Still open: 0.00010000 BTC left at 100000.00 USDT")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(opener).to_be_focused()
+    write(page, row.get_by_role("button", name="Cancel"))
+    expect(open_rows(page, "100000.00")).to_have_count(0)
+    expect(history_items(page, re.compile(rf"^Order {order} cancelled$"))).to_have_count(1)
+    entries = history(page, opened)
+    fills = fills_of(entries, order)
+    cancelled = next(e for e in entries if e["kind"] == "order_cancelled" and e["body"]["order"] == order)
+    listed = listed_for(page, order)
+    entry_button(page, re.compile(rf"^Order {order} cancelled$")).click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    lines = receipt_lines(dialog)
+    want = [fill_text(f["body"]) for f in fills]
+    if lines != listed or [t for t in lines if t.startswith("Fill of order")] != want or f"Order {order} cancelled" not in lines:
+        fail(f"the receipt of the partly filled then cancelled order {order} lists {lines}, not {listed} with the fills {want} and the cancellation")
+    lots, value, fee = fill_totals(fills)
+    expect(dialog.get_by_label("Filled quantity", exact=True)).to_have_text(f"{size(lots)} BTC")
+    expect(dialog.get_by_label("Total fee", exact=True)).to_have_text(f"{usdt(fee)} USDT")
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text(f"Cancelled at {cancelled['time']}, {size(lots)} of {size(2)} BTC filled")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    passed(f"a_partly_filled_then_cancelled_orders_receipt_shows_still_open_from_open_orders_then_its_fill_and_its_cancellation_from_history: "
+           f"order {order}, {size(lots)} of {size(2)} BTC filled, {len(lines)} rows")
+
+
+def receipt_at_phone_width(page, opened):
+    order = next(e for e in history(page, opened) if e["kind"] == "fill")["body"]["order"]
+    before = page.viewport_size
+    page.set_viewport_size({"width": WIDTHS[0][0], "height": WIDTHS[0][1]})
+    opener = entry_button(page, f"Order accepted: order {order},")
+    opener.click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    found = []
+    for width in (WIDTHS[0][0], *NARROW_PX):
+        page.set_viewport_size({"width": width, "height": WIDTHS[0][1]})
+        found += [f"at {width} px: {c}" for c in small_controls(page)]
+        over, right, left = dialog.evaluate("(d) => [d.scrollWidth - d.clientWidth, d.getBoundingClientRect().right - innerWidth, d.getBoundingClientRect().left]")
+        if over > 0 or right > 0 or left < 0 or sideways(page) > 0:
+            found.append(f"at {width} px the receipt overflows: inner {over} px, right edge {right} px past the screen, left {left} px")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    page.set_viewport_size(before)
+    if found:
+        fail(f"the receipt at phone width: {found}")
+    passed(f"the_receipt_and_the_history_entries_that_open_it_are_at_least_{TARGET_PX}px_targets_and_fit_the_screen_at_{WIDTHS[0][0]}_and_{NARROW_PX[-1]}px")
+
+
+def receipt_without_an_exact_average_and_with_unread_history(page, opened):
+    entries = history(page, opened)
+    order = next(e for e in entries if e["kind"] == "fill")["body"]["order"]
+    real = fills_of(entries, order)
+    seen = {}
+
+    def plant(route):
+        if "next" in seen:
+            route.fulfill(status=200, headers={"Cache-Control": "no-store"},
+                          json={"entries": [], "next": seen["next"], "watermark": seen["watermark"], "generation": seen["generation"]})
+            return
+        answer = route.fetch()
+        body = answer.json()
+        for e in body["entries"]:
+            if "last" not in seen or e["position"]["seq"] > seen["last"]["seq"]:
+                seen["last"] = e["position"]
+        if body["next"] is not None or "last" not in seen:
+            route.fulfill(response=answer, json=body)
+            return
+        last = seen["last"]
+        planted = {**real[0], "position": {"gen": last["gen"], "seq": last["seq"] + 1},
+                   "body": {**real[0]["body"], "lots": 2, "price": int(real[0]["body"]["price"]) + 1, "fee": 0}}
+        seen["planted"] = planted
+        seen["next"] = {"gen": last["gen"], "seq": last["seq"] + 2}
+        seen["watermark"], seen["generation"] = body["watermark"], body["generation"]
+        route.fulfill(response=answer, json={**body, "entries": body["entries"] + [planted], "next": seen["next"]})
+
+    page.route(HISTORY, plant)
+    page.reload()
+    heading(page, "Trading")
+    deadline = time.monotonic() + 30
+    while "planted" not in seen:
+        if time.monotonic() > deadline:
+            fail("the page sent no history read to plant a fill in")
+        page.wait_for_timeout(100)
+    expect(history_items(page, fill_text(seen["planted"]["body"]))).to_have_count(1)
+    lots, value, _ = fill_totals(real + [seen["planted"]])
+    if value % lots == 0:
+        fail(f"the planted fill gives order {order} an exact average: {value} micro-USDT for {lots} lots")
+    entry_button(page, f"Order accepted: order {order},").click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Filled quantity", exact=True)).to_have_text(f"{size(lots)} BTC")
+    expect(dialog.get_by_label("Total value", exact=True)).to_have_text(f"{usdt(value)} USDT")
+    expect(dialog.get_by_label("Average price", exact=True)).to_have_text(
+        f"not shown: {usdt(value)} USDT for {size(lots)} BTC is not a whole number of 0.01 USDT per BTC")
+    expect(dialog.get_by_text(RECEIPT_UNREAD, exact=True)).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    page.unroute(HISTORY)
+    page.reload()
+    heading(page, "Trading")
+    passed(f"a_receipt_whose_average_is_not_a_whole_tick_shows_the_total_value_and_quantity_instead_and_says_when_the_history_was_not_all_read: "
+           f"{usdt(value)} USDT for {size(lots)} BTC")
+
+
+REFUSED_TEXT = "Order rejected: buy 0.00010000 BTC at 94000.00 USDT: the price is too far from the reference"
+
+
+def receipt_of_a_refused_order(page, opened):
+    entries = history(page, opened)
+    accepted = next(e for e in entries if e["kind"] == "order_accepted")
+    seen = {}
+
+    def plant(route):
+        answer = route.fetch()
+        body = answer.json()
+        for e in body["entries"]:
+            if "last" not in seen or e["position"]["seq"] > seen["last"]["seq"]:
+                seen["last"] = e["position"]
+        if body["next"] is not None or "last" not in seen or "planted" in seen:
+            route.fulfill(response=answer, json=body)
+            return
+        last = seen["last"]
+        seen["planted"] = {"position": {"gen": last["gen"], "seq": last["seq"] + 1}, "time": accepted["time"], "kind": "order_rejected",
+                           "body": {"client_id": 77_001, "side": "buy", "price": 9_400_000, "lots": 1, "tif": "gtc", "reference": None, "reason": "collar"}}
+        route.fulfill(response=answer, json={**body, "entries": body["entries"] + [seen["planted"]]})
+
+    page.route(HISTORY, plant)
+    page.reload()
+    heading(page, "Trading")
+    opener = entry_button(page, REFUSED_TEXT)
+    expect(opener).to_have_count(1)
+    opener.click()
+    dialog = page.get_by_role("dialog", name="Receipt for a refused order", exact=True)
+    expect(dialog).to_be_visible()
+    if receipt_lines(dialog) != [REFUSED_TEXT]:
+        fail(f"the refused order's receipt lists {receipt_lines(dialog)}, not its one History line")
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Refused: the price is too far from the reference")
+    expect(dialog.get_by_label("Totals", exact=True)).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(opener).to_be_focused()
+    page.unroute(HISTORY)
+    page.reload()
+    heading(page, "Trading")
+    passed("a_refused_orders_receipt_names_the_refusal_reason_and_has_no_totals: a planted order_rejected record, as no real place writes one (admission refuses first)")
+
+
+def receipt_says_filled_when_open_orders_still_list_it(page, opened):
+    entries = history(page, opened)
+    fill = next(e for e in entries if e["kind"] == "fill")
+    order = fill["body"]["order"]
+    accepted = next(e for e in entries if e["kind"] == "order_accepted" and e["position"]["seq"] == order)
+
+    def stale(route):
+        answer = route.fetch()
+        body = answer.json()
+        body["orders"] = body["orders"] + [{"id": order, "side": accepted["body"]["side"], "price": accepted["body"]["price"], "lots": accepted["body"]["lots"],
+                                            "tif": accepted["body"]["tif"], "batch": None, "seq": order, "fee_reserved": "0", "queued": []}]
+        route.fulfill(response=answer, json=body)
+
+    page.route("**/v1/orders/open", stale)
+    show(page, "Trade")
+    expect(page.get_by_role("list", name="Open orders").get_by_role("listitem").filter(has_text=f"order {order} ")).to_have_count(1)
+    entry_button(page, f"Order accepted: order {order},").click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Filled")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    page.unroute("**/v1/orders/open")
+    show(page, "Trade")
+    expect(page.get_by_role("list", name="Open orders").get_by_role("listitem").filter(has_text=f"order {order} ")).to_have_count(0)
+    passed(f"a_filled_orders_receipt_says_filled_from_its_history_even_when_an_open_orders_read_taken_before_the_fill_still_lists_it: order {order}")
+
+
+def open_id(page, ticks, lots):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        found = [o for o in page.request.get("/v1/orders/open").json()["orders"] if o["price"] == ticks and o["lots"] == lots]
+        if found:
+            return found[0]["id"]
+        page.wait_for_timeout(100)
+    fail(f"no open order of {lots} lots at {ticks} ticks within 30 s")
+
+
+def modify(page, order, body):
+    csrf = session(page)["csrf"]
+    answer = page.request.patch(f"/v1/orders/{order}", data=json.dumps(body),
+                                headers={"Content-Type": "application/json", "Origin": BASE, "X-CSRF-Token": csrf})
+    if answer.status != 200 or answer.json().get("reply") not in ("modified", "replaced", "queued"):
+        fail(f"PATCH /v1/orders/{order} {body} answered {answer.status}: {answer.text()}")
+
+
+def receipt_of_a_lowered_then_filled_order(run, page, opened):
+    place(page, "buy", "100000.00", "0.0002")
+    order = open_id(page, 10_000_000, 2)
+    modify(page, order, {"price": 10_000_000, "lots": 1, "expected": 2})
+    lowered = re.compile(rf"^Order {order} lowered to 0\.00010000 BTC$")
+    expect(history_items(page, lowered)).to_have_count(1)
+    status, v = signed(run.seller, "POST", "/v1/orders",
+                       {"client_id": 8_802, "side": "sell", "price": 10_000_000, "lots": 1, "tif": "gtc"})
+    if status != 200 or v.get("reply") != "accepted":
+        fail(f"the second account's sell answered {status}: {v}")
+    expect(history_items(page, f"Fill of order {order}:")).to_have_count(1)
+    fills = fills_of(history(page, opened), order)
+    listed = listed_for(page, order)
+    entry_button(page, lowered).click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    if receipt_lines(dialog) != listed:
+        fail(f"the receipt of the lowered order {order} lists {receipt_lines(dialog)}, not {listed}")
+    lots, value, fee = fill_totals(fills)
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Filled")
+    expect(dialog.get_by_label("Filled quantity", exact=True)).to_have_text(f"{size(lots)} BTC")
+    expect(dialog.get_by_label("Total value", exact=True)).to_have_text(f"{usdt(value)} USDT")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    passed(f"an_order_lowered_from_0_0002_to_0_0001_btc_then_filled_for_0_0001_btc_has_a_receipt_that_says_filled: order {order}, {len(listed)} rows")
+
+
+def receipt_of_a_replaced_order(page, opened):
+    place(page, "buy", "94500.00", "0.0001")
+    order = open_id(page, 9_450_000, 1)
+    modify(page, order, {"price": 9_440_000, "lots": 1, "expected": 1})
+    replaced = re.compile(rf"^Order {order} replaced at 94400\.00 USDT, 0\.00010000 BTC$")
+    expect(history_items(page, replaced)).to_have_count(1)
+    record = next(e for e in history(page, opened) if e["kind"] == "order_replaced" and e["body"]["order"] == order)
+    new = record["position"]["seq"]
+    entry_button(page, replaced).click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text(f"Replaced by order {new} at {record['time']}")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(history_items(page, re.compile(rf"^Fee reserve of order {new} released: "))).to_have_count(1)
+    opening = [t for t in listed_for(page, order) if t.startswith(f"Order {order} replaced")] + listed_for(page, new)
+    row = open_rows(page, "94400.00")
+    row.get_by_role("button", name=f"Receipt of order {new}", exact=True).click()
+    dialog = receipt(page, new)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Still open: 0.00010000 BTC left at 94400.00 USDT")
+    if receipt_lines(dialog) != opening:
+        fail(f"the new order {new}'s receipt lists {receipt_lines(dialog)}, not its History lines {opening}, starting with the replacement that opened it")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    write(page, row.get_by_role("button", name="Cancel"))
+    expect(open_rows(page, "94400.00")).to_have_count(0)
+    passed(f"a_replaced_orders_receipt_names_the_new_order_and_the_new_orders_receipt_opens_from_the_replacement: order {order} replaced by {new}")
+
+
+def receipt_of_an_expired_order(page, opened):
+    place(page, "buy", "94200.00", "0.0001", tif="IOC")
+    deadline = time.monotonic() + 30
+    found = []
+    while not found:
+        if time.monotonic() > deadline:
+            fail("the IOC buy at 94200.00 did not expire within 30 s")
+        entries = history(page, opened)
+        ioc = [e["position"]["seq"] for e in entries if e["kind"] == "order_accepted" and e["body"]["price"] == 9_420_000]
+        found = [e for e in entries if e["kind"] == "order_expired" and e["body"]["order"] in ioc]
+        page.wait_for_timeout(100)
+    order, when = found[0]["body"]["order"], found[0]["time"]
+    entry_button(page, re.compile(rf"^Order {order} expired$")).click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text(f"Expired at {when}")
+    expect(dialog.get_by_label("Totals", exact=True)).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    passed(f"an_unfilled_next_batch_only_orders_receipt_says_expired: order {order}")
+
+
+def receipt_of_an_order_cancelled_by_cancel_all(page, opened):
+    place(page, "buy", "94300.00", "0.0001")
+    order = open_id(page, 9_430_000, 1)
+    cancel_all(page)
+    expect(open_rows(page, "94300.00")).to_have_count(0)
+    deadline = time.monotonic() + 30
+    ends = []
+    while not ends:
+        if time.monotonic() > deadline:
+            fail(f"no record of order {order}'s cancel within 30 s")
+        ends = [e for e in history(page, opened) if (e["kind"] == "order_cancelled" and e["body"]["order"] == order)
+                or (e["kind"] == "cancel_all" and order in e["body"].get("cancelled", []))]
+        page.wait_for_timeout(100)
+    end = ends[0]
+    words = "Cancelled by Cancel all" if end["kind"] == "cancel_all" else "Cancelled"
+    entry_button(page, f"Order accepted: order {order},").click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text(f"{words} at {end['time']}")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    passed(f"an_order_ended_by_cancel_all_has_a_receipt_that_says_when: order {order}, ended by its {end['kind']} record")
+
+
+def receipt_follows_records_that_arrive_while_it_is_open(page, opened):
+    place(page, "buy", "94600.00", "0.0001")
+    order = open_id(page, 9_460_000, 1)
+    opener = entry_button(page, f"Order accepted: order {order},")
+    expect(opener).to_have_count(1)
+    opener.focus()
+    page.keyboard.press("Enter")
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Still open: 0.00010000 BTC left at 94600.00 USDT")
+    close = dialog.get_by_role("button", name="Close", exact=True)
+    expect(close).to_be_focused()
+    answer = page.request.delete(f"/v1/orders/{order}", headers={"Origin": BASE, "X-CSRF-Token": session(page)["csrf"]})
+    if answer.status != 200:
+        fail(f"DELETE /v1/orders/{order} answered {answer.status}: {answer.text()}")
+    cancelled = re.compile(rf"^Order {order} cancelled$")
+    deadline = time.monotonic() + 30
+    ends = []
+    while not ends:
+        if time.monotonic() > deadline:
+            fail(f"no order_cancelled record of order {order} within 30 s")
+        ends = [e for e in history(page, opened) if e["kind"] == "order_cancelled" and e["body"]["order"] == order]
+        page.wait_for_timeout(100)
+    expect(dialog.get_by_label("Outcome", exact=True)).to_have_text(f"Cancelled at {ends[0]['time']}")
+    expect(receipt_rows(dialog).locator(".main").filter(has_text=cancelled)).to_have_count(1)
+    expect(close).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    listed = listed_for(page, order)
+    entry_button(page, f"Order accepted: order {order},").click()
+    expect(receipt(page, order)).to_be_visible()
+    if receipt_lines(receipt(page, order)) != listed:
+        fail(f"order {order}'s receipt lists {receipt_lines(receipt(page, order))}, not {listed}")
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    passed(f"an_open_receipt_follows_the_history_as_it_loads_a_cancel_read_while_it_is_open_shows_with_focus_kept_on_close: order {order}")
+
+
+LIST_SPY = """
+() => {
+  const real = document.createElement.bind(document);
+  window.__lists = 0;
+  window.__realCreate = real;
+  document.createElement = (tag, ...rest) => {
+    if (String(tag).toLowerCase() === "ul") window.__lists += 1;
+    return real(tag, ...rest);
+  };
+}
+"""
+
+
+def receipt_is_not_rebuilt_while_nothing_changes(page, opened):
+    place(page, "buy", "94700.00", "0.0001")
+    order = open_id(page, 9_470_000, 1)
+    expect(history_items(page, re.compile(rf"^Fee reserve of order {order} released: "))).to_have_count(1)
+    entry_button(page, f"Order accepted: order {order},").click()
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    rows = receipt_rows(dialog)
+    rows.first.evaluate("(li) => { li.__kept = true; }")
+    page.evaluate(LIST_SPY)
+    for _ in range(3):
+        with page.expect_response(HISTORY):
+            pass
+        with page.expect_response(re.compile(r".*/v1/orders/open$")):
+            pass
+    built, kept = page.evaluate("() => [window.__lists, document.querySelector('#receipt li').__kept === true]")
+    page.evaluate("() => { document.createElement = window.__realCreate; }")
+    if built or not kept:
+        fail(f"with nothing new for order {order} over three history and open-orders reads, the open receipt built {built} new record lists and its first row was {'kept' if kept else 'replaced'}")
+    answer = page.request.delete(f"/v1/orders/{order}", headers={"Origin": BASE, "X-CSRF-Token": session(page)["csrf"]})
+    if answer.status != 200:
+        fail(f"DELETE /v1/orders/{order} answered {answer.status}: {answer.text()}")
+    expect(rows.locator(".main").filter(has_text=re.compile(rf"^Order {order} cancelled$"))).to_have_count(1)
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    passed(f"an_open_receipt_builds_nothing_and_keeps_its_rows_while_no_record_changes_then_shows_a_new_record: order {order}, 3 quiet reads")
+
+
 def origins(run):
     bad = sorted({r.url for r in run.requests if not r.url.startswith(BASE + "/")})
     if bad:
@@ -2895,6 +3386,19 @@ def main():
             return
         ctx, page, email, password, secret, step, opened = main_flow(run)
         history_download(run, page, opened)
+        receipt_of_a_filled_order_by_keyboard(page, opened)
+        receipt_of_an_order_with_no_fills(page, opened)
+        receipt_of_a_partly_filled_then_cancelled_order(run, page, opened)
+        receipt_at_phone_width(page, opened)
+        receipt_without_an_exact_average_and_with_unread_history(page, opened)
+        receipt_of_a_refused_order(page, opened)
+        receipt_says_filled_when_open_orders_still_list_it(page, opened)
+        receipt_of_a_lowered_then_filled_order(run, page, opened)
+        receipt_of_a_replaced_order(page, opened)
+        receipt_of_an_expired_order(page, opened)
+        receipt_of_an_order_cancelled_by_cancel_all(page, opened)
+        receipt_follows_records_that_arrive_while_it_is_open(page, opened)
+        receipt_is_not_rebuilt_while_nothing_changes(page, opened)
         step = history_download_overflow_and_sign_out(page, ctx, email, password, secret, step)
         held = password_change(run)
         refusals(run, page)
