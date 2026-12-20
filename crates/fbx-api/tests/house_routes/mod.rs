@@ -870,6 +870,17 @@ async fn custody_gas_is_bounded_by_each_attempts_prepared_terms() {
         before - i128::try_from(fee).expect("fee"),
         "a spender shared by two attempts is charged once"
     );
+    let head = c.head().await;
+    let (status, repeat) = post(&c, path, &failure).await;
+    assert_eq!(
+        (status, repeat["first"].as_bool()),
+        (200, Some(false)),
+        "the same failure answers its record: {repeat}"
+    );
+    assert_eq!(c.head().await, head, "a repeat writes nothing");
+    refused(&c, path, &both(Value::Null), "").await;
+    refused(&c, path, &both(gas(21_001, 55_000_000_000)), "").await;
+    refused(&c, path, &both(gas(20_000 + 1_000, 55_000_000_000 - 1)), "").await;
 
     let (s, clock) = Box::pin(rehearsal(89)).await;
     let c = InProcess {
@@ -1076,6 +1087,40 @@ async fn read(c: &InProcess<'_>, path: String) -> Value {
     let (status, answer) = c.call("GET", &path, None).await;
     assert_eq!(status, 200, "{path}: {answer}");
     answer
+}
+
+/// Plan 1zr S6 build plan row 4 and section 6: `gas` is a field of a pilot-rules journal's call
+/// only; present on a test journal's `completed` or `paid_twice`, even null, it is 400 before the
+/// lease is checked.
+#[tokio::test]
+async fn a_gas_field_is_malformed_on_a_test_journals_receipts() {
+    let (s, clock, ids) = matrix_test_journal(LEASE).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    for (path, id) in [
+        ("/internal/v1/completed", ids.w1),
+        ("/internal/v1/paid_twice", ids.w2),
+    ] {
+        for value in [Value::Null, gas(21_000, 1)] {
+            let mut body = json!({
+                "holder": OTHER_HOLDER, "token": 1, "id": id, "attempt": 1, "txid": "11".repeat(32),
+                "block": block(0x11, 1), "network_fee": "21000", "gas": value,
+            });
+            if path.ends_with("paid_twice") {
+                body["amount"] = json!("1");
+            }
+            let head = c.head().await;
+            let (status, answer) = c.call("POST", path, Some(&body)).await;
+            assert_eq!(
+                (status, answer["code"].as_str()),
+                (400, Some("malformed")),
+                "{path} with gas {value}: {answer}"
+            );
+            assert_eq!(c.head().await, head, "{path}: nothing is written");
+        }
+    }
 }
 
 fn of_id(list: &Value, id: u64) -> Value {

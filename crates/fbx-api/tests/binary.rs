@@ -8483,6 +8483,10 @@ fn with_token(body: &Value, token: i64) -> Value {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "every spelling of the resolution route on the custody listener, then the operators' resolution"
+)]
 async fn a_custody_credential_cannot_resolve_its_own_uncertain_attempt() {
     use house_journey::{self as hj, REHEARSAL};
     let dir = tempfile::tempdir().expect("a directory");
@@ -8530,6 +8534,34 @@ async fn a_custody_credential_cannot_resolve_its_own_uncertain_attempt() {
         Ok(404),
         "the custody listener routes no resolution"
     );
+    let resolving = |path: &str| path.contains("resol");
+    let custody_paths = fbx_api::internal::custody_calls();
+    assert!(
+        !custody_paths.iter().any(|(_, path)| resolving(path)),
+        "the custody router builds no resolution route: {custody_paths:?}"
+    );
+    for (_, path) in fbx_api::internal::operator_calls()
+        .into_iter()
+        .filter(|(_, path)| resolving(path))
+    {
+        let last = path.rsplit('/').next().expect("a segment");
+        for spelling in [
+            path.to_owned(),
+            format!("/internal/v1/{last}"),
+            format!("/internal/v1/pilot/{last}"),
+        ] {
+            assert_eq!(
+                status_on(
+                    &setup.custody_client,
+                    "POST",
+                    &internal_url(t.custody, &spelling)
+                )
+                .await,
+                Ok(404),
+                "{spelling} is not served on the custody listener"
+            );
+        }
+    }
     let sent = hj::line(REHEARSAL, 61)["body"].clone();
     tls_refused(
         &t,
