@@ -1,0 +1,6 @@
+services:
+  exchange:
+    environment:
+      FBX_LAUNCH_TERMS: /run/fbx-terms/terms.json
+    volumes:
+      - ${FBX_PRUNE_TERMS:?FBX_PRUNE_TERMS must name the rehearsal's launch terms}:/run/fbx-terms/terms.json:ro
