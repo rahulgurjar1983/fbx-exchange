@@ -25,7 +25,11 @@ fn state_as(head: Checkpoint, book: &Book, format: u32) -> Result<Value, String>
         .as_ref()
         .ok_or("encoding 4 holds a record format 2 state; this one is format 1's")?;
     let parts = ledgers.encoding_4()?;
-    let bytes = encoding3::book_bytes(book)?;
+    let bytes = if format == FORMAT_5 {
+        encoding3::book_bytes_kept(book, &book.kept_batches())?
+    } else {
+        encoding3::book_bytes(book)?
+    };
     let mut at = 0_usize;
     let book_value = read(&bytes, &mut at, 0)?;
     let null_or = |p: Option<fbx_journal::Position>| p.map_or(Value::Null, position);

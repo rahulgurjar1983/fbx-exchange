@@ -1073,7 +1073,7 @@ impl Book {
 
     /// K(state): the batches a live order, the sealed batch and the orders it seals, and the
     /// rotation numbers name (spec 001zz section 5, S2).
-    fn kept_batches(&self) -> BTreeSet<u64> {
+    pub(crate) fn kept_batches(&self) -> BTreeSet<u64> {
         let mut keep = BTreeSet::new();
         for batch in self.engine.live_batches().flatten() {
             keep.insert(batch.get());

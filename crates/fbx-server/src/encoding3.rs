@@ -581,7 +581,7 @@ impl Object {
             record_format: RECORD_FORMAT,
             assets: format_1_assets(),
             terms: Terms::format_1(),
-            book: BookWire::from_book(book)?,
+            book: BookWire::from_book(book, None)?,
         })
     }
 
@@ -675,7 +675,17 @@ fn rising<T: PartialOrd>(what: &str, keys: impl Iterator<Item = T>) -> Result<()
 /// 2, section 6).
 pub(crate) fn book_bytes(book: &Book) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    ciborium::into_writer(&BookWire::from_book(book)?, &mut bytes).map_err(|e| e.to_string())?;
+    ciborium::into_writer(&BookWire::from_book(book, None)?, &mut bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// [`book_bytes`] with `book.batches` cut to `keep`, without copying the batches outside it:
+/// the book encoding 5 holds (spec 001zz section 5, S2).
+pub(crate) fn book_bytes_kept(book: &Book, keep: &BTreeSet<u64>) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&BookWire::from_book(book, Some(keep))?, &mut bytes)
+        .map_err(|e| e.to_string())?;
     Ok(bytes)
 }
 
@@ -735,14 +745,21 @@ impl BookWire {
         })
     }
 
-    fn from_book(book: &Book) -> Result<Self, String> {
-        Ok(Self {
-            engine: EngineWire::from_state(book.engine.state())?,
-            batches: book
+    fn from_book(book: &Book, keep: Option<&BTreeSet<u64>>) -> Result<Self, String> {
+        let batches = match keep {
+            None => book
                 .batches
                 .iter()
                 .map(|(b, p)| (*b, Pos::of(*p)))
                 .collect(),
+            Some(keep) => keep
+                .iter()
+                .filter_map(|b| book.batches.get(b).map(|p| (*b, Pos::of(*p))))
+                .collect(),
+        };
+        Ok(Self {
+            engine: EngineWire::from_state(book.engine.state())?,
+            batches,
             sealed: book.sealed.map(Pos::of),
             reference: book.reference.map(Price::ticks),
             placed: book
