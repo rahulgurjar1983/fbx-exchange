@@ -13,6 +13,7 @@ pub struct Stopped {
 use crate::db::{Breach, JournalDb};
 use crate::error::IoError;
 use crate::reader::ArchiveReader;
+use crate::rebuild::Built;
 use crate::store::SegmentStore;
 
 /// The writer's archive loop (spec 1 Records 3).
@@ -25,6 +26,7 @@ pub struct Archiver {
     unchecked: bool,
     retry: Option<Retry>,
     defined_here: bool,
+    pace: u32,
 }
 
 /// The range the next definition at `first` tries after an uncertain failure left no row, kept
@@ -130,6 +132,7 @@ impl Archiver {
             unchecked,
             retry: None,
             defined_here: false,
+            pace: u32::MAX,
         })
     }
 
@@ -185,7 +188,7 @@ impl Archiver {
         &mut self,
         db: &mut JournalDb,
         store: &SegmentStore,
-        stops: &mut (dyn FnMut(&Segment) -> bool + Send),
+        stops: &mut (dyn FnMut(&Built) -> bool + Send),
         acked: &mut (dyn FnMut(u64) + Send),
     ) -> Result<Option<Stopped>, IoError> {
         if self.unchecked {
@@ -196,13 +199,14 @@ impl Archiver {
         unit(db).await?;
         for key in db.segments_from(done.saturating_add(1)).await? {
             unit(db).await?;
-            let segment = defined(db, key.first()).await?;
+            let built = defined(db, key.first()).await?;
             unit(db).await?;
-            store.put(&segment).await?;
-            self.acknowledged = Some(end(&segment));
+            store.put_built(&built).await?;
+            let segment = built.segment();
+            self.acknowledged = Some(end(segment));
             acked(segment.last());
-            if stops(&segment) {
-                return Ok(Some(stopped(&segment)));
+            if stops(&built) {
+                return Ok(Some(stopped(segment)));
             }
         }
         unit(db).await?;
@@ -212,7 +216,10 @@ impl Archiver {
         while tail > last_defined {
             let first = last_defined.saturating_add(1);
             unit(db).await?;
-            let mut last = db.generation_end(first).await?;
+            let mut last = db
+                .generation_end(first)
+                .await?
+                .min(first.saturating_add(u64::from(self.pace).saturating_sub(1)));
             let kept = self.retry.is_some_and(|r| r.first == first);
             if !self.defined_here && !kept {
                 unit(db).await?;
@@ -223,15 +230,23 @@ impl Archiver {
                 }
             }
             unit(db).await?;
-            let segment = define(db, first, last, &mut self.retry, !self.defined_here).await?;
+            let built = Box::pin(define(
+                db,
+                (first, last),
+                &mut self.retry,
+                !self.defined_here,
+                &mut self.pace,
+            ))
+            .await?;
             self.defined_here = true;
             unit(db).await?;
-            store.put(&segment).await?;
-            self.acknowledged = Some(end(&segment));
+            store.put_built(&built).await?;
+            let segment = built.segment();
+            self.acknowledged = Some(end(segment));
             acked(segment.last());
             last_defined = segment.last();
-            if stops(&segment) {
-                return Ok(Some(stopped(&segment)));
+            if stops(&built) {
+                return Ok(Some(stopped(segment)));
             }
         }
         Ok(None)
@@ -423,13 +438,19 @@ impl Archiver {
 /// Fails as [`JournalDb::define_segment`] when the failure is not uncertain, and with the last
 /// uncertain failure once a one-record range still does not commit or the acknowledgment budget
 /// runs out.
+///
+/// The archiver's `pace` (plan 1zzb section 6) caps the records of every definition. A definition
+/// whose own rebuild missed its deadline sets it to half the records it had parsed, one at least,
+/// and ends the step, so the next step tries that many while the cancelled rebuild winds down; a
+/// definition that waited for an earlier rebuild keeps the
+/// range; a definition that commits in under a third of the statement bound doubles it.
 async fn define(
     db: &mut JournalDb,
-    first: u64,
-    last: u64,
+    (first, last): (u64, u64),
     retry: &mut Option<Retry>,
     noting: bool,
-) -> Result<Segment, IoError> {
+    pace: &mut u32,
+) -> Result<Built, IoError> {
     let kept = retry.filter(|r| r.first == first);
     let mut uncertain_before = kept.is_some();
     let mut next = kept.map_or(
@@ -450,18 +471,33 @@ async fn define(
             db.note_definition_attempt(first, next.last).await?;
             unit(db).await?;
         }
-        match db.define_segment(first, next.last).await {
-            Ok(segment) => {
+        let asked = Instant::now();
+        match Box::pin(db.define_built(first, next.last)).await {
+            Ok(built) => {
                 *retry = None;
-                return Ok(segment);
+                if asked.elapsed()
+                    < fbx_budget::STATEMENT_BOUND
+                        .checked_div(3)
+                        .unwrap_or_default()
+                {
+                    *pace = pace.saturating_mul(2);
+                }
+                return Ok(built);
+            }
+            Err(e) if e.is_waited() => return Err(e),
+            Err(e) if let Some(done) = e.late_done() => {
+                *pace = u32::try_from(done.checked_div(2).unwrap_or(0))
+                    .unwrap_or(u32::MAX)
+                    .max(1);
+                return Err(e);
             }
             Err(e) if uncertain(&e) => {
                 uncertain_before = true;
                 *retry = Some(next);
-                match db.segment(first).await {
-                    Ok(Some(segment)) => {
+                match Box::pin(db.segment_built(first)).await {
+                    Ok(Some(built)) => {
                         *retry = None;
-                        return Ok(segment);
+                        return Ok(built);
                     }
                     Ok(None) => {}
                     Err(read) if read.is_connection() => return Err(e),
@@ -481,9 +517,9 @@ async fn define(
                 }
             }
             Err(e) if uncertain_before && e.is_chain_break() => {
-                if let Some(segment) = db.segment(first).await? {
+                if let Some(built) = Box::pin(db.segment_built(first)).await? {
                     *retry = None;
-                    return Ok(segment);
+                    return Ok(built);
                 }
                 return Err(e);
             }
@@ -527,7 +563,7 @@ impl Held {
         key: SegmentKey,
     ) -> Result<Self, IoError> {
         unit(db).await?;
-        let segment = defined(db, key.first()).await?;
+        let segment = defined(db, key.first()).await?.into_segment();
         unit(db).await?;
         let present = store.get_checked(&segment).await?.is_some();
         Ok(Self { segment, present })
@@ -622,8 +658,8 @@ fn last_time(segment: &Segment) -> Result<fbx_journal::UtcMicros, IoError> {
         .ok_or(IoError::invalid("empty segment"))
 }
 
-async fn defined(db: &mut JournalDb, first: u64) -> Result<Segment, IoError> {
-    db.segment(first)
+async fn defined(db: &mut JournalDb, first: u64) -> Result<Built, IoError> {
+    Box::pin(db.segment_built(first))
         .await?
         .ok_or_else(|| IoError::chain_break(format!("segment {first} is listed but not defined")))
 }

@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 use crate::Schema;
 use crate::error::IoError;
+use crate::rebuild::Built;
 use crate::trace::{Event, Trace};
 
 mod embedded {
@@ -251,7 +252,7 @@ pub struct JournalDb {
     segment_body_max: usize,
     bounds: JournalBounds,
     unusable: std::sync::atomic::AtomicBool,
-    abandoned: Option<tokio::task::JoinHandle<Result<Segment, IoError>>>,
+    slot: Option<Box<crate::rebuild::Worker>>,
     #[cfg(feature = "test-util")]
     plants: Box<Plants>,
 }
@@ -266,6 +267,8 @@ struct Plants {
     read_back_delay: std::sync::Mutex<Option<(Duration, Duration)>>,
     rebuild_delay: std::sync::Mutex<Option<Duration>>,
     read_bound: std::sync::Mutex<Option<Duration>>,
+    rebuilds: std::sync::Mutex<std::collections::VecDeque<crate::rebuild::RebuildPlant>>,
+    before_send: std::sync::Mutex<Option<crate::rebuild::RebuildGate>>,
 }
 
 #[cfg(feature = "test-util")]
@@ -283,6 +286,20 @@ impl Plants {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take(),
         )
+    }
+
+    /// The plant for the next rebuild: the first planted, the last one staying for every later
+    /// rebuild.
+    fn next_rebuild(&self) -> Option<crate::rebuild::RebuildPlant> {
+        let mut plants = self
+            .rebuilds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if plants.len() > 1 {
+            plants.pop_front()
+        } else {
+            plants.front().cloned()
+        }
     }
 }
 
@@ -420,7 +437,7 @@ impl JournalDb {
             segment_body_max: Self::default_segment_body_max(),
             bounds,
             unusable: std::sync::atomic::AtomicBool::new(false),
-            abandoned: None,
+            slot: None,
             #[cfg(feature = "test-util")]
             plants: Box::default(),
         };
@@ -498,6 +515,28 @@ impl JournalDb {
             .rebuild_delay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(delay);
+    }
+
+    /// Slows or holds this session's rebuilds: each rebuild takes the first plant left, and the
+    /// last stays for every rebuild after it.
+    #[cfg(feature = "test-util")]
+    pub fn plant_rebuilds_for_test(&self, plants: Vec<crate::rebuild::RebuildPlant>) {
+        *self
+            .plants
+            .rebuilds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = plants.into();
+    }
+
+    /// Holds the next [`JournalDb::define_built`], after its rebuild is joined and before its
+    /// definition is sent, until `gate` opens, as a task descheduled there would be.
+    #[cfg(feature = "test-util")]
+    pub fn pause_before_send_for_test(&self, gate: crate::rebuild::RebuildGate) {
+        *self
+            .plants
+            .before_send
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
     }
 
     /// Sets a smaller segment body limit for this writer and its archiver.
@@ -832,19 +871,120 @@ impl JournalDb {
     /// A call whose client-side bound runs out may still have committed, so the archiver reads
     /// [`JournalDb::segment`] before defining the range again (plan 1j section 4.2).
     pub async fn define_segment(&mut self, first: u64, last: u64) -> Result<Segment, IoError> {
+        Box::pin(self.define_built(first, last))
+            .await
+            .map(Built::into_segment)
+    }
+
+    /// [`JournalDb::define_segment`], answering the segment with what the archive path needs
+    /// from its records (plan 1zzb section 6).
+    ///
+    /// One deadline, [`JournalBounds::statement`] from the call, covers it all. The rows are
+    /// fetched under it; the segment is rebuilt by a worker on tokio's blocking pool, held in the
+    /// session's one slot before the call first waits, and the call waits for it only until the
+    /// deadline. The definition is then sent bounded by the time left to the deadline, computed at
+    /// the send; with none left nothing is sent.
+    ///
+    /// # Errors
+    ///
+    /// As [`JournalDb::define_segment`], and before anything is sent: with
+    /// [`IoError::is_waited`] when an earlier rebuild still held the slot at the deadline, and
+    /// with [`IoError::is_late`] when this call's own rebuild, or the time left for its statement,
+    /// ran out (the records parsed by then in [`IoError::late_done`]). A deadline spent fetching
+    /// the rows is the bound's unanswered refusal, as any statement's.
+    pub async fn define_built(&mut self, first: u64, last: u64) -> Result<Built, IoError> {
         self.statement()?;
         #[cfg(feature = "test-util")]
         let fault = self.plants.definition_fault.take();
         #[cfg(feature = "test-util")]
+        if let Some(segment) = self.planted_fault(fault.as_ref(), first, last).await? {
+            return Ok(segment);
+        }
+        let bound = self.bounds.statement;
+        let Some(deadline) = tokio::time::Instant::now().checked_add(bound) else {
+            return Err(IoError::unanswered(bound));
+        };
+        if !self.slot_clear_by(deadline).await {
+            return Err(IoError::waited(bound));
+        }
+        let lines = bounded_until(deadline, bound, async {
+            Ok(self
+                .client
+                .query(
+                    "SELECT line FROM journal WHERE seq BETWEEN $1 AND $2 ORDER BY seq",
+                    &[&seq_param(first)?, &seq_param(last)?],
+                )
+                .await?)
+        })
+        .await?;
+        let job = self.job(
+            (first, last),
+            lines,
+            None,
+            deadline,
+            #[cfg(feature = "test-util")]
+            self.plants.next_rebuild(),
+        );
+        let built = self.rebuilt_by(deadline, bound, job).await?;
+        #[cfg(feature = "test-util")]
+        self.planted_pause_before_send().await;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(IoError::late(
+                bound,
+                built
+                    .segment()
+                    .last()
+                    .saturating_sub(first)
+                    .saturating_add(1),
+            ));
+        }
+        if !segment_fits(built.segment().bytes().len(), self.segment_body_max) {
+            return Err(IoError::invalid("segment exceeds the body limit"));
+        }
+        bounded_until(deadline, bound, async {
+            self.client
+                .execute(
+                    "SELECT fbx_define_segment($1, $2, $3)",
+                    &[&self.epoch, &seq_param(first)?, &seq_param(last)?],
+                )
+                .await
+                .map_err(IoError::from_database)
+        })
+        .await?;
+        #[cfg(feature = "test-util")]
         match fault.as_ref() {
+            Some(DefinitionFault::AfterCommit) => {
+                return Err(IoError::unanswered(self.bounds.statement));
+            }
+            Some(DefinitionFault::AfterCommitUnseen) => {
+                self.plants
+                    .hide_segment_read
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(IoError::unanswered(self.bounds.statement));
+            }
+            _ => {}
+        }
+        Ok(built)
+    }
+
+    /// Runs a planted definition fault that answers before the real path: `Some` for a fault
+    /// that lets the definition commit as usual, `None` to go on.
+    #[cfg(feature = "test-util")]
+    async fn planted_fault(
+        &mut self,
+        fault: Option<&DefinitionFault>,
+        first: u64,
+        last: u64,
+    ) -> Result<Option<Built>, IoError> {
+        match fault {
             Some(DefinitionFault::BeforeCommit) => {
                 build(&self.client, first, last).await?;
-                return Err(IoError::unanswered(self.bounds.statement));
+                Err(IoError::unanswered(self.bounds.statement))
             }
             Some(DefinitionFault::BeforeCommitAfterAppending(records)) => {
                 self.append(records).await?;
                 build(&self.client, first, last).await?;
-                return Err(IoError::unanswered(self.bounds.statement));
+                Err(IoError::unanswered(self.bounds.statement))
             }
             Some(DefinitionFault::BeforeCommitFor(times)) => {
                 if *times > 1 {
@@ -852,7 +992,7 @@ impl JournalDb {
                         Some(DefinitionFault::BeforeCommitFor(times.saturating_sub(1)));
                 }
                 build(&self.client, first, last).await?;
-                return Err(IoError::unanswered(self.bounds.statement));
+                Err(IoError::unanswered(self.bounds.statement))
             }
             Some(DefinitionFault::OutlastsTheBoundAbove(records)) => {
                 self.plants.definition_fault =
@@ -866,6 +1006,7 @@ impl JournalDb {
                     tokio::time::sleep(self.bounds.statement).await;
                     return Err(IoError::unanswered(self.bounds.statement));
                 }
+                Ok(None)
             }
             Some(DefinitionFault::ServerEndsAbove(records)) => {
                 self.plants.definition_fault = Some(DefinitionFault::ServerEndsAbove(*records));
@@ -887,45 +1028,89 @@ impl JournalDb {
                     .await?;
                     return Err(IoError::unanswered(self.bounds.statement));
                 }
+                Ok(None)
             }
-            Some(DefinitionFault::StopAfterNote) => {
-                return Err(IoError::invalid(
-                    "the process stopped after noting the attempt",
-                ));
-            }
-            Some(DefinitionFault::AfterCommit | DefinitionFault::AfterCommitUnseen) | None => {}
-        }
-        let defined = bounded(self.bounds.statement, async {
-            let segment = build(&self.client, first, last).await?;
-            if !segment_fits(segment.bytes().len(), self.segment_body_max) {
-                return Err(IoError::invalid("segment exceeds the body limit"));
-            }
-            self.client
-                .execute(
-                    "SELECT fbx_define_segment($1, $2, $3)",
-                    &[&self.epoch, &seq_param(first)?, &seq_param(last)?],
-                )
-                .await
-                .map_err(IoError::from_database)?;
-            Ok(segment)
-        })
-        .await;
-        #[cfg(feature = "test-util")]
-        if defined.is_ok() {
-            match fault.as_ref() {
-                Some(DefinitionFault::AfterCommit) => {
-                    return Err(IoError::unanswered(self.bounds.statement));
-                }
-                Some(DefinitionFault::AfterCommitUnseen) => {
-                    self.plants
-                        .hide_segment_read
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    return Err(IoError::unanswered(self.bounds.statement));
-                }
-                _ => {}
+            Some(DefinitionFault::StopAfterNote) => Err(IoError::invalid(
+                "the process stopped after noting the attempt",
+            )),
+            Some(DefinitionFault::AfterCommit | DefinitionFault::AfterCommitUnseen) | None => {
+                Ok(None)
             }
         }
-        defined
+    }
+
+    /// Waits at a planted pause before the definition is sent, if one is set.
+    #[cfg(feature = "test-util")]
+    async fn planted_pause_before_send(&self) {
+        let gate = self
+            .plants
+            .before_send
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(gate) = gate {
+            gate.arrive();
+            while !gate.is_open() {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a planted pause polls its gate every tick, as a descheduled task waits"
+                )]
+                tokio::time::sleep(fbx_budget::TICK).await;
+            }
+        }
+    }
+
+    /// The rebuild of records `first` to `last` from `lines` for this session; for a read-back,
+    /// `row` is the defined row it must match.
+    fn job(
+        &self,
+        (first, last): (u64, u64),
+        lines: Vec<tokio_postgres::Row>,
+        row: Option<tokio_postgres::Row>,
+        deadline: tokio::time::Instant,
+        #[cfg(feature = "test-util")] plant: Option<crate::rebuild::RebuildPlant>,
+    ) -> crate::rebuild::Job {
+        #[cfg(not(feature = "test-util"))]
+        let _ = deadline;
+        crate::rebuild::Job {
+            first,
+            last,
+            epoch: self.epoch,
+            lines,
+            row,
+            trace: self.trace.clone(),
+            #[cfg(feature = "test-util")]
+            plant,
+            #[cfg(feature = "test-util")]
+            deadline: deadline.into_std(),
+        }
+    }
+
+    /// Rebuilds records `first` to `last` from `lines` on a worker held in the session's slot,
+    /// waiting for it until `deadline`; for a read-back, `row` is the defined row it must match.
+    /// Past the deadline the worker is asked to stop, stays in the slot, and the call fails as
+    /// late with the records it had parsed, read without waiting for it.
+    async fn rebuilt_by(
+        &mut self,
+        deadline: tokio::time::Instant,
+        bound: Duration,
+        job: crate::rebuild::Job,
+    ) -> Result<Built, IoError> {
+        let (first, last) = (job.first, job.last);
+        let worker = self.slot.insert(Box::new(crate::rebuild::spawn(job)));
+        let Ok(joined) = tokio::time::timeout_at(deadline, &mut worker.handle).await else {
+            worker.cancel();
+            return Err(IoError::late(bound, worker.done()));
+        };
+        let done = worker.done();
+        self.slot = None;
+        match joined {
+            Ok(Some(Ok(built))) if built.is_for(first, last, self.epoch) => Ok(built),
+            Ok(Some(Ok(_))) => Err(IoError::invalid("a rebuild answered for another range")),
+            Ok(Some(Err(e))) => Err(e),
+            Ok(None) => Err(IoError::late(bound, done)),
+            Err(_) => Err(IoError::invalid("the segment rebuild did not finish")),
+        }
     }
 
     /// Rebuilds the defined segment starting at `first` from its rows.
@@ -990,6 +1175,18 @@ impl JournalDb {
     /// }
     /// ```
     pub async fn segment(&mut self, first: u64) -> Result<Option<Segment>, IoError> {
+        Ok(Box::pin(self.segment_built(first))
+            .await?
+            .map(Built::into_segment))
+    }
+
+    /// [`JournalDb::segment`], answering the segment with what the archive path needs from its
+    /// records, rebuilt by the session's one worker as [`JournalDb::define_built`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`JournalDb::segment`].
+    pub async fn segment_built(&mut self, first: u64) -> Result<Option<Built>, IoError> {
         if self.unusable.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Self::not_reusable());
         }
@@ -1015,7 +1212,9 @@ impl JournalDb {
         else {
             return Err(IoError::unanswered(bound));
         };
-        self.abandoned_done_by(deadline, bound).await?;
+        if !self.slot_clear_by(deadline).await {
+            return Err(IoError::unanswered(bound));
+        }
         let restore = format!(
             "SET transaction_timeout = '{}'; RESET statement_timeout",
             interval(self.bounds.transaction)
@@ -1063,44 +1262,45 @@ impl JournalDb {
         let Some((row, last, lines)) = read? else {
             return Ok(None);
         };
-        let cutting = self.abandoned.insert(spawn_rebuild(
-            first,
-            row,
-            last,
+        let job = self.job(
+            (first, last),
             lines,
+            Some(row),
+            deadline,
             #[cfg(feature = "test-util")]
-            rebuild,
-        ));
-        let Ok(joined) = tokio::time::timeout_at(deadline, cutting).await else {
-            return Err(IoError::unanswered(bound));
+            rebuild
+                .map(|fixed| crate::rebuild::RebuildPlant {
+                    fixed,
+                    ..crate::rebuild::RebuildPlant::default()
+                })
+                .or_else(|| self.plants.next_rebuild()),
+        );
+        let built = match self.rebuilt_by(deadline, bound, job).await {
+            Err(e) if e.is_late() => return Err(IoError::unanswered(bound)),
+            other => other?,
         };
-        self.abandoned = None;
-        let Ok(segment) = joined else {
-            return Err(IoError::invalid("the segment rebuild did not finish"));
-        };
-        let segment = segment?;
         if tokio::time::Instant::now() >= deadline {
             return Err(IoError::unanswered(bound));
         }
-        Ok(Some(segment))
+        Ok(Some(built))
     }
 
-    /// Waits until `deadline` for a rebuild an earlier read-back abandoned, polling it where the
-    /// session keeps it, and refuses as `bound` gave no answer if it still runs then. The session
-    /// lets go of it only once it has finished, so a caller that drops this wait leaves it held
-    /// and a session never has two.
-    async fn abandoned_done_by(
-        &mut self,
-        deadline: tokio::time::Instant,
-        bound: Duration,
-    ) -> Result<(), IoError> {
-        if let Some(previous) = self.abandoned.as_mut() {
-            if tokio::time::timeout_at(deadline, previous).await.is_err() {
-                return Err(IoError::unanswered(bound));
+    /// Asks a rebuild an earlier call left in the session's slot to stop, waits until `deadline`
+    /// for it to end and drops what it returned: an earlier result is never given to a later
+    /// call. Answers whether the slot is free; a caller that drops this wait leaves the worker
+    /// held, so a session never has two.
+    async fn slot_clear_by(&mut self, deadline: tokio::time::Instant) -> bool {
+        if let Some(previous) = self.slot.as_mut() {
+            previous.cancel();
+            if tokio::time::timeout_at(deadline, &mut previous.handle)
+                .await
+                .is_err()
+            {
+                return false;
             }
-            self.abandoned = None;
+            self.slot = None;
         }
-        Ok(())
+        true
     }
 
     fn not_reusable() -> IoError {
@@ -1762,7 +1962,7 @@ pub(crate) async fn segment_at(
 }
 
 /// `segment` if it ends at the last number, hash and generation its row `row` names.
-fn matches_row(
+pub(crate) fn matches_row(
     first: u64,
     segment: Segment,
     row: &tokio_postgres::Row,
@@ -1821,28 +2021,6 @@ fn read_bound(#[cfg(feature = "test-util")] plants: &Plants) -> Duration {
         return bound;
     }
     fbx_budget::SEGMENT_READ_BOUND
-}
-
-/// Rebuilds and checks the segment from its fetched `row` and `lines` on tokio's blocking pool,
-/// CPU work no timer can interrupt, so the caller can wait for it only until its deadline.
-fn spawn_rebuild(
-    first: u64,
-    row: tokio_postgres::Row,
-    last: u64,
-    lines: Vec<tokio_postgres::Row>,
-    #[cfg(feature = "test-util")] plant: Option<Duration>,
-) -> tokio::task::JoinHandle<Result<Segment, IoError>> {
-    tokio::task::spawn_blocking(move || {
-        #[cfg(feature = "test-util")]
-        if let Some(plant) = plant {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a planted rebuild holds its thread, as CPU work under load would"
-            )]
-            std::thread::sleep(plant);
-        }
-        matches_row(first, cut_rows(&lines, first, last)?, &row)
-    })
 }
 
 /// The raw rows [`segment_at`] rebuilds from, its row and the lines of its records, with each

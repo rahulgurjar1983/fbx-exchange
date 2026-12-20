@@ -99,6 +99,23 @@ impl Segment {
     ///
     /// Fails if `records` is empty, mixes generations, skips a number or breaks the chain.
     pub fn cut(records: &[Record]) -> Result<Self, JournalError> {
+        Self::cut_while(records, &mut |_| true)?.ok_or(JournalError::new(
+            "a segment cut was stopped",
+            "no stop was asked",
+        ))
+    }
+
+    /// [`Segment::cut`], asking `keep_going` before each record, with that record's index; the
+    /// cut stops with `None` at the first record it refuses, so a caller can end a cut of many
+    /// records part way, as a cancelled rebuild does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Segment::cut`].
+    pub fn cut_while(
+        records: &[Record],
+        keep_going: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Option<Self>, JournalError> {
         let first = records
             .first()
             .ok_or(JournalError::new("an empty segment", "no records"))?;
@@ -106,6 +123,9 @@ impl Segment {
         let mut end_hash = first.prev;
         let mut expected = first.position;
         for (i, record) in records.iter().enumerate() {
+            if !keep_going(i) {
+                return Ok(None);
+            }
             if i > 0 && record.starts_generation() {
                 return Err(JournalError::new(
                     "a launch or recovery record is not first in its segment",
@@ -138,12 +158,12 @@ impl Segment {
         let trailer = trailer(key, last, end_hash)?;
         bytes.extend_from_slice(trailer.as_bytes());
         bytes.push(b'\n');
-        Ok(Self {
+        Ok(Some(Self {
             key,
             last,
             end_hash,
             bytes,
-        })
+        }))
     }
 
     /// Reads a stored segment and checks it: the key matches its first record, the records are

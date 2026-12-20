@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{ChecksumAlgorithm, ObjectLockMode};
+use base64::Engine;
 use fbx_journal::{Checkpoint, Generation, Position, RecordHash, Segment, SegmentKey, UtcMicros};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -320,9 +321,39 @@ impl SegmentStore {
     /// storage error.
     pub async fn put(&self, segment: &Segment) -> Result<Put, IoError> {
         self.log(Op::BucketPut);
+        if let Some(trace) = &self.trace {
+            trace.step(crate::trace::Off::Parse);
+        }
         let records = Segment::parse(&segment.key(), segment.bytes())?;
         let last = records.last().ok_or(IoError::invalid("empty segment"))?;
-        Box::pin(self.put_once(&segment.key().to_string(), segment.bytes(), last.time, None)).await
+        Box::pin(self.put_once(
+            &segment.key().to_string(),
+            segment.bytes(),
+            last.time,
+            None,
+            None,
+        ))
+        .await
+    }
+
+    /// [`SegmentStore::put`] of a rebuilt segment, from the last record time and SHA-256 its
+    /// rebuild computed: nothing here parses or hashes the segment (plan 1zzb section 6), and the
+    /// bucket still checks the bytes against the checksum it is given.
+    ///
+    /// # Errors
+    ///
+    /// As [`SegmentStore::put`].
+    pub async fn put_built(&self, built: &crate::Built) -> Result<Put, IoError> {
+        self.log(Op::BucketPut);
+        let segment = built.segment();
+        Box::pin(self.put_once(
+            &segment.key().to_string(),
+            segment.bytes(),
+            built.last_time(),
+            None,
+            Some((built.body(), built.sha256())),
+        ))
+        .await
     }
 
     /// Creates a snapshot at the key its position gives (spec 1 Records 6), or confirms its
@@ -345,6 +376,7 @@ impl SegmentStore {
             bytes,
             last,
             Some(self.snapshot_bound),
+            None,
         ))
         .await
     }
@@ -370,6 +402,7 @@ impl SegmentStore {
             bytes,
             last,
             Some(self.compressed_bound),
+            None,
         ))
         .await
     }
@@ -471,7 +504,7 @@ impl SegmentStore {
         };
         let bytes = serde_json::to_vec(&audit).map_err(IoError::storage)?;
         self.log(Op::BucketPut);
-        Box::pin(self.put_once(&checkpoint_key, &bytes, at, None)).await?;
+        Box::pin(self.put_once(&checkpoint_key, &bytes, at, None, None)).await?;
         Ok(())
     }
 
@@ -559,22 +592,37 @@ impl SegmentStore {
         bytes: &[u8],
         last: UtcMicros,
         bound: Option<usize>,
+        built: Option<(&bytes::Bytes, [u8; 32])>,
     ) -> Result<Put, IoError> {
         let seconds = retention_deadline(last, self.retention)?;
         let requested = retention_deadline(last.max((self.clock)()), self.retention)?;
         let deadline = aws_sdk_s3::primitives::DateTime::from_secs(requested);
-        let sent = self
+        let request = self
             .client
             .put_object()
             .bucket(self.bucket.as_ref())
             .key(key)
             .if_none_match("*")
-            .checksum_algorithm(ChecksumAlgorithm::Sha256)
             .object_lock_mode(ObjectLockMode::Compliance)
-            .object_lock_retain_until_date(deadline)
-            .body(ByteStream::from(bytes.to_vec()))
-            .send()
-            .await;
+            .object_lock_retain_until_date(deadline);
+        let sent = match built {
+            Some((body, sha256)) => {
+                request
+                    .checksum_sha256(base64::engine::general_purpose::STANDARD.encode(sha256))
+                    .body(ByteStream::from(body.clone()))
+                    .customize()
+                    .disable_payload_signing()
+                    .send()
+                    .await
+            }
+            None => {
+                request
+                    .checksum_algorithm(ChecksumAlgorithm::Sha256)
+                    .body(ByteStream::from(bytes.to_vec()))
+                    .send()
+                    .await
+            }
+        };
         match sent {
             Ok(_) => Ok(Put::Created),
             Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(412) => {

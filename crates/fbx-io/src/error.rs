@@ -24,6 +24,11 @@ enum Kind {
     Storage(String),
     Unavailable(String),
     PastReadBound(String),
+    NotSent {
+        waited: bool,
+        done: u64,
+        bound_ms: u64,
+    },
 }
 
 impl IoError {
@@ -79,6 +84,26 @@ impl IoError {
                 "the journal database gave no answer in {} ms",
                 bound.as_millis()
             )),
+        }
+    }
+
+    pub(crate) fn waited(bound: std::time::Duration) -> Self {
+        Self {
+            kind: Kind::NotSent {
+                waited: true,
+                done: 0,
+                bound_ms: u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+            },
+        }
+    }
+
+    pub(crate) fn late(bound: std::time::Duration, done: u64) -> Self {
+        Self {
+            kind: Kind::NotSent {
+                waited: false,
+                done,
+                bound_ms: u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+            },
         }
     }
 
@@ -228,6 +253,33 @@ impl IoError {
         matches!(self.kind, Kind::TransactionTimeout)
     }
 
+    /// A definition's deadline passed while its session's one rebuild slot was still held by
+    /// earlier work: nothing was rebuilt for it and nothing was sent (plan 1zzb section 6).
+    #[must_use]
+    pub const fn is_waited(&self) -> bool {
+        matches!(self.kind, Kind::NotSent { waited: true, .. })
+    }
+
+    /// A definition's own rebuild, or the time left for its statement, missed its deadline:
+    /// nothing was sent, so no row was written (plan 1zzb section 6).
+    #[must_use]
+    pub const fn is_late(&self) -> bool {
+        matches!(self.kind, Kind::NotSent { waited: false, .. })
+    }
+
+    /// For [`IoError::is_late`], the records the rebuild had parsed by the deadline.
+    #[must_use]
+    pub const fn late_done(&self) -> Option<u64> {
+        match self.kind {
+            Kind::NotSent {
+                waited: false,
+                done,
+                ..
+            } => Some(done),
+            _ => None,
+        }
+    }
+
     /// Records or a segment do not continue the journal where it ends.
     #[must_use]
     pub const fn is_chain_break(&self) -> bool {
@@ -259,6 +311,18 @@ impl fmt::Display for IoError {
             Kind::Storage(detail) => write!(f, "storage: {detail}"),
             Kind::Unavailable(detail) => write!(f, "unavailable: {detail}"),
             Kind::PastReadBound(detail) => f.write_str(detail),
+            Kind::NotSent {
+                waited: true,
+                bound_ms,
+                ..
+            } => write!(
+                f,
+                "the definition was not sent: an earlier rebuild still held the session after {bound_ms} ms"
+            ),
+            Kind::NotSent { done, bound_ms, .. } => write!(
+                f,
+                "the definition was not sent: its rebuild had {done} records done when its {bound_ms} ms ran out"
+            ),
         }
     }
 }
