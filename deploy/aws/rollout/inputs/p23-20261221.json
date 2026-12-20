@@ -1,0 +1,10 @@
+{
+  "from": "87a96401b693ebbc812ac4c265e42c7e2ad4a335",
+  "expected_changed_tasks": ["The stack's settings", "Restart the stack"],
+  "expected_migrations": {"journal": [24], "identity": []},
+  "expected_new_settings": [],
+  "expected_changed_files": [],
+  "sign_up": "invited",
+  "account_open_max": 20,
+  "compressed_snapshots": true
+}
