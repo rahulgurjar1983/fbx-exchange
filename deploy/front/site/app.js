@@ -2932,18 +2932,28 @@
     return { lots, value, fee };
   }
 
-  function receiptEnd(n, records, opening, totals) {
+  function receiptEnd(n, records, opening) {
     const end = records.find((e) => ENDINGS.has(e.kind) && !(e.kind === "order_replaced" && e.position.seq === n));
+    let left = opening ? whole(opening.body.lots) : null;
+    let filled = 0n;
+    for (const e of records) {
+      if (e === end) break;
+      if (e.kind === "fill") {
+        const l = whole(e.body.lots);
+        filled = l === null || filled === null ? null : filled + l;
+        left = l === null || left === null ? null : left - l;
+      } else if (e.kind === "order_modified") {
+        left = whole(e.body.lots);
+      }
+    }
     if (end) {
       const words = end.kind === "order_cancelled" ? "Cancelled" : end.kind === "cancel_all" ? "Cancelled by Cancel all" : end.kind === "order_expired" ? "Expired" : `Replaced by order ${end.position.seq}`;
-      const asked = opening ? whole(opening.body.lots) : null;
-      const part = totals && totals.lots > 0n && asked !== null ? `, ${size(totals.lots)} of ${size(asked)} BTC filled` : "";
+      const part = filled !== null && filled > 0n && left !== null ? `, ${size(filled)} of ${size(filled + left)} BTC filled` : "";
       return `${words} at ${end.time}${part}`;
     }
+    if (filled !== null && filled > 0n && left !== null && left <= 0n) return "Filled";
     const open = s.orders.find((o) => o.id === n);
     if (open) return `Still open: ${size(open.lots)} BTC left at ${price(open.price)} USDT`;
-    const asked = opening ? whole(opening.body.lots) : null;
-    if (totals && asked !== null && totals.lots > 0n && totals.lots === asked) return "Filled";
     return "How it ended is not in the history the page has read";
   }
 
@@ -2965,7 +2975,7 @@
     const opening = records.find((e) => (e.kind === "order_accepted" || e.kind === "order_replaced") && e.position.seq === n) || null;
     const fills = records.filter((e) => e.kind === "fill");
     const totals = fills.length ? fillTotals(fills) : null;
-    return { title: `Receipt for order ${n}`, records, opening, fills, totals, end: receiptEnd(n, records, opening, totals) };
+    return { title: `Receipt for order ${n}`, records, opening, fills, totals, end: receiptEnd(n, records, opening) };
   }
 
   function openReceipt(key, n, refused) {
