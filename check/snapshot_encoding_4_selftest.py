@@ -664,6 +664,15 @@ def pilot_rules_tests(out):
         r = run(changed, out)
         if r.returncode == 0 or fragment not in r.stdout:
             failures.append(f"pilot-rules plant {name}: {r.stdout.strip()}")
+    shared = json.loads((HERE / "snapshot_encoding_4_rehearsal_house_state.json").read_text())
+    op = dict(shared["pilot"]["house_operations"])[69]
+    attempts = dict(op["attempts"])
+    attempts[2]["txid"] = attempts[3]["txid"]
+    next(a for a in shared["pilot"]["authorizations"] if a[0] == 69 and a[1] == 2)[2]["inputs_or_nonce"] = 9
+    next(e for e in shared["pilot"]["sender_nonces"] if e[1] == "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266")[2] = 9
+    r = run(shared, out)
+    if r.returncode != 0:
+        failures.append(f"a spender txid two attempts share does not name the lower-numbered attempt: {r.stdout.strip()}")
     zs_only = json.loads((HERE / "snapshot_encoding_4_mainnet_state.json").read_text())
     zs_only["pilot"].update(deposit_day=copy.deepcopy(state["pilot"]["deposit_day"]), deposit_daily=[])
     r = run(zs_only, out)
