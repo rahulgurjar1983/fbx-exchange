@@ -167,6 +167,25 @@ def main():
             if outcome:
                 failures.append(f"rehearsal {name}: {outcome}")
 
+        for fixture in changes.ZR_FIXTURES:
+            state = changes.zr_state(fixture)
+            state["format"] = 5
+            outcome = taken(ENCODER, state, out)
+            if outcome:
+                failures.append(f"the encoder refuses the {fixture} fixture in encoding 5: {outcome}")
+        for name, (fixture, change, fragment) in changes.zr_changes().items():
+            planted = changes.zr_state(fixture)
+            planted["format"] = 5
+            change(planted)
+            outcome = refused(ENCODER, planted, out, fragment)
+            if outcome:
+                failures.append(f"plan 1zr plant {name}: {outcome}")
+        for name, state in changes.zr_controls().items():
+            state["format"] = 5
+            outcome = taken(ENCODER, state, out)
+            if outcome:
+                failures.append(f"plan 1zr control {name}: {outcome}")
+
         four = run(ENCODER_4, load("snapshot_encoding_4_state.json"), out)
         if four.returncode != 0 or out.read_text() != (HERE / "snapshot_encoding_4.hex").read_text():
             failures.append(f"the encoding-4 fixture is no longer byte-identical: {four.stdout.strip()}")

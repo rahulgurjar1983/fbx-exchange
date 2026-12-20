@@ -180,7 +180,7 @@
         "ff010000000000000000000000455448",
         [
           true,
-          2400000000000000
+          5055000000000000
         ]
       ],
       [
@@ -541,7 +541,7 @@
       ],
       [
         "ETH",
-        2400000000000000
+        5055000000000000
       ],
       [
         "USDT",
@@ -753,18 +753,72 @@
           "time_high": 1795132860000000,
           "live": false
         }
+      ],
+      [
+        40,
+        1,
+        {
+          "kind": "send",
+          "destination": "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+          "amount": 20000000,
+          "inputs_or_nonce": 0,
+          "fence": 3,
+          "position": {
+            "gen": "4b8c7c5799043a999d058e36513fc1a7",
+            "seq": 42
+          },
+          "time": 1795132860000000,
+          "time_high": 1795132860000000,
+          "live": false
+        }
+      ],
+      [
+        41,
+        1,
+        {
+          "kind": "send",
+          "destination": "0x9a58d281102771885551eaa6647100d934e3f8d7",
+          "amount": 5000000000000000,
+          "inputs_or_nonce": 1,
+          "fence": 3,
+          "position": {
+            "gen": "4b8c7c5799043a999d058e36513fc1a7",
+            "seq": 43
+          },
+          "time": 1795132860000000,
+          "time_high": 1795132860000000,
+          "live": false
+        }
+      ],
+      [
+        41,
+        2,
+        {
+          "kind": "cancel",
+          "destination": "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+          "amount": 0,
+          "inputs_or_nonce": 1,
+          "fence": 3,
+          "position": {
+            "gen": "4b8c7c5799043a999d058e36513fc1a7",
+            "seq": 44
+          },
+          "time": 1795132860000000,
+          "time_high": 1795132860000000,
+          "live": false
+        }
       ]
     ],
     "highest_fence": 3,
     "launch_hash": "22be0835b435dec38760cf5a6d7f8c52ddd8e6f60e036165e8bc847fd2c3d2b8",
     "house_operations": [
       [
-        900,
+        40,
         {
           "kind": "sweep",
           "client_id": 1,
           "rail": "USDT/ethereum",
-          "address": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+          "address": "0x9a58d281102771885551eaa6647100d934e3f8d7",
           "amount": 20000000,
           "sweep": null,
           "state": "completed",
@@ -792,7 +846,7 @@
           "completions": [
             {
               "attempt": 1,
-              "occurrence": 1,
+              "occurrence": 2,
               "txid": "2222222222222222222222222222222222222222222222222222222222222222",
               "block": {
                 "hash": "1111111111111111111111111111111111111111111111111111111111111111",
@@ -818,14 +872,14 @@
         }
       ],
       [
-        901,
+        41,
         {
           "kind": "top_up",
           "client_id": 2,
           "rail": "ETH/ethereum",
-          "address": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+          "address": "0x9a58d281102771885551eaa6647100d934e3f8d7",
           "amount": 5000000000000000,
-          "sweep": 900,
+          "sweep": 40,
           "state": "failed",
           "attempts": [
             [
@@ -908,11 +962,11 @@
     ],
     "executions": [
       [
-        900,
+        40,
         1,
         1,
         {
-          "txid": "3333333333333333333333333333333333333333333333333333333333333333",
+          "txid": "2222222222222222222222222222222222222222222222222222222222222222",
           "block": {
             "hash": "1111111111111111111111111111111111111111111111111111111111111111",
             "height": 26404000
@@ -923,7 +977,8 @@
           },
           "network_fee": 1350000000000000,
           "live": false,
-          "state_before": "in_flight"
+          "state_before": "in_flight",
+          "untouched": false
         }
       ]
     ],
@@ -936,13 +991,13 @@
     "sender_nonces": [
       [
         "ethereum",
-        "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
-        0
+        "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+        1
       ],
       [
         "ethereum",
-        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
-        1
+        "0x9a58d281102771885551eaa6647100d934e3f8d7",
+        0
       ]
     ],
     "clock_high": 1795227300000000,

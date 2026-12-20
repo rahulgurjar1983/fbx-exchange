@@ -2296,3 +2296,295 @@ fn the_rehearsal_plants_are_refused_as_both_oracles_refuse_them() {
         }
     }
 }
+
+fn unhex_line(published: &str) -> Vec<u8> {
+    let hex = published.lines().next().expect("the published bytes");
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("ASCII"), 16).expect("hex"))
+        .collect()
+}
+
+/// Plan 1zs slice 15 part 3, merge A1: the decoder reads each published object in plan 1zr's form
+/// of the `pilot` map (the made-up one and the two house cuts, values from the line checker's
+/// replay) as the oracles' state, and encodes it back to the same bytes.
+#[test]
+fn the_decoder_takes_the_oracles_plan_1zr_fixtures() {
+    for (name, state, published) in [
+        (
+            "pilot_eth",
+            include_str!("../../../../check/snapshot_encoding_4_pilot_eth_state.json"),
+            include_str!("../../../../check/snapshot_encoding_4_pilot_eth.hex"),
+        ),
+        (
+            "house",
+            include_str!("../../../../check/snapshot_encoding_4_house_state.json"),
+            include_str!("../../../../check/snapshot_encoding_4_house.hex"),
+        ),
+        (
+            "rehearsal_house",
+            include_str!("../../../../check/snapshot_encoding_4_rehearsal_house_state.json"),
+            include_str!("../../../../check/snapshot_encoding_4_rehearsal_house.hex"),
+        ),
+    ] {
+        let bytes = unhex_line(published);
+        let read = decode(&bytes).unwrap_or_else(|e| panic!("{name}: the decoder refuses: {e}"));
+        assert_eq!(
+            read,
+            json(state),
+            "{name}: the bytes hold the oracle's state"
+        );
+        assert_eq!(
+            hex(&encode_state(&read).unwrap_or_else(|e| panic!("{name}: {e}"))),
+            hex(&bytes),
+            "{name}: the state encodes back to the same bytes"
+        );
+    }
+}
+
+/// Plan 1zs slice 15 part 3, merge A1 (3.4): each plant of plan 1zr's form in the oracle's dump
+/// is refused with the text both oracles name, by the checks the decoder runs on what it reads;
+/// a plant whose types still encode is refused on its bytes too.
+#[test]
+fn the_decoder_refuses_each_planted_plan_1zr_state() {
+    let cases = oracle_cases();
+    let planted: Vec<&Value> = cases
+        .iter()
+        .filter(|c| {
+            matches!(field(c, "name"), Value::Text(n) if n.starts_with("pilot-rules "))
+                && field(c, "taken") == &Value::Bool(false)
+        })
+        .collect();
+    assert!(
+        planted.len() >= 21,
+        "the oracle plants {} plan 1zr states",
+        planted.len()
+    );
+    for case in planted {
+        let (Value::Text(name), Value::Text(fragment)) =
+            (field(case, "name"), field(case, "fragment"))
+        else {
+            panic!("a plant has a name and a fragment")
+        };
+        let state = field(case, "state");
+        let refused = encode_state(state).expect_err(name);
+        assert!(refused.contains(fragment.as_str()), "{name}: {refused}");
+        if let Ok(bytes) = snapshot(state, FORMAT) {
+            let read = decode(&bytes).expect_err(name);
+            assert!(read.contains(fragment.as_str()), "{name}: {read}");
+        }
+    }
+}
+
+/// Plan 1zs slice 15 part 3, merge A1 (plan 1zr check 5): a live authorization reserves its nonce
+/// per network and sender, so seat A's sweep and the house's user withdrawal each hold nonce 1 on
+/// ethereum-sepolia in the testnet4 and Sepolia journal at its sweep 2's send (values from the
+/// line checker's replay), and the decoder takes that object and gives back its bytes.
+#[test]
+fn a_nonce_is_reserved_per_sender_so_a_seat_and_the_house_may_hold_the_same_one() {
+    use super::{get, list, number, pair};
+    let state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_nonce_control_state.json"
+    ));
+    let held: Vec<(i128, i128)> = list(get(get(&state, "pilot"), "authorizations"))
+        .iter()
+        .filter(|e| *get(pair(e).1, "live") == Value::Bool(true))
+        .map(|e| {
+            (
+                number(&pair(e).0[0]),
+                number(get(pair(e).1, "inputs_or_nonce")),
+            )
+        })
+        .collect();
+    assert!(
+        held.len() == 2 && held[0].1 == held[1].1,
+        "two operations hold one live nonce: {held:?}"
+    );
+    let bytes = unhex_line(include_str!(
+        "../../../../check/snapshot_encoding_4_nonce_control.hex"
+    ));
+    let read = decode(&bytes).unwrap_or_else(|e| panic!("the decoder refuses: {e}"));
+    assert_eq!(read, state, "the bytes hold the oracle's state");
+    assert_eq!(
+        hex(&encode_state(&read).expect("the state encodes")),
+        hex(&bytes)
+    );
+}
+
+/// Codex round 1 on plan 1zs slice 15 part 3, merge A1: checking an object in plan 1zr's form reads
+/// each failed execution a bounded number of times, however many operations it holds. The object
+/// is the rehearsal house cut with 20,000 more requested sweeps and its ended execution of sweep 68
+/// replaced by 20,000 ended copies; a per-operation scan of the executions would read them 20,000
+/// times each. The work is counted by a reader that exists only in this test, not timed.
+#[test]
+fn checking_a_large_new_form_object_reads_each_execution_a_bounded_number_of_times() {
+    use super::{FORMAT, Reads, encode_state_as, get, list, number, pair, text_str};
+    struct Counted(std::cell::Cell<u64>);
+    impl Reads for Counted {
+        fn read(&self, n: usize) {
+            let n = u64::try_from(n).unwrap_or(u64::MAX);
+            self.0.set(self.0.get().saturating_add(n));
+        }
+    }
+    const MORE: i128 = 20_000;
+    let plus = |a: i128, b: i128| a.checked_add(b).expect("in range");
+    let mut state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_rehearsal_house_state.json"
+    ));
+    let at = number(get(get(&state, "position"), "seq"));
+    let seat = text_str(pair(&list(get(get(&state, "custody"), "addresses"))[2]).1).to_owned();
+    let template = json(&format!(
+        r#"{{"kind":"sweep","client_id":0,"rail":"USDT/ethereum-sepolia","address":"{seat}","amount":1000000,"sweep":null,"state":"requested","attempts":[],"broadcasts":[],"completions":[],"paid_twice":[],"failures":[],"newest_broadcast":[],"resolutions":[]}}"#
+    ));
+    let pilot = map_mut(&mut state, "pilot");
+    let houses = array_mut(map_mut(pilot, "house_operations"));
+    for n in 1..=MORE {
+        let mut op = template.clone();
+        *map_mut(&mut op, "client_id") = Value::Int(plus(1_000, n));
+        houses.push(Value::Array(vec![Value::Int(plus(at, n)), op]));
+    }
+    let executions = array_mut(map_mut(pilot, "executions"));
+    let ended = executions
+        .iter()
+        .position(|x| list(x)[0] == Value::Int(68))
+        .expect("sweep 68's ended execution");
+    let copy = executions.remove(ended);
+    for n in 1..=MORE {
+        let mut x = copy.clone();
+        array_mut(&mut x)[2] = Value::Int(n);
+        executions.push(x);
+    }
+    let total = u64::try_from(executions.len()).expect("a count");
+    *map_mut(map_mut(&mut state, "position"), "seq") = Value::Int(plus(plus(at, MORE), 1));
+    let counted = Counted(std::cell::Cell::new(0));
+    encode_state_as(&state, FORMAT, &counted).expect("the large object is taken");
+    let visits = counted.0.get();
+    assert!(
+        visits <= total.saturating_mul(16),
+        "the checks read {visits} execution entries for {total} executions and {MORE} more operations"
+    );
+}
+
+/// Sets `key` in the map `v`, whether or not it holds one.
+fn put(v: &mut Value, key: &str, x: Value) {
+    let Value::Map(m) = v else { panic!("a map") };
+    m.insert(key.to_owned(), x);
+}
+
+/// The rehearsal house cut with a long retry history on sweep 68: 20,000 more authorized and
+/// prepared bumps, 20,000 broadcasts of its last one, an ended not-paid resolution of each, and an
+/// ended failure whose proof names each.
+fn long_retry_state(more: i128) -> Value {
+    use super::{get, list, number, pair};
+    let plus = |a: i128, b: i128| a.checked_add(b).expect("in range");
+    let mut state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_rehearsal_house_state.json"
+    ));
+    let at = number(get(get(&state, "position"), "seq"));
+    let generation = get(get(&state, "position"), "gen").clone();
+    let first = plus(at, 1);
+    let start = plus(first, more);
+    let last = plus(more, 1);
+    let sweep = list(get(get(&state, "pilot"), "house_operations"))
+        .iter()
+        .position(|e| number(&pair(e).0[0]) == 68)
+        .expect("sweep 68");
+    let send = list(get(get(&state, "pilot"), "authorizations"))
+        .iter()
+        .position(|e| number(&pair(e).0[0]) == 68)
+        .expect("sweep 68's send");
+    let position = |seq: i128| {
+        let mut p = json(r#"{"seq":0}"#);
+        put(&mut p, "gen", generation.clone());
+        put(&mut p, "seq", Value::Int(seq));
+        p
+    };
+    let pilot = map_mut(&mut state, "pilot");
+    let auths = array_mut(map_mut(pilot, "authorizations"));
+    let template = auths[send].clone();
+    let tail = auths.split_off(send.checked_add(1).expect("an index"));
+    for n in 2..=last {
+        let mut a = template.clone();
+        let entry = array_mut(&mut a);
+        entry[1] = Value::Int(n);
+        put(&mut entry[2], "kind", Value::Text("bump".to_owned()));
+        put(&mut entry[2], "position", position(plus(first, n)));
+        auths.push(a);
+    }
+    auths.extend(tail);
+    let op = &mut array_mut(&mut array_mut(map_mut(pilot, "house_operations"))[sweep])[1];
+    let prepared = array_mut(map_mut(op, "attempts"))[0].clone();
+    for n in 2..=last {
+        let mut a = prepared.clone();
+        let entry = array_mut(&mut a);
+        entry[0] = Value::Int(n);
+        put(&mut entry[1], "kind", Value::Text("bump".to_owned()));
+        put(&mut entry[1], "txid", Value::Text(format!("{n:064x}")));
+        array_mut(map_mut(op, "attempts")).push(a);
+    }
+    let mut result = "broadcast";
+    for _ in 0..more {
+        result = if result == "broadcast" {
+            "unknown"
+        } else {
+            "broadcast"
+        };
+        array_mut(map_mut(op, "broadcasts")).push(json(&format!(
+            r#"{{"attempt":{last},"result":"{result}","reason":null}}"#
+        )));
+    }
+    array_mut(map_mut(op, "newest_broadcast")).push(json(&format!(r#"[{last},"{result}"]"#)));
+    for n in 2..=last {
+        let mut r = json(&format!(
+            r#"{{"attempt":{n},"occurrence":1,"outcome":"not_paid","block":{{"hash":"{h}","height":26404400}},"network_fee":1500000000000000,"before":"in_flight","untouched":false,"gas":{{"effective_price":30000000000,"used":50000}}}}"#,
+            h = "5d".repeat(32)
+        ));
+        put(&mut r, "started_at", position(start));
+        put(&mut r, "ended_at", position(plus(start, 1)));
+        array_mut(map_mut(op, "resolutions")).push(r);
+    }
+    let spender = format!(
+        r#"{{"block":{{"hash":"{}","height":26404401}},"gas":null,"txid":"{}"}}"#,
+        "5e".repeat(32),
+        "5f".repeat(32)
+    );
+    let proof: Vec<String> = (2..=last)
+        .map(|n| format!(r#"{{"attempt":{n},"spenders":[{spender}]}}"#))
+        .collect();
+    array_mut(map_mut(op, "failures")).push(json(&format!(
+        r#"{{"occurrence":1,"live":false,"proof":[{}],"network_fee":0}}"#,
+        proof.join(",")
+    )));
+    put(
+        map_mut(&mut state, "position"),
+        "seq",
+        Value::Int(plus(start, 1)),
+    );
+    state
+}
+
+/// Codex round 3 on plan 1zs slice 15 part 3, merge A1: checking a house operation with a long
+/// retry history reads each of its attempts, broadcasts, resolutions and proof entries a bounded
+/// number of times; a search per broadcast, per resolution or per proof entry would read them
+/// 20,000 times each. The work is counted by a reader that exists only in this test.
+#[test]
+fn checking_a_long_retry_history_reads_each_entry_a_bounded_number_of_times() {
+    use super::{FORMAT, Reads, encode_state_as};
+    struct Counted(std::cell::Cell<u64>);
+    impl Reads for Counted {
+        fn read(&self, n: usize) {
+            let n = u64::try_from(n).unwrap_or(u64::MAX);
+            self.0.set(self.0.get().saturating_add(n));
+        }
+    }
+    const MORE: i128 = 20_000;
+    let state = long_retry_state(MORE);
+    let entries = u64::try_from(MORE).expect("a count").saturating_mul(4);
+    let counted = Counted(std::cell::Cell::new(0));
+    encode_state_as(&state, FORMAT, &counted).expect("the long retry history is taken");
+    let visits = counted.0.get();
+    assert!(
+        visits <= entries.saturating_mul(16),
+        "the checks read {visits} entries for {entries} attempts, broadcasts, resolutions and proof entries"
+    );
+}

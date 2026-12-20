@@ -941,3 +941,33 @@ fn a_rehearsal_ethereum_origin_is_one_address() {
         check_origin(rail, &two).expect("a Bitcoin origin names its inputs");
     }
 }
+
+/// Plan 1zs slice 15 part 3, merge A1 (row 37a): over the mainnet journal through record 29 and no
+/// snapshot record, the restore passes over the oracle's object of record 29 in plan 1zr's form of
+/// the `pilot` map, which only merge A2's checks can compare with the journal.
+#[tokio::test]
+async fn a_new_form_object_is_passed_over_until_its_restore_checks() {
+    let records = pilot_records();
+    let (mut db, _dropped) = super::expiry::journal_db(&records[..29]).await;
+    let hex = include_str!("../../../../../check/snapshot_encoding_4_mainnet_early_zr.hex")
+        .lines()
+        .next()
+        .expect("the published bytes");
+    let bytes: Vec<u8> = hex
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("ASCII"), 16).expect("hex"))
+        .collect();
+    let object = crate::encoding4::decode(&bytes)
+        .expect("the decoder takes the oracle's record-29 object in plan 1zr's form");
+    let Err(why) = crate::restore4::restore(&mut db, &object)
+        .await
+        .expect("the journal database answers")
+    else {
+        panic!("the restore took an object in plan 1zr's form before merge A2")
+    };
+    assert_eq!(
+        why,
+        "a pilot map in plan 1zr's form waits for its restore checks (plan 1zs slice 15 part 3, merge A2)"
+    );
+}
