@@ -219,6 +219,9 @@ def wiring():
     for event in ("schedule", "workflow_dispatch"):
         chosen, selected, skip, why = ci_classes.decide(event, [], classes, paths)
         need("upgrade-rehearsal" in selected and "upgrade-rehearsal" not in skip, f"a {event} run runs the rehearsal")
+    daily = (ROOT / ".github" / "workflows" / "upgrade-snapshots.yml").read_text()
+    need("run: python3 -I check/upgrade_rehearsal.py --prune" in daily,
+         "the daily upgrade-snapshots workflow runs the S2b rehearsal (plan 1zz S2b row 7, U28-U32)")
     text = (ROOT / "deploy" / "aws" / "pilot-release").read_text() if (ROOT / "deploy" / "aws" / "pilot-release").exists() else ""
     need(re.fullmatch(r"[0-9a-f]{40}\n", text) is not None, "deploy/aws/pilot-release holds one commit")
 
@@ -320,6 +323,42 @@ def staged():
             "stages": {"s1a": stage(line(old, "off")), "s1b": stage(line(old, "on")), "s1b_again": stage(line(new, "on")),
                        "rollback": stage(line(new, "off")),
                        "below": {"line": None, "served_s": 9.0, "state_same": True, "rows_read": 240}}}
+
+
+def prune_staged():
+    old, new, rolled = f"{'1' * 32}:4100", f"{'1' * 32}:11300", f"{'1' * 32}:18500"
+    line = lambda at: f"start: from the snapshot at {at}, 0 passed over; compressed snapshots off"
+    stage = lambda at, pruned: {"line": line(at), "pruned": f"snapshots: pruned {pruned}", "served_s": 3.5, "state_same": True}
+    return {"bound_s": 60.0, "old": old, "old_format": 4, "new": new, "new_format": 5, "rolled": rolled, "rolled_format": 5,
+            "record_format": 2,
+            "stages": {"s2a": stage(old, "off"), "s2b": stage(old, "on"), "s2b_again": stage(new, "on"), "rollback": stage(new, "off")}}
+
+
+def prune_plant(name, expect, change):
+    f = prune_staged()
+    change(f)
+    got = sorted(i for i, why in ur.judge_prune(f).items() if why)
+    need(got == sorted(expect), f"prune plant {name}: red {got}, want {sorted(expect)}")
+
+
+def prune_stages():
+    f = prune_staged()
+    need(sorted(ur.judge_prune(f)) == sorted(ur.PRUNE_CHECK_IDS), "the prune judge answers for every prune check")
+    need(all(not why for why in ur.judge_prune(f).values()), f"the prune control turns no check red: {ur.judge_prune(f)}")
+    need(not set(ur.PRUNE_CHECK_IDS) & (set(ur.CHECK_IDS) | set(ur.SNAPSHOT_CHECK_IDS) | set(ur.SWITCH_CHECK_IDS)), "the prune checks have their own ids")
+    prune_plant("a journal launched in record format 1", ["U28"], lambda f: f.update(record_format=1))
+    prune_plant("the from release wrote encoding 5", ["U28"], lambda f: f.update(old_format=5))
+    prune_plant("S2a started from the launch", ["U28"], lambda f: f["stages"]["s2a"].update(line="start: from the launch, 0 passed over; compressed snapshots off"))
+    prune_plant("S2a pruning", ["U28"], lambda f: f["stages"]["s2a"].update(pruned="snapshots: pruned on"))
+    prune_plant("S2b not pruning", ["U29"], lambda f: f["stages"]["s2b"].update(pruned="snapshots: pruned off"))
+    prune_plant("S2b's hourly snapshot in encoding 4", ["U29"], lambda f: f.update(new_format=4))
+    prune_plant("S2b's restart passed the switch over", ["U30"], lambda f: f["stages"]["s2b_again"].update(line=f"start: from the snapshot at {f['old']}, 1 passed over: {f['new']} (x); compressed snapshots off"))
+    prune_plant("the rollback to S2a passed the switch over", ["U31"], lambda f: f["stages"]["rollback"].update(line=f"start: from the snapshot at {f['old']}, 1 passed over: {f['new']} (x); compressed snapshots off"))
+    prune_plant("the rollback to S2a still pruning", ["U31"], lambda f: f["stages"]["rollback"].update(pruned="snapshots: pruned on"))
+    prune_plant("the rolled-back S2a wrote encoding 4", ["U31"], lambda f: f.update(rolled_format=4))
+    prune_plant("the rollback to S2a slower than the bound", ["U31", "U32"], lambda f: f["stages"]["rollback"].update(served_s=61.0))
+    prune_plant("a restart that lost an order", ["U32"], lambda f: f["stages"]["s2b_again"].update(state_same=False))
+    prune_plant("a start that never said whether it prunes", ["U29"], lambda f: f["stages"]["s2b"].update(pruned=None))
 
 
 def switch_staged():
@@ -1010,6 +1049,7 @@ def main():
     a_refusal_is_printed_whole()
     snapshot_stages()
     switch_stages()
+    prune_stages()
     the_older_reader_is_judged_on_its_refusal_and_its_exit()
     the_fallback_fixture_holds_an_encoding_4_snapshot_then_the_switch()
     the_older_reader_is_the_pinned_release_before_s2a()
