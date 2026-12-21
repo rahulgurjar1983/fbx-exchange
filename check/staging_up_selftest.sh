@@ -253,8 +253,8 @@ timers() {
   mkdir -p "$dir"
   printf '#!%s\necho "docker $*" >> %q\ncase "$*" in\n  "volume inspect"*) [ -s %q ] || exit 1; cat %q ;;\n  *" psql "*) [ ! -f %q ] || exit 1; cat %q ;;\nesac\nexit 0\n' \
     "$bash_exe" "$work/calls" "$work/marker" "$work/marker" "$work/psql-fails" "$work/psql" > "$dir/docker"
-  printf '#!%s\necho "systemd-run $*" >> %q\n[ ! -f %q ] || exit 1\nunit=""; cal=""\nwhile [ "$#" -gt 0 ]; do case "$1" in --unit) unit="$2"; shift ;; --on-calendar) cal="$2"; shift ;; esac; shift; done\necho "$unit|$cal" >> %q\nexit 0\n' \
-    "$bash_exe" "$work/calls" "$work/run-fails" "$work/armed" > "$dir/systemd-run"
+  printf '#!%s\necho "systemd-run $*" >> %q\n[ ! -f %q ] || exit 1\nunit=""; cal=""\nwhile [ "$#" -gt 0 ]; do case "$1" in --unit) unit="$2"; shift ;; --on-calendar) cal="$2"; shift ;; esac; shift; done\n[ ! -f %q ] || [[ "$unit" != *-long ]] || exit 1\necho "$unit|$cal" >> %q\nexit 0\n' \
+    "$bash_exe" "$work/calls" "$work/run-fails" "$work/long-run-fails" "$work/armed" > "$dir/systemd-run"
   printf '#!%s\necho "systemctl $*" >> %q\nshift\ncase "$1" in\n  is-active) grep -q "^${3%%.timer}|" %q ;;\n  show) [ ! -f %q ] || exit 0; grep "^${5%%.timer}|" %q | head -n 1 | sed -E "s/^[^|]*\\|(.*)$/{ OnCalendar=\\1 ; next_elapse=x }/" ;;\n  stop) [ ! -f %q ] || { kill -9 "$PPID"; exit 0; }; grep -v "^${2%%.timer}|" %q > %q.n || true; mv %q.n %q ;;\n  *) exit 0 ;;\nesac\n' \
     "$bash_exe" "$work/calls" "$work/armed" "$work/show-wrong" "$work/armed" "$work/die-on-stop" "$work/armed" "$work/armed" "$work/armed" "$work/armed" > "$dir/systemctl"
   chmod +x "$dir/docker" "$dir/systemd-run" "$dir/systemctl"
@@ -271,7 +271,7 @@ long_cal="$(date -u -d "@$((launched + 168 * 3600))" '+%Y-%m-%d %H:%M:%S UTC')"
 short_cal="$(date -u -d "@$((launched + 24 * 3600))" '+%Y-%m-%d %H:%M:%S UTC')"
 extend_case() {
   local answer="$1"
-  rm -rf "$work/state" "$work/psql-fails" "$work/run-fails" "$work/show-wrong" "$work/die-on-stop"
+  rm -rf "$work/state" "$work/psql-fails" "$work/run-fails" "$work/long-run-fails" "$work/show-wrong" "$work/die-on-stop"
   mkdir -p "$work/state/fbx-staging-check"
   printf '%s\n' "$launch_hex" > "$work/state/fbx-staging-check/launch"
   printf 'regtest\n' > "$work/state/fbx-staging-check/chain"
@@ -362,7 +362,28 @@ before_services() {
   set -e
 }
 stack_stopped() { grep -qE '^docker compose .* stop( |$)' "$work/calls"; }
-for case in "reboot-query-fails:fails:-" "reboot-arm-fails:$launch_hex 5:run-fails"; do
+for age in 2 25; do
+  extend_case fails
+  launched=$((now - age * 3600))
+  marker fbx-staging-check regtest "$launched"
+  printf '%s\n' "$((launched + 168 * 3600))" > "$work/state/fbx-staging-check/extended"
+  : > "$work/armed"
+  : > "$work/calls"
+  before_services
+  first_arm="$(grep -n "^systemd-run .*--unit $short_unit " "$work/calls" | head -n 1 | cut -d: -f1 || true)"
+  first_up="$(grep -nE '^docker compose .* up ' "$work/calls" | head -n 1 | cut -d: -f1 || true)"
+  fallback_cal="$(sed -n "s/^$short_unit|//p" "$work/armed" | head -n 1)"
+  fallback_epoch="$(date -u -d "$fallback_cal" +%s 2>/dev/null || printf 0)"
+  if [ "$age" = 2 ]; then fallback_ok=$((fallback_epoch == launched + 24 * 3600)); else fallback_ok=$((fallback_epoch >= now + 24 * 3600 && fallback_epoch <= $(date +%s) + 24 * 3600)); fi
+  if [ "$rc" = 0 ] || ! stack_stopped || [ -z "$first_arm" ] || [ -z "$first_up" ] || [ "$first_arm" -ge "$first_up" ] \
+    || [ "$fallback_ok" != 1 ]; then
+    bad "an extended stack aged $age h with a failed query needs a fallback before postgres: exit $rc, calls: $(tr '\n' ';' < "$work/calls")"
+  else
+    pass "an extended stack aged $age h arms a fallback before postgres and stops after a failed query"
+  fi
+done
+launched=$((now - 2 * 3600))
+for case in "reboot-query-fails:fails:-" "reboot-fallback-arm-fails:$launch_hex 5:run-fails" "reboot-long-arm-fails:$launch_hex 5:long-run-fails"; do
   IFS=: read -r name answer plant <<<"$case"
   extend_case "$answer"
   printf '%s\n' "$((launched + 168 * 3600))" > "$work/state/fbx-staging-check/extended"
@@ -381,10 +402,10 @@ printf '%s\n' "$((launched + 168 * 3600))" > "$work/state/fbx-staging-check/exte
 : > "$work/armed"
 : > "$work/calls"
 before_services
-if [ "$rc" != 0 ] || stack_stopped || ! grep -q "^$long_unit|$long_cal$" "$work/armed"; then
+if [ "$rc" != 0 ] || stack_stopped || ! grep -q "^$long_unit|$long_cal$" "$work/armed" || grep -q "^$short_unit|" "$work/armed"; then
   bad "an extended, switched stack after a reboot: exit $rc, '$out', armed: $(tr '\n' ';' < "$work/armed")"
 else
-  pass "an extended, switched stack after a reboot arms the 168 h timer before any service but its database starts"
+  pass "an extended, switched stack after a reboot replaces its fallback with the verified 168 h timer"
 fi
 extend_case "$launch_hex 4"
 : > "$work/armed"
