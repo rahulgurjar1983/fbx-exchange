@@ -268,6 +268,56 @@ def restart_plant_waits_for_the_exchange_to_catch_up():
          f"the sign_up_open plant waits past its first 200 and the 503 resuming that follows it (asked /v1/status {asked['/v1/status']} times)")
 
 
+def plants_seen(status_after_each_plant):
+    clock = Clock()
+    seen, asked = [], {"n": 0, "since_plant": 0}
+
+    def raw(method, path):
+        script = status_after_each_plant
+        st = script[min(asked["since_plant"], len(script) - 1)]
+        asked["since_plant"] += 1
+        body = {"state": "serving", "generation": 1} if st == 200 else {
+            "code": "resuming", "state": "resuming", "outcome": "not_applied",
+            "message": "journaling the scheduled times missed while down"}
+        return st, {}, json.dumps(body).encode()
+
+    def plant(name):
+        asked["since_plant"] = 0
+        seen.append({"plant": name, "start": clock.now})
+
+    def facts(stage):
+        st, _, _ = r.status_answer()
+        seen[-1].update(status=st, end=clock.now)
+        return {}
+
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.env, r.stack = {"FBX_SEAL_INTERVAL_MS": "500"}, SimpleNamespace(env=None)
+    r.raw, r.monotonic, r.sleep = raw, clock.monotonic, clock.sleep
+    r.plant_stage, r.facts, r.measure = plant, facts, lambda: {}
+    names = list(ur.PLANTS)
+    real = ur.judge, ur.report, ur.say
+    ur.judge = lambda before, after, facts: {}
+    ur.report = lambda results, stage: sorted(set().union(*(ur.PLANTS[n] for n in names[:names.index(stage.split()[1]) + 1])))
+    ur.say = lambda *a: None
+    try:
+        r.run_plants({}, {}, 60.0)
+    finally:
+        ur.judge, ur.report, ur.say = real
+    return seen
+
+
+def each_plant_is_judged_once_the_exchange_is_serving_again():
+    seen = plants_seen([503, 200])
+    need(len(seen) == len(ur.PLANTS) and all(s["status"] == 200 for s in seen),
+         f"a seal one interval late right after a plant (resuming once) is waited out before the plant's facts: {seen}")
+
+
+def a_plant_that_never_serves_again_is_still_judged_within_the_bound():
+    seen = plants_seen([503])
+    need(len(seen) == len(ur.PLANTS) and all(s["status"] == 503 and s["end"] - s["start"] <= 61.0 for s in seen),
+         f"a plant whose exchange never serves again is judged on what it shows after at most the bound, not a crash: {seen}")
+
+
 def restart_plant_fails_naming_the_body_when_the_exchange_never_settles():
     clock = Clock()
     answers = {"/v1/status": [503], "/v1/markets": [200]}
@@ -1046,6 +1096,8 @@ def main():
     releases()
     wiring()
     restart_plant_waits_for_the_exchange_to_catch_up()
+    each_plant_is_judged_once_the_exchange_is_serving_again()
+    a_plant_that_never_serves_again_is_still_judged_within_the_bound()
     restart_plant_fails_naming_the_body_when_the_exchange_never_settles()
     probes_name_the_refusal_body()
     a_refusal_is_printed_whole()
