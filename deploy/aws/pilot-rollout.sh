@@ -257,7 +257,7 @@ else:
 PY
 }
 w8() {
-  local commit="${1:?W8 needs the commit}" ip got signup=invited open_args=() input="${2:-}" from="" facts state
+  local commit="${1:?W8 needs the commit}" ip got signup=invited open_args=() input="${2:-}" from="" facts volumes
   if [ -n "${2:-}" ]; then
     from="$(python3 -I "$here/rollout/input.py" "$2" from)" || refuse "the input file $2 is not acceptable"
     signup="$(python3 -I "$here/rollout/input.py" "$2" sign_up)" || refuse "the input file $2 is not acceptable"
@@ -276,15 +276,11 @@ w8() {
     rules_first "$facts"
     if [ "$(python3 -I "$here/rollout/input.py" "$input" compressed_snapshots)" = true ]; then runs_from "$facts"; fi
   else
-    state="$(host_state)" || refuse "could not read the host's state before the play"
-    case "$(sed -n 's|^fbx_postgres=||p' <<<"$state")" in
-      false) ;;
-      true)
-        facts="$(host_script facts "$id")"
-        rules_first "$facts"
-        ;;
-      *) refuse "the host's state does not say whether it holds the fbx_postgres volume, so W8 cannot tell whether it holds a journal" ;;
-    esac
+    volumes="$(on_host "sudo -n docker volume ls -q")" || refuse "the host's Docker did not list its Docker volumes, so W8 cannot tell whether it holds a journal; run W8 again once Docker answers"
+    if grep -qxF fbx_postgres <<<"$volumes"; then
+      facts="$(host_script facts "$id")"
+      rules_first "$facts"
+    fi
   fi
   if [ "$signup" = open ]; then
     done_ok U1 || refuse "the input opens sign-up and U1 has not passed: U1 refuses a host with custody listeners before anything changes"
