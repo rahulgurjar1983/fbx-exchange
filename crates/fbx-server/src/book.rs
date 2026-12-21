@@ -25,6 +25,9 @@ mod place_tests;
 #[cfg(test)]
 mod tests;
 
+/// Why a custody `execution_failed` is refused on a paused rail (plan 1zr S6 build plan, row 3).
+pub(crate) const EXECUTION_PAUSED: &str = "a failed execution waits while its rail is paused: only both operators end an uncertain attempt";
+
 /// The live writer's limits on a new order (spec 1zu), checked by [`Book::admit`] when a request
 /// arrives and never on replay, so they never change what a journal replays to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1734,6 +1737,130 @@ impl Book {
             }
             _ => Err(WriterError::refused(crate::ledgers::ZR_LATER)),
         }
+    }
+
+    /// Writes a custody `completed` with its receipt gas (plan 1zr section 6): the occurrence is
+    /// the next, the record plan 1zr's form, and a repeat of the live completion answers it.
+    pub(crate) fn complete_with_gas(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        landing: Landing,
+        gas: Gas,
+    ) -> Result<Position, WriterError> {
+        match self.custody()?.complete_gas_check(id, landing, gas)? {
+            Outcomes::Repeat(first) => Ok(first),
+            Outcomes::New(_, occurrence) => {
+                let event = crate::ledgers::zr_completion(id, occurrence, landing, Some(gas))?;
+                self.receipt(tx, event)
+            }
+        }
+    }
+
+    /// Writes a custody `paid_twice` with its receipt gas (plan 1zr section 6); a repeat of the
+    /// attempt's live paid-twice record answers it.
+    pub(crate) fn pay_twice_with_gas(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        landing: Landing,
+        amount: u128,
+        gas: Gas,
+    ) -> Result<Position, WriterError> {
+        match self
+            .custody()?
+            .paid_twice_gas_check(id, landing, amount, Some(gas))?
+        {
+            Outcomes::Repeat(first) => Ok(first),
+            Outcomes::New(_, occurrence) => {
+                let event =
+                    crate::ledgers::zr_paid_twice(id, occurrence, landing, amount, Some(gas))?;
+                self.receipt(tx, event)
+            }
+        }
+    }
+
+    /// Writes a custody `execution_failed` (plan 1zr section 4, check 7; section 6): its network
+    /// fee is the gas used times the effective price. Refused while the operation's rail is
+    /// paused, where only both operators end an attempt (check 8). A repeat of the attempt's
+    /// live failed execution answers it.
+    pub(crate) fn execution_failed(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        attempt: u64,
+        txid: [u8; 32],
+        block: fbx_journal::Block,
+        gas: Gas,
+    ) -> Result<Position, WriterError> {
+        if !self.custody()?.terms().is_pilot_rules() {
+            return Err(WriterError::refused(
+                "pilot records require a pilot-rules journal: a pilot-rules kind is refused in a test journal",
+            ));
+        }
+        let network_fee = gas
+            .used
+            .checked_mul(gas.price)
+            .ok_or_else(|| WriterError::refused("a failed execution's gas out of range"))?;
+        let landing = Landing {
+            attempt,
+            txid,
+            block,
+            network_fee,
+        };
+        let occurrence = match self.custody()?.execution_check(id, landing, gas)? {
+            Outcomes::Repeat(first) => return Ok(first),
+            Outcomes::New(_, occurrence) => occurrence,
+        };
+        if self.custody()?.operation_paused(id)? {
+            return Err(WriterError::refused(EXECUTION_PAUSED));
+        }
+        let event = crate::ledgers::zr_execution(id, occurrence, landing, gas)?;
+        self.receipt(tx, event)
+    }
+
+    /// Writes a custody `failed` whose proof's spenders carry their gas (plan 1zr section 6, row
+    /// 5 of its S6 build plan); a repeat of the live failure answers it.
+    pub(crate) fn fail_with_gas(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        proof: &serde_json::Value,
+        network_fee: u128,
+    ) -> Result<Position, WriterError> {
+        let draft = crate::ledgers::zr_failure(id, 1, proof, network_fee)?;
+        let zr = crate::ledgers::zr_of(&draft)
+            .ok_or_else(|| WriterError::refused("not a plan 1zr record"))?;
+        let failure = crate::ledgers::gas_failure_of(zr)?;
+        match self.custody()?.fail_gas_check(&failure)?.0 {
+            Outcomes::Repeat(first) => Ok(first),
+            Outcomes::New(_, occurrence) => {
+                let event = crate::ledgers::zr_failure(id, occurrence, proof, network_fee)?;
+                self.receipt(tx, event)
+            }
+        }
+    }
+
+    /// Writes a custody `sweep` or `top_up` (plan 1zr section 6): a journaled request with its
+    /// `client_id` and the same values answers its record before any other check, and one with
+    /// other values is refused; a new one is booked as [`Self::pilot_inventory`] books it.
+    pub(crate) fn house_request(
+        &mut self,
+        tx: &mut Tx,
+        event: CustodyEvent,
+    ) -> Result<Position, WriterError> {
+        let zr = crate::ledgers::zr_of(&event)
+            .filter(|zr| matches!(zr.kind(), "sweep_requested" | "top_up_requested"))
+            .ok_or_else(|| WriterError::refused("not a house operation request"))?;
+        if !self.custody()?.terms().is_pilot_rules() {
+            return Err(WriterError::refused(
+                "pilot records require a pilot-rules journal: a pilot-rules kind is refused in a test journal",
+            ));
+        }
+        if let Some(first) = self.custody()?.house_repeat(zr)? {
+            return Ok(first);
+        }
+        self.pilot_inventory(tx, event)
     }
 
     /// Writes a plan 1zr `withdrawal_paid_twice` booked from a receipt ([`Self::receipt`]): with

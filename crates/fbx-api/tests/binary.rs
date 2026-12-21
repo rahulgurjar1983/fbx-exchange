@@ -28,6 +28,7 @@ use tokio::process::{Child, Command};
 use tokio_postgres::{Client, NoTls};
 
 /// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15).
+mod house_journey;
 mod internal_calls;
 /// A test journal launched with rails by `FBX_LAUNCH_TERMS` (spec 1z).
 mod launch_terms;
@@ -8177,4 +8178,424 @@ async fn recovery_holds_scheduled_seals_and_clock_samples_until_the_gate_opens()
             "scheduled work did not resume: {sql}"
         );
     }
+}
+
+/// The binary's custody and operator listeners over mutual TLS, and its journal.
+struct Tls<'a> {
+    setup: &'a VerifierSetup,
+    custody: u16,
+    operator: u16,
+    journal_url: String,
+}
+
+impl house_journey::Custody for Tls<'_> {
+    async fn call(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+        let (client, port) = if path.starts_with("/operator/") {
+            (&self.setup.operator_client, self.operator)
+        } else {
+            (&self.setup.custody_client, self.custody)
+        };
+        let url = internal_url(port, path);
+        let request = match (method, body) {
+            ("POST", Some(body)) => client
+                .post(url)
+                .header("content-type", "application/json")
+                .body(body.to_string()),
+            ("POST", None) => client.post(url),
+            _ => client.get(url),
+        };
+        let answer = request.send().await.expect("the listener answers");
+        let status = answer.status().as_u16();
+        let text = answer.text().await.expect("an answer");
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    async fn line_at(&self, seq: u64) -> Value {
+        let row = connect(&self.journal_url)
+            .await
+            .query_one(
+                "SELECT line FROM journal WHERE seq = $1",
+                &[&i64::try_from(seq).expect("a seq")],
+            )
+            .await
+            .expect("the record");
+        serde_json::from_str(row.get(0)).expect("json")
+    }
+
+    async fn head(&self) -> u64 {
+        let head: i64 = connect(&self.journal_url)
+            .await
+            .query_one(house_journey::HEAD_SQL, &[])
+            .await
+            .expect("the head")
+            .get(0);
+        u64::try_from(head).expect("a head")
+    }
+}
+
+async fn tls<'a>(x: &mut Exchange, setup: &'a VerifierSetup) -> Tls<'a> {
+    Tls {
+        setup,
+        custody: x.listening("FBX_CUSTODY_LISTEN").await.port(),
+        operator: x.listening("FBX_OPERATOR_LISTEN").await.port(),
+        journal_url: x.journal_url.clone(),
+    }
+}
+
+async fn tls_lease(t: &Tls<'_>, holder: &str) -> (u16, Value) {
+    use house_journey::Custody;
+    t.call(
+        "POST",
+        "/internal/v1/lease",
+        Some(&json!({"holder": holder})),
+    )
+    .await
+}
+
+/// Takes the custody lease as the journeys' holder at a token above 1, the vectors' fence, by a
+/// takeover from another holder once its lease length has passed.
+async fn tls_lease_at_fence_2(t: &Tls<'_>) -> i64 {
+    let (status, first) = tls_lease(t, "00000000000000000000000000000009").await;
+    assert_eq!(status, 200, "{first}");
+    for _ in 0..80 {
+        let (status, lease) = tls_lease(t, house_journey::HOLDER).await;
+        if status == 200 {
+            let token = lease["token"].as_i64().expect("a token");
+            assert!(token >= 2, "{lease}");
+            return token;
+        }
+        assert_eq!(lease["code"], json!("held"), "{lease}");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 500 ms until the other holder's 30 s custody lease ends; 80 polls are the failure bound"
+        )]
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("the other holder's lease never ended");
+}
+
+fn setup_settings(setup: &VerifierSetup) -> Vec<(&str, &str)> {
+    setup
+        .settings
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
+fn fenced(mut body: Value, token: i64) -> Value {
+    body["holder"] = json!(house_journey::HOLDER);
+    body["token"] = json!(token);
+    body
+}
+
+/// Sends `body` to `path` after renewing the journeys' custody lease, which lasts 30 s on the
+/// binary.
+async fn tls_post(t: &Tls<'_>, path: &str, body: &Value) -> (u16, Value) {
+    use house_journey::Custody;
+    let (status, lease) = tls_lease(t, house_journey::HOLDER).await;
+    assert_eq!(status, 200, "the holder renews its lease: {lease}");
+    t.call("POST", path, Some(body)).await
+}
+
+async fn tls_taken(t: &Tls<'_>, path: &str, body: &Value) -> Value {
+    let (status, answer) = tls_post(t, path, body).await;
+    assert_eq!(
+        (status, answer["first"].as_bool()),
+        (200, Some(true)),
+        "{path}: {answer}"
+    );
+    answer
+}
+
+async fn tls_refused(t: &Tls<'_>, path: &str, body: &Value, code: &str) {
+    use house_journey::Custody;
+    let head = t.head().await;
+    let (status, answer) = tls_post(t, path, body).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some(code)),
+        "{path}: {answer}"
+    );
+    assert_eq!(t.head().await, head, "{path}: nothing is written");
+}
+
+const S6_PATHS: [&str; 3] = [
+    "/internal/v1/sweep",
+    "/internal/v1/top_up",
+    "/internal/v1/execution_failed",
+];
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "two journeys over the real listeners: records 19 to 31, then 82 to 92 and a second payment"
+)]
+async fn the_custody_listener_routes_sweeps_top_ups_and_failed_executions() {
+    use house_journey::{self as hj, Ids, REHEARSAL};
+    let dir = tempfile::tempdir().expect("a directory");
+    let setup = verifier_setup(dir.path());
+    let settings = setup_settings(&setup);
+    let (_, _, _, mut x) = Box::pin(exchange_on_records(
+        &hj::records(REHEARSAL, 18),
+        true,
+        &settings,
+    ))
+    .await;
+    let t = tls(&mut x, &setup).await;
+    let (status, lease) = tls_lease(&t, hj::HOLDER).await;
+    assert_eq!(status, 200, "{lease}");
+    let token = lease["token"].as_i64().expect("a token");
+    let mut ids = Ids::default();
+    hj::drive(&t, REHEARSAL, 19, 31, &mut ids, token).await;
+    let (path, sweep) = hj::call_at(REHEARSAL, 19, &ids, token);
+    hj::collides(&t, path, &sweep, "amount", json!("1")).await;
+    hj::collides(&t, path, &sweep, "source", json!(hj::SEAT_B)).await;
+    let (path, top_up) = hj::call_at(REHEARSAL, 20, &ids, token);
+    hj::collides(&t, path, &top_up, "destination", json!(hj::SEAT_B)).await;
+    hj::collides(&t, path, &top_up, "amount", json!("1")).await;
+    hj::collides(&t, path, &top_up, "client_id", sweep["client_id"].clone()).await;
+    let (_, completion) = hj::call_at(REHEARSAL, 25, &ids, token);
+    let failed_execution = json!({
+        "holder": hj::HOLDER, "token": token, "id": ids.of(20), "attempt": 1,
+        "txid": completion["txid"], "block": completion["block"], "gas": completion["gas"],
+    });
+    for (path, body) in S6_PATHS.iter().zip([&sweep, &top_up, &failed_execution]) {
+        tls_refused(&t, path, &with_token(body, token + 5), "lease").await;
+        let on_operator = status_on(
+            &setup.operator_client,
+            "POST",
+            &internal_url(t.operator, path),
+        )
+        .await;
+        assert_eq!(on_operator, Ok(404), "{path} on the operator listener");
+        let public = format!("http://{}{path}", x.addr().await);
+        assert_eq!(
+            status_on(&setup.custody_client, "POST", &public).await,
+            Ok(404),
+            "{path} on the public listener"
+        );
+    }
+    let mut seat = hj::line(REHEARSAL, 13)["body"].clone();
+    seat["account"] = hj::line(REHEARSAL, 13)["account"].clone();
+    let seat = fenced(seat, token);
+    let (status, answer) = tls_post(&t, "/internal/v1/address", &seat).await;
+    assert_eq!(
+        (
+            status,
+            answer["first"].as_bool(),
+            answer["position"]["seq"].as_u64()
+        ),
+        (200, Some(false), Some(13)),
+        "a seat address's signed body answers its record: {answer}"
+    );
+    let mut renonced = seat.clone();
+    renonced["nonce"] = json!("ab".repeat(16));
+    tls_refused(&t, "/internal/v1/address", &renonced, "refused").await;
+    let mut on_eth = seat;
+    on_eth["rail"] = json!("ETH/ethereum-sepolia");
+    let (status, answer) = tls_post(&t, "/internal/v1/address", &on_eth).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (400, Some("malformed")),
+        "the ETH rail takes no deposit address by the record's grammar: {answer}"
+    );
+    x.killed().await;
+
+    let (_, _, _, mut x) = Box::pin(exchange_on_records(
+        &hj::records(REHEARSAL, 81),
+        true,
+        &settings,
+    ))
+    .await;
+    let t = tls(&mut x, &setup).await;
+    let token = tls_lease_at_fence_2(&t).await;
+    let mut ids = Ids::default();
+    hj::drive(&t, REHEARSAL, 82, 92, &mut ids, token).await;
+    let (tx, txid) = hj::signed_tx(
+        hj::SEAT_B_KEY,
+        2,
+        hj::TOKEN,
+        0,
+        &hj::transfer_data(hj::HOUSE, 5_000_000),
+        hj::SWEEP_GAS,
+    );
+    for (path, body) in [
+        (
+            "/internal/v1/authorize",
+            json!({"id": 68, "attempt": 2, "kind": "send", "destination": hj::HOUSE, "amount": "5000000", "inputs_or_nonce": 2}),
+        ),
+        (
+            "/internal/v1/prepared",
+            json!({"id": 68, "attempt": 2, "kind": "send", "tx": tx, "txid": txid, "network_fee": (hj::SWEEP_GAS * hj::MAX_FEE).to_string(), "change": null, "expiry": null}),
+        ),
+        (
+            "/internal/v1/broadcast",
+            json!({"id": 68, "attempt": 2, "result": "broadcast", "reason": null}),
+        ),
+        (
+            "/internal/v1/sent",
+            json!({"id": 68, "attempt": 2, "txid": txid}),
+        ),
+        (
+            "/internal/v1/rail_pause",
+            json!({"rail": "USDT/ethereum-sepolia", "cause": "uncertain_send"}),
+        ),
+    ] {
+        tls_taken(&t, path, &fenced(body, token)).await;
+    }
+    let receipt = json!({"hash": "21".repeat(32), "height": 26_404_320});
+    let used_gas = json!({"effective_price": "30000000000", "used": "50000"});
+    tls_refused(
+        &t,
+        "/internal/v1/execution_failed",
+        &fenced(
+            json!({"id": 68, "attempt": 2, "txid": txid, "block": receipt, "gas": used_gas}),
+            token,
+        ),
+        "refused",
+    )
+    .await;
+    tls_taken(
+        &t,
+        "/internal/v1/completed",
+        &fenced(json!({"id": 68, "attempt": 2, "txid": txid, "block": receipt, "network_fee": "1500000000000000", "gas": used_gas}), token),
+    )
+    .await;
+    tls_taken(
+        &t,
+        "/internal/v1/reopened",
+        &fenced(json!({"id": 68, "attempt": 1, "occurrence": 2}), token),
+    )
+    .await;
+    let first = hj::line(REHEARSAL, 85)["body"]["txid"].clone();
+    tls_taken(
+        &t,
+        "/internal/v1/paid_twice",
+        &fenced(json!({"id": 68, "attempt": 1, "txid": first, "block": {"hash": "22".repeat(32), "height": 26_404_321}, "amount": "5000000", "network_fee": "1380000000000000", "gas": {"effective_price": "30000000000", "used": "46000"}}), token),
+    )
+    .await;
+}
+
+fn with_token(body: &Value, token: i64) -> Value {
+    let mut body = body.clone();
+    body["token"] = json!(token);
+    body
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "every spelling of the resolution route on the custody listener, then the operators' resolution"
+)]
+async fn a_custody_credential_cannot_resolve_its_own_uncertain_attempt() {
+    use house_journey::{self as hj, REHEARSAL};
+    let dir = tempfile::tempdir().expect("a directory");
+    let setup = verifier_setup(dir.path());
+    let settings = setup_settings(&setup);
+    let (_, _, _, mut x) = Box::pin(exchange_on_records(
+        &hj::records(REHEARSAL, 63),
+        true,
+        &settings,
+    ))
+    .await;
+    let t = tls(&mut x, &setup).await;
+    let (status, lease) = tls_lease(&t, hj::HOLDER).await;
+    assert_eq!(status, 200, "{lease}");
+    let token = lease["token"].as_i64().expect("a token");
+    tls_taken(
+        &t,
+        "/internal/v1/rail_pause",
+        &fenced(
+            json!({"rail": "USDT/ethereum-sepolia", "cause": "uncertain_send"}),
+            token,
+        ),
+    )
+    .await;
+    let route = "/operator/v1/pilot/attempt_resolved";
+    let resolved = hj::line(REHEARSAL, 65)["body"].clone();
+    let by_custody = setup
+        .custody_client
+        .post(internal_url(t.operator, route))
+        .header("content-type", "application/json")
+        .body(resolved.to_string())
+        .send()
+        .await;
+    assert!(
+        by_custody.is_err(),
+        "the operator listener refuses the custody certificate: {by_custody:?}"
+    );
+    assert_eq!(
+        status_on(
+            &setup.custody_client,
+            "POST",
+            &internal_url(t.custody, route)
+        )
+        .await,
+        Ok(404),
+        "the custody listener routes no resolution"
+    );
+    let resolving = |path: &str| path.contains("resol");
+    let custody_paths = fbx_api::internal::custody_calls();
+    assert!(
+        !custody_paths.iter().any(|(_, path)| resolving(path)),
+        "the custody router builds no resolution route: {custody_paths:?}"
+    );
+    for (_, path) in fbx_api::internal::operator_calls()
+        .into_iter()
+        .filter(|(_, path)| resolving(path))
+    {
+        let last = path.rsplit('/').next().expect("a segment");
+        for spelling in [
+            path.to_owned(),
+            format!("/internal/v1/{last}"),
+            format!("/internal/v1/pilot/{last}"),
+        ] {
+            assert_eq!(
+                status_on(
+                    &setup.custody_client,
+                    "POST",
+                    &internal_url(t.custody, &spelling)
+                )
+                .await,
+                Ok(404),
+                "{spelling} is not served on the custody listener"
+            );
+        }
+    }
+    let sent = hj::line(REHEARSAL, 61)["body"].clone();
+    tls_refused(
+        &t,
+        "/internal/v1/execution_failed",
+        &fenced(json!({"id": 59, "attempt": 1, "txid": sent["txid"], "block": resolved["block"], "gas": resolved["gas"]}), token),
+        "refused",
+    )
+    .await;
+    let pin = recovery_pin(&setup.operator_client, t.operator).await;
+    let gas_used = resolved["gas"]["used"].as_str().expect("used").to_owned();
+    let price = resolved["gas"]["effective_price"]
+        .as_str()
+        .expect("price")
+        .to_owned();
+    let hash = resolved["block"]["hash"].as_str().expect("hash").to_owned();
+    let fee = resolved["network_fee"].as_str().expect("fee").to_owned();
+    let signed = hj::operator_body(
+        &pin,
+        "attempt_resolved",
+        &[
+            ("id", "59"),
+            ("attempt", "1"),
+            ("occurrence", "1"),
+            ("outcome", "paid"),
+            ("block.hash", &hash),
+            ("block.height", "26404200"),
+            ("gas.used", &gas_used),
+            ("gas.effective_price", &price),
+            ("network_fee", &fee),
+            ("evidence", "receipt status 1 on both providers"),
+        ],
+        0x5301,
+        &hj::operators(),
+    );
+    let (status, answer) = tls_post(&t, route, &signed).await;
+    assert_eq!(status, 200, "both operators resolve the attempt: {answer}");
 }

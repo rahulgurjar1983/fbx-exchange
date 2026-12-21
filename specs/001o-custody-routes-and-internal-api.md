@@ -290,6 +290,9 @@ second identical call does:
 | `POST rail_pause` | `{rail, cause}` | answers the record of its cause while that cause is live; once a `rail_resumed` ends it, a call **writes a new record** | |
 | `POST funding_stop` | `{rail, on}` | **refused**: spec 1c takes a `funding_stop` only when `on` changes the flag | |
 | `POST authorize` | `{id, attempt, kind, destination, amount, inputs_or_nonce}` | answers the first record when its six terms are the same, whatever the token; other terms are **refused** | `fence` (the first record's) |
+| `POST sweep` | `{rail, source, amount, client_id}` (plan 1zr) | answers the journaled request when every field is equal, before any other check; any other value is **refused** | |
+| `POST top_up` | `{rail, destination, amount, client_id, sweep}` (plan 1zr) | as `sweep`, in one `client_id` space with it | |
+| `POST execution_failed` | `{id, attempt, txid, block, gas}` (plan 1zr) | answers the attempt's live failed execution with the same `txid`, `block` and `gas`; others are **refused**; refused while the operation's rail is paused | `occurrence` |
 
 On the operator listener:
 
@@ -471,7 +474,16 @@ operation's `id`. `withdrawals(rail)` and `watch(rail)` list house operations be
 each with its `kind`, and `watch` lists failed executions. `address_requests(rail)` returns the
 index the writer will take; `address` takes that `index` with a `nonce` and both operators'
 signatures (spec 1c section 4, plan 1zr) and refuses a stale index, so the caller reads again. A
-test journal keeps every shape above.
+test journal keeps every shape above. As built in plan 1zr's slice S6: `gas` on `completed` and
+`paid_twice`, and `gas` on each spender of `failed` (gas for our attempt whose gas no live record
+booked, null otherwise), are present-only fields of a pilot-rules journal's call, 400 on any other
+journal, checked before the lease; `address_requests` answers `index` (null on a Bitcoin rail) in
+a pilot-rules journal only; the signed `address` call carries `index`, `nonce` and `operators`
+together, and a call equal to the bound record answers it; `watch` and `withdrawals` give each
+house operation its `kind` (`sweep` with `source`, `top_up` with `sweep`), outcomes and spenders
+whose records carry gas their `gas`, and `watch` each operation with a failed execution its
+`executions`, in a pilot-rules journal only; an entry without any of them keeps the shape it had,
+byte for byte (plan 1zo's guarantee), so an entry without `kind` is a withdrawal.
 
 ## 4. The custody lease
 
@@ -507,7 +519,7 @@ One custody service writes at a time (spec 3, "One custody service runs at a tim
 - **Fencing.** Every custody write (`address`, `credit`, `removed`, `prepared`, `broadcast`,
   `sent`, `completed`, `reopened`, `paid_twice`, `paid_twice_reversed`, `failed`,
   `failure_reversed`, `cursor`, `cut`, `reconcile`, `pending`, `rail_pause`, `funding_stop`,
-  `authorize`)
+  `authorize`, and plan 1zr's `sweep`, `top_up` and `execution_failed`)
   carries `holder` and `token` in its body (section 3, "Shape"). The
   service task checks them against the row and the unexpired lease and then runs the write,
   without taking another command in between: the task is the only place leases are granted and

@@ -31,6 +31,9 @@ pub enum Journal {
     Mainnet,
     /// Both, because the call's mainnet rule differs.
     Both,
+    /// A plan 1zr record of a pilot-rules journal: the S6 tests journal it on the pilot-eth
+    /// vectors (plan 1zr section 9, "Slice S6 build plan").
+    PilotRules,
     /// A mainnet record whose state the matrix's journal never reaches.
     ///
     /// A recovery's suspended wallet, or an uncertain or ambiguous attempt: the operator tests
@@ -73,7 +76,7 @@ pub type Call = (
 
 /// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15, 17, 20 and
 /// 22), in the order its journaled calls run.
-pub const CALLS: [Call; 45] = [
+pub const CALLS: [Call; 48] = [
     (
         Listener::Custody,
         "POST",
@@ -224,6 +227,30 @@ pub const CALLS: [Call; 45] = [
         "/internal/v1/failure_reversed",
         Lease::Fenced,
         Some(("withdrawal_failure_reversed", Journal::Test)),
+        Repeat::Answers,
+    ),
+    (
+        Listener::Custody,
+        "POST",
+        "/internal/v1/sweep",
+        Lease::Fenced,
+        Some(("sweep_requested", Journal::PilotRules)),
+        Repeat::Answers,
+    ),
+    (
+        Listener::Custody,
+        "POST",
+        "/internal/v1/top_up",
+        Lease::Fenced,
+        Some(("top_up_requested", Journal::PilotRules)),
+        Repeat::Answers,
+    ),
+    (
+        Listener::Custody,
+        "POST",
+        "/internal/v1/execution_failed",
+        Lease::Fenced,
+        Some(("attempt_execution_failed", Journal::PilotRules)),
         Repeat::Answers,
     ),
     (

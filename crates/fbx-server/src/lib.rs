@@ -16,9 +16,9 @@ pub use book::{Final, Resume, Settled};
 pub use error::{Reason, WriterError};
 pub use ledgers::{
     AttemptView, AuthorizationView, ChainReading, Cut, DepositState, DepositView, Disposed,
-    DispositionView, FailureView, KeyView, Landing, LimitsUsage, OWNER_WALLET_DELAY_MICROS,
-    OutcomeView, RailState, ResolutionView, Watch, WithdrawalState, WithdrawalView, identity_json,
-    utc_day,
+    DispositionView, ExecutionView, FailureView, Gas, KeyView, Landing, LimitsUsage,
+    OWNER_WALLET_DELAY_MICROS, OperationKind, OutcomeView, RailState, ResolutionView, Watch,
+    WithdrawalState, WithdrawalView, identity_json, utc_day,
 };
 pub use snapshot::{
     FORMAT as SNAPSHOT_FORMAT, SnapshotTimings, snapshot_timings, snapshot_timings_3,

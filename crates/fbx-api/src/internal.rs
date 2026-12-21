@@ -140,6 +140,7 @@ fn custody() -> Routes {
         .post("/internal/v1/cursor", cursor)
         .get("/internal/v1/cursors", cursors)
         .post("/internal/v1/cut", cut)
+        .post("/internal/v1/execution_failed", execution_failed)
         .post("/internal/v1/failed", failed_write)
         .post("/internal/v1/failure_reversed", failure_reversed)
         .post("/internal/v1/funding_stop", funding_stop)
@@ -156,6 +157,8 @@ fn custody() -> Routes {
         .post("/internal/v1/removed", removed)
         .post("/internal/v1/reopened", reopened)
         .post("/internal/v1/sent", sent)
+        .post("/internal/v1/sweep", sweep)
+        .post("/internal/v1/top_up", top_up)
         .get("/internal/v1/verified_run", verified_run)
         .get("/internal/v1/watch", watch)
         .get("/internal/v1/withdrawals", withdrawals)
@@ -249,11 +252,20 @@ pub fn verifier_calls() -> Vec<(&'static str, &'static str)> {
     verifier().calls
 }
 
+/// The fields a pilot-rules `address` call adds (plan 1zr section 6).
+const SIGNED_ADDRESS: [&str; 3] = ["index", "nonce", "operators"];
+
 async fn address(
     State(service): State<crate::http::ServiceHandle>,
-    request: Result<axum::Json<crate::internal_protocol::Address>, JsonRejection>,
+    request: Result<axum::Json<Value>, JsonRejection>,
 ) -> Reply {
-    let Ok(axum::Json(request)) = request else {
+    let Ok(axum::Json(body)) = request else {
+        return malformed();
+    };
+    if SIGNED_ADDRESS.iter().any(|name| body.get(name).is_some()) {
+        return signed_address(&service, body).await;
+    }
+    let Ok(request) = serde_json::from_value::<crate::internal_protocol::Address>(body) else {
         return malformed();
     };
     match service
@@ -271,6 +283,130 @@ async fn address(
     }
 }
 
+/// A pilot-rules `address`: the seat's address with its index, nonce and both operators'
+/// signatures, all three or none (plan 1zr section 6). Its body beside `holder`, `token` and
+/// `account` is the `deposit_address` record's.
+async fn signed_address(service: &crate::http::ServiceHandle, mut body: Value) -> Reply {
+    let Some(fields) = body.as_object_mut() else {
+        return malformed();
+    };
+    if !SIGNED_ADDRESS.iter().all(|name| fields.contains_key(*name)) {
+        return malformed();
+    }
+    let (Some(holder), Some(token), Some(account)) = (
+        fields.remove("holder"),
+        fields.remove("token"),
+        fields.remove("account"),
+    ) else {
+        return malformed();
+    };
+    let (Ok(holder), Some(token), Ok(account)) = (
+        serde_json::from_value::<crate::internal_protocol::Holder>(holder),
+        token.as_i64(),
+        serde_json::from_value::<crate::internal_protocol::Holder>(account),
+    ) else {
+        return malformed();
+    };
+    let Some(rail) = fields
+        .get("rail")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return malformed();
+    };
+    let Ok(event) = fbx_journal::CustodyEvent::pilot_rules("deposit_address", &body) else {
+        return malformed();
+    };
+    zr_answered(
+        service,
+        holder.0,
+        token,
+        crate::ZrCall::SignedAddress {
+            account: fbx_core::AccountId::new(account.0),
+            rail,
+            event,
+        },
+    )
+    .await
+}
+
+async fn zr_answered(
+    service: &crate::http::ServiceHandle,
+    holder: u128,
+    token: i64,
+    call: crate::ZrCall,
+) -> Reply {
+    match service.custody_zr_answer(holder, token, call).await {
+        Ok(answer) => match answer.extras {
+            Some(occurrence) => occurrence_answered(answer.position, answer.first, occurrence),
+            None => answered(answer.position, answer.first),
+        },
+        Err(error) => failed(&error),
+    }
+}
+
+async fn sweep(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Sweep>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let Ok(event) = request.record() else {
+        return malformed();
+    };
+    let rail = request.rail.0;
+    zr_answered(
+        &service,
+        request.holder.0,
+        request.token,
+        crate::ZrCall::HouseRequest { rail, event },
+    )
+    .await
+}
+
+async fn top_up(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::TopUp>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let Ok(event) = request.record() else {
+        return malformed();
+    };
+    let rail = request.rail.0;
+    zr_answered(
+        &service,
+        request.holder.0,
+        request.token,
+        crate::ZrCall::HouseRequest { rail, event },
+    )
+    .await
+}
+
+async fn execution_failed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::ExecutionFailed>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    zr_answered(
+        &service,
+        request.holder.0,
+        request.token,
+        crate::ZrCall::ExecutionFailed {
+            id: request.id.0,
+            attempt: request.attempt.0,
+            txid: request.txid.0,
+            block: request.block.0,
+            gas: request.gas.0,
+        },
+    )
+    .await
+}
+
 async fn address_requests(
     State(service): State<crate::http::ServiceHandle>,
     query: Result<axum::extract::Query<crate::internal_protocol::RailQuery>, QueryRejection>,
@@ -279,15 +415,19 @@ async fn address_requests(
         return malformed();
     };
     match service.address_requests(query.rail.0).await {
-        Ok(accounts) => (
-            StatusCode::OK,
-            axum::Json(json!({
-                "accounts": accounts
+        Ok(requests) => {
+            let mut answer = json!({
+                "accounts": requests
+                    .accounts
                     .iter()
                     .map(|account| format!("{:032x}", account.get()))
                     .collect::<Vec<_>>(),
-            })),
-        ),
+            });
+            if let Some(index) = requests.index {
+                answer["index"] = json!(index);
+            }
+            (StatusCode::OK, axum::Json(answer))
+        }
         Err(error) => failed(&error),
     }
 }
@@ -342,6 +482,19 @@ async fn failed_write(
     let Ok(axum::Json(request)) = request else {
         return malformed();
     };
+    if let Some(proof) = request.proof.1 {
+        return zr_answered(
+            &service,
+            request.holder.0,
+            request.token,
+            crate::ZrCall::Failed {
+                id: request.id.0,
+                proof,
+                network_fee: request.network_fee.0,
+            },
+        )
+        .await;
+    }
     match service
         .custody_failed_answer(
             request.holder.0,
@@ -630,6 +783,15 @@ async fn completed(
         block: request.block.0,
         network_fee: request.network_fee.0,
     };
+    if let Some(gas) = request.gas {
+        let id = request.id.0;
+        let call = crate::ZrCall::Completed {
+            id,
+            landing,
+            gas: gas.map(|gas| gas.0),
+        };
+        return zr_answered(&service, request.holder.0, request.token, call).await;
+    }
     match service
         .custody_completed_answer(request.holder.0, request.token, request.id.0, landing)
         .await
@@ -674,6 +836,15 @@ async fn paid_twice(
         block: request.block.0,
         network_fee: request.network_fee.0,
     };
+    if let Some(gas) = request.gas {
+        let call = crate::ZrCall::PaidTwice {
+            id: request.id.0,
+            landing,
+            amount: request.amount.0,
+            gas: gas.map(|gas| gas.0),
+        };
+        return zr_answered(&service, request.holder.0, request.token, call).await;
+    }
     match service
         .custody_paid_twice_answer(
             request.holder.0,

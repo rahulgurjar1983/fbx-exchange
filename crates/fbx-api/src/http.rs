@@ -1077,14 +1077,15 @@ impl ServiceHandle {
             .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
     }
 
-    /// Returns the queued accounts for a custody rail.
+    /// Returns the queued accounts for a custody rail and, in a pilot-rules journal, the index
+    /// the next seat address on it takes (plan 1zr section 6).
     ///
     /// # Errors
     /// Refuses while records are out or the writer has stopped.
     pub async fn address_requests(
         &self,
         rail: String,
-    ) -> Result<Vec<AccountId>, crate::CustodyError> {
+    ) -> Result<AddressRequests, crate::CustodyError> {
         let (reply, receive) = oneshot::channel();
         self.commands
             .send(Command::AddressRequests { rail, reply })
@@ -1093,6 +1094,33 @@ impl ServiceHandle {
         receive
             .await
             .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
+    /// Writes a custody call of plan 1zr's routes and waits for the archive to acknowledge the
+    /// head left by the call (plan 1zr section 6).
+    ///
+    /// # Errors
+    /// Refuses a malformed call, a stale lease, a rejected write, or an unavailable archive.
+    pub async fn custody_zr_answer(
+        &self,
+        holder: u128,
+        token: i64,
+        call: crate::service::ZrCall,
+    ) -> Result<crate::internal_protocol::WriteAnswer<Option<u64>>, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyZrAnswer {
+                holder,
+                token,
+                call,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
     }
 
     /// Returns everything the custody service watches on a rail.
@@ -1644,7 +1672,15 @@ enum Command {
     },
     AddressRequests {
         rail: String,
-        reply: oneshot::Sender<Result<Vec<AccountId>, crate::CustodyError>>,
+        reply: oneshot::Sender<Result<AddressRequests, crate::CustodyError>>,
+    },
+    CustodyZrAnswer {
+        holder: u128,
+        token: i64,
+        call: crate::service::ZrCall,
+        reply: oneshot::Sender<
+            Result<crate::internal_protocol::WriteAnswer<Option<u64>>, crate::CustodyError>,
+        >,
     },
     JournalHead {
         reply: oneshot::Sender<Position>,
@@ -1978,6 +2014,7 @@ impl App {
         receive
             .await
             .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+            .map(|requests| requests.accounts)
     }
 
     /// Returns the writer's current head.
@@ -3390,6 +3427,14 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         Command::AddressRequests { rail, reply } => {
             let _ = reply.send(address_requests(service, &rail));
         }
+        Command::CustodyZrAnswer {
+            holder,
+            token,
+            call,
+            reply,
+        } => {
+            let _ = reply.send(custody_zr_answer(service, holder, token, call).await);
+        }
         Command::JournalHead { reply } => {
             let _ = reply.send(service.writer().head());
         }
@@ -3575,18 +3620,53 @@ async fn custody_address_answer<C: Clock + 'static, F: Feed>(
     ))
 }
 
+/// The accounts waiting for a deposit address on a rail, and in a pilot-rules journal the index
+/// the next seat address takes: `Some(None)` on a Bitcoin rail (plan 1zr section 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressRequests {
+    /// The queued accounts, by id.
+    pub accounts: Vec<AccountId>,
+    /// The next seat index in a pilot-rules journal; `None` in any other journal.
+    pub index: Option<Option<u64>>,
+}
+
 fn address_requests<C: Clock + 'static, F: Feed>(
     service: &Service<C, F>,
     rail: &str,
-) -> Result<Vec<AccountId>, crate::CustodyError> {
+) -> Result<AddressRequests, crate::CustodyError> {
     if service.outage() || !service.writer().lease_valid() {
         Err(crate::CustodyError::Failed(
             "records unavailable".to_owned(),
         ))
     } else {
         service.journal_rail(rail)?;
-        Ok(service.writer().address_requests(rail))
+        Ok(AddressRequests {
+            accounts: service.writer().address_requests(rail),
+            index: service.writer().next_seat_index(rail),
+        })
     }
+}
+
+async fn custody_zr_answer<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    holder: u128,
+    token: i64,
+    call: crate::service::ZrCall,
+) -> Result<crate::internal_protocol::WriteAnswer<Option<u64>>, crate::CustodyError> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    let before = service.writer().head();
+    let (position, occurrence) = service.custody_zr(holder, token, call).await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        occurrence,
+    ))
 }
 
 async fn custody_credit_answer<C: Clock + 'static, F: Feed>(
@@ -4339,7 +4419,7 @@ async fn paused_for_test<C: Clock + 'static, F: Feed>(
     {
         let _ = held.send(());
         let _ = resume.await;
-        let _ = reply.send(address_requests(service, &rail));
+        let _ = reply.send(address_requests(service, &rail).map(|requests| requests.accounts));
     } else {
         paused_custody_address(service, command).await;
     }
@@ -4524,6 +4604,7 @@ impl Command {
             Self::CustodyBroadcastAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodySentAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodyCompletedAnswer { reply, .. } => return stopped_custody(reply),
+            Self::CustodyZrAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodyReopenedAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodyPaidTwiceAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodyPaidTwiceReversedAnswer { reply, .. } => return stopped_custody(reply),

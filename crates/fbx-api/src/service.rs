@@ -88,6 +88,77 @@ fn fence_of(token: i64) -> Result<u64, CustodyError> {
     u64::try_from(token).ok().ok_or(CustodyError::Lease)
 }
 
+/// The live record whose occurrence a plan 1zr custody call answers.
+enum Live {
+    Execution(u64, u64),
+    Completion(u64, u64),
+    PaidTwice(u64, u64),
+    Failure(u64),
+}
+
+/// A custody call of plan 1zr's routes (plan 1zr section 6), as the service writes it.
+#[derive(Debug)]
+pub enum ZrCall {
+    /// A `sweep` or `top_up`: its rail and its record.
+    HouseRequest {
+        /// The request's rail.
+        rail: String,
+        /// The `sweep_requested` or `top_up_requested` record.
+        event: CustodyEvent,
+    },
+    /// A pilot-rules `address`: the seat, its rail and the signed `deposit_address`.
+    SignedAddress {
+        /// The seat.
+        account: fbx_core::AccountId,
+        /// The address's rail.
+        rail: String,
+        /// The signed `deposit_address` record.
+        event: CustodyEvent,
+    },
+    /// An `execution_failed`.
+    ExecutionFailed {
+        /// The operation.
+        id: u64,
+        /// The attempt.
+        attempt: u64,
+        /// The attempt's txid.
+        txid: [u8; 32],
+        /// The block whose receipt has status 0.
+        block: Block,
+        /// The receipt's gas.
+        gas: fbx_server::Gas,
+    },
+    /// A `completed` whose `gas` field is present: its receipt gas, `None` for a null `gas`.
+    Completed {
+        /// The operation.
+        id: u64,
+        /// Where the attempt landed.
+        landing: Landing,
+        /// The receipt's gas.
+        gas: Option<fbx_server::Gas>,
+    },
+    /// A `paid_twice` whose `gas` field is present: its receipt gas, `None` for a null `gas`.
+    PaidTwice {
+        /// The operation.
+        id: u64,
+        /// Where the attempt landed.
+        landing: Landing,
+        /// The amount it moved.
+        amount: u128,
+        /// The receipt's gas.
+        gas: Option<fbx_server::Gas>,
+    },
+    /// A `failed` whose spenders carry their gas.
+    Failed {
+        /// The operation.
+        id: u64,
+        /// The proof as sent.
+        proof: serde_json::Value,
+        /// The network fee.
+        network_fee: u128,
+    },
+}
+
 fn custody_failure(error: &WriterError) -> CustodyError {
     if let Some(reason) = error.refusal_detail() {
         CustodyError::Refused(reason.to_owned())
@@ -919,6 +990,105 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             .map_err(|e| custody_failure(&e))?;
         self.wrote();
         Ok(position)
+    }
+
+    /// Checks a custody call of plan 1zr's routes and writes its record in one service turn
+    /// (plan 1zr section 6): a rail outside the journal's first, then, on a journal without pilot
+    /// rules, a call that is not one of its fields, then the custody lease. Answers the record's
+    /// position and, for a receipt or a failure, its live occurrence.
+    ///
+    /// # Errors
+    /// Refuses a rail outside the journal's or a field the journal's calls lack as malformed, a
+    /// stale lease, or a failed write.
+    pub async fn custody_zr(
+        &mut self,
+        holder: u128,
+        token: i64,
+        call: ZrCall,
+    ) -> Result<(Position, Option<u64>), CustodyError> {
+        if let ZrCall::HouseRequest { rail, .. } | ZrCall::SignedAddress { rail, .. } = &call {
+            self.journal_rail(rail)?;
+        }
+        if !self.writer.mainnet()
+            && !matches!(
+                call,
+                ZrCall::HouseRequest { .. } | ZrCall::ExecutionFailed { .. }
+            )
+        {
+            return Err(CustodyError::Malformed);
+        }
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let written = match call {
+            ZrCall::HouseRequest { event, .. } => self
+                .writer
+                .house_request(event, now)
+                .await
+                .map(|position| (position, None)),
+            ZrCall::SignedAddress { account, event, .. } => self
+                .writer
+                .signed_address(account, event, now)
+                .await
+                .map(|position| (position, None)),
+            ZrCall::ExecutionFailed {
+                id,
+                attempt,
+                txid,
+                block,
+                gas,
+            } => self
+                .writer
+                .execution_failed(id, attempt, txid, block, gas, now)
+                .await
+                .map(|position| (position, Some(Live::Execution(id, attempt)))),
+            ZrCall::Completed { id, landing, gas } => match gas {
+                Some(gas) => self.writer.completed_with_gas(id, landing, gas, now).await,
+                None => self.writer.completed(id, landing, now).await,
+            }
+            .map(|position| (position, Some(Live::Completion(id, landing.attempt)))),
+            ZrCall::PaidTwice {
+                id,
+                landing,
+                amount,
+                gas,
+            } => match gas {
+                Some(gas) => {
+                    self.writer
+                        .paid_twice_with_gas(id, landing, amount, gas, now)
+                        .await
+                }
+                None => self.writer.paid_twice(id, landing, amount, now).await,
+            }
+            .map(|position| (position, Some(Live::PaidTwice(id, landing.attempt)))),
+            ZrCall::Failed {
+                id,
+                proof,
+                network_fee,
+            } => self
+                .writer
+                .failed_with_gas(id, &proof, network_fee, now)
+                .await
+                .map(|position| (position, Some(Live::Failure(id)))),
+        };
+        let (position, live) = written.map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let occurrence = match live {
+            None => None,
+            Some(live) => Some(
+                match live {
+                    Live::Execution(id, attempt) => self.writer.execution_occurrence(id, attempt),
+                    Live::Completion(id, attempt) => self.writer.completion_occurrence(id, attempt),
+                    Live::PaidTwice(id, attempt) => self.writer.paid_twice_occurrence(id, attempt),
+                    Live::Failure(id) => self.writer.failure_occurrence(id),
+                }
+                .map_err(|e| custody_failure(&e))?
+                .ok_or_else(|| {
+                    CustodyError::Failed("a record without its live occurrence".to_owned())
+                })?,
+            ),
+        };
+        Ok((position, occurrence))
     }
 
     /// Checks a custody lease and writes a cursor in one service turn.

@@ -1569,6 +1569,40 @@ async fn the_gas_a_completed_sweep_spent_frees_that_much_of_its_seats_cap() {
     refused_with(&beyond.records, TOP_UP_TERMS).await;
 }
 
+/// Plan 1zr S6 row 7: the index `address_requests` answers counts the seat bindings of the rail's
+/// own Ethereum network. No journal holds two Ethereum networks, so a second network's binding is
+/// given to the ledger state.
+#[tokio::test]
+async fn seat_indices_are_counted_per_ethereum_network() {
+    let s = Script::credited();
+    let book = taken(&s.records, "the seats").await;
+    let mut ledgers = book.ledgers.expect("custody");
+    let here = ledgers.next_seat_index("USDT/ethereum");
+    assert_eq!(
+        ledgers.next_seat_index("BTC/bitcoin"),
+        None,
+        "a Bitcoin rail has no index"
+    );
+    ledgers.bindings.insert(
+        ("USDT/ethereum-sepolia".to_owned(), AccountId::new(0xa001)),
+        (
+            "0x00000000000000000000000000000000000b0b03".to_owned(),
+            Position::new(Generation::new(0), 1),
+        ),
+    );
+    assert_eq!(
+        ledgers.next_seat_index("USDT/ethereum"),
+        here,
+        "another network's binding takes none of this network's indices"
+    );
+    assert_eq!(ledgers.next_seat_index("USDT/ethereum-sepolia"), Some(2));
+    assert_eq!(
+        ledgers.next_seat_index("ETH/ethereum-sepolia"),
+        Some(2),
+        "both rails of a network share its indices"
+    );
+}
+
 #[tokio::test]
 async fn a_top_up_of_another_network_than_its_sweep_is_refused() {
     let mut s = Script::credited();
