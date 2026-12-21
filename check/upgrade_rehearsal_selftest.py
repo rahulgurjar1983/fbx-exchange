@@ -1035,6 +1035,8 @@ def main():
     plant("an old read key that stopped working", ["U12"], lambda b, a, f: f.update(read_key_status=401))
     plant("a read key that reads another balance", ["U12"], lambda b, a, f: f.update(read_key_same=False))
     plant("a new order refused", ["U12"], lambda b, a, f: f.update(new_order_status=503))
+    plant("no new order asked on an unfunded format-2 journal (--prune)", [], lambda b, a, f: f.update(unfunded=True, new_order_status=None, new_order_reply=None))
+    plant("an unfunded journal whose read key stopped working", ["U12"], lambda b, a, f: f.update(unfunded=True, new_order_status=None, new_order_reply=None, read_key_status=401))
     plant("a field lost from /v1/markets", ["U13"], lambda b, a, f: f["probes_new"]["/v1/markets"].update(shape=[".reference"]))
     plant("a changed /v1/status", ["U13"], lambda b, a, f: f["probes_new"]["/v1/status"].update(status=500))
     plant("an error line in the exchange log", ["U16"], lambda b, a, f: f.update(log_bad=["ERROR boom"]))
