@@ -10,6 +10,9 @@
   const CSV_NOTHING = "Nothing to export: the page has read no history entries yet.";
   const ORDER_KINDS = new Set(["fill", "order_cancelled", "order_modified", "order_replaced", "order_expired", "fee_released", "request_queued", "request_refused"]);
   const ENDINGS = new Set(["order_cancelled", "order_expired", "order_replaced", "cancel_all"]);
+  const HISTORY_KINDS = [["all", "All"], ["orders", "Orders"], ["fills", "Fills"], ["deposits", "Deposits"], ["withdrawals", "Withdrawals"], ["other", "Other"]];
+  const HISTORY_NO_MATCH = "No entries match this filter and search.";
+  const HISTORY_FILTER_NOTE = "The filter and search narrow this list only; Download CSV saves every entry the page has read.";
   const RECEIPT_UNREAD = "The page has not read all of your history yet, so this receipt may be missing records of this order.";
   const VIEWS = ["trade", "orders", "history", "funds", "account"];
   const NAV = [["trade", "Trade"], ["orders", "Orders"], ["history", "History"], ["funds", "Funds"], ["account", "Account"]];
@@ -1317,7 +1320,15 @@
         el("p", { class: "export" },
           el("button", { type: "button", id: "history-csv", disabled: "", "aria-describedby": "history-csv-hint", text: "Download CSV", on: { click: downloadHistory } }),
           " ", el("span", { class: "hint", id: "history-csv-hint", text: CSV_NOTHING })),
-        el("ul",{ class: "list", "aria-label": "History", id: "history-list" })),
+        el("div", { class: "filters" },
+          el("p", {}, el("label", { for: "history-kind", text: "Show" }),
+            el("select", { id: "history-kind", on: { change: renderHistory } }, ...HISTORY_KINDS.map(([value, text]) => el("option", { value, text })))),
+          el("p", {}, el("label", { for: "history-search", text: "Search" }),
+            el("input", { type: "search", id: "history-search", autocomplete: "off", spellcheck: "false", placeholder: "Order number, market or asset", "aria-describedby": "history-filter-note", on: { input: renderHistory } }))),
+        el("p", { class: "hint", id: "history-filter-note", text: HISTORY_FILTER_NOTE }),
+        el("p", { class: "hint", id: "history-shown", "aria-live": "polite" }),
+        el("ul",{ class: "list", "aria-label": "History", id: "history-list" }),
+        el("p", { class: "empty", id: "history-empty", hidden: "", text: HISTORY_NO_MATCH })),
       fundsPart(),
       card("c-keys", "account",
         head("c-keys", ["API keys"], el("a", { href: "/docs/", text: "API documentation" })),
@@ -2890,14 +2901,43 @@
   function renderHistory() {
     const list = document.getElementById("history-list");
     if (!list) return;
-    const shown = [...s.entries.values()].sort((a, b) => b.position.seq - a.position.seq).slice(0, HISTORY_SHOWN);
+    const all = [...s.entries.values()].sort((a, b) => b.position.seq - a.position.seq);
+    const kind = fieldValue("history-kind") || "all";
+    const term = fieldValue("history-search").trim().toLowerCase();
+    const matching = all.filter((e) => (kind === "all" || kindOf(e) === kind) && (!term || searchText(e).includes(term)));
+    const shown = matching.slice(0, HISTORY_SHOWN);
     keepFocus(list, () => list.replaceChildren(...shown.map(entryItem)));
-    const recent = mainnet() ? shown.filter((e) => e.kind !== "balance") : shown;
+    setText("history-shown", matching.length > shown.length
+      ? `${shown.length} newest of ${matching.length} matching entries shown, of ${all.length} loaded; narrow the search or use Download CSV`
+      : `${shown.length} of ${all.length} entr${all.length === 1 ? "y" : "ies"} shown`);
+    const empty = document.getElementById("history-empty");
+    if (empty) empty.hidden = !(all.length && !matching.length);
+    const newest = all.slice(0, HISTORY_SHOWN);
+    const recent = mainnet() ? newest.filter((e) => e.kind !== "balance") : newest;
     document.getElementById("recent").replaceChildren(...recent.slice(0, RECENT_SHOWN).map((e) => el("li", { text: describe(e) })));
     setText("show-all", `Show all ${s.entries.size}`);
     setText("history-count", `${s.entries.size} entr${s.entries.size === 1 ? "y" : "ies"}, newest first`);
     renderExport();
     followReceipt();
+  }
+
+  function fieldValue(id) {
+    const node = document.getElementById(id);
+    return node ? node.value : "";
+  }
+
+  function kindOf(e) {
+    const k = String(e.kind);
+    if (k === "fill") return "fills";
+    if (k.startsWith("order_") || k.startsWith("request_") || k === "cancel_all" || k === "fee_released") return "orders";
+    if (k.startsWith("deposit_") || k === "suspense_credited") return "deposits";
+    if (k.startsWith("withdrawal_") || k.startsWith("attempt_")) return "withdrawals";
+    return "other";
+  }
+
+  function searchText(e) {
+    const traded = kindOf(e) === "orders" || kindOf(e) === "fills";
+    return [describe(e), traded && s.market ? String(s.market.market) : "", movedOf(e, e.body || {})[1], `record ${e.position.seq}`, e.time].join(" ").toLowerCase();
   }
 
   function orderOf(e) {
