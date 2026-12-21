@@ -1,7 +1,7 @@
 # Plan 1zzc: a refund from `ambiguous` only from a failure that relates (issue #471)
 
-Status: plan, draft 2, 2026-12-22 (draft 1 `293bfa9c`; Codex plan review 1: REWORK, answered in
-section 12). Class A (money, journal, custody). Issue fbx-exchange #471, related fbx-custody #34.
+Status: plan, draft 3, 2026-12-22 (draft 1 `293bfa9c`, draft 2 `25828f91`; Codex plan reviews 1
+and 2: REWORK, answered in sections 12 and 12b). Class A (money, journal, custody). Issue fbx-exchange #471, related fbx-custody #34.
 Read at fbx-exchange `8e5fa1c6` (origin/main); line numbers are there. Amends plan 1zo ("The rule",
 item 3) and record format 2's "Ambiguous failure" and "Resolving an ambiguous failure". No product
 code changes before this plan is approved. Gate G5 lifts `PILOT_LAUNCH_LATER` only on section 9's
@@ -80,25 +80,35 @@ In a pilot-rules journal, the writer:
    `sending` (`ledgers.rs:4613`). The cancel already conflicts with every earlier authorized
    attempt: on Bitcoin it shares an outpoint, and on Ethereum it takes a live nonce (`001c:181`).
    With two live Ethereum nonces, one cancel per nonce is needed. A `send` or `bump` stays refused.
-3. **Takes an `attempt_execution_failed` from `ambiguous`**, on a paused rail too. Today it is taken
-   only from `sending` or `in_flight` (`ledgers.rs:5355`), and the live writer refuses it on a
-   paused rail (`001zr` S6 row 3). It moves only the gas from the ETH house, and the withdrawal
-   stays `ambiguous`. It is how a mined, reverted send kills its own nonce. The refund still needs
-   the failure that relates, and a reopening undoes the execution.
-4. **Takes R1x's preparation-and-completion from `ambiguous`** (`Book::prepare_recovery`,
-   `book.rs:1419`; `Writer::recovery_prepared`, `writer.rs:2281`). This covers any live authorized
-   `send` or `bump` with no `withdrawal_prepared`, whatever its age and the rail's flags. It is taken
-   only in one transaction with that attempt's final completion and is never broadcast, as R1x is
-   (`001zs` section 2.4). Today R1x needs `requested`, `sending` or `in_flight` and a pause
-   (`ledgers.rs:4122-4128`). This is the exit for a stray signature mined while ambiguous (Codex
-   P2-4).
+3. **Takes an `attempt_execution_failed` of a prepared send or bump from `ambiguous`**, on a
+   paused rail too. Today it is taken only from `sending` or `in_flight` (`ledgers.rs:5355`), it sets
+   the state to `in_flight` (`ledgers.rs:5385`), and the live writer refuses it on a paused
+   rail (`001zr` S6 row 3). From `ambiguous` it moves only the gas from the ETH house, and the
+   withdrawal **stays `ambiguous`**. Its `before` is `ambiguous`, which is true: that is the state it
+   found and the state a reopening returns to. It is how a mined, reverted send kills its own nonce.
+   The refund still needs the failure that relates, and a reopening undoes the execution. Storing
+   `before` = `ambiguous` widens one snapshot value (section 8).
+4. **Takes a recovery preparation from `ambiguous`, in one transaction with what the chain shows**
+   (`Book::prepare_recovery`, `book.rs:1419`; `Writer::recovery_prepared`, `writer.rs:2281`). It
+   covers any live authorized `send` or `bump` with no `withdrawal_prepared`, whatever its age and
+   the rail's flags. Today R1x needs `requested`, `sending` or `in_flight` and a pause
+   (`ledgers.rs:4122-4128`). Two forms, neither ever broadcast (`001zs` section 2.4):
+   - **(a) with its final completion.** The stray signature paid, so the payment is booked once and
+     the ambiguity ends.
+   - **(b) on Ethereum, with its final `attempt_execution_failed`** (item 3's form: the gas from the
+     house, state stays `ambiguous`). The stray signature was mined and reverted, and its nonce is
+     consumed. A failure that relates then names the execution as killer (`killers`,
+     `ledgers.rs:5953-5991`). `Writer::recovery_prepared` gains this form as a new internal call body
+     (`execution` in place of `landing`). Each form is refused alone, and replay refuses a recovery
+     preparation not followed in its transaction by one of the two.
 
 Items 2 to 4 loosen replay: an older release refuses a journal that holds one. Item 1 is in the
-writer and in replay alike (section 8).
+writer and in replay alike (section 8). Draft 2 missed form (b). Without it, a mined, reverted,
+unprepared Ethereum attempt had no exit (Codex review 2, P2-1).
 
 ## 5. The procedure: custody kills, then reports
 
-The custody service runs it (fbx-custody, S2). Every step is an existing route.
+The custody service runs it (fbx-custody, PR D). Every step is an existing route.
 
 1. **Read the chain.** For each outpoint (or nonce) of each live send and bump, custody's node shows
    one of these. Unspent. In its mempool, spent by a transaction T. Final (6 confirmations,
@@ -116,7 +126,7 @@ The custody service runs it (fbx-custody, S2). Every step is an existing route.
    meet Bitcoin Core's replacement policy (`doc/policy/mempool-replacements.md`; full RBF is the
    default since Core 28.0). Its absolute fee must be at least the sum of the fees of everything it
    replaces plus `incrementalrelayfee` times its own size, and its fee rate must be above each
-   replaced one. Ethereum's replacement rule for the same nonce applies the same way. S2's first
+   replaced one. Ethereum's replacement rule for the same nonce applies the same way. PR D's first
    step is a spike: it pins these numbers with `testmempoolaccept` on regtest against the pinned
    Core before any code states them.
 4. **Fit the cap.** No BTC transaction pays more than 5,000 sat (`001m:380`, `633`). So the adapter
@@ -169,35 +179,85 @@ relates can be true). No order of calls gives both.
 
 ## 8. Compatibility, format and rollout
 
-- **No journal format change.** No kind, field or grammar changes, and the vectors do not change:
-  their three `attempt_resolved` lines are all `paid`
-  (`grep -c attempt_resolved crates/fbx-journal/tests/*.json`). So `APPEND_FUZZ_V21_*` do not move.
-- **Item 1 is in replay too** (`Ledgers::resolve`, `ledgers.rs:4773`, and the line checker,
-  `check/journal_lines.py:2160`). Draft 1 made it live-only. Codex P2-2 showed that a release
-  without the rule could still take the refund on takeover, so the release gate below covers that.
-  Putting it in replay as well means no writer with this code takes it on any path. A journal that
-  already holds an old-rule `not_paid` would then stop replaying. There is none outside test runs:
-  no pilot-rules journal can launch (`pilot_launch_refusal`, `writer.rs:313-326`), and the pilot
-  runs test-rules journals, where every proof relates (`ledgers.rs:5999-6001`). The rule is tied to
-  pilot rules, not to a format version.
-- **Release gate (readers-first pattern, plan 1zz 5.1).** The rollout already refuses a rollout
-  whose running or rolled release lacks a marker constant (`readers_first` and `holds_readers`,
-  `deploy/aws/pilot-rollout.sh:786-798`). This plan adds the same check with marker
-  `NOT_PAID_AMBIGUOUS` (`git grep` in `crates/fbx-server/src/ledgers.rs`). The check refuses every
-  rollout to or from a release without it when the host's journal is pilot-rules. It covers every
-  writer image the rollout starts, the standby included. `check/pilot_rollout_selftest.py` gains
-  its cases.
-- **One exchange PR.** Items 1 to 4 land together, so no exchange release has the cancel without
-  the refusal, or the refusal without the exits.
+**Journal format: no change.** No kind, field or grammar changes, and the vectors do not change:
+their three `attempt_resolved` lines are all `paid`
+(`grep -c attempt_resolved crates/fbx-journal/tests/*.json`), and both Ethereum vector failures name
+a cancel as spender (checked by script over `record_lines_pilot_eth.json`). So `APPEND_FUZZ_V21_*`
+do not move. Items 1 to 4 change what replay accepts, so `check/journal_lines.py` and its self-test
+change, and an older release refuses a journal holding any of them.
+
+**Snapshot format: one value widened, in place (Codex review 2, P2-2).** An execution's
+`state_before` is `sending` or `in_flight` in encoding 4: the Rust decoder (`encoding4.rs:1886-1888`,
+which encoding 5 shares, unchanged on PR #468's `q/09`), `check/snapshot_encoding_4.py:691`,
+`check/snapshot_encoding_5.py:706` and `check/snapshot_encoding_4.md:111`. The encoder already
+writes `ambiguous` (`state4.rs:125`). Item 3 makes `ambiguous` a value there. There were two
+choices. Record the execution as `in_flight` to stay inside the set: that is untrue, and a
+reopening would return the withdrawal to the wrong state. Or widen the set in encodings 4 and 5
+alike, in place. This plan widens it. It follows plan 1zo's precedent, which added `ambiguous` to
+encoding 4's `state` and to the resolution's `before` in place, because no pilot-rules snapshot
+existed. The byte layout does not change. The cost:
+- The four places above, plus the line checker's snapshot projection (`journal_lines.py:2855`).
+- Self-test cases in `snapshot_encoding_4_selftest.py` and `snapshot_encoding_5_selftest.py`.
+- A new fixed state with an ambiguous execution, for encodings 4 and 5, with its `.hex`. The
+  existing fixed states and `.hex` files do not change.
+- Restore tests before and after the execution's reopening.
+- No upgrade-rehearsal change on test-rules journals, because they never hold one (below). An
+  older release cannot restore a snapshot holding one. That is reachable only on a pilot-rules
+  journal, and the rollout gate below covers it.
+
+**Which journals the rule can touch.** Only a pilot-rules journal can be `ambiguous`: in a test
+journal every proof relates (`ledgers.rs:5999-6001`). So a test-rules journal never holds an
+ambiguous `not_paid`, cancel, execution or recovery from `ambiguous`, and it replays the same under
+every item. That is shown by the code, not assumed. `pilot_launch_refusal` (`writer.rs:313-326`)
+refuses only a launch; a journal that already holds its launch, for example one appended by a
+fixture (`exchange_on_fixture`, `fbx-api/tests/binary.rs:6726`), replays past it. So whether a
+pilot-rules journal is retained anywhere has to be measured, not inferred (Codex review 2, P2-3).
+
+**Inventory, a rollout prerequisite (PR A).**
+- `deploy/aws/rollout/host/facts.sh` gains `FACT journal_rules <gen>:<test|pilot>,…`, one entry for
+  every generation in the host's `journal` table (`fbx-io/migrations/V1__journal.sql:10`). It is
+  read only, with the same `pgq journal` it uses for the lease, from each generation's first record.
+  Each line is classified by `check/journal_lines.py`'s own launch parser, which sets `mainnet`
+  for pilot rules (`journal_lines.py:663-675`). It also gains
+  `FACT ambiguous_not_paid <count>` for pilot-rules generations.
+- `deploy/aws/rollout/required.py` adds both facts to its required list. A missing, empty or
+  unparsable fact stops the rollout before any step (fail closed). It never means "test".
+- When any generation is `pilot`, the rollout needs all of these, or it stops:
+  1. The marker `NOT_PAID_AMBIGUOUS` (`git grep` in `crates/fbx-server/src/ledgers.rs`, as
+     `holds_readers` greps its marker, `pilot-rollout.sh:786-798`) in `$from`, which is the rollback
+     target, in `$commit`, and in every writer image `host.env` names (`FACT image`), the standby
+     included.
+  2. A full replay from the launch by `$commit`'s writer (`Writer::start_from_launch`,
+     `writer.rs:454`) against a read-only copy of the host journal, exit 0. A restored snapshot is
+     not enough.
+  3. `ambiguous_not_paid` = 0, or the rollout stops and names the generations.
+- **The retained journals and how each is covered:**
+  - The pilot host: its facts.
+  - Its S3 backups: the same generations as the host; a recovery restores one of them.
+  - The staging stack on server 1: the same facts.sh, run on it once before PR B merges.
+  - Recovery tooling (`001zp`): it starts the image it is given, so it must start one holding the
+    marker. Its rehearsal adds that check.
+  - CI and custody rehearsal journals: they are built fresh in each run and kept nowhere.
+
+  PR A's description records the inventory output for the pilot and staging. That output is the
+  evidence that no pilot-rules journal is exposed before PRs B and C merge.
 
 ## 9. Gate G5 conditions (added by this plan)
 
-`PILOT_LAUNCH_LATER` stays until all of these hold. Until then no pilot-rules journal runs, so
-the release between S1 and S2 never operates one.
+`PILOT_LAUNCH_LATER` stays in force through every PR below. All of these must hold before it
+lifts:
 
-1. S1 (exchange) and S2 (custody) are merged, and custody's exchange pin holds S1.
-2. The rollout's marker check is on main and green in `pilot_rollout_selftest.py`.
+1. PRs A to D are merged, and custody's exchange pin holds PR C.
+2. The inventory facts and the marker check are enforced on main and green in
+   `pilot_rollout_selftest.py`.
 3. Section 10's regtest rehearsal passes on the pinned pair.
+
+**The rehearsal's journal** is made the way custody PR #33 already makes one. The test appends a
+pilot-rules launch and its records under a lapsed fixture lease, as `exchange_on_fixture` does, and
+the pinned exchange replays them. It runs in CI and on regtest only. It never goes through the
+writer's launch call, so `PILOT_LAUNCH_LATER` is not touched. Nothing on the pilot or staging
+changes: PR A's inventory refuses a pilot-rules host before G5, because no release holds every
+condition above until PR C.
 
 ## 10. Prove-on
 
@@ -212,8 +272,20 @@ the release between S1 and S2 never operates one.
   2. The send is mined first. It completes, and nothing is refunded.
   3. A signature of an unprepared send is mined. R1x from `ambiguous` completes it.
   4. The replacement fee would pass the cap. Custody pages `cancel_blocked` and the hold stays.
+  5. An unprepared Ethereum send at the live nonce is mined and reverts (anvil). Recovery form (b)
+     and the failure that relates return the hold once. A reorg of the execution's block, then its
+     reopening and `failure_reversed`, hold it again.
 
   In every run, both operators' `not_paid` is refused.
+- The custody spike and adapter tests (PR D). The cancel reserve is a target, not a guarantee, so
+  the tests cover these cases:
+  - Two conflicting transactions in the mempool: a send plus a bump, and a stranger's spend of one
+    outpoint.
+  - A competitor whose fee rose after the reserve was set.
+  - Inputs whose value cannot cover the cancel fee plus a non-dust house output.
+
+  Each case ends in either a cancel that `testmempoolaccept` takes or a `cancel_blocked` page with
+  the numbers, never a silent wait.
 
 ## 11. Open decision for the owner
 
@@ -231,9 +303,20 @@ back this issue for a false proof such as `UnsentNamedElsewhere`.
 | P2-2 | A live-only refusal vanishes on takeover by an older writer | Fixed. Replay and the checker enforce it too, the rollout's marker check covers every release, and it is a G5 condition | 8, 9, A |
 | P2-3 | The cancel can strand a hold: Core's replacement rules, the 5,000 sat cap, input value; and "theft" misdiagnoses our own spends | Fixed. Fee per Core's policy, pinned by a spike; a cancel reserve under the cap; spenders classified against the journal; `cancel_blocked` escalation | 5 |
 | P2-4 | A mined unprepared attempt has no exit from `ambiguous` | Fixed. R1x preparation-and-completion taken from `ambiguous` | 4.4 |
-| P2-5 | Merge order safe only under an unstated gate | Fixed. One exchange PR; G5 conditions named | 8, 9 |
+| P2-5 | Merge order safe only under an unstated gate | Fixed. G5 conditions named; round 2 replaced "one exchange PR" with PRs A to D, each with why it is safe | 9, 14 |
 | P2-6 | Tests miss central edges | Fixed. Appendix A, T1 to T12 and W1 to W10 | A |
 | P3 | Broadcast and window claims too broad | Fixed. Limits stated (`ledgers.rs:4672-4697`) | 7 |
+
+## 12b. Review round 2 (Codex, on `25828f91`, REWORK)
+
+| # | Finding | Answer | Where |
+|---|---|---|---|
+| P2-1 | A mined, unprepared, reverted Ethereum attempt has no recording path | Fixed. Recovery preparation form (b), with its failed execution in one transaction; replay refuses it alone; reorg and gas tests | 4.4, T9b, T14, rehearsal run 5 |
+| P2-2 | An execution from `ambiguous` breaks the snapshot (`state_before`) | Fixed, by widening the value set of encodings 4 and 5 in place (1zo precedent); the "no format change" claim is now split into journal (none) and snapshot (one value, with its cost) | 4.3, 8, T15 |
+| P2-3 | Replay compatibility asserted, not shown | Fixed. The test-rules case is shown from code (`ledgers.rs:5999-6001`); `journal_rules` and `ambiguous_not_paid` facts, fail closed; marker on from, commit and every image; full replay before a pilot-rules rollout; the inventory is recorded in PR A | 8, 9, T12, T13 |
+| also | How the rehearsal gets a pilot-rules journal while `PILOT_LAUNCH_LATER` holds | Fixture-appended journal, as custody PR #33 does; never the launch call | 9 |
+| also | The reserve is not a guarantee | Spike and adapter tests: several conflicts, a risen fee, too little value | 10 |
+| also | Cut into reviewable PRs, with G5 closed | Four PRs A to D, each with why it is safe | 14 |
 
 ## 13. Build or buy
 
@@ -242,17 +325,30 @@ outcome to manual review, and no library holds it. The cancel is Bitcoin's stand
 replace-by-fee double spend to ourselves. Bitcoin Core builds and relays it, and its replacement
 policy is the rule we follow, not one we write.
 
-## 14. Slices (at most two in flight)
+## 14. Slices (at most two in flight; G5 closed throughout)
 
-1. **S1, fbx-exchange, class A, one PR.** Section 4 items 1 to 4 in `ledgers.rs` and `book.rs`,
-   `NOT_PAID_AMBIGUOUS`, the checker and its self-test, the 1c and 1zo text, the operator tool
-   sentence, the rollout marker check and its self-test. Appendix A's tests are committed first and
-   fail; the code follows.
-2. **S2, fbx-custody, class A, after S1.** Section 5 (spike first), the cancel reserve in the
-   adapter, the `stranger_spend` and `cancel_blocked` pages, and the four-run rehearsal. It reverses
-   PR #33's `a_pilot_journal_ends_its_ambiguity_on_two_keys_once` and
-   `..._never_broadcasts_an_ambiguous_attempt_the_operators_refund` (both take a `not_paid`) and
-   moves the exchange pin. It closes custody #34 with section 7.
+1. **PR A, fbx-exchange, class B (deploy tooling): the inventory and the marker check.**
+   - Scope: facts.sh, required.py and pilot-rollout.sh, as section 8 lists them.
+   - Tests: T12 and T13, in `pilot_rollout_selftest.py`.
+   - Why it is safe: it only adds refusals. A test-rules host rolls as today. A pilot-rules host
+     stops, because no release holds the marker yet.
+2. **PR B, fbx-exchange, class A: the refusal (item 1).**
+   - Scope: `Ledgers::resolve` (so writer and replay both have it), `NOT_PAID_AMBIGUOUS`, the
+     checker and its self-test, the 1c and 1zo text, and the operator tool sentence.
+   - Tests: T1, T2, T10, T11 (refusal half), and the reversed tests.
+   - Why it is safe: G5 is closed, and PR A's recorded inventory shows no pilot-rules journal on the
+     pilot or staging. Without exits a pilot-rules hold could strand, but none can run.
+3. **PR C, fbx-exchange, class A: the exits (items 2 to 4) and the snapshot widening.**
+   - Scope: `may_authorize`, `prepare_check`, the state after a cancel's preparation,
+     `execution_check` and `execution_failed` from `ambiguous`, both recovery forms,
+     `encoding4.rs`, the two oracles and their self-tests, the new fixed state, and the checker.
+   - Tests: T3 to T9, T11 (exits half), T14 and T15.
+   - Why it is safe: the same as PR B. Until PR C, a pilot-rules host also fails the marker check on
+     every condition.
+4. **PR D, fbx-custody, class A, after PR C.**
+   - Scope: section 5 (spike first), the cancel reserve, the pages, recovery form (b) on the custody
+     side, the rehearsal and its adapter tests, the reversal of PR #33's two `not_paid` tests, and
+     the pin moved to PR C. It closes custody #34.
 
 ## Appendix A. Tests and wrong builds
 
@@ -271,13 +367,17 @@ the launch, then compares watch, withdrawals, funds and holds. All are red on ma
 | T7 | `an_ethereum_ambiguous_withdrawal_ends_by_a_failed_execution_then_a_failure_that_relates`: two live nonces (one revived by a reopening, its bump unprepared), one killed by the reverted send's execution and the other by our cancel, each named in the proof; a receipt `not_paid` at the wrong nonce or with gas above the terms is refused like any `not_paid` | main refuses the execution |
 | T8 | `a_reopened_execution_after_the_refund_is_answered_by_failure_reversed`: nonce 10 killed by an execution, nonce 11's failure refunds; the reopening of 10 is taken; `failure_reversed` holds again (into debt); the completion at nonce 10 pays once | main refunds by `not_paid`, which cannot be reversed |
 | T9 | `a_mined_unprepared_send_completes_from_ambiguous_by_its_recovery_preparation` (and, alone, the preparation is refused) | main refuses it from `ambiguous` |
+| T9b | `a_mined_reverted_unprepared_ethereum_send_ends_by_recovery_and_execution_then_a_failure_that_relates`: the gas is booked once from the ETH house; the state stays `ambiguous` until the failure; replay of the journal gives the same state; the execution's reopening revives the nonce, and `failure_reversed` holds again | main refuses it from `ambiguous` |
 | T10 | `the_operator_tool_says_a_not_paid_of_an_ambiguous_withdrawal_is_refused` (`fbx-operator/tests/operator.rs`) | main takes it |
 | T11 | `check/journal_lines_selftest.py`: cancel, execution and R1x from `ambiguous` pass; a `not_paid` and a `send` from `ambiguous` are refused | main's checker refuses the cancel |
-| T12 | `check/pilot_rollout_selftest.py`: a pilot-rules host rolled to, or from, a release without the marker stops before any step; with it on both, the rollout goes on | no such check |
+| T12 | `check/pilot_rollout_selftest.py`: a pilot-rules host rolled to, or from (the rollback target), a release without the marker stops before any step, and so does one whose standby image lacks it; with it everywhere and a full replay passing, the rollout goes on | no such check |
+| T13 | `check/pilot_rollout_selftest.py`: `journal_rules` missing, empty, or naming an unknown value stops the rollout before any step; a test-rules host rolls as today; a pilot-rules host with `ambiguous_not_paid` above 0 stops, naming its generation | no such facts |
+| T14 | `an_execution_from_ambiguous_keeps_it_ambiguous_and_its_reopening_returns_there` (writer.rs) | main refuses it |
+| T15 | `a_snapshot_holding_an_ambiguous_execution_restores_before_and_after_its_reopening` (encodings 4 and 5; the oracles give the new fixed state's `.hex`) | main's decoder refuses `ambiguous` |
 
 Existing tests whose expectation this plan reverses on purpose, each named in the test commit:
 `writer.rs` 18351, 18468 and 18759, `fbx-api/tests/http.rs:17368`, and any test that takes a
-`not_paid` from `ambiguous` (S1 lists them with `grep -n '"not_paid"'` over `crates/*/tests`). What
+`not_paid` from `ambiguous` (PR B lists them with `grep -n '"not_paid"'` over `crates/*/tests`). What
 each one asserts moves to the cancel or failed-execution route.
 
 | # | Wrong build | Red |
@@ -292,3 +392,7 @@ each one asserts moves to the cancel or failed-execution route.
 | W8 | R1x from `ambiguous` taken without its completion | T9 |
 | W9 | the refusal written, or the hold moved before it | T1 |
 | W10 | the marker checked on the rolled release only | T12 |
+| W11 | an unknown `journal_rules` read as test | T13 |
+| W12 | an execution from `ambiguous` sets `in_flight`, or stores `before` = `in_flight` | T14, T15 |
+| W13 | recovery form (b) taken without its execution | T9b |
+| W14 | encoding 5's oracle not widened (encoding 4's only) | T15 |
