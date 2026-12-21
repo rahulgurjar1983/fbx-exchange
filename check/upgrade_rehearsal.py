@@ -716,7 +716,7 @@ class Rehearsal:
             answer = None
         return status, answer, body
 
-    def wait_caught_up(self, deadline):
+    def wait_caught_up(self, deadline, required=True):
         interval = int(self.env["FBX_SEAL_INTERVAL_MS"]) / 1000
         steady, last = None, "no answer"
         while True:
@@ -731,6 +731,8 @@ class Rehearsal:
                 steady = None
                 last = answer if answer is not None else body.decode("utf-8", "replace") or "no answer"
             if now >= deadline:
+                if not required:
+                    return
                 die(f"/v1/status did not stay serving for two {interval * 1000:g} ms seal intervals within the wait: {last}")
             self.sleep(interval / 4)
 
@@ -1278,10 +1280,11 @@ class Rehearsal:
             ident = self.users["bob"]["identity"]
             self.psql("kratos", f"UPDATE sessions SET active = false WHERE identity_id = '{ident}'")
 
-    def run_plants(self, control_after, carried):
+    def run_plants(self, control_after, carried, settle_s):
         seen, expect, restarted = set(), set(), False
         for name, new in PLANTS.items():
             self.plant_stage(name)
+            self.wait_caught_up(self.monotonic() + settle_s, required=False)
             expect |= new
             restarted = restarted or name == "sign_up_open"
             stage = {**carried, "epoch_step": 1 if restarted else 0}
@@ -1406,7 +1409,7 @@ def main():
             if results:
                 die(f"the upgrade turned {results} red")
             if args.plants:
-                r.run_plants(after, carried)
+                r.run_plants(after, carried, bound)
             if args.snapshots:
                 red = r.snapshot_stages(from_images, to_images, bound, carried, before, after)
                 if red:
