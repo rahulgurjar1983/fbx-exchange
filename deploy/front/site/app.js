@@ -2907,8 +2907,9 @@
     const matching = all.filter((e) => (kind === "all" || kindOf(e) === kind) && (!term || searchText(e).includes(term)));
     const shown = matching.slice(0, HISTORY_SHOWN);
     keepFocus(list, () => list.replaceChildren(...shown.map(entryItem)));
-    const capped = matching.length > shown.length ? `; the newest ${HISTORY_SHOWN} of the ${matching.length} that match` : "";
-    setText("history-shown", `${shown.length} of ${all.length} entr${all.length === 1 ? "y" : "ies"} shown${capped}`);
+    setText("history-shown", matching.length > shown.length
+      ? `${shown.length} newest of ${matching.length} matching entries shown, of ${all.length} loaded; narrow the search or use Download CSV`
+      : `${shown.length} of ${all.length} entr${all.length === 1 ? "y" : "ies"} shown`);
     const empty = document.getElementById("history-empty");
     if (empty) empty.hidden = !(all.length && !matching.length);
     const newest = all.slice(0, HISTORY_SHOWN);
@@ -2936,7 +2937,7 @@
 
   function searchText(e) {
     const traded = kindOf(e) === "orders" || kindOf(e) === "fills";
-    return [describe(e), traded && s.market ? String(s.market.market) : "", movedOf(e, e.body || {})[1]].join(" ").toLowerCase();
+    return [describe(e), traded && s.market ? String(s.market.market) : "", movedOf(e, e.body || {})[1], `record ${e.position.seq}`, e.time].join(" ").toLowerCase();
   }
 
   function orderOf(e) {
