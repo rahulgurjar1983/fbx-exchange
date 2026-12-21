@@ -179,14 +179,53 @@ relates can be true). No order of calls gives both.
 
 ## 8. Compatibility, format and rollout
 
-**Journal format: no change.** No kind, field or grammar changes, and the vectors do not change:
+**Why these changes may be made in place, and on what condition (Codex review 3, P2-2).** Under
+001a section 2 a new or changed replay check is a format change, and so is any change to a snapshot
+object's meaning. This plan changes both, so it must either pass the gate or meet a stated
+exception. It does not stretch the rule. The basis and the condition:
+
+- 001a's rule for where a format may change is about launched journals: "After launch, the only
+  place a format may change is a planned-upgrade record that starts a new generation"
+  (`001a-record-format-1.md:44`). For a pilot-rules journal that route does not exist at all. "A
+  mainnet journal can never gain a kind later … so everything in this plan must be in the writer
+  **before** the real-money journal is launched" (`001zr:51-56`): a `format_upgrade` naming a
+  mainnet rail is refused (`record.rs:708-717`, `chain.rs:113-121`), and format 2 upgrades only
+  from format 1. So pilot rules can be defined only before their first launch.
+- The approved plans that defined pilot rules amended format 2's pilot-rules replay and encoding
+  4's pilot map in place, on one stated condition. Plan 1zr: "No pilot-rules journal exists, so
+  changing the mainnet form of a kind breaks no journal" (`001zr:48-50`); its encoding-4 `pilot`
+  fields were "appended" in place (`001zr:287-297`). Plan 1zo widened encoding 4's `state` in place
+  because "No mainnet journal or snapshot exists yet". Plan 1zs added replay rules R1 to R3 the same
+  way (`001zs` section 0). Where a change reaches a journal that has launched, the repo did take the
+  gate: plan 1zz S2b's snapshot change reaches the pilot's test-rules journal, so it is encoding 5.
+- Readers: "A format with no required reader outside `fbx-exchange` needs no gate" (`001a:46`). For
+  pilot-rules lines the readers are the writer and `check/journal_lines.py`, and they change
+  together (`001zr:66-68`). This plan adds the snapshot oracles, the recovery tooling and every
+  writer image to that list, through the capability marker below.
+
+**The condition that makes it lawful:** no pilot-rules journal has ever been launched anywhere it
+is retained, and every change here is reachable only in a pilot-rules journal. Both are checkable:
+- The first by PR A's inventory, recorded before PRs B and C merge, and enforced from then on by
+  the rollout, which refuses a pilot-rules host lacking the capability marker.
+- The second from code: a test journal never becomes `ambiguous` (`ledgers.rs:5999-6001`), and
+  `attempt_execution_failed` is refused outside pilot rules (`001zr:44-47`).
+
+**The day the condition stops holding.**
+- **Gate G5 lifts:** every amendment here must already be merged (section 9). After that, no
+  in-place change to pilot rules is lawful, and a further change needs a new journal and key
+  ceremony (`001zr:56`).
+- **The inventory finds a retained pilot-rules journal before G5:** the rollout refuses it, and no
+  in-place amendment may land until that journal is either discarded with the owner's consent or
+  shown by the full replay below to replay under the new release.
+
+**Journal grammar: no change.** No kind, field or grammar changes, and the vectors do not change:
 their three `attempt_resolved` lines are all `paid`
 (`grep -c attempt_resolved crates/fbx-journal/tests/*.json`), and both Ethereum vector failures name
 a cancel as spender (checked by script over `record_lines_pilot_eth.json`). So `APPEND_FUZZ_V21_*`
 do not move. Items 1 to 4 change what replay accepts, so `check/journal_lines.py` and its self-test
 change, and an older release refuses a journal holding any of them.
 
-**Snapshot format: one value widened, in place (Codex review 2, P2-2).** An execution's
+**Snapshot: one value widened in encodings 4 and 5, in place, under the condition above.** An execution's
 `state_before` is `sending` or `in_flight` in encoding 4: the Rust decoder (`encoding4.rs:1886-1888`,
 which encoding 5 shares, unchanged on PR #468's `q/09`), `check/snapshot_encoding_4.py:691`,
 `check/snapshot_encoding_5.py:706` and `check/snapshot_encoding_4.md:111`. The encoder already
@@ -223,13 +262,22 @@ pilot-rules journal is retained anywhere has to be measured, not inferred (Codex
 - `deploy/aws/rollout/required.py` adds both facts to its required list. A missing, empty or
   unparsable fact stops the rollout before any step (fail closed). It never means "test".
 - When any generation is `pilot`, the rollout needs all of these, or it stops:
-  1. The marker `NOT_PAID_AMBIGUOUS` (`git grep` in `crates/fbx-server/src/ledgers.rs`, as
-     `holds_readers` greps its marker, `pilot-rollout.sh:786-798`) in `$from`, which is the rollback
-     target, in `$commit`, and in every writer image `host.env` names (`FACT image`), the standby
-     included.
-  2. A full replay from the launch by `$commit`'s writer (`Writer::start_from_launch`,
-     `writer.rs:454`) against a read-only copy of the host journal, exit 0. A restored snapshot is
-     not enough.
+  1. **The capability marker** `EXECUTION_STATES_BEFORE`, the decoder's set of allowed execution
+     `state_before` values, which holds `ambiguous`. It is a used constant in
+     `crates/fbx-server/src/encoding4.rs`. **PR C** adds it, in the same commit as every replay
+     path of items 2 to 4 and the snapshot decoding. PR B's refusal constant `NOT_PAID_AMBIGUOUS`
+     is not a marker: a PR B release cannot replay a cancel that PR C journals (Codex review 3,
+     P2-1). The rollout `git grep`s for `^pub(crate) const EXECUTION_STATES_BEFORE: .*"ambiguous"`,
+     as `holds_readers` greps its marker (`pilot-rollout.sh:786-798`). It must be in all of these:
+     - `$from`, the rollback target;
+     - `$commit`;
+     - every writer image `host.env` names (`FACT image`), the standby included;
+     - the recovery tooling's exchange image and `fbx-recover-at` (`001zp`), which the recovery
+       rehearsal checks before it starts.
+  2. A full replay from the launch against a read-only copy of the host journal, exit 0, by both
+     `$commit`'s writer and `$from`'s (`Writer::start_from_launch`, `writer.rs:454`). A restored
+     snapshot is not enough. This shows the rollback target can read the journal; it does not just
+     assume so from the marker.
   3. `ambiguous_not_paid` = 0, or the rollout stops and names the generations.
 - **The retained journals and how each is covered:**
   - The pilot host: its facts.
@@ -318,6 +366,13 @@ back this issue for a false proof such as `UnsentNamedElsewhere`.
 | also | The reserve is not a guarantee | Spike and adapter tests: several conflicts, a risen fee, too little value | 10 |
 | also | Cut into reviewable PRs, with G5 closed | Four PRs A to D, each with why it is safe | 14 |
 
+## 12c. Review round 3 (Codex, on `59e321c7`, REWORK)
+
+| # | Finding | Answer | Where |
+|---|---|---|---|
+| P2-1 | The marker arrives in PR B, but replay and snapshot support arrive in PR C, so a PR B standby or rollback passes | Fixed. A distinct capability marker, `EXECUTION_STATES_BEFORE`, comes with all of PR C's replay and snapshot support. It is required on `$from`, `$commit`, every writer image and the recovery images, and both `$from` and `$commit` must replay the journal in full | 8, T12 |
+| P2-2 | The in-place changes bypass 001a's format gate | Answered, not stretched. 001a's "After launch" rule, the fact that a pilot-rules journal cannot be upgraded (`001zr:51-56`), and the in-place precedents of 1zo, 1zr and 1zs under "no pilot-rules journal exists". That condition is written in, made checkable (PR A's inventory and the code), and section 8 says what happens when it stops holding. Encoding 5 widens with encoding 4; nothing reachable on a test-rules journal changes, so 1zz S2b's numbering is untouched | 8 |
+
 ## 13. Build or buy
 
 This is our own state machine's rule. Plan 1zo recorded the search: vendors send an unexplained
@@ -343,6 +398,7 @@ policy is the rule we follow, not one we write.
      `execution_check` and `execution_failed` from `ambiguous`, both recovery forms,
      `encoding4.rs`, the two oracles and their self-tests, the new fixed state, and the checker.
    - Tests: T3 to T9, T11 (exits half), T14 and T15.
+   - It adds the capability marker `EXECUTION_STATES_BEFORE`.
    - Why it is safe: the same as PR B. Until PR C, a pilot-rules host also fails the marker check on
      every condition.
 4. **PR D, fbx-custody, class A, after PR C.**
@@ -370,7 +426,7 @@ the launch, then compares watch, withdrawals, funds and holds. All are red on ma
 | T9b | `a_mined_reverted_unprepared_ethereum_send_ends_by_recovery_and_execution_then_a_failure_that_relates`: the gas is booked once from the ETH house; the state stays `ambiguous` until the failure; replay of the journal gives the same state; the execution's reopening revives the nonce, and `failure_reversed` holds again | main refuses it from `ambiguous` |
 | T10 | `the_operator_tool_says_a_not_paid_of_an_ambiguous_withdrawal_is_refused` (`fbx-operator/tests/operator.rs`) | main takes it |
 | T11 | `check/journal_lines_selftest.py`: cancel, execution and R1x from `ambiguous` pass; a `not_paid` and a `send` from `ambiguous` are refused | main's checker refuses the cancel |
-| T12 | `check/pilot_rollout_selftest.py`: a pilot-rules host rolled to, or from (the rollback target), a release without the marker stops before any step, and so does one whose standby image lacks it; with it everywhere and a full replay passing, the rollout goes on | no such check |
+| T12 | `check/pilot_rollout_selftest.py`: a pilot-rules host rolled to, or from (the rollback target), a release without the marker stops before any step, and so does one whose standby or recovery image lacks it; a PR B release (it has `NOT_PAID_AMBIGUOUS` but not the capability marker) as standby or rollback target stops; with the marker everywhere and both full replays passing, the rollout goes on | no such check |
 | T13 | `check/pilot_rollout_selftest.py`: `journal_rules` missing, empty, or naming an unknown value stops the rollout before any step; a test-rules host rolls as today; a pilot-rules host with `ambiguous_not_paid` above 0 stops, naming its generation | no such facts |
 | T14 | `an_execution_from_ambiguous_keeps_it_ambiguous_and_its_reopening_returns_there` (writer.rs) | main refuses it |
 | T15 | `a_snapshot_holding_an_ambiguous_execution_restores_before_and_after_its_reopening` (encodings 4 and 5; the oracles give the new fixed state's `.hex`) | main's decoder refuses `ambiguous` |
@@ -392,6 +448,7 @@ each one asserts moves to the cancel or failed-execution route.
 | W8 | R1x from `ambiguous` taken without its completion | T9 |
 | W9 | the refusal written, or the hold moved before it | T1 |
 | W10 | the marker checked on the rolled release only | T12 |
+| W10b | the rollout takes `NOT_PAID_AMBIGUOUS` (PR B's constant) as the marker, or skips `$from`'s full replay | T12 |
 | W11 | an unknown `journal_rules` read as test | T13 |
 | W12 | an execution from `ambiguous` sets `in_flight`, or stores `before` = `in_flight` | T14, T15 |
 | W13 | recovery form (b) taken without its execution | T9b |
