@@ -5,6 +5,7 @@ mod archive;
 mod db;
 mod error;
 mod reader;
+mod rebuild;
 pub mod restore;
 mod schema;
 mod store;
@@ -23,5 +24,8 @@ pub use db::{
 pub use db::{DefinitionFault, HeldForTest};
 pub use error::IoError;
 pub use reader::ArchiveReader;
+pub use rebuild::Built;
+#[cfg(feature = "test-util")]
+pub use rebuild::{RebuildGate, RebuildPlant};
 pub use schema::{Schema, migrate, schema_against};
 pub use store::{Put, SegmentStore, compressed_snapshot_key};

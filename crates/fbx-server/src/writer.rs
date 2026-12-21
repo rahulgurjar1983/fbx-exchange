@@ -16,7 +16,7 @@ use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, PilotEvent, PilotKind, Position,
     ProofAttempt, RULE_VERSION_2, Record, RecordFormat, RecordHash, RecordedOutcome,
-    SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, Segment, SegmentKey, SkipReason, UtcMicros,
+    SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SegmentKey, SkipReason, UtcMicros,
 };
 
 use crate::book::{Admission, Book, Confirmed, Final, Resume, Settled, Tx};
@@ -876,7 +876,7 @@ impl Writer {
         if let Some(pending) = self.pending {
             self.confirm(pending).await?;
         }
-        let mut stops = |segment: &Segment| holds_a_format_2_outcome(segment);
+        let mut stops = |built: &fbx_io::Built| built.holds_outcome();
         loop {
             let result = self
                 .archiver
@@ -3003,14 +3003,6 @@ fn in_range(request: &Request, reference: Option<Price>) -> Result<(), WriterErr
 
 /// Whether `segment` holds an `outcome` of record format 2: the segments that get a
 /// `segment_confirmed` (record format 2, section 2).
-fn holds_a_format_2_outcome(segment: &Segment) -> bool {
-    Segment::parse(&segment.key(), segment.bytes()).is_ok_and(|records| {
-        records
-            .iter()
-            .any(|r| r.format == RecordFormat::Two && matches!(r.body, Body::Outcome { .. }))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::stop::Stop;

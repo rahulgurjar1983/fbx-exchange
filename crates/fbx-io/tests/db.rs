@@ -4742,3 +4742,32 @@ async fn an_array_v21_refuses_at_its_first_line_and_too_large_to_check_in_the_bo
     let admin = connect(&db.admin_url).await;
     assert!(journal_lines(&admin).await.is_empty());
 }
+
+#[tokio::test]
+async fn a_definition_whose_deadline_passes_while_its_rows_are_fetched_starts_no_rebuild() {
+    let db = fresh().await;
+    let (scheme, rest) = db.writer_url.split_once("://").expect("a URL");
+    let (credentials, rest) = rest.split_once('@').expect("credentials");
+    let (host, database) = rest.split_once('/').expect("a database");
+    let stalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy = stalling_proxy(host.to_owned(), std::sync::Arc::clone(&stalled)).await;
+    let through = format!("{scheme}://{credentials}@{proxy}/{database}");
+    let trace = fbx_io::trace::Trace::default();
+    let mut w = JournalDb::connect(&through, "a", Duration::from_secs(30))
+        .await
+        .expect("the lease is free")
+        .traced(trace.clone());
+    w.append(&records(20)).await.expect("append");
+    stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+    let unanswered = w.define_built(1, 20).await.expect_err("no rows in time");
+    stalled.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        unanswered.is_storage() && !unanswered.is_late() && !unanswered.is_waited(),
+        "the statement path's unanswered refusal: {unanswered}"
+    );
+    assert!(
+        trace.rebuild_steps().is_empty(),
+        "no rebuild started: {:?}",
+        trace.rebuild_steps()
+    );
+}

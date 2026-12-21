@@ -20951,3 +20951,294 @@ async fn the_sweep_keeps_every_batch_the_state_names_and_nothing_else() {
         }
     }
 }
+
+const BOUND: Duration = fbx_budget::STATEMENT_BOUND;
+
+/// Opens its gate when dropped, so a failed assertion never leaves a planted rebuild blocked and
+/// the runtime waiting for it at shutdown.
+#[derive(Debug)]
+struct Opens(fbx_io::RebuildGate);
+
+impl Drop for Opens {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+async fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let waiting = async {
+        while !done() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls a planted gate every tick until the rebuild reaches it"
+            )]
+            tokio::time::sleep(fbx_budget::TICK).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .unwrap_or_else(|_| panic!("{what} within 30 s"));
+}
+
+#[tokio::test]
+async fn a_rebuild_held_past_the_lease_never_holds_the_writer_from_renewing() {
+    let w = world().await;
+    let gate = fbx_io::RebuildGate::default();
+    let _opens = Opens(gate.clone());
+    let db = JournalDb::connect(&w.writer_url, "a", LEASE)
+        .await
+        .expect("the lease is free");
+    db.plant_rebuilds_for_test(vec![
+        fbx_io::RebuildPlant {
+            gate: Some(gate.clone()),
+            ..fbx_io::RebuildPlant::default()
+        },
+        fbx_io::RebuildPlant::default(),
+    ]);
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    let archiving = tokio::spawn(async move {
+        let step = writer.archive().await;
+        (step, writer)
+    });
+    wait_for("the rebuild reaches its gate", || gate.reached()).await;
+    let two_thirds = LEASE / 3 * 2;
+    advance_lease_clock(&w.admin_url, two_thirds).await;
+    let (step, mut writer) = tokio::time::timeout(BOUND + fbx_budget::TICK, archiving)
+        .await
+        .expect("the archive step returns at its deadline while the rebuild is held")
+        .expect("joined");
+    assert!(step.is_err(), "the held rebuild's definition is late");
+    writer
+        .keep_lease()
+        .await
+        .expect("the writer renews inside its lease");
+    advance_lease_clock(&w.admin_url, two_thirds).await;
+    writer
+        .keep_lease()
+        .await
+        .expect("still live: it renewed two thirds of a lease ago");
+    gate.open();
+}
+
+#[derive(Debug, Clone, Default)]
+struct Seen(std::sync::Arc<std::sync::Mutex<Vec<Headers>>>);
+
+type Headers = Vec<(String, String)>;
+
+impl aws_sdk_s3::config::Intercept for Seen {
+    fn name(&self) -> &'static str {
+        "the test's PutObject header log"
+    }
+
+    fn read_before_transmit(
+        &self,
+        context: &aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextRef<'_>,
+        _: &aws_sdk_s3::config::RuntimeComponents,
+        _: &mut aws_sdk_s3::config::ConfigBag,
+    ) -> Result<(), aws_sdk_s3::error::BoxError> {
+        let request = context.request();
+        if request.method() == "PUT" && request.uri().contains("x-id=PutObject") {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(
+                    request
+                        .headers()
+                        .iter()
+                        .map(|(k, v)| (k.to_lowercase(), v.to_owned()))
+                        .collect(),
+                );
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_archive_parse_checksum_and_outcome_scan_run_off_the_calling_task() {
+    use base64::Engine;
+    use sha2::Digest;
+    let w = world().await;
+    let seen = Seen::default();
+    let s3 = S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(env("FBX_TEST_S3_ENDPOINT"))
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                env("FBX_TEST_S3_ACCESS_KEY"),
+                env("FBX_TEST_S3_SECRET_KEY"),
+                None,
+                None,
+                "test",
+            ))
+            .force_path_style(true)
+            .interceptor(seen.clone())
+            .build(),
+    );
+    let trace = Trace::default();
+    let db = JournalDb::connect(&w.writer_url, "a", LEASE)
+        .await
+        .expect("the lease is free")
+        .traced(trace.clone());
+    let mut writer = Writer::start(
+        db,
+        SegmentStore::new(s3.clone(), &w.bucket).traced(trace.clone()),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    let (caller, writer) = tokio::spawn(async move {
+        let caller = tokio::task::id();
+        writer.archive().await.expect("archive");
+        (caller, writer)
+    })
+    .await
+    .expect("joined");
+    let steps = trace.rebuild_steps();
+    for op in [
+        fbx_io::trace::Off::Parse,
+        fbx_io::trace::Off::Sha,
+        fbx_io::trace::Off::Scan,
+    ] {
+        let on: Vec<_> = steps
+            .iter()
+            .filter(|(step, _)| *step == op)
+            .map(|(_, task)| *task)
+            .collect();
+        assert!(!on.is_empty(), "{op:?} was seen: {steps:?}");
+        assert!(
+            on.iter()
+                .all(|task| task.is_some() && *task != Some(caller)),
+            "{op:?} ran on a task of its own, not the archive's {caller}: {on:?}"
+        );
+    }
+    let puts = seen
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(!puts.is_empty(), "the segment put was seen");
+    assert!(
+        writer.acknowledged().is_some(),
+        "the segment was acknowledged"
+    );
+    let object = s3
+        .get_object()
+        .bucket(&w.bucket)
+        .key(SegmentKey::new(G1, 1).to_string())
+        .send()
+        .await
+        .expect("the segment")
+        .body
+        .collect()
+        .await
+        .expect("its bytes")
+        .into_bytes();
+    let ours = base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(&object));
+    for headers in puts {
+        let checksums: Vec<&(String, String)> = headers
+            .iter()
+            .filter(|(k, _)| {
+                k.starts_with("x-amz-checksum-")
+                    || k == "x-amz-sdk-checksum-algorithm"
+                    || k == "x-amz-trailer"
+            })
+            .collect();
+        assert_eq!(
+            checksums,
+            [&("x-amz-checksum-sha256".to_owned(), ours.clone())],
+            "the only checksum is the worker's SHA-256: {headers:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_restart_over_a_large_inherited_tail_archives_it_within_the_start_bound_while_records_arrive()
+ {
+    let w = world().await;
+    let lease = Duration::from_secs(15);
+    let inherited = 12_000_u64;
+    let db = JournalDb::connect(&w.writer_url, "a", lease)
+        .await
+        .expect("the lease is free");
+    let mut killed = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    while killed.head().seq() < inherited {
+        let id = u128::from(killed.head().seq());
+        handle(
+            &mut killed,
+            Request::OpenAccount(AccountId::new(id + 1_000_000)),
+        )
+        .await;
+    }
+    drop(killed);
+    advance_lease_clock(&w.admin_url, lease + lease).await;
+    let db = JournalDb::connect(&w.writer_url, "b", lease)
+        .await
+        .expect("the killed writer's lease has run out");
+    db.plant_rebuilds_for_test(vec![fbx_io::RebuildPlant {
+        parse_each: Duration::from_micros(1_500),
+        ..fbx_io::RebuildPlant::default()
+    }]);
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0 + 100_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    let admin = w.admin_url.clone();
+    let clock = tokio::spawn(async move {
+        loop {
+            let from = std::time::Instant::now();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the lease clock moves with real time, a tick at a time, as a live writer's does"
+            )]
+            tokio::time::sleep(fbx_budget::TICK).await;
+            advance_lease_clock(&admin, from.elapsed()).await;
+        }
+    });
+    let started = std::time::Instant::now();
+    let mut opened = 0_u64;
+    while writer.acknowledged().map_or(0, |c| c.position.seq()) < inherited {
+        assert!(
+            started.elapsed() < fbx_budget::START_BOUND,
+            "the inherited tail is acknowledged within the start bound; acknowledged {:?}",
+            writer.acknowledged()
+        );
+        let due = u64::try_from(started.elapsed().as_millis()).expect("millis") * 150 / 1_000;
+        while opened < due {
+            opened += 1;
+            handle(
+                &mut writer,
+                Request::OpenAccount(AccountId::new(u128::from(1_000 + opened))),
+            )
+            .await;
+        }
+        let _ = writer.archive().await;
+        assert!(!writer.is_stopped(), "the writer keeps its lease");
+    }
+    clock.abort();
+}
