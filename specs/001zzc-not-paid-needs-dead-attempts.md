@@ -7,6 +7,22 @@ item 3) and record format 2's "Ambiguous failure" and "Resolving an ambiguous fa
 code changes before this plan is approved. Gate G5 lifts `PILOT_LAUNCH_LATER` only on section 9's
 conditions.
 
+**Summary for the owner.**
+- **The hazard.** Today, a withdrawal custody cannot explain can be refunded by both operators'
+  `not_paid` while one of our signed sends can still confirm. The customer is then both paid and
+  refunded.
+- **The rule.** Every `not_paid` on such a withdrawal is refused. It is refunded only when our own
+  cancel, or a reverted send, is final on chain, and that refund can be undone after a reorg.
+- **The work.** Four PRs, with the launch gate closed throughout:
+  1. A: rollout checks.
+  2. B: the refusal.
+  3. C: the exits, plus a one-sentence 001a amendment.
+  4. D: custody and a regtest rehearsal.
+- **The cost.** No journal format change. One snapshot value is widened in place, which 001a is
+  amended to allow.
+- **Your decision.** Should a hold stay frozen after a theft of our coins? Recommended: yes, for
+  the pilot.
+
 ## 1. Problem, with evidence
 
 A withdrawal is `ambiguous` when custody reports a failure whose proof the writer cannot relate to
@@ -225,7 +241,15 @@ a cancel as spender (checked by script over `record_lines_pilot_eth.json`). So `
 do not move. Items 1 to 4 change what replay accepts, so `check/journal_lines.py` and its self-test
 change, and an older release refuses a journal holding any of them.
 
-**Snapshot: one value widened in encodings 4 and 5, in place, under the condition above.** An execution's
+**Snapshot: one value widened in encodings 4 and 5, in place, under the condition above.** PR C
+amends 001a's snapshot sentence (`001a-record-format-1.md:42`) in the same commit. After "Any change
+to the snapshot object's fields, types, units, meaning, order or byte encoding is a new encoding."
+it adds: "The one exception: an encoding may be widened in place to allow a new value of an
+existing field when no journal that could hold the value is retained anywhere, and no existing
+journal can reach it. The spec that does so names the journals that could hold it, and states how
+the rollout's inventory shows none is retained and refuses a host that holds one." Here that is
+any pilot-rules journal. PR A's inventory (`FACT journal_rules`) shows none is retained, and the
+rollout refuses a pilot-rules host without the capability marker. An execution's
 `state_before` is `sending` or `in_flight` in encoding 4: the Rust decoder (`encoding4.rs:1886-1888`,
 which encoding 5 shares, unchanged on PR #468's `q/09`), `check/snapshot_encoding_4.py:691`,
 `check/snapshot_encoding_5.py:706` and `check/snapshot_encoding_4.md:111`. The encoder already
@@ -373,6 +397,13 @@ back this issue for a false proof such as `UnsentNamedElsewhere`.
 | P2-1 | The marker arrives in PR B, but replay and snapshot support arrive in PR C, so a PR B standby or rollback passes | Fixed. A distinct capability marker, `EXECUTION_STATES_BEFORE`, comes with all of PR C's replay and snapshot support. It is required on `$from`, `$commit`, every writer image and the recovery images, and both `$from` and `$commit` must replay the journal in full | 8, T12 |
 | P2-2 | The in-place changes bypass 001a's format gate | Answered, not stretched. 001a's "After launch" rule, the fact that a pilot-rules journal cannot be upgraded (`001zr:51-56`), and the in-place precedents of 1zo, 1zr and 1zs under "no pilot-rules journal exists". That condition is written in, made checkable (PR A's inventory and the code), and section 8 says what happens when it stops holding. Encoding 5 widens with encoding 4; nothing reachable on a test-rules journal changes, so 1zz S2b's numbering is untouched | 8 |
 
+## 12d. Review round 4 (Codex, on `63078f8e`): ACCEPT
+
+No P1 or P2. Codex confirmed that a test-rules journal never produces an execution with
+`state_before` = `ambiguous`, so widening that snapshot value is a mismatch with the rule's text,
+not a reader hazard. The fix it proposed is adopted: PR C amends 001a's snapshot sentence
+(section 8).
+
 ## 13. Build or buy
 
 This is our own state machine's rule. Plan 1zo recorded the search: vendors send an unexplained
@@ -398,7 +429,7 @@ policy is the rule we follow, not one we write.
      `execution_check` and `execution_failed` from `ambiguous`, both recovery forms,
      `encoding4.rs`, the two oracles and their self-tests, the new fixed state, and the checker.
    - Tests: T3 to T9, T11 (exits half), T14 and T15.
-   - It adds the capability marker `EXECUTION_STATES_BEFORE`.
+   - It adds the capability marker `EXECUTION_STATES_BEFORE` and the 001a amendment (section 8).
    - Why it is safe: the same as PR B. Until PR C, a pilot-rules host also fails the marker check on
      every condition.
 4. **PR D, fbx-custody, class A, after PR C.**
