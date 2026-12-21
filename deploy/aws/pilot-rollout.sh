@@ -257,7 +257,7 @@ else:
 PY
 }
 w8() {
-  local commit="${1:?W8 needs the commit}" ip got signup=invited open_args=() input="${2:-}" from="" facts
+  local commit="${1:?W8 needs the commit}" ip got signup=invited open_args=() input="${2:-}" from="" facts state
   if [ -n "${2:-}" ]; then
     from="$(python3 -I "$here/rollout/input.py" "$2" from)" || refuse "the input file $2 is not acceptable"
     signup="$(python3 -I "$here/rollout/input.py" "$2" sign_up)" || refuse "the input file $2 is not acceptable"
@@ -275,6 +275,16 @@ w8() {
     readers_first "$facts"
     rules_first "$facts"
     if [ "$(python3 -I "$here/rollout/input.py" "$input" compressed_snapshots)" = true ]; then runs_from "$facts"; fi
+  else
+    state="$(host_state)" || refuse "could not read the host's state before the play"
+    case "$(sed -n 's|^fbx_postgres=||p' <<<"$state")" in
+      false) ;;
+      true)
+        facts="$(host_script facts "$id")"
+        rules_first "$facts"
+        ;;
+      *) refuse "the host's state does not say whether it holds the fbx_postgres volume, so W8 cannot tell whether it holds a journal" ;;
+    esac
   fi
   if [ "$signup" = open ]; then
     done_ok U1 || refuse "the input opens sign-up and U1 has not passed: U1 refuses a host with custody listeners before anything changes"
@@ -833,6 +843,7 @@ rules_first() {
   pilots="$(tr ',' '\n' <<<"$rules" | sed -nE 's/^([0-9a-f]{32}):pilot$/\1/p' | paste -sd, -)"
   [ -n "$pilots" ] || return 0
   [ "$count" = 0 ] || refuse "the host's pilot-rules generations $pilots hold $count not_paid resolution(s) of an ambiguous withdrawal, which plan 1zzc refuses; the owner decides (plan 1zzc section 8)"
+  [ -n "$from" ] || refuse "the host holds pilot-rules generations ($pilots), and W8 without an input file names no rollback target whose capability marker it could check; run W8 with the rollout's input file (plan 1zzc section 8)"
   holds_states "$from" || refuse "the host holds pilot-rules generations ($pilots), but the rollback target $from does not hold the capability marker $states_marker with ambiguous in its crates/fbx-server/src/encoding4.rs, so it could not read them back (plan 1zzc section 8)"
   holds_states "$commit" || refuse "the host holds pilot-rules generations ($pilots), but $commit does not hold the capability marker $states_marker with ambiguous in its crates/fbx-server/src/encoding4.rs (plan 1zzc section 8)"
   for repo in "${repos[@]}"; do [ "$repo" = fbx-exchange ] || others+="${image_var[$repo]} "; done

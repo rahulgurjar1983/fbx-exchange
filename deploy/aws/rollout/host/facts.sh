@@ -63,7 +63,8 @@ echo "FACT backup_position ${position:-verifier}"
 newest="$(pgq journal "SELECT line::jsonb->'body'->>'format' FROM journal WHERE kind = 'snapshot' ORDER BY seq DESC LIMIT 1")"
 echo "FACT newest_snapshot_format ${newest:-none}"
 echo "FACT lease $(pgq journal 'SELECT epoch || chr(124) || holder FROM lease')"
-starts="$(pgq journal "SELECT encode(generation, 'hex') || chr(9) || line FROM journal WHERE seq IN (SELECT min(seq) FROM journal GROUP BY generation) ORDER BY seq")"
+starts="$(pgq journal "SELECT encode(generation, 'hex') || chr(9) || line FROM journal WHERE kind IN ('launch', 'format_upgrade', 'region_loss_recovery') ORDER BY seq")"
+newest="$(pgq journal "SELECT encode(generation, 'hex') FROM journal ORDER BY seq DESC LIMIT 1")"
 rules="$(python3 -I -c '
 import json, re, sys
 MAINNET_RAILS = {"BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"}
@@ -85,6 +86,9 @@ for row in sys.stdin.read().splitlines():
     body = record.get("body") if isinstance(record, dict) else None
     kind = record.get("kind") if isinstance(record, dict) else None
     rules = "unknown"
+    if gen in found:
+        found[gen] = rules
+        continue
     if re.fullmatch("[0-9a-f]{32}", gen) and isinstance(body, dict) and record.get("gen") == gen:
         if kind == "launch":
             rules = "pilot" if pilot(body.get("rails"), body.get("pilot_rules")) else "test"
@@ -93,8 +97,11 @@ for row in sys.stdin.read().splitlines():
         elif kind == "region_loss_recovery":
             rules = found.get(body.get("parent_gen"), "unknown")
     found[gen] = rules
+newest = sys.argv[1]
+if newest and newest not in found:
+    found[newest] = "unknown"
 print(",".join(f"{gen}:{rules}" for gen, rules in found.items()))
-' <<<"$starts")"
+' "$newest" <<<"$starts")"
 echo "FACT journal_rules $rules"
 pilots="$(tr ',' '\n' <<<"$rules" | sed -nE "s/^([0-9a-f]{32}):pilot$/'\1'/p" | paste -sd, -)"
 count=0
