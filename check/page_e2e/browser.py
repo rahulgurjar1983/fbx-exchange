@@ -2898,7 +2898,7 @@ def history_newest(entries):
 def history_matches(pairs, market, name, term):
     def found(e, text):
         traded = history_kind(e["kind"]) in ("Orders", "Fills")
-        return term.lower() in (text + (" " + market if traded else "")).lower()
+        return term.lower() in (text + (" " + market if traded else "") + f" record {e['position']['seq']} {e['time']}").lower()
     return [t for e, t in pairs if (name == "All" or history_kind(e["kind"]) == name) and found(e, t)]
 
 
@@ -3083,6 +3083,66 @@ def history_filter_and_search(page, opened):
     heading(page, "Trading")
     expect(page.locator("#history-count")).to_have_text(f"{len(history(page, opened))} entries, newest first")
     passed(f"the_history_filter_and_search_are_at_least_{TARGET_PX}px_targets_and_fit_the_screen_at_{WIDTHS[0][0]}_and_{NARROW_PX[-1]}px")
+
+
+def history_filter_over_the_cap(page, opened):
+    seen = {}
+
+    def plant(route):
+        answer = route.fetch()
+        body = answer.json()
+        real = body["entries"]
+        if real and "real" not in seen:
+            seen["real"] = real
+            top = max(e["position"]["seq"] for e in real)
+            gen, at = real[-1]["position"]["gen"], real[-1]["time"]
+            seen["planted"] = [{"kind": "deposit_credited", "position": {"gen": gen, "seq": top + 1 + i}, "time": at,
+                                "body": {"asset": "BTC", "amount": "100000000"}} for i in range(CSV_LIST_SHOWN + 1)]
+            body["entries"] = real + seen["planted"]
+        route.fulfill(response=answer, json=body)
+
+    page.route(HISTORY, plant)
+    page.reload()
+    heading(page, "Trading")
+    kind, search = history_controls(page)
+    deadline = time.monotonic() + 30
+    while "real" not in seen:
+        if time.monotonic() > deadline:
+            fail("the page sent no history read to plant deposits in")
+        page.wait_for_timeout(100)
+    page.unroute(HISTORY)
+    real = history_newest(history(page, opened))
+    planted = seen["planted"]
+    loaded = len(real) + len(planted)
+    expect(page.locator("#history-count")).to_have_text(f"{loaded} entries, newest first")
+    rows = page.get_by_role("list", name="History").get_by_role("listitem")
+    hint = "narrow the search or use Download CSV"
+    expect(page.locator("#history-shown")).to_have_text(f"{CSV_LIST_SHOWN} newest of {loaded} matching entries shown, of {loaded} loaded; {hint}")
+    kind.select_option(label="Deposits")
+    expect(page.locator("#history-shown")).to_have_text(f"{CSV_LIST_SHOWN} newest of {len(planted)} matching entries shown, of {loaded} loaded; {hint}")
+    expect(rows).to_have_count(CSV_LIST_SHOWN)
+    passed(f"when_more_entries_match_than_the_history_list_shows_the_line_says_how_many_match_and_to_narrow_the_search_or_use_download_csv: {len(planted)} planted deposits, {loaded} loaded")
+
+    shown = rows.first.inner_text().strip()
+    oldest = planted[0]
+    term = f"record {oldest['position']['seq']}"
+    want = [e for e in planted if term in f"{shown} record {e['position']['seq']} {e['time']}".lower()]
+    if not 0 < len(want) < CSV_LIST_SHOWN:
+        fail(f"a search for the oldest planted record {term} should find a few deposits, not {len(want)}")
+    search.fill(term)
+    expect(page.locator("#history-shown")).to_have_text(f"{len(want)} of {loaded} entries shown")
+    expect(rows).to_have_count(len(want))
+    first = real[-1]
+    if first["kind"] != "account_opened":
+        fail(f"the account's oldest record is {first['kind']}, not account_opened")
+    kind.select_option(label="All")
+    search.fill(f"Record {first['position']['seq']}")
+    expect(rows.filter(has_text=re.compile(r"^Account opened$"))).to_have_count(1)
+    passed(f"typing_an_entrys_record_number_finds_it_even_when_it_is_older_than_the_newest_{CSV_LIST_SHOWN}: record {term} gives {len(want)} deposit(s), record {first['position']['seq']} the account opening")
+    history_filter_reset(page)
+    page.reload()
+    heading(page, "Trading")
+    expect(page.locator("#history-count")).to_have_text(f"{len(history(page, opened))} entries, newest first")
 
 
 def origins(run):
@@ -3620,6 +3680,7 @@ def main():
         receipt_follows_records_that_arrive_while_it_is_open(page, opened)
         receipt_is_not_rebuilt_while_nothing_changes(page, opened)
         history_filter_and_search(page, opened)
+        history_filter_over_the_cap(page, opened)
         step = history_download_overflow_and_sign_out(page, ctx, email, password, secret, step)
         held = password_change(run)
         refusals(run, page)
