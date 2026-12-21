@@ -96,9 +96,26 @@ arm_timer() {
 
 deadline_before_services() {
   if [ -f "$state/extended" ]; then
+    local fallback now
+    now="$(date +%s)" || return 1
+    fallback="$deadline"
+    if [ "$fallback" -le "$now" ]; then
+      fallback=$((now + journal_limit_hours * 3600))
+      [ "$fallback" -le "$long_deadline" ] || fallback="$long_deadline"
+    fi
+    if ! arm_timer "$timer" "$fallback"; then
+      compose stop --timeout 30 >/dev/null 2>&1 \
+        || echo "FAIL: docker compose stop did not stop $project either; stop it by hand" >&2
+      echo "FAIL: the fallback stop timer $timer.timer could not be armed; $project was stopped" >&2
+      return 1
+    fi
     compose up -d --wait --quiet-pull postgres \
       || { echo "FAIL: the journal database of $project did not start, so its extended deadline cannot be checked" >&2; compose stop --timeout 30 >/dev/null 2>&1; return 1; }
-    restart_deadline && return 0
+    if restart_deadline; then
+      systemctl --user stop "$timer.timer" \
+        || echo "FAIL: the fallback timer $timer.timer could not be stopped; both deadlines remain armed" >&2
+      return 0
+    fi
     compose stop --timeout 30 >/dev/null 2>&1 \
       || echo "FAIL: docker compose stop did not stop $project either; stop it by hand" >&2
     echo "FAIL: $project is stopped: its $journal_long_hours h deadline could not be checked and armed; run up.sh $chain again" >&2
