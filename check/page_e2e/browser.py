@@ -2865,6 +2865,226 @@ def receipt_is_not_rebuilt_while_nothing_changes(page, opened):
     passed(f"an_open_receipt_builds_nothing_and_keeps_its_rows_while_no_record_changes_then_shows_a_new_record: order {order}, 3 quiet reads")
 
 
+HISTORY_KINDS = ("All", "Orders", "Fills", "Deposits", "Withdrawals", "Other")
+HISTORY_NO_MATCH = "No entries match this filter and search."
+HISTORY_FILTER_NOTE = "The filter and search narrow this list only; Download CSV saves every entry the page has read."
+
+
+def history_kind(kind):
+    if kind == "fill":
+        return "Fills"
+    if kind.startswith(("order_", "request_")) or kind in ("cancel_all", "fee_released"):
+        return "Orders"
+    if kind.startswith("deposit_") or kind == "suspense_credited":
+        return "Deposits"
+    if kind.startswith(("withdrawal_", "attempt_")):
+        return "Withdrawals"
+    return "Other"
+
+
+def history_controls(page):
+    show(page, "History")
+    return page.get_by_label("Show", exact=True), page.get_by_label("Search", exact=True)
+
+
+def history_texts(page):
+    return [t.strip() for t in page.get_by_role("list", name="History").get_by_role("listitem").all_inner_texts()]
+
+
+def history_newest(entries):
+    return sorted(entries, key=lambda e: e["position"]["seq"], reverse=True)
+
+
+def history_matches(pairs, market, name, term):
+    def found(e, text):
+        traded = history_kind(e["kind"]) in ("Orders", "Fills")
+        return term.lower() in (text + (" " + market if traded else "")).lower()
+    return [t for e, t in pairs if (name == "All" or history_kind(e["kind"]) == name) and found(e, t)]
+
+
+def history_narrowed(page, loaded, want):
+    expect(page.locator("#history-shown")).to_have_text(f"{len(want)} of {loaded} entr{'y' if loaded == 1 else 'ies'} shown")
+    got = history_texts(page)
+    if got != want:
+        fail(f"the History list shows {got}, not {want}")
+    if want:
+        expect(page.locator("#history-empty")).to_be_hidden()
+    else:
+        expect(page.locator("#history-empty")).to_be_visible()
+        expect(page.locator("#history-empty")).to_have_text(HISTORY_NO_MATCH)
+
+
+def history_filter_reset(page):
+    kind, search = history_controls(page)
+    kind.select_option(label="All")
+    search.fill("")
+
+
+def history_filter_and_search(page, opened):
+    market = page.request.get("/v1/markets").json()["market"]
+    entries = history_newest(history(page, opened))
+    kind, search = history_controls(page)
+    expect(kind).to_have_value("all")
+    expect(search).to_have_value("")
+    expect(page.locator("#history-shown")).to_have_text(f"{len(entries)} of {len(entries)} entries shown")
+    expect(page.locator("#history-empty")).to_be_hidden()
+    texts = history_texts(page)
+    if len(texts) != len(entries):
+        fail(f"the History list shows {len(texts)} entries, not the {len(entries)} the history holds")
+    pairs = list(zip(entries, texts))
+    options = [t.strip() for t in kind.locator("option").all_inner_texts()]
+    if options != list(HISTORY_KINDS):
+        fail(f"the History kind filter offers {options}, not {list(HISTORY_KINDS)}")
+    sizes = {}
+    for name in HISTORY_KINDS:
+        kind.select_option(label=name)
+        want = history_matches(pairs, market, name, "")
+        history_narrowed(page, len(entries), want)
+        sizes[name] = len(want)
+    if not (sizes["Orders"] and sizes["Fills"] and sizes["Other"]) or sizes["Deposits"]:
+        fail(f"the journey's history needs orders, fills and other records and no deposit to prove the filter: {sizes}")
+    passed(f"the_history_kind_filter_shows_only_entries_of_that_kind_says_how_many_of_how_many_loaded_and_says_when_none_match: {sizes}")
+
+    kind.select_option(label="All")
+    order = next(e for e in entries if e["kind"] == "fill")["body"]["order"]
+    search.focus()
+    page.keyboard.press("Shift+Tab")
+    expect(kind).to_be_focused()
+    search.focus()
+    page.keyboard.type(str(order))
+    want = history_matches(pairs, market, "All", str(order))
+    if not any(t.startswith(f"Fill of order {order}:") for t in want):
+        fail(f"a search for order {order} would not find its fill: {want}")
+    history_narrowed(page, len(entries), want)
+    found = {}
+    for term in (market.swapcase(), "uSdT", str(order)):
+        search.fill(term)
+        want = history_matches(pairs, market, "All", term)
+        if not 0 < len(want) < len(pairs):
+            fail(f"a search for {term!r} should narrow the history to some entries, not {len(want)} of {len(pairs)}")
+        history_narrowed(page, len(entries), want)
+        found[term] = len(want)
+    search.fill("no such entry")
+    history_narrowed(page, len(entries), [])
+    passed(f"the_history_search_narrows_to_entries_whose_order_number_market_or_asset_holds_the_text_in_any_case_and_says_when_none_match: {found}")
+
+    kind.select_option(label="Fills")
+    search.fill(str(order))
+    want = history_matches(pairs, market, "Fills", str(order))
+    history_narrowed(page, len(entries), want)
+    opener = entry_button(page, f"Fill of order {order}:")
+    expect(opener).to_have_count(len(want))
+    opener.first.focus()
+    page.keyboard.press("Enter")
+    dialog = receipt(page, order)
+    expect(dialog).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(opener.first).to_be_focused()
+    passed(f"a_filtered_history_entry_still_opens_its_order_receipt_and_escape_returns_focus_to_it: order {order}, {len(want)} fill(s) shown")
+
+    expect(page.get_by_text(HISTORY_FILTER_NOTE, exact=True)).to_be_visible()
+    oldest = list(reversed(entries))
+    first, last = oldest[0]["position"], oldest[-1]["position"]
+    expect(csv_button(page)).to_have_accessible_description(f"{len(entries)} entr{'y' if len(entries) == 1 else 'ies'} in the file, records {first['seq']} to {last['seq']}, oldest first")
+    name, text = csv_download(page, csv_button(page))
+    rows = csv_rows(text)[1:]
+    if [r[1] for r in rows] != [str(e["position"]["seq"]) for e in oldest]:
+        fail(f"with the History list filtered to {len(want)} entries the CSV held records {[r[1] for r in rows]}, not every entry {[e['position']['seq'] for e in oldest]}")
+    passed(f"download_csv_saves_every_history_entry_while_the_list_is_filtered_and_the_page_says_so: {len(rows)} rows in {name}, {len(want)} shown")
+
+    history_filter_reset(page)
+    place(page, "buy", "94800.00", "0.0001")
+    placed = open_id(page, 9_480_000, 1)
+    kind, search = history_controls(page)
+    kind.select_option(label="Orders")
+    search.fill(f"ORDER {placed}")
+    listed = page.get_by_role("list", name="History").get_by_role("listitem")
+    expect(listed.filter(has_text=f"Order accepted: order {placed},")).to_have_count(1)
+    before = history(page, opened)
+    answer = page.request.delete(f"/v1/orders/{placed}", headers={"Origin": BASE, "X-CSRF-Token": session(page)["csrf"]})
+    if answer.status != 200:
+        fail(f"DELETE /v1/orders/{placed} answered {answer.status}: {answer.text()}")
+    deadline = time.monotonic() + 30
+    after = before
+    while not any(e["kind"] == "order_cancelled" and e["body"].get("order") == placed for e in after):
+        if time.monotonic() > deadline:
+            fail(f"no order_cancelled record of order {placed} within 30 s")
+        page.wait_for_timeout(100)
+        after = history(page, opened)
+    expect(page.locator("#history-shown")).to_contain_text(f" of {len(after)} entries shown")
+    expect(listed.filter(has_text=re.compile(rf"^Order {placed} cancelled$"))).to_have_count(1)
+    texts = history_texts(page)
+    if not any(re.fullmatch(rf"Order {placed} cancelled", t) for t in texts) or any(not re.search(rf"\b[Oo]rder {placed}\b", t) for t in texts):
+        fail(f"after the history refreshed with order {placed}'s cancel, the list filtered to Orders and 'ORDER {placed}' shows {texts}")
+    expect(kind).to_have_value("orders")
+    expect(search).to_have_value(f"ORDER {placed}")
+    passed(f"the_history_filter_and_search_stay_applied_when_new_records_arrive_and_the_list_redraws: order {placed}, {len(texts)} of {len(after)} shown")
+
+    history_filter_reset(page)
+    seen = {}
+
+    def plant(route):
+        answer = route.fetch()
+        body = answer.json()
+        real = body["entries"]
+        if real and "real" not in seen:
+            seen["real"] = real
+            top = max(e["position"]["seq"] for e in real)
+            gen, at = real[-1]["position"]["gen"], real[-1]["time"]
+            body["entries"] = real + [
+                {"kind": "deposit_credited", "position": {"gen": gen, "seq": top + 1}, "time": at, "body": {"asset": "BTC", "amount": "150000"}},
+                {"kind": "withdrawal_requested", "position": {"gen": gen, "seq": top + 2}, "time": at, "body": {"asset": "USDT", "amount": "2500000"}},
+            ]
+        route.fulfill(response=answer, json=body)
+
+    page.route(HISTORY, plant)
+    page.reload()
+    heading(page, "Trading")
+    kind, search = history_controls(page)
+    deadline = time.monotonic() + 30
+    while "real" not in seen:
+        if time.monotonic() > deadline:
+            fail("the page sent no history read to plant a deposit and a withdrawal in")
+        page.wait_for_timeout(100)
+    page.unroute(HISTORY)
+    loaded = len(history(page, opened)) + 2
+    expect(page.locator("#history-count")).to_have_text(f"{loaded} entries, newest first")
+    for name, words, term, empty in (("Deposits", "Deposit credited: ", "btc", "usdt"), ("Withdrawals", "Withdrawal requested: ", "Usdt", "btc")):
+        kind.select_option(label=name)
+        search.fill("")
+        texts = history_texts(page)
+        if len(texts) != 1 or not texts[0].startswith(words):
+            fail(f"the History list filtered to {name} shows {texts}, not the one planted {words!r} entry")
+        search.fill(term)
+        history_narrowed(page, loaded, texts)
+        search.fill(empty)
+        history_narrowed(page, loaded, [])
+    passed("the_history_filter_finds_deposits_and_withdrawals_by_kind_and_by_asset")
+
+    kind.select_option(label="Fills")
+    before = page.viewport_size
+    found = []
+    for width in (WIDTHS[0][0], *NARROW_PX):
+        page.set_viewport_size({"width": width, "height": WIDTHS[0][1]})
+        found += [f"at {width} px: {c}" for c in small_controls(page)]
+        for control in (kind, search):
+            box = control.bounding_box()
+            if box is None or box["x"] < 0 or box["x"] + box["width"] > width:
+                found.append(f"at {width} px the {control.get_attribute('id')} control is outside the screen: {box}")
+        over = sideways(page)
+        if over > 0:
+            found.append(f"at {width} px History scrolls sideways by {over} px")
+    page.set_viewport_size(before)
+    if found:
+        fail(f"the History filter at phone width: {found}")
+    history_filter_reset(page)
+    page.reload()
+    heading(page, "Trading")
+    expect(page.locator("#history-count")).to_have_text(f"{len(history(page, opened))} entries, newest first")
+    passed(f"the_history_filter_and_search_are_at_least_{TARGET_PX}px_targets_and_fit_the_screen_at_{WIDTHS[0][0]}_and_{NARROW_PX[-1]}px")
+
+
 def origins(run):
     bad = sorted({r.url for r in run.requests if not r.url.startswith(BASE + "/")})
     if bad:
@@ -3399,6 +3619,7 @@ def main():
         receipt_of_an_order_cancelled_by_cancel_all(page, opened)
         receipt_follows_records_that_arrive_while_it_is_open(page, opened)
         receipt_is_not_rebuilt_while_nothing_changes(page, opened)
+        history_filter_and_search(page, opened)
         step = history_download_overflow_and_sign_out(page, ctx, email, password, secret, step)
         held = password_change(run)
         refusals(run, page)
