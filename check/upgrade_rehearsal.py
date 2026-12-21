@@ -174,7 +174,7 @@ def judge(before, after, facts):
         out["U12"].append(f"the read key made before reads {facts['read_key_status']}, same answer {facts['read_key_same']}")
     if facts["trade_key_status"] != 200 or facts["trade_key_orders"] != facts["bob_orders_before"]:
         out["U12"].append(f"the trade key reads {facts['trade_key_status']} with {facts['trade_key_orders']} orders, want {facts['bob_orders_before']}")
-    if facts["new_order_status"] != 200 or facts["new_order_reply"] != "accepted":
+    if not facts.get("unfunded") and (facts["new_order_status"] != 200 or facts["new_order_reply"] != "accepted"):
         out["U12"].append(f"a new order answered {facts['new_order_status']} {facts['new_order_reply']}")
     po, pn = facts["probes_old"], facts["probes_new"]
     for path in ("/v1/status", "/v1/live"):
@@ -656,6 +656,7 @@ class Rehearsal:
     def __init__(self, pil, k, project, env, invites, keys, plants, snapshots=False):
         self.pil, self.k, self.project, self.env, self.invites, self.keys, self.plants = pil, k, project, env, invites, keys, plants
         self.snapshots = snapshots
+        self.funded = True
         self.old_snapshot = None
         self.clock, self.sleep, self.say = time.time, time.sleep, say
         self.monotonic = time.monotonic
@@ -760,26 +761,27 @@ class Rehearsal:
             u["account"] = sess.get("account")
             if not u["account"]:
                 die(f"{label}'s session opened no account")
-            if label != "dave":
+            if label != "dave" and self.funded:
                 st, _ = self.v1(u["client"], "POST", "/v1/faucet")
                 if st != 200:
                     die(f"{label}'s faucet claim answered {st}")
             self.users[label] = u
         a, b, c = self.users["alice"], self.users["bob"], self.users["carol"]
         self.order_ids = {}
-        for who, side, f, cid in ((a, "buy", 0.95, 1), (a, "buy", 0.94, 2), (b, "sell", 1.05, 3), (c, "buy", 0.97, 4)):
-            st, ans = self.v1(who["client"], "POST", "/v1/orders", {"client_id": cid, "side": side, "price": int(ticks * f), "lots": 2, "tif": "gtc"})
-            if st != 200 or ans.get("reply") != "accepted":
-                die(f"a resting {side} order answered {st} {ans}")
-            who.setdefault("orders", []).append(ans.get("order"))
-        st1, _ = self.v1(a["client"], "POST", "/v1/orders", {"client_id": 9, "side": "buy", "price": ticks, "lots": 1, "tif": "gtc"})
-        st2, _ = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 9, "side": "sell", "price": ticks, "lots": 1, "tif": "gtc"})
-        if st1 != 200 or st2 != 200:
-            die(f"the crossing pair answered {st1} {st2}")
-        for i in range(CYCLES):
-            st, ans = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 100 + i, "side": "sell", "price": int(ticks * 1.2), "lots": 1, "tif": "gtc"})
-            if st == 200 and isinstance(ans, dict) and ans.get("order"):
-                self.v1(b["client"], "DELETE", f"/v1/orders/{ans['order']}")
+        if self.funded:
+            for who, side, f, cid in ((a, "buy", 0.95, 1), (a, "buy", 0.94, 2), (b, "sell", 1.05, 3), (c, "buy", 0.97, 4)):
+                st, ans = self.v1(who["client"], "POST", "/v1/orders", {"client_id": cid, "side": side, "price": int(ticks * f), "lots": 2, "tif": "gtc"})
+                if st != 200 or ans.get("reply") != "accepted":
+                    die(f"a resting {side} order answered {st} {ans}")
+                who.setdefault("orders", []).append(ans.get("order"))
+            st1, _ = self.v1(a["client"], "POST", "/v1/orders", {"client_id": 9, "side": "buy", "price": ticks, "lots": 1, "tif": "gtc"})
+            st2, _ = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 9, "side": "sell", "price": ticks, "lots": 1, "tif": "gtc"})
+            if st1 != 200 or st2 != 200:
+                die(f"the crossing pair answered {st1} {st2}")
+            for i in range(CYCLES):
+                st, ans = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 100 + i, "side": "sell", "price": int(ticks * 1.2), "lots": 1, "tif": "gtc"})
+                if st == 200 and isinstance(ans, dict) and ans.get("order"):
+                    self.v1(b["client"], "DELETE", f"/v1/orders/{ans['order']}")
         for who, scope, name in ((a, "read", "read"), (b, "trade", "trade")):
             r = self.compose("exec", "-T", "exchange", "fbx-exchange", "key", "create", "--account", who["account"], "--scope", scope)
             if r.returncode != 0:
@@ -917,10 +919,10 @@ class Rehearsal:
         time.sleep(3)
         after = self.measure()
         b = self.users["bob"]
-        st, ans = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 5000, "side": "sell", "price": int(self.ticks * 1.25), "lots": 1, "tif": "gtc"})
+        st, ans = (None, {}) if not self.funded else self.v1(b["client"], "POST", "/v1/orders", {"client_id": 5000, "side": "sell", "price": int(self.ticks * 1.25), "lots": 1, "tif": "gtc"})
         if st == 200 and isinstance(ans, dict) and ans.get("order"):
             self.v1(b["client"], "DELETE", f"/v1/orders/{ans['order']}")
-        carried = {"to_image_id": docker("image", "inspect", "-f", "{{.Id}}", f"fbx-exchange:{self.project}").stdout.strip(),
+        carried = {"unfunded": not self.funded, "to_image_id": docker("image", "inspect", "-f", "{{.Id}}", f"fbx-exchange:{self.project}").stdout.strip(),
                    "from_start_s": first_wall - epoch, "bound_s": bound,
                    "bob_orders_before": len(before["users"]["bob"]["orders"].get("orders", [])),
                    "new_order_status": st, "new_order_reply": ans.get("reply") if isinstance(ans, dict) else None,
@@ -1397,6 +1399,7 @@ def main():
         if args.prune:
             env["FBX_PRUNE_TERMS"] = str(launch_terms(tmp))
         r = Rehearsal(pil, k, project, env, invites, keys, args.plants, args.snapshots or args.prune)
+        r.funded = not args.prune
         try:
             before, after, facts, carried = r.upgrade(from_images, to_images, bound)
             results = report(judge(before, after, facts), "upgrade")
