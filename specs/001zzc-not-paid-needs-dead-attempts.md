@@ -1,268 +1,294 @@
-# Plan 1zzc: a `not_paid` never refunds while one of our attempts can still pay (issue #471)
+# Plan 1zzc: a refund from `ambiguous` only from a failure that relates (issue #471)
 
-Status: plan, draft 1, 2026-12-22. Class A (money, journal, custody). Issue fbx-exchange #471,
-related fbx-custody #34. Read at fbx-exchange `8e5fa1c6` (origin/main); line numbers are there.
-Amends plan 1zo ("The rule", item 3) and record format 2's "Resolving an ambiguous failure". No
-product code changes before this plan is approved. Must land before gate G5 lifts
-`PILOT_LAUNCH_LATER`.
+Status: plan, draft 2, 2026-12-22 (draft 1 `293bfa9c`; Codex plan review 1: REWORK, answered in
+section 12). Class A (money, journal, custody). Issue fbx-exchange #471, related fbx-custody #34.
+Read at fbx-exchange `8e5fa1c6` (origin/main); line numbers are there. Amends plan 1zo ("The rule",
+item 3) and record format 2's "Ambiguous failure" and "Resolving an ambiguous failure". No product
+code changes before this plan is approved. Gate G5 lifts `PILOT_LAUNCH_LATER` only on section 9's
+conditions.
 
 ## 1. Problem, with evidence
 
 A withdrawal is `ambiguous` when custody reports a failure whose proof the writer cannot relate to
-our own attempts (plan 1zo). From there both operators may sign `attempt_resolved` `not_paid`, and
-the writer returns the hold (`ledgers.rs:4978-4983`, `resolve_ambiguous`). That function checks
-that the attempt is named by the proof, the occurrence, and that no outcome of the attempt is live
-(`ledgers.rs:4894-4932`). It never asks whether any other send or bump of the withdrawal can still
-be mined. On `BTC/bitcoin` every authorized attempt of an `ambiguous` withdrawal is live
-(`ledgers.rs:323-324`), and a prepared attempt's bytes are in the journal, so anyone who reads it
-can broadcast them (record format 2, the state machine, `001c-record-format-2.md:153`).
+our own attempts (plan 1zo). Both operators may then sign `attempt_resolved` `not_paid`, and the
+writer returns the hold (`ledgers.rs:4978-4983`, `resolve_ambiguous`). That function checks that
+the proof names the attempt, the occurrence, and that the attempt has no live outcome
+(`ledgers.rs:4894-4932`). It never asks whether another send or bump can still be mined. On
+`BTC/bitcoin` every authorized attempt of an `ambiguous` withdrawal is live (`ledgers.rs:323-324`).
+A prepared attempt's bytes are in the journal, so anyone who reads it can broadcast them
+(`001c-record-format-2.md:153`).
 
-So: a send is prepared and its bytes went out earlier (or may have). Custody reports a failure that
-names a stranger's transaction (custody PR #33's fixture `UnsentNamedElsewhere` names one that
-spends none of our coins). Both operators sign `not_paid`, the hold returns, then the send
-confirms. The customer has the refund and the payment.
+Here is how it goes wrong. A send's bytes went out earlier (or may have). Custody reports a failure
+naming a stranger's transaction; custody PR #33's fixture `UnsentNamedElsewhere` names one that
+spends none of our coins. Both operators sign `not_paid`, the hold returns, and then the send
+confirms. The customer has both the refund and the payment.
 
-Nothing books that payment after the fact. A `withdrawal_completed` is refused from `failed`
-(`ledgers.rs:5150-5154`), and a `withdrawal_paid_twice` needs a live completion (`001c:153`). The
-payment shows only as a reconciliation shortage, which pauses the rail; the house takes the loss
-with `house_adjusted`. So the rule has to prevent the double payment; no record can book it later.
+A refund from `not_paid` also cannot be undone. Its reopening is refused (`ledgers.rs:5670-5674`),
+and so is the reversal of the failure it made (`ledgers.rs:6202-6209`). A payment after it cannot
+be booked either: a completion is refused from `failed` (`ledgers.rs:5150-5154`), and `paid_twice`
+needs a live completion (`001c:153`). It shows only as a reconciliation shortage. Custody PR #33
+stops custody broadcasting while ambiguous, but it cannot recall bytes already sent. Custody #34
+adds a read-then-act window on top of that.
 
-Custody PR #33 stops custody broadcasting while ambiguous, but it cannot recall bytes already
-sent. Custody #34 adds a read-then-act window: the pass reads a withdrawal as not ambiguous and
-sends its bytes after it turned ambiguous.
+## 2. What already exists
 
-## 2. What already exists, so the rule does not repeat it
-
-- **A failure that relates** (1zo rule 1; `relates`, `ledgers.rs:5998-6028`). If every spender is
-  one of our own prepared attempts that shares an outpoint or nonce and is not a send or bump of
-  this withdrawal, for example our own final cancel, the writer returns the hold. From `ambiguous`
-  this is taken as the next occurrence (`ledgers.rs:6078`). This is already the "dead by our own
-  spend" proof, so the rule below adds no second form of it.
-- **A completion from `ambiguous`** (`ledgers.rs:5150`): if the send confirms first, it is booked
+- **A failure that relates** (`relates`, `ledgers.rs:5998-6028`): every spender is our own prepared
+  attempt that shares an outpoint or nonce and is not a send or bump of this withdrawal, or a
+  killer that a live failed execution names. From `ambiguous` it is taken as the next occurrence
+  (`ledgers.rs:6078`). It returns the hold. It names every live authorized send and bump, prepared
+  or not (`ledgers.rs:6091-6125`).
+- **It can be undone.** If its premise leaves the chain, custody's `failure_reversed` puts the
+  hold back (into debt if need be) and the withdrawal is `in_flight` again (`ledgers.rs:6198-6230`).
+- **A completion from `ambiguous`** (`ledgers.rs:5150`) and both operators' `paid` book a payment
   once.
-- **`paid` from `ambiguous`**: both operators book a payment. Unchanged.
 - **Ethereum nonce deaths**: a live `attempt_execution_failed` kills every attempt at its nonce
-  (`executed`, `ledgers.rs:5210-5216`; `live` excludes it, `ledgers.rs:5231-5240`), and a live
-  `not_paid` with a receipt kills its nonce (`live_authorization`, `ledgers.rs:326-331`).
-- **Gas on Ethereum resolutions**: the live writer already refuses a pilot-rules Ethereum
-  resolution without a receipt (`ETH_RESOLUTION_GAS_NEEDED`, `book.rs:490-493`).
-- **`paid_twice`** covers two of our attempts both paid after a completion. It does not cover a
-  payment after a refund (section 1).
+  (`ledgers.rs:5210-5240`). A reopening revives that nonce in every state, `failed` included
+  (`reopen_check`, `ledgers.rs:5645-5663`; `revived`, `ledgers.rs:2794-2800`).
 
-## 3. Dead, per rail
+## 3. Why every `not_paid` from `ambiguous` goes
 
-An attempt is **dead** when no bytes of it can ever be mined again. "Never broadcast" is not dead.
-The journal cannot prove it: journaled bytes can be broadcast by anyone who reads the journal
-(`001c:153`), and an authorized attempt that was never prepared may still have a signature
-(`001c:177`; `001zs` section 2.3). A later send also proves the claim false. Dead is different: once
-an input is spent at finality, no later send can bring the attempt back. So the rule below holds
-however the journal orders a resolution and a send (section 7).
+An attempt is **dead** when no bytes of it can ever be mined again. "Never broadcast" is not dead:
+journaled bytes can be broadcast by anyone who reads the journal (`001c:153`), and an authorized
+attempt that was never prepared may still have a signature (`001c:177`; `001zs` section 2.3).
 
-- **Bitcoin.** One outpoint of its authorization is spent, at 6 confirmations (`001m:310`), by
-  another transaction. The journal can show this only when the spender is our own journaled attempt.
-  Custody reports that as a failure that relates (section 2), and that failure already ends the
-  ambiguity. A stranger's spend cannot be shown by any record: the writer sees no chain, and a
-  proof spender is only a block and a txid (`custody_kinds.rs:67-81`). So while a Bitcoin
-  withdrawal is `ambiguous`, none of its live sends or bumps is ever dead by a record.
-- **Ethereum (USDT/ethereum and house operations).** Its nonce is consumed at or below the agreed
-  finalized cut (`001m:310`) by any transaction from the house. The records that show it are a live
-  `attempt_execution_failed` (custody's `execution_failed` route) or the receipt that the
-  `not_paid` itself carries (plan 1zr check 8: a mined, reverted attempt at that nonce). The
-  receipt's gas and fee are checked against the attempt's terms (`receipt_within`,
-  `ledgers.rs:5007`).
+- **On Bitcoin** the journal shows a death only when the spender is our own journaled attempt.
+  Custody reports that as a failure that relates. A stranger's spend is only a block and a txid
+  (`custody_kinds.rs:67-81`), and the writer sees no chain.
+- **On Ethereum** draft 1 took a receipt `not_paid` when every live attempt shared its nonce.
+  Codex review 1 (P1) showed the flaw. An earlier nonce, dead only through a live failed execution,
+  is revived by a reopening after the refund, and its signed bytes then pay the customer. The
+  refund cannot be undone (section 1).
 
-No new record kind and no new field: the evidence is custody's existing `failed` and
-`execution_failed` routes and the operators' existing `attempt_resolved`.
+Two fixes were possible. (a) Keep an Ethereum `not_paid`, require every earlier nonce of the
+withdrawal to be finally consumed by a non-payment, and refuse or page on a later reopening of a
+resolved withdrawal. That adds a new refusal on `reopened` and a special case per rail. (b) Refuse
+`not_paid` from `ambiguous` on every rail. The only refund from `ambiguous` is then a failure that
+relates, which the existing `failure_reversed` undoes when a reorganisation revives anything.
+**This plan takes (b).** It adds no new reversal rule, treats both rails the same, and a reorg is
+handled by the route Bitcoin already uses.
 
 ## 4. The rule
 
-In a pilot-rules journal, the live writer accepts an `attempt_resolved` `not_paid` of an
-`ambiguous` withdrawal only when every live authorized `send` and `bump` of it, prepared or not, is
-dead by a record (section 3). For each rail:
+In a pilot-rules journal, the writer:
 
-1. **Bitcoin:** refused. The withdrawal ends by a failure that relates (after our own cancel,
-   section 5), by a completion, or by both operators' `paid`.
-2. **Ethereum:** taken only when the resolution carries its receipt (already so, `book.rs:490-493`)
-   and every live authorized `send` and `bump` of the withdrawal shares the named attempt's nonce.
-   With two live nonces (a reopening revived one, `001c:184`), it is refused, as a resolution
-   outside `ambiguous` already is (`ledgers.rs:4790-4796`).
+1. **Refuses every `attempt_resolved` `not_paid` of an `ambiguous` withdrawal**, on both rails and
+   in both forms (record format 2's and plan 1zr's). `paid` stays as it is.
+2. **Takes a `cancel` from `ambiguous`.** Its `attempt_authorized` and `withdrawal_prepared` are
+   taken, on a paused rail too. They move no money, and the withdrawal **stays `ambiguous`**, with
+   its hold and live failure. Today `may_authorize` and `prepare_check` take nothing from
+   `ambiguous` (`ledgers.rs:1303-1310`, `4041-4048`), and a preparation makes the withdrawal
+   `sending` (`ledgers.rs:4613`). The cancel already conflicts with every earlier authorized
+   attempt: on Bitcoin it shares an outpoint, and on Ethereum it takes a live nonce (`001c:181`).
+   With two live Ethereum nonces, one cancel per nonce is needed. A `send` or `bump` stays refused.
+3. **Takes an `attempt_execution_failed` from `ambiguous`**, on a paused rail too. Today it is taken
+   only from `sending` or `in_flight` (`ledgers.rs:5355`), and the live writer refuses it on a
+   paused rail (`001zr` S6 row 3). It moves only the gas from the ETH house, and the withdrawal
+   stays `ambiguous`. It is how a mined, reverted send kills its own nonce. The refund still needs
+   the failure that relates, and a reopening undoes the execution.
+4. **Takes R1x's preparation-and-completion from `ambiguous`** (`Book::prepare_recovery`,
+   `book.rs:1419`; `Writer::recovery_prepared`, `writer.rs:2281`). This covers any live authorized
+   `send` or `bump` with no `withdrawal_prepared`, whatever its age and the rail's flags. It is taken
+   only in one transaction with that attempt's final completion and is never broadcast, as R1x is
+   (`001zs` section 2.4). Today R1x needs `requested`, `sending` or `in_flight` and a pause
+   (`ledgers.rs:4122-4128`). This is the exit for a stray signature mined while ambiguous (Codex
+   P2-4).
 
-`paid` and the format of every record stay as they are. A live `cancel` does not block a `not_paid`:
-it pays only the house. If it lands after the refund, that is a house gain that reconciliation
-shows.
+Items 2 to 4 loosen replay: an older release refuses a journal that holds one. Item 1 is in the
+writer and in replay alike (section 8).
 
-## 5. Killing a live attempt: our own cancel, from `ambiguous`
+## 5. The procedure: custody kills, then reports
 
-A Bitcoin attempt whose coins are unspent stays live for ever, even if its bytes were never sent.
-The only way to end it is to spend its coins to ourselves. Today that is refused from `ambiguous`:
-`may_authorize` and `prepare_check` take nothing there (`ledgers.rs:1303-1310`, `4041-4048`), and
-the line checker agrees (`check/journal_lines.py:2052-2060`; `001c:180`, "an attempt, a
-preparation and a cancel are refused").
+The custody service runs it (fbx-custody, S2). Every step is an existing route.
 
-Change (record format 2 semantics, no grammar change): from `ambiguous`, an `attempt_authorized`
-of kind `cancel` and its `withdrawal_prepared` are taken, on a paused rail too (the cancel exemption
-already in `prepare_check`, `ledgers.rs:4021-4029`). They move no money, and the withdrawal **stays
-`ambiguous`**, where every other preparation makes it `sending` (`ledgers.rs:4613`). Its hold and
-its live failure stay. A `send` or `bump` authorization from `ambiguous` stays refused. The existing
-conflict rule gives the cancel at least one outpoint of every earlier authorized attempt (Bitcoin)
-or a live nonce (Ethereum) (`001c:181`). Its `withdrawal_broadcast` is taken in any state
-(`ledgers.rs:4672-4697`).
+1. **Read the chain.** For each outpoint (or nonce) of each live send and bump, custody's node shows
+   one of these. Unspent. In its mempool, spent by a transaction T. Final (6 confirmations,
+   `001m:310`; the finalized cut on Ethereum), spent by T.
+2. **Classify T against the journal, never by guess.**
+   - T is a send or bump of this withdrawal: once final, `POST /internal/v1/completed`.
+   - T is our own cancel, or another withdrawal's attempt: once final, `POST /internal/v1/failed`
+     with that spender. The proof relates.
+   - T is our own send, mined and reverted (Ethereum): `POST /internal/v1/execution_failed`, then
+     the failure that relates.
+   - T is unknown to the journal and final: page `stranger_spend` (section 11).
+3. **Cancel what is unspent or only in mempools.** `authorize`, `prepared`, `broadcast` a `cancel`.
+   On Bitcoin it spends every unspent outpoint of the live attempts and pays the rail's house
+   address. On Ethereum it is a zero-value transfer to the house at each live nonce. Its fee must
+   meet Bitcoin Core's replacement policy (`doc/policy/mempool-replacements.md`; full RBF is the
+   default since Core 28.0). Its absolute fee must be at least the sum of the fees of everything it
+   replaces plus `incrementalrelayfee` times its own size, and its fee rate must be above each
+   replaced one. Ethereum's replacement rule for the same nonce applies the same way. S2's first
+   step is a spike: it pins these numbers with `testmempoolaccept` on regtest against the pinned
+   Core before any code states them.
+4. **Fit the cap.** No BTC transaction pays more than 5,000 sat (`001m:380`, `633`). So the adapter
+   refuses a `send` or `bump` whose fee leaves less than one cancel's replacement fee under the cap.
+   This is the **cancel reserve**, pinned by the spike. It is a custody rule: the writer cannot see
+   a Bitcoin fee (`001c:183`, "`network_fee` cannot be checked"). The cancel's value is the inputs
+   it spends. If those cannot cover its fee and a non-dust house output, it is not built.
+5. **Escalate without crying theft.** If no valid cancel fits (cap, value, or a competitor custody
+   cannot outbid), custody pages `cancel_blocked` with the numbers. The hold stays `ambiguous`,
+   which is safe. The owner either raises the adapter's cap for that one cancel (001zs item 7) or
+   waits for the competitor to confirm (then step 2 applies) or to leave the mempools.
 
-The procedure, run by the custody service and recorded by existing routes:
-
-1. `POST /internal/v1/authorize` a `cancel` that spends the unspent outpoints of the live attempts,
-   to the rail's house address, at a fee above every earlier attempt's (Bitcoin Core's replacement
-   rules; the manual adapter has the owner sign it on the device, `001zs` section 2.3).
-2. `POST /internal/v1/prepared`, then `POST /internal/v1/broadcast`.
-3. If the cancel is final at 6 confirmations, `POST /internal/v1/failed` with a proof naming the
-   cancel as the spender of each live send and bump. That proof relates, so `failed` follows, the
-   hold returns once, and the house pays the cancel's fee (`ledgers.rs:6163-6196`).
-4. If our send confirms instead, `POST /internal/v1/completed` books the payment (`ledgers.rs:5150`).
-   The cancel is dead and nothing is refunded.
-
-On Ethereum the same cancel at the live nonce works, and so does step 3's failure in plan 1zr's gas
-form. Both operators' receipt `not_paid` (section 4.2) is the other way out.
+Custody broadcasts no bytes but a cancel's while ambiguous. This keeps custody PR #33's rule, with
+the cancel as its one exception.
 
 ## 6. The refusal, and what the operator sees
 
-- The writer refuses before it clones its ledgers. It writes nothing, moves no balance and leaves
-  the state `ambiguous`. The operator listener answers 409 `{"code": "refused", "reason": …}`
-  (`internal_protocol.rs:2356-2359`). The reason is a new constant in `ledgers.rs`, beside
-  `KILLED` and `RECEIPT_ONCE` (`ledgers.rs:447-476`):
-  `NOT_PAID_LIVE = "a not_paid of an ambiguous withdrawal needs every send and bump dead"`,
-  followed by `: attempt <n> (<kind>, <txid or "unprepared">) can still be mined`. Tests match the
-  constant.
-- The operator tool's text for a `not_paid` (`fbx-operator/src/lib.rs:705-720`) gains one sentence
-  before anyone signs: "The writer takes this only if no send or bump of the withdrawal can still be
-  mined; on Bitcoin, end it with our own cancel instead." A refusal is printed as it is today
-  (`lib.rs:993`), reason included. The nonce the signatures used is not consumed, because nothing
-  was written.
+- The writer refuses before it clones its ledgers. It writes nothing, moves no balance, and leaves
+  the state `ambiguous` and the signatures' nonce unused. The operator listener answers 409
+  `{"code": "refused", "reason": …}` (`internal_protocol.rs:2356-2359`).
+- The reason is a new constant beside `KILLED` and `RECEIPT_ONCE` (`ledgers.rs:447-476`):
+  `NOT_PAID_AMBIGUOUS = "an ambiguous withdrawal is refunded only by a failure that relates: cancel
+  its live attempts"`. Tests match the constant.
+- The operator tool's text for a `not_paid` (`fbx-operator/src/lib.rs:705-720`) says, when the
+  withdrawal is ambiguous, that it will be refused, and why. The tool cannot read the state, because
+  the operator listener has no read route (`internal.rs:169-191`). So the sentence is shown for
+  every `not_paid`, and the refusal prints as it does today (`lib.rs:993`).
 
-## 7. The custody window (#34)
+## 7. The custody window (#34): what is closed and what is not
 
-**What the exchange guarantees.** Each custody or operator call runs its checks and its write in
-one writer turn (`Writer::custody_call`, `writer.rs:2775`), so the journal orders every broadcast,
-failure and resolution one after another. Under this rule a refund comes only from a record that
-says the attempt cannot be mined again:
+Each custody or operator call checks and writes in one writer turn (`Writer::custody_call`,
+`writer.rs:2775`). The journal therefore puts every broadcast, failure and preparation in one order.
+Under the rule a refund needs our own spend to be final (Bitcoin) or our own consumption of every
+live nonce to be final (Ethereum). A send that custody pushes late either loses to the cancel (then
+it is dead, and the refund is right) or wins it (then the completion is booked and no failure that
+relates can be true). No order of calls gives both.
 
-- **Bitcoin:** the refund needs our own cancel final, so the send's outpoint is gone. A late send
-  either loses to the cancel (then it is dead, and the refund is right) or wins (then the cancel is
-  dead, the completion is booked, and the failure naming the cancel is never true). Exactly one
-  happens. A `withdrawal_broadcast` of the late send is still taken as a fact in any state, and it
-  changes nothing.
-- **Ethereum:** the refund needs the only live nonce consumed. Bytes sent later at that nonce are
-  invalid.
+**Not closed or not claimed:**
 
-**Where the race is not closed.**
+1. The writer trusts custody's "final", as plan 1zo does. A reorg deeper than finality, or a
+   hostile service, can still double pay. Reversal by `failure_reversed`, the reconciliation
+   shortage pause and G11's alarm remain the backstop.
+2. A late send's report may never enter the journal. A `withdrawal_broadcast` is taken in every
+   withdrawal state, but not unconditionally. It is refused before the attempt's preparation, for a
+   recovery preparation, and for a first non-cancel broadcast on a paused rail
+   (`ledgers.rs:4672-4697`). The rule makes the late network send harmless. It does not record it.
+3. Custody's read and send are not atomic. The exchange rule removes the harm, not the window.
+   Custody still rereads before each send.
+4. Theft (section 11).
 
-1. The writer still trusts custody's "final" (as plan 1zo does). A reorganisation deeper than 6
-   blocks, or a hostile service, can still double pay. The backstop is reconciliation's shortage
-   pause and G11's alarm.
-2. **Theft:** a stranger spends every outpoint of a live attempt (our key leaked). The attempt
-   really is dead, but no record can show it, and no cancel can be authorized (no outpoint is left
-   to share). The hold stays `ambiguous`. See section 13.
-3. An authorized attempt that was never prepared, mined while the withdrawal is `ambiguous`, cannot
-   be journaled. Plan 1zs's R1x recovery preparation is taken only from `requested`, `sending` or
-   `in_flight` (`001zs` section 2.4). Nothing double pays: the cancel can never be final, so no
-   refund comes. But the withdrawal stays `ambiguous` until R1x is extended (not in this plan).
-4. Custody's own read-then-send still needs custody PR #33's rule (no bytes but a cancel's while
-   ambiguous) and a fresh read before each send. The exchange rule makes a late send harmless; it
-   does not make custody's read atomic.
+## 8. Compatibility, format and rollout
 
-## 8. Compatibility and format
+- **No journal format change.** No kind, field or grammar changes, and the vectors do not change:
+  their three `attempt_resolved` lines are all `paid`
+  (`grep -c attempt_resolved crates/fbx-journal/tests/*.json`). So `APPEND_FUZZ_V21_*` do not move.
+- **Item 1 is in replay too** (`Ledgers::resolve`, `ledgers.rs:4773`, and the line checker,
+  `check/journal_lines.py:2160`). Draft 1 made it live-only. Codex P2-2 showed that a release
+  without the rule could still take the refund on takeover, so the release gate below covers that.
+  Putting it in replay as well means no writer with this code takes it on any path. A journal that
+  already holds an old-rule `not_paid` would then stop replaying. There is none outside test runs:
+  no pilot-rules journal can launch (`pilot_launch_refusal`, `writer.rs:313-326`), and the pilot
+  runs test-rules journals, where every proof relates (`ledgers.rs:5999-6001`). The rule is tied to
+  pilot rules, not to a format version.
+- **Release gate (readers-first pattern, plan 1zz 5.1).** The rollout already refuses a rollout
+  whose running or rolled release lacks a marker constant (`readers_first` and `holds_readers`,
+  `deploy/aws/pilot-rollout.sh:786-798`). This plan adds the same check with marker
+  `NOT_PAID_AMBIGUOUS` (`git grep` in `crates/fbx-server/src/ledgers.rs`). The check refuses every
+  rollout to or from a release without it when the host's journal is pilot-rules. It covers every
+  writer image the rollout starts, the standby included. `check/pilot_rollout_selftest.py` gains
+  its cases.
+- **One exchange PR.** Items 1 to 4 land together, so no exchange release has the cancel without
+  the refusal, or the refusal without the exits.
 
-- **No journal format change.** No kind, field or grammar changes. The vectors do not change: the
-  `attempt_resolved` lines in `record_lines_mainnet.json` and `record_lines_pilot_eth.json` are
-  all `paid` (`grep -c attempt_resolved crates/fbx-journal/tests/*.json` gives 1 and 2). So
-  `APPEND_FUZZ_V21_*` do not move.
-- **Section 4's rule is live-writer only,** in `Book::pilot_inventory` beside
-  `refuse_without_gas` (`book.rs:490-493` for record format 2's form, `book.rs:549` for plan 1zr's).
-  It is not in `Ledgers::resolve`, which replay runs (`ledgers.rs:2865`). This follows plan 1zr S6
-  row 3's precedent: a stricter writer rule, so every journal the writer books still passes the line
-  checker. A journal that holds a `not_paid` taken under the old rule replays to the same state.
-- **Section 5's cancel is a loosening of replay and of the line checker.** No old journal holds
-  one (it was refused), so every old journal replays the same. A journal with one would be refused
-  by a release from before it (001zn, one release back). That costs nothing now: no pilot-rules
-  journal can launch (`pilot_launch_refusal`, `writer.rs:313-326`). It needs the 1c text, the
-  checker and `check/journal_lines_selftest.py`.
-- **Which journals.** Only pilot-rules journals can be ambiguous. In a test journal every proof
-  relates (`ledgers.rs:5999-6001`). The pilot runs test-rules journals, so nothing on the pilot
-  changes. The rule is tied to pilot rules, not to a record-format version.
+## 9. Gate G5 conditions (added by this plan)
 
-## 9. Build or buy
+`PILOT_LAUNCH_LATER` stays until all of these hold. Until then no pilot-rules journal runs, so
+the release between S1 and S2 never operates one.
 
-This is our own state machine's rule. Plan 1zo recorded the search: custody vendors send an
-unexplained outcome to manual review, and no library holds this rule. The cancel is Bitcoin's
-standard replace-by-fee double spend to ourselves. Bitcoin Core builds and relays it; we write no
-transaction logic.
+1. S1 (exchange) and S2 (custody) are merged, and custody's exchange pin holds S1.
+2. The rollout's marker check is on main and green in `pilot_rollout_selftest.py`.
+3. Section 10's regtest rehearsal passes on the pinned pair.
 
-## 10. Acceptance tests (each red on main unless marked)
+## 10. Prove-on
+
+- fbx-exchange CI `quick` and `check` jobs. Locally, one cargo at a time:
+  `cargo +1.96.0 test -p fbx-server --test writer ambiguous`, the fbx-api and fbx-operator suites,
+  `python3 check/journal_lines.py`, `python3 check/journal_lines_selftest.py` and
+  `python3 check/pilot_rollout_selftest.py`, each judged by its exit code.
+- Production-shaped rehearsal in fbx-custody: a real pilot-rules journal on regtest with the pinned
+  exchange (custody's `PilotWorld`). It has four runs:
+  1. The send's bytes are in the node's mempool. Custody cancels under the cap, mines 6 blocks, and
+     the hold returns once.
+  2. The send is mined first. It completes, and nothing is refunded.
+  3. A signature of an unprepared send is mined. R1x from `ambiguous` completes it.
+  4. The replacement fee would pass the cap. Custody pages `cancel_blocked` and the hold stays.
+
+  In every run, both operators' `not_paid` is refused.
+
+## 11. Open decision for the owner
+
+**Theft: when a stranger has finally spent every coin of a live attempt (or our nonce), does the
+hold stay `ambiguous` until a later record format adds a record for it?** Recommended: yes, for the
+pilot. A stranger spending our coins means a key leaked, and that stops the pilot. The testers are
+the owner and one named tester, under the caps. Any two-key escape the writer cannot check brings
+back this issue for a false proof such as `UnsentNamedElsewhere`.
+
+## 12. Review round 1 (Codex, on `293bfa9c`, REWORK)
+
+| # | Finding | Answer | Where |
+|---|---|---|---|
+| P1 | An Ethereum nonce excluded as dead is revived after a receipt `not_paid` refund, and that refund cannot be undone | Fixed. Every `not_paid` from `ambiguous` is refused; the only refund is a failure that relates, which `failure_reversed` undoes (verified `ledgers.rs:5645-5663`, `5670`, `6198-6230`) | 3, 4.1 |
+| P2-2 | A live-only refusal vanishes on takeover by an older writer | Fixed. Replay and the checker enforce it too, the rollout's marker check covers every release, and it is a G5 condition | 8, 9, A |
+| P2-3 | The cancel can strand a hold: Core's replacement rules, the 5,000 sat cap, input value; and "theft" misdiagnoses our own spends | Fixed. Fee per Core's policy, pinned by a spike; a cancel reserve under the cap; spenders classified against the journal; `cancel_blocked` escalation | 5 |
+| P2-4 | A mined unprepared attempt has no exit from `ambiguous` | Fixed. R1x preparation-and-completion taken from `ambiguous` | 4.4 |
+| P2-5 | Merge order safe only under an unstated gate | Fixed. One exchange PR; G5 conditions named | 8, 9 |
+| P2-6 | Tests miss central edges | Fixed. Appendix A, T1 to T12 and W1 to W10 | A |
+| P3 | Broadcast and window claims too broad | Fixed. Limits stated (`ledgers.rs:4672-4697`) | 7 |
+
+## 13. Build or buy
+
+This is our own state machine's rule. Plan 1zo recorded the search: vendors send an unexplained
+outcome to manual review, and no library holds it. The cancel is Bitcoin's standard
+replace-by-fee double spend to ourselves. Bitcoin Core builds and relays it, and its replacement
+policy is the rule we follow, not one we write.
+
+## 14. Slices (at most two in flight)
+
+1. **S1, fbx-exchange, class A, one PR.** Section 4 items 1 to 4 in `ledgers.rs` and `book.rs`,
+   `NOT_PAID_AMBIGUOUS`, the checker and its self-test, the 1c and 1zo text, the operator tool
+   sentence, the rollout marker check and its self-test. Appendix A's tests are committed first and
+   fail; the code follows.
+2. **S2, fbx-custody, class A, after S1.** Section 5 (spike first), the cancel reserve in the
+   adapter, the `stranger_spend` and `cancel_blocked` pages, and the four-run rehearsal. It reverses
+   PR #33's `a_pilot_journal_ends_its_ambiguity_on_two_keys_once` and
+   `..._never_broadcasts_an_ambiguous_attempt_the_operators_refund` (both take a `not_paid`) and
+   moves the exchange pin. It closes custody #34 with section 7.
+
+## Appendix A. Tests and wrong builds
 
 Writer tests (`crates/fbx-server/tests/writer.rs`) use the mainnet vector's BTC withdrawal 27
-(`w27_ambiguous`, `writer.rs:18228`) and the plan 1zr Ethereum vector. Each test ends with a
-restart from the launch, then compares watch, withdrawals, funds and holds:
+(`w27_ambiguous`, `writer.rs:18228`) and the plan 1zr Ethereum vector. Each ends with a restart from
+the launch, then compares watch, withdrawals, funds and holds. All are red on main.
 
 | # | Test | Red on main because |
 |---|---|---|
-| T1 | `a_bitcoin_not_paid_of_an_ambiguous_withdrawal_is_refused_and_changes_nothing`: both keys; reason starts with `NOT_PAID_LIVE`; record count, funds, holds and state are unchanged; a later `paid` of the same attempt is still taken | main returns the hold |
-| T2 | `an_ambiguous_bitcoin_withdrawal_ends_by_its_own_final_cancel_once`: cancel authorized and prepared from `ambiguous` (state stays `ambiguous`, hold unchanged), a `bump` authorization refused, the failure naming the cancel returns the hold once, its repeat writes nothing | main refuses the cancel |
-| T3 | `a_late_send_that_beats_the_cancel_pays_once_and_never_refunds`: after T2's cancel, the send's broadcast and completion are taken (`completed`, paid once); a failure naming the cancel is then refused | main refuses the cancel |
-| T4 | `an_ethereum_not_paid_needs_every_live_attempt_at_its_receipt_nonce`: two live nonces (a reopened execution) refused; one nonce taken, the hold returns once | main takes both |
-| T5 | `the_live_writer_refuses_a_not_paid_that_replay_still_takes`: an old-rule Bitcoin `not_paid` appended as raw lines replays to `failed` with the hold returned; the same body on the operator route of a twin writer is refused | main's route takes it |
-| T6 | `the_operator_tool_shows_why_a_not_paid_was_refused` (`fbx-operator/tests/operator.rs`): the shown text has the new sentence; a refused submit prints the reason | main takes it |
-| T7 | `check/journal_lines_selftest.py`: a planted journal with a cancel from `ambiguous` passes; one with a `send` from `ambiguous` is refused | main's checker refuses the cancel |
+| T1 | `a_not_paid_of_an_ambiguous_withdrawal_is_refused_on_both_rails_and_changes_nothing`: both keys, both forms; reason `NOT_PAID_AMBIGUOUS`; record count, funds, holds, state and the nonce set unchanged; a later `paid` still taken | main returns the hold |
+| T2 | `a_journal_holding_an_ambiguous_not_paid_is_refused_on_replay` | main replays it |
+| T3 | `an_ambiguous_bitcoin_withdrawal_ends_by_its_own_final_cancel_once`: a send and a bump on different outpoint sets; the cancel shares one with each; state stays `ambiguous` after its authorization and preparation; a `bump` authorization refused; the failure naming the cancel under both entries returns the hold once and books the cancel's fee once; a repeat writes nothing | main refuses the cancel |
+| T4 | `a_replaced_cancel_still_ends_it_once`: cancel 2 replaces cancel 1 at the same outpoints; the failure names cancel 2; cancel 1's fee is not booked | main refuses the cancel |
+| T5 | `a_late_send_that_beats_the_cancel_pays_once_and_never_refunds`: the send's broadcast and completion are taken; a failure naming the cancel is then refused | main refuses the cancel |
+| T6 | `a_paused_rail_takes_the_cancel_but_not_a_first_send_broadcast` | main refuses the cancel |
+| T7 | `an_ethereum_ambiguous_withdrawal_ends_by_a_failed_execution_then_a_failure_that_relates`: two live nonces (one revived by a reopening, its bump unprepared), one killed by the reverted send's execution and the other by our cancel, each named in the proof; a receipt `not_paid` at the wrong nonce or with gas above the terms is refused like any `not_paid` | main refuses the execution |
+| T8 | `a_reopened_execution_after_the_refund_is_answered_by_failure_reversed`: nonce 10 killed by an execution, nonce 11's failure refunds; the reopening of 10 is taken; `failure_reversed` holds again (into debt); the completion at nonce 10 pays once | main refunds by `not_paid`, which cannot be reversed |
+| T9 | `a_mined_unprepared_send_completes_from_ambiguous_by_its_recovery_preparation` (and, alone, the preparation is refused) | main refuses it from `ambiguous` |
+| T10 | `the_operator_tool_says_a_not_paid_of_an_ambiguous_withdrawal_is_refused` (`fbx-operator/tests/operator.rs`) | main takes it |
+| T11 | `check/journal_lines_selftest.py`: cancel, execution and R1x from `ambiguous` pass; a `not_paid` and a `send` from `ambiguous` are refused | main's checker refuses the cancel |
+| T12 | `check/pilot_rollout_selftest.py`: a pilot-rules host rolled to, or from, a release without the marker stops before any step; with it on both, the rollout goes on | no such check |
 
-Existing tests whose expectation this plan reverses on purpose: `writer.rs` 18351, 18468 and 18759
-(Bitcoin `not_paid` taken from `ambiguous`), and `fbx-api/tests/http.rs:17368` (watch of a Bitcoin
-`not_paid`, made by the live writer). Each moves to the Ethereum vector, or to T5's replayed
-journal, keeping what it asserts. The test diff names each one in its commit.
-
-## 11. Wrong builds (each turns a named test red)
+Existing tests whose expectation this plan reverses on purpose, each named in the test commit:
+`writer.rs` 18351, 18468 and 18759, `fbx-api/tests/http.rs:17368`, and any test that takes a
+`not_paid` from `ambiguous` (S1 lists them with `grep -n '"not_paid"'` over `crates/*/tests`). What
+each one asserts moves to the cancel or failed-execution route.
 
 | # | Wrong build | Red |
 |---|---|---|
-| W1 | the Bitcoin refusal left out | T1, T6 |
-| W2 | the Ethereum check counts only prepared attempts, or only the named one | T4 |
-| W3 | the rule put in `Ledgers::resolve` (replay too) | T5 |
-| W4 | a cancel's preparation from `ambiguous` makes it `sending` | T2, T3 |
-| W5 | any kind authorized from `ambiguous`, not only `cancel` | T2, T7 |
-| W6 | the refusal written, or the hold moved before the refusal | T1 |
-
-## 12. Prove-on
-
-- fbx-exchange CI `quick` and `check` jobs. Locally, one cargo at a time:
-  `cargo +1.96.0 test -p fbx-server --test writer ambiguous`, the fbx-operator and fbx-api suites,
-  `python3 check/journal_lines.py` (vectors unchanged, exit 0) and
-  `python3 check/journal_lines_selftest.py`.
-- A production-shaped rehearsal in fbx-custody (S3): a real pilot-rules journal on regtest with the
-  pinned exchange (custody's `PilotWorld`). Run 1: an ambiguous withdrawal whose send bytes reached
-  the node; custody cancels, mines 6 blocks, the hold returns once, and the send never confirms.
-  Run 2: the send is mined first; it completes, the cancel is dead, and nothing is refunded. Both
-  operators' `not_paid` on Bitcoin is refused in both runs.
-
-## 13. Slices (at most two in flight)
-
-1. **S1, fbx-exchange, class A: the cancel from `ambiguous`.** Changes `may_authorize`,
-   `prepare_check` and the state after a preparation in `ledgers.rs`, the checker and its
-   self-test, and the 1c "Ambiguous failure" bullet and plan 1zo item 3. Tests T2, T3, T7 first,
-   then code.
-2. **S2, fbx-exchange, class A, after S1: the `not_paid` rule.** Changes `Book::pilot_inventory`,
-   adds `NOT_PAID_LIVE`, and changes the operator tool text. Tests T1, T4, T5, T6 and the reversed
-   tests first, then code. 1c's "Resolving an ambiguous failure" gains the live-writer sentence.
-3. **S3, fbx-custody, class A, after S2: kill instead of asking for `not_paid`.** While a
-   withdrawal is ambiguous, custody broadcasts a cancel's bytes (and only those). It authorizes
-   and prepares the cancel when its node shows an unspent outpoint of every live attempt. It pages
-   "theft" when it cannot. `Dispatch::Resolve { paid: false }` on Bitcoin becomes the cancel. It
-   reverses PR #33's `a_pilot_journal_ends_its_ambiguity_on_two_keys_once` and
-   `..._never_broadcasts_an_ambiguous_attempt_the_operators_refund` (both rely on a Bitcoin
-   `not_paid`), moves the exchange pin, and closes custody #34 with section 7.
-
-## 14. Open decision for the owner
-
-**Theft on Bitcoin (section 7, item 2): when a stranger has spent every coin of a live attempt,
-does the hold stay `ambiguous` until a later record format adds a record for it?** Recommended:
-yes, for the pilot. A stranger spending our coins means a key leaked, and that stops the pilot
-anyway. The testers are the owner and one named tester, under the pilot caps. Any two-key escape
-that the writer cannot check brings back this issue's hazard for a false proof. The alternative is
-to take a two-key `not_paid` on Bitcoin when every proof spender is a stranger's and the rail is
-paused. That reopens #471 for a proof like `UnsentNamedElsewhere`.
+| W1 | the refusal on Bitcoin only | T1, T7 |
+| W2 | the refusal live only, not in replay | T2 |
+| W3 | a cancel preparation from `ambiguous` makes it `sending` | T3, T5 |
+| W4 | any kind authorized from `ambiguous` | T3, T11 |
+| W5 | the cancel's fee booked once per proof entry | T3 |
+| W6 | a replaced cancel's fee booked too | T4 |
+| W7 | a failed execution from `ambiguous` ends the ambiguity or returns the hold | T7 |
+| W8 | R1x from `ambiguous` taken without its completion | T9 |
+| W9 | the refusal written, or the hold moved before it | T1 |
+| W10 | the marker checked on the rolled release only | T12 |
