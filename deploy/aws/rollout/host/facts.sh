@@ -63,6 +63,45 @@ echo "FACT backup_position ${position:-verifier}"
 newest="$(pgq journal "SELECT line::jsonb->'body'->>'format' FROM journal WHERE kind = 'snapshot' ORDER BY seq DESC LIMIT 1")"
 echo "FACT newest_snapshot_format ${newest:-none}"
 echo "FACT lease $(pgq journal 'SELECT epoch || chr(124) || holder FROM lease')"
+starts="$(pgq journal "SELECT encode(generation, 'hex') || chr(9) || line FROM journal WHERE seq IN (SELECT min(seq) FROM journal GROUP BY generation) ORDER BY seq")"
+rules="$(python3 -I -c '
+import json, re, sys
+MAINNET_RAILS = {"BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"}
+REHEARSAL_SETS = ({"BTC/bitcoin-testnet4", "ETH/ethereum-sepolia", "USDT/ethereum-sepolia"}, {"BTC/bitcoin-regtest", "ETH/ethereum-anvil", "USDT/ethereum-anvil"})
+def pilot(rails, pilot_rules):
+    named = {r["rail"] for r in (rails if isinstance(rails, list) else []) if isinstance(r, dict) and isinstance(r.get("rail"), str)}
+    names = {r.get("rail") for r in rails if isinstance(r, dict)} if isinstance(rails, list) else set()
+    rehearsal = isinstance(rails, list) and len(names) == len(rails) and names in REHEARSAL_SETS and pilot_rules is True
+    return any(rail in MAINNET_RAILS for rail in named) or rehearsal
+found = {}
+for row in sys.stdin.read().splitlines():
+    if not row:
+        continue
+    gen, _, line = row.partition("\t")
+    try:
+        record = json.loads(line)
+    except ValueError:
+        record = None
+    body = record.get("body") if isinstance(record, dict) else None
+    kind = record.get("kind") if isinstance(record, dict) else None
+    rules = "unknown"
+    if re.fullmatch("[0-9a-f]{32}", gen) and isinstance(body, dict) and record.get("gen") == gen:
+        if kind == "launch":
+            rules = "pilot" if pilot(body.get("rails"), body.get("pilot_rules")) else "test"
+        elif kind == "format_upgrade":
+            rules = "pilot" if pilot(body.get("rails"), None) else "test"
+        elif kind == "region_loss_recovery":
+            rules = found.get(body.get("parent_gen"), "unknown")
+    found[gen] = rules
+print(",".join(f"{gen}:{rules}" for gen, rules in found.items()))
+' <<<"$starts")"
+echo "FACT journal_rules $rules"
+pilots="$(tr ',' '\n' <<<"$rules" | sed -nE "s/^([0-9a-f]{32}):pilot$/'\1'/p" | paste -sd, -)"
+count=0
+if [ -n "$pilots" ]; then
+  count="$(pgq journal "SELECT count(*) FROM journal WHERE kind = 'attempt_resolved' AND line::jsonb #>> '{body,outcome}' = 'not_paid' AND encode(generation, 'hex') IN ($pilots)")"
+fi
+echo "FACT ambiguous_not_paid $count"
 echo "FACT identity_migrations $(pgq identity 'SELECT string_agg(version::text, chr(44) ORDER BY version) FROM refinery_schema_history')"
 exlog="$(docker logs "$exch" 2>&1)"
 inlog="$(docker logs fbx-install-1 2>&1)"

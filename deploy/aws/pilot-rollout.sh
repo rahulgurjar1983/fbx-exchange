@@ -273,6 +273,7 @@ w8() {
   if [ -n "$input" ]; then
     facts="$(host_script facts "$id")"
     readers_first "$facts"
+    rules_first "$facts"
     if [ "$(python3 -I "$here/rollout/input.py" "$input" compressed_snapshots)" = true ]; then runs_from "$facts"; fi
   fi
   if [ "$signup" = open ]; then
@@ -821,6 +822,33 @@ switch_readers_first() {
     holds_switch_readers "$commit" || refuse "the host's journal holds the switch (its newest snapshot record is encoding 5), but $commit does not hold the switch readers (no $switch_marker in its crates/fbx-journal/src/kinds.rs), so it could not read it"
   fi
 }
+states_marker=EXECUTION_STATES_BEFORE
+holds_states() { git -C "$root" grep -qE "^pub\(crate\) const $states_marker: .*\"ambiguous\"" "$1" -- crates/fbx-server/src/encoding4.rs 2>/dev/null; }
+rules_first() {
+  local rules count pilots others=" " repo tag kind var ref name from_digest commit_digest
+  rules="$(fact_of "$1" journal_rules)"
+  count="$(fact_of "$1" ambiguous_not_paid)"
+  [[ "$rules" =~ ^[0-9a-f]{32}:(test|pilot)(,[0-9a-f]{32}:(test|pilot))*$ ]] || refuse "the host does not say which rules every journal generation follows (journal_rules: ${rules:-missing or empty}); only test and pilot are read, and nothing else is taken as test (plan 1zzc section 8)"
+  [[ "$count" =~ ^(0|[1-9][0-9]*)$ ]] || refuse "the host does not say how many not_paid resolutions of an ambiguous withdrawal its pilot-rules generations hold (ambiguous_not_paid: ${count:-missing or empty}) (plan 1zzc section 8)"
+  pilots="$(tr ',' '\n' <<<"$rules" | sed -nE 's/^([0-9a-f]{32}):pilot$/\1/p' | paste -sd, -)"
+  [ -n "$pilots" ] || return 0
+  [ "$count" = 0 ] || refuse "the host's pilot-rules generations $pilots hold $count not_paid resolution(s) of an ambiguous withdrawal, which plan 1zzc refuses; the owner decides (plan 1zzc section 8)"
+  holds_states "$from" || refuse "the host holds pilot-rules generations ($pilots), but the rollback target $from does not hold the capability marker $states_marker with ambiguous in its crates/fbx-server/src/encoding4.rs, so it could not read them back (plan 1zzc section 8)"
+  holds_states "$commit" || refuse "the host holds pilot-rules generations ($pilots), but $commit does not hold the capability marker $states_marker with ambiguous in its crates/fbx-server/src/encoding4.rs (plan 1zzc section 8)"
+  for repo in "${repos[@]}"; do [ "$repo" = fbx-exchange ] || others+="${image_var[$repo]} "; done
+  while read -r tag kind var; do
+    [ "$tag $kind" = "FACT image" ] || continue
+    name="${var%%=*}"
+    case "$others" in *" $name "*) continue ;; esac
+    ref="${var#*=}"
+    repo="${ref%@*}"
+    repo="${repo##*/}"
+    from_digest="$(digest_of "$repo" "$from")"
+    commit_digest="$(digest_of "$repo" "$commit")"
+    [ "${ref##*@}" = "$from_digest" ] || [ "${ref##*@}" = "$commit_digest" ] || refuse "the host holds pilot-rules generations ($pilots), but its writer image $name is ${ref##*@}, neither $from's nor $commit's $repo image, so this rollout cannot show it holds the capability marker $states_marker (plan 1zzc section 8)"
+  done <<<"$1"
+  refuse "the host holds pilot-rules generations ($pilots) and the capability marker $states_marker is in $from, $commit and every writer image, but a full replay from the launch against a read-only copy of the host journal, by both $commit's writer and $from's, is also needed, and this rollout has no such step yet (plan 1zzc section 8, condition 2)"
+}
 runs_from() {
   local repo want line container ref same known=" " tag kind var rest
   for repo in "${repos[@]}"; do known+="${image_var[$repo]} "; done
@@ -862,6 +890,7 @@ u1() {
   said="$(python3 -I "$here/rollout/tasks.py" "$input" "$commit" 2>&1)" || refuse "the input's expected_changed_tasks do not match the diff from $from to $commit: $(tr '\n' ' ' <<<"$said")"
   facts="$(host_script facts "$id")"
   readers_first "$facts"
+  rules_first "$facts"
   if [ "$(sign_up_of "$input")" = open ]; then
     line="$(fact_of "$facts" listen_settings)"
     [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
