@@ -281,6 +281,10 @@ class Rig:
         (self.fake / "a-record").write_text("192.0.2.10\n")
         (self.fake / "user").touch()
         (self.fake / "hostdir").write_text(str(self.repo / "rollout" / "host"))
+        shutil.copytree(AWS / "rollout" / "host", self.repo / "rollout" / "host", dirs_exist_ok=True)
+        for phase in ("before", "after"):
+            (self.fake / "host" / phase).mkdir(parents=True, exist_ok=True)
+            (self.fake / "host" / phase / "facts.txt").write_text(canned(phase, COMMIT)["facts"])
 
     def bucket(self, name, rows):
         (self.fake / f"bucket-{name}").write_text("".join("\t".join(r) + "\n" for r in rows))
@@ -852,6 +856,36 @@ def w8_keeps_the_first_host_record(rig):
     check("B.16", "w8_keeps_the_first_host_record", problems)
 
 
+def w8_without_an_input_reads_the_journal_rules_when_the_host_holds_a_database(rig):
+    problems = []
+    facts = rig.fake / "host" / "before" / "facts.txt"
+    base = facts.read_text()
+    (rig.fake / "host-volume").touch()
+    for label, text, says in (("pilot", swap(base, *PILOT_RULES), ("pilot-rules", "input")),
+                              ("unknown", swap(base, f"{TEST_GEN}:test", f"{TEST_GEN}:unknown"), ("journal_rules",)),
+                              ("missing", swap(base, f"FACT journal_rules {TEST_GEN}:test\n", ""), ("journal_rules",)),
+                              ("not-a-count", swap(base, "FACT ambiguous_not_paid 0", "FACT ambiguous_not_paid x"), ("ambiguous_not_paid",)),
+                              ("pilot-not-paid", swap(swap(base, *PILOT_RULES), "FACT ambiguous_not_paid 0", "FACT ambiguous_not_paid 1"), (PILOT_GEN, "not_paid"))):
+        facts.write_text(text)
+        rc, out, err = rig.run(f"bare-{label}", "W8", COMMIT)
+        log = rig.log()
+        if rc == 0 or "pilot-play.sh" in log or "hostscript facts " not in log or any(w not in err for w in says):
+            problems.append(f"W8 without an input on a host with a database and journal_rules {label} should read the facts and stop before the play, naming {says}: {rc} {err[-300:]}")
+    facts.write_text(base)
+    rc, out, err = rig.run("bare-test", "W8", COMMIT)
+    log = rig.log()
+    if rc != 0 or "hostscript facts" not in log or f"pilot-play.sh {COMMIT}" not in log:
+        problems.append(f"W8 without an input on a test-rules host should read the facts and play as today: {rc} {err[-300:]}")
+    (rig.fake / "host-volume").unlink()
+    facts.write_text(swap(base, *PILOT_RULES))
+    rc, out, err = rig.run("bare-fresh", "W8", COMMIT)
+    log = rig.log()
+    if rc != 0 or "hostscript facts" in log or f"pilot-play.sh {COMMIT}" not in log:
+        problems.append(f"W8 without an input on a host with no database holds no journal, so it plays without the facts: {rc} {err[-300:]}")
+    facts.write_text(base)
+    check("B.17", "w8_without_an_input_reads_the_journal_rules_when_the_host_holds_a_database_and_stops_unknown_or_pilot_rules", problems)
+
+
 def rollout_needs_ci_evidence(rig):
     problems = []
     (rig.fake / "images").touch()
@@ -1053,8 +1087,8 @@ class RollRig(Rig):
         (self.fake / "images").touch()
         (self.fake / "play-output").write_text(PLAY)
         (self.fake / "clock").write_text("5000000\n")
-        (self.fake / "host" / "before").mkdir(parents=True)
-        (self.fake / "host" / "after").mkdir(parents=True)
+        (self.fake / "host" / "before").mkdir(parents=True, exist_ok=True)
+        (self.fake / "host" / "after").mkdir(parents=True, exist_ok=True)
         for phase in ("before", "after"):
             for name, content in canned(phase, self.commit).items():
                 (self.fake / "host" / phase / f"{name}.txt").write_text(content)
@@ -2373,12 +2407,18 @@ elif sql.startswith("COPY ("):
     start = max(seq(r"seq > (\d+)") + 1, j["min"])
     for n in [n for n in range(start, j["head"] + 1) if not j.get("skip") or not j["skip"][0] <= n <= j["skip"][1]]:
         print(f"{n}\t\\\\x0a\t{{\"prev\":\"{h(n - 1)}\"}}\t\\\\x{h(n)}\t13")
-elif sql == "SELECT encode(generation, 'hex') || chr(9) || line FROM journal WHERE seq IN (SELECT min(seq) FROM journal GROUP BY generation) ORDER BY seq":
-    starts = {}
+elif sql == "SELECT encode(generation, 'hex') || chr(9) || line FROM journal WHERE kind IN ('launch', 'format_upgrade', 'region_loss_recovery') ORDER BY seq":
     for gen, line in j.get("rows", [[TEST_GEN, TEST_LAUNCH]]):
-        starts.setdefault(gen, line)
-    for gen, line in starts.items():
-        print(f"{gen}\t{line}")
+        try:
+            kind = json.loads(line).get("kind")
+        except (ValueError, AttributeError):
+            kind = None
+        if kind in ("launch", "format_upgrade", "region_loss_recovery"):
+            print(f"{gen}\t{line}")
+elif sql == "SELECT encode(generation, 'hex') FROM journal ORDER BY seq DESC LIMIT 1":
+    rows = j.get("rows", [[TEST_GEN, TEST_LAUNCH]])
+    if rows:
+        print(rows[-1][0])
 elif m := re.fullmatch(r"SELECT count\(\*\) FROM journal WHERE kind = 'attempt_resolved' AND line::jsonb #>> '\{body,outcome\}' = 'not_paid' AND encode\(generation, 'hex'\) IN \(('[0-9a-f]{32}'(?:,'[0-9a-f]{32}')*)\)", sql):
     gens = set(re.findall(r"[0-9a-f]{32}", m.group(1)))
     found = [json.loads(line) for gen, line in j.get("rows", [[TEST_GEN, TEST_LAUNCH]]) if gen in gens]
@@ -3902,6 +3942,10 @@ def host_facts_class_each_generation_by_its_first_record_as_the_checker_does(rig
             ("a first record of another generation", [[a, journal_line(b, "launch", {"rails": REHEARSAL_RAILS})]], f"{a}:unknown"),
             ("a recovery whose parent is not before it", [[a, journal_line(a, "region_loss_recovery", {"parent_gen": b, "parent_seq": 1})]], f"{a}:unknown"),
             ("pilot_rules on rails outside the rehearsal sets", [[a, journal_line(a, "launch", {"pilot_rules": True, "rails": REHEARSAL_RAILS[:2]})]], f"{a}:test"),
+            ("a newest generation with no start record", [[a, journal_line(a, "launch", {"rails": REHEARSAL_RAILS})], [b, journal_line(b, "balance", {}, seq=2)]],
+             f"{a}:test,{b}:unknown"),
+            ("a generation started twice", [[a, journal_line(a, "launch", {"rails": REHEARSAL_RAILS})], [a, journal_line(a, "format_upgrade", {"rails": REHEARSAL_RAILS}, seq=2)]],
+             f"{a}:unknown"),
             ("a recovery of a pilot-rules generation", [[a, pilot_launch], [b, journal_line(b, "region_loss_recovery", {"parent_gen": a, "parent_seq": 1}, seq=2)]],
              f"{a}:pilot,{b}:pilot")):
         rc, said, rules, count = journal_facts(rig.tmp / f"case-{len(problems)}-{abs(hash(label))}", rows)
@@ -6103,7 +6147,8 @@ def main():
               r4_keeps_a_bucket_from_before, r3_restores_only_its_own, failures_fail, w6_key_journal, rule_set_restore,
               r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound,
               w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound,
-              w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record, rollout_needs_ci_evidence)
+              w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record, w8_without_an_input_reads_the_journal_rules_when_the_host_holds_a_database,
+              rollout_needs_ci_evidence)
     parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_registry_failures_stop_u1, roll_box_checks_before_w1_and_w8,
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, host_facts_use_the_last_arming,
