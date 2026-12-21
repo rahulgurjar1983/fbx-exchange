@@ -604,7 +604,7 @@ def launch_terms(tmp):
         die(f"launch-terms.sh exited {r.returncode}: {r.stderr[-500:]}")
     path = work / "pilot-launch-terms.json"
     os.chmod(work, 0o755)
-    os.chmod(path, 0o644)
+    os.chmod(path, 0o600)
     return path
 
 
