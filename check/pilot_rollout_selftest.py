@@ -224,7 +224,9 @@ case "$*" in
   *"sudo -n tee"*) cat > /dev/null ;;
   *"nohup setsid"*) [ ! -e "$FAKE/fail-watch-start" ] || exit 1; touch "$FAKE/host-watcher" ;;
   *pilot-feedback.sh*) touch "$FAKE/feedback-run"; cat "$FAKE/host/feedback.txt" 2>/dev/null || echo "no new feedback" ;;
-  *"sh -s") cat > /dev/null; for f in phase state volume exchange; do if [ -e "$FAKE/host-$f" ]; then echo "$f=true"; else echo "$f=false"; fi; done \
+  *"sudo -n docker volume ls -q") if [ -e "$FAKE/docker-down" ]; then echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1; fi
+    if [ -e "$FAKE/host-volume" ]; then echo fbx_postgres; fi; if [ -e "$FAKE/host-exchange" ]; then echo fbx_exchange-data; fi ;;
+  *"sh -s") cat > /dev/null; for f in phase state volume exchange; do if [ -e "$FAKE/host-$f" ] && { [ ! -e "$FAKE/docker-down" ] || [ "$f" = phase ] || [ "$f" = state ]; }; then echo "$f=true"; else echo "$f=false"; fi; done \
               | sed -e 's|^phase=|/opt/fbx/phase=|' -e 's|^state=|/opt/fbx/state=|' -e 's|^volume=|fbx_postgres=|' -e 's|^exchange=|fbx_exchange-data=|' ;;
   *pilot-wipe.sh) rm -f "$FAKE/host-state" "$FAKE/host-volume" "$FAKE/host-exchange"; echo wiped ;;
   *"is-active"*) [ ! -e "$FAKE/host-state" ] && [ ! -e "$FAKE/host-volume" ] && [ ! -e "$FAKE/host-exchange" ] ;;
@@ -876,8 +878,14 @@ def w8_without_an_input_reads_the_journal_rules_when_the_host_holds_a_database(r
     log = rig.log()
     if rc != 0 or "hostscript facts" not in log or f"pilot-play.sh {COMMIT}" not in log:
         problems.append(f"W8 without an input on a test-rules host should read the facts and play as today: {rc} {err[-300:]}")
-    (rig.fake / "host-volume").unlink()
     facts.write_text(swap(base, *PILOT_RULES))
+    (rig.fake / "docker-down").touch()
+    rc, out, err = rig.run("bare-docker-down", "W8", COMMIT)
+    log = rig.log()
+    if rc == 0 or "pilot-play.sh" in log or "Docker volumes" not in err:
+        problems.append(f"W8 without an input on a host whose docker cannot list volumes cannot tell whether it holds a journal and should stop before the play: {rc} {err[-300:]}")
+    (rig.fake / "docker-down").unlink()
+    (rig.fake / "host-volume").unlink()
     rc, out, err = rig.run("bare-fresh", "W8", COMMIT)
     log = rig.log()
     if rc != 0 or "hostscript facts" in log or f"pilot-play.sh {COMMIT}" not in log:
