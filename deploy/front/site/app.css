@@ -642,6 +642,21 @@ code {
   margin: 0;
 }
 
+.filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: var(--space-3);
+}
+
+.filters p {
+  margin: 0;
+}
+
+#history-filter-note,
+#history-shown {
+  margin: var(--space-2) 0;
+}
+
 .docs-link {
   display: inline-flex;
   align-items: center;
