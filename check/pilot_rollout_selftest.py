@@ -6500,6 +6500,34 @@ def smoke_open_mode_skips_the_invite(rig):
     check("R.28", "the_smoke_registers_an_address_on_no_list_when_sign_up_is_open", problems)
 
 
+def a_commit_in_a_temp_clone_starts_no_background_git_clean_up(rig):
+    problems = []
+    origin, clone, marker = rig.tmp / "gc-origin", rig.tmp / "gc-clone", rig.tmp / "gc-started"
+    ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", str(origin)], check=True)
+    for name in ("a", "b"):
+        (origin / name).write_text(name + "\n")
+        subprocess.run(["git", "-C", str(origin), "add", name], check=True)
+        subprocess.run(["git", "-C", str(origin), *ident, "commit", "-qm", name], check=True)
+        subprocess.run(["git", "-C", str(origin), "repack", "-dq"], check=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+    packs = sorted(p.name for p in (clone / ".git" / "objects" / "pack").glob("*.pack"))
+    if len(packs) != 2:
+        problems.append(f"the temp clone should hold the two packs of its origin, as a local clone of the checkout does: {packs}")
+    subprocess.run(["git", "-C", str(clone), "config", "gc.auto", "1"], check=True)
+    subprocess.run(["git", "-C", str(clone), "config", "gc.autoPackLimit", "1"], check=True)
+    hook = clone / ".git" / "hooks" / "pre-auto-gc"
+    hook.write_text(f"#!/bin/sh\necho started >> '{marker}'\nexit 1\n")
+    hook.chmod(0o755)
+    (clone / "c").write_text("c\n")
+    subprocess.run(["git", "-C", str(clone), "add", "c"], check=True)
+    subprocess.run(["git", "-C", str(clone), "-c", f"core.hooksPath={hook.parent}", *ident, "commit", "-qm", "c"], check=True)
+    if marker.exists():
+        problems.append("a commit in a temp clone with more packs than gc.autoPackLimit started git's automatic gc, which goes on in the "
+                        "background and races the removal of the temp folder (#473)")
+    check("R.50", "a_commit_in_a_temp_clone_starts_no_background_git_clean_up", problems)
+
+
 def run_one(test):
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -6659,7 +6687,8 @@ def main():
                 host_facts_class_each_generation_by_its_first_record_as_the_checker_does,
                 roll_knows_five_images_and_the_backup_settings, host_settings_name_the_backup_files_and_the_unit,
                 backup_metrics_project_disk_exhaustion,
-                signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
+                signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script,
+                a_commit_in_a_temp_clone_starts_no_background_git_clean_up)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
