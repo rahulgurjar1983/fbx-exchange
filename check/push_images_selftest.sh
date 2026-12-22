@@ -8,6 +8,7 @@ script="$root/deploy/aws/push-images.sh"
 [ -f "$script" ] || { echo "FAIL $name: deploy/aws/push-images.sh is missing" >&2; exit 1; }
 fake="$(mktemp -d)"
 trap 'rm -rf "$fake"' EXIT
+run_id="$(printf '%s' "${fake##*/}" | sha256sum | cut -c1-12)"
 mkdir -p "$fake/bin" "$fake/home" "$fake/store"
 cat > "$fake/bin/aws" <<'FAKE'
 #!/usr/bin/env bash
@@ -127,6 +128,8 @@ real_docker="$(command -v docker)"
 "$real_docker" info >/dev/null || { echo "FAIL $modes: Docker does not answer" >&2; exit 1; }
 real="$fake/real"
 built=()
+fixtures=()
+fixture_messages=()
 trap '[ "${#built[@]}" = 0 ] || "$real_docker" rmi -f "${built[@]}" >/dev/null 2>&1; rm -rf "$fake"' EXIT
 mkdir -p "$real/bin"
 cat > "$real/bin/docker" <<'FAKE'
@@ -137,6 +140,7 @@ for a in "$@"; do
   if [[ "$a" =~ ^$FAKE_REGISTRY/(fbx-[a-z]+)@sha256:[0-9a-f]{64}$ ]]; then a="fake-ecr/${BASH_REMATCH[1]}:held"; fi
   args+=("$a")
 done
+printf '%s\n' "${args[*]}" >> "$FAKE_NAMES"
 case "$1" in
   login) cat > /dev/null; exit 0 ;;
   push) exit 0 ;;
@@ -204,10 +208,12 @@ COMPOSE
   git -C "$repo" remote add origin https://github.com/rahulgurjar1983/fbx-exchange.git
   git -C "$repo" update-ref refs/remotes/origin/main HEAD
   fixture_commit="$(git -C "$repo" rev-parse HEAD)"
+  fixtures+=("$fixture_commit")
+  fixture_messages+=("$(git -C "$repo" log -1 --format=%B)")
   for service in exchange minio chrony front postgres; do built+=("fbx-$service:$fixture_commit" "$registry/fbx-$service:$fixture_commit"); done
 }
 run_under() {
-  ( umask "$1"; env -i PATH="$real/bin:$fake/bin:$PATH" HOME="$fake/home" REAL_DOCKER="$real_docker" FAKE_REGISTRY="$registry" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR= bash "$real/repo/deploy/aws/push-images.sh" "$fixture_commit" pilot )
+  ( umask "$1"; env -i PATH="$real/bin:$fake/bin:$PATH" HOME="$fake/home" REAL_DOCKER="$real_docker" FAKE_REGISTRY="$registry" FAKE_LOG="$fake/log" FAKE_NAMES="$fake/names" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR= bash "$real/repo/deploy/aws/push-images.sh" "$fixture_commit" pilot )
 }
 real_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $modes: $1" >&2; exit 1; }
 mode_in() { "$real_docker" run --rm --user 0 --entrypoint stat "fbx-$1:$fixture_commit" -c %a "$2"; }
@@ -310,3 +316,40 @@ done
 if grep -qF -- "--user" <<<"$front_run"; then runtime_fail "it ran fbx-front as another user than the image's, which the compose files keep: $front_run"; fi
 grep -q "^docker run .* fbx-postgres:$fixture_commit -c .*pgbackrest version.*age --version" "$fake/log" || runtime_fail "it did not run pgbackrest and age in fbx-postgres before pushing it"
 echo "PASS $runtime: deploy/aws/push-images.sh runs fbx-exchange as uid 64999 (the host's fbx user stands in: not root, not 65532, not in its group) read-only with no capabilities and refuses one whose fbx-chronyc is 0750 owned by 65532 or whose binary does not run (it needs fbx-exchange's usage line); it adapts the commit's deploy/aws/Caddyfile.pilot.j2 mounted read-only in fbx-front as the image's user and refuses one Caddy rejects; sound images built with the real Caddy and the real template are pushed"
+
+twice=push_images_selftest_two_runs_at_once_on_one_docker_daemon_both_pass
+if [ -z "${PUSH_IMAGES_SELFTEST_COPY:-}" ]; then
+  PUSH_IMAGES_SELFTEST_COPY=a bash "$0" > "$fake/copy-a" 2>&1 &
+  copy_a=$!
+  PUSH_IMAGES_SELFTEST_COPY=b bash "$0" > "$fake/copy-b" 2>&1 &
+  copy_b=$!
+  rc_a=0; wait "$copy_a" || rc_a=$?
+  rc_b=0; wait "$copy_b" || rc_b=$?
+  if [ "$rc_a" != 0 ] || [ "$rc_b" != 0 ]; then
+    tail -n 20 "$fake/copy-a" "$fake/copy-b"
+    echo "FAIL $twice: two copies of this selftest run at once on one Docker daemon exited $rc_a and $rc_b, not both 0" >&2
+    exit 1
+  fi
+  echo "PASS $twice: two copies of this selftest run at the same time on one Docker daemon both pass, so a CI job and a builder run sharing a daemon neither take nor remove each other's images"
+fi
+
+own=push_images_selftest_names_every_image_for_its_own_run
+own_fail() { cat "$fake/names" 2>/dev/null; echo "FAIL $own: $1" >&2; exit 1; }
+[ -s "$fake/names" ] || own_fail "the stand-in docker passed nothing to Docker"
+for message in "${fixture_messages[@]}"; do
+  [[ "$message" == *"$run_id"* ]] || own_fail "a fixture commit message ('$message') does not name run $run_id, so another run's fixture can have its commit and tags"
+done
+named=0
+while read -r ref; do
+  named=$((named + 1))
+  [[ "$ref" == *"$run_id"* ]] && continue
+  for c in "${fixtures[@]}"; do [[ "$ref" == *":$c" ]] && continue 2; done
+  own_fail "the stand-in docker passed $ref to Docker, which names neither run $run_id nor one of its fixture commits"
+done < <(grep -oE '(^| )[^ ]*fbx-[a-z]+[:@][^ ]*' "$fake/names" | sed 's/^ //')
+[ "$named" -gt 0 ] || own_fail "the stand-in docker passed no fbx image name to Docker"
+for ref in "${built[@]}"; do
+  [[ "$ref" == *"$run_id"* ]] && continue
+  for c in "${fixtures[@]}"; do [[ "$ref" == *":$c" ]] && continue 2; done
+  own_fail "the exit trap removes $ref, which names neither run $run_id nor one of its fixture commits"
+done
+echo "PASS $own: every image name the stand-in docker passes to Docker, and every image the exit trap removes, carries run $run_id or a fixture commit whose message names that run, so two runs on one Docker daemon neither share nor remove each other's images"
