@@ -3959,14 +3959,9 @@ async fn only_a_lost_or_refused_connection_is_a_connection_error() {
         let error = fbx_io::IoError::from(raised);
         assert_eq!(error.is_connection(), lost, "{state}: {error}");
     }
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-    let port = closed.local_addr().expect("an address").port();
-    drop(closed);
-    let Err(refused) = tokio_postgres::connect(
-        &format!("postgres://nobody:none@127.0.0.1:{port}/none"),
-        NoTls,
-    )
-    .await
+    let closed = fbx_test_db::own_loopback();
+    let Err(refused) =
+        tokio_postgres::connect(&format!("postgres://nobody:none@{closed}/none"), NoTls).await
     else {
         panic!("nothing listens there");
     };

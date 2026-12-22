@@ -19520,10 +19520,7 @@ async fn status_and_live_answer_on_the_custody_operator_and_verifier_listeners()
 #[tokio::test]
 async fn the_auth_proxy_carries_retry_after_and_answers_stopped_once_the_lease_is_lost() {
     let s = server().await;
-    let dead = {
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-        socket.local_addr().expect("an address")
-    };
+    let dead = fbx_test_db::own_loopback();
     let proxy = fbx_api::auth::Proxy::new(
         fbx_api::auth::Kratos {
             public: format!("http://{dead}").parse().expect("a URL"),
