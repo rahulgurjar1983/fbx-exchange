@@ -444,6 +444,42 @@ impl JournalDb {
         Ok((db, asked))
     }
 
+    /// Connects without taking the lease, with every transaction read-only.
+    ///
+    /// Each statement and transaction runs under [`JournalBounds::PRODUCTION`]. It is the session
+    /// of a full replay of a journal (plan 1zzc section 8, condition 2). The database refuses
+    /// every write it sends, and it holds no epoch, so no lease call made on it can succeed.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn connect_read_only(url: &str) -> Result<Self, IoError> {
+        let bounds = JournalBounds::PRODUCTION;
+        let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+        tokio::spawn(connection);
+        client
+            .batch_execute(&format!(
+                "SET default_transaction_read_only = on; SET transaction_timeout = '{}'",
+                interval(bounds.transaction)
+            ))
+            .await?;
+        let now = Instant::now();
+        Ok(Self {
+            client,
+            epoch: 0,
+            ttl_ms: 0,
+            renewed: now,
+            acquired: now,
+            trace: None,
+            segment_body_max: Self::default_segment_body_max(),
+            bounds,
+            unusable: std::sync::atomic::AtomicBool::new(false),
+            slot: None,
+            #[cfg(feature = "test-util")]
+            plants: Box::default(),
+        })
+    }
+
     /// The bounds this writer runs under.
     #[must_use]
     pub const fn bounds(&self) -> JournalBounds {

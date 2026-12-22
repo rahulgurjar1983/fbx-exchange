@@ -48,6 +48,69 @@ impl Pace for Lease<'_> {
     }
 }
 
+/// Paces a replay that holds no lease: each step is only noted in the trace.
+struct Unleased<'a>(&'a mut JournalDb);
+
+impl Pace for Unleased<'_> {
+    async fn pace(&mut self, op: Op) -> Result<(), WriterError> {
+        self.0.note(op);
+        Ok(())
+    }
+
+    fn journal(&mut self) -> Option<&mut JournalDb> {
+        Some(self.0)
+    }
+}
+
+/// What a full replay read: the journal's records and the generations they belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Replayed {
+    /// The records replayed, from the launch to the head.
+    pub records: u64,
+    /// The generations those records belong to.
+    pub generations: usize,
+}
+
+/// Replays the whole journal `db` reads from its launch, holding no lease and writing nothing.
+///
+/// It runs the replay a writer runs at a start from the launch
+/// ([`crate::Writer::start_from_launch`]): the check that a release can read a host's journal
+/// (plan 1zzc section 8, condition 2). It reads the records in pages of at most
+/// [`fbx_budget::RECORDS_PAGE`] rows. It uses no snapshot, so every snapshot record is checked
+/// against the state it covers.
+///
+/// # Errors
+///
+/// Fails with [`WriterError::is_replay`] if the journal holds anything the writer would not
+/// write, if the journal is empty, and on a database error.
+pub async fn replay_from_launch(db: &mut JournalDb) -> Result<Replayed, WriterError> {
+    let mut records = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = db.records_page(after, fbx_budget::RECORDS_PAGE).await?;
+        let full = page.len() >= fbx_budget::RECORDS_PAGE;
+        if let Some(last) = page.last() {
+            after = last.position.seq();
+        }
+        records.extend(page);
+        if !full {
+            break;
+        }
+    }
+    replay(&records, &mut Unleased(db)).await?;
+    let generations = records
+        .iter()
+        .map(|r| r.position.generation())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let records = u64::try_from(records.len())
+        .map_err(|_e| WriterError::unexpected("more records than a u64 counts"))?;
+    Ok(Replayed {
+        records,
+        generations,
+    })
+}
+
 /// Every record from sequence number `first` on, in order, read in pages of at most
 /// [`fbx_budget::RECORDS_PAGE`] rows, each page its own statement after a lease check, so no
 /// transaction of a start reads more than a page however long the tail (plan 1zm slice 2).
