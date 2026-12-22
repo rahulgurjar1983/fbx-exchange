@@ -167,6 +167,7 @@ esac
 """,
     "date": r"""#!/usr/bin/env bash
 if [ "$*" = +%H%M ]; then cat "$FAKE/hhmm" 2>/dev/null || echo 0900; exit 0; fi
+if [ "$*" = +%s ] && [ -e "$FAKE/curl-clock-ms" ]; then echo $(( $(cat "$FAKE/curl-clock-ms") / 1000 )); exit 0; fi
 if [ "$*" = +%s ] && [ -e "$FAKE/clock" ]; then n="$(cat "$FAKE/clock")"; echo $(( n + 1 )) > "$FAKE/clock"
   if [ -e "$FAKE/io-low-at" ] && [ "$n" -ge "$(cat "$FAKE/io-low-at")" ]; then cp "$FAKE/io-low" "$FBX_PILOT_PROC/pressure/io"; rm "$FAKE/io-low-at"; fi
   echo "$n"; exit 0; fi
@@ -186,6 +187,7 @@ if [ "${!#}" = https://pilot.fbatchex.com/v1/live ]; then
   printf '%s' "$answer"; [ "$answer" != 000 ] || exit 28; exit 0
 fi
 printf 'curl %s\n' "$*" >> "$FAKE/log"
+if [ -e "$FAKE/curl-clock-ms" ]; then echo $(( $(cat "$FAKE/curl-clock-ms") + 500 )) > "$FAKE/curl-clock-ms"; fi
 if [ -e "$FAKE/exchange-down" ] && [ "${!#}" = https://pilot.fbatchex.com/v1/markets ]; then printf '502 0'; exit 0; fi
 if [ -e "$FAKE/records-out-after" ] && [ "${!#}" = https://pilot.fbatchex.com/v1/markets ]; then
   left="$(cat "$FAKE/records-out-after")"
@@ -774,15 +776,17 @@ def w8_waits_for_the_front_within_a_bound(rig):
         if rc != 0 or len(curls) != 3:
             problems.append(f"W8 did not poll the front until it answered 200 0: exit {rc}, {len(curls)} curl calls, {err[-200:]}")
         (rig.fake / "curl-never").touch()
+        (rig.fake / "curl-clock-ms").write_text("0\n")
         os.environ["FBX_PILOT_READY_WAIT"] = "1"
         rc, _, err = rig.run("never", "W8", COMMIT)
         curls = [l for l in rig.log().splitlines() if l.startswith("curl ")]
-        if rc == 0 or len(curls) < 2 or "000 0" not in err or "within 1 s" not in err:
+        if rc == 0 or len(curls) != 2 or "000 0" not in err or "within 1 s" not in err:
             problems.append(f"W8 did not retry, then fail naming the last answer and its bound: exit {rc}, {len(curls)} curl calls, {err[-200:]}")
     finally:
         os.environ.pop("FBX_PILOT_READY_EVERY", None)
         os.environ.pop("FBX_PILOT_READY_WAIT", None)
         (rig.fake / "curl-never").unlink(missing_ok=True)
+        (rig.fake / "curl-clock-ms").unlink(missing_ok=True)
     check("B.12", "w8_waits_for_the_front_within_a_bound", problems)
 
 
