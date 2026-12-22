@@ -17348,6 +17348,93 @@ fn resolution_position(position: Position) -> Value {
     })
 }
 
+/// Withdrawal 27's cancel, spending its send's coin and paying the BTC house.
+const W27_CANCEL_TX: &str = "02000000000101d38a066f8ff5b1062cbc06ab83e3587ff6bf9597cf84a521ca6bad8978f66a270000000000fdffffff01606d000000000000160014f024c7626fee4b5883ed675d6ddfbd5a58b41b300247307bca8c236050041956911135acf6b87960f8ca1097c8becb680f827413c8449a635411ea35e8b291014f23a077c92caca0ce69996e5846559359835fc92227aa2671ec390aa62102384c07f79d6df7f1926200332c286003fec68a81933b40ecf6d3116b979ffeb400000000";
+const W27_CANCEL_TXID: &str = "d6c0254988b9868a66516e9ed77b189d7dc7e3c39036b0c6c5e82d3d3bcd7770";
+
+/// Plan 1zzc, where the reversed `watch_exposes_a_not_paid_two_key_resolution_that_older_clients_
+/// parse` moves: an ambiguous withdrawal's hold returns by our own cancel, authorized and prepared
+/// from `ambiguous`, and a failure naming it; the watch shows the withdrawal failed with both
+/// failures, the ambiguous one ended, in the form older clients parse.
+#[tokio::test]
+async fn a_watch_after_the_cancel_ends_an_ambiguous_withdrawal_is_one_older_clients_parse() {
+    let p = parts().await;
+    let (mut writer, _) = pilot_writer(&p, W27_SENT_AT).await;
+    let now = UtcMicros::new(PILOT_NOW);
+    writer
+        .failed(W27_ID, w27_failure_proof(STRANGER_SPEND), 0, now)
+        .await
+        .expect("the contradictory failure is journaled");
+    writer
+        .authorize(
+            PilotKind::AttemptAuthorized {
+                amount: "0".to_owned(),
+                attempt: 2,
+                destination: "bc1q7qjvwcn0ae943qldvawkmhaatfvtgxes7mym2g".to_owned(),
+                fence: 2,
+                id: W27_ID,
+                inputs_or_nonce: fbx_journal::InputsOrNonce::Outpoints(vec![
+                    fbx_journal::Outpoint {
+                        txid: "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3"
+                            .to_owned(),
+                        vout: 0,
+                    },
+                ]),
+                kind: "cancel".to_owned(),
+            },
+            now,
+        )
+        .await
+        .expect("the cancel of an ambiguous withdrawal is authorized");
+    writer
+        .prepared(
+            CustodyEvent::Pilot(Box::new(PilotEvent::Prepared {
+                base: Box::new(CustodyEvent::WithdrawalPrepared {
+                    id: W27_ID,
+                    attempt: 2,
+                    kind: AttemptKind::Cancel,
+                    change: None,
+                    expiry: None,
+                    network_fee: 2_000,
+                    tx: unhex::<191>(W27_CANCEL_TX).to_vec(),
+                    txid: unhex::<32>(W27_CANCEL_TXID),
+                }),
+                fence: 2,
+            })),
+            now,
+        )
+        .await
+        .expect("the cancel's signed bytes");
+    writer
+        .failed(
+            W27_ID,
+            w27_failure_proof(unhex::<32>(W27_CANCEL_TXID)),
+            2_000,
+            now,
+        )
+        .await
+        .expect("the failure naming our own final cancel relates");
+    writer.release().await.expect("a clean stop");
+    let writer = pilot_writer_after_serving(&p, now).await;
+    let (s, _clock) = pilot_server(p, writer).await;
+    let watch = watched(&s, "BTC/bitcoin").await;
+    let w27 = watched_withdrawal(&watch, W27_ID);
+    assert_eq!(w27["state"], "failed", "{w27}");
+    let old: OldWatch = serde_json::from_value(watch.clone()).expect("an older client parses it");
+    let parsed = old
+        .withdrawals
+        .iter()
+        .find(|w| w.id == W27_ID)
+        .expect("withdrawal 27");
+    assert_eq!(parsed.state, "failed");
+    assert_eq!(parsed.attempts.len(), 2, "the send and the cancel");
+    assert_eq!(
+        parsed.failures.len(),
+        2,
+        "the ambiguous failure and the one that relates"
+    );
+}
+
 /// A custody client's view of a withdrawal before `resolutions` existed.
 #[derive(Debug, serde::Deserialize)]
 struct OldWatched {

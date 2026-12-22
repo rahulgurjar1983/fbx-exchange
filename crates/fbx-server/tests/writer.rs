@@ -18393,6 +18393,38 @@ async fn an_ambiguous_withdrawal_needs_both_operators_to_resolve() {
         "a reopening of a resolution that was never journaled",
         writer.reopened(W27, 1, 1, pilot_now()).await,
     );
+    let cancel = w27_cancel_from_ambiguous(&mut writer, 2, 0).await;
+    let (_, funds, held, owed) = books;
+    writer
+        .failed(
+            W27,
+            w27_proof_of(&[1], cancel.txid),
+            cancel.fee,
+            pilot_now(),
+        )
+        .await
+        .expect("the hold returns by our own final cancel instead");
+    assert_eq!(
+        w27_books(&mut writer),
+        (
+            WithdrawalState::Failed,
+            Funds {
+                btc_available: funds.btc_available + held,
+                ..funds
+            },
+            0,
+            owed - 2_000
+        ),
+        "the hold returns once and the house pays the cancel's fee"
+    );
+    writer.failure_reversed(W27, 2, pilot_now()).await.expect(
+        "unlike a not_paid, the failure that relates is reversed if its cancel leaves the chain",
+    );
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::InFlight, funds, held, owed),
+        "the hold is held again"
+    );
     replays_alike(&w, writer).await;
 }
 
@@ -18520,6 +18552,384 @@ async fn a_journal_holding_an_ambiguous_not_paid_is_refused_on_replay() {
     );
 }
 
+/// A coin of the house beside withdrawal 27's, which only its bump spends.
+const W27_OTHER_COIN: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+/// A Bitcoin transaction spending `inputs` and paying `outputs`, as custody signs one: its bytes
+/// and its txid.
+fn btc_tx(inputs: &[(&str, u32)], outputs: &[(&str, u64)]) -> (Vec<u8>, [u8; 32]) {
+    let tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: inputs
+            .iter()
+            .map(|(txid, vout)| bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: txid.parse().expect("a txid"),
+                    vout: *vout,
+                },
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence(0xFFFF_FFFD),
+                witness: bitcoin::Witness::from_slice(&[vec![0x30_u8; 71], vec![0x02_u8; 33]]),
+            })
+            .collect(),
+        output: outputs
+            .iter()
+            .map(|(address, value)| bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(*value),
+                script_pubkey: address
+                    .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                    .expect("an address")
+                    .assume_checked()
+                    .script_pubkey(),
+            })
+            .collect(),
+    };
+    (
+        bitcoin::consensus::encode::serialize(&tx),
+        txid32(&tx.compute_txid().to_string()),
+    )
+}
+
+/// The outpoints `coins` spend, each at output 0.
+fn w27_outpoints(coins: &[&str]) -> fbx_journal::InputsOrNonce {
+    fbx_journal::InputsOrNonce::Outpoints(
+        coins
+            .iter()
+            .map(|coin| fbx_journal::Outpoint {
+                txid: (*coin).to_owned(),
+                vout: 0,
+            })
+            .collect(),
+    )
+}
+
+/// Writes an `attempt_authorized` of withdrawal 27: a `send` or `bump` pays the owner wallet its
+/// 20,000 sat, a `cancel` pays the BTC house nothing.
+async fn w27_authorized(
+    writer: &mut Writer,
+    attempt: u64,
+    kind: &str,
+    coins: &[&str],
+) -> Result<(Position, u64), WriterError> {
+    let (amount, destination) = if kind == "cancel" {
+        ("0", BTC_HOUSE_MAINNET)
+    } else {
+        ("20000", PILOT_OWNER_BTC)
+    };
+    writer
+        .authorize(
+            PilotKind::AttemptAuthorized {
+                amount: amount.to_owned(),
+                attempt,
+                destination: destination.to_owned(),
+                fence: 2,
+                id: W27,
+                inputs_or_nonce: w27_outpoints(coins),
+                kind: kind.to_owned(),
+            },
+            pilot_now(),
+        )
+        .await
+}
+
+/// A prepared attempt of withdrawal 27: its event and its txid.
+struct W27Prepared {
+    event: CustodyEvent,
+    txid: [u8; 32],
+    fee: u128,
+}
+
+/// The `withdrawal_prepared` of withdrawal 27's `attempt`: a `bump` spends both coins and pays
+/// the owner wallet 20,000 sat with 8,000 sat of change to the house, a `cancel` spends the
+/// send's coin and pays the house `cancel_value`.
+fn w27_preparation(attempt: u64, kind: AttemptKind, cancel_value: u64) -> W27Prepared {
+    let (tx, txid, change, fee) = match kind {
+        AttemptKind::Cancel if cancel_value == 0 => {
+            (unhex(W27_CANCEL_TX), txid32(W27_CANCEL_TXID), None, 2_000)
+        }
+        AttemptKind::Cancel => {
+            let (tx, txid) = btc_tx(&[(W27_COIN, 0)], &[(BTC_HOUSE_MAINNET, cancel_value)]);
+            (tx, txid, None, u128::from(30_000 - cancel_value))
+        }
+        AttemptKind::Send | AttemptKind::Bump => {
+            let (tx, txid) = btc_tx(
+                &[(W27_COIN, 0), (W27_OTHER_COIN, 0)],
+                &[(PILOT_OWNER_BTC, 20_000), (BTC_HOUSE_MAINNET, 8_000)],
+            );
+            (tx, txid, Some(1), 2_000)
+        }
+    };
+    W27Prepared {
+        event: CustodyEvent::Pilot(Box::new(PilotEvent::Prepared {
+            base: Box::new(CustodyEvent::WithdrawalPrepared {
+                id: W27,
+                attempt,
+                kind,
+                change,
+                expiry: None,
+                network_fee: fee,
+                tx,
+                txid,
+            }),
+            fence: 2,
+        })),
+        txid,
+        fee,
+    }
+}
+
+/// Withdrawal 27 with its send in flight and a bump of it on a wider outpoint set, authorized
+/// and, with `prepared`, prepared; then a failure naming both, spent by a stranger, makes it
+/// ambiguous. Returns the bump's preparation.
+async fn w27_ambiguous_with_bump(writer: &mut Writer, prepared: bool) -> W27Prepared {
+    w27_authorized(writer, 2, "bump", &[W27_COIN, W27_OTHER_COIN])
+        .await
+        .expect("a bump of the send on a wider outpoint set");
+    let bump = w27_preparation(2, AttemptKind::Bump, 0);
+    if prepared {
+        writer
+            .prepared(bump.event.clone(), pilot_now())
+            .await
+            .expect("the bump's signed bytes");
+    }
+    let stranger = |attempt| ProofAttempt {
+        attempt,
+        spenders: vec![Spender {
+            block: block(870_008),
+            txid: STRANGER_SPEND,
+        }],
+    };
+    w27_ambiguous(writer, vec![stranger(1), stranger(2)], 0).await;
+    bump
+}
+
+/// Writes withdrawal 27's cancel as `attempt`, authorized and prepared, and asserts the
+/// withdrawal stays ambiguous after each.
+async fn w27_cancel_from_ambiguous(
+    writer: &mut Writer,
+    attempt: u64,
+    cancel_value: u64,
+) -> W27Prepared {
+    w27_authorized(writer, attempt, "cancel", &[W27_COIN])
+        .await
+        .expect("a cancel of an ambiguous withdrawal");
+    assert_eq!(
+        w27_books(writer).0,
+        WithdrawalState::Ambiguous,
+        "the cancel's authorization moves nothing"
+    );
+    let cancel = w27_preparation(attempt, AttemptKind::Cancel, cancel_value);
+    writer
+        .prepared(cancel.event.clone(), pilot_now())
+        .await
+        .expect("the cancel's signed bytes");
+    assert_eq!(
+        w27_books(writer).0,
+        WithdrawalState::Ambiguous,
+        "the cancel's preparation leaves it ambiguous, not sending"
+    );
+    cancel
+}
+
+/// A proof that every attempt in `attempts` is dead, spent by `spender`.
+fn w27_proof_of(attempts: &[u64], spender: [u8; 32]) -> Vec<ProofAttempt> {
+    attempts
+        .iter()
+        .map(|attempt| ProofAttempt {
+            attempt: *attempt,
+            spenders: vec![Spender {
+                block: block(870_011),
+                txid: spender,
+            }],
+        })
+        .collect()
+}
+
+/// Plan 1zzc T3: an ambiguous Bitcoin withdrawal whose send and bump spend different outpoint
+/// sets ends by its own cancel, which shares an outpoint with each. The cancel is authorized and
+/// prepared from `ambiguous`, which stays; a bump or send is not authorized; the failure naming
+/// the cancel under both entries returns the hold once and books the cancel's fee once, and a
+/// repeat writes nothing.
+#[tokio::test]
+async fn an_ambiguous_bitcoin_withdrawal_ends_by_its_own_final_cancel_once() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous_with_bump(&mut writer, true).await;
+    let cancel = w27_cancel_from_ambiguous(&mut writer, 3, 0).await;
+    for kind in ["bump", "send"] {
+        refused(
+            &format!("a {kind} authorized from ambiguous"),
+            w27_authorized(&mut writer, 4, kind, &[W27_COIN]).await,
+        );
+    }
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    let proof = w27_proof_of(&[1, 2], cancel.txid);
+    let failure = writer
+        .failed(W27, proof.clone(), cancel.fee, pilot_now())
+        .await
+        .expect("the failure naming our own final cancel relates");
+    let released = Funds {
+        btc_available: funds.btc_available + 20_000,
+        ..funds
+    };
+    let ended = (WithdrawalState::Failed, released, 0, owed - 2_000);
+    assert_eq!(
+        w27_books(&mut writer),
+        ended,
+        "the hold returns once and the house pays the cancel's fee once"
+    );
+    let count = writer.records().await.expect("records").len();
+    assert_eq!(
+        writer
+            .failed(W27, proof, cancel.fee, pilot_now())
+            .await
+            .expect("a repeat"),
+        failure
+    );
+    assert_eq!(writer.records().await.expect("records").len(), count);
+    assert_eq!(w27_books(&mut writer), ended, "a repeat moves nothing");
+    replays_alike(&w, writer).await;
+}
+
+/// Plan 1zzc T4: a second cancel replaces the first at the same outpoint; the failure names the
+/// second, so only its fee is booked.
+#[tokio::test]
+async fn a_replaced_cancel_still_ends_it_once() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    w27_cancel_from_ambiguous(&mut writer, 2, 0).await;
+    let second = w27_cancel_from_ambiguous(&mut writer, 3, 27_000).await;
+    assert_eq!(second.fee, 3_000);
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    writer
+        .failed(W27, w27_proof_of(&[1], second.txid), 3_000, pilot_now())
+        .await
+        .expect("the failure naming the replacing cancel");
+    assert_eq!(
+        w27_books(&mut writer),
+        (
+            WithdrawalState::Failed,
+            Funds {
+                btc_available: funds.btc_available + 20_000,
+                ..funds
+            },
+            0,
+            owed - 3_000
+        ),
+        "the hold returns once and only the replacing cancel's fee is booked"
+    );
+    replays_alike(&w, writer).await;
+}
+
+/// Plan 1zzc T5: a late send that beats the cancel is broadcast and completes, so the payment is
+/// booked once, and a failure naming the cancel is then refused.
+#[tokio::test]
+async fn a_late_send_that_beats_the_cancel_pays_once_and_never_refunds() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    let cancel = w27_cancel_from_ambiguous(&mut writer, 2, 0).await;
+    writer
+        .broadcast(W27, 1, BroadcastResult::Broadcast, None, pilot_now())
+        .await
+        .expect("the late send's broadcast");
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    writer
+        .completed(
+            W27,
+            Landing {
+                attempt: 1,
+                txid: txid32(W27_SEND_TXID),
+                block: block(870_012),
+                network_fee: 1_410,
+            },
+            pilot_now(),
+        )
+        .await
+        .expect("the send won the race and is final");
+    let paid = (WithdrawalState::Completed, funds, 0, owed - 21_410);
+    assert_eq!(w27_books(&mut writer), paid, "the payment is booked once");
+    refused(
+        "a failure naming the cancel after the send completed",
+        writer
+            .failed(
+                W27,
+                w27_proof_of(&[1], cancel.txid),
+                cancel.fee,
+                pilot_now(),
+            )
+            .await,
+    );
+    assert_eq!(w27_books(&mut writer), paid, "nothing is refunded");
+    replays_alike(&w, writer).await;
+}
+
+/// Plan 1zzc T6: on a paused rail the cancel of an ambiguous withdrawal is authorized, prepared
+/// and broadcast, but a first broadcast of its never-broadcast bump is refused.
+#[tokio::test]
+async fn a_paused_rail_takes_the_cancel_but_not_a_first_send_broadcast() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous_with_bump(&mut writer, true).await;
+    writer
+        .rail_pause("BTC/bitcoin", "uncertain_send", 0x5402, pilot_now())
+        .await
+        .expect("the custody service pauses the rail");
+    w27_cancel_from_ambiguous(&mut writer, 3, 0).await;
+    writer
+        .broadcast(W27, 3, BroadcastResult::Broadcast, None, pilot_now())
+        .await
+        .expect("the cancel's broadcast on a paused rail");
+    refused(
+        "a first broadcast of the bump on a paused rail",
+        writer
+            .broadcast(W27, 2, BroadcastResult::Broadcast, None, pilot_now())
+            .await,
+    );
+    assert_eq!(w27_books(&mut writer).0, WithdrawalState::Ambiguous);
+    replays_alike(&w, writer).await;
+}
+
+/// Plan 1zzc T9: the signature of an authorized but never prepared bump was mined; its recovery
+/// preparation is taken from `ambiguous` with its final completion, on an open rail and well
+/// inside the bump's age, and books the payment once. Alone, the preparation is refused.
+#[tokio::test]
+async fn a_mined_unprepared_send_completes_from_ambiguous_by_its_recovery_preparation() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let bump = w27_ambiguous_with_bump(&mut writer, false).await;
+    let count = writer.records().await.expect("records").len();
+    let alone = writer.prepared(bump.event.clone(), pilot_now()).await;
+    let e = alone.expect_err("a recovery preparation alone");
+    assert!(
+        e.is_refused() && e.to_string().contains("only with its final completion"),
+        "{e:?}"
+    );
+    assert_eq!(writer.records().await.expect("records").len(), count);
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    writer
+        .recovery_prepared(
+            bump.event,
+            Landing {
+                attempt: 2,
+                txid: bump.txid,
+                block: block(870_013),
+                network_fee: bump.fee,
+            },
+            pilot_now(),
+        )
+        .await
+        .expect("the mined bump's preparation and its final completion");
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::Completed, funds, 0, owed - 22_000),
+        "the payment is booked once and the house pays the bump's fee"
+    );
+    replays_alike(&w, writer).await;
+}
+
 /// Plan 1zr S6, "Custody outcomes on uncertain attempts": custody may report that a prepared
 /// transaction confirmed, so an ambiguous withdrawal completes on its own prepared txid on a
 /// paused rail, and the pause stays; another txid and a reopening are refused.
@@ -18614,6 +19024,30 @@ async fn an_ambiguous_report_with_a_fee_resolved_not_paid_is_refused_and_books_n
         w27_books(&mut writer),
         books,
         "the hold stays and the report's fee is not booked"
+    );
+    let cancel = w27_cancel_from_ambiguous(&mut writer, 2, 0).await;
+    let (_, funds, held, owed) = books;
+    writer
+        .failed(
+            W27,
+            w27_proof_of(&[1], cancel.txid),
+            cancel.fee,
+            pilot_now(),
+        )
+        .await
+        .expect("the hold returns by our own final cancel instead");
+    assert_eq!(
+        w27_books(&mut writer),
+        (
+            WithdrawalState::Failed,
+            Funds {
+                btc_available: funds.btc_available + held,
+                ..funds
+            },
+            0,
+            owed - 2_000
+        ),
+        "the cancel's fee is booked once, the ambiguous report's never"
     );
     replays_alike(&w, writer).await;
 }
