@@ -44,27 +44,26 @@ signed).
      signed pilot kind but a service `rail_paused` needs both keys, `custody_kinds.rs:1063`), on
      any rail, paused or not. It names an attempt of the ambiguous failure's proof. `paid` needs a
      prepared `send` or `bump` and books it as a completion (the ambiguous failure ends,
-     `completed`). `not_paid` makes the ambiguous failure the withdrawal's failure, booked as one that
-     relates: `failed`, the hold returns, the house pays that failure's `network_fee` once (the
-     resolution's own fee is 0). A stranger's spend of our coins is a house loss, booked with
-     `house_adjusted`;
+     `completed`). A `not_paid` is refused (plan 1zzc, which amends this item): a signed send can
+     still be mined after both operators find that nothing paid, and that refund could not be
+     undone. The hold returns only by a failure whose proof relates. A stranger's spend of our
+     coins is a house loss, booked with `house_adjusted`;
    - `withdrawal_broadcast` (any state, as today).
    Everything else is refused: a different proof that does not relate, a reversal of the
-   ambiguous failure, a new attempt or preparation, a cancel by the user, a one-key resolution.
+   ambiguous failure, a new attempt or preparation, a cancel by the user, a one-key resolution, a
+   `not_paid` resolution.
 4. A resolution made from `ambiguous` is undone only as follows: a `paid` one is reopened as a
-   paid resolution is today, but the withdrawal goes to `in_flight`, never back to `ambiguous`; a
-   `not_paid` one is not reopened, and the failure it made is not reversed by a
-   `withdrawal_failure_reversed`: both operators decided it, so one custody report cannot take
-   the hold back or free the attempt again (Codex review 1, P1); a correction is the
-   operators' `house_adjusted`. The custody listener's `watch` view reports the resolution
+   paid resolution is today, but the withdrawal goes to `in_flight`, never back to `ambiguous`.
+   Since plan 1zzc no `not_paid` one is taken from `ambiguous`; before it, such a resolution was
+   not reopened and its failure was not reversed (Codex review 1, P1). The custody listener's `watch` view reports the resolution
    explicitly, in `resolutions`: the decision, the `attempt_resolved` record's position, and
    that both operators signed it, so the service does not infer it from whether a proof relates
    (spec 1o section 3).
 5. Test journals are unchanged: no real money, and spec 3a-3's test-journal rule fails an attempt
    a stranger's spend killed.
 
-So a hold is released only by a failure the writer can relate to its own attempts, or by both
-operators. One custody report, or one operator, cannot release it.
+So a hold is released only by a failure the writer can relate to its own attempts (plan 1zzc
+removed both operators' `not_paid`). One custody report, or one operator, cannot release it.
 
 ## Format decision
 
