@@ -4834,3 +4834,41 @@ async fn a_snapshot_holding_an_ambiguous_execution_restores_before_and_after_its
         assert_eq!(state_in(what, at, &book), object, "{what}");
     }
 }
+
+/// Plan 1zzc T11, the exits half: the line checker takes every exit from `ambiguous` the writer
+/// takes on Ethereum: a failed execution and its reopening, the two-nonce ending by a failed
+/// execution and our cancel then a failure that relates, and a recovery preparation with its
+/// failed execution then a failure naming it.
+#[tokio::test]
+async fn the_checker_takes_every_exit_from_ambiguous_the_writer_takes() {
+    let (_, mut executed, withdrawal) = ambiguous_then_executed(false);
+    executed.reopen(&withdrawal, 1, 1, fee(45_000));
+    let (ended, _, _) = two_nonces_ended(false);
+    let (_, mut recovered, withdrawal, bump) = unprepared_bump_reverted();
+    let reverted = killed_by(&bump.id, "ab", 26_404_100);
+    recovered.fail_withdrawal_at(
+        &withdrawal,
+        2,
+        &serde_json::json!([
+            {"attempt": 1, "spenders": [reverted.clone()]},
+            {"attempt": 2, "spenders": [reverted]},
+        ]),
+        0,
+    );
+    for (what, script) in [
+        (
+            "a failed execution from ambiguous and its reopening",
+            &executed,
+        ),
+        (
+            "two nonces ended by a failed execution and a cancel",
+            &ended,
+        ),
+        (
+            "a recovery preparation with its failed execution",
+            &recovered,
+        ),
+    ] {
+        both_take(script, what).await;
+    }
+}

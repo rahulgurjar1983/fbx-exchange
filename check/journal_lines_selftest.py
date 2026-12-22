@@ -1441,6 +1441,9 @@ def mainnet_plants():
     ambiguous = [btc_without_completion, after("btc sent", btc_fail(1, stranger_spend, 0, "ambiguous"))]
     cancel_at = lambda attempt: [mk("attempt_authorized", dict(cancel_terms, attempt=attempt), at(1507), SEAT_A), mk("withdrawal_prepared", dict(cancel_prepared, attempt=attempt), at(1507), SEAT_A)]
     btc_cancel = cancel_at(2)
+    cancel_from_ambiguous = [mk("attempt_authorized", dict(cancel_terms, attempt=2), at(1508), SEAT_A), mk("withdrawal_prepared", dict(cancel_prepared, attempt=2), at(1508), SEAT_A)]
+    ambiguous_bump = [btc_without_completion, after("btc sent", bump, btc_fail(1, stranger_spend, 0, "ambiguous", attempts=(1, 2)))]
+    bump_recovered = mk("withdrawal_prepared", {"attempt": 2, "change": 1, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": "bump", "network_fee": "2000", "tx": btc_bump_tx, "txid": btc_bump_txid}, at(1509), SEAT_A)
     btc_resolved = lambda outcome, signers=None: dict(signed("attempt_resolved", "resolve ambiguous " + outcome, at(1509), attempt=1, block=block("btc read", 870009), evidence="both operators read the chain", id=Seq("btc request"), occurrence=1, outcome=outcome), account=SEAT_A, **({} if signers is None else {"signers": signers}))
     released = lambda network_fee, time=at(1509): [balance(SEAT_A, "BTC", 30000, time), tail(balance(btc_house_ledger, "BTC", -network_fee, time))] if network_fee else [tail(balance(SEAT_A, "BTC", 30000, time))]
     relating = lambda attempts=(1,): [btc_fail(1, cancel_txid, 2000, attempts=attempts), balance(SEAT_A, "BTC", 30000, at(1508)), balance(btc_house_ledger, "BTC", -2000, at(1508))]
@@ -1674,6 +1677,8 @@ def mainnet_plants():
         "a second unrelated failure of an ambiguous withdrawal": (mutated(*ambiguous, after("ambiguous", tail(btc_fail(2, label_hex("another spend not ours"), 0))), end_at("tail")), ambiguity),
         "a reversal of an ambiguous failure": (mutated(*ambiguous, after("ambiguous", tail(mk("withdrawal_failure_reversed", {"id": Seq("btc request"), "occurrence": 1}, at(1509), SEAT_A))), end_at("tail")), "withdrawal_failure_reversed from failed"),
         "a bump of an ambiguous withdrawal": (mutated(*ambiguous, after("ambiguous", tail(btc_auth(2, "bump", SPENT))), end_at("tail")), "attempt_authorized follows the withdrawal_prepared state machine"),
+        "a send of an ambiguous withdrawal": (mutated(*ambiguous, after("ambiguous", tail(btc_auth(2, "send", SPENT))), end_at("tail")), "attempt_authorized follows the withdrawal_prepared state machine"),
+        "a recovery preparation from ambiguous without its completion": (mutated(*ambiguous_bump, after("ambiguous", tail(bump_recovered)), end_at("tail")), ZS_NAMES["r1x"]),
         "a resolution of an ambiguous withdrawal signed by one operator": (mutated(*ambiguous, after("ambiguous", tail(btc_resolved("not_paid", [0]))), end_at("tail")), "attempt_resolved.operators has its type and grammar"),
         "a relating failure after an ambiguous one that returns the hold twice": (mutated(btc_without_completion, after("btc sent", *btc_cancel, btc_fail(1, stranger_spend, 0, "ambiguous"), btc_fail(2, cancel_txid, 2000), balance(SEAT_A, "BTC", 50000, at(1508)), tail(balance(btc_house_ledger, "BTC", -2000, at(1508)))), end_at("tail")), "the balance is the one before plus its cause's move"),
         "a reversal of the failure a not_paid resolution made from ambiguous": (mutated(*ambiguous, after("ambiguous", btc_resolved("not_paid"), balance(SEAT_A, "BTC", 30000, at(1509)), mk("withdrawal_failure_reversed", {"id": Seq("btc request"), "occurrence": 1}, at(1510), SEAT_A), tail(balance(SEAT_A, "BTC", 10000, at(1510), held=20000))), end_at("tail")), "a failure both operators made from an ambiguous one is not reversed by a custody report", [not_paid_ambiguous]),
@@ -1730,6 +1735,8 @@ def mainnet_plants():
         "an ambiguous failure, then a failure spent by our own cancel, returns the hold once": mutated(btc_without_completion, after("btc sent", *btc_cancel, btc_fail(1, stranger_spend, 0), btc_fail(2, cancel_txid, 2000), *released(2000, at(1508))), end_at("tail")),
         "an ambiguous failure, then a completion": mutated(*ambiguous, after("ambiguous", mk("withdrawal_completed", {"attempt": 1, "block": block("btc 2", 870007), "id": Seq("btc request"), "network_fee": "1410", "occurrence": 1, "txid": btc_txid}, at(1509), SEAT_A), balance(SEAT_A, "BTC", 10000, at(1509)), tail(balance(btc_house_ledger, "BTC", -1410, at(1509)))), end_at("tail")),
         "an ambiguous failure resolved paid by both operators completes it": mutated(*ambiguous, after("ambiguous", btc_resolved("paid"), balance(SEAT_A, "BTC", 10000, at(1509)), tail(balance(btc_house_ledger, "BTC", -1410, at(1509)))), end_at("tail")),
+        "a cancel authorized and prepared from ambiguous, then a failure naming it, returns the hold once": mutated(*ambiguous, after("ambiguous", *cancel_from_ambiguous, btc_fail(2, cancel_txid, 2000), balance(SEAT_A, "BTC", 30000, at(1508)), tail(balance(btc_house_ledger, "BTC", -2000, at(1508)))), end_at("tail")),
+        "a recovery preparation from ambiguous of a never-prepared bump, with its completion": mutated(*ambiguous_bump, after("ambiguous", bump_recovered, mk("withdrawal_completed", {"attempt": 2, "block": block("btc 2", 870007), "id": Seq("btc request"), "network_fee": "2000", "occurrence": 1, "txid": btc_bump_txid}, at(1509), SEAT_A), balance(SEAT_A, "BTC", 10000, at(1509)), tail(balance(btc_house_ledger, "BTC", -2000, at(1509)))), end_at("tail")),
     })
     return refused, taken
 
@@ -2396,7 +2403,13 @@ def pilot_eth_plants():
         "a later operation's send at a reopened failed execution's nonce": (main, [end_with("sweep 2 execution failed"), appended_with_house(revived(2))], [end_with("sweep 2 execution failed"), appended_with_house(revived(1))], ZR["revived"]),
     }
     refused = {what: (spec[0], spec[1], spec[2], spec[3], spec[4] if len(spec) > 4 else []) for what, spec in refused.items()}
+    w_ambiguous = mk("withdrawal_failed", {"id": Seq("withdrawal"), "network_fee": "0", "occurrence": 1, "proof": [{"attempt": 1, "spenders": [{"block": block("withdrawal stranger", 26404140), "gas": None, "txid": label_hex("a spend not ours")}]}]}, at(1533), SEAT_A)
+    w_reopened = lambda house: [
+        mk("withdrawal_reopened", {"attempt": 1, "id": Seq("withdrawal"), "occurrence": 1}, at(1534), SEAT_A),
+        balance(E, "ETH", house + gas_total(g), at(1534)),
+    ]
     taken = {
+        "a failed execution of an ambiguous withdrawal, and its reopening": (main, [end_with("withdrawal sent"), append(w_ambiguous), appended_with_house(w_failed), appended_with_house(w_reopened)]),
         "a seat sweep at nonce 1 while the house's withdrawal holds nonce 1": (main, [end_with("sweep 2 sent")]),
         "a top-up at the house's next nonce while its withdrawal holds the nonce before": (main, [end_with("withdrawal sent"), append(*top_up_3(2))]),
     }
@@ -2414,7 +2427,7 @@ ZS_NAMES = {
     "deposit_day": "a credit keeps its account's credits of the asset on the record's UTC day within the deposit_day in force (plan 1zs section 3.2)",
     "credit_out": "a suspense_credited keeps the account's credits of the asset on its UTC day within the deposit_day in force (plan 1zs section 3.2)",
     "age": "a send or bump is prepared at most 60 minutes after its authorization's time (plan 1zs R1)",
-    "r1x": "an expired send or bump is prepared only while its rail is paused, without a live completion, at one live nonce, and followed in its transaction by its final completion (plan 1zs R1x)",
+    "r1x": "an expired send or bump is prepared only while its rail is paused, or any live unprepared one while its withdrawal is ambiguous, without a live completion, at one live nonce, and followed in its transaction by its final completion or, on Ethereum, its final failed execution (plan 1zs R1x; plan 1zzc)",
     "r1x_sent": "a recovery preparation is never sent (plan 1zs R1x)",
     "r1x_broadcast": "a recovery preparation is never broadcast (plan 1zs R1x)",
     "r2": "while a withdrawal has an expired attempt only a cancel is authorized (plan 1zs R2)",
