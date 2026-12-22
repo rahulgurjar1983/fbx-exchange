@@ -703,7 +703,7 @@ pub fn describe(request: &Request) -> Result<String, Error> {
         ),
         "rail_closing" => format!("This closes the rail {rail} ({net}) for good."),
         "attempt_resolved" => format!(
-            "This resolves attempt {} of withdrawal {} as {} ({}) (occurrence {}), read at block {} ({}). Evidence: {}.",
+            "This resolves attempt {} of withdrawal {} as {} ({}) (occurrence {}), read at block {} ({}). Evidence: {}.{}",
             field("attempt"),
             field("id"),
             if field("outcome") == "paid" {
@@ -720,7 +720,15 @@ pub fn describe(request: &Request) -> Result<String, Error> {
                 .and_then(|v| v.get("hash"))
                 .and_then(Value::as_str)
                 .unwrap_or("?"),
-            field("evidence")
+            field("evidence"),
+            if field("outcome") == "paid" {
+                String::new()
+            } else {
+                format!(
+                    " If withdrawal {} is ambiguous, the exchange refuses this: an ambiguous withdrawal is refunded only by a failure that relates: cancel its live attempts.",
+                    field("id")
+                )
+            }
         ),
         other => format!("This writes a {other} record."),
     };
