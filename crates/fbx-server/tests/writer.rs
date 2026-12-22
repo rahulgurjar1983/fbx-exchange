@@ -11334,6 +11334,54 @@ async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the
 }
 
 /// The mainnet journal's records, as the fixture holds them.
+#[tokio::test]
+async fn a_windowed_full_replay_gives_the_whole_replay_while_holding_at_most_its_window() {
+    let w = world().await;
+    let records = mainnet_journal();
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&records).await.expect("the mainnet journal");
+    db.release().await.expect("released");
+    let mut reader = JournalDb::connect_read_only(&w.writer_url)
+        .await
+        .expect("a read-only session");
+    let whole = fbx_server::replay_from_launch(&mut reader)
+        .await
+        .expect("the vector replays");
+    assert_eq!(
+        whole.records,
+        u64::try_from(records.len()).expect("a count"),
+        "{whole:?}"
+    );
+    let lookahead = 40;
+    assert!(
+        lookahead < records.len(),
+        "the look-ahead must be shorter than the vector, so the window slides"
+    );
+    for page in 1..=7 {
+        let windowed = fbx_server::replay_from_launch_windowed(&mut reader, page, lookahead)
+            .await
+            .unwrap_or_else(|e| panic!("pages of {page}: {e}"));
+        assert_eq!(
+            (windowed.records, windowed.generations),
+            (whole.records, whole.generations),
+            "pages of {page}"
+        );
+        assert!(
+            windowed.held_max <= lookahead + page,
+            "pages of {page} held {} records, more than the look-ahead {lookahead} and one page",
+            windowed.held_max
+        );
+    }
+    assert!(
+        fbx_server::replay_from_launch_windowed(&mut reader, 1, 0)
+            .await
+            .is_err(),
+        "with no look-ahead a transaction of more than one record cannot be checked, so the replay refuses"
+    );
+}
+
 fn mainnet_journal() -> Vec<Record> {
     let doc: serde_json::Value = serde_json::from_str(include_str!(
         "../../fbx-journal/tests/record_lines_mainnet.json"
