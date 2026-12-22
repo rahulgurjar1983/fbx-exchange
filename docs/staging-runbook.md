@@ -5,7 +5,8 @@ coins, which are worth nothing. Your accounts and coins there are thrown away af
 
 ## Before you start
 
-- Ask for a session ("start staging"). You get back the time it stops: at most 24 hours later.
+- Ask for a session ("start staging"). You get back the time it stops: 24 hours later at first,
+  and a week (168 hours) after its start once its first hourly snapshot is in (see below).
 - You need your desktop (gurjar) on the home network and a testnet4 wallet, or ask us to send
   the test coins for you.
 
@@ -69,11 +70,17 @@ address instead.
 3. You see **Withdrawal requested**, then the transaction id, then the confirmations, then
    **Completed**. This also takes an hour or more.
 
-## The 24 hour limit
+## The time limit
 
 The copy stops by itself at the time you were given. After that the page does not open and it
 cannot be started again; only a wipe and a new session help. Nothing is lost at the stop: coins
 still in it stay there until the wipe.
+
+A new copy stops 24 hours after its start. About an hour in, its first hourly snapshot is written
+in the bounded form (encoding 5, "the switch"); the copy stops growing with time from then on.
+Once that snapshot is in, the operator runs `deploy/staging/extend.sh testnet4` and the stop moves
+to 168 hours after the start. It checks the copy's own records for that snapshot first and refuses
+without it; it sets the new stop before it removes the old one, so a stop is always set.
 
 ## When you are done
 
@@ -82,6 +89,11 @@ it sweeps the coins the copy still holds to our test wallet; it refuses to delet
 wallet holds coins. A new session starts fresh.
 
 ## For the operator
+
+`extend.sh` moves the stop from 24 to 168 hours after the start, only once the journal's newest
+snapshot record is encoding 5 and belongs to this copy's launch; run it after the first hourly
+snapshot. A restart (`up.sh` again) of an extended copy checks that record again before it sets the
+168 hour stop.
 
 `wipe.sh` reports each wallet's balance and refuses while any of them holds coins. Sweep them to our
 test wallet, then the wipe deletes the accounts, the journal and the mail and keeps only the chain.

@@ -7,7 +7,7 @@ for variable in $(compgen -e); do
   esac
 done
 for tool in ansible-playbook aws cat date git mktemp ssh tee terraform wc; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan|account_open_max|book_open_max|account_order_max|order_window|compressed_snapshots=<value>]... [stack_running=false] [[overlay=custody] custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
+commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan|account_open_max|book_open_max|account_order_max|order_window|compressed_snapshots|pruned_snapshots=<value>]... [stack_running=false] [[overlay=custody] custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
 shift
 breaks=()
 invites_off=false
@@ -43,7 +43,8 @@ for setting in "$@"; do
     account_order_max=*) [[ "$setting" =~ ^account_order_max=([1-9]|[1-9][0-9]|[1-9][0-9]{2}|1[0-9]{3}|2000)$ ]] || { echo "account_order_max takes a whole number from 1 to 2000" >&2; exit 1; } ;;
     order_window=*) [[ "$setting" =~ ^order_window=([1-9]|[1-9][0-9]|[1-9][0-9]{2}|[1-9][0-9]{3}|[1-9][0-9]{4}|[1-2][0-9]{5}|3[0-3][0-9]{4}|34[0-4][0-9]{3}|345[0-5][0-9]{2}|345600)$ ]] || { echo "order_window takes a whole number from 1 to 345600" >&2; exit 1; } ;;
     compressed_snapshots=*) [[ "$setting" =~ ^compressed_snapshots=(true|false)$ ]] || { echo "compressed_snapshots takes true or false" >&2; exit 1; } ;;
-    *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max, book_open_max, account_order_max, order_window, compressed_snapshots, stack_running=false, overlay=custody, custody_leaf_keys and operator_leaf_keys after the commit, not $setting" >&2; exit 1 ;;
+    pruned_snapshots=*) [[ "$setting" =~ ^pruned_snapshots=(true|false)$ ]] || { echo "pruned_snapshots takes true or false" >&2; exit 1; } ;;
+    *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max, book_open_max, account_order_max, order_window, compressed_snapshots, pruned_snapshots, stack_running=false, overlay=custody, custody_leaf_keys and operator_leaf_keys after the commit, not $setting" >&2; exit 1 ;;
   esac
   breaks+=(-e "$setting")
 done

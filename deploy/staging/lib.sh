@@ -1,4 +1,5 @@
 journal_limit_hours=24
+journal_long_hours=168
 
 refuse() {
   echo "refused: $*" >&2
@@ -22,6 +23,7 @@ staging_args() {
   state="${FBX_STAGING_ROOT:-$HOME/.local/state}/$project"
   marker="$project-marker"
   timer="fbx-staging-stop-$project"
+  long_timer="$timer-long"
   files=(-f "$deploy/compose.yaml" -f "$deploy/compose.identity.yaml" -f "$here/compose.staging.yaml")
   [ "$chain" != regtest ] || files+=(-f "$here/compose.staging-regtest.yaml")
   export FBX_STAGING_STATE="$state" FBX_SECRETS="$state/secrets" FBX_ENVIRONMENT=local
@@ -56,6 +58,82 @@ own_marker() {
   [ "$marker_chain" = "$chain" ] || refuse "$project holds a $marker_chain journal, not $chain: nothing is touched"
   [[ "$marker_launched" =~ ^[0-9]+$ ]] || refuse "the marker $marker holds no launch time: nothing is touched"
   deadline=$((marker_launched + journal_limit_hours * 3600))
+  long_deadline=$((marker_launched + journal_long_hours * 3600))
+  if [ -f "$state/extended" ]; then
+    limit_hours="$journal_long_hours"
+    limit_deadline="$long_deadline"
+  else
+    limit_hours="$journal_limit_hours"
+    limit_deadline="$deadline"
+  fi
+}
+
+journal_switched() {
+  local launch got
+  [ -f "$state/launch" ] || { echo "no launch is kept in $state"; return 1; }
+  launch="$(cat "$state/launch")"
+  got="$(compose exec -T postgres psql -X -At -v ON_ERROR_STOP=1 -U postgres -d journal -c \
+    "SELECT (SELECT encode(hash, 'hex') FROM journal WHERE seq = 1) || ' ' || coalesce((SELECT line::jsonb->'body'->>'format' FROM journal WHERE kind = 'snapshot' ORDER BY seq DESC LIMIT 1), 'none')")" \
+    || { echo "the journal database did not answer"; return 2; }
+  case "$got" in
+    "$launch 5") return 0 ;;
+    "$launch "*) echo "the newest snapshot record of the journal $launch is encoding ${got#* }, not 5"; return 1 ;;
+    *) echo "the journal database holds the launch ${got%% *}, not $launch"; return 1 ;;
+  esac
+}
+
+arm_timer() {
+  local unit="$1" at="$2"
+  if ! systemctl --user is-active --quiet "$unit.timer"; then
+    systemctl --user reset-failed "$unit.timer" "$unit.service" >/dev/null 2>&1 || true
+    systemd-run --user --quiet --unit "$unit" --on-calendar "$(utc "$at")" --timer-property=AccuracySec=1s \
+      --setenv=PATH="$PATH" --setenv=HOME="$HOME" ${FBX_STAGING_ROOT:+--setenv=FBX_STAGING_ROOT="$FBX_STAGING_ROOT"} \
+      "$BASH" "$here/stop.sh" "$chain" || return 1
+  fi
+  systemctl --user is-active --quiet "$unit.timer" || return 1
+  systemctl --user show -p TimersCalendar --value "$unit.timer" | grep -qF "OnCalendar=$(utc "$at")"
+}
+
+deadline_before_services() {
+  if [ -f "$state/extended" ]; then
+    local fallback now
+    now="$(date +%s)" || return 1
+    fallback="$deadline"
+    if [ "$fallback" -le "$now" ]; then
+      fallback=$((now + journal_limit_hours * 3600))
+      [ "$fallback" -le "$long_deadline" ] || fallback="$long_deadline"
+    fi
+    if ! arm_timer "$timer" "$fallback"; then
+      compose stop --timeout 30 >/dev/null 2>&1 \
+        || echo "FAIL: docker compose stop did not stop $project either; stop it by hand" >&2
+      echo "FAIL: the fallback stop timer $timer.timer could not be armed; $project was stopped" >&2
+      return 1
+    fi
+    compose up -d --wait --quiet-pull postgres \
+      || { echo "FAIL: the journal database of $project did not start, so its extended deadline cannot be checked" >&2; compose stop --timeout 30 >/dev/null 2>&1; return 1; }
+    if restart_deadline; then
+      systemctl --user stop "$timer.timer" \
+        || echo "FAIL: the fallback timer $timer.timer could not be stopped; both deadlines remain armed" >&2
+      return 0
+    fi
+    compose stop --timeout 30 >/dev/null 2>&1 \
+      || echo "FAIL: docker compose stop did not stop $project either; stop it by hand" >&2
+    echo "FAIL: $project is stopped: its $journal_long_hours h deadline could not be checked and armed; run up.sh $chain again" >&2
+    return 1
+  fi
+  restart_deadline
+}
+
+restart_deadline() {
+  local why
+  if [ -f "$state/extended" ]; then
+    why="$(journal_switched)" || { echo "FAIL: the deadline of $project was extended to $journal_long_hours h, but $why; run stop.sh $chain" >&2; return 1; }
+    arm_timer "$long_timer" "$long_deadline" \
+      || { echo "FAIL: the $journal_long_hours h stop timer $long_timer.timer is not armed at $(utc "$long_deadline")" >&2; return 1; }
+  else
+    arm_timer "$timer" "$deadline" \
+      || { echo "FAIL: the stop timer $timer.timer is not armed at $(utc "$deadline"); is the user's systemd manager running (loginctl show-user $(id -un) -p Linger)?" >&2; return 1; }
+  fi
 }
 
 user_manager() {

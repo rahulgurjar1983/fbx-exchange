@@ -21242,3 +21242,374 @@ async fn a_restart_over_a_large_inherited_tail_archives_it_within_the_start_boun
     }
     clock.abort();
 }
+
+/// Encoding 4 of [`switch_scene`]'s head, written by a twin world, and that head.
+async fn scene_four(twin: &World) -> (Position, Vec<u8>) {
+    let mut same = switch_scene(twin).await;
+    let at = same
+        .snapshot(UtcMicros::new(T0 + 190_000_000))
+        .await
+        .expect("the twin's snapshot at the scene's head");
+    let four = twin.store.snapshot(at).await.expect("get").expect("there");
+    same.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    (at, four)
+}
+
+/// The batch keys an encoding-5 object at `at` holds and the set K its own state names.
+async fn object_batches_and_keep(
+    store: &SegmentStore,
+    at: Position,
+) -> (
+    std::collections::BTreeSet<u64>,
+    std::collections::BTreeSet<u64>,
+    u64,
+) {
+    let object = cbor(&store.snapshot(at).await.expect("get").expect("there"));
+    let format = read_field(&object, "format")
+        .and_then(ciborium::Value::as_integer)
+        .and_then(|n| u64::try_from(n).ok())
+        .expect("a format");
+    let book = read_field(&object, "book").expect("a book");
+    (
+        batches_of(book).keys().copied().collect(),
+        kept_batches(book),
+        format,
+    )
+}
+
+/// A full replay of `w`'s journal, from a copy of it: its engine and the batch entries its book
+/// holds. The replay re-encodes every snapshot record and refuses one whose digest differs.
+async fn full_replay_of(w: &World) -> (fbx_core::engine::Engine, usize) {
+    let copy = journal_copy(w).await;
+    let db = JournalDb::connect(&copy.writer_url, "full", LEASE)
+        .await
+        .expect("the lease is free");
+    let full = Writer::start_from_launch(
+        db,
+        copy.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the whole journal replays, every snapshot digest with it");
+    let seen = (full.engine().clone(), full.batches_held());
+    full.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    seen
+}
+
+#[tokio::test]
+async fn s2b_makes_the_switch_at_its_first_format_2_snapshot() {
+    let w = world().await;
+    let twin = world().await;
+    let (at, four) = Box::pin(scene_four(&twin)).await;
+    let mut writer = switch_scene(&w).await;
+    writer.set_pruned_snapshots(true);
+    assert!(writer.pruned_snapshots(), "the setting reads back");
+    let held_before = writer.batches_held();
+    let covers = writer
+        .snapshot(UtcMicros::new(T0 + 190_000_000))
+        .await
+        .expect("the switch");
+    assert_eq!(covers, at, "the switch covers the scene's head");
+    let Body::Snapshot {
+        format,
+        digest: named,
+        ..
+    } = last_body(&writer).await
+    else {
+        panic!("a snapshot record")
+    };
+    assert_eq!(format, 5, "S2b's first format-2 snapshot is encoding 5");
+    let five = encoding_5_object(&four);
+    assert_eq!(
+        named,
+        digest(&five),
+        "the switch names encoding 5 of the state it covers: encoding 4 projected to K"
+    );
+    let (kept, keep, _) = object_batches_and_keep(&w.store, covers).await;
+    assert_eq!(kept, keep, "the switch's object holds K's batches alone");
+    assert!(
+        held_before > keep.len(),
+        "before the switch the book held batches outside K: {held_before} of {}",
+        keep.len()
+    );
+    assert_eq!(
+        writer.batches_held(),
+        keep.len(),
+        "after the switch the live book holds K's batches alone"
+    );
+    writer.set_pruned_snapshots(false);
+    accepted(&mut writer, place(A, 14, Side::Buy, 9_400_000, 1)).await;
+    let next = writer
+        .snapshot(UtcMicros::new(T0 + 190_000_300))
+        .await
+        .expect("a snapshot after the switch");
+    let Body::Snapshot { format, .. } = last_body(&writer).await else {
+        panic!("a snapshot record")
+    };
+    assert_eq!(
+        format, 5,
+        "a switched book writes encoding 5 with the setting off"
+    );
+    let (kept, keep, _) = object_batches_and_keep(&w.store, next).await;
+    assert_eq!(kept, keep, "the next object holds K's batches alone");
+    assert_eq!(
+        writer.check_snapshots().await.expect("checked"),
+        Vec::new(),
+        "both encoding-5 objects decode"
+    );
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+}
+
+#[tokio::test]
+async fn the_live_writers_book_and_a_full_replays_book_are_equal_across_the_switch() {
+    let w = world().await;
+    let mut writer = switch_scene(&w).await;
+    writer.set_pruned_snapshots(true);
+    writer
+        .snapshot(UtcMicros::new(T0 + 190_000_000))
+        .await
+        .expect("the switch");
+    crossing(&mut writer, 14, T0 + 240_000_000).await;
+    writer
+        .outcome(UtcMicros::new(T0 + 240_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a clearing outcome after the switch");
+    accepted(&mut writer, place(A, 15, Side::Buy, 9_600_000, 1)).await;
+    writer
+        .snapshot(UtcMicros::new(T0 + 240_000_300))
+        .await
+        .expect("an encoding-5 snapshot after the switch");
+    writer
+        .seal(
+            UtcMicros::new(T0 + 245_000_000),
+            UtcMicros::new(T0 + 245_000_100),
+            REF,
+        )
+        .await
+        .expect("a seal");
+    writer
+        .outcome(UtcMicros::new(T0 + 245_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("an outcome");
+    let engine = writer.engine().clone();
+    let held = writer.batches_held();
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let (full, full_held) = full_replay_of(&w).await;
+    assert_eq!(full, engine, "a full replay meets the live writer's engine");
+    assert_eq!(
+        full_held, held,
+        "a full replay prunes at the switch record to the live writer's batch map"
+    );
+}
+
+#[tokio::test]
+async fn a_rollback_from_s2b_to_s2a_writes_encoding_5_and_never_4() {
+    let w = world().await;
+    let mut writer = switch_scene(&w).await;
+    writer.set_pruned_snapshots(true);
+    let covers = writer
+        .snapshot(UtcMicros::new(T0 + 190_000_000))
+        .await
+        .expect("the switch");
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut back = w
+        .start_format_2_with("b", signed_custody(regtest()))
+        .await
+        .expect("S2a starts across the switch S2b made");
+    assert!(!back.pruned_snapshots(), "S2a: the setting is off");
+    assert_eq!(
+        back.restored_from(),
+        Some(covers),
+        "S2a started from the switch's object"
+    );
+    accepted(&mut back, place(A, 14, Side::Buy, 9_400_000, 1)).await;
+    let next = back
+        .snapshot(UtcMicros::new(T0 + 240_000_300))
+        .await
+        .expect("S2a's snapshot after the switch");
+    let Body::Snapshot { format, .. } = last_body(&back).await else {
+        panic!("a snapshot record")
+    };
+    assert_eq!(
+        format, 5,
+        "S2a writes encoding 5 after S2b's switch, never 4"
+    );
+    let (kept, keep, _) = object_batches_and_keep(&w.store, next).await;
+    assert_eq!(kept, keep, "and its object holds K's batches alone");
+    assert_eq!(
+        back.check_snapshots().await.expect("checked"),
+        Vec::new(),
+        "every object the journal names decodes"
+    );
+    back.release()
+        .await
+        .expect("a clean stop gives the lease back");
+}
+
+#[tokio::test]
+async fn a_writer_that_dies_inside_the_switchs_sweep_leaves_a_journal_any_successor_restores_as_a_full_replay()
+ {
+    for successor_prunes in [true, false] {
+        let w = world().await;
+        let mut writer = switch_scene(&w).await;
+        writer.set_pruned_snapshots(true);
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::clone(&fired);
+        let died = tokio::spawn(async move {
+            let mut stop = move || {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                panic!("the writer dies half way through the switch's sweep");
+            };
+            writer
+                .snapshot_with(UtcMicros::new(T0 + 190_000_000), &mut stop)
+                .await
+                .map(|_| ())
+        })
+        .await;
+        assert!(
+            died.as_ref().is_err_and(tokio::task::JoinError::is_panic),
+            "the writer died inside the step: {died:?}"
+        );
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the stop point inside the sweep was reached"
+        );
+        advance_lease_clock(&w.admin_url, PAST_LEASE).await;
+        let db = JournalDb::connect(&w.writer_url, "scan", LEASE)
+            .await
+            .expect("the dead writer's lease lapsed");
+        let switch = db
+            .records(1)
+            .await
+            .expect("records")
+            .iter()
+            .rev()
+            .find_map(|r| match &r.body {
+                Body::Snapshot {
+                    covers, format: 5, ..
+                } => Some(*covers),
+                _ => None,
+            });
+        db.release()
+            .await
+            .expect("a clean stop gives the lease back");
+        let switch = switch.expect("the switch record committed before the sweep began");
+        let mut next = w
+            .start_format_2_with("successor", signed_custody(regtest()))
+            .await
+            .expect("a successor starts after the dead writer's lease lapsed");
+        next.set_pruned_snapshots(successor_prunes);
+        assert_eq!(
+            next.restored_from(),
+            Some(switch),
+            "the successor started from the switch's object (setting {successor_prunes})"
+        );
+        accepted(&mut next, place(A, 14, Side::Buy, 9_400_000, 1)).await;
+        next.snapshot(UtcMicros::new(T0 + 240_000_300))
+            .await
+            .expect("the successor's next snapshot");
+        let Body::Snapshot { format, .. } = last_body(&next).await else {
+            panic!("a snapshot record")
+        };
+        assert_eq!(
+            format, 5,
+            "the successor stays switched (setting {successor_prunes})"
+        );
+        let engine = next.engine().clone();
+        let held = next.batches_held();
+        next.release()
+            .await
+            .expect("a clean stop gives the lease back");
+        let (full, full_held) = full_replay_of(&w).await;
+        assert_eq!(
+            full, engine,
+            "the successor's engine is a full replay's (setting {successor_prunes})"
+        );
+        assert_eq!(
+            full_held, held,
+            "the successor's batch map is a full replay's (setting {successor_prunes})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_switch_whose_put_is_refused_prunes_nothing_and_the_next_snapshot_switches() {
+    let w = world().await;
+    let mut writer = switch_scene(&w).await;
+    writer.set_pruned_snapshots(true);
+    let held = writer.batches_held();
+    let covers = writer.head();
+    w.store
+        .put_snapshot(covers, b"not the switch's object", UtcMicros::new(T0))
+        .await
+        .expect("other bytes at the switch's key");
+    let e = writer
+        .snapshot(UtcMicros::new(T0 + 190_000_000))
+        .await
+        .expect_err("the switch's put finds other bytes");
+    assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
+    assert_eq!(
+        writer.batches_held(),
+        held,
+        "a switch whose record never committed prunes nothing"
+    );
+    let engine = writer.engine().clone();
+    drop(writer);
+    advance_lease_clock(&w.admin_url, PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "scan", LEASE)
+        .await
+        .expect("the stopped writer's lease lapsed");
+    let switched = db
+        .records(1)
+        .await
+        .expect("records")
+        .iter()
+        .any(|r| matches!(r.body, Body::Snapshot { format: 5, .. }));
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    assert!(!switched, "the journal holds no switch");
+    let mut next = w
+        .start_format_2_with("successor", signed_custody(regtest()))
+        .await
+        .expect("a successor starts on the journal without the switch");
+    assert_eq!(next.engine(), &engine, "nothing was dropped");
+    assert_eq!(
+        next.batches_held(),
+        held,
+        "the successor's book is unpruned"
+    );
+    next.set_pruned_snapshots(true);
+    accepted(&mut next, place(A, 14, Side::Buy, 9_400_000, 1)).await;
+    next.snapshot(UtcMicros::new(T0 + 240_000_300))
+        .await
+        .expect("the next snapshot retries the switch");
+    let Body::Snapshot { format, .. } = last_body(&next).await else {
+        panic!("a snapshot record")
+    };
+    assert_eq!(format, 5, "the next snapshot is the switch");
+    assert!(next.batches_held() < held, "and it pruned");
+    let engine = next.engine().clone();
+    let pruned = next.batches_held();
+    next.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let (full, full_held) = full_replay_of(&w).await;
+    assert_eq!(full, engine, "a full replay meets the successor's engine");
+    assert_eq!(full_held, pruned, "and its batch map");
+}

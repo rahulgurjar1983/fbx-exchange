@@ -194,6 +194,7 @@ pub struct Writer {
     order_window: u64,
     queued_max: usize,
     compressed_snapshots: bool,
+    pruned_snapshots: bool,
 }
 
 enum StartupAudit {
@@ -625,6 +626,7 @@ impl Writer {
             order_window: fbx_budget::ORDER_WINDOW,
             queued_max: fbx_budget::QUEUED_MAX,
             compressed_snapshots: false,
+            pruned_snapshots: false,
         };
         writer.renew_now().await?;
         writer.found = writer.head();
@@ -651,6 +653,27 @@ impl Writer {
     #[must_use]
     pub const fn compressed_snapshots(&self) -> bool {
         self.compressed_snapshots
+    }
+
+    /// Makes the switch at the next snapshot of a record format 2 book not yet pruned: that
+    /// snapshot is encoding 5, and once its record commits the book keeps only K's batches
+    /// (spec 001zz section 5, S2b). Off, a writer writes encoding 5 only once its journal holds
+    /// the switch (S2a). A pruned book stays pruned whatever the setting; the exchange calls this
+    /// with `FBX_PRUNED_SNAPSHOTS`.
+    pub const fn set_pruned_snapshots(&mut self, pruned: bool) {
+        self.pruned_snapshots = pruned;
+    }
+
+    /// Whether this writer makes the switch.
+    #[must_use]
+    pub const fn pruned_snapshots(&self) -> bool {
+        self.pruned_snapshots
+    }
+
+    /// The batch entries the book holds: every batch before the switch, K's after it.
+    #[must_use]
+    pub fn batches_held(&self) -> usize {
+        self.book.batches_held()
     }
 
     /// Uses the exchange's persistent data directory for the archive breach marker.
@@ -1396,10 +1419,27 @@ impl Writer {
     /// Fails on a storage error, changing nothing; other bytes already at that position are an
     /// integrity breach, and any failure after the put, stop the writer.
     pub async fn snapshot(&mut self, now: UtcMicros) -> Result<Position, WriterError> {
+        self.snapshot_with(now, &mut || {}).await
+    }
+
+    /// [`Writer::snapshot`] with `halfway`, the hook the switch's sweep calls once half of the
+    /// batches outside K are gone, after the switch's record committed. [`Writer::snapshot`]
+    /// passes a hook that does nothing; a test passes one that ends the writer there (plan 1zz
+    /// S2b row 8).
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::snapshot`].
+    pub async fn snapshot_with(
+        &mut self,
+        now: UtcMicros,
+        halfway: &mut (dyn FnMut() + Send),
+    ) -> Result<Position, WriterError> {
         self.running()?;
         let head = self.chain.head();
+        let switch = self.book.ledgers.is_some() && !self.book.pruned && self.pruned_snapshots;
         let (bytes, format) = if self.book.ledgers.is_some() {
-            if self.book.pruned {
+            if self.book.pruned || switch {
                 (snapshot::encode_5(head, &self.book)?, SNAPSHOT_FORMAT_5)
             } else {
                 (snapshot::encode_4(head, &self.book)?, SNAPSHOT_FORMAT_2)
@@ -1449,6 +1489,9 @@ impl Writer {
         let latch = self.stop.latch();
         self.commit(tx).await?;
         self.book.snapshotted();
+        if switch {
+            self.book.switch_pruned_with(halfway);
+        }
         self.stop.unlatch(latch);
         Ok(head.position)
     }

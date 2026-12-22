@@ -59,6 +59,15 @@ SWITCH_NAMES = {
     "U27": "with the switch's object missing and an encoding-4 snapshot before it, the new reader fell back to that snapshot and replayed across the switch",
 }
 SWITCH_CHECK_IDS = list(SWITCH_NAMES)
+PRUNE_NAMES = {
+    "U28": "on a record format 2 journal the from release wrote an encoding-4 hourly snapshot, and this commit with FBX_PRUNED_SNAPSHOTS off (S2a) started from it",
+    "U29": "with FBX_PRUNED_SNAPSHOTS=true (S2b) it started from the same snapshot and its next hourly snapshot record is encoding 5, the switch",
+    "U30": "restarted, S2b started from the switch's encoding-5 object",
+    "U31": "rolled back to S2a (the setting unset) it started from the switch's object within START_BOUND and its next hourly snapshot is encoding 5, never 4",
+    "U32": "every restart served within START_BOUND and kept each user's open orders and balance",
+}
+PRUNE_CHECK_IDS = list(PRUNE_NAMES)
+PRUNE_STAGES = ("s2a", "s2b", "s2b_again", "rollback")
 SWITCH_FIXTURE = HERE / "switch_fixture.json"
 FALLBACK_FIXTURE = HERE / "switch_fallback_fixture.json"
 RETIMED_SAMPLE = HERE / "switch_retimed_sample.json"
@@ -165,7 +174,7 @@ def judge(before, after, facts):
         out["U12"].append(f"the read key made before reads {facts['read_key_status']}, same answer {facts['read_key_same']}")
     if facts["trade_key_status"] != 200 or facts["trade_key_orders"] != facts["bob_orders_before"]:
         out["U12"].append(f"the trade key reads {facts['trade_key_status']} with {facts['trade_key_orders']} orders, want {facts['bob_orders_before']}")
-    if facts["new_order_status"] != 200 or facts["new_order_reply"] != "accepted":
+    if not facts.get("unfunded") and (facts["new_order_status"] != 200 or facts["new_order_reply"] != "accepted"):
         out["U12"].append(f"a new order answered {facts['new_order_status']} {facts['new_order_reply']}")
     po, pn = facts["probes_old"], facts["probes_new"]
     for path in ("/v1/status", "/v1/live"):
@@ -238,6 +247,39 @@ def judge_snapshots(f):
     elif not read < int(rolled_seq):
         out["U22"].append(f"its start read {read} journal rows, not fewer than the {rolled_seq} its old-key snapshot covers: it replayed from the launch")
     return out
+
+
+def judge_prune(f):
+    out = {i: [] for i in PRUNE_CHECK_IDS}
+    st, bound = f["stages"], f["bound_s"]
+    if f["record_format"] != 2:
+        out["U28"].append(f"the journal is record format {f['record_format']}, not 2")
+    if f["old_format"] != 4:
+        out["U28"].append(f"the from release's hourly snapshot is encoding {f['old_format']}, not 4")
+    for name, check, at, pruned in (("s2a", "U28", f["old"], "off"), ("s2b", "U29", f["old"], "on"),
+                                    ("s2b_again", "U30", f["new"], "on"), ("rollback", "U31", f["new"], "off")):
+        if st[name]["line"] != start_line(at, False):
+            out[check].append(f"{name}'s start said {st[name]['line']!r}")
+        if st[name]["pruned"] != f"snapshots: pruned {pruned}":
+            out[check].append(f"{name} said {st[name]['pruned']!r}, not pruned {pruned}")
+    if f["new_format"] != 5:
+        out["U29"].append(f"S2b's hourly snapshot is encoding {f['new_format']}, not 5")
+    if not st["rollback"]["served_s"] < bound:
+        out["U31"].append(f"served {st['rollback']['served_s']:.1f} s after its process started, bound {bound:g} s")
+    if f["rolled_format"] != 5:
+        out["U31"].append(f"the rolled-back S2a's hourly snapshot is encoding {f['rolled_format']}, not 5")
+    for name in PRUNE_STAGES:
+        if not st[name]["served_s"] < bound:
+            out["U32"].append(f"{name} served {st[name]['served_s']:.1f} s after its process started, bound {bound:g} s")
+        if not st[name]["state_same"]:
+            out["U32"].append(f"{name} changed a user's open orders or balance")
+    return out
+
+
+def report_prune(results):
+    for i in PRUNE_CHECK_IDS:
+        print(f"{'FAIL' if results[i] else 'PASS'} prune {i} {PRUNE_NAMES[i]}{': ' + '; '.join(results[i])[:400] if results[i] else ''}", flush=True)
+    return sorted(i for i in PRUNE_CHECK_IDS if results[i])
 
 
 def report_snapshots(results):
@@ -547,6 +589,25 @@ def rollback_wait(now, snapshot_at, every, lead):
     return max(0, snapshot_at + every - lead - now)
 
 
+def launch_terms(tmp):
+    keys = []
+    for n in (1, 2):
+        pem = tmp / f"operator-{n}.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(pem)], check=True, capture_output=True)
+        der = subprocess.run(["openssl", "pkey", "-in", str(pem), "-pubout", "-outform", "DER"], check=True, capture_output=True).stdout
+        keys.append(der[-32:].hex())
+    work = tmp / "terms"
+    work.mkdir(mode=0o700)
+    r = subprocess.run(["bash", str(ROOT / "deploy" / "aws" / "launch-terms.sh"), *keys], env={**os.environ, "FBX_PILOT_CONFIG": str(work)},
+                       capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        die(f"launch-terms.sh exited {r.returncode}: {r.stderr[-500:]}")
+    path = work / "pilot-launch-terms.json"
+    os.chmod(work, 0o755)
+    os.chmod(path, 0o600)
+    return path
+
+
 def free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -595,6 +656,7 @@ class Rehearsal:
     def __init__(self, pil, k, project, env, invites, keys, plants, snapshots=False):
         self.pil, self.k, self.project, self.env, self.invites, self.keys, self.plants = pil, k, project, env, invites, keys, plants
         self.snapshots = snapshots
+        self.funded = True
         self.old_snapshot = None
         self.clock, self.sleep, self.say = time.time, time.sleep, say
         self.monotonic = time.monotonic
@@ -654,7 +716,7 @@ class Rehearsal:
             answer = None
         return status, answer, body
 
-    def wait_caught_up(self, deadline):
+    def wait_caught_up(self, deadline, required=True):
         interval = int(self.env["FBX_SEAL_INTERVAL_MS"]) / 1000
         steady, last = None, "no answer"
         while True:
@@ -669,6 +731,8 @@ class Rehearsal:
                 steady = None
                 last = answer if answer is not None else body.decode("utf-8", "replace") or "no answer"
             if now >= deadline:
+                if not required:
+                    return
                 die(f"/v1/status did not stay serving for two {interval * 1000:g} ms seal intervals within the wait: {last}")
             self.sleep(interval / 4)
 
@@ -699,26 +763,27 @@ class Rehearsal:
             u["account"] = sess.get("account")
             if not u["account"]:
                 die(f"{label}'s session opened no account")
-            if label != "dave":
+            if label != "dave" and self.funded:
                 st, _ = self.v1(u["client"], "POST", "/v1/faucet")
                 if st != 200:
                     die(f"{label}'s faucet claim answered {st}")
             self.users[label] = u
         a, b, c = self.users["alice"], self.users["bob"], self.users["carol"]
         self.order_ids = {}
-        for who, side, f, cid in ((a, "buy", 0.95, 1), (a, "buy", 0.94, 2), (b, "sell", 1.05, 3), (c, "buy", 0.97, 4)):
-            st, ans = self.v1(who["client"], "POST", "/v1/orders", {"client_id": cid, "side": side, "price": int(ticks * f), "lots": 2, "tif": "gtc"})
-            if st != 200 or ans.get("reply") != "accepted":
-                die(f"a resting {side} order answered {st} {ans}")
-            who.setdefault("orders", []).append(ans.get("order"))
-        st1, _ = self.v1(a["client"], "POST", "/v1/orders", {"client_id": 9, "side": "buy", "price": ticks, "lots": 1, "tif": "gtc"})
-        st2, _ = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 9, "side": "sell", "price": ticks, "lots": 1, "tif": "gtc"})
-        if st1 != 200 or st2 != 200:
-            die(f"the crossing pair answered {st1} {st2}")
-        for i in range(CYCLES):
-            st, ans = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 100 + i, "side": "sell", "price": int(ticks * 1.2), "lots": 1, "tif": "gtc"})
-            if st == 200 and isinstance(ans, dict) and ans.get("order"):
-                self.v1(b["client"], "DELETE", f"/v1/orders/{ans['order']}")
+        if self.funded:
+            for who, side, f, cid in ((a, "buy", 0.95, 1), (a, "buy", 0.94, 2), (b, "sell", 1.05, 3), (c, "buy", 0.97, 4)):
+                st, ans = self.v1(who["client"], "POST", "/v1/orders", {"client_id": cid, "side": side, "price": int(ticks * f), "lots": 2, "tif": "gtc"})
+                if st != 200 or ans.get("reply") != "accepted":
+                    die(f"a resting {side} order answered {st} {ans}")
+                who.setdefault("orders", []).append(ans.get("order"))
+            st1, _ = self.v1(a["client"], "POST", "/v1/orders", {"client_id": 9, "side": "buy", "price": ticks, "lots": 1, "tif": "gtc"})
+            st2, _ = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 9, "side": "sell", "price": ticks, "lots": 1, "tif": "gtc"})
+            if st1 != 200 or st2 != 200:
+                die(f"the crossing pair answered {st1} {st2}")
+            for i in range(CYCLES):
+                st, ans = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 100 + i, "side": "sell", "price": int(ticks * 1.2), "lots": 1, "tif": "gtc"})
+                if st == 200 and isinstance(ans, dict) and ans.get("order"):
+                    self.v1(b["client"], "DELETE", f"/v1/orders/{ans['order']}")
         for who, scope, name in ((a, "read", "read"), (b, "trade", "trade")):
             r = self.compose("exec", "-T", "exchange", "fbx-exchange", "key", "create", "--account", who["account"], "--scope", scope)
             if r.returncode != 0:
@@ -856,10 +921,10 @@ class Rehearsal:
         time.sleep(3)
         after = self.measure()
         b = self.users["bob"]
-        st, ans = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 5000, "side": "sell", "price": int(self.ticks * 1.25), "lots": 1, "tif": "gtc"})
+        st, ans = (None, {}) if not self.funded else self.v1(b["client"], "POST", "/v1/orders", {"client_id": 5000, "side": "sell", "price": int(self.ticks * 1.25), "lots": 1, "tif": "gtc"})
         if st == 200 and isinstance(ans, dict) and ans.get("order"):
             self.v1(b["client"], "DELETE", f"/v1/orders/{ans['order']}")
-        carried = {"to_image_id": docker("image", "inspect", "-f", "{{.Id}}", f"fbx-exchange:{self.project}").stdout.strip(),
+        carried = {"unfunded": not self.funded, "to_image_id": docker("image", "inspect", "-f", "{{.Id}}", f"fbx-exchange:{self.project}").stdout.strip(),
                    "from_start_s": first_wall - epoch, "bound_s": bound,
                    "bob_orders_before": len(before["users"]["bob"]["orders"].get("orders", [])),
                    "new_order_status": st, "new_order_reply": ans.get("reply") if isinstance(ans, dict) else None,
@@ -912,6 +977,19 @@ class Rehearsal:
         lines = [ln for ln in (log.stdout + log.stderr).splitlines() if ln.startswith("start: ")]
         return lines[-1] if lines else None
 
+    def pruned_said(self):
+        log = docker("logs", self.exchange)
+        lines = [ln for ln in (log.stdout + log.stderr).splitlines() if ln.startswith("snapshots: pruned ")]
+        return lines[-1] if lines else None
+
+    def snapshot_record(self, seq):
+        line = self.psql("journal", "SELECT line FROM journal WHERE kind = 'snapshot' "
+                         f"AND (line::jsonb->'body'->>'covers_seq')::bigint = {int(seq)} ORDER BY seq DESC LIMIT 1")
+        if not line:
+            die(f"no snapshot record covers seq {seq}")
+        record = json.loads(line)
+        return int(record["body"]["format"]), int(record.get("fmt", 1))
+
     def users_state(self):
         return {name: (u["orders_status"], u["orders"], u["balance_status"], u["balance"]) for name, u in self.measure()["users"].items()}
 
@@ -957,7 +1035,7 @@ class Rehearsal:
             if r.returncode != 0:
                 die(f"{label}: recreating the {service} exited {r.returncode}: {r.stderr[-500:]}")
 
-    def restage(self, images, compressed, label, count_reads=False, users=True):
+    def restage(self, images, compressed, label, count_reads=False, users=True, pruned=False):
         held = self.users_state() if users else None
         for name, ref in images.items():
             self.tag(name, ref)
@@ -965,6 +1043,10 @@ class Rehearsal:
             self.env["FBX_COMPRESSED_SNAPSHOTS"] = "true"
         else:
             self.env.pop("FBX_COMPRESSED_SNAPSHOTS", None)
+        if pruned:
+            self.env["FBX_PRUNED_SNAPSHOTS"] = "true"
+        else:
+            self.env.pop("FBX_PRUNED_SNAPSHOTS", None)
         self.stack.env = self.env
         read_before = self.quiet_counters(label) if count_reads else None
         self.recreate(label)
@@ -1020,6 +1102,28 @@ class Rehearsal:
         f["rolled"], f["keys_rolled"] = rolled_at, self.snapshot_keys(rolled_seq)
         f["stages"]["below"] = self.restage(from_images, False, "rolled back below S1a", count_reads=True)
         return report_snapshots(judge_snapshots(f))
+
+    def prune_restage(self, images, label, pruned):
+        stage = self.restage(images, False, label, pruned=pruned)
+        stage["pruned"] = self.pruned_said()
+        return stage
+
+    def prune_stages(self, to_images, bound, before, after, carried):
+        old_at, old_seq = self.old_snapshot
+        same = all((after["users"][n]["orders"], after["users"][n]["balance"]) == (b["orders"], b["balance"]) for n, b in before["users"].items())
+        old_format, record_format = self.snapshot_record(old_seq)
+        f = {"bound_s": bound, "old": old_at, "old_format": old_format, "record_format": record_format,
+             "stages": {"s2a": {"line": self.start_said(), "pruned": self.pruned_said(), "served_s": carried["from_start_s"], "state_same": same}}}
+        f["stages"]["s2b"] = self.prune_restage(to_images, "S2b", True)
+        new_at, new_seq = self.wait_snapshot(old_seq)
+        f["new"], f["new_format"] = new_at, self.snapshot_record(new_seq)[0]
+        say(f"S2b wrote its hourly snapshot of {new_at} in encoding {f['new_format']}")
+        f["stages"]["s2b_again"] = self.prune_restage(to_images, "S2b restarted", True)
+        f["stages"]["rollback"] = self.prune_restage(to_images, "rolled back to S2a", False)
+        rolled_at, rolled_seq = self.wait_snapshot(new_seq)
+        f["rolled"], f["rolled_format"] = rolled_at, self.snapshot_record(rolled_seq)[0]
+        say(f"the rolled-back S2a wrote its hourly snapshot of {rolled_at} in encoding {f['rolled_format']}")
+        return report_prune(judge_prune(f))
 
     def switch_load(self, records):
         self.compose("stop", "exchange", "front", timeout=900)
@@ -1176,10 +1280,11 @@ class Rehearsal:
             ident = self.users["bob"]["identity"]
             self.psql("kratos", f"UPDATE sessions SET active = false WHERE identity_id = '{ident}'")
 
-    def run_plants(self, control_after, carried):
+    def run_plants(self, control_after, carried, settle_s):
         seen, expect, restarted = set(), set(), False
         for name, new in PLANTS.items():
             self.plant_stage(name)
+            self.wait_caught_up(self.monotonic() + settle_s, required=False)
             expect |= new
             restarted = restarted or name == "sign_up_open"
             stage = {**carried, "epoch_step": 1 if restarted else 0}
@@ -1221,6 +1326,7 @@ def main():
     parser.add_argument("--from", dest="from_sha")
     parser.add_argument("--snapshots", action="store_true")
     parser.add_argument("--switch", action="store_true")
+    parser.add_argument("--prune", action="store_true")
     parser.add_argument("--record", metavar="DIR")
     parser.add_argument("--play-log", metavar="FILE")
     parser.add_argument("--settings-before", metavar="FILE")
@@ -1230,6 +1336,8 @@ def main():
         die("--plants and --snapshots are separate runs: the plants change the state the snapshot stages compare")
     if args.switch and (args.plants or args.snapshots):
         die("--switch is a separate run: it truncates the journal the other stages compare")
+    if args.prune and (args.plants or args.snapshots or args.switch):
+        die("--prune is a separate run: it launches a record format 2 journal")
     if args.record and not (args.play_log and args.settings_before and args.settings_after):
         die("--record needs --play-log, --settings-before and --settings-after")
     tools()
@@ -1283,20 +1391,25 @@ def main():
         files = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml"),
                  "-f", str(ROOT / "deploy" / "compose.invites.yaml"), "-f", str(ROOT / "check" / "smoke.compose.yaml"),
                  "-f", str(HERE / "upgrade_rehearsal.compose.yaml")]
+        if args.prune:
+            files += ["-f", str(HERE / "upgrade_prune.compose.yaml")]
         pil.FILES = files
         env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_INVITES_DIR": str(invites_dir), "FBX_ENVIRONMENT": "certification",
                "FBX_SEAL_INTERVAL_MS": "500", "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": str(free_port()), "FBX_MAIL_PORT": str(free_port()),
                "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture), "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
-        for v in ("FBX_LAUNCH_TERMS", "FBX_HOLDER", "FBX_LEASE_MS", "FBX_OPEN_REGISTRATION", "FBX_COMPRESSED_SNAPSHOTS"):
+        for v in ("FBX_LAUNCH_TERMS", "FBX_HOLDER", "FBX_LEASE_MS", "FBX_OPEN_REGISTRATION", "FBX_COMPRESSED_SNAPSHOTS", "FBX_PRUNED_SNAPSHOTS"):
             env.pop(v, None)
-        r = Rehearsal(pil, k, project, env, invites, keys, args.plants, args.snapshots)
+        if args.prune:
+            env["FBX_PRUNE_TERMS"] = str(launch_terms(tmp))
+        r = Rehearsal(pil, k, project, env, invites, keys, args.plants, args.snapshots or args.prune)
+        r.funded = not args.prune
         try:
             before, after, facts, carried = r.upgrade(from_images, to_images, bound)
             results = report(judge(before, after, facts), "upgrade")
             if results:
                 die(f"the upgrade turned {results} red")
             if args.plants:
-                r.run_plants(after, carried)
+                r.run_plants(after, carried, bound)
             if args.snapshots:
                 red = r.snapshot_stages(from_images, to_images, bound, carried, before, after)
                 if red:
@@ -1305,6 +1418,10 @@ def main():
                 red = r.switch_stages(older_images, to_images, bound)
                 if red:
                     die(f"the switch stages turned {red} red")
+            if args.prune:
+                red = r.prune_stages(to_images, bound, before, after, carried)
+                if red:
+                    die(f"the prune stages turned {red} red")
         finally:
             if args.record:
                 sys.path.insert(0, str(HERE))
@@ -1317,7 +1434,8 @@ def main():
             r.teardown()
     say(f"RESULT PASS: from {from_sha[:12]} to {to[:12]}, {len(CHECK_IDS)} checks green" + (f", {len(PLANTS)} planted breaks red as declared" if args.plants else "")
         + (f", {len(SNAPSHOT_CHECK_IDS)} snapshot checks green" if args.snapshots else "")
-        + (f", {len(SWITCH_CHECK_IDS)} switch checks green" if args.switch else ""))
+        + (f", {len(SWITCH_CHECK_IDS)} switch checks green" if args.switch else "")
+        + (f", {len(PRUNE_CHECK_IDS)} prune checks green" if args.prune else ""))
 
 
 if __name__ == "__main__":

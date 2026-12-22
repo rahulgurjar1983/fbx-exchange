@@ -91,6 +91,35 @@ pub fn snapshot_timings(
     )
 }
 
+/// Times one encoding-5 snapshot of a grown record format 2 state, for `examples/snapshot_speed.rs`.
+///
+/// It is the switch (spec 001zz section 5, S2b), encoding 5 of a book not yet pruned, or with
+/// `pruned` a snapshot after it, of a book holding K's batches alone.
+///
+/// The state is grown as [`snapshot_timings`] grows its state.
+///
+/// # Errors
+///
+/// Fails if `state` is not encoding-4 bytes, if the grown state does not encode, or if the
+/// object does not decompress under the ceiling to the bytes encoded.
+pub fn snapshot_timings_5(
+    state: &[u8],
+    batches: u64,
+    finished: u64,
+    pruned: bool,
+) -> Result<SnapshotTimings, String> {
+    let value = encoding4::decode(state)?;
+    let (head, mut book) = encoding4::parts(&value)?;
+    grow(head, &mut book, batches, finished)?;
+    if pruned {
+        book.switch_pruned();
+    }
+    timed(
+        &|| encode_5(head, &book).map_err(|e| e.to_string()),
+        &|bytes| encoding4::decode_5(bytes).map(|_v| ()),
+    )
+}
+
 /// Times one hourly snapshot of a grown record format 1 state, for `examples/snapshot_speed.rs`
 /// (plan 1zz S1b): encoding 3, the encoding of a journal launched without custody terms, as the
 /// pilot's is.

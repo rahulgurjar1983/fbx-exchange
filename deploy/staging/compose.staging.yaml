@@ -4,6 +4,7 @@ services:
   exchange:
     environment:
       FBX_SEAL_INTERVAL_MS: "500"
+      FBX_PRUNED_SNAPSHOTS: "true"
       FBX_LAUNCH_TERMS: /run/fbx-terms/terms.json
       FBX_CUSTODY_LISTEN: 0.0.0.0:9443
       FBX_CUSTODY_CA: /run/fbx-tls/client-ca.pem

@@ -14,8 +14,8 @@ origin="$(origin_effective)" || exit $?
 now="$(date +%s)"
 if marker_read; then
   own_marker
-  [ "$now" -lt "$deadline" ] \
-    || refuse "the $chain journal was launched at $(utc "$marker_launched"), older than the $journal_limit_hours h limit (deadline $(utc "$deadline")): run wipe.sh $chain, then up.sh $chain"
+  [ "$now" -lt "$limit_deadline" ] \
+    || refuse "the $chain journal was launched at $(utc "$marker_launched"), older than the $limit_hours h limit (deadline $(utc "$limit_deadline")): run wipe.sh $chain, then up.sh $chain"
   [ ! -f "$state/stopped" ] || refuse "$(cat "$state/stopped")"
   [ -d "$state" ] || refuse "the marker $marker is here but the state $state is not: run wipe.sh $chain"
 else
@@ -119,6 +119,7 @@ docker volume inspect "$FBX_STAGING_CHAIN_VOLUME" >/dev/null 2>&1 \
 kept=""
 [ ! -f "$state/launch" ] || kept="$(cat "$state/launch")"
 export FBX_STAGING_JOURNAL="$kept" FBX_STAGING_WALLET="fbx-staging-${kept:0:16}"
+deadline_before_services || exit 1
 if [ "$origin_changed" = yes ]; then
   compose up -d --wait --quiet-pull --force-recreate kratos \
     || { compose logs --no-color --tail 40 kratos >&2 || true; fail "the identity service did not restart with the public origin"; }
@@ -151,17 +152,10 @@ fi
 export FBX_STAGING_JOURNAL="$launch" FBX_STAGING_WALLET="fbx-staging-${launch:0:16}"
 compose up -d --wait custody || { compose logs --no-color --tail 40 custody >&2 || true; fail "the custody service did not start"; }
 
-if ! systemctl --user is-active --quiet "$timer.timer"; then
-  systemctl --user reset-failed "$timer.timer" "$timer.service" >/dev/null 2>&1 || true
-  systemd-run --user --quiet --unit "$timer" --on-calendar "$(utc "$deadline")" --timer-property=AccuracySec=1s \
-    --setenv=PATH="$PATH" --setenv=HOME="$HOME" ${FBX_STAGING_ROOT:+--setenv=FBX_STAGING_ROOT="$FBX_STAGING_ROOT"} \
-    "$BASH" "$here/stop.sh" "$chain" \
-    || fail "systemd-run --user could not arm the stop at the deadline; is the user's systemd manager running (loginctl show-user $(id -un) -p Linger)?"
-fi
-systemctl --user is-active --quiet "$timer.timer" || fail "the stop timer $timer.timer is not active"
 
 page="$(compose port exchange 8081 | head -n 1)"
 page_at="http://$page"
 [ -z "$origin" ] || page_at="$origin"
 echo "PASS: $project is up on $chain: journal $launch, page $page_at, custody $FBX_CUSTODY_IMAGE with the wallet $FBX_STAGING_WALLET, chain volume $FBX_STAGING_CHAIN_VOLUME"
-echo "deadline $deadline: the journal was launched at $(utc "$marker_launched"); the stack stops at $(utc "$deadline") ($journal_limit_hours h), then run wipe.sh $chain"
+echo "deadline $limit_deadline: the journal was launched at $(utc "$marker_launched"); the stack stops at $(utc "$limit_deadline") ($limit_hours h), then run wipe.sh $chain"
+[ -f "$state/extended" ] || echo "after the first hourly snapshot (encoding 5, the switch), extend.sh $chain moves the deadline to $(utc "$long_deadline") ($journal_long_hours h)"

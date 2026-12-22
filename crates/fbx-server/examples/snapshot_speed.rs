@@ -10,15 +10,19 @@
 //!   state with [`FORMAT_2_LIMIT`] more batch entries, the supported limit of a format-2 journal
 //!   until plan 1zz S2 bounds the batches, and the same 1,000 filled orders. Encode plus compress
 //!   must take less than half of `WEDGED`: the margin for a slower host than the one measuring.
+//! - Encoding 5, the switch (spec 001zz section 5, S2b): the same grown encoding-4 state with
+//!   [`PILOT_BATCHES`] more batch entries, not yet pruned, snapshotted in encoding 5 as the first
+//!   snapshot of a writer with `FBX_PRUNED_SNAPSHOTS` does, inside half of `WEDGED`; and the same
+//!   state pruned, a snapshot after the switch, inside half of `WEDGED`.
 //!
 //! Each run's peak memory, the process's high-water mark from a reset before the run, must be at
 //! most half of the pilot host's 2 GiB (a t3.small), leaving the other half to everything else
 //! the host runs. Exits 1 if any bound is broken or the peak cannot be read.
 //!
-//! `cargo run --release --locked -p fbx-server --example snapshot_speed` runs both checks, encoding
-//! 4 first, before encoding 3's larger state has grown the process's heap;
-//! `... -- 3 <batches>` or `... -- 4 <batches>` runs one encoding at another size against the
-//! same bounds.
+//! `cargo run --release --locked -p fbx-server --example snapshot_speed` runs every check, encoding
+//! 4 first, then the switch and the pruned book, before encoding 3's larger state has grown the
+//! process's heap; `... -- 3 <batches>`, `4`, `5` (the switch) or `5p` (pruned) runs one at
+//! another size against the same bounds.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -73,25 +77,50 @@ fn peak_bytes() -> Result<u64, String> {
         .ok_or_else(|| "/proc/self/status has no VmHWM line in kB".to_owned())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Three,
+    Four,
+    Switch,
+    Pruned,
+}
+
+impl Form {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Three => "3",
+            Self::Four => "4",
+            Self::Switch => "5-switch",
+            Self::Pruned => "5-pruned",
+        }
+    }
+}
+
 struct Check {
-    encoding: u8,
+    form: Form,
     batches: u64,
     step_limit: Duration,
     step_limit_name: &'static str,
 }
 
 fn run(check: &Check) -> Result<bool, String> {
-    let (name, time): (&str, Timer) = if check.encoding == 3 {
-        ("snapshot_encoding_3.hex", fbx_server::snapshot_timings_3)
-    } else {
-        ("snapshot_encoding_4.hex", fbx_server::snapshot_timings)
+    let (name, time): (&str, Timer) = match check.form {
+        Form::Three => ("snapshot_encoding_3.hex", fbx_server::snapshot_timings_3),
+        Form::Four => ("snapshot_encoding_4.hex", fbx_server::snapshot_timings),
+        Form::Switch => ("snapshot_encoding_4.hex", |s, b, f| {
+            fbx_server::snapshot_timings_5(s, b, f, false)
+        }),
+        Form::Pruned => ("snapshot_encoding_4.hex", |s, b, f| {
+            fbx_server::snapshot_timings_5(s, b, f, true)
+        }),
     };
     let state = fixture(name)?;
     reset_peak()?;
     let t = time(&state, check.batches, FINISHED).map_err(|e| {
         format!(
             "encoding {} at {} batches: {e}",
-            check.encoding, check.batches
+            check.form.name(),
+            check.batches
         )
     })?;
     let peak = peak_bytes()?;
@@ -100,7 +129,7 @@ fn run(check: &Check) -> Result<bool, String> {
         "SNAPSHOT encoding={} batches={} finished={FINISHED} encoded_bytes={} compressed_bytes={} \
          encode_ms={} compress_ms={} step_ms={} limit_ms={} ({}) decompress_ms={} decode_ms={} \
          peak_bytes={peak} peak_limit_bytes={PEAK_MEMORY_BYTES} ceiling_bytes={}",
-        check.encoding,
+        check.form.name(),
         check.batches,
         t.encoded_bytes,
         t.compressed_bytes,
@@ -117,7 +146,7 @@ fn run(check: &Check) -> Result<bool, String> {
     if step >= check.step_limit {
         println!(
             "FAIL encoding {}: encode plus compress took {} ms, not under {} ({} ms)",
-            check.encoding,
+            check.form.name(),
             step.as_millis(),
             check.step_limit_name,
             check.step_limit.as_millis()
@@ -128,14 +157,14 @@ fn run(check: &Check) -> Result<bool, String> {
         println!(
             "FAIL encoding {}: the peak memory {peak} bytes is over {PEAK_MEMORY_BYTES} bytes, \
              half the pilot host's",
-            check.encoding
+            check.form.name()
         );
         good = false;
     }
     if good {
         println!(
             "PASS encoding {} at {} batches: {} ms under {}, peak {peak} bytes",
-            check.encoding,
+            check.form.name(),
             check.batches,
             step.as_millis(),
             check.step_limit_name
@@ -146,7 +175,7 @@ fn run(check: &Check) -> Result<bool, String> {
 
 fn format_1(batches: u64) -> Check {
     Check {
-        encoding: 3,
+        form: Form::Three,
         batches,
         step_limit: fbx_budget::WEDGED,
         step_limit_name: "WEDGED",
@@ -154,8 +183,12 @@ fn format_1(batches: u64) -> Check {
 }
 
 fn format_2(batches: u64) -> Check {
+    format_2_as(Form::Four, batches)
+}
+
+fn format_2_as(form: Form, batches: u64) -> Check {
     Check {
-        encoding: 4,
+        form,
         batches,
         step_limit: fbx_budget::WEDGED.checked_div(2).unwrap_or_default(),
         step_limit_name: "half of WEDGED",
@@ -165,7 +198,12 @@ fn format_2(batches: u64) -> Check {
 fn checks() -> Result<Vec<Check>, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [] => Ok(vec![format_2(FORMAT_2_LIMIT), format_1(PILOT_BATCHES)]),
+        [] => Ok(vec![
+            format_2(FORMAT_2_LIMIT),
+            format_2_as(Form::Switch, PILOT_BATCHES),
+            format_2_as(Form::Pruned, PILOT_BATCHES),
+            format_1(PILOT_BATCHES),
+        ]),
         [encoding, batches] => {
             let batches = batches
                 .parse::<u64>()
@@ -173,10 +211,12 @@ fn checks() -> Result<Vec<Check>, String> {
             match encoding.as_str() {
                 "3" => Ok(vec![format_1(batches)]),
                 "4" => Ok(vec![format_2(batches)]),
-                other => Err(format!("the encoding is 3 or 4, not {other}")),
+                "5" => Ok(vec![format_2_as(Form::Switch, batches)]),
+                "5p" => Ok(vec![format_2_as(Form::Pruned, batches)]),
+                other => Err(format!("the encoding is 3, 4, 5 or 5p, not {other}")),
             }
         }
-        _ => Err("give no arguments, or an encoding (3 or 4) and a batch count".to_owned()),
+        _ => Err("give no arguments, or an encoding (3, 4, 5 or 5p) and a batch count".to_owned()),
     }
 }
 
