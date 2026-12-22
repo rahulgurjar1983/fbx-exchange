@@ -374,6 +374,43 @@ fn the_plain_words_name_the_record_the_rail_the_journal_and_the_signatures_still
     }
 }
 
+/// Plan 1zzc section 6: the tool cannot read a withdrawal's state, so every `not_paid` it shows
+/// says that the exchange refuses it when the withdrawal is ambiguous, and why; a `paid` does not.
+#[test]
+fn the_operator_tool_says_a_not_paid_of_an_ambiguous_withdrawal_is_refused() {
+    let pin = vector_pin();
+    let words = |outcome: &str| {
+        fbx_operator::describe(
+            &fbx_operator::draft(
+                "attempt_resolved",
+                &fields(&[
+                    ("id", "27"),
+                    ("attempt", "1"),
+                    ("occurrence", "1"),
+                    ("outcome", outcome),
+                    ("block.hash", &"ab".repeat(32)),
+                    ("block.height", "870009"),
+                    ("evidence", "both operators read the chain"),
+                ]),
+                &pin,
+                0x7101,
+            )
+            .expect("a draft"),
+        )
+        .expect("words")
+    };
+    let reason = "an ambiguous withdrawal is refunded only by a failure that relates: cancel its live attempts";
+    let not_paid = words("not_paid");
+    for shown in [
+        "If withdrawal 27 is ambiguous, the exchange refuses this",
+        reason,
+    ] {
+        assert!(not_paid.contains(shown), "{shown} is in: {not_paid}");
+    }
+    let paid = words("paid");
+    assert!(!paid.contains(reason), "a paid is not refused: {paid}");
+}
+
 #[test]
 fn key_prints_the_journal_operator_key_of_an_openssh_public_key() {
     let h = Harness::new(&[]);

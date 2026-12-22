@@ -18191,6 +18191,23 @@ async fn w27_resolved(
     nonce: &str,
 ) -> Result<Position, WriterError> {
     let launch = writer.launch_hash().await.expect("the launch hash");
+    writer
+        .pilot_inventory(
+            w27_resolution(launch, outcome, occurrence, keys, nonce),
+            pilot_now(),
+        )
+        .await
+}
+
+/// An `attempt_resolved` of withdrawal 27's attempt 1 in the journal launched as `launch`,
+/// signed by `keys`.
+fn w27_resolution(
+    launch: fbx_journal::RecordHash,
+    outcome: &str,
+    occurrence: u64,
+    keys: &[SigningKey],
+    nonce: &str,
+) -> CustodyEvent {
     let kind = |operators| PilotKind::AttemptResolved {
         attempt: 1,
         block: fbx_journal::PilotBlock {
@@ -18215,12 +18232,7 @@ async fn w27_resolved(
         })
         .collect();
     signatures.sort_by(|a, b| a.operator.cmp(&b.operator));
-    writer
-        .pilot_inventory(
-            CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(signatures)))),
-            pilot_now(),
-        )
-        .await
+    CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(signatures))))
 }
 
 /// Writes withdrawal 27's failure with `proof` and `network_fee`, and asserts it is journaled
@@ -18363,32 +18375,149 @@ async fn an_ambiguous_withdrawal_needs_both_operators_to_resolve() {
         );
     }
     assert_eq!(w27_books(&mut writer).0, WithdrawalState::Ambiguous);
-    let (_, funds, _, owed) = w27_books(&mut writer);
-    w27_resolved(&mut writer, "not_paid", 1, &keys, &"2".repeat(32))
-        .await
-        .expect("both operators found that nothing paid");
+    let books = w27_books(&mut writer);
+    refused_not_paid(
+        "both operators' not_paid",
+        w27_resolved(&mut writer, "not_paid", 1, &keys, &"2".repeat(32)).await,
+    );
     assert_eq!(
         w27_books(&mut writer),
-        (
-            WithdrawalState::Failed,
-            Funds {
-                btc_available: funds.btc_available + 20_000,
-                ..funds
-            },
-            0,
-            owed
-        ),
-        "the hold returns and no fee is booked"
+        books,
+        "the hold stays, no fee is booked and the withdrawal stays ambiguous"
     );
     refused(
-        "one custody report reversing the failure both operators made",
+        "one custody report reversing the ambiguous failure",
         writer.failure_reversed(W27, 1, pilot_now()).await,
     );
     refused(
-        "a reopening of the operators' not_paid resolution",
+        "a reopening of a resolution that was never journaled",
         writer.reopened(W27, 1, 1, pilot_now()).await,
     );
     replays_alike(&w, writer).await;
+}
+
+/// Plan 1zzc section 6: why the writer refuses a `not_paid` of an ambiguous withdrawal.
+const NOT_PAID_AMBIGUOUS: &str =
+    "an ambiguous withdrawal is refunded only by a failure that relates: cancel its live attempts";
+
+/// Asserts `result` is the writer's refusal of a `not_paid` of an ambiguous withdrawal.
+fn refused_not_paid<T: std::fmt::Debug>(name: &str, result: Result<T, WriterError>) {
+    let e = result.expect_err(name);
+    assert!(
+        e.is_refused() && e.to_string().contains(NOT_PAID_AMBIGUOUS),
+        "{name}: {e:?}"
+    );
+}
+
+/// Plan 1zzc T1, the Bitcoin half: both operators' `not_paid` of an ambiguous withdrawal, by the
+/// writer's call and by the operator tool's record, is refused and changes nothing. No record is
+/// written, the funds, hold, debt and state stay, and the refused record's nonce stays unused, so
+/// a later `paid` signed with that nonce is taken.
+#[tokio::test]
+async fn a_not_paid_of_an_ambiguous_bitcoin_withdrawal_is_refused_and_changes_nothing() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    let books = w27_books(&mut writer);
+    let count = writer.records().await.expect("records").len();
+    let nonce = "5".repeat(32);
+    refused_not_paid(
+        "both operators' not_paid",
+        w27_resolved(&mut writer, "not_paid", 1, &operators(), &nonce).await,
+    );
+    let pin = tool_pin(&mut writer).await;
+    let tool = tool_event(
+        &pin,
+        "attempt_resolved",
+        &[
+            ("id", "27"),
+            ("attempt", "1"),
+            ("occurrence", "1"),
+            ("outcome", "not_paid"),
+            ("block.hash", &"ab".repeat(32)),
+            ("block.height", "870009"),
+            ("evidence", "both operators read the chain"),
+        ],
+        0x5101,
+        &[0, 1],
+    )
+    .expect("an event");
+    refused_not_paid(
+        "the operator tool's not_paid",
+        writer.pilot_inventory(tool, pilot_now()).await,
+    );
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "a refused not_paid writes nothing"
+    );
+    assert_eq!(
+        w27_books(&mut writer),
+        books,
+        "the hold stays, no fee is booked and the withdrawal stays ambiguous"
+    );
+    let (_, funds, _, owed) = books;
+    w27_resolved(&mut writer, "paid", 1, &operators(), &nonce)
+        .await
+        .expect("the refused not_paid left its nonce unused");
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::Completed, funds, 0, owed - 21_410),
+        "a later paid is booked once"
+    );
+    replays_alike(&w, writer).await;
+}
+
+/// Plan 1zzc T2: a journal holding both operators' `not_paid` of an ambiguous withdrawal, with the
+/// balance block an older writer wrote for it, is refused on replay.
+#[tokio::test]
+async fn a_journal_holding_an_ambiguous_not_paid_is_refused_on_replay() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    let launch = writer.launch_hash().await.expect("the launch hash");
+    let records = writer.records().await.expect("records");
+    writer.release().await.expect("a clean stop");
+    let fixture = mainnet_journal();
+    let mut released: serde_json::Value =
+        serde_json::from_str(&fixture[W27_COMPLETED_AT - 2].to_line().expect("a line"))
+            .expect("json");
+    assert_eq!(
+        (
+            &released["account"],
+            &released["kind"],
+            &released["body"]["asset"]
+        ),
+        (
+            &serde_json::json!(format!("{:032x}", PILOT_A001.get())),
+            &serde_json::json!("balance"),
+            &serde_json::json!("BTC")
+        ),
+        "the vector's BTC balance of a001 after withdrawal 27"
+    );
+    released["body"]["available"] = serde_json::json!("30000");
+    released["body"]["held"] = serde_json::json!("0");
+    let released = Record::parse_line(&released.to_string())
+        .expect("the released balance")
+        .body;
+    let resolution = w27_resolution(launch, "not_paid", 1, &operators(), &"6".repeat(32));
+    let other = world().await;
+    let Err(refused) = try_mainnet_writer_with(
+        &other,
+        &records,
+        &[
+            (Some(PILOT_A001), Body::Custody(resolution)),
+            (Some(PILOT_A001), released),
+        ],
+    )
+    .await
+    else {
+        panic!("a journal holding an ambiguous not_paid replayed");
+    };
+    assert!(
+        refused.to_string().contains(NOT_PAID_AMBIGUOUS),
+        "{refused:?}"
+    );
 }
 
 /// Plan 1zr S6, "Custody outcomes on uncertain attempts": custody may report that a prepared
@@ -18465,36 +18594,26 @@ async fn an_ambiguous_withdrawal_resolved_paid_by_both_operators_completes() {
 }
 
 #[tokio::test]
-async fn an_ambiguous_report_with_a_fee_resolved_not_paid_books_its_fee_once_with_the_house_balance()
- {
+async fn an_ambiguous_report_with_a_fee_resolved_not_paid_is_refused_and_books_no_fee() {
     let w = world().await;
     let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
     w27_ambiguous(&mut writer, w27_proof(txid32(W27_SEND_TXID)), 1_410).await;
-    let (_, funds, _, owed) = w27_books(&mut writer);
+    let books = w27_books(&mut writer);
     let count = writer.records().await.expect("records").len();
-    w27_resolved(&mut writer, "not_paid", 1, &operators(), &"4".repeat(32))
-        .await
-        .expect("both operators found that nothing paid");
-    let records = writer.records().await.expect("records");
-    let added = new_records(&records, count);
-    assert_eq!(
-        added.len(),
-        3,
-        "the resolution, the account's balance and the BTC house's: {added:?}"
+    refused_not_paid(
+        "both operators' not_paid of a report with a fee",
+        w27_resolved(&mut writer, "not_paid", 1, &operators(), &"4".repeat(32)).await,
     );
-    assert_eq!(added[2].0, Some(ledger_id(Ledger::House, Asset::Btc)));
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, count).len(),
+        0,
+        "no resolution, no balance and no house block"
+    );
     assert_eq!(
         w27_books(&mut writer),
-        (
-            WithdrawalState::Failed,
-            Funds {
-                btc_available: funds.btc_available + 20_000,
-                ..funds
-            },
-            0,
-            owed - 1_410
-        ),
-        "the hold returns and the report's fee is booked once"
+        books,
+        "the hold stays and the report's fee is not booked"
     );
     replays_alike(&w, writer).await;
 }
@@ -18756,7 +18875,8 @@ async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_re
 }
 
 #[tokio::test]
-async fn an_ambiguous_withdrawal_resolved_with_the_tool_s_record_returns_the_hold() {
+async fn an_ambiguous_withdrawal_resolved_not_paid_with_the_tool_s_record_is_refused_and_keeps_the_hold()
+ {
     let w = world().await;
     let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
     w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
@@ -18779,11 +18899,15 @@ async fn an_ambiguous_withdrawal_resolved_with_the_tool_s_record_returns_the_hol
         )
     };
     resolution(&[0], 0x5001).expect_err("the journal's grammar takes no resolution with one key");
-    writer
-        .pilot_inventory(resolution(&[0, 1], 0x5002).expect("an event"), pilot_now())
-        .await
-        .expect("both operators");
-    assert_eq!(w27_books(&mut writer).0, WithdrawalState::Failed);
+    let books = w27_books(&mut writer);
+    refused_not_paid(
+        "both operators' not_paid, as the tool signs it",
+        writer
+            .pilot_inventory(resolution(&[0, 1], 0x5002).expect("an event"), pilot_now())
+            .await,
+    );
+    assert_eq!(w27_books(&mut writer), books, "the hold stays");
+    assert_eq!(books.0, WithdrawalState::Ambiguous);
     replays_alike(&w, writer).await;
 }
 

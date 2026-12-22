@@ -3779,19 +3779,7 @@ async fn an_ambiguous_ethereum_resolution_books_its_own_receipt() {
     let mut not_paid = s.clone();
     let reverted = Resolve::not_paid(1, 45_000, RESOLVED_NONCE);
     not_paid.resolve_withdrawal(&withdrawal, &reverted, CREDITED, 0, reverted.fee());
-    both_take(
-        &not_paid,
-        "a not_paid resolution of the ambiguous send with its gas",
-    )
-    .await;
-    let book = taken(&not_paid.records, "the not_paid resolution").await;
-    assert_eq!(state_of(&book, &withdrawal), State::Failed);
-    assert_eq!(held(&book), None, "the hold came back");
-    assert_eq!(
-        eth_house(&book),
-        wei(FUNDED - fee(45_000)),
-        "the ETH house paid the reverted send's gas once"
-    );
+    both_refuse_naming(&not_paid, NOT_PAID_AMBIGUOUS, NOT_PAID_AMBIGUOUS).await;
     let mut over = s.clone();
     let above = Resolve::paid(1, 60_001, RESOLVED_NONCE);
     over.resolve_withdrawal(&withdrawal, &above, CREDITED - WITHDRAWN, 0, above.fee());
@@ -3816,12 +3804,71 @@ async fn an_ambiguous_ethereum_resolution_books_its_own_receipt() {
         0,
         fee(21_000) + reverted.fee(),
     );
-    both_refuse_naming(
-        &twice,
-        "a not_paid resolution books its receipt's gas once",
-        "a not_paid resolution books its receipt's gas once",
-    )
-    .await;
+    both_refuse_naming(&twice, NOT_PAID_AMBIGUOUS, NOT_PAID_AMBIGUOUS).await;
+}
+
+/// Plan 1zzc section 6: why the writer and the checker refuse a `not_paid` of an ambiguous
+/// withdrawal.
+const NOT_PAID_AMBIGUOUS: &str =
+    "an ambiguous withdrawal is refunded only by a failure that relates: cancel its live attempts";
+
+/// Plan 1zzc T1, the Ethereum half: both operators' `not_paid` of an ambiguous withdrawal in plan
+/// 1zr's form, with its receipt, is refused by the writer's call and changes nothing. No record
+/// is written, the snapshot state stays, and the refused record's nonce stays unused, so a later
+/// `paid` signed with that nonce is taken, and a replay of the journal and the checker take what
+/// the writer wrote.
+#[tokio::test]
+async fn a_not_paid_of_an_ambiguous_ethereum_withdrawal_is_refused_and_changes_nothing() {
+    let (s, withdrawal, _) = ambiguous_withdrawal(false);
+    let (chain, mut book) = crate::replay::replay(&s.records, &mut Free)
+        .await
+        .expect("the ambiguous withdrawal");
+    let time = s.records.last().expect("records").time;
+    let state = crate::encoding4::state(chain.head(), &book).expect("the state");
+    let event = |r: &Resolve| {
+        CustodyEvent::pilot_rules(
+            "attempt_resolved",
+            &resolution_body(&s, &withdrawal, r, false),
+        )
+        .expect("a plan 1zr resolution")
+    };
+    let mut tx = crate::book::Tx::new(chain.clone(), time);
+    let refused = book
+        .pilot_inventory(
+            &mut tx,
+            event(&Resolve::not_paid(1, 45_000, RESOLVED_NONCE)),
+        )
+        .expect_err("a not_paid of an ambiguous withdrawal");
+    assert!(
+        refused.is_refused() && refused.to_string().contains(NOT_PAID_AMBIGUOUS),
+        "{refused:?}"
+    );
+    assert!(tx.records.is_empty(), "a refused not_paid writes nothing");
+    assert_eq!(
+        crate::encoding4::state(chain.head(), &book).expect("the state"),
+        state,
+        "the hold, the house, the state and the nonces stay"
+    );
+    assert_eq!(state_of(&book, &withdrawal), State::Ambiguous);
+    let mut tx = crate::book::Tx::new(chain, time);
+    let paid = Resolve::paid(1, 50_000, RESOLVED_NONCE);
+    book.pilot_inventory(&mut tx, event(&paid))
+        .expect("the refused not_paid left its nonce unused");
+    assert_eq!(state_of(&book, &withdrawal), State::Completed);
+    assert_eq!(
+        eth_house(&book),
+        wei(FUNDED - paid.fee()),
+        "the ETH house paid the paid receipt's gas once"
+    );
+    let mut journal = s.records.clone();
+    journal.extend(tx.records);
+    let replayed = taken(&journal, "the writer's records").await;
+    assert_eq!(state_of(&replayed, &withdrawal), State::Completed);
+    assert_eq!(
+        checker_fails(&journal),
+        Vec::<String>::new(),
+        "the checker takes the writer's records"
+    );
 }
 
 #[tokio::test]
@@ -4130,15 +4177,39 @@ async fn a_bitcoin_resolution_is_taken_only_for_an_ambiguous_withdrawal() {
             "asset": "BTC", "available": "30000", "book": null, "held": "0", "reserved": "0",
         }),
     );
-    let control = bitcoin_in_flight_with(&[ambiguous, bitcoin_resolution("not_paid"), released]);
+    let not_paid =
+        bitcoin_in_flight_with(&[ambiguous.clone(), bitcoin_resolution("not_paid"), released]);
+    refused_with(&not_paid, NOT_PAID_AMBIGUOUS).await;
+    assert!(
+        checker_fails(&not_paid)
+            .iter()
+            .any(|f| f.contains(NOT_PAID_AMBIGUOUS)),
+        "the checker refuses a not_paid of an ambiguous Bitcoin withdrawal"
+    );
+    let paid_out = planted(
+        account,
+        "balance",
+        serde_json::json!({
+            "asset": "BTC", "available": "10000", "book": null, "held": "0", "reserved": "0",
+        }),
+    );
+    let house_fee = planted(
+        Some(house_ledger(Asset::Btc)),
+        "balance",
+        serde_json::json!({
+            "asset": "BTC", "available": "-1410", "book": null, "held": "0", "reserved": "0",
+        }),
+    );
+    let control =
+        bitcoin_in_flight_with(&[ambiguous, bitcoin_resolution("paid"), paid_out, house_fee]);
     let book = taken(
         &control,
-        "an ambiguous Bitcoin withdrawal resolved in record format 2's form",
+        "an ambiguous Bitcoin withdrawal resolved paid in record format 2's form",
     )
     .await;
     assert_eq!(
         book.ledgers.as_ref().expect("custody").withdrawals[&id].state,
-        State::Failed
+        State::Completed
     );
     assert_eq!(
         checker_fails(&control),

@@ -1446,6 +1446,7 @@ def mainnet_plants():
     relating = lambda attempts=(1,): [btc_fail(1, cancel_txid, 2000, attempts=attempts), balance(SEAT_A, "BTC", 30000, at(1508)), balance(btc_house_ledger, "BTC", -2000, at(1508))]
     reopened_paid = [mk("withdrawal_reopened", {"attempt": 1, "id": Seq("btc request"), "occurrence": 1}, at(1531), SEAT_A), balance(SEAT_A, "BTC", 10000, at(1531), held=20000), balance(btc_house_ledger, "BTC", 0, at(1531))]
     ambiguity = "from ambiguous only a failure whose proof relates to our own attempts is taken"
+    not_paid_ambiguous = "an ambiguous withdrawal is refunded only by a failure that relates: cancel its live attempts"
     house_check = "an Ethereum authorization has a journaled house address on its network"
     refused = {
         "an Ethereum authorization before any network house address": (mutated(no_early_house, after("usdt authorized", early_house), end_at("early house")), house_check),
@@ -1675,8 +1676,9 @@ def mainnet_plants():
         "a bump of an ambiguous withdrawal": (mutated(*ambiguous, after("ambiguous", tail(btc_auth(2, "bump", SPENT))), end_at("tail")), "attempt_authorized follows the withdrawal_prepared state machine"),
         "a resolution of an ambiguous withdrawal signed by one operator": (mutated(*ambiguous, after("ambiguous", tail(btc_resolved("not_paid", [0]))), end_at("tail")), "attempt_resolved.operators has its type and grammar"),
         "a relating failure after an ambiguous one that returns the hold twice": (mutated(btc_without_completion, after("btc sent", *btc_cancel, btc_fail(1, stranger_spend, 0, "ambiguous"), btc_fail(2, cancel_txid, 2000), balance(SEAT_A, "BTC", 50000, at(1508)), tail(balance(btc_house_ledger, "BTC", -2000, at(1508)))), end_at("tail")), "the balance is the one before plus its cause's move"),
-        "a reversal of the failure a not_paid resolution made from ambiguous": (mutated(*ambiguous, after("ambiguous", btc_resolved("not_paid"), balance(SEAT_A, "BTC", 30000, at(1509)), mk("withdrawal_failure_reversed", {"id": Seq("btc request"), "occurrence": 1}, at(1510), SEAT_A), tail(balance(SEAT_A, "BTC", 10000, at(1510), held=20000))), end_at("tail")), "a failure both operators made from an ambiguous one is not reversed by a custody report"),
-        "a not_paid resolution made from ambiguous, reopened": (mutated(*ambiguous, after("ambiguous", btc_resolved("not_paid"), balance(SEAT_A, "BTC", 30000, at(1509)), tail(mk("withdrawal_reopened", {"attempt": 1, "id": Seq("btc request"), "occurrence": 1}, at(1510), SEAT_A))), end_at("tail")), "a not_paid resolution made from ambiguous is not reopened"),
+        "a reversal of the failure a not_paid resolution made from ambiguous": (mutated(*ambiguous, after("ambiguous", btc_resolved("not_paid"), balance(SEAT_A, "BTC", 30000, at(1509)), mk("withdrawal_failure_reversed", {"id": Seq("btc request"), "occurrence": 1}, at(1510), SEAT_A), tail(balance(SEAT_A, "BTC", 10000, at(1510), held=20000))), end_at("tail")), "a failure both operators made from an ambiguous one is not reversed by a custody report", [not_paid_ambiguous]),
+        "a not_paid resolution made from ambiguous, reopened": (mutated(*ambiguous, after("ambiguous", btc_resolved("not_paid"), balance(SEAT_A, "BTC", 30000, at(1509)), tail(mk("withdrawal_reopened", {"attempt": 1, "id": Seq("btc request"), "occurrence": 1}, at(1510), SEAT_A))), end_at("tail")), "a not_paid resolution made from ambiguous is not reopened", [not_paid_ambiguous]),
+        "an ambiguous failure resolved not_paid by both operators": (mutated(*ambiguous, after("ambiguous", btc_resolved("not_paid"), *released(0)), end_at("tail")), not_paid_ambiguous),
     }
     taken = {
         "an Ethereum authorization after the other rail journals the network house": mutated(drop("house usdt")),
@@ -1727,7 +1729,6 @@ def mainnet_plants():
         "a failure spent by our own cancel returns the hold": mutated(btc_without_completion, after("btc sent", *btc_cancel, btc_fail(1, cancel_txid, 2000), *released(2000, at(1508))), end_at("tail")),
         "an ambiguous failure, then a failure spent by our own cancel, returns the hold once": mutated(btc_without_completion, after("btc sent", *btc_cancel, btc_fail(1, stranger_spend, 0), btc_fail(2, cancel_txid, 2000), *released(2000, at(1508))), end_at("tail")),
         "an ambiguous failure, then a completion": mutated(*ambiguous, after("ambiguous", mk("withdrawal_completed", {"attempt": 1, "block": block("btc 2", 870007), "id": Seq("btc request"), "network_fee": "1410", "occurrence": 1, "txid": btc_txid}, at(1509), SEAT_A), balance(SEAT_A, "BTC", 10000, at(1509)), tail(balance(btc_house_ledger, "BTC", -1410, at(1509)))), end_at("tail")),
-        "an ambiguous failure resolved not_paid by both operators returns the hold": mutated(*ambiguous, after("ambiguous", btc_resolved("not_paid"), *released(0)), end_at("tail")),
         "an ambiguous failure resolved paid by both operators completes it": mutated(*ambiguous, after("ambiguous", btc_resolved("paid"), balance(SEAT_A, "BTC", 10000, at(1509)), tail(balance(btc_house_ledger, "BTC", -1410, at(1509)))), end_at("tail")),
     })
     return refused, taken

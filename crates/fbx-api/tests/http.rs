@@ -17364,32 +17364,72 @@ struct OldWatch {
     withdrawals: Vec<OldWatched>,
 }
 
+/// Plan 1zzc section 6 (the reversal of `watch_exposes_a_not_paid_two_key_resolution_that_older_
+/// clients_parse`): both operators' `not_paid` of an ambiguous withdrawal is refused on the
+/// operator route with 409 and its reason, writes nothing, and the watch still shows the
+/// withdrawal `ambiguous` with no resolution, in the form older clients parse.
 #[tokio::test]
-async fn watch_exposes_a_not_paid_two_key_resolution_that_older_clients_parse() {
+async fn an_operator_route_refuses_a_not_paid_of_an_ambiguous_withdrawal_and_the_watch_stays_ambiguous()
+ {
     let p = parts().await;
-    let (watch, position) = watch_with_resolution(p, Some(("not_paid", 1, &"2".repeat(32)))).await;
-    let position = position.expect("the resolution's journal position");
-    let w27 = watched_withdrawal(&watch, W27_ID);
-    assert_eq!(w27["state"], "failed", "{w27}");
-    assert_eq!(
-        w27["resolutions"],
-        json!([{
-            "attempt": 1,
-            "occurrence": 1,
-            "decision": "not_paid",
-            "position": resolution_position(position),
-            "two_key": true,
-            "live": true,
-        }]),
-        "{w27}"
+    let (mut writer, _) = pilot_writer(&p, W27_SENT_AT).await;
+    writer
+        .failed(
+            W27_ID,
+            w27_failure_proof(STRANGER_SPEND),
+            0,
+            UtcMicros::new(PILOT_NOW),
+        )
+        .await
+        .expect("the contradictory failure is journaled");
+    let (s, clock) = pilot_server(p, writer).await;
+    let (_, identity) = ticking(&clock, operator_identity(&s)).await;
+    let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("a pin");
+    let resolution = tool_record(
+        &pin,
+        "attempt_resolved",
+        &[
+            ("id", "27"),
+            ("attempt", "1"),
+            ("occurrence", "1"),
+            ("outcome", "not_paid"),
+            ("block.hash", &"ab".repeat(32)),
+            ("block.height", "870009"),
+            ("evidence", "both operators read the chain"),
+        ],
+        0x5301,
+        &[0, 1],
     );
+    let head = journal_head(&s).await;
+    let (status, answer) = ticking(
+        &clock,
+        post_json(
+            fbx_api::internal::operator_api(s.app.service_handle()),
+            "/operator/v1/pilot/attempt_resolved",
+            resolution.body,
+        ),
+    )
+    .await;
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(
+        answer,
+        json!({
+            "code": "refused",
+            "reason": "an ambiguous withdrawal is refunded only by a failure that relates: cancel its live attempts",
+        })
+    );
+    assert_head(&s, head, "a refused not_paid writes nothing").await;
+    let watch = watched(&s, "BTC/bitcoin").await;
+    let w27 = watched_withdrawal(&watch, W27_ID);
+    assert_eq!(w27["state"], "ambiguous", "{w27}");
+    assert_eq!(w27.get("resolutions"), None, "{w27}");
     let old: OldWatch = serde_json::from_value(watch.clone()).expect("an older client parses it");
     let parsed = old
         .withdrawals
         .iter()
         .find(|w| w.id == W27_ID)
         .expect("withdrawal 27");
-    assert_eq!(parsed.state, "failed");
+    assert_eq!(parsed.state, "ambiguous");
     assert_eq!(
         parsed.attempts.len(),
         w27["attempts"].as_array().expect("attempts").len()
