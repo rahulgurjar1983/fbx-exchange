@@ -174,7 +174,7 @@ def play_tasks(path=None):
 class Host:
     def __init__(self, run, image, label, docker_up=True):
         self.name = f"{run}-{label}"
-        docker("run", "-d", "--name", self.name, "--cpu-shares", str(TEST_HOST_CPU_SHARES), "-v", f"{ROOT}:/repo:ro", "--privileged", "-v", "/var/lib/docker", image)
+        docker("run", "-d", "--name", self.name, "--cpu-shares", str(TEST_HOST_CPU_SHARES), "--label", f"fbx.test-host.root={ROOT}", "-v", f"{ROOT}:/repo:ro", "--privileged", "-v", "/var/lib/docker", image)
         docker("exec", "-i", self.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=SYSTEMCTL_SHIM)
         if docker_up:
             sh(self.name, "nohup dockerd > /var/log/dockerd.log 2>&1 &")
@@ -626,7 +626,7 @@ WantedBy=multi-user.target
 class SystemdHost:
     def __init__(self, run, image, label):
         self.name = f"{run}-{label}"
-        docker("run", "-d", "--name", self.name, "--cpu-shares", str(TEST_HOST_CPU_SHARES), "-v", f"{ROOT}:/repo:ro", "--privileged", "--cgroupns=private", "--tmpfs", "/run",
+        docker("run", "-d", "--name", self.name, "--cpu-shares", str(TEST_HOST_CPU_SHARES), "--label", f"fbx.test-host.root={ROOT}", "-v", f"{ROOT}:/repo:ro", "--privileged", "--cgroupns=private", "--tmpfs", "/run",
                "--tmpfs", "/run/lock", "-v", "/var/lib/docker", "--entrypoint", "/sbin/init", image)
         up = sh(self.name, f"for i in $(seq 1 {BOUND_S}); do s=$(systemctl is-system-running 2>/dev/null || true); "
                 "case $s in running|degraded) echo $s; exit 0 ;; esac; sleep 1; done; systemctl list-jobs; exit 1", check=False, timeout=BOUND_S + 30)

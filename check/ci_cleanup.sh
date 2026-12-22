@@ -11,6 +11,7 @@ ws="$(cd "$ws" && pwd -P)"
 list_bound="${FBX_CI_DOCKER_BOUND_S:-60}"
 down_bound="${FBX_CI_DOCKER_DOWN_BOUND_S:-180}"
 settle_bound="${FBX_CI_DOCKER_SETTLE_S:-300}"
+host_bound="${FBX_CI_TEST_HOST_REMOVE_BOUND_S:-300}"
 refused() {
   local what="$1" rc="$2" out="$3"
   case "$rc" in 124 | 137) what="$what within its time bound" ;; esac
@@ -56,7 +57,16 @@ if [ -n "$envs" ]; then
   "$(dirname "$0")/remove_test_db.sh" "$list_bound" "label=fbx.test-env.root=$ws" "${ids[@]}"
 fi
 
+hosts="$(timeout -k 10 "$list_bound" docker ps -aq --filter "label=fbx.test-host.root=$ws")" \
+  || refused "list this checkout's test hosts" $? ""
+host_count=0
+if [ -n "$hosts" ]; then
+  mapfile -t ids <<<"$hosts"
+  host_count=${#ids[@]}
+  FBX_REMOVE_WHAT="a test host" "$(dirname "$0")/remove_test_db.sh" "$host_bound" "label=fbx.test-host.root=$ws" "${ids[@]}"
+fi
+
 out="$(timeout -k 10 "$down_bound" "$(dirname "$0")/test_env.sh" stop 2>&1)" || refused "stop this checkout's test_env.sh environment" $? "$out"
 "$(dirname "$0")/ci_minio_stop.sh"
 
-echo "PASS: removed $removed Compose project(s) and $count test database(s) left from this repo's checkout, stopped its test_env.sh environment and slot ${FBX_SLOT:-?}'s MinIO"
+echo "PASS: removed $removed Compose project(s) and $count test database(s) left from this repo's checkout, its $host_count test host(s), stopped its test_env.sh environment and slot ${FBX_SLOT:-?}'s MinIO"

@@ -132,7 +132,7 @@ class Host:
     def __init__(self, run, image, extra=()):
         self.name = f"{run}-node"
         self.loops = []
-        docker("run", "-d", "--name", self.name, "--cpu-shares", str(TEST_HOST_CPU_SHARES), "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock",
+        docker("run", "-d", "--name", self.name, "--cpu-shares", str(TEST_HOST_CPU_SHARES), "--label", f"fbx.test-host.root={ROOT}", "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock",
                "-v", f"{ROOT}:/repo:ro", *extra, image)
         up = self.sh(f"for i in $(seq 1 {BOUND_S}); do s=$(systemctl is-system-running 2>/dev/null || true); "
                      "case $s in running|degraded) echo $s; exit 0 ;; esac; sleep 1; done; systemctl list-jobs; exit 1", check=False, timeout=BOUND_S + 30)
