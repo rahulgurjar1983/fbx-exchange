@@ -30,12 +30,18 @@ echo "${STUB_STOP_LINE:-PASS: stopped 0 process(es) an earlier job of this runne
 STUB
 cat >"$work/bin/docker" <<'STUB'
 #!/bin/sh
+tick() {
+  now="$(cat "$STUB_STATE/clock")"
+  echo $((now + $1)) >"$STUB_STATE/clock"
+}
 case "$STUB_REFUSE $*" in
   "ps ps "*) echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 9 ;;
   "down compose -p fbx-smoke-selftest down "*) echo "Error response from daemon: stand-in refusal of down" >&2; exit 17 ;;
   "hang compose -p fbx-smoke-selftest down "*) trap '' TERM; exec sleep 60 ;;
   "rm rm "*) echo "Error response from daemon: stand-in refusal of rm" >&2; exit 3 ;;
+  "rmhang rm "*) exec sleep 60 ;;
   "inprogress rm "* | "stuck rm "*)
+    tick 2000000
     touch "$STUB_STATE/rm-called"
     echo "Error response from daemon: removal of container 0123456789ab is already in progress" >&2
     exit 1
@@ -43,26 +49,64 @@ case "$STUB_REFUSE $*" in
 esac
 case "$*" in
   "ps -a --format "*) echo "fbx-smoke-selftest|$STUB_WS" ;;
+  "ps -a")
+    echo "CONTAINER ID   IMAGE           STATUS                NAMES"
+    echo "0123456789ab   postgres:17.6   Removal In Progress   fbx-pg17-selftest"
+    echo "fedcba987654   debian:13       Up 2 minutes          fbx-test-other-node"
+    ;;
+  "ps -aq --filter label=fbx.test-host.root="*)
+    root="${*#ps -aq --filter label=fbx.test-host.root=}"
+    while read -r id at; do
+      [ "$at" != "$root" ] || echo "$id"
+    done <"$STUB_STATE/hosts"
+    ;;
   "ps -aq --filter "*)
+    tick 1000000000
+    echo poll >>"$STUB_STATE/polls"
     case "$STUB_REFUSE" in
-      rm | stuck) echo 0123456789ab ;;
+      rm | stuck | rmhang) echo 0123456789ab ;;
       inprogress) [ -e "$STUB_STATE/rm-called" ] || echo 0123456789ab ;;
     esac
     ;;
+  "rm -f -v "*)
+    echo "$*" >>"$STUB_STATE/rm-log"
+    shift 3
+    for id in "$@"; do
+      grep -v "^$id " "$STUB_STATE/hosts" >"$STUB_STATE/hosts.new" || true
+      mv "$STUB_STATE/hosts.new" "$STUB_STATE/hosts"
+    done
+    ;;
 esac
 exit 0
+STUB
+cat >"$work/bin/date" <<'STUB'
+#!/bin/sh
+case "$*" in
+  +%s) echo $(($(cat "$STUB_STATE/clock") / 1000000000)) ;;
+  +%s%N) cat "$STUB_STATE/clock" ;;
+  *) exec "$STUB_REAL_DATE" "$@" ;;
+esac
 STUB
 cat >"$work/bad-sort/sort" <<'STUB'
 #!/bin/sh
 echo "sort: stand-in failure" >&2
 exit 2
 STUB
-chmod 755 "$work/bin/docker" "$work/bad-sort/sort" "$work/check/ci_leftover_stop.sh"
+chmod 755 "$work/bin/docker" "$work/bin/date" "$work/bad-sort/sort" "$work/check/ci_leftover_stop.sh"
 
+real_date="$(command -v date)"
+ws_root="$(cd "$work/ws" && pwd -P)"
+mkdir -p "$work/other-ws"
+other_root="$(cd "$work/other-ws" && pwd -P)"
+fresh_state() {
+  rm -f "$work/state/rm-called" "$work/state/polls" "$work/state/rm-log"
+  echo 1700000000999000000 >"$work/state/clock"
+  printf '%s' "${hosts:-}" >"$work/state/hosts"
+}
 run() {
   rc=0
-  rm -f "$work/state/rm-called"
-  env PATH="$2:$PATH" STUB_REFUSE="$1" STUB_STATE="$work/state" STUB_WS="$work/ws" GITHUB_WORKSPACE="$work/ws" FBX_CI_DOCKER_BOUND_S=1 FBX_CI_DOCKER_DOWN_BOUND_S=1 \
+  fresh_state
+  env PATH="$2:$PATH" STUB_REFUSE="$1" STUB_STATE="$work/state" STUB_REAL_DATE="$real_date" STUB_WS="$work/ws" GITHUB_WORKSPACE="$work/ws" FBX_CI_DOCKER_BOUND_S=1 FBX_CI_DOCKER_DOWN_BOUND_S=1 \
     FBX_CI_MINIO_DATA="$work/minio-data" timeout 40 "$work/check/ci_cleanup.sh" >"$work/out" 2>"$work/err" || rc=$?
 }
 
@@ -97,11 +141,37 @@ grep -qF "could not remove a test environment's database within its time bound: 
   || { echo "FAIL: the clean-up did not say its test database was still there at its bound" >&2; cat "$work/err" >&2; exit 1; }
 grep -qF "removal of container 0123456789ab is already in progress" "$work/err" \
   || { echo "FAIL: the clean-up did not show Docker's own words about the removal in progress" >&2; cat "$work/err" >&2; exit 1; }
+[ -s "$work/state/polls" ] || { echo "FAIL: the clean-up judged its test database still there without listing it once" >&2; cat "$work/err" >&2; exit 1; }
+grep -qF "removal in progress: 0123456789ab" "$work/err" \
+  || { echo "FAIL: the clean-up did not show the removals Docker had in progress when its bound ran out" >&2; cat "$work/err" >&2; exit 1; }
+
+run rmhang "$work/bin"
+[ "$rc" != 124 ] || { echo "FAIL: the clean-up was still running 40 s after docker rm of its test database hung" >&2; cat "$work/err" >&2; exit 1; }
+[ "$rc" != 0 ] || { echo "FAIL: the clean-up passed when docker rm of its test database hung past its bound" >&2; cat "$work/out" >&2; exit 1; }
+grep -qF "could not remove a test environment's database within its time bound (exit 124)" "$work/err" \
+  || { echo "FAIL: the clean-up did not say docker rm of its test database ran out its bound with exit 124" >&2; cat "$work/err" >&2; exit 1; }
+grep -qF "docker ps -a: fedcba987654   debian:13       Up 2 minutes          fbx-test-other-node" "$work/err" \
+  || { echo "FAIL: the clean-up's timeout did not show Docker's containers" >&2; cat "$work/err" >&2; exit 1; }
+grep -qF "removal in progress: 0123456789ab   postgres:17.6   Removal In Progress" "$work/err" \
+  || { echo "FAIL: the clean-up's timeout did not show the removals Docker had in progress" >&2; cat "$work/err" >&2; exit 1; }
+grep -q "^io pressure: some avg10=" "$work/err" \
+  || { echo "FAIL: the clean-up's timeout did not show /proc/pressure/io" >&2; cat "$work/err" >&2; exit 1; }
+
+hosts="aaaa11112222 $ws_root
+bbbb33334444 $other_root
+" run host "$work/bin"
+[ "$rc" = 0 ] || { echo "FAIL: the clean-up exited $rc with a test host its checkout left" >&2; cat "$work/err" >&2; exit 1; }
+grep -q "^PASS: removed 1 Compose project(s) and 0 test database(s) left from this repo's checkout, its 1 test host(s)," "$work/out" \
+  || { echo "FAIL: the clean-up did not count the test host its checkout left" >&2; cat "$work/out" >&2; exit 1; }
+grep -qx "rm -f -v aaaa11112222" "$work/state/rm-log" \
+  || { echo "FAIL: the clean-up did not remove the test host its checkout left" >&2; cat "$work/state/rm-log" "$work/err" >&2; exit 1; }
+! grep -q bbbb33334444 "$work/state/rm-log" || { echo "FAIL: the clean-up removed another checkout's test host" >&2; cat "$work/state/rm-log" >&2; exit 1; }
+grep -q "^bbbb33334444 " "$work/state/hosts" || { echo "FAIL: another checkout's test host is gone after the clean-up" >&2; exit 1; }
 
 stop_run() {
   rc=0
-  rm -f "$work/state/rm-called"
-  env PATH="$work/bin:$PATH" STUB_REFUSE="$1" STUB_STATE="$work/state" FBX_TEST_ENV_REMOVE_BOUND_S=1 \
+  fresh_state
+  env PATH="$work/bin:$PATH" STUB_REFUSE="$1" STUB_STATE="$work/state" STUB_REAL_DATE="$real_date" FBX_TEST_ENV_REMOVE_BOUND_S=1 \
     timeout 40 "$work/check/test_env.sh" stop >"$work/out" 2>"$work/err" || rc=$?
 }
 stop_run inprogress
@@ -113,6 +183,7 @@ grep -qF "could not remove a test environment's database within its time bound: 
   || { echo "FAIL: test_env.sh stop did not say its test database was still there at its bound" >&2; cat "$work/err" >&2; exit 1; }
 grep -qF "removal of container 0123456789ab is already in progress" "$work/err" \
   || { echo "FAIL: test_env.sh stop did not show Docker's own words about the removal in progress" >&2; cat "$work/err" >&2; exit 1; }
+[ -s "$work/state/polls" ] || { echo "FAIL: test_env.sh stop judged its test database still there without listing it once" >&2; cat "$work/err" >&2; exit 1; }
 stop_run rm
 [ "$rc" != 0 ] && [ "$rc" != 124 ] || { echo "FAIL: test_env.sh stop exited $rc when Docker refused to remove its test database" >&2; exit 1; }
 grep -qF "stand-in refusal of rm" "$work/err" || { echo "FAIL: test_env.sh stop did not show Docker's refusal" >&2; cat "$work/err" >&2; exit 1; }
@@ -167,4 +238,4 @@ env HOME="$work/two-runners" DOCKER_CONFIG="${DOCKER_CONFIG:-$HOME/.docker}" MIN
 serving "$(field FBX_TEST_S3_ENDPOINT "$env_b")" || { echo "FAIL: slot a's clean-up stopped slot b's test_env.sh MinIO" >&2; exit 1; }
 serving "$ci_b" || { echo "FAIL: slot a's clean-up stopped slot b's MinIO" >&2; exit 1; }
 [ -d "$shm/b-minio-data" ] || { echo "FAIL: slot a's clean-up removed slot b's MinIO data" >&2; exit 1; }
-echo "PASS: a slot's clean-up removes its checkout's test_env.sh PostgreSQL and MinIO and its slot's MinIO and leaves another slot's serving, on a host with two fbx-exchange runners registered; ci_cleanup.sh fails when the leftover stopper prints no count, shows the error text and exit code of each refused Docker call and of a failed sort, waits within its bound for a test database another removal is already taking away and fails if it is still there (so does test_env.sh stop), and stops a hung Docker call at its bound"
+echo "PASS: a slot's clean-up removes its checkout's test_env.sh PostgreSQL and MinIO and its slot's MinIO and leaves another slot's serving, on a host with two fbx-exchange runners registered; ci_cleanup.sh fails when the leftover stopper prints no count, shows the error text and exit code of each refused Docker call and of a failed sort, waits within its bound, measured in milliseconds and judged only after a listing, for a test database another removal is already taking away and fails if it is still there (so does test_env.sh stop), shows Docker's containers, its removals in progress and /proc/pressure/io when a removal runs out its bound, removes the test hosts its own checkout left and no other checkout's, and stops a hung Docker call at its bound"
