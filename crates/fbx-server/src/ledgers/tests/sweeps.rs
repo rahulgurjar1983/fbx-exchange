@@ -4872,3 +4872,78 @@ async fn the_checker_takes_every_exit_from_ambiguous_the_writer_takes() {
         both_take(script, what).await;
     }
 }
+
+/// Plan 1zzc, Codex round 1 P2-1: the never-prepared bump of `unprepared_bump_reverted` was mined
+/// and paid instead: the script before its recovery and the script with its recovery preparation
+/// and its final completion with the receipt gas, as an ordinary Ethereum completion carries it.
+fn unprepared_bump_paid() -> (Script, Script, Op, Tx) {
+    let (before, _, withdrawal, bump) = unprepared_bump_reverted();
+    let mut s = before.clone();
+    s.prepare(&withdrawal, 2, "bump", &bump);
+    s.complete_withdrawal(&withdrawal, 2, &bump.id, 50_000);
+    (before, s, withdrawal, bump)
+}
+
+/// Plan 1zzc, Codex round 1 P2-1: recovery form (a) on Ethereum. A stray authorized bump of an
+/// ambiguous withdrawal paid; its recovery preparation is taken with its final completion
+/// carrying the receipt gas, through the writer's call and in replay alike: the hold leaves as
+/// paid and the ETH house pays the gas once; the checker takes it; and a recovery completion
+/// without its gas is refused as any Ethereum completion without gas is.
+#[tokio::test]
+async fn a_mined_paid_unprepared_ethereum_send_completes_from_ambiguous_with_its_gas_once() {
+    let (before, s, withdrawal, bump) = unprepared_bump_paid();
+    let cut = before.records.len();
+    let (chain, mut book) = crate::replay::replay(&before.records, &mut Free)
+        .await
+        .expect("the ambiguous withdrawal with its unprepared bump");
+    let Body::Custody(event) = &s.records[cut].body else {
+        panic!("the bump's preparation")
+    };
+    let mut tx = crate::book::Tx::new(chain, before.time);
+    book.prepare_recovery_with_gas(
+        &mut tx,
+        event,
+        crate::ledgers::Landing {
+            attempt: 2,
+            txid: txid_bytes(&bump),
+            block: fbx_journal::Block {
+                hash: [0x12; 32],
+                height: 26_404_002,
+            },
+            network_fee: fee(50_000),
+        },
+        crate::ledgers::Gas {
+            used: 50_000,
+            price: PRICE,
+        },
+    )
+    .expect("the writer takes the recovery preparation with its completion and gas");
+    assert_eq!(
+        tx.records,
+        s.records[cut..],
+        "the writer writes the preparation, the completion with its gas and both balances as replay does"
+    );
+    let book = taken(
+        &s.records,
+        "the recovery preparation and its completion with gas",
+    )
+    .await;
+    assert_eq!(state_of(&book, &withdrawal), State::Completed);
+    assert_eq!(held(&book), None, "the hold leaves as paid");
+    assert_eq!(
+        eth_house(&book),
+        wei(FUNDED - fee(50_000)),
+        "the ETH house paid the bump's gas once"
+    );
+    assert_eq!(
+        checker_fails(&s.records),
+        Vec::<String>::new(),
+        "the checker takes the writer's records"
+    );
+    let mut gasless = before.clone();
+    gasless.prepare(&withdrawal, 2, "bump", &bump);
+    gasless.complete_at_bound(&withdrawal, 2, &bump.id, bump.fee);
+    gasless.user_balance(CREDITED - WITHDRAWN, 0);
+    gasless.eth_balance(FUNDED - bump.fee);
+    refused_with(&gasless.records, GAS_NEEDED).await;
+}
