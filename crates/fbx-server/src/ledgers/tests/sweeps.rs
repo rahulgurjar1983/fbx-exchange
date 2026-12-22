@@ -4717,3 +4717,120 @@ async fn a_mined_reverted_unprepared_ethereum_send_ends_by_recovery_and_executio
     assert_eq!(held(&book), Some(WITHDRAWN), "the hold is held again");
     assert_eq!(eth_house(&book), wei(FUNDED));
 }
+
+/// The writer's encoding-4 and encoding-5 objects of the state `records` replay to, each with
+/// its bytes, as a restore decodes them.
+async fn objects_of(records: &[Record]) -> [(&'static str, Vec<u8>, crate::encoding4::Value); 2] {
+    let (chain, book) = crate::replay::replay(records, &mut Free)
+        .await
+        .expect("the journal replays");
+    let (_, mut pruned) = crate::replay::replay(records, &mut Free)
+        .await
+        .expect("the journal replays again");
+    pruned.switch_pruned();
+    let four = crate::snapshot::encode_4(chain.head(), &book).expect("encoding 4 is written");
+    let five = crate::snapshot::encode_5(chain.head(), &pruned).expect("encoding 5 is written");
+    [
+        (
+            "encoding 4",
+            four.clone(),
+            crate::encoding4::decode(&four).expect("encoding 4 decodes"),
+        ),
+        (
+            "encoding 5",
+            five.clone(),
+            crate::encoding4::decode_5(&five).expect("encoding 5 decodes"),
+        ),
+    ]
+}
+
+/// The state `book` holds at `head` in `what`'s encoding.
+fn state_in(
+    what: &str,
+    head: fbx_journal::Checkpoint,
+    book: &crate::book::Book,
+) -> crate::encoding4::Value {
+    if what == "encoding 4" {
+        crate::encoding4::state(head, book)
+    } else {
+        crate::encoding4::state_5(head, book)
+    }
+    .expect("the state encodes")
+}
+
+/// Plan 1zzc T15: the writer snapshots an ambiguous withdrawal whose failed execution found it
+/// `ambiguous` in encodings 4 and 5, as the new fixed states' bytes; each object restores, and
+/// with the execution's reopening replayed after it gives full replay's state, back in
+/// `ambiguous`; and a snapshot after the reopening restores too.
+#[tokio::test]
+async fn a_snapshot_holding_an_ambiguous_execution_restores_before_and_after_its_reopening() {
+    let (_, s, withdrawal) = ambiguous_then_executed(false);
+    let cut = s.records.len();
+    let mut reopened = s.clone();
+    reopened.reopen(&withdrawal, 1, 1, fee(45_000));
+    let fixed = [
+        include_str!("../../../../../check/snapshot_encoding_4_ambiguous.hex"),
+        include_str!("../../../../../check/snapshot_encoding_5_ambiguous.hex"),
+    ];
+    let (head, full) = crate::replay::replay(&reopened.records, &mut Free)
+        .await
+        .expect("the whole journal");
+    let (_, mut full_pruned) = crate::replay::replay(&reopened.records, &mut Free)
+        .await
+        .expect("the whole journal again");
+    full_pruned.switch_pruned();
+    for ((what, bytes, object), published) in objects_of(&s.records).await.into_iter().zip(fixed) {
+        assert_eq!(
+            hex(&bytes),
+            published.lines().next().expect("the published bytes"),
+            "{what}: the writer's bytes are the new fixed state's"
+        );
+        let (mut db, _dropped) = super::expiry::journal_db(&reopened.records).await;
+        let (at, book) = crate::restore4::restore(&mut db, &object)
+            .await
+            .expect("the journal database answers")
+            .unwrap_or_else(|why| {
+                panic!("{what}: the snapshot of the ambiguous execution restores: {why}")
+            });
+        assert_eq!(
+            state_in(what, at, &book),
+            object,
+            "{what}: the restored state is the snapshot's"
+        );
+        assert_eq!(state_of(&book, &withdrawal), State::Ambiguous, "{what}");
+        let used = reopened.records[..cut]
+            .iter()
+            .map(|r| r.position.generation())
+            .collect();
+        let (chain, book) = crate::replay::replay_after(
+            fbx_journal::Chain::resume(at, fbx_journal::RecordFormat::Two, None),
+            book,
+            &reopened.records[cut..],
+            &mut Free,
+            used,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{what}: the reopening replays after the restore: {e}"));
+        let reference = if what == "encoding 4" {
+            &full
+        } else {
+            &full_pruned
+        };
+        assert_eq!(
+            state_in(what, chain.head(), &book),
+            state_in(what, head.head(), reference),
+            "{what}: restore then the reopening gives full replay's state"
+        );
+        assert_eq!(state_of(&book, &withdrawal), State::Ambiguous, "{what}");
+    }
+    for (what, _, object) in objects_of(&reopened.records).await {
+        let (mut db, _dropped) = super::expiry::journal_db(&reopened.records).await;
+        let (at, book) = crate::restore4::restore(&mut db, &object)
+            .await
+            .expect("the journal database answers")
+            .unwrap_or_else(|why| {
+                panic!("{what}: the snapshot after the reopening restores: {why}")
+            });
+        assert_eq!(state_in(what, at, &book), object, "{what}");
+    }
+}

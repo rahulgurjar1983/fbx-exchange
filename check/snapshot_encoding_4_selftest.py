@@ -502,7 +502,7 @@ def decode_snapshot(data):
     return state
 
 
-ZR_FIXTURES = ("pilot_eth", "house", "rehearsal_house")
+ZR_FIXTURES = ("pilot_eth", "house", "rehearsal_house", "ambiguous")
 SEAT_LESS = "0x" + "5c" * 20
 
 
@@ -554,6 +554,8 @@ def zr_changes():
         "sender_nonces one off": ("house", lambda s: s["pilot"]["sender_nonces"][0].__setitem__(2, s["pilot"]["sender_nonces"][0][2] + 1), "sender_nonces: not each sender's highest nonce consumed"),
         "a sender_nonces entry for a sender with nothing consumed": ("house", extra_sender, "sender_nonces: not each sender's highest nonce consumed"),
         "a completion whose gas product is not its fee": ("house", lambda s: op(s, "top_up")["completions"][0].update(network_fee=op(s, "top_up")["completions"][0]["network_fee"] + 1), "its network fee not its gas product within the attempt's bound"),
+        "an execution whose state_before is requested": ("ambiguous", lambda s: s["pilot"]["executions"][0][3].update(state_before="requested"), "execution state_before"),
+        "an ambiguous withdrawal with no live failure": ("ambiguous", lambda s: [f.update(live=False) for _, w in s["custody"]["withdrawals"] for f in w["failures"] if w["state"] == "ambiguous"], "live failures in ambiguous"),
         "a gas map on a Bitcoin completion": ("pilot_eth", lambda s: bitcoin(s)["completions"][0].update(gas={"effective_price": 1, "used": 21000}), "completions: a gas map on a Bitcoin rail"),
         "a null gas on an Ethereum resolution": ("rehearsal_house", lambda s: next(o for o in [o for _, o in s["pilot"]["house_operations"]] if o["resolutions"])["resolutions"][0].update(gas=None), "gas: None is not a map"),
         "a gas map on a Bitcoin resolution": ("pilot_eth", bitcoin_resolution, "resolution: a gas map on a Bitcoin rail"),
