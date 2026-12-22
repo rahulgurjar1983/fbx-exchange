@@ -43,6 +43,8 @@ PLANTS = {
     "actions/cache": GOOD + f"      - uses: actions/cache@{PIN}\n",
     "actions/cache/restore": GOOD + f"      - uses: actions/cache/restore@{PIN}\n",
     "Swatinem/rust-cache": GOOD + f"      - uses: Swatinem/rust-cache@{PIN}\n",
+    "taiki-e/install-action, which downloads the cargo tools on every run": GOOD + f"      - uses: taiki-e/install-action@{PIN}\n",
+    "taiki-e/install-action in other case": GOOD + f"      - uses: Taiki-E/Install-Action@{PIN}\n",
     "an action pinned to a tag": GOOD.replace(f"@{PIN}", "@v6"),
     "a second job on a hosted runner": GOOD + "  smoke:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    steps:\n      - run: true\n",
     "a job with no time limit": GOOD.replace("    timeout-minutes: 60\n", ""),
