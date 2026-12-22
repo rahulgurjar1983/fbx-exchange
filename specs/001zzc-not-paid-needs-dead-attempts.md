@@ -441,7 +441,42 @@ the build server proves them:
 
 It records: the `ok` verdict; the live journal's row count, `max(seq)` and lease row before and
 after; the scratch database and role gone; the password absent from every captured output; a
-refused case; peak memory; and copy and replay times. Results: not yet run.
+refused case; peak memory; and copy and replay times.
+
+**Results (server 2, 2026-12-23, commit `5d89e0be`, Ubuntu 24.04 host, glibc 2.39).**
+- The image's own `pg_hba.conf` trusts `127.0.0.1` and `::1` and asks SCRAM of every other host
+  (`password_encryption` is `scram-sha-256`). So P2-1's premise (TCP is SCRAM) does not hold for
+  the replay's connection, which comes from inside the Postgres container's network. The password
+  is kept anyway, so the check does not depend on that rule.
+- `ok` case, on the mainnet vector's first 28 lines appended by `fbx_append` after `fbx-exchange
+  install`:
+  - `FULL_REPLAY copy fbx_replay_5d89e0be4033 rows 28 first 1 last 28 head_before 28 seconds 1`
+  - `FULL_REPLAY replay seconds 2`
+  - `REPLAY_SAID exit 0: REPLAY ok records=28 generations=1`
+  - `FACT full_replay 5d89e0be4033d7529d6347300755a0659a05259e ok`
+  - The live journal before and after: `28 rows, max seq 28, lease
+    {"id":1,"epoch":1,"holder":"e2e","expires_at":"-infinity"}`, unchanged.
+  - Scratch databases and roles left: 0 and 0.
+  - 48-hex tokens in the script's output and the Postgres log: 0.
+- Refused case, with a fresh container whose journal holds a launch under rule version 2 (the
+  record-format-1 vector's first two lines, the second re-chained):
+  - `REPLAY_SAID exit 2: fbx-exchange: the full replay refused the journal: replay at
+    6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071:1: rule version 2`
+  - `FACT full_replay … refused`, exit 0. The journal was unchanged, and 0 scratch databases and
+    roles were left.
+- Peak memory: the same binary's direct replay of the 28-record journal took 13,824 KiB of RSS
+  in 0.04 s. The largest vector in the repo has 98 records, so no larger journal was measured.
+  The window bound (40,500 records) is shown by T16b, not by a measurement.
+- What differed from the pilot:
+  - Postgres was `postgres:17.6` at the stack's digest, not `fbx-postgres`, which adds
+    pgbackrest and age to that same image and leaves `pg_hba.conf` alone.
+  - The exchange binary ran from a minimal image built on the Dockerfile's pinned Debian base
+    and pushed to a local registry, not the release image built from the Dockerfile.
+  - The script ran as the build server's user, not by `sudo` over SSH, with
+    `FBX_REPLAY_POSTGRES` set to the unique container.
+  - The host has 16 threads and 135 GB free, not a t3a.small. The limits were in force, but
+    contention with a live writer was not measured.
+- Nothing of the run was left: no container, image or registry, and `docker ps -a` showed none.
 
 ## 9. Gate G5 conditions (added by this plan)
 
