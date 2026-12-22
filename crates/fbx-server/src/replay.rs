@@ -9,7 +9,7 @@ use fbx_journal::{
     SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SegmentKey,
 };
 
-use crate::book::{Book, Confirmed, Tx};
+use crate::book::{Book, Confirmed, RecoveryFinal, Tx};
 use crate::error::WriterError;
 use crate::ledgers::Landing;
 use crate::snapshot;
@@ -299,8 +299,9 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
     Ok(tx)
 }
 
-/// Writes a preparation again, and an R1x recovery preparation only with its final completion
-/// in the same transaction (plan 1zs section 2.4).
+/// Writes a preparation again, and an R1x recovery preparation only with its final completion,
+/// or on Ethereum its final failed execution, in the same transaction (plan 1zs section 2.4;
+/// plan 1zzc, recovery form (b)).
 fn prepared_again(
     book: &mut Book,
     tx: &mut Tx,
@@ -310,8 +311,14 @@ fn prepared_again(
 ) -> Result<(), WriterError> {
     if book.recovery_preparation(event, tx.time)? {
         let (id, attempt) = recovery_preparation_target(event)?;
-        let landing = recovery_landing(rest, r.position, id, attempt)?;
-        book.prepare_recovery(tx, event, landing).map(|_| ())
+        match recovery_final(rest, r.position, id, attempt)? {
+            RecoveryFinal::Completion(landing) => {
+                book.prepare_recovery(tx, event, landing).map(|_| ())
+            }
+            RecoveryFinal::Execution(landing, gas) => book
+                .prepare_recovery_executed(tx, event, landing, gas)
+                .map(|_| ()),
+        }
     } else {
         book.prepare(tx, event).map(|_| ())
     }
@@ -331,23 +338,29 @@ fn recovery_preparation_target(event: &CustodyEvent) -> Result<(u64, u64), Write
     Ok((*id, *attempt))
 }
 
-/// The landing a recovery preparation's transaction must hold next (plan 1zs R1x): a
-/// `withdrawal_completed` of the same attempt, so no reader sees bytes that are not final.
-fn recovery_landing(
+/// What a recovery preparation's transaction must hold next (plan 1zs R1x): a
+/// `withdrawal_completed` of the same attempt, or, on Ethereum, its `attempt_execution_failed`
+/// (plan 1zzc, recovery form (b)), so no reader sees bytes that are not final.
+fn recovery_final(
     rest: &[Record],
     at: Position,
     id: u64,
     attempt: u64,
-) -> Result<Landing, WriterError> {
-    let refusal = || {
-        WriterError::replay(
-            at,
-            "a recovery preparation is taken only with its final completion",
-        )
-    };
+) -> Result<RecoveryFinal, WriterError> {
+    let refusal = || WriterError::replay(at, crate::book::RECOVERY_ALONE);
     let Some(Body::Custody(event)) = rest.first().map(|next| &next.body) else {
         return Err(refusal());
     };
+    if let Some(zr) =
+        crate::ledgers::zr_of(event).filter(|zr| zr.kind() == "attempt_execution_failed")
+    {
+        let receipt = crate::ledgers::receipt_of(zr).map_err(|_e| refusal())?;
+        let gas = receipt.gas.ok_or_else(refusal)?;
+        if receipt.id != id || receipt.landing.attempt != attempt {
+            return Err(refusal());
+        }
+        return Ok(RecoveryFinal::Execution(receipt.landing, gas));
+    }
     let (completed_id, landing) = if let CustodyEvent::WithdrawalCompleted {
         id,
         attempt,
@@ -377,7 +390,7 @@ fn recovery_landing(
     if completed_id != id || landing.attempt != attempt {
         return Err(refusal());
     }
-    Ok(landing)
+    Ok(RecoveryFinal::Completion(landing))
 }
 
 /// Writes a pilot record again through the writer's call for it: a mainnet preparation, a
