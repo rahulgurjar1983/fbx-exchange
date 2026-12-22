@@ -160,8 +160,9 @@ the cancel as its one exception.
 
 ## 6. The refusal, and what the operator sees
 
-- The writer refuses before it clones its ledgers. It writes nothing, moves no balance, and leaves
-  the state `ambiguous` and the signatures' nonce unused. The operator listener answers 409
+- The refusal runs inside `Ledgers::resolve`, on the clone of the ledgers the writer checks a
+  signed record on, so replay refuses it too. Nothing is installed or appended: the writer writes
+  nothing, moves no balance, and leaves the state `ambiguous` and the signatures' nonce unused. The operator listener answers 409
   `{"code": "refused", "reason": …}` (`internal_protocol.rs:2356-2359`).
 - The reason is a new constant beside `KILLED` and `RECEIPT_ONCE` (`ledgers.rs:447-476`):
   `NOT_PAID_AMBIGUOUS = "an ambiguous withdrawal is refunded only by a failure that relates: cancel
