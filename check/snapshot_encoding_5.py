@@ -45,6 +45,7 @@ MINIMUM = {"BTC": 10000, "USDT": 1000000, "ETH": 0, "TRX": 0}
 HARD_MAXIMUM = {"BTC": 21_000_000 * 10**8, "ETH": 10**27, "TRX": 10**18, "USDT": 10**18}
 DISPOSITION = ["credited", "suspense", "house", "foreign", "quarantined"]
 STATES = ["requested", "cancelled", "sending", "in_flight", "completed", "failed", "ambiguous"]
+EXECUTION_STATES_BEFORE = ["sending", "in_flight", "ambiguous"]
 ATTEMPT_KIND = ["send", "bump", "cancel"]
 RESULT = ["broadcast", "refused", "unknown"]
 FEED = ["deposits"]
@@ -703,7 +704,7 @@ def house_operation(v):
 
 def execution(v):
     need(isinstance(v, list) and len(v) == 4, "execution: not [id, attempt, occurrence, map]")
-    fields = [("txid", txid), ("block", block), ("gas", gas), ("network_fee", amount), ("live", lambda b: boolean(b, "live")), ("state_before", lambda x: text(x, ["sending", "in_flight"], "execution state_before")), ("untouched", lambda b: boolean(b, "execution untouched"))]
+    fields = [("txid", txid), ("block", block), ("gas", gas), ("network_fee", amount), ("live", lambda b: boolean(b, "live")), ("state_before", lambda x: text(x, EXECUTION_STATES_BEFORE, "execution state_before")), ("untouched", lambda b: boolean(b, "execution untouched"))]
     out = head(4, 4) + seq(v[0]) + attempt_number(v[1]) + occurrence(v[2]) + cmap(v[3], fields, "execution")
     need(v[3]["network_fee"] == v[3]["gas"]["used"] * v[3]["gas"]["effective_price"], "execution: network_fee is not gas used times effective price")
     return out
