@@ -879,7 +879,7 @@ ZR = {
     "seat_gate": "a sweep's cancel needs its seat to cover the cancel's own fee (plan 1zr section 4, the sweep-cancel sender gate)",
     "paused": "a house operation is refused while its rail is paused (plan 1zr checks 1 and 2)",
     "one_live": "an attempt has at most one live completion, paid-twice record, resolution or failed execution (plan 1zr check 7)",
-    "names": "attempt_execution_failed names a live prepared send or bump of an operation sending or in flight, with its txid (plan 1zr check 7)",
+    "names": "attempt_execution_failed names a live prepared send or bump of an operation sending, in flight or ambiguous, with its txid (plan 1zr check 7; plan 1zzc)",
     "occurrence": "a failed execution's occurrence is one past its attempt's last completion, paid-twice, resolution or failed execution (plan 1zr check 7)",
     "rail": "a house operation's rail is an Ethereum rail of its asset: USDT for a sweep, ETH for a top-up (plan 1zr section 4)",
     "bitcoin_gas": "gas is null on a Bitcoin rail, where the network_fee stays the prepared one (plan 1zr check 6)",
@@ -903,7 +903,7 @@ ZS = {
     "deposit_day": "a credit keeps its account's credits of the asset on the record's UTC day within the deposit_day in force (plan 1zs section 3.2)",
     "credit_out": "a suspense_credited keeps the account's credits of the asset on its UTC day within the deposit_day in force (plan 1zs section 3.2)",
     "age": "a send or bump is prepared at most 60 minutes after its authorization's time (plan 1zs R1)",
-    "r1x": "an expired send or bump is prepared only while its rail is paused, without a live completion, at one live nonce, and followed in its transaction by its final completion (plan 1zs R1x)",
+    "r1x": "an expired send or bump is prepared only while its rail is paused, or any live unprepared one while its withdrawal is ambiguous, without a live completion, at one live nonce, and followed in its transaction by its final completion or, on Ethereum, its final failed execution (plan 1zs R1x; plan 1zzc)",
     "r1x_sent": "a recovery preparation is never sent (plan 1zs R1x)",
     "r1x_broadcast": "a recovery preparation is never broadcast (plan 1zs R1x)",
     "r2": "while a withdrawal has an expired attempt only a cancel is authorized (plan 1zs R2)",
@@ -1119,7 +1119,7 @@ class Replay:
             want_id, want_attempt, want_time = self.r1x_wait
             self.r1x_wait = None
             checks[ZS["r1x"]] = (
-                kind == "withdrawal_completed"
+                (kind == "withdrawal_completed" or (kind == "attempt_execution_failed" and gen.gas))
                 and isinstance(body, dict)
                 and body.get("id") == want_id
                 and body.get("attempt") == want_attempt
@@ -1525,7 +1525,9 @@ class Replay:
                 and attempt in w.auth_high
                 and self.attempt_age(w, attempt) > UNPREPARED_MAX
             )
-            recovery = expired and self.r1x_allowed(w, attempt)
+            recovery = (expired and self.r1x_allowed(w, attempt)) or (
+                terms is not None and terms["kind"] in ("send", "bump") and body["kind"] != "cancel" and self.r1x_from_ambiguous(w, attempt)
+            )
             checks["a mainnet withdrawal_prepared is its withdrawal's newest authorized attempt (spec 1m section 2)"] = terms is not None and (attempt == max(w.authorized) or recovery)
             checks["withdrawal_prepared from requested (a send, attempt 1, or a cancel over an earlier authorized attempt), in_flight, or sending after a refused broadcast or as a cancel (the state machine, spec 1m section 2)"] = self.may_prepare(w, body["kind"], attempt, True) or recovery
             checks["while a rail is paused only a cancel is authorized or prepared (spec 1m section 5)"] = body["kind"] == "cancel" or "paused" not in self.flags_of(w.rail) or recovery
@@ -1552,14 +1554,15 @@ class Replay:
             checks["an attempt is one past the withdrawal's last prepared attempt"] = attempt == newest + 1
             checks["withdrawal_prepared from requested (a send, attempt 1), in_flight, or sending after a refused broadcast (the state machine)"] = self.may_prepare(w, body["kind"], attempt, False)
         checks["no attempt on a paused asset's rails (section 4, reconciliation)"] = asset_of(w.rail) not in self.paused or (gen.mainnet and body["kind"] == "cancel") or recovery
-        w.attempts[attempt] = {"kind": body["kind"], "txid": body["txid"], "network_fee": int(body["network_fee"]), "sent": False, "recovery": recovery}
+        w.attempts[attempt] = {"kind": body["kind"], "txid": body["txid"], "network_fee": int(body["network_fee"]), "sent": False, "recovery": recovery and gen.mainnet and expired}
         if gen.zr and is_ethereum(w.rail):
             parsed = parsed_tx(w.rail, body["tx"], None)
             if parsed is not None:
                 w.attempts[attempt].update(gas_limit=parsed["gas"], max_fee=parsed["cap"])
         if gen.mainnet:
             self.prepared_txids.add(body["txid"])
-        w.state = "sending"
+        if w.state != "ambiguous":
+            w.state = "sending"
 
     def seat_eth(self, network, seat):
         held = 0
@@ -1666,8 +1669,11 @@ class Replay:
     def attempt_age(self, w, attempt):
         return w.auth_high[attempt] - w.auth_time[attempt]
 
-    def r1x_allowed(self, w, attempt):
-        if "paused" not in self.flags_of(w.rail):
+    def r1x_from_ambiguous(self, w, attempt):
+        return w.state == "ambiguous" and not w.house and attempt not in w.attempts and attempt in self.live_attempts(w) and self.r1x_allowed(w, attempt, paused=False)
+
+    def r1x_allowed(self, w, attempt, paused=True):
+        if paused and "paused" not in self.flags_of(w.rail):
             return False
         if any(c["live"] for c in w.completions):
             return False
@@ -1751,7 +1757,7 @@ class Replay:
             checks["withdrawal_reopened from completed, naming its live completion (the state machine)"] = w.state == "completed" and bool(live)
         if failed:
             entry = failed[0]
-            checks["a not_paid resolution made from ambiguous is not reopened: its failure is reversed instead (plan 1zo)"] = entry["before"] != "ambiguous"
+            checks["a not_paid resolution made from ambiguous is not reopened: its failure is reversed instead (plan 1zo)"] = "outcome" not in entry or entry["before"] != "ambiguous"
             entry["live"] = False
             entry["ended_at"] = record["seq"]
             if w.touched == entry["touched"] + 1:
@@ -1903,6 +1909,7 @@ class Replay:
         else:
             total = w.amount + w.fee
             self.move(account, asset_of(w.rail), available=total, held=-total)
+        self.pending.setdefault((ledger_id("01", fee_coin(w.rail)), fee_coin(w.rail)), [0, 0, 0])
         self.settle(checks, w, account, 1, 0, int(body["network_fee"]))
 
     def on_withdrawal_failure_reversed(self, checks, record, body, account, gen):
@@ -1933,7 +1940,7 @@ class Replay:
             return
         attempt = body["attempt"]
         a = w.attempts.get(attempt)
-        ok = is_ethereum(w.rail) and w.state in ("sending", "in_flight") and a is not None and a["kind"] in ("send", "bump") and a["txid"] == body["txid"] and attempt in self.live_attempts(w)
+        ok = is_ethereum(w.rail) and w.state in ("sending", "in_flight", "ambiguous") and a is not None and a["kind"] in ("send", "bump") and a["txid"] == body["txid"] and attempt in self.live_attempts(w)
         checks[ZR["names"]] = ok
         checks[ZR["one_live"]] = not w.booked(attempt)
         checks[ZR["occurrence"]] = body["occurrence"] == max(w.occurrences(attempt), default=0) + 1
@@ -1941,7 +1948,8 @@ class Replay:
         if not ok:
             return
         w.executions.append({"attempt": attempt, "occurrence": body["occurrence"], "live": True, "network_fee": int(body["network_fee"]), "block": body["block"], "before": w.state, "touched": w.touched, "started_at": record["seq"], "ended_at": None})
-        w.state = "in_flight"
+        if w.state != "ambiguous":
+            w.state = "in_flight"
         self.move_rule = ZR["exec"]
         self.settle(checks, w, account, 1, 0, int(body["network_fee"]))
 
@@ -2050,6 +2058,8 @@ class Replay:
         self.fence = max(self.fence, fence)
 
     def may_prepare(self, w, kind, attempt, mainnet):
+        if w.state == "ambiguous":
+            return mainnet and kind == "cancel"
         if w.state == "requested":
             return (kind == "send" and attempt == 1) or (mainnet and kind == "cancel" and attempt > 1)
         if w.state == "in_flight":
