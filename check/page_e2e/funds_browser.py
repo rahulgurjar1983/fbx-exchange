@@ -1690,6 +1690,13 @@ def read_withdrawals(page, n):
             pass
 
 
+def polled(page):
+    for _ in range(2):
+        with page.expect_request(lambda r: r.method == "GET" and RAILS_READ.match(r.url), timeout=b.WAIT_MS):
+            pass
+    page.evaluate("() => navigator.locks.request('fbx-withdrawal', () => true)")
+
+
 def storage_unreadable(t):
     page = t.page
     pace(t, 2)
@@ -1720,6 +1727,7 @@ def storage_unreadable(t):
         release_answer(page)
         expect(says(page, UNREADABLE)).to_be_visible()
         page.evaluate("window.__failGet = false")
+        polled(page)
         if intent(page, t.account) != stored:
             b.fail(f"a clear whose storage read failed removed the intent {stored}")
         if withdraw(page).get_by_role("button").count():
