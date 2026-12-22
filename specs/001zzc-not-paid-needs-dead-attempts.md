@@ -106,17 +106,31 @@ In a pilot-rules journal, the writer:
    `before` = `ambiguous` widens one snapshot value (section 8).
 4. **Takes a recovery preparation from `ambiguous`, in one transaction with what the chain shows**
    (`Book::prepare_recovery`, `book.rs:1419`; `Writer::recovery_prepared`, `writer.rs:2281`). It
-   covers any live authorized `send` or `bump` with no `withdrawal_prepared`, whatever its age and
-   the rail's flags. Today R1x needs `requested`, `sending` or `in_flight` and a pause
-   (`ledgers.rs:4122-4128`). Two forms, neither ever broadcast (`001zs` section 2.4):
+   covers any live authorized `send` or `bump` with no `withdrawal_prepared`, whatever its age,
+   the rail's flags and the withdrawal's other live nonces. Today R1x needs `requested`, `sending`
+   or `in_flight` and a pause (`ledgers.rs:4122-4128`). Two forms, neither ever broadcast (`001zs`
+   section 2.4):
    - **(a) with its final completion.** The stray signature paid, so the payment is booked once and
-     the ambiguity ends.
+     the ambiguity ends. On an Ethereum rail the completion carries its receipt gas exactly as an
+     ordinary pilot-rules completion does (`Book::prepare_recovery_with_gas`,
+     `Writer::recovery_prepared_with_gas`; replay reads the gas from the completion), and the gas
+     is booked once from the ETH house; one without gas is refused as any Ethereum completion
+     without gas is (Codex review of PR C, P2-1).
    - **(b) on Ethereum, with its final `attempt_execution_failed`** (item 3's form: the gas from the
      house, state stays `ambiguous`). The stray signature was mined and reverted, and its nonce is
      consumed. A failure that relates then names the execution as killer (`killers`,
      `ledgers.rs:5953-5991`). `Writer::recovery_prepared` gains this form as a new internal call body
      (`execution` in place of `landing`). Each form is refused alone, and replay refuses a recovery
      preparation not followed in its transaction by one of the two.
+   - **Other live nonces (Codex review of PR C, P2-2).** From `ambiguous`, plan 1zs's one-live-nonce
+     condition does not apply: each form records that one attempt exactly as an outcome of a
+     prepared attempt in the same position is recorded. Form (b) kills that attempt's nonce only,
+     so the withdrawal stays `ambiguous` until every other live nonce is dead and a failure that
+     relates names a killer for each. Form (a) follows an ordinary completion's rule, which looks
+     at no other attempt (`completion_check`): it is taken with another nonce live, as a prepared
+     send's completion is, and plan 1zs's exposure (a cancel at the other nonce mined with gas no
+     record books) is the same as for that completion. Outside `ambiguous`, R1x keeps the
+     condition (`r1x_is_refused_with_two_live_nonces`).
 
 Items 2 to 4 loosen replay: an older release refuses a journal that holds one. Item 1 is in the
 writer and in replay alike (section 8). Draft 2 missed form (b). Without it, a mined, reverted,
@@ -182,6 +196,15 @@ it is dead, and the refund is right) or wins it (then the completion is booked a
 relates can be true). No order of calls gives both.
 
 **Not closed or not claimed:**
+
+0. **A young recovery preparation is not marked as one (known limit, PR C).** Plan 1zs marks a
+   recovery preparation by age (over 60 minutes at its preparation, frozen in the snapshot's
+   `time_high`), and only that mark makes the writer refuse a later `withdrawal_broadcast` or
+   `withdrawal_sent` of it. An ambiguous withdrawal is not open, so its attempts' age stops, and
+   item 4 takes a recovery preparation from `ambiguous` whatever its age. A young one is therefore
+   not marked, and a later broadcast record of it would be taken. This is accepted for the pilot:
+   a broadcast record moves no money and changes no state, a paused rail refuses a first non-cancel
+   broadcast, and a mark of its own would need a new snapshot field.
 
 1. The writer trusts custody's "final", as plan 1zo does. A reorg deeper than finality, or a
    hostile service, can still double pay. Reversal by `failure_reversed`, the reconciliation
@@ -253,8 +276,14 @@ any pilot-rules journal. PR A's inventory (`FACT journal_rules`) shows none is r
 rollout refuses a pilot-rules host without the capability marker. An execution's
 `state_before` is `sending` or `in_flight` in encoding 4: the Rust decoder (`encoding4.rs:1886-1888`,
 which encoding 5 shares, unchanged on PR #468's `q/09`), `check/snapshot_encoding_4.py:691`,
-`check/snapshot_encoding_5.py:706` and `check/snapshot_encoding_4.md:111`. The encoder already
-writes `ambiguous` (`state4.rs:125`). Item 3 makes `ambiguous` a value there. There were two
+`check/snapshot_encoding_5.py:706` and `check/snapshot_encoding_4.md:111`. The state text writes
+`ambiguous` (`state4.rs:125`), but the Rust encoder and decoder refused it: plan 1zo's in-place
+widening reached only the oracles and the doc, so no Rust snapshot of an ambiguous withdrawal
+could be written at all. PR C ports the oracle's existing rules to `encoding4.rs`, the same in
+encodings 4 and 5: `ambiguous` as a withdrawal `state` and as a resolution's `before`, its hold,
+one live failure in `ambiguous`, no outflow for an ambiguous withdrawal's live failure, and a
+`not_paid` resolution from `ambiguous` booking no fee. Item 3 makes `ambiguous` a value of
+`state_before` too. There were two
 choices. Record the execution as `in_flight` to stay inside the set: that is untrue, and a
 reopening would return the withdrawal to the wrong state. Or widen the set in encodings 4 and 5
 alike, in place. This plan widens it. It follows plan 1zo's precedent, which added `ambiguous` to
@@ -302,7 +331,11 @@ pilot-rules journal is retained anywhere has to be measured, not inferred (Codex
   2. A full replay from the launch against a read-only copy of the host journal, exit 0, by both
      `$commit`'s writer and `$from`'s (`Writer::start_from_launch`, `writer.rs:454`). A restored
      snapshot is not enough. This shows the rollback target can read the journal; it does not just
-     assume so from the marker.
+     assume so from the marker. **Moved to a follow-up PR:** the rollout has no database copy for it
+     yet. Until then `rules_first` refuses every pilot-rules host even with the marker everywhere,
+     which is safe while G5 is closed. The follow-up adds a lease-free `fbx-exchange restore
+     replay`, a host step that copies the journal with `pg_dump | pg_restore` into a scratch
+     database and runs both images' replay against it, and T12's "goes on" half.
   3. `ambiguous_not_paid` = 0, or the rollout stops and names the generations.
 - **The retained journals and how each is covered:**
   - The pilot host: its facts.
@@ -429,8 +462,10 @@ policy is the rule we follow, not one we write.
    - Scope: `may_authorize`, `prepare_check`, the state after a cancel's preparation,
      `execution_check` and `execution_failed` from `ambiguous`, both recovery forms,
      `encoding4.rs`, the two oracles and their self-tests, the new fixed state, and the checker.
-   - Tests: T3 to T9, T11 (exits half), T14 and T15.
-   - It adds the capability marker `EXECUTION_STATES_BEFORE` and the 001a amendment (section 8).
+   - Tests: T3 to T9, T9c, T9d, T11 (exits half), T14 and T15.
+   - It adds the capability marker `EXECUTION_STATES_BEFORE`, the 001a amendment and the Rust port
+     of plan 1zo's snapshot rules (section 8). The full replay (section 8 condition 2) moved to a
+     follow-up PR.
    - Why it is safe: the same as PR B. Until PR C, a pilot-rules host also fails the marker check on
      every condition.
 4. **PR D, fbx-custody, class A, after PR C.**
@@ -462,6 +497,8 @@ the launch, then compares watch, withdrawals, funds and holds. All are red on ma
 | T13 | `check/pilot_rollout_selftest.py`: `journal_rules` missing, empty, or naming an unknown value stops the rollout before any step; a test-rules host rolls as today; a pilot-rules host with `ambiguous_not_paid` above 0 stops, naming its generation | no such facts |
 | T14 | `an_execution_from_ambiguous_keeps_it_ambiguous_and_its_reopening_returns_there` (writer.rs) | main refuses it |
 | T15 | `a_snapshot_holding_an_ambiguous_execution_restores_before_and_after_its_reopening` (encodings 4 and 5; the oracles give the new fixed state's `.hex`) | main's decoder refuses `ambiguous` |
+| T9c | `a_mined_paid_unprepared_ethereum_send_completes_from_ambiguous_with_its_gas_once` (sweeps.rs): form (a) on Ethereum, the gas booked once, the hold leaves as paid; writer, replay and checker; a completion without gas refused | the recovery completion refuses every Ethereum completion |
+| T9d | `two_live_nonces_end_by_a_recovered_reverted_send_and_a_cancel_then_a_failure_that_relates` (sweeps.rs): form (b) at nonce 0 with nonce 1 live, a final cancel at 1, a failure omitting nonce 0's killer refused, the full one returns the hold, the reopening and `failure_reversed` take it back; writer, replay and checker | R1x refuses two live nonces |
 
 Existing tests whose expectation this plan reverses on purpose, each named in the test commit:
 `writer.rs` 18351, 18468 and 18759, `fbx-api/tests/http.rs:17368`, and any test that takes a
@@ -485,3 +522,6 @@ each one asserts moves to the cancel or failed-execution route.
 | W12 | an execution from `ambiguous` sets `in_flight`, or stores `before` = `in_flight` | T14, T15 |
 | W13 | recovery form (b) taken without its execution | T9b |
 | W14 | encoding 5's oracle not widened (encoding 4's only) | T15 |
+| W15 | form (a) on Ethereum: gas not booked, booked twice, or a completion without gas taken | T9c |
+| W16 | the one-live-nonce condition kept from `ambiguous`; form (b) refunds on its own; a failure taken without nonce 0's killer | T9d |
+| W17 | the one-live-nonce condition dropped outside `ambiguous` too | `r1x_is_refused_with_two_live_nonces` |
