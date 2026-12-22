@@ -137,7 +137,7 @@ cat > "$real/bin/docker" <<'FAKE'
 printf 'docker %s\n' "$*" >> "$FAKE_LOG"
 args=()
 for a in "$@"; do
-  if [[ "$a" =~ ^$FAKE_REGISTRY/(fbx-[a-z]+)@sha256:[0-9a-f]{64}$ ]]; then a="fake-ecr/${BASH_REMATCH[1]}:held"; fi
+  if [[ "$a" =~ ^$FAKE_REGISTRY/(fbx-[a-z]+)@sha256:[0-9a-f]{64}$ ]]; then a="fake-ecr-$FAKE_RUN/${BASH_REMATCH[1]}:held"; fi
   args+=("$a")
 done
 printf '%s\n' "${args[*]}" >> "$FAKE_NAMES"
@@ -204,7 +204,7 @@ services:
 COMPOSE
   git -C "$repo" init -q
   git -C "$repo" add -A
-  git -C "$repo" -c user.name=check -c user.email=check@example.invalid commit -q -m "fixture $chronyc_copy"
+  git -C "$repo" -c user.name=check -c user.email=check@example.invalid commit -q -m "fixture $run_id $chronyc_copy"
   git -C "$repo" remote add origin https://github.com/rahulgurjar1983/fbx-exchange.git
   git -C "$repo" update-ref refs/remotes/origin/main HEAD
   fixture_commit="$(git -C "$repo" rev-parse HEAD)"
@@ -213,7 +213,7 @@ COMPOSE
   for service in exchange minio chrony front postgres; do built+=("fbx-$service:$fixture_commit" "$registry/fbx-$service:$fixture_commit"); done
 }
 run_under() {
-  ( umask "$1"; env -i PATH="$real/bin:$fake/bin:$PATH" HOME="$fake/home" REAL_DOCKER="$real_docker" FAKE_REGISTRY="$registry" FAKE_LOG="$fake/log" FAKE_NAMES="$fake/names" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR= bash "$real/repo/deploy/aws/push-images.sh" "$fixture_commit" pilot )
+  ( umask "$1"; env -i PATH="$real/bin:$fake/bin:$PATH" HOME="$fake/home" REAL_DOCKER="$real_docker" FAKE_REGISTRY="$registry" FAKE_RUN="$run_id" FAKE_LOG="$fake/log" FAKE_NAMES="$fake/names" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR= bash "$real/repo/deploy/aws/push-images.sh" "$fixture_commit" pilot )
 }
 real_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $modes: $1" >&2; exit 1; }
 mode_in() { "$real_docker" run --rm --user 0 --entrypoint stat "fbx-$1:$fixture_commit" -c %a "$2"; }
@@ -245,10 +245,10 @@ held() {
   for service in exchange minio chrony front postgres; do
     file="$real/held-$service.Dockerfile"
     sed "$1" "$real/repo/deploy/$service/Dockerfile" > "$file"
-    "$real_docker" build -q --label "org.opencontainers.image.revision=$fixture_commit" -t "fake-ecr/fbx-$service:held" -f "$file" "$real/repo/deploy/$service" >/dev/null
+    "$real_docker" build -q --label "org.opencontainers.image.revision=$fixture_commit" -t "fake-ecr-$run_id/fbx-$service:held" -f "$file" "$real/repo/deploy/$service" >/dev/null
     echo "label=$fixture_commit" > "$fake/store/fbx-$service"
   done
-  built+=(fake-ecr/fbx-exchange:held fake-ecr/fbx-minio:held fake-ecr/fbx-chrony:held fake-ecr/fbx-front:held fake-ecr/fbx-postgres:held)
+  built+=("fake-ecr-$run_id/fbx-exchange:held" "fake-ecr-$run_id/fbx-minio:held" "fake-ecr-$run_id/fbx-chrony:held" "fake-ecr-$run_id/fbx-front:held" "fake-ecr-$run_id/fbx-postgres:held")
 }
 held_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $held_check: $1" >&2; exit 1; }
 
@@ -260,7 +260,7 @@ rm -f "$fake/store/fbx-minio" "$fake/store/fbx-chrony" "$fake/store/fbx-front" "
 if run_under 022 > "$fake/out" 2>&1; then held_fail "it took fbx-exchange:$fixture_commit already in ECR whose fbx-chronyc is mode 700, though its own build is sound"; fi
 if grep -q '^docker push \|^docker tag ' "$fake/log"; then held_fail "it pushed or tagged an image when the fbx-exchange already in ECR cannot run fbx-chronyc"; fi
 if grep -q '^fbx-[a-z]* ' "$fake/out"; then held_fail "it printed an image line when the fbx-exchange already in ECR cannot run fbx-chronyc"; fi
-[ "$("$real_docker" run --rm --user 0 --entrypoint stat fake-ecr/fbx-exchange:held -c %a /usr/local/bin/fbx-chronyc)" = 700 ] || held_fail "the planted registry fbx-exchange's fbx-chronyc is not mode 700"
+[ "$("$real_docker" run --rm --user 0 --entrypoint stat "fake-ecr-$run_id/fbx-exchange:held" -c %a /usr/local/bin/fbx-chronyc)" = 700 ] || held_fail "the planted registry fbx-exchange's fbx-chronyc is not mode 700"
 grep -qF "$registry/fbx-exchange@$(digest_of exchange)" "$fake/out" || held_fail "its refusal did not name the registry's fbx-exchange by digest"
 grep -qF "immutable" "$fake/out" || held_fail "its refusal did not say the tag is immutable"
 grep -qF "new commit" "$fake/out" || held_fail "its refusal did not say a new commit is needed"
