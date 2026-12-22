@@ -35,8 +35,9 @@ pub(crate) const RECOVERY_ALONE: &str = "a recovery preparation is taken only wi
 /// 1zzc, recovery form (b)).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RecoveryFinal {
-    /// The attempt's final completion.
-    Completion(Landing),
+    /// The attempt's final completion, with its receipt gas on an Ethereum rail of a
+    /// pilot-rules journal.
+    Completion(Landing, Option<Gas>),
     /// The attempt's final failed execution, with its receipt gas.
     Execution(Landing, Gas),
 }
@@ -1459,7 +1460,33 @@ impl Book {
         if !self.custody()?.recovery_preparation(event, tx.time)? {
             return Err(WriterError::refused("not a recovery preparation"));
         }
-        self.prepare_inner(tx, event, Some(RecoveryFinal::Completion(landing)))
+        self.prepare_inner(tx, event, Some(RecoveryFinal::Completion(landing, None)))
+    }
+
+    /// Writes a recovery preparation and its final completion with its receipt gas together, as
+    /// an ordinary Ethereum completion of a pilot-rules journal carries it (plan 1zs R1x; plan
+    /// 1zzc, recovery form (a) on Ethereum): the hold leaves as paid and the ETH house pays the
+    /// gas once.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
+    /// `landing` with `gas` is that attempt's final completion.
+    pub(crate) fn prepare_recovery_with_gas(
+        &mut self,
+        tx: &mut Tx,
+        event: &CustodyEvent,
+        landing: Landing,
+        gas: Gas,
+    ) -> Result<Position, WriterError> {
+        if !self.custody()?.recovery_preparation(event, tx.time)? {
+            return Err(WriterError::refused("not a recovery preparation"));
+        }
+        self.prepare_inner(
+            tx,
+            event,
+            Some(RecoveryFinal::Completion(landing, Some(gas))),
+        )
     }
 
     /// Writes a recovery preparation of an `ambiguous` Ethereum withdrawal's mined, reverted
@@ -1558,9 +1585,12 @@ impl Book {
         next.prepared(event, position)?;
         match then {
             None => {}
-            Some(RecoveryFinal::Completion(landing)) => {
+            Some(RecoveryFinal::Completion(landing, None)) => {
                 next.refuse_without_gas(*id, crate::ledgers::GAS_NEEDED)?;
                 next.complete_check(*id, landing)?;
+            }
+            Some(RecoveryFinal::Completion(landing, Some(gas))) => {
+                next.complete_gas_check(*id, landing, gas)?;
             }
             Some(RecoveryFinal::Execution(landing, gas)) => {
                 next.execution_check(*id, landing, gas)?;
@@ -1569,8 +1599,11 @@ impl Book {
         self.ledgers = Some(next);
         match then {
             None => {}
-            Some(RecoveryFinal::Completion(landing)) => {
+            Some(RecoveryFinal::Completion(landing, None)) => {
                 self.complete(tx, *id, landing)?;
+            }
+            Some(RecoveryFinal::Completion(landing, Some(gas))) => {
+                self.complete_with_gas(tx, *id, landing, gas)?;
             }
             Some(RecoveryFinal::Execution(landing, gas)) => {
                 self.execute(tx, *id, landing, gas)?;

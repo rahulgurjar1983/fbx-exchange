@@ -312,9 +312,12 @@ fn prepared_again(
     if book.recovery_preparation(event, tx.time)? {
         let (id, attempt) = recovery_preparation_target(event)?;
         match recovery_final(rest, r.position, id, attempt)? {
-            RecoveryFinal::Completion(landing) => {
+            RecoveryFinal::Completion(landing, None) => {
                 book.prepare_recovery(tx, event, landing).map(|_| ())
             }
+            RecoveryFinal::Completion(landing, Some(gas)) => book
+                .prepare_recovery_with_gas(tx, event, landing, gas)
+                .map(|_| ()),
             RecoveryFinal::Execution(landing, gas) => book
                 .prepare_recovery_executed(tx, event, landing, gas)
                 .map(|_| ()),
@@ -361,7 +364,7 @@ fn recovery_final(
         }
         return Ok(RecoveryFinal::Execution(receipt.landing, gas));
     }
-    let (completed_id, landing) = if let CustodyEvent::WithdrawalCompleted {
+    let (completed_id, landing, gas) = if let CustodyEvent::WithdrawalCompleted {
         id,
         attempt,
         block,
@@ -378,19 +381,20 @@ fn recovery_final(
                 block: *block,
                 network_fee: *network_fee,
             },
+            None,
         )
     } else if let Some(zr) =
         crate::ledgers::zr_of(event).filter(|zr| zr.kind() == "withdrawal_completed")
     {
         let receipt = crate::ledgers::receipt_of(zr).map_err(|_e| refusal())?;
-        (receipt.id, receipt.landing)
+        (receipt.id, receipt.landing, receipt.gas)
     } else {
         return Err(refusal());
     };
     if completed_id != id || landing.attempt != attempt {
         return Err(refusal());
     }
-    Ok(RecoveryFinal::Completion(landing))
+    Ok(RecoveryFinal::Completion(landing, gas))
 }
 
 /// Writes a pilot record again through the writer's call for it: a mainnet preparation, a
