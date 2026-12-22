@@ -6655,6 +6655,8 @@ esac
 
 
 def main():
+    os.environ.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0",
+                       "GIT_CONFIG_KEY_1": "maintenance.auto", "GIT_CONFIG_VALUE_1": "false"})
     for tool in ("bash", "awk", "sed", "paste", "python3", "sha256sum", "timeout", "ionice", "nice"):
         if shutil.which(tool) is None:
             sys.exit(f"FAIL: {tool} is required")
