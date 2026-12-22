@@ -1890,11 +1890,7 @@ async fn pilot_standby(endpoint: &str, more: &[(&str, &str)]) -> (Exchange, Jour
     let holder = JournalDb::connect(&journal_url, "writer-a", fbx_budget::MIN_LEASE)
         .await
         .expect("the writer takes the lease");
-    let listen = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("an address")
-        .to_string();
+    let listen = fbx_test_db::own_loopback().to_string();
     let mut overrides = PILOT.to_vec();
     overrides.extend(PILOT_REGIONS);
     overrides.extend([

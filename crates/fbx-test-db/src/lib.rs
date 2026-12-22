@@ -327,3 +327,45 @@ async fn relay(
     let _ = client_write.shutdown().await;
     to_server.abort();
 }
+
+const OWN_FIRST_PORT: u16 = 20_000;
+
+static OWN_NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// A loopback address and port for a test that must name a listen address it does not bind
+/// itself (fbx-exchange issue #479), or a dead one that refuses connections.
+///
+/// The address is `127.(64 + pid / 65536).(pid / 256 % 256).(pid % 256)`: no other live
+/// process is given it, and every program that binds loopback by name binds `127.0.0.1`.
+/// The port is the next of this process's ports from 20000 up, below the kernel's ephemeral
+/// range, so no bind to port 0 and no outgoing connection is ever given it. So nothing else
+/// can hold this address and port, and nothing needs to hold it for the test between the
+/// choice and the bind; only a fixed-port wildcard listener could, and that one fails every
+/// run, not some.
+///
+/// # Panics
+///
+/// Panics if the process id does not fit 22 bits, the kernel's range cannot be read, or the
+/// next port would reach it.
+#[must_use]
+pub fn own_loopback() -> std::net::SocketAddr {
+    let pid = std::process::id();
+    let [_, high, middle, low] = pid.to_be_bytes();
+    assert!(pid < 1 << 22, "a process id of 22 bits (pid_max): {pid}");
+    let address = std::net::Ipv4Addr::new(127, 64 | high, middle, low);
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .expect("the kernel's ephemeral port range");
+    let ephemeral: u16 = range
+        .split_whitespace()
+        .next()
+        .and_then(|first| first.parse().ok())
+        .expect("the ephemeral range's first port");
+    let next = OWN_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let port = OWN_FIRST_PORT
+        .checked_add(next)
+        .filter(|port| *port < ephemeral)
+        .unwrap_or_else(|| {
+            panic!("own port {next} reaches the ephemeral range from {ephemeral}: {range}")
+        });
+    std::net::SocketAddr::new(address.into(), port)
+}
