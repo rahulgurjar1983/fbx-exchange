@@ -224,7 +224,9 @@ case "$*" in
   *"sudo -n tee"*) cat > /dev/null ;;
   *"nohup setsid"*) [ ! -e "$FAKE/fail-watch-start" ] || exit 1; touch "$FAKE/host-watcher" ;;
   *pilot-feedback.sh*) touch "$FAKE/feedback-run"; cat "$FAKE/host/feedback.txt" 2>/dev/null || echo "no new feedback" ;;
-  *"sh -s") cat > /dev/null; for f in phase state volume exchange; do if [ -e "$FAKE/host-$f" ]; then echo "$f=true"; else echo "$f=false"; fi; done \
+  *"sudo -n docker volume ls -q") if [ -e "$FAKE/docker-down" ]; then echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1; fi
+    if [ -e "$FAKE/host-volume" ]; then echo fbx_postgres; fi; if [ -e "$FAKE/host-exchange" ]; then echo fbx_exchange-data; fi ;;
+  *"sh -s") cat > /dev/null; for f in phase state volume exchange; do if [ -e "$FAKE/host-$f" ] && { [ ! -e "$FAKE/docker-down" ] || [ "$f" = phase ] || [ "$f" = state ]; }; then echo "$f=true"; else echo "$f=false"; fi; done \
               | sed -e 's|^phase=|/opt/fbx/phase=|' -e 's|^state=|/opt/fbx/state=|' -e 's|^volume=|fbx_postgres=|' -e 's|^exchange=|fbx_exchange-data=|' ;;
   *pilot-wipe.sh) rm -f "$FAKE/host-state" "$FAKE/host-volume" "$FAKE/host-exchange"; echo wiped ;;
   *"is-active"*) [ ! -e "$FAKE/host-state" ] && [ ! -e "$FAKE/host-volume" ] && [ ! -e "$FAKE/host-exchange" ] ;;
@@ -281,6 +283,10 @@ class Rig:
         (self.fake / "a-record").write_text("192.0.2.10\n")
         (self.fake / "user").touch()
         (self.fake / "hostdir").write_text(str(self.repo / "rollout" / "host"))
+        shutil.copytree(AWS / "rollout" / "host", self.repo / "rollout" / "host", dirs_exist_ok=True)
+        for phase in ("before", "after"):
+            (self.fake / "host" / phase).mkdir(parents=True, exist_ok=True)
+            (self.fake / "host" / phase / "facts.txt").write_text(canned(phase, COMMIT)["facts"])
 
     def bucket(self, name, rows):
         (self.fake / f"bucket-{name}").write_text("".join("\t".join(r) + "\n" for r in rows))
@@ -852,6 +858,42 @@ def w8_keeps_the_first_host_record(rig):
     check("B.16", "w8_keeps_the_first_host_record", problems)
 
 
+def w8_without_an_input_reads_the_journal_rules_when_the_host_holds_a_database(rig):
+    problems = []
+    facts = rig.fake / "host" / "before" / "facts.txt"
+    base = facts.read_text()
+    (rig.fake / "host-volume").touch()
+    for label, text, says in (("pilot", swap(base, *PILOT_RULES), ("pilot-rules", "input")),
+                              ("unknown", swap(base, f"{TEST_GEN}:test", f"{TEST_GEN}:unknown"), ("journal_rules",)),
+                              ("missing", swap(base, f"FACT journal_rules {TEST_GEN}:test\n", ""), ("journal_rules",)),
+                              ("not-a-count", swap(base, "FACT ambiguous_not_paid 0", "FACT ambiguous_not_paid x"), ("ambiguous_not_paid",)),
+                              ("pilot-not-paid", swap(swap(base, *PILOT_RULES), "FACT ambiguous_not_paid 0", "FACT ambiguous_not_paid 1"), (PILOT_GEN, "not_paid"))):
+        facts.write_text(text)
+        rc, out, err = rig.run(f"bare-{label}", "W8", COMMIT)
+        log = rig.log()
+        if rc == 0 or "pilot-play.sh" in log or "hostscript facts " not in log or any(w not in err for w in says):
+            problems.append(f"W8 without an input on a host with a database and journal_rules {label} should read the facts and stop before the play, naming {says}: {rc} {err[-300:]}")
+    facts.write_text(base)
+    rc, out, err = rig.run("bare-test", "W8", COMMIT)
+    log = rig.log()
+    if rc != 0 or "hostscript facts" not in log or f"pilot-play.sh {COMMIT}" not in log:
+        problems.append(f"W8 without an input on a test-rules host should read the facts and play as today: {rc} {err[-300:]}")
+    facts.write_text(swap(base, *PILOT_RULES))
+    (rig.fake / "docker-down").touch()
+    rc, out, err = rig.run("bare-docker-down", "W8", COMMIT)
+    log = rig.log()
+    if rc == 0 or "pilot-play.sh" in log or "Docker volumes" not in err:
+        problems.append(f"W8 without an input on a host whose docker cannot list volumes cannot tell whether it holds a journal and should stop before the play: {rc} {err[-300:]}")
+    (rig.fake / "docker-down").unlink()
+    (rig.fake / "host-volume").unlink()
+    rc, out, err = rig.run("bare-fresh", "W8", COMMIT)
+    log = rig.log()
+    if rc != 0 or "hostscript facts" in log or f"pilot-play.sh {COMMIT}" not in log:
+        problems.append(f"W8 without an input on a host with no database holds no journal, so it plays without the facts: {rc} {err[-300:]}")
+    facts.write_text(base)
+    check("B.17", "w8_without_an_input_reads_the_journal_rules_when_the_host_holds_a_database_and_stops_unknown_or_pilot_rules", problems)
+
+
 def rollout_needs_ci_evidence(rig):
     problems = []
     (rig.fake / "images").touch()
@@ -896,7 +938,9 @@ def rollout_needs_ci_evidence(rig):
 FROM_SHA = "1" * 40
 REGISTRY = "688090942172.dkr.ecr.us-east-1.amazonaws.com"
 REPO_VARS = {"fbx-exchange": "FBX_EXCHANGE_IMAGE", "fbx-minio": "FBX_MINIO_IMAGE", "fbx-chrony": "FBX_CHRONY_IMAGE", "fbx-front": "FBX_FRONT_IMAGE", "fbx-postgres": "FBX_POSTGRES_IMAGE"}
-STEPS = ["U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8", "U7", "U8", "U9", "U10", "F1", "F2", "F3", "U12"]
+TEST_GEN = "7e57" * 8
+PILOT_GEN = "9170" * 8
+STEPS =["U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8", "U7", "U8", "U9", "U10", "F1", "F2", "F3", "U12"]
 PLAY = """PLAY [The pilot site] ***
 TASK [The stack's settings] ***
 changed: [pilot]
@@ -997,7 +1041,7 @@ def canned(phase, commit):
         "facts": f"FACT exchange_restarts 0\nFACT exchange_started {STARTED_AFTER if after else STARTED_BEFORE}\nFACT watch_done {1 if after else 0}\n"
                  + (f"FACT serve_seconds 3.6\nFACT serve_started {STARTED_AFTER}\n" if after else "")
                  + "FACT listeners *:8000,*:8443,127.0.0.1:8080\nFACT listen_settings none\nFACT open_registration false\n"
-                 + f"FACT lease {lease}|holder-{lease}\nFACT identity_migrations {'1,9,10' if after else '1,9'}\n"
+                 + f"FACT lease {lease}|holder-{lease}\nFACT journal_rules {TEST_GEN}:test\nFACT ambiguous_not_paid 0\nFACT identity_migrations {'1,9,10' if after else '1,9'}\n"
                  + "FACT exchange_listening FBX_LISTEN 127.0.0.1:8080\nFACT migrations_applied 1\nFACT sqlstate_25p04 0\nFACT compressed_snapshots unset\n"
                  + "FACT pruned_snapshots unset\nFACT backup_position primary\nFACT newest_snapshot_format 4\n"
                  + image_lines(commit if after else FROM_SHA) + running_lines(commit if after else FROM_SHA) + "DONE\n",
@@ -1051,8 +1095,8 @@ class RollRig(Rig):
         (self.fake / "images").touch()
         (self.fake / "play-output").write_text(PLAY)
         (self.fake / "clock").write_text("5000000\n")
-        (self.fake / "host" / "before").mkdir(parents=True)
-        (self.fake / "host" / "after").mkdir(parents=True)
+        (self.fake / "host" / "before").mkdir(parents=True, exist_ok=True)
+        (self.fake / "host" / "after").mkdir(parents=True, exist_ok=True)
         for phase in ("before", "after"):
             for name, content in canned(phase, self.commit).items():
                 (self.fake / "host" / phase / f"{name}.txt").write_text(content)
@@ -2357,6 +2401,9 @@ if "BEGIN" in sql:
                     break
     sys.exit(0)
 j = st["journal"]
+TEST_GEN = "7e57" * 8
+TEST_LAUNCH = json.dumps({"account": None, "body": {"rails": [{"minimum": "10000", "rail": "BTC/bitcoin-testnet4", "token": None}]}, "fmt": 2, "gen": TEST_GEN,
+                          "kind": "launch", "prev": "0" * 64, "seq": 1, "time": "2026-11-26T00:00:00.000000Z"}, separators=(",", ":"), sort_keys=True)
 h = lambda n: hashlib.sha256(f"row{n}".encode()).hexdigest()
 def seq(pattern):
     return int(re.search(pattern, sql).group(1))
@@ -2368,6 +2415,22 @@ elif sql.startswith("COPY ("):
     start = max(seq(r"seq > (\d+)") + 1, j["min"])
     for n in [n for n in range(start, j["head"] + 1) if not j.get("skip") or not j["skip"][0] <= n <= j["skip"][1]]:
         print(f"{n}\t\\\\x0a\t{{\"prev\":\"{h(n - 1)}\"}}\t\\\\x{h(n)}\t13")
+elif sql == "SELECT encode(generation, 'hex') || chr(9) || line FROM journal WHERE kind IN ('launch', 'format_upgrade', 'region_loss_recovery') ORDER BY seq":
+    for gen, line in j.get("rows", [[TEST_GEN, TEST_LAUNCH]]):
+        try:
+            kind = json.loads(line).get("kind")
+        except (ValueError, AttributeError):
+            kind = None
+        if kind in ("launch", "format_upgrade", "region_loss_recovery"):
+            print(f"{gen}\t{line}")
+elif sql == "SELECT encode(generation, 'hex') FROM journal ORDER BY seq DESC LIMIT 1":
+    rows = j.get("rows", [[TEST_GEN, TEST_LAUNCH]])
+    if rows:
+        print(rows[-1][0])
+elif m := re.fullmatch(r"SELECT count\(\*\) FROM journal WHERE kind = 'attempt_resolved' AND line::jsonb #>> '\{body,outcome\}' = 'not_paid' AND encode\(generation, 'hex'\) IN \(('[0-9a-f]{32}'(?:,'[0-9a-f]{32}')*)\)", sql):
+    gens = set(re.findall(r"[0-9a-f]{32}", m.group(1)))
+    found = [json.loads(line) for gen, line in j.get("rows", [[TEST_GEN, TEST_LAUNCH]]) if gen in gens]
+    print(sum(1 for r in found if r["kind"] == "attempt_resolved" and r["body"].get("outcome") == "not_paid"))
 elif "max(seq) FROM journal" in sql:
     print(j["head"])
 elif "min(seq) FROM journal" in sql:
@@ -3649,6 +3712,8 @@ def p14_old_host_files(commit):
         text = path.read_text()
         for repo, token in FIXTURE_TOKENS.items():
             text = text.replace(token, digest(repo, commit)[len("sha256:"):])
+        if path.name == "facts.txt":
+            text = swap(text, "FACT identity_migrations", f"FACT journal_rules {TEST_GEN}:test\nFACT ambiguous_not_paid 0\nFACT identity_migrations")
         files[path.name] = text
     return files
 
@@ -3830,6 +3895,93 @@ def host_facts_reports_the_postgres_image_whatever_its_registry(rig):
     if x.returncode != 0 or x.stdout.strip() != "ok":
         problems.append(f"a four-image release's facts with the running postgres image must pass required.py: {x.returncode} {x.stdout[-300:]}")
     check("H.11", "facts_names_the_running_postgres_image_whatever_registry_its_container_comes_from", problems)
+
+
+REHEARSAL_RAILS = [{"minimum": "10000", "rail": "BTC/bitcoin-testnet4", "token": None}, {"minimum": "0", "rail": "ETH/ethereum-sepolia", "token": None},
+                   {"minimum": "0", "rail": "USDT/ethereum-sepolia", "token": "0x" + "ab" * 20}]
+
+
+def journal_line(gen, kind, body, seq=1):
+    return json.dumps({"account": None, "body": body, "fmt": 2, "gen": gen, "kind": kind, "prev": "0" * 64, "seq": seq,
+                       "time": "2026-11-26T00:00:00.000000Z"}, separators=(",", ":"), sort_keys=True)
+
+
+def journal_facts(tmp, rows):
+    h = HostRig(tmp)
+    h.state["journal"]["rows"] = rows
+    h.save()
+    rc, out, err = h.run("facts", "r")
+    lines = out.splitlines()
+    rules = [ln[len("FACT journal_rules "):] for ln in lines if ln.startswith("FACT journal_rules ")]
+    count = [ln[len("FACT ambiguous_not_paid "):] for ln in lines if ln.startswith("FACT ambiguous_not_paid ")]
+    return rc, out + err, rules, count
+
+
+def host_facts_class_each_generation_by_its_first_record_as_the_checker_does(rig):
+    import contextlib
+    import io
+    problems = []
+    sys.path.insert(0, str(ROOT / "check"))
+    import journal_lines
+    vectors = ROOT / "crates" / "fbx-journal" / "tests"
+    n = 0
+    for path in sorted(vectors.glob("record_lines*.json")):
+        doc = json.loads(path.read_text())
+        journals = [{"lines": doc}] if isinstance(doc, list) else doc["journals"]
+        for k, journal in enumerate(journals):
+            items = journal["lines"]
+            replayed = journal_lines.Journal(f"{path.name} {k}")
+            with contextlib.redirect_stdout(io.StringIO()):
+                journal_lines.run(replayed, items)
+            rows = [[json.loads(it["line"])["gen"], it["line"]] for it in items]
+            order = list(dict.fromkeys(g for g, _ in rows))
+            want = ",".join(f"{g}:{'pilot' if replayed.generations[g].mainnet else 'test'}" if g in replayed.generations else f"{g}:unknown" for g in order)
+            rc, said, rules, count = journal_facts(rig.tmp / f"vector-{n}", rows)
+            n += 1
+            if rc != 0 or rules != [want]:
+                problems.append(f"{path.name} journal {k}: facts.sh should class its generations as journal_lines.py does, {want}, not {rules}: {rc} {said[-200:]}")
+    if n < 5:
+        problems.append(f"only {n} vector journals were read")
+    a, b = "a1" * 16, "b2" * 16
+    pilot_launch = journal_line(a, "launch", {"pilot_rules": True, "rails": REHEARSAL_RAILS})
+    for label, rows, want in (
+            ("a line that is not JSON", [[a, "not json"]], f"{a}:unknown"),
+            ("a first record that starts no generation", [[a, journal_line(a, "balance", {})]], f"{a}:unknown"),
+            ("a first record of another generation", [[a, journal_line(b, "launch", {"rails": REHEARSAL_RAILS})]], f"{a}:unknown"),
+            ("a recovery whose parent is not before it", [[a, journal_line(a, "region_loss_recovery", {"parent_gen": b, "parent_seq": 1})]], f"{a}:unknown"),
+            ("pilot_rules on rails outside the rehearsal sets", [[a, journal_line(a, "launch", {"pilot_rules": True, "rails": REHEARSAL_RAILS[:2]})]], f"{a}:test"),
+            ("a newest generation with no start record", [[a, journal_line(a, "launch", {"rails": REHEARSAL_RAILS})], [b, journal_line(b, "balance", {}, seq=2)]],
+             f"{a}:test,{b}:unknown"),
+            ("a generation started twice", [[a, journal_line(a, "launch", {"rails": REHEARSAL_RAILS})], [a, journal_line(a, "format_upgrade", {"rails": REHEARSAL_RAILS}, seq=2)]],
+             f"{a}:unknown"),
+            ("a recovery of a pilot-rules generation", [[a, pilot_launch], [b, journal_line(b, "region_loss_recovery", {"parent_gen": a, "parent_seq": 1}, seq=2)]],
+             f"{a}:pilot,{b}:pilot")):
+        rc, said, rules, count = journal_facts(rig.tmp / f"case-{len(problems)}-{abs(hash(label))}", rows)
+        if rc != 0 or rules != [want]:
+            problems.append(f"{label}: facts.sh should report journal_rules {want}, never test for what it cannot class: {rules} {rc} {said[-200:]}")
+    resolved = lambda gen, seq, outcome: [gen, journal_line(gen, "attempt_resolved", {"outcome": outcome}, seq=seq)]
+    rows = [[a, pilot_launch], resolved(a, 2, "not_paid"), resolved(a, 3, "paid"), resolved(a, 4, "not_paid"),
+            [b, journal_line(b, "launch", {"rails": REHEARSAL_RAILS}, seq=5)], resolved(b, 6, "not_paid")]
+    rc, said, rules, count = journal_facts(rig.tmp / "count", rows)
+    if rc != 0 or rules != [f"{a}:pilot,{b}:test"] or count != ["2"]:
+        problems.append(f"facts.sh should count the not_paid resolutions in pilot-rules generations only, 2: {rules} {count} {rc} {said[-200:]}")
+    rc, said, rules, count = journal_facts(rig.tmp / "test-only", [[b, journal_line(b, "launch", {"rails": REHEARSAL_RAILS})]])
+    if rc != 0 or rules != [f"{b}:test"] or count != ["0"]:
+        problems.append(f"a test-rules journal should give journal_rules {b}:test and ambiguous_not_paid 0: {rules} {count} {rc} {said[-200:]}")
+    rc, said, rules, count = journal_facts(rig.tmp / "empty", [])
+    x = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "required.py"), "facts"], input=said, capture_output=True, text=True, timeout=60)
+    if rc != 0 or rules != [""] or x.returncode == 0 or "FACT journal_rules is empty" not in x.stdout:
+        problems.append(f"an empty journal table should give an empty journal_rules, which required.py refuses: {rules} {rc} {x.stdout[-200:]}")
+    facts = host_facts(rig.tmp / "required", COMMIT)
+    good = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "required.py"), "facts"], input=facts, capture_output=True, text=True, timeout=60)
+    if good.returncode != 0:
+        problems.append(f"required.py should accept facts.sh's output on a test-rules host: {good.stdout[-200:]}")
+    for key in ("FACT journal_rules", "FACT ambiguous_not_paid"):
+        bad = "".join(ln + "\n" for ln in facts.splitlines() if not ln.startswith(key + " "))
+        x = subprocess.run([sys.executable, "-I", str(AWS / "rollout" / "required.py"), "facts"], input=bad, capture_output=True, text=True, timeout=60)
+        if x.returncode == 0 or f"{key} is missing" not in x.stdout:
+            problems.append(f"required.py should refuse facts without {key}: {x.returncode} {x.stdout[-200:]}")
+    check("H.12", "facts_classes_each_generation_by_its_first_record_as_journal_lines_does_and_counts_ambiguous_not_paid_in_pilot_rules_ones", problems)
 
 
 def roll_p14_input(rig):
@@ -5496,6 +5648,131 @@ def roll_compressed_snapshots_need_readers_in_the_running_release(rig):
     check("R.35", "compressed_snapshots_need_the_readers_in_the_running_release_checked_at_u1_and_again_at_w8", problems)
 
 
+STATES = 'pub(crate) const EXECUTION_STATES_BEFORE: [&str; 3] = ["sending", "in_flight", "ambiguous"];\n'
+PR_B_ONLY = 'pub(crate) const NOT_PAID_AMBIGUOUS: &str = "not_paid_ambiguous";\n'
+PILOT_RULES = (f"FACT journal_rules {TEST_GEN}:test", f"FACT journal_rules {TEST_GEN}:test,{PILOT_GEN}:pilot")
+UNTOUCHED = ("pilot-play.sh", "push-images.sh")
+
+
+def states_rig(tmp, name, from_marker=STATES, commit_marker=STATES, pilot=True, **keys):
+    r = limit_rig(tmp, name, **keys)
+    old = r.commit
+    src = r.root / "crates" / "fbx-server" / "src" / "encoding4.rs"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_text("pub(crate) fn decode() {}\n" + from_marker)
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the release running before the rollout")
+    running = r.git("rev-parse", "HEAD").strip()
+    src.write_text("pub(crate) fn decode() {}\n" + commit_marker)
+    (r.repo / "pilot-release").write_text(running + "\n")
+    r.git("add", "-A")
+    r.git("commit", "-qm", "the release the rollout rolls")
+    r.git("push", "-q", "origin", "main")
+    r.commit = r.git("rev-parse", "HEAD").strip()
+    spec = json.loads(r.input.read_text())
+    spec["from"] = running
+    r.input.write_text(json.dumps(spec))
+    (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+    for f in (r.fake / "host").rglob("*.txt"):
+        t = f.read_text()
+        for repo in REPO_VARS:
+            t = t.replace(digest(repo, old), digest(repo, r.commit)).replace(digest(repo, FROM_SHA), digest(repo, running))
+        f.write_text(t)
+    if pilot:
+        r.host("before", "facts", lambda t: swap(t, *PILOT_RULES))
+    return r
+
+
+def stopped_at_u1(r, rc, said):
+    return rc != 0 and not r.began("r", "U2") and not any(t in r.log() for t in UNTOUCHED) and "FAIL U1:" in said
+
+
+def roll_host_journal_rules_are_read_and_anything_unknown_stops(rig):
+    problems = []
+    for label, change in (("missing", lambda t: swap(t, f"FACT journal_rules {TEST_GEN}:test\n", "")),
+                          ("empty", lambda t: swap(t, f"FACT journal_rules {TEST_GEN}:test\n", "FACT journal_rules \n")),
+                          ("unknown", lambda t: swap(t, f"{TEST_GEN}:test", f"{TEST_GEN}:unknown")),
+                          ("mainnet", lambda t: swap(t, f"{TEST_GEN}:test", f"{TEST_GEN}:mainnet")),
+                          ("capitals", lambda t: swap(t, f"{TEST_GEN}:test", f"{TEST_GEN}:TEST")),
+                          ("no-rules", lambda t: swap(t, f"{TEST_GEN}:test", TEST_GEN)),
+                          ("trailing-comma", lambda t: swap(t, f"{TEST_GEN}:test", f"{TEST_GEN}:test,")),
+                          ("short-generation", lambda t: swap(t, f"{TEST_GEN}:test", "7e57:test")),
+                          ("second-unknown", lambda t: swap(t, f"{TEST_GEN}:test", f"{TEST_GEN}:test,{PILOT_GEN}:unknown"))):
+        r = RollRig(rig.tmp / f"rules-{label}")
+        r.host("before", "facts", change)
+        rc, out, err = r.go()
+        if not stopped_at_u1(r, rc, out + err) or "journal_rules" not in out + err:
+            problems.append(f"journal_rules {label} should stop U1 naming journal_rules before anything is touched, never be read as test: {rc} {(out + err)[-300:]}")
+    for label, change in (("missing", lambda t: swap(t, "FACT ambiguous_not_paid 0\n", "")),
+                          ("empty", lambda t: swap(t, "FACT ambiguous_not_paid 0\n", "FACT ambiguous_not_paid \n")),
+                          ("text", lambda t: swap(t, "FACT ambiguous_not_paid 0", "FACT ambiguous_not_paid none")),
+                          ("negative", lambda t: swap(t, "FACT ambiguous_not_paid 0", "FACT ambiguous_not_paid -1"))):
+        r = RollRig(rig.tmp / f"count-{label}")
+        r.host("before", "facts", change)
+        rc, out, err = r.go()
+        if not stopped_at_u1(r, rc, out + err) or "ambiguous_not_paid" not in out + err:
+            problems.append(f"ambiguous_not_paid {label} should stop U1 naming ambiguous_not_paid before anything is touched: {rc} {(out + err)[-300:]}")
+    r = states_rig(rig.tmp, "pilot-with-a-not-paid")
+    r.host("before", "facts", lambda t: swap(t, "FACT ambiguous_not_paid 0", "FACT ambiguous_not_paid 1"))
+    rc, out, err = r.go()
+    if not stopped_at_u1(r, rc, out + err) or PILOT_GEN not in out + err or "not_paid" not in out + err:
+        problems.append(f"a pilot-rules host with an ambiguous not_paid should stop U1 naming its generation: {rc} {(out + err)[-300:]}")
+    r = RollRig(rig.tmp / "test-rules-rolls")
+    bad = advance(r, "W8")
+    rc, out, err = r.go(step="U7")
+    if bad or rc != 0 or not r.began("r", "W8"):
+        problems.append(f"a test-rules host with neither marker should roll as today, U1 to W8 and U7: {bad} {rc} {(out + err)[-300:]}")
+    r = RollRig(rig.tmp / "rules-change-before-w8")
+    bad = run_to_w8(r)
+    r.host("before", "facts", lambda t: swap(t, f"{TEST_GEN}:test", f"{TEST_GEN}:unknown"))
+    rc, out, err = r.go(step="W8")
+    if bad or rc == 0 or "journal_rules" not in out + err or "pilot-play.sh" in r.log():
+        problems.append(f"W8 should read the host again and stop on an unknown journal_rules before the play: {bad} {rc} {(out + err)[-300:]}")
+    check("R.47", "the_host_journal_rules_and_ambiguous_not_paid_stop_u1_and_w8_when_missing_unknown_or_above_zero_and_a_test_rules_host_rolls_as_today", problems)
+
+
+def roll_a_pilot_rules_host_needs_the_marker_everywhere_and_both_full_replays(rig):
+    problems = []
+    for label, frm, to, says in (("rollback-target-without", "", STATES, "rollback target"),
+                                 ("rollback-target-pr-b", PR_B_ONLY, STATES, "rollback target"),
+                                 ("rollback-target-old-set", 'pub(crate) const EXECUTION_STATES_BEFORE: [&str; 2] = ["sending", "in_flight"];\n', STATES, "rollback target"),
+                                 ("rollback-target-comment", "// " + STATES, STATES, "rollback target"),
+                                 ("rollback-target-longer-name", STATES.replace("EXECUTION_STATES_BEFORE", "EXECUTION_STATES_BEFORE_OLD"), STATES, "rollback target"),
+                                 ("release-without", STATES, "", "does not hold the capability marker"),
+                                 ("release-pr-b", STATES, PR_B_ONLY, "does not hold the capability marker")):
+        r = states_rig(rig.tmp, f"marker-{label}", from_marker=frm, commit_marker=to)
+        rc, out, err = r.go()
+        who = json.loads(r.input.read_text())["from"] if says == "rollback target" else r.commit
+        if not stopped_at_u1(r, rc, out + err) or says not in out + err or who not in out + err or "EXECUTION_STATES_BEFORE" not in out + err:
+            problems.append(f"{label}: a pilot-rules host should stop U1 naming {who[:12]} and EXECUTION_STATES_BEFORE: {rc} {(out + err)[-300:]}")
+    for label, var, tag in (("standby-pr-b", "FBX_STANDBY_EXCHANGE_IMAGE", "b" * 40), ("writer-unknown", "FBX_EXCHANGE_IMAGE", "c" * 40)):
+        r = states_rig(rig.tmp, f"image-{label}")
+        line = f"FACT image {var}={REGISTRY}/fbx-exchange@{digest('fbx-exchange', tag)}\n"
+        if var == "FBX_EXCHANGE_IMAGE":
+            r.host("before", "facts", lambda t: re.sub(r"(?m)^FACT image FBX_EXCHANGE_IMAGE=.*\n", line, t))
+        else:
+            r.host("before", "facts", lambda t: swap(t, "FACT image FBX_MINIO_IMAGE=", line + "FACT image FBX_MINIO_IMAGE="))
+        rc, out, err = r.go()
+        if not stopped_at_u1(r, rc, out + err) or var not in out + err or "EXECUTION_STATES_BEFORE" not in out + err:
+            problems.append(f"{label}: a pilot-rules host whose {var} is neither release's image should stop U1 naming it: {rc} {(out + err)[-300:]}")
+    r = states_rig(rig.tmp, "marker-everywhere")
+    rc, out, err = r.go()
+    if not stopped_at_u1(r, rc, out + err) or "full replay from the launch" not in out + err or r.commit not in out + err \
+            or json.loads(r.input.read_text())["from"] not in out + err:
+        problems.append(f"with the marker everywhere a pilot-rules host still needs both full replays, and no release offers one yet, so U1 stops naming them: {rc} {(out + err)[-300:]}")
+    r = states_rig(rig.tmp, "test-rules-no-marker", from_marker="", commit_marker="", pilot=False)
+    rc, out, err = r.go(step="U1")
+    if rc != 0:
+        problems.append(f"a test-rules host whose releases carry neither marker should pass U1 as today: {rc} {(out + err)[-300:]}")
+    r = states_rig(rig.tmp, "pilot-rules-before-w8", from_marker="", commit_marker="", pilot=False)
+    bad = run_to_w8(r)
+    r.host("before", "facts", lambda t: swap(t, *PILOT_RULES))
+    rc, out, err = r.go(step="W8")
+    if bad or rc == 0 or "EXECUTION_STATES_BEFORE" not in out + err or "pilot-play.sh" in r.log():
+        problems.append(f"W8 should read the host again and stop a pilot-rules host without the marker before the play: {bad} {rc} {(out + err)[-300:]}")
+    check("R.48", "a_pilot_rules_host_needs_the_marker_in_the_rollback_target_the_release_and_every_writer_image_and_both_full_replays", problems)
+
+
 NEW_SETTINGS = ["FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION", "FBX_DATABASE_BACKUP_ENDPOINT", "FBX_DATA_DIR"]
 
 
@@ -5878,7 +6155,8 @@ def main():
               r4_keeps_a_bucket_from_before, r3_restores_only_its_own, failures_fail, w6_key_journal, rule_set_restore,
               r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound,
               w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound,
-              w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record, rollout_needs_ci_evidence)
+              w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record, w8_without_an_input_reads_the_journal_rules_when_the_host_holds_a_database,
+              rollout_needs_ci_evidence)
     parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_registry_failures_stop_u1, roll_box_checks_before_w1_and_w8,
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, host_facts_use_the_last_arming,
@@ -5897,6 +6175,8 @@ def main():
                 roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
                 roll_compressed_snapshots_need_readers_in_the_running_release,
                 roll_pruned_snapshots_are_a_rollout_input, roll_pruned_snapshots_need_the_switch_readers_everywhere,
+                roll_host_journal_rules_are_read_and_anything_unknown_stops, roll_a_pilot_rules_host_needs_the_marker_everywhere_and_both_full_replays,
+                host_facts_class_each_generation_by_its_first_record_as_the_checker_does,
                 roll_knows_five_images_and_the_backup_settings, host_settings_name_the_backup_files_and_the_unit,
                 backup_metrics_project_disk_exhaustion,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
