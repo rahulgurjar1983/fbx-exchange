@@ -19,3 +19,10 @@ read, after each other session has ended (plan 1zm). It is a count of rows, not 
 A test that bounds what one transaction reads puts a [`RowCounter`] between the writer and the
 server: it counts the rows (`DataRow` messages) the server sends in each transaction, ended by a
 `ReadyForQuery` that reports the session idle (plan 1zm slice 2).
+
+A test that must name a listen address before a binary binds it (a production listener refuses
+port 0), or an address nothing listens on, asks [`own_loopback`]. Binding `127.0.0.1:0`, reading
+the port and letting it go leaves the port free for any other process on the host until the
+binary binds it (fbx-exchange issue #479). An own address is a `127.64.0.0/10` address made from
+the process id, on a port below the kernel's ephemeral range: no other process is given it, so
+there is nothing to hold between the choice and the bind.
