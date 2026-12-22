@@ -2082,10 +2082,10 @@ impl Writer {
     ///
     /// # Errors
     ///
-    /// Fails with [`WriterError::is_refused`], changing nothing, on a paused rail, outside a
-    /// pilot-rules journal's Ethereum rail, for an attempt that is not a prepared send or bump of
-    /// an operation `sending` or `in_flight`, and for gas outside its terms. Any other failure
-    /// stops the writer.
+    /// Fails with [`WriterError::is_refused`], changing nothing, on a paused rail unless the
+    /// operation is `ambiguous` (plan 1zzc), outside a pilot-rules journal's Ethereum rail, for an
+    /// attempt that is not a prepared send or bump of an operation `sending`, `in_flight` or
+    /// `ambiguous`, and for gas outside its terms. Any other failure stops the writer.
     pub async fn execution_failed(
         &mut self,
         id: u64,
@@ -2329,6 +2329,51 @@ impl Writer {
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| book.prepare_recovery(tx, &event, landing))
             .await
+    }
+
+    /// Writes a recovery preparation and its final completion with its receipt gas together, on
+    /// an Ethereum rail of a pilot-rules journal, as an ordinary completion there carries it (plan
+    /// 1zzc, recovery form (a) on Ethereum).
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
+    /// `landing` with `gas` is that attempt's final completion; any other failure stops the
+    /// writer.
+    pub async fn recovery_prepared_with_gas(
+        &mut self,
+        event: CustodyEvent,
+        landing: Landing,
+        gas: crate::ledgers::Gas,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.prepare_recovery_with_gas(tx, &event, landing, gas)
+        })
+        .await
+    }
+
+    /// Writes a recovery preparation of an `ambiguous` Ethereum withdrawal and its final failed
+    /// execution together (plan 1zzc, recovery form (b)): the attempt's signature was mined and
+    /// reverted, so its nonce is consumed, the ETH house pays the gas once and the withdrawal
+    /// stays `ambiguous` until a failure that relates.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
+    /// `landing` with `gas` is that attempt's failed execution; any other failure stops the
+    /// writer.
+    pub async fn recovery_executed(
+        &mut self,
+        event: CustodyEvent,
+        landing: Landing,
+        gas: crate::ledgers::Gas,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.prepare_recovery_executed(tx, &event, landing, gas)
+        })
+        .await
     }
 
     /// Writes `withdrawal_broadcast`: what one broadcast of a prepared attempt returned (record

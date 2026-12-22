@@ -81,7 +81,13 @@ const STATES: &[&str] = &[
     "in_flight",
     "completed",
     "failed",
+    "ambiguous",
 ];
+/// The states a failed execution may find its operation in, its `state_before` (plan 1zr): an
+/// `ambiguous` one too, which only a pilot-rules journal reaches (plan 1zzc). This constant is the
+/// capability marker `deploy/aws/pilot-rollout.sh` looks for before it rolls a host holding a
+/// pilot-rules journal, so a release without it is never a rollback target or a standby there.
+pub(crate) const EXECUTION_STATES_BEFORE: &[&str] = &["sending", "in_flight", "ambiguous"];
 const ATTEMPT_KIND: &[&str] = &["send", "bump", "cancel"];
 const RESULT: &[&str] = &["broadcast", "refused", "unknown"];
 const FEED: &[&str] = &["deposits"];
@@ -1532,7 +1538,11 @@ fn resolutions(v: &Value, gassed: Option<bool>) -> Enc {
             ("block", &block),
             ("network_fee", &any_amount),
             ("before", &|x: &Value| {
-                text_of(x, Some(&["sending", "in_flight"]), "resolution before")
+                text_of(
+                    x,
+                    Some(&["sending", "in_flight", "ambiguous"]),
+                    "resolution before",
+                )
             }),
             ("started_at", &position),
             ("ended_at", &|x: &Value| null_or(x, position)),
@@ -1884,7 +1894,7 @@ fn execution(v: &Value) -> Enc {
             ("network_fee", &any_amount),
             ("live", &|b: &Value| boolean(b, "live")),
             ("state_before", &|x: &Value| {
-                text_of(x, Some(&["sending", "in_flight"]), "execution state_before")
+                text_of(x, Some(EXECUTION_STATES_BEFORE), "execution state_before")
             }),
             ("untouched", &|b: &Value| boolean(b, "execution untouched")),
         ],
@@ -3846,11 +3856,21 @@ fn mainnet_attempts_consistent<R: Reads>(
         } else {
             text_str(get(w, "rail")) == "USDT/ethereum"
         };
-        need(
-            rail_ok && a.is_some_and(|a| ["send", "bump"].contains(&text_str(get(a, "kind")))),
-            || format!("withdrawal {id}: resolution requires a prepared Ethereum send or bump"),
-        )?;
-        resolution_fee_consistent(id, r, a, zr)?;
+        let ambiguous = text_str(get(r, "before")) == "ambiguous";
+        if ambiguous && text_str(get(r, "outcome")) == "not_paid" {
+            need(number(get(r, "network_fee")) == 0, || {
+                format!(
+                    "withdrawal {id}: a not_paid resolution of an ambiguous failure books a fee"
+                )
+            })?;
+        } else {
+            need(
+                (rail_ok || ambiguous)
+                    && a.is_some_and(|a| ["send", "bump"].contains(&text_str(get(a, "kind")))),
+                || format!("withdrawal {id}: resolution requires a prepared Ethereum send or bump"),
+            )?;
+            resolution_fee_consistent(id, r, a, zr)?;
+        }
         let start = number(get(get(r, "started_at"), "seq"));
         let end = get(r, "ended_at");
         need(
@@ -3995,9 +4015,10 @@ fn liveness_consistent(id: i128, w: &Value, state: &str) -> Result<(), String> {
         .iter()
         .filter(|e| *get(e, "live") == Value::Bool(true))
         .count();
-    need(live_f == usize::from(state == "failed"), || {
-        format!("withdrawal {id}: {live_f} live failures in {state}")
-    })?;
+    need(
+        live_f == usize::from(state == "failed" || state == "ambiguous"),
+        || format!("withdrawal {id}: {live_f} live failures in {state}"),
+    )?;
     Ok(())
 }
 
@@ -4154,7 +4175,7 @@ fn withdrawal_consistent<R: Reads>(
     let (keys, w) = pair(entry);
     let id = number(keys.first().unwrap_or(&Value::Null));
     let state = text_str(get(w, "state"));
-    if ["requested", "sending", "in_flight"].contains(&state) {
+    if ["requested", "sending", "in_flight", "ambiguous"].contains(&state) {
         let key = (
             text_str(get(w, "account")).to_owned(),
             asset_of(text_str(get(w, "rail"))).to_owned(),
@@ -4421,7 +4442,7 @@ fn outflow<R: Reads>(state: &Value, a: &str, executions: &Executions<'_, R>) -> 
             }
         }
         for e in list(get(w, "failures")) {
-            if live(e) && fee_coin(r) == a {
+            if live(e) && fee_coin(r) == a && text_str(get(w, "state")) != "ambiguous" {
                 total.push(number(get(e, "network_fee")));
             }
         }

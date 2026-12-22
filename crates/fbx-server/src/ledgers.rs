@@ -1307,12 +1307,15 @@ fn resources_overlap(a: &fbx_journal::InputsOrNonce, b: &fbx_journal::InputsOrNo
     }
 }
 
+/// Whether section 4's state machine takes an authorization of `kind` as `attempt` of `w`: from
+/// `ambiguous` only a cancel, which moves nothing (plan 1zzc).
 fn may_authorize(w: &Withdrawal, kind: &str, attempt: u64) -> bool {
     match w.state {
         State::Requested => (kind == "send" && attempt == 1) || (kind == "cancel" && attempt > 1),
         State::InFlight => true,
         State::Sending => kind == "cancel" || may_prepare(w),
-        State::Cancelled(_) | State::Completed | State::Failed | State::Ambiguous => false,
+        State::Ambiguous => kind == "cancel",
+        State::Cancelled(_) | State::Completed | State::Failed => false,
     }
 }
 
@@ -2573,6 +2576,11 @@ impl Ledgers {
     /// Whether operation `id`'s rail is paused (spec 1m section 5).
     pub(crate) fn operation_paused(&self, id: u64) -> Result<bool, WriterError> {
         Ok(self.flagged(&self.withdrawal(id)?.rail, RailFlag::Paused))
+    }
+
+    /// Whether operation `id` is `ambiguous` (plan 1zo).
+    pub(crate) fn operation_ambiguous(&self, id: u64) -> Result<bool, WriterError> {
+        Ok(self.withdrawal(id)?.state == State::Ambiguous)
     }
 
     /// Refuses a house operation until both house records of its network, the USDT rail's and
@@ -4007,8 +4015,9 @@ impl Ledgers {
     }
 
     /// Checks a `withdrawal_prepared` of withdrawal `id` (section 4): one past its last attempt,
-    /// from `requested` only a `send` as attempt 1, from `in_flight` any kind, and from `sending`
-    /// only after the current attempt's newest broadcast was refused. A repeat of a journaled
+    /// from `requested` only a `send` as attempt 1, from `in_flight` any kind, from `sending`
+    /// only after the current attempt's newest broadcast was refused, and from `ambiguous` only
+    /// a pilot-rules cancel or a recovery preparation (plan 1zzc). A repeat of a journaled
     /// (id, attempt) answers it. Changes nothing.
     pub(crate) fn prepare_check(
         &self,
@@ -4050,7 +4059,8 @@ impl Ledgers {
             }
             State::Sending => recovery || mainnet_cancel || may_prepare(w),
             State::InFlight => true,
-            State::Cancelled(_) | State::Completed | State::Failed | State::Ambiguous => false,
+            State::Ambiguous => recovery || mainnet_cancel,
+            State::Cancelled(_) | State::Completed | State::Failed => false,
         };
         if !allowed {
             return Err(WriterError::refused(
@@ -4122,15 +4132,27 @@ impl Ledgers {
             .collect()
     }
 
-    /// Whether `attempt` is an expired preparation R1x takes (plan 1zs section 2.4): the
-    /// withdrawal's rail is paused, it has no live completion, and it has only one live nonce
-    /// (always on Bitcoin).
+    /// Whether `attempt` is a preparation R1x takes (plan 1zs section 2.4): an expired one while
+    /// the withdrawal's rail is paused and it has only one live nonce (always on Bitcoin), or,
+    /// from `ambiguous` in a pilot-rules journal, any live authorized send or bump not yet
+    /// prepared, whatever its age, the rail's flags and the other live nonces (plan 1zzc): its
+    /// final completion or failed execution is then recorded as a prepared attempt's would be,
+    /// and a failed execution leaves the withdrawal ambiguous until every other nonce is dead.
+    /// In both the withdrawal has no live completion.
     fn recovery_allowed(&self, id: u64, w: &Withdrawal, attempt: u64, at: UtcMicros) -> bool {
-        self.authorization_expired(id, w, attempt, at)
+        let expired = self.authorization_expired(id, w, attempt, at)
+            && self.flagged(&w.rail, RailFlag::Paused);
+        let ambiguous = w.state == State::Ambiguous
+            && self.is_pilot_rules()
+            && !w.attempts.contains_key(&attempt)
+            && w.authorized
+                .get(&attempt)
+                .is_some_and(|a| a.kind == "send" || a.kind == "bump")
+            && self.live(id, w, attempt);
+        let one_nonce = bitcoin_rail(&w.rail) || self.live_nonces(id, w).len() <= 1;
+        ((expired && one_nonce) || ambiguous)
             && !w.is_house_operation()
-            && self.flagged(&w.rail, RailFlag::Paused)
             && !w.completions.iter().any(|o| o.ended.is_none())
-            && (bitcoin_rail(&w.rail) || self.live_nonces(id, w).len() <= 1)
     }
 
     /// Whether `kind` is a recovery preparation of `attempt` (plan 1zs R1x): an R1x preparation
@@ -4288,6 +4310,7 @@ impl Ledgers {
         if *kind != AttemptKind::Cancel
             && !w.is_house_operation()
             && !expired
+            && !recovery
             && !self.active_wallet(&w.rail, &w.to, time)
         {
             return Err(WriterError::refused(
@@ -4536,7 +4559,9 @@ impl Ledgers {
         Ok(())
     }
 
-    /// Books an attempt [`Self::prepare_check`] checked, journaled at `position`.
+    /// Books an attempt [`Self::prepare_check`] checked, journaled at `position`: the withdrawal
+    /// is `sending`, except that one `ambiguous` stays so, its hold and live failure kept (plan
+    /// 1zzc).
     pub(crate) fn prepared(
         &mut self,
         event: &CustodyEvent,
@@ -4616,7 +4641,9 @@ impl Ledgers {
                 broadcasts: Vec::new(),
             },
         );
-        w.state = State::Sending;
+        if w.state != State::Ambiguous {
+            w.state = State::Sending;
+        }
         Ok(())
     }
 
@@ -5335,9 +5362,9 @@ impl Ledgers {
     /// Checks an `attempt_execution_failed` (plan 1zr section 4, check 7): the attempt's live
     /// failed execution with the same `txid`, `block` and gas answers it, and refuses any other;
     /// otherwise the operation is on an Ethereum rail of a pilot-rules journal, the attempt has
-    /// no live completion, paid-twice record or resolution, the operation is `sending` or
-    /// `in_flight`, and the attempt is a live prepared send or bump with this `txid` whose receipt
-    /// gas is within its terms. Changes nothing.
+    /// no live completion, paid-twice record or resolution, the operation is `sending`,
+    /// `in_flight` or `ambiguous` (plan 1zzc), and the attempt is a live prepared send or bump
+    /// with this `txid` whose receipt gas is within its terms. Changes nothing.
     pub(crate) fn execution_check(
         &self,
         id: u64,
@@ -5362,9 +5389,9 @@ impl Ledgers {
         if self.gas_booked(id, w, f.attempt) {
             return Err(WriterError::refused(LIVE_OUTCOME));
         }
-        if !matches!(w.state, State::Sending | State::InFlight) {
+        if !matches!(w.state, State::Sending | State::InFlight | State::Ambiguous) {
             return Err(WriterError::refused(
-                "a failed execution from a state other than sending or in_flight",
+                "a failed execution from a state other than sending, in_flight or ambiguous",
             ));
         }
         receipt_final(w, f, gas)?;
@@ -5380,8 +5407,9 @@ impl Ledgers {
     }
 
     /// Books a failed execution [`Self::execution_check`] checked, journaled at `position`: the
-    /// attempt's nonce is consumed and every attempt at it dead, the operation is `in_flight`, a
-    /// withdrawal's hold stays, and the fee coin's house pays the gas, once, into O and G.
+    /// attempt's nonce is consumed and every attempt at it dead, the operation is `in_flight`
+    /// unless it was `ambiguous`, which stays (plan 1zzc), a withdrawal's hold stays, and the fee
+    /// coin's house pays the gas, once, into O and G.
     pub(crate) fn execution_failed(
         &mut self,
         id: u64,
@@ -5392,7 +5420,9 @@ impl Ledgers {
     ) -> Result<Settles, WriterError> {
         let w = self.withdrawal_mut(id)?;
         let (before, touched) = (w.state, w.touched);
-        w.state = State::InFlight;
+        if before != State::Ambiguous {
+            w.state = State::InFlight;
+        }
         let settles = Settles {
             amount: 0,
             ..Self::settles(w, f.network_fee)?

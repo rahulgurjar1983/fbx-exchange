@@ -28,6 +28,20 @@ mod tests;
 /// Why a custody `execution_failed` is refused on a paused rail (plan 1zr S6 build plan, row 3).
 pub(crate) const EXECUTION_PAUSED: &str = "a failed execution waits while its rail is paused: only both operators end an uncertain attempt";
 
+/// Why a recovery preparation alone is refused (plan 1zs R1x; plan 1zzc, recovery form (b)).
+pub(crate) const RECOVERY_ALONE: &str = "a recovery preparation is taken only with its final completion or, on Ethereum, its final failed execution";
+
+/// What a recovery preparation is journaled with, in its transaction (plan 1zs R1x; plan
+/// 1zzc, recovery form (b)).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RecoveryFinal {
+    /// The attempt's final completion, with its receipt gas on an Ethereum rail of a
+    /// pilot-rules journal.
+    Completion(Landing, Option<Gas>),
+    /// The attempt's final failed execution, with its receipt gas.
+    Execution(Landing, Gas),
+}
+
 /// The live writer's limits on a new order (spec 1zu), checked by [`Book::admit`] when a request
 /// arrives and never on replay, so they never change what a journal replays to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1424,9 +1438,7 @@ impl Book {
         event: &CustodyEvent,
     ) -> Result<Position, WriterError> {
         if self.custody()?.recovery_preparation(event, tx.time)? {
-            return Err(WriterError::refused(
-                "a recovery preparation is taken only with its final completion",
-            ));
+            return Err(WriterError::refused(RECOVERY_ALONE));
         }
         self.prepare_inner(tx, event, None)
     }
@@ -1448,14 +1460,61 @@ impl Book {
         if !self.custody()?.recovery_preparation(event, tx.time)? {
             return Err(WriterError::refused("not a recovery preparation"));
         }
-        self.prepare_inner(tx, event, Some(landing))
+        self.prepare_inner(tx, event, Some(RecoveryFinal::Completion(landing, None)))
+    }
+
+    /// Writes a recovery preparation and its final completion with its receipt gas together, as
+    /// an ordinary Ethereum completion of a pilot-rules journal carries it (plan 1zs R1x; plan
+    /// 1zzc, recovery form (a) on Ethereum): the hold leaves as paid and the ETH house pays the
+    /// gas once.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
+    /// `landing` with `gas` is that attempt's final completion.
+    pub(crate) fn prepare_recovery_with_gas(
+        &mut self,
+        tx: &mut Tx,
+        event: &CustodyEvent,
+        landing: Landing,
+        gas: Gas,
+    ) -> Result<Position, WriterError> {
+        if !self.custody()?.recovery_preparation(event, tx.time)? {
+            return Err(WriterError::refused("not a recovery preparation"));
+        }
+        self.prepare_inner(
+            tx,
+            event,
+            Some(RecoveryFinal::Completion(landing, Some(gas))),
+        )
+    }
+
+    /// Writes a recovery preparation of an `ambiguous` Ethereum withdrawal's mined, reverted
+    /// signature and its final failed execution together (plan 1zzc, recovery form (b)): the gas
+    /// leaves the ETH house once and the withdrawal stays `ambiguous`, its nonce consumed.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
+    /// `landing` with `gas` is that attempt's failed execution.
+    pub(crate) fn prepare_recovery_executed(
+        &mut self,
+        tx: &mut Tx,
+        event: &CustodyEvent,
+        landing: Landing,
+        gas: Gas,
+    ) -> Result<Position, WriterError> {
+        if !self.custody()?.recovery_preparation(event, tx.time)? {
+            return Err(WriterError::refused("not a recovery preparation"));
+        }
+        self.prepare_inner(tx, event, Some(RecoveryFinal::Execution(landing, gas)))
     }
 
     fn prepare_inner(
         &mut self,
         tx: &mut Tx,
         event: &CustodyEvent,
-        landing: Option<Landing>,
+        then: Option<RecoveryFinal>,
     ) -> Result<Position, WriterError> {
         let base = match event {
             CustodyEvent::Pilot(pilot) => match pilot.as_ref() {
@@ -1519,12 +1578,36 @@ impl Book {
         let position = tx
             .push(Some(account), Body::Custody(event.clone()))
             .map_err(WriterError::refused)?;
-        self.ledgers
-            .as_mut()
-            .ok_or_else(|| WriterError::unexpected("no custody state"))?
-            .prepared(event, position)?;
-        if let Some(landing) = landing {
-            self.complete(tx, *id, landing)?;
+        let mut next = self
+            .ledgers
+            .clone()
+            .ok_or_else(|| WriterError::unexpected("no custody state"))?;
+        next.prepared(event, position)?;
+        match then {
+            None => {}
+            Some(RecoveryFinal::Completion(landing, None)) => {
+                next.refuse_without_gas(*id, crate::ledgers::GAS_NEEDED)?;
+                next.complete_check(*id, landing)?;
+            }
+            Some(RecoveryFinal::Completion(landing, Some(gas))) => {
+                next.complete_gas_check(*id, landing, gas)?;
+            }
+            Some(RecoveryFinal::Execution(landing, gas)) => {
+                next.execution_check(*id, landing, gas)?;
+            }
+        }
+        self.ledgers = Some(next);
+        match then {
+            None => {}
+            Some(RecoveryFinal::Completion(landing, None)) => {
+                self.complete(tx, *id, landing)?;
+            }
+            Some(RecoveryFinal::Completion(landing, Some(gas))) => {
+                self.complete_with_gas(tx, *id, landing, gas)?;
+            }
+            Some(RecoveryFinal::Execution(landing, gas)) => {
+                self.execute(tx, *id, landing, gas)?;
+            }
         }
         Ok(position)
     }
@@ -1831,15 +1914,31 @@ impl Book {
             block,
             network_fee,
         };
-        let occurrence = match self.custody()?.execution_check(id, landing, gas)? {
-            Outcomes::Repeat(first) => return Ok(first),
-            Outcomes::New(_, occurrence) => occurrence,
-        };
-        if self.custody()?.operation_paused(id)? {
+        if let Outcomes::Repeat(first) = self.custody()?.execution_check(id, landing, gas)? {
+            return Ok(first);
+        }
+        if self.custody()?.operation_paused(id)? && !self.custody()?.operation_ambiguous(id)? {
             return Err(WriterError::refused(EXECUTION_PAUSED));
         }
-        let event = crate::ledgers::zr_execution(id, occurrence, landing, gas)?;
-        self.receipt(tx, event)
+        self.execute(tx, id, landing, gas)
+    }
+
+    /// Writes a failed execution [`crate::ledgers::Ledgers::execution_check`] takes, in plan
+    /// 1zr's form at its next occurrence; a repeat answers its record.
+    fn execute(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        landing: Landing,
+        gas: Gas,
+    ) -> Result<Position, WriterError> {
+        match self.custody()?.execution_check(id, landing, gas)? {
+            Outcomes::Repeat(first) => Ok(first),
+            Outcomes::New(_, occurrence) => {
+                let event = crate::ledgers::zr_execution(id, occurrence, landing, gas)?;
+                self.receipt(tx, event)
+            }
+        }
     }
 
     /// Writes a custody `failed` whose proof's spenders carry their gas (plan 1zr section 6, row

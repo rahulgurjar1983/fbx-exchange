@@ -911,6 +911,58 @@ async fn custody_gas_is_bounded_by_each_attempts_prepared_terms() {
     );
 }
 
+/// Plan 1zzc item 3 (the reversal of the refused `execution_failed` in
+/// `custody_reports_confirmations_but_never_ends_an_uncertain_attempt`): at the ambiguous and
+/// paused cell, custody's report that the send was mined and reverted is taken; the ETH house
+/// pays its gas once, the hold stays, and its reopening returns the gas.
+#[tokio::test]
+async fn custody_reports_a_failed_execution_of_an_ambiguous_withdrawal_on_a_paused_rail() {
+    let (s, clock) = Box::pin(rehearsal(53)).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    let token = lease_at_fence_2(&c).await;
+    let stranger = "5a".repeat(32);
+    let proof = json!([{"attempt": 1, "spenders": [{"block": block(0x41, 26_404_050), "gas": null, "txid": stranger}]}]);
+    taken(
+        &c,
+        "/internal/v1/failed",
+        &leased(json!({"id": 36, "network_fee": "0", "proof": proof}), token),
+    )
+    .await;
+    taken(
+        &c,
+        "/internal/v1/rail_pause",
+        &leased(json!({"rail": USDT, "cause": "uncertain_send"}), token),
+    )
+    .await;
+    let first = hj::line(REHEARSAL, 54)["body"].clone();
+    let before = eth_house(&c).await;
+    taken(
+        &c,
+        "/internal/v1/execution_failed",
+        &leased(json!({"id": 36, "attempt": 1, "txid": first["txid"], "block": first["block"], "gas": first["gas"]}), token),
+    )
+    .await;
+    let gas_fee = before - eth_house(&c).await;
+    assert!(gas_fee > 0, "the ETH house pays the reverted send's gas");
+    refused(
+        &c,
+        "/internal/v1/failed",
+        &leased(json!({"id": 36, "network_fee": "0", "proof": [{"attempt": 1, "spenders": [{"block": block(0x43, 26_404_052), "gas": null, "txid": "6b".repeat(32)}]}]}), token),
+        "",
+    )
+    .await;
+    taken(
+        &c,
+        "/internal/v1/reopened",
+        &leased(json!({"id": 36, "attempt": 1, "occurrence": 1}), token),
+    )
+    .await;
+    assert_eq!(eth_house(&c).await, before, "the gas came back once");
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -980,7 +1032,6 @@ async fn custody_reports_confirmations_but_never_ends_an_uncertain_attempt() {
         let first = hj::line(REHEARSAL, 54)["body"].clone();
         let (path, completion) = hj::call_at(REHEARSAL, 54, &Ids::default(), token);
         refused(&c, "/internal/v1/paid_twice", &leased(json!({"id": 36, "attempt": 1, "txid": first["txid"], "block": first["block"], "amount": "5000000", "network_fee": first["network_fee"], "gas": first["gas"]}), token), "").await;
-        refused(&c, "/internal/v1/execution_failed", &leased(json!({"id": 36, "attempt": 1, "txid": first["txid"], "block": first["block"], "gas": first["gas"]}), token), "").await;
         refused(
             &c,
             "/internal/v1/reopened",

@@ -14,6 +14,7 @@ FIXTURES = {
     "sealed": ("snapshot_encoding_5_sealed_state.json", "snapshot_encoding_5_sealed.hex"),
     "rotation": ("snapshot_encoding_5_rotation_state.json", "snapshot_encoding_5_rotation.hex"),
     "switch": ("snapshot_encoding_5_switch_state.json", "snapshot_encoding_5_switch.hex"),
+    "ambiguous": ("snapshot_encoding_5_ambiguous_state.json", "snapshot_encoding_5_ambiguous.hex"),
 }
 
 
@@ -113,6 +114,15 @@ def main():
             outcome = taken(ENCODER, state, out)
             if outcome:
                 failures.append(f"the encoder refuses {name}: {outcome}")
+
+        ambiguous = states["ambiguous"]
+        if [x[3]["state_before"] for x in ambiguous["pilot"]["executions"]] != ["ambiguous"]:
+            failures.append("the ambiguous fixture does not hold one failed execution that found its withdrawal ambiguous (plan 1zzc)")
+        requested = copy.deepcopy(ambiguous)
+        requested["pilot"]["executions"][0][3]["state_before"] = "requested"
+        outcome = refused(ENCODER, requested, out, "execution state_before")
+        if outcome:
+            failures.append(f"the encoder takes an execution whose state_before is requested: {outcome}")
 
         pilot = load("snapshot_encoding_4_mainnet_state.json")
         pilot["format"] = 5
