@@ -333,8 +333,15 @@ pilot-rules journal is retained anywhere has to be measured, not inferred (Codex
      snapshot is not enough. This shows the rollback target can read the journal; it does not just
      assume so from the marker. Built in the follow-up PR (option A), in three parts:
      - **`fbx-exchange restore replay`.** It reads the journal at `FBX_JOURNAL_URL` from sequence
-       number 1 in pages and runs `replay::replay`, the code `Writer::begin` runs at a start from
-       the launch. It takes no lease: `JournalDb::connect_read_only` opens a session with
+       number 1 and runs the code `Writer::begin` runs at a start from the launch: the launch
+       check of `replay::replay` and the same per-transaction step `replay_after` takes (Codex
+       review of the follow-up, P2-2b). It holds a window, not the journal: it reads pages of
+       `RECORDS_PAGE` (500) records and keeps at least `REPLAY_LOOKAHEAD` (40,000) records ahead of
+       the next transaction, so it never holds more than 40,500 records. The look-ahead is four
+       times `BOOK_OPEN_MAX` (10,000), above the largest transaction a book at that limit writes
+       (an outcome, its fills, rotations and balances). A longer transaction is refused, never
+       taken. The replay state (the book) is not bounded by this: before the snapshot switch
+       (plan 1zz S2b) it keeps every batch, so it grows with the journal. It takes no lease: `JournalDb::connect_read_only` opens a session with
        `default_transaction_read_only = on` and no epoch. It writes no record, uploads no snapshot,
        writes no recovery marker and needs no bucket. It prints `REPLAY ok records=<n>
        generations=<n>` and exits 0, or prints the refusal and exits 2. An empty journal is
@@ -350,21 +357,46 @@ pilot-rules journal is retained anywhere has to be measured, not inferred (Codex
          read in one statement, so in one snapshot. The copy must reach the first max and hold the
          same count and min. The journal is append-only (the writer role holds only `SELECT` on
          `journal`; its functions only insert), so the rows up to a sequence number never change.
+       - The restore's own backend is not bounded by `nice` or `ionice`, which act on the client.
+         Its session runs with `PGOPTIONS` `maintenance_work_mem=64MB`, `work_mem=4MB` and
+         `statement_timeout` equal to the copy's bound. The dump stream is not rate limited: `pv`
+         is in neither the pinned `fbx-postgres` image nor the host's tool list, and adding it is
+         out of scope (Codex review of the follow-up, P2-2c).
+       - Disk headroom: the script refuses unless the Postgres data disk's free space is at least
+         three times the journal database's size plus the WAL directory's (`pg_ls_waldir`). One
+         share is the copy, one the WAL the restore writes, and one is headroom for the live
+         writer.
        - It then makes a login role, `fbx_replay_<commit 12>_reader`, with `CONNECT` on the
-         scratch database and `SELECT` on its tables only. `journal` has `CONNECT` revoked from
+         scratch database and `SELECT` on its tables only, `work_mem=4MB` and
+         `statement_timeout` set on the role. The role has a password of 48 hex digits drawn on
+         the host from `/dev/urandom` for this run (Codex review of the follow-up, P2-1). The
+         stack's Postgres image authenticates TCP connections by its default rules, so the role
+         must not depend on `trust`. The password never appears in a command line, a log or the
+         output. The script sends it to `psql` on standard input (`\set`, then `PASSWORD :'pw'`),
+         and to `docker exec` and `docker run` as environment values named by `-e NAME`, which
+         take the value from the script's own environment. Postgres stores only its SCRAM hash,
+         and the role is dropped at cleanup. The replay container's own environment, which
+         `docker inspect` shows, holds the URL until the container is removed, right after it
+         exits. `journal` has `CONNECT` revoked from
          `PUBLIC` (`deploy/compose.yaml`), so this role cannot open the live journal. The script
          checks this with `has_database_privilege` and by a real connection, which must fail,
          before the replay runs.
        - It runs the named image, already on the host (`--pull never`), joined to the Postgres
-         container's network, as that role against the scratch database.
+         container's network, as that role against the scratch database, with `--memory 768m
+         --memory-swap 768m` (no swap beyond the limit), `--cpus 0.5` and `--pids-limit 256`, so it
+         leaves the live writer at least one and a half of the two vCPUs of a t3a.small. A
+         replay the kernel kills for memory (`State.OOMKilled`) is `refused`, with that reason,
+         never `ok`. The container is not `--rm`, so its state can be read, and the cleanup
+         removes it.
+       - `FBX_REPLAY_POSTGRES` names the Postgres container, `fbx-postgres-1` by default, which is
+         the stack's. The rollout never sets it; the end-to-end run on the build server does.
        - Every command that names `journal` runs with `PGOPTIONS=-c
          default_transaction_read_only=on`. The only writes go to `postgres` (create and drop the
          scratch database and role) and to the scratch database.
        - It drops the scratch database (`WITH (FORCE)`) and the role on every exit path, and checks
          that they are gone.
        - It fails hard, with no verdict, on any of these: a missing tool, an image that is not on
-         the host, a leftover scratch database or role, too little free disk (under twice the
-         journal's size), a short copy, a role that could reach `journal`, a replay that outlasts
+         the host, a leftover scratch database or role, too little free disk (above), a short copy, a role that could reach `journal`, a replay that outlasts
          its bound, or a failed drop.
        - Otherwise it prints `REPLAY_SAID <the image's last line>`, `FACT full_replay <commit>
          ok|refused` and `DONE`. It says `ok` only for `REPLAY ok` with a record count equal to
@@ -380,8 +412,8 @@ pilot-rules journal is retained anywhere has to be measured, not inferred (Codex
      - A release cut before this PR has no `restore replay`, so its image answers with its usage
        line and is refused. So a pilot-rules host rolls only once its rollback target holds this
        PR, which is safe while G5 is closed.
-     - Not measured: the copy's and the replay's time and memory on the pilot's instance type.
-       The script bounds the copy at 1800 s and the replay at 3600 s.
+     - The script bounds the copy at 1800 s and the replay at 3600 s. Measured numbers, from the
+       end-to-end run on the build server, are in section 8b.
   3. `ambiguous_not_paid` = 0, or the rollout stops and names the generations.
 - **The retained journals and how each is covered:**
   - The pilot host: its facts.
@@ -393,6 +425,23 @@ pilot-rules journal is retained anywhere has to be measured, not inferred (Codex
 
   PR A's description records the inventory output for the pilot and staging. That output is the
   evidence that no pilot-rules journal is exposed before PRs B and C merge.
+
+## 8b. The full replay, run for real (follow-up PR)
+
+Codex reviewed the follow-up PR at `a34c24b0`: REWORK, with two P2s. P2-1: a role with no
+password depends on how the image authenticates TCP. P2-2: the check shares the live writer's
+memory, CPU and disk. Section 8 condition 2 now carries the fixes. Before merge, one real run on
+the build server proves them:
+- A Postgres container with a unique name, made from the same pinned image and with the same
+  default authentication the stack deploys, its `journal` database installed by the repo's own
+  migrations and holding the mainnet vector, appended by the database's own `fbx_append`.
+- The exchange binary built from this branch, in a minimal container from the image's pinned
+  Debian base, pushed to a local registry, so the script can name it by digest.
+- `full_replay.sh` run with `FBX_REPLAY_POSTGRES` set to that container.
+
+It records: the `ok` verdict; the live journal's row count, `max(seq)` and lease row before and
+after; the scratch database and role gone; the password absent from every captured output; a
+refused case; peak memory; and copy and replay times. Results: not yet run.
 
 ## 9. Gate G5 conditions (added by this plan)
 
@@ -550,8 +599,8 @@ the launch, then compares watch, withdrawals, funds and holds. All are red on ma
 | T15 | `a_snapshot_holding_an_ambiguous_execution_restores_before_and_after_its_reopening` (encodings 4 and 5; the oracles give the new fixed state's `.hex`) | main's decoder refuses `ambiguous` |
 | T9c | `a_mined_paid_unprepared_ethereum_send_completes_from_ambiguous_with_its_gas_once` (sweeps.rs): form (a) on Ethereum, the gas booked once, the hold leaves as paid; writer, replay and checker; a completion without gas refused | the recovery completion refuses every Ethereum completion |
 | T9d | `two_live_nonces_end_by_a_recovered_reverted_send_and_a_cancel_then_a_failure_that_relates` (sweeps.rs): form (b) at nonce 0 with nonce 1 live, a final cancel at 1, a failure omitting nonce 0's killer refused, the full one returns the hold, the reopening and `failure_reversed` take it back; writer, replay and checker | R1x refuses two live nonces |
-| T16 | `crates/fbx-api/tests/binary.rs`: `restore replay` on the mainnet vector's first 28 lines prints `REPLAY ok records=28 generations=1` and exits 0, and the journal, lease, custody lease, segment, archive walk and definition attempt rows, the bucket's keys and the data directory are unchanged; a journal whose launch has a rule version this release does not know exits 2 naming it and changes nothing; an installed journal with no record exits 2 and changes nothing | there is no `restore replay` |
-| T17 | `check/pilot_rollout_selftest.py` H.13, `full_replay.sh` against a stand-in Docker and Postgres: a replaying image gives `ok`; a refusing image, an image without the subcommand and a record count other than the copy's give `refused`; every command naming `journal` is read-only, only `postgres` and the scratch database are written, and the replay connects as the scratch role to the scratch database; a short copy (tail or gap), a missing tool, an image not on the host, a leftover scratch database, a role that can reach `journal`, too little disk, a replay past its bound and a failed drop each exit non-zero with no verdict; the scratch database and role are gone after every run but the leftover one, which is left as found | there is no script |
+| T16 | `crates/fbx-api/tests/binary.rs`: `restore replay` on the mainnet vector's first 28 lines prints `REPLAY ok records=28 generations=1` and exits 0, and the journal, lease, custody lease, segment, archive walk and definition attempt rows, the bucket's keys and the data directory are unchanged; a journal whose launch has a rule version this release does not know exits 2 naming it and changes nothing; an installed journal with no record exits 2 and changes nothing. T16b (`crates/fbx-server/tests/writer.rs`): `replay_from_launch_windowed` over the mainnet vector in pages of 1 to 7 records with a look-ahead of 40 gives the whole replay's records and generations while holding at most look-ahead plus page records, and a look-ahead of 0 refuses | there is no `restore replay` |
+| T17 | `check/pilot_rollout_selftest.py` H.13, `full_replay.sh` against a stand-in Docker and Postgres: a replaying image gives `ok`; a refusing image, an image without the subcommand and a record count other than the copy's give `refused`; every command naming `journal` is read-only, only `postgres` and the scratch database are written, and the replay connects as the scratch role to the scratch database; a short copy (tail or gap), a missing tool, an image not on the host, a leftover scratch database, a role that can reach `journal`, too little disk, a replay past its bound and a failed drop each exit non-zero with no verdict; the scratch database and role are gone after every run but the leftover one, which is left as found. The stand-in authenticates by SCRAM: the role's password, drawn per run, never shows in an argument, the call log or the output, and the URL reaches `docker run` by `-e FBX_JOURNAL_URL` alone. The run has `--memory` equal to `--memory-swap`, `--cpus` and `--pids-limit`; a run killed for memory is `refused` naming memory; the restore session carries `maintenance_work_mem`, `work_mem` and `statement_timeout`; free space at exactly three times the journal and WAL size passes and one KB less fails; `FBX_REPLAY_POSTGRES` moves every call to the named container | there is no script |
 
 Existing tests whose expectation this plan reverses on purpose, each named in the test commit:
 `writer.rs` 18351, 18468 and 18759, `fbx-api/tests/http.rs:17368`, and any test that takes a
@@ -583,5 +632,9 @@ each one asserts moves to the cancel or failed-execution route.
 | W20 | a test-rules host runs the full replay | T12 (R.49) |
 | W21 | `full_replay.sh` takes a short copy, skips the drop on a failure path, or reads `journal` without the read-only setting | T17 |
 | W22 | `full_replay.sh` says ok for a record count other than the copy's | T17 |
+| W23 | the scratch role gets no password, or the password goes in an argument or the output | T17 |
+| W24 | the replay runs without memory or CPU limits, or a run killed for memory counts as a failure or ok | T17 |
+| W25 | the free-space check leaves out the WAL or uses a smaller multiple | T17 |
+| W26 | `restore replay` reads the whole journal before replaying | T16b |
 | W16 | the one-live-nonce condition kept from `ambiguous`; form (b) refunds on its own; a failure taken without nonce 0's killer | T9d |
 | W17 | the one-live-nonce condition dropped outside `ambiguous` too | `r1x_is_refused_with_two_live_nonces` |
