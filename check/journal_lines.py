@@ -1670,14 +1670,14 @@ class Replay:
         return w.auth_high[attempt] - w.auth_time[attempt]
 
     def r1x_from_ambiguous(self, w, attempt):
-        return w.state == "ambiguous" and not w.house and attempt not in w.attempts and attempt in self.live_attempts(w) and self.r1x_allowed(w, attempt, paused=False)
+        return w.state == "ambiguous" and not w.house and attempt not in w.attempts and attempt in self.live_attempts(w) and self.r1x_allowed(w, attempt, ambiguous=True)
 
-    def r1x_allowed(self, w, attempt, paused=True):
-        if paused and "paused" not in self.flags_of(w.rail):
+    def r1x_allowed(self, w, attempt, ambiguous=False):
+        if not ambiguous and "paused" not in self.flags_of(w.rail):
             return False
         if any(c["live"] for c in w.completions):
             return False
-        if is_ethereum(w.rail):
+        if is_ethereum(w.rail) and not ambiguous:
             nonces = {w.authorized[n]["inputs_or_nonce"] for n in self.live_attempts(w)}
             if len(nonces) > 1:
                 return False

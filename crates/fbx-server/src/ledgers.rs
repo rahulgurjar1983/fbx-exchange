@@ -4133,10 +4133,12 @@ impl Ledgers {
     }
 
     /// Whether `attempt` is a preparation R1x takes (plan 1zs section 2.4): an expired one while
-    /// the withdrawal's rail is paused, or, from `ambiguous` in a pilot-rules journal, any live
-    /// authorized send or bump not yet prepared, whatever its age and the rail's flags (plan
-    /// 1zzc); in both the withdrawal has no live completion and only one live nonce (always on
-    /// Bitcoin).
+    /// the withdrawal's rail is paused and it has only one live nonce (always on Bitcoin), or,
+    /// from `ambiguous` in a pilot-rules journal, any live authorized send or bump not yet
+    /// prepared, whatever its age, the rail's flags and the other live nonces (plan 1zzc): its
+    /// final completion or failed execution is then recorded as a prepared attempt's would be,
+    /// and a failed execution leaves the withdrawal ambiguous until every other nonce is dead.
+    /// In both the withdrawal has no live completion.
     fn recovery_allowed(&self, id: u64, w: &Withdrawal, attempt: u64, at: UtcMicros) -> bool {
         let expired = self.authorization_expired(id, w, attempt, at)
             && self.flagged(&w.rail, RailFlag::Paused);
@@ -4147,10 +4149,10 @@ impl Ledgers {
                 .get(&attempt)
                 .is_some_and(|a| a.kind == "send" || a.kind == "bump")
             && self.live(id, w, attempt);
-        (expired || ambiguous)
+        let one_nonce = bitcoin_rail(&w.rail) || self.live_nonces(id, w).len() <= 1;
+        ((expired && one_nonce) || ambiguous)
             && !w.is_house_operation()
             && !w.completions.iter().any(|o| o.ended.is_none())
-            && (bitcoin_rail(&w.rail) || self.live_nonces(id, w).len() <= 1)
     }
 
     /// Whether `kind` is a recovery preparation of `attempt` (plan 1zs R1x): an R1x preparation
