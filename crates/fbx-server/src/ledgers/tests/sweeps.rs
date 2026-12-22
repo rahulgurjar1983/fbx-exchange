@@ -4947,3 +4947,135 @@ async fn a_mined_paid_unprepared_ethereum_send_completes_from_ambiguous_with_its
     gasless.eth_balance(FUNDED - bump.fee);
     refused_with(&gasless.records, GAS_NEEDED).await;
 }
+
+/// Plan 1zzc, Codex round 1 P2-2: an ambiguous withdrawal with two live nonces: its send at
+/// nonce 0 reverted and was reorged (nonce 0 live again), a second send at nonce 1, and a bump at
+/// nonce 0 authorized but never prepared; a stranger's failure makes it ambiguous. The script
+/// before the bump's recovery, then with its recovery preparation and failed execution, and the
+/// withdrawal, the bump and our cancel at nonce 1.
+fn two_nonces_unprepared_reverted() -> (Script, Script, Op, Tx, Tx) {
+    let mut s = Script::credited();
+    let withdrawal = s.withdrawal(1, WITHDRAWN);
+    let first = withdraw_tx(0, WITHDRAWN);
+    s.send_with(&withdrawal, 1, "send", 0, &first);
+    s.execution(&withdrawal, 1, &first.id, 45_000);
+    s.send_with(&withdrawal, 2, "send", 1, &withdraw_tx(1, WITHDRAWN));
+    s.reopen(&withdrawal, 1, 1, fee(45_000));
+    s.authorize(&withdrawal, 3, "bump", OWNER_WALLET, 0);
+    s.fail_ambiguous(&withdrawal, &[1, 2, 3]);
+    let before = s.clone();
+    let bump = eth_tx(
+        HOUSE_KEY,
+        0,
+        TETHER,
+        0,
+        &erc20_transfer(OWNER_WALLET, WITHDRAWN),
+        65_000,
+    );
+    s.prepare(&withdrawal, 3, "bump", &bump);
+    s.execution(&withdrawal, 3, &bump.id, 45_000);
+    let stop = cancel_tx(HOUSE_KEY, 1, HOUSE);
+    (before, s, withdrawal, bump, stop)
+}
+
+/// Plan 1zzc, Codex round 1 P2-2: with two live nonces, the never-prepared bump at nonce 0 was
+/// mined and reverted. Recovery form (b) records its preparation and failed execution as a
+/// prepared attempt's failed execution would be recorded: it kills nonce 0 only and the
+/// withdrawal stays ambiguous with its hold. Our cancel at nonce 1 is final; a failure that omits
+/// nonce 0's killer is refused, and the one naming the execution for nonce 0 and the cancel for
+/// nonce 1 returns the hold. The execution's reopening is taken and `failure_reversed` holds the
+/// withdrawal again. The writer's call, replay and the checker agree.
+#[tokio::test]
+async fn two_live_nonces_end_by_a_recovered_reverted_send_and_a_cancel_then_a_failure_that_relates()
+{
+    let (before, mut s, withdrawal, bump, stop) = two_nonces_unprepared_reverted();
+    let cut = before.records.len();
+    let (chain, mut book) = crate::replay::replay(&before.records, &mut Free)
+        .await
+        .expect("two live nonces, ambiguous, with an unprepared bump");
+    let Body::Custody(event) = &s.records[cut].body else {
+        panic!("the bump's preparation")
+    };
+    let mut tx = crate::book::Tx::new(chain, before.time);
+    book.prepare_recovery_executed(
+        &mut tx,
+        event,
+        crate::ledgers::Landing {
+            attempt: 3,
+            txid: txid_bytes(&bump),
+            block: fbx_journal::Block {
+                hash: [0xab; 32],
+                height: 26_404_100,
+            },
+            network_fee: fee(45_000),
+        },
+        crate::ledgers::Gas {
+            used: 45_000,
+            price: PRICE,
+        },
+    )
+    .expect("the writer takes form (b) with another nonce live");
+    assert_eq!(
+        tx.records,
+        s.records[cut..],
+        "the writer writes what replay writes"
+    );
+    let book = taken(&s.records, "form (b) at nonce 0 with nonce 1 live").await;
+    assert_eq!(
+        state_of(&book, &withdrawal),
+        State::Ambiguous,
+        "nonce 1 is still live, so the withdrawal stays ambiguous"
+    );
+    assert_eq!(
+        held(&book),
+        Some(WITHDRAWN),
+        "form (b) refunds nothing on its own"
+    );
+    s.authorize(&withdrawal, 4, "cancel", HOUSE, 1);
+    s.prepare(&withdrawal, 4, "cancel", &stop);
+    let reverted = killed_by(&bump.id, "ab", 26_404_100);
+    let mut omits = s.clone();
+    omits.fail_withdrawal_at(
+        &withdrawal,
+        2,
+        &serde_json::json!([{"attempt": 2, "spenders": [spender(&stop.id, Some(21_000))]}]),
+        fee(21_000),
+    );
+    both_refuse(&omits, KILLED, CHECKER_KILLED).await;
+    s.fail_withdrawal_at(
+        &withdrawal,
+        2,
+        &serde_json::json!([
+            {"attempt": 1, "spenders": [reverted.clone()]},
+            {"attempt": 2, "spenders": [spender(&stop.id, Some(21_000))]},
+            {"attempt": 3, "spenders": [reverted]},
+        ]),
+        fee(21_000),
+    );
+    let book = taken(
+        &s.records,
+        "the failure naming the execution and the cancel",
+    )
+    .await;
+    assert_eq!(state_of(&book, &withdrawal), State::Failed);
+    assert_eq!(held(&book), None, "the hold came back once");
+    assert_eq!(
+        eth_house(&book),
+        wei(FUNDED - fee(45_000) - fee(21_000)),
+        "the ETH house paid the reverted bump's and the cancel's gas, each once"
+    );
+    s.reopen(&withdrawal, 3, 1, fee(45_000));
+    s.push(
+        Some(withdrawal.account()),
+        "withdrawal_failure_reversed",
+        serde_json::json!({"id": withdrawal.id, "occurrence": 2}),
+    );
+    s.user_balance(CREDITED - WITHDRAWN, WITHDRAWN);
+    s.eth = s.eth.checked_add(fee(21_000)).expect("in range");
+    s.eth_balance(s.eth);
+    both_take(&s, "the execution reorged and the failure reversed").await;
+    let book = taken(&s.records, "the failure reversed").await;
+    assert_eq!(state_of(&book, &withdrawal), State::InFlight);
+    assert_eq!(held(&book), Some(WITHDRAWN), "the hold is held again");
+    assert_eq!(eth_house(&book), wei(FUNDED));
+}
