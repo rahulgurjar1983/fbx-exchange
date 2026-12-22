@@ -331,11 +331,57 @@ pilot-rules journal is retained anywhere has to be measured, not inferred (Codex
   2. A full replay from the launch against a read-only copy of the host journal, exit 0, by both
      `$commit`'s writer and `$from`'s (`Writer::start_from_launch`, `writer.rs:454`). A restored
      snapshot is not enough. This shows the rollback target can read the journal; it does not just
-     assume so from the marker. **Moved to a follow-up PR:** the rollout has no database copy for it
-     yet. Until then `rules_first` refuses every pilot-rules host even with the marker everywhere,
-     which is safe while G5 is closed. The follow-up adds a lease-free `fbx-exchange restore
-     replay`, a host step that copies the journal with `pg_dump | pg_restore` into a scratch
-     database and runs both images' replay against it, and T12's "goes on" half.
+     assume so from the marker. Built in the follow-up PR (option A), in three parts:
+     - **`fbx-exchange restore replay`.** It reads the journal at `FBX_JOURNAL_URL` from sequence
+       number 1 in pages and runs `replay::replay`, the code `Writer::begin` runs at a start from
+       the launch. It takes no lease: `JournalDb::connect_read_only` opens a session with
+       `default_transaction_read_only = on` and no epoch. It writes no record, uploads no snapshot,
+       writes no recovery marker and needs no bucket. It prints `REPLAY ok records=<n>
+       generations=<n>` and exits 0, or prints the refusal and exits 2. An empty journal is
+       refused.
+     - **`deploy/aws/rollout/host/full_replay.sh <id> <image> <commit>`.** It runs on the host and
+       copies the live `journal` database into a scratch database, `fbx_replay_<commit 12>`, on the
+       same Postgres with `pg_dump -Fc | pg_restore --no-owner --no-privileges
+       --single-transaction` (PostgreSQL 17 docs: `--single-transaction` implies
+       `--exit-on-error`, and a pipe is allowed without `-j`). `CREATE DATABASE … TEMPLATE journal`
+       is not used, because it needs no other connection to `journal` and the writer holds one.
+       - The copy is checked against the source. The source's `max(seq)` is read before the dump.
+         After the restore, the source's row count and `min(seq)` up to the copy's `max(seq)` are
+         read in one statement, so in one snapshot. The copy must reach the first max and hold the
+         same count and min. The journal is append-only (the writer role holds only `SELECT` on
+         `journal`; its functions only insert), so the rows up to a sequence number never change.
+       - It then makes a login role, `fbx_replay_<commit 12>_reader`, with `CONNECT` on the
+         scratch database and `SELECT` on its tables only. `journal` has `CONNECT` revoked from
+         `PUBLIC` (`deploy/compose.yaml`), so this role cannot open the live journal. The script
+         checks this with `has_database_privilege` and by a real connection, which must fail,
+         before the replay runs.
+       - It runs the named image, already on the host (`--pull never`), joined to the Postgres
+         container's network, as that role against the scratch database.
+       - Every command that names `journal` runs with `PGOPTIONS=-c
+         default_transaction_read_only=on`. The only writes go to `postgres` (create and drop the
+         scratch database and role) and to the scratch database.
+       - It drops the scratch database (`WITH (FORCE)`) and the role on every exit path, and checks
+         that they are gone.
+       - It fails hard, with no verdict, on any of these: a missing tool, an image that is not on
+         the host, a leftover scratch database or role, too little free disk (under twice the
+         journal's size), a short copy, a role that could reach `journal`, a replay that outlasts
+         its bound, or a failed drop.
+       - Otherwise it prints `REPLAY_SAID <the image's last line>`, `FACT full_replay <commit>
+         ok|refused` and `DONE`. It says `ok` only for `REPLAY ok` with a record count equal to
+         the copy's.
+     - **`rules_first`.** For a host with a pilot-rules generation, U1 runs the script with the
+       rollback target's exchange image, and W8 runs it with the rollback target's and then the
+       release's. W1 pushes the release's image after U1, and U4 pulls it onto the host, so it
+       cannot run at U1. W8 replays the journal as it stands just before the play. Each image is
+       `<the registry of the host's FBX_EXCHANGE_IMAGE>/fbx-exchange@<ECR's digest for that
+       commit>`. The rollout goes on only when every run says `ok`. Otherwise it refuses, naming
+       the commit, the image and what the image said. A test-rules host runs none of this, and
+       every earlier refusal (facts, count, marker) still comes first.
+     - A release cut before this PR has no `restore replay`, so its image answers with its usage
+       line and is refused. So a pilot-rules host rolls only once its rollback target holds this
+       PR, which is safe while G5 is closed.
+     - Not measured: the copy's and the replay's time and memory on the pilot's instance type.
+       The script bounds the copy at 1800 s and the replay at 3600 s.
   3. `ambiguous_not_paid` = 0, or the rollout stops and names the generations.
 - **The retained journals and how each is covered:**
   - The pilot host: its facts.
@@ -465,7 +511,12 @@ policy is the rule we follow, not one we write.
    - Tests: T3 to T9, T9c, T9d, T11 (exits half), T14 and T15.
    - It adds the capability marker `EXECUTION_STATES_BEFORE`, the 001a amendment and the Rust port
      of plan 1zo's snapshot rules (section 8). The full replay (section 8 condition 2) moved to a
-     follow-up PR.
+     follow-up PR, which follows PR C.
+   - **Follow-up PR, fbx-exchange, class A: the full replay (section 8 condition 2, option A).**
+     - Scope: `fbx-exchange restore replay`, `JournalDb::connect_read_only`,
+       `fbx_server::replay_from_launch`, `deploy/aws/rollout/host/full_replay.sh` and
+       `rules_first`.
+     - Tests: T12's "goes on" half, T16 and T17.
    - Why it is safe: the same as PR B. Until PR C, a pilot-rules host also fails the marker check on
      every condition.
 4. **PR D, fbx-custody, class A, after PR C.**
@@ -493,12 +544,14 @@ the launch, then compares watch, withdrawals, funds and holds. All are red on ma
 | T9b | `a_mined_reverted_unprepared_ethereum_send_ends_by_recovery_and_execution_then_a_failure_that_relates`: the gas is booked once from the ETH house; the state stays `ambiguous` until the failure; replay of the journal gives the same state; the execution's reopening revives the nonce, and `failure_reversed` holds again | main refuses it from `ambiguous` |
 | T10 | `the_operator_tool_says_a_not_paid_of_an_ambiguous_withdrawal_is_refused` (`fbx-operator/tests/operator.rs`) | main takes it |
 | T11 | `check/journal_lines_selftest.py`: cancel, execution and R1x from `ambiguous` pass; a `not_paid` and a `send` from `ambiguous` are refused | main's checker refuses the cancel |
-| T12 | `check/pilot_rollout_selftest.py`: a pilot-rules host rolled to, or from (the rollback target), a release without the marker stops before any step, and so does one whose standby or recovery image lacks it; a PR B release (it has `NOT_PAID_AMBIGUOUS` but not the capability marker) as standby or rollback target stops; with the marker everywhere and both full replays passing, the rollout goes on | no such check |
+| T12 | `check/pilot_rollout_selftest.py`: a pilot-rules host rolled to, or from (the rollback target), a release without the marker stops before any step, and so does one whose standby or recovery image lacks it; a PR B release (it has `NOT_PAID_AMBIGUOUS` but not the capability marker) as standby or rollback target stops; with the marker everywhere and both full replays passing, the rollout goes on (R.48: U1 replays with the rollback target's image, W8 with both, and the play runs). R.49: the rollback target's image refusing stops U1, and stops W8 if it refuses there; the release's image refusing stops W8 before the play; a missing script, one that prints nothing, one that exits non-zero, a verdict for another commit and an image ECR does not hold each stop the rollout; a test-rules host never runs the script | no such check |
 | T13 | `check/pilot_rollout_selftest.py`: `journal_rules` missing, empty, or naming an unknown value stops the rollout before any step; a test-rules host rolls as today; a pilot-rules host with `ambiguous_not_paid` above 0 stops, naming its generation | no such facts |
 | T14 | `an_execution_from_ambiguous_keeps_it_ambiguous_and_its_reopening_returns_there` (writer.rs) | main refuses it |
 | T15 | `a_snapshot_holding_an_ambiguous_execution_restores_before_and_after_its_reopening` (encodings 4 and 5; the oracles give the new fixed state's `.hex`) | main's decoder refuses `ambiguous` |
 | T9c | `a_mined_paid_unprepared_ethereum_send_completes_from_ambiguous_with_its_gas_once` (sweeps.rs): form (a) on Ethereum, the gas booked once, the hold leaves as paid; writer, replay and checker; a completion without gas refused | the recovery completion refuses every Ethereum completion |
 | T9d | `two_live_nonces_end_by_a_recovered_reverted_send_and_a_cancel_then_a_failure_that_relates` (sweeps.rs): form (b) at nonce 0 with nonce 1 live, a final cancel at 1, a failure omitting nonce 0's killer refused, the full one returns the hold, the reopening and `failure_reversed` take it back; writer, replay and checker | R1x refuses two live nonces |
+| T16 | `crates/fbx-api/tests/binary.rs`: `restore replay` on the mainnet vector's first 28 lines prints `REPLAY ok records=28 generations=1` and exits 0, and the journal, lease, custody lease, segment, archive walk and definition attempt rows, the bucket's keys and the data directory are unchanged; a journal whose launch has a rule version this release does not know exits 2 naming it and changes nothing; an installed journal with no record exits 2 and changes nothing | there is no `restore replay` |
+| T17 | `check/pilot_rollout_selftest.py` H.13, `full_replay.sh` against a stand-in Docker and Postgres: a replaying image gives `ok`; a refusing image, an image without the subcommand and a record count other than the copy's give `refused`; every command naming `journal` is read-only, only `postgres` and the scratch database are written, and the replay connects as the scratch role to the scratch database; a short copy (tail or gap), a missing tool, an image not on the host, a leftover scratch database, a role that can reach `journal`, too little disk, a replay past its bound and a failed drop each exit non-zero with no verdict; the scratch database and role are gone after every run but the leftover one, which is left as found | there is no script |
 
 Existing tests whose expectation this plan reverses on purpose, each named in the test commit:
 `writer.rs` 18351, 18468 and 18759, `fbx-api/tests/http.rs:17368`, and any test that takes a
@@ -523,5 +576,12 @@ each one asserts moves to the cancel or failed-execution route.
 | W13 | recovery form (b) taken without its execution | T9b |
 | W14 | encoding 5's oracle not widened (encoding 4's only) | T15 |
 | W15 | form (a) on Ethereum: gas not booked, booked twice, or a completion without gas taken | T9c |
+| W16 | `restore replay` takes the lease (`JournalDb::connect`) or marks the data directory | T16 |
+| W17 | `restore replay` says ok on an empty journal, or exits 0 after a refusal | T16 |
+| W18 | `rules_first` replays the release only, or `$from` only, at W8 | T12 (R.49) |
+| W19 | a script that prints nothing, or no verdict for this commit, taken as ok | T12 (R.49) |
+| W20 | a test-rules host runs the full replay | T12 (R.49) |
+| W21 | `full_replay.sh` takes a short copy, skips the drop on a failure path, or reads `journal` without the read-only setting | T17 |
+| W22 | `full_replay.sh` says ok for a record count other than the copy's | T17 |
 | W16 | the one-live-nonce condition kept from `ambiguous`; form (b) refunds on its own; a failure taken without nonce 0's killer | T9d |
 | W17 | the one-live-nonce condition dropped outside `ambiguous` too | `r1x_is_refused_with_two_live_nonces` |
