@@ -2157,10 +2157,12 @@ class Replay:
                     return False
         return True
 
-    def resolve_ambiguous(self, checks, record, body, account, w, attempt, a):
+    def resolve_ambiguous(self, checks, record, body, account, w, attempt, a, gen):
         live = w.live(w.failures)
         named = bool(live) and any(e["attempt"] == attempt for e in w.failure_proofs[live[0]["occurrence"]])
         paid = body["outcome"] == "paid"
+        if gen.mainnet:
+            checks["an ambiguous withdrawal is refunded only by a failure that relates: cancel its live attempts (plan 1zzc: a pilot-rules journal refuses a not_paid of an ambiguous withdrawal)"] = paid
         gassed = "gas" in body
         prepared = a is not None and a["kind"] in ("send", "bump")
         checks["a resolution of an ambiguous withdrawal names an attempt its live failure's proof names, and a paid one a prepared send or bump (plan 1zo)"] = named and (not (paid or gassed) or prepared)
@@ -2304,7 +2306,7 @@ class Replay:
         attempt = body["attempt"]
         a = w.attempts.get(attempt)
         if w.state == "ambiguous":
-            self.resolve_ambiguous(checks, record, body, account, w, attempt, a)
+            self.resolve_ambiguous(checks, record, body, account, w, attempt, a, gen)
             return
         if gen.gas:
             checks["a Bitcoin withdrawal is resolved only while it is ambiguous; any other resolution names an operation on an Ethereum rail (plan 1zo; plan 1zr check 8)"] = is_ethereum(w.rail)

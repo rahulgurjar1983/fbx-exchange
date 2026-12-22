@@ -475,6 +475,12 @@ const BITCOIN_NOT_AMBIGUOUS: &str = "a Bitcoin withdrawal is resolved only while
 /// failure already charged.
 const RECEIPT_ONCE: &str = "a not_paid resolution books its receipt's gas once";
 
+/// The refusal of both operators' `not_paid` of an `ambiguous` withdrawal in a pilot-rules
+/// journal, in either form and on every rail (plan 1zzc): a signed send can still be mined, so the
+/// hold returns only by a failure that relates, which a reversal can undo.
+const NOT_PAID_AMBIGUOUS: &str =
+    "an ambiguous withdrawal is refunded only by a failure that relates: cancel its live attempts";
+
 /// The refusal of a paid-twice record in record format 2's form where plan 1zr requires receipt
 /// gas.
 pub(crate) const PAID_GAS_NEEDED: &str =
@@ -4748,7 +4754,8 @@ impl Ledgers {
     /// completion, paid-twice record, resolution or failed execution, and the fee its gas within
     /// the attempt's terms; `paid` books as a completion and `not_paid` as a failed execution,
     /// each with that fee. The receipt's gas is kept, at the prepared bound too, so a snapshot
-    /// carries it (plan 1zs slice 15 part 3, row 39).
+    /// carries it (plan 1zs slice 15 part 3, row 39). In a pilot-rules journal a `not_paid` of an
+    /// `ambiguous` withdrawal is refused, so the writer and replay both refuse it (plan 1zzc).
     #[expect(
         clippy::too_many_arguments,
         reason = "a resolution's record fields, as its record carries them"
@@ -4771,6 +4778,9 @@ impl Ledgers {
             return Err(WriterError::refused(BITCOIN_RESOLUTION));
         }
         if w.state == State::Ambiguous {
+            if outcome == "not_paid" && self.is_pilot_rules() {
+                return Err(WriterError::refused(NOT_PAID_AMBIGUOUS));
+            }
             self.resolve_ambiguous(id, attempt, occurrence, outcome, block, receipt, position)?;
             if let Some((gas, _)) = receipt {
                 self.note_receipt_gas(id, attempt, occurrence, gas);
