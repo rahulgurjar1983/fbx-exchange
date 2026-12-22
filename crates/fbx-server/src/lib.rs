@@ -20,7 +20,7 @@ pub use ledgers::{
     OWNER_WALLET_DELAY_MICROS, OperationKind, OutcomeView, RailState, ResolutionView, Watch,
     WithdrawalState, WithdrawalView, identity_json, utc_day,
 };
-pub use replay::{Replayed, replay_from_launch};
+pub use replay::{REPLAY_LOOKAHEAD, Replayed, replay_from_launch, replay_from_launch_windowed};
 pub use snapshot::{
     FORMAT as SNAPSHOT_FORMAT, SnapshotTimings, snapshot_timings, snapshot_timings_3,
     snapshot_timings_5,

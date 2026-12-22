@@ -12,19 +12,27 @@ commit="$3"
 copy_max_s=1800
 replay_max_s=3600
 kill_after_s=10
-pgc=fbx-postgres-1
+space_multiple=3
+replay_memory=768m
+replay_cpus=0.5
+replay_pids=256
+role_work_mem=4MB
+role_statement_s=600
+pgc="${FBX_REPLAY_POSTGRES:-fbx-postgres-1}"
+[[ "$pgc" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ ]] || { echo "FBX_REPLAY_POSTGRES is not a container name: $pgc" >&2; exit 1; }
 pgdata=/var/lib/postgresql/data
 read_only="-c default_transaction_read_only=on"
+restore_options="-c maintenance_work_mem=64MB -c work_mem=4MB -c statement_timeout=$((copy_max_s * 1000))"
 scratch="fbx_replay_${commit:0:12}"
 role="${scratch}_reader"
 container="fbx-replay-${commit:0:12}"
 fail() { echo "FULL_REPLAY FAIL $*" >&2; exit 1; }
-for tool in docker timeout awk; do command -v "$tool" >/dev/null || fail "$tool is required on the host"; done
+for tool in docker timeout awk head od tr; do command -v "$tool" >/dev/null || fail "$tool is required on the host"; done
 pg() { docker exec -i -u postgres "$pgc" "$@"; }
 admin() { pg psql -X -At -q -v ON_ERROR_STOP=1 -d postgres -c "$1" </dev/null; }
 in_scratch() { pg psql -X -At -q -v ON_ERROR_STOP=1 -d "$scratch" -c "$1" </dev/null; }
 live() { docker exec -i -u postgres -e "PGOPTIONS=$read_only" "$pgc" psql -X -At -q -v ON_ERROR_STOP=1 -d journal -c "$1" </dev/null; }
-as_role() { pg psql -X -At -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$role" -d "$1" -c "$2" </dev/null; }
+as_role() { PGPASSWORD="$password" docker exec -i -u postgres -e PGPASSWORD "$pgc" psql -X -At -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$role" -d "$1" -c "$2" </dev/null; }
 pg sh -c 'command -v psql && command -v pg_dump && command -v pg_restore && command -v timeout && command -v nice && command -v ionice && command -v df' </dev/null >/dev/null \
   || fail "the postgres container lacks psql, pg_dump, pg_restore, timeout, nice, ionice or df"
 docker image inspect "$image" >/dev/null 2>&1 || fail "the image $image is not on the host; the rollout pulls the release's image at U4"
@@ -32,10 +40,13 @@ docker image inspect "$image" >/dev/null 2>&1 || fail "the image $image is not o
   || fail "a database $scratch is already there, left by an earlier run; check it is a replay copy and drop it by hand (DROP DATABASE $scratch WITH (FORCE)), then run again"
 [ "$(admin "SELECT count(*) FROM pg_roles WHERE rolname = '$role'")" = 0 ] \
   || fail "a role $role is already there, left by an earlier run; drop it by hand (DROP ROLE $role), then run again"
+[ -z "$(docker ps -aq --filter "name=^${container}\$")" ] || fail "a container $container is already there, left by an earlier run; remove it by hand (docker rm -f $container), then run again"
 size="$(live "SELECT pg_database_size('journal')")"
+wal="$(admin "SELECT coalesce(sum(size), 0) FROM pg_ls_waldir()")"
 free_kb="$(pg df -Pk "$pgdata" | awk 'NR == 2 { print $4 }')"
-[[ "$size" =~ ^[0-9]+$ && "$free_kb" =~ ^[0-9]+$ ]] || fail "no journal size ($size) or free disk ($free_kb KB) reading"
-[ "$((free_kb * 1024))" -gt "$((2 * size))" ] || fail "the postgres data disk has $free_kb KB free, not more than twice the journal's $size bytes"
+[[ "$size" =~ ^[0-9]+$ && "$wal" =~ ^[0-9]+$ && "$free_kb" =~ ^[0-9]+$ ]] || fail "no journal size ($size), WAL size ($wal) or free disk ($free_kb KB) reading"
+need=$((space_multiple * (size + wal)))
+[ "$((free_kb * 1024))" -ge "$need" ] || fail "the postgres data disk has $free_kb KB free, not at least three times the journal's $size bytes plus the WAL's $wal ($need bytes)"
 before="$(live "SELECT coalesce(max(seq), 0) FROM journal")"
 [[ "$before" =~ ^[1-9][0-9]*$ ]] || fail "the journal gives no head ($before)"
 dropped() {
@@ -60,16 +71,22 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 admin "CREATE DATABASE $scratch"
 admin "REVOKE ALL ON DATABASE $scratch FROM PUBLIC"
+copy_started="$(date +%s)"
 docker exec -u postgres -e "PGOPTIONS=$read_only" "$pgc" timeout -k "$kill_after_s" "$copy_max_s" nice -n 19 ionice -c 3 pg_dump -Fc -d journal </dev/null \
-  | pg timeout -k "$kill_after_s" "$copy_max_s" nice -n 19 ionice -c 3 pg_restore --no-owner --no-privileges --single-transaction -d "$scratch" \
+  | docker exec -i -u postgres -e "PGOPTIONS=$restore_options" "$pgc" timeout -k "$kill_after_s" "$copy_max_s" nice -n 19 ionice -c 3 pg_restore --no-owner --no-privileges --single-transaction -d "$scratch" \
   || fail "the copy of the journal into $scratch failed"
 read -r rows first last <<<"$(in_scratch "SELECT count(*) || ' ' || coalesce(min(seq), 0) || ' ' || coalesce(max(seq), 0) FROM journal")"
 [[ "$rows" =~ ^[0-9]+$ && "$last" =~ ^[0-9]+$ ]] || fail "the copy gives no row count and head"
 read -r source_rows source_first <<<"$(live "SELECT count(*) || ' ' || coalesce(min(seq), 0) FROM journal WHERE seq <= $last")"
 [ "$last" -ge "$before" ] && [ "$rows" = "$source_rows" ] && [ "$first" = "$source_first" ] \
   || fail "the copy is short: it holds $rows rows from $first to $last, the journal held $source_rows rows from $source_first to $last and its head was $before before the copy"
-echo "FULL_REPLAY copy $scratch rows $rows first $first last $last head_before $before"
-admin "CREATE ROLE $role LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 2"
+echo "FULL_REPLAY copy $scratch rows $rows first $first last $last head_before $before seconds $(( $(date +%s) - copy_started ))"
+password="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+[[ "$password" =~ ^[0-9a-f]{48}$ ]] || fail "no password could be drawn from /dev/urandom"
+printf '\\set pw %s\nCREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 2 PASSWORD :'"'pw'"';\n' "$password" "$role" \
+  | pg psql -X -q -v ON_ERROR_STOP=1 -d postgres >/dev/null
+admin "ALTER ROLE $role SET work_mem = '$role_work_mem'"
+admin "ALTER ROLE $role SET statement_timeout = '${role_statement_s}s'"
 admin "GRANT CONNECT ON DATABASE $scratch TO $role"
 in_scratch "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC"
 in_scratch "GRANT SELECT ON ALL TABLES IN SCHEMA public TO $role"
@@ -77,14 +94,25 @@ in_scratch "GRANT SELECT ON ALL TABLES IN SCHEMA public TO $role"
 if as_role journal "SELECT 1" >/dev/null 2>&1; then fail "the role $role opened the live journal database"; fi
 [ "$(as_role "$scratch" "SELECT current_user || ' ' || current_database()")" = "$role $scratch" ] || fail "the role $role cannot open $scratch over 127.0.0.1"
 rc=0
-said="$(timeout -k "$kill_after_s" "$replay_max_s" docker run --rm --pull never --name "$container" --network "container:$pgc" --read-only --cap-drop ALL \
-  --security-opt no-new-privileges:true -e "FBX_JOURNAL_URL=postgres://$role@127.0.0.1:5432/$scratch" "$image" restore replay 2>&1)" || rc=$?
-[ "$rc" != 124 ] && [ "$rc" != 137 ] || fail "the replay by $image did not finish within $replay_max_s s"
+replay_started="$(date +%s)"
+said="$(FBX_JOURNAL_URL="postgres://$role:$password@127.0.0.1:5432/$scratch" timeout -k "$kill_after_s" "$replay_max_s" docker run --pull never --name "$container" \
+  --network "container:$pgc" --memory "$replay_memory" --memory-swap "$replay_memory" --cpus "$replay_cpus" --pids-limit "$replay_pids" --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true -e FBX_JOURNAL_URL "$image" restore replay 2>&1)" || rc=$?
+replay_seconds=$(( $(date +%s) - replay_started ))
+[ "$rc" != 124 ] || fail "the replay by $image did not finish within $replay_max_s s"
+oom="$(docker inspect -f '{{.State.OOMKilled}}' "$container" 2>/dev/null || true)"
 last_said="$(tail -n 1 <<<"$said" | tr -cd '[:print:]' | cut -c1-300)"
+last_said="${last_said//"$password"/[password]}"
+if [ "$oom" = true ]; then
+  last_said="killed for memory at the limit of $replay_memory"
+elif [ "$rc" = 137 ]; then
+  fail "the replay by $image was killed, not for memory"
+fi
 verdict=refused
 if [ "$rc" = 0 ] && [[ "$last_said" =~ ^REPLAY\ ok\ records=([0-9]+)\ generations=[1-9][0-9]*$ ]] && [ "${BASH_REMATCH[1]}" = "$rows" ]; then verdict=ok; fi
 trap - EXIT
 dropped || fail "the scratch database $scratch, the role $role or the container $container could not be removed; remove them by hand"
+echo "FULL_REPLAY replay seconds $replay_seconds"
 echo "REPLAY_SAID exit $rc: ${last_said:-nothing}"
 echo "FACT full_replay $commit $verdict"
 echo DONE
