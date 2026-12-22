@@ -273,7 +273,7 @@ w8() {
   if [ -n "$input" ]; then
     facts="$(host_script facts "$id")"
     readers_first "$facts"
-    rules_first "$facts"
+    rules_first "$facts" "$from" "$commit"
     if [ "$(python3 -I "$here/rollout/input.py" "$input" compressed_snapshots)" = true ]; then runs_from "$facts"; fi
   else
     volumes="$(on_host "sudo -n docker volume ls -q")" || refuse "the host's Docker did not list its Docker volumes, so W8 cannot tell whether it holds a journal; run W8 again once Docker answers"
@@ -830,8 +830,19 @@ switch_readers_first() {
 }
 states_marker=EXECUTION_STATES_BEFORE
 holds_states() { git -C "$root" grep -qE "^pub\(crate\) const $states_marker: .*\"ambiguous\"" "$1" -- crates/fbx-server/src/encoding4.rs 2>/dev/null; }
+full_replay() {
+  local release="$1" registry="$2" pilots="$3" want image out verdict said
+  want="$(digest_of fbx-exchange "$release")"
+  [ "$want" != absent ] || refuse "the host holds pilot-rules generations ($pilots), but ECR holds no fbx-exchange image for $release, so its full replay of the host journal cannot run (plan 1zzc section 8, condition 2)"
+  image="$registry@$want"
+  out="$(host_script full_replay "$id" "$image" "$release")" || refuse "the host holds pilot-rules generations ($pilots), but the full replay of the host journal by $release's exchange image $image did not run to a verdict (plan 1zzc section 8, condition 2)"
+  verdict="$(sed -nE "s/^FACT full_replay $release (ok|refused)$/\1/p" <<<"$out" | tail -n 1)"
+  said="$(sed -nE 's/^REPLAY_SAID (.*)$/\1/p' <<<"$out" | tail -n 1)"
+  [ "$verdict" = ok ] || refuse "the host holds pilot-rules generations ($pilots), but $release's exchange image $image did not replay the host journal in full from its launch (${verdict:-no verdict for $release}: ${said:-nothing said}) (plan 1zzc section 8, condition 2)"
+  echo "$step: $release's exchange image $image replayed a copy of the host journal in full from its launch: $said"
+}
 rules_first() {
-  local rules count pilots others=" " repo tag kind var ref name from_digest commit_digest
+  local rules count pilots others=" " repo tag kind var ref name from_digest commit_digest registry release
   rules="$(fact_of "$1" journal_rules)"
   count="$(fact_of "$1" ambiguous_not_paid)"
   [[ "$rules" =~ ^[0-9a-f]{32}:(test|pilot)(,[0-9a-f]{32}:(test|pilot))*$ ]] || refuse "the host does not say which rules every journal generation follows (journal_rules: ${rules:-missing or empty}); only test and pilot are read, and nothing else is taken as test (plan 1zzc section 8)"
@@ -854,7 +865,11 @@ rules_first() {
     commit_digest="$(digest_of "$repo" "$commit")"
     [ "${ref##*@}" = "$from_digest" ] || [ "${ref##*@}" = "$commit_digest" ] || refuse "the host holds pilot-rules generations ($pilots), but its writer image $name is ${ref##*@}, neither $from's nor $commit's $repo image, so this rollout cannot show it holds the capability marker $states_marker (plan 1zzc section 8)"
   done <<<"$1"
-  refuse "the host holds pilot-rules generations ($pilots) and the capability marker $states_marker is in $from, $commit and every writer image, but a full replay from the launch against a read-only copy of the host journal, by both $commit's writer and $from's, is also needed, and this rollout has no such step yet (plan 1zzc section 8, condition 2)"
+  registry="$(sed -nE 's/^FACT image FBX_EXCHANGE_IMAGE=([a-z0-9][a-z0-9.:/-]*\/fbx-exchange)@sha256:[0-9a-f]{64}$/\1/p' <<<"$1" | head -n 1)"
+  [ -n "$registry" ] || refuse "the host holds pilot-rules generations ($pilots), but its FBX_EXCHANGE_IMAGE is not an fbx-exchange image named by its digest, so this rollout cannot name the images whose full replay it needs (plan 1zzc section 8, condition 2)"
+  shift
+  [ "$#" -gt 0 ] || refuse "the host holds pilot-rules generations ($pilots), and no release's full replay was asked for (plan 1zzc section 8, condition 2)"
+  for release in "$@"; do full_replay "$release" "$registry" "$pilots"; done
 }
 runs_from() {
   local repo want line container ref same known=" " tag kind var rest
@@ -897,7 +912,7 @@ u1() {
   said="$(python3 -I "$here/rollout/tasks.py" "$input" "$commit" 2>&1)" || refuse "the input's expected_changed_tasks do not match the diff from $from to $commit: $(tr '\n' ' ' <<<"$said")"
   facts="$(host_script facts "$id")"
   readers_first "$facts"
-  rules_first "$facts"
+  rules_first "$facts" "$from"
   if [ "$(sign_up_of "$input")" = open ]; then
     line="$(fact_of "$facts" listen_settings)"
     [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"

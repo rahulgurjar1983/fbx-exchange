@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use fbx_budget::{Op, REPLAY_CHUNK, Threshold};
 use fbx_core::engine::{Fills, Place, QueuedRequest};
@@ -48,6 +48,133 @@ impl Pace for Lease<'_> {
     }
 }
 
+/// Paces a replay that holds no lease: each step is only noted in the trace.
+struct Unleased<'a>(&'a mut JournalDb);
+
+impl Pace for Unleased<'_> {
+    async fn pace(&mut self, op: Op) -> Result<(), WriterError> {
+        self.0.note(op);
+        Ok(())
+    }
+
+    fn journal(&mut self) -> Option<&mut JournalDb> {
+        Some(self.0)
+    }
+}
+
+/// The records a full replay keeps ahead of the next transaction.
+///
+/// It is four times [`fbx_budget::BOOK_OPEN_MAX`], above the largest transaction a book at that
+/// limit writes (an outcome with its fills, rotations and balances). A longer transaction is
+/// refused, never taken.
+pub const REPLAY_LOOKAHEAD: usize = 40_000;
+
+/// What a full replay read, and the most records it held at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Replayed {
+    /// The records replayed, from the launch to the head.
+    pub records: u64,
+    /// The generations those records belong to.
+    pub generations: usize,
+    /// The most records the replay held at once.
+    pub held_max: usize,
+}
+
+/// Replays the whole journal `db` reads from its launch, holding no lease and writing nothing.
+///
+/// It is [`replay_from_launch_windowed`] with pages of [`fbx_budget::RECORDS_PAGE`] records and
+/// a look-ahead of [`REPLAY_LOOKAHEAD`].
+///
+/// # Errors
+///
+/// As [`replay_from_launch_windowed`].
+pub async fn replay_from_launch(db: &mut JournalDb) -> Result<Replayed, WriterError> {
+    replay_from_launch_windowed(db, fbx_budget::RECORDS_PAGE, REPLAY_LOOKAHEAD).await
+}
+
+/// Replays the whole journal `db` reads from its launch through a window of records.
+///
+/// It runs the launch check and the per-transaction step a writer runs at a start from the
+/// launch ([`crate::Writer::start_from_launch`]): the check that a release can read a host's
+/// journal (plan 1zzc section 8, condition 2). It holds no lease and writes nothing. It reads
+/// pages of `page` records and keeps at least `lookahead` records after the next transaction's
+/// first, so it never holds more than `lookahead` plus `page` records once past the launch; a
+/// transaction longer than that is refused. It uses no snapshot, so every snapshot record is
+/// checked against the state it covers.
+///
+/// # Errors
+///
+/// Fails with [`WriterError::is_replay`] if the journal holds anything the writer would not
+/// write or a transaction longer than the window, if the journal is empty, and on a database
+/// error.
+pub async fn replay_from_launch_windowed(
+    db: &mut JournalDb,
+    page: usize,
+    lookahead: usize,
+) -> Result<Replayed, WriterError> {
+    let mut window = Window {
+        records: VecDeque::new(),
+        after: 0,
+        done: false,
+        page: page.max(1),
+        held_max: 0,
+    };
+    let want = lookahead.saturating_add(1);
+    window.fill(db, want.max(2)).await?;
+    let launch: Vec<Record> = window.records.iter().take(2).cloned().collect();
+    let (chain, book, used) = launch_state(&launch)?;
+    let mut generations = BTreeSet::new();
+    let mut records = 0_u64;
+    for r in window.records.drain(..launch.len()) {
+        generations.insert(r.position.generation());
+        records = records.saturating_add(1);
+    }
+    let mut state = Replaying::after(chain, book, used)?;
+    loop {
+        window.fill(db, want).await?;
+        if window.records.is_empty() {
+            break;
+        }
+        let held = window.records.make_contiguous();
+        let taken = state.step(held, 0, &mut Unleased(db)).await?;
+        for r in window.records.drain(..taken) {
+            generations.insert(r.position.generation());
+            records = records.saturating_add(1);
+        }
+    }
+    state.finish();
+    Ok(Replayed {
+        records,
+        generations: generations.len(),
+        held_max: window.held_max,
+    })
+}
+
+/// The records a windowed replay holds: from the next transaction's first on.
+struct Window {
+    records: VecDeque<Record>,
+    after: u64,
+    done: bool,
+    page: usize,
+    held_max: usize,
+}
+
+impl Window {
+    /// Reads pages until the window holds `want` records or the journal ends.
+    async fn fill(&mut self, db: &JournalDb, want: usize) -> Result<(), WriterError> {
+        while !self.done && self.records.len() < want {
+            let page = db.records_page(self.after, self.page).await?;
+            self.done = page.len() < self.page;
+            if let Some(last) = page.last() {
+                self.after = last.position.seq();
+            }
+            self.records.extend(page);
+            self.held_max = self.held_max.max(self.records.len());
+        }
+        Ok(())
+    }
+}
+
 /// Every record from sequence number `first` on, in order, read in pages of at most
 /// [`fbx_budget::RECORDS_PAGE`] rows, each page its own statement after a lease check, so no
 /// transaction of a start reads more than a page however long the tail (plan 1zm slice 2).
@@ -76,6 +203,21 @@ pub(crate) async fn replay(
     records: &[Record],
     pace: &mut impl Pace,
 ) -> Result<(Chain, Book), WriterError> {
+    let (chain, book, used) = launch_state(records)?;
+    replay_after(
+        chain,
+        book,
+        records.get(2..).unwrap_or_default(),
+        pace,
+        used,
+    )
+    .await
+}
+
+/// Checks the journal's first two records, its launch and the book's listing.
+///
+/// It answers the state after them.
+fn launch_state(records: &[Record]) -> Result<(Chain, Book, BTreeSet<Generation>), WriterError> {
     let first = records
         .first()
         .ok_or_else(|| WriterError::unexpected("an empty journal has nothing to replay"))?;
@@ -118,15 +260,7 @@ pub(crate) async fn replay(
         book.set_pilot_launch_hash(first.hash()?);
     }
     book.launched(first.time);
-    let used = BTreeSet::from([first.position.generation()]);
-    replay_after(
-        chain,
-        book,
-        records.get(2..).unwrap_or_default(),
-        pace,
-        used,
-    )
-    .await
+    Ok((chain, book, BTreeSet::from([first.position.generation()])))
 }
 
 /// Writes `records` again after the state `chain` and `book` hold, as [`replay`] does after
@@ -140,42 +274,82 @@ pub(crate) async fn replay(
 /// bounded operation (spec 1e). `used` holds the generations the journal holds before
 /// `records`; a recovery or upgrade into one of them is refused (record format 2, section 1).
 pub(crate) async fn replay_after(
-    mut chain: Chain,
-    mut book: Book,
+    chain: Chain,
+    book: Book,
     records: &[Record],
     pace: &mut impl Pace,
-    mut used: BTreeSet<Generation>,
+    used: BTreeSet<Generation>,
 ) -> Result<(Chain, Book), WriterError> {
+    let mut state = Replaying::after(chain, book, used)?;
     let mut i = 0_usize;
-    let mut in_chunk = REPLAY_CHUNK;
-    used.insert(chain.head().position.generation());
-    book.sums = Some(BTreeMap::new());
-    book.note_sums(chain.head().position)?;
-    while let Some(r) = records.get(i) {
+    while i < records.len() {
+        let taken = state.step(records, i, pace).await?;
+        i = i.saturating_add(taken);
+    }
+    Ok(state.finish())
+}
+
+/// What a replay carries from one transaction to the next.
+struct Replaying {
+    chain: Chain,
+    book: Book,
+    used: BTreeSet<Generation>,
+    in_chunk: usize,
+}
+
+impl Replaying {
+    fn after(
+        chain: Chain,
+        mut book: Book,
+        mut used: BTreeSet<Generation>,
+    ) -> Result<Self, WriterError> {
+        used.insert(chain.head().position.generation());
+        book.sums = Some(BTreeMap::new());
+        book.note_sums(chain.head().position)?;
+        Ok(Self {
+            chain,
+            book,
+            used,
+            in_chunk: REPLAY_CHUNK,
+        })
+    }
+
+    /// Writes the transaction at `records[i]` again and answers how many records it took.
+    ///
+    /// The records it writes must equal the journal's from `records[i]` on.
+    async fn step(
+        &mut self,
+        records: &[Record],
+        i: usize,
+        pace: &mut impl Pace,
+    ) -> Result<usize, WriterError> {
+        let Some(r) = records.get(i) else {
+            return Err(WriterError::unexpected("no record to replay"));
+        };
         let starts = matches!(
             r.body,
             Body::FormatUpgrade { .. } | Body::RegionLossRecovery { .. }
         );
-        if starts && used.contains(&r.position.generation()) {
+        if starts && self.used.contains(&r.position.generation()) {
             return Err(WriterError::replay(
                 r.position,
                 "a new generation the journal already used",
             ));
         }
-        if in_chunk >= REPLAY_CHUNK {
+        if self.in_chunk >= REPLAY_CHUNK {
             pace.pace(Op::ReplayChunk).await?;
-            in_chunk = 0;
+            self.in_chunk = 0;
         }
         if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT || format == SNAPSHOT_FORMAT_2 || format == SNAPSHOT_FORMAT_5)
         {
             pace.pace(Op::Decode).await?;
-            in_chunk = REPLAY_CHUNK;
+            self.in_chunk = REPLAY_CHUNK;
         }
         let rest = records.get(i.saturating_add(1)..).unwrap_or_default();
         if let Body::SegmentConfirmed { segment, last, .. } = r.body {
-            confirm_again(&mut book, &chain, r.position, segment, last, pace).await?;
+            confirm_again(&mut self.book, &self.chain, r.position, segment, last, pace).await?;
         }
-        let tx = again(&mut book, &chain, r, rest).map_err(|e| {
+        let tx = again(&mut self.book, &self.chain, r, rest).map_err(|e| {
             if e.is_replay() {
                 e
             } else {
@@ -183,19 +357,25 @@ pub(crate) async fn replay_after(
             }
         })?;
         same(records, i, &tx.records)?;
-        book.conserved()
+        self.book
+            .conserved()
             .map_err(|e| WriterError::replay(r.position, e))?;
         if let Some(last) = tx.records.last() {
-            book.note_record_time(last.time);
+            self.book.note_record_time(last.time);
         }
-        used.extend(tx.records.iter().map(|w| w.position.generation()));
-        i = i.saturating_add(tx.records.len());
-        in_chunk = in_chunk.saturating_add(tx.records.len());
-        chain = tx.chain;
-        book.note_sums(chain.head().position)?;
+        self.used
+            .extend(tx.records.iter().map(|w| w.position.generation()));
+        let taken = tx.records.len();
+        self.in_chunk = self.in_chunk.saturating_add(taken);
+        self.chain = tx.chain;
+        self.book.note_sums(self.chain.head().position)?;
+        Ok(taken)
     }
-    book.sums = None;
-    Ok((chain, book))
+
+    fn finish(mut self) -> (Chain, Book) {
+        self.book.sums = None;
+        (self.chain, self.book)
+    }
 }
 
 fn same(journal: &[Record], at: usize, written: &[Record]) -> Result<(), WriterError> {

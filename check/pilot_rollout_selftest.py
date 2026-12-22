@@ -208,6 +208,22 @@ if [[ "$*" == *"bash -s"* ]]; then
   for f in "$(cat "$FAKE/hostdir")"/*.sh; do if [ "$(cat "$f")" = "$body" ]; then name="$(basename "$f" .sh)"; fi; done
   all="$*"; args=""; [[ "$all" != *"bash -s -- "* ]] || args="${all#*bash -s -- }"
   printf 'hostscript %s %s\n' "$name" "$args" >> "$FAKE/log"
+  if [ "$name" = full_replay ]; then
+    read -r -a given <<<"$args"
+    if [ "${#given[@]}" != 3 ] || [[ ! "${given[0]}" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || [[ ! "${given[1]}" =~ ^[a-z0-9][a-z0-9.:/-]*/fbx-exchange@sha256:[0-9a-f]{64}$ ]] || [[ ! "${given[2]}" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "usage: full_replay.sh <rollout id> <registry>/fbx-exchange@sha256:<digest> <commit>" >&2; exit 1
+    fi
+    verdict="$(cat "$FAKE/replay-${given[2]}" 2>/dev/null)" || { echo "fake host: no replay verdict for ${given[2]}" >&2; exit 3; }
+    case "$verdict" in
+      ok) printf 'REPLAY_SAID REPLAY ok records=28 generations=1\nFACT full_replay %s ok\nDONE\n' "${given[2]}" ;;
+      refused) printf 'REPLAY_SAID fbx-exchange: the full replay refused the journal: planted refusal\nFACT full_replay %s refused\nDONE\n' "${given[2]}" ;;
+      other-commit) printf 'REPLAY_SAID REPLAY ok records=28 generations=1\nFACT full_replay %s ok\nDONE\n' "$(printf '%040d' 7)" ;;
+      silent) ;;
+      fail) echo "FULL_REPLAY FAIL planted failure" >&2; exit 1 ;;
+      *) echo "fake host: unknown replay verdict $verdict" >&2; exit 3 ;;
+    esac
+    exit 0
+  fi
   if [ "$name" = snapshots ] && [ -e "$FAKE/clock" ]; then cat "$FAKE/clock" >> "$FAKE/snapshots-clock"; fi
   [ "$name" != backup ] || [[ " $args " != *" check "* ]] || name=backup-check
   phase=before; [ -e "$FAKE/upgraded" ] && phase=after
@@ -2463,6 +2479,223 @@ import sys
 sys.stdin.read()
 print("1; 1259 16390 TABLE DATA public account x")
 """
+FAKE_REPLAY_DOCKER = r"""#!/usr/bin/env python3
+import json, os, re, sys
+root = os.environ["FAKE_HOST"]
+path = os.path.join(root, "state.json")
+st = json.load(open(path))
+a = sys.argv[1:]
+with open(os.path.join(root, "docker.log"), "a") as log:
+    log.write(" ".join(a) + "\n")
+def save():
+    json.dump(st, open(path, "w"))
+def note(**entry):
+    with open(os.path.join(root, "replay.log"), "a") as log:
+        log.write(json.dumps(entry) + "\n")
+def can_connect(role, db, password=None, tcp=False):
+    d = st["dbs"].get(db)
+    if d is None or role not in st["roles"]:
+        return False
+    if tcp and role != "postgres" and (password is None or password != st["passwords"].get(role)):
+        return False
+    return role == "postgres" or d["public"] or role in d["grants"]
+def options(rest):
+    flags, env = {}, {}
+    while rest and rest[0].startswith("-"):
+        flag = rest.pop(0)
+        if flag in ("--rm", "--read-only", "-i"):
+            flags[flag] = True
+        elif flag == "-e":
+            k, eq, v = rest.pop(0).partition("=")
+            env[k] = v if eq else os.environ.get(k)
+            flags.setdefault("-e", []).append((k, bool(eq)))
+        else:
+            flags[flag] = rest.pop(0)
+    return flags, env
+USAGE = ("fbx-exchange: usage: fbx-exchange restore check [--generation <32 hex>] | fbx-exchange restore catch-up [--generation <32 hex>] | "
+         "fbx-exchange restore verify | fbx-exchange restore audit | fbx-exchange restore suspend-keys | fbx-exchange restore mark")
+pgc = st.get("pgc", "fbx-postgres-1")
+if st.get("fail"):
+    sys.exit("Cannot connect to the Docker daemon")
+if a[:2] == ["image", "inspect"]:
+    sys.exit(0 if a[-1] in st["replay_images"] else "Error: No such image: " + a[-1])
+if a[:2] == ["rm", "-f"]:
+    st["containers"].pop(a[2], None)
+    save()
+    sys.exit(0)
+if a[:3] == ["ps", "-aq", "--filter"]:
+    name = re.fullmatch(r"name=\^(.*)\$", a[3]).group(1)
+    print("c0ffee" if name in st["containers"] else "")
+    sys.exit(0)
+if a[:3] == ["inspect", "-f", "{{.State.OOMKilled}}"]:
+    c = st["containers"].get(a[3])
+    if c is None:
+        sys.exit("Error: No such object: " + a[3])
+    print("true" if c.get("oom") else "false")
+    sys.exit(0)
+if a[0] == "run":
+    rest = a[1:]
+    flags, env = options(rest)
+    image, args = rest[0], rest[1:]
+    url = env.get("FBX_JOURNAL_URL") or ""
+    m = re.fullmatch(r"postgres://([a-z0-9_]+):([0-9a-f]+)@127\.0\.0\.1:5432/([a-z0-9_]+)", url)
+    note(run=True, image=image, args=args, flags={k: v for k, v in flags.items() if k != "-e"}, env_named=flags.get("-e", []),
+         role=m.group(1) if m else None, db=m.group(3) if m else None)
+    if flags.get("--pull") != "never" or flags.get("--network") != f"container:{pgc}" or "--rm" in flags:
+        sys.exit("fake docker: a replay run must not be --rm and needs --pull never and the postgres container's network")
+    if not flags.get("--memory") or flags.get("--memory-swap") != flags.get("--memory") or not flags.get("--cpus") or not flags.get("--pids-limit"):
+        sys.exit("fake docker: a replay run without --memory, an equal --memory-swap, --cpus and --pids-limit")
+    behaviour = st["replay_images"].get(image)
+    if behaviour is None:
+        sys.exit("Unable to find image locally")
+    name = flags.get("--name", "")
+    st["containers"][name] = {}
+    save()
+    if behaviour == "hang":
+        sys.exit(124)
+    if behaviour == "oom":
+        st["containers"][name]["oom"] = True
+        save()
+        sys.exit(137)
+    if args != ["restore", "replay"] or behaviour == "old":
+        print(USAGE, file=sys.stderr)
+        sys.exit(2)
+    if not m:
+        print("fbx-exchange: FBX_JOURNAL_URL is required", file=sys.stderr)
+        sys.exit(2)
+    role, password, db = m.groups()
+    if not can_connect(role, db, password, tcp=True):
+        print(f'fbx-exchange: FBX_JOURNAL_URL: db error: FATAL: password authentication failed for user "{role}"', file=sys.stderr)
+        sys.exit(2)
+    rows = st["dbs"][db]["rows"]
+    if behaviour == "ok":
+        print(f"REPLAY ok records={len(rows)} generations=1")
+        sys.exit(0)
+    if behaviour == "miscount":
+        print(f"REPLAY ok records={len(rows) + 1} generations=1")
+        sys.exit(0)
+    print("fbx-exchange: the full replay refused the journal: at 6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071:1: rule version 2", file=sys.stderr)
+    sys.exit(2)
+if a[0] != "exec":
+    sys.exit(f"fake docker: unexpected {a}")
+rest = a[1:]
+flags, env = options(rest)
+container, cmd = rest[0], rest[1:]
+if container != pgc:
+    sys.exit("Error: No such container: " + container)
+read_only = env.get("PGOPTIONS") == "-c default_transaction_read_only=on"
+bounded = False
+while cmd and cmd[0] in ("timeout", "nice", "ionice"):
+    bounded = True
+    cmd = cmd[4:] if cmd[0] == "timeout" else cmd[3:]
+tool = cmd[0]
+if tool == "sh":
+    missing = st.get("missing_tool")
+    sys.exit(1 if missing and f"command -v {missing}" in cmd[2] else 0)
+if tool == "df":
+    print("Filesystem 1024-blocks Used Available Capacity Mounted on")
+    print(f"/dev/nvme0n1p1 9999999 1 {st['free_kb']} 1% {cmd[-1]}")
+    sys.exit(0)
+def opt(name):
+    return cmd[cmd.index(name) + 1] if name in cmd else None
+db = opt("-d")
+if tool == "pg_dump":
+    note(db=db, tool=tool, read_only=read_only, bounded=bounded, write=False)
+    rows = list(st["dbs"][db]["rows"])
+    if st.get("short") == "tail":
+        rows = rows[:-1]
+    elif st.get("short") == "gap":
+        rows = rows[:5] + rows[6:]
+    sys.stdout.write("".join(f"ROW {n}\n" for n in rows))
+    sys.exit(0)
+if tool == "pg_restore":
+    body = sys.stdin.read()
+    note(db=db, tool=tool, read_only=read_only, bounded=bounded, write=True, flags=[c for c in cmd if c.startswith("--")],
+         pgoptions=env.get("PGOPTIONS"))
+    if db not in st["dbs"] or read_only:
+        sys.exit(f"pg_restore: error: cannot restore into {db}")
+    st = json.load(open(path))
+    st["dbs"][db]["rows"] = [int(l.split()[1]) for l in body.splitlines() if l.startswith("ROW ")]
+    save()
+    sys.exit(0)
+if tool != "psql":
+    sys.exit(f"fake docker: unexpected tool {cmd}")
+role = opt("-U") or "postgres"
+tcp = opt("-h") is not None
+script = [opt("-c")] if "-c" in cmd else [s for s in sys.stdin.read().split("\n") if s.strip()]
+variables = {}
+statements = []
+for line in script:
+    if mv := re.fullmatch(r"\\set (\w+) (\S+)", line):
+        variables[mv.group(1)] = mv.group(2)
+    else:
+        statements.append(line.rstrip(";"))
+if not can_connect(role, db, env.get("PGPASSWORD"), tcp=tcp):
+    note(db=db, tool=tool, role=role, read_only=read_only, write=False, sql=" ; ".join(statements), refused=True)
+    sys.exit(f'psql: error: connection to server failed: FATAL:  password authentication failed for user "{role}"' if tcp and role != "postgres"
+             else f'psql: error: FATAL:  permission denied for database "{db}"')
+for sql in statements:
+    write = bool(re.match(r"(CREATE|DROP|GRANT|REVOKE|INSERT|UPDATE|DELETE|ALTER)\b", sql))
+    note(db=db, tool=tool, role=role, read_only=read_only, write=write, sql=sql, stdin="-c" not in cmd)
+    if write and read_only:
+        sys.exit("ERROR:  cannot execute in a read-only transaction")
+    rows = st["dbs"][db]["rows"]
+    def out(v):
+        print(v)
+    if m := re.fullmatch(r"SELECT count\(\*\) FROM pg_database WHERE datname = '(\w+)'", sql):
+        out(1 if m.group(1) in st["dbs"] else 0)
+    elif m := re.fullmatch(r"SELECT count\(\*\) FROM pg_roles WHERE rolname = '(\w+)'", sql):
+        out(1 if m.group(1) in st["roles"] else 0)
+    elif sql == "SELECT pg_database_size('journal')":
+        out(st["size"])
+    elif sql == "SELECT coalesce(sum(size), 0) FROM pg_ls_waldir()":
+        out(st["wal"])
+    elif sql == "SELECT coalesce(max(seq), 0) FROM journal":
+        out(max(rows, default=0))
+    elif sql == "SELECT count(*) || ' ' || coalesce(min(seq), 0) || ' ' || coalesce(max(seq), 0) FROM journal":
+        out(f"{len(rows)} {min(rows, default=0)} {max(rows, default=0)}")
+    elif m := re.fullmatch(r"SELECT count\(\*\) \|\| ' ' \|\| coalesce\(min\(seq\), 0\) FROM journal WHERE seq <= (\d+)", sql):
+        kept = [n for n in rows if n <= int(m.group(1))]
+        out(f"{len(kept)} {min(kept, default=0)}")
+    elif m := re.fullmatch(r"CREATE DATABASE (\w+)", sql):
+        st["dbs"][m.group(1)] = {"rows": [], "public": True, "grants": [], "readers": []}
+    elif m := re.fullmatch(r"REVOKE ALL ON DATABASE (\w+) FROM PUBLIC", sql):
+        st["dbs"][m.group(1)]["public"] = False
+    elif m := re.fullmatch(r"CREATE ROLE (\w+) LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 2 PASSWORD :'pw'", sql):
+        if not re.fullmatch(r"[0-9a-f]{48}", variables.get("pw", "")):
+            sys.exit("fake psql: the role's password is not 48 hex digits set by \\set pw")
+        st["roles"].append(m.group(1))
+        st["passwords"][m.group(1)] = variables["pw"]
+    elif m := re.fullmatch(r"ALTER ROLE (\w+) SET (work_mem|statement_timeout) = '[0-9]+(MB|s)'", sql):
+        st.setdefault("role_settings", {}).setdefault(m.group(1), []).append(m.group(2))
+    elif m := re.fullmatch(r"GRANT CONNECT ON DATABASE (\w+) TO (\w+)", sql):
+        st["dbs"][m.group(1)]["grants"].append(m.group(2))
+    elif sql == "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC":
+        pass
+    elif m := re.fullmatch(r"GRANT SELECT ON ALL TABLES IN SCHEMA public TO (\w+)", sql):
+        st["dbs"][db]["readers"].append(m.group(1))
+    elif m := re.fullmatch(r"SELECT has_database_privilege\('(\w+)', '(\w+)', 'CONNECT'\)", sql):
+        d = st["dbs"].get(m.group(2))
+        out("t" if d and (d["public"] or m.group(1) in d["grants"]) else "f")
+    elif m := re.fullmatch(r"DROP DATABASE IF EXISTS (\w+) WITH \(FORCE\)", sql):
+        if st.get("drop_fails"):
+            sys.exit("ERROR:  planted drop failure")
+        st["dbs"].pop(m.group(1), None)
+    elif m := re.fullmatch(r"DROP ROLE IF EXISTS (\w+)", sql):
+        if m.group(1) in st["roles"]:
+            st["roles"].remove(m.group(1))
+        st["passwords"].pop(m.group(1), None)
+        for d in st["dbs"].values():
+            d["grants"] = [g for g in d["grants"] if g != m.group(1)]
+    elif sql == "SELECT 1":
+        out(1)
+    elif sql == "SELECT current_user || ' ' || current_database()":
+        out(f"{role} {db}")
+    else:
+        sys.exit(f"fake psql: unexpected SQL {sql}")
+    save()
+sys.exit(0)
+"""
 TCP = ("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
        "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 64999 0 1 1\n"
        "   1: 0B00007F:A1B2 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 2 1\n"
@@ -2602,7 +2835,7 @@ def host_scripts_fail_hard(rig):
     h.state["fail"] = True
     h.save()
     calls = {"record": (), "settings": (), "pgstate": (), "sessions": (), "snapshots": (), "chain": ("1",), "facts": ("r",), "backup": ("r", "check"),
-             "prepull": (f"{REGISTRY}/fbx-exchange@{digest('fbx-exchange', COMMIT)}",), "feedback-count": (), "warm": ("measure",)}
+             "prepull": (f"{REGISTRY}/fbx-exchange@{digest('fbx-exchange', COMMIT)}",), "feedback-count": (), "warm": ("measure",), "full_replay": ("r", f"{REGISTRY}/fbx-exchange@{digest('fbx-exchange', COMMIT)}", COMMIT)}
     for name, args in calls.items():
         rc, out, err = h.run(name, *args)
         if rc == 0 or out.rstrip().endswith("DONE"):
@@ -3469,7 +3702,7 @@ def host_record_on_a_fresh_host(rig):
 def roll_host_scripts_are_files(rig):
     problems = []
     d = AWS / "rollout"
-    want = ["record", "settings", "pgstate", "sessions", "snapshots", "chain", "facts", "backup", "prepull", "disk", "feedback-count", "warm", "watch"]
+    want = ["record", "settings", "pgstate", "sessions", "snapshots", "chain", "facts", "backup", "prepull", "disk", "feedback-count", "warm", "watch", "full_replay"]
     for name in want:
         p = d / "host" / f"{name}.sh"
         if not p.is_file():
@@ -3982,6 +4215,174 @@ def host_facts_class_each_generation_by_its_first_record_as_the_checker_does(rig
         if x.returncode == 0 or f"{key} is missing" not in x.stdout:
             problems.append(f"required.py should refuse facts without {key}: {x.returncode} {x.stdout[-200:]}")
     check("H.12", "facts_classes_each_generation_by_its_first_record_as_journal_lines_does_and_counts_ambiguous_not_paid_in_pilot_rules_ones", problems)
+
+
+
+REPLAY_IMAGE = f"{REGISTRY}/fbx-exchange@{digest('fbx-exchange', COMMIT)}"
+REPLAY_SCRATCH = f"fbx_replay_{COMMIT[:12]}"
+REPLAY_ROLE = f"{REPLAY_SCRATCH}_reader"
+REPLAY_SIZE, REPLAY_WAL = 4096000, 1024000
+REPLAY_FREE_KB = 3 * (REPLAY_SIZE + REPLAY_WAL) // 1024
+
+
+def replay_host(tmp, behaviour="ok", **plants):
+    h = HostRig(tmp)
+    (h.bin / "docker").write_text(FAKE_REPLAY_DOCKER)
+    (h.bin / "docker").chmod(0o755)
+    h.state.update({"dbs": {"journal": {"rows": list(range(1, 301)), "public": False, "grants": ["fbx_writer"], "readers": []},
+                            "postgres": {"rows": [], "public": True, "grants": [], "readers": []}},
+                    "roles": ["postgres", "fbx_writer"], "passwords": {"fbx_writer": "f" * 48}, "replay_images": {REPLAY_IMAGE: behaviour},
+                    "containers": {}, "size": REPLAY_SIZE, "wal": REPLAY_WAL, "free_kb": 100000, **plants})
+    h.save()
+    return h
+
+
+def replay_run(h, *args, env=None):
+    r = subprocess.run(["bash", str(h.script("full_replay")), *(args or ("r", REPLAY_IMAGE, COMMIT))], env={**h.env(), **(env or {})},
+                       capture_output=True, text=True, timeout=120)
+    return r.returncode, r.stdout, r.stderr
+
+
+def replay_log(h):
+    p = h.tmp / "replay.log"
+    return [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
+
+
+def replay_left(h):
+    st = json.loads((h.tmp / "state.json").read_text())
+    return [d for d in st["dbs"] if d.startswith("fbx_replay_")], [r for r in st["roles"] if r.startswith("fbx_replay_")], st
+
+
+def replay_password_leaks(h, out, err):
+    passwords = set()
+    for ln in (h.tmp / "docker.log").read_text().splitlines() if (h.tmp / "docker.log").exists() else []:
+        passwords.update(re.findall(r"[0-9a-f]{48}", ln))
+    created = [e for e in replay_log(h) if e.get("sql", "").startswith(f"CREATE ROLE {REPLAY_ROLE} ")]
+    seen = json.loads((h.tmp / "seen-passwords.json").read_text()) if (h.tmp / "seen-passwords.json").exists() else []
+    texts = [out, err, (h.tmp / "docker.log").read_text() if (h.tmp / "docker.log").exists() else "",
+             (h.tmp / "replay.log").read_text() if (h.tmp / "replay.log").exists() else ""]
+    return created, [p for p in seen if any(p in t for t in texts)], passwords
+
+
+def host_full_replay_copies_replays_and_drops_and_never_writes_the_live_journal(rig):
+    problems = []
+    h = replay_host(rig.tmp / "replay-ok")
+    original = FAKE_REPLAY_DOCKER
+    (h.bin / "docker").write_text(original.replace('        st["passwords"][m.group(1)] = variables["pw"]',
+                                                   '        st["passwords"][m.group(1)] = variables["pw"]\n'
+                                                   '        open(os.path.join(root, "seen-passwords.json"), "w").write(json.dumps([variables["pw"]]))'))
+    rc, out, err = replay_run(h)
+    lines = out.splitlines()
+    dbs, roles, st = replay_left(h)
+    log = replay_log(h)
+    runs = [e for e in log if e.get("run")]
+    if rc != 0 or lines[-1:] != ["DONE"] or f"FACT full_replay {COMMIT} ok" not in lines or not any(ln.startswith("REPLAY_SAID exit 0: REPLAY ok records=300") for ln in lines):
+        problems.append(f"a replaying image should give ok after a full copy: {rc} {out[-300:]} {err[-300:]}")
+    if dbs or roles or st["containers"] or REPLAY_ROLE in st["passwords"]:
+        problems.append(f"the scratch database, role, its password and the container should be gone after an ok run: {dbs} {roles} {st['containers']}")
+    if st["dbs"]["journal"]["rows"] != list(range(1, 301)):
+        problems.append("the live journal changed")
+    journal = [e for e in log if e.get("db") == "journal" and e.get("role", "postgres") == "postgres"]
+    if not journal or [e for e in journal if not e["read_only"] or e["write"]]:
+        problems.append(f"every command naming the live journal must be read-only and write nothing: {[e for e in journal if not e['read_only'] or e['write']]}")
+    written = sorted({e["db"] for e in log if e.get("write")})
+    if written != sorted(["postgres", REPLAY_SCRATCH]):
+        problems.append(f"only postgres and the scratch database may be written, not {written}")
+    restore = [e for e in log if e.get("tool") == "pg_restore"]
+    dump = [e for e in log if e.get("tool") == "pg_dump"]
+    if len(restore) != 1 or restore[0]["db"] != REPLAY_SCRATCH or "--single-transaction" not in restore[0]["flags"] or not restore[0]["bounded"] \
+            or len(dump) != 1 or dump[0]["db"] != "journal" or not dump[0]["bounded"]:
+        problems.append(f"one bounded pg_dump of journal into one bounded single-transaction pg_restore into the scratch database: {dump} {restore}")
+    restore_options = (restore[0].get("pgoptions") or "") if restore else ""
+    if not all(f"-c {s}=" in restore_options for s in ("maintenance_work_mem", "work_mem", "statement_timeout")):
+        problems.append(f"the restore's own backend should run under maintenance_work_mem, work_mem and statement_timeout: {restore_options!r}")
+    if sorted(st.get("role_settings", {}).get(REPLAY_ROLE, [])) != ["statement_timeout", "work_mem"]:
+        problems.append("the scratch role should carry work_mem and statement_timeout")
+    probes = [e for e in log if e.get("role") == REPLAY_ROLE and e.get("db") == "journal"]
+    if not probes or not any(e.get("sql", "").startswith("SELECT has_database_privilege('" + REPLAY_ROLE + "', 'journal'") for e in log):
+        problems.append("the script should check, by privilege and by a real connection, that its role cannot open the live journal")
+    if not any(e.get("role") == REPLAY_ROLE and e.get("db") == REPLAY_SCRATCH and not e.get("refused") for e in log):
+        problems.append("the scratch role should open the scratch database over TCP with its password before the replay")
+    if len(runs) != 1 or runs[0]["role"] != REPLAY_ROLE or runs[0]["db"] != REPLAY_SCRATCH or runs[0]["args"] != ["restore", "replay"] \
+            or runs[0]["image"] != REPLAY_IMAGE or ["FBX_JOURNAL_URL", False] not in [list(x) for x in runs[0]["env_named"]]:
+        problems.append(f"the image should run restore replay once, as the scratch role against the scratch database, its URL passed by name: {runs}")
+    created, leaked, _ = replay_password_leaks(h, out, err)
+    seen_file = h.tmp / "seen-passwords.json"
+    if not created or not created[0].get("stdin") or not seen_file.exists():
+        problems.append("the scratch role should be made on psql's standard input, with a password")
+    if leaked:
+        problems.append("the scratch role's password shows in an argument, the call log or the output")
+    flags = runs[0]["flags"] if runs else {}
+    if flags.get("--memory") != "768m" or flags.get("--memory-swap") != "768m" or flags.get("--cpus") != "0.5" or flags.get("--pids-limit") != "256":
+        problems.append(f"the replay should run with --memory 768m, --memory-swap 768m, --cpus 0.5 and --pids-limit 256: {flags}")
+    h = replay_host(rig.tmp / "replay-password-per-run")
+    (h.bin / "docker").write_text(original.replace('        st["passwords"][m.group(1)] = variables["pw"]',
+                                                   '        st["passwords"][m.group(1)] = variables["pw"]\n'
+                                                   '        open(os.path.join(root, "seen-passwords.json"), "a").write(variables["pw"] + "\\n")'))
+    replay_run(h)
+    replay_run(h)
+    drawn = (h.tmp / "seen-passwords.json").read_text().split() if (h.tmp / "seen-passwords.json").exists() else []
+    if len(drawn) != 2 or drawn[0] == drawn[1]:
+        problems.append(f"each run should draw its own password: {len(drawn)} drawn")
+    for label, behaviour, says in (("refuses", "refuses", "rule version 2"), ("old-image", "old", "usage: fbx-exchange restore check"),
+                                   ("miscount", "miscount", "records=301"), ("killed-for-memory", "oom", "killed for memory")):
+        h = replay_host(rig.tmp / f"replay-{label}", behaviour)
+        rc, out, err = replay_run(h)
+        lines = out.splitlines()
+        dbs, roles, st = replay_left(h)
+        said = [ln for ln in lines if ln.startswith("REPLAY_SAID ")]
+        if rc != 0 or lines[-1:] != ["DONE"] or f"FACT full_replay {COMMIT} refused" not in lines or not said or says not in said[0] or dbs or roles or st["containers"]:
+            problems.append(f"{label}: the script should say refused with {says!r}, and remove its copy, role and container: {rc} {out[-300:]} {err[-200:]} {dbs} {roles}")
+    for label, plants, says, created in (
+            ("short-tail", {"short": "tail"}, "the copy is short", True),
+            ("short-gap", {"short": "gap"}, "the copy is short", True),
+            ("no-pg-restore", {"missing_tool": "pg_restore"}, "lacks psql", False),
+            ("no-ionice", {"missing_tool": "ionice"}, "lacks psql", False),
+            ("image-not-here", {"replay_images": {}}, "is not on the host", False),
+            ("disk-one-kb-short", {"free_kb": REPLAY_FREE_KB - 1}, "at least three times", False),
+            ("disk-short-without-the-wal", {"free_kb": 3 * REPLAY_SIZE // 1024 + 1}, "at least three times", False),
+            ("journal-open-to-public", {"dbs": {"journal": {"rows": list(range(1, 301)), "public": True, "grants": ["fbx_writer"], "readers": []},
+                                                "postgres": {"rows": [], "public": True, "grants": [], "readers": []}}}, "may connect to the live journal", True),
+            ("replay-past-its-bound", {"replay_images": {REPLAY_IMAGE: "hang"}}, "did not finish within", True),
+            ("drop-fails", {"drop_fails": True}, "could not be removed", True)):
+        h = replay_host(rig.tmp / f"replay-{label}", **plants)
+        rc, out, err = replay_run(h)
+        dbs, roles, st = replay_left(h)
+        log = replay_log(h)
+        made = any(e.get("sql") == f"CREATE DATABASE {REPLAY_SCRATCH}" for e in log)
+        if rc == 0 or "FACT full_replay" in out or "DONE" in out or says not in err or made != created:
+            problems.append(f"{label}: the script should fail hard with no verdict, saying {says!r}, {'after' if created else 'before'} making its copy: {rc} {out[-200:]} {err[-300:]}")
+        if label != "drop-fails" and (dbs or roles or st["containers"]):
+            problems.append(f"{label}: the scratch database, role and container should be gone on this failure path too: {dbs} {roles} {st['containers']}")
+        if st["dbs"]["journal"]["rows"] != list(range(1, 301)) or [e for e in log if e.get("db") == "journal" and e.get("role", "postgres") == "postgres" and (not e["read_only"] or e["write"])]:
+            problems.append(f"{label}: the live journal was written or read without the read-only setting")
+    h = replay_host(rig.tmp / "replay-disk-at-the-boundary", free_kb=REPLAY_FREE_KB)
+    rc, out, err = replay_run(h)
+    if rc != 0 or f"FACT full_replay {COMMIT} ok" not in out.splitlines():
+        problems.append(f"free space of exactly three times the journal and WAL size should pass: {rc} {err[-200:]}")
+    h = replay_host(rig.tmp / "replay-named-postgres", pgc="fbx-pg-e2e-1234")
+    rc, out, err = replay_run(h, env={"FBX_REPLAY_POSTGRES": "fbx-pg-e2e-1234"})
+    runs = [e for e in replay_log(h) if e.get("run")]
+    if rc != 0 or f"FACT full_replay {COMMIT} ok" not in out.splitlines() or not runs or runs[0]["flags"].get("--network") != "container:fbx-pg-e2e-1234":
+        problems.append(f"FBX_REPLAY_POSTGRES should move every call to the named container: {rc} {err[-200:]} {runs}")
+    h = replay_host(rig.tmp / "replay-named-postgres-unsafe")
+    rc, out, err = replay_run(h, env={"FBX_REPLAY_POSTGRES": "x; rm -rf /"})
+    if rc == 0 or replay_log(h):
+        problems.append(f"FBX_REPLAY_POSTGRES should take a container name only: {rc} {err[-200:]}")
+    h = replay_host(rig.tmp / "replay-leftover")
+    h.state["dbs"][REPLAY_SCRATCH] = {"rows": [7], "public": False, "grants": [], "readers": []}
+    h.save()
+    rc, out, err = replay_run(h)
+    dbs, roles, st = replay_left(h)
+    if rc == 0 or "already there" not in err or dbs != [REPLAY_SCRATCH] or st["dbs"][REPLAY_SCRATCH]["rows"] != [7] or "DONE" in out:
+        problems.append(f"a scratch database left by an earlier run should stop the script and be left as found: {rc} {dbs} {err[-200:]}")
+    for args in (("r", REPLAY_IMAGE), ("r", REPLAY_IMAGE.replace("fbx-exchange", "fbx-front"), COMMIT), ("r", REPLAY_IMAGE.split("@")[0] + ":latest", COMMIT),
+                 ("r", REPLAY_IMAGE, COMMIT[:12]), ("R", REPLAY_IMAGE, COMMIT)):
+        h = replay_host(rig.tmp / f"replay-args-{len(problems)}-{abs(hash(args))}")
+        rc, out, err = replay_run(h, *args)
+        if rc == 0 or replay_log(h) or "DONE" in out:
+            problems.append(f"full_replay.sh {args} should refuse its arguments before it touches anything: {rc} {err[-200:]}")
+    check("H.13", "full_replay_copies_the_journal_checks_the_copy_replays_it_as_a_role_that_cannot_open_the_live_journal_and_drops_it_on_every_path", problems)
 
 
 def roll_p14_input(rig):
@@ -5756,10 +6157,12 @@ def roll_a_pilot_rules_host_needs_the_marker_everywhere_and_both_full_replays(ri
         if not stopped_at_u1(r, rc, out + err) or var not in out + err or "EXECUTION_STATES_BEFORE" not in out + err:
             problems.append(f"{label}: a pilot-rules host whose {var} is neither release's image should stop U1 naming it: {rc} {(out + err)[-300:]}")
     r = states_rig(rig.tmp, "marker-everywhere")
-    rc, out, err = r.go()
-    if not stopped_at_u1(r, rc, out + err) or "full replay from the launch" not in out + err or r.commit not in out + err \
-            or json.loads(r.input.read_text())["from"] not in out + err:
-        problems.append(f"with the marker everywhere a pilot-rules host still needs both full replays, and no release offers one yet, so U1 stops naming them: {rc} {(out + err)[-300:]}")
+    replays_say(r, ok=(rollback_of(r), r.commit))
+    calls, bad = replays_by_step(r, ("U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8"))
+    want = {"U1": [replay_args(rollback_of(r))], "W8": [replay_args(rollback_of(r)), replay_args(r.commit)]}
+    if bad or calls != want or f"pilot-play.sh {r.commit}" not in r.log():
+        problems.append(f"with the marker everywhere and both full replays ok a pilot-rules host goes on: U1 replays with the rollback target's image, "
+                        f"W8 with both, and the play runs: {bad} {calls}")
     r = states_rig(rig.tmp, "test-rules-no-marker", from_marker="", commit_marker="", pilot=False)
     rc, out, err = r.go(step="U1")
     if rc != 0:
@@ -5771,6 +6174,82 @@ def roll_a_pilot_rules_host_needs_the_marker_everywhere_and_both_full_replays(ri
     if bad or rc == 0 or "EXECUTION_STATES_BEFORE" not in out + err or "pilot-play.sh" in r.log():
         problems.append(f"W8 should read the host again and stop a pilot-rules host without the marker before the play: {bad} {rc} {(out + err)[-300:]}")
     check("R.48", "a_pilot_rules_host_needs_the_marker_in_the_rollback_target_the_release_and_every_writer_image_and_both_full_replays", problems)
+
+
+def rollback_of(r):
+    return json.loads(r.input.read_text())["from"]
+
+
+def replay_args(commit):
+    return f"r {REGISTRY}/fbx-exchange@{digest('fbx-exchange', commit)} {commit}"
+
+
+def replays_say(r, **verdicts):
+    for verdict, commits in verdicts.items():
+        for commit in commits:
+            (r.fake / f"replay-{commit}").write_text(verdict.replace("_", "-"))
+
+
+def replays_by_step(r, steps):
+    calls = {}
+    for step in steps:
+        rc, out, err = r.go(step=step)
+        args = r.hostscript_args("full_replay")
+        if args:
+            calls[step] = args
+        if rc != 0:
+            return calls, f"{step} exited {rc}: {(out + err)[-300:]}"
+    return calls, None
+
+
+def roll_a_pilot_rules_host_goes_on_only_when_both_full_replays_say_ok(rig):
+    problems = []
+    upto_c2 = ("U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2")
+    r = states_rig(rig.tmp, "replay-rollback-refuses")
+    replays_say(r, refused=(rollback_of(r),), ok=(r.commit,))
+    rc, out, err = r.go()
+    image = f"{REGISTRY}/fbx-exchange@{digest('fbx-exchange', rollback_of(r))}"
+    if not stopped_at_u1(r, rc, out + err) or rollback_of(r) not in out + err or image not in out + err or "planted refusal" not in out + err:
+        problems.append(f"the rollback target's image refusing the full replay should stop U1 naming it, its image and what it said: {rc} {(out + err)[-300:]}")
+    r = states_rig(rig.tmp, "replay-rollback-refuses-at-w8")
+    replays_say(r, ok=(rollback_of(r), r.commit))
+    calls, bad = replays_by_step(r, upto_c2)
+    replays_say(r, refused=(rollback_of(r),))
+    rc, out, err = r.go(step="W8")
+    if bad or rc == 0 or "pilot-play.sh" in r.log() or rollback_of(r) not in out + err or "planted refusal" not in out + err:
+        problems.append(f"the rollback target's image refusing at W8 should stop W8 before the play: {bad} {rc} {(out + err)[-300:]}")
+    r = states_rig(rig.tmp, "replay-release-refuses")
+    replays_say(r, ok=(rollback_of(r),), refused=(r.commit,))
+    calls, bad = replays_by_step(r, upto_c2)
+    rc, out, err = r.go(step="W8")
+    image = f"{REGISTRY}/fbx-exchange@{digest('fbx-exchange', r.commit)}"
+    if bad or calls != {"U1": [replay_args(rollback_of(r))]} or rc == 0 or "pilot-play.sh" in r.log() or r.commit not in out + err \
+            or image not in out + err or "planted refusal" not in out + err:
+        problems.append(f"the release's image refusing the full replay should stop W8 before the play, naming it and its image: {bad} {calls} {rc} {(out + err)[-300:]}")
+    for label, verdict in (("silent", "silent"), ("exits-non-zero", "fail"), ("another-commit", "other-commit")):
+        r = states_rig(rig.tmp, f"replay-rollback-{label}")
+        replays_say(r, ok=(r.commit,), **{verdict.replace("-", "_"): (rollback_of(r),)})
+        rc, out, err = r.go()
+        if not stopped_at_u1(r, rc, out + err) or rollback_of(r) not in out + err:
+            problems.append(f"a full replay script that {label} gives no ok for the rollback target, so U1 stops naming it: {rc} {(out + err)[-300:]}")
+        r = states_rig(rig.tmp, f"replay-release-{label}")
+        replays_say(r, ok=(rollback_of(r),), **{verdict.replace("-", "_"): (r.commit,)})
+        bad = run_to_w8(r)
+        rc, out, err = r.go(step="W8")
+        if bad or rc == 0 or "pilot-play.sh" in r.log() or r.commit not in out + err:
+            problems.append(f"a full replay script that {label} gives no ok for the release, so W8 stops before the play: {bad} {rc} {(out + err)[-300:]}")
+    r = states_rig(rig.tmp, "replay-script-missing")
+    replays_say(r, ok=(rollback_of(r), r.commit))
+    bad = run_to_w8(r)
+    (r.repo / "rollout" / "host" / "full_replay.sh").unlink()
+    rc, out, err = r.go(step="W8")
+    if bad or rc == 0 or "pilot-play.sh" in r.log() or "full_replay" not in out + err or rollback_of(r) not in out + err:
+        problems.append(f"a missing full replay script should stop W8 before the play, naming the release it could not replay with: {bad} {rc} {(out + err)[-300:]}")
+    r = states_rig(rig.tmp, "replay-test-rules", pilot=False)
+    calls, bad = replays_by_step(r, (*upto_c2, "W8"))
+    if bad or calls or f"pilot-play.sh {r.commit}" not in r.log():
+        problems.append(f"a test-rules host never runs the full replay and plays as today: {bad} {calls}")
+    check("R.49", "a_pilot_rules_host_goes_on_only_when_both_releases_replay_the_host_journal_in_full_and_a_test_rules_host_runs_no_replay", problems)
 
 
 NEW_SETTINGS = ["FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION", "FBX_DATABASE_BACKUP_ENDPOINT", "FBX_DATA_DIR"]
@@ -6176,6 +6655,7 @@ def main():
                 roll_compressed_snapshots_need_readers_in_the_running_release,
                 roll_pruned_snapshots_are_a_rollout_input, roll_pruned_snapshots_need_the_switch_readers_everywhere,
                 roll_host_journal_rules_are_read_and_anything_unknown_stops, roll_a_pilot_rules_host_needs_the_marker_everywhere_and_both_full_replays,
+                roll_a_pilot_rules_host_goes_on_only_when_both_full_replays_say_ok, host_full_replay_copies_replays_and_drops_and_never_writes_the_live_journal,
                 host_facts_class_each_generation_by_its_first_record_as_the_checker_does,
                 roll_knows_five_images_and_the_backup_settings, host_settings_name_the_backup_files_and_the_unit,
                 backup_metrics_project_disk_exhaustion,

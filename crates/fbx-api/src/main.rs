@@ -157,9 +157,13 @@
 //! level, 3 behind, 4 ahead, 2 refused. `restore suspend-keys` (`FBX_JOURNAL_URL`,
 //! `FBX_KEYS_URL`, `FBX_MASTER_KEY_FILE`) suspends every live API key for the journal's
 //! generation, so none authenticates until its owner confirms it, and prints `{"suspended": n}`.
-//! Every `restore` step first writes the recovery marker into `FBX_DATA_DIR`, which it requires
-//! (plan 1zp section 18); `restore mark` writes only the marker, reads nothing else, and prints
-//! `{"marked": <path>}`.
+//! Every `restore` step but `replay` first writes the recovery marker into `FBX_DATA_DIR`, which
+//! it requires (plan 1zp section 18); `restore mark` writes only the marker, reads nothing else,
+//! and prints `{"marked": <path>}`. `restore replay` (`FBX_JOURNAL_URL`) replays the whole
+//! journal from its launch, as a writer's start from the launch does, in a read-only session
+//! that takes no lease; it writes nothing, marks nothing and reads no bucket, and prints `REPLAY
+//! ok records=<n> generations=<n>` and exits 0, or prints the refusal and exits 2 (plan 1zzc
+//! section 8, condition 2).
 //!
 //! `fbx-exchange key create --account new|<32 hex> --scope trade|read [--range <CIDR>]...` makes
 //! an active API key and prints one JSON line, `{"account","id","scope","secret"}`, with the
@@ -225,7 +229,7 @@ const LAUNCH_TERMS_REFUSED: u8 = 2;
 const RESTORE_REFUSED: u8 = 2;
 const RESTORE_BEHIND: u8 = 3;
 const RESTORE_AHEAD: u8 = 4;
-const RESTORE_USAGE: &str = "usage: fbx-exchange restore check [--generation <32 hex>] | fbx-exchange restore catch-up [--generation <32 hex>] | fbx-exchange restore verify | fbx-exchange restore audit | fbx-exchange restore suspend-keys | fbx-exchange restore mark";
+const RESTORE_USAGE: &str = "usage: fbx-exchange restore check [--generation <32 hex>] | fbx-exchange restore catch-up [--generation <32 hex>] | fbx-exchange restore verify | fbx-exchange restore audit | fbx-exchange restore suspend-keys | fbx-exchange restore mark | fbx-exchange restore replay";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -240,7 +244,7 @@ async fn main() -> ExitCode {
         ["check-records", rest @ ..] => check_records(rest).await,
         ["restore", rest @ ..] => restore(rest).await,
         _ => Err(
-            "usage: fbx-exchange [install | check-feed | key create | key revoke | feedback [--all] | check-records [<generation>:<seq> ...] | restore check|catch-up|verify|audit|suspend-keys|mark]"
+            "usage: fbx-exchange [install | check-feed | key create | key revoke | feedback [--all] | check-records [<generation>:<seq> ...] | restore check|catch-up|verify|audit|suspend-keys|mark|replay]"
                 .to_owned(),
         ),
     };
@@ -1003,6 +1007,9 @@ async fn restore(args: &[&str]) -> Result<ExitCode, String> {
         eprintln!("fbx-exchange: {e}");
         Ok(ExitCode::from(RESTORE_REFUSED))
     };
+    if args == ["replay"] {
+        return replay_journal().await.or_else(refused);
+    }
     if args == ["mark"] {
         return match mark_recovering() {
             Ok(marker) => {
@@ -1086,6 +1093,26 @@ async fn restore(args: &[&str]) -> Result<ExitCode, String> {
         "ahead" => ExitCode::from(RESTORE_AHEAD),
         _ => ExitCode::SUCCESS,
     })
+}
+
+/// Replays the whole journal at `FBX_JOURNAL_URL` from its launch and says what it read.
+///
+/// It replays as a writer's start from the launch does, in a read-only session that takes no
+/// lease: a rollout's full replay of a copy of a host's journal (plan 1zzc section 8, condition
+/// 2). It writes no recovery marker and reads no bucket.
+async fn replay_journal() -> Result<ExitCode, String> {
+    let url = required("FBX_JOURNAL_URL")?;
+    let mut db = JournalDb::connect_read_only(&url)
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    let replayed = Box::pin(fbx_server::replay_from_launch(&mut db))
+        .await
+        .map_err(|e| format!("the full replay refused the journal: {e}"))?;
+    println!(
+        "REPLAY ok records={} generations={}",
+        replayed.records, replayed.generations
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn restore_checkpoint(checkpoint: Checkpoint) -> String {

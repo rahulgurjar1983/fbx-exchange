@@ -7905,6 +7905,188 @@ async fn restore_refuses_a_malformed_command_before_it_connects() {
     }
 }
 
+/// An installed journal database holding `records`, appended under a lease that is then
+/// released: its admin URL, its writer role's URL and its drop guard.
+async fn journal_holding(records: &[Record]) -> (String, String, Dropped) {
+    let tag: u64 = rand::rng().random();
+    let (journal_admin, journal_db) = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
+    if !records.is_empty() {
+        let mut db = JournalDb::connect(&journal_url, "fixture", fbx_budget::TICK * 20)
+            .await
+            .expect("the lease is free");
+        db.append(records).await.expect("the fixture journal");
+        db.release().await.expect("the fixture's lease released");
+    }
+    (journal_admin, journal_url, journal_db)
+}
+
+/// Every row a full replay must leave as it was, each as the database's JSON of it: the
+/// journal, the writer's lease, the custody lease, the segments, the archive walk and the
+/// definition attempt.
+async fn replay_state(journal_admin: &str) -> Vec<(&'static str, Vec<String>)> {
+    let journal = connect(journal_admin).await;
+    let mut state = Vec::new();
+    for (name, sql) in [
+        (
+            "journal",
+            "SELECT row_to_json(j)::text FROM journal j ORDER BY seq",
+        ),
+        ("lease", "SELECT row_to_json(l)::text FROM lease l"),
+        (
+            "custody_lease",
+            "SELECT row_to_json(c)::text FROM custody_lease c",
+        ),
+        (
+            "segment",
+            "SELECT row_to_json(s)::text FROM segment s ORDER BY first",
+        ),
+        (
+            "archive_walk",
+            "SELECT row_to_json(w)::text FROM archive_walk w",
+        ),
+        (
+            "definition_attempt",
+            "SELECT row_to_json(d)::text FROM definition_attempt d",
+        ),
+    ] {
+        let rows: Vec<String> = journal
+            .query(sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        state.push((name, rows));
+    }
+    state
+}
+
+async fn bucket_keys(bucket: &str) -> Vec<String> {
+    let listed = s3()
+        .list_objects_v2()
+        .bucket(bucket)
+        .send()
+        .await
+        .expect("a listing");
+    let mut keys: Vec<String> = listed
+        .contents()
+        .iter()
+        .filter_map(|o| o.key().map(str::to_owned))
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Runs `fbx-exchange restore replay` against `journal_url` with a bucket, its store settings
+/// and a data directory set, none of which a full replay may touch.
+async fn restore_replay(journal_url: &str, bucket: &str, data: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .args(["restore", "replay"])
+        .env_clear()
+        .env("FBX_JOURNAL_URL", journal_url)
+        .env("FBX_BUCKET", bucket)
+        .env("FBX_S3_PATH_STYLE", "1")
+        .env("AWS_ENDPOINT_URL", env("FBX_TEST_S3_ENDPOINT"))
+        .env("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY"))
+        .env("AWS_SECRET_ACCESS_KEY", env("FBX_TEST_S3_SECRET_KEY"))
+        .env("AWS_REGION", "us-east-1")
+        .env("FBX_ENVIRONMENT", "certification")
+        .env("FBX_DATA_DIR", data)
+        .output()
+        .await
+        .expect("the binary runs")
+}
+
+async fn replay_changes_nothing(records: &[Record]) -> (std::process::Output, bool) {
+    let (journal_admin, journal_url, _journal_db) = journal_holding(records).await;
+    let tag: u64 = rand::rng().random();
+    let bucket = bucket(tag).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let before = (
+        replay_state(&journal_admin).await,
+        bucket_keys(&bucket).await,
+    );
+    let output = restore_replay(&journal_url, &bucket, dir.path()).await;
+    let after = (
+        replay_state(&journal_admin).await,
+        bucket_keys(&bucket).await,
+    );
+    assert_eq!(
+        before,
+        after,
+        "a full replay wrote to the journal or the bucket: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let untouched = std::fs::read_dir(dir.path())
+        .expect("the data directory")
+        .next()
+        .is_none();
+    (output, untouched)
+}
+
+#[tokio::test]
+async fn restore_replay_replays_a_pilot_rules_journal_from_its_launch_and_writes_nothing() {
+    let doc: Value = serde_json::from_str(MAINNET_LINES).expect("the fixture");
+    let records: Vec<Record> = doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .take(28)
+        .map(|line| Record::parse_line(line["line"].as_str().expect("a line")).expect("a record"))
+        .collect();
+    let (output, untouched) = replay_changes_nothing(&records).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout} {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "REPLAY ok records=28 generations=1",
+        "{stderr}"
+    );
+    assert!(untouched, "a full replay wrote into the data directory");
+}
+
+#[tokio::test]
+async fn restore_replay_refuses_a_journal_this_release_cannot_replay_and_writes_nothing() {
+    let unknown = fbx_server::RULE_VERSION + 1;
+    let time = fbx_journal::UtcMicros::new(1_796_000_000_000_000);
+    let (mut chain, launch) = fbx_journal::Chain::launch(
+        fbx_journal::Generation::new(u128::from_str_radix(GENERATION, 16).expect("hex")),
+        time,
+        unknown,
+    )
+    .expect("a launch");
+    let listed = chain.append(time, None, Body::BookListed).expect("listed");
+    let (output, untouched) = replay_changes_nothing(&[launch, listed]).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stdout} {stderr}");
+    assert!(
+        stderr.contains(&format!("rule version {unknown}")),
+        "the refusal names what it cannot replay: {stderr}"
+    );
+    assert!(!stdout.contains("REPLAY ok"), "{stdout}");
+    assert!(untouched, "a refused replay wrote into the data directory");
+}
+
+#[tokio::test]
+async fn restore_replay_refuses_an_empty_journal_and_writes_nothing() {
+    let (output, untouched) = replay_changes_nothing(&[]).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stdout} {stderr}");
+    assert!(stderr.contains("empty journal"), "{stderr}");
+    assert!(!stdout.contains("REPLAY ok"), "{stdout}");
+    assert!(untouched, "a refused replay wrote into the data directory");
+}
+
 const RECOVERING_RAILS: [&str; 3] = ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"];
 
 /// The seal interval of a recovery test's runs after the fixture's first: a divisor of
