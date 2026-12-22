@@ -230,7 +230,8 @@ impl ServiceHandle {
     ///
     /// # Errors
     /// Refuses with [`crate::CustodyError::Backup`] when no position is inside the freshness
-    /// bound, or when the writer has stopped.
+    /// bound, or when the writer has stopped; with [`crate::CustodyError::Clock`] when the clock
+    /// cannot be trusted.
     pub async fn verified_run_position(
         &self,
     ) -> Result<crate::BackupPosition, crate::CustodyError> {
