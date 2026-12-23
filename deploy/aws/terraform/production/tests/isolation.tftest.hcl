@@ -17,7 +17,8 @@ variables {
   operator_cidr      = "203.0.113.7/32"
   ssh_public_key     = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
   exchange_ami       = "ami-0123456789abcdef0"
-  alert_email        = "alerts@example.invalid"
+  budget_email       = "budget@example.invalid"
+  alert_subscription = null
   budget_usd         = "80"
   production_domain  = "exchange.example.test"
   verifier_host      = true
@@ -79,7 +80,7 @@ run "every_role_trusts_only_production" {
         s.Effect == "Allow" && (
           try(s.Principal.AWS, "") == "arn:aws:iam::111122223333:root" && try(s.Condition.Bool["aws:MultiFactorAuthPresent"], "") == "true" ||
           contains(["ec2.amazonaws.com", "dlm.amazonaws.com"], try(s.Principal.Service, "")) ||
-          try(s.Principal.Service, "") == "s3.amazonaws.com" && try(s.Condition.StringEquals["aws:SourceAccount"], "") == "111122223333"
+          try(s.Principal.Service, "") == "s3.amazonaws.com" && try(s.Condition.StringEquals["aws:SourceAccount"], "") == "111122223333" && try(s.Condition.ArnLike["aws:SourceArn"], "") == "arn:aws:s3:::fbx-production-records-primary-111122223333-us-east-1-an"
         )
       ]
     ]))
@@ -97,10 +98,12 @@ run "no_policy_names_the_pilot" {
         aws_iam_role.writer.assume_role_policy, aws_iam_role.verifier.assume_role_policy, aws_iam_role.replication.assume_role_policy,
         aws_iam_role.operator.assume_role_policy, aws_iam_role.dlm.assume_role_policy,
         aws_s3_bucket_policy.primary.policy, aws_s3_bucket_policy.backup.policy, aws_s3_bucket_policy.database_backup.policy,
-        aws_sns_topic_policy.alerts.policy, aws_kms_key.disk_primary.policy, aws_kms_key.disk_backup.policy,
+        aws_sns_topic_policy.alerts.policy, aws_sns_topic_policy.backup_alerts.policy, aws_sns_topic_policy.database_backup_events.policy,
+        aws_kms_key.disk_primary.policy, aws_kms_key.disk_backup.policy,
       ] :
       !strcontains(p, "fbx-pilot") && !strcontains(p, "688090942172") && !strcontains(p, "361248982964") &&
-      length(regexall("arn:aws:[a-z0-9-]+:[a-z0-9-]*:([0-9]{12}):", p)) == length(regexall("arn:aws:[a-z0-9-]+:[a-z0-9-]*:111122223333:", p))
+      length(regexall("arn:aws:[a-z0-9-]+:[a-z0-9-]*:([0-9]{12}):", p)) == length(regexall("arn:aws:[a-z0-9-]+:[a-z0-9-]*:111122223333:", p)) &&
+      alltrue([for n in regexall("[0-9]{12}", p) : n == "111122223333"])
     ])
     error_message = "a production policy names a pilot resource, the pilot or management account, or any account but production."
   }

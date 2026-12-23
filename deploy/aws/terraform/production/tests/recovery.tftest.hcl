@@ -17,7 +17,8 @@ variables {
   operator_cidr      = "203.0.113.7/32"
   ssh_public_key     = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
   exchange_ami       = "ami-0123456789abcdef0"
-  alert_email        = "alerts@example.invalid"
+  budget_email       = "budget@example.invalid"
+  alert_subscription = null
   budget_usd         = "80"
   production_domain  = "exchange.example.test"
 }
@@ -82,6 +83,9 @@ run "the_writer_backs_up_with_put_get_list_and_markers_only" {
 
 run "backup_freshness_alarms_page_on_age_disk_and_silence" {
   command = plan
+  variables {
+    alarms_armed = true
+  }
   assert {
     condition = (
       aws_cloudwatch_metric_alarm.database_backup_wal_age.metric_name == "WalAgeSeconds" && aws_cloudwatch_metric_alarm.database_backup_wal_age.threshold == 300 &&
@@ -110,9 +114,11 @@ run "daily_snapshots_keep_seven_of_the_encrypted_exchange_disk" {
       aws_instance.exchange.root_block_device[0].tags["fbx-backup"] == "daily" &&
       aws_instance.exchange.root_block_device[0].encrypted &&
       aws_instance.exchange.tags.Name == "fbx-production-exchange" &&
-      aws_instance.exchange.iam_instance_profile == "fbx-production-writer"
+      aws_instance.exchange.iam_instance_profile == "fbx-production-writer" &&
+      aws_instance.exchange.disable_api_termination &&
+      !aws_instance.exchange.root_block_device[0].delete_on_termination
     )
-    error_message = "B3 must snapshot the encrypted, tagged fbx-production-exchange disk daily and keep seven, and the host must run as the production writer."
+    error_message = "B3 must snapshot the encrypted, tagged fbx-production-exchange disk daily and keep seven; the host runs as the production writer, refuses API termination and keeps its disk if terminated."
   }
 }
 
@@ -127,5 +133,30 @@ run "each_disk_key_denies_other_accounts_and_its_own_deletion" {
       alltrue([for s in jsondecode(k.policy).Statement : try(s.Principal.AWS, "") == "arn:aws:iam::111122223333:root" if s.Effect == "Allow"])
     ]) && aws_kms_alias.disk_primary.name == "alias/fbx-production-disk" && aws_kms_alias.disk_backup.name == "alias/fbx-production-disk"
     error_message = "each production disk key must rotate, wait 30 days to delete, deny its own deletion and disabling to everyone, deny callers of any other account, and be administered by the production account alone."
+  }
+}
+
+run "s3_reports_every_b1_delete_marker_to_an_alarm_the_writer_cannot_feed" {
+  command = plan
+  variables {
+    alarms_armed = true
+  }
+  assert {
+    condition = (
+      aws_sns_topic.database_backup_events.name == "fbx-production-database-backup-events" &&
+      one(aws_s3_bucket_notification.database_backup.topic).topic_arn == "arn:aws:sns:us-west-2:111122223333:fbx-production-database-backup-events" &&
+      toset(one(aws_s3_bucket_notification.database_backup.topic).events) == toset(["s3:ObjectRemoved:DeleteMarkerCreated"]) &&
+      anytrue([for s in jsondecode(aws_sns_topic_policy.database_backup_events.policy).Statement : s.Effect == "Allow" && try(s.Principal.Service, "") == "s3.amazonaws.com" && try(s.Condition.ArnLike["aws:SourceArn"], "") == "arn:aws:s3:::fbx-production-database-backup-111122223333-us-west-2-an" && try(s.Condition.StringEquals["aws:SourceAccount"], "") == "111122223333"]) &&
+      aws_cloudwatch_metric_alarm.database_backup_delete_markers.namespace == "AWS/SNS" &&
+      aws_cloudwatch_metric_alarm.database_backup_delete_markers.metric_name == "NumberOfMessagesPublished" &&
+      aws_cloudwatch_metric_alarm.database_backup_delete_markers.dimensions.TopicName == "fbx-production-database-backup-events" &&
+      aws_cloudwatch_metric_alarm.database_backup_delete_markers.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.database_backup_delete_markers.period == 3600 &&
+      aws_cloudwatch_metric_alarm.database_backup_delete_markers.threshold == 20000 &&
+      aws_cloudwatch_metric_alarm.database_backup_delete_markers.comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.database_backup_delete_markers.alarm_actions == toset(["arn:aws:sns:us-west-2:111122223333:fbx-production-alerts-backup-region"]) &&
+      aws_sns_topic.backup_alerts.name == "fbx-production-alerts-backup-region"
+    )
+    error_message = "S3 must send every B1 delete marker to fbx-production-database-backup-events, and an AWS/SNS alarm above 20,000 an hour must report to the backup-region alerts topic (plan 1zze section 6c)."
   }
 }

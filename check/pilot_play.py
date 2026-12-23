@@ -61,6 +61,30 @@ SYSTEMCTL_SHIM = (
     "  show) printf 'LoadState=loaded\\nActiveState=inactive\\n' ;;\n"
     "esac\n"
 )
+PILOT_ACCOUNT = "688090942172"
+IMDS_STAND_IN = r"""
+import http.server, json
+TOKEN = "fbx-test-imds-token"
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def reply(self, code, body):
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_PUT(self):
+        if self.path == "/latest/api/token" and self.headers.get("X-aws-ec2-metadata-token-ttl-seconds"):
+            return self.reply(200, TOKEN.encode())
+        self.reply(403, b"")
+    def do_GET(self):
+        account = open("/run/fbx-test-imds-account").read().strip()
+        if self.path != "/latest/dynamic/instance-identity/document" or self.headers.get("X-aws-ec2-metadata-token") != TOKEN or account == "none":
+            return self.reply(404, b"")
+        doc = {"accountId": account, "region": "us-east-1", "instanceId": "i-0123456789abcdef0", "architecture": "x86_64"}
+        self.reply(200, json.dumps(doc, indent=2).encode())
+http.server.HTTPServer(("169.254.169.254", 80), H).serve_forever()
+"""
 DOCKER_RECORDER = "#!/usr/bin/python3\nimport json, sys\nopen('/var/log/docker.calls', 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
 KRATOS_UID = "10000"
 TEST_BUCKET = "fbx-pilot-test-records-688090942172-us-east-1-an"
@@ -215,8 +239,21 @@ class Host:
     def stat(self, path):
         return sh(self.name, f"stat -c '%a %U %G' {path}", check=False).stdout.split()
 
-    def wipe(self):
+    def imds(self, account=PILOT_ACCOUNT):
+        sh(self.name, f"printf '%s\\n' {account} > /run/fbx-test-imds-account")
+        if self.exists("/run/fbx-test-imds.started"):
+            return
+        docker("exec", "-i", self.name, "bash", "-c", "cat > /usr/local/sbin/fbx-test-imds.py", stdin=IMDS_STAND_IN)
+        sh(self.name, "ip addr add 169.254.169.254/32 dev lo; nohup /usr/bin/python3 -I /usr/local/sbin/fbx-test-imds.py > /var/log/fbx-test-imds.log 2>&1 &")
+        up = sh(self.name, f"for i in $(seq 1 {BOUND_S}); do /usr/bin/python3 -c 'import socket; socket.create_connection((\"169.254.169.254\", 80), 1)' 2>/dev/null && exit 0; sleep 1; done; cat /var/log/fbx-test-imds.log; exit 1",
+                check=False, timeout=BOUND_S + 30)
+        if up.returncode != 0:
+            fail(f"the stand-in instance metadata service did not start in {self.name}: {up.stdout[-400:]}")
+        sh(self.name, "touch /run/fbx-test-imds.started")
+
+    def wipe(self, account=PILOT_ACCOUNT):
         docker("exec", "-i", self.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=SYSTEMCTL_SHIM)
+        self.imds(account)
         r = sh(self.name, "/repo/deploy/aws/pilot-wipe.sh", check=False)
         return r.returncode, r.stdout + r.stderr
 
@@ -537,6 +574,8 @@ def unmarked_host_fails_closed(run, image):
         rc, out = host.play(phase)
         if rc == 0 or said not in out:
             problems.append(f"{label}: a {phase} play exited {rc} without saying {said!r}: {out[-600:]}")
+        if "holds state" in said and ("wipe it with pilot-wipe.sh" in out or "Marking an unmarked pilot host" not in out):
+            problems.append(f"{label}: the refusal still tells the operator to wipe an unmarked host, or does not point to the runbook's marking step: {out[-400:]}")
         if host.exists("/opt/fbx/phase") or host.exists("/opt/fbx/host.env") or host.exists(TARGET):
             problems.append(f"{label}: the refused play wrote the marker, host.env or the SMTP file")
         if label == "unmarked-secrets" and sh(host.name, "cat /opt/fbx/state/secrets/master_key", check=False).stdout.strip() != "key":
@@ -563,6 +602,8 @@ def wipe_and_restart(run, image):
             "docker volume create --label com.docker.compose.project=fbx --label com.docker.compose.volume=exchange-data fbx_exchange-data >/dev/null; "
             "install -d -m 0700 /opt/fbx/state/secrets; echo key > /opt/fbx/state/secrets/master_key")
     sh(host.name, seed)
+    sh(host.name, "install -d /opt/fbx; printf 'certification\\n' > /opt/fbx/phase; printf 'FBX_ENVIRONMENT=certification\\n' > /opt/fbx/host.env")
+    host.imds()
     sh(host.name, "systemctl restart fbx-pilot")
     for volume in ("fbx_postgres", "fbx_exchange-data"):
         if sh(host.name, f"docker volume inspect {volume}", check=False).returncode != 0:
@@ -607,27 +648,47 @@ def wipe_and_restart(run, image):
     check("3.7", "wipe_leaves_neither_volume_nor_secrets_and_restart_keeps_both", problems)
 
 
-def wipe_refuses_production(prod):
+WIPE_VARIANTS = (
+    ("both markers missing", "rm /opt/fbx/phase /opt/fbx/host.env", PILOT_ACCOUNT, "missing"),
+    ("an empty phase marker", ": > /opt/fbx/phase", PILOT_ACCOUNT, "not certification"),
+    ("a phase marker that cannot be read as a file", "rm /opt/fbx/phase; mkdir /opt/fbx/phase", PILOT_ACCOUNT, "not a regular file"),
+    ("a dangling phase symlink", "rm /opt/fbx/phase; ln -s /nonexistent/phase /opt/fbx/phase", PILOT_ACCOUNT, "symlink"),
+    ("a phase symlink to a certification file", "printf 'certification\\n' > /root/fbx-elsewhere; rm /opt/fbx/phase; ln -s /root/fbx-elsewhere /opt/fbx/phase", PILOT_ACCOUNT, "symlink"),
+    ("a wrong-case phase marker", "printf 'Certification\\n' > /opt/fbx/phase", PILOT_ACCOUNT, "not certification"),
+    ("host.env missing", "rm /opt/fbx/host.env", PILOT_ACCOUNT, "missing"),
+    ("a wrong-case environment", "sed -i 's/^FBX_ENVIRONMENT=.*/FBX_ENVIRONMENT=Certification/' /opt/fbx/host.env", PILOT_ACCOUNT, "not certification"),
+    ("two environment lines", "printf 'FBX_ENVIRONMENT=certification\\n' >> /opt/fbx/host.env", PILOT_ACCOUNT, "exactly one"),
+    ("another account", ":", "111122223333", "not the pilot"),
+    ("no metadata answer", ":", "none", "did not answer"),
+)
+
+
+def wipe_refuses_production(prod, cert):
     problems = []
-    for label, setup, undo in (
-        ("the production play's host", None, None),
-        ("the production play's host with its phase marker gone", "mv /opt/fbx/phase /opt/fbx/phase.held", "mv /opt/fbx/phase.held /opt/fbx/phase"),
-    ):
-        if setup:
-            sh(prod.name, setup)
-        sh(prod.name, ": > /var/log/systemctl.calls")
-        before = prod.held()
-        rc, out = prod.wipe()
-        if rc == 0 or "production" not in out:
-            problems.append(f"pilot-wipe.sh on {label} exited {rc} without refusing a production host: {out[-300:]}")
-        if prod.held() != before:
+
+    def refused(host, label, account, word):
+        sh(host.name, ": > /var/log/systemctl.calls")
+        before = host.held()
+        rc, out = host.wipe(account)
+        if rc == 0 or word not in out:
+            problems.append(f"pilot-wipe.sh on {label} exited {rc} without a refusal naming {word!r}: {out[-300:]}")
+        if host.held() != before:
             problems.append(f"the refused wipe changed {label}")
-        calls = sh(prod.name, "cat /var/log/systemctl.calls", check=False).stdout.split()
+        calls = sh(host.name, "cat /var/log/systemctl.calls", check=False).stdout.split()
         if calls:
             problems.append(f"the refused wipe called systemctl on {label}: {calls}")
-        if undo:
-            sh(prod.name, undo)
-    check("3.9", "the_wipe_refuses_a_production_host_before_it_stops_anything", problems)
+
+    refused(prod, "the production play's host", PILOT_ACCOUNT, "production")
+    sh(prod.name, "mv /opt/fbx/phase /opt/fbx/phase.held")
+    refused(prod, "the production play's host with its phase marker gone", PILOT_ACCOUNT, "production")
+    sh(prod.name, "mv /opt/fbx/phase.held /opt/fbx/phase")
+    sh(cert.name, "cp -a /opt/fbx/phase /root/fbx-phase.held; cp -a /opt/fbx/host.env /root/fbx-host-env.held")
+    for label, setup, account, word in WIPE_VARIANTS:
+        sh(cert.name, setup)
+        refused(cert, f"the certification play's host with {label}", account, word)
+        sh(cert.name, "rm -rf /opt/fbx/phase /opt/fbx/host.env; cp -a /root/fbx-phase.held /opt/fbx/phase; cp -a /root/fbx-host-env.held /opt/fbx/host.env")
+        cert.imds()
+    check("3.9", "the_wipe_refuses_any_host_that_does_not_prove_it_is_the_pilots_certification_host", problems)
 
 
 RESOLVED_DROP_IN = "/etc/systemd/resolved.conf.d/10-fbx.conf"
@@ -1273,7 +1334,7 @@ def main():
         book_limit(cert, prod)
         compressed_snapshots(cert, prod)
         pruned_snapshots(cert, prod)
-        wipe_refuses_production(prod)
+        wipe_refuses_production(prod, cert)
         production_refuses_certification(cert, prod)
         invite_replace(cert)
         unmarked_host_fails_closed(run, image)

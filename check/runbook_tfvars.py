@@ -46,7 +46,8 @@ def listed(runbook, kind, anchor):
 def main():
     problems, said = [], []
     for module, wrapper, runbook, kind, anchor in MODULES:
-        by_wrapper = set(re.findall(r"TF_VAR_([a-z0-9_]+)=", (ROOT / wrapper).read_text()))
+        text = (ROOT / wrapper).read_text()
+        by_wrapper = set(re.findall(r"TF_VAR_([a-z0-9_]+)=", text)) | set(re.findall(r'-var "?([a-z0-9_]+)=', text))
         inputs = listed(runbook, kind, anchor)
         if inputs is None:
             problems.append(f"{runbook} has no {kind} after {anchor!r}")

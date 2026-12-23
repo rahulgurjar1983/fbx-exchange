@@ -36,7 +36,7 @@ printf 'terraform {\n  backend "local" {}\n}\n' > "$plain/backend_override.tf"
 "${offline[@]}" terraform -chdir="$plain" init -input=false -lockfile=readonly -no-color >/dev/null
 graph="$("${offline[@]}" terraform -chdir="$plain" graph)"
 for edge in '"aws_instance.exchange" -> "aws_kms_key.disk_primary"' '"aws_instance.verifier" -> "aws_kms_key.disk_backup"' \
-  '"aws_sns_topic_subscription.alerts" -> "aws_sns_topic.alerts"' '"aws_s3_bucket_notification.replication" -> "aws_sns_topic_policy.alerts"' \
+  '"aws_sns_topic_subscription.alerts" -> "aws_sns_topic.alerts"' '"aws_s3_bucket_notification.database_backup" -> "aws_sns_topic_policy.database_backup_events"' \
   '"aws_s3_bucket_lifecycle_configuration.database_backup" -> "aws_s3_bucket_versioning.database_backup"'; do
   grep -qF "$edge" <<<"$graph" || { echo "FAIL PD.2: the production graph lacks $edge" >&2; exit 1; }
 done
@@ -48,12 +48,19 @@ lifecycles="$(grep -ho '^resource "aws_s3_bucket_lifecycle_configuration" "[a-z_
 target="$(awk '/^resource "aws_s3_bucket_lifecycle_configuration" "database_backup" \{/,/^\}/' "$module"/*.tf | grep -E '^  bucket +=' | tr -s ' ')"
 [ "$target" = ' bucket = aws_s3_bucket.database_backup.id' ] || { printf '%s\n' "$target"; echo "FAIL PD.2: the database backup's lifecycle rule is not on the database backup bucket" >&2; exit 1; }
 if grep -nE '^resource "(aws_iam_access_key|aws_iam_user)"' "$module"/*.tf; then echo "FAIL PD.2: the production module makes an IAM user or access key" >&2; exit 1; fi
-echo "PASS PD.2 no_lifecycle_rule_reaches_a_production_records_bucket_and_each_disk_takes_its_regions_key: the graph has each host on its region's disk key, the alerts subscription after its topic, and the only lifecycle rule on the database backup bucket; no IAM user or key"
+for pair in "exchange disk_primary" "verifier disk_backup"; do
+  read -r host key <<<"$pair"
+  block="$(awk "/^resource \"aws_instance\" \"$host\" \\{/,/^\\}/" "$module"/*.tf)"
+  grep -qxF "    kms_key_id  = aws_kms_key.$key.arn" <<<"$block" || { printf '%s\n' "$block"; echo "FAIL PD.2: the $host host's root disk does not name aws_kms_key.$key as its key" >&2; exit 1; }
+done
+if grep -n '^resource "aws_s3_bucket_notification" "replication"' "$module"/*.tf; then echo "FAIL PD.2: per-object replication events still go to the alerts topic" >&2; exit 1; fi
+echo "PASS PD.2 no_lifecycle_rule_reaches_a_production_records_bucket_and_each_disk_takes_its_regions_key: each host's root disk names its region's disk key, the alerts subscription follows its topic, B1's delete-marker events follow their topic's policy, the only lifecycle rule is on the database backup bucket, and no per-object replication event or IAM user or key exists"
 
 kept=(aws_s3_bucket.primary aws_s3_bucket.backup aws_s3_bucket.database_backup aws_s3_bucket_policy.primary aws_s3_bucket_policy.backup
   aws_s3_bucket_object_lock_configuration.primary aws_s3_bucket_object_lock_configuration.backup aws_s3_bucket_object_lock_configuration.database_backup
   aws_s3_bucket_versioning.primary aws_s3_bucket_versioning.backup aws_s3_bucket_versioning.database_backup aws_s3_bucket_replication_configuration.primary
-  aws_s3_bucket_public_access_block.primary aws_s3_bucket_public_access_block.backup aws_instance.exchange aws_kms_key.disk_primary aws_kms_key.disk_backup)
+  aws_s3_bucket_public_access_block.primary aws_s3_bucket_public_access_block.backup aws_instance.exchange aws_kms_key.disk_primary aws_kms_key.disk_backup
+  aws_s3_bucket_policy.database_backup aws_s3_bucket_public_access_block.database_backup aws_eip.exchange aws_dlm_lifecycle_policy.exchange_disk)
 header="$(sed -n '1,/^run "/p' "$module/guards/kept.tftest.hcl" | sed '$d')"
 for address in "${kept[@]}"; do
   printf '%s\nrun "kept" {\n  command = apply\n  plan_options {\n    target = [%s]\n  }\n}\n' "$header" "$address" > "$each/${address//./-}.tftest.hcl"
@@ -77,24 +84,43 @@ providers="$(awk '/^provider "aws" \{/,/^\}/' "$module"/*.tf)"
 if grep -n "$pilot_account\|$management_account\|fbx-pilot" "$module"/*.tf | grep -vF ':    condition     = !contains(["688090942172", "361248982964"], var.production_account)' | grep -vF ':    error_message = "production_account may not be the pilot'"'"'s account 688090942172 or the management account 361248982964'; then
   echo "FAIL PD.4: the production module names the pilot or management account, or a pilot resource, outside the validation that refuses them" >&2; exit 1
 fi
+for variable in budget_email alert_subscription; do
+  awk "/^variable \"$variable\" \\{/,/^\\}/" "$module/variables.tf" | grep -qxF '  sensitive = true' || { echo "FAIL PD.4: variable $variable is not sensitive, so plan and show print it" >&2; exit 1; }
+done
 backend="$(awk '/^  backend "s3" \{/,/^  \}/' "$module/versions.tf" | tr -s ' ')"
 for want in ' key = "fbx-production/records.tfstate"' ' region = "us-east-1"' ' dynamodb_table = "fbx-production-tflock"' ' encrypt = true'; do
   grep -qxF "$want" <<<"$backend" || { printf '%s\n' "$backend"; echo "FAIL PD.4: the production state backend lacks$want" >&2; exit 1; }
 done
-echo "PASS PD.4 production_state_and_providers_are_its_own: both aws providers allow only var.production_account and tag fbx-env=production, the module names no pilot account or resource, and the state is fbx-production/records.tfstate under fbx-production-tflock"
+echo "PASS PD.4 production_state_and_providers_are_its_own: both aws providers allow only var.production_account and tag fbx-env=production, the module names no pilot account or resource, budget_email and alert_subscription are sensitive, and the state is fbx-production/records.tfstate under fbx-production-tflock"
 
 mkdir -p "$fake/bin" "$fake/config" "$fake/repo/deploy/aws/terraform/production"
-for f in production-tf.sh production-state-bucket.sh production-preflight.py age-recipients.py; do
+for f in production-tf.sh production-state-bucket.sh production-preflight.py production-plan-check.py age-recipients.py; do
   [ -f "$aws/$f" ] || { echo "FAIL PD.5: deploy/aws/$f does not exist" >&2; exit 1; }
   cp "$aws/$f" "$fake/repo/deploy/aws/"
 done
 cp -r "$aws/ansible" "$fake/repo/deploy/aws/ansible"
-cp "$module/hosts.tf" "$fake/repo/deploy/aws/terraform/production/"
+cp "$module"/*.tf "$module/.terraform.lock.hcl" "$fake/repo/deploy/aws/terraform/production/"
+cp "$root/.gitignore" "$fake/repo/"
 python3 -I - "$fake/repo/deploy/aws/ansible/pilot.yml" <<'GUARD'
 import sys
 path = sys.argv[1]
 text = open(path).read()
-guard = "  tasks:\n    - name: The #496 metadata guard, a stand-in for the real task\n      ansible.builtin.command:\n        argv: [iptables, -I, DOCKER-USER, \"!\", -i, fbx-default, -d, 169.254.169.254/32, -j, DROP]\n"
+guard = """  tasks:
+    - name: The #496 metadata rule, a stand-in for the real task
+      ansible.builtin.iptables:
+        chain: DOCKER-USER
+        in_interface: "!fbx-default"
+        destination: 169.254.169.254/32
+        jump: DROP
+    - name: The #496 metadata rule survives a reboot, a stand-in
+      community.general.iptables_state:
+        state: saved
+        path: /etc/iptables/rules.v4
+    - name: The #496 metadata guard holds on every Docker network but the exempt one
+      ansible.builtin.command:
+        argv: [/opt/fbx/deploy/imds-guard-check.sh]
+      changed_when: false
+"""
 if "  tasks:\n" not in text:
     sys.exit(f"FAIL PD.6: {path} has no tasks list for the stand-in #496 guard")
 open(path, "w").write(text.replace("  tasks:\n", guard, 1))
@@ -105,24 +131,37 @@ git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commi
 copy="$fake/repo/deploy/aws"
 cat > "$fake/bin/terraform" <<'FAKE'
 #!/usr/bin/env bash
-printf 'terraform data=%s umask=%s account=%s cidr=%s %s\n' "${TF_DATA_DIR:-}" "$(umask)" "${TF_VAR_production_account:-}" "${TF_VAR_operator_cidr:-}" "$*" >> "$FAKE_LOG"
+printf 'terraform data=%s umask=%s %s\n' "${TF_DATA_DIR:-}" "$(umask)" "$*" >> "$FAKE_LOG"
+for a in "$@"; do
+  case "$a" in -out=*) printf '%s' "${FAKE_PLAN_BYTES:-plan bytes}" > "${a#-out=}" ;; esac
+done
+case " $* " in *" show -json "*) cat "$FAKE_PLAN_JSON" ;; esac
+exit 0
 FAKE
 cat > "$fake/bin/aws" <<'FAKE'
 #!/usr/bin/env bash
 printf 'aws %s\n' "$*" >> "$FAKE_LOG"
+role=AWSReservedSSO_ProductionAdmin_0123456789abcdef
+roles="{\"Roles\":[{\"RoleName\":\"$role\",\"AssumeRolePolicyDocument\":{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Federated\":\"arn:aws:iam::$FAKE_ACCOUNT:saml-provider/AWSSSO_x\"},\"Action\":\"sts:AssumeRoleWithSAML\"}]}}]}"
 case "$*" in
   "sts get-caller-identity --query Account --output text") echo "$FAKE_ACCOUNT" ;;
+  "sts get-caller-identity --output json") echo "{\"Account\":\"$FAKE_ACCOUNT\",\"Arn\":\"arn:aws:sts::$FAKE_ACCOUNT:assumed-role/$role/owner\"}" ;;
+  "iam list-roles --output json") echo "$roles" ;;
+  "iam get-role --role-name $role --output json") python3 -c 'import json,sys; print(json.dumps({"Role": json.loads(sys.argv[1])["Roles"][0]}))' "$roles" ;;
+  "organizations describe-organization --output json") echo "An error occurred (AWSOrganizationsNotInUseException) when calling the DescribeOrganization operation" >&2; exit 254 ;;
   "s3api head-bucket "* | "dynamodb describe-table "*) exit 254 ;;
 esac
 FAKE
 chmod +x "$fake/bin/"*
 config="$fake/config"
 printf '%s\n' "$account" > "$config/production-account-id"
-printf '{"alert_email":"alerts@example.invalid","budget_usd":"80","exchange_ami":"ami-0123456789abcdef0","production_domain":"exchange.example.test"}\n' > "$config/production.tfvars.json"
+printf '{"budget_email":"budget@example.invalid","budget_usd":"80","exchange_ami":"ami-0123456789abcdef0","production_domain":"exchange.example.test","alert_subscription":null}\n' > "$config/production.tfvars.json"
 chmod 600 "$config/production.tfvars.json"
-echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIProductionProductionProductionProductionPro owner" > "$config/production-ssh.pub"
+key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIProductionProductionProductionProductionPro owner"
+echo "$key" > "$config/production-ssh.pub"
+echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPilotPilotPilotPilotPilotPilotPilotPilotPilotPi owner" > "$config/try-host-ssh.pub"
 echo 203.0.113.7/32 > "$config/production-operator-cidr"
-python3 -I - "$config/production-recovery-recipients" <<'PY'
+python3 -I - "$config" <<'PY'
 import sys
 cs = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 gen = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
@@ -134,11 +173,40 @@ def pm(vals):
         for i in range(5):
             c ^= gen[i] if ((t >> i) & 1) else 0
     return c
-data = [cs.index(ch) for ch in "p" * 52]
-chk = pm([ord(c) >> 5 for c in "age"] + [0] + [ord(c) & 31 for c in "age"] + data + [0] * 6) ^ 1
-open(sys.argv[1], "w").write("age1" + "p" * 52 + "".join(cs[(chk >> 5 * (5 - i)) & 31] for i in range(6)) + "\n")
+for name, ch in (("production-recovery-recipients", "p"), ("pilot-recovery-recipients", "q")):
+    data = [cs.index(x) for x in ch * 52]
+    chk = pm([ord(c) >> 5 for c in "age"] + [0] + [ord(c) & 31 for c in "age"] + data + [0] * 6) ^ 1
+    open(f"{sys.argv[1]}/{name}", "w").write("age1" + ch * 52 + "".join(cs[(chk >> 5 * (5 - i)) & 31] for i in range(6)) + "\n")
 PY
-as() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT="$1" FBX_PRODUCTION_CONFIG="$config" "${@:2}"; }
+plan_json() {
+  python3 -I - "$fake/plan.json" "$1" <<'PY'
+import json, sys
+path, case = sys.argv[1], sys.argv[2]
+declared = [{"address": "aws_s3_bucket.primary", "mode": "managed", "type": "aws_s3_bucket"},
+            {"address": "aws_sns_topic.alerts", "mode": "managed", "type": "aws_sns_topic"},
+            {"address": "data.aws_caller_identity.current", "mode": "data", "type": "aws_caller_identity"}]
+changes = [{"address": "aws_s3_bucket.primary", "mode": "managed", "type": "aws_s3_bucket", "change": {"actions": ["create"]}},
+           {"address": "aws_sns_topic.alerts", "mode": "managed", "type": "aws_sns_topic", "change": {"actions": ["create"]}},
+           {"address": "data.aws_caller_identity.current", "mode": "data", "type": "aws_caller_identity", "change": {"actions": ["read"]}}]
+if case == "delete":
+    changes[1]["change"]["actions"] = ["delete"]
+elif case == "replace":
+    changes[1]["change"]["actions"] = ["delete", "create"]
+elif case == "replace-create-first":
+    changes[1]["change"]["actions"] = ["create", "delete"]
+elif case == "update":
+    changes[1]["change"]["actions"] = ["update"]
+elif case == "undeclared":
+    changes.append({"address": "aws_iam_user.backdoor", "mode": "managed", "type": "aws_iam_user", "change": {"actions": ["create"]}})
+elif case == "no-changes-list":
+    changes = None
+plan = {"format_version": "1.2", "configuration": {"root_module": {"resources": declared}}}
+if changes is not None:
+    plan["resource_changes"] = changes
+json.dump(plan, open(path, "w"))
+PY
+}
+as() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT="$1" FAKE_PLAN_JSON="$fake/plan.json" FBX_PRODUCTION_CONFIG="$config" "${@:2}"; }
 
 for caller in "$pilot_account" "$management_account"; do
   for run in "production-tf.sh plan" "production-tf.sh apply" "production-state-bucket.sh"; do
@@ -146,7 +214,7 @@ for caller in "$pilot_account" "$management_account"; do
     read -r -a words <<<"$run"
     if as "$caller" bash "$copy/${words[0]}" "${words[@]:1}" 2>"$fake/err"; then echo "FAIL PD.5: $run ran with account $caller's credentials" >&2; exit 1; fi
     grep -qF "not the production account $account" "$fake/err" || { cat "$fake/err"; echo "FAIL PD.5: $run did not say why it refused account $caller" >&2; exit 1; }
-    if grep -v '^aws sts get-caller-identity ' "$fake/log" | grep -q .; then cat "$fake/log"; echo "FAIL PD.5: $run acted with account $caller's credentials before it refused" >&2; exit 1; fi
+    if grep -v '^aws sts get-caller-identity --query Account --output text$' "$fake/log" | grep -q .; then cat "$fake/log"; echo "FAIL PD.5: $run acted with account $caller's credentials before it refused" >&2; exit 1; fi
   done
 done
 mv "$config/production-account-id" "$config/held"
@@ -154,48 +222,112 @@ mv "$config/production-account-id" "$config/held"
 if as "$account" bash "$copy/production-tf.sh" plan 2>"$fake/err"; then echo "FAIL PD.5: production-tf.sh ran with no production account file" >&2; exit 1; fi
 if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL PD.5: production-tf.sh called a tool with no production account file" >&2; exit 1; fi
 mv "$config/held" "$config/production-account-id"
-echo "PASS PD.5 pilot_and_management_credentials_never_reach_production: production-tf.sh plan and apply and production-state-bucket.sh refuse the pilot's and the management account's credentials before any call but sts, and production-tf.sh calls nothing without the production account file"
+echo "PASS PD.5 pilot_and_management_account_callers_are_refused_before_any_call: production-tf.sh plan and apply and production-state-bucket.sh refuse a caller whose account is the pilot's or the management account's before any call but sts, and production-tf.sh calls nothing without the production account file (a production-account session reached from outside is P12's, PF.1)"
 
-: > "$fake/log"
 wrapper=(as "$account" bash "$copy/production-tf.sh")
-"${wrapper[@]}" plan > "$fake/out"
-"${wrapper[@]}" plan -detailed-exitcode > "$fake/out"
-"${wrapper[@]}" apply > "$fake/out"
-"${wrapper[@]}" show > "$fake/out"
-"${wrapper[@]}" show -json > "$fake/out"
-"${wrapper[@]}" output -raw primary_bucket > "$fake/out"
-prefix="terraform data=$config/production-records-terraform umask=0077 account=$account cidr=203.0.113.7/32 -chdir=$copy/terraform/production"
+saved="$config/production.plan"
+vars_tail="-var-file=$config/production.tfvars.json -var production_account=$account -var operator_cidr=203.0.113.7/32 -var ssh_public_key=$key"
+prefix="terraform data=$config/production-records-terraform umask=0077 -chdir=$copy/terraform/production"
+plan_json good
+: > "$fake/log"
+for run in "plan" "plan -detailed-exitcode" "show" "show -json" "output" "output -json" "output -raw primary_bucket"; do
+  read -r -a words <<<"$run"
+  "${wrapper[@]}" "${words[@]}" > "$fake/out" || { cat "$fake/out"; echo "FAIL PD.6: production-tf.sh $run was refused" >&2; exit 1; }
+done
 init="$(grep '^terraform .* init ' "$fake/log")"
-if [ "$(grep -c . <<<"$init")" != 6 ] || grep -qvxF "$prefix init -input=false -reconfigure -backend-config=bucket=fbx-production-tfstate-$account" <<<"$init"; then
+if [ "$(grep -c . <<<"$init")" != 7 ] || grep -qvxF "$prefix init -input=false -reconfigure -backend-config=bucket=fbx-production-tfstate-$account" <<<"$init"; then
   cat "$fake/log"; echo "FAIL PD.6: production-tf.sh did not initialise the production account's state bucket, owner-only, with its data in the config directory" >&2; exit 1
 fi
-for want in "plan -input=false -var-file=$config/production.tfvars.json -out=$config/production.plan" "plan -input=false -detailed-exitcode -var-file=$config/production.tfvars.json -out=$config/production.plan" \
-  "apply -input=false $config/production.plan" "show $config/production.plan" "show -json $config/production.plan" "output -raw primary_bucket"; do
+for want in "plan -input=false -out=$saved $vars_tail" "plan -input=false -detailed-exitcode -out=$saved $vars_tail" \
+  "show $saved" "show -json $saved" "output" "output -json" "output -raw primary_bucket"; do
   grep -qxF "$prefix $want" "$fake/log" || { cat "$fake/log"; echo "FAIL PD.6: production-tf.sh did not run terraform $want" >&2; exit 1; }
 done
-for extra in "destroy" "destroy -auto-approve" "apply -auto-approve" "apply other.plan" "show other.plan" "plan -out=elsewhere" "plan -input=true" "plan -destroy" "state rm aws_s3_bucket.primary" "import x y" "console"; do
+for extra in "destroy" "destroy -auto-approve" "apply -auto-approve" "apply other.plan" "show other.plan" "show -json other.plan" "output -raw" "output -raw a;b" "output -state=x" \
+  "plan -out=elsewhere" "plan -input=true" "plan -destroy" "plan -destroy=true" "plan --destroy" "plan -detailed-exitcode -destroy" "plan -var=operator_cidr=0.0.0.0/0" \
+  "plan -var operator_cidr=0.0.0.0/0" "plan -var-file=other.tfvars" "plan --var-file=other.tfvars" "plan -target=aws_sns_topic.alerts" "plan -replace=aws_instance.exchange" \
+  "plan -lock=false" "plan -refresh=false" "plan -detailed-exitcode -detailed-exitcode" "refresh" "state rm aws_s3_bucket.primary" "import x y" "console" "init" "workspace new x"; do
   : > "$fake/log"
   read -r -a words <<<"$extra"
   if "${wrapper[@]}" "${words[@]}" > /dev/null 2>&1; then echo "FAIL PD.6: production-tf.sh $extra exited 0" >&2; exit 1; fi
   if grep -q '^terraform ' "$fake/log"; then cat "$fake/log"; echo "FAIL PD.6: production-tf.sh $extra reached terraform" >&2; exit 1; fi
 done
+for variable in TF_CLI_ARGS=-destroy TF_CLI_ARGS_plan=-destroy TF_CLI_ARGS_apply=-auto-approve TF_WORKSPACE=other TF_VAR_operator_cidr=0.0.0.0/0 TF_VAR_ssh_public_key=ssh-ed25519; do
+  : > "$fake/log"
+  if as "$account" env "$variable" bash "$copy/production-tf.sh" plan > "$fake/out" 2>&1; then echo "FAIL PD.6: production-tf.sh ran with $variable in its environment" >&2; exit 1; fi
+  grep -qF "${variable%%=*}" "$fake/out" || { cat "$fake/out"; echo "FAIL PD.6: production-tf.sh did not name ${variable%%=*} when it refused" >&2; exit 1; }
+  if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL PD.6: production-tf.sh called a tool with $variable in its environment" >&2; exit 1; fi
+done
+modfolder="$copy/terraform/production"
+for planted in terraform.tfvars terraform.tfvars.json extra.auto.tfvars extra.auto.tfvars.json override.tf main_override.tf override.tf.json; do
+  : > "$fake/log"
+  printf '{}\n' > "$modfolder/$planted"
+  if "${wrapper[@]}" plan > "$fake/out" 2>&1; then echo "FAIL PD.6: production-tf.sh planned with $planted in the module folder" >&2; exit 1; fi
+  grep -qF "$planted" "$fake/out" || { cat "$fake/out"; echo "FAIL PD.6: production-tf.sh did not name $planted when it refused" >&2; exit 1; }
+  if grep -q '^terraform ' "$fake/log"; then cat "$fake/log"; echo "FAIL PD.6: production-tf.sh reached terraform with $planted in the module folder" >&2; exit 1; fi
+  rm -f "$modfolder/$planted"
+done
 chmod 644 "$config/production.tfvars.json"
 : > "$fake/log"
-if "${wrapper[@]}" apply > "$fake/out" 2>&1; then echo "FAIL PD.6: production-tf.sh applied with a world-readable tfvars file" >&2; exit 1; fi
+if "${wrapper[@]}" plan > "$fake/out" 2>&1; then echo "FAIL PD.6: production-tf.sh planned with a world-readable tfvars file" >&2; exit 1; fi
 grep -q '^FAIL P4 ' "$fake/out" || { cat "$fake/out"; echo "FAIL PD.6: production-tf.sh did not show the preflight's FAIL P4" >&2; exit 1; }
 if grep -q '^terraform ' "$fake/log"; then cat "$fake/log"; echo "FAIL PD.6: production-tf.sh reached terraform after the preflight failed" >&2; exit 1; fi
 chmod 600 "$config/production.tfvars.json"
-echo "PASS PD.6 the_production_apply_is_one_reviewed_plan_behind_the_preflight: production-tf.sh keeps the state in fbx-production-tfstate-<account>, plans into its saved plan with the owner's JSON tfvars, applies and shows only that plan, refuses destroy, state changes, imports and any other plan file, and runs nothing after a failed preflight"
+echo "PASS PD.6 the_wrapper_runs_only_its_own_commands_with_its_own_values: production-tf.sh accepts exactly plan [-detailed-exitcode], show [-json], output [-json | -raw <name>] and apply, passes the owner's values as the last -var, refuses every other argument (-destroy in each spelling, -var, -var-file, -target, -replace, -lock, -refresh), any TF_CLI_ARGS, TF_WORKSPACE or TF_VAR_ in its environment, and any tfvars or override file in the module folder, each before terraform, and runs nothing after a failed preflight"
+
+record="$saved.provenance.json"
+commit="$(git -C "$fake/repo" rev-parse HEAD)"
+tree="$(git -C "$fake/repo" rev-parse HEAD:deploy/aws/terraform/production)"
+replan() { rm -f "$saved" "$record"; "${wrapper[@]}" plan > "$fake/out" || { cat "$fake/out"; echo "FAIL PD.7: production-tf.sh plan failed" >&2; exit 1; }; }
+replan
+python3 -I - "$record" "$commit" "$tree" "$account" "$(printf '%s' 'plan bytes' | sha256sum | cut -c1-64)" <<'PY' || exit 1
+import json, sys
+path, commit, tree, account, digest = sys.argv[1:6]
+got = json.load(open(path))
+want = {"commit": commit, "module_tree": tree, "account": account, "plan_sha256": digest}
+if got != want:
+    sys.exit(f"FAIL PD.7: the provenance record is {got}, not {want}")
+PY
+[ "$(stat -c %a "$record")" = 600 ] || { echo "FAIL PD.7: the provenance record is not owner-only" >&2; exit 1; }
+: > "$fake/log"
+"${wrapper[@]}" apply > "$fake/out" 2>&1 || { cat "$fake/out"; echo "FAIL PD.7: production-tf.sh refused a good plan from its own commit" >&2; exit 1; }
+if ! { grep -qxF "$prefix show -json $saved" "$fake/log" && grep -qxF "$prefix apply -input=false $saved" "$fake/log"; }; then
+  cat "$fake/log"; echo "FAIL PD.7: production-tf.sh did not read the plan as JSON and then apply it" >&2; exit 1
+fi
+refused_apply() {
+  : > "$fake/log"
+  if "${wrapper[@]}" apply > "$fake/out" 2>&1; then cat "$fake/log"; echo "FAIL PD.7: production-tf.sh applied $1" >&2; exit 1; fi
+  if grep -q "^terraform .* apply " "$fake/log"; then cat "$fake/log"; echo "FAIL PD.7: production-tf.sh reached terraform apply with $1" >&2; exit 1; fi
+}
+rm -f "$record"; refused_apply "a plan with no provenance record"; replan
+printf 'other bytes' > "$saved"; refused_apply "a plan file changed after its plan"; replan
+python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["account"]="999988887777"; json.dump(d, open(p, "w"))' "$record"; refused_apply "a record of another account"; replan
+python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["module_tree"]="0"*40; json.dump(d, open(p, "w"))' "$record"; refused_apply "a record of another module"; replan
+for case in delete replace replace-create-first update undeclared no-changes-list; do
+  plan_json "$case"
+  refused_apply "a plan with the $case case"
+done
+plan_json good
+printf '\n' >> "$fake/repo/deploy/aws/terraform/production/outputs.tf"
+git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -am "a later commit"
+refused_apply "a plan made at an earlier commit"
+echo "PASS PD.7 a_saved_plan_applies_only_from_its_own_commit_account_and_bytes_and_only_creates: plan writes an owner-only record of the commit, the module tree, the account and the plan's sha256; apply refuses with no record, changed plan bytes, another account, another module tree or a later commit, and, after reading the plan with terraform show -json, any delete, replace or update, any resource type the module does not declare, or a plan with no change list"
 
 : > "$fake/log"
 as "$account" bash "$copy/production-state-bucket.sh" > "$fake/out"
+owner="--expected-bucket-owner $account"
 for want in "aws s3api create-bucket --region us-east-1 --bucket fbx-production-tfstate-$account" \
-  "aws s3api put-bucket-versioning --region us-east-1 --bucket fbx-production-tfstate-$account --versioning-configuration Status=Enabled" \
-  "aws s3api put-bucket-tagging --region us-east-1 --bucket fbx-production-tfstate-$account --tagging TagSet=[{Key=fbx-env,Value=production}]"; do
-  grep -qxF "$want" "$fake/log" || { cat "$fake/log"; echo "FAIL PD.7: production-state-bucket.sh did not run $want" >&2; exit 1; }
+  "aws s3api put-bucket-versioning --region us-east-1 --bucket fbx-production-tfstate-$account $owner --versioning-configuration Status=Enabled" \
+  "aws s3api put-bucket-tagging --region us-east-1 --bucket fbx-production-tfstate-$account $owner --tagging TagSet=[{Key=fbx-env,Value=production}]" \
+  "aws dynamodb update-continuous-backups --region us-east-1 --table-name fbx-production-tflock --point-in-time-recovery-specification PointInTimeRecoveryEnabled=true"; do
+  grep -qxF "$want" "$fake/log" || { cat "$fake/log"; echo "FAIL PD.8: production-state-bucket.sh did not run $want" >&2; exit 1; }
 done
-grep -q "^aws dynamodb create-table --region us-east-1 --table-name fbx-production-tflock " "$fake/log" || { cat "$fake/log"; echo "FAIL PD.7: production-state-bucket.sh did not make fbx-production-tflock" >&2; exit 1; }
-echo "PASS PD.7 production_state_lives_in_the_production_account: production-state-bucket.sh makes fbx-production-tfstate-<account> versioned and tagged fbx-env=production, and the lock table fbx-production-tflock, in us-east-1"
+grep "^aws s3api " "$fake/log" | grep -v "^aws s3api create-bucket " | grep -vF -- "$owner" && { echo "FAIL PD.8: an s3api call on the state bucket lacks $owner" >&2; exit 1; }
+policy="$(grep '^aws s3api put-bucket-policy ' "$fake/log")" || { cat "$fake/log"; echo "FAIL PD.8: production-state-bucket.sh put no bucket policy" >&2; exit 1; }
+for want in '"Sid":"DenyInsecureTransport"' '"aws:SecureTransport":"false"' '"Sid":"DenyOtherAccounts"' "\"aws:PrincipalAccount\":\"$account\"" '"aws:PrincipalAccount":"false"'; do
+  grep -qF "$want" <<<"$policy" || { printf '%s\n' "$policy"; echo "FAIL PD.8: the state bucket policy lacks $want" >&2; exit 1; }
+done
+grep -q "^aws dynamodb create-table --region us-east-1 --table-name fbx-production-tflock .*--deletion-protection-enabled" "$fake/log" || { cat "$fake/log"; echo "FAIL PD.8: production-state-bucket.sh did not make fbx-production-tflock with deletion protection" >&2; exit 1; }
+echo "PASS PD.8 production_state_lives_in_the_production_account_behind_its_own_policy: production-state-bucket.sh makes fbx-production-tfstate-<account> versioned and tagged, names the expected owner on every bucket call, puts a policy denying plain HTTP and other accounts, and makes fbx-production-tflock with deletion protection and point-in-time recovery, in us-east-1"
 
 shellcheck "$aws/production-tf.sh" "$aws/production-state-bucket.sh" "$root/check/production_deploy.sh"
 echo "PASS: shellcheck production-tf.sh production-state-bucket.sh production_deploy.sh"

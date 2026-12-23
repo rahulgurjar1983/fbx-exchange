@@ -17,7 +17,8 @@ variables {
   operator_cidr      = "203.0.113.7/32"
   ssh_public_key     = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
   exchange_ami       = "ami-0123456789abcdef0"
-  alert_email        = "alerts@example.invalid"
+  budget_email       = "budget@example.invalid"
+  alert_subscription = null
   budget_usd         = "80"
   production_domain  = "exchange.example.test"
 }
@@ -176,26 +177,86 @@ run "the_operator_alone_manages_holds" {
   }
 }
 
-run "replication_failure_and_latency_page_the_production_topic" {
+run "replication_failure_and_latency_report_to_the_production_topic" {
   command = plan
   assert {
     condition = alltrue([
       for a in [aws_cloudwatch_metric_alarm.replication_failure, aws_cloudwatch_metric_alarm.replication_latency] :
-      a.treat_missing_data == "breaching" &&
       a.alarm_actions == toset(["arn:aws:sns:us-east-1:111122223333:fbx-production-alerts"]) &&
       a.ok_actions == toset(["arn:aws:sns:us-east-1:111122223333:fbx-production-alerts"]) &&
       a.dimensions.SourceBucket == "fbx-production-records-primary-111122223333-us-east-1-an" &&
       a.dimensions.DestinationBucket == "fbx-production-records-backup-111122223333-us-west-2-an"
-    ]) && aws_cloudwatch_metric_alarm.replication_latency.threshold == 900 && toset(aws_s3_bucket_notification.replication.topic[0].events) == toset(["s3:Replication:OperationFailedReplication", "s3:Replication:OperationMissedThreshold"]) && aws_sns_topic_subscription.alerts.endpoint == "alerts@example.invalid"
-    error_message = "production replication failure, latency past 15 minutes and missing data must page fbx-production-alerts by email."
+    ]) && aws_cloudwatch_metric_alarm.replication_latency.threshold == 900 && aws_sns_topic.alerts.name == "fbx-production-alerts"
+    error_message = "production replication failure and latency past 15 minutes must report to fbx-production-alerts."
+  }
+}
+
+run "unarmed_alarms_sit_in_insufficient_data_and_page_nothing" {
+  command = plan
+  assert {
+    condition = alltrue([
+      for a in [aws_cloudwatch_metric_alarm.replication_failure, aws_cloudwatch_metric_alarm.replication_latency, aws_cloudwatch_metric_alarm.database_backup_wal_age,
+      aws_cloudwatch_metric_alarm.database_backup_full_age, aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion, aws_cloudwatch_metric_alarm.database_backup_delete_markers] :
+      a.treat_missing_data != "breaching" && !a.actions_enabled
+    ]) && length(aws_sns_topic_subscription.alerts) == 0
+    error_message = "by default no production alarm may go to ALARM for missing data or act, and nothing subscribes to the alerts topic: before any data exists each alarm sits in INSUFFICIENT_DATA (plan 1zze section 6b)."
+  }
+}
+
+run "armed_alarms_treat_silence_as_breaching" {
+  command = plan
+  variables {
+    alarms_armed = true
+  }
+  assert {
+    condition = alltrue([
+      for a in [aws_cloudwatch_metric_alarm.replication_failure, aws_cloudwatch_metric_alarm.replication_latency, aws_cloudwatch_metric_alarm.database_backup_wal_age,
+      aws_cloudwatch_metric_alarm.database_backup_full_age, aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion] :
+      a.treat_missing_data == "breaching" && a.actions_enabled
+    ]) && aws_cloudwatch_metric_alarm.database_backup_delete_markers.actions_enabled
+    error_message = "armed production alarms must act and treat missing data as breaching (spec 1n section 4)."
+  }
+}
+
+run "the_alerts_go_to_the_agent_endpoint_slice_28_sets" {
+  command = plan
+  variables {
+    alert_subscription = { protocol = "https", endpoint = "https://agent.example.invalid/alerts" }
+  }
+  assert {
+    condition     = length(aws_sns_topic_subscription.alerts) == 1 && aws_sns_topic_subscription.alerts[0].protocol == "https" && aws_sns_topic_subscription.alerts[0].topic_arn == "arn:aws:sns:us-east-1:111122223333:fbx-production-alerts"
+    error_message = "alert_subscription must subscribe its one endpoint to the production alerts topic."
+  }
+}
+
+run "an_email_alert_subscription_is_refused" {
+  command = plan
+  variables {
+    alert_subscription = { protocol = "email", endpoint = "owner@example.invalid" }
+  }
+  expect_failures = [var.alert_subscription]
+}
+
+run "no_records_bucket_takes_a_lifecycle_rule_by_policy" {
+  command = plan
+  assert {
+    condition = alltrue([
+      for p in [aws_s3_bucket_policy.primary.policy, aws_s3_bucket_policy.backup.policy] :
+      anytrue([for s in jsondecode(p).Statement : s.Effect == "Deny" && s.Principal == "*" && contains(flatten([s.Action]), "s3:PutLifecycleConfiguration") && !can(s.Condition)])
+    ])
+    error_message = "both production records bucket policies must deny s3:PutLifecycleConfiguration to everyone, so no expiry can be added out of band."
   }
 }
 
 run "the_records_have_their_own_production_budget" {
   command = plan
   assert {
-    condition     = aws_budgets_budget.production.name == "fbx-production-records-monthly" && aws_budgets_budget.production.limit_amount == "80" && length(aws_budgets_budget.production.notification) == 3
-    error_message = "the production records budget is not fbx-production-records-monthly at budget_usd with three alerts."
+    condition = (
+      aws_budgets_budget.production.name == "fbx-production-records-monthly" && aws_budgets_budget.production.limit_amount == "80" &&
+      length(aws_budgets_budget.production.notification) == 3 && length(aws_budgets_budget.production.cost_filter) == 0 &&
+      alltrue([for n in aws_budgets_budget.production.notification : n.subscriber_email_addresses == toset(["budget@example.invalid"])])
+    )
+    error_message = "the production budget must count the whole account (no tag filter, which reads zero in a new account) at budget_usd and mail budget_email three times."
   }
 }
 

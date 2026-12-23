@@ -20,6 +20,11 @@ mock_provider "aws" {
 
 mock_provider "aws" {
   alias = "backup"
+  mock_resource "aws_sns_topic" {
+    defaults = {
+      arn = "arn:aws:sns:us-west-2:111122223333:fbx-production-alerts-backup-region"
+    }
+  }
   mock_resource "aws_kms_key" {
     defaults = {
       arn = "arn:aws:kms:us-west-2:111122223333:key/00000000-0000-0000-0000-000000000002"
@@ -32,7 +37,8 @@ variables {
   operator_cidr      = "203.0.113.7/32"
   ssh_public_key     = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
   exchange_ami       = "ami-0123456789abcdef0"
-  alert_email        = "alerts@example.invalid"
+  budget_email       = "budget@example.invalid"
+  alert_subscription = null
   budget_usd         = "80"
   production_domain  = "exchange.example.test"
 }
