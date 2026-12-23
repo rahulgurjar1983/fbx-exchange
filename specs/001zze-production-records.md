@@ -164,7 +164,9 @@ pilot's; whether the verifier later gets a third account of its own is plan 1zzd
 
 Prepared once by the owner, outside the repository, in `$HOME/.config/fbx`: `production-account-id`,
 `production.tfvars.json` (0600), `production-ssh.pub`, `production-operator-cidr`,
-`production-recovery-recipients`. The state bucket and lock table: `bash deploy/aws/production-state-bucket.sh`.
+`production-recovery-recipients`. The state bucket and lock table: `bash deploy/aws/production-state-bucket.sh`, which refuses the
+same endpoint settings as the wrapper, from the same script, `deploy/aws/production-endpoints.sh`
+(review round 4).
 
 The apply, from a clean checkout of a commit whose CI is green:
 
@@ -183,8 +185,9 @@ scripts read. Nothing below claims more.
 `plan`, `plan -detailed-exitcode`, `apply`, `show`, `show -json`, `output`, `output -json` and
 `output -raw <name>`, and refuses everything else: `-var`, `-var-file`, `-target`, `-replace`,
 `-destroy` in every spelling, `-lock`, `-refresh`. It refuses to run when `TF_CLI_ARGS`,
-`TF_CLI_ARGS_*`, `TF_WORKSPACE`, any `TF_VAR_*`, `TF_CLI_CONFIG_FILE` or any `AWS_ENDPOINT_URL*`
-is set, when the AWS shared config or credentials file the tools will read (`AWS_CONFIG_FILE` or
+`TF_CLI_ARGS_*`, `TF_WORKSPACE`, any `TF_VAR_*`, `TF_CLI_CONFIG_FILE`, any `AWS_ENDPOINT_URL*` or
+the S3 backend's deprecated `AWS_S3_ENDPOINT`, `AWS_STS_ENDPOINT`, `AWS_IAM_ENDPOINT` or
+`AWS_DYNAMODB_ENDPOINT` (still documented for Terraform 1.9; review round 4) is set, when the AWS shared config or credentials file the tools will read (`AWS_CONFIG_FILE` or
 `~/.aws/config`, `AWS_SHARED_CREDENTIALS_FILE` or `~/.aws/credentials`) holds any `endpoint_url` or
 any `[services ...]` section (review round 3), when the operator's `~/.terraformrc` or `~/terraform.rc` has a `provider_installation`
 block (`dev_overrides` or a filesystem mirror would swap the provider), or when the module folder holds a
@@ -197,7 +200,11 @@ preflight before `init`, `plan` and `apply`.
 `production.plan.provenance.json` beside the plan. The record binds the plan to the commit, the
 module tree's git hash, the checkout's real path, the account, the sha256 of each operator input the
 wrapper reads (`production.tfvars.json`, `production-operator-cidr`, `production-ssh.pub`) and the
-plan file's sha256 (review round 3). `production-plan-check.py` never writes a record; it only reads
+plan file's sha256 (review round 3). Before the preflight, `plan` copies the three inputs into a
+private snapshot (`production.plan.inputs/`); Terraform plans from the snapshot, and after the plan
+the wrapper hashes the live files again and writes no record, and keeps no plan, if any differs from
+the snapshot (review round 4). The record holds the snapshot's hashes, so a file edited while
+planning can never be recorded in a form the plan was not made from. `production-plan-check.py` never writes a record; it only reads
 one. This binds the plan to the run that made it against stale or swapped files, not against an
 operator who writes a record by hand (see the scope above). `apply` refuses unless the record
 matches the current clean checkout, the module tree, the caller account and the plan file. It then
@@ -279,7 +286,8 @@ production:
      network does not; the verification task runs the same probe on the real host.
   P11 checks that the row is a `check(...)` call with that name inside `main()` or a function
   `main()` calls; it does not run the row. CI runs `check/pilot_play.py`, so a failing row fails CI.
-  The canonical tasks must sit in a play with no `check_mode` and no `tags` (review round 3). None of
+  The canonical tasks must sit in a play with no `check_mode`, no `tags` (review round 3) and no
+  `ignore_errors` (review round 4). None of
   this exists on main, so P11 fails today, by design.
 
 **Canonical #496 tasks (P11 compares the play with these, key for key).**
@@ -577,6 +585,17 @@ Recorded here, not decided here:
 | Opus P3-4: wrapper bypasses on a set-up machine; creates of singleton sub-resources | Fixed for `TF_CLI_CONFIG_FILE`, `.terraformrc` overrides and `AWS_ENDPOINT_URL*`; the singleton case is left to code review and said so (section 6) |
 | Opus P3-5: replication configuration rebuttal | Kept: it relies on the replication alarms, which can no longer be silent once custody opens (section 6b) |
 | Opus stale text (section 11 item 1, the sign-off example) | Fixed: section 11 rewritten; the sign-off example is gone with its path |
+
+**Review round 4 (Codex and Opus, 2026-12-24).** Opus: merge. Codex: one P2, also Opus's
+follow-up 1. The review cap is reached; this is the last change.
+
+| Finding | Decision | Where fixed |
+| --- | --- | --- |
+| Codex P2, Opus follow-up 1: the wrapper reads the address and key before planning but hashes the inputs after, so a file edited while planning is recorded in its new form beside a plan holding the old value | Fixed: `plan` snapshots the three inputs before the preflight, plans from the snapshot, hashes the live files after the plan and writes no record if any differs | `production-tf.sh`; PD.7 changes each input while the stand-in plan runs |
+| Opus follow-up 2: `production-state-bucket.sh` lacks the endpoint refusals | Fixed: both scripts run one refusal script, `production-endpoints.sh` | PD.8 cases |
+| Opus follow-up 3: `AWS_S3_ENDPOINT`, `AWS_STS_ENDPOINT`, `AWS_IAM_ENDPOINT` | Fixed: the Terraform 1.9 S3 backend page still documents them, deprecated, beside `AWS_DYNAMODB_ENDPOINT`; all four are refused | `production-endpoints.sh`; PD.6 and PD.8 cases |
+| Opus follow-up 4: a play-level `ignore_errors` still counts toward P11 | Fixed: such a play does not count, like `check_mode` and `tags` | `production-preflight.py`; PF.1 plant |
+| Opus follow-up 5: the shared-config refusal fires on an unrelated profile's `endpoint_url` | Written down: the runbook names the way out, `AWS_CONFIG_FILE` pointing at a production-only config file | `docs/pilot-runbook.md` |
 
 **Follow-ups (not built here):**
 
