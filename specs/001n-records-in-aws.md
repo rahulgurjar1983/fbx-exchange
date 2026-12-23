@@ -141,8 +141,8 @@ source or storage read stops the pass and cannot refresh time. Replication statu
 nothing about the chain.
 
 Before each advance, page through versions in the backup bucket for each key read since the last
-checkpoint (plan 1zzd D1: the primary is read only by the hourly audit), matching the exact key. Stop and page on a second version or delete marker. Every hour
-the verifier also makes a bounded, paged `ListObjectVersions` walk of both entire buckets. Check
+checkpoint (plan 1zzd D1: the primary is read only by the audit), matching the exact key. Stop and page on a second version or delete marker. Every 15
+minutes the verifier lists both buckets' new versions, and once a day it walks both entire buckets (plan 1zzd 7.2). Check
 all versions and delete markers, and compare primary objects with backup. A primary object over
 15 minutes old missing from or differing in backup is a finding, except pre-replacement objects
 while the replacement batch is running; after its completion any still missing is a finding.
@@ -202,7 +202,7 @@ subject to spec 1's primary records outage rule.
 
 ## 4. Alarms, recovery and drill
 
-Page on a copy pending over 60 seconds by the verifier's prefix-age alarm (plan 1zzd 10.2, no status poll); page on failure, missing
+Warn on a copy pending over 60 seconds and page past 170 seconds by the verifier's lag alarms (plan 1zzd 10.3, no status poll); page on failure, missing
 verifier heartbeat, stale position or integrity breach. CloudWatch RTC latency and failed-operation
 alarms, failure and 15-minute threshold events, and missing alarm data page. The S3
 `OperationFailedReplication` event is the primary page for a failed copy. The alarms keep missing
