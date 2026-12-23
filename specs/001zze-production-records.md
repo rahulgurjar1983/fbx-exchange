@@ -247,10 +247,18 @@ production:
 - **Exchange host: 2, under a precondition.** Containers that use the instance role from bridge
   networks: `exchange` and `install` (records buckets; `deploy/aws/compose.pilot.yaml` gives them
   `AWS_REGION` and no keys) and `postgres` (pgBackRest, `PGBACKREST_REPO1_S3_KEY_TYPE: auto`,
-  `deploy/aws/compose.pilot-backup.yaml`), all through the stack's `default` network; and two
+  `deploy/aws/compose.pilot-backup.yaml`); and two
   `aws-cli` containers on `docker0`: `database-backup-metrics.sh:52` (puts the backup metrics) and
   `pgbackrest-pass-guard.sh:9` (lists the backup bucket). A reply from the metadata endpoint to a
   bridged container crosses two hops, so 1 would stop records, backups and their alarms.
+- **The route is unverified (review round 3).** This plan does not know which Docker network carries
+  the records writer's metadata traffic. `exchange` runs in the `net` service's namespace, which sits
+  on `fbx_clock`, `fbx_default` and the internal `fbx_identity-admin`; a reviewer believes Docker
+  before 28 takes the default route from the non-internal network whose name sorts first
+  (`fbx_clock`), which would make the canonical `! -i fbx-default` rule cut the exchange off from
+  its role. #496 must read `ip route` in the exchange container on the pilot, and its test row must
+  probe from the exchange's own network namespace. Until then the canonical tasks below are
+  provisional: #496 may change the exempt interface, and the spec changes with it.
 - **The constraints this puts on #496's fix (issue #496's job, recorded here).** The rule drops
   traffic to 169.254.169.254 from every Docker network except the stack's `default` one, so the two
   `aws-cli` runs must move to host networking (`--network host`, as `seal-secrets.sh` does) or be
@@ -269,8 +277,10 @@ production:
      `the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint`, which on the test host with
      the stand-in metadata service proves the exempt network reaches the endpoint and every other
      network does not; the verification task runs the same probe on the real host.
-  P11 checks that the row exists by name; CI proves it passes. None of this exists on main, so P11
-  fails today, by design.
+  P11 checks that the row is a `check(...)` call with that name inside `main()` or a function
+  `main()` calls; it does not run the row. CI runs `check/pilot_play.py`, so a failing row fails CI.
+  The canonical tasks must sit in a play with no `check_mode` and no `tags` (review round 3). None of
+  this exists on main, so P11 fails today, by design.
 
 **Canonical #496 tasks (P11 compares the play with these, key for key).**
 
@@ -324,7 +334,9 @@ production. Paging is slice 28's. This module hands it:
 - **custody cannot open with the alarms silent (review round 2):** `verifier_host = true`, the switch
   that lets the verifier publish positions and so opens custody, is refused unless `alarms_armed` is
   true and `alert_subscription` is set (plan 1zp 3.10: "the freshness alarm in place ... before the
-  first deposit").
+  first deposit"). Set is not confirmed: an `https` endpoint that never confirms its subscription
+  leaves both topics reaching no one. Slice 28 must prove the subscription is confirmed before
+  `verifier_host` is turned on (review round 3; not built here).
 
 The S3 replication events `OperationFailedReplication` and `OperationMissedThreshold` go to
 `fbx-production-alerts`, as spec 1n section 4 names them the primary page for a failed copy; with
@@ -417,7 +429,7 @@ preflight's control), the named test file run with `terraform test -filter`; eve
 | `record_retention_days` 2556 | that, `the_writer_band_is_one_day_around_the_rule`, `the_primary_takes_only_seven_year_compliance_locks_and_new_keys` |
 | primary versioning Suspended | `records_buckets_are_versioned_private_and_owner_enforced` |
 | replication time control Disabled | `replication_copies_every_key_with_rtc_in_15_minutes` |
-| replication at 30 minutes | that, `replication_failure_and_latency_page_the_production_topic` |
+| replication at 30 minutes | that, `replication_failure_and_latency_report_to_the_production_topic` |
 | delete marker replication Disabled | `replication_copies_every_key_with_rtc_in_15_minutes` |
 | a lifecycle rule on the primary records bucket | PD.2 (`check/production_deploy.sh`): "a lifecycle rule acts on a production records bucket" |
 | the exchange disk without the production key | PD.2: the graph lacks `aws_instance.exchange -> aws_kms_key.disk_primary` |
@@ -497,8 +509,8 @@ Review round 2, measured 2026-12-23 the same way; every plant exits 1.
 A real plan's resource count and Access Analyzer findings; that pilot and management credentials are
 refused by `allowed_account_ids` (a mock provider never checks it); Object Lock and replication on a
 real object; the KMS key policies at EC2 launch and DLM snapshot time; the alarms in a quiet hour;
-the verifier gates (plan 1zzd); and that the management account's
-`OrganizationAccountAccessRole` into the new account is handled by an owner decision (section 11).
+the verifier gates (plan 1zzd); and that the production account is standalone, in no organization
+(section 2; P12 reads it, but only the owner's account creation makes it so).
 
 ## 11. For the owner
 
@@ -561,11 +573,19 @@ Recorded here, not decided here:
 | IAM Access Analyzer external-access analyzer, zone of trust the account, findings to the alerts topic | P12 is a snapshot; this watches roles and providers made after it |
 | An independent B1 check from a role that cannot write: the newest full backup and WAL continuity, for example from the verifier host | The delete-marker alarm misses slow, targeted and overwrite losses |
 
-## 12b. Review round 3 (Codex, 2026-12-23)
+## 12b. Review round 3 (Codex and Opus, 2026-12-23)
 
 | Finding | Decision | Where fixed |
 | --- | --- | --- |
 | P2-1: a saved plan is not bound to the operator inputs or the checkout that made it | The record also binds the checkout's real path and the sha256 of `production.tfvars.json`, `production-operator-cidr` and `production-ssh.pub`; apply refuses when any differs | `production-tf.sh` (writes), `production-plan-check.py provenance` (compares); PD.7 |
+| Opus P3-4: stale Terraform CLI config (`~/.terraform.d/*.tfrc`) still reaches Terraform | Fixed: after its refusals the wrapper exports `TF_CLI_CONFIG_FILE=/dev/null`; spiked on Terraform 1.9.8: a `dev_overrides` in `~/.terraform.d/x.tfrc` warns without it and is not applied with it | `production-tf.sh`; PD.6 |
+| Opus P3-6: `init` may rewrite the lock file on another platform | Fixed: `init -lockfile=readonly`. The lock file holds the `zh:` hash of every one of the provider's 16 published platform packages and one `h1:` hash, made on linux_amd64 (this box and the build server). Another platform is a stop line: run `terraform providers lock -platform=<os_arch>` in a reviewed pull request (it needs the registry, so it was not run here) | `production-tf.sh`; PD.6; runbook |
+| Opus P3-3: P11 ignores play-level keys | Fixed: the canonical tasks count only in a `hosts: pilot` play with no `check_mode` and no `tags` | `production-preflight.py`; PF.1 plants |
+| Opus P3-2: P11 only sees that the row exists | Fixed: the row must be a `check(...)` call inside `main()` or a function `main()` calls (Python's `ast`); section 6a now says what P11 checks and that CI runs it | `production-preflight.py`; PF.1 plant |
+| Opus P3-1: the canonical exemption may cut the exchange off from its role | Spec only: section 6a says the route is unverified, #496 must read `ip route` in the exchange container and probe from its namespace, and the canonical tasks are provisional until then | spec section 6a |
+| Opus P3-7: "set" is not "confirmed" | Recorded as a slice 28 requirement: prove the subscription is confirmed before `verifier_host` | spec section 6b |
+| Opus P3-8: stale spec text | Fixed: sections 9 and 10 | spec |
+| Opus P3-5 (= Codex P2-2): shared-config endpoints | One fix covers both (next row) | |
 | P2-2: shared AWS config can redirect service endpoints | Refuse, not ignore: the operator's AWS CLI is not pinned, and whether the pinned AWS provider honours `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` is not confirmed here, so the wrapper refuses any `endpoint_url` or `[services ...]` section in the shared config or credentials file before any AWS call. The preflight's calls run inside the wrapper after that check, and the preflight reads no profile itself | `production-tf.sh`; PD.6 |
 
 Sources for the endpoint settings: the AWS SDKs and Tools reference guide, [Service-specific endpoints](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html), and the AWS CLI guide, [Using endpoints](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-endpoints.html).
