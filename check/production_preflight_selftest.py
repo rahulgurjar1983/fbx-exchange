@@ -318,6 +318,7 @@ PLANTS = [
     ("P11", "the row in a function main() never calls", lambda r, c: ((r / "check/pilot_play.py").write_text("def the_row(problems):\n    " + ROW + "\n\ndef main():\n    pass\n"), commit(r)), ACCOUNT, {"P11"}),
     ("P11", "the tasks in a second play run in check mode", lambda r, c: move_to_second_play(r, "  check_mode: true\n"), ACCOUNT, {"P11"}),
     ("P11", "the tasks in a second play tagged never", lambda r, c: move_to_second_play(r, "  tags: [never]\n"), ACCOUNT, {"P11"}),
+    ("P11", "the tasks in a second play that ignores errors", lambda r, c: move_to_second_play(r, "  ignore_errors: true\n"), ACCOUNT, {"P11"}),
     ("P11", "the row's name only in a comment", lambda r, c: ((r / "check/pilot_play.py").write_text("# the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint\n"), commit(r)), ACCOUNT, {"P11"}),
     ("P11", "an exchange hop limit of 3", lambda r, c: edit(r, HOSTS, "exchange_metadata_hops = 2", "exchange_metadata_hops = 3"), ACCOUNT, {"P11"}),
     ("P11", "a verifier hop limit of 2", lambda r, c: edit(r, HOSTS, "verifier_metadata_hops = 1", "verifier_metadata_hops = 2"), ACCOUNT, {"P11"}),
