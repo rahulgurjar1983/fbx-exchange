@@ -196,7 +196,7 @@ def aws():
     elif op == "s3 cp":
         rest, i = [], 2
         while i < len(args):
-            if args[i] == "--region":
+            if args[i] in ("--region", "--checksum-algorithm"):
                 i += 2
                 continue
             if not args[i].startswith("--"):
@@ -207,6 +207,10 @@ def aws():
         if dst.startswith("s3://"):
             target = s3path(dst)
             if Path(src).is_dir():
+                with open(F / "uploaded", "a") as up:
+                    for f in sorted(Path(src).rglob("*")):
+                        if f.is_file():
+                            up.write(f"{f.relative_to(src)}\n")
                 shutil.copytree(src, target, dirs_exist_ok=True)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -702,7 +706,32 @@ def fence_tests():
               rc == 0 and (remote / "recovery-rid.jsonl").is_file() and (remote / "recovery-rid.jsonl").read_text() == (rig.config / "recovery-rid.jsonl").read_text()
               and (remote / "recovery-rid" / "R1-owners.json").is_file(), f"{rc} {err[-300:]}")
         claim("fence: the role the old host's profile resolves to is written first", puts == ["fbx-pilot-writer", "fbx-pilot-cert-writer"], f"{puts}")
+        lines = rig.log().splitlines()
+        first_copy = next((i for i, l in enumerate(lines) if l.startswith("aws s3 cp")), None)
+        last_put = max((i for i, l in enumerate(lines) if "put-role-policy" in l), default=None)
+        uploads = [l for l in lines if l.startswith("aws s3 cp")]
+        claim("fence: the first copy of the record is made after the deny is written, so a slow S3 never delays the fence",
+              first_copy is not None and last_put is not None and first_copy > last_put, f"{first_copy} {last_put}")
+        claim("fence: every upload names its checksum algorithm (SHA256), as Object Lock needs from older CLIs",
+              uploads and all("--checksum-algorithm SHA256" in l for l in uploads), "\n".join(uploads))
     case("record copied", record_copied)
+
+    def rebuilt_begin(rig):
+        rig.touch("never-stops")
+        rc1, _, _ = fence(rig)
+        begin = next(l for l in rig.record() if l.get("step") == "R1" and l.get("event") == "begin")
+        shutil.rmtree(rig.config / "recovery-rid")
+        (rig.config / "recovery-rid.jsonl").unlink()
+        shutil.rmtree(copied(rig))
+        rebuilt = {k: begin[k] for k in ("recovery", "step", "event", "time", "disaster", "old_instance", "old_host", "state", "image_id", "profile", "volume", "compromise", "after")}
+        (rig.config / "recovery-rid.jsonl").write_text(json.dumps(rebuilt, separators=(",", ":")) + "\n")
+        rig.drop("never-stops")
+        rig.put("state", "stopped")
+        rig.put("aws-date", "Wed, 23 Dec 2026 02:00:00 GMT")
+        rc2, _, err2 = fence(rig)
+        claim("fence: a record lost with no copy, rebuilt as the runbook says (the R1 begin line only), lets R1 run and write its own pass, keeping the policy's cutoff",
+              rc1 != 0 and rc2 == 0 and "pass" in events(rig.record(), "R1") and sessions_time(rig) == FENCE_TIME, f"{rc1} / {rc2} {err2[-300:]}")
+    case("rebuilt begin", rebuilt_begin)
 
     def cert_first(rig):
         rig.put("profile", "fbx-pilot-cert-writer")
@@ -1265,8 +1294,27 @@ def new_host_tests():
         n = NewHost(rig)
         rc, _, err = n.run()
         remote = copied(rig) / "recovery-rid.jsonl"
+        uploaded = rig.text("uploaded").splitlines()
+        stored = [str(f) for f in copied(rig).rglob("*") if f.is_file()]
         claim("new host: R2's events are in the record's copy", rc == 0 and remote.is_file() and '"step":"R2","event":"pass"' in remote.read_text(), f"{rc} {err[-300:]}")
+        claim("new host: no plan or apply file (they carry pilot.tfvars values) is ever handed to s3 cp; the record keeps their digests",
+              rc == 0 and uploaded and not any("R2-plan" in f or "R2-apply" in f for f in uploaded + stored)
+              and any(l.get("event") == "planned" and l.get("plan_sha256") for l in rig.record()), f"{[f for f in uploaded if 'plan' in f]}")
     case("r2 copied", r2_copied)
+
+    def fetched_record(rig):
+        n = NewHost(rig)
+        rig.touch("fail-apply")
+        rc1, _, _ = n.run()
+        shutil.rmtree(rig.config / "recovery-rid")
+        (rig.config / "recovery-rid.jsonl").unlink()
+        shutil.copytree(copied(rig), rig.config, dirs_exist_ok=True)
+        rig.drop("fail-apply")
+        rc2, _, err2 = n.run()
+        calls = tf_calls(rig.log())
+        claim("new host: a record fetched from its copy (with no plan files) makes a fresh plan and goes on",
+              rc1 != 0 and rc2 == 0 and any(c.startswith("plan -var") for c in calls) and passed(rig.record(), "R2").get("new_instance") == NEW, f"{rc1} / {rc2} {err2[-300:]}")
+    case("fetched record", fetched_record)
 
     def terminated_later(rig):
         n = NewHost(rig)
@@ -1734,6 +1782,14 @@ def recover_tests():
                                               "R8.prove_owners"), lists=[bad, owners_doc(LISTED, journal_head=90300)])
     bad_digest = owners_doc(LISTED, journal_head=900000, journal=other)
     bad_digest["owners"] = bad_digest["owners"][:-1]
+    for label, value in (("malformed journal", "xyz"), ("missing journal", None)):
+        bad_journal = owners_doc(LISTED, journal_head=90300)
+        if value is None:
+            bad_journal.pop("journal")
+        else:
+            bad_journal["journal"] = value
+        recover_case(label, stops_at(f"recover: a current-format list with a {label} beside a valid list of the recovered journal stops R8", "R8.prove_owners", want="journal"),
+                     lists=[bad_journal, owners_doc(LISTED, journal_head=90300)])
     recover_case("bad digest", stops_at("recover: a list of another journal that does not match its own digest, beside a valid list, stops R8", "R8.prove_owners"),
                  lists=[bad_digest, owners_doc(LISTED, journal_head=90300)])
     recover_case("older disagrees", stops_at("recover: an older list in the lock window that names another owner stops R8", "R8.prove_owners"),
@@ -2054,6 +2110,21 @@ def approval_tests():
     text = (RECOVERY / "allowed_signers").read_text() if (RECOVERY / "allowed_signers").is_file() else None
     claim("approvals: the committed signers file holds no key", text is not None and "ssh-" not in text and "ecdsa" not in text, f"{text!r}")
 
+    def appended(s):
+        recovery_record(s.rig, s.rig.commit, lists=1)
+        lines = [json.loads(l) for l in s.steps.read_text().splitlines()][:-1]
+        lines.append({"recovery": "rid", "step": "R8.prove_owners", "event": "stop", "time": "t",
+                      "why": f"R8: no owners list of the recovered journal {JOURNAL} (1 lists of other journals left out)"})
+        text = "".join(json.dumps(l) + "\n" for l in lines)
+        s.steps.write_text(text)
+        rc1, st1, err1 = s.rig.run("verify-approvals.sh", "rid", "no-owners-list", "--steps", str(s.steps), "--print")
+        s.steps.write_text(text + json.dumps({"recovery": "rid", "event": "preflight", "time": "later"}) + "\n")
+        rc2, st2, err2 = s.rig.run("verify-approvals.sh", "rid", "no-owners-list", "--steps", str(s.steps), "--print")
+        fields = dict(f.split("=", 1) for f in st2.split()[1:]) if rc2 == 0 else {}
+        claim("approvals: the no-owners-list line digests the steps file up to its last R8 stop, as R8 does, so a line appended after the stop changes nothing",
+              rc1 == 0 and rc2 == 0 and st1 == st2 and fields.get("evidence") == hashlib.sha256(text.encode()).hexdigest(), f"{rc1} {err1[-200:]} / {rc2} {err2[-200:]} {st1!r} {st2!r}")
+    approval_case("appended", appended)
+
     def no_list_gate(s):
         recovery_record(s.rig, s.rig.commit, lists=0)
         st = s.statement("no-owners-list")
@@ -2128,6 +2199,9 @@ def documents_tests():
     claim("documents: the runbook's R8 retry carries its note and its waiver commands use the record folder",
           "retry R8.prove_owners '<what was done>'" in section and "no-owners-list --steps \"$D/steps.jsonl\"" in section, "bare retry or steps path")
     claim("documents: the runbook says what to do with a record lost and never copied", "A record lost with no copy" in section, "no paragraph")
+    lost = " ".join(section[section.index("**A record lost with no copy**"):].split("\n\n")[0].split()) if "**A record lost with no copy**" in section else ""
+    claim("documents: a record lost with no copy is rebuilt as the R1 begin line only, so R1 can still run and write its own pass",
+          "`begin` line only" in lost and "`pass`" not in lost.replace("its own `pass`", ""), lost[:300])
     recover_sh = (RECOVERY / "recover.sh").read_text() if (RECOVERY / "recover.sh").is_file() else ""
     claim("documents: recover.sh checks for curl, which the instance metadata read needs", re.search(r"^for tool in [^;]*\bcurl\b", recover_sh, re.M), recover_sh[:200])
     claim("documents: R14 does not boot the old host to disable its unit", "disable --now fbx-pilot" not in " ".join(section[section.index("**R14."):].split()), "R14 boots it")
