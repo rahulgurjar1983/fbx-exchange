@@ -1,31 +1,32 @@
 # Plan 1zzd: the remote verifier that gates real money
 
-Status: plan, draft 3, 2026-12-23 (draft 1 `244b6325`, draft 2 `8bf1446d`; Codex and Opus reviews
-rounds 1 and 2: REWORK, answered in section 18). Class A (journal backup, custody gates, keys,
-IAM). Read at fbx-exchange `1e088cd3` (origin/main) and fbx-custody `main` (read through `gh api`
-on 2026-12-23); line numbers are there. Amends specs 1n, 1o, 1zp, 1p and 1zs (section 16). No
-product code changes before this plan is approved. Nothing here is applied to AWS without the
-owner's word (slice S6).
+Status: plan, draft 4, 2026-12-23 (drafts `244b6325`, `8bf1446d`, `2d337fc6`; Codex and Opus reviews
+rounds 1 to 3: REWORK, answered in section 18). Class A (journal backup, custody gates, keys, IAM).
+Read at fbx-exchange `1e088cd3` (origin/main) and fbx-custody `main` (read through `gh api` on
+2026-12-23); line numbers are there. Amends specs 1n, 1o, 1zp, 1p and 1zs (section 16). No product
+code changes before this plan is approved. Nothing here is applied to AWS without the owner's word
+(slice S6).
 
 **Summary for the owner.**
 - **The hazard.** Real money waits on one number: how far the backup region holds the journal,
-  complete, linked and locked. Today nothing produces that number. `crates/fbx-verifier` is a
-  library with no binary, the Ansible play only makes a directory, and the number the exchange
-  would accept is unsigned. Worse, the library gives no number at all while replication lags.
-  Under steady trading that is always, so every money gate would close after 5 minutes.
+  complete, linked and locked. Today nothing produces it. `crates/fbx-verifier` is a library with
+  no binary, the Ansible play only makes a directory, and the number the exchange would accept is
+  unsigned. Worse, the library gives no number at all while replication lags, which under steady
+  trading is always, so every money gate would close after 5 minutes.
 - **The fix.** A verifier host in the backup region reads only the backup bucket. It signs the
   longest verified prefix, "fresh but behind", as a standard signed note, and posts it to the
   exchange over a VPC peering. The exchange and custody each check the signature, and the age on
-  their own clocks at the moment they act. Custody proves the exact record it acts on. Recovery
-  step R2 trusts only signed notes, and only for the archive they bind.
-- **What it does not do.** The verifier is a trusted signer. If its host and the exchange host are
-  both compromised, custody can be made to act on a made-up record (section 11). It does not cover
-  an AWS administrator. A second witness and a separate account are production items.
-- **The work.** Six slices: the note crate, the verifier binary, the consumers, R2, the deploy,
-  and a proof on AWS that the owner authorises. Custody adds one slice in its own repo.
-- **The cost.** About US$27.50 a month for the verifier, plus about US$5 once for the AWS proof (an
-  estimate, section 14). No journal record, replay rule or snapshot encoding changes (section 13).
-- **Your decisions.** One open question remains (section 17).
+  their own clocks, at the moment they act. Custody proves the exact record it acts on.
+- **One claim only.** A note says: the backup bucket holds this journal's records 1 to S, linked
+  and locked. Recovery step R2 may use it only when it reads that backup bucket. Nothing vouches
+  for the primary archive; the exchange's own genesis audit covers it, as today.
+- **What it does not do.** The verifier is a trusted signer: if its host and the exchange host are
+  both compromised, custody can be made to act on a made-up record. It does not cover an AWS
+  administrator. A second witness and a separate account are production items (section 11).
+- **The cost.** About US$35 a month in the first month, US$40 at one year and US$71 at seven years,
+  plus about US$9 once for the AWS proof (estimates at the measured pilot rate, section 14). No
+  journal record, replay rule or snapshot encoding changes (section 13).
+- **Your decision.** One open question: the KMS spike (section 17).
 
 ## 1. Today's code
 
@@ -33,155 +34,105 @@ These references describe the code at `1e088cd3`, not the plan.
 
 | Behaviour today | Code |
 | --- | --- |
-| A pass returns a run only when it reaches the source's head. Every other ending, a missing segment included, returns no run and no `verified_at`. | `crates/fbx-verifier/src/verifier.rs:131-159`, `:303-324`, `:364-370`, `:914-921` |
-| The position path reads the primary bucket too: versions of every key and its retention and legal hold, in both buckets. | `verifier.rs:567-591` (`versions_both`), `:593-611` (`retention_both`), `:404`, `:435`, `:465`, `:485`, `:550` |
-| An already-verified key is not read again by the position path; only launch, the last key and new keys are. | `verifier.rs:403-465`, `:485` |
-| The required retention is `last record time + config.retention`, which defaults to `RECORD_RETENTION` (2,555 days). | `verifier.rs:76-85`, `:613-677` |
-| The checkpoint file holds bucket, launch, generation, rails, snapshot and last segment; a file without rails, or a generation change, walks again from launch. | `crates/fbx-verifier/src/checkpoint.rs:27-41`, `:117-132`; `verifier.rs:378-383` |
-| The hourly audit lists both whole buckets in one stream each and compares the latest version's size and ETag for keys older than 15 minutes; it reads no retention; a backup-only key is a finding only in a replacement bucket. | `crates/fbx-verifier/src/audit.rs:56-61`, `:285-293`, `:457-541`; `fbx-budget/src/lib.rs:338` |
-| Segments are created once (`If-None-Match: *`) with a SHA-256 checksum; a second, different put at a key is an integrity breach. | `crates/fbx-io/src/store.rs:605-620`, `:627-645` |
-| The journal stores each record's exact line; a segment's bytes can be rebuilt from its rows. | `crates/fbx-io/migrations/V1__journal.sql:10-25`; `crates/fbx-io/src/db.rs:1218` (`JournalDb::segment`), `src/reader.rs:105` |
-| The exchange reads `FBX_RETENTION_DAYS` with the environment. | `crates/fbx-api/src/main.rs:20`, `:539-541` |
-| The verifier reads segment definitions from the exchange through `SegmentSource`. | `crates/fbx-verifier/src/source.rs:69-79` |
-| The crate has no binary. One test asserts no run on a gap; two assert that a primary problem stops the pass. | `crates/fbx-verifier/Cargo.toml`; `tests/pass.rs:41-78`, `:190-217`, `:377-407` |
-| The holder accepts an unsigned five-field position under five rules; equal `seq` with an older `verified_at` is accepted. | `crates/fbx-api/src/verified_run.rs:29-52` |
-| "Inside" checks generation, `seq` and age at use, and refuses a future `verified_at`. It ignores clock error. | `verified_run.rs:61-75`; `fbx-budget/src/lib.rs:539` (`VERIFIED_RUN_MAX_AGE` 5 minutes) |
-| A trusted clock reports an error bound; above 1 ms it is a fault. Every pilot host's chrony uses the Amazon Time Sync endpoint alone. | `crates/fbx-api/src/clock.rs:7-25`; `fbx-budget/src/lib.rs:27-28`; `deploy/aws/ansible/pilot-common.yml:25-46`; `001p:238` |
-| The verifier listener serves two calls; custody reads `GET verified_run` on its own listener. | `crates/fbx-api/src/internal.rs:162`, `:195-199`, `:1062-1093` |
-| The submission is JSON `{bucket, generation, seq, hash, verified_at}`; the answer has the same five fields. | `crates/fbx-api/src/internal_protocol.rs:1727-1752`, `:2295-2320` |
-| The exchange looks up the hash at `seq` before the holder sees the position. | `crates/fbx-api/src/http.rs:280-311`; `service.rs:1872-1892` |
-| The address gate and the read of the position. | `service.rs:1894-1923`, `:1954-1968`; `http.rs:4565-4583` |
-| The public route returns the five fields with `no-store`. | `http.rs:2597`, `:5893-5919` |
-| A mainnet start needs `FBX_BACKUP_POSITION=verifier`; the verifier listener needs three settings. | `http.rs:1799-1808`; `main.rs:578-583`, `:1730-1736` |
-| R2 (`restore verify`) starts at the newest `audit-checkpoints/` object, which is unsigned and written by the writer role, and checks only the segment ending there. On success R2 and `restore audit` end the same way. | `crates/fbx-io/src/restore.rs:47-57`, `:95-128`; `store.rs:42-52`, `:472-509`, `:511-560`; `main.rs:1128-1175` |
-| The background audit and `restore audit` both publish that object; the runbook's remedy for an over-bound R2 is `restore audit`, then R2 again. | `http.rs:2996-3010`; `restore.rs:65-75`; `001zp:561-564` |
-| The rig rehearsal waits for an `audit-checkpoints/` object and proves its lock. | `check/recovery/rehearsal.py:645-661` |
-| Three rig tests plant an unsigned checkpoint. | `crates/fbx-io/tests/bounded_start.rs:1475`, `:1511`; `crates/fbx-server/tests/writer.rs:12208` |
-| About 24 HTTP tests and helpers submit or read five-field positions. | `crates/fbx-api/tests/http.rs:6642-7551`, `:9896-10628`, `:11925`, `:19394`, `:19598`; `tests/verified_run.rs`; `tests/internal_protocol.rs` |
-| The writer role lists both buckets (`s3:ListBucket`), not the backup's versions. Both buckets deny deletes to every principal and require create-only puts with compliance locks. No statement refuses SSE-C or SSE-KMS puts. | `deploy/aws/terraform/pilot/main.tf:84-131`, `:190-230`, `:263-276`, `:435`, `:445` |
-| The verifier role reads objects, retention and holds in both buckets and pulls ECR images. | `main.tf:133-149`, `:459-466`, `:493-498`, `:543-547` |
-| The verifier host sits in the backup region's default VPC with SSH from the operator's /32 and an Elastic IP; the exchange is one host in the primary's default VPC, whose role `var.phase` picks. Both default VPCs are `172.31.0.0/16`. | `main.tf:11-20`, `:749-773`, `:781-856`; `aws --profile fbx-pilot ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[].CidrBlock'` in both regions |
-| The host is off by default; replication alarms exist. | `variables.tf:88-91`; `main.tf:664-703` |
-| The Ansible play makes one directory. Nothing sets `FBX_VERIFIER_LISTEN`. | `deploy/aws/ansible/verifier.yml:1-33`; `rtk proxy grep -rn FBX_VERIFIER deploy` finds nothing |
-| 1n's 10-second replication-status poll has no code. | `rtk proxy grep -rln 'replication_status\|ReplicationStatus' crates deploy check` finds nothing |
-| Custody trusts the exchange's age check: its gate reads only `generation` and `seq`. | fbx-custody `crates/fbx-custody-service/src/lib.rs:623-636`, `:2599-2622` |
-| Custody moves a deposit cursor only after every disposition of the batch is inside; it broadcasts only after its `prepared` record is inside. It has no signing gate: that belongs to the 1zs manual adapter. | fbx-custody `src/pass.rs:1023-1056`, `:2347-2356`; `specs/003a-3-custody-service.md:913-914` |
-| The five deposit dispositions. | `crates/fbx-server/src/book.rs:282-368` |
+| A pass returns a run only when it reaches the source's head; a missing segment returns no run and no `verified_at`. | `crates/fbx-verifier/src/verifier.rs:131-159`, `:303-324`, `:364-370`, `:914-921` |
+| The position path reads the primary too: versions, retention and hold of each key in both buckets. Each pass re-reads launch and the last key. | `verifier.rs:403-465`, `:567-611` |
+| The required retention is `last record time + config.retention`, default 2,555 days. | `verifier.rs:76-85`, `:613-677` |
+| The checkpoint file holds bucket, launch, generation, rails, snapshot and last segment; without rails, or on a generation change, the walk starts again from launch. | `crates/fbx-verifier/src/checkpoint.rs:27-41`, `:117-132`; `verifier.rs:378-383` |
+| The hourly audit lists both whole buckets and compares the latest version's size and ETag for keys older than 15 minutes; it reads no locks. | `crates/fbx-verifier/src/audit.rs:56-61`, `:279-293`, `:457-541`; `fbx-budget/src/lib.rs:338` |
+| Segments are single-part, create-only puts with a SHA-256 checksum and no encryption header; a different second put at a key is a breach. | `crates/fbx-io/src/store.rs:589-645` |
+| The journal keeps each record's exact line; a segment's bytes can be rebuilt from its rows on a read-only client. | `crates/fbx-io/migrations/V1__journal.sql:10-25`; `crates/fbx-io/src/db.rs:1987` (`segment_at`); `src/reader.rs:105-108` |
+| The verifier reads segment definitions from the exchange; definitions carry no time. | `crates/fbx-verifier/src/source.rs:19-43`, `:69-79` |
+| Tests pin no run on a gap, and a primary problem stopping the pass. | `crates/fbx-verifier/tests/pass.rs:41-78`, `:190-217`, `:377-407` |
+| The holder accepts an unsigned five-field position under five rules; an equal `seq` with an older time is accepted. "Inside" checks age at use and ignores clock error. | `crates/fbx-api/src/verified_run.rs:29-75`; `fbx-budget/src/lib.rs:539` |
+| A trusted clock reports an error bound; above 1 ms it is a fault. Pilot hosts' chrony uses the Amazon Time Sync endpoint alone. | `crates/fbx-api/src/clock.rs:7-25`; `fbx-budget/src/lib.rs:27-28`; `deploy/aws/ansible/pilot-common.yml:25-46` |
+| The verifier listener's two calls, custody's `GET verified_run`, the five-field submission and answer, the hash lookup before the holder, the address gate, the public route. | `crates/fbx-api/src/internal.rs:162`, `:195-199`, `:1062-1093`; `internal_protocol.rs:1727-1752`, `:2295-2320`; `http.rs:280-311`, `:2597`, `:4565-4583`, `:5893-5919`; `service.rs:1872-1968` |
+| A mainnet start needs `FBX_BACKUP_POSITION=verifier`; the exchange reads `FBX_RETENTION_DAYS` with the environment. | `http.rs:1799-1808`; `main.rs:539-541`, `:578-583`, `:1730-1736`; `crates/fbx-api/src/retention.rs:63-84` |
+| The writer's start reconciles with its archive bucket, so the exchange does not start while the primary is unreachable. | `crates/fbx-server/src/writer.rs:606`; `crates/fbx-io/src/archive.rs:66-140` |
+| R2 (`restore verify`) reads one bucket, `FBX_BUCKET`: it needs the journal level with that bucket's head, starts at its newest unsigned `audit-checkpoints/` object and walks the rest. It writes nothing to the bucket. | `main.rs:1128-1175`; `crates/fbx-io/src/restore.rs:47-57`, `:79-128`; `store.rs:472-560` |
+| The background audit and `restore audit` publish that object; the runbook's over-bound remedy is `restore audit`, then R2. Trading reopens after R2; rails stay paused until a two-key resume, which the writer refuses until its own genesis audit is clean. | `http.rs:2996-3010`; `restore.rs:65-75`; `001zp` sections 13.2, 14, 17; `001zp:561-564` |
+| The rehearsal and three rig tests use unsigned checkpoints; about 24 HTTP tests submit five-field positions. | `check/recovery/rehearsal.py:645-661`; `crates/fbx-io/tests/bounded_start.rs:1475`, `:1511`; `crates/fbx-server/tests/writer.rs:12208`; `crates/fbx-api/tests/http.rs:6642-7551`, `:9896-10628` |
+| The writer role puts and reads the primary and lists the backup; it cannot read backup objects. Bucket policies deny deletes and require create-only compliance-locked puts; none refuses SSE-C, SSE-KMS or a storage class. Replication uses `s3:ReplicateObject`. | `deploy/aws/terraform/pilot/main.tf:84-131`, `:190-230`, `:263-280` |
+| The verifier role reads both buckets; its host sits in the backup's default VPC with SSH and an Elastic IP; both default VPCs are `172.31.0.0/16`. No custody instance exists in Terraform. | `main.tf:11-20`, `:133-149`, `:749-856`; `aws --profile fbx-pilot ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[].CidrBlock'` |
+| Nothing sets `FBX_VERIFIER_LISTEN`; 1n's replication-status poll has no code. | `rtk proxy grep -rn FBX_VERIFIER deploy`; `rtk proxy grep -rln ReplicationStatus crates deploy check` |
+| Custody's gate reads only `generation` and `seq`. It moves a deposit cursor only when every disposition of the batch is inside, and broadcasts only when its `prepared` record is inside. The signing gate belongs to the unbuilt 1zs adapter. | fbx-custody `src/lib.rs:623-636`, `:2599-2622`; `src/pass.rs:1023-1056`, `:2347-2356`; `specs/003a-3-custody-service.md:913-914` |
+| The five deposit dispositions; a testnet4 custody stack with a pruned node already runs in staging. | `crates/fbx-server/src/book.rs:282-368`; `deploy/staging/compose.staging.yaml:29-82` |
 
 ## 2. The defect, with evidence
 
-The verifier advances through a contiguous run of verified segments. When the next segment is
-not in the backup yet, `verify_segment` returns `Stop::Missing` (`verifier.rs:487`, `:493`). The
-walk then settles with `Outcome::Stopped`, and `Self::stopped` builds `Pass::nobody`: no run and
-no `verified_at` (`verifier.rs:364-366`, `:685-695`, `:914-921`). Only reaching the source's head
-gives a run (`verifier.rs:309-324`). The test `a_gap_stops_at_the_first_missing_segment_then_advances_when_it_is_filled`
-pins this: `first.run.is_none()` (`tests/pass.rs:56-57`).
-
-A segment is cut every 250 ms under load (spec 1n section 5), and replication takes seconds. So
-while anyone trades, the head is almost never in the backup when a pass reads it. No position
-would be published, and every gate would close 5 minutes after the last quiet moment. Spec 1n
-already asks for the opposite: "The test verifier can hold a fresh but behind position"
-(`001n:166`) and "A fresh but behind run permits only eligible records" (`001n:200`).
+When the next segment is not in the backup yet, `verify_segment` returns `Stop::Missing`
+(`verifier.rs:487`, `:493`), and the pass ends with no run and no `verified_at`
+(`verifier.rs:364-366`, `:914-921`). Only reaching the source's head gives a run
+(`verifier.rs:309-324`); `tests/pass.rs:56-57` pins `first.run.is_none()`. A segment is cut every
+250 ms under load and replication takes seconds, so under trading no position would be published.
+Spec 1n asks for the opposite: "a fresh but behind position" (`001n:166`, `:200`).
 
 A second problem is trust. The holder takes any five fields that name a real record
-(`verified_run.rs:29-52`). Mutual TLS is the only thing between the exchange host and a position
-it makes up. Custody believes whatever the exchange answers.
+(`verified_run.rs:29-52`), and custody believes whatever the exchange answers.
 
 ## 3. Decisions
 
-The overseer took D1 to D10, R1 to R11 (round 1) and T1 to T9 (round 2). D11 to D16 are this
-plan's, where the code or AWS forced a detail; each says why.
+Taken by the overseer (rounds 0 to 3) unless marked as this plan's.
 
-- **D1. The position path reads the backup bucket only.** Primary metadata is read only by the
-  audit. A primary outage must not close the money gates while the backup is intact, also after
-  an exchange restart (T3). The verifier still reads segment definitions from the exchange (spec
-  1n section 3); each is checked against the backup's own bytes, so a lying source can stop the
-  verifier but cannot move a note.
-- **D2. A gap or lag publishes the verified prefix.** A mismatch, a second version, a delete
-  marker or a weak lock in the backup signs nothing, also when the audit finds it.
-- **D3. The position is a C2SP signed note with a tlog-checkpoint layout, Ed25519.** The hash is
-  a chain hash (the SHA-256 of the record line at that sequence, which names its predecessor), not
-  a Merkle root. Tlog consistency and inclusion proofs do not apply.
-- **D4. The key is made offline and held only on the verifier host** as a 0600 file for the pilot.
-  The exchange, custody and R2 pin the public note keys, in two slots so a rotation overlaps.
-- **D5. Publication keeps spec 1n's push.** There is no second publication path.
-- **D6. Age is checked at use, with clock error counted against the note** (section 5.6). No time
-  bound is widened.
-- **D7. Custody proves the exact record it acts on** (section 6).
-- **D8. R2 trusts only signed notes, and only for the archive they bind** (section 9).
-- **D9. Deployment** in its own peered VPC, with the IAM, egress and alarms of section 10.
-- **D10. One AWS account for the pilot.** Accepted and recorded as a risk (section 11).
-- **R1. Trading never reopens on an unchecked prefix:** R2 skips only what its own archive's check,
-  or signed evidence binding that archive, covers.
-- **R2. The verifier is a trusted signer** (section 11).
-- **R3. Gated kinds** are the five deposit dispositions, `attempt_authorized` and
-  `withdrawal_prepared`. An act on no record needs only a fresh, valid note.
-- **R4. A record the list does not show is proven by hash chain.** Unknown kinds are ignored.
-- **R5. A clean `restore audit` stands for R2 at that head.** Key names carry the deployment.
-- **R6. The clock floor is saved only after a 200.**
-- **R7. Rotation removes the old pin only after a new-key note is archived and locked**, with a
-  ratchet, an alarm and an emergency revocation.
-- **R8. Clock error counts against the note**; the age check is the last step before an act.
-- **R9. Peering, not a public port.**
-- **T1. Egress is complete and destination-specific** (section 10.1), and S6 tests each dependency.
-- **T2. The lag alarm measures the oldest unverified segment's age**: warn at 60 s, page before the
-  gates' bound (section 10.3).
-- **T3. Rule 8 lists the backup only** and compares with the exchange's own segment bytes.
-- **T4. A new-key note can be archived at an unchanged sequence**, and the old pin goes only after
-  that note is archived, locked and seen in the backup.
-- **T5. The audit is incremental**, with a daily full sweep, alarms on primary findings and on
-  `fbx-primary`'s lag, an operator acknowledgement, and a bucket policy refusing puts that S3 will
-  not replicate.
-- **T6. S6 can run:** the verifier takes `FBX_RETENTION_DAYS`; the proof pair has its own roles,
-  policies and a short-lived exchange host.
-- **T7. The limits of the guarantee are stated** (section 11), and `fbx-primary` signs the primary
-  bucket's name.
-- **T8. The remaining reviewer items are adopted** (section 18).
-- **T9. Q1 to Q6 are decided:** peering (Q1), signed-only R2 everywhere (Q2), a pinned git
-  dependency for custody (Q3), the records route with caps (Q4), the lag alarm (Q5), resuming
-  across a generation change (Q6). KMS stays open.
-- **D11. The custody list is a trailing window** of the newest 512 gated records with a `floor`.
-  A range-only list is lost when custody misses a note or the exchange restarts.
-- **D12. Custody reads record lines through one new read route**, `GET /internal/v1/records`.
-  Custody's write answers give only a position (`001o:256-258`).
-- **D13. Only the custody listener serves the note.** The public `GET /v1/backup-position` keeps
-  its five fields: the note would reveal how often money moves, and costs up to 64 KB an answer.
-- **D14. The verifier gets its own VPC, `10.82.0.0/16`, peered across regions with the exchange's
-  VPC.** Only the two peered ranges must differ; 1p already plans this VPC (`001p:107`).
-- **D15. The exchange archives held notes for R2.** The verifier's role cannot write. The note is
-  signed, so the writer role can carry it; it can only withhold one or offer an older one.
-- **D16. The note carries `fbx-primary`**, the primary bucket and the sequence through which the
-  audit found the primary equal to the backup (section 7.2): R1's signed evidence for the primary.
+1. **A note makes one claim:** the backup bucket it names holds records 1 to S of this journal's
+   active chain, linked, single-version and compliance-locked, verified at the time it carries.
+   Nothing in a note vouches for the primary.
+2. **The verifier's position path reads the backup only.** A primary outage while the exchange
+   runs does not close the gates. (The exchange cannot start during a primary outage, because its
+   start reconciles with the primary, `writer.rs:606`.)
+3. **A gap or lag publishes the verified prefix.** A mismatch, second version, delete marker or
+   weak lock in the backup signs nothing, also when the audit finds it.
+4. **The format is a C2SP signed note with a tlog-checkpoint layout, Ed25519.** The hash is a chain
+   hash, not a Merkle root; tlog proofs do not apply.
+5. **The key is made offline and held only on the verifier host** (0600 file, pilot). Consumers pin
+   two slots. KMS is an open spike.
+6. **Spec 1n's push is kept:** the verifier posts to the exchange; there is no second path.
+7. **Age is checked at use, with both clocks' errors counted against the note;** no bound widens.
+8. **Custody proves the exact record it acts on**: a signed list of gated records, and a hash-chain
+   proof for anything not listed. Unknown kinds are ignored.
+9. **R2 uses a note only when it reads the backup bucket** the note names (section 9). Otherwise it
+   checks the primary in full; a clean `restore audit` stands for R2.
+10. **The primary is monitored, never vouched for.** The verifier's audit pages on primary findings
+    and signs nothing about them. The exchange's own genesis audit after a recovery covers it, and
+    money waits for that audit (1zp sections 13.2 and 14).
+11. **The verifier is a trusted signer** (section 11). The holder adds one independent check of the
+    backup (rule 8).
+12. **The verifier has its own VPC, `10.82.0.0/16`, peered across regions with the exchange's VPC**;
+    egress is complete and destination-specific (section 10.1).
+13. **One AWS account for the pilot**, recorded as a risk.
+14. *(This plan's)* **The custody list is the newest 512 gated records with a `floor`**, because a
+    range-only list is lost when custody misses a note or the exchange restarts.
+15. *(This plan's)* **Only the custody listener serves the note;** the public route keeps its five
+    fields, since the note would reveal how often money moves.
+16. *(This plan's)* **The exchange archives held notes, for R2,** because the verifier's role cannot
+    write. The note is signed, so the writer role can carry it.
 
 ## 4. Build or buy (searched 2026-12-23)
 
 | Candidate | What it gives | Used here |
 | --- | --- | --- |
-| C2SP [signed-note](https://c2sp.org/signed-note) | Text, a blank line, signature lines; Ed25519 key IDs; vkey strings; rules for unknown keys; several signatures per note. | **Adopted.** Several signatures make a second witness possible later. |
-| C2SP [tlog-checkpoint](https://c2sp.org/tlog-checkpoint) | Origin, size, base64 hash, extension lines. | **Layout adopted.** The hash is not an RFC 6962 root, so this is not a conforming checkpoint. The spec calls extension lines "NOT RECOMMENDED" because log monitors cannot audit them; we have none, and Ed25519 signs them. |
-| Rust crate [`signed_note`](https://docs.rs/signed_note) 0.2.0 (Cloudflare azul) | A C2SP signed-note implementation. | **S1 spikes it** against this plan's vectors and Go's `golang.org/x/mod/sumdb/note`. Adopt it if it passes and fits the lockfile; else hand-roll on `ed25519-dalek` and `sha2`, already in `Cargo.lock`. |
-| Rekor, C2SP witnesses, Tessera | Transparency logs and cosigning. | **Deferred.** They need a Merkle log; ours is a hash chain. |
-| S3 Replication Time Control and replication metrics | That copies arrive, and how late. | **Alarms only** (kept). They prove a copy, not a complete, linked, locked chain. |
-| S3 Object Lock and legal hold | Immutability of each version. | **Checked by the verifier**, not a substitute. |
-| S3 Inventory | A daily or weekly listing file. | **Later replacement** for the daily full sweep (`001n:388`). |
-| VPC interface endpoints for ECR, CloudWatch and STS | Private paths to those services. | **Not used.** They cost hourly per endpoint and zone; 443 to the internet through the gateway is correct and already paid for (section 10.1). |
+| C2SP [signed-note](https://c2sp.org/signed-note) | Body, blank line, signature lines; Ed25519 key IDs; vkeys; unknown-key rules; several signatures. | **Adopted.** Several signatures allow a second witness later. |
+| C2SP [tlog-checkpoint](https://c2sp.org/tlog-checkpoint) | Origin, size, base64 hash, extension lines. | **Layout adopted**, not conformance: the hash is not an RFC 6962 root. Extension lines are "NOT RECOMMENDED" for log monitors; we have none, and Ed25519 signs them. |
+| Rust [`signed_note`](https://docs.rs/signed_note) 0.2.0 (Cloudflare azul) | A C2SP signed-note implementation. | **S1 spikes it** against our vectors and Go's `golang.org/x/mod/sumdb/note`; else hand-roll on `ed25519-dalek` and `sha2`, already in `Cargo.lock`. |
+| Rekor, C2SP witnesses, Tessera | Transparency logs and cosigning. | **Deferred:** they need a Merkle log. |
+| S3 Replication Time Control and metrics | That copies arrive, and how late. | **Alarms only** (kept). |
+| S3 Object Lock and legal hold | Immutability per version. | **Checked by the verifier**, not a substitute. |
+| S3 Inventory | A listing file. | **Later replacement** for the weekly sweep (section 14). |
+| VPC interface endpoints | Private paths to ECR, CloudWatch, STS. | **Not used:** hourly cost per service and zone; 443 out through the gateway is correct. |
 
 ## 5. The signed note
 
 ### 5.1 Grammar
 
-A note is UTF-8 text: the body, one empty line, then signature lines. `LF` is U+000A.
+UTF-8 text: the body, one empty line, then signature lines. `LF` is U+000A.
 
 ```
-note-body   = origin LF seq LF hash LF bucket LF verified LF clock LF primary LF floor LF
-              *(custody LF)
+note-body   = origin LF seq LF hash LF bucket LF verified LF clock LF floor LF *(custody LF)
 origin      = "fbx/" 64(lowhex) "/" 32(lowhex)      ; launch record hash / active generation
 seq         = decimal                               ; last record of the verified run
 hash        = b64-32                                ; SHA-256 of the record line at seq
 bucket      = "fbx-bucket " bucket-name             ; the backup bucket read
 verified    = "fbx-verified-at " decimal            ; trusted UTC at the pass's start, microseconds
 clock       = "fbx-clock-error " decimal            ; the verifier clock's error bound, microseconds
-primary     = "fbx-primary " bucket-name SP decimal ; section 7.2; 0 when not established
 floor       = "fbx-floor " decimal                  ; every gated record in [floor, seq] is listed
 custody     = "fbx-custody " decimal SP kind SP b64-32
 kind        = 1*64(%x61-7A / "_")
@@ -191,39 +142,30 @@ bucket-name = 3*63(%x61-7A / DIGIT / "." / "-")
 signature   = %xE2.80.94 SP key-name SP b64-sig LF  ; em dash
 ```
 
-Rules beyond the grammar:
-- `seq` is at least 1; `floor` is from 1 to `seq`; the `primary` sequence is from 0 to `seq`;
-  `clock` is at most 1,000 (above 1 ms the clock is in a fault, `fbx-budget/src/lib.rs:27-28`).
-- Custody lines rise strictly by sequence, each in `[floor, seq]`, at most 512
-  (`VERIFIER_NOTE_CUSTODY_MAX`, a new `fbx-budget` constant).
-- The **gated kinds** today are `deposit_credited`, `deposit_suspense`, `house_funded`,
-  `deposit_quarantined`, `foreign_received`, `attempt_authorized` and `withdrawal_prepared`. A
-  consumer ignores a line whose kind it does not know. A record of a kind the verifier does not
-  list is proven by section 6.3.
-- The whole note is at most 65,536 bytes (`VERIFIER_NOTE_MAX_BYTES`). At 512 lines of at most
-  about 95 bytes the body is under 49 KB (`python3 -c 'print(512*95)'`).
-- A consumer reads at most 16 signature lines, the floor C2SP sets.
+- `seq` ≥ 1; `floor` in 1..`seq`; `clock` ≤ 1,000 (above 1 ms the clock is in a fault).
+- Custody lines rise strictly, each in `[floor, seq]`, at most 512 (`VERIFIER_NOTE_CUSTODY_MAX`).
+- **Gated kinds:** `deposit_credited`, `deposit_suspense`, `house_funded`, `deposit_quarantined`,
+  `foreign_received`, `attempt_authorized`, `withdrawal_prepared`. A consumer ignores a kind it does
+  not know.
+- A note is at most 65,536 bytes (`VERIFIER_NOTE_MAX_BYTES`); 512 lines of about 95 bytes are under
+  49 KB. A consumer reads at most 16 signature lines.
 
-### 5.2 Key, key ID and signature input
+### 5.2 Keys and signature input
 
-- **Key name:** `fbatchex.com/verifier/<deployment>-<n>`, for example `fbatchex.com/verifier/pilot-1`.
-  Every consumer has `FBX_VERIFIER_DEPLOYMENT` and refuses to start with a pinned key whose
-  deployment part differs, so a rig key can never be pinned in production. The deployment
-  `example` is refused everywhere.
-- **Key ID:** the first 4 bytes of SHA-256 over the name's bytes, `0x0A`, the type byte `0x01`, and
-  the 32-byte Ed25519 public key.
-- **Public key string (vkey):** `<name>+<8 lower-case hex key ID>+<base64(0x01 ‖ public key)>`.
-- **Signature input:** the body bytes exactly, through the `LF` ending the last body line. The
-  empty separator line is not signed. Ed25519 is RFC 8032's pure form. The signature line carries
-  base64 of the 4-byte key ID and the 64-byte signature.
-- **Private key file:** the encoding of Go's `golang.org/x/mod/sumdb/note`
-  (`PRIVATE+KEY+<name>+<hex ID>+<base64(0x01 ‖ seed)>`). S1's spike pins this against Go first.
+- **Key name** `fbatchex.com/verifier/<deployment>-<n>`. Every consumer has `FBX_VERIFIER_DEPLOYMENT`
+  and refuses a pinned key of another deployment, so a rig key is never pinned in production. The
+  deployment `example` is refused everywhere.
+- **Key ID:** first 4 bytes of SHA-256(name ‖ `0x0A` ‖ `0x01` ‖ 32-byte public key).
+- **vkey:** `<name>+<8 hex key ID>+<base64(0x01 ‖ public key)>`.
+- **Signature input:** the body bytes through the last body line's `LF`; the blank line is not
+  signed. Ed25519 is RFC 8032's pure form; the signature line carries base64(key ID ‖ signature).
+- **Private key file:** Go `sumdb/note`'s `PRIVATE+KEY+<name>+<hex ID>+<base64(0x01 ‖ seed)>`,
+  pinned against Go in S1's spike.
 
 ### 5.3 Worked example
 
-The key is a test key whose seed is SHA-256 of the ASCII text `fbx-note worked example, never a real key`.
-Every other value is made up. The signature is real, made with the repo's
-`check/ed25519_rfc8032.py`; S1 checks it in as a vector.
+A test key whose seed is SHA-256 of `fbx-note worked example, never a real key`; other values are
+made up; the signature is real (made with `check/ed25519_rfc8032.py`; S1 checks it in).
 
 vkey: `fbatchex.com/verifier/example-1+f9023bb8+Aau7UoQbqw9mJM3dNb/S9feY7v33iq27P3683+SVdBuF`
 
@@ -234,441 +176,309 @@ hdZg/UBNbpXPbQSqEvumFN63y/6HHPk/kiVCuIlCjJ8=
 fbx-bucket fbx-pilot-records-backup-688090942172-us-west-2-an
 fbx-verified-at 1798027200123456
 fbx-clock-error 250
-fbx-primary fbx-pilot-records-primary-688090942172-us-east-1-an 179032
 fbx-floor 1
 fbx-custody 183902 deposit_credited R8boNsfY6irJvSW1I+ly2oWC5E8ajWi4PI/zfKG38FI=
 fbx-custody 184311 attempt_authorized I1+uwRjXmUkvcKA0WsI60E405QZCz5t/stQJivsb7eg=
 fbx-custody 184460 withdrawal_prepared fLZehkhnZ583pX72oNmnLLn2ZRoJLRH5tf+6i0EuRs4=
 
-— fbatchex.com/verifier/example-1 +QI7uHf2ODclVZxu4rQsM81oYZG/artq0YDMuvBTlUNgGLwKFTuN5j1+DIf8C+LXc2CU6yjpB79XT4xxr4DCUTugRAo=
+— fbatchex.com/verifier/example-1 +QI7uAPb3XLKaWeEoWbGpDGuDEb3b/HH3kVS5r4JmP1jgLVfRCR+438BM6Mw/mdOfqOj01T5EYeqB9Ct0Ixu3AxXtwg=
 ```
 
-It reads: on the journal launched with that hash, in that generation, a pass that began at
-2026-12-23T12:00:00.123456Z (±250 µs) verified that the backup bucket holds every record from 1 to
-184,467, linked and locked. The record at 184,467 hashes to the third line. The audit found the
-named primary bucket equal to the backup through 179,032. Every gated record from 1 to 184,467 is
-listed; there are three. The body's SHA-256 is
-`dfbf2b761ee4b2c7643d4070458d4112f85fce3b9d839cbddcc4c0bd5b2640f7`. Its deployment is `example`,
-so every consumer refuses it.
+It reads: a pass that began at 2026-12-23T12:00:00.123456Z (±250 µs) verified that this backup
+bucket holds every record from 1 to 184,467 of that journal and generation, linked and locked; the
+record at 184,467 hashes to line 3; three gated records are listed. Body SHA-256
+`03da16b35f55133161a86aebb69dc0a87b721f51594089537f1c9101aef25286`. Its deployment is `example`, so
+every consumer refuses it.
 
-### 5.4 Verification, in order
+### 5.4 Verification, in order (`fbx-note`, before any lookup)
 
-`fbx-note` does steps 1 to 5 for every consumer. No journal or bucket lookup runs before step 5
-passes.
+1. At most 65,536 bytes, valid UTF-8, no control character but `LF`, ends with `LF`.
+2. Split at the last empty line: body (with its final `LF`), then 1 to 16 signature lines.
+3. Each signature line: em dash, space, name, space, canonical base64.
+4. A signature counts only if its name and key ID both match a pinned key. Each counting signature
+   must decode to 68 bytes and verify over the body; one failure refuses the whole note
+   (`note_bad_signature`). None counting: `note_unknown_key`. Unknown keys are ignored.
+5. The body matches section 5.1 exactly.
 
-1. The note is at most 65,536 bytes, valid UTF-8, has no control character but `LF`, and ends
-   with `LF`. Else `note_malformed`.
-2. Split at the last empty line. The part before it, with its final `LF`, is the body; the part
-   after holds 1 to 16 signature lines. Else `note_malformed`.
-3. Each signature line has the em dash, a space, a name, a space and canonical base64. Else
-   `note_malformed`.
-4. A signature counts only if both its name and its key ID match a pinned key. For each one that
-   counts, the decoded value is exactly 68 bytes and the Ed25519 check over the body passes. If any
-   counting signature fails: `note_bad_signature`, and the whole note is refused. If none counts:
-   `note_unknown_key`. Signatures of unknown keys are ignored.
-5. The body matches section 5.1 exactly. Else `note_malformed`.
+Failures of steps 1, 2, 3 and 5 are `note_malformed`.
 
 ### 5.5 Refusal codes
 
 | Code | Raised by | Meaning |
 | --- | --- | --- |
-| `note_malformed` | `fbx-note` | Size, encoding, layout or grammar. |
-| `note_unknown_key` | `fbx-note` | No signature by a pinned key. |
-| `note_bad_signature` | `fbx-note` | A pinned key's signature fails. |
-| `note_retired_key` | holder, custody | Signed by slot A after a slot-B note was accepted (section 10.4). |
-| `note_origin` | holder, custody, R2 | Launch hash or generation is not this journal's active chain. |
-| `note_bucket` | holder, custody, R2 | Not the configured backup bucket, or (R2) not the primary bucket named. |
+| `note_malformed`, `note_unknown_key`, `note_bad_signature` | `fbx-note` | Section 5.4. |
+| `note_retired_key` | holder, custody | Slot A after a slot-B note was accepted (section 10.4). |
+| `note_origin` | holder, custody, R2 | Not this journal's launch or active generation. |
+| `note_bucket` | holder, custody, R2 | Not the configured backup bucket. |
 | `note_record` | holder | The journal's record at `seq` has another hash. |
 | `note_custody` | holder | A listed record's hash or kind disagrees with the journal. |
-| `note_not_in_backup` | holder | The backup has no object for the segment ending at `seq`, or its size or ETag differ from the exchange's own bytes (rule 8). |
-| `note_behind` | holder | Lower `seq`; equal `seq` with another hash; or an older `verified_at`. |
+| `note_rebuild_failed` | holder | Rule 8 found no definition ending at `seq`, or could not rebuild its bytes. |
+| `note_not_in_backup` | holder | Rule 8: the backup lacks the segment, or its size or ETag differ from the rebuilt bytes. |
+| `note_behind` | holder | Lower `seq`; equal `seq` with another hash; older `verified_at`. |
 | `note_future` | holder, custody | Certainly in the future (section 5.6). |
-| `note_clock` | holder, custody | The consumer has no trusted time. |
-| `note_stale` | every gate, at use | Possibly older than 5 minutes (section 5.6). |
+| `note_clock` | holder, custody | No trusted time. |
+| `note_stale` | every gate, at use | Possibly older than 5 minutes. |
 
-The exchange answers a refused submission 409 `{"code":"refused","reason":"<code>"}`, the shape
-`internal_protocol.rs:2356` already gives a `Refused` reason.
+A refused submission answers 409 `{"code":"refused","reason":"<code>"}` (`internal_protocol.rs:2356`).
 
 ### 5.6 Time, with both clocks' errors
 
-Let `v` be `fbx-verified-at` and `ev` be `fbx-clock-error`. At use, the consumer reads its trusted
-clock: `now` with error `ec` (`ClockHealth.error_ns`, `clock.rs:12-13`, rounded up to whole
-microseconds). A fault means `note_clock`.
+`v` = `fbx-verified-at`, `ev` = `fbx-clock-error`; the consumer reads `now` with error `ec`
+(`ClockHealth.error_ns`, rounded up to microseconds; a fault is `note_clock`).
 
-| Test | Rule | Why |
+| Test | Refuse when | Why |
 | --- | --- | --- |
-| Certainly future | refuse `note_future` if `v − ev > now + ec` | The note was signed after the latest possible real now. |
-| Possibly stale | refuse `note_stale` if `(now + ec) − (v − ev) > 5 minutes` | The real signing time is at least `v − ev`, the real now at most `now + ec`, so a note that passes is at most 5 real minutes old. |
+| Certainly future | `v − ev > now + ec` → `note_future` | Signed after the latest possible real now. |
+| Possibly stale | `(now + ec) − (v − ev) > 5 minutes` → `note_stale` | Real signing time ≥ `v − ev`, real now ≤ `now + ec`, so a passing note is at most 5 real minutes old. |
 
-The window is never widened; at most it shrinks by `ev + ec`, under 2 ms. The age test is the last
-step before every act: after the archive wait at the exchange (`001o:44-47`), and after every
-network call at custody.
+The window shrinks by at most `ev + ec` (under 2 ms) and never widens. The age test is the last step
+before every act: after the archive wait at the exchange (`001o:44-47`), after every network call at
+custody.
 
 ## 6. What custody checks
 
-### 6.1 The list
+### 6.1 The list and the records route
 
-For each verified record of a gated kind, the verifier keeps (sequence, kind, SHA-256 of the
-record line), the newest 512. When it drops one, `floor` becomes the dropped sequence plus one;
-until then `floor` is 1. The list and `floor` live in the checkpoint file (section 7.3).
+The verifier keeps (sequence, kind, SHA-256 of the line) for the newest 512 verified gated records;
+dropping one sets `floor` to its sequence plus one. The custody listener gains
+`GET /internal/v1/records?from=&through=`:
 
-### 6.2 The records route
+- 200 `{"generation", "records": [{"seq", "line"}…], "next"}` with each record's **stored**
+  `journal.line` (`V1__journal.sql:13`), never a re-serialisation, in order on the active chain.
+- At most 10,000 records and 8 MiB (`VERIFIER_PROOF_MAX`, `VERIFIER_PROOF_BYTES`); `next` names the
+  first record not sent when the byte cap ends the answer. Off-chain ranges are 400 `malformed`.
+- A read: no lease, nothing written. Custody makes at most 4 calls per pass. It shows custody every
+  record in the range, which the overseer accepted (Q4, round 2).
 
-The custody listener gains `GET /internal/v1/records?from=<a>&through=<b>`:
+### 6.2 Membership proof of the record at sequence `s` (`s ≤ seq`)
 
-- It answers 200 `{"generation", "records": [{"seq", "line"}…], "next"}` with the **stored**
-  `journal.line` of each record (`V1__journal.sql:13`), the exact bytes that were hashed, never a
-  re-serialisation, in order on the active chain.
-- At most 10,000 records (`VERIFIER_PROOF_MAX`) and at most 8 MiB of lines (`VERIFIER_PROOF_BYTES`).
-  When the byte cap ends the answer early, `next` names the first record not sent.
-- It is a read: no lease, no record written. A range off the chain is 400 `malformed`.
-- Custody spends at most 4 such calls per pass (`CUSTODY_PROOF_CALLS`). Its lines are untrusted;
-  custody trusts only a signed hash.
-- It shows custody every record in the range, not only gated ones, because a chain proof needs
-  them. The custody listener is mutual-TLS and already reads withdrawals and deposits; a
-  compromised custody host could now copy the journal, a wider exposure the overseer accepted (Q4).
+1. **Listed:** read line `s`; its SHA-256 equals the listed hash; its `seq` and `kind` match.
+2. **Not listed:** the anchor is the lowest custody line above `s`, else the head (`seq`, `hash`).
+   Read lines downward from the anchor; each line's SHA-256 must equal the `prev` of the line above,
+   and the anchor line must hash to the signed value, until line `s`.
+3. Custody keeps a proven (sequence, hash) for each pending record and the lowest proven point, per
+   generation, across passes. A proven hash stays true for that generation.
+4. A gated record in `[floor, seq]` that is not listed pages `custody_list_incomplete`.
+5. A record unproven for 30 passes pages `custody_record_unproven`; custody keeps trying.
 
-### 6.3 Membership proof
+### 6.3 The check before each act (custody C1, and the 1zs adapter)
 
-For a record at sequence `s` in the note's generation, with `s ≤ seq`:
+1. Read `GET /internal/v1/verified_run` and take `note`. Refuse an answer without one on a mainnet
+   journal (decided from custody's own rail settings) or when `FBX_CUSTODY_REQUIRE_NOTE` is true.
+2. Section 5.4 against custody's own pins; slot A refused after a slot-B note.
+3. `origin` names custody's pinned launch (`001o:287`) and noted generation; a new generation follows
+   today's `NewGeneration` path.
+4. `fbx-bucket` is custody's configured backup bucket.
+5. Each record the act waits on: `s ≤ seq`, proven by section 6.2.
+6. The line says exactly what custody will do (deposit identity and kind; transaction bytes and
+   txid; withdrawal id, attempt, kind, destination, amount, inputs or nonce, fence).
+7. **Last:** section 5.6 on custody's own clock.
 
-1. **Listed.** A custody line has sequence `s`. Read `records?from=s&through=s`. The SHA-256 of the
-   line's bytes equals the listed hash, and the line's `seq` and `kind` match.
-2. **Not listed** (below `floor`, a kind the verifier does not list, or a verifier fault). The
-   anchor is the lowest custody line with sequence above `s`, else the note's head (`seq`, `hash`).
-   Read lines downward from the anchor. Each line's SHA-256 must equal the `prev` of the line above
-   it, and the anchor line must hash to the signed value. The proof ends when line `s` is reached.
-3. A proof may span passes. Custody keeps a proven (sequence, hash) **for each pending record**,
-   plus the lowest proven point of the walk, and the generation. A new generation discards them.
-   The chain is locked in the backup, so a hash proven once stays true for that generation.
-4. If `s` lies in `[floor, seq]`, its kind is gated, and it is not listed, custody pages
-   `custody_list_incomplete`.
-5. A record inside `[1, seq]` unproven for 30 passes (`CUSTODY_PROOF_PAGE_PASSES`) pages
-   `custody_record_unproven`. Custody keeps trying; nothing waits for the owner.
-
-### 6.4 The check before each act (custody slice C1, and the 1zs adapter)
-
-1. Read `GET /internal/v1/verified_run` and take `note`. No note: wait. Custody refuses an answer
-   without a note when its own settings say so: on a mainnet journal, which it decides from its own
-   rail settings and never from the exchange's answer, and whenever `FBX_CUSTODY_REQUIRE_NOTE` is
-   true (for test journals, such as S6's).
-2. Steps 1 to 5 of section 5.4 against custody's own pins; refuse slot A after a slot-B note.
-3. `origin` names the launch hash custody pinned from `GET journal` (`001o:287`, `:696`) and the
-   generation custody has noted. A new generation follows today's `NewGeneration` path.
-4. `fbx-bucket` equals custody's configured backup bucket.
-5. For each record the act waits on: `s ≤ seq`, and section 6.3 proves its line.
-6. The line says exactly what custody is about to do: for a deposit disposition, the rail, the
-   deposit identity and its kind; for a preparation, the transaction bytes and txid; for an
-   authorization, the withdrawal id, attempt, kind, destination, amount, inputs or nonce, and fence.
-7. **Last:** the time test of section 5.6 on custody's own clock.
-
-An act on no record (a cursor move over an empty batch, `003a-3:913-914`) needs steps 1 to 4 and 7.
-If any step fails, custody does not act and checks again next pass. One check serves one act
-(`lib.rs:2579-2580`).
-
-**Owners.** fbx-custody-service owns the cursor gate (`pass.rs:1046-1056`) and the first-broadcast
-gate (`pass.rs:2347-2356`); C1 changes both. The signing gate belongs to the 1zs manual adapter,
-custody slice 18 onward, which is not built. It applies this section when it is built.
+An act on no record (a cursor over an empty batch, `003a-3:913-914`) needs steps 1–4 and 7. One
+check serves one act. fbx-custody-service owns the cursor gate (`pass.rs:1046-1056`) and the
+first-broadcast gate (`pass.rs:2347-2356`); the signing gate belongs to the 1zs adapter (custody
+slice 18 onward, not built), which applies this section when built.
 
 ## 7. The verifier
 
-### 7.1 One pass
+### 7.1 One pass (every `VERIFIER_EVERY`, 10 s)
 
-A pass runs every `VERIFIER_EVERY` (10 s, `fbx-budget/src/lib.rs:332-333`).
+1. Read the trusted clock. A fault, or a time at or before the clock floor (section 7.4): stop.
+2. If any backup finding is open (section 7.3): stop, sign nothing.
+3. Ask the source for definitions from the checkpoint, as today.
+4. Read versions **by page**: one `ListObjectVersions` from the last verified key, covering it and
+   up to 1,000 keys after it, plus one for the launch key. Each key read must have exactly one
+   version and no delete marker.
+5. Read up to 16 segment bodies ahead concurrently (GET, then HEAD for lock and hold), then process
+   the results **strictly in sequence order**:
 
-1. Read the trusted clock. A fault, or a time at or before the saved clock floor, ends the pass.
-2. If the audit latch is set (section 7.2), sign nothing.
-3. Walk the source's active chain from the checkpoint, checking each backup segment's bytes,
-   records, hashes, continuity, single version, compliance retention and legal hold **in the
-   backup bucket only**. The walk reads up to 16 segments ahead concurrently and links them in
-   order, so a walk from launch is not bound by one request at a time.
-4. The walk ends one of four ways:
-
-| Ending | Note |
+| Result for the next segment `i` | Action |
 | --- | --- |
+| Verified, and links to `i − 1` | Extend the prefix to `i`; go on to `i + 1`. |
+| Missing (not yet in the backup) | Stop. Sign the prefix through `i − 1`. Discard every later result, whatever it shows; those segments are read again when the gap fills. |
+| Mismatch, second version, delete marker, weak lock | Stop. Sign nothing. Report an integrity breach. |
+| Head behind or changed, or a read failure | Stop. Sign nothing. |
 | Reached the pinned head | Sign the head. |
-| `Stop::Missing`: the next segment is not in the backup yet | Sign the last verified record: the prefix. |
-| `Stop::Mismatch`, `Stop::Versions`, `Stop::Retention` | Sign nothing. Report an integrity breach. |
-| `Stop::HeadBehind`, `Stop::HeadChanged`, any `Failure` | Sign nothing. |
 
-5. Before the launch segment verifies, there is no note (spec 1n section 2). When nothing lies
-   beyond the checkpoint, the pass re-reads the last verified object and its versions in the backup
-   before it signs a fresh time.
-6. Build the body with `verified_at` and its error from step 1, sign it, and post
-   `{"note": "<text>"}` to `POST /internal/v1/verified_run`. A refusal or a timeout is logged and
-   counted; the next pass signs again.
+6. Before the launch segment verifies there is no note. When nothing lies beyond the checkpoint,
+   the re-read of step 4 and of the last body comes before a fresh time is signed.
+7. Build the body with step 1's time and error, sign, and post `{"note": "<text>"}`. Refusals and
+   timeouts are counted; the next pass signs again.
 
-`Verifier::pass` changes so that `Stop::Missing` returns `run: Some(prefix)` and `verified_at:
-Some(now)`, with `Verdict::Stopped(Stop::Missing(key))` kept as the reason. Every other stop and
-failure keeps `Pass::nobody`.
+`Verifier::pass` returns `run: Some(prefix)` and `verified_at: Some(now)` on `Stop::Missing`, with the
+stop kept as the reason; other stops keep `Pass::nobody`.
 
-**After a new generation** (a recovery), the verifier resumes from its checkpoint instead of
-walking from launch when all of these hold: the saved last segment's key and end hash appear in the
-new chain's definitions with their original generation; the backup copy of that segment is re-read
-and checked as `bind_saved` does today (`verifier.rs:377-477`); and the launch is the same. The
-custody list, `floor` and `published_bound` carry across. Otherwise it walks from launch.
+**After a new generation**, the verifier resumes from its checkpoint when the saved last segment's
+key and end hash appear in the new chain's definitions with their original generation, the launch is
+the same, and the backup copy of that segment is re-read as `bind_saved` does
+(`verifier.rs:377-477`). The custody list carries across. Otherwise it walks from launch.
 
-**Walk time from launch,** for an emergency revocation or a lost checkpoint, estimated at the R2
-rate of 48 ms a segment (`001zp:551`) with 16 segments in flight and 7,250 segments an hour: about
-4.4 hours at one month, 2.2 days at one year, and 15 days at seven years
-(`python3 -c 'print(5.22e6*.048/16/3600, 63.5e6*.048/16/86400, 444.5e6*.048/16/86400)'`). The
-gates stay closed throughout. S6 measures the real rate.
+**Walk from launch** (lost or untrusted checkpoint), at 48 ms a segment (`001zp:551`), 16 in flight,
+7,250 segments an hour: about 4.4 hours at one month, 2.2 days at one year, 15 days at seven years
+(`python3 -c 'print(5.22e6*.048/16/3600, 63.5e6*.048/16/86400, 444.5e6*.048/16/86400)'`). The gates
+stay closed meanwhile. S6 measures the real rate.
 
-### 7.2 The audit
+### 7.2 The audit (monitoring)
 
-The audit replaces 1n's hourly full listing with two passes.
+The audit signs nothing about the primary and gates nothing on it. Backup findings stop signing.
 
-| Pass | When | What it lists | What it costs to run |
+| Pass | When | Procedure |
+| --- | --- | --- |
+| **Incremental** | hourly | (1) For the active generation's prefix, list both buckets' versions from the saved mark. (2) In key order, a key present in both buckets with a primary copy over 15 minutes old is compared (one version each, no delete marker, equal size and ETag), its primary retention and hold are read and compared with the backup copy's, and the mark advances past it. (3) The first key that is younger, or missing from either bucket, stops the mark; later keys are still checked for versions and delete markers. (4) A new active generation starts a new mark at its prefix. (5) The other prefixes (`snapshots/`, `recoveries/`, `verifier-notes/`) are listed whole and compared once per key, tracked in a seen-set. (6) Every open finding's key is re-listed. |
+| **Weekly sweep** | weekly | Both whole buckets, in 8 parallel key ranges: versions, delete markers, size and ETag, and backup keys missing from the primary. Locks are not re-read. |
+
+### 7.3 Findings
+
+A finding is stored in the checkpoint file and stays open until a re-list of its key comes back clean.
+
+| Finding | On | Effect while open | Cleared by |
 | --- | --- | --- | --- |
-| **Incremental** | every 15 minutes (`VERIFIER_AUDIT_EVERY`) | Both buckets' versions from a high-water mark per top-level prefix (`key-marker`), so only new keys. `verifier-notes/` keys do not rise (section 9.1), so that prefix keeps a seen-set instead (about 100 keys a day). | O(new keys); at the 250 ms peak about 3,600 keys per run per bucket, 4 pages. |
-| **Full sweep** | once a day | Both whole buckets in 8 parallel key ranges. | At 7,250 segments an hour (`001zp:551`) and an assumed 0.2 s a page: about 2.2 minutes at one month, 26 minutes at one year, 3.1 hours at seven years. S3 Inventory is the later replacement. |
+| Second version, delete marker, weak lock, hold differs | the backup copy | **Sign nothing**; `IntegrityBreach` pages | `fbx-exchange verifier clear-latch <key>`: re-lists and re-reads that key in the backup, and clears only if clean |
+| Second version, delete marker, missing in backup or in primary, size or ETag differs, lock or hold differs | a primary key of the active chain (a key of the exchange's current definitions) | `PrimaryFinding` pages; signing continues | a clean re-list only (each hourly run re-lists it); **never by acknowledgement** |
+| Any of the above | a primary key outside the active chain (orphans after a cut, `snapshots/`, `recoveries/`, `verifier-notes/`, `audit-checkpoints/`) | `PrimaryFinding` pages | a clean re-list, or `ack-finding <key> <reason>`, run by an operator with SSH to the verifier host; it pages `verifier_finding_acknowledged`, is recorded with operator, reason and time, and expires after 30 days |
 
-Both passes check what the hourly audit checks today: every version and delete marker; size and
-ETag of primary against backup for keys over 15 minutes old; and they add:
+The exchange host has no path to the verifier host (section 10.1), so it cannot clear or acknowledge
+anything.
 
-1. **Locks of new keys.** For each key the incremental pass sees for the first time, it reads
-   `GetObjectRetention` and `GetObjectLegalHold` on the primary and the backup copy. Replication
-   copies both, so they must be equal: `PrimaryRetention` if the mode or retain-until date differs,
-   `HoldDiffers` if the hold differs. The full sweep does not re-read locks (section 11, limits).
-2. **Missing in primary.** A backup key with a 32-hex generation prefix and no primary key, in a
-   bucket that is not a replacement: `MissingInPrimary`.
-3. **`fbx-primary`.** At each incremental run's start the verifier fixes `S`, the sequence of its
-   last signed note. When the run ends with no unacknowledged finding, and the high-water mark of
-   the generation's prefix has passed the key of the segment ending at `S`, `fbx-primary` becomes
-   `S`. Any unacknowledged finding, from either pass, sets it to 0 until a clean run.
-4. **The latch.** A backup finding (second version, delete marker, weak retention or differing hold
-   on the backup copy) sets a latch file, and the verifier signs nothing until the operator clears
-   it with `fbx-exchange verifier clear-latch <finding>`. A listing failure or a clock fault is
-   `AuditIncomplete`, not an integrity breach.
+### 7.4 The checkpoint file
 
-**Acknowledging a finding** (`fbx-exchange verifier ack-finding <key> <reason>`):
-- Who: an operator with SSH to the verifier host. The exchange host has no path to that host (its
-  security group admits SSH only from the operator's /32, section 10.1), so the exchange host alone
-  cannot acknowledge.
-- What may be acknowledged: `HoldDiffers`, and any finding on a key that is not a segment of the
-  active chain (the verifier checks the key against the source's definitions). A finding on an
-  active-chain segment cannot be acknowledged; it is repaired (Batch Replication) and a clean run
-  follows.
-- Record: key, finding, operator, reason and time, in the checkpoint file and the verifier's log.
-  An acknowledged finding stops resetting `fbx-primary` and stops `PrimaryFinding`.
+It gains: the custody list and `floor`; the incremental marks and seen-sets; open findings and
+acknowledgements; `published_bound` (1n's replacement rule); and `clock_floor`.
 
-The comparison is size and ETag, as today (`audit.rs:290`). For a single-part SSE-S3 upload the
-ETag is the MD5 of the bytes, which the replica keeps. The bucket policies gain a statement denying
-`s3:PutObject` with an SSE-C header or any server-side encryption other than `AES256` (S5), so a
-put S3 would not replicate, or whose ETag is not the MD5, is refused.
+- `clock_floor` is the `verified_at` of the last note the exchange answered 200, saved only after the
+  200. If it is more than 5 minutes ahead of now the verifier pages `verifier_clock_floor_ahead`;
+  `fbx-exchange verifier reset-clock-floor` clears it with the service stopped.
+- A file without the new fields walks again from launch, as a file without `rails` does today.
 
-### 7.3 The checkpoint file
+### 7.5 Settings and metrics
 
-The file (`checkpoint.rs:117-132`) gains: `custody` (up to 512 entries), `floor`, `primary` (bucket
-and sequence), the audit's high-water marks and notes seen-set, acknowledged findings,
-`published_bound` (the highest sequence ever published from this bucket, for 1n's replacement
-rule), and `clock_floor`.
-
-- **The clock floor** is the `verified_at` of the last note the exchange answered 200. It is saved
-  only after that 200. A pass whose time is at or before it signs nothing.
-- If `clock_floor − now` exceeds 5 minutes, the verifier pages `verifier_clock_floor_ahead`. The
-  documented reset, with the service stopped, is `fbx-exchange verifier reset-clock-floor`.
-- A file without the new fields walks again from launch, as a file without `rails` does today
-  (`verifier.rs:381-383`).
-
-### 7.4 The binary and its settings
-
-The verifier is a subcommand, `fbx-exchange verifier`, dispatched beside `restore`
-(`main.rs:245`). The verifier role already pulls the pilot's ECR images (`main.tf:543-547`); the
-subcommand reuses the chrony-fed `SystemClock` (`clock.rs:190-344`), which reads the host's chrony
-through its monitoring port as the exchange does (`crates/fbx-api/src/chrony.rs`, `001p:238`).
+The verifier is `fbx-exchange verifier`, beside `restore` (`main.rs:245`): the role already pulls the
+image, and it reuses `SystemClock` (`clock.rs:190-344`), which reads host chrony as the exchange does.
 
 | Setting | Meaning |
 | --- | --- |
-| `FBX_ENVIRONMENT` | `production` refuses `FBX_S3_PATH_STYLE`, `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_S3`, as the exchange does (`001n:120-124`). |
-| `FBX_RETENTION_DAYS` | The required retention, read with the environment exactly as the exchange's `retention` does (`main.rs:539-541`): 2,557 in production, short in certification. |
-| `FBX_VERIFIER_DEPLOYMENT` | Must equal the note key's deployment part. |
-| `FBX_BACKUP_BUCKET`, `FBX_BACKUP_REGION` | The bucket the note is about. |
-| `FBX_PRIMARY_BUCKET`, `FBX_PRIMARY_REGION` | Read by the audit only; signed into `fbx-primary`. |
-| `FBX_METRICS_REGION` | `us-east-1`, where the alarms and the alerts topic live. |
-| `FBX_VERIFIER_EXCHANGE_URL` | `https://<exchange private address>:9445`, over the peering. |
-| `FBX_VERIFIER_SERVER_CA`, `FBX_VERIFIER_CLIENT_CERT`, `FBX_VERIFIER_CLIENT_KEY` | Mutual TLS, from 1p's verifier leaf (`001p:154`). |
-| `FBX_VERIFIER_NOTE_KEY` | The note key file, 0600, owned by the service user. |
-| `FBX_VERIFIER_STATE` | The checkpoint directory, `/opt/fbx/state/verifier` (0700). |
+| `FBX_ENVIRONMENT`, `FBX_RETENTION_DAYS` | As the exchange reads them (`main.rs:539-541`); production refuses custom S3 endpoints (`001n:120-124`). |
+| `FBX_VERIFIER_DEPLOYMENT` | Must equal the key's deployment part. |
+| `FBX_BACKUP_BUCKET`, `FBX_BACKUP_REGION`, `FBX_PRIMARY_BUCKET`, `FBX_PRIMARY_REGION` | The primary is read by the audit only. |
+| `FBX_METRICS_REGION` | `us-east-1`. |
+| `FBX_VERIFIER_EXCHANGE_URL`, `FBX_VERIFIER_SERVER_CA`, `FBX_VERIFIER_CLIENT_CERT`, `FBX_VERIFIER_CLIENT_KEY` | Mutual TLS to the exchange's private address over the peering. |
+| `FBX_VERIFIER_NOTE_KEY`, `FBX_VERIFIER_STATE` | Key file (0600) and state directory (0700). |
 
-Each setting is required; a missing one stops the start and names it.
+Each is required. Every minute it puts, in `FBX/Verifier`, zero included: `Heartbeat` (notes
+accepted), `IntegrityBreach`, `AuditIncomplete`, `PrimaryFinding` and `OldestUnverifiedAgeSeconds`.
 
-### 7.5 Metrics
-
-Once a minute the verifier puts, in namespace `FBX/Verifier` in `FBX_METRICS_REGION`, every metric
-below, zero included, so missing data means the verifier is gone:
-
-| Metric | Value |
-| --- | --- |
-| `Heartbeat` | Notes accepted that minute. |
-| `IntegrityBreach` | 1 if a pass ended in an integrity stop, a backup finding is latched, or the clock floor is over 5 minutes ahead. |
-| `AuditIncomplete` | 1 if the last incremental run or the last daily sweep did not complete. |
-| `OldestUnverifiedAgeSeconds` | Age of the oldest segment the verifier knows of and has not verified: `now` minus the time a pass first saw a source head at or beyond that segment. 0 when nothing is pending. It grows under a backlog even while the signed sequence keeps rising. |
-| `PrimaryFinding` | Unacknowledged primary findings. |
-| `FbxPrimaryLagSegments` | Segments from `fbx-primary` to the signed sequence. |
+**`OldestUnverifiedAgeSeconds`** = now − the time of the oldest record not yet verified, which is the
+first record of the first unverified definition. The definitions answer gains that record's `time`
+(read from its stored line by the exchange), so the value is exact, needs no state and survives a
+restart. It is 0 when nothing is pending, and grows under a backlog even while the prefix advances.
 
 ## 8. The consumers
 
 ### 8.1 The exchange's holder
 
-`VerifiedRun` (`verified_run.rs`) holds the note's text and its parsed fields. It takes a note only
-when all of these hold, checked in this order, and otherwise refuses it and keeps what it held:
+It takes a note only when all hold, in this order, and otherwise keeps what it held:
 
-1. Steps 1 to 5 of section 5.4 under `FBX_VERIFIER_NOTE_KEYS`, and not slot A after a slot-B note.
-2. `origin`'s launch hash is the journal's launch record hash, and its generation is the active one.
+1. Section 5.4 under `FBX_VERIFIER_NOTE_KEYS`; not slot A after a slot-B note.
+2. `origin` is the journal's launch hash and active generation.
 3. `fbx-bucket` is `FBX_BACKUP_BUCKET`.
-4. The journal's record at `seq` on the active chain has exactly `hash`.
-5. Not behind: on the same generation `seq` is at or above the held `seq`; an equal `seq` has the
-   same `hash`; and `verified_at` is at or after the held `verified_at`.
-6. The exchange has a trusted time and the note is not certainly future (section 5.6).
-7. Each custody line whose sequence is above the held `seq` (every line, when none is held) names
-   a journal record with that kind and hash.
-8. **The independent check.** When `seq` differs from the last checked one, the exchange rebuilds
-   the bytes of the segment ending at `seq` from its own rows (`JournalDb::segment`, `db.rs:1218`)
-   and lists the backup bucket for that key with one `ListObjectsV2` call. The backup must hold the
-   key with the same size and an ETag equal to the MD5 of those bytes. **No primary call is made.**
+4. The journal's record at `seq` has exactly `hash`.
+5. Not behind: higher or equal `seq` (equal with the same hash), and `verified_at` not older.
+6. A trusted time, and not certainly future.
+7. Custody lines above the held `seq` match journal records' kind and hash.
+8. **Independent check**, when `seq` differs from the last sequence that **passed** rule 8: on the
+   read-only journal client, find the segment with `last = seq` (no generation filter, so an
+   inherited segment is found) and rebuild its bytes with `segment_at` (`db.rs:1987`, as
+   `ArchiveReader::segment` does, `reader.rs:105-108`). List the backup for that key with one
+   `ListObjectsV2`. Its size must equal the bytes' length and its ETag the bytes' MD5. No definition
+   or a failed rebuild is `note_rebuild_failed`; a missing or different object is
+   `note_not_in_backup`. Both keep the previous note and page.
 
-Steps 1 and 3 need no lookup, so the signature is checked before any journal or bucket call; S3
-moves today's hash lookup (`http.rs:284-297`) after step 1. Rules 2 to 6 hold spec 1o's five; the
-launch hash, the time part of rule 5, and rules 1, 7 and 8 are new. A generation change drops the
-held note, as today.
+The signature is checked before any lookup; S3 moves today's hash lookup (`http.rs:284-297`) after
+step 1. Rule 8 makes no primary call. It shows that a compromised verifier alone cannot sign ahead of
+the backup's last segment; it checks nothing earlier in the prefix, and a compromised exchange skips
+it. A multipart object's ETag never equals an MD5, so such an object would fail rule 8: liveness only.
 
-**What rule 8 adds.** A compromised verifier host alone cannot get a note accepted whose last
-segment is absent from the backup or differs from the exchange's own bytes: signing ahead of the
-backup needs the exchange host too. It does not depend on the primary, so D1 holds after an exchange
-restart during a primary outage (an S3 test).
-
-**What rule 8 does not add.** It checks only the last segment: a gap or changed segment earlier in
-the prefix, versions, locks and custody lines are still the verifier's word. A compromised exchange
-skips it. It uses the writer role's existing `s3:ListBucket` on the backup (`main.tf:118-123`).
-
-"Inside" stays the address gate's test, with section 5.6's time rule, checked at use
-(`verified_run.rs:61-75`). `FBX_VERIFIER_NOTE_KEYS` holds one or two vkeys separated by a space. A
-mainnet start with `FBX_BACKUP_POSITION=verifier` and no key, or a key of another deployment, stops
-and names the setting, beside `check_backup_position` (`http.rs:1799-1808`).
-
-**A future-dated held note.** If the exchange took a note signed by a fast clock (both clocks
-fast), rule 5 refuses every honest later note. The documented reset is to restart the exchange.
+"Inside" stays the address gate's test, with section 5.6, at use. `FBX_VERIFIER_NOTE_KEYS` holds one or
+two vkeys; a mainnet start without one, or with another deployment's, stops beside
+`check_backup_position`. A note held from a fast clock blocks later honest notes (rule 5); restarting
+the exchange is the documented reset.
 
 ### 8.2 The routes
 
 | Route | Change |
 | --- | --- |
-| `POST /internal/v1/verified_run` (verifier listener) | Body `{"note": "<text>"}` only. No client exists yet. |
-| `GET /internal/v1/verified_run` (custody listener) | Adds `note`, the held text byte for byte. 503 `backup` unchanged. |
-| `GET /internal/v1/records?from=&through=` (custody listener) | New, section 6.2. |
-| `GET /v1/backup-position` (public) | Unchanged: five fields from the held note, never the note. |
+| `POST /internal/v1/verified_run` (verifier listener) | Body `{"note": "<text>"}` only. |
+| `GET /internal/v1/verified_run` (custody listener) | Adds `note`, byte for byte; 503 unchanged; `"note": null` on `primary` (certification). |
+| `GET /internal/v1/records` (custody listener) | New (section 6.1). |
+| `GET /internal/v1/segment_definitions` (verifier listener) | Each definition adds `time`, its first record's time. |
+| `GET /v1/backup-position` (public) | Unchanged five fields; never the note. |
 
-With `FBX_BACKUP_POSITION=primary` (certification) there is no note; `GET verified_run` answers
-`"note": null`.
-
-### 8.3 Cross-repo order
-
-Ship exchange S3 first. Today's custody ignores the new `note` field (its `VerifiedRunBody` has no
-`deny_unknown_fields`, `lib.rs:632-636`), so meanwhile the trust model is today's. Custody C1 ships
-next. Real money needs C1. If C1 shipped first, its gates would stay closed: safe.
+**Order across repos.** Exchange S3 first: today's custody ignores `note` (`lib.rs:632-636`). Custody
+C1 next; real money needs C1. If C1 shipped first, its gates would stay closed.
 
 ## 9. Recovery step R2
 
-**Today.** R2 skips the prefix up to the newest `audit-checkpoints/<gen>/` object and walks the rest
-(`restore.rs:47-57`, `:95-128`). The object is unsigned, written by the writer role, and only the
-segment ending there is checked (`001zp:804-825`).
-
 ### 9.1 Archiving notes
 
-The exchange puts its held note under
-`verifier-notes/<generation as 32 hex>/<20-digit u64::MAX − seq>-<8-hex key ID>-<20-digit primary sequence>`,
-create-only, with the segments' compliance retention:
+The exchange puts its held note under `verifier-notes/<generation>/<20-digit u64::MAX − seq>-<8-hex key ID>`,
+create-only with the segments' compliance retention, every 15 minutes (`VERIFIER_NOTE_ARCHIVE_EVERY`)
+and at once when the signing key changes. It skips the put when that exact key exists
+(`store.rs:627-645` would refuse a different second put). Two keys may each archive a note at one
+sequence; both state the same claim, so R2 takes whichever is valid first in key order. Replication
+copies notes to the backup, where R2 reads them.
 
-- at least once an hour (`VERIFIER_NOTE_ARCHIVE_EVERY`, 1 hour), and at once whenever the held
-  note's `fbx-primary` or signing key differs from the newest archived one;
-- skipping the put when that exact key already exists (`store.rs:627-645` would refuse a second
-  put with different bytes as a breach).
+### 9.2 What R2 does
 
-Keys sort by sequence descending, then key ID, then `fbx-primary` ascending. So at one sequence a
-reset (`fbx-primary` 0) sorts before a higher value, and a new key's note can be archived at an
-unchanged sequence (T4).
+1. As today: the exchange is stopped and the journal caught up from its archive.
+2. **Level the backup.** Run R2's reconcile against the backup bucket until its acknowledged head
+   equals the journal's tail, for at most 15 minutes (`R2_BACKUP_LEVEL_WAIT`, the RTC threshold). In a
+   region loss the journal was caught up from the backup, so it is level at once.
+3. **If the backup is unreachable or not level in time,** no note is used: R2 reads the primary with
+   no skip (genesis within its bound of 350,000 records and 20 minutes; over it, a clean `restore
+   audit` stands for R2, section 9.3).
+4. **Ahead listing.** List `verifier-notes/<head generation>/` keys that sort before the first key of
+   sequence head + 1 (notes claiming a later sequence). More than 16 such keys, or any valid note
+   among them, refuses and pages `r2_note_ahead`; a few invalid ones page `r2_note_junk`.
+5. **Candidates.** From `start-after` the last key of sequence head + 1, at most 16 objects. Take the
+   first whose key matches its body, that passes section 5.4 under pinned unrevoked keys, names this
+   launch and the head's generation, and whose `fbx-bucket` is the backup R2 reads. None among 16:
+   page `r2_note_none` and use step 3's path. No age is checked: an archived note is evidence about
+   a locked chain.
+6. **Walk.** In the backup, check that the segment ending at the note's `seq` ends with the journal's
+   hash there (else refuse and page `r2_note_fork`), then walk the suffix to the head, as R2 walks
+   today.
 
-### 9.2 Which prefix R2 may skip
-
-R2 reads one archive: the bucket in `FBX_BUCKET`. It reads two listings of
-`verifier-notes/<head generation>/`:
-
-1. **Ahead.** Keys before the first possible key of the archived head's sequence (that is, notes
-   claiming a later sequence). It reads at most 16; a valid one refuses and pages `r2_note_ahead`
-   (the archive was truncated or the journal forked); invalid ones page `r2_note_junk` and count
-   for nothing.
-2. **Candidates.** From `start-after` the last possible key of sequence head + 1, in key order, at
-   most 16 objects (`VERIFIER_NOTE_R2_TRIES`). Junk claiming a later sequence cannot use these up.
-
-It takes the first candidate for which: the key matches the body (`seq`, key ID, `fbx-primary`);
-steps 1 to 5 of section 5.4 pass under the pinned, unrevoked keys; `origin` names this journal's
-launch and the head's generation; and `fbx-bucket` is R2's configured backup bucket
-(`FBX_BACKUP_BUCKET`). No age is checked: an archived note is evidence about a locked chain, not a
-gate. Then:
-
-| R2 reads | It may skip through | Why that is covered |
-| --- | --- | --- |
-| The backup bucket (a region loss, or any restore from the backup) | the note's `seq` | The note is signed evidence about this archive. |
-| The primary bucket named in `fbx-primary` (a disk or host loss) | `fbx-primary`'s sequence, if above 0 | The audit bound this bucket to the backup's verified prefix through that sequence. |
-| Any other bucket (a replaced primary or backup) | nothing | No note binds it. |
-
-R2 then checks, as `checkpoint` does today (`restore.rs:113-127`), that the archived segment ending
-at the start sequence exists and ends with the journal's hash there, and walks to the head. A
-disagreeing hash refuses and pages `r2_note_fork`. With no usable note, or a primary sequence of 0,
-R2 walks from genesis within its bound (`main.rs:1128`: 350,000 records and 20 minutes; about
-25,000 segments, `001zp:551-552`).
+**What it reads and costs.** R2 runs on the exchange host in us-east-1 and reads the backup in
+us-west-2. The writer role gains `s3:GetObject`, `s3:GetObjectVersion` and `s3:GetObjectRetention` on
+backup objects (it already lists the backup). The suffix is at most about 15 minutes of segments plus
+replication lag: at the 250 ms peak about 3,600 segments of about 100 KB, about 0.36 GB, under $0.01 of
+cross-region transfer. At an assumed 120 ms a cross-region segment that is about 7 minutes, inside the
+20-minute bound; S6 measures it.
 
 **In a region loss** only the old backup exists. The runbook sets both `FBX_BUCKET` and
-`FBX_BACKUP_BUCKET` to it for R2; if `FBX_BACKUP_BUCKET` named the replacement, every note would fail
-and R2 would walk from genesis.
+`FBX_BACKUP_BUCKET` to it.
 
-**How far behind the start is.** On the primary path, `fbx-primary` lags its note by at most one
-incremental run (15 minutes plus the run), and a changed `fbx-primary` is archived at once. So the
-start is at most about 30 minutes plus the replication lag behind the head. At the 250 ms peak that
-is about 7,200 segments, and at the 7,250-an-hour average about 3,600: both inside R2's 25,000. The
-incremental cost does not grow with history, so this holds at one month, one year and seven years
-alike, as long as no unacknowledged finding holds `fbx-primary` at 0 (the `FbxPrimaryLag` and
-`PrimaryFinding` alarms page first).
+**On the primary path** (step 3), R2 is the existing check with no skip. When it is over its bound the
+cost is a full `restore audit` with the exchange stopped: about 40 minutes at one month and 121
+minutes at three months (`001zp:800-801`); extended linearly, about 8 hours at one year and 57 hours
+at seven years.
 
-**When `fbx-primary` is behind** (an unrepaired finding), a host or disk loss needs a full
-`restore audit` with the exchange stopped. At the 1zp rates (about 40 minutes at 30 days and 121
-minutes at 90 days, `001zp:800-801`), extended linearly: about 8 hours at one year and 57 hours at
-seven years. That is the residual cost of a finding left unrepaired.
+### 9.3 Reopening, and what stops
 
-**Why not list both buckets inside R2.** At a year of history that is about 63,500 pages per bucket,
-about 26 minutes even in 8 ranges at an assumed 0.2 s a page: past R2's 20 minutes. The audit does
-the comparison ahead of time, incrementally.
-
-### 9.3 When R2 refuses over its bound
-
-A clean `restore audit` for the same head stands for R2: it walks every segment from genesis, and on
-success `verify_recovery` ends the same way for both (`main.rs:1128-1175`). The 1zp runbook says so.
-
-### 9.4 What stops, and the migration
-
-- The exchange stops writing `audit-checkpoints/`; R2 stops reading them; `audit_checkpoint` and
-  `publish_audit_checkpoint` are removed.
-- `restore verify` reads `FBX_VERIFIER_NOTE_KEYS`, `FBX_VERIFIER_DEPLOYMENT` and `FBX_BACKUP_BUCKET`.
-- Existing `audit-checkpoints/` objects are locked; they stay and are ignored. The real-money journal
-  starts empty (`001zp:280-283`).
-- `verifier-notes/` is never a cut source. The cut stays 1n's: the backup chain's first gap
-  (`001n:216-221`). `new-generation` also refuses a cut below the newest valid archived note's `seq`.
-- Recovery's segment reads skip prefixes that are not a generation (`store.rs:191-224`, `:137`,
-  `:165`).
-- The rig rehearsal (`rehearsal.py:645-661`) waits for a signed note from a rig verifier with a rig
-  key (S4).
-- After an emergency revocation every archived note may be signed by the revoked key; R2 then walks
-  from genesis, or a clean `restore audit` stands for it.
-
-### 9.5 Bucket replacement
-
-A replaced backup bucket has a new name. Notes for the old bucket fail rule 3 and custody's step 4,
-so the gates close until the verifier has walked the new bucket through `published_bound`
-(1n's rule, carried in the checkpoint file) and custody is redeployed with the new name. The
-replacement manifest includes every `verifier-notes/` object, so the audit does not flood with
-`MissingInBackup`. A replaced primary bucket has a new name too, so no existing `fbx-primary` covers
-it until the audit binds it.
+- A clean `restore audit` for the same head stands for R2; on success both end the same way
+  (`main.rs:1128-1175`). The 1zp runbook says so.
+- Trading reopens after R2. Deposits and withdrawals wait: rails stay paused until a two-key
+  `rail_resumed`, which the writer refuses until its own genesis audit of the primary is clean
+  (`001zp` sections 13.2, 14 and 17).
+- The exchange stops writing `audit-checkpoints/`; R2 stops reading them; existing ones stay, locked
+  and ignored. `audit_checkpoint` and `publish_audit_checkpoint` are removed.
+- `verifier-notes/` is never a cut source; the cut stays 1n's backup first gap (`001n:216-221`), and
+  `new-generation` refuses a cut below the newest valid archived note's `seq`.
+- Recovery's segment reads skip non-generation prefixes (`store.rs:191-224`).
+- After an emergency revocation, notes signed by the revoked key are ignored, so R2 uses step 3.
+- A replaced backup bucket has a new name: notes for the old one fail rule 3 and custody's step 4
+  until the verifier has walked the new bucket through `published_bound` and custody is redeployed.
+  The replacement manifest carries `verifier-notes/` objects.
 
 ## 10. Deployment
 
@@ -676,569 +486,438 @@ it until the audit binds it.
 
 | Part | What |
 | --- | --- |
-| VPC | `fbx-pilot-verifier`, `10.82.0.0/16`, us-west-2, with DNS support and DNS hostnames on; one public subnet `10.82.0.0/24`; an internet gateway; an S3 gateway endpoint for us-west-2 (free). |
-| Peering | `aws_vpc_peering_connection` from the verifier VPC to the exchange's VPC in us-east-1 (today its default VPC, `172.31.0.0/16`), accepted by `aws_vpc_peering_connection_accepter`. |
-| Routes | Verifier subnet: the exchange's private address /32 to the peering, `0.0.0.0/0` to the internet gateway. Exchange VPC: the verifier's private address /32 to the peering. No /16 is routed, so the verifier cannot reach the rest of the default VPC. |
-| Verifier egress | TCP 443 to `0.0.0.0/0`: ECR (API, registry and its layer bucket in us-east-1), S3 in us-west-2 (through the endpoint) and us-east-1 (the audit), CloudWatch in us-east-1, STS. TCP 9445 to the exchange's private /32 only. Nothing else. |
+| VPC | `fbx-pilot-verifier`, `10.82.0.0/16`, us-west-2; DNS support and hostnames on; public subnet `10.82.0.0/24`; internet gateway; S3 gateway endpoint (free). |
+| Peering | Verifier VPC to the exchange's VPC in us-east-1 (its default VPC, `172.31.0.0/16`), with an accepter in us-east-1. |
+| Routes | Verifier: the exchange's private /32 to the peering, `0.0.0.0/0` to the gateway. Exchange VPC: the verifier's private /32 to the peering. No /16 is routed. |
+| Verifier egress | TCP 443 to `0.0.0.0/0` (ECR and its layer bucket, S3 in both regions, CloudWatch, STS); TCP 9445 to the exchange's private /32. Nothing else. |
 | Verifier ingress | TCP 22 from the operator's /32. |
-| Exchange ingress | TCP 9445 from the verifier's private /32, by `aws_instance.verifier[0].private_ip` (cross-region peering cannot reference the other region's groups). |
-| Listener | The exchange's verifier listener on port 9445 of its private address, by a new overlay `deploy/aws/compose.pilot-verifier.yaml` (as the custody overlay does for 9443). It answers only 1n's two calls, over mutual TLS with `verifier_ca`. Traffic to the Elastic IP on 9445 lands on the same private address and the group refuses it. |
-| Server name | The verifier dials the exchange's private address; the server certificate carries it as an IP SAN, or the verifier pins the server key. S5 tests one. |
-| Host | `t4g.small`, Ubuntu, 20 GB encrypted root, IMDSv2, Elastic IP, all with `count` on `verifier_host`. Start order: chrony, then `fbx-verifier.service`, the `fbx-exchange` image by digest. |
+| Exchange ingress | TCP 9445 from the verifier's private /32 (cross-region peering cannot reference groups). |
+| Listener | The verifier listener on port 9445 of the exchange's private address, by `deploy/aws/compose.pilot-verifier.yaml`, mutual TLS with `verifier_ca`, 1n's two calls only. Traffic to the Elastic IP on 9445 reaches the same address and is refused by the group. |
+| Server name | The certificate carries the private address as an IP SAN, or the verifier pins the server key (S5 tests one). |
+| Host | `t4g.small`, Ubuntu, 20 GB encrypted, IMDSv2, Elastic IP; all with `count` on `verifier_host`. |
 
-**Why 443 to everywhere.** ECR, CloudWatch and STS have no stable prefix list. Interface endpoints
-would cost hourly per service and zone. 443 to `0.0.0.0/0` through the internet gateway costs
-nothing beyond the public IPv4 already counted, and mutual TLS and SigV4 protect what is sent.
-
-**Time and DNS.** chrony uses the Amazon Time Sync endpoint, a link-local address
-(`deploy/aws/chrony.host.conf`, `pilot-common.yml:25-46`). DNS uses the VPC's Route 53 Resolver.
-Our understanding is that security groups do not filter either path; **to confirm in S6** by the
-connectivity test. If they are filtered, egress adds UDP 123 to the time endpoint's /32.
-
-When 1p slice 9d moves the exchange to `10.81.0.0/16`, the peering, the routes and the rule move
-with it; `10.82.0.0/16` overlaps neither range. Peering adds no hourly charge.
+443 to everywhere is used because ECR, CloudWatch and STS have no stable prefix list and interface
+endpoints cost hourly; it adds no charge. chrony uses the link-local Time Sync endpoint and DNS the
+VPC resolver; we understand security groups do not filter either, **to confirm in S6**; if they do,
+egress adds UDP 123 to the endpoint. When 1p slice 9d moves the exchange to `10.81.0.0/16`, the
+peering, routes and rule move with it.
 
 ### 10.2 IAM and bucket policy
 
-`fbx-pilot-verifier`, replacing `main.tf:133-149`:
-
-| Statement | Effect | Actions | Resource |
+| Role, statement | Effect | Actions | Resource |
 | --- | --- | --- | --- |
-| `ReadBackup` | Allow | `s3:GetObject`, `s3:GetObjectVersion`, `s3:GetObjectRetention`, `s3:GetObjectLegalHold` | backup objects |
-| `ListBackup` | Allow | `s3:ListBucket`, `s3:ListBucketVersions`, `s3:GetBucketLocation`, `s3:GetBucketVersioning`, `s3:GetBucketObjectLockConfiguration` | backup bucket |
-| `AuditPrimary` | Allow | `s3:ListBucket`, `s3:ListBucketVersions`, `s3:GetObjectRetention`, `s3:GetObjectLegalHold`, `s3:GetReplicationConfiguration` | primary bucket and objects; no `s3:GetObject` |
-| `Metrics` | Allow | `cloudwatch:PutMetricData` with `cloudwatch:namespace` = `FBX/Verifier` | `*` |
-| `NeverSecrets` | Deny | `ssm:*`, `secretsmanager:*`, `kms:Decrypt` | `*` |
-| `NeverDatabaseBackup` | Deny | `s3:*` | the database-backup bucket and its objects (`recovery.tf:32`) |
-| `NeverWrite` | Deny | `s3:Put*`, `s3:Delete*`, `s3:BypassGovernanceRetention`, `s3:Replicate*` | `*` |
+| verifier `ReadBackup` | Allow | `s3:GetObject`, `s3:GetObjectVersion`, `s3:GetObjectRetention`, `s3:GetObjectLegalHold` | backup objects |
+| verifier `ListBackup` | Allow | `s3:ListBucket`, `s3:ListBucketVersions`, bucket configuration reads | backup bucket |
+| verifier `AuditPrimary` | Allow | `s3:ListBucket`, `s3:ListBucketVersions`, `s3:GetObjectRetention`, `s3:GetObjectLegalHold` | primary; no `s3:GetObject` |
+| verifier `Metrics` | Allow | `cloudwatch:PutMetricData`, namespace `FBX/Verifier` | `*` |
+| verifier `NeverSecrets` | Deny | `ssm:*`, `secretsmanager:*`, `kms:Decrypt` | `*` |
+| verifier `NeverDatabaseBackup` | Deny | `s3:*` | the database-backup bucket (`recovery.tf:32`) |
+| verifier `NeverWrite` | Deny | `s3:Put*`, `s3:Delete*`, `s3:BypassGovernanceRetention`, `s3:Replicate*` | `*` |
+| writer `ReadBackupForRecovery` | Allow | `s3:GetObject`, `s3:GetObjectVersion`, `s3:GetObjectRetention` | backup objects (R2) |
+| writer `HeldMetrics` | Allow | `cloudwatch:PutMetricData`, namespace `FBX/VerifierHeld` | `*` |
 
-The role keeps `AmazonEC2ContainerRegistryReadOnly`. The records buckets use SSE-S3, so reads need
-no KMS. The host is administered by SSH; if it moves to Session Manager, the `ssm:*` deny must
-narrow to parameter reads and `ssm:SendCommand`. The writer role gains `cloudwatch:PutMetricData`
-limited to `FBX/VerifierHeld`. Both records buckets' policies gain `DenyUnreplicatedPuts`: deny
-`s3:PutObject` when `s3:x-amz-server-side-encryption-customer-algorithm` is present, or when
-`s3:x-amz-server-side-encryption` is present and not `AES256`. IAM Access Analyzer validates all of
-them before apply (`001n:290`).
+Both records buckets gain three **separate** Deny statements on `s3:PutObject` (each is an alternative):
+an SSE-C header present (`Null` false on `s3:x-amz-server-side-encryption-customer-algorithm`); an
+encryption header present and not `AES256` (`Null` false and `StringNotEquals` on
+`s3:x-amz-server-side-encryption`); a storage-class header present and not `STANDARD` (`Null` false
+and `StringNotEquals` on `s3:x-amz-storage-class`). They do **not** refuse multipart uploads (which
+`s3:PutObject` also authorizes); rule 8 refuses a multipart segment instead. The exchange's real put
+carries none of these headers (`store.rs:600-607`) and stays allowed; replication uses
+`s3:ReplicateObject` and is unaffected. S5 tests both. IAM Access Analyzer validates all policies
+before apply.
 
 ### 10.3 Alarms
 
-All in us-east-1, `treat_missing_data = breaching`, with `count` on `verifier_host`. "Page" sends to
-`fbx-pilot-alerts`; "warn" has no action and shows on the alarm list.
+In us-east-1, missing data breaching, `count` on `verifier_host`, to `fbx-pilot-alerts`:
 
-| Alarm | Metric | Fires | Kind |
-| --- | --- | --- | --- |
-| `fbx-pilot-verifier-heartbeat` | `Heartbeat`, Sum, 60 s | below 1 for 2 periods: about 3 minutes before the gates close | page |
-| `fbx-pilot-verifier-integrity` | `IntegrityBreach`, Maximum, 60 s | 1 or more for 1 period | page |
-| `fbx-pilot-verifier-lag-warn` | `OldestUnverifiedAgeSeconds`, Maximum, 60 s | above 60 for 2 periods | warn |
-| `fbx-pilot-verifier-lag` | `OldestUnverifiedAgeSeconds`, Maximum, 60 s | above 170 for 2 periods | page |
-| `fbx-pilot-verifier-audit` | `AuditIncomplete`, Maximum, 900 s | 1 for 2 periods | page |
-| `fbx-pilot-verifier-primary-finding` | `PrimaryFinding`, Maximum, 900 s | 1 or more for 1 period | page |
-| `fbx-pilot-verifier-primary-lag` | `FbxPrimaryLagSegments`, Maximum, 900 s | above 20,000 for 2 periods (80% of R2's 25,000) | page |
-| `fbx-pilot-verifier-held-note-age` | `FBX/VerifierHeld HeldNoteAgeSeconds`, Maximum, 60 s | above 60 for 2 periods | page |
-| `fbx-pilot-verifier-two-keys`, `fbx-pilot-custody-two-keys` | `PinnedNoteKeys` from the exchange host, and from custody, Minimum, 1 day | 2 for 7 periods | page |
+| Alarm | Metric, period | Fires |
+| --- | --- | --- |
+| heartbeat | `Heartbeat` Sum, 60 s | below 1 for 2 periods |
+| integrity | `IntegrityBreach` Max, 60 s | ≥ 1 for 1 period |
+| lag | `OldestUnverifiedAgeSeconds` Max, 60 s | above 120 for 1 period |
+| audit | `AuditIncomplete` Max, 3,600 s | 1 for 2 periods |
+| primary finding | `PrimaryFinding` Max, 3,600 s | ≥ 1 for 1 period |
+| held-note age | `FBX/VerifierHeld HeldNoteAgeSeconds` Max, 60 s | above 60 for 2 periods |
+| two keys (exchange), two keys (custody) | `PinnedNoteKeys` Min, 1 day | 2 for 7 periods |
 
-**The lag page's number.** A record waits on the gates for as long as its segment is unverified,
-and a gate refuses at 5 minutes (`VERIFIED_RUN_MAX_AGE`). The page must arrive before an unverified
-segment reaches that age: 300 s, less the alarm's two 60-second periods, less one 10-second pass,
-leaves 170 s. The warning at 60 s keeps 1n's "pending over 60 seconds" without paging on a normal
-replication tail. S6 measures the real tail at pilot load.
+**What the lag page can promise.** The metric is a sample put once a minute; a 60-second alarm
+evaluates after its period closes, plus CloudWatch's ingestion delay, plus delivery. So the page comes
+at roughly 120 + 60 (sampling) + 60 (period) + delay seconds of age: it **may follow** the 5-minute
+point. The gate closing is the fail-safe; the page is for speed. A high-resolution metric and 10-second
+alarm would cut about 100 seconds for about $3 a month (high-resolution alarm $0.30 instead of $0.10,
+and six times the metric calls); not adopted. S6 measures the real delay and the replication tail.
 
-The `FBX/VerifierHeld` metrics come from a timer on the exchange host, like the database-backup
-freshness timer (`001zp` section 3.2): the held note's age (86,400 on a 503) and the number of keys
-in `FBX_VERIFIER_NOTE_KEYS`, which the restore command uses too, so R2's pins are covered. Custody
-(C1) puts its own `PinnedNoteKeys` in `FBX/CustodyHeld`. S5 confirms that CloudWatch accepts seven
-one-day periods; if not, the runbook's weekly check replaces that alarm. The replication alarms stay
-(`main.tf:664-703`).
+The `FBX/VerifierHeld` metrics come from an exchange-host timer (held-note age, 86,400 on a 503; the
+number of keys in `FBX_VERIFIER_NOTE_KEYS`, which R2 uses too). Custody (C1) puts its own
+`PinnedNoteKeys`. S5 confirms CloudWatch accepts seven one-day periods, else the runbook's weekly check
+replaces those alarms. The replication alarms stay.
 
-### 10.4 Keys: making, rotating and revoking
+### 10.4 Keys
 
-**Making.** The owner runs `fbx-operator note-key <deployment>-<n>` (new in S1) on the offline
-device. It prints the vkey and writes the private file. Ansible copies the file once, with
-`no_log`, from an operator-local path to `/opt/fbx/state/verifier/note.key` (0600, `fbx`). It is
-never in git, Terraform state or Ansible variables (`001p` section 5).
+**Making.** `fbx-operator note-key <deployment>-<n>` (S1) on the offline device prints the vkey and
+writes the private file; Ansible copies it once with `no_log` to `/opt/fbx/state/verifier/note.key`
+(0600). Never in git, state or variables.
 
-**Rotating** (planned, old key trusted):
+**Rotating:**
+1. Make key `-2`; pin it as slot B on the exchange, custody and R2; deploy.
+2. Switch the verifier's key file. The exchange archives a slot-B note at once (section 9.1).
+3. Once a slot-B note is accepted, holder and custody refuse slot A (`note_retired_key`); after a
+   restart this re-arms on the first slot-B note.
+4. Check the slot-B note in both buckets: retention `COMPLIANCE` on the primary key, and the same key
+   with the same ETag in the backup.
+5. Remove slot A everywhere. The two-keys alarms page if this waits 7 days.
 
-1. Make key `-2`. Pin it as slot B on the exchange, custody and R2's settings. Deploy.
-2. Switch the verifier's key file. Notes are now signed by slot B; the exchange archives one at
-   once, even at an unchanged sequence (section 9.1).
-3. **Ratchet.** Once the holder or custody accepts a slot-B note, it refuses slot-A notes
-   (`note_retired_key`). After a restart it re-arms on the first slot-B note, within one pass.
-4. Check that slot-B note in **both** buckets: `aws s3api get-object-retention` on the primary key
-   shows `COMPLIANCE` with the segments' date, and the same key exists in the backup with the same
-   ETag.
-5. Remove slot A everywhere and deploy. The two-keys alarm pages if this waits 7 days.
-
-**Emergency revocation** (key stolen or suspected, so old signatures cannot be trusted):
-
-1. Remove that key's pin at once from the exchange, custody and R2. All gates close.
-2. R2 ignores every note signed by the revoked key, archived ones included (section 9.4).
-3. Build a new verifier host with a new key. Its old checkpoint file is not trusted, so it walks
-   from launch, and the gates stay closed for that walk (section 7.1: about 4.4 hours at one month,
-   2.2 days at one year).
+**Emergency revocation:** remove the key's pin at once everywhere (gates close); R2 ignores its notes
+(section 9.3); build a new verifier host with a new key, which walks from launch (section 7.1).
 
 ## 11. Threat model
 
-"Before" is specs 1n and 1o as written: an unsigned five-field position and unsigned R2
-checkpoints. "After" is this plan. **The verifier is a trusted signer:** a valid signature proves
-who signed, not that the signer read the bucket.
+**The verifier is a trusted signer:** a signature proves who signed, not that the signer read the
+bucket. "Before" is 1n and 1o as written.
 
-| Who | Before: can make the system believe | After: can make the system believe |
+| Who | Before | After |
 | --- | --- | --- |
-| **Compromised exchange host** (writer role, journal, its own TLS keys) | Any fresh position, by setting its in-memory holder; custody then signs and broadcasts records the backup lacks. A different record at a sequence custody acts on. A forged `audit-checkpoints/` object, so R2 skips the prefix. | Nothing fresh: it holds no note key. It can withhold notes (gates close: safe), replay an older valid one (stale at use, or a shorter prefix), or archive an older note so R2 skips less or uses an older `fbx-primary`. A fake record line fails custody's hash proof. It still defeats its own address gate and anything not gated. |
-| **Compromised verifier host alone** (note key, read-only S3, verifier TLS leaf) | Any position whose record the exchange has. | It can sign a prefix the backup does not fully hold, with any past time: rule 8 stops only a missing or different *last* segment. An honest exchange still refuses a note whose head or custody lines disagree with its journal (rules 4 and 7), so custody acts only on journaled records. It can sign `fbx-primary` falsely, so R2 skips a primary prefix that was not checked; the genesis audit before money (1zp section 13) still walks it. |
-| **Both hosts compromised** | Everything above. | **Custody can be made to act on a made-up record:** the verifier signs a custody line, and the exchange skips rules 4, 7 and 8 and serves a matching made-up line. Custody's other checks still apply (the lease, its own terms, 1zs's owner inventory and the hardware wallet under Variant M). |
-| **Lying storage provider** | That a missing or changed copy is present. | It can hide or delay objects: the note stays behind (safe). Wrong bytes fail the hash walk. It can claim a lock or copy it does not keep; only restore drills (`001n` section 4) test that. Residual. |
-| **AWS account administrator** (shared account, D10) | Everything. | Still everything. They can snapshot the verifier's volume and read the key, change roles, policies, alarms and pins, stop either host, and turn off CloudTrail. Compliance mode stops them shortening a lock or deleting a locked version, even as root. Accepted for the pilot. |
+| **Compromised exchange host** | Any fresh position; custody acts on records the backup lacks; a different record at a sequence; a forged R2 checkpoint. | Nothing fresh. It can withhold notes (safe), replay an older note (stale at use, or a shorter prefix), or archive an older note (R2 skips less). A fake line fails custody's proof. It still defeats its own address gate. |
+| **Compromised verifier host alone** | Any position whose record the exchange has. | A prefix the backup does not fully hold, with any past time; rule 8 stops only a missing or different last segment. An honest exchange refuses notes whose head or custody lines disagree with its journal, so custody acts only on journaled records. R2 can skip a backup prefix that is not intact; money still waits for the genesis audit. |
+| **Both hosts** | Everything. | **Custody can act on a made-up record:** the verifier signs a line, and the exchange serves a matching made-up one. Custody's other checks remain (lease, its own terms, the owner inventory, the hardware wallet under Variant M). |
+| **Lying storage provider** | That a copy is present. | It can hide or delay objects (the note stays behind) or claim a lock or copy it does not keep; only restore drills test that. |
+| **AWS administrator** (shared account) | Everything. | Still everything, except shortening a compliance lock or deleting a locked version. Accepted for the pilot. |
 
-**Limits of what a note and R2 prove.**
-- The guarantee does not cover administrator-level changes to bucket policies, roles or
-  replication made after a check.
-- Lock metadata is mutable where the rules allow: the operator role can change legal holds
-  (`main.tf` operator policy), and the audit reads locks only when it first sees a key. A later
-  hold change on an old key is not seen; compliance retention cannot be shortened.
-- R2 does not consult the newest audit state. It can use an older valid signed note, and that
-  note's `fbx-primary`, after a later finding. That lets R2 skip a primary prefix the audit once
-  found equal. It does not let R2 skip anything no signed note covered, and it does not touch the
-  backup path. A reset reaches R2 as soon as the exchange archives the next note, at once on any
-  change of `fbx-primary` (section 9.1); a compromised exchange can delay that (row 1).
-- ETag equality is MD5 for these uploads. Equal size and MD5 for different bytes would need a
-  crafted collision written past the create-only, delete-denying policy, an administrator's power.
+**Limits.** No note covers administrator changes to policies, roles or replication. Legal holds stay
+mutable (the operator role sets them) and the audit reads each key's locks once. ETag equality is an
+MD5 match; the writer role creates objects, so it could create a colliding pair, which matters only
+when both hosts are compromised. R2 may use an older valid note; that only shortens what it skips.
 
-**Production items, not pilot:**
-- **A second witness:** an independent verifier with its own key, host and account, whose
-  signature custody and R2 also require. C2SP notes carry several signatures.
-- **A separate account for the verifier.** Plan 1zze (`specs/001zze-production-records.md`, branch
-  `q/27`) puts production in its own account, away from the pilot, with the exchange and verifier
-  together; a verifier account apart from the exchange's is a further item on top of 1zze.
+**Production items:** a second, independent witness whose signature custody and R2 also require; a
+verifier account apart from the exchange's. Plan 1zze (branch `q/27`) puts production in its own
+account with the exchange and verifier together; a separate verifier account is a further item.
 
 ## 12. Failure modes
 
-"Closed" means the gate refuses; "prefix" means records up to the note's sequence pass and later
-ones wait. Custody's gates (deposit cursor, signing authorization, first broadcast) follow one
-rule. Trading is never gated.
+Trading is never gated. "Prefix": records up to the note's sequence pass. Custody's gates share a rule.
 
-| Event | Verifier | Exchange address gate | Custody gates | Alarm |
-| --- | --- | --- | --- | --- |
-| Verifier down | No notes. | Held note ages; closed 5 minutes after `verified_at`. | Same, on custody's clock. | Heartbeat, held-note age |
-| Bucket lag, steady or growing | Signs the prefix each pass. | Prefix. | Prefix, by exact record. | Lag warn at 60 s, lag page at 170 s |
-| Gap (a copy failed) | Signs the prefix, still fresh. | Prefix; later records wait for Batch Replication. | Same. | Replication failure, lag |
-| Mismatch, second version, delete marker or weak lock in the backup (walk or audit) | Signs nothing; latched if from the audit. | Closed at 5 minutes. | Same. | Integrity, then heartbeat |
-| Primary bucket outage, with or without an exchange restart | Unaffected (D1); the audit fails. | Prefix: rule 8 reads only the backup. | Prefix. | Audit incomplete |
-| A finding on the primary | Unaffected; `fbx-primary` held at 0 until repaired or acknowledged. | Unaffected. | Unaffected. | Primary finding, then primary lag |
-| More than 512 gated records in one pass, or custody returns after a backlog | Unaffected. | Unaffected. | Older records proven by hash chain. | `custody_record_unproven` after 30 passes |
-| Exchange unreachable from the verifier | No definitions, no new note. | If up, its held note ages and closes at 5 minutes. | Same. | Heartbeat, held-note age |
-| Exchange restarts | Next pass's note is taken (10 s). | Closed until then. | Same. | None |
-| Recovery (new generation) | Resumes from its checkpoint, or walks from launch (section 7.1). | Closed until a note of the new generation. | Same; custody re-learns positions. | Heartbeat during a walk |
-| Clock fault on the verifier, or clock behind its floor | Signs nothing. | Closed at 5 minutes. | Same. | Heartbeat; integrity if the floor is over 5 minutes ahead |
-| Clock fault on the exchange | Notes refused (`note_clock`). | Closed. | `GET verified_run` answers 503. | Held-note age |
-| Clock fault on custody | Unaffected. | Unaffected. | Closed. | Custody's own clock page |
+| Event | Verifier | Address gate and custody gates | Alarm |
+| --- | --- | --- | --- |
+| Verifier down | No notes. | Closed 5 minutes after the last `verified_at`. | Heartbeat, held-note age |
+| Bucket lag, steady or growing | Signs the prefix. | Prefix. | Lag past 120 s |
+| A copy failed | Signs the prefix. | Prefix; later records wait for Batch Replication. | Replication, lag |
+| Backup mismatch, version, marker or weak lock | Signs nothing until cleared. | Closed at 5 minutes. | Integrity |
+| Primary outage, exchange running | Unaffected; audit incomplete. | Prefix (rule 8 reads only the backup). | Audit |
+| Primary finding | Signing continues. | Unaffected. | Primary finding |
+| Over 512 gated records in a pass, or a custody backlog | Unaffected. | Older records proven by chain. | `custody_record_unproven` after 30 passes |
+| Exchange unreachable from the verifier | No new note. | Closed at 5 minutes. | Heartbeat, held-note age |
+| Exchange restarts | Next note taken within 10 s. | Closed until then. | None |
+| Recovery | Resumes or walks from launch. | Closed until a new-generation note. | Heartbeat |
+| Verifier clock fault or behind its floor | Signs nothing. | Closed at 5 minutes. | Heartbeat; integrity past 5 minutes |
+| Exchange or custody clock fault | — | Closed at that consumer. | Held-note age, or custody's page |
 
 ## 13. Format gate (spec 001a)
 
-This plan changes **no journal record, no replay acceptance rule and no snapshot encoding.**
-
-- The note is not a record. It is held in the exchange's memory, served by a route, and stored as
-  an object under `verifier-notes/`. Replay and snapshot restore never read it; recovery's segment
-  reads skip non-generation prefixes (section 9.4).
-- The verifier's checkpoint file is the verifier's own file (`001n:153-156`); it gains fields.
-- R2's starting point changes. R2 is a check before reopening, not replay.
-- The records route reads stored lines and writes nothing. Rule 8 rebuilds segment bytes from
-  existing rows and writes nothing.
-
-`git diff 1e088cd3 -- crates/fbx-journal check/journal_lines.py check/snapshot_encoding_*.py`
-must stay empty through every slice; each slice's PR states that it is.
+No journal record, replay acceptance rule or snapshot encoding changes. The note is not a record: it
+lives in the exchange's memory, a route and `verifier-notes/` objects, which replay never reads. The
+checkpoint file is the verifier's own. R2 is a check before reopening, not replay. The records route,
+rule 8 and the definitions' new `time` read stored rows and write nothing.
+`git diff 1e088cd3 -- crates/fbx-journal check/journal_lines.py check/snapshot_encoding_*.py` must stay
+empty through every slice.
 
 ## 14. Cost
 
-Estimate, USD a month, first month. It reuses 1n section 5's rates (fetched 2026-11-16) and its
-workload (432,720 objects a month). Recheck at apply time; this is not a quote.
+USD a month, at 1zp's measured pilot rate of **7,250 segments an hour** (`001zp:551`; 5.22 million a
+month, 12 times 1n's planning figure), with 1n's request prices (fetched 2026-11-16). Estimates to
+recheck at apply; not a quote. Retained objects per bucket: about 2.6 million (first-month average),
+63.5 million (one year), 444.7 million (seven years).
 
-| Item | Calculation | Month |
-| --- | --- | ---: |
-| Verifier EC2 | Oregon `t4g.small`, $0.0168/hour × 720 | $12.10 |
-| Disk and public IPv4 | 20 GB gp3 $1.60; $0.005/hour × 720 $3.60 | $5.20 |
-| Backup reads | Four GET-class per object (1n) | $0.69 |
-| Backup version checks | One LIST per new object, $0.005/1,000 × 432,720 | $2.16 |
-| Audit listings | Incremental runs about 6,600 LISTs; daily sweeps about 13,000 in the first month (`python3 -c 'print(216e3/1000*2*30)'`); at $0.005/1,000 | $0.10 |
-| Lock reads | Four GET-class per new object (two buckets, retention and hold), $0.004/10,000 × 1,730,880 | $0.69 |
-| Holder's rule 8 | One LIST per note with a new sequence, at most 259,200 × $0.005/1,000 | $1.30 |
-| Custom metrics and alarms | Nine metrics (six verifier, two exchange host, one custody) × $0.30; ten alarms (two-keys counts twice) × $0.10 | $3.70 |
-| Metric calls | Three hosts, once a minute: 129,600 × $0.01/1,000 (rate to confirm) | $1.30 |
-| Notes across regions | Worst case 49 KB × 8,640 a day × 30 at $0.02/GB | $0.25 |
-| **Total** | `python3 -c 'print(round(12.10+5.20+0.69+2.16+0.10+0.69+1.30+3.70+1.30+0.25,2))'` | **~$27.49** |
+| Item | Calculation | First month | One year | Seven years |
+| --- | --- | ---: | ---: | ---: |
+| Host | `t4g.small` $12.10, 20 GB gp3 $1.60, IPv4 $3.60 | 17.30 | 17.30 | 17.30 |
+| Segment reads | GET + HEAD per segment: 10.44 million × $0.0004/1,000 | 4.18 | 4.18 | 4.18 |
+| Per-pass reads | 259,200 passes × (2 LISTs, the batched page and launch, at $0.005/1,000, + 3 GET-class) | 2.90 | 2.90 | 2.90 |
+| Primary lock reads | 2 per new key × 5.22 million × $0.0004/1,000 | 4.18 | 4.18 | 4.18 |
+| Incremental audit | about 13,000 LISTs | 0.07 | 0.07 | 0.07 |
+| Weekly sweep, requests | pages × 2 buckets × 4.3 weeks × $0.005/1,000 | 0.11 | 2.73 | 19.12 |
+| Weekly sweep, transfer | primary pages listed from us-west-2, about 0.45 MB a page (estimate), $0.02/GB | 0.10 | 2.46 | 17.21 |
+| Rule 8 | one LIST per new sequence, 259,200 × $0.005/1,000 | 1.30 | 1.30 | 1.30 |
+| Across regions | notes (worst 49 KB) and definition pages (15 KB) every 10 s, $0.02/GB | 0.33 | 0.33 | 0.33 |
+| Metrics and alarms | 8 metrics × $0.30, 8 alarms × $0.10 | 3.20 | 3.20 | 3.20 |
+| Metric calls | three hosts once a minute, 129,600 × $0.01/1,000 (rate to confirm) | 1.30 | 1.30 | 1.30 |
+| **Total** | | **~34.96** | **~39.94** | **~71.08** |
 
-The daily sweep grows with retained objects: at seven years, 36.35 million objects per bucket
-(`001n:246`) give about 2.18 million LISTs a month, about $10.90 (`python3 -c 'print(36.35e6/1000*2*30*0.005/1000)'`),
-against 1n's $261.72 for hourly full listings (`001n:268`).
+Totals: `python3 -c 'N=7250*24*30;f=lambda o:o/1000*2*4.3*0.005/1000+o/1000*4.3*0.45/1000*0.02;b=17.30+2*N*4e-7+259200*(2*5e-6+3*4e-7)+2*N*4e-7+0.07+259200*5e-6+0.33+3.20+1.30;print([round(b+f(o),2) for o in (N/2,N*12.17,N*85.19)])'`.
 
-**One-off, for S6:** a `t3.small` exchange host in us-east-1 for about a week, $0.0208/hour × 168,
-with 20 GB gp3 and a public IPv4 for the week: about $3.49 + $0.37 + $0.84 = **~$4.70**. The proof
-buckets hold a few thousand small objects for one day. S6 also measures the real request count per
-segment on S3 and prices it at four segments a second.
+- **Batching** the version reads (one page per pass, section 7.1 step 4) keeps per-segment listing
+  out; one LIST per segment would add $26.10 a month.
+- **S3 Inventory** in place of the weekly sweep's listing would cost about $9.56 a month at seven years
+  (444.7 million objects × 2 buckets × 4.3 × $0.0025 per million) against $36.33, and would remove the
+  cross-region transfer. Listing the primary from inside us-east-1 would remove only the transfer,
+  $17.21.
+- **One-off, S6:** a `t3.medium` proof host for a week, $0.0416/hour × 168, with 60 GB gp3 and an IPv4
+  address: about $6.99 + $1.12 + $0.84 = **~$8.95**.
+- **R2** reading the backup: under $0.01 a recovery (section 9.2).
 
 ## 15. Slices
 
-Order: S1, S2, S3, then custody C1, then S4, S5, S6. Each slice commits failing tests first, then
-code; every test it touches must fail without its code. "Offline" means PostgreSQL and two MinIO
-servers on the box or CI, standing in for the two regions.
+Order: S1, S2, S3, custody C1, S4, S5, S6. Failing tests first, then code; every touched test fails
+without its code. "Offline" means PostgreSQL and two MinIO servers.
 
-**S2's first step is a spike:** two MinIO servers, versioned, Object Lock in compliance mode, with
-`mc replicate add` between them. Pin whether MinIO replicates the lock and the hold, and how late.
-If it cannot, the harness copies each object with its retention (`tests/support/mod.rs:142`,
-`copy_to_backup`) on a seeded delay, and the slice states that replication timing is simulated.
+**S2 starts with a spike:** two MinIO servers with compliance locks and `mc replicate add`; pin whether
+locks and holds replicate and how late. If not, the harness copies with retention (`copy_to_backup`,
+`tests/support/mod.rs:142`) on a seeded delay.
 
 ### S1. The signed note (class A)
 
-- **Files.** New `crates/fbx-note` (format, sign, verify, refusal codes, the time rule and the chain
-  proof; it depends on nothing in the workspace, so custody can use it); vectors; `fbx-budget`
-  constants; `fbx-operator note-key`; `check/fbx_note.py` and its selftest, an independent Python
-  check of the vectors using `check/ed25519_rfc8032.py`.
-- **Spike first.** The `signed_note` crate and Go's `sumdb/note` against the vectors.
+- **Files.** New `crates/fbx-note` (format, sign, verify, codes, time rule, chain proof; no workspace
+  dependency, so custody can use it); vectors; `fbx-budget` constants; `fbx-operator note-key`;
+  `check/fbx_note.py` with selftest, checking the vectors with `check/ed25519_rfc8032.py`.
 - **Tests.** `the_worked_example_verifies_byte_for_byte`;
   `a_note_signed_by_go_sumdb_note_with_the_same_key_verifies`;
   `a_note_signed_by_either_pinned_key_verifies`;
   `a_flipped_body_byte_is_refused_as_a_bad_signature`;
   `a_pinned_keys_failing_signature_refuses_the_note_beside_a_good_one`;
   `a_signature_by_an_unknown_key_alone_is_refused`;
-  `a_known_name_with_another_key_id_is_ignored`;
-  `non_canonical_base64_is_refused`;
-  `a_control_character_or_a_missing_final_newline_is_refused`;
+  `non_canonical_base64_or_a_control_character_is_refused`;
   `custody_lines_out_of_order_or_outside_floor_and_seq_are_refused`;
   `an_unknown_kind_is_ignored_not_refused`;
   `more_than_512_custody_lines_or_a_note_over_64_kib_is_refused`;
-  `the_example_deployment_is_refused_everywhere`;
-  `a_key_of_another_deployment_cannot_be_pinned`;
+  `the_example_deployment_is_refused_and_another_deployments_key_cannot_be_pinned`;
   `a_note_at_the_age_limit_is_refused_when_both_errors_point_against_it`;
-  `a_note_ahead_within_both_errors_is_accepted`;
-  `a_note_ahead_beyond_both_errors_is_refused_as_future`;
-  `a_chain_proof_reaches_an_unlisted_record_from_a_signed_anchor`;
-  `a_chain_proof_with_one_changed_line_fails`.
-- **Wrong builds to plant.** Sign the body plus the empty line; key ID without `0x0A`; accept the
-  first good signature and skip a failing one; accept non-canonical base64; ignore clock error;
-  refuse an unknown kind; check `prev` against the wrong neighbour.
-- **Offline:** all.
+  `a_note_ahead_within_both_errors_is_accepted_and_beyond_them_refused`;
+  `a_chain_proof_reaches_an_unlisted_record_and_fails_on_one_changed_line`.
+- **Wrong builds.** Sign the blank line too; key ID without `0x0A`; skip a failing signature beside a
+  good one; ignore clock error; refuse an unknown kind.
 
-### S2. The binary, the loop, the prefix fix and the audit (class A)
+### S2. Binary, loop, prefix and audit (class A)
 
-- **Files.** `crates/fbx-verifier/src/verifier.rs` (prefix on `Stop::Missing`; backup-only position
-  path; read-ahead; resume across a generation; the custody list), `checkpoint.rs`, `audit.rs`
-  (incremental and daily passes, lock comparison, `MissingInPrimary`, `fbx-primary`, the latch,
-  acknowledgements), a new `src/run.rs` (loop, signing, posting, clock floor, metrics),
-  `crates/fbx-api/src/main.rs` (`verifier`, `clear-latch`, `ack-finding`, `reset-clock-floor`), the
-  crate README.
-- **Approved test edits** (only the expectation this plan changes): the gap test
-  (`tests/pass.rs:41`) now expects the prefix run at 10 with a `verified_at`;
-  `a_changed_primary_legal_hold_stops_an_idle_pass` (`:190`) and
-  `a_second_version_in_the_primary_stops_the_pass` (`:377`) become audit findings that leave the
-  run. Each is renamed for its new outcome.
+- **Files.** `crates/fbx-verifier/src/verifier.rs` (prefix on `Stop::Missing`; backup-only; paged
+  versions; read-ahead; resume across a generation; custody list), `checkpoint.rs`, `audit.rs`
+  (section 7.2's two passes; section 7.3's findings), new `src/run.rs` (loop, posting, clock floor,
+  metrics), `main.rs` (`verifier`, `clear-latch`, `ack-finding`, `reset-clock-floor`); the definitions'
+  `time` in `fbx-io` and `internal_protocol.rs`.
+- **Approved edits:** the gap test (`tests/pass.rs:41`) expects the prefix at 10 with a time; the tests
+  at `:190` and `:377` become primary findings that leave the run (renamed).
 - **Tests.** `a_gap_signs_the_verified_prefix_and_then_the_head_once_filled`;
-  `under_steady_load_with_replication_lag_every_pass_signs_a_note` (a writer cuts a segment every
-  250 ms for 120 s with replication 2 to 5 s behind, seeded; every pass signs and the held note is
-  never older than two passes);
-  `a_growing_backlog_raises_the_oldest_unverified_age_while_the_sequence_still_rises`;
+  `under_steady_load_with_replication_lag_every_pass_signs_a_note` (a segment every 250 ms for 120 s,
+  replication 2–5 s behind, seeded);
+  `a_missing_segment_inside_the_window_signs_only_the_prefix_although_later_reads_finished`;
+  `an_integrity_failure_beyond_the_first_gap_is_acted_on_only_when_the_gap_fills`;
+  `the_oldest_unverified_age_counts_from_the_record_time_and_survives_a_restart`;
   `a_stopped_primary_does_not_stop_the_note`;
-  `a_backup_mismatch_second_version_delete_marker_or_weak_lock_signs_nothing`;
-  `an_audit_finding_in_the_backup_latches_until_cleared`;
-  `a_primary_second_version_is_an_audit_finding_not_a_stopped_note`;
-  `a_changed_primary_legal_hold_is_an_audit_finding`;
-  `a_segment_missing_from_the_primary_resets_fbx_primary_and_pages`;
-  `the_incremental_audit_lists_only_keys_past_each_mark`;
-  `the_lock_check_sees_each_new_verifier_note_once`;
-  `a_clean_incremental_run_raises_fbx_primary_to_the_sequence_fixed_at_its_start`;
-  `the_daily_sweep_finds_a_delete_marker_on_an_old_key_and_resets_fbx_primary`;
-  `an_acknowledged_finding_on_a_non_segment_key_stops_resetting_fbx_primary`;
-  `a_finding_on_an_active_chain_segment_cannot_be_acknowledged`;
-  `a_clock_fault_or_a_clock_behind_the_floor_signs_nothing`;
-  `the_clock_floor_is_saved_only_after_the_exchange_answers_200`;
-  `a_floor_more_than_five_minutes_ahead_pages_and_reset_clears_it`;
-  `the_note_lists_every_gated_record_through_its_sequence_and_raises_the_floor_past_512`;
+  `a_backup_mismatch_version_marker_or_weak_lock_signs_nothing`;
+  `a_backup_finding_from_the_audit_holds_until_clear_latch_finds_the_key_clean`;
+  `a_primary_finding_on_an_active_chain_segment_cannot_be_acknowledged`;
+  `a_primary_finding_on_a_snapshot_key_can_be_acknowledged_pages_and_expires`;
+  `a_weekly_sweep_finding_stays_open_until_its_key_is_rechecked`;
+  `the_incremental_mark_does_not_pass_a_young_key_or_one_missing_from_either_bucket`;
+  `a_new_generation_prefix_gets_its_own_mark`;
+  `the_clock_floor_is_saved_only_after_a_200_and_resets`;
   `one_pass_over_more_than_512_gated_records_lists_the_newest_and_sets_the_floor`;
-  `a_restart_keeps_the_custody_list_from_the_checkpoint_file`;
-  `after_a_recovery_the_verifier_resumes_when_its_last_segment_is_inherited`;
-  `after_a_recovery_that_drops_its_last_segment_the_verifier_walks_from_launch`;
-  `a_checkpoint_without_the_new_fields_walks_again_from_launch`;
+  `after_a_recovery_the_verifier_resumes_only_when_its_last_segment_is_inherited`;
   `the_required_retention_follows_fbx_retention_days`;
-  `production_refuses_a_custom_storage_endpoint`;
-  `a_refused_or_timed_out_post_is_signed_again_next_pass`;
-  `every_minute_puts_the_six_metrics`, against a local listener that speaks the CloudWatch query
-  protocol.
-- **Wrong builds to plant.** Sign the pinned head instead of the prefix; sign a prefix after a
-  mismatch; refresh `verified_at` after a failed read; keep a primary read on the position path;
-  save the clock floor before the 200; measure lag as time since the sequence rose; raise
-  `fbx-primary` after a run with a finding; resume without re-reading the backup copy.
-- **Offline:** all but real CloudWatch, which S6 shows.
+  `every_minute_puts_the_five_metrics`, against a local listener speaking the protocol the pinned SDK
+  sends.
+- **Wrong builds.** Sign the pinned head; act on a result beyond the first gap; refresh time after a
+  failed read; read the primary on the position path; save the clock floor before the 200; advance the
+  mark past a young key; clear a finding without a re-list.
 
-### S3. The consumers (class A)
+### S3. Consumers (class A)
 
-- **Files.** `crates/fbx-api/src/verified_run.rs` (holds the note; rules 1 to 8; the time rule in
-  "inside"; the ratchet), `internal_protocol.rs`, `service.rs`, `http.rs` (signature before lookups;
-  custody-line lookups; rule 8; `check_backup_position` gains the key checks), `internal.rs` (records
-  route), `main.rs` (`FBX_VERIFIER_NOTE_KEYS`, `FBX_VERIFIER_DEPLOYMENT`), the exchange-host timer.
-- **Approved test edits** (each moves from a five-field submission to a signed note made with a test
-  key; the outcome each asserts stays): in `crates/fbx-api/tests/http.rs`,
-  `deposit_address_is_pending_until_its_record_is_verified`,
-  `deposit_address_uses_the_configured_backup_position_from_start`,
-  `address_waiting_for_archive_is_rechecked_after_checkpoint_stales`,
-  `restored_deposit_address_stays_pending_until_verified`,
-  `recovered_deposit_address_stays_pending_until_new_generation_is_verified`,
-  `deposit_address_fails_closed_when_time_is_stale_future_or_untrusted`,
-  `verifier_submissions_are_checked_against_the_journal_and_keep_the_latest`,
-  `address_waiting_for_archive_is_pending_after_recovery`, the helper `recovery_wait_binding_case`,
-  `verified_run_fails_closed_when_missing_stale_or_on_another_generation`,
-  `the_bound_and_generation_guard_the_held_run`, `primary_verified_run_tracks_the_acknowledged_checkpoint`,
-  the helpers `verified_run_submission`, `post_submission`, `post_is_refused_checkpoint` and
-  `public_backup_position`, `off_chain_checkpoints_keep_the_first_holder`,
-  `equal_sequence_repeats_and_future_time_is_refused`, `malformed_submissions_are_refused`,
-  `verifier_fails_closed_without_the_journal_or_trusted_time`,
-  `a_refused_checkpoint_preserves_the_holder_and_recovery_drops_it`,
-  `a_survivor_checkpoint_naming_the_active_generation_is_accepted_after_recovery`,
-  `deposit_address_answers_name_the_account_they_are_for`,
-  `status_answers_the_true_state_stopped_and_every_route_answers_stopped_as_unknown` and
-  `a_backup_position_not_yet_known_carries_retry_after_and_its_outcome`; the holder tests in
-  `tests/verified_run.rs` and the submission cases in `tests/internal_protocol.rs`. S3 lists the
-  final set from `grep -n 'verified_run\|VerifiedRunSubmission\|backup-position' crates/fbx-api/tests/*.rs`.
+- **Files.** `crates/fbx-api/src/verified_run.rs` (rules 1–8, time rule, ratchet),
+  `internal_protocol.rs`, `service.rs`, `http.rs` (signature first; rule 8 on the read-only client),
+  `internal.rs` (records route), `main.rs` (keys, deployment), the exchange-host timer.
+- **Approved edits:** the five-field tests and helpers in `crates/fbx-api/tests/http.rs` named by
+  `grep -n 'verified_run\|VerifiedRunSubmission\|backup-position' crates/fbx-api/tests/*.rs`
+  (about 24 at `:6642-7551`, `:9896-10628`, `:11925`, `:19394`, `:19598`), plus `tests/verified_run.rs`
+  and `tests/internal_protocol.rs`: each moves to a signed note; each asserted outcome stays.
 - **Tests.** `the_holder_takes_only_a_note_signed_by_a_pinned_key`;
-  `the_signature_is_checked_before_any_journal_or_bucket_lookup`;
-  `a_replayed_older_note_moves_neither_the_held_position_nor_its_time`;
+  `the_signature_is_checked_before_any_lookup`;
+  `a_replayed_older_note_moves_neither_position_nor_time`;
   `a_note_for_another_launch_generation_or_bucket_is_refused`;
-  `a_note_whose_custody_line_disagrees_with_the_journal_is_refused`;
-  `a_note_whose_last_segment_is_missing_from_the_backup_or_differs_from_the_journal_is_refused`;
-  `after_an_exchange_restart_during_a_primary_outage_the_holder_takes_a_note`;
+  `a_note_whose_custody_line_disagrees_is_refused`;
+  `rule_8_refuses_a_segment_missing_from_the_backup_or_differing_from_its_rebuild`;
+  `rule_8_finds_an_inherited_segment_and_refuses_a_failed_rebuild_with_its_own_code`;
+  `rule_8_runs_again_after_a_failure_at_the_same_sequence`;
+  `rule_8_does_not_touch_the_writers_session`;
   `after_a_slot_b_note_a_slot_a_note_is_refused`;
-  `the_custody_listener_returns_the_held_note_byte_for_byte`;
-  `the_public_route_keeps_five_fields_and_never_shows_the_note`;
-  `a_fresh_behind_note_shows_an_address_inside_it_and_hides_one_after_it`;
+  `the_custody_listener_returns_the_note_byte_for_byte_and_the_public_route_never_does`;
   `five_minutes_after_verified_at_less_both_errors_the_address_is_hidden`;
-  `a_mainnet_start_without_a_note_key_or_with_another_deployments_key_is_refused`;
-  `the_records_route_returns_stored_lines_within_its_record_and_byte_caps`;
-  `the_verifier_listener_still_serves_only_its_two_calls`;
-  `the_host_timer_puts_the_held_note_age_and_the_pinned_key_count`.
-- **Wrong builds to plant.** Check age at acceptance only; skip the signature when the bucket
-  matches; accept an equal `seq` with an older time; re-serialise the note; serve the note on the
-  public route; list the primary in rule 8; return `Record::to_line` instead of the stored line.
-- **Offline:** all, with the S2 binary as the real verifier.
+  `the_records_route_returns_stored_lines_within_its_caps`.
+- **Wrong builds.** Age at acceptance only; re-serialise the note; list the primary in rule 8; use
+  `JournalDb::segment`; mark a failed sequence as checked.
 
 ### C1. Custody (fbx-custody repo, class A)
 
-- **Files.** `crates/fbx-custody-service/src/lib.rs` (`VerifiedRunBody`, `Gate::check_all`, the
-  records call, the chain proof with per-record state), `src/pass.rs` (cursor and broadcast gates),
-  settings for two pinned vkeys, the deployment, the backup bucket and `FBX_CUSTODY_REQUIRE_NOTE`;
-  the `FBX/CustodyHeld PinnedNoteKeys` metric. The signing gate follows with the 1zs adapter.
-  `fbx-note` comes as a git dependency on fbx-exchange at a pinned commit, with the vector test in
-  custody's CI; custody's CI needs a read key for this repo (an owner item).
+- **Files.** `crates/fbx-custody-service/src/lib.rs` (`VerifiedRunBody`, `Gate::check_all`, records
+  call, chain proof), `src/pass.rs` (cursor and broadcast gates), settings (two vkeys, deployment,
+  bucket, `FBX_CUSTODY_REQUIRE_NOTE`), its `PinnedNoteKeys` metric. `fbx-note` as a git dependency at
+  a pinned commit, with the vectors in custody's CI, which needs a read key for this repo (owner item).
 - **Tests.** `custody_advances_the_cursor_only_when_every_disposition_is_listed`;
   `custody_moves_the_cursor_over_an_empty_batch_on_a_fresh_valid_note`;
   `custody_broadcasts_only_when_its_exact_preparation_is_in_a_fresh_signed_note`;
-  `custody_refuses_a_note_the_exchange_holds_but_custody_finds_stale_on_its_own_clock`;
-  `custody_refuses_a_record_line_whose_hash_is_not_listed_or_proven`;
-  `custody_refuses_an_unsigned_or_unknown_key_note`;
-  `custody_on_a_mainnet_journal_or_with_require_note_refuses_an_answer_without_a_note`;
+  `custody_refuses_a_note_stale_on_its_own_clock`;
+  `custody_refuses_a_line_not_listed_or_proven`;
+  `custody_with_require_note_refuses_an_answer_without_a_note`;
   `after_a_600_output_deposit_custody_proves_the_oldest_dispositions_by_chain`;
   `a_batch_proof_spanning_passes_keeps_each_pending_records_hash`;
-  `after_a_backlog_of_513_gated_records_custody_proves_its_pending_record`;
-  `an_unproven_record_pages_after_30_passes`;
   `the_age_test_runs_after_the_records_call`.
-- **Wrong builds to plant.** Trust the exchange's five fields; check age once per pass; hash a
-  parsed record instead of the line's bytes; read "mainnet" from the exchange's answer; keep only
-  the lowest proven point.
-- **Offline:** regtest and the S3 exchange, as custody's suites run today.
+- **Wrong builds.** Trust the five fields; age once per pass; hash a parsed record; read "mainnet"
+  from the exchange.
 
-### S4. R2 trusts only signed notes (class A)
+### S4. R2 (class A)
 
-- **Files.** `crates/fbx-io/src/restore.rs` (section 9.2), `store.rs` (`verifier-notes/` put, skip
-  and read; remove the audit-checkpoint pair), `crates/fbx-api/src/http.rs` (stop publishing;
-  archive notes per section 9.1), `main.rs` (`restore verify` reads the keys; `new-generation`'s cut
-  rule), `check/recovery/rehearsal.py`, the rig verifier with a rig key
-  (`FBX_VERIFIER_DEPLOYMENT=rig`), and the 1zp runbook text (including the region-loss bucket
-  settings).
-- **Approved test edits.**
-  `recovery_refuses_the_prefix_breach_when_the_archive_checkpoint_hash_is_forged`
-  (`crates/fbx-io/tests/bounded_start.rs:1475`) plants a note that is validly signed but carries a
-  hash that disagrees with the archive, and now expects `r2_note_fork`;
-  `recovery_verifies_only_the_bounded_suffix_and_latches_a_breach` (`:1511`) plants a signed note at
-  `key(5)` in place of its unsigned checkpoint;
-  `recovery_rail_gate_refuses_a_forged_head_checkpoint_until_genesis_is_audited`
-  (`crates/fbx-server/tests/writer.rs:12208`) plants an unsigned checkpoint and no note: its R2
-  assertions change from `from == Some(head)` and `segments == 0` to `from == None` and the full
-  segment count, and its rail refusal stays.
-- **Tests.** `r2_from_the_backup_trusts_a_signed_note_and_walks_only_the_suffix`;
-  `r2_from_the_primary_skips_only_through_fbx_primary`;
-  `r2_from_a_primary_other_than_the_one_named_skips_nothing`;
-  `r2_from_the_primary_with_fbx_primary_zero_walks_from_genesis`;
-  `a_primary_segment_missing_below_the_note_is_not_skipped`;
+- **Files.** `crates/fbx-io/src/restore.rs` (section 9.2), `store.rs` (notes put, skip and read;
+  remove the audit-checkpoint pair), `http.rs` (archive per 9.1), `main.rs` (`restore verify` reads
+  keys and both buckets; cut rule), `check/recovery/rehearsal.py`, a rig verifier with a rig key, the
+  1zp runbook.
+- **Approved edits:** `bounded_start.rs:1475` plants a validly signed note with a disagreeing hash and
+  expects `r2_note_fork`; `:1511` plants a signed note at `key(5)`; `writer.rs:12208` plants an
+  unsigned checkpoint and no note, its R2 assertions change to `from == None` and the full count, and
+  its rail refusal stays.
+- **Tests.** `r2_levels_the_backup_then_walks_only_the_suffix_after_a_note`;
+  `r2_with_an_unreachable_or_lagging_backup_checks_the_primary_in_full`;
   `a_forged_unsigned_audit_checkpoint_no_longer_shortens_r2`;
-  `a_note_by_an_unpinned_or_revoked_key_is_ignored`;
-  `a_note_for_another_bucket_is_ignored`;
-  `a_valid_note_ahead_of_the_archived_head_refuses_and_pages`;
-  `junk_keys_ahead_of_the_head_do_not_use_up_r2s_tries`;
-  `r2_tries_at_most_16_note_objects`;
-  `the_exchange_archives_hourly_skips_an_unchanged_key_and_archives_at_once_on_a_new_fbx_primary_or_key`;
-  `a_new_key_note_is_archived_at_an_unchanged_sequence`;
-  `existing_audit_checkpoints_stay_and_are_never_read`;
+  `a_note_by_an_unpinned_or_revoked_key_or_for_another_bucket_is_ignored`;
+  `a_valid_note_ahead_or_more_than_16_keys_ahead_refuses_and_pages`;
+  `sixteen_invalid_candidates_fall_back_to_the_full_path_and_page`;
+  `two_keys_at_one_sequence_both_serve`;
+  `the_exchange_archives_every_15_minutes_and_at_once_on_a_key_change`;
   `over_its_bound_r2_refuses_then_a_clean_restore_audit_reopens_the_same_head`;
   `the_rehearsal_reaches_reopening_on_a_rig_verifiers_note`.
-- **Wrong builds to plant.** Take the newest object without a signature; skip through `seq` when
-  reading the primary; ignore `fbx-primary`'s bucket; count junk keys ahead as tries; take a note of
-  another generation or beyond the head.
-- **Offline:** all.
+- **Wrong builds.** Use a note against the primary; skip the ahead listing; count junk as tries; take a
+  note beyond the head.
 
-### S5. Deploy (class A for IAM; class B for the rest)
+### S5. Deploy (class A for IAM and policies; B otherwise)
 
-- **Files.** `deploy/aws/terraform/pilot/main.tf` (the verifier VPC with DNS on, subnet, gateway,
-  S3 endpoint, peering and accepter, /32 routes, groups and egress; section 10.2's policies and
-  `DenyUnreplicatedPuts`; the alarms with `count`; `verifier_proof` for S6), `tests/records.tftest.hcl`,
-  `deploy/aws/ansible/verifier.yml` (key file with `no_log`, unit, image by digest),
-  `deploy/aws/compose.pilot-verifier.yaml`, `pilot-phase.yml`, the exchange-host timer, the runbook.
-- **`verifier_proof`** (default false) builds: the proof pair
-  `fbx-pilot-verifier-proof-{primary,backup}-688090942172-<region>-an` (versioned, compliance lock,
-  1-day default retention, replication with RTC); their own bucket policies, copied from the
-  records pair (deny deletes, create-only, compliance lock, `DenyUnreplicatedPuts`); their own roles
-  (`fbx-pilot-proof-writer`, `fbx-pilot-proof-replication`) and a proof statement on the verifier
-  role; and the short-lived exchange host `fbx-pilot-proof-exchange` (`t3.small`, us-east-1, the
-  default VPC, the proof writer role), with a /32 route and a 9445 rule like the main exchange's.
-- **Approved test edits.** `the_verifier_reads_both_buckets` (`records.tftest.hcl:226`) becomes
-  `the_verifier_reads_the_backup_and_only_lock_metadata_of_the_primary`;
-  `the_verifier_host_is_off_by_default` and `the_verifier_host_switch_builds_it` (`:623`, `:645`)
-  gain the VPC, peering and alarms in their counts.
-- **Tests.** `the_verifier_cannot_write_or_delete` (kept);
-  `the_verifier_role_denies_ssm_secrets_and_the_database_backup_bucket`;
-  `the_verifier_vpc_does_not_overlap_has_dns_on_and_routes_only_32s_to_the_peering`;
-  `the_verifier_egress_is_443_to_anywhere_and_9445_to_the_exchange_alone`;
-  `only_the_verifier_private_address_reaches_port_9445`;
-  `the_verifier_refuses_a_server_certificate_that_does_not_name_the_exchange`;
-  `both_records_buckets_deny_sse_c_and_non_aes256_puts`;
-  `the_alarms_are_in_us_east_1_breach_on_missing_data_and_follow_verifier_host`;
-  `the_proof_switch_builds_its_own_buckets_policies_roles_and_host_and_nothing_else`;
-  `the_verifier_key_file_is_0600_owned_by_the_service_user_and_never_logged`.
+- **Files.** `deploy/aws/terraform/pilot/main.tf` (section 10's VPC, peering, routes, groups, roles,
+  policies, alarms; `verifier_proof`), `tests/records.tftest.hcl`, `ansible/verifier.yml`,
+  `compose.pilot-verifier.yaml`, `pilot-phase.yml`, the timer, the runbook.
+- **`verifier_proof`** (default false) builds the proof pair
+  `fbx-pilot-verifier-proof-{primary,backup}-688090942172-<region>-an` (compliance lock, 1-day
+  retention, replication with RTC) with policies copied from the records pair except
+  `RequireSevenYearLock` and `LockInTheRetentionBand`, whose proof versions allow 0–2 days; its own
+  writer and replication roles; and one proof host, `fbx-pilot-proof-exchange` (`t3.medium`,
+  us-east-1, 60 GB gp3), running the exchange, the custody container and a pruned testnet4 node as
+  the staging stack does (`deploy/staging/compose.staging.yaml:29-82`), with its /32 route and 9445
+  rule.
+- **Approved edits:** `the_verifier_reads_both_buckets` (`records.tftest.hcl:226`) becomes
+  `the_verifier_reads_the_backup_and_only_lock_metadata_of_the_primary`; `:623` and `:645` count the
+  new resources.
+- **Tests.** `the_verifier_cannot_write_or_delete`;
+  `the_verifier_denies_ssm_secrets_and_the_database_backup_bucket`;
+  `the_verifier_vpc_routes_only_32s_and_has_dns_on`;
+  `the_verifier_egress_is_443_anywhere_and_9445_to_the_exchange_alone`;
+  `only_the_verifier_reaches_port_9445`;
+  `the_bucket_policies_deny_sse_c_non_aes256_and_non_standard_puts_as_separate_statements`;
+  `the_exchanges_plain_put_and_replication_are_still_allowed`;
+  `the_writer_can_read_backup_objects_for_r2`;
+  `the_alarms_follow_verifier_host_in_us_east_1`;
+  `the_proof_switch_builds_its_pair_roles_and_one_host_with_custody`;
+  `the_key_file_is_0600_and_never_logged`.
 - **Checks.** `terraform test`, `ansible-playbook --check`, `check/pilot_rollout_selftest.py` via
-  `run-ci`, IAM Access Analyzer. The IAM and bucket-policy diff gets its own class A review.
-- **Offline:** everything but AWS's enforcement.
+  `run-ci`, IAM Access Analyzer; a separate class A review of IAM and policies.
 
-### S6. Prove it on AWS (owner-authorised apply)
+### S6. Prove it on AWS (owner-authorised)
 
-S6 never uses the pilot's production records buckets, whose objects lock for seven years. It uses
-the proof pair and `fbx-pilot-proof-exchange`, running a certification-profile journal on testnet
-rails with `FBX_RETENTION_DAYS=1` for both the exchange and the verifier. Everything `verifier_proof`
-builds is removed after S6 once its locks expire.
+Never the production buckets (7-year locks). The proof pair and proof host run a certification-profile
+journal on testnet4 with `FBX_RETENTION_DAYS=1`; everything is removed once the locks expire.
 
-1. The owner approves the apply and the one-off cost. Apply with `verifier_host` and
-   `verifier_proof`; install a key with deployment `proof`. Set `FBX_CUSTODY_REQUIRE_NOTE=true`.
-2. **Connectivity, each dependency from the verifier host:** pull the image from ECR; read and list
-   the proof backup through the endpoint; list the proof primary in us-east-1; put a metric in
-   us-east-1; assume nothing else. chrony synchronised to the Time Sync endpoint (`chronyc
-   tracking`); DNS resolves the S3, ECR and CloudWatch names; TCP 9445 to the proof exchange's
-   private address answers a mutual-TLS handshake; TCP 9445 to the exchange's Elastic IP and to any
-   other default-VPC address does not connect.
-3. Show a real segment in the backup: one version, compliance lock, replicated from the primary.
-4. Show a held note: custody's `GET verified_run` returns it, and `fbx-note` verifies it on the
-   operator's machine.
-5. Make a candidate record for each gate on a testnet rail: an address, a deposit disposition, a
-   preparation, and (once the 1zs adapter exists) an authorization.
-6. Stop the verifier before they are inside. Show all the gates refuse the candidate, and keep
-   refusing 5 minutes after the last `verified_at`. The heartbeat and held-note-age alarms fire.
-7. Start the verifier. Show the next note lists that exact record, and each gate then passes it.
-8. Run load for an hour and record the replication tail (`OldestUnverifiedAgeSeconds` percentiles);
-   set the warn and page thresholds from it if 60 s and 170 s are wrong.
-9. Count S3 requests per segment from the verifier's and exchange's request logs (as `fbx-io` counts
-   each call, `self.log(Op::…)`), and price them at four segments a second.
-10. Keep the commands, outputs and alarm history as the slice's evidence.
+1. Owner approves; apply `verifier_host` and `verifier_proof`; install a `proof` key; set
+   `FBX_CUSTODY_REQUIRE_NOTE=true`; let the testnet4 node sync.
+2. **Connectivity from the verifier:** ECR pull; backup read through the endpoint; primary list in
+   us-east-1; a metric put; chrony synchronised (`chronyc tracking`); DNS; 9445 to the proof host's
+   private address answers mutual TLS; 9445 to its Elastic IP and to other addresses does not.
+3. A real segment in the backup: one version, compliance lock, replicated.
+4. A held note from custody's `GET verified_run`, verified by `fbx-note` on the operator's machine.
+5. A candidate address, deposit disposition and preparation on testnet4.
+6. Stop the verifier: every gate refuses the candidate and still refuses 5 minutes after the last
+   `verified_at`; heartbeat and held-note-age alarms fire, with their real delay recorded.
+7. Start it: the next note lists the exact record, and each gate passes it.
+8. One hour of load: record `OldestUnverifiedAgeSeconds` percentiles and the request count per segment.
+9. R2 on the proof host: level the proof backup and walk a suffix; record the time per segment.
+10. Keep commands, outputs and alarm history.
 
 ## 16. Amendments to other specs
 
-Edited in drafts 1 to 3, where a sentence would otherwise contradict this plan:
+Edited in drafts 1 to 4:
 
 | Spec | Line | Edit |
 | --- | --- | --- |
-| 1n | 143-146 | Per-key version checks read the backup; the audit is incremental every 15 minutes with a daily full sweep (section 7.2). |
-| 1n | 164 | The idle re-read is in the backup bucket. |
-| 1n | 181 | The submission is `{note}`, a signed note. |
-| 1n | 188-189 | The holder applies 1o section 1's rules as section 8.1 extends them. |
-| 1n | 205 | A copy pending over 60 seconds is shown by the verifier's lag warning and paged by its lag alarm, in place of a status poll. |
-| 1o | 32-34 (new) | The holder verifies the signature and applies rules 5, 7 and 8; rule 8 reads the backup only. |
-| 1p | 107 | The row keeps "peered with the primary VPC" and names the default VPC until slice 9d. |
-| 1zp | 561-564 | A clean `restore audit` stands for R2 at that head. |
+| 1n | 143-146 | Per-key checks read the backup; the audit is hourly incremental with a weekly sweep (section 7.2). |
+| 1n | 164 | The idle re-read is in the backup. |
+| 1n | 181 | The submission is `{note}`. |
+| 1n | 188-189 | The holder applies section 8.1. |
+| 1n | 205 | A copy pending past 120 seconds pages by the verifier's lag alarm; no status poll. |
+| 1o | 32-34 | The holder verifies the signature and rules 5, 7 and 8; rule 8 reads the backup only. |
+| 1p | 107 | Peered with the primary VPC; the default VPC until slice 9d. |
+| 1zp | 561-564 | A clean `restore audit` stands for R2. |
 
-Listed, not edited (the owning slice edits them):
-- **1n.** Section 4 gains section 10.3's alarms. Section 5's cost rows change as section 14 shows;
-  the hourly-listing row becomes the incremental audit and the daily sweep. Section 6's
-  `verifier_host` gains the VPC and peering. Section 4's cut rule gains "never below the newest
-  valid archived note". Done-when row 3 adds the prefix rule; row 11 the denies and
-  `DenyUnreplicatedPuts`; row 12 the incremental audit.
-- **1o.** `GET verified_run` adds `note`; the custody listener adds `GET records`; done-when row 24
-  adds `note_*` refusals.
-- **1zp.** Section 15 is closed by S4. Section 3.10 adds "and its key pinned on the exchange,
-  custody and R2". The R2-bounded text (`001zp:544-548`) names signed notes and `fbx-primary`. The
-  rehearsal waits for a signed note. The region-loss steps set both buckets for R2.
-- **1p.** Section 5's leaf-key row gains the note key. Slice 9d moves the peering to `10.81.0.0/16`.
-- **1zs.** Item 3 (`001zs:96-98`) holds; the adapter applies section 6.4 when it is built.
-- **1zze** (branch `q/27`). Its section 5 defers the verifier to this plan; the separate verifier
-  account is a production item on top of it.
+Listed for the owning slice: 1n sections 4–6 and done-when rows 3, 11, 12 (alarms, costs, peering, cut
+rule, denies, audit); 1o `GET verified_run`, `GET records`, the definitions' `time`, row 24; 1zp
+section 15 closed by S4, 3.10's pinned keys, the R2 text and rehearsal, the region-loss buckets; 1p
+section 5's note key and slice 9d's peering move; 1zs item 3 applied by the adapter; 1zze's separate
+verifier account.
 
-## 17. Open question for the overseer
+## 17. Open question
 
-1. **Q7. KMS and the production key.** A spike before the production spec must measure: whether
-   KMS offers an Ed25519 key that signs in RFC 8032's pure form; the largest raw message it signs;
-   and whether `fbx-note` verifies its signature over a real note body. The reviewer understands,
-   unverified, that KMS signs pure Ed25519 only over messages up to 4,096 bytes; a body of up to
-   49 KB would not fit. This plan asserts neither. *Fallbacks:* keep the 0600 file on a hardened host
-   in the verifier's own account, or cap the signed body under the limit by moving the custody lines
-   into a companion object whose SHA-256 the body carries; custody then fetches that object before
-   checking a line. *Recommended: run the spike before the production spec.*
-
-Decided in round 2 and moved out of this list: Q1 (peering, section 10.1), Q2 (signed-only R2
-everywhere, S4), Q3 (pinned git dependency, C1), Q4 (records route with caps, section 6.2), Q5 (lag
-alarm, section 10.3), Q6 (resume across a generation, section 7.1).
+**Q7. KMS for the production key.** A spike before the production spec measures whether KMS signs
+pure RFC 8032 Ed25519, the largest raw message it signs, and whether `fbx-note` verifies the result
+over a real note. The reviewer understands, unverified, that the limit is 4,096 bytes, below a 49 KB
+body; this plan asserts neither. Fallbacks: the 0600 file on a hardened host in the verifier's own
+account, or a body capped under the limit with the custody lines in a companion object whose SHA-256
+the body carries. *Recommended: run the spike before the production spec.*
 
 ## 18. Review findings and answers
 
-Codex (C) and the Opus reviewer (O). "Fixed" names where.
+Codex (C), Opus (O). Rebutted: none in any round.
 
 ### Round 1
 
 | Finding | Answer |
 | --- | --- |
-| C1 (P1) A backup note lets R2 skip an unchecked primary breach | Fixed: section 9.2 and `fbx-primary` (7.2); `MissingInPrimary`. |
-| C2 (P1) The compromised-verifier claim relied on the exchange | Fixed: section 11; rule 8 (8.1); production items. |
-| C3 Over-bound R2 had no remedy | Fixed: section 9.3; S4 test of the whole sequence. |
-| C4 Rotation can strand R2 | Fixed: section 10.4 (completed in round 2, T4). |
-| C5 The 512 window strands records | Fixed: section 6.3; S2 and C1 tests. |
-| C6 Clock error ignored | Fixed: section 5.6. |
-| C, closing note: audit coverage | Fixed: section 7.2. |
-| O P2-1 Wrong kind for the cursor gate | Fixed: section 5.1; zero-record act in 6.4; C1 test. |
-| O P2-2 Window trap | Fixed: section 6.3. |
-| O P2-3 Over-bound reopen and the rehearsal | Fixed: sections 9.3, 9.4; S4. |
-| O P2-4 Clock floor saved too early | Fixed: section 7.3; exchange reset in 8.1. |
-| O P3 items (latch, prefix alarm, buildable lock check, R2 note handling, archive collision, bucket replacement, age order, ratchet, key names, independent check, evaluation order, open kinds, public route, signing gate owner, S3 test edits, S4 plant, 1n poll, alarms, D14, custody's mainnet test, S6, wording, chrony, settings, `no_log`, cross-repo order) | Fixed in the sections named in draft 2; carried forward. The walk from launch after a new generation became Q6, decided in round 2 (7.1). |
-| O Q7 KMS 4,096-byte limit | Recorded, not asserted: Q7. |
+| C1 Backup note lets R2 skip a primary breach | Closed in round 3 by decision 9: notes bind only the backup. |
+| C2 Compromised-verifier claim | Section 11. |
+| C3 Over-bound R2 | Section 9.3. |
+| C4 Rotation strands R2 | Section 10.4. |
+| C5 512 window | Section 6.2. |
+| C6 Clock error | Section 5.6. |
+| O P2-1 Cursor gate kinds | Sections 5.1, 6.3. |
+| O P2-2 Window trap | Section 6.2. |
+| O P2-3 Over-bound reopen, rehearsal | Section 9.3; S4. |
+| O P2-4 Clock floor | Section 7.4. |
+| O P3s | Carried in the sections above. |
 
 ### Round 2
 
 | Finding | Answer |
 | --- | --- |
-| C P1 The verifier's group blocks S3, ECR, CloudWatch and time | Fixed: section 10.1 (443 to anywhere, 9445 to the exchange /32, DNS on, /32 routes, time path to confirm); S6 step 2 tests each dependency. |
-| C P2 Prefix age misses a progressing backlog | Fixed: `OldestUnverifiedAgeSeconds` (7.5); warn 60 s, page 170 s derived from the gate (10.3); S2 backlog test; S6 measures the tail. |
-| C P2 Rule 8 brings the primary back | Fixed: rule 8 lists the backup only and compares with bytes rebuilt from the exchange's rows (8.1); S3 restart-during-outage test. |
-| C P2 Rotation waits on an idle sequence; new note not in the backup | Fixed: archive key carries the key ID (9.1); step 4 checks both buckets (10.4); R2's selection reads the new key shape (9.2). |
-| C note on C1: limits of the guarantee | Fixed: section 11, "Limits of what a note and R2 prove". |
-| O P2-A `fbx-primary` fails at scale, sticks at 0, no alarm | Fixed: incremental audit with daily sweep (7.2); `PrimaryFinding`, `FbxPrimaryLagSegments` and alarms (7.5, 10.3); `ack-finding` (7.2); 9.2's figure corrected with the peak rate and coverage at every scale; `DenyUnreplicatedPuts` (10.2); residual cost stated (9.2). |
-| O P2-B S6 cannot run | Fixed: `FBX_RETENTION_DAYS` (7.4); `verifier_proof` roles, policies and host (S5); one-off cost (14). |
-| O P3-1 Lock check never sees new notes | Fixed: seen-set for `verifier-notes/` (7.2). |
-| O P3-2 `fbx-primary` names no bucket | Fixed: grammar 5.1; R2 compares it (9.2). |
-| O P3-3 A reset reaches R2 late | Fixed: archive at once on change, and resets sort first (9.1); stated in section 11. |
-| O P3-4 Rule 8 uses the primary | Fixed with C P2 above. |
-| O P3-5 Junk keys use up R2's tries | Fixed: two listings with `start-after` (9.2); S4 test. |
-| O P3-6 Proof state too small | Fixed: per-record proven hashes (6.3); C1 test. |
-| O P3-7 Records route: stored line, caps, budget | Fixed: section 6.2. |
-| O P3-8 Revocation and walk time | Fixed: sections 7.1, 9.4, 10.4. |
-| O P3-9 Prefix age misses a slow verifier | Fixed with C P2 above. |
-| O P3-10 Peering details | Fixed: section 10.1. |
-| O P3-11 Two-keys alarm sees only the exchange | Fixed: custody's metric and R2's pins (10.3). |
-| O P3-12 `writer.rs:12208` assertions | Fixed: S4 approved edits. |
-| O P3-13 C1 "require a note" setting | Fixed: section 6.4 step 1; C1; S6 step 1. |
-| O P3-14 Region loss and R2's bucket | Fixed: section 9.2, "In a region loss". |
-| O Q1-Q6 answers | Adopted as decided (T9); section 17 keeps only Q7. |
+| C P1 Egress blocked | Section 10.1; S6 step 2. |
+| C P2 Prefix age misses a backlog | Section 7.5 (record-time origin). |
+| C P2 Rule 8 reads the primary | Section 8.1, rule 8. |
+| C P2 Rotation on an idle sequence | Sections 9.1, 10.4. |
+| O P2-A `fbx-primary` at scale | Removed with `fbx-primary` (round 3). |
+| O P2-B S6 cannot run | Sections 7.5, S5, S6. |
+| O P3-1 to P3-14 | Adopted; those about `fbx-primary` are moot. |
 
-Rebutted: none, in either round. One choice differs from the overseer's round 1 example: R2 does not
-list both buckets itself (too slow at a year of history, section 9.2); the audit's signed
-`fbx-primary` binds the primary instead.
+### Round 3
+
+| Finding | Answer |
+| --- | --- |
+| C P1 Incremental audit signs over uncompared segments | Moot: nothing signs about the primary (decision 10). The mark no longer passes a young or one-sided key (7.2). |
+| C P1 A reset loses to an older note | Moot: no reset or `fbx-primary`; the archive key is `<seq>-<key ID>` (9.1). |
+| C P2 Changes behind the mark; lag bound unsupported | Monitoring only; the weekly sweep sees versions; lock re-reads are a stated limit (11). The 30-minute claim is gone. |
+| C P2 R2's bounded listings | Section 9.2 steps 4–5: ahead exhaustion refuses and pages; candidate exhaustion falls back and pages. |
+| C P2 Lag page timing | Sections 7.5 (origin) and 10.3 (budget: the page may follow the gate; the gate is the fail-safe). |
+| C P2 `HoldDiffers` acknowledgement | Section 7.3: never on an active-chain key; backup findings clear only by a clean re-read. |
+| O P2-C Sweep finding forgotten | Section 7.3: findings persist until their key re-lists clean. |
+| O P2-D No custody runtime in S6 | S5 `verifier_proof` proof host with custody and testnet4; cost in section 14. |
+| O P3-1 Rule 8's rebuild | Section 8.1, rule 8. |
+| O P3-2 Mark gaps | Section 7.2 procedure; lock reads are monitoring, off the critical path. |
+| O P3-3, P3-4 30-minute claim, key order | Moot. |
+| O P3-5 Blinded ahead listing | Section 9.2 step 4. |
+| O P3-6 Bucket policy | Section 10.2. |
+| O P3-7 Restart during a primary outage | Removed; decision 2 restated. |
+| O P3-8 Lag page | Section 10.3. |
+| O P3-9 `ack-finding` | Section 7.3 (pages, recorded, expires; active chain defined). |
+| O P3-10 Read-ahead stops | Section 7.1 step 5; S2 tests. |
+| O P3-11 Proof retention | S5. |
+| O P3-12 MD5 sentence | Section 11. |
+| O P3-13 CloudWatch stand-in | S2. |
+| O Cost at the measured rate | Section 14. |
