@@ -262,8 +262,9 @@ active.
   Before it starts it reserves the fees per sender, because a global sum can pass while the sender
   that must pay the next fee has too little. Let `F` be the max fee per gas the adapter will set
   (plan 1zr check 6). The top-up to the seat is `1.5 × 90,000 × F`; the sweep spends `90,000 × F`
-  of it, leaving `45,000 × F` stranded at the seat, which no code returns (section 8's residual
-  funds). The house covers the top-up value and its own gas (`21,000 × F`), the USDT withdrawal's
+  of it, leaving `45,000 × F` stranded at the seat, which no code returns to the house (section
+  8's residual funds; a later top-up of the same seat counts it, fbx-custody spec 6, decision 5).
+  The house covers the top-up value and its own gas (`21,000 × F`), the USDT withdrawal's
   gas (`90,000 × F`) and the recovery cancel's gas (`21,000 × F`), `267,000 × F` in all
   (`python3 -c "print((int(1.5*90000)+21000+90000+21000)*10**10)"` is 2,670,000,000,000,000 wei at
   10 gwei, under 3,000,000,000,000,000; the stranded
@@ -310,23 +311,25 @@ These amend fbx-custody's spec 3.
   journal (section 1). It refuses `main` for a test journal and a test chain for a mainnet one.
 - **Finality.** Bitcoin: 6 confirmations. Ethereum: at or below the agreed finalized cut (below).
 - **Bitcoin wallet.** On mainnet the backend never creates a wallet. Under Variant M (plan 1zs),
-  the only form a mainnet journal runs in the pilot, it refuses a wallet that is missing, not a
-  descriptor wallet, holds a private key or is encrypted: the node holds a watch-only wallet of
-  the hardware wallet's public keys, nothing is unlocked, the device signs a PSBT the wallet made,
-  and the automated custody service refuses a mainnet journal (fbx-custody spec 6, decision 1).
-  The automated variant instead refuses a wallet that is missing, unencrypted or not a descriptor
-  wallet, unlocks it for one signing call and locks it again at once; its passphrase is an AWS SSM
-  SecureString (KMS) that only the instance role reads. In both, change pays the rail's journaled
-  house address (Bitcoin Core's `changeAddress` option), never a fresh internal address, so
-  replay can hold every output of a signed transaction to an active owner wallet or the house. In a mainnet journal `house_address` carries
-  both operators' signatures (spec 1c).
-- **Ethereum keys.** Account `i`'s address is `m/44'/60'/0'/0/<i>`, and `i` is journaled with its
+  the form every pilot-rules journal runs, mainnet and rehearsal alike, it refuses a wallet that is
+  missing, not a descriptor wallet, holds a private key or is encrypted: the node holds a
+  watch-only wallet of the hardware wallet's public keys, nothing is unlocked, the device signs a
+  PSBT the wallet made, and the automated custody service refuses a pilot-rules journal
+  (fbx-custody spec 6, decision 1). The automated variant instead refuses a wallet that is
+  missing, unencrypted or not a descriptor wallet, unlocks it for one signing call and locks it
+  again at once; its passphrase is an AWS SSM SecureString (KMS) that only the instance role reads.
+  In both, change pays the rail's journaled house address (Bitcoin Core's `changeAddress` option),
+  never a fresh internal address, so replay can hold every output of a signed transaction to an
+  active owner wallet or the house. In a mainnet journal `house_address` carries both operators'
+  signatures (spec 1c).
+- **Ethereum keys.** Account `i`'s address is `m/44'/60'/a'/0/<i>`, and `i` is journaled with its
   `deposit_address`. The house address is index 0. Under Variant M no seed is on a server: the
-  adapter derives addresses from the account extended public key the hardware wallet exports, each
-  checked on the device's screen, and the device signs (fbx-custody spec 6, decision 2). The
-  automated variant keeps one BIP-39 seed in SSM like the passphrase. Transactions are EIP-1559
-  envelopes built and checked by custody's own codec, proved against anvil and the step-0 parser
-  (fbx-custody spec 6, decision 4).
+  adapter derives addresses from the account extended public key a dedicated hardware wallet
+  exports, each checked on the device's screen, and the device signs; the account `a` and the
+  dedicated seed are fbx-custody spec 6's (decisions 2 and 15). The automated variant uses `a` = 0
+  and keeps one BIP-39 seed in SSM like the passphrase. Transactions are EIP-1559 envelopes built
+  and checked by custody's own codec, proved against anvil and the step-0 parser (fbx-custody spec
+  6, decision 4).
 - **Sweeps.** USDT at a deposit address must reach the house address before it can pay a
   withdrawal, and the deposit address first needs gas. Spec 3b (slice 7) designs their records and
   state machine: authorisation, nonce ownership, the backup gate, fees from the ETH house,
@@ -383,7 +386,9 @@ These amend fbx-custody's spec 3.
   full green runs of plan 1zb section 16.3 on testnet4 (one deposit and one withdrawal), and the
   USDT rail by plan 1zr section 9's Sepolia rehearsal on the build that includes plan 1zr's S6 (a
   deposit, a top-up, a sweep and a withdrawal), and the preflight refuses the first mainnet send
-  until both are green. Variant M stands unchanged (plan 1zs section 1, decision 1): the owner
+  until both are green. Both count only when the manual adapter made them with the watch-only
+  wallet and a physical hardware wallet, as their record must say (fbx-custody spec 6, decision
+  1). Variant M stands unchanged (plan 1zs section 1, decision 1): the owner
   signs every withdrawal and every cancel on the hardware wallet, and no spending key is on any
   server. No BTC transaction pays more than 5,000 sat, refused before signing by the adapter's fee
   check (plan 1zs section 2.3 item 4); a fee spike that makes a transaction pass the cap leaves the
@@ -460,12 +465,10 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
 
 - The two operator Ed25519 keys are made on Rahul's two devices; only their public halves go into
   the launch.
-- Under Variant M no private descriptor or seed exists off the hardware wallet: its seed words,
-  kept offline by Rahul, are the key backup, the `age` backups below hold only the public
-  descriptors and the account extended public keys, and the drill's test signature comes from the
-  recovery signer (plan 1zs section 2.3; fbx-custody spec 6, decision 2). For the automated
-  variant: the Bitcoin wallet's descriptors (with private keys, ranged, so every derived address
-  is covered) and the Ethereum seed are encrypted with `age` to two of Rahul's `age` keys. **Either key alone
+- Variant M's backup model is proposed in fbx-custody spec 6 (decision 17) and needs Rahul's
+  approval; until then this bullet and the drill below describe the automated variant. The
+  Bitcoin wallet's descriptors (with private keys, ranged, so every derived address is covered)
+  and the Ethereum seed are encrypted with `age` to two of Rahul's `age` keys. **Either key alone
   decrypts:** this is for recovery, not two-person control. Copies go to S3 (versioned, Object
   Lock) and to one offline device.
 - **The restore drill**, before funding and again whenever the wallet's descriptor range grows: load
@@ -526,7 +529,7 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
 | --- | --- | --- |
 | Custody of real keys | BitGo, Fireblocks | Later (3e). BitGo's onboarding is sales-led business verification with no published time |
 | Ethereum chain data | Our own node; Alchemy; Infura | Two hosted providers; a node needs over 1 TB and days of sync |
-| Ethereum signing | Hand-written RLP; `alloy` | `alloy`, the maintained Rust Ethereum library |
+| Ethereum signing | Hand-written RLP; `alloy` | Custody's own EIP-1559 codec with `alloy-rlp`; the hardware wallet signs (fbx-custody spec 6, decision 4; `alloy` failed the custody audit, spec 3b) |
 | Bitcoin keys and signing | Hand-rolled; Bitcoin Core's wallet | Bitcoin Core's descriptor wallet, as the node backend already uses |
 | Secrets on the host | Files; Vault; AWS SSM with KMS | SSM SecureString: no server to run, access by IAM role |
 | Address-ownership proof | Ask; a test deposit; signed messages | BIP-322 and EIP-191, which wallets already sign |
@@ -573,7 +576,9 @@ is in the line checker, its self-test and the vectors before any Rust.
     cursor, sweep or top-up passes its record; a position over 5 minutes old stops them all.
 17. **A region loss is safe.** After recovery every rail is paused and recent inventory additions are
     suspended until confirmed.
-18. **The wallet fails closed.** A missing, unencrypted or non-descriptor wallet stops the backend.
+18. **The wallet fails closed.** A missing or non-descriptor wallet stops the backend, and so does
+    one that breaks its variant's key rule: unencrypted for the automated variant, holding a
+    private key or encrypted for Variant M (fbx-custody spec 6, decision 1).
 19. **The keys restore.** After deposit addresses and a transaction with change are made, the backups restore to a fresh
     instance that derives every journaled address and signs a test transaction.
 20. **Only enrolled accounts act.** In a mainnet journal an order, an address, a credit and a

@@ -95,7 +95,8 @@ amounts, no duplicates). "Ethereum rail" means `USDT/*` or `ETH/*` on an `ethere
 `ethereum-*` network. Grammars are 1c section 4's, and these:
 
 - **Index:** an integer from 0 to 2^31 − 1, the last non-hardened level of `m/44'/60'/0'/0/<i>`
-  (BIP 44, SLIP-44 coin type 60; spec 1m section 4, `specs/001m-mainnet-pilot.md:171-174`).
+  (BIP 44, SLIP-44 coin type 60; spec 1m section 4, `specs/001m-mainnet-pilot.md:171-174`). Under
+  Variant M the account level is fbx-custody spec 6's (decision 15); the index means the same.
 - **Gas:** `{"effective_price": decimal string, "used": decimal string}`, the receipt's
   `effectiveGasPrice` in wei and `gasUsed`. `used` is from 21,000 to the attempt's gas limit;
   `effective_price` is from 1 to the attempt's max fee per gas; their product is the record's
