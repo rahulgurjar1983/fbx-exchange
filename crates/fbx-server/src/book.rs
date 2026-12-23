@@ -1580,30 +1580,25 @@ impl Book {
             .push(Some(account), Body::Custody(event.clone()))
             .map_err(WriterError::refused)?;
         next.prepared(event, position)?;
-        match then {
-            None => {}
-            Some(RecoveryFinal::Completion(landing, None)) => {
-                next.refuse_without_gas(*id, crate::ledgers::GAS_NEEDED)?;
-                next.complete_check(*id, landing)?;
-            }
-            Some(RecoveryFinal::Completion(landing, Some(gas))) => {
-                next.complete_gas_check(*id, landing, gas)?;
-            }
-            Some(RecoveryFinal::Execution(landing, gas)) => {
-                next.execution_check(*id, landing, gas)?;
-            }
+        if let Some((account, last)) = recovery_final(&next, *id, then)? {
+            Tx::new(tx.chain.clone(), tx.time)
+                .push(Some(account), Body::Custody(last))
+                .map_err(WriterError::refused)?;
         }
         self.ledgers = Some(next);
         match then {
             None => {}
             Some(RecoveryFinal::Completion(landing, None)) => {
-                self.complete(tx, *id, landing)?;
+                self.complete(tx, *id, landing)
+                    .map_err(WriterError::after_change)?;
             }
             Some(RecoveryFinal::Completion(landing, Some(gas))) => {
-                self.complete_with_gas(tx, *id, landing, gas)?;
+                self.complete_with_gas(tx, *id, landing, gas)
+                    .map_err(WriterError::after_change)?;
             }
             Some(RecoveryFinal::Execution(landing, gas)) => {
-                self.execute(tx, *id, landing, gas)?;
+                self.execute(tx, *id, landing, gas)
+                    .map_err(WriterError::after_change)?;
             }
         }
         Ok(position)
@@ -3322,6 +3317,43 @@ fn take_user(
         }
     }
     .map_err(|r| WriterError::unexpected(format!("{what} the engine refused: {r:?}")))
+}
+
+/// The account and the record of the final outcome `then` that a recovery preparation of
+/// withdrawal `id` writes with it, checked on `next`, the ledgers with the preparation taken; none
+/// for an ordinary preparation. A repeat is refused: a recovery preparation is journaled only
+/// with a final outcome it writes in the same transaction (plan 1zs R1x).
+fn recovery_final(
+    next: &Ledgers,
+    id: u64,
+    then: Option<RecoveryFinal>,
+) -> Result<Option<(AccountId, CustodyEvent)>, WriterError> {
+    let checked = match then {
+        None => return Ok(None),
+        Some(RecoveryFinal::Completion(landing, None)) => {
+            next.refuse_without_gas(id, crate::ledgers::GAS_NEEDED)?;
+            next.complete_check(id, landing)?
+        }
+        Some(RecoveryFinal::Completion(landing, Some(gas))) => {
+            next.complete_gas_check(id, landing, gas)?
+        }
+        Some(RecoveryFinal::Execution(landing, gas)) => next.execution_check(id, landing, gas)?,
+    };
+    let Outcomes::New(account, occurrence) = checked else {
+        return Err(WriterError::refused(
+            "a recovery preparation's final outcome is already journaled",
+        ));
+    };
+    let event = match then {
+        None => return Ok(None),
+        Some(RecoveryFinal::Completion(landing, gas)) => {
+            crate::ledgers::zr_completion(id, occurrence, landing, gas)?
+        }
+        Some(RecoveryFinal::Execution(landing, gas)) => {
+            crate::ledgers::zr_execution(id, occurrence, landing, gas)?
+        }
+    };
+    Ok(Some((account, event)))
 }
 
 /// The operation, attempt and occurrence a plan 1zr `attempt_resolved` names.
