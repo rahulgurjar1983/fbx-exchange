@@ -504,6 +504,18 @@ Review round 2, measured 2026-12-23 the same way; every plant exits 1.
 | P11 skipping the `check/pilot_play.py` row | PF.1 |
 | the wipe's metadata read honouring proxies | a proxy claiming the pilot account makes another account's certification-marked host wipe (local stand-in); check 3.10's proxy case refuses with the fix |
 
+Review round 3, measured 2026-12-23 the same way; every plant exits 1.
+
+| Guard removed | Goes red (measured) |
+| --- | --- |
+| shared-config endpoint refusal | PD.6 |
+| `TF_CLI_CONFIG_FILE=/dev/null` for Terraform | PD.6 |
+| `init -lockfile=readonly` | PD.6 |
+| the checker comparing the operator input hashes | PD.7 |
+| the checker comparing the checkout's real path | PD.7 |
+| P11's play-level `check_mode` and `tags` refusal | PF.1 |
+| P11's "row runs from `main()`" requirement | PF.1 |
+
 ## 10. What only an owner-authorised AWS run can prove
 
 A real plan's resource count and Access Analyzer findings; that pilot and management credentials are
