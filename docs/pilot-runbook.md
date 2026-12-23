@@ -650,8 +650,10 @@ bash deploy/aws/production-tf.sh apply
 ```
 
 Each call refuses other accounts first, then runs `deploy/aws/production-preflight.py`, which
-prints `PASS` or `FAIL` for items P1 to P10 (plan 1zze section 6) and stops on any `FAIL` before
-Terraform runs. Expected: the plan exits 2 and lists only `fbx-production-*` names and the five image
+prints `PASS` or `FAIL` for items P1 to P11 (plan 1zze section 6) and stops on any `FAIL` before
+Terraform runs. P11 fails on main today, by design: the exchange host keeps metadata hop limit 2
+for its bridged containers, so the apply waits for issue #496's `DOCKER-USER` guard in the play
+(plan 1zze section 6a). Expected: the plan exits 2 and lists only `fbx-production-*` names and the five image
 repositories; `apply` ends `Apply complete!`; a second `plan -detailed-exitcode` exits 0 (no drift).
 Run the Access Analyzer loop of "Apply" above on the saved plan's three bucket policies first, with
 `production-tf.sh show -json`. `production-tf.sh` never destroys, imports or edits state.

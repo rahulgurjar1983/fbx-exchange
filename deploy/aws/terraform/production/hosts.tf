@@ -10,6 +10,9 @@ data "aws_vpc" "backup" {
 }
 
 locals {
+  exchange_metadata_hops = 2
+  verifier_metadata_hops = 1
+
   disk_key_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -163,7 +166,7 @@ resource "aws_instance" "exchange" {
 
   metadata_options {
     http_tokens                 = "required"
-    http_put_response_hop_limit = 2
+    http_put_response_hop_limit = local.exchange_metadata_hops
   }
 
   root_block_device {
@@ -197,7 +200,7 @@ resource "aws_instance" "verifier" {
 
   metadata_options {
     http_tokens                 = "required"
-    http_put_response_hop_limit = 2
+    http_put_response_hop_limit = local.verifier_metadata_hops
   }
 
   root_block_device {

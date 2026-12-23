@@ -185,6 +185,49 @@ def phase_item():
     item("P9", "the_production_phase_is_verifier_backed_and_never_expires", problem)
 
 
+def flat_tasks(path, seen):
+    if path in seen:
+        return []
+    seen.add(path)
+    items = yaml.safe_load(path.read_text()) or []
+    if items and isinstance(items[0], dict) and "hosts" in items[0]:
+        items = [t for play in items if play.get("hosts") == "pilot" for t in play.get("tasks") or []]
+    found = []
+    for task in items:
+        if not isinstance(task, dict):
+            continue
+        name = task.get("ansible.builtin.import_tasks")
+        found += flat_tasks(path.parent / name, seen) if isinstance(name, str) else [task]
+    return found
+
+
+def hops(text, name):
+    found = re.findall(rf"(?m)^  {name} += ([0-9]+)$", text)
+    return int(found[0]) if len(found) == 1 else None
+
+
+def metadata_item():
+    hosts = ROOT / "deploy/aws/terraform/production/hosts.tf"
+    play = ROOT / "deploy/aws/ansible/pilot.yml"
+    problem = None
+    try:
+        text = hosts.read_text()
+        tasks = flat_tasks(play, set())
+    except (OSError, yaml.YAMLError) as e:
+        text, tasks, problem = "", [], f"the module's hosts.tf or the exchange play is unreadable: {e}"
+    exchange, verifier = hops(text, "exchange_metadata_hops"), hops(text, "verifier_metadata_hops")
+    guarded = any(all(word in yaml.safe_dump(task) for word in ("DOCKER-USER", "169.254.169.254", "DROP")) for task in tasks)
+    if problem:
+        pass
+    elif exchange not in (1, 2):
+        problem = f"hosts.tf names the exchange host's metadata hop limit {exchange!r}, not exactly one local exchange_metadata_hops of 1 or 2"
+    elif verifier != 1:
+        problem = f"hosts.tf names the verifier host's metadata hop limit {verifier!r}, not 1; plan 1zzd's deployment raises it only under the #496 guard"
+    elif exchange == 2 and not guarded:
+        problem = "the exchange host keeps metadata hop limit 2, but no task in deploy/aws/ansible/pilot.yml or its imports adds the #496 DOCKER-USER rule dropping 169.254.169.254; any bridged container could take the host's role"
+    item("P11", "the_instance_role_is_reachable_only_where_a_container_needs_it", problem)
+
+
 def clean_item():
     r = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
@@ -207,6 +250,7 @@ def main():
     recipients_item(config)
     phase_item()
     clean_item()
+    metadata_item()
     failed = 0
     for number, name, problem in results:
         if problem:

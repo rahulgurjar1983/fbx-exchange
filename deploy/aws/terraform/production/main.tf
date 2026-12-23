@@ -140,16 +140,65 @@ locals {
     Version = "2012-10-17"
     Statement = [
       {
-        Sid      = "ReadBothRecordsBuckets"
+        Sid      = "ReadBackup"
         Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectRetention", "s3:GetObjectLegalHold", "s3:GetObjectVersionTagging"]
-        Resource = [local.primary_objects, local.backup_objects]
+        Action   = ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectRetention", "s3:GetObjectLegalHold"]
+        Resource = [local.backup_objects]
       },
       {
-        Sid      = "ReadBothBucketConfigurations"
+        Sid      = "ListBackup"
         Effect   = "Allow"
-        Action   = ["s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetBucketObjectLockConfiguration", "s3:GetReplicationConfiguration"]
-        Resource = [local.primary_bucket_arn, local.backup_bucket_arn]
+        Action   = ["s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetBucketObjectLockConfiguration"]
+        Resource = [local.backup_bucket_arn]
+      },
+      {
+        Sid      = "AuditPrimary"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket", "s3:ListBucketVersions", "s3:GetObjectRetention", "s3:GetObjectLegalHold", "s3:GetReplicationConfiguration"]
+        Resource = [local.primary_bucket_arn, local.primary_objects]
+      },
+      {
+        Sid       = "Metrics"
+        Effect    = "Allow"
+        Action    = ["cloudwatch:PutMetricData"]
+        Resource  = ["*"]
+        Condition = { StringEquals = { "cloudwatch:namespace" = "FBX/Verifier" } }
+      },
+      {
+        Sid      = "NeverSecrets"
+        Effect   = "Deny"
+        Action   = ["ssm:*", "secretsmanager:*", "kms:Decrypt"]
+        Resource = ["*"]
+      },
+      {
+        Sid      = "NeverDatabaseBackup"
+        Effect   = "Deny"
+        Action   = ["s3:*"]
+        Resource = [local.database_backup_arn, local.database_backup_objects]
+      },
+      {
+        Sid      = "NeverWrite"
+        Effect   = "Deny"
+        Action   = ["s3:Put*", "s3:Delete*", "s3:BypassGovernanceRetention", "s3:Replicate*"]
+        Resource = ["*"]
+      },
+    ]
+  }
+
+  verifier_ecr_policy = {
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "EcrToken"
+        Effect   = "Allow"
+        Action   = ["ecr:GetAuthorizationToken"]
+        Resource = "*"
+      },
+      {
+        Sid      = "PullTheExchangeImage"
+        Effect   = "Allow"
+        Action   = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"]
+        Resource = ["arn:aws:ecr:${var.primary_region}:${local.account}:repository/fbx-exchange"]
       },
     ]
   }
@@ -541,6 +590,13 @@ resource "aws_iam_role_policy" "verifier" {
   name     = "fbx-production-verifier-records"
   role     = aws_iam_role.verifier.name
   policy   = jsonencode(local.verifier_policy)
+}
+
+resource "aws_iam_role_policy" "verifier_ecr" {
+  provider = aws.primary
+  name     = "fbx-production-verifier-image"
+  role     = aws_iam_role.verifier.name
+  policy   = jsonencode(local.verifier_ecr_policy)
 }
 
 resource "aws_iam_role_policy" "replication" {
