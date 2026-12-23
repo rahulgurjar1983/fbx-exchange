@@ -1076,6 +1076,9 @@ next plan gave exactly `terraform_data.eip ["update"]` and `terraform_data.excha
 
 ### 19.3 Decisions on the contradictions
 
+Review round 1 changed D (no tag; the fence is refused across recoveries), E (the signers come from the
+release commit) and F (every list version R1 fetched, with journal heads); 19.7 says how.
+
 - **A. Section 3.7's `rebuild` and `new-generation`.** The code has neither (`RESTORE_USAGE` in
   `crates/fbx-api/src/main.rs`: `check | catch-up | verify | audit | suspend-keys | mark | replay`).
   A rebuild is `restore catch-up` on an empty journal (test
@@ -1125,11 +1128,11 @@ next plan gave exactly `terraform_data.eip ["update"]` and `terraform_data.excha
 
 | Step | Script (runs on) | Inputs | Refuses | Records |
 | --- | --- | --- | --- | --- |
-| R1 | `deploy/recovery/fence.sh <recovery id> D1\|D2 [<instance id>]` (operator) | the instance id from Terraform's output or the argument | credentials of another account; an instance not found in us-east-1 or not tagged `fbx-pilot-exchange`; no sealed secrets of the old host; a second fence after the first passed; any failed call; an instance that does not reach `stopped` | the instance as described before any change, its associations before removal, any earlier `recovery-fence` policy before replacing it, the fence time, both policies as read back, the seal and owners list keys |
-| R2 | `deploy/recovery/new-host.sh <recovery id> <deployed commit> certification\|production [<custody client cert> <operator 1 cert> <operator 2 cert>]` (operator) | R1's record | no passed R1; a state entry that is not the fenced instance; a plan that is not exactly the two changes; an address that would change; a new instance id equal to the old; two operator certificates with one key; the unit enabled, a `fbx_postgres` volume, a missing custody drop-in or leaf-key list on the new host | the state entry before `state rm`, the plan JSON, the D2 evidence snapshot id, the leaf-key digests, the new instance id, the host checks |
-| R4-R8 | `/opt/fbx/deploy/recovery/recover.sh <recovery id> run <owners list key> [<restore target> [<repo time>]] \| retry <step> <what was done> \| status` (new host) | R3's secrets directory, `FBX_COMPOSE`, the owners list key from R1 | a missing tool or input; an image or script holding `fbx-recover-at`; a secrets directory without `master_key`, `kratos.env` and `pgbackrest.env`; inputs that differ from the first run's; a step whose earlier attempt stopped or was cut off, unless `retry` names it and what was done; a step before its predecessors passed; every stop line of R4-R8 | each command's output in `<dir>/<step>.txt` and its sha256, each step's begin, pass or stop with the reason, the cut, `H_archive`, the session count before truncating |
-| R8 list | `deploy/recovery/snapshot-owners.sh <bucket>` (host, daily) | the running stack | an empty or unreadable identity database | the key, owner count and digest |
-| R9, R11 | `deploy/recovery/verify-approvals.sh <evidence file> <signature> <signature>` (operator) | `deploy/recovery/allowed_signers` | fewer than two signatures; a signers file with fewer than two keys, a key listed twice or a line without `namespaces="fbx-recovery"`; an unknown, expired or wrong-namespace key; a changed file; two signatures by one key | prints both principals and fingerprints |
+| R1 | `deploy/recovery/fence.sh <recovery id> D1\|D2 [--instance <id>] [--host <name>] [--after <earlier id>] [--compromise-suspected]` (operator) | the instance id from Terraform's output or `--instance`; `--host` for a terminated or gone instance | credentials of another account; an instance not found in us-east-1 (unless `--host` names a gone one) or not named `fbx-pilot-exchange`; a profile whose role is not a writer role; **a `recovery-fence` holding another recovery's fence unless `--after` names the newest one and the instance launched after it; the same recovery fencing another instance; statements it did not write**; a second fence after the first passed; any failed call; an instance that does not reach `stopped` | the instance, its profile and associations, each role's earlier policy before the change, what it keeps and adds, the fence time from AWS's clock (STS `Date`) and the local clock, both policies as read back, the seal key, every owners list version of the fenced host (fetched, with digests, in `R1-owners.json`) |
+| R2 | `deploy/recovery/new-host.sh <recovery id> <deployed commit> certification\|production [--ami <ami>] [--no-owners-list <sig> <sig>] [<custody client cert> <operator 1 cert> <operator 2 cert>]` (operator) | R1's record, a clean checkout of the commit | no passed R1; R1 with no seal or a suspected compromise; a checkout not at the commit or not clean (before `state rm` and again before the apply); no owners list without two signed approvals; an AMI that no longer exists (before `state rm`); a state entry that is not the fenced instance; a plan that is not only the instance created and the address moved to it (19.7); a plan changed between its check and the apply; a new instance id equal to the old; operator or custody certificates sharing a key; the new host not ready | the state entry before `state rm`, `removing`/`removed` and `applying`/`applied` around each change and their reconciliation on a re-run, the plan JSON and its digest, the D2 snapshot id before the wait, the old pinned host key, the host checks, `r2.json` and the owners lists copied to the host with their digests checked there |
+| R4-R8 | `/opt/fbx/deploy/recovery/recover.sh <recovery id> run [<restore target> [<repo time>]] \| retry <step> <what was done> \| status` (new host) | R2's `r2.json` and owners lists, R3's secrets, `FBX_COMPOSE` | a host that is not R2's instance (instance metadata) or has no `r2.json` for this id; an image or script holding `fbx-recover-at`; R3 not done; a one-off container still running; a second run holding the lock; inputs that differ from the first run's; a step whose earlier attempt stopped, never ended or was cut off in the record, unless `retry` names it; a step before its predecessors passed; an existing database volume at R4; a volume other than R4's later; every stop line of R4-R8 | each command's output and sha256, each step's begin, pass or stop (fsynced, under a lock), the volume's creation time, the cut, `H_archive`, the session count before truncating |
+| R8 list | `deploy/recovery/snapshot-owners.sh <bucket>` (host, daily) | the running stack | an unreadable journal or identity database | the key, owner count, journal head and digest; an empty key store writes an empty list |
+| R9, R11, no list | `deploy/recovery/verify-approvals.sh <recovery id> r9-signoff\|r11-reopen\|no-owners-list [--steps <file>] (--print \| <sig> <sig>)` (operator) | the operator's record, the host's `steps.jsonl`, `allowed_signers` at R2's commit | a statement that cannot be rebuilt (missing R1/R2, steps not all passed); a checkout not at R2's commit or not clean; fewer than two signatures or keys; a key or principal listed twice; a wildcard principal; any option but the namespace and validity; an unknown or expired key; a signature over another statement; two signatures by one key | prints the statement and both principals and fingerprints |
 
 `deploy/recovery/stoplines.py` holds the stop lines R4-R8 judge: the functions the rehearsal
 had (`check/recovery/rehearsal.py` now imports them under its old names), so the rig and the host
@@ -1146,6 +1149,8 @@ commit; `check/pilot_deploy.sh` accepts exactly those four checkout paths in the
 recovery section and still refuses any other.
 
 ### 19.5 Tests (failing first): `check/recovery_scripts_selftest.py`
+
+The cases below are round 0's; round 1 added one or more for each finding in 19.7.
 
 Stand-in `aws`, `terraform` (through `pilot-tf.sh`'s stub), `ssh`, `docker`, `host-key.sh` and
 `pilot-play.sh` on `PATH`, recording every call, as the rollout selftest does; real `ssh-keygen`
@@ -1172,8 +1177,63 @@ The wrong-build table (each guard removed, the case that turns red) is in the PR
 
 ### 19.6 Unproven until the rig or AWS
 
-The selftests prove the scripts' order, records and refusals against stand-ins. Still needed: a
-rehearsal that runs `recover.sh` on the rig instead of the harness's own calls; IAM's evaluation of
-the fence policy and the 6-hour credentials; `state rm`, the plan and the apply against the real
-module and state; `docker export` of the real image on the host; the owners list under real
-Object Lock and the instance role; the owner's two real keys in `allowed_signers`.
+The selftests prove the scripts' order, records and refusals against stand-ins that behave as the
+documented tools do in the cases that matter here (19.7). Only a real run can prove:
+
+- a rehearsal that drives `recover.sh` itself on the rig instead of the harness's own calls (the
+  stop lines are shared, the driver is not);
+- IAM's evaluation of the fence policy (`aws:TokenIssueTime`, `ec2:SourceInstanceARN`), read-after-
+  write of the policy, and the 6-hour instance credentials;
+- `state rm`, `terraform show -json` of the real module's plan (whether the AWS provider marks the
+  Elastic IP's moving attributes unknown exactly as 19.7 allows, or something else) and the apply;
+- the real shapes of a terminated and a gone instance in `describe-instances`, and `stop --force`;
+- `host-key.sh` pinning the new host from its console, and the plays on a fresh host;
+- the instance metadata service's answer on the new host, and `docker export` of the real image;
+- the owners lists under real Object Lock: `list-object-versions`, `get-object --version-id
+  --checksum-mode ENABLED`, and the daily unit on the host;
+- the owner's two real keys in `allowed_signers` and a two-person signing.
+
+### 19.7 Review round 1 (Codex terra P1 x5, P2 x3; Opus P1 x1, P2 x6, P3s), 2026-12-23
+
+| Finding | Disposition |
+| --- | --- |
+| Codex P1-1, Opus P1-1: the second-fence guard is a local file; another id or machine fences the new host; a later fence replaces the earlier deny | Fixed in `fence.sh`: the policy itself is the record. Statements carry the recovery id (`R<hex id>Sessions`, `R<hex id>Instance`). Another recovery's fence refuses unless `--after` names the newest one and the instance launched after it; the same recovery may not fence another instance; foreign statements refuse; a new fence adds its two statements and keeps every earlier one. |
+| Coordinator: R2 tags the new instance with the recovery id | **Rebutted, replaced.** A tag added outside Terraform on `aws_instance.exchange` is drift the provider removes or reports at the next plan (it manages `tags` and `tags_all` whole), so the rollout's W2 gate would see a change; an `ignore_changes` on one tag key could not be spiked offline (no provider, no AWS); reading tags through the instance metadata service needs `instance_metadata_tags`, which the module does not enable. The server-side policy (above) plus `LaunchTime` gives the same refusal without touching the module, and `recover.sh` proves the host by its instance id (below). |
+| Opus P3: the fence time is the laptop's clock | Fixed: the `Date` of an STS answer (AWS's clock); the record names it and keeps the local clock beside it. |
+| Codex P1-2, Opus P3 (plan gaps): the plan check allows other Elastic IP changes, ignores outputs, metadata, duplicates | Fixed in `new-host.sh`: the Elastic IP's full before/after is compared; only `instance` (unknown, referring to `aws_instance.exchange.id` in the configuration) and the association's own `association_id`, `network_interface`, `private_ip`, `private_dns` may change; every other entry must be a plain no-op (no read, `replace_paths`, `action_reason` or deposed object); entries are keyed by address and deposed key; outputs other than `exchange_instance_id` must be no-ops; the `exchange_ami` variable must be the old AMI; the checkout is the commit and clean before `state rm` and before the apply; the plan is read again just before the apply and must be unchanged. Plants for each. |
+| Codex P1-3: `recover.py` can mutate another host | Fixed: `r2.json` (written by R2 for this id) and the instance id from the instance metadata service must match before anything; R4 refuses an existing volume; later steps require R4's volume (creation time). |
+| Codex P1-4, Opus P3 (owners list): forged or empty list, key typed later, newest version only | Fixed: R1 fetches every version of the fenced host's lists by version id with digests; R2 copies them with `r2.json`; R8 uses only those, by digest; each list holds its journal head, and an account opened before a list's head that the list leaves out stops R8 (an empty list is right only before any account); every list in the window must agree. See 19.8 for what it still cannot do. |
+| Codex P1-5, Opus P2-5, P2-6: approvals not bound; signers from the working tree; `cert-authority` and wildcards | Fixed in `verify-approvals.sh`: the signed text is one rebuilt line (recovery, gate, old and new instance, commit, `H_archive`, steps digest); signers come from `git show <R2 commit>:deploy/recovery/allowed_signers` with HEAD at that commit and a clean tree; only `namespaces`, `valid-before`, `valid-after`; plain principals. |
+| Codex P2-6, Opus P3 (re-runs): R2 cannot resume after an interrupted apply or state rm | Fixed: `removing`/`applying` are recorded before each change; a re-run reads the state (and describes the instance in it) to decide, never doing either twice. |
+| Codex P2-7, Opus P2-4: no list makes the recovery unpassable; R1 dies on the real CLI's empty listing; an empty key store never gets a list | Fixed: `sort_by(Contents \|\| \`[]\`, ...)` with JSON output (also in `unseal-secrets.sh`; text output applies a query per page); an empty key store writes an empty list; no list is an owner-approved path (two signatures of the `no-owners-list` statement given to R2, carried in `r2.json`). The stand-in AWS CLI now fails `sort_by` on an empty listing as the real one does. |
+| Codex P2-8: sessions truncated after a failed suspension | Fixed: the suspension is checked before the sessions are counted or truncated; a plant asserts no `TRUNCATE`. |
+| Opus P2-1: the old host's pin blocks the new host's key | Fixed: after the apply the pin moves to the evidence folder; the stand-in `host-key.sh` now refuses a mismatched pin as the real one does. |
+| Opus P2-2: `-var` before `-var-file`, so pilot.tfvars wins | Fixed in `deploy/aws/pilot-tf.sh` (`-var-file` first; Terraform takes the last value, spiked with 1.9.8), a test runs the real script, the plan's `exchange_ami` is checked, and the AMI is described before `state rm`. |
+| Opus P2-3: a terminated instance cannot pass R1 | Fixed: the stand-in describes a terminated instance as EC2 does (no DNS name, volume or profile); `--host` names it and both denies are written; a gone instance (no longer described) gets both denies when `--host` names it; `--ami` then gives R2 its AMI. Decided: the script handles these and the no-seal case instead of keeping manual commands, because the fence is right in every case and a script records it; R2 refuses after no seal. |
+| Opus P3: no lock or fsync; a cut-off line breaks every command | Fixed: an exclusive lock for run and retry; each event is fsynced (and the directory on creation); an unparseable line is kept, reported by `status`, and treated as the running step never ending. |
+| Opus P3: R4 cannot be retried once the volume exists; an orphaned container | Decided and documented: R4 never removes a volume; the owner decides, or the recovery restarts from R2 on a fresh host; a one-off container still running refuses; a timeout's message names it. |
+| Opus P3: R5's wait is longer than the runbook's | Fixed: one 600 s bound from the start of `up` (whose subprocess timeout is the time left) to the end of recovery; before, `up` alone had 1,800 s. Runbook and test agree. |
+| Opus P3: the host's lost-owner check compares a value with itself | Fixed: `owners_proved` takes no expectation on the host (the rig keeps its own). |
+| Opus P3: no forced stop | Fixed: the refusal names `stop-instances --force`. |
+| Opus P3: the profile's role is not resolved | Fixed: `get-instance-profile`; a role other than the two writer roles refuses. |
+| Opus P3: the AWS CLI image by tag | Fixed: `aws-cli:2.22.0@sha256:de60944022e0...` (the index digest, read with `docker buildx imagetools inspect`) in `seal-secrets.sh`, `unseal-secrets.sh` and `snapshot-owners.sh`. |
+| Opus P3: R14 boots the old host to disable its unit | Fixed: never boot it; read its disk from a volume made from the evidence snapshot. |
+| Opus P3, decision B: no stop line for a suspected compromise | Fixed: `--compromise-suspected` on R1 fences and records it; R2 refuses; the runbook's disaster table says stop. |
+| Opus P3: guards with no wrong build (D2, read-back, custody key, profile, allocation, duplicate principal, bound 0 and non-digits, retry order) | Fixed: a case for each; the wrong-build table in the PR lists them. |
+| Opus P3: the D2 snapshot waiter makes another snapshot on a re-run | Fixed: the snapshot id is recorded before the wait and waited for again. |
+| Opus P3: owners lists and seals never expire | Not changed here: retention of pseudonymous owner data is an owner decision (open question). |
+| Opus suspicions: the Elastic IP's attributes unknown in a real plan; private IP use by custody; IAM read-after-write | The allowed set is the association's own attributes; anything else refuses, so a real plan that differs stops before apply (19.6). Custody and the operator forward reach the host by the Elastic IP; the play reads the new private IP. Read-after-write: a mismatch refuses and a re-run of the same recovery repeats only its own statements. |
+
+### 19.8 What the owners list cannot do
+
+The list is written by the exchange host itself. A host compromised before the disaster can write
+a false list, and its digest proves only that the list was not changed after it was written. What
+the list can do: R1 fetches every version from the Object Lock bucket, so a list once written
+cannot be changed or removed inside the lock (35 days), and every list in the window must agree
+with the restore. A compromise that changed an owner after the oldest list in the window is caught;
+one older than the window, or one that also wrote every list since, is not. An independent witness
+needs a list written by a role the host does not hold (for example a daily job on the operator's
+side reading the identity database through a read-only role), or the digest of each daily list
+kept off the host (for example by the rollout, which already runs from the operator's machine).
+The cheap version, comparing every version in the lock window, is built here; the independent one
+is not.
