@@ -1,3 +1,4 @@
+import os
 import re
 import subprocess
 import sys
@@ -17,7 +18,7 @@ def main():
     found = re.findall(r"(?m)^x-debian-snapshot: &debian-snapshot \"(\w+)\"$", (DEPLOY / "compose.yaml").read_text())
     if len(found) != 1:
         fail("deploy/compose.yaml does not name the Debian snapshot once")
-    tag = "fbx-postgres-ca"
+    tag = f"fbx-postgres-ca-{os.getpid()}"
     build = subprocess.run(["docker", "build", "-q", "-t", tag, "--build-arg", f"DEBIAN_SNAPSHOT={found[0]}",
                             "--build-context", f"snapshot={DEPLOY / 'snapshot'}", "-f", str(DEPLOY / "postgres" / "Dockerfile"),
                             str(DEPLOY / "postgres")], capture_output=True, text=True, timeout=3600, check=False)
