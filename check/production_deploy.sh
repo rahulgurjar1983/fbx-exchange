@@ -345,7 +345,7 @@ replan
 printf '\n' >> "$fake/repo/deploy/aws/terraform/production/outputs.tf"
 git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -am "a later commit"
 refused_apply "a plan made at an earlier commit"
-echo "PASS PD.7 a_saved_plan_applies_only_from_its_own_commit_account_and_bytes_and_only_creates: plan writes an owner-only record of the commit, the module tree, the account and the plan's sha256; apply refuses with no record, changed plan bytes, another account, another module tree or a later commit, and, after reading the plan with terraform show -json, any delete or replace, an update whose changed attributes are not all listed for its address in updates-allowed.json (arming an alarm is), any address this checkout's .tf files do not declare (whatever the plan's own configuration says), or a plan with no change list; production-plan-check.py never writes a record"
+echo "PASS PD.7 a_saved_plan_applies_only_from_its_own_commit_account_and_bytes_and_only_reviewed_changes: plan writes an owner-only record of the commit, the module tree, the account and the plan's sha256; apply refuses with no record, changed plan bytes, another account, another module tree or a later commit, and, after reading the plan with terraform show -json, any delete or replace, an update whose changed attributes are not all listed for its address in updates-allowed.json (arming an alarm is), any address this checkout's .tf files do not declare (whatever the plan's own configuration says), or a plan with no change list; production-plan-check.py never writes a record"
 
 : > "$fake/log"
 as "$account" bash "$copy/production-state-bucket.sh" > "$fake/out"
