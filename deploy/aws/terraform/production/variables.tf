@@ -59,12 +59,31 @@ variable "backup_region" {
   }
 }
 
-variable "alert_email" {
-  type = string
+variable "budget_email" {
+  type      = string
+  sensitive = true
   validation {
-    condition     = can(regex("^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$", var.alert_email))
-    error_message = "alert_email is the owner's paging address; supply it in production.tfvars.json outside the repository."
+    condition     = can(regex("^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$", var.budget_email))
+    error_message = "budget_email is the address the monthly budget mails; supply it in production.tfvars.json outside the repository."
   }
+}
+
+variable "alert_subscription" {
+  type = object({
+    protocol = string
+    endpoint = string
+  })
+  nullable  = true
+  sensitive = true
+  validation {
+    condition     = var.alert_subscription == null || try(contains(["https", "sqs", "lambda"], var.alert_subscription.protocol) && length(var.alert_subscription.endpoint) > 0, false)
+    error_message = "alert_subscription is null until slice 28 sets the agent's endpoint, then one https, sqs or lambda endpoint; email is refused, so the owner is never the first page."
+  }
+}
+
+variable "alarms_armed" {
+  type    = bool
+  default = false
 }
 
 variable "budget_usd" {

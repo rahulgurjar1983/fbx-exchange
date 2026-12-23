@@ -73,3 +73,11 @@ output "verifier_instance_id" {
 output "verifier_public_ip" {
   value = one(aws_eip.verifier[*].public_ip)
 }
+
+output "backup_alerts_topic_arn" {
+  value = aws_sns_topic.backup_alerts.arn
+}
+
+output "database_backup_events_topic_arn" {
+  value = aws_sns_topic.database_backup_events.arn
+}

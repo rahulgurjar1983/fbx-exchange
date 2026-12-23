@@ -25,7 +25,6 @@ locals {
   put_retention_ceiling  = local.record_retention_days + 1
   replication_minutes    = 15
   rule_id                = "production-records"
-  replication_events     = ["s3:Replication:OperationFailedReplication", "s3:Replication:OperationMissedThreshold"]
 
   writer_role_arn      = "arn:aws:iam::${local.account}:role/fbx-production-writer"
   verifier_role_arn    = "arn:aws:iam::${local.account}:role/fbx-production-verifier"
@@ -259,6 +258,13 @@ locals {
         Condition = { Bool = { "aws:SecureTransport" = "false" } }
       },
       {
+        Sid       = "DenyLifecycleRules"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutLifecycleConfiguration"
+        Resource  = [local.primary_bucket_arn]
+      },
+      {
         Sid       = "DenyDeletes"
         Effect    = "Deny"
         Principal = "*"
@@ -327,6 +333,13 @@ locals {
         Condition = { Bool = { "aws:SecureTransport" = "false" } }
       },
       {
+        Sid       = "DenyLifecycleRules"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutLifecycleConfiguration"
+        Resource  = [local.backup_bucket_arn]
+      },
+      {
         Sid       = "DenyDeletes"
         Effect    = "Deny"
         Principal = "*"
@@ -361,17 +374,6 @@ locals {
         Action    = "sns:Publish"
         Resource  = local.alerts_topic_arn
         Condition = { StringEquals = { "aws:SourceAccount" = local.account } }
-      },
-      {
-        Sid       = "ReplicationEvents"
-        Effect    = "Allow"
-        Principal = { Service = "s3.amazonaws.com" }
-        Action    = "sns:Publish"
-        Resource  = local.alerts_topic_arn
-        Condition = {
-          StringEquals = { "aws:SourceAccount" = local.account }
-          ArnLike      = { "aws:SourceArn" = local.primary_bucket_arn }
-        }
       },
     ]
   }
@@ -691,10 +693,11 @@ resource "aws_sns_topic_policy" "alerts" {
 }
 
 resource "aws_sns_topic_subscription" "alerts" {
+  count      = var.alert_subscription == null ? 0 : 1
   provider   = aws.primary
   topic_arn  = local.alerts_topic_arn
-  protocol   = "email"
-  endpoint   = var.alert_email
+  protocol   = var.alert_subscription.protocol
+  endpoint   = var.alert_subscription.endpoint
   depends_on = [aws_sns_topic.alerts]
 }
 
@@ -706,11 +709,6 @@ resource "aws_budgets_budget" "production" {
   limit_unit   = "USD"
   time_unit    = "MONTHLY"
 
-  cost_filter {
-    name   = "TagKeyValue"
-    values = ["user:fbx-part$records"]
-  }
-
   dynamic "notification" {
     for_each = [50, 80, 100]
     content {
@@ -718,19 +716,9 @@ resource "aws_budgets_budget" "production" {
       threshold                  = notification.value
       threshold_type             = "PERCENTAGE"
       notification_type          = "ACTUAL"
-      subscriber_email_addresses = [var.alert_email]
+      subscriber_email_addresses = [var.budget_email]
     }
   }
-}
-
-resource "aws_s3_bucket_notification" "replication" {
-  provider = aws.primary
-  bucket   = aws_s3_bucket.primary.bucket
-  topic {
-    topic_arn = local.alerts_topic_arn
-    events    = local.replication_events
-  }
-  depends_on = [aws_sns_topic_policy.alerts]
 }
 
 resource "aws_cloudwatch_metric_alarm" "replication_failure" {
@@ -749,7 +737,8 @@ resource "aws_cloudwatch_metric_alarm" "replication_failure" {
   evaluation_periods  = 1
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
-  treat_missing_data  = "breaching"
+  treat_missing_data  = var.alarms_armed ? "breaching" : "missing"
+  actions_enabled     = var.alarms_armed
   alarm_actions       = [local.alerts_topic_arn]
   ok_actions          = [local.alerts_topic_arn]
   depends_on          = [aws_sns_topic_policy.alerts]
@@ -771,7 +760,8 @@ resource "aws_cloudwatch_metric_alarm" "replication_latency" {
   evaluation_periods  = 1
   threshold           = local.replication_minutes * 60
   comparison_operator = "GreaterThanThreshold"
-  treat_missing_data  = "breaching"
+  treat_missing_data  = var.alarms_armed ? "breaching" : "missing"
+  actions_enabled     = var.alarms_armed
   alarm_actions       = [local.alerts_topic_arn]
   ok_actions          = [local.alerts_topic_arn]
   depends_on          = [aws_sns_topic_policy.alerts]

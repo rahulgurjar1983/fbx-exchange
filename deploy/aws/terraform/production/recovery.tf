@@ -4,6 +4,9 @@ locals {
   database_backup_objects = "${local.database_backup_arn}/*"
   database_backup_lock    = 35
 
+  backup_alerts_topic_arn    = "arn:aws:sns:${var.backup_region}:${local.account}:fbx-production-alerts-backup-region"
+  database_backup_events_arn = "arn:aws:sns:${var.backup_region}:${local.account}:fbx-production-database-backup-events"
+
   database_backup_writer_policy = {
     Version = "2012-10-17"
     Statement = [
@@ -107,6 +110,9 @@ resource "aws_s3_bucket_public_access_block" "database_backup" {
   ignore_public_acls      = true
   block_public_policy     = true
   restrict_public_buckets = true
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_ownership_controls" "database_backup" {
@@ -159,6 +165,9 @@ resource "aws_s3_bucket_policy" "database_backup" {
     ]
   })
   depends_on = [aws_s3_bucket_public_access_block.database_backup]
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_iam_role_policy" "writer_database_backup" {
@@ -179,7 +188,8 @@ resource "aws_cloudwatch_metric_alarm" "database_backup_wal_age" {
   evaluation_periods  = 1
   threshold           = 300
   comparison_operator = "GreaterThanThreshold"
-  treat_missing_data  = "breaching"
+  treat_missing_data  = var.alarms_armed ? "breaching" : "missing"
+  actions_enabled     = var.alarms_armed
   alarm_actions       = [local.alerts_topic_arn]
   ok_actions          = [local.alerts_topic_arn]
   depends_on          = [aws_sns_topic_policy.alerts]
@@ -196,7 +206,8 @@ resource "aws_cloudwatch_metric_alarm" "database_backup_full_age" {
   evaluation_periods  = 1
   threshold           = 691200
   comparison_operator = "GreaterThanThreshold"
-  treat_missing_data  = "breaching"
+  treat_missing_data  = var.alarms_armed ? "breaching" : "missing"
+  actions_enabled     = var.alarms_armed
   alarm_actions       = [local.alerts_topic_arn]
   ok_actions          = [local.alerts_topic_arn]
   depends_on          = [aws_sns_topic_policy.alerts]
@@ -213,7 +224,8 @@ resource "aws_cloudwatch_metric_alarm" "database_backup_disk_exhaustion" {
   evaluation_periods  = 1
   threshold           = 12
   comparison_operator = "LessThanThreshold"
-  treat_missing_data  = "breaching"
+  treat_missing_data  = var.alarms_armed ? "breaching" : "missing"
+  actions_enabled     = var.alarms_armed
   alarm_actions       = [local.alerts_topic_arn]
   ok_actions          = [local.alerts_topic_arn]
   depends_on          = [aws_sns_topic_policy.alerts]
@@ -279,4 +291,85 @@ resource "aws_dlm_lifecycle_policy" "exchange_disk" {
     }
   }
   depends_on = [aws_iam_role_policy.dlm]
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "aws_sns_topic" "backup_alerts" {
+  provider = aws.backup
+  name     = "fbx-production-alerts-backup-region"
+}
+
+resource "aws_sns_topic_policy" "backup_alerts" {
+  provider = aws.backup
+  arn      = aws_sns_topic.backup_alerts.arn
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "CloudWatchAlarms"
+        Effect    = "Allow"
+        Principal = { Service = "cloudwatch.amazonaws.com" }
+        Action    = "sns:Publish"
+        Resource  = local.backup_alerts_topic_arn
+        Condition = { StringEquals = { "aws:SourceAccount" = local.account } }
+      },
+    ]
+  })
+}
+
+resource "aws_sns_topic" "database_backup_events" {
+  provider = aws.backup
+  name     = "fbx-production-database-backup-events"
+}
+
+resource "aws_sns_topic_policy" "database_backup_events" {
+  provider = aws.backup
+  arn      = aws_sns_topic.database_backup_events.arn
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "DeleteMarkersOfB1"
+        Effect    = "Allow"
+        Principal = { Service = "s3.amazonaws.com" }
+        Action    = "sns:Publish"
+        Resource  = local.database_backup_events_arn
+        Condition = {
+          StringEquals = { "aws:SourceAccount" = local.account }
+          ArnLike      = { "aws:SourceArn" = local.database_backup_arn }
+        }
+      },
+    ]
+  })
+}
+
+resource "aws_s3_bucket_notification" "database_backup" {
+  provider = aws.backup
+  bucket   = aws_s3_bucket.database_backup.id
+  topic {
+    topic_arn = local.database_backup_events_arn
+    events    = ["s3:ObjectRemoved:DeleteMarkerCreated"]
+  }
+  depends_on = [aws_sns_topic_policy.database_backup_events]
+}
+
+resource "aws_cloudwatch_metric_alarm" "database_backup_delete_markers" {
+  provider            = aws.backup
+  alarm_name          = "fbx-production-database-backup-delete-markers"
+  alarm_description   = "S3 reported more than 20,000 delete markers on the production database backup in an hour; the writer cannot feed this signal (plan 1zze section 6c)"
+  namespace           = "AWS/SNS"
+  metric_name         = "NumberOfMessagesPublished"
+  dimensions          = { TopicName = "fbx-production-database-backup-events" }
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 20000
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  actions_enabled     = var.alarms_armed
+  alarm_actions       = [local.backup_alerts_topic_arn]
+  ok_actions          = [local.backup_alerts_topic_arn]
+  depends_on          = [aws_sns_topic_policy.backup_alerts]
 }

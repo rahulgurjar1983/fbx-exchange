@@ -157,12 +157,13 @@ resource "aws_key_pair" "verifier" {
 }
 
 resource "aws_instance" "exchange" {
-  provider               = aws.primary
-  ami                    = var.exchange_ami
-  instance_type          = var.exchange_instance_type
-  key_name               = aws_key_pair.exchange.key_name
-  vpc_security_group_ids = [aws_security_group.exchange.id]
-  iam_instance_profile   = aws_iam_instance_profile.writer.name
+  provider                = aws.primary
+  ami                     = var.exchange_ami
+  instance_type           = var.exchange_instance_type
+  key_name                = aws_key_pair.exchange.key_name
+  vpc_security_group_ids  = [aws_security_group.exchange.id]
+  iam_instance_profile    = aws_iam_instance_profile.writer.name
+  disable_api_termination = true
 
   metadata_options {
     http_tokens                 = "required"
@@ -177,6 +178,8 @@ resource "aws_instance" "exchange" {
     tags = {
       "fbx-backup" = "daily"
     }
+
+    delete_on_termination = false
   }
 
   tags = {
@@ -219,6 +222,9 @@ resource "aws_eip" "exchange" {
   provider = aws.primary
   domain   = "vpc"
   instance = aws_instance.exchange.id
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_eip" "verifier" {
