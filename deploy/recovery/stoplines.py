@@ -45,10 +45,11 @@ def keys_and_sessions(suspended_rc, suspended, sessions_rc, sessions):
     stop_unless(sessions_rc == 0 and sessions == "0", "R8: sessions were not all ended")
 
 
-def owners_proved(rc, stdout, lost_expected):
+def owners_proved(rc, stdout, lost_expected=None):
     lost = sorted(re.findall(r"^lost-owner (\S+) ", stdout, re.M))
     stop_unless(rc == 0 and re.search(r"^PASS ", stdout, re.M), f"R8: prove-accounts refused (exit {rc}): {stdout[-400:]}")
-    stop_unless(lost == sorted(lost_expected), f"R8: lost owners {lost}, expected exactly {sorted(lost_expected)}")
+    if lost_expected is not None:
+        stop_unless(lost == sorted(lost_expected), f"R8: lost owners {lost}, expected exactly {sorted(lost_expected)}")
 
 
 def fixture_calls(directory):

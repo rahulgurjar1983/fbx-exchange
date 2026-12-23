@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import os
@@ -6,7 +7,6 @@ import shlex
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,12 +18,13 @@ import owners
 import stoplines
 from stoplines import StopLine, stop_unless
 
-USAGE = ("usage: recover.sh <recovery id> run <owners list key> [newest | <UTC time, YYYY-MM-DD HH:MM:SS+00> [<repo time>]]"
+USAGE = ("usage: recover.sh <recovery id> run [newest | <UTC time, YYYY-MM-DD HH:MM:SS+00> [<repo time>]]"
          " | retry <step> <what was done> | status")
 STEPS = ["R4.restore_database", "R5.postgres", "R6.catch_up", "R7.verify", "R8.keys_and_sessions", "R8.prove_owners"]
 PROMOTE_MAX_S = 600
 MARKER = "/var/lib/fbx/recovery-pending"
-CLI = os.environ.get("FBX_AWS_CLI_IMAGE", "public.ecr.aws/aws-cli/aws-cli:2.22.0")
+IMDS = "http://169.254.169.254/latest"
+TIME = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\+00")
 
 
 class Refused(Exception):
@@ -37,7 +38,7 @@ def utc():
 def required(name):
     value = os.environ.get(name, "")
     if not value:
-        raise Refused(f"{name} must be set (cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a, and FBX_COMPOSE as in runbook R4)")
+        raise Refused(f"{name} must be set (FBX_COMPOSE as in runbook R4)")
     return value
 
 
@@ -49,18 +50,64 @@ class Recovery:
         self.dir = Path(os.environ.get("FBX_RECOVERY_DIR", "/opt/fbx/recovery")) / rid
         self.record = self.dir / "steps.jsonl"
         self.transcript = None
+        self.lock = None
+
+    def take_lock(self):
+        self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.lock = open(self.dir / "lock", "a")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as e:
+            raise Refused(f"another recover.sh holds {self.dir / 'lock'}; one run at a time") from e
 
     def lines(self):
-        return [json.loads(l) for l in self.record.read_text().splitlines() if l.strip()] if self.record.exists() else []
+        if not self.record.exists():
+            return []
+        out = []
+        for line in self.record.read_text().splitlines():
+            if not line.strip():
+                continue
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                out.append({"event": "torn", "text": line})
+        return out
+
+    def torn(self):
+        return any(l.get("event") == "torn" for l in self.lines())
 
     def note(self, **fields):
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(self.record, "a") as f:
-            f.write(json.dumps({"recovery": self.rid, "time": utc(), **fields}, sort_keys=True) + "\n")
+        fresh = not self.record.exists()
+        with open(self.record, "a+b") as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell() > 0:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            f.write((json.dumps({"recovery": self.rid, "time": utc(), **fields}, sort_keys=True) + "\n").encode())
+            f.flush()
+            os.fsync(f.fileno())
+        if fresh:
+            d = os.open(self.dir, os.O_RDONLY)
+            try:
+                os.fsync(d)
+            finally:
+                os.close(d)
+
+    def states(self):
+        state = {}
+        for l in self.lines():
+            if l.get("event") == "torn":
+                current = next((s for s in STEPS if (state.get(s) or {}).get("event") != "pass"), None)
+                if current:
+                    state[current] = {"event": "torn", "time": "unknown", "why": "a line of the record was cut off"}
+            elif l.get("step") in STEPS and l.get("event") in ("begin", "pass", "stop", "retry"):
+                state[l["step"]] = l
+        return state
 
     def last(self, step):
-        found = [l for l in self.lines() if l.get("step") == step and l.get("event") in ("begin", "pass", "stop", "retry")]
-        return found[-1] if found else None
+        return self.states().get(step)
 
     def value(self, step, key):
         found = [l for l in self.lines() if l.get("step") == step and l.get("event") == "pass" and key in l]
@@ -98,7 +145,7 @@ def last_json(text):
 
 
 def psql(rec, database, statement):
-    return rec.run([*compose_args(), "exec", "-T", "postgres", "psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-U", "postgres",
+    return rec.run([*compose_args(), "exec", "-T", "postgres", "psql", "-X", "-At", "-F", " ", "-v", "ON_ERROR_STOP=1", "-U", "postgres",
                     "-d", database, "-c", statement])
 
 
@@ -113,19 +160,58 @@ def promote_bound():
     return int(raw)
 
 
+def project():
+    config = subprocess.run([*compose_args(), "config", "--format", "json"], capture_output=True, text=True, check=False, timeout=300)
+    if config.returncode != 0:
+        raise Refused(f"docker compose config failed: {config.stderr[-300:]}")
+    return json.loads(config.stdout)
+
+
+def volume_created(name):
+    r = subprocess.run(["docker", "volume", "inspect", "-f", "{{.CreatedAt}}", name], capture_output=True, text=True, check=False, timeout=60)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def instance_id():
+    token = subprocess.run(["curl", "-sS", "--fail", "--max-time", "2", "-X", "PUT", "-H", "X-aws-ec2-metadata-token-ttl-seconds: 60", f"{IMDS}/api/token"],
+                           capture_output=True, text=True, check=False, timeout=10)
+    if token.returncode != 0 or not token.stdout.strip():
+        raise Refused(f"the instance metadata service gave no token: {token.stderr.strip()[-200:]}")
+    got = subprocess.run(["curl", "-sS", "--fail", "--max-time", "2", "-H", f"X-aws-ec2-metadata-token: {token.stdout.strip()}", f"{IMDS}/meta-data/instance-id"],
+                         capture_output=True, text=True, check=False, timeout=10)
+    if got.returncode != 0 or not re.fullmatch(r"i-[0-9a-f]{8,17}", got.stdout.strip()):
+        raise Refused(f"the instance metadata service did not name this instance: {got.stderr.strip()[-200:]}")
+    return got.stdout.strip()
+
+
+def r2_record(rec):
+    path = rec.dir / "r2.json"
+    if not path.is_file():
+        raise Refused(f"{path} is missing: R2 (new-host.sh) writes it on the new host; without it this is not shown to be recovery {rec.rid}'s host")
+    r2 = json.loads(path.read_text())
+    if r2.get("format") != "fbx-recovery-r2-1" or r2.get("recovery") != rec.rid:
+        raise Refused(f"{path} belongs to recovery {r2.get('recovery')!r}, not {rec.rid}")
+    return r2
+
+
 def preflight(rec):
     required("FBX_COMPOSE")
-    required("FBX_DATABASE_BACKUP_BUCKET")
-    required("FBX_DATABASE_BACKUP_REGION")
     promote_bound()
+    r2 = r2_record(rec)
+    here = instance_id()
+    if here != r2.get("new_instance"):
+        raise Refused(f"this is instance {here}, not {r2.get('new_instance')}, the host R2 made for recovery {rec.rid}")
     secrets = Path(os.environ.get("FBX_SECRETS_DIR", "/opt/fbx/state/secrets"))
     missing = [n for n in ("master_key", "kratos.env", "pgbackrest.env") if not (secrets / n).is_file()]
     if missing:
         raise Refused(f"{secrets} has no {', '.join(missing)}: run R3 (unseal-secrets.sh) first")
-    config = subprocess.run([*compose_args(), "config", "--format", "json"], capture_output=True, text=True, check=False, timeout=300)
-    if config.returncode != 0:
-        raise Refused(f"docker compose config failed: {config.stderr[-300:]}")
-    image = (json.loads(config.stdout).get("services", {}).get("exchange") or {}).get("image")
+    config = project()
+    name = config.get("name")
+    oneoff = subprocess.run(["docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={name}", "--filter", "label=com.docker.compose.oneoff=True"],
+                            capture_output=True, text=True, check=False, timeout=60)
+    if oneoff.returncode != 0 or oneoff.stdout.strip():
+        raise Refused(f"a one-off container of an earlier attempt still runs ({oneoff.stdout.split()}); stop it and record what it did before going on")
+    image = (config.get("services", {}).get("exchange") or {}).get("image")
     if not image:
         raise Refused("the stack has no exchange image")
     created = subprocess.run(["docker", "create", image], capture_output=True, text=True, check=False, timeout=900)
@@ -144,26 +230,40 @@ def preflight(rec):
         stoplines.no_fixture(HERE, image, names)
     except StopLine as e:
         raise Refused(str(e)) from e
-    rec.note(event="preflight", image=image, image_files=len(names))
-    return image
+    rec.note(event="preflight", instance=here, image=image, image_files=len(names))
+    return {"r2": r2, "volume": f"{name}_postgres"}
 
 
-def r4(rec, inputs):
-    rec.run(["docker", "volume", "ls", "-q"])
+def same_volume(rec, ctx):
+    created = volume_created(ctx["volume"])
+    stop_unless(created == rec.value("R4.restore_database", "volume_created"),
+                f"the database volume {ctx['volume']} was created at {created}, not at {rec.value('R4.restore_database', 'volume_created')} when R4 restored it")
+
+
+def r4(rec, inputs, ctx):
+    existing = volume_created(ctx["volume"])
+    stop_unless(existing is None, f"R4: the volume {ctx['volume']} exists (created {existing}); R4 restores only into a new, empty volume and never removes one. "
+                                  f"Keep `docker volume inspect {ctx['volume']}` in the evidence; the owner decides whether it is removed before a retry, "
+                                  f"or the recovery starts again from R2 on a fresh host")
     args = [HERE / "restore-database.sh", inputs["target"]] + ([inputs["repo_time"]] if inputs["repo_time"] else [])
     r = rec.run(args, timeout=7200)
     stoplines.restored(r.returncode, r.stdout + r.stderr)
     marked = rec.run([*compose_args(), "run", "--rm", "--no-deps", "-T", "--entrypoint", "/bin/sh", "exchange", "-ec", f"test -f {MARKER}"])
     stop_unless(marked.returncode == 0, f"R4: the restored stack's data volume holds no {MARKER}")
-    return {}
+    created = volume_created(ctx["volume"])
+    stop_unless(created is not None, f"R4: no volume {ctx['volume']} after the restore")
+    return {"volume_created": created}
 
 
-def r5(rec, inputs):
-    up = rec.run([*compose_args(), "up", "-d", "--wait", "postgres"])
-    stop_unless(up.returncode == 0, f"R5: PostgreSQL did not start (exit {up.returncode})")
+def r5(rec, inputs, ctx):
+    same_volume(rec, ctx)
     deadline = time.monotonic() + promote_bound()
+    up = rec.run([*compose_args(), "up", "-d", "--wait", "postgres"], timeout=max(1.0, deadline - time.monotonic()))
+    stop_unless(up.returncode == 0, f"R5: PostgreSQL did not start (exit {up.returncode})")
     while True:
-        state = rec.run([*compose_args(), "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-c", "SELECT pg_is_in_recovery()"])
+        left = deadline - time.monotonic()
+        state = rec.run([*compose_args(), "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-c", "SELECT pg_is_in_recovery()"],
+                        timeout=max(1.0, left))
         in_recovery = state.stdout.strip()
         left = deadline - time.monotonic()
         if in_recovery == "f" or left <= 0:
@@ -175,7 +275,8 @@ def r5(rec, inputs):
     return {"cut": int(held.stdout.strip())}
 
 
-def r6(rec, inputs):
+def r6(rec, inputs, ctx):
+    same_volume(rec, ctx)
     install = rec.run([*compose_args(), "run", "--rm", "install"])
     stop_unless(install.returncode == 0, f"R6: install failed (exit {install.returncode})")
     first = exchange(rec, "restore", "check", timeout=3600)
@@ -192,7 +293,8 @@ def r6(rec, inputs):
     return {"h_archive": h_archive, "appended": len(after.get("added") or [])}
 
 
-def r7(rec, inputs):
+def r7(rec, inputs, ctx):
+    same_volume(rec, ctx)
     h_archive = rec.value("R6.catch_up", "h_archive")
     r = exchange(rec, "restore", "verify", timeout=3600)
     result = last_json(r.stdout)
@@ -200,9 +302,11 @@ def r7(rec, inputs):
     return {key: result.get(key) for key in ("checkpoint", "head", "records", "segments", "limit")}
 
 
-def r8_keys(rec, inputs):
+def r8_keys(rec, inputs, ctx):
+    same_volume(rec, ctx)
     suspended = exchange(rec, "restore", "suspend-keys", timeout=600)
     said = last_json(suspended.stdout) if suspended.returncode == 0 else {}
+    stoplines.keys_and_sessions(suspended.returncode, said, 0, "0")
     before = psql(rec, "kratos", "SELECT count(*) FROM sessions")
     stop_unless(before.returncode == 0 and before.stdout.strip().isdigit(), "R8: the sessions could not be counted before they are ended")
     ended = psql(rec, "kratos", "TRUNCATE sessions CASCADE; SELECT count(*) FROM sessions")
@@ -211,40 +315,48 @@ def r8_keys(rec, inputs):
     return {"suspended": said.get("suspended"), "sessions_before": int(before.stdout.strip()), "sessions_left": int(left)}
 
 
-def r8_owners(rec, inputs):
+def r8_owners(rec, inputs, ctx):
+    same_volume(rec, ctx)
     cut = rec.value("R5.postgres", "cut")
     proof = rec.run([HERE / "prove-accounts.sh", "--cut", str(cut)], timeout=1800)
-    lost = re.findall(r"^lost-owner (\S+) ", proof.stdout, re.M)
     print(proof.stdout, end="")
-    stoplines.owners_proved(proof.returncode, proof.stdout, lost)
-    key = inputs["owners"]
-    with tempfile.TemporaryDirectory() as work:
-        os.chmod(work, 0o755)
-        endpoint = ["--endpoint-url", os.environ["FBX_S3_ENDPOINT"]] if os.environ.get("FBX_S3_ENDPOINT") else []
-        ca = ["-v", f"{os.environ['FBX_S3_CA']}:{os.environ['FBX_S3_CA']}:ro"] if os.environ.get("FBX_S3_CA") else []
-        got = rec.run(["docker", "run", "--rm", "--network", "host", "-u", f"{os.getuid()}:{os.getgid()}", "-v", f"{work}:/w",
-                       "-e", "AWS_ACCESS_KEY_ID", "-e", "AWS_SECRET_ACCESS_KEY", "-e", "AWS_SESSION_TOKEN", "-e", "AWS_CA_BUNDLE",
-                       "-e", f"AWS_REGION={required('FBX_DATABASE_BACKUP_REGION')}", *ca, CLI, *endpoint, "s3api", "get-object",
-                       "--bucket", required("FBX_DATABASE_BACKUP_BUCKET"), "--key", key, "--checksum-mode", "ENABLED", "/w/owners.json"],
-                      timeout=600)
-        listed = Path(work) / "owners.json"
-        stop_unless(got.returncode == 0 and listed.is_file(),
-                    f"R8: the owners list kept before the disaster, {key}, could not be read: {got.stderr.strip()[-300:]}")
-        text = listed.read_text()
-    (rec.dir / "R8-owners-list.json").write_text(text)
-    lines, problems = owners.compare(text, key, proof.stdout)
+    stoplines.owners_proved(proof.returncode, proof.stdout)
+    r2 = ctx["r2"]
+    lists = r2.get("owners") or []
+    if not lists:
+        waiver = r2.get("owners_waiver") or {}
+        stop_unless(waiver.get("statement") and len(waiver.get("principals") or []) == 2,
+                    "R8: R1 found no owners list for the old host and R2 carries no signed waiver: stop and tell the owner; "
+                    "the owner's path is two signed approvals (verify-approvals.sh <id> no-owners-list) given to new-host.sh --no-owners-list")
+        line = f"PASS owners: no list existed; waived by {waiver['principals'][0]} and {waiver['principals'][1]} ({waiver['statement']})"
+        print(line)
+        rec.say(line)
+        return {"accounts": len(re.findall(r"^account ", proof.stdout, re.M)), "owners_lists": 0, "owners_waived": True}
+    opened_rows = psql(rec, "journal", "SELECT line::jsonb->>'account', min(seq) FROM journal WHERE line::jsonb->>'kind' = 'account_opened' GROUP BY 1")
+    stop_unless(opened_rows.returncode == 0, "R8: the journal's account openings could not be read")
+    opened = {}
+    for row in opened_rows.stdout.splitlines():
+        parts = row.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            opened[parts[0]] = int(parts[1])
+    texts = []
+    for item in lists:
+        path = rec.dir / item["file"]
+        stop_unless(path.is_file() and path.resolve().is_relative_to(rec.dir.resolve()), f"R8: the owners list {item['file']} R2 copied is missing")
+        texts.append((item["file"], path.read_bytes().decode(), item["sha256"]))
+    lines, problems = owners.compare(texts, r2["old_host"], proof.stdout, opened)
     for line in lines:
         print(line)
         rec.say(line)
     stop_unless(not problems, "R8: " + "; ".join(problems))
-    return {"accounts": len(re.findall(r"^account ", proof.stdout, re.M)), "lost_owners": lost, "owners_list": key,
-            "owners_list_sha256": hashlib.sha256(text.encode()).hexdigest()}
+    return {"accounts": len(re.findall(r"^account ", proof.stdout, re.M)), "lost_owners": re.findall(r"^lost-owner (\S+) ", proof.stdout, re.M),
+            "owners_lists": len(lists)}
 
 
 FUNCTIONS = dict(zip(STEPS, (r4, r5, r6, r7, r8_keys, r8_owners)))
 
 
-def run(rec, inputs, retrying=None):
+def run(rec, inputs, ctx, retrying=None):
     for step in STEPS:
         last = rec.last(step)
         event = last and last["event"]
@@ -255,6 +367,9 @@ def run(rec, inputs, retrying=None):
             if event == "stop":
                 raise Refused(f"{step} stopped at {last['time']}: {last.get('why')}. Keep everything; when the cause is found and fixed, "
                               f"run: recover.sh {rec.rid} retry {step} '<what was done>'")
+            if event == "torn":
+                raise Refused(f"the record {rec.record} ends in a line that was cut off while {step} was running; find out what {step} did, then run: "
+                              f"recover.sh {rec.rid} retry {step} '<what was done>'")
             if event in ("begin", "retry"):
                 raise Refused(f"{step} began at {last['time']} and never ended. Find out what it did, then run: "
                               f"recover.sh {rec.rid} retry {step} '<what was done>'")
@@ -263,14 +378,18 @@ def run(rec, inputs, retrying=None):
         rec.say(f"== {step} {utc()}")
         rec.note(step=step, event="begin")
         try:
-            fields = FUNCTIONS[step](rec, inputs) or {}
-        except (StopLine, subprocess.TimeoutExpired) as e:
+            fields = FUNCTIONS[step](rec, inputs, ctx) or {}
+        except subprocess.TimeoutExpired as e:
+            why = f"{step}: {e}; the container it started may still run: check docker ps before a retry"
+            rec.note(step=step, event="stop", why=why, sha256=hashlib.sha256(rec.transcript.read_bytes()).hexdigest())
+            raise SystemExit(f"STOP {why}\nKeep everything and tell the owner; the evidence is in {rec.transcript}")
+        except StopLine as e:
             rec.note(step=step, event="stop", why=str(e), sha256=hashlib.sha256(rec.transcript.read_bytes()).hexdigest())
             raise SystemExit(f"STOP {step}: {e}\nKeep everything and tell the owner; the evidence is in {rec.transcript}")
         rec.note(step=step, event="pass", sha256=hashlib.sha256(rec.transcript.read_bytes()).hexdigest(), **fields)
         print(f"PASS {step} {json.dumps(fields, sort_keys=True)}")
     print(f"PASS R4-R8: cut {rec.value('R5.postgres', 'cut')}, H_archive {rec.value('R6.catch_up', 'h_archive')}; "
-          f"the evidence is in {rec.dir}. Next: R9, after both operators sign the evidence (verify-approvals.sh)")
+          f"the evidence is in {rec.dir}. Next: R9, after both operators sign the statement verify-approvals.sh r9-signoff prints")
 
 
 def main():
@@ -283,40 +402,43 @@ def main():
         for step in STEPS:
             last = rec.last(step)
             print(f"{step} {last['event'] + ' ' + last['time'] if last else 'not run'}{(': ' + last['why']) if last and last.get('why') else ''}")
+        if rec.torn():
+            print(f"the record {rec.record} holds a line that was cut off; it is kept as written")
         return
-    if action == "run" and 3 <= len(args) <= 5:
-        inputs = {"owners": args[2], "target": args[3] if len(args) > 3 else "newest", "repo_time": args[4] if len(args) > 4 else ""}
-        owners.key_host(inputs["owners"])
-        if inputs["target"] != "newest" and not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\+00", inputs["target"]):
+    if action == "run" and 2 <= len(args) <= 4:
+        inputs = {"target": args[2] if len(args) > 2 else "newest", "repo_time": args[3] if len(args) > 3 else ""}
+        if inputs["target"] != "newest" and not TIME.fullmatch(inputs["target"]):
             raise Refused(f"the restore target {inputs['target']!r} is newest or YYYY-MM-DD HH:MM:SS+00")
-        if inputs["repo_time"] and not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\+00", inputs["repo_time"]):
+        if inputs["repo_time"] and not TIME.fullmatch(inputs["repo_time"]):
             raise Refused(f"the repository time {inputs['repo_time']!r} is YYYY-MM-DD HH:MM:SS+00")
+        rec.take_lock()
         first = rec.inputs()
         if first and {k: first.get(k) for k in inputs} != inputs:
             raise Refused(f"recovery {rec.rid} began with the inputs {[first.get(k) for k in inputs]}, not {list(inputs.values())}")
-        preflight(rec)
+        ctx = preflight(rec)
         if not first:
             rec.note(event="inputs", **inputs)
-        run(rec, inputs)
+        run(rec, inputs, ctx)
         return
     if action == "retry" and len(args) == 4:
         step, what = args[2], args[3]
         if step not in STEPS:
             raise Refused(f"{step} is not one of {STEPS}")
+        rec.take_lock()
         first = rec.inputs()
         if not first:
             raise Refused(f"recovery {rec.rid} has not run; start it with run")
-        last = rec.last(step)
-        if not last or last["event"] == "pass":
-            raise Refused(f"{step} has {'passed' if last else 'not run'}; only a step that stopped or never ended is retried")
         for earlier in STEPS[:STEPS.index(step)]:
             if (rec.last(earlier) or {}).get("event") != "pass":
                 raise Refused(f"{earlier} has not passed, so {step} cannot run")
+        last = rec.last(step)
+        if not last or last["event"] == "pass":
+            raise Refused(f"{step} has {'passed' if last else 'not run'}; only a step that stopped or never ended is retried")
         if not what.strip():
             raise Refused("say what was done before the retry")
-        preflight(rec)
+        ctx = preflight(rec)
         rec.note(step=step, event="retry", note=what)
-        run(rec, {k: first[k] for k in ("owners", "target", "repo_time")}, retrying=step)
+        run(rec, {k: first[k] for k in ("target", "repo_time")}, ctx, retrying=step)
         return
     sys.exit(USAGE)
 

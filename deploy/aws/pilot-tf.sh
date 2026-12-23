@@ -24,7 +24,7 @@ umask 077
 module="$here/terraform/pilot"
 terraform -chdir="$module" init -input=false -reconfigure -backend-config="bucket=fbx-pilot-tfstate-$pilot_account" >/dev/null
 case "${1:-}" in
-  plan) exec terraform -chdir="$module" plan -input=false "${@:2}" -var-file="$vars" -out="$saved" ;;
+  plan) exec terraform -chdir="$module" plan -input=false -var-file="$vars" "${@:2}" -out="$saved" ;;
   apply)
     [ "$#" = 1 ] || { echo "pilot-tf.sh apply takes no arguments; it reads $saved" >&2; exit 1; }
     exec terraform -chdir="$module" apply -input=false "$saved"
