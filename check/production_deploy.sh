@@ -102,7 +102,7 @@ for f in production-tf.sh production-state-bucket.sh production-preflight.py pro
   cp "$aws/$f" "$fake/repo/deploy/aws/"
 done
 cp -r "$aws/ansible" "$fake/repo/deploy/aws/ansible"
-cp "$module"/*.tf "$module/.terraform.lock.hcl" "$fake/repo/deploy/aws/terraform/production/"
+cp "$module"/*.tf "$module/.terraform.lock.hcl" "$module/updates-allowed.json" "$fake/repo/deploy/aws/terraform/production/"
 cp "$root/.gitignore" "$fake/repo/"
 python3 -I - "$fake/repo/deploy/aws/ansible/pilot.yml" "$root/specs/001zze-production-records.md" <<'GUARD'
 import re, sys
