@@ -1278,6 +1278,14 @@ named; what could not be confirmed offline is in 19.6 with the command the rehea
   session cutoff; the compromise decision is a statement Sid of that recovery, so a re-run without
   the flag cannot drop it, and R2 reads it from the policy.
 - The owners list (19.10) is written by the host it protects.
+- **The account is dedicated.** The pilot's account (688090942172) holds this deployment alone, so
+  an instance named `fbx-pilot-exchange` there is this deployment's; the scripts do not scope
+  instances further. The stray-instance stop still asks the operator to establish whose an
+  instance is before anything is done to it.
+- **The record's copy.** R1 and R2 copy the record folder to `recoveries/<id>/` in the database
+  backup bucket (Object Lock) with the operator's credentials after every event. A copy R1 could
+  not make is recorded and printed last; R2 refuses to start until the copy is present and equal by
+  digest. A record lost with no copy is an owner-reviewed manual reconciliation (runbook R1).
 
 ### 19.10 What the owners list cannot do
 
@@ -1292,3 +1300,25 @@ side reading the identity database through a read-only role), or the digest of e
 kept off the host (for example by the rollout, which already runs from the operator's machine).
 The cheap version, comparing every version in the lock window, is built here; the independent one
 is not.
+
+### 19.11 Review round 3 (Codex terra P1, P2 x5, P3; Opus P2, P3s), 2026-12-24
+
+Opus found every round 2 P2 closed and S1 and S2 implemented. One P2 remained for both reviewers.
+
+| Finding | Disposition |
+| --- | --- |
+| Codex P2-2, Opus P2-1: a lost record folder has no way back (G1) | Fixed. After every R1 and R2 event the record (`recovery-<id>.jsonl` and `recovery-<id>/`) is copied with the operator's credentials to `s3://<database backup bucket>/recoveries/<id>/` (Object Lock keeps every version). R1, an emergency action, goes on when a copy fails, records it and prints it last; R2 refuses to start until the copy is present and equal by digest (it fetches it back and compares every file). The "started elsewhere" refusal names the copy and the `aws s3 cp --recursive` that puts it in place. A record lost with no copy: one runbook paragraph, an owner-reviewed manual reconciliation that keeps the policy's cutoff and compromise Sid, with the read commands. |
+| Opus P3: the live role is written second (G1 d) | Fixed: the role the old host's profile resolves to is written first, then the other (with no profile, `fbx-pilot-writer`, production's, first). |
+| Codex P1, Opus P3: the owners waiver is not bound at use (G2) | Fixed: r2.json carries R1's manifest digest; R8 rebuilds the waiver line from its own evidence (recovery, gate, old and new instance, commit, `H_archive`, and the digest of the steps file as it stood at an R8 stop for no list of this same journal, or R1's manifest digest for a waiver given at R2) and requires the approved line to equal it. The truncated stand-in waiver is now refused; a waiver for one stop is refused at another. |
+| Codex P2-3: the vanished-instance proof after a partial R2 | Rebutted (as Opus): R1 is never re-run after its pass; an instance already fenced needs no new id. The neighbouring edge is fixed as G3. |
+| G3 (Opus, from Codex P2-3): an old host stopped at R1 and terminated before R2's plan | Fixed: R2 describes the old instance again before the plan; when it is now terminated or gone, that is recorded and the unassociated address is accepted; a running or stopped old host with an unassociated address is still refused. |
+| Codex P2-4: unrelated instances block reconciliation and are offered for termination (G4) | Fixed in wording: the stop says an instance named `fbx-pilot-exchange` was launched since the apply began and the operator first establishes whose it is; it suggests nothing to terminate. Scoping beyond the name: not built (the account is dedicated, 19.9). |
+| Opus P3: the stray check compares AWS's clock with the laptop's (G4) | Fixed: the mark is the STS `Date` read when `applying` is recorded. |
+| Codex P2-5: invalid lists classed as another journal (G5) | Proven and fixed: each list's envelope (JSON, a known format, the fenced host, its own digest) is checked before it is classed by journal; a malformed, unknown-format, wrong-host or bad-digest list beside a valid list of the recovered journal stops R8. |
+| Codex P2-6, Opus P3: the plan path check follows symlinks (G6) | Fixed: a symlinked plan file or recovery folder is refused, and the folder's resolved path must be the config folder's. |
+| Codex P3, Opus P3: runbook `retry R8.prove_owners` without its note; the waiver command's bare steps path (G7) | Fixed. |
+| Opus P3: R2's "run R1 again" after a partial fence cannot be done (G7) | Fixed: the stop says to wait and run R2 again (IAM is eventually consistent), and if it persists, reconcile with the owner as for a lost record. |
+| Opus P3: `describe-addresses` lag after the apply sends the operator to the owner (G7) | Fixed: the stop says a plain re-run of R2 reconciles it from the state. |
+| Opus P3: redundant guards for the deposed entry and the data source read | Left: harmless (the no-op rule refuses both). |
+| Opus P3: the wrong-build table's numbering is not in the repository | Left: the table is in the PR body and the report. |
+
