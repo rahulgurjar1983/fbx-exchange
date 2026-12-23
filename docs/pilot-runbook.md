@@ -605,12 +605,12 @@ aws s3api put-object-legal-hold --bucket "$B" --key "$KEY" --version-id "$V" --l
 Expected: every writer call fails `AccessDenied`; the verifier's two reads succeed and its three
 writes fail `AccessDenied`. Row 1 showed the operator alone sets and releases holds.
 
-## Production records (plan 1zzd)
+## Production records (plan 1zze)
 
 The real-money instance is not the pilot. It has its own AWS account, its own module
 `deploy/aws/terraform/production`, its own state `fbx-production/records.tfstate` and its own
 wrapper `deploy/aws/production-tf.sh`. **Applying it costs about $25.73 a month fixed and about
-$32.61 in the first month with `verifier_host` false** (plan 1zzd section 8). The owner approves
+$32.61 in the first month with `verifier_host` false** (plan 1zze section 8). The owner approves
 that spend before the first apply; this runbook does not make the decision. Nothing in the pilot's
 sections above runs against production: `pilot-tf.sh`, `pilot-play.sh`, `pilot-rollout.sh` and
 `push-images.sh pilot` refuse every account but 688090942172, and `pilot-wipe.sh` refuses a host
@@ -650,7 +650,7 @@ bash deploy/aws/production-tf.sh apply
 ```
 
 Each call refuses other accounts first, then runs `deploy/aws/production-preflight.py`, which
-prints `PASS` or `FAIL` for items P1 to P10 (plan 1zzd section 6) and stops on any `FAIL` before
+prints `PASS` or `FAIL` for items P1 to P10 (plan 1zze section 6) and stops on any `FAIL` before
 Terraform runs. Expected: the plan exits 2 and lists only `fbx-production-*` names and the five image
 repositories; `apply` ends `Apply complete!`; a second `plan -detailed-exitcode` exits 0 (no drift).
 Run the Access Analyzer loop of "Apply" above on the saved plan's three bucket policies first, with
@@ -666,7 +666,7 @@ pilot's writer role ARN as `--policy-source-arn` against the production buckets 
 only before its first deposit.
 
 **Not yet true on production:** the production host play and image push (a later slice); the
-verifier service (plan 1zzd section 5), so `verifier_host` stays false and no backup position is
+verifier (plan 1zzd, `specs/001zzd-verifier.md`), so `verifier_host` stays false and no backup position is
 published: with `FBX_BACKUP_POSITION=verifier` every custody gate stays closed.
 
 ## Operating the pilot

@@ -1,4 +1,4 @@
-# Plan 1zzd: the isolated production records, recovery backups and backup-region verifier (slice 27)
+# Plan 1zze: the isolated production records, recovery backups and backup-region verifier (slice 27)
 
 Status: plan, 2026-12-23. Class A (records, retention, backups; a wrong apply locks objects for seven
 years). This slice builds the offline part only. Nothing here calls AWS. Real provisioning is the
@@ -93,35 +93,35 @@ are asserted in production's own tests, so drift between the two modules shows a
   every bucket policy and key policy denies callers of other accounts; the disk keys deny their own
   deletion and disabling.
 
-## 5. The verifier: what exists and what a later slice needs
+## 5. The verifier: what this module wires, and where it is specified
 
-Wired now: the verifier role `fbx-production-verifier` (reads both records buckets, their versions,
-retention, holds and replication settings; nothing else), its instance profile, and the verifier host
-in the backup region behind `verifier_host` (default false), with its own security group (SSH from the
-operator only) and the disk key of the backup region. `deploy/aws/ansible/verifier.yml` already makes
-`/opt/fbx/state/verifier` on any host in group `verifier`, and stops there.
+The verifier binary, its signed checkpoint and its deployment are specified in plan 1zzd
+(`specs/001zzd-verifier.md`, in review on branch `q/verifier-spec`), not here. This module wires
+only what that plan's deployment (its D9) needs from the account: the read-only role
+`fbx-production-verifier`, its instance profile, and the host in the backup region behind
+`verifier_host` (default false). `deploy/aws/ansible/verifier.yml` is unchanged. Until plan 1zzd
+deploys the verifier, the production exchange runs with `FBX_BACKUP_POSITION=verifier` and no
+verifier, so no position is published and every custody gate stays closed.
 
-Not invented here: `crates/fbx-verifier` is a library with no binary. A later slice ("verifier
-service") must deliver, and this plan proposes:
+**The role follows plan 1zzd's IAM table** (its section on deployment), with production names:
+object reads of the backup bucket; list and lock metadata of the primary for the hourly audit,
+never `s3:GetObject` there (D1: the position path reads the backup only);
+`cloudwatch:PutMetricData` in `FBX/Verifier` alone; explicit denies on `ssm:*`,
+`secretsmanager:*`, `kms:Decrypt`, the database-backup bucket and every S3 write; and image pulls
+from the production `fbx-exchange` repository, which plan 1zzd's verifier runs.
 
-1. **Binary** `fbx-verifier` in its own image `fbx-verifier`, pushed to the production account's ECR.
-2. **Inputs:** both bucket names and regions, the backup account ID, the exchange's verifier listener
-   address, a client certificate under `verifier_ca` (spec 1n section 3; trust anchors distinct from
-   `custody_ca` and `operator_ca`), the launch hash, and a trusted clock (chrony, as on the exchange host).
-3. **Outputs:** `POST /internal/v1/verified_run` to the exchange; the checkpoint file in
-   `/opt/fbx/state/verifier` (write, fsync, rename, fsync the directory); CloudWatch metrics for its
-   heartbeat, position age and findings, with alarms that treat silence as breaching; pages on a gap,
-   mismatch, second version or delete marker.
-4. **Deployment:** `verifier.yml` gains the unit, the image pinned by digest, the client certificate
-   and the listener address; the ECR repository `fbx-verifier` and a pull grant for the verifier role
-   are added to this module; `verifier_host` becomes true.
-5. **Proofs (AWS):** a locked replicated object, a published remote checkpoint; stop the verifier and
-   show each gate (address disclosure, cursor advance, signing authorization, first broadcast) holds
-   against the candidate on wrong generation, a position short by one, or age over five minutes;
-   restart it and show the exact waiting record enters the run.
+**Network (plan 1zzd D14).** This module uses each region's default VPC, as the pilot does. AWS
+makes every default VPC `172.31.0.0/16`, in every account and region, so the production account's
+two default VPCs overlap as the pilot's do and cannot be peered. Peering would need dedicated VPCs
+with distinct ranges, as spec 1p slice 9d plans for the pilot (`10.81.0.0/16`, `10.82.0.0/16`);
+this module builds none. Until a slice does, plan 1zzd's D14 path applies to production too: the
+verifier reaches the exchange's verifier listener on its Elastic IP, admitted by a security group
+rule from the verifier's Elastic IP /32 alone, with mutual TLS. That rule belongs to plan 1zzd's
+deployment slice and is not in this module.
 
-Until then the production exchange runs with `FBX_BACKUP_POSITION=verifier` and no verifier, so no
-position is ever published and every custody gate stays closed. That is the fail-closed state.
+**One account.** Plan 1zzd D10 accepts the exchange and the verifier sharing one account as a pilot
+risk. Production does not carry it: the real-money instance has its own account, separate from the
+pilot's; whether the verifier later gets a third account of its own is plan 1zzd's Q7.
 
 ## 6. The owner's command and its preflight
 
@@ -153,6 +153,37 @@ only the saved plan. The preflight, each item failing closed (exit 1, naming the
 | P8 | missing or invalid `production-recovery-recipients`, or one sharing a key with `pilot-recovery-recipients` |
 | P9 | a production phase in `pilot-phase.yml` other than environment production, retention 2557, `backup_position` verifier and the primary records bucket, or production settings that set an archive expiry |
 | P10 | a checkout with changes |
+| P11 | an exchange host metadata hop limit other than 1 or 2; 2 without the #496 metadata guard in the exchange play (a task adding a `DOCKER-USER` rule that drops 169.254.169.254); a verifier host hop limit other than 1 |
+
+## 6a. Instance metadata hop limit (issue #496)
+
+A security audit (issue #496) found that with hop limit 2 any container on a bridge network can
+reach the instance metadata endpoint and take the host's role, the internet-facing Kratos
+container included. Decision for production:
+
+- **Exchange host: 2, with a precondition.** Three containers use the instance role from the
+  Compose `default` bridge network: `exchange` and `install` read and write the records buckets
+  (`deploy/aws/compose.pilot.yaml` gives them `AWS_REGION` and no keys), and `postgres` runs
+  pgBackRest with `PGBACKREST_REPO1_S3_KEY_TYPE: auto` for B1 and B2
+  (`deploy/aws/compose.pilot-backup.yaml`). A reply from the metadata endpoint to a bridged
+  container crosses two hops, so 1 would stop records and backups. The precondition is #496's host
+  firewall rule: a `DOCKER-USER` rule that drops traffic to 169.254.169.254 from every Docker
+  network except the stack's `default` one. Preflight P11 refuses hop limit 2 unless a task in the
+  exchange play (`deploy/aws/ansible/pilot.yml` and the files it imports) adds such a rule. No such
+  task exists on main today, so P11 fails and the production apply stays blocked until #496 is
+  fixed. That is intended.
+- **Residual risk the rule cannot remove:** `front` (Caddy, internet-facing) runs in the
+  `exchange` container's network namespace (`network_mode: service:exchange` in
+  `deploy/compose.yaml`), so it is inside the allowed network. Code execution in Caddy still reaches
+  the role. Removing that needs the role's credentials delivered another way (an owner decision,
+  not taken here).
+- **Verifier host: 1.** Nothing runs there yet. Plan 1zzd's deployment runs the verifier as a
+  container; if it needs the role from a bridge network, that slice sets 2 under the same #496
+  precondition, and P11 is widened then.
+
+Terraform pins both (`local.exchange_metadata_hops`, `local.verifier_metadata_hops` in
+`hosts.tf`); the tests assert each host takes its local, and P11 reads those locals offline, as
+`pilot-inputs.yml` reads `test_expiry_days` from `stack.tf`.
 
 ## 7. The wipe never reaches production
 
@@ -224,6 +255,10 @@ preflight's control), the named test file run with `terraform test -filter`; eve
 | operator trusting the management account | `every_role_trusts_only_production`, `no_policy_names_the_pilot`, `the_operator_trusts_production_mfa_sign_ins_alone` |
 | writer policy naming the pilot's test bucket | `no_policy_names_the_pilot` |
 | each preflight item, 38 plants | its own planted case in `check/production_preflight_selftest.py` (PF.1) |
+| verifier role allowed `s3:GetObject` on the primary | `the_verifier_reads_the_backup_and_only_lock_metadata_of_the_primary` (planned) |
+| verifier role without its SSM, Secrets Manager or database-backup deny | `the_verifier_role_denies_ssm_secrets_and_the_database_backup_bucket` (planned) |
+| exchange hop limit 3, or the verifier's 2 | `each_host_takes_its_metadata_hop_limit` (planned) and P11 |
+| hop limit 2 without the #496 guard task | P11 in `check/production_preflight_selftest.py` (planned) |
 | the wipe's phase and environment checks | `check/pilot_play.py` 3.9 (the tests-only commit's `pilot-wipe.sh` wipes the production play's host) |
 
 ## 10. What only an owner-authorised AWS run can prove
@@ -231,13 +266,16 @@ preflight's control), the named test file run with `terraform test -filter`; eve
 A real plan's resource count and Access Analyzer findings; that pilot and management credentials are
 refused by `allowed_account_ids` (a mock provider never checks it); Object Lock and replication on a
 real object; the KMS key policies at EC2 launch and DLM snapshot time; the alarms in a quiet hour;
-the verifier gates (section 5, later slice); and that the management account's
+the verifier gates (plan 1zzd); and that the management account's
 `OrganizationAccountAccessRole` into the new account is handled by an owner decision (section 11).
 
 ## 11. For the owner
 
-1. Create the production account and decide how its administrators sign in. Recommended default:
-   an IAM Identity Center permission set with MFA, and delete or restrict `OrganizationAccountAccessRole`
-   once it works, so the build machine's management keys cannot reach production.
-2. Approve the monthly cost in section 8 before the apply.
-3. Re-accept for production the pilot's IMDSv2 hop limit of 2 (spec 1n section 6), or rule otherwise.
+Recorded here, not decided here:
+
+1. Creating the production AWS account, and choosing how its administrators sign in, is the
+   owner's action. Whatever is chosen should leave the build machine's management-account keys
+   unable to reach production (`OrganizationAccountAccessRole` is the case to settle).
+2. The monthly figure in section 8 is shown to the owner before any apply: about $25.73 a month
+   fixed, $32.61 in the first month, and $49.91 in the first month with the verifier host on.
+3. The front container's residual reach to the instance role on the exchange host (section 6a).
