@@ -1566,22 +1566,19 @@ impl Book {
         else {
             return Err(WriterError::refused("not a withdrawal_prepared"));
         };
-        self.ledgers_mut()?.inventory_tick(tx.time);
-        let account = match self.custody()?.prepare_check(*id, *attempt, *kind)? {
+        let mut next = self.custody()?.clone();
+        next.inventory_tick(tx.time);
+        let account = match next.prepare_check(*id, *attempt, *kind)? {
             Step::Repeat(first) => {
-                self.custody()?.prepare_repeat_check(event)?;
+                next.prepare_repeat_check(event)?;
                 return Ok(first);
             }
             Step::New(account) => account,
         };
-        self.custody()?.prepare_event_check(event, tx.time)?;
+        next.prepare_event_check(event, tx.time)?;
         let position = tx
             .push(Some(account), Body::Custody(event.clone()))
             .map_err(WriterError::refused)?;
-        let mut next = self
-            .ledgers
-            .clone()
-            .ok_or_else(|| WriterError::unexpected("no custody state"))?;
         next.prepared(event, position)?;
         match then {
             None => {}
