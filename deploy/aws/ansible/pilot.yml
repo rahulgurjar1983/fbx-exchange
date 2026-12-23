@@ -97,6 +97,11 @@
         - { dest: unseal-secrets.sh }
         - { dest: restore-database.sh }
         - { dest: prove-accounts.sh }
+        - { dest: recover.sh }
+        - { dest: recover.py }
+        - { dest: stoplines.py }
+        - { dest: owners.py }
+        - { dest: snapshot-owners.sh }
 
     - name: The owner's age recipients for the sealed secrets copy
       ansible.builtin.copy:
