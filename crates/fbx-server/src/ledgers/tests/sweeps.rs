@@ -4948,6 +4948,109 @@ async fn a_mined_paid_unprepared_ethereum_send_completes_from_ambiguous_with_its
     refused_with(&gasless.records, GAS_NEEDED).await;
 }
 
+/// Issue #495 review: the recovery preparation of `script`'s bump, the record at `before`'s end,
+/// with a final record at a block height no record can carry (above 2^53 - 1) is refused with
+/// nothing taken; then the final record at `block` is taken and the writer writes what replay
+/// reads. `execution` picks a failed execution, else a completion with its gas.
+async fn an_unencodable_recovery_final_is_refused(
+    before: &Script,
+    script: &Script,
+    bump: &Tx,
+    used: u128,
+    block: fbx_journal::Block,
+    execution: bool,
+) {
+    let cut = before.records.len();
+    let (chain, mut book) = crate::replay::replay(&before.records, &mut Free)
+        .await
+        .expect("the ambiguous withdrawal with its unprepared bump");
+    let Body::Custody(event) = &script.records[cut].body else {
+        panic!("the bump's preparation")
+    };
+    let unchanged = crate::encoding4::state(chain.head(), &book).expect("the state encodes");
+    let gas = crate::ledgers::Gas { used, price: PRICE };
+    let landing = |block| crate::ledgers::Landing {
+        attempt: 2,
+        txid: txid_bytes(bump),
+        block,
+        network_fee: fee(used),
+    };
+    let recover = |book: &mut crate::book::Book, tx: &mut crate::book::Tx, block| {
+        if execution {
+            book.prepare_recovery_executed(tx, event, landing(block), gas)
+        } else {
+            book.prepare_recovery_with_gas(tx, event, landing(block), gas)
+        }
+    };
+    let mut tx = crate::book::Tx::new(chain.clone(), before.time);
+    let refused = recover(
+        &mut book,
+        &mut tx,
+        fbx_journal::Block {
+            hash: block.hash,
+            height: 1 << 53,
+        },
+    )
+    .expect_err("a final record at a height past 2^53 - 1");
+    assert!(
+        refused.is_refused()
+            && refused
+                .to_string()
+                .contains("a number a JSON reader may not read exactly"),
+        "{refused}"
+    );
+    assert_eq!(
+        crate::encoding4::state(chain.head(), &book).expect("the state encodes"),
+        unchanged,
+        "the refusal moves nothing"
+    );
+    let mut tx = crate::book::Tx::new(chain, before.time);
+    recover(&mut book, &mut tx, block).expect("the right final record is then taken");
+    assert_eq!(
+        tx.records,
+        script.records[cut..],
+        "the writer writes what replay reads"
+    );
+}
+
+/// Issue #495 review: a recovery completion with its gas at a height no record can carry is
+/// refused with nothing taken, and the right completion is then taken.
+#[tokio::test]
+async fn a_recovery_completion_with_gas_no_record_can_carry_is_refused_and_moves_nothing() {
+    let (before, script, _, bump) = unprepared_bump_paid();
+    an_unencodable_recovery_final_is_refused(
+        &before,
+        &script,
+        &bump,
+        50_000,
+        fbx_journal::Block {
+            hash: [0x12; 32],
+            height: 26_404_002,
+        },
+        false,
+    )
+    .await;
+}
+
+/// Issue #495 review: a recovery's failed execution at a height no record can carry is refused
+/// with nothing taken, and the right failed execution is then taken.
+#[tokio::test]
+async fn a_recovery_execution_no_record_can_carry_is_refused_and_moves_nothing() {
+    let (before, script, _, bump) = unprepared_bump_reverted();
+    an_unencodable_recovery_final_is_refused(
+        &before,
+        &script,
+        &bump,
+        45_000,
+        fbx_journal::Block {
+            hash: [0xab; 32],
+            height: 26_404_100,
+        },
+        true,
+    )
+    .await;
+}
+
 /// Plan 1zzc, Codex round 1 P2-2: an ambiguous withdrawal with two live nonces: its send at
 /// nonce 0 reverted and was reorged (nonce 0 live again), a second send at nonce 1, and a bump at
 /// nonce 0 authorized but never prepared; a stranger's failure makes it ambiguous. The script
