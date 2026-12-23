@@ -375,6 +375,17 @@ locals {
         Resource  = local.alerts_topic_arn
         Condition = { StringEquals = { "aws:SourceAccount" = local.account } }
       },
+      {
+        Sid       = "ReplicationEvents"
+        Effect    = "Allow"
+        Principal = { Service = "s3.amazonaws.com" }
+        Action    = "sns:Publish"
+        Resource  = local.alerts_topic_arn
+        Condition = {
+          StringEquals = { "aws:SourceAccount" = local.account }
+          ArnLike      = { "aws:SourceArn" = local.primary_bucket_arn }
+        }
+      },
     ]
   }
 }
@@ -719,6 +730,16 @@ resource "aws_budgets_budget" "production" {
       subscriber_email_addresses = [var.budget_email]
     }
   }
+}
+
+resource "aws_s3_bucket_notification" "replication" {
+  provider = aws.primary
+  bucket   = aws_s3_bucket.primary.bucket
+  topic {
+    topic_arn = local.alerts_topic_arn
+    events    = ["s3:Replication:OperationFailedReplication", "s3:Replication:OperationMissedThreshold"]
+  }
+  depends_on = [aws_sns_topic_policy.alerts]
 }
 
 resource "aws_cloudwatch_metric_alarm" "replication_failure" {

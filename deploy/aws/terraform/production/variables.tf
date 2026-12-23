@@ -97,6 +97,10 @@ variable "budget_usd" {
 variable "verifier_host" {
   type    = bool
   default = false
+  validation {
+    condition     = !var.verifier_host || (var.alarms_armed && var.alert_subscription != null)
+    error_message = "verifier_host opens custody, so it needs alarms_armed true and alert_subscription set: custody never opens with the alarms silent (plan 1zp 3.10)."
+  }
 }
 
 variable "production_domain" {

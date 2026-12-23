@@ -2,8 +2,11 @@
 set -euo pipefail
 for variable in $(compgen -e); do
   case "$variable" in
-    TF_CLI_ARGS | TF_CLI_ARGS_* | TF_WORKSPACE | TF_VAR_*) echo "refused: $variable is set; production-tf.sh takes no Terraform arguments, workspace or variables from the environment, unset it" >&2; exit 2 ;;
+    TF_CLI_ARGS | TF_CLI_ARGS_* | TF_WORKSPACE | TF_VAR_* | TF_CLI_CONFIG_FILE | AWS_ENDPOINT_URL*) echo "refused: $variable is set; production-tf.sh takes no Terraform arguments, workspace, variables, CLI config or AWS endpoint from the environment, unset it" >&2; exit 2 ;;
   esac
+done
+for rc in "$HOME/.terraformrc" "$HOME/terraform.rc"; do
+  if [ -e "$rc" ] && grep -q 'provider_installation' "$rc"; then echo "refused: $rc has a provider_installation block; dev_overrides or a mirror would swap the provider the lock file names" >&2; exit 2; fi
 done
 refuse() { echo "refused: production-tf.sh takes exactly plan, plan -detailed-exitcode, apply, show, show -json, output, output -json or output -raw <name>; production records are never destroyed, targeted, replaced, imported or edited in state through it" >&2; exit 1; }
 case "$#:${1:-}:${2:-}" in
@@ -11,7 +14,7 @@ case "$#:${1:-}:${2:-}" in
   "3:output:-raw") [[ "$3" =~ ^[a-z][a-z0-9_]*$ ]] || refuse ;;
   *) refuse ;;
 esac
-for tool in terraform aws python3 git; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+for tool in terraform aws python3 git sha256sum; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 pilot_account=688090942172
 management_account=361248982964
 config="${FBX_PRODUCTION_CONFIG:-$HOME/.config/fbx}"
@@ -43,7 +46,13 @@ case "$1" in
     rc=$?
     set -e
     if [ "$rc" = 0 ] || [ "$rc" = 2 ]; then
-      python3 -I "$here/production-plan-check.py" record "$saved" "$record" "$account"
+      root="$(cd "$here/../.." && pwd)"
+      [ -z "$(git -C "$root" status --porcelain)" ] || { rm -f "$saved"; echo "refused: the checkout changed while planning" >&2; exit 1; }
+      commit="$(git -C "$root" rev-parse HEAD)"
+      tree="$(git -C "$root" rev-parse HEAD:deploy/aws/terraform/production)"
+      digest="$(sha256sum "$saved" | cut -c1-64)"
+      printf '{"account": "%s", "commit": "%s", "module_tree": "%s", "plan_sha256": "%s"}\n' "$account" "$commit" "$tree" "$digest" > "$record.new"
+      mv "$record.new" "$record"
     else
       rm -f "$saved"
     fi

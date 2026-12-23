@@ -301,6 +301,15 @@ resource "aws_sns_topic" "backup_alerts" {
   name     = "fbx-production-alerts-backup-region"
 }
 
+resource "aws_sns_topic_subscription" "backup_alerts" {
+  count      = var.alert_subscription == null ? 0 : 1
+  provider   = aws.backup
+  topic_arn  = local.backup_alerts_topic_arn
+  protocol   = var.alert_subscription.protocol
+  endpoint   = var.alert_subscription.endpoint
+  depends_on = [aws_sns_topic.backup_alerts]
+}
+
 resource "aws_sns_topic_policy" "backup_alerts" {
   provider = aws.backup
   arn      = aws_sns_topic.backup_alerts.arn

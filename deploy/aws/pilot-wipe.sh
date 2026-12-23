@@ -25,8 +25,9 @@ fi
 account="$(python3 -I -c '
 import json, urllib.request
 base = "http://169.254.169.254/latest"
-token = urllib.request.urlopen(urllib.request.Request(base + "/api/token", method="PUT", headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"}), timeout=5).read().decode()
-document = urllib.request.urlopen(urllib.request.Request(base + "/dynamic/instance-identity/document", headers={"X-aws-ec2-metadata-token": token}), timeout=5).read()
+direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+token = direct.open(urllib.request.Request(base + "/api/token", method="PUT", headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"}), timeout=5).read().decode()
+document = direct.open(urllib.request.Request(base + "/dynamic/instance-identity/document", headers={"X-aws-ec2-metadata-token": token}), timeout=5).read()
 print(json.loads(document)["accountId"])
 ' 2>/dev/null || true)"
 if [ -z "$account" ]; then

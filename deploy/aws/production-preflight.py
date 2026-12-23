@@ -31,10 +31,11 @@ HOST_ENV_LINES = (
     "FBX_RECORDS_BUCKET={{ phases[phase].records_bucket }}",
 )
 BLANK = re.compile(r"\s*(#.*)?$")
-METADATA = {"169.254.169.254", "169.254.169.254/32"}
-VERIFY_TASK = "The #496 metadata guard holds on every Docker network but the exempt one"
-DISABLING = ("check_mode", "ignore_errors", "failed_when")
-SIGNOFF = "production-organization-signoff.json"
+SPEC = "specs/001zze-production-records.md"
+CANONICAL = re.compile(r"\*\*Canonical #496 tasks[^\n]*\n\n```yaml\n(.*?)```", re.S)
+ROW = re.compile(r'^\s*check\("[0-9A-Za-z.]+", "the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint"', re.M)
+CONTAINER_KEYS = {"block", "name"}
+IMPORT_KEYS = {"ansible.builtin.import_tasks", "name"}
 
 results = []
 
@@ -232,24 +233,23 @@ def clean_item():
     item("P10", "the_checkout_is_a_clean_commit", problem)
 
 
-def walk(items, inherited, seen, base):
+def walk(items, plain, seen, base):
     found = []
     for task in items or []:
         if not isinstance(task, dict):
             continue
-        conditions = inherited + [task] if any(k in task for k in ("when",) + DISABLING) else inherited
-        name = task.get("ansible.builtin.import_tasks") or task.get("ansible.builtin.include_tasks")
+        name = task.get("ansible.builtin.import_tasks")
         if isinstance(name, str):
             path = base / name
             if path not in seen:
                 seen.add(path)
-                found += walk(yaml.safe_load(path.read_text()) or [], conditions, seen, base)
+                found += walk(yaml.safe_load(path.read_text()) or [], plain and set(task) <= IMPORT_KEYS, seen, base)
             continue
         if any(k in task for k in ("block", "rescue", "always")):
             for key in ("block", "rescue", "always"):
-                found += walk(task.get(key), conditions, seen, base)
+                found += walk(task.get(key), plain and set(task) <= CONTAINER_KEYS, seen, base)
             continue
-        found.append((task, conditions))
+        found.append((task, plain))
     return found
 
 
@@ -257,49 +257,28 @@ def production_play():
     play = ROOT / "deploy/aws/ansible/pilot.yml"
     plays = yaml.safe_load(play.read_text()) or []
     tasks = [t for p in plays if isinstance(p, dict) and p.get("hosts") == "pilot" for t in (p.get("tasks") or [])]
-    return walk(tasks, [], {play}, play.parent)
-
-
-def disabled(task, conditions):
-    for holder in conditions + [task]:
-        if any(holder.get(k) not in (None, False) for k in DISABLING):
-            return True
-        when = holder.get("when")
-        if when is not None and when != "phase == 'production'":
-            return True
-    return False
-
-
-def module_args(task, names):
-    for name in names:
-        if name in task and isinstance(task[name], dict):
-            return task[name]
-    return None
+    return walk(tasks, True, {play}, play.parent)
 
 
 def guard_problem(tasks):
-    rule = save = verify = None
-    for index, (task, conditions) in enumerate(tasks):
-        args = module_args(task, ("ansible.builtin.iptables", "iptables"))
-        if args is not None and rule is None and not disabled(task, conditions):
-            interface = args.get("in_interface")
-            every_bridge = interface is None or (isinstance(interface, str) and interface.startswith("!") and len(interface) > 1)
-            if (args.get("chain") == "DOCKER-USER" and str(args.get("destination")) in METADATA and args.get("jump") == "DROP"
-                    and args.get("state", "present") == "present" and every_bridge):
-                rule = index
-        args = module_args(task, ("community.general.iptables_state", "iptables_state"))
-        if args is not None and save is None and args.get("state") == "saved" and not disabled(task, conditions):
-            save = index
-        if task.get("name") == VERIFY_TASK and verify is None and not disabled(task, conditions):
-            verify = index
-    if rule is None:
-        return "no enabled ansible.builtin.iptables task on chain DOCKER-USER drops 169.254.169.254 from every bridge but at most one negated exemption (a rule on one interface, such as docker0, is refused)"
-    if save is None:
-        return "no enabled community.general.iptables_state task saves the rule, so it is gone after a reboot"
-    if verify is None:
-        return f"no enabled task named {VERIFY_TASK!r} verifies the rule on the host"
-    if not rule < verify or not save < verify:
-        return "the host-side verification runs before the rule is in place and saved"
+    block = CANONICAL.search((ROOT / SPEC).read_text())
+    if not block:
+        return f"{SPEC} holds no canonical #496 tasks block"
+    canonical = yaml.safe_load(block.group(1))
+    positions = []
+    for want in canonical:
+        index = next((i for i, (task, plain) in enumerate(tasks) if plain and task == want), None)
+        if index is None:
+            return f"the production play has no task equal, key for key, to the canonical {want.get('name')!r} (plan 1zze section 6a), outside any block that adds keys"
+        positions.append(index)
+    if positions != sorted(positions):
+        return "the canonical #496 tasks are not in the canonical order: the rule, its save, then the verification"
+    try:
+        play_check = (ROOT / "check/pilot_play.py").read_text()
+    except OSError:
+        play_check = ""
+    if not ROW.search(play_check):
+        return "check/pilot_play.py has no row the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint proving the guard on the test host"
     return None
 
 
@@ -362,14 +341,12 @@ def outside(document, account):
                     continue
                 if kind == "AWS" and (value == account or str(value).startswith(f"arn:aws:iam::{account}:")):
                     continue
-                if kind == "Federated" and re.match(rf"^arn:aws:iam::{account}:(saml-provider|oidc-provider)/", str(value)):
-                    continue
                 found.append(f"{kind} {value}")
     return found
 
 
 def identity_item(config, account):
-    name = "nothing_outside_production_can_act_inside_it"
+    name = "production_is_a_standalone_account_nothing_outside_can_enter"
     if account is None:
         item("P12", name, "there is no production account to judge the session and roles against")
         return
@@ -383,7 +360,7 @@ def identity_item(config, account):
     else:
         m = re.match(rf"^arn:aws:sts::{account}:assumed-role/([^/]+)/", arn)
         if m and m.group(1) == "OrganizationAccountAccessRole":
-            problems.append("the caller is an OrganizationAccountAccessRole session, which the management account can take")
+            problems.append("the caller is an OrganizationAccountAccessRole session, which a management account can take")
         elif m:
             role, error = aws_json("iam", "get-role", "--role-name", m.group(1))
             if error:
@@ -391,7 +368,7 @@ def identity_item(config, account):
             else:
                 reach = outside((role.get("Role") or {}).get("AssumeRolePolicyDocument"), account)
                 if reach:
-                    problems.append(f"the caller's role {m.group(1)} trusts outside production: {reach}")
+                    problems.append(f"the caller's role {m.group(1)} trusts outside the account: {reach}")
     roles, error = aws_json("iam", "list-roles")
     if error:
         problems.append(f"the account's roles cannot be listed: {error}")
@@ -399,27 +376,20 @@ def identity_item(config, account):
         for role in (roles or {}).get("Roles", []):
             reach = outside(role.get("AssumeRolePolicyDocument"), account)
             if reach:
-                problems.append(f"role {role.get('RoleName')} trusts outside production: {reach}")
+                problems.append(f"role {role.get('RoleName')} trusts outside the account: {reach}")
+    for kind, call, key in (("SAML", "list-saml-providers", "SAMLProviderList"), ("OIDC", "list-open-id-connect-providers", "OpenIDConnectProviderList")):
+        providers, error = aws_json("iam", call)
+        if error:
+            problems.append(f"the account's {kind} identity providers cannot be listed: {error}")
+        elif (providers or {}).get(key):
+            problems.append(f"the account has {len(providers[key])} {kind} identity provider(s); production admits no federation")
     organization, error = aws_json("organizations", "describe-organization")
     if error and "AWSOrganizationsNotInUseException" in error:
         pass
     elif error:
         problems.append(f"organization membership cannot be read: {error}")
     else:
-        management = str((organization.get("Organization") or {}).get("MasterAccountId", ""))
-        signoff = read(config / SIGNOFF)
-        try:
-            record = json.loads(signoff) if signoff else None
-        except json.JSONDecodeError:
-            record = None
-        if not isinstance(record, dict):
-            problems.append(f"the account is in an organization whose management account can reach it, and there is no owner sign-off {SIGNOFF}")
-        elif record.get("management_account") != management:
-            problems.append("the owner's sign-off names another management account than this organization's")
-        elif not isinstance(record.get("restricted_by"), str) or not record["restricted_by"].strip():
-            problems.append("the owner's sign-off does not say what restricts the management account")
-        elif not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", str(record.get("accepted", ""))):
-            problems.append("the owner's sign-off has no acceptance date")
+        problems.append("the account belongs to an organization; production is a standalone account (plan 1zze section 2)")
     item("P12", name, "; ".join(problems) or None)
 
 

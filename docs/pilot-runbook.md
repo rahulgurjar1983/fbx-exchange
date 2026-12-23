@@ -616,11 +616,14 @@ sections above runs against production: `pilot-tf.sh`, `pilot-play.sh`, `pilot-r
 `push-images.sh pilot` refuse every account but 688090942172, and `pilot-wipe.sh` acts only on a
 host that proves it is the pilot's certification host.
 
-**The account (owner's decision at creation).** Only a standalone account, or a member of an
-organization whose management account can neither assume a role into it nor close it, isolates
-production (plan 1zze section 2). Preflight P12 refuses an `OrganizationAccountAccessRole` session,
-any role in the account that trusts outside production, and organization membership unless
-`production-organization-signoff.json` records the owner's acceptance.
+**The account.** Production is a standalone AWS account, in no organization (plan 1zze section 2).
+Creating it, with its own root email and payment method, is the owner's action. Preflight P12
+refuses organization membership, any SAML or OIDC identity provider in the account, any role that
+trusts anything outside it, and an `OrganizationAccountAccessRole` session. The owner signs in as an
+IAM user with MFA.
+
+**What the wrapper and preflight are.** Guard-rails against mistakes, stale inputs and drift, not a
+defence against someone who controls this machine: that person can run `terraform` directly.
 
 **Owner inputs**, in `$HOME/.config/fbx`, outside the repository:
 
@@ -629,8 +632,6 @@ any role in the account that trusts outside production, and organization members
   `production-operator-cidr` (one /32);
 - `production-recovery-recipients`: the owner's age public keys for the sealed secrets (B2), none
   shared with `pilot-recovery-recipients`, which must be present to compare;
-- only if the account is in an organization, `production-organization-signoff.json`:
-  `{"management_account": "<id>", "restricted_by": "<what stops it assuming in or closing the account>", "accepted": "<YYYY-MM-DD>"}`;
 - `$HOME/.config/fbx/production.tfvars.json`, mode 0600, outside the repository:
 
   ```json
@@ -644,7 +645,8 @@ any role in the account that trusts outside production, and organization members
   ```
 
   `alert_subscription` stays `null` until slice 28 sets the agent's endpoint (plan 1zze section
-  6b); alarms stay unarmed (`alarms_armed` false) until then. `production-tf.sh` passes
+  6b); alarms stay unarmed (`alarms_armed` false) until then. `verifier_host = true`, which opens
+  custody, is refused until both are set. `production-tf.sh` passes
   `production_account`, `operator_cidr` and `ssh_public_key` from the files above as the last
   `-var`, and `check/runbook_tfvars.py` keeps this list complete.
 
@@ -662,13 +664,21 @@ bash deploy/aws/production-tf.sh show
 bash deploy/aws/production-tf.sh apply
 ```
 
-The wrapper is the only route; it accepts exactly these commands, `show -json` and `output`. Each
-call refuses other accounts first, then runs `deploy/aws/production-preflight.py`, which prints
+The wrapper accepts exactly these commands, `show -json` and `output`. It refuses to run with
+`TF_CLI_ARGS*`, `TF_WORKSPACE`, `TF_VAR_*`, `TF_CLI_CONFIG_FILE` or `AWS_ENDPOINT_URL*` set, or with a
+`provider_installation` block in `~/.terraformrc` or `~/terraform.rc`. Each call refuses other
+accounts first, then runs `deploy/aws/production-preflight.py`, which prints
 `PASS` or `FAIL` for items P1 to P12 (plan 1zze section 6) and stops on any `FAIL` before
 Terraform runs. P11 fails on main today, by design: the exchange host keeps metadata hop limit 2
 for its bridged containers, so the apply waits for issue #496's guard in the play (plan 1zze
-section 6a). `plan` writes `production.plan.provenance.json` beside the plan; `apply` refuses
-unless it matches this clean checkout, account and plan file, and unless the plan only creates.
+section 6a). `plan` writes `production.plan.provenance.json` beside the plan (the checker never
+does); `apply` refuses unless it matches this clean checkout, account and plan file. It accepts
+creates, and updates only of the attributes `deploy/aws/terraform/production/updates-allowed.json`
+lists for an address (arming the alarms is the first entry); any other update needs a reviewed pull
+request adding its pair, and a delete or replace is never applied. A resource left tainted by a
+partial first apply plans as a replace: stop, record the plan and open an issue; if a reviewer and
+the owner agree the resource is intact, the owner runs `terraform untaint <address>` once by hand,
+recorded with the evidence, and plans again through the wrapper.
 Expected: the plan exits 2 and lists only `fbx-production-*` names and the five image repositories;
 `apply` ends `Apply complete!`; a second `plan -detailed-exitcode` exits 0 (no drift). Run the Access
 Analyzer loop of "Apply" above on the saved plan's three bucket policies first, with
