@@ -190,7 +190,7 @@ acceptance rules in spec 1o section 1 as plan 1zzd section 8.1 extends them, inc
 position on refusal and drops it on recovery. It is in memory, never the primary archive head.
 
 The exchange alone publishes the position: public `GET /v1/backup-position` returns the five
-fields and the signed `note` (plan 1zzd section 8.2) with `Cache-Control: no-store`, or 503 `backup` if no usable position exists. Custody uses
+fields with `Cache-Control: no-store`, or 503 `backup` if no usable position exists. Custody uses
 spec 1o's `GET /internal/v1/verified_run`, including its freshness check. There is no verifier
 endpoint or custody fallback. The position names the active chain's generation and a sequence on
 it. A record is inside by its sequence on that chain, not by comparing its own generation: a
@@ -202,7 +202,7 @@ subject to spec 1's primary records outage rule.
 
 ## 4. Alarms, recovery and drill
 
-Poll replication status every 10 seconds; page on failure or pending over 60 seconds, missing
+Page on a copy pending over 60 seconds by the verifier's prefix-age alarm (plan 1zzd 10.2, no status poll); page on failure, missing
 verifier heartbeat, stale position or integrity breach. CloudWatch RTC latency and failed-operation
 alarms, failure and 15-minute threshold events, and missing alarm data page. The S3
 `OperationFailedReplication` event is the primary page for a failed copy. The alarms keep missing
