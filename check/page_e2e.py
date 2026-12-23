@@ -763,6 +763,9 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["password-check"]:
         tools()
         main_page(only="password")
+    elif sys.argv[1:] == ["keys-check"]:
+        tools()
+        main_page(only="keys")
     elif sys.argv[1:] == ["layout-check"]:
         tools()
         main_page(only="layout")
@@ -791,4 +794,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [main-check | funds-check | mainnet-check | layout-check | docs-check | order-check | password-check | cache-check | invite-check | open-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [main-check | funds-check | mainnet-check | layout-check | keys-check | docs-check | order-check | password-check | cache-check | invite-check | open-check | funds-check NAME REPEAT | outage-check REPEAT]")
