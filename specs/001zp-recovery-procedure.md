@@ -1322,3 +1322,18 @@ Opus found every round 2 P2 closed and S1 and S2 implemented. One P2 remained fo
 | Opus P3: redundant guards for the deposed entry and the data source read | Left: harmless (the no-op rule refuses both). |
 | Opus P3: the wrong-build table's numbering is not in the repository | Left: the table is in the PR body and the report. |
 
+### 19.12 Review round 4 (Opus MERGE; Codex P2 x2; Opus follow-ups), 2026-12-24
+
+| Finding | Disposition |
+| --- | --- |
+| Codex P2: a current-format list's `journal` is classed before it is checked | Fixed: in format `fbx-owners-3` the field must be 64 hex characters or empty; missing or malformed stops R8. Empty means the list was taken before the journal's launch, so it names no journal and is left out (`other-journal ... none`). |
+| Codex P2, Opus F-6: the lost-record paragraph writes a `pass`, which stops R1 | Fixed: rebuild the R1 `begin` line only, with the owner's verified fields; R1 then keeps the policy's cutoff and writes its own pass (a case runs that sequence). |
+| Opus F-3: the record copy carries pilot.tfvars values | Fixed: plan and apply files (`R2-plan*`, `R2-apply*`) are never copied (their digests stay in the record); the copy check and a fetched record work without them, and a fetched record makes a fresh plan. |
+| Opus F-1: the waiver digest rules differ | Fixed: verify-approvals.sh digests the steps file up to and including its last R8 stop, as R8 does. |
+| Opus F-4: older CLIs and Object Lock | Fixed: uploads pass `--checksum-algorithm SHA256` (in `aws s3 cp help` of the pinned CLI 2.22.0). |
+| Opus F-5: the copy delays the fence | Fixed: R1's first copy is made after the deny is written; earlier events go with it. |
+| Record only: the host roles can write a newer copy under `recoveries/` that a machine which lost its folder would fetch | Follow-up (filed by the overseer): deny the host roles on `recoveries/*` in the bucket policy. |
+| Record only: an invalid or unknown-format owners list stops R8 with no waiver, and versions cannot be deleted | Follow-up (filed by the overseer): a later format must keep reading `fbx-owners-3`, and a bad list needs an owner-approved way through before the daily unit is deployed. |
+| Record only (F-7): the bucket name is fixed in the scripts, not read from Terraform | Kept: R1 must run without Terraform's state. |
+| Record only (F-8): a vanished certification host gets the writer role written first | Kept: with no profile to read, production's role goes first; the second write follows at once. |
+
