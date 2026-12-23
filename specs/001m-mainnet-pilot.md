@@ -322,14 +322,14 @@ These amend fbx-custody's spec 3.
   never a fresh internal address, so replay can hold every output of a signed transaction to an
   active owner wallet or the house. In a mainnet journal `house_address` carries both operators'
   signatures (spec 1c).
-- **Ethereum keys.** Account `i`'s address is `m/44'/60'/a'/0/<i>`, and `i` is journaled with its
+- **Ethereum keys.** Account `i`'s address is `m/44'/60'/0'/0/<i>`, and `i` is journaled with its
   `deposit_address`. The house address is index 0. Under Variant M no seed is on a server: the
-  adapter derives addresses from the account extended public key a dedicated hardware wallet
-  exports, each checked on the device's screen, and the device signs; the account `a` and the
-  dedicated seed are fbx-custody spec 6's (decisions 2 and 15). The automated variant uses `a` = 0
-  and keeps one BIP-39 seed in SSM like the passphrase. Transactions are EIP-1559 envelopes built
-  and checked by custody's own codec, proved against anvil and the step-0 parser (fbx-custody spec
-  6, decision 4).
+  adapter derives addresses from the account extended public key the hardware wallet exports, each
+  checked on the device's screen, and the device signs (fbx-custody spec 6, decision 2). If Rahul
+  approves fbx-custody spec 6's dedicated seed and account (its owner decision 2), the account
+  level becomes `1'`; the index keeps its meaning. The automated variant keeps one BIP-39 seed in
+  SSM like the passphrase. Transactions are EIP-1559 envelopes built and checked by custody's own
+  codec, proved against anvil and the step-0 parser (fbx-custody spec 6, decision 4).
 - **Sweeps.** USDT at a deposit address must reach the house address before it can pay a
   withdrawal, and the deposit address first needs gas. Spec 3b (slice 7) designs their records and
   state machine: authorisation, nonce ownership, the backup gate, fees from the ETH house,
