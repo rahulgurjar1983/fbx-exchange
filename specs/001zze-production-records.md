@@ -184,7 +184,9 @@ scripts read. Nothing below claims more.
 `output -raw <name>`, and refuses everything else: `-var`, `-var-file`, `-target`, `-replace`,
 `-destroy` in every spelling, `-lock`, `-refresh`. It refuses to run when `TF_CLI_ARGS`,
 `TF_CLI_ARGS_*`, `TF_WORKSPACE`, any `TF_VAR_*`, `TF_CLI_CONFIG_FILE` or any `AWS_ENDPOINT_URL*`
-is set, when the operator's `~/.terraformrc` or `~/terraform.rc` has a `provider_installation`
+is set, when the AWS shared config or credentials file the tools will read (`AWS_CONFIG_FILE` or
+`~/.aws/config`, `AWS_SHARED_CREDENTIALS_FILE` or `~/.aws/credentials`) holds any `endpoint_url` or
+any `[services ...]` section (review round 3), when the operator's `~/.terraformrc` or `~/terraform.rc` has a `provider_installation`
 block (`dev_overrides` or a filesystem mirror would swap the provider), or when the module folder holds a
 `*.tfvars`, `*.tfvars.json` or `*override.tf*` file. It passes its own values (`production_account`,
 `operator_cidr`, `ssh_public_key`) as `-var` after `-var-file`, so nothing outranks them. It
@@ -192,8 +194,10 @@ refuses any caller account but the production account before any other call, the
 preflight before `init`, `plan` and `apply`.
 
 **Plan provenance.** `plan` runs Terraform and then the wrapper itself writes
-`production.plan.provenance.json` beside the plan: the commit, the module tree's git hash, the
-account and the plan file's sha256. `production-plan-check.py` never writes a record; it only reads
+`production.plan.provenance.json` beside the plan. The record binds the plan to the commit, the
+module tree's git hash, the checkout's real path, the account, the sha256 of each operator input the
+wrapper reads (`production.tfvars.json`, `production-operator-cidr`, `production-ssh.pub`) and the
+plan file's sha256 (review round 3). `production-plan-check.py` never writes a record; it only reads
 one. This binds the plan to the run that made it against stale or swapped files, not against an
 operator who writes a record by hand (see the scope above). `apply` refuses unless the record
 matches the current clean checkout, the module tree, the caller account and the plan file. It then
@@ -556,3 +560,12 @@ Recorded here, not decided here:
 | --- | --- |
 | IAM Access Analyzer external-access analyzer, zone of trust the account, findings to the alerts topic | P12 is a snapshot; this watches roles and providers made after it |
 | An independent B1 check from a role that cannot write: the newest full backup and WAL continuity, for example from the verifier host | The delete-marker alarm misses slow, targeted and overwrite losses |
+
+## 12b. Review round 3 (Codex, 2026-12-23)
+
+| Finding | Decision | Where fixed |
+| --- | --- | --- |
+| P2-1: a saved plan is not bound to the operator inputs or the checkout that made it | The record also binds the checkout's real path and the sha256 of `production.tfvars.json`, `production-operator-cidr` and `production-ssh.pub`; apply refuses when any differs | `production-tf.sh` (writes), `production-plan-check.py provenance` (compares); PD.7 |
+| P2-2: shared AWS config can redirect service endpoints | Refuse, not ignore: the operator's AWS CLI is not pinned, and whether the pinned AWS provider honours `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` is not confirmed here, so the wrapper refuses any `endpoint_url` or `[services ...]` section in the shared config or credentials file before any AWS call. The preflight's calls run inside the wrapper after that check, and the preflight reads no profile itself | `production-tf.sh`; PD.6 |
+
+Sources for the endpoint settings: the AWS SDKs and Tools reference guide, [Service-specific endpoints](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html), and the AWS CLI guide, [Using endpoints](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-endpoints.html).
