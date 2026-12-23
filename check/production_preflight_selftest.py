@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PREFLIGHT = "deploy/aws/production-preflight.py"
-COPIED = (PREFLIGHT, "deploy/aws/age-recipients.py", "deploy/aws/terraform/production/hosts.tf", ".gitignore")
+COPIED = (PREFLIGHT, "deploy/aws/age-recipients.py", "deploy/aws/terraform/production/hosts.tf", ".gitignore", "specs/001zze-production-records.md")
 ITEMS = [f"P{n}" for n in range(1, 13)]
 ACCOUNT = "111122223333"
 PILOT = "688090942172"
@@ -20,29 +20,13 @@ LINE = re.compile(r"^(PASS|FAIL) (P[0-9]+) ")
 HOSTS = "deploy/aws/terraform/production/hosts.tf"
 PLAY = "deploy/aws/ansible/pilot.yml"
 MODULE = "deploy/aws/terraform/production"
-RULE = (
-    "    - name: The #496 metadata rule, a stand-in for the real task\n"
-    "      ansible.builtin.iptables:\n"
-    "        chain: DOCKER-USER\n"
-    "        in_interface: \"!fbx-default\"\n"
-    "        destination: 169.254.169.254/32\n"
-    "        jump: DROP\n"
-)
-SAVE = (
-    "    - name: The #496 metadata rule survives a reboot, a stand-in\n"
-    "      community.general.iptables_state:\n"
-    "        state: saved\n"
-    "        path: /etc/iptables/rules.v4\n"
-)
-VERIFY = (
-    "    - name: \"The #496 metadata guard holds on every Docker network but the exempt one\"\n"
-    "      ansible.builtin.command:\n"
-    "        argv: [/opt/fbx/deploy/imds-guard-check.sh]\n"
-    "      changed_when: false\n"
-)
-GUARD = RULE + SAVE + VERIFY
-SSO_ROLE = "AWSReservedSSO_ProductionAdmin_0123456789abcdef"
-SSO_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/{SSO_ROLE}/owner"
+SPEC = "specs/001zze-production-records.md"
+ROW = 'check("3.99", "the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint", problems)\n'
+CANONICAL = re.search(r"\*\*Canonical #496 tasks[^\n]*\n\n```yaml\n(.*?)```", (ROOT / SPEC).read_text(), re.S)
+GUARD = "".join("    " + line + "\n" for line in CANONICAL.group(1).splitlines()) if CANONICAL else "    - name: no canonical block in the spec\n      ansible.builtin.debug: {}\n"
+VERIFY_MODULE = "      ansible.builtin.command:\n        argv: [/opt/fbx/deploy/imds-guard-check.sh]\n      changed_when: false\n"
+ADMIN_ROLE = "fbx-production-admin"
+ADMIN_ARN = f"arn:aws:sts::{ACCOUNT}:assumed-role/{ADMIN_ROLE}/owner"
 FAKE_AWS = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -63,6 +47,10 @@ if args == ["iam", "list-roles", "--output", "json"]:
     answer("list-roles")
 if args == ["organizations", "describe-organization", "--output", "json"]:
     answer("organization")
+if args == ["iam", "list-saml-providers", "--output", "json"]:
+    answer("saml")
+if args == ["iam", "list-open-id-connect-providers", "--output", "json"]:
+    answer("oidc")
 if len(args) == 6 and args[:3] == ["iam", "get-role", "--role-name"] and args[4:] == ["--output", "json"]:
     roles = {r["RoleName"]: r for r in json.loads((d / "list-roles.json").read_text())["Roles"]}
     if args[3] in roles:
@@ -92,7 +80,7 @@ def role(name, document):
 
 
 GOOD_ROLES = [
-    role(SSO_ROLE, trust({"Effect": "Allow", "Principal": {"Federated": f"arn:aws:iam::{ACCOUNT}:saml-provider/AWSSSO_0123456789abcdef_DO_NOT_DELETE"}, "Action": ["sts:AssumeRoleWithSAML", "sts:TagSession"]})),
+    role(ADMIN_ROLE, trust(allow({"AWS": f"arn:aws:iam::{ACCOUNT}:root"}, {"Bool": {"aws:MultiFactorAuthPresent": "true"}}))),
     role("AWSServiceRoleForSupport", trust(allow({"Service": "support.amazonaws.com"}))),
     role("fbx-production-writer", trust(allow({"Service": "ec2.amazonaws.com"}))),
     role("fbx-production-operator", trust(allow({"AWS": f"arn:aws:iam::{ACCOUNT}:root"}, {"Bool": {"aws:MultiFactorAuthPresent": "true"}}))),
@@ -140,6 +128,8 @@ def control(base):
     text = play.read_text()
     if "  tasks:\n" in text:
         play.write_text(text.replace("  tasks:\n", "  tasks:\n" + GUARD, 1))
+    (repo / "check").mkdir(exist_ok=True)
+    (repo / "check/pilot_play.py").write_text("def the_row(problems):\n    " + ROW)
     (repo / MODULE / ".terraform").mkdir(parents=True, exist_ok=True)
     (repo / MODULE / ".terraform" / "terraform.tfstate").write_text("{}\n")
     git(repo, "init", "-q")
@@ -159,7 +149,9 @@ def control(base):
     (config / "pilot-recovery-recipients").write_text(f"# the owner, pilot\n{PILOT_RECIPIENT}\n")
     aws = base / "aws"
     aws.mkdir()
-    (aws / "sts.json").write_text(json.dumps({"UserId": "AROAEXAMPLE:owner", "Account": ACCOUNT, "Arn": SSO_ARN}))
+    (aws / "sts.json").write_text(json.dumps({"UserId": "AROAEXAMPLE:owner", "Account": ACCOUNT, "Arn": ADMIN_ARN}))
+    (aws / "saml.json").write_text(json.dumps({"SAMLProviderList": []}))
+    (aws / "oidc.json").write_text(json.dumps({"OpenIDConnectProviderList": []}))
     (aws / "list-roles.json").write_text(json.dumps({"Roles": GOOD_ROLES}))
     (aws / "organization.error").write_text(NOT_IN_ORG)
     (aws / "calls.log").write_text("")
@@ -249,8 +241,6 @@ def both(*plants):
 
 
 ORG = {"Organization": {"Id": "o-example", "MasterAccountId": MANAGEMENT, "FeatureSet": "ALL"}}
-SIGNOFF = "production-organization-signoff.json"
-GOOD_SIGNOFF = json.dumps({"management_account": MANAGEMENT, "restricted_by": "an SCP denying sts:AssumeRole into production and organizations:CloseAccount; OrganizationAccountAccessRole deleted", "accepted": "2026-12-23"})
 OAAR = role("OrganizationAccountAccessRole", trust(allow({"AWS": f"arn:aws:iam::{MANAGEMENT}:root"})))
 
 PROD_PHASE = "production: { environment: production, retention_days: 2557, backup_position: verifier, records_bucket: \"{{ primary_bucket }}\" }"
@@ -308,50 +298,58 @@ PLANTS = [
     ("P10", "a changed file", lambda r, c: (r / "deploy/aws/age-recipients.py").write_text((r / "deploy/aws/age-recipients.py").read_text() + "\n"), ACCOUNT, {"P10"}),
     ("P10", "an ignored terraform.tfvars in the module", lambda r, c: (r / MODULE / "terraform.tfvars").write_text('operator_cidr = "0.0.0.0/0"\n'), ACCOUNT, {"P10"}),
     ("P10", "an ignored plan in the module", lambda r, c: (r / MODULE / "x.plan").write_text("plan\n"), ACCOUNT, {"P10"}),
-    ("P11", "hop limit 2 without the #496 guard", lambda r, c: edit(r, PLAY, GUARD, ""), ACCOUNT, {"P11"}),
-    ("P11", "a debug task carrying the words", lambda r, c: edit(r, PLAY, RULE, "    - name: DOCKER-USER 169.254.169.254 DROP\n      ansible.builtin.debug:\n        msg: iptables -I DOCKER-USER -d 169.254.169.254/32 -j DROP\n"), ACCOUNT, {"P11"}),
+    ("P11", "no #496 tasks with hop limit 2", lambda r, c: edit(r, PLAY, GUARD, ""), ACCOUNT, {"P11"}),
+    ("P11", "the rule limited to tcp", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n        protocol: tcp\n"), ACCOUNT, {"P11"}),
+    ("P11", "the rule limited to one port", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n        destination_port: '1'\n"), ACCOUNT, {"P11"}),
+    ("P11", "the rule limited to docker0's subnet", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n        source: 172.17.0.0/16\n"), ACCOUNT, {"P11"}),
+    ("P11", "a wildcard exemption of every bridge", lambda r, c: edit(r, PLAY, '        in_interface: "!fbx-default"\n', '        in_interface: "!br-+"\n'), ACCOUNT, {"P11"}),
+    ("P11", "the rule appended after Docker's return", lambda r, c: edit(r, PLAY, "        action: insert\n", ""), ACCOUNT, {"P11"}),
+    ("P11", "the rule tagged never", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n      tags: [never]\n"), ACCOUNT, {"P11"}),
+    ("P11", "the rule delegated to the build machine", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n      delegate_to: localhost\n"), ACCOUNT, {"P11"}),
+    ("P11", "the rule over an empty loop", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n      loop: []\n"), ACCOUNT, {"P11"}),
     ("P11", "the rule with when false", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n      when: false\n"), ACCOUNT, {"P11"}),
-    ("P11", "the rule for certification only", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n      when: phase == 'certification'\n"), ACCOUNT, {"P11"}),
     ("P11", "the rule in check mode", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n      check_mode: true\n"), ACCOUNT, {"P11"}),
-    ("P11", "the rule with its errors ignored", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n      ignore_errors: true\n"), ACCOUNT, {"P11"}),
-    ("P11", "a check-only command", lambda r, c: edit(r, PLAY, RULE, "    - name: The #496 metadata rule is there\n      ansible.builtin.command:\n        argv: [iptables, -C, DOCKER-USER, -d, 169.254.169.254/32, -j, DROP]\n      failed_when: false\n"), ACCOUNT, {"P11"}),
-    ("P11", "a rule on docker0 alone", lambda r, c: edit(r, PLAY, '        in_interface: "!fbx-default"\n', "        in_interface: docker0\n"), ACCOUNT, {"P11"}),
-    ("P11", "a rule that accepts", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: ACCEPT\n"), ACCOUNT, {"P11"}),
-    ("P11", "a rule that is removed", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n        state: absent\n"), ACCOUNT, {"P11"}),
-    ("P11", "a rule for another address", lambda r, c: edit(r, PLAY, "        destination: 169.254.169.254/32\n", "        destination: 169.254.169.253/32\n"), ACCOUNT, {"P11"}),
-    ("P11", "a rule that is not persisted", lambda r, c: edit(r, PLAY, SAVE, ""), ACCOUNT, {"P11"}),
-    ("P11", "no host-side verification", lambda r, c: edit(r, PLAY, VERIFY, ""), ACCOUNT, {"P11"}),
-    ("P11", "verification before the rule", lambda r, c: edit(r, PLAY, GUARD, VERIFY + RULE + SAVE), ACCOUNT, {"P11"}),
-    ("P11", "the rule inside a block with when false", lambda r, c: edit(r, PLAY, RULE, "    - name: A block\n      when: false\n      block:\n" + "".join("    " + line + "\n" for line in RULE.splitlines())), ACCOUNT, {"P11"}),
+    ("P11", "the rule that accepts", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: ACCEPT\n"), ACCOUNT, {"P11"}),
+    ("P11", "the tasks inside a block with when false", lambda r, c: edit(r, PLAY, GUARD, block_wrap(GUARD, "      when: false\n")), ACCOUNT, {"P11"}),
+    ("P11", "a rule saved to a path nothing restores", lambda r, c: edit(r, PLAY, "        path: /etc/iptables/rules.v4\n", "        path: /tmp/rules\n"), ACCOUNT, {"P11"}),
+    ("P11", "no persistence task", lambda r, c: edit(r, PLAY, "        state: saved\n", "        state: restored\n"), ACCOUNT, {"P11"}),
+    ("P11", "a verification that is a debug task with the right name", lambda r, c: edit(r, PLAY, VERIFY_MODULE, "      ansible.builtin.debug:\n        msg: ok\n"), ACCOUNT, {"P11"}),
+    ("P11", "no pilot_play row", lambda r, c: ((r / "check/pilot_play.py").write_text("def nothing():\n    pass\n"), commit(r)), ACCOUNT, {"P11"}),
+    ("P11", "the row's name only in a comment", lambda r, c: ((r / "check/pilot_play.py").write_text("# the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint\n"), commit(r)), ACCOUNT, {"P11"}),
     ("P11", "an exchange hop limit of 3", lambda r, c: edit(r, HOSTS, "exchange_metadata_hops = 2", "exchange_metadata_hops = 3"), ACCOUNT, {"P11"}),
     ("P11", "a verifier hop limit of 2", lambda r, c: edit(r, HOSTS, "verifier_metadata_hops = 1", "verifier_metadata_hops = 2"), ACCOUNT, {"P11"}),
     ("P11", "no exchange hop limit in hosts.tf", lambda r, c: edit(r, HOSTS, "exchange_metadata_hops = 2", "exchange_hops = 2"), ACCOUNT, {"P11"}),
     ("P12", "an OrganizationAccountAccessRole session", both(aws_answer("sts", {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/OrganizationAccountAccessRole/build"}),
                                                            aws_answer("list-roles", {"Roles": GOOD_ROLES + [OAAR]})), ACCOUNT, {"P12"}),
-    ("P12", "a caller role trusting the management account", aws_answer("list-roles", {"Roles": [role(SSO_ROLE, trust(allow({"AWS": f"arn:aws:iam::{MANAGEMENT}:root"})))] + GOOD_ROLES[1:]}), ACCOUNT, {"P12"}),
-    ("P12", "a caller ARN in another account", aws_answer("sts", {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{MANAGEMENT}:assumed-role/{SSO_ROLE}/owner"}), ACCOUNT, {"P12"}),
+    ("P12", "a caller role trusting the management account", aws_answer("list-roles", {"Roles": [role(ADMIN_ROLE, trust(allow({"AWS": f"arn:aws:iam::{MANAGEMENT}:root"})))] + GOOD_ROLES[1:]}), ACCOUNT, {"P12"}),
+    ("P12", "a caller ARN in another account", aws_answer("sts", {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{MANAGEMENT}:assumed-role/{ADMIN_ROLE}/owner"}), ACCOUNT, {"P12"}),
     ("P12", "OrganizationAccountAccessRole present", aws_answer("list-roles", {"Roles": GOOD_ROLES + [OAAR]}), ACCOUNT, {"P12"}),
     ("P12", "a role trusting everyone", aws_answer("list-roles", {"Roles": GOOD_ROLES + [role("open", trust(allow({"AWS": "*"})))]}), ACCOUNT, {"P12"}),
     ("P12", "a role trusting a bare outside account", aws_answer("list-roles", {"Roles": GOOD_ROLES + [role("bare", trust(allow({"AWS": PILOT})))]}), ACCOUNT, {"P12"}),
-    ("P12", "a role trusting another account's identity provider", aws_answer("list-roles", {"Roles": GOOD_ROLES + [role("fed", trust(allow({"Federated": f"arn:aws:iam::{MANAGEMENT}:saml-provider/x"})))]}), ACCOUNT, {"P12"}),
+    ("P12", "a role trusting the account's own identity provider", aws_answer("list-roles", {"Roles": GOOD_ROLES + [role("fed", trust(allow({"Federated": f"arn:aws:iam::{ACCOUNT}:saml-provider/x"})))]}), ACCOUNT, {"P12"}),
+    ("P12", "a SAML identity provider in the account", aws_answer("saml", {"SAMLProviderList": [{"Arn": f"arn:aws:iam::{ACCOUNT}:saml-provider/x"}]}), ACCOUNT, {"P12"}),
+    ("P12", "an OIDC identity provider in the account", aws_answer("oidc", {"OpenIDConnectProviderList": [{"Arn": f"arn:aws:iam::{ACCOUNT}:oidc-provider/token.example"}]}), ACCOUNT, {"P12"}),
+    ("P12", "identity providers that cannot be listed", aws_answer("saml", "An error occurred (AccessDenied) when calling the ListSAMLProviders operation\n"), ACCOUNT, {"P12"}),
     ("P12", "roles that cannot be listed", aws_answer("list-roles", "An error occurred (AccessDenied) when calling the ListRoles operation\n"), ACCOUNT, {"P12"}),
-    ("P12", "membership with no sign-off", aws_answer("organization", ORG), ACCOUNT, {"P12"}),
-    ("P12", "a sign-off naming another management account", both(aws_answer("organization", ORG), write(SIGNOFF, GOOD_SIGNOFF.replace(MANAGEMENT, PILOT))), ACCOUNT, {"P12"}),
-    ("P12", "a sign-off with no restriction", both(aws_answer("organization", ORG), write(SIGNOFF, json.dumps({"management_account": MANAGEMENT, "restricted_by": "", "accepted": "2026-12-23"}))), ACCOUNT, {"P12"}),
+    ("P12", "membership of an organization", aws_answer("organization", ORG), ACCOUNT, {"P12"}),
+    ("P12", "membership of an organization with a sign-off file beside it", both(aws_answer("organization", ORG), write("production-organization-signoff.json", json.dumps({"management_account": MANAGEMENT, "restricted_by": "an SCP", "accepted": "2026-12-23"}))), ACCOUNT, {"P12"}),
     ("P12", "an organization that cannot be read", aws_answer("organization", "An error occurred (AccessDeniedException) when calling the DescribeOrganization operation\n"), ACCOUNT, {"P12"}),
 ]
 
 PASSES = [
-    ("an exchange hop limit of 1 with no #496 guard", lambda r, c: (edit(r, PLAY, GUARD, ""), edit(r, HOSTS, "exchange_metadata_hops = 2", "exchange_metadata_hops = 1"))),
-    ("the rule limited to the production phase", lambda r, c: edit(r, PLAY, "        jump: DROP\n", "        jump: DROP\n      when: phase == 'production'\n")),
-    ("membership with the owner's sign-off", both(aws_answer("organization", ORG), write(SIGNOFF, GOOD_SIGNOFF))),
+    ("an exchange hop limit of 1 with no #496 tasks", lambda r, c: (edit(r, PLAY, GUARD, ""), edit(r, HOSTS, "exchange_metadata_hops = 2", "exchange_metadata_hops = 1"))),
+    ("the canonical tasks inside a plain block", lambda r, c: edit(r, PLAY, GUARD, block_wrap(GUARD, ""))),
     ("an IAM user as the caller", aws_answer("sts", {"Account": ACCOUNT, "Arn": f"arn:aws:iam::{ACCOUNT}:user/owner"})),
 ]
 
 
+def block_wrap(text, key_line):
+    return "    - name: A block\n" + key_line + "      block:\n" + "".join("    " + line + "\n" for line in text.splitlines())
+
+
 def allowed_calls(log):
     calls = [line for line in log.read_text().splitlines() if line]
-    shapes = (("sts", "get-caller-identity"), ("iam", "list-roles"), ("iam", "get-role"), ("organizations", "describe-organization"))
+    shapes = (("sts", "get-caller-identity"), ("iam", "list-roles"), ("iam", "get-role"), ("iam", "list-saml-providers"), ("iam", "list-open-id-connect-providers"), ("organizations", "describe-organization"))
     return [c for c in calls if tuple(c.split()[:2]) not in shapes]
 
 
@@ -367,7 +365,7 @@ def main():
             problems.append(f"the valid control exited {rc} with PASS {sorted(passed)} and FAIL {sorted(failed)}, not 0 with every item {ITEMS} passing: {out[-800:]}")
         stray = allowed_calls(base / "aws" / "calls.log")
         if stray:
-            problems.append(f"the preflight made aws calls other than the four read-only ones: {stray}")
+            problems.append(f"the preflight made aws calls other than the six read-only ones: {stray}")
         for number, (item, what, plant, caller, expected) in enumerate(PLANTS):
             base = Path(tmp) / f"plant-{number}"
             base.mkdir()
@@ -394,7 +392,7 @@ def main():
         for p in problems:
             print(f"FAIL PF.1 {name}: {p}")
         sys.exit(1)
-    print(f"PASS PF.1 {name}: a valid control passes {', '.join(ITEMS)} and makes only read-only aws calls; each of {len(PLANTS)} planted wrong settings, one at a time, exits 1 naming its item (an account file that cannot be read also fails P2, P3 and P12, a tfvars file that cannot be read also fails P5); {len(PASSES)} allowed variants pass ({'; '.join(w for w, _ in PASSES)}); no owner address is printed")
+    print(f"PASS PF.1 {name}: a valid control passes {', '.join(ITEMS)} and makes only the six read-only aws calls; each of {len(PLANTS)} planted wrong settings, one at a time, exits 1 naming its item (an account file that cannot be read also fails P2, P3 and P12, a tfvars file that cannot be read also fails P5); {len(PASSES)} allowed variants pass ({'; '.join(w for w, _ in PASSES)}); no owner address is printed")
 
 
 if __name__ == "__main__":

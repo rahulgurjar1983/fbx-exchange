@@ -198,7 +198,7 @@ run "unarmed_alarms_sit_in_insufficient_data_and_page_nothing" {
       for a in [aws_cloudwatch_metric_alarm.replication_failure, aws_cloudwatch_metric_alarm.replication_latency, aws_cloudwatch_metric_alarm.database_backup_wal_age,
       aws_cloudwatch_metric_alarm.database_backup_full_age, aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion, aws_cloudwatch_metric_alarm.database_backup_delete_markers] :
       a.treat_missing_data != "breaching" && !a.actions_enabled
-    ]) && length(aws_sns_topic_subscription.alerts) == 0
+    ]) && length(aws_sns_topic_subscription.alerts) == 0 && length(aws_sns_topic_subscription.backup_alerts) == 0
     error_message = "by default no production alarm may go to ALARM for missing data or act, and nothing subscribes to the alerts topic: before any data exists each alarm sits in INSUFFICIENT_DATA (plan 1zze section 6b)."
   }
 }
@@ -224,8 +224,11 @@ run "the_alerts_go_to_the_agent_endpoint_slice_28_sets" {
     alert_subscription = { protocol = "https", endpoint = "https://agent.example.invalid/alerts" }
   }
   assert {
-    condition     = length(aws_sns_topic_subscription.alerts) == 1 && aws_sns_topic_subscription.alerts[0].protocol == "https" && aws_sns_topic_subscription.alerts[0].topic_arn == "arn:aws:sns:us-east-1:111122223333:fbx-production-alerts"
-    error_message = "alert_subscription must subscribe its one endpoint to the production alerts topic."
+    condition = (
+      length(aws_sns_topic_subscription.alerts) == 1 && aws_sns_topic_subscription.alerts[0].protocol == "https" && aws_sns_topic_subscription.alerts[0].topic_arn == "arn:aws:sns:us-east-1:111122223333:fbx-production-alerts" &&
+      length(aws_sns_topic_subscription.backup_alerts) == 1 && aws_sns_topic_subscription.backup_alerts[0].protocol == "https" && aws_sns_topic_subscription.backup_alerts[0].topic_arn == "arn:aws:sns:us-west-2:111122223333:fbx-production-alerts-backup-region"
+    )
+    error_message = "alert_subscription must subscribe its one endpoint to both production alerts topics, so every alarm reaches it."
   }
 }
 
@@ -271,8 +274,10 @@ run "the_verifier_host_is_off_by_default" {
 run "the_verifier_host_switch_builds_it_in_the_backup_region" {
   command = plan
   variables {
-    verifier_host = true
-    verifier_ami  = "ami-0fedcba9876543210"
+    verifier_host      = true
+    verifier_ami       = "ami-0fedcba9876543210"
+    alarms_armed       = true
+    alert_subscription = { protocol = "https", endpoint = "https://agent.example.invalid/alerts" }
   }
   assert {
     condition = (
@@ -289,8 +294,10 @@ run "the_verifier_host_switch_builds_it_in_the_backup_region" {
 run "the_verifier_host_needs_its_ami" {
   command = plan
   variables {
-    verifier_host = true
-    verifier_ami  = null
+    verifier_host      = true
+    verifier_ami       = null
+    alarms_armed       = true
+    alert_subscription = { protocol = "https", endpoint = "https://agent.example.invalid/alerts" }
   }
   expect_failures = [var.verifier_ami]
 }
@@ -306,5 +313,18 @@ run "the_images_come_from_the_production_accounts_own_registry" {
       toset([for n in ["fbx-exchange", "fbx-minio", "fbx-chrony", "fbx-front", "fbx-postgres"] : "arn:aws:ecr:us-east-1:111122223333:repository/${n}"])
     )
     error_message = "the production host does not pull immutable images from the production account's own five repositories alone."
+  }
+}
+
+run "s3_reports_failed_and_late_replication_to_the_alerts_topic" {
+  command = plan
+  assert {
+    condition = (
+      aws_s3_bucket_notification.replication.bucket == "fbx-production-records-primary-111122223333-us-east-1-an" &&
+      one(aws_s3_bucket_notification.replication.topic).topic_arn == "arn:aws:sns:us-east-1:111122223333:fbx-production-alerts" &&
+      toset(one(aws_s3_bucket_notification.replication.topic).events) == toset(["s3:Replication:OperationFailedReplication", "s3:Replication:OperationMissedThreshold"]) &&
+      anytrue([for s in jsondecode(aws_sns_topic_policy.alerts.policy).Statement : s.Effect == "Allow" && try(s.Principal.Service, "") == "s3.amazonaws.com" && try(s.Condition.ArnLike["aws:SourceArn"], "") == "arn:aws:s3:::fbx-production-records-primary-111122223333-us-east-1-an" && try(s.Condition.StringEquals["aws:SourceAccount"], "") == "111122223333"])
+    )
+    error_message = "S3 must send failed and late replication to fbx-production-alerts, the primary page spec 1n section 4 names."
   }
 }

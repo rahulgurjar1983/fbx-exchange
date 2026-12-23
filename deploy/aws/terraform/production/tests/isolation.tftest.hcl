@@ -18,11 +18,28 @@ variables {
   ssh_public_key     = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
   exchange_ami       = "ami-0123456789abcdef0"
   budget_email       = "budget@example.invalid"
-  alert_subscription = null
   budget_usd         = "80"
   production_domain  = "exchange.example.test"
   verifier_host      = true
   verifier_ami       = "ami-0fedcba9876543210"
+  alarms_armed       = true
+  alert_subscription = { protocol = "https", endpoint = "https://agent.example.invalid/alerts" }
+}
+
+run "custody_cannot_open_with_the_alarms_unarmed" {
+  command = plan
+  variables {
+    alarms_armed = false
+  }
+  expect_failures = [var.verifier_host]
+}
+
+run "custody_cannot_open_with_no_one_subscribed" {
+  command = plan
+  variables {
+    alert_subscription = null
+  }
+  expect_failures = [var.verifier_host]
 }
 
 run "the_pilot_account_is_refused_as_production" {

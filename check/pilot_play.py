@@ -85,6 +85,22 @@ class H(http.server.BaseHTTPRequestHandler):
         self.reply(200, json.dumps(doc, indent=2).encode())
 http.server.HTTPServer(("169.254.169.254", 80), H).serve_forever()
 """
+PROXY_STAND_IN = r"""
+import http.server, json
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def reply(self, body):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_PUT(self):
+        self.reply(b"proxy-token")
+    def do_GET(self):
+        self.reply(json.dumps({"accountId": "688090942172", "region": "us-east-1"}).encode())
+http.server.HTTPServer(("127.0.0.1", 3128), H).serve_forever()
+"""
 DOCKER_RECORDER = "#!/usr/bin/python3\nimport json, sys\nopen('/var/log/docker.calls', 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
 KRATOS_UID = "10000"
 TEST_BUCKET = "fbx-pilot-test-records-688090942172-us-east-1-an"
@@ -251,10 +267,25 @@ class Host:
             fail(f"the stand-in instance metadata service did not start in {self.name}: {up.stdout[-400:]}")
         sh(self.name, "touch /run/fbx-test-imds.started")
 
-    def wipe(self, account=PILOT_ACCOUNT):
+    def proxy(self):
+        if self.exists("/run/fbx-test-proxy.started"):
+            return
+        docker("exec", "-i", self.name, "bash", "-c", "cat > /usr/local/sbin/fbx-test-proxy.py", stdin=PROXY_STAND_IN)
+        sh(self.name, "nohup /usr/bin/python3 -I /usr/local/sbin/fbx-test-proxy.py > /var/log/fbx-test-proxy.log 2>&1 &")
+        up = sh(self.name, f"for i in $(seq 1 {BOUND_S}); do /usr/bin/python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", 3128), 1)' 2>/dev/null && exit 0; sleep 1; done; cat /var/log/fbx-test-proxy.log; exit 1",
+                check=False, timeout=BOUND_S + 30)
+        if up.returncode != 0:
+            fail(f"the stand-in proxy did not start in {self.name}: {up.stdout[-400:]}")
+        sh(self.name, "touch /run/fbx-test-proxy.started")
+
+    def wipe(self, account=PILOT_ACCOUNT, proxy=False):
         docker("exec", "-i", self.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=SYSTEMCTL_SHIM)
         self.imds(account)
-        r = sh(self.name, "/repo/deploy/aws/pilot-wipe.sh", check=False)
+        prefix = ""
+        if proxy:
+            self.proxy()
+            prefix = "env http_proxy=http://127.0.0.1:3128 HTTP_PROXY=http://127.0.0.1:3128 no_proxy= NO_PROXY= "
+        r = sh(self.name, prefix + "/repo/deploy/aws/pilot-wipe.sh", check=False)
         return r.returncode, r.stdout + r.stderr
 
 
@@ -666,10 +697,10 @@ WIPE_VARIANTS = (
 def wipe_refuses_production(prod, cert):
     problems = []
 
-    def refused(host, label, account, word):
+    def refused(host, label, account, word, proxy=False):
         sh(host.name, ": > /var/log/systemctl.calls")
         before = host.held()
-        rc, out = host.wipe(account)
+        rc, out = host.wipe(account, proxy)
         if rc == 0 or word not in out:
             problems.append(f"pilot-wipe.sh on {label} exited {rc} without a refusal naming {word!r}: {out[-300:]}")
         if host.held() != before:
@@ -688,6 +719,8 @@ def wipe_refuses_production(prod, cert):
         refused(cert, f"the certification play's host with {label}", account, word)
         sh(cert.name, "rm -rf /opt/fbx/phase /opt/fbx/host.env; cp -a /root/fbx-phase.held /opt/fbx/phase; cp -a /root/fbx-host-env.held /opt/fbx/host.env")
         cert.imds()
+    refused(cert, "the certification play's host in another account, behind a proxy that claims the pilot's", "111122223333", "not the pilot", proxy=True)
+    cert.imds()
     check("3.10", "the_wipe_refuses_any_host_that_does_not_prove_it_is_the_pilots_certification_host", problems)
 
 
