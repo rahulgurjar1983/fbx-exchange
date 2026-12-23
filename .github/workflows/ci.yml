@@ -310,6 +310,7 @@ jobs:
           check/production_binary_selftest.sh
           python3 -I check/recovery/rehearsal_selftest.py
           check/recovery/restore_database_selftest.sh
+          python3 -I check/recovery_scripts_selftest.py
           check/sleep_lint_selftest.sh
           check/docker_smoke_selftest.sh
           check/storage_setup_selftest.sh

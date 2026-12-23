@@ -532,8 +532,9 @@ shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-clean
 python3 -I "$root/check/recovery/rehearsal_selftest.py" | grep -v '^\['
 echo "PASS: the rehearsal's stop lines stop on a planted failure at every step, and a failed step never reaches serving"
 bash "$root/check/recovery/restore_database_selftest.sh"
-shellcheck "$aws/database-backup-metrics.sh" "$root/deploy/database-backup.sh" "$root/deploy/recovery/seal-secrets.sh" "$root/deploy/recovery/unseal-secrets.sh" "$root/deploy/recovery/restore-database.sh" "$root/deploy/recovery/prove-accounts.sh" "$root/check/recovery/rehearse.sh" "$root/check/recovery/restore_database_selftest.sh"
-echo "PASS: shellcheck database-backup.sh and the recovery scripts seal-secrets.sh, unseal-secrets.sh, restore-database.sh, prove-accounts.sh, rehearse.sh and restore_database_selftest.sh"
+python3 -I "$root/check/recovery_scripts_selftest.py" | tail -1
+shellcheck "$aws/database-backup-metrics.sh" "$root/deploy/database-backup.sh" "$root/deploy/recovery/seal-secrets.sh" "$root/deploy/recovery/unseal-secrets.sh" "$root/deploy/recovery/restore-database.sh" "$root/deploy/recovery/prove-accounts.sh" "$root/deploy/recovery/fence.sh" "$root/deploy/recovery/new-host.sh" "$root/deploy/recovery/recover.sh" "$root/deploy/recovery/snapshot-owners.sh" "$root/deploy/recovery/verify-approvals.sh" "$root/check/recovery/rehearse.sh" "$root/check/recovery/restore_database_selftest.sh"
+echo "PASS: shellcheck database-backup.sh and the recovery scripts seal-secrets.sh, unseal-secrets.sh, restore-database.sh, prove-accounts.sh, fence.sh, new-host.sh, recover.sh, snapshot-owners.sh, verify-approvals.sh, rehearse.sh and restore_database_selftest.sh"
 echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot-host-state.sh pilot_deploy.sh push_images_selftest.sh, the rollout command's host scripts and Python files parse, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
 
 python3 -I - "$root" <<'PY'
@@ -545,8 +546,11 @@ aws = root / "deploy" / "aws"
 runbook = (root / "docs" / "pilot-runbook.md").read_text()
 section = runbook[runbook.index("## Recovery (plan 1zp)"):]
 named = sorted(set(re.findall(r"/opt/fbx/deploy/[A-Za-z0-9_./-]+[A-Za-z0-9_]", section)))
-relative = sorted(set(m for m in re.findall(r"(?<![/\w])deploy/(?:recovery/[\w.-]+|database-backup\.sh)", section)))
+operator = {"deploy/recovery/fence.sh", "deploy/recovery/new-host.sh", "deploy/recovery/verify-approvals.sh", "deploy/recovery/allowed_signers"}
+relative = sorted(set(m for m in re.findall(r"(?<![/\w])deploy/(?:recovery/[\w.-]+|database-backup\.sh)", section)) - operator)
 problems = [f"the runbook runs {r} by a path relative to a checkout; on the host it is /opt/fbx/deploy/..." for r in relative]
+problems += [f"the operator's {o} is not in the repository" for o in sorted(operator) if not (root / o).is_file()]
+problems += [f"the runbook's recovery does not run the operator's {o}" for o in sorted(operator) if o not in section]
 installed = set()
 play = yaml.safe_load((aws / "ansible" / "pilot.yml").read_text())
 for task in play[0]["tasks"]:
@@ -564,6 +568,8 @@ for path in named:
     if path not in installed and not any(path.startswith(i.rstrip("/") + "/") for i in installed if i.endswith("/")):
         problems.append(f"the runbook names {path} but deploy/aws/ansible/pilot.yml installs no such file")
 for want in ("/opt/fbx/deploy/recovery/restore-database.sh", "/opt/fbx/deploy/recovery/unseal-secrets.sh", "/opt/fbx/deploy/recovery/prove-accounts.sh",
+             "/opt/fbx/deploy/recovery/recover.sh", "/opt/fbx/deploy/recovery/recover.py", "/opt/fbx/deploy/recovery/stoplines.py",
+             "/opt/fbx/deploy/recovery/owners.py", "/opt/fbx/deploy/recovery/snapshot-owners.sh",
              "/opt/fbx/deploy/database-backup.sh", "/opt/fbx/deploy/compose.backup.yaml", "/opt/fbx/deploy/compose.pilot-backup.yaml"):
     if want not in installed:
         problems.append(f"the play does not install {want}")
@@ -571,6 +577,8 @@ for unit in ("fbx-database-backup@.service", "fbx-database-backup-full.timer", "
              "fbx-database-backup-check.timer", "fbx-database-backup-check.service", "fbx-seal-secrets.service", "fbx-seal-secrets.timer"):
     if f"/etc/systemd/system/{unit}" not in installed:
         problems.append(f"the play does not install /etc/systemd/system/{unit}")
+if not re.search(r'^ExecStart=.*/opt/fbx/deploy/recovery/snapshot-owners\.sh "\$FBX_DATABASE_BACKUP_BUCKET"', (aws / "fbx-seal-secrets.service").read_text(), re.M):
+    problems.append("fbx-seal-secrets.service does not also put the owners list (snapshot-owners.sh) in the database backup bucket")
 service = (aws / "fbx-pilot.service").read_text()
 for line in service.splitlines():
     if line.startswith(("ExecStart=", "ExecStop=")) and ("-f compose.backup.yaml -f compose.pilot-backup.yaml" not in line):
