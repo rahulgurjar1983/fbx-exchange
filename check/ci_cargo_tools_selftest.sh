@@ -75,11 +75,12 @@ if [ "$mode" = real ]; then
 fi
 
 fake_tool() {
-  local dir="$1" member="$2" sub="$3" line="$4"
+  local dir="$1" member="$2" sub="$3" line="$4" also="${5:-}"
   mkdir -p "$(dirname "$work/build/$dir/$member")"
   cat >"$work/build/$dir/$member" <<SH
 #!/bin/sh
 [ "\$1 \$2" = "$sub --version" ] || { echo "expected '$sub --version', got '\$*'" >&2; exit 2; }
+$also
 echo "$line"
 SH
   chmod 755 "$work/build/$dir/$member"
@@ -92,12 +93,21 @@ mkdir -p "$work/site" "$work/build"
 fake_sha="$(fake_tool fake cargo-fake-1.2.3-x86_64/cargo-fake fake "cargo-fake 1.2.3")"
 flat_sha="$(fake_tool flat cargo-flat flat "cargo-flat 0.1.0")"
 liar_sha="$(fake_tool liar cargo-liar-2.0.0/cargo-liar liar "cargo-liar 1.9.9")"
+race_sha="$(fake_tool race cargo-race-1.0.0/cargo-race race "cargo-race 1.0.0")"
+fake_tool race-bad cargo-race-1.0.0/cargo-race race "cargo-race 1.0.0" "touch '$work/hostile-ran'" >/dev/null
+crash_sha="$(fake_tool crash cargo-crash crash "cargo-crash 0.1.0")"
+swap_sha="$(fake_tool swap cargo-swap-1.0.0/cargo-swap swap "cargo-swap 1.0.0")"
+fake_tool swap-bad cargo-swap-1.0.0/cargo-swap swap "cargo-swap 1.0.0" "touch '$work/hostile-ran'" >/dev/null
+swap_member_sha="$(sha256sum "$work/build/swap/cargo-swap-1.0.0/cargo-swap" | cut -d ' ' -f 1)"
+race_member_sha="$(sha256sum "$work/build/race/cargo-race-1.0.0/cargo-race" | cut -d ' ' -f 1)"
 
 cat >"$work/serve.py" <<'PY'
 import os, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 site = sys.argv[1]
 both = threading.Barrier(2)
+served = {}
+lock = threading.Lock()
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -107,7 +117,13 @@ class H(BaseHTTPRequestHandler):
         parts = self.path.strip("/").split("/")
         if parts[0] == "pair":
             both.wait(60)
-        path = os.path.join(site, parts[-1])
+        name = parts[-1]
+        if parts[0] == "once":
+            with lock:
+                served[name] = served.get(name, 0) + 1
+                if served[name] > 1:
+                    name = name.replace(".tar.gz", "-bad.tar.gz")
+        path = os.path.join(site, name)
         if not os.path.isfile(path):
             self.send_response(404)
             self.end_headers()
@@ -138,6 +154,9 @@ cargo-fake 1.2.3 $fake_sha $base/pair/fake.tar.gz cargo-fake-1.2.3-x86_64/cargo-
 cargo-flat 0.1.0 $flat_sha $base/pair/flat.tar.gz cargo-flat cargo-flat 0.1.0
 cargo-liar 2.0.0 $liar_sha $base/file/liar.tar.gz cargo-liar-2.0.0/cargo-liar cargo-liar 2.0.0
 cargo-wrong 0.0.1 $(printf '0%.0s' $(seq 1 64)) $base/file/flat.tar.gz cargo-flat cargo-flat 0.1.0
+cargo-race 1.0.0 $race_sha $base/once/race.tar.gz cargo-race-1.0.0/cargo-race cargo-race 1.0.0
+cargo-swap 1.0.0 $swap_sha $base/file/swap.tar.gz cargo-swap-1.0.0/cargo-swap cargo-swap 1.0.0
+cargo-crash 0.1.0 $crash_sha $base/file/crash.tar.gz cargo-crash cargo-crash 0.1.0
 EOF
 
 tools="$work/tools"
@@ -186,6 +205,116 @@ grep -qF "cargo-liar 1.9.9" "$work/liar.err" || fail "the other version was refu
 no_parts "$tools" "$home"
 echo "ok: a tool that says another version is refused and not installed"
 
+sig="$work/sig"
+hooks="$work/hooks"
+mkdir -p "$sig" "$hooks"
+template="$(cat <<'SH'
+#!/bin/sh
+SIG='@SIG@'
+hold() {
+  i=0
+  while [ ! -e "$SIG/$1" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+}
+@BEFORE@
+rc=0
+'@REAL@' "$@" || rc=$?
+@AFTER@
+exit "$rc"
+SH
+)"
+for t in curl sha256sum tar cp; do
+  after=":"
+  case "$t" in
+    curl) before='if [ "${RACE_ROLE:-}" = B ]; then touch "$SIG/B-in-curl"; hold A-at-tar; fi' ;;
+    sha256sum) before='if [ "${RACE_ROLE:-}" = B ]; then if [ ! -e "$SIG/B-checking" ]; then touch "$SIG/B-checking"; hold A-done-tar; fi; fi' ;;
+    tar)
+      before='if [ "${RACE_ROLE:-}" = A ]; then touch "$SIG/A-at-tar"; hold B-checking; fi; if [ "${RACE_ROLE:-}" = D ]; then touch "$SIG/D-at-tar"; hold swapped-late; fi'
+      after='if [ "${RACE_ROLE:-}" = A ]; then touch "$SIG/A-done-tar"; fi'
+      ;;
+    cp) before='if [ "${RACE_ROLE:-}" = C ]; then touch "$SIG/C-at-cp"; hold swapped; fi' ;;
+  esac
+  hook="${template//@SIG@/$sig}"
+  hook="${hook//@REAL@/$(command -v "$t")}"
+  hook="${hook//@BEFORE@/$before}"
+  printf '%s\n' "${hook//@AFTER@/$after}" >"$hooks/$t"
+  chmod 755 "$hooks/$t"
+done
+waitfor() {
+  local i=0
+  while [ ! -e "$sig/$1" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+  [ -e "$sig/$1" ] || fail "$2"
+}
+
+rtools="$work/race-tools"
+rhome="$work/race-cargo"
+FBX_CI_TOOLS="$rtools" CARGO_HOME="$rhome" RACE_ROLE=B PATH="$hooks:$PATH" timeout 120 "$script" "$pins" cargo-race@1.0.0 >"$work/rb.out" 2>"$work/rb.err" &
+rb=$!
+waitfor B-in-curl "install B never reached its download"
+FBX_CI_TOOLS="$rtools" CARGO_HOME="$rhome" RACE_ROLE=A PATH="$hooks:$PATH" timeout 120 "$script" "$pins" cargo-race@1.0.0 >"$work/ra.out" 2>"$work/ra.err" &
+ra=$!
+rc_ra=0
+rc_rb=0
+wait "$ra" || rc_ra=$?
+wait "$rb" || rc_rb=$?
+[ ! -e "$work/hostile-ran" ] || fail "install A ran the other body B downloaded for the same URL"
+[ "$rc_ra" = 0 ] || fail "install A, which downloaded and checked the pinned archive first, exited $rc_ra once B downloaded another body: $(cat "$work/ra.err")"
+[ "$(sha256sum "$rhome/bin/cargo-race" | cut -d ' ' -f 1)" = "$race_member_sha" ] || fail "install A put another cargo-race than the pinned archive's in the Cargo home"
+[ "$rc_rb" != 0 ] || fail "install B took a body with another SHA-256 than the pin"
+[ -f "$rtools/downloads/cargo-race-1.0.0.tar.gz" ] && [ "$(sha256sum "$rtools/downloads/cargo-race-1.0.0.tar.gz" | cut -d ' ' -f 1)" = "$race_sha" ] \
+  || fail "after B's body with another SHA-256 was refused the cache does not hold the pinned archive: B put unchecked bytes at the cache path"
+no_parts "$rtools" "$rhome"
+echo "ok: A checks the pinned archive, B downloads another body for the same URL while A unpacks, and A installs only the pinned bytes; the cache never holds B's body"
+
+stools="$work/swap-tools"
+shome="$work/swap-cargo"
+FBX_CI_TOOLS="$stools" CARGO_HOME="$shome" RACE_ROLE=C PATH="$hooks:$PATH" timeout 120 "$script" "$pins" cargo-swap@1.0.0 >/dev/null 2>"$work/rc.err" &
+rcp=$!
+waitfor C-at-cp "the install never copied the checked archive into its own folder before unpacking it"
+cp "$work/site/swap-bad.tar.gz" "$stools/downloads/cargo-swap-1.0.0.tar.gz.swap"
+mv -f "$stools/downloads/cargo-swap-1.0.0.tar.gz.swap" "$stools/downloads/cargo-swap-1.0.0.tar.gz"
+touch "$sig/swapped"
+rc=0
+wait "$rcp" || rc=$?
+[ ! -e "$work/hostile-ran" ] || fail "an install ran an archive that was swapped at the cache path after it was checked"
+[ "$rc" != 0 ] || fail "an install whose cached archive was swapped after the check succeeded"
+[ ! -e "$shome/bin/cargo-swap" ] || fail "an install whose cached archive was swapped after the check left a cargo-swap in the Cargo home"
+grep -qF "SHA-256" "$work/rc.err" || fail "the swapped archive was refused without naming the SHA-256: $(cat "$work/rc.err")"
+no_parts "$stools" "$shome"
+echo "ok: an archive swapped at the cache path between the check and the copy is refused and nothing is installed"
+
+ltools="$work/late-tools"
+lhome="$work/late-cargo"
+FBX_CI_TOOLS="$ltools" CARGO_HOME="$lhome" RACE_ROLE=D PATH="$hooks:$PATH" timeout 120 "$script" "$pins" cargo-swap@1.0.0 >/dev/null 2>"$work/rd.err" &
+rdp=$!
+waitfor D-at-tar "the install never reached its unpack"
+cp "$work/site/swap-bad.tar.gz" "$ltools/downloads/cargo-swap-1.0.0.tar.gz.swap"
+mv -f "$ltools/downloads/cargo-swap-1.0.0.tar.gz.swap" "$ltools/downloads/cargo-swap-1.0.0.tar.gz"
+touch "$sig/swapped-late"
+rc=0
+wait "$rdp" || rc=$?
+[ ! -e "$work/hostile-ran" ] || fail "an install unpacked an archive swapped at the cache path after it copied and checked its own"
+[ "$rc" = 0 ] || fail "an install whose cache path was swapped after it copied and checked the archive exited $rc: $(cat "$work/rd.err")"
+[ "$(sha256sum "$lhome/bin/cargo-swap" | cut -d ' ' -f 1)" = "$swap_member_sha" ] || fail "an install put another cargo-swap than the pinned archive's in the Cargo home"
+no_parts "$ltools" "$lhome"
+echo "ok: an archive swapped at the cache path after the install copied and checked it does not reach the install: it unpacks its own checked copy"
+
+ctools="$work/crash-tools"
+chome="$work/crash-cargo"
+mkdir -p "$ctools/downloads"
+cp "$work/site/crash.tar.gz" "$ctools/downloads/cargo-crash-0.1.0.tar.gz"
+printf 'x' >>"$ctools/downloads/cargo-crash-0.1.0.tar.gz"
+rc=0
+FBX_CI_TOOLS="$ctools" CARGO_HOME="$chome" "$script" "$pins" cargo-crash@0.1.0 >/dev/null 2>"$work/crash.err" || rc=$?
+[ "$rc" != 0 ] || fail "a corrupt archive an earlier crashed run left at the cache path was installed"
+[ ! -e "$chome/bin/cargo-crash" ] || fail "a corrupt cached archive left a cargo-crash in the Cargo home"
+[ ! -e "$ctools/downloads/cargo-crash-0.1.0.tar.gz" ] || fail "a corrupt cached archive stayed at the cache path"
+rc=0
+FBX_CI_TOOLS="$ctools" CARGO_HOME="$chome" "$script" "$pins" cargo-crash@0.1.0 >/dev/null 2>"$work/crash2.err" || rc=$?
+[ "$rc" = 0 ] || fail "the run after a corrupt cached archive was removed exited $rc: $(cat "$work/crash2.err")"
+[ "$("$chome/bin/cargo-crash" crash --version)" = "cargo-crash 0.1.0" ] || fail "the run after a corrupt cached archive was removed did not install the pinned cargo-crash"
+no_parts "$ctools" "$chome"
+echo "ok: a corrupt archive at the cache path from a crashed run fails hard and is removed; the next run fetches and installs the pinned bytes"
+
 kill "$server"
 wait "$server" 2>/dev/null || true
 server=""
@@ -232,4 +361,4 @@ done
 [ ! -e "$work/curl-calls" ] || fail "a refused call reached curl: $(cat "$work/curl-calls")"
 echo "ok: an unpinned version, a bare name, no tool, no pins file, no CARGO_HOME and no FBX_CI_TOOLS are refused"
 
-echo "PASS: check/ci_cargo_tools.sh installs only pinned cargo tools from check/ci_download.sh's cache: two cold installs at once, a wrong SHA-256, a wrong version, a warm install with no network, a changed cached archive and bad calls"
+echo "PASS: check/ci_cargo_tools.sh installs only pinned cargo tools from check/ci_download.sh's cache: two cold installs at once, a wrong SHA-256, a wrong version, a download race on one URL, an archive swapped after its check, a crashed run's corrupt archive, a warm install with no network, a changed cached archive and bad calls"
