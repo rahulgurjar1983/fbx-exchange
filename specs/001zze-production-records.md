@@ -37,9 +37,34 @@ The pilot module `deploy/aws/terraform/pilot` does not change. Its plan stays ex
 
 **Account.** Inside one account an administrator can reach every resource. Pilot credentials
 (`OrganizationAccountAccessRole` in 688090942172) would then reach production, and no policy in
-that account could stop them for sure. A separate account makes "pilot credentials cannot reach
-production" true by construction: every trust policy names only production principals, and every
-bucket and key policy denies a principal of any other account.
+that account could stop them for sure. A separate account stops pilot credentials, and only if
+nothing outside production can become a principal inside it.
+
+**What a separate account does not stop by itself (review round 1, finding 1).** Only a standalone
+account, or a member of an organization whose management account cannot assume a role into it and
+cannot close it, isolates production. If the account is reached the way the pilot is, by assuming
+`OrganizationAccountAccessRole` with the management account's keys, that session is a production
+principal: `sts get-caller-identity` names the production account, every account check passes,
+and every `DenyOtherAccounts` statement lets it through. The management account can also close a
+member account, and closing the account is how COMPLIANCE-locked objects are lost before their
+date (the reviewer's statement from AWS's Object Lock documentation, cited as such, not verified
+here). Service control policies and service-managed StackSets are further reaches of the
+management account. Which setup production uses is the owner's decision at account creation;
+preflight item P12 enforces whatever he signs:
+
+- P12 refuses a caller session of `OrganizationAccountAccessRole`, and a caller role session whose
+  role trusts anything outside the production account.
+- P12 lists every role in the account (read-only) and refuses any whose trust names a principal
+  outside production: another account, `*`, or a federation provider of another account. AWS
+  service principals are allowed.
+- P12 refuses organization membership unless the owner's sign-off file
+  `production-organization-signoff.json`, outside the repository like the account ID, names that
+  organization's management account and says what restricts it.
+- The module's own roles are held to the same rule in `terraform test`
+  (`every_role_trusts_only_production`).
+- The state bucket and lock table get their own isolation: TLS only and a deny for other accounts on
+  the bucket, `--expected-bucket-owner` on every bucket call, deletion protection and
+  point-in-time recovery on the table.
 
 **Module.** The pilot module is live. Turning it into a shared child module would move every
 resource address. That needs `moved` blocks against live state with `prevent_destroy` resources,
@@ -63,7 +88,12 @@ are asserted in production's own tests, so drift between the two modules shows a
   differs from the pilot's HCL `pilot.tfvars` for that reason alone.
 - **Policy validation before apply:** IAM Access Analyzer `validate-policy` on the saved plan's
   policies, as the pilot's runbook does (read-only, owner step).
-- **Wipe guard:** the existing `pilot-wipe.sh` reads the host's own phase marker; no new tool.
+- **Wipe guard:** the existing `pilot-wipe.sh` reads the host's own markers and the instance's
+  account from the instance metadata service (IMDSv2, read with `python3`, which the play already
+  installs); no new tool.
+- **The plan check before apply:** `terraform show -json` of the saved plan, read by a short
+  Python script. HashiCorp documents this JSON as the interface for policy checks; no plan parser
+  of our own.
 - **The preflight:** no existing tool checks these repo-specific inputs (account file, phase
   settings, recipients). It is a short Python script on the standard library and PyYAML, which
   `check/deploy_split.py` already needs.
@@ -79,8 +109,10 @@ are asserted in production's own tests, so drift between the two modules shows a
   Enabled at 15 minutes with metrics at 15 minutes, to the backup bucket in the backup region.
 - B1 and B2: the database backup bucket in the backup region, COMPLIANCE 35 days, noncurrent versions
   removed after 40 days, never a current object; the writer may put, get, list and add delete markers
-  only; WAL-age (300 s), full-age (8 days) and disk-exhaustion (12 h) alarms treat silence as breaching.
-  B2 is the same bucket's `secrets/` prefix (plan 1zp 3.2), sealed to the production recipients.
+  only; WAL-age (300 s), full-age (8 days) and disk-exhaustion (12 h) alarms treat silence as
+  breaching once armed (section 6b). B2 is the same bucket's `secrets/` prefix (plan 1zp 3.2). The
+  production recipients file is checked by P8, but no code path reads it yet: the production host
+  play (a later slice) passes it to `seal-secrets.sh`; today `pilot-play.sh` passes the pilot's.
 - B3: daily Data Lifecycle Manager snapshots of volumes tagged `fbx-backup=daily`, keep 7; the
   exchange root disk carries the tag and is encrypted with the production disk key.
 - `FBX_BACKUP_POSITION=verifier`, `FBX_ENVIRONMENT=production`, `FBX_RETENTION_DAYS=2557` and the
@@ -88,8 +120,10 @@ are asserted in production's own tests, so drift between the two modules shows a
   `deploy/aws/ansible/pilot-phase.yml` (about line 93), and production adds no archive expiry (line 44).
   The preflight refuses any other value.
 - Isolation: the account variable refuses 688090942172 and 361248982964; a caller identity of either
-  fails the plan; every role trusts only production principals or an AWS service bound to the
-  production account; every policy names no `fbx-pilot` resource and no pilot or management account;
+  fails the plan; every role trusts only production principals or an AWS service (the S3
+  replication trust is bound to the production account and the primary bucket; the EC2 and DLM
+  trusts carry no condition and rely on `iam:PassRole` staying inside the account); every policy
+  names no `fbx-pilot` resource and no pilot or management account;
   every bucket policy and key policy denies callers of other accounts; the disk keys deny their own
   deletion and disabling.
 
@@ -137,59 +171,127 @@ AWS_PROFILE=fbx-production bash deploy/aws/production-tf.sh show
 AWS_PROFILE=fbx-production bash deploy/aws/production-tf.sh apply
 ```
 
-`production-tf.sh` refuses any caller account but the production account before it calls anything
-else, then runs the preflight before `init`, `plan` and `apply`. `apply` takes no argument and applies
-only the saved plan. The preflight, each item failing closed (exit 1, naming the item):
+`production-tf.sh` is an allowlist (review round 1, findings 3 and 5). It accepts exactly
+`plan`, `plan -detailed-exitcode`, `apply`, `show`, `show -json`, `output`, `output -json` and
+`output -raw <name>`, and refuses everything else: `-var`, `-var-file`, `-target`, `-replace`,
+`-destroy` in every spelling, `-lock`, `-refresh`. It refuses to run when `TF_CLI_ARGS`,
+`TF_CLI_ARGS_*`, `TF_WORKSPACE` or any `TF_VAR_*` is set, or when the module folder holds a
+`*.tfvars`, `*.tfvars.json` or `*override.tf*` file. It passes its own values (`production_account`,
+`operator_cidr`, `ssh_public_key`) as `-var` after `-var-file`, so nothing outranks them. It
+refuses any caller account but the production account before any other call, then runs the
+preflight before `init`, `plan` and `apply`.
+
+**Plan provenance.** `plan` writes `production.plan.provenance.json` beside the plan: the commit, the
+module tree's git hash, the account and the plan file's sha256. `apply` refuses unless that record
+matches the current clean checkout, the module tree, the caller account and the plan file. It then
+reads the plan with `terraform show -json` and refuses any action but create, read or no-op: no
+update, delete or replace, and no resource type the module does not declare. This first-apply rule
+makes every later change a reviewed change to the wrapper. Direct `terraform` use stays outside the
+wrapper's reach; the runbook names the wrapper as the only route.
+
+The preflight, each item failing closed (exit 1, naming the item):
 
 | Item | Refuses |
 | --- | --- |
 | P1 | a missing or non-12-digit `production-account-id` |
 | P2 | the pilot or the management account as the production account |
 | P3 | a caller account other than the production account |
-| P4 | a missing `production.tfvars.json`, one readable by group or others, not an object, with an unknown key, or without `alert_email`, `budget_usd`, `exchange_ami`, `production_domain` |
+| P4 | a missing `production.tfvars.json`, one readable by group or others, not an object, with an unknown key (regions and instance types are not owner inputs: `database-backup-metrics.sh` pins us-east-1 and the AMIs are per architecture), or without `budget_email`, `budget_usd`, `exchange_ami`, `production_domain`, `alert_subscription` |
 | P5 | a `production_domain` that is the pilot's, under it, the certification host's, or a staging name |
-| P6 | a missing or malformed `production-ssh.pub`, or the pilot's `try-host-ssh.pub` |
+| P6 | a missing or malformed `production-ssh.pub`, the pilot's `try-host-ssh.pub`, or a pilot key file it cannot read to compare |
 | P7 | a `production-operator-cidr` that is not one IPv4 /32 |
-| P8 | missing or invalid `production-recovery-recipients`, or one sharing a key with `pilot-recovery-recipients` |
+| P8 | missing or invalid `production-recovery-recipients`, one sharing a key with `pilot-recovery-recipients`, or a pilot recipients file it cannot read to compare |
 | P9 | a production phase in `pilot-phase.yml` other than environment production, retention 2557, `backup_position` verifier and the primary records bucket, or production settings that set an archive expiry |
-| P10 | a checkout with changes |
-| P11 | an exchange host metadata hop limit other than 1 or 2; 2 without the #496 metadata guard in the exchange play (a task adding a `DOCKER-USER` rule that drops 169.254.169.254); a verifier host hop limit other than 1 |
+| P10 | a checkout with changes, or any file in the module folder that git ignores, other than `.terraform/` (a `terraform.tfvars` or `*.auto.tfvars` would load by itself) |
+| P11 | an exchange host metadata hop limit other than 1 or 2; 2 without the #496 guard in the exchange play in the exact form of section 6a; a verifier host hop limit other than 1 |
+| P12 | a caller session of `OrganizationAccountAccessRole` or of a role trusting outside production; any role in the account trusting outside production; organization membership without the owner's sign-off naming the management account and its restriction (section 2) |
 
 ## 6a. Instance metadata hop limit (issue #496)
 
 A security audit (issue #496) found that with hop limit 2 any container on a bridge network can
-reach the instance metadata endpoint and take the host's role, the internet-facing Kratos
-container included. Decision for production:
+reach the instance metadata endpoint and take the host's role, the internet-facing identity
+container included (it sits on `fbx_mail-out`, a bridge that is not internal). Decision for
+production:
 
-- **Exchange host: 2, with a precondition.** Three containers use the instance role from the
-  Compose `default` bridge network: `exchange` and `install` read and write the records buckets
-  (`deploy/aws/compose.pilot.yaml` gives them `AWS_REGION` and no keys), and `postgres` runs
-  pgBackRest with `PGBACKREST_REPO1_S3_KEY_TYPE: auto` for B1 and B2
-  (`deploy/aws/compose.pilot-backup.yaml`). A reply from the metadata endpoint to a bridged
-  container crosses two hops, so 1 would stop records and backups. The precondition is #496's host
-  firewall rule: a `DOCKER-USER` rule that drops traffic to 169.254.169.254 from every Docker
-  network except the stack's `default` one. Preflight P11 refuses hop limit 2 unless a task in the
-  exchange play (`deploy/aws/ansible/pilot.yml` and the files it imports) adds such a rule. No such
-  task exists on main today, so P11 fails and the production apply stays blocked until #496 is
-  fixed. That is intended.
-- **Residual risk the rule cannot remove:** `front` (Caddy, internet-facing) runs in the
-  `exchange` container's network namespace (`network_mode: service:exchange` in
-  `deploy/compose.yaml`), so it is inside the allowed network. Code execution in Caddy still reaches
-  the role. Removing that needs the role's credentials delivered another way (an owner decision,
-  not taken here).
-- **Verifier host: 1.** Nothing runs there yet. Plan 1zzd's deployment runs the verifier as a
-  container; if it needs the role from a bridge network, that slice sets 2 under the same #496
-  precondition, and P11 is widened then.
+- **Exchange host: 2, under a precondition.** Containers that use the instance role from bridge
+  networks: `exchange` and `install` (records buckets; `deploy/aws/compose.pilot.yaml` gives them
+  `AWS_REGION` and no keys) and `postgres` (pgBackRest, `PGBACKREST_REPO1_S3_KEY_TYPE: auto`,
+  `deploy/aws/compose.pilot-backup.yaml`), all through the stack's `default` network; and two
+  `aws-cli` containers on `docker0`: `database-backup-metrics.sh:52` (puts the backup metrics) and
+  `pgbackrest-pass-guard.sh:9` (lists the backup bucket). A reply from the metadata endpoint to a
+  bridged container crosses two hops, so 1 would stop records, backups and their alarms.
+- **The constraints this puts on #496's fix.** The rule drops traffic to 169.254.169.254 from every
+  Docker network except the stack's `default` one, so the two `aws-cli` runs must move off `docker0`
+  (`--network host`, as `seal-secrets.sh` does) or the backup alarms breach and the play's pass guard
+  fails. The exempt network needs a pinned bridge name for the rule to name it.
+- **The form P11 requires** (it parses the play, never words):
+  1. a task using `ansible.builtin.iptables` with `chain: DOCKER-USER`, `destination:
+     169.254.169.254` (or `/32`), `jump: DROP`, no `state: absent`, and `in_interface` absent or a
+     negation (`!name`) of one bridge; a positive `docker0` is refused;
+  2. a task using `community.general.iptables_state` with `state: saved`, so the rule survives a
+     reboot (Docker recreates an empty `DOCKER-USER` chain at start);
+  3. a later task named exactly `The #496 metadata guard holds on every Docker network but the
+     exempt one`, the host-side verification (the rule is present, and a container on each
+     non-exempt network cannot reach the endpoint).
+  None of the three may be disabled: no `when` other than `phase == 'production'` (on the task or
+  any enclosing block), no `check_mode`, `ignore_errors` or `failed_when`. Blocks are walked, so
+  words spread over unrelated tasks do not count.
+- No such tasks exist on main, so P11 fails today and the production apply waits for #496. That is
+  intended.
+- **Residual risk the rule cannot remove.** In the deployed stack `compose.cert.yaml` (lines 31 and
+  45) puts both `exchange` and `front` (Caddy, internet-facing) in the `net` service's namespace
+  (`network_mode: service:net`), and `net` sits on `default`. So Caddy is inside the exempt network
+  and code execution in it still reaches the role. Ways out, for the owner: a token-checked
+  credential endpoint mounted only into the role's users; Caddy on its own network; or split roles.
+- **Verifier host: 1.** Nothing runs there yet. If plan 1zzd's container needs the role from a
+  bridge network, that slice sets 2 under the same precondition, and P11 is widened then.
 
 Terraform pins both (`local.exchange_metadata_hops`, `local.verifier_metadata_hops` in
 `hosts.tf`); the tests assert each host takes its local, and P11 reads those locals offline, as
 `pilot-inputs.yml` reads `test_expiry_days` from `stack.tf`.
 
+## 6b. Alerts and paging (review round 1)
+
+The owner's rule (2026-12-16): alarms go to the agent first, and to the owner only past 5 minutes in
+production. Paging is slice 28's. This module hands it:
+
+- the topics `fbx-production-alerts` (primary region) and `fbx-production-alerts-backup-region`
+  (backup region), as outputs;
+- `alert_subscription`, a variable with no default: `null` (no subscription) or one `https`, `sqs`
+  or `lambda` endpoint that slice 28 sets. Email is refused, so the owner's address is never the
+  first target. The variable is sensitive;
+- `alarms_armed` (default false): while false every alarm treats missing data as missing and has its
+  actions off, so before any data exists each alarm sits in INSUFFICIENT_DATA, never ALARM, and
+  nothing pages. Slice 28 arms them once a host reports; then missing data is breaching, as spec 1n
+  section 4 asks.
+
+The owner's address appears only as `budget_email` (sensitive) for the budget's mails. Per-object S3
+replication events are not sent: the replication alarms cover failures, and slice 28 chooses any
+event delivery. The budget counts the whole account: production holds nothing else, and a tag
+filter would read $0 in a new account until the tag is activated.
+
+## 6c. An independent signal for B1 loss (review round 1)
+
+The writer can add delete markers to B1 objects (pgBackRest's expiry needs that) and puts the backup
+freshness metrics itself, so a stolen writer credential could hide B1's loss for the 40 days until
+lifecycle removes the noncurrent versions. The independent signal: S3 itself publishes every
+`s3:ObjectRemoved:DeleteMarkerCreated` event on the B1 bucket to the backup-region topic
+`fbx-production-database-backup-events`, and an alarm on that topic's `NumberOfMessagesPublished`
+(namespace `AWS/SNS`, which no role can write) fires above 20,000 in an hour. Neither the events nor
+the metric pass through the writer. The threshold is an estimate: pgBackRest's weekly expiry removes
+about a week of WAL at one object a minute (about 10,080) plus one full backup's files; the
+rehearsal's measured counts replace it.
+
 ## 7. The wipe never reaches production
 
-`pilot-wipe.sh` refuses, before it stops anything, on a host whose `/opt/fbx/phase` holds anything
-but `certification`, or whose `/opt/fbx/host.env` names an `FBX_ENVIRONMENT` other than
-`certification`. A production host is replaced and restored (plan 1zp 3.4), never wiped. The
+`pilot-wipe.sh` acts only on a host that proves it is the pilot's certification host (review
+round 1, finding 2). Before it stops anything it requires all of: `/opt/fbx/phase` a regular file
+(not a symlink) holding exactly `certification`; `/opt/fbx/host.env` a regular file with exactly one
+`FBX_ENVIRONMENT=certification` line; and the instance's account, read through IMDSv2
+(`instance-identity/document`), equal to 688090942172. Any other case refuses and names what is
+missing: a missing, empty, unreadable or wrong-case marker, a symlink, no answer from the metadata
+service, or another account. The play no longer tells an operator to wipe an unmarked host
+(`pilot-inputs.yml`); an unmarked pilot host is marked first, as the runbook says. A production host is replaced and restored (plan 1zp 3.4), never wiped. The
 rollout that calls the wipe (`pilot-rollout.sh` R1) already refuses any account but the pilot's, and
 production has no test bucket and no lifecycle rule on its records.
 
@@ -203,20 +305,28 @@ Rates as in spec 1n section 5 (AWS pricing pages, 2026-11-16) and AWS KMS pricin
 | Exchange `t3.small` | $0.0208 × 720 | $14.98 |
 | Exchange 20 GB gp3 | $0.08 × 20 | $1.60 |
 | Exchange public IPv4 | $0.005 × 720 | $3.60 |
-| Five alarms | $0.10 each | $0.50 |
+| Six alarms | $0.10 each | $0.60 |
 | Replication metrics, one rule | four at $0.30 | $1.20 |
 | Backup custom metrics | three at $0.30 | $0.90 |
 | Two disk keys | $1.00 each | $2.00 |
 | B1 + B2 storage, requests, transfer (plan 1zp 3.3) | | $0.50 |
 | B3 snapshots (plan 1zp 3.2) | | $0.45 |
-| Fixed, `verifier_host` false | | $25.73 |
+| Fixed, `verifier_host` false | | $25.83 |
 | Records storage, requests, transfer, RTC, first month (spec 1n: $28.46 - $21.58) | | $6.88 |
-| First month, `verifier_host` false | | $32.61 |
+| First month, `verifier_host` false | | $32.71 |
 | Verifier host `t4g.small`, disk, IPv4 (spec 1n) | $12.10 + $1.60 + $3.60 | $17.30 |
-| First month, `verifier_host` true, before verifier reads (spec 1n: $6.58 more) | | $49.91 |
+| First month, `verifier_host` true, before verifier reads (spec 1n: $6.58 more) | | $50.01 |
 
-Derivation: `python3 -c 'f=14.98+1.60+3.60+0.50+1.20+0.90+2.00+0.50+0.45; print(round(f,2), round(f+28.46-21.58,2), round(f+28.46-21.58+17.30,2))'`
-prints `25.73 32.61 49.91`. Recheck each rate on the pricing pages before applying. Year seven grows
+Review round 1 adds one alarm (the B1 delete-marker alarm, section 6c, $0.10) and removes the
+budget's tag filter (no cost change). Six alarms: $0.60.
+
+Derivation: `python3 -c 'f=14.98+1.60+3.60+0.60+1.20+0.90+2.00+0.50+0.45; print(round(f,2), round(f+28.46-21.58,2), round(f+28.46-21.58+17.30,2))'`
+prints `25.83 32.71 50.01`.
+
+Left out of the table (small, or unknowable before traffic): ECR storage (about $0.03 a month per
+deployed commit), internet egress, `PutMetricData` requests, T3 Unlimited surplus credits, SNS
+publishes past the free tier, and the KMS rotation surcharge (about $1 a key-month more after each
+of a key's first two rotations; the year-seven figure omits it). Recheck each rate on the pricing pages before applying. Year seven grows
 with retained records as spec 1n section 5 shows (about $169.69 a month of storage alone).
 
 ## 9. Tests first, then code, and wrong builds
@@ -254,7 +364,7 @@ preflight's control), the named test file run with `terraform test -filter`; eve
 | disk key policy without the deletion deny | `each_disk_key_denies_other_accounts_and_its_own_deletion` |
 | operator trusting the management account | `every_role_trusts_only_production`, `no_policy_names_the_pilot`, `the_operator_trusts_production_mfa_sign_ins_alone` |
 | writer policy naming the pilot's test bucket | `no_policy_names_the_pilot` |
-| each preflight item, 43 plants | its own planted case in `check/production_preflight_selftest.py` (PF.1) |
+| each preflight item | its own planted case in `check/production_preflight_selftest.py` (PF.1) |
 | verifier role allowed `s3:GetObject` on the primary | `the_verifier_reads_the_backup_and_only_lock_metadata_of_the_primary` |
 | verifier role without its SSM and Secrets Manager deny | `the_verifier_role_denies_ssm_secrets_and_the_database_backup_bucket` |
 | verifier role allowed, not denied, the database-backup bucket | that, and `the_verifier_reads_the_backup_and_only_lock_metadata_of_the_primary` |
@@ -278,6 +388,39 @@ Recorded here, not decided here:
 1. Creating the production AWS account, and choosing how its administrators sign in, is the
    owner's action. Whatever is chosen should leave the build machine's management-account keys
    unable to reach production (`OrganizationAccountAccessRole` is the case to settle).
-2. The monthly figure in section 8 is shown to the owner before any apply: about $25.73 a month
-   fixed, $32.61 in the first month, and $49.91 in the first month with the verifier host on.
+2. The monthly figure in section 8 is shown to the owner before any apply: about $25.83 a month
+   fixed, $32.71 in the first month, and $50.01 in the first month with the verifier host on (round
+   1 added the B1 delete-marker alarm, $0.10).
 3. The front container's residual reach to the instance role on the exchange host (section 6a).
+4. The organization question of section 2: a standalone account, or membership with a sign-off
+   file naming the management account and what restricts it.
+5. The operator role trusts production sign-ins with MFA. IAM Identity Center sessions may carry no
+   MFA flag, so the chosen sign-in must be able to take the role, or the trust changes then.
+
+## 12. Review round 1 (Codex and Opus, 2026-12-23)
+
+| Finding | Disposition |
+| --- | --- |
+| Codex P1-1, Opus P1-1: management credentials become production administrators | Fixed: P12 (caller session, every role's trust, organization membership against the owner's sign-off), state bucket and table isolation, section 2 rewritten; PD.5 renamed to what it tests |
+| Codex P1-2, Opus P3-3: the wipe fails open with no markers | Fixed: affirmative identity (both markers regular files saying certification, IMDS account the pilot's); the play's message changed; runbook says how to mark a host; check 3.9 variants |
+| Codex P2-3, Opus P2-1: `-var`, `-destroy=true`, `--var-file`, `TF_CLI_ARGS*`, `TF_WORKSPACE`, ignored tfvars override the checked values | Fixed: allowlist wrapper, refused environment, refused module-folder files, owner values as last `-var`, P10 sees ignored files |
+| Codex P2-5, Opus P2-1.4: apply does not establish plan provenance | Fixed: provenance record checked at apply, and the plan's actions read from `terraform show -json` |
+| Codex P2-4, Opus P2-2: P11 passes on words | Fixed: P11 parses the structure of section 6a, walking blocks |
+| Opus P3-1: #496 as specified breaks the backup `aws-cli` runs | Fixed in the spec: section 6a records the constraint on #496 |
+| Opus P3-2: wrong mechanism in the residual-risk text | Fixed: `compose.cert.yaml` `service:net` |
+| Opus P3-4: B1 loss hidden by a stolen writer | Fixed: section 6c's delete-marker events and alarm |
+| Opus P3-5: `prevent_destroy` gaps; records policies allow lifecycle changes | Fixed for the B1 policy and public access block, the exchange Elastic IP and the DLM policy; both records bucket policies deny `s3:PutLifecycleConfiguration`. Not denied: `s3:PutReplicationConfiguration`, because Terraform itself must put the replication rule after the policy exists; P12 and `prevent_destroy` cover it |
+| Opus P3-6: termination deletes the live database | Fixed: `disable_api_termination`, root disk `delete_on_termination = false` |
+| Opus P3-7: state bucket unguarded | Fixed: section 2's state isolation |
+| Opus P3-8, decision 5: alerts page the owner directly; red from the first apply; per-object mail | Fixed: section 6b |
+| Opus P3-9: budget tag filter reads zero | Fixed: filter dropped |
+| Opus P3-10: plan prints the owner's address | Fixed: `budget_email` and `alert_subscription` are sensitive |
+| Opus P3-11: preflight passes when a comparison file is unreadable or missing | Fixed: P6 and P8 fail when the pilot file cannot be read |
+| Opus P3-12: regions and instance types unpinned | Fixed: no longer owner inputs (P4) |
+| Opus P3-13: runbook row 11's cross-account simulation proves nothing | Fixed: the runbook simulates with the bucket policy and a pilot caller and requires `explicitDeny` naming `DenyOtherAccounts`, then a real call whose message says explicit deny in a resource-based policy |
+| Opus P3-14: cost table leaves out small items | Fixed: section 8 lists them |
+| Opus P3-15: hand-kept counts | Fixed in this spec (no plant count). Rebutted for `check/pilot_play.py`'s `len(results) != 20`: it predates this slice (it was 19) and guards that every check ran; replacing it changes that file's mechanism for every check, which is outside this slice |
+| Opus P3-16: weakly tested properties | Fixed: the root disk's key by a static check of the instance block as well as the graph; the replication trust's `aws:SourceArn` asserted; bare twelve-digit account numbers caught |
+| Opus P3-17, P3-18: section 4 overstates B2 and the service trusts | Fixed: wording in section 4 |
+| Opus P3-19: the operator role may be unusable | Recorded: section 11 item 5 |
+| Opus suspicions | `-lock=false` and `-refresh=false`: refused by the allowlist. Floor without ceiling: the writer's IAM band has the ceiling, so only an administrator could lock longer, which P12 bounds. Commented hop line: P11 needs exactly one match and the tests pin the instances' values, so the two cannot differ silently. No CloudTrail trail, replica retention extensions, `OperationsFailedReplication` with no data, KMS grant principal: recorded for the owner-authorised AWS run (section 10) |
