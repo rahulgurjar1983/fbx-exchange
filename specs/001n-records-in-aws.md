@@ -140,8 +140,8 @@ first gap. A mismatch, unexpected version or delete marker stops advancement and
 source or storage read stops the pass and cannot refresh time. Replication status alone proves
 nothing about the chain.
 
-Before each advance, page through versions in both buckets for each key read since the last
-checkpoint, matching the exact key. Stop and page on a second version or delete marker. Every hour
+Before each advance, page through versions in the backup bucket for each key read since the last
+checkpoint (plan 1zzd D1: the primary is read only by the hourly audit), matching the exact key. Stop and page on a second version or delete marker. Every hour
 the verifier also makes a bounded, paged `ListObjectVersions` walk of both entire buckets. Check
 all versions and delete markers, and compare primary objects with backup. A primary object over
 15 minutes old missing from or differing in backup is a finding, except pre-replacement objects
@@ -161,7 +161,7 @@ a replacement, verify its active chain through at least the last position publis
 bucket; if that cannot be established, stop and page. Retain that bound across restarts.
 
 A successful pass reads the source head. If nothing lies beyond the checkpoint, it re-reads the
-last verified object and its versions successfully in both buckets before refreshing `verified_at`.
+last verified object and its versions successfully in the backup bucket before refreshing `verified_at` (plan 1zzd D1).
 A pass that fails any read, or does not run, refreshes nothing. Use a trusted verifier clock;
 a clock fault makes the position unusable. The test verifier can hold a fresh but behind position.
 
@@ -178,19 +178,19 @@ custody or operator calls.
 | Call | Request | Answer and errors |
 | --- | --- | --- |
 | `GET /internal/v1/segment_definitions?generation=&after=&through=&limit=` | Active generation; `after` is the last returned sequence, 0 initially; omit `through` on the first page and pass its returned head sequence thereafter; `limit` 1–100, default 100. | 200 `{generation, head:{seq,hash}, segments:[{generation,first_seq,last_seq,end_hash}], next}` in active-chain sequence order. `next` is the last `last_seq`, or null at the head. Include inherited segments on the active chain with their original generation. |
-| `POST /internal/v1/verified_run` | JSON `{bucket,generation,seq,hash,verified_at}`. | 200 `{}` when the holder accepts it; 409 `{"code":"refused"}` otherwise. This writes no journal record. A repeat is accepted under the same holder rules. |
+| `POST /internal/v1/verified_run` | JSON `{note}`: a signed note carrying bucket, generation, seq, hash and `verified_at` (plan 1zzd section 5). | 200 `{}` when the holder accepts it; 409 `{"code":"refused"}` otherwise. This writes no journal record. A repeat is accepted under the same holder rules. |
 
 Each read has a consistent active generation and head; subsequent pages end at `through`. The
 client keeps the first head and hash, checks the returned head has not moved behind it, and stops there; a generation change invalidates the walk and returns 409
 `generation`. A cursor must be 0 or a segment end on that chain, and `through` a segment end at or below the
 current head; bad fields, cursor or limit return
 400 `malformed`. A source error or unavailable trusted time returns 503. No partial page is a
-success. The verifier starts a new walk on a generation change. The holder applies exactly the
-five acceptance rules in spec 1o section 1, including its trusted-time check; it retains the old
+success. The verifier starts a new walk on a generation change. The holder applies the
+acceptance rules in spec 1o section 1 as plan 1zzd section 8.1 extends them, including its trusted-time check; it retains the old
 position on refusal and drops it on recovery. It is in memory, never the primary archive head.
 
 The exchange alone publishes the position: public `GET /v1/backup-position` returns the five
-fields with `Cache-Control: no-store`, or 503 `backup` if no usable position exists. Custody uses
+fields and the signed `note` (plan 1zzd section 8.2) with `Cache-Control: no-store`, or 503 `backup` if no usable position exists. Custody uses
 spec 1o's `GET /internal/v1/verified_run`, including its freshness check. There is no verifier
 endpoint or custody fallback. The position names the active chain's generation and a sequence on
 it. A record is inside by its sequence on that chain, not by comparing its own generation: a
