@@ -193,6 +193,32 @@ def aws():
         if has("policy-mangled"):
             doc["Statement"] = doc["Statement"][:1]
         print(json.dumps({"RoleName": opt("--role-name"), "PolicyName": opt("--policy-name"), "PolicyDocument": doc}))
+    elif op == "s3 cp":
+        rest, i = [], 2
+        while i < len(args):
+            if args[i] == "--region":
+                i += 2
+                continue
+            if not args[i].startswith("--"):
+                rest.append(args[i])
+            i += 1
+        src, dst = rest
+        s3path = lambda url: F / "s3" / url[len("s3://"):]
+        if dst.startswith("s3://"):
+            target = s3path(dst)
+            if Path(src).is_dir():
+                shutil.copytree(src, target, dirs_exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(src, target)
+        else:
+            source = s3path(src)
+            if not source.exists():
+                fail(f"fatal error: An error occurred (404) when calling the HeadObject operation: Key \"{src}\" does not exist", 1)
+            shutil.copytree(source, dst, dirs_exist_ok=True) if source.is_dir() else shutil.copy(source, dst)
+            if has("s3-corrupt"):
+                for f in sorted(Path(dst).rglob("*.jsonl")):
+                    f.write_text(f.read_text() + "\n")
     elif op == "iam put-role-policy":
         if has(f"fail-put-{opt('--role-name')}"):
             denied("AccessDenied", "PutRolePolicy", "Access Denied")
@@ -619,6 +645,10 @@ def incident_sigs(rig, rid, after, instance):
     return [s.sign("op1", st, f"{rid}-a.sig"), s.sign("op2", st, f"{rid}-b.sig")]
 
 
+def copied(rig, rid="rid"):
+    return rig.fake / "s3" / BUCKET / "recoveries" / rid
+
+
 def sessions_time(rig, rid="rid", role="fbx-pilot-writer"):
     doc = rig.policy(role) or {}
     found = [s for s in doc.get("Statement", []) if s.get("Sid", "").startswith(sid(rid, "Sessions"))]
@@ -663,6 +693,45 @@ def fence_tests():
               rec.get("old_instance") == OLD and rec.get("old_host") == HOST and rec.get("image_id") == AMI and rec.get("profile") == "fbx-pilot-writer"
               and rec.get("compromise") == "no", f"{rec}")
     case("fence control", control)
+
+    def record_copied(rig):
+        rc, out, err = fence(rig)
+        remote = copied(rig)
+        puts = [l.split()[4] for l in rig.log().splitlines() if "put-role-policy" in l]
+        claim("fence: the record and its folder are copied to recoveries/<id>/ in the backup bucket with the operator's credentials, after the pass",
+              rc == 0 and (remote / "recovery-rid.jsonl").is_file() and (remote / "recovery-rid.jsonl").read_text() == (rig.config / "recovery-rid.jsonl").read_text()
+              and (remote / "recovery-rid" / "R1-owners.json").is_file(), f"{rc} {err[-300:]}")
+        claim("fence: the role the old host's profile resolves to is written first", puts == ["fbx-pilot-writer", "fbx-pilot-cert-writer"], f"{puts}")
+    case("record copied", record_copied)
+
+    def cert_first(rig):
+        rig.put("profile", "fbx-pilot-cert-writer")
+        rc, out, err = fence(rig)
+        puts = [l.split()[4] for l in rig.log().splitlines() if "put-role-policy" in l]
+        claim("fence: a certification host's role is written first", rc == 0 and puts == ["fbx-pilot-cert-writer", "fbx-pilot-writer"], f"{rc} {puts} {err[-200:]}")
+    case("cert first", cert_first)
+
+    def copy_failed(rig):
+        rig.touch("fail-cp")
+        rc, out, err = fence(rig)
+        claim("fence: a record copy that fails does not stop the fence; it is recorded and printed last",
+              rc == 0 and rig.policy() and "mirror_failed" in events(rig.record(), "R1") and "NOT COPIED" in out.strip().splitlines()[-1], f"{rc} {out[-300:]} {err[-200:]}")
+    case("copy failed", copy_failed)
+
+    def lost_record(rig):
+        rig.touch("never-stops")
+        rc1, _, _ = fence(rig)
+        shutil.rmtree(rig.config / "recovery-rid")
+        (rig.config / "recovery-rid.jsonl").unlink()
+        rig.drop("never-stops")
+        rig.put("state", "stopped")
+        rc2, _, err2 = fence(rig)
+        shutil.copytree(copied(rig), rig.config, dirs_exist_ok=True)
+        rc3, _, err3 = fence(rig)
+        claim("fence: a machine that lost the record is told where its copy is and the command that fetches it; with the copy in place R1 goes on",
+              rc1 != 0 and rc2 != 0 and "started elsewhere" in err2 and f"s3://{BUCKET}/recoveries/rid" in err2 and "aws s3 cp --recursive" in err2
+              and rc3 == 0 and sessions_time(rig) == FENCE_TIME, f"{rc1} / {rc2} {err2[-300:]} / {rc3} {err3[-300:]}")
+    case("lost record", lost_record)
 
     def refused(name, setup, want, args=()):
         def body(rig):
@@ -741,7 +810,7 @@ def fence_tests():
         def body(rig):
             plant(rig)
             rc1, _, _ = fence(rig)
-            first = sessions_time(rig, role="fbx-pilot-cert-writer")
+            first = sessions_time(rig) or sessions_time(rig, role="fbx-pilot-cert-writer")
             fix(rig)
             rig.put("aws-date", "Wed, 23 Dec 2026 01:20:00 GMT")
             rc2, _, err2 = fence(rig)
@@ -1130,8 +1199,11 @@ def new_host_tests():
         rig.touch("orphan-apply")
         rc1, _, _ = n.run()
         rc2, _, err2 = n.run()
+        marks = [l for l in rig.record() if l.get("step") == "R2" and l.get("event") == "applying"]
         claim("new host: an apply that made an instance Terraform did not record stops for reconciliation, with no second apply",
               rc1 != 0 and rc2 != 0 and rig.text("applies") == "1" and NEW in err2 and "reconcil" in err2, f"{rc1} / {rc2} {err2[-300:]}")
+        claim("new host: the stray stop asks whose the instance is and offers nothing to terminate, and its mark is AWS's clock",
+              "whose" in err2 and "terminat" not in err2 and marks and marks[-1].get("aws_time") == "2026-12-23T01:00:00Z", f"{err2[-300:]} {marks}")
     case("orphan apply", orphan)
 
     def state_error(rig):
@@ -1180,6 +1252,41 @@ def new_host_tests():
             p = n.rig.fake / f"policy-{role}"
             p.write_text(p.read_text().replace(sid("rid", "Sessions"), sid("rid", "SessionsCompromised")))
     no_change("new host: a compromise the policy holds is refused even when the local record says none", policy_compromised, "compromise")
+
+    def copy_refused(n):
+        n.rig.touch("fail-cp")
+    no_change("new host: R2 refuses to start while the record cannot be copied to the backup bucket", copy_refused, "copy")
+
+    def copy_differs(n):
+        n.rig.touch("s3-corrupt")
+    no_change("new host: R2 refuses to start while the record's copy is not equal by digest", copy_differs, "copy")
+
+    def r2_copied(rig):
+        n = NewHost(rig)
+        rc, _, err = n.run()
+        remote = copied(rig) / "recovery-rid.jsonl"
+        claim("new host: R2's events are in the record's copy", rc == 0 and remote.is_file() and '"step":"R2","event":"pass"' in remote.read_text(), f"{rc} {err[-300:]}")
+    case("r2 copied", r2_copied)
+
+    def terminated_later(rig):
+        n = NewHost(rig)
+        rig.put("state", "terminated")
+        rig.put("plan.json", plan(eip_before={**EIP_BEFORE, "instance": "", "association_id": "", "network_interface": "", "private_ip": "", "private_dns": ""}))
+        rc, _, err = n.run()
+        seen = [l for l in rig.record() if l.get("step") == "R2" and l.get("event") == "old_state"]
+        claim("new host: an old host stopped at R1 and terminated before R2's plan is described again, recorded and its unassociated address accepted",
+              rc == 0 and seen and seen[-1].get("state") == "terminated", f"{rc} {err[-400:]}")
+    case("terminated later", terminated_later)
+
+    def lag(rig):
+        n = NewHost(rig)
+        rig.touch("eip-not-moved")
+        rc1, _, err1 = n.run()
+        rig.drop("eip-not-moved")
+        rc2, _, err2 = n.run()
+        claim("new host: an address not yet shown on the new instance right after the apply stops with a plain re-run of R2, which reconciles it without a second apply",
+              rc1 != 0 and "run R2 again" in err1 and rc2 == 0 and rig.text("applies") == "1", f"{rc1} {err1[-300:]} / {rc2} {err2[-300:]}")
+    case("lag", lag)
 
     def not_on_main(rig):
         n = NewHost(rig)
@@ -1331,6 +1438,16 @@ def new_host_tests():
         bad = [subprocess.run(["bash", str(work / "pilot-tf.sh"), *a], env=env, capture_output=True, text=True, timeout=60).returncode
                for a in (["apply", str(cfg / "other.plan")], ["show", "-json", str(cfg / "other.plan")], ["apply", str(cfg / "recovery-r1" / "other.plan")],
                          ["apply", str(elsewhere)], ["show", "-json", str(elsewhere)])]
+        outside = rig.tmp / "outside.plan"
+        outside.write_text("plan")
+        (cfg / "recovery-r2").mkdir()
+        (cfg / "recovery-r2" / "R2-plan.tfplan").symlink_to(outside)
+        (rig.tmp / "real-folder").mkdir()
+        (rig.tmp / "real-folder" / "R2-plan.tfplan").write_text("plan")
+        (cfg / "recovery-r3").symlink_to(rig.tmp / "real-folder")
+        bad += [subprocess.run(["bash", str(work / "pilot-tf.sh"), *a], env=env, capture_output=True, text=True, timeout=60).returncode
+                for a in (["apply", str(cfg / "recovery-r2" / "R2-plan.tfplan")], ["show", "-json", str(cfg / "recovery-r2" / "R2-plan.tfplan")],
+                          ["apply", str(cfg / "recovery-r3" / "R2-plan.tfplan")])]
         logged = (work / "log").read_text().splitlines()
         claim("pilot-tf.sh: show -json and apply take a recovery's own plan copy, and still refuse any other plan file",
               ok == [0, 0] and all(b != 0 for b in bad) and any(l.endswith(f"show -json {copy}") for l in logged) and any(l.endswith(f"apply -input=false {copy}") for l in logged),
@@ -1397,7 +1514,7 @@ class Recover:
             (d / f).write_text(text)
             owners.append({"file": f, "key": f"owners/{HOST}-2026122{n}T040000Z.json", "version": f"v{n}", "sha256": hashlib.sha256(text.encode()).hexdigest()})
         r2 = {"format": "fbx-recovery-r2-1", "recovery": "rid", "old_instance": OLD, "old_host": HOST, "new_instance": NEW,
-              "commit": "0" * 40, "owners": owners, "owners_waiver": waiver, **override}
+              "commit": "0" * 40, "owners": owners, "owners_waiver": waiver, "owners_evidence": "e" * 64, **override}
         (d / "r2.json").write_text(json.dumps(r2))
 
     def env(self, extra=None):
@@ -1579,19 +1696,58 @@ def recover_tests():
               rc == 0 and re.search(r"^opening-never-opened " + "ff" * 16, out, re.M), f"{rc} {err[-300:]} {out[-300:]}")
     recover_case("never opened", never_opened, lists=[owners_doc(LISTED + [("ff" * 16, "77777777-7777-4777-8777-777777777777", "opening")], journal_head=90300)])
 
-    def waived_other(c, rc, out, err):
-        claim("recover: lists of other journals only, with the signed waiver, pass R8", rc == 0 and re.search(r"^PASS owners: no list of the recovered journal; waived", out, re.M),
-              f"{rc} {err[-300:]} {out[-300:]}")
-    recover_case("waived other", waived_other, lists=[owners_doc(LISTED, journal_head=900000, journal=other)],
+    def waived_after_stop(rig):
+        c = Recover(rig, lists=[owners_doc(LISTED, journal_head=900000, journal=other)])
+        rc1, _, err1 = c.run("run")
+        record = (c.dir / "rid" / "steps.jsonl").read_bytes()
+        statement = (f"fbx-recovery-approval-1 recovery=rid gate=no-owners-list old={OLD} new={NEW} commit={'0' * 40} head={c.head} "
+                     f"evidence={hashlib.sha256(record).hexdigest()}")
+        r2 = json.loads((c.dir / "rid" / "r2.json").read_text())
+        r2["owners_waiver"] = {"statement": statement, "principals": ["fbx-operator-1", "fbx-operator-2"]}
+        (c.dir / "rid" / "r2.json").write_text(json.dumps(r2))
+        rc2, out2, err2 = c.run("retry", "R8.prove_owners", "the owner approved going on with no list of this journal")
+        claim("recover: a waiver signed over this R8 stop (the steps file as it stood) passes R8 at the retry",
+              rc1 != 0 and rc2 == 0 and re.search(r"^PASS owners: no list of the recovered journal; waived", out2, re.M), f"{rc1} {err1[-200:]} / {rc2} {err2[-300:]}")
+    case("waived after stop", waived_after_stop)
+
+    def waiver_other_stop(rig):
+        c = Recover(rig, lists=[owners_doc(LISTED, journal_head=900000, journal=other)])
+        c.run("run")
+        first = hashlib.sha256((c.dir / "rid" / "steps.jsonl").read_bytes()).hexdigest()
+        c.run("retry", "R8.prove_owners", "looked again")
+        statement = f"fbx-recovery-approval-1 recovery=rid gate=no-owners-list old={OLD} new={NEW} commit={'0' * 40} head={c.head} evidence={first}"
+        r2 = json.loads((c.dir / "rid" / "r2.json").read_text())
+        r2["owners_waiver"] = {"statement": statement, "principals": ["fbx-operator-1", "fbx-operator-2"]}
+        (c.dir / "rid" / "r2.json").write_text(json.dumps(r2))
+        rc, _, err = c.run("retry", "R8.prove_owners", "the owner approved the first stop")
+        claim("recover: a waiver approved for one R8 stop is refused at a second, different stop", rc != 0 and c.last("R8.prove_owners") == "stop" and "waiver" in err,
+              f"{rc} {err[-300:]}")
+    case("waiver other stop", waiver_other_stop)
+
+    recover_case("truncated waiver", stops_at("recover: a waiver whose line is not the one this recovery's evidence rebuilds is refused", "R8.prove_owners", want="waiver"),
+                 lists=[owners_doc(LISTED, journal_head=900000, journal=other)],
                  waiver={"statement": "fbx-recovery-approval-1 recovery=rid gate=no-owners-list", "principals": ["fbx-operator-1", "fbx-operator-2"]})
+
+    for label, bad in (("malformed", "{not json"), ("wrong-host", owners_doc(LISTED, journal_head=900000, journal=other, host="ip-10-9-9-9")),
+                       ("unknown-format", {**owners_doc(LISTED, journal_head=900000, journal=other), "format": "fbx-owners-9"})):
+        recover_case(f"bad {label}", stops_at(f"recover: a {label} list beside a valid list of the recovered journal stops R8 (it is not left out as another journal's)",
+                                              "R8.prove_owners"), lists=[bad, owners_doc(LISTED, journal_head=90300)])
+    bad_digest = owners_doc(LISTED, journal_head=900000, journal=other)
+    bad_digest["owners"] = bad_digest["owners"][:-1]
+    recover_case("bad digest", stops_at("recover: a list of another journal that does not match its own digest, beside a valid list, stops R8", "R8.prove_owners"),
+                 lists=[bad_digest, owners_doc(LISTED, journal_head=90300)])
     recover_case("older disagrees", stops_at("recover: an older list in the lock window that names another owner stops R8", "R8.prove_owners"),
                  lists=[owners_doc(changed, journal_head=50), owners_doc(LISTED, journal_head=90300)])
     recover_case("no list no waiver", stops_at("recover: no owners list and no signed waiver stops R8", "R8.prove_owners", want="no-owners-list"), lists=[])
 
     def waived(c, rc, out, err):
-        claim("recover: no owners list with R2's signed waiver passes R8 and names the approvers",
+        claim("recover: no owners list with R2's waiver, signed over R1's manifest, passes R8 and names the approvers",
               rc == 0 and re.search(r"^PASS owners: no list of the recovered journal; waived by fbx-operator-1 and fbx-operator-2", out, re.M), f"{rc} {err[-300:]} {out[-300:]}")
-    recover_case("waived", waived, lists=[], waiver={"statement": "fbx-recovery-approval-1 recovery=rid gate=no-owners-list", "principals": ["fbx-operator-1", "fbx-operator-2"]})
+    recover_case("waived", waived, lists=[], waiver={"statement": f"fbx-recovery-approval-1 recovery=rid gate=no-owners-list old={OLD} new=- commit={'0' * 40} head=- evidence={'e' * 64}",
+                                                    "principals": ["fbx-operator-1", "fbx-operator-2"]})
+    recover_case("waived other recovery", stops_at("recover: an R2 waiver signed for another recovery's manifest is refused", "R8.prove_owners", want="waiver"), lists=[],
+                 waiver={"statement": f"fbx-recovery-approval-1 recovery=rid gate=no-owners-list old={OLD} new=- commit={'0' * 40} head=- evidence={'f' * 64}",
+                         "principals": ["fbx-operator-1", "fbx-operator-2"]})
 
     def resume(rig):
         name = "recover: a run after a stopped step is refused; retry names it and runs from there, skipping the steps that passed"
@@ -1969,6 +2125,9 @@ def documents_tests():
     verifier = runbook[runbook.index("## Turning the verifier host on"):runbook.index("## Shell helpers")]
     claim("documents: turning the verifier on stops if the plan destroys or replaces anything, now that -var verifier_ami takes effect",
           "Stop if the plan destroys or replaces" in verifier, verifier[:400])
+    claim("documents: the runbook's R8 retry carries its note and its waiver commands use the record folder",
+          "retry R8.prove_owners '<what was done>'" in section and "no-owners-list --steps \"$D/steps.jsonl\"" in section, "bare retry or steps path")
+    claim("documents: the runbook says what to do with a record lost and never copied", "A record lost with no copy" in section, "no paragraph")
     recover_sh = (RECOVERY / "recover.sh").read_text() if (RECOVERY / "recover.sh").is_file() else ""
     claim("documents: recover.sh checks for curl, which the instance metadata read needs", re.search(r"^for tool in [^;]*\bcurl\b", recover_sh, re.M), recover_sh[:200])
     claim("documents: R14 does not boot the old host to disable its unit", "disable --now fbx-pilot" not in " ".join(section[section.index("**R14."):].split()), "R14 boots it")
