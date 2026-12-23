@@ -653,7 +653,8 @@ defence against someone who controls this machine: that person can run `terrafor
 **State, once:** with a profile `fbx-production` whose session P12 accepts,
 `AWS_PROFILE=fbx-production bash deploy/aws/production-state-bucket.sh`. Expected:
 `fbx-production-tfstate-<account>`, with TLS-only and other-account denies on the bucket, and a
-lock table with deletion protection and point-in-time recovery.
+lock table with deletion protection and point-in-time recovery. It refuses the same endpoint
+settings as the wrapper below.
 
 **The apply** (the one owner-authorised command; the first two lines only read):
 
@@ -665,9 +666,12 @@ bash deploy/aws/production-tf.sh apply
 ```
 
 The wrapper accepts exactly these commands, `show -json` and `output`. It refuses to run with
-`TF_CLI_ARGS*`, `TF_WORKSPACE`, `TF_VAR_*`, `TF_CLI_CONFIG_FILE` or `AWS_ENDPOINT_URL*` set, with a
+`TF_CLI_ARGS*`, `TF_WORKSPACE`, `TF_VAR_*`, `TF_CLI_CONFIG_FILE`, `AWS_ENDPOINT_URL*`,
+`AWS_S3_ENDPOINT`, `AWS_STS_ENDPOINT`, `AWS_IAM_ENDPOINT` or `AWS_DYNAMODB_ENDPOINT` set, with a
 `provider_installation` block in `~/.terraformrc` or `~/terraform.rc`, or with any `endpoint_url` or
-`[services ...]` section in the shared AWS config or credentials file it would use. It runs
+`[services ...]` section in the shared AWS config or credentials file it would use, even in a
+profile it does not use; if yours has one for local work, point `AWS_CONFIG_FILE` (and, if needed,
+`AWS_SHARED_CREDENTIALS_FILE`) at a production-only file that holds just `[profile fbx-production]`. It runs
 Terraform with `TF_CLI_CONFIG_FILE=/dev/null` and `init -lockfile=readonly`. The lock file covers
 linux_amd64 (this machine and the build server) by `h1:` hash and every published platform package
 by `zh:` hash; on another platform, stop: add it with `terraform providers lock -platform=<os_arch>`
@@ -679,7 +683,8 @@ for its bridged containers, so the apply waits for issue #496's guard in the pla
 section 6a). `plan` writes `production.plan.provenance.json` beside the plan (the checker never
 does); `apply` refuses unless it matches this clean checkout (commit, module tree and real path),
 the account, the three operator input files as they were at plan time, and the plan file. Plan
-again after changing any input. It accepts
+again after changing any input; `plan` itself refuses, keeping no plan, if an input changes while
+Terraform plans. It accepts
 creates, and updates only of the attributes `deploy/aws/terraform/production/updates-allowed.json`
 lists for an address (arming the alarms is the first entry); any other update needs a reviewed pull
 request adding its pair, and a delete or replace is never applied. A resource left tainted by a

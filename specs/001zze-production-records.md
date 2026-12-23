@@ -524,6 +524,21 @@ Review round 3, measured 2026-12-23 the same way; every plant exits 1.
 | P11's play-level `check_mode` and `tags` refusal | PF.1 |
 | P11's "row runs from `main()`" requirement | PF.1 |
 
+Review round 4, measured 2026-12-24 the same way (PD.5 to PD.8 and PF.1 on a copy of the commit);
+the control passes and every plant below exits 1.
+
+| Guard removed | Goes red (measured) |
+| --- | --- |
+| the after-plan comparison of the live inputs with the snapshot | PD.7 (an input changed while planning is accepted) |
+| planning from the live tfvars instead of the snapshot | PD.6 |
+| removing the snapshot after the plan | PD.7 |
+| the state-bucket script's call to `production-endpoints.sh` | PD.8 |
+| the deprecated `AWS_S3_ENDPOINT`, `AWS_STS_ENDPOINT`, `AWS_IAM_ENDPOINT`, `AWS_DYNAMODB_ENDPOINT` refusal | PD.6 |
+| P11's play-level `ignore_errors` refusal | PF.1 |
+
+Hashing the live files instead of the snapshot for the record stays green, as expected: once the
+comparison holds, the two are the same bytes, so it is not a separate guard.
+
 ## 10. What only an owner-authorised AWS run can prove
 
 A real plan's resource count and Access Analyzer findings; that pilot and management credentials are
