@@ -421,6 +421,51 @@ own assertion (the plant is taken, or refused by a later rule's text).
 | B10 removed | B10's test: both keys are taken |
 | the checker's rule removed (each) | its selftest plant: refused by no check |
 
+**Measured, the line checker (2026-12-24, on the code commit, gurjar).** For each rule, a copy of
+`check/` with only that rule's `return` in `bitcoin_shape_problem` replaced by `pass`, then the 15
+plants run through the selftest's own `refused_mainnet`. With no rule removed all 15 are refused by
+exactly their own rule. Each build turns exactly its own plants red and no other plant:
+
+| Checker build | Red, and how |
+| --- | --- |
+| B1 removed | legacy: refused by B6's text, not B1's |
+| B2 removed | nested-segwit scriptSig: taken |
+| B3 removed | version 1: taken |
+| B4 removed | sequence `0xffffffff`: taken |
+| B5 removed | lock time 500,000,000: taken |
+| B6 removed | three items: taken; one item: refused by B10's text, not B6's |
+| B7 removed | padded `r`: taken |
+| B8 removed | high S, zero `r`: taken |
+| B9 removed | `NONE`, `SINGLE`, `ALL\|ANYONECANPAY`: taken |
+| B10 removed | 65-byte key, key on no point: taken |
+
+**Measured, Rust (2026-12-24, build server 2).** On the code commit with no rule removed, the B0
+test, the ten `ledgers::tests::bitcoin_shape` tests and the writer test pass. On the tests commit
+(no code) the B0 test does not compile (no `bitcoin_shape`), all ten `bitcoin_shape` tests fail
+("the writer's check takes …") and the writer test fails (the legacy plant is journaled). Each
+build below deletes one rule's `if` block in `bitcoin_shape` (B0: a partial decode instead):
+
+| Rust build | Red, and how |
+| --- | --- |
+| B0 removed | the B0 test: the trailing byte is taken (`Ok(())`) |
+| B1 removed | B1's test and the writer test: legacy refused by B6's text, not B1's; 9 of 10 pass |
+| B2 removed | B2's test and the writer test: the nested scriptSig is taken; 9 of 10 pass |
+| B3 removed | B3's test and the writer test: version 1 is taken; 9 of 10 pass |
+| B4 removed | B4's test and the writer test: `0xffffffff` is taken; 9 of 10 pass |
+| B5 removed | B5's test and the writer test: 500,000,000 is taken; 9 of 10 pass |
+| B6 removed | B6's test and the writer test: one item refused by B10's text, not B6's; 9 of 10 pass |
+| B7 removed | B7's test and the writer test: the padded `r` is taken; 9 of 10 pass |
+| B8 removed | B8's test and the writer test: high S is taken; 9 of 10 pass |
+| B9 removed | B9's test and the writer test: `SIGHASH_NONE` is taken; 9 of 10 pass |
+| B10 removed | B10's test and the writer test: the 65-byte key is taken; 9 of 10 pass |
+
+**Measured, the fixture change.** The code commit with the six old fixture files (the two vector
+files and the `mainnet` and `rehearsal` snapshot states and `.hex`): `fbx-server --lib` fails 80
+of 293 tests (exit 101), among them the vector-driven book, `encoding4`, `deposit_day` and
+`expiry` tests. So the regenerated fixtures are needed by the code, not only by the new tests.
+The append-fuzz counts did not move: the whole fbx-io suite passed with
+`APPEND_FUZZ_V21_ACCEPTS` 6,169 and `APPEND_FUZZ_V21_MULTI_LINE_ACCEPTS` 4,261 unchanged.
+
 **Commands.** Locally: `python3 -I check/journal_lines.py`, `python3 -I
 check/journal_lines_selftest.py`, `python3 check/snapshot_encoding_4_selftest.py`,
 `check/timing_literals.py`. On the build server: fmt, clippy, the fbx-journal, fbx-server, fbx-io
