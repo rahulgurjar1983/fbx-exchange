@@ -688,7 +688,7 @@ def wipe_refuses_production(prod, cert):
         refused(cert, f"the certification play's host with {label}", account, word)
         sh(cert.name, "rm -rf /opt/fbx/phase /opt/fbx/host.env; cp -a /root/fbx-phase.held /opt/fbx/phase; cp -a /root/fbx-host-env.held /opt/fbx/host.env")
         cert.imds()
-    check("3.9", "the_wipe_refuses_any_host_that_does_not_prove_it_is_the_pilots_certification_host", problems)
+    check("3.10", "the_wipe_refuses_any_host_that_does_not_prove_it_is_the_pilots_certification_host", problems)
 
 
 RESOLVED_DROP_IN = "/etc/systemd/resolved.conf.d/10-fbx.conf"
