@@ -51,6 +51,27 @@ FOCUSED = """
     top: r.top, bottom: r.bottom, clearTop: top, clearBottom: low };
 }
 """
+KEPT = """
+(sel) => {
+  const band = (e) => {
+    const bar = document.querySelector("body > header").getBoundingClientRect();
+    const tabs = document.getElementById("tabs");
+    let top = bar.bottom, bottom = tabs && tabs.checkVisibility() ? tabs.getBoundingClientRect().top : innerHeight;
+    for (let n = e.parentElement; n && n !== document.body; n = n.parentElement) {
+      if (["auto", "scroll", "hidden", "clip"].includes(getComputedStyle(n).overflowY)) {
+        const c = n.getBoundingClientRect();
+        top = Math.max(top, c.top);
+        bottom = Math.min(bottom, c.bottom);
+      }
+    }
+    const r = e.getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom, clearTop: top, clearBottom: bottom };
+  };
+  const rows = [...document.querySelectorAll(sel + " [data-receipt]")].map((e) => ({ key: e.dataset.receipt, ...band(e) }));
+  const a = document.activeElement;
+  return { rows, active: a && a.dataset && a.dataset.receipt ? { key: a.dataset.receipt, ...band(a) } : null };
+}
+"""
 WORDMARK = """
 () => {
   const mark = document.querySelector(".wordmark");
@@ -594,6 +615,122 @@ def focus_clear(page):
     b.passed(f"OP3a focused_controls_clear_both_bars_at_390x844: Tab reached {count} controls ({per}) over Trade, Orders, History, Funds and Account, and each focused one was below the top bar and above the bottom bar")
 
 
+def clear(r):
+    return r["top"] >= r["clearTop"] - 0.5 and r["bottom"] <= r["clearBottom"] + 0.5
+
+
+def tab_to(page, start, sel, key):
+    page.locator(start).focus()
+    for _ in range(400):
+        page.keyboard.press("Tab")
+        got = page.evaluate(KEPT, sel)["active"]
+        if got and got["key"] == key:
+            return got
+    b.fail(f"Tab from {start} never reached the {sel} entry {key}")
+
+
+def focus_on(page, sel, key):
+    page.locator(f'{sel} [data-receipt="{key}"]').focus()
+    got = page.evaluate(KEPT, sel)["active"]
+    if not got or got["key"] != key:
+        b.fail(f"focusing the {sel} entry {key} left focus on {got and got['key']}")
+    return got
+
+
+def at(r):
+    return f"y {r['top']:.1f}-{r['bottom']:.1f}, clear {r['clearTop']:.0f}-{r['clearBottom']:.0f}"
+
+
+def unmoved(name, size, before, after, key):
+    where = f"{size['width']}x{size['height']}"
+    if after is None or after["key"] != key:
+        b.fail(f"{name}: at {where} focus left {before['key']} for {after and after['key']}")
+    if abs(after["top"] - before["top"]) > 1 or not clear(after):
+        b.fail(f"{name}: at {where} the focused {key} moved from {at(before)} to {at(after)}")
+    return where
+
+
+def api_order(page, client_id):
+    answer = page.request.post("/v1/orders", data=json.dumps({"client_id": client_id, "side": "buy", "price": 9_000_000, "lots": 1, "tif": "gtc"}),
+                               headers={"Content-Type": "application/json", "Origin": b.BASE, "X-CSRF-Token": b.session(page)["csrf"]})
+    if answer.status != 200:
+        b.fail(f"POST /v1/orders answered {answer.status}: {answer.text()}")
+
+
+def api_cancel(page, key):
+    order = key.removeprefix("o:")
+    answer = page.request.delete(f"/v1/orders/{order}", headers={"Origin": b.BASE, "X-CSRF-Token": b.session(page)["csrf"]})
+    if answer.status != 200:
+        b.fail(f"DELETE /v1/orders/{order} answered {answer.status}: {answer.text()}")
+
+
+def orders_view(page, size):
+    page.set_viewport_size(size)
+    b.show(page, "Orders" if size is PHONE else "Trade")
+    b.settled(page)
+    page.evaluate("for (const c of document.querySelectorAll('.col')) c.scrollTop = 0")
+    top(page)
+    return page.evaluate(KEPT, "#open-orders")["rows"]
+
+
+def focus_kept(page):
+    count = page.locator("#orders-count")
+    for i in range(24):
+        api_order(page, 49_800 + i)
+    expect(count).to_have_text("24")
+    name = "OP3b a_focused_open_order_keeps_its_place_when_an_order_above_it_goes"
+    done = []
+    for size in (PHONE, DESKTOP):
+        rows = orders_view(page, size)
+        last = rows[-1]
+        before = focus_on(page, "#open-orders", last["key"])
+        first = page.evaluate(KEPT, "#open-orders")["rows"][0]
+        if first["bottom"] > first["clearTop"] + 0.5 or not clear(before):
+            b.fail(f"{name}: at {size} focusing the last Receipt left the first order at {at(first)} and the last at {at(before)}; the first must be scrolled out above")
+        n = count.inner_text()
+        api_cancel(page, first["key"])
+        expect(count).to_have_text(str(int(n) - 1))
+        done.append(unmoved(name, size, before, page.evaluate(KEPT, "#open-orders")["active"], last["key"]))
+    b.passed(f"{name}: at {' and '.join(done)} focusing the last open order's Receipt scrolled the first order out above; cancelling that first order through the API left focus on the same Receipt at the same height, inside the clear area")
+
+    name = "OP3c when_a_focused_open_order_goes_focus_moves_to_the_order_now_in_its_place"
+    done = []
+    for size in (PHONE, DESKTOP):
+        rows = orders_view(page, size)
+        inside = [i for i, r in enumerate(rows[:-1]) if clear(r)]
+        if not inside:
+            b.fail(f"{name}: at {size} no open order but the last has its Receipt inside the clear area")
+        gone, held = rows[inside[-1]], rows[inside[-1] + 1]
+        before = focus_on(page, "#open-orders", gone["key"])
+        n = count.inner_text()
+        api_cancel(page, gone["key"])
+        expect(count).to_have_text(str(int(n) - 1))
+        done.append(unmoved(name, size, before, page.evaluate(KEPT, "#open-orders")["active"], held["key"]))
+    b.passed(f"{name}: at {' and '.join(done)} cancelling the focused order through the API moved focus to the next order's Receipt, which took its place inside the clear area")
+
+    name = "OP3d a_focused_history_entry_keeps_its_place_when_a_record_arrives"
+    done = []
+    history_count = page.locator("#history-count")
+    for i, size in enumerate((PHONE, DESKTOP)):
+        page.set_viewport_size(size)
+        b.show(page, "History")
+        b.settled(page)
+        top(page)
+        rows = page.evaluate(KEPT, "#history-list")["rows"]
+        inside = [r for r in rows if clear(r)]
+        if not inside or len(inside) == len(rows):
+            b.fail(f"{name}: at {size} {len(inside)} of {len(rows)} History entries are inside the clear area; some must be and some below it")
+        before = tab_to(page, "#history-search", "#history-list", inside[-1]["key"])
+        n = history_count.inner_text()
+        api_order(page, 49_900 + i)
+        expect(history_count).not_to_have_text(n)
+        done.append(unmoved(name, size, before, page.evaluate(KEPT, "#history-list")["active"], inside[-1]["key"]))
+    page.set_viewport_size(DESKTOP)
+    b.cancel_all(page)
+    b.show(page, "Trade")
+    b.passed(f"{name}: at {' and '.join(done)} Tab to the lowest History entry inside the clear area, then an order placed through the API: when the History count changed the same entry kept focus at the same height, inside the clear area")
+
+
 def reflow(page):
     found = []
     for size, views in ((NARROW, ("Trade", "Orders", "History", "Funds", "Account")),):
@@ -724,5 +861,6 @@ def checks(run):
     wordmark_clear(page)
     labels_clear(page)
     focus_clear(page)
+    focus_kept(page)
     reflow(page)
     run.close(ctx)
