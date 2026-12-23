@@ -167,6 +167,7 @@ esac
 """,
     "date": r"""#!/usr/bin/env bash
 if [ "$*" = +%H%M ]; then cat "$FAKE/hhmm" 2>/dev/null || echo 0900; exit 0; fi
+if [ "$*" = +%s ] && [ -e "$FAKE/curl-clock-ms" ]; then echo $(( $(cat "$FAKE/curl-clock-ms") / 1000 )); exit 0; fi
 if [ "$*" = +%s ] && [ -e "$FAKE/clock" ]; then n="$(cat "$FAKE/clock")"; echo $(( n + 1 )) > "$FAKE/clock"
   if [ -e "$FAKE/io-low-at" ] && [ "$n" -ge "$(cat "$FAKE/io-low-at")" ]; then cp "$FAKE/io-low" "$FBX_PILOT_PROC/pressure/io"; rm "$FAKE/io-low-at"; fi
   echo "$n"; exit 0; fi
@@ -186,6 +187,7 @@ if [ "${!#}" = https://pilot.fbatchex.com/v1/live ]; then
   printf '%s' "$answer"; [ "$answer" != 000 ] || exit 28; exit 0
 fi
 printf 'curl %s\n' "$*" >> "$FAKE/log"
+if [ -e "$FAKE/curl-clock-ms" ]; then echo $(( $(cat "$FAKE/curl-clock-ms") + 500 )) > "$FAKE/curl-clock-ms"; fi
 if [ -e "$FAKE/exchange-down" ] && [ "${!#}" = https://pilot.fbatchex.com/v1/markets ]; then printf '502 0'; exit 0; fi
 if [ -e "$FAKE/records-out-after" ] && [ "${!#}" = https://pilot.fbatchex.com/v1/markets ]; then
   left="$(cat "$FAKE/records-out-after")"
@@ -774,15 +776,17 @@ def w8_waits_for_the_front_within_a_bound(rig):
         if rc != 0 or len(curls) != 3:
             problems.append(f"W8 did not poll the front until it answered 200 0: exit {rc}, {len(curls)} curl calls, {err[-200:]}")
         (rig.fake / "curl-never").touch()
+        (rig.fake / "curl-clock-ms").write_text("0\n")
         os.environ["FBX_PILOT_READY_WAIT"] = "1"
         rc, _, err = rig.run("never", "W8", COMMIT)
         curls = [l for l in rig.log().splitlines() if l.startswith("curl ")]
-        if rc == 0 or len(curls) < 2 or "000 0" not in err or "within 1 s" not in err:
+        if rc == 0 or len(curls) != 2 or "000 0" not in err or "within 1 s" not in err:
             problems.append(f"W8 did not retry, then fail naming the last answer and its bound: exit {rc}, {len(curls)} curl calls, {err[-200:]}")
     finally:
         os.environ.pop("FBX_PILOT_READY_EVERY", None)
         os.environ.pop("FBX_PILOT_READY_WAIT", None)
         (rig.fake / "curl-never").unlink(missing_ok=True)
+        (rig.fake / "curl-clock-ms").unlink(missing_ok=True)
     check("B.12", "w8_waits_for_the_front_within_a_bound", problems)
 
 
@@ -6500,6 +6504,48 @@ def smoke_open_mode_skips_the_invite(rig):
     check("R.28", "the_smoke_registers_an_address_on_no_list_when_sign_up_is_open", problems)
 
 
+def a_commit_in_a_temp_clone_starts_no_background_git_clean_up(rig):
+    problems = []
+    origin, clone, marker = rig.tmp / "gc-origin", rig.tmp / "gc-clone", rig.tmp / "gc-started"
+    own = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+    bare = {k: v for k, v in own.items() if k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM") or not k.startswith("GIT_CONFIG_")}
+    ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
+
+    def git(env, *args):
+        subprocess.run(["git", *args], check=True, env=env)
+
+    git(own, "init", "-q", str(origin))
+    for name in ("a", "b"):
+        (origin / name).write_text(name + "\n")
+        git(own, "-C", str(origin), "add", name)
+        git(own, "-C", str(origin), *ident, "commit", "-qm", name)
+        git(own, "-C", str(origin), "repack", "-dq")
+    git(own, "clone", "-q", str(origin), str(clone))
+    packs = sorted(p.name for p in (clone / ".git" / "objects" / "pack").glob("*.pack"))
+    if len(packs) != 2:
+        problems.append(f"the temp clone should hold the two packs of its origin, as a local clone of the checkout does: {packs}")
+    hook = clone / ".git" / "hooks" / "pre-auto-gc"
+    hook.write_text(f"#!/bin/sh\necho started >> '{marker}'\nexit 1\n")
+    hook.chmod(0o755)
+    for key, value in (("gc.auto", "1"), ("gc.autoPackLimit", "1"), ("gc.autoDetach", "true"), ("maintenance.auto", "true"),
+                       ("maintenance.gc.enabled", "true"), ("core.hooksPath", str(hook.parent))):
+        git(own, "-C", str(clone), "config", key, value)
+    for name, env in (("control", bare), ("c", own)):
+        marker.unlink(missing_ok=True)
+        (clone / name).write_text(name + "\n")
+        git(env, "-C", str(clone), "add", name)
+        git(env, "-C", str(clone), *ident, "commit", "-qm", name)
+        if name == "control" and not marker.exists():
+            version = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.strip()
+            problems.append(f"the control commit, without the selftest's git settings and with automatic gc on in the clone, did not start "
+                            f"git's automatic gc, so this case cannot prove anything on this git ({version})")
+            break
+        if name == "c" and marker.exists():
+            problems.append("a commit in a temp clone with more packs than gc.autoPackLimit started git's automatic gc, which goes on in the "
+                            "background and races the removal of the temp folder (#473)")
+    check("R.50", "a_commit_in_a_temp_clone_starts_no_background_git_clean_up", problems)
+
+
 def run_one(test):
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -6627,6 +6673,8 @@ esac
 
 
 def main():
+    os.environ.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0",
+                       "GIT_CONFIG_KEY_1": "maintenance.auto", "GIT_CONFIG_VALUE_1": "false"})
     for tool in ("bash", "awk", "sed", "paste", "python3", "sha256sum", "timeout", "ionice", "nice"):
         if shutil.which(tool) is None:
             sys.exit(f"FAIL: {tool} is required")
@@ -6659,7 +6707,8 @@ def main():
                 host_facts_class_each_generation_by_its_first_record_as_the_checker_does,
                 roll_knows_five_images_and_the_backup_settings, host_settings_name_the_backup_files_and_the_unit,
                 backup_metrics_project_disk_exhaustion,
-                signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
+                signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script,
+                a_commit_in_a_temp_clone_starts_no_background_git_clean_up)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
