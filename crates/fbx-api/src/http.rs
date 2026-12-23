@@ -6906,9 +6906,16 @@ async fn keys_list(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMa
                     json!({
                         "id": signing::hex(&k.id),
                         "scope": scope_name(if k.permissions.can_trade() { Scope::Trade } else { Scope::Read }),
+                        "permissions": k.permissions.names(),
+                        "withdraw": k.permissions.can_withdraw(),
                         "ranges": k.ranges.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "state": state_name(k.state),
                         "addresses": k.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        "pending": k.pending.as_ref().map(|(permissions, ranges)| json!({
+                            "permissions": permissions.names(),
+                            "withdraw": permissions.can_withdraw(),
+                            "ranges": ranges.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        })),
                     })
                 })
                 .collect();

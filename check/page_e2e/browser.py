@@ -1125,6 +1125,105 @@ def ended_session_keys(run, page):
     passed("a key list read in flight when a 401 ends the session never reaches the next account to sign in")
 
 
+def a_withdraw_key_is_shown_as_able_to_withdraw(run, page):
+    settled(page)
+    show(page, "Account")
+    made = {}
+    for scope in ("read", "trade"):
+        page.get_by_label("Scope").select_option(scope)
+        write(page, page.get_by_role("button", name="Create key"))
+        shown = page.get_by_label("Key id")
+        for earlier in made.values():
+            expect(shown).not_to_have_text(earlier)
+        expect(shown).to_have_text(re.compile(r"^[0-9a-f]{32}$"))
+        made[scope] = shown.inner_text().strip()
+    listing = {k["id"]: (k.get("permissions"), k.get("withdraw")) for k in page.request.get("/v1/keys").json()["keys"]}
+    want = {made["read"]: (["read"], False), made["trade"]: (["read", "trade"], False)}
+    if {id: listing.get(id) for id in want} != want:
+        fail(f"GET /v1/keys lists the page's read and trade keys as {listing}, not with their permissions and withdraw false")
+    expect(page.get_by_role("table", name="API keys").get_by_role("columnheader", name="Permissions", exact=True)).to_have_count(1)
+    cell = lambda id: page.get_by_role("row").filter(has_text=id).get_by_label("Permissions")
+    page.get_by_role("button", name="Refresh keys").click()
+    expect(cell(made["read"])).to_have_text("read")
+    expect(cell(made["trade"])).to_have_text("read, trade")
+
+    upgraded, both, marked = "cd" * 16, "ef" * 16, "9a" * 16
+    state = {"upgraded": False}
+
+    def listed(route):
+        if route.request.method != "GET":
+            route.continue_()
+            return
+        body = route.fetch().json()
+        body["keys"].append({"id": upgraded, "scope": "read", "permissions": ["read", "withdraw"] if state["upgraded"] else ["read"],
+                             "withdraw": state["upgraded"], "ranges": ["192.0.2.0/24"] if state["upgraded"] else [], "state": "active", "addresses": []})
+        body["keys"].append({"id": both, "scope": "trade", "permissions": ["read", "trade", "withdraw"], "withdraw": True,
+                             "ranges": ["198.51.100.0/24"], "state": "active", "addresses": []})
+        body["keys"].append({"id": marked, "scope": "read", "permissions": ["read", SCRIPT], "withdraw": False,
+                             "ranges": [], "state": "active", "addresses": []})
+        route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json=body)
+
+    page.route(re.compile(r".*/v1/keys$"), listed)
+    page.get_by_role("button", name="Refresh keys").click()
+    expect(cell(upgraded)).to_have_text("read")
+    expect(cell(both)).to_have_text("read, trade, withdraw")
+    expect(page.get_by_role("row").filter(has_text=both)).to_contain_text("198.51.100.0/24")
+    expect(cell(marked)).to_have_text(f"read, {SCRIPT}")
+    state["upgraded"] = True
+    page.get_by_role("button", name="Refresh keys").click()
+    expect(cell(upgraded)).to_have_text("read, withdraw")
+    expect(page.get_by_role("row").filter(has_text=upgraded)).to_contain_text("192.0.2.0/24")
+    expect(cell(made["read"])).to_have_text("read")
+    expect(cell(made["trade"])).to_have_text("read, trade")
+    if page.evaluate("window.__pwned === 1"):
+        fail("a permission carrying markup ran it")
+    page.unroute(re.compile(r".*/v1/keys$"))
+    passed("a_withdraw_key_is_shown_as_able_to_withdraw: the list names each key's permissions and withdraw; the page shows read, read, trade, read, withdraw and read, trade, withdraw in words with each key's ranges, a key upgraded to withdraw shows withdraw on the next read, and a permission carrying markup appears as text")
+    a_pending_withdraw_grant_is_shown_as_pending(page, made)
+
+
+def a_pending_withdraw_grant_is_shown_as_pending(page, made):
+    granting, narrowing = "7b" * 16, "8c" * 16
+    state = {"archived": False}
+
+    def listed(route):
+        if route.request.method != "GET":
+            route.continue_()
+            return
+        body = route.fetch().json()
+        if state["archived"]:
+            body["keys"].append({"id": granting, "scope": "read", "permissions": ["read", "withdraw"], "withdraw": True, "pending": None,
+                                 "ranges": ["192.0.2.0/24"], "state": "active", "addresses": []})
+            body["keys"].append({"id": narrowing, "scope": "read", "permissions": ["read"], "withdraw": False, "pending": None,
+                                 "ranges": [], "state": "active", "addresses": []})
+        else:
+            body["keys"].append({"id": granting, "scope": "read", "permissions": ["read"], "withdraw": False,
+                                 "pending": {"permissions": ["read", "withdraw"], "withdraw": True, "ranges": ["192.0.2.0/24"]},
+                                 "ranges": [], "state": "active", "addresses": []})
+            body["keys"].append({"id": narrowing, "scope": "read", "permissions": ["read"], "withdraw": False,
+                                 "pending": {"permissions": ["read"], "withdraw": False, "ranges": []},
+                                 "ranges": [], "state": "active", "addresses": []})
+        route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json=body)
+
+    listing = page.request.get("/v1/keys").json()["keys"]
+    pending = {k["id"]: k.get("pending", "absent") for k in listing if k["id"] in made.values()}
+    if pending != {id: None for id in made.values()}:
+        fail(f"GET /v1/keys lists the page's keys with pending {pending}, not with pending null")
+    cell = lambda id: page.get_by_role("row").filter(has_text=id).get_by_label("Permissions")
+    page.route(re.compile(r".*/v1/keys$"), listed)
+    page.get_by_role("button", name="Refresh keys").click()
+    expect(cell(granting)).to_have_text("read (pending: read, withdraw)")
+    expect(cell(narrowing)).to_have_text("read (pending: read)")
+    expect(cell(made["read"])).to_have_text("read")
+    expect(cell(made["trade"])).to_have_text("read, trade")
+    state["archived"] = True
+    page.get_by_role("button", name="Refresh keys").click()
+    expect(cell(granting)).to_have_text("read, withdraw")
+    expect(cell(narrowing)).to_have_text("read")
+    page.unroute(re.compile(r".*/v1/keys$"))
+    passed("a_pending_withdraw_grant_is_shown_as_pending: the list says pending null for keys with no change on the way; a key whose withdraw grant waits for archival shows read (pending: read, withdraw), a narrowing change shows read (pending: read), and once archived the key shows read, withdraw with no pending words")
+
+
 def stale_key(run, page):
     settled(page)
     show(page, "Account")
@@ -3646,6 +3745,8 @@ def main():
         if os.environ.get("FBX_PAGE_ONLY") == "keys":
             ctx, page, *_ = main_flow(run)
             keys_section(run, page)
+            ended_session_keys(run, page)
+            a_withdraw_key_is_shown_as_able_to_withdraw(run, page)
             ctx.close()
             browser.close()
             return
@@ -3698,6 +3799,7 @@ def main():
         keys_section(run, page)
         docs_browser.checks(run, page)
         ended_session_keys(run, page)
+        a_withdraw_key_is_shown_as_able_to_withdraw(run, page)
         double_clicks(run, page)
         busy_while_writing(run, page)
         layout_browser.checks(run)
