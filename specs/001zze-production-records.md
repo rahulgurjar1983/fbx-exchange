@@ -334,7 +334,7 @@ with retained records as spec 1n section 5 shows (about $169.69 a month of stora
 Tests (own commit, red without the code): `deploy/aws/terraform/production/tests/*.tftest.hcl`,
 `deploy/aws/terraform/production/guards/kept.tftest.hcl`, `check/production_deploy.sh` (module,
 graph, providers, wrapper on fake tools), `check/production_preflight_selftest.py` (a valid control,
-then one wrong setting at a time), `check/pilot_play.py` check 3.9 (the wipe on the production
+then one wrong setting at a time), `check/pilot_play.py` check 3.10 (the wipe on the production
 play's host), and `check/runbook_tfvars.py`'s production entry. `check/pilot_deploy.sh infra` runs
 the first four.
 
@@ -371,11 +371,11 @@ preflight's control), the named test file run with `terraform test -filter`; eve
 | exchange hop limit 3 | `each_host_takes_its_metadata_hop_limit`, and P11 in the preflight selftest |
 | verifier hop limit 2 | `each_host_takes_its_metadata_hop_limit`, and P11 in the preflight selftest |
 | hop limit 2 without the #496 guard task, or a guard that drops nothing | P11 in `check/production_preflight_selftest.py` (hop limit 1 with no guard passes) |
-| the wipe's phase and environment checks | `check/pilot_play.py` 3.9 (the tests-only commit's `pilot-wipe.sh` wipes the production play's host) |
+| the wipe's phase and environment checks | `check/pilot_play.py` 3.10 (the tests-only commit's `pilot-wipe.sh` wipes the production play's host) |
 
 Review round 1, measured 2026-12-23 the same way; every plant exits 1. Module plants run the named
 test file; wrapper plants run `check/production_deploy.sh`'s wrapper section; preflight plants run
-the preflight selftest; wipe plants run the stand-in host of check 3.9 (locally in an unprivileged
+the preflight selftest; wipe plants run the stand-in host of check 3.10 (locally in an unprivileged
 namespace with a stand-in metadata service, and for real in `check/pilot_play.py`).
 
 | Guard removed or value planted | Goes red (measured) |
@@ -433,7 +433,7 @@ Recorded here, not decided here:
 | Finding | Disposition |
 | --- | --- |
 | Codex P1-1, Opus P1-1: management credentials become production administrators | Fixed: P12 (caller session, every role's trust, organization membership against the owner's sign-off), state bucket and table isolation, section 2 rewritten; PD.5 renamed to what it tests |
-| Codex P1-2, Opus P3-3: the wipe fails open with no markers | Fixed: affirmative identity (both markers regular files saying certification, IMDS account the pilot's); the play's message changed; runbook says how to mark a host; check 3.9 variants |
+| Codex P1-2, Opus P3-3: the wipe fails open with no markers | Fixed: affirmative identity (both markers regular files saying certification, IMDS account the pilot's); the play's message changed; runbook says how to mark a host; check 3.10 variants |
 | Codex P2-3, Opus P2-1: `-var`, `-destroy=true`, `--var-file`, `TF_CLI_ARGS*`, `TF_WORKSPACE`, ignored tfvars override the checked values | Fixed: allowlist wrapper, refused environment, refused module-folder files, owner values as last `-var`, P10 sees ignored files |
 | Codex P2-5, Opus P2-1.4: apply does not establish plan provenance | Fixed: provenance record checked at apply, and the plan's actions read from `terraform show -json` |
 | Codex P2-4, Opus P2-2: P11 passes on words | Fixed: P11 parses the structure of section 6a, walking blocks |
