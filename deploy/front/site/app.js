@@ -2762,11 +2762,26 @@
   }
 
   function keepFocus(list, fill) {
-    const had = list.contains(document.activeElement) ? document.activeElement.dataset.receipt : undefined;
+    const was = list.contains(document.activeElement) ? document.activeElement : null;
+    const had = was ? was.dataset.receipt : undefined;
+    const index = had ? [...list.querySelectorAll("[data-receipt]")].indexOf(was) : -1;
+    const top = had ? was.getBoundingClientRect().top : 0;
     fill();
     if (!had) return;
-    const node = [...list.querySelectorAll("[data-receipt]")].find((n) => n.dataset.receipt === had);
-    if (node) node.focus({ preventScroll: true });
+    const nodes = [...list.querySelectorAll("[data-receipt]")];
+    const node = nodes.find((n) => n.dataset.receipt === had) || nodes[Math.min(index, nodes.length - 1)];
+    if (!node) return;
+    node.focus({ preventScroll: true });
+    const moved = node.getBoundingClientRect().top - top;
+    if (moved) scrollerOf(node).scrollBy(0, moved);
+  }
+
+  function scrollerOf(node) {
+    for (let n = node.parentElement; n && n !== document.body; n = n.parentElement) {
+      const y = getComputedStyle(n).overflowY;
+      if ((y === "auto" || y === "scroll") && n.scrollHeight > n.clientHeight) return n;
+    }
+    return document.scrollingElement;
   }
 
   function renderOrders(orders) {
