@@ -24,7 +24,8 @@ SEAL = f"secrets/{HOST}-20261222T040000Z.tar.age"
 BUCKET = "fbx-pilot-database-backup-688090942172-us-west-2-an"
 FIXTURE = "fbx-recover" + "-at"
 AWS_DATE = "Wed, 23 Dec 2026 01:00:00 GMT"
-FENCE_TIME = "2026-12-23T01:00:00Z"
+FENCE_TIME = "2026-12-23T01:00:01Z"
+JOURNAL = "ab" * 32
 WRITES = ("stop-instances", "disassociate-iam-instance-profile", "put-role-policy", "create-snapshot")
 ACCOUNTS = {
     "aa" * 16: "11111111-1111-4111-8111-111111111111",
@@ -89,10 +90,11 @@ def instance(iid):
             found.update({"PrivateDnsName": "", "BlockDeviceMappings": []})
         else:
             found.update({"PrivateDnsName": f"{read('host')}.ec2.internal",
-                          "IamInstanceProfile": {"Arn": f"arn:aws:iam::{read('account')}:instance-profile/{read('profile')}"},
                           "BlockDeviceMappings": [{"DeviceName": "/dev/xvda", "Ebs": {"VolumeId": "vol-0f49e2f92bc205a60"}}]})
+            if not has("disassociated"):
+                found["IamInstanceProfile"] = {"Arn": f"arn:aws:iam::{read('account')}:instance-profile/{read('profile')}"}
         return found
-    if iid == read("new-instance") and has("new-created"):
+    if iid == read("new-instance") and (has("new-created") or has("orphan")):
         return {"InstanceId": iid, "State": {"Name": "running"}, "ImageId": read("image"), "Tags": [{"Key": "Name", "Value": "fbx-pilot-exchange"}],
                 "LaunchTime": read("new-launch", "2026-12-23T02:00:00+00:00"), "PrivateDnsName": "ip-10-0-1-99.ec2.internal",
                 "IamInstanceProfile": {"Arn": f"arn:aws:iam::{read('account')}:instance-profile/{read('profile')}"},
@@ -115,7 +117,17 @@ def aws():
         return
     if args[0] == "ec2" and opt("--region") != "us-east-1":
         denied("InvalidInstanceID.NotFound", args[1], "not in this region")
-    if op == "ec2 describe-instances":
+    if op == "ec2 describe-instances" and "--filters" in args:
+        found = [i for i in (instance(read("instance-id")), instance(read("new-instance"))) if i and i["State"]["Name"] in ("pending", "running")]
+        print(json.dumps({"Reservations": [{"Instances": found}] if found else []}))
+    elif op == "ec2 describe-addresses":
+        moved = has("new-created") and not has("eip-not-moved")
+        address = {"PublicIp": opt("--public-ips"), "AllocationId": "eipalloc-0abc"}
+        holder = read("new-instance") if moved else ("" if read("state") in ("terminated", "shutting-down") or has("gone") else read("instance-id"))
+        if holder:
+            address.update({"InstanceId": holder, "AssociationId": "eipassoc-0x"})
+        print(json.dumps({"Addresses": [address]}))
+    elif op == "ec2 describe-instances":
         found = instance(opt("--instance-ids"))
         if not found:
             denied("InvalidInstanceID.NotFound", "DescribeInstances", f"The instance ID '{opt('--instance-ids')}' does not exist")
@@ -166,6 +178,13 @@ def aws():
             denied("NoSuchKey", "GetObject", "The specified key does not exist.")
         shutil.copy(src, args[-1])
         print(json.dumps({"VersionId": version}))
+    elif op == "iam list-role-policies":
+        names = ["writer"] + (["recovery-fence"] if (F / f"policy-{opt('--role-name')}").exists() else [])
+        print(json.dumps({"PolicyNames": names}))
+    elif op == "iam get-role-policy" and opt("--policy-name") == "writer":
+        size = int(read(f"other-policy-size-{opt('--role-name')}", "2500"))
+        doc = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::" + "x" * max(0, size - 100)}]}
+        print(json.dumps({"RoleName": opt("--role-name"), "PolicyName": "writer", "PolicyDocument": doc}))
     elif op == "iam get-role-policy":
         p = F / f"policy-{opt('--role-name')}"
         if not p.exists():
@@ -191,6 +210,8 @@ def tf():
     elif line == "output -raw exchange_public_ip":
         print("192.0.2.10")
     elif line == "state show -no-color aws_instance.exchange":
+        if has("state-error"):
+            fail("Error: Failed to load state: AccessDenied: Access Denied", 1)
         if has("state-removed"):
             fail("No instance found for the given address!", 1)
         print(f'# aws_instance.exchange:\nresource "aws_instance" "exchange" {{\n    ami = "{read("image")}"\n    id  = "{read("state-id", read("tf-instance"))}"\n}}')
@@ -201,18 +222,32 @@ def tf():
             sys.exit(1)
         print("Removed aws_instance.exchange")
     elif args[:1] == ["plan"]:
-        sys.exit(1 if has("fail-plan") else 0)
-    elif line == "show -json":
-        n = counter("shows")
-        print(read("plan2.json") if n >= 2 and has("plan2.json") else read("plan.json"))
-    elif line == "apply":
+        if has("fail-plan"):
+            sys.exit(1)
+        (Path(os.environ["FBX_PILOT_CONFIG"]) / "pilot.plan").write_text(read("plan.json"))
+    elif args[:2] == ["show", "-json"] and len(args) == 3:
+        print(Path(args[2]).read_text().strip())
+        if has("swap-saved"):
+            (Path(os.environ["FBX_PILOT_CONFIG"]) / "pilot.plan").write_text(read("plan2.json"))
+    elif args[:1] == ["apply"] and len(args) == 2:
         if has("fail-apply"):
             sys.exit(1)
+        (F / "applied-plan").write_text(hashlib.sha256(Path(args[1]).read_bytes()).hexdigest() + " " + args[1])
         (F / "applies").write_text(str(int(read("applies", "0")) + 1))
+        from datetime import datetime, timezone
+        (F / "new-launch").write_text(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00"))
+        if has("orphan-apply"):
+            (F / "orphan-apply").unlink()
+            (F / "orphan").touch()
+            sys.exit(1)
         (F / "new-created").touch()
         (F / "tf-instance").write_text(read("new-instance"))
         (F / "state-id").write_text(read("new-instance"))
         (F / "state-removed").unlink(missing_ok=True)
+        if has("partial-apply"):
+            (F / "partial-apply").unlink()
+            (F / "eip-not-moved").touch()
+            sys.exit(1)
         if has("crash-after-create"):
             (F / "crash-after-create").unlink()
             sys.exit(1)
@@ -240,8 +275,14 @@ def psql(rest):
     sql = rest[rest.index("-c") + 1] if "-c" in rest else ""
     db = rest[rest.index("-d") + 1] if "-d" in rest else "postgres"
     if "pg_is_in_recovery" in sql:
+        time.sleep(float(read("probe-sleep", "0")))
         print(read("in-recovery", "f"))
+    elif "seq = 1" in sql:
+        if "encode(hash, 'hex')" not in sql:
+            fail(f"fake psql: the launch is read as encode(hash, 'hex'): {sql}", 2)
+        print(read("journal-launch", "ab" * 32))
     elif "max(seq)" in sql:
+        time.sleep(float(read("cut-sleep", "0")))
         if has("no-journal"):
             fail('psql: error: FATAL:  database "journal" does not exist', 2)
         print(read("journal-head", "90103"))
@@ -466,6 +507,13 @@ class Rig:
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "--allow-empty", "-m", "fixture")
         self.commit = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", self.commit)
+        return self.commit
+
+    def commit_local(self):
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "local only")
+        self.commit = git(self.repo, "rev-parse", "HEAD")
         return self.commit
 
     def put(self, name, value):
@@ -531,10 +579,10 @@ def sid(rid, kind):
     return "R" + rid.encode().hex() + kind
 
 
-def owners_doc(rows, journal_head=90103, host=HOST):
+def owners_doc(rows, journal_head=90103, host=HOST, journal=JOURNAL):
     owners = sorted(({"account": a, "identity": i, "state": s} for a, i, s in rows), key=lambda o: (o["account"], o["identity"]))
     digest = hashlib.sha256(json.dumps(owners, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return {"format": "fbx-owners-2", "host": host, "taken_at": "2026-12-22T04:00:00Z", "journal_head": journal_head,
+    return {"format": "fbx-owners-3", "host": host, "journal": journal, "taken_at": "2026-12-22T04:00:00Z", "journal_head": journal_head,
             "owners": owners, "owners_sha256": digest}
 
 
@@ -561,6 +609,22 @@ def fence(rig, *extra, rid="rid", disaster="D1"):
     return rig.run("fence.sh", rid, disaster, *extra)
 
 
+def incident_sigs(rig, rid, after, instance):
+    s = Signers(rig)
+    if "ssh-ed25519" not in (rig.recovery / "allowed_signers").read_text():
+        s.signers([s.line("fbx-operator-1", "op1"), s.line("fbx-operator-2", "op2")])
+    rc, st, err = rig.run("verify-approvals.sh", rid, "new-incident", "--after", after, "--instance", instance, "--print")
+    if rc != 0:
+        raise RuntimeError(f"new-incident --print refused: {err[-300:]}")
+    return [s.sign("op1", st, f"{rid}-a.sig"), s.sign("op2", st, f"{rid}-b.sig")]
+
+
+def sessions_time(rig, rid="rid", role="fbx-pilot-writer"):
+    doc = rig.policy(role) or {}
+    found = [s for s in doc.get("Statement", []) if s.get("Sid", "").startswith(sid(rid, "Sessions"))]
+    return found[0]["Condition"]["DateLessThan"]["aws:TokenIssueTime"] if found else None
+
+
 def fence_tests():
     def control(rig):
         seed_owners(rig)
@@ -577,12 +641,16 @@ def fence_tests():
               rc == 0 and f"aws ec2 stop-instances --region us-east-1 --instance-ids {OLD}" in log
               and "disassociate-iam-instance-profile --region us-east-1 --association-id iip-assoc-0abc" in log and fenced,
               f"exit {rc}, {err[-400:]}, {docs}")
-        claim("fence: the fence time is AWS's clock (the Date of an STS answer), and the record says so",
-              rec.get("fence") == FENCE_TIME and rec.get("fence_clock") == "aws-date" and "curl" in log and "sts.us-east-1.amazonaws.com" in log, f"{rec}")
+        claim("fence: the fence time is the second after AWS's clock (the Date of an STS answer), so credentials issued in that second are denied too",
+              rec.get("fence") == FENCE_TIME and rec.get("fence_clock") == "aws-date+1s" and "sts.us-east-1.amazonaws.com" in log, f"{rec}")
         ec2 = [l for l in log.splitlines() if l.startswith("aws ec2 ")]
         claim("fence: every EC2 call names us-east-1 although AWS_REGION is us-west-2", ec2 and all("--region us-east-1" in l for l in ec2), "\n".join(ec2))
         claim("fence: the instance profile's role is resolved and is one of the fenced writer roles",
               "aws iam get-instance-profile --instance-profile-name fbx-pilot-writer" in log, log[-500:])
+        lines = log.splitlines()
+        sized = [i for i, l in enumerate(lines) if "list-role-policies" in l]
+        puts = [i for i, l in enumerate(lines) if "put-role-policy" in l]
+        claim("fence: both roles' inline policy sizes are read before either role is written", len(sized) == 2 and puts and max(sized) < min(puts), f"{sized} {puts}")
         listing = rig.config / "recovery-rid" / "R1-owners.json"
         lists = json.loads(listing.read_text()).get("lists", []) if listing.is_file() else []
         kept = lists and (rig.config / "recovery-rid" / lists[0]["file"]).is_file()
@@ -611,6 +679,17 @@ def fence_tests():
             lambda r: r.put("profile-role", "fbx-pilot-verifier"), "fbx-pilot-verifier")
     refused("fence: a terminated instance without its host name is refused before any write", lambda r: r.put("state", "terminated"), "--host")
     refused("fence: a host name that is not the instance's is refused before any write", lambda r: None, "ip-10-9-9-9", args=("--host", "ip-10-9-9-9"))
+    refused("fence: a gone instance id that is not Terraform's exchange instance (a typo) is refused before any write",
+            lambda r: r.put("instance-id", "i-0aaaaaaaaaaaaaaaa"), "Terraform", args=("--instance", "i-0abcabcabcabcabc0", "--host", HOST))
+
+    def no_state(rig):
+        rig.put("instance-id", "i-0aaaaaaaaaaaaaaaa")
+        rig.touch("state-error")
+    refused("fence: a gone instance with no readable Terraform state is refused before any write", no_state, "Terraform", args=("--instance", OLD, "--host", HOST))
+
+    def too_big(rig):
+        rig.put("other-policy-size-fbx-pilot-writer", "10100")
+    refused("fence: a fence that would take a role past IAM's 10,240-character inline policy limit is refused before either role is written", too_big, "10240|10,240")
 
     def terminated(rig):
         rig.put("state", "terminated")
@@ -618,18 +697,18 @@ def fence_tests():
         rc, out, err = fence(rig, "--host", HOST)
         log = rig.log()
         claim("fence: a terminated instance (the real shape: no DNS name, volume or profile) still gets both denies and passes",
-              rc == 0 and rig.policy() and any(s.get("Sid") == sid("rid", "Sessions") for s in rig.policy()["Statement"])
-              and "stop-instances" not in log and "disassociate" not in log and passed(rig.record(), "R1").get("state") == "terminated",
-              f"exit {rc}, {err[-400:]}")
+              rc == 0 and rig.policy() and sessions_time(rig) and "stop-instances" not in log and "disassociate" not in log
+              and passed(rig.record(), "R1").get("state") == "terminated", f"exit {rc}, {err[-400:]}")
     case("terminated", terminated)
 
     def gone(rig):
         rig.put("instance-id", "i-0aaaaaaaaaaaaaaaa")
+        rig.touch("gone")
         rc, out, err = fence(rig, "--instance", OLD, "--host", HOST)
         rec = passed(rig.record(), "R1")
-        claim("fence: an instance gone from describe-instances gets the session and ARN denies when its host is named, and the record says it is gone",
-              rc == 0 and rig.policy() and rec.get("state") == "gone" and rec.get("image_id") == "" and "stop-instances" not in rig.log(),
-              f"exit {rc}, {err[-400:]}, {rec}")
+        claim("fence: an instance gone from describe-instances, proven to be Terraform's exchange instance, gets both denies and the record says it is gone",
+              rc == 0 and rig.policy() and rec.get("state") == "gone" and rec.get("image_id") == "" and "stop-instances" not in rig.log()
+              and "state show -no-color aws_instance.exchange" in rig.log(), f"exit {rc}, {err[-400:]}, {rec}")
     case("gone", gone)
 
     def no_seal(rig):
@@ -658,11 +737,55 @@ def fence_tests():
     stops("fence: a policy read back unlike the one written stops the fence", lambda r: r.touch("policy-mangled"), "read back")
     stops("fence: an instance that never reaches stopped stops the fence and names the forced stop", lambda r: r.touch("never-stops"), "--force")
 
+    def rerun(name, plant, fix):
+        def body(rig):
+            plant(rig)
+            rc1, _, _ = fence(rig)
+            first = sessions_time(rig, role="fbx-pilot-cert-writer")
+            fix(rig)
+            rig.put("aws-date", "Wed, 23 Dec 2026 01:20:00 GMT")
+            rc2, _, err2 = fence(rig)
+            claim(name, rc1 != 0 and rc2 == 0 and first == FENCE_TIME and sessions_time(rig) == FENCE_TIME
+                  and sessions_time(rig, role="fbx-pilot-cert-writer") == FENCE_TIME and "pass" in events(rig.record(), "R1"),
+                  f"{rc1} {rc2} {first} {sessions_time(rig)} {err2[-400:]}")
+        case(name, body)
+
+    def forced(rig):
+        rig.drop("never-stops")
+        rig.put("state", "stopped")
+    rerun("fence: R1 runs again after a stop wait timed out, with the profile already gone, and keeps its first session cutoff",
+          lambda r: r.touch("never-stops"), forced)
+    rerun("fence: R1 runs again after a read-back mismatch, with the profile already gone, and keeps its first session cutoff",
+          lambda r: r.touch("policy-mangled"), lambda r: r.drop("policy-mangled"))
+
     def compromise(rig):
         rc, out, err = fence(rig, "--compromise-suspected")
-        claim("fence: a declared suspected compromise still fences and is recorded", rc == 0 and passed(rig.record(), "R1").get("compromise") == "yes",
-              f"exit {rc}, {err[-300:]}")
+        claim("fence: a declared suspected compromise still fences, is recorded and is written into the policy",
+              rc == 0 and passed(rig.record(), "R1").get("compromise") == "yes"
+              and any(s.get("Sid") == sid("rid", "SessionsCompromised") for s in (rig.policy() or {}).get("Statement", [])), f"exit {rc}, {err[-300:]}")
     case("compromise", compromise)
+
+    def compromise_kept(rig):
+        rig.touch("never-stops")
+        rc1, _, _ = fence(rig, "--compromise-suspected")
+        rig.drop("never-stops")
+        rig.put("state", "stopped")
+        rc2, _, err2 = fence(rig)
+        claim("fence: a re-run without --compromise-suspected cannot drop the compromise the policy holds",
+              rc1 != 0 and rc2 == 0 and passed(rig.record(), "R1").get("compromise") == "yes"
+              and any(s.get("Sid") == sid("rid", "SessionsCompromised") for s in (rig.policy() or {}).get("Statement", [])), f"{rc1} {rc2} {err2[-300:]}")
+    case("compromise kept", compromise_kept)
+
+    def elsewhere(rig):
+        rig.touch("never-stops")
+        rc1, _, _ = fence(rig)
+        (rig.config / "recovery-rid.jsonl").unlink()
+        rig.drop("never-stops")
+        rig.put("state", "stopped")
+        rc2, _, err2 = fence(rig)
+        claim("fence: R1 of a recovery whose statements the policy holds but this machine has no record of is refused: started elsewhere",
+              rc1 != 0 and rc2 != 0 and not rig.writes() and "started elsewhere" in err2, f"{rc1} {rc2} {err2[-300:]}")
+    case("elsewhere", elsewhere)
 
     def after_r10_elsewhere(rig):
         rc1, _, err1 = fence(rig)
@@ -672,7 +795,7 @@ def fence_tests():
         rig.put("seal", f"{SEAL} secrets/ip-10-0-1-99-20261224T040000Z.tar.age")
         rc2, _, err2 = fence(rig)
         claim("fence: a second R1 from a machine without the record, after the new host serves, is refused and writes nothing",
-              rc1 == 0 and rc2 != 0 and not rig.writes() and "recovery-fence" in err2 and "--after" in err2, f"{rc1} {err1[-200:]} / {rc2} {err2[-400:]}")
+              rc1 == 0 and rc2 != 0 and not rig.writes() and "started elsewhere" in err2, f"{rc1} {err1[-200:]} / {rc2} {err2[-400:]}")
     case("after r10", after_r10_elsewhere)
 
     def other_id(rig):
@@ -682,23 +805,54 @@ def fence_tests():
               rc1 == 0 and rc2 != 0 and not rig.writes() and "rid" in err2, f"{rc1} / {rc2} {err2[-400:]}")
     case("other id", other_id)
 
-    def months_later(rig):
-        rc1, _, _ = fence(rig)
+    def to_new(rig):
         rig.put("instance-id", NEW)
         rig.put("tf-instance", NEW)
         rig.put("state", "running")
         rig.put("launch-time", "2027-03-01T00:00:00+00:00")
         rig.put("aws-date", "Mon, 01 Mar 2027 10:00:00 GMT")
         rig.drop("disassociated")
-        rc2, out2, err2 = fence(rig, "--after", "rid", rid="rid2")
+
+    def months_later(rig):
+        rc1, _, _ = fence(rig)
+        to_new(rig)
+        sigs = incident_sigs(rig, "rid2", "rid", NEW)
+        rc2, out2, err2 = fence(rig, "--after", "rid", "--approvals", *sigs, rid="rid2")
         statements = rig.policy()["Statement"] if rig.policy() else []
         sids = [s.get("Sid") for s in statements]
         kept = next((s for s in statements if s.get("Sid") == sid("rid", "Instance")), {})
-        claim("fence: a second incident months later, naming the earlier fence, adds its denies and keeps the earlier instance's deny",
+        claim("fence: a second incident months later, with two approvals naming the earlier recovery and the instance, adds its denies and keeps the earlier ones",
               rc1 == 0 and rc2 == 0 and set(sids) == {sid("rid", "Sessions"), sid("rid", "Instance"), sid("rid2", "Sessions"), sid("rid2", "Instance")}
               and kept.get("Condition", {}).get("StringEquals", {}).get("ec2:SourceInstanceARN", "").endswith(OLD)
               and "would add" in out2, f"{rc1} / {rc2} {err2[-400:]} {sids}")
     case("months later", months_later)
+
+    def months_later_unsigned(rig):
+        rc1, _, _ = fence(rig)
+        to_new(rig)
+        rc2, _, err2 = fence(rig, "--after", "rid", rid="rid2")
+        claim("fence: --after without the new-incident approvals is refused and writes nothing", rc1 == 0 and rc2 != 0 and not rig.writes() and "new-incident" in err2,
+              f"{rc2} {err2[-300:]}")
+    case("months later unsigned", months_later_unsigned)
+
+    def months_later_other_instance(rig):
+        rc1, _, _ = fence(rig)
+        to_new(rig)
+        sigs = incident_sigs(rig, "rid2", "rid", "i-0ddddddddddddddd0")
+        rc2, _, err2 = fence(rig, "--after", "rid", "--approvals", *sigs, rid="rid2")
+        claim("fence: new-incident approvals that name another instance are refused and write nothing", rc1 == 0 and rc2 != 0 and not rig.writes(), f"{rc2} {err2[-300:]}")
+    case("months later other instance", months_later_other_instance)
+
+    def vanished_second(rig):
+        rc1, _, _ = fence(rig)
+        rig.put("instance-id", "i-0aaaaaaaaaaaaaaaa")
+        rig.put("tf-instance", NEW)
+        rig.put("aws-date", "Mon, 01 Mar 2027 10:00:00 GMT")
+        sigs = incident_sigs(rig, "rid2", "rid", NEW)
+        rc2, _, err2 = fence(rig, "--instance", NEW, "--host", "ip-10-0-1-99", "--after", "rid", "--approvals", *sigs, rid="rid2")
+        claim("fence: in a second incident a vanished host that is Terraform's exchange instance is fenced with --after and the approvals",
+              rc1 == 0 and rc2 == 0 and sessions_time(rig, "rid2") == "2027-03-01T10:00:01Z", f"{rc2} {err2[-300:]}")
+    case("vanished second", vanished_second)
 
     def after_unknown(rig):
         rc1, _, _ = fence(rig)
@@ -710,7 +864,8 @@ def fence_tests():
         rc1, _, _ = fence(rig)
         rig.put("state", "running")
         rig.drop("disassociated")
-        rc2, _, err2 = fence(rig, "--after", "rid", rid="rid2")
+        sigs = incident_sigs(rig, "rid2", "rid", OLD)
+        rc2, _, err2 = fence(rig, "--after", "rid", "--approvals", *sigs, rid="rid2")
         claim("fence: --after naming the earlier fence is refused for an instance launched before that fence (it is the one already fenced)",
               rc1 == 0 and rc2 != 0 and not rig.writes() and "launched" in err2, f"{rc2} {err2[-300:]}")
     case("after old", after_old)
@@ -758,7 +913,7 @@ EIP_BEFORE = {"public_ip": "192.0.2.10", "allocation_id": "eipalloc-0abc", "inst
               "association_id": "eipassoc-0old", "network_interface": "eni-0old", "private_ip": "172.31.1.23", "private_dns": "ip-172-31-1-23.ec2.internal"}
 
 
-def plan(*extra, eip_after=None, eip_unknown=None, instance_after=None, outputs=None, ami=AMI, eip_refs=None, drop=()):
+def plan(*extra, eip_after=None, eip_unknown=None, instance_after=None, outputs=None, ami=AMI, eip_refs=None, drop=(), eip_before=None):
     after = eip_after if eip_after is not None else {k: v for k, v in EIP_BEFORE.items()
                                                      if k not in ("instance", "association_id", "network_interface", "private_ip", "private_dns")}
     changes = [
@@ -767,7 +922,7 @@ def plan(*extra, eip_after=None, eip_unknown=None, instance_after=None, outputs=
                     "after": instance_after or {"ami": AMI, "iam_instance_profile": "fbx-pilot-writer", "tags": {"Name": "fbx-pilot-exchange"}},
                     "after_unknown": {"id": True}}},
         {"address": "aws_eip.exchange", "mode": "managed", "type": "aws_eip", "name": "exchange",
-         "change": {"actions": ["update"], "before": EIP_BEFORE, "after": after,
+         "change": {"actions": ["update"], "before": eip_before or EIP_BEFORE, "after": after,
                     "after_unknown": eip_unknown or {"instance": True, "association_id": True, "network_interface": True, "private_ip": True, "private_dns": True}}},
         {"address": "aws_s3_bucket.records", "mode": "managed", "type": "aws_s3_bucket", "name": "records",
          "change": {"actions": ["no-op"], "before": {"bucket": "b"}, "after": {"bucket": "b"}, "after_unknown": {}}},
@@ -815,6 +970,13 @@ def tf_calls(log):
     return [l[len("pilot-tf.sh "):] for l in log.splitlines() if l.startswith("pilot-tf.sh ")]
 
 
+def applied(calls):
+    return any(c.startswith("apply") for c in calls)
+
+
+PLAN_COPY = "recovery-rid/R2-plan.tfplan"
+
+
 def new_host_case(name, check, setup=None, **kw):
     def body(rig):
         n = NewHost(rig, **{k: v for k, v in kw.items() if k in ("disaster", "fence_args", "lists")})
@@ -835,12 +997,22 @@ def new_host_tests():
         rec = passed(rig.record(), "R2")
         images = next((i for i, l in enumerate(lines) if "describe-images" in l), None)
         removed = next((i for i, l in enumerate(lines) if l.startswith("pilot-tf.sh state rm")), None)
-        claim("new host: a valid R2 checks the AMI, records and removes the state entry, checks the plan, applies it and plays with the stack stopped",
+        copy = rig.config / PLAN_COPY
+        claim("new host: a valid R2 checks the AMI, records and removes the state entry, checks a private copy of the plan, applies that copy and plays with the stack stopped",
               rc == 0 and images is not None and removed is not None and images < removed
-              and calls[:7] == ["state show -no-color aws_instance.exchange", "state rm aws_instance.exchange", f"plan -var exchange_ami={AMI}",
-                                "show -json", "show -json", "apply", "output -raw exchange_instance_id"]
+              and calls[:6] == ["state show -no-color aws_instance.exchange", "state rm aws_instance.exchange", f"plan -var exchange_ami={AMI}",
+                                f"show -json {copy}", f"apply {copy}", "output -raw exchange_instance_id"]
               and len(plays) == 2 and all(p.startswith(f"pilot-play.sh {rig.commit} stack_running=false") for p in plays)
               and rec.get("new_instance") == NEW, f"exit {rc}, calls {calls}, plays {plays}, {err[-500:]}")
+        planned = [l for l in rig.record() if l.get("step") == "R2" and l.get("event") == "planned"]
+        claim("new host: the plan copy is owner-only, and the bytes applied are the bytes checked, by digest",
+              copy.is_file() and (copy.stat().st_mode & 0o777) == 0o600 and planned
+              and rig.text("applied-plan").split()[0] == planned[-1].get("plan_sha256") == hashlib.sha256(copy.read_bytes()).hexdigest(),
+              f"{rig.text('applied-plan')} {planned}")
+        address = next((i for i, l in enumerate(lines) if "describe-addresses" in l), None)
+        claim("new host: the apply counts only once the Elastic IP is seen on the new instance", address is not None and address > next(i for i, l in enumerate(lines) if l.startswith("pilot-tf.sh apply")),
+              log[-600:])
+        claim("new host: R2 reads this recovery's fence, and its compromise decision, from the policy itself", "iam get-role-policy --role-name fbx-pilot-writer --policy-name recovery-fence" in log, log[:600])
         moved = rig.config / "recovery-rid" / "R2-old-exchange-known_hosts"
         claim("new host: the old host's pinned key goes to the evidence so the new host's key is pinned",
               moved.is_file() and f"key-{OLD}" in moved.read_text() and f"key-{NEW}" in (rig.config / "pilot-exchange-known_hosts").read_text(),
@@ -860,7 +1032,7 @@ def new_host_tests():
     def no_change(name, setup, want=""):
         def check(n, rc, out, err):
             calls = tf_calls(n.rig.log())
-            claim(name, rc != 0 and "state rm aws_instance.exchange" not in calls and "apply" not in calls and re.search(want, err),
+            claim(name, rc != 0 and "state rm aws_instance.exchange" not in calls and not applied(calls) and re.search(want, err),
                   f"exit {rc}, {calls}, {err[-400:]}")
         new_host_case(name, check, setup)
 
@@ -891,7 +1063,7 @@ def new_host_tests():
             n.rig.put("plan.json", planted)
         def check(n, rc, out, err):
             calls = tf_calls(n.rig.log())
-            claim(name, rc != 0 and "apply" not in calls and "show -json" in calls, f"exit {rc}, {calls}, {err[-400:]}")
+            claim(name, rc != 0 and not applied(calls) and any(c.startswith("show -json") for c in calls), f"exit {rc}, {calls}, {err[-400:]}")
         new_host_case(name, check, setup)
 
     not_applied("new host: a plan whose AMI variable is not the old host's (pilot.tfvars won) is not applied", plan(ami="ami-0123456789abcdef0"))
@@ -925,19 +1097,105 @@ def new_host_tests():
     not_applied("new host: a plan whose new instance has another profile is not applied",
                 plan(instance_after={"ami": AMI, "iam_instance_profile": "fbx-pilot-cert-writer", "tags": {"Name": "fbx-pilot-exchange"}}))
 
+    not_applied("new host: a plan entry that moves an object (previous_address) is not applied", plan(
+        {"address": "aws_s3_bucket.mail", "previous_address": "aws_s3_bucket.old_mail", "mode": "managed", "type": "aws_s3_bucket", "name": "mail",
+         "change": {"actions": ["no-op"], "before": {}, "after": {}, "after_unknown": {}}}))
+    not_applied("new host: a plan entry that imports an object is not applied", plan(
+        {"address": "aws_s3_bucket.mail", "mode": "managed", "type": "aws_s3_bucket", "name": "mail",
+         "change": {"actions": ["no-op"], "before": {}, "after": {}, "after_unknown": {}, "importing": {"id": "fbx-mail"}}}))
+    not_applied("new host: a running old host's address that is not on it (empty before.instance) is not applied",
+                plan(eip_before={**EIP_BEFORE, "instance": "", "association_id": "", "network_interface": "", "private_ip": "", "private_dns": ""}))
+
     def swapped(n):
         n.rig.put("plan2.json", plan({"address": "aws_s3_bucket.backup", "mode": "managed", "type": "aws_s3_bucket", "name": "backup",
                                        "change": {"actions": ["delete"], "before": {}, "after": None, "after_unknown": {}}}))
+        n.rig.touch("swap-saved")
     def swapped_check(n, rc, out, err):
-        claim("new host: a plan changed between its check and the apply is not applied", rc != 0 and "apply" not in tf_calls(n.rig.log()), f"{rc} {err[-300:]}")
+        copy = n.rig.config / PLAN_COPY
+        claim("new host: the apply uses the checked copy, so a pilot.plan rewritten after the check is never applied",
+              rc == 0 and n.rig.text("applied-plan").split()[1:] == [str(copy)] and "delete" not in copy.read_text(), f"{rc} {n.rig.text('applied-plan')} {err[-300:]}")
     new_host_case("swapped", swapped_check, swapped)
+
+    def partial(rig):
+        n = NewHost(rig)
+        rig.touch("partial-apply")
+        rc1, _, err1 = n.run()
+        rc2, _, err2 = n.run()
+        claim("new host: an apply that made the instance but did not move the Elastic IP stops for reconciliation, then and on the next run, with no second apply",
+              rc1 != 0 and rc2 != 0 and rig.text("applies") == "1" and "applied" not in events(rig.record(), "R2") and "reconcil" in err2, f"{rc1} {err1[-200:]} / {rc2} {err2[-300:]}")
+    case("partial apply", partial)
+
+    def orphan(rig):
+        n = NewHost(rig)
+        rig.touch("orphan-apply")
+        rc1, _, _ = n.run()
+        rc2, _, err2 = n.run()
+        claim("new host: an apply that made an instance Terraform did not record stops for reconciliation, with no second apply",
+              rc1 != 0 and rc2 != 0 and rig.text("applies") == "1" and NEW in err2 and "reconcil" in err2, f"{rc1} / {rc2} {err2[-300:]}")
+    case("orphan apply", orphan)
+
+    def state_error(rig):
+        n = NewHost(rig)
+        rig.touch("crash-after-rm")
+        rc1, _, _ = n.run()
+        rig.touch("state-error")
+        rc2, _, err2 = n.run()
+        claim("new host: a state read that fails is not taken as the entry being gone", rc1 != 0 and rc2 != 0 and not applied(tf_calls(rig.log())) and "not proof" in err2,
+              f"{rc1} / {rc2} {err2[-300:]}")
+    case("state error", state_error)
+
+    def terminated_old(rig):
+        rig.put("state", "terminated")
+        n = NewHost(rig, fence_args=("--host", HOST))
+        rig.put("plan.json", plan(eip_before={**EIP_BEFORE, "instance": "", "association_id": "", "network_interface": "", "private_ip": "", "private_dns": ""}))
+        rc, _, err = n.run()
+        claim("new host: after a terminated old host (its Elastic IP already disassociated, as EC2 does), the plan with an empty before.instance is applied",
+              rc == 0 and passed(rig.record(), "R2").get("new_instance") == NEW, f"{rc} {err[-400:]}")
+    case("terminated old", terminated_old)
+
+    def manifest(n):
+        listing = n.rig.config / "recovery-rid" / "R1-owners.json"
+        doc = json.loads(listing.read_text())
+        doc["lists"] = []
+        listing.write_text(json.dumps(doc))
+    no_change("new host: an owners manifest that is not the one R1 recorded is refused before Terraform", manifest, "R1")
+
+    def forged_list(n):
+        evidence = n.rig.config / "recovery-rid"
+        listing = evidence / "R1-owners.json"
+        doc = json.loads(listing.read_text())
+        forged = json.dumps(owners_doc(LISTED[:1]))
+        (evidence / doc["lists"][0]["file"]).write_text(forged)
+        doc["lists"][0]["sha256"] = hashlib.sha256(forged.encode()).hexdigest()
+        listing.write_text(json.dumps(doc, sort_keys=True))
+    no_change("new host: a list replaced together with its digest in the manifest is refused before Terraform (the manifest is not R1's)", forged_list, "R1 recorded")
+
+    def elsewhere(n):
+        p = n.rig.config / "recovery-rid.jsonl"
+        p.write_text("".join(l + "\n" for l in p.read_text().splitlines() if '"step":"R1"' not in l))
+    no_change("new host: R2 of a recovery the policy holds but this machine has no R1 record of is refused: started elsewhere", elsewhere, "started elsewhere")
+
+    def policy_compromised(n):
+        for role in ("fbx-pilot-cert-writer", "fbx-pilot-writer"):
+            p = n.rig.fake / f"policy-{role}"
+            p.write_text(p.read_text().replace(sid("rid", "Sessions"), sid("rid", "SessionsCompromised")))
+    no_change("new host: a compromise the policy holds is refused even when the local record says none", policy_compromised, "compromise")
+
+    def not_on_main(rig):
+        n = NewHost(rig)
+        (rig.repo / "later.txt").write_text("x\n")
+        rig.commit_local()
+        rc, _, err = n.run()
+        claim("new host: a release commit that is not on origin/main is refused before state rm", rc != 0 and "state rm aws_instance.exchange" not in tf_calls(rig.log())
+              and "origin/main" in err, f"{rc} {err[-300:]}")
+    case("not on main", not_on_main)
 
     def crash_create(rig):
         n = NewHost(rig)
         rig.touch("crash-after-create")
         rc1, _, _ = n.run()
         rc2, _, err2 = n.run()
-        claim("new host: a run after an apply that made the instance and died reconciles it from the state and does not apply again",
+        claim("new host: a run after an apply that made the instance, moved the address and died reconciles it from the state and does not apply again",
               rc1 != 0 and rc2 == 0 and rig.text("applies") == "1" and passed(rig.record(), "R2").get("new_instance") == NEW, f"{rc1} {rc2} {err2[-400:]}")
     case("crash after create", crash_create)
 
@@ -980,7 +1238,7 @@ def new_host_tests():
         rc2, _, err2 = n.run()
         calls = tf_calls(n.rig.log())
         claim("new host: a run after the stop does not remove or apply again, and passes",
-              rc2 == 0 and "state rm aws_instance.exchange" not in calls and "apply" not in calls and "pass" in events(n.rig.record(), "R2"),
+              rc2 == 0 and "state rm aws_instance.exchange" not in calls and not applied(calls) and "pass" in events(n.rig.record(), "R2"),
               f"exit {rc2}, {calls}, {err2[-300:]}")
     new_host_case("unit enabled", unit_checked, unit_enabled)
 
@@ -1023,6 +1281,24 @@ def new_host_tests():
               rc == 0 and r2.get("owners") == [] and (r2.get("owners_waiver") or {}).get("statement") == statement.strip(), f"{rc} {err[-400:]} {r2}")
     case("no list waived", no_list_waived)
 
+    def waive_after_r8(rig):
+        s = Signers(rig)
+        s.signers([s.line("fbx-operator-1", "op1"), s.line("fbx-operator-2", "op2")])
+        n = NewHost(rig)
+        rc1, _, err1 = n.run()
+        steps = [{"recovery": "rid", "step": st, "event": "pass", "time": "t", **({"h_archive": "4074aaaa:91778:abcd"} if st == "R6.catch_up" else {})} for st in STEPS[:-1]]
+        steps.append({"recovery": "rid", "step": "R8.prove_owners", "event": "stop", "time": "t",
+                      "why": f"R8: no owners list of the recovered journal {JOURNAL} (1 lists of other journals left out)"})
+        s.steps.write_text("".join(json.dumps(l) + "\n" for l in steps))
+        rc_p, statement, err_p = rig.run("verify-approvals.sh", "rid", "no-owners-list", "--steps", str(s.steps), "--print")
+        sigs = [s.sign("op1", statement, "w1.sig"), s.sign("op2", statement, "w2.sig")]
+        rc2, _, err2 = rig.run("new-host.sh", "rid", "waive-owners", "--steps", str(s.steps), *sigs)
+        r2 = json.loads((rig.fake / "host-recovery" / "r2.json").read_text()) if (rig.fake / "host-recovery" / "r2.json").is_file() else {}
+        claim("new host: after R8 found no owners list of the recovered journal, two signed approvals put the waiver into the host's r2.json",
+              rc1 == 0 and rc_p == 0 and rc2 == 0 and (r2.get("owners_waiver") or {}).get("statement") == statement.strip() and len(r2.get("owners", [])) == 1,
+              f"{rc1} {err1[-200:]} / {rc_p} {err_p[-200:]} / {rc2} {err2[-300:]} {r2}")
+    case("waive after r8", waive_after_r8)
+
     def tf_order(rig):
         work = rig.tmp / "pilot-tf"
         (work / "bin").mkdir(parents=True)
@@ -1042,6 +1318,23 @@ def new_host_tests():
         claim("pilot-tf.sh: a command-line -var comes after pilot.tfvars, so it wins, as Terraform takes the last value given",
               r.returncode == 0 and args and args.index(f"exchange_ami={AMI}") > next(i for i, a in enumerate(args) if a.startswith("-var-file=")),
               f"{r.returncode} {planned} {r.stderr[-300:]}")
+        copy = cfg / "recovery-r1" / "R2-plan.tfplan"
+        copy.parent.mkdir()
+        copy.write_text("plan")
+        (work / "log").write_text("")
+        ok = [subprocess.run(["bash", str(work / "pilot-tf.sh"), *a], env=env, capture_output=True, text=True, timeout=60).returncode
+              for a in (["show", "-json", str(copy)], ["apply", str(copy)])]
+        elsewhere = rig.tmp / "elsewhere" / "recovery-r1" / "R2-plan.tfplan"
+        elsewhere.parent.mkdir(parents=True)
+        for f in (cfg / "other.plan", cfg / "recovery-r1" / "other.plan", elsewhere):
+            f.write_text("plan")
+        bad = [subprocess.run(["bash", str(work / "pilot-tf.sh"), *a], env=env, capture_output=True, text=True, timeout=60).returncode
+               for a in (["apply", str(cfg / "other.plan")], ["show", "-json", str(cfg / "other.plan")], ["apply", str(cfg / "recovery-r1" / "other.plan")],
+                         ["apply", str(elsewhere)], ["show", "-json", str(elsewhere)])]
+        logged = (work / "log").read_text().splitlines()
+        claim("pilot-tf.sh: show -json and apply take a recovery's own plan copy, and still refuse any other plan file",
+              ok == [0, 0] and all(b != 0 for b in bad) and any(l.endswith(f"show -json {copy}") for l in logged) and any(l.endswith(f"apply -input=false {copy}") for l in logged),
+              f"{ok} {bad} {logged}")
     case("pilot-tf order", tf_order)
 
 
@@ -1213,6 +1506,16 @@ def recover_tests():
               rc != 0 and c.last("R5.postgres") == "stop" and took < 30, f"{rc} {took:.1f} s {err[-200:]}")
     case("slow up", slow_up)
 
+    def slow_cut(rig):
+        c = Recover(rig)
+        rig.put("cut-sleep", "40")
+        t = time.monotonic()
+        rc, _, err = c.run("run", extra={"FBX_RECOVERY_PROMOTE_S": "3"})
+        took = time.monotonic() - t
+        claim("recover: R5's bound covers the cut query too (its own default was 1,800 s), so a query that does not answer stops R5 at the bound",
+              rc != 0 and c.last("R5.postgres") == "stop" and took < 30, f"{rc} {took:.1f} s {err[-200:]}")
+    case("slow cut", slow_cut)
+
     recover_case("no journal", stops_at("recover: a restored cluster without the journal database stops R5", "R5.postgres", "run --rm install"),
                  plant=lambda c: c.rig.touch("no-journal"))
     recover_case("ahead", stops_at("recover: a database ahead of the archive stops R6 before catch-up", "R6.catch_up", "restore catch-up"),
@@ -1251,13 +1554,43 @@ def recover_tests():
         claim("recover: an empty list taken before any account was opened passes, every account unlisted",
               rc == 0 and len(re.findall(r"^unlisted ", out, re.M)) == 3, f"{rc} {err[-300:]} {out[-300:]}")
     recover_case("empty at the time", empty_then, lists=[owners_doc([], journal_head=1)])
+
+    other = "cd" * 32
+    recover_case("other journal only", stops_at("recover: owners lists of another journal on the same host are left out, and with none of the recovered journal R8 stops for the waiver",
+                                                 "R8.prove_owners", want="no owners list of the recovered journal"),
+                 lists=[owners_doc([("ee" * 16, "66666666-6666-4666-8666-666666666666", "open")], journal_head=900000, journal=other)])
+
+    def other_left_out(c, rc, out, err):
+        claim("recover: an owners list of an earlier journal is counted, printed and left out when a list of the recovered journal remains",
+              rc == 0 and re.search(rf"^other-journal \S+ journal {other}", out, re.M), f"{rc} {err[-300:]} {out[-300:]}")
+    recover_case("other journal left out", other_left_out,
+                 lists=[owners_doc([("ee" * 16, "66666666-6666-4666-8666-666666666666", "open")], journal_head=900000, journal=other), owners_doc(LISTED, journal_head=90300)])
+
+    def old_format(c, rc, out, err):
+        claim("recover: a list written before lists named their journal is counted, printed and left out",
+              rc == 0 and re.search(r"^other-journal \S+ journal none", out, re.M), f"{rc} {err[-300:]} {out[-300:]}")
+    legacy = owners_doc(LISTED, journal_head=90300)
+    legacy.pop("journal")
+    legacy["format"] = "fbx-owners-2"
+    recover_case("old format", old_format, lists=[legacy, owners_doc(LISTED, journal_head=90300)])
+
+    def never_opened(c, rc, out, err):
+        claim("recover: a key-store row still opening, which the journal never opened, is counted and printed, as prove-accounts treats it",
+              rc == 0 and re.search(r"^opening-never-opened " + "ff" * 16, out, re.M), f"{rc} {err[-300:]} {out[-300:]}")
+    recover_case("never opened", never_opened, lists=[owners_doc(LISTED + [("ff" * 16, "77777777-7777-4777-8777-777777777777", "opening")], journal_head=90300)])
+
+    def waived_other(c, rc, out, err):
+        claim("recover: lists of other journals only, with the signed waiver, pass R8", rc == 0 and re.search(r"^PASS owners: no list of the recovered journal; waived", out, re.M),
+              f"{rc} {err[-300:]} {out[-300:]}")
+    recover_case("waived other", waived_other, lists=[owners_doc(LISTED, journal_head=900000, journal=other)],
+                 waiver={"statement": "fbx-recovery-approval-1 recovery=rid gate=no-owners-list", "principals": ["fbx-operator-1", "fbx-operator-2"]})
     recover_case("older disagrees", stops_at("recover: an older list in the lock window that names another owner stops R8", "R8.prove_owners"),
                  lists=[owners_doc(changed, journal_head=50), owners_doc(LISTED, journal_head=90300)])
     recover_case("no list no waiver", stops_at("recover: no owners list and no signed waiver stops R8", "R8.prove_owners", want="no-owners-list"), lists=[])
 
     def waived(c, rc, out, err):
         claim("recover: no owners list with R2's signed waiver passes R8 and names the approvers",
-              rc == 0 and re.search(r"^PASS owners: no list existed; waived by fbx-operator-1 and fbx-operator-2", out, re.M), f"{rc} {err[-300:]} {out[-300:]}")
+              rc == 0 and re.search(r"^PASS owners: no list of the recovered journal; waived by fbx-operator-1 and fbx-operator-2", out, re.M), f"{rc} {err[-300:]} {out[-300:]}")
     recover_case("waived", waived, lists=[], waiver={"statement": "fbx-recovery-approval-1 recovery=rid gate=no-owners-list", "principals": ["fbx-operator-1", "fbx-operator-2"]})
 
     def resume(rig):
@@ -1354,11 +1687,13 @@ def snapshot_tests():
         digest = hashlib.sha256(json.dumps(owners, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         lines = rig.log().splitlines()
         head = next((i for i, l in enumerate(lines) if "max(seq)" in l), None)
+        launch = next((i for i, l in enumerate(lines) if "seq = 1" in l), None)
         rows = next((i for i, l in enumerate(lines) if "FROM account" in l), None)
         put = [l for l in lines if "put-object" in l]
         claim("owners list: the daily list holds every key-store owner, the journal head read before them, its own digest and host, put with a checksum by an image pinned by digest",
               rc == 0 and re.fullmatch(rf"owners/{HOST}-\d{{8}}T\d{{6}}Z\.json", key) and doc.get("host") == HOST and doc.get("journal_head") == 90300
-              and head is not None and rows is not None and head < rows and len(owners) == 4 and doc.get("owners_sha256") == digest
+              and head is not None and rows is not None and head < rows and launch is not None and launch < rows and doc.get("journal") == JOURNAL
+              and len(owners) == 4 and doc.get("owners_sha256") == digest
               and put and "--checksum-algorithm SHA256" in put[0] and "@sha256:" in rig.text("cli-image"), f"exit {rc}, {key}, {doc}, {err[-300:]}")
     case("snapshot control", control)
 
@@ -1573,6 +1908,45 @@ def approval_tests():
               f"{rc} {err[-200:]} / {rc2} {err2[-200:]}")
     approval_case("no list gate", no_list_gate)
 
+    def not_on_main(s):
+        (s.rig.repo / "later.txt").write_text("x\n")
+        s.rig.commit_local()
+        _retarget(s.rig)
+        st = s.statement("r11-reopen")
+        return [s.sign("op1", st, "a.sig"), s.sign("op2", st, "b.sig")]
+    refused_approval("approvals: a release commit that is not on origin/main is refused", not_on_main, "origin/main")
+
+    def incident(s):
+        (s.rig.config / "recovery-rid.jsonl").unlink()
+        rc, st, err = s.rig.run("verify-approvals.sh", "rid2", "new-incident", "--after", "rid", "--instance", NEW, "--print")
+        sigs = [s.sign("op1", st, "a.sig"), s.sign("op2", st, "b.sig")] if rc == 0 else ["x", "y"]
+        rc2, out2, err2 = s.rig.run("verify-approvals.sh", "rid2", "new-incident", "--after", "rid", "--instance", NEW, *sigs)
+        rc3, _, err3 = s.rig.run("verify-approvals.sh", "rid2", "new-incident", "--after", "rid", "--instance", OLD, *sigs)
+        fields = dict(f.split("=", 1) for f in st.split()[1:]) if rc == 0 else {}
+        claim("approvals: a new incident is approved over a line naming the new recovery, the earlier one and the instance to fence, without any record",
+              rc == 0 and rc2 == 0 and rc3 != 0 and fields.get("gate") == "new-incident" and fields.get("old") == NEW and fields.get("head") == "after:rid"
+              and fields.get("recovery") == "rid2", f"{rc} {err[-200:]} / {rc2} {err2[-200:]} / {rc3} {err3[-200:]}")
+    approval_case("new incident", incident)
+
+    def witness(s):
+        operator = s.statement("r11-reopen")
+        r2 = s.rig.tmp / "r2.json"
+        r2.write_text(json.dumps({"format": "fbx-recovery-r2-1", "recovery": "rid", "old_instance": OLD, "new_instance": NEW, "commit": s.rig.commit}))
+        (s.rig.config / "recovery-rid.jsonl").unlink()
+        rc, st, err = s.rig.run("verify-approvals.sh", "rid", "r11-reopen", "--steps", str(s.steps), "--r2", str(r2), "--print")
+        claim("approvals: the witness prints the same R11 line from the host's r2.json and steps.jsonl, without the operator's record",
+              rc == 0 and st == operator, f"{rc} {st!r} {operator!r} {err[-200:]}")
+    approval_case("witness", witness)
+
+    def wrong_stop(s):
+        recovery_record(s.rig, s.rig.commit, lists=1)
+        lines = [json.loads(l) for l in s.steps.read_text().splitlines()]
+        lines[-1] = {"recovery": "rid", "step": "R8.prove_owners", "event": "stop", "time": "t", "why": "R8: prove-accounts refused (exit 1)"}
+        s.steps.write_text("".join(json.dumps(l) + "\n" for l in lines))
+        return ["x", "y"]
+    refused_approval("approvals: a no-owners-list waiver after R8 is refused unless R8 stopped for no list of the recovered journal", wrong_stop, "no owners list",
+                     gate="no-owners-list")
+
 
 def documents_tests():
     runbook = RUNBOOK.read_text()
@@ -1587,6 +1961,16 @@ def documents_tests():
     decide = section[section.index("### Decide which disaster it is"):section.index("### The steps")]
     claim("documents: a suspected compromise is a stop line in deciding the disaster", "--compromise-suspected" in decide and "Stop" in decide, decide[-300:])
     claim("documents: the plan's section 19 has its review round 1 table", "### 19.7 Review round 1" in plan_text, "no table")
+    claim("documents: the plan's section 19 has its review round 2 table and says what the scripts do not defend against",
+          "Review round 2" in plan_text and "What the scripts do not defend against" in plan_text, "no round 2 table or scope")
+    r11 = section[section.index("**R11."):section.index("**R12.")]
+    claim("documents: R9 and R11 keep the steps file, statements and signatures in the recovery's record folder, not in the checkout",
+          "~/.config/fbx/recovery-<recovery id>/" in r11 and "steps.jsonl --print > r11.txt" not in r11, r11[:400])
+    verifier = runbook[runbook.index("## Turning the verifier host on"):runbook.index("## Shell helpers")]
+    claim("documents: turning the verifier on stops if the plan destroys or replaces anything, now that -var verifier_ami takes effect",
+          "Stop if the plan destroys or replaces" in verifier, verifier[:400])
+    recover_sh = (RECOVERY / "recover.sh").read_text() if (RECOVERY / "recover.sh").is_file() else ""
+    claim("documents: recover.sh checks for curl, which the instance metadata read needs", re.search(r"^for tool in [^;]*\bcurl\b", recover_sh, re.M), recover_sh[:200])
     claim("documents: R14 does not boot the old host to disable its unit", "disable --now fbx-pilot" not in " ".join(section[section.index("**R14."):].split()), "R14 boots it")
     empty_listing = [p.name for p in sorted(RECOVERY.iterdir()) if p.is_file() and "sort_by(Contents," in p.read_text()] if RECOVERY.is_dir() else ["missing"]
     claim("documents: no recovery script sorts a listing that can be empty without a default", not empty_listing, f"{empty_listing}")
