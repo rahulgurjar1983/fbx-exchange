@@ -6507,28 +6507,42 @@ def smoke_open_mode_skips_the_invite(rig):
 def a_commit_in_a_temp_clone_starts_no_background_git_clean_up(rig):
     problems = []
     origin, clone, marker = rig.tmp / "gc-origin", rig.tmp / "gc-clone", rig.tmp / "gc-started"
+    own = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+    bare = {k: v for k, v in own.items() if k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM") or not k.startswith("GIT_CONFIG_")}
     ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
-    subprocess.run(["git", "init", "-q", str(origin)], check=True)
+
+    def git(env, *args):
+        subprocess.run(["git", *args], check=True, env=env)
+
+    git(own, "init", "-q", str(origin))
     for name in ("a", "b"):
         (origin / name).write_text(name + "\n")
-        subprocess.run(["git", "-C", str(origin), "add", name], check=True)
-        subprocess.run(["git", "-C", str(origin), *ident, "commit", "-qm", name], check=True)
-        subprocess.run(["git", "-C", str(origin), "repack", "-dq"], check=True)
-    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+        git(own, "-C", str(origin), "add", name)
+        git(own, "-C", str(origin), *ident, "commit", "-qm", name)
+        git(own, "-C", str(origin), "repack", "-dq")
+    git(own, "clone", "-q", str(origin), str(clone))
     packs = sorted(p.name for p in (clone / ".git" / "objects" / "pack").glob("*.pack"))
     if len(packs) != 2:
         problems.append(f"the temp clone should hold the two packs of its origin, as a local clone of the checkout does: {packs}")
-    subprocess.run(["git", "-C", str(clone), "config", "gc.auto", "1"], check=True)
-    subprocess.run(["git", "-C", str(clone), "config", "gc.autoPackLimit", "1"], check=True)
     hook = clone / ".git" / "hooks" / "pre-auto-gc"
     hook.write_text(f"#!/bin/sh\necho started >> '{marker}'\nexit 1\n")
     hook.chmod(0o755)
-    (clone / "c").write_text("c\n")
-    subprocess.run(["git", "-C", str(clone), "add", "c"], check=True)
-    subprocess.run(["git", "-C", str(clone), "-c", f"core.hooksPath={hook.parent}", *ident, "commit", "-qm", "c"], check=True)
-    if marker.exists():
-        problems.append("a commit in a temp clone with more packs than gc.autoPackLimit started git's automatic gc, which goes on in the "
-                        "background and races the removal of the temp folder (#473)")
+    for key, value in (("gc.auto", "1"), ("gc.autoPackLimit", "1"), ("gc.autoDetach", "true"), ("maintenance.auto", "true"),
+                       ("maintenance.gc.enabled", "true"), ("core.hooksPath", str(hook.parent))):
+        git(own, "-C", str(clone), "config", key, value)
+    for name, env in (("control", bare), ("c", own)):
+        marker.unlink(missing_ok=True)
+        (clone / name).write_text(name + "\n")
+        git(env, "-C", str(clone), "add", name)
+        git(env, "-C", str(clone), *ident, "commit", "-qm", name)
+        if name == "control" and not marker.exists():
+            version = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.strip()
+            problems.append(f"the control commit, without the selftest's git settings and with automatic gc on in the clone, did not start "
+                            f"git's automatic gc, so this case cannot prove anything on this git ({version})")
+            break
+        if name == "c" and marker.exists():
+            problems.append("a commit in a temp clone with more packs than gc.autoPackLimit started git's automatic gc, which goes on in the "
+                            "background and races the removal of the temp folder (#473)")
     check("R.50", "a_commit_in_a_temp_clone_starts_no_background_git_clean_up", problems)
 
 
