@@ -1193,6 +1193,22 @@ documented tools do in the cases that matter here (19.7). Only a real run can pr
   --checksum-mode ENABLED`, and the daily unit on the host;
 - the owner's two real keys in `allowed_signers` and a two-person signing.
 
+Round 2 adds, each with the command the rehearsal runs (account 688090942172, us-east-1):
+
+- the profile gone after the disassociation:
+  `aws ec2 describe-instances --instance-ids <old> --query 'Reservations[0].Instances[0].IamInstanceProfile'` prints `null`;
+- a terminated instance's shape and its Elastic IP:
+  `aws ec2 terminate-instances --instance-ids <scratch>`, then within the hour
+  `aws ec2 describe-instances --instance-ids <scratch> --query 'Reservations[0].Instances[0].[PrivateDnsName,IamInstanceProfile,BlockDeviceMappings]'`
+  and `aws ec2 describe-addresses --public-ips <eip> --query 'Addresses[0].InstanceId'` (expected empty);
+- the plan after `state rm` for a terminated host: `bash deploy/aws/pilot-tf.sh plan -var exchange_ami=<ami>` then
+  `jq '.resource_changes[] | select(.address=="aws_eip.exchange") | .change' <(terraform show -json <copy>)`;
+- the Elastic IP's expression resolving to the new instance: after apply,
+  `aws ec2 describe-addresses --public-ips <eip> --query 'Addresses[0].InstanceId'` equals `terraform output -raw exchange_instance_id`;
+- IAM's size accounting: `aws iam put-role-policy` of a document just over the aggregate fails with `LimitExceeded`;
+- `DateLessThan` at the second boundary: credentials issued in the cutoff second are denied;
+- the real R5 time of a day's WAL replay from the backup region against 600 s.
+
 ### 19.7 Review round 1 (Codex terra P1 x5, P2 x3; Opus P1 x1, P2 x6, P3s), 2026-12-23
 
 | Finding | Disposition |
@@ -1202,7 +1218,7 @@ documented tools do in the cases that matter here (19.7). Only a real run can pr
 | Opus P3: the fence time is the laptop's clock | Fixed: the `Date` of an STS answer (AWS's clock); the record names it and keeps the local clock beside it. |
 | Codex P1-2, Opus P3 (plan gaps): the plan check allows other Elastic IP changes, ignores outputs, metadata, duplicates | Fixed in `new-host.sh`: the Elastic IP's full before/after is compared; only `instance` (unknown, referring to `aws_instance.exchange.id` in the configuration) and the association's own `association_id`, `network_interface`, `private_ip`, `private_dns` may change; every other entry must be a plain no-op (no read, `replace_paths`, `action_reason` or deposed object); entries are keyed by address and deposed key; outputs other than `exchange_instance_id` must be no-ops; the `exchange_ami` variable must be the old AMI; the checkout is the commit and clean before `state rm` and before the apply; the plan is read again just before the apply and must be unchanged. Plants for each. |
 | Codex P1-3: `recover.py` can mutate another host | Fixed: `r2.json` (written by R2 for this id) and the instance id from the instance metadata service must match before anything; R4 refuses an existing volume; later steps require R4's volume (creation time). |
-| Codex P1-4, Opus P3 (owners list): forged or empty list, key typed later, newest version only | Fixed: R1 fetches every version of the fenced host's lists by version id with digests; R2 copies them with `r2.json`; R8 uses only those, by digest; each list holds its journal head, and an account opened before a list's head that the list leaves out stops R8 (an empty list is right only before any account); every list in the window must agree. See 19.8 for what it still cannot do. |
+| Codex P1-4, Opus P3 (owners list): forged or empty list, key typed later, newest version only | Fixed: R1 fetches every version of the fenced host's lists by version id with digests; R2 copies them with `r2.json`; R8 uses only those, by digest; each list holds its journal head, and an account opened before a list's head that the list leaves out stops R8 (an empty list is right only before any account); every list in the window must agree. See 19.10 for what it still cannot do. |
 | Codex P1-5, Opus P2-5, P2-6: approvals not bound; signers from the working tree; `cert-authority` and wildcards | Fixed in `verify-approvals.sh`: the signed text is one rebuilt line (recovery, gate, old and new instance, commit, `H_archive`, steps digest); signers come from `git show <R2 commit>:deploy/recovery/allowed_signers` with HEAD at that commit and a clean tree; only `namespaces`, `valid-before`, `valid-after`; plain principals. |
 | Codex P2-6, Opus P3 (re-runs): R2 cannot resume after an interrupted apply or state rm | Fixed: `removing`/`applying` are recorded before each change; a re-run reads the state (and describes the instance in it) to decide, never doing either twice. |
 | Codex P2-7, Opus P2-4: no list makes the recovery unpassable; R1 dies on the real CLI's empty listing; an empty key store never gets a list | Fixed: `sort_by(Contents \|\| \`[]\`, ...)` with JSON output (also in `unseal-secrets.sh`; text output applies a query per page); an empty key store writes an empty list; no list is an owner-approved path (two signatures of the `no-owners-list` statement given to R2, carried in `r2.json`). The stand-in AWS CLI now fails `sort_by` on an empty listing as the real one does. |
@@ -1224,7 +1240,46 @@ documented tools do in the cases that matter here (19.7). Only a real run can pr
 | Opus P3: owners lists and seals never expire | Not changed here: retention of pseudonymous owner data is an owner decision (open question). |
 | Opus suspicions: the Elastic IP's attributes unknown in a real plan; private IP use by custody; IAM read-after-write | The allowed set is the association's own attributes; anything else refuses, so a real plan that differs stops before apply (19.6). Custody and the operator forward reach the host by the Elastic IP; the play reads the new private IP. Read-after-write: a mismatch refuses and a re-run of the same recovery repeats only its own statements. |
 
-### 19.8 What the owners list cannot do
+### 19.8 Review round 2 (Codex terra P1 x4, P2 x6, P3; Opus P2 x5, P3s), 2026-12-24
+
+Both reviewers accept the instance metadata rebuttal; Opus accepts the tag rebuttal, and Codex's
+objection to it (chronology is not intent) is met by the new-incident approval (F6). Round 1's
+findings are closed except the terminated instance (F2). Shapes confirmed in AWS documentation are
+named; what could not be confirmed offline is in 19.6 with the command the rehearsal runs.
+
+| Finding | Disposition |
+| --- | --- |
+| Codex P1 retry fences the replacement and drops the compromise; Opus P2-A R1 wedged after the profile is removed (F1, S2) | Fixed. A re-run of the same recovery keeps the session cutoff already in the policy, never a later one. The compromise decision is written into the policy (`R<hex id>SessionsCompromised`) and never dropped by a re-run without the flag; R2 reads it from the policy. A missing profile is expected once the record holds this recovery's R1 `begin` for the instance, whose profile and volume are used. The stand-in drops `IamInstanceProfile` after the disassociation (the profile shown in `DescribeInstances` is the associated one). Plants: re-run after a timed-out stop wait and after a read-back mismatch, both keeping the first cutoff; a re-run without the flag keeps the compromise. |
+| Codex P1 two operators lose an update (S1) | Out of scope by decision S1 (19.9). Added: when the policy holds this recovery's statements and the local record does not know them, R1 and R2 refuse: "this recovery was started elsewhere: copy its record folder here, or stop". |
+| Codex P1 the owners manifest not bound to R1 (F7) | Fixed: R2 checks `R1-owners.json`'s SHA-256 and list count against R1's pass record before using it. |
+| Codex P1, Opus P3 partial apply; Codex P2 apply outcome unknown (F8) | Fixed: `applied` is recorded only after `describe-addresses` shows the Elastic IP on the new instance; otherwise R2 stops for reconciliation. When `applying` is recorded and the state holds no instance, a running or pending `fbx-pilot-exchange` launched after the mark stops R2 for reconciliation. A state read that fails for any reason but "No instance found" is not taken as absence, in the apply and in the `state rm` reconciliation. |
+| Opus P2-B terminated old host refused at the plan (F2) | Fixed: an empty or null `before.instance` (and empty association fields) is accepted only when R1 recorded the instance `terminated`, `shutting-down` or `gone`; EC2's termination page says an instance's Elastic IP is disassociated at termination. The stand-in shows it. |
+| Opus P2-C a typo'd gone id; a vanished host in a second incident (F3) | Fixed: on the gone path the id must equal Terraform's `aws_instance.exchange` id, read before anything changes; with no readable state, R1 refuses. A vanished host in a second incident passes `--after` on the same proof plus F6. |
+| Codex P2 `--after` is not an incident (F6) | Fixed: `--after` needs `--approvals <sig> <sig>`, two signatures over the `new-incident` line (`recovery=<new id> gate=new-incident old=<instance to fence> new=- commit=<HEAD> head=after:<earlier id> evidence=-`), verified by verify-approvals.sh with signers from that commit on origin/main. |
+| Opus P2-D lists of an earlier journal (F4) | Fixed: lists carry `journal` (the hash of the journal's record at sequence 1, its launch, format `fbx-owners-3`); R8 compares only the lists of the restored journal's launch and counts and prints the others (`other-journal`). Lists without a journal (format 2) are counted, printed and left out. No pilot list exists yet (the daily unit is in this branch, not deployed). With no list of this journal, R8 stops for the waiver; new-host.sh `waive-owners` takes two signed `no-owners-list` approvals over R8's stop (its steps file) and puts the waiver into the host's r2.json. The hole this leaves: an operator could wipe the journal on purpose to escape a list; the waiver needs two signatures, and the stop names the lists left out. |
+| Opus P2-E rows still opening (F5) | Fixed: a listed row whose account the journal never opened, all its rows `opening`, is counted and printed (`opening-never-opened`), as prove-accounts ignores it. |
+| Codex P2 move and import metadata (F9) | Fixed: entries with `previous_address` or `change.importing` refuse. Deeper validation of the Elastic IP's expression (that it resolves to the new id) is a limitation the rehearsal covers (19.6). |
+| Codex P2 the plan can be swapped (F10) | Fixed: the saved plan is copied into the record folder (mode 600); that copy is shown, checked, digested and applied (`pilot-tf.sh show -json <copy>` and `apply <copy>`, accepted only for `<config>/recovery-*/R2-plan.tfplan`); `other.plan` is still refused. |
+| Codex P2 R5 over 600 s (F11) | Fixed: every R5 subprocess gets the time left, including the first probe and the cut query (whose default was 1,800 s); a completion after the deadline stops R5. Nothing widened. |
+| Codex P2, Opus P3 policy size (F12) | Fixed: before either role changes, each role's inline policies are listed and their non-whitespace characters plus the new `recovery-fence` are summed against IAM's 10,240-character aggregate per role (IAM quotas page: "Role policy size: 10,240 characters", white space not counted); over it, R1 stops. Retiring old statements is an owner-reviewed manual step in the runbook, not built. |
+| Codex P3 the cutoff second (F13) | Fixed: the cutoff is the second after the STS `Date` (`fence_clock` `aws-date+1s`). |
+| Opus P3s (F14) | Fixed: R9 and R11 files live in the record folder; the witness prints the line from the host's `r2.json` and `steps.jsonl` (`--r2`); the restart text says what works (a new recovery id, R1 `--after` with the approvals); verify-approvals.sh and new-host.sh require the release commit on `origin/main`; recover.sh checks for `curl`. `-var` with pilot-tf.sh: runbook 165 runs an old checkout's own pilot-tf.sh (unchanged); 211 and 251 pass `exchange_ami`, which now wins over pilot.tfvars, and `aws_instance.exchange` ignores AMI changes, so nothing is replaced; 349 passes `verifier_ami`, which now wins and would replace a running verifier whose AMI differs (`aws_instance.verifier` has no `ignore_changes`): that step now stops if the plan destroys or replaces anything; scripts: pilot-rollout.sh passes no `-var`; new-host.sh passes `exchange_ami` for a create. |
+| Not in this slice | The prove-accounts stop after an earlier lost owner or an abandoned holder (pre-existing; filed by the overseer). |
+
+### 19.9 What the scripts do not defend against
+
+- **S1. One operator machine owns a recovery.** Its record folder (`~/.config/fbx/recovery-<id>.jsonl`
+  and `recovery-<id>/`) is the authority. The scripts do not serialise two operators acting at once
+  (IAM has no conditional write for a role policy), and do not defend the milliseconds between a
+  check and its use against another process on the operator's machine. When the policy holds a
+  recovery's statements and the local record does not know them, R1 and R2 refuse: "this recovery
+  was started elsewhere: copy its record folder here, or stop".
+- **S2. The policy keeps what matters across machines.** A retry never advances an existing
+  session cutoff; the compromise decision is a statement Sid of that recovery, so a re-run without
+  the flag cannot drop it, and R2 reads it from the policy.
+- The owners list (19.10) is written by the host it protects.
+
+### 19.10 What the owners list cannot do
 
 The list is written by the exchange host itself. A host compromised before the disaster can write
 a false list, and its digest proves only that the list was not changed after it was written. What
