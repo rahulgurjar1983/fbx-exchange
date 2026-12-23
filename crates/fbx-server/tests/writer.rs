@@ -19100,6 +19100,160 @@ async fn an_ambiguous_report_with_a_fee_resolved_not_paid_is_refused_and_books_n
     replays_alike(&w, writer).await;
 }
 
+/// Ten minutes after [`PILOT_NOW`]: later than every record of the mainnet journal and every
+/// record a test writes at [`pilot_now`].
+fn pilot_later() -> UtcMicros {
+    UtcMicros::new(PILOT_NOW + 10 * 60 * 1_000_000)
+}
+
+/// Withdrawal 27's first preparation, as the fixture journals it.
+fn w27_first_preparation() -> (CustodyEvent, Position) {
+    let records = mainnet_journal();
+    let Body::Custody(preparation) = records[29].body.clone() else {
+        panic!("the fixture's preparation");
+    };
+    (preparation, records[29].position)
+}
+
+/// Asserts a full replay from the launch of `w`'s journal reaches every snapshot record the
+/// writer wrote in it, and reads all `count` records.
+async fn replays_every_snapshot_from_the_launch(w: &World, count: usize) {
+    let mut reader = JournalDb::connect_read_only(&w.writer_url)
+        .await
+        .expect("a read-only session");
+    let replayed = fbx_server::replay_from_launch(&mut reader)
+        .await
+        .expect("a full replay from the launch reaches the snapshot the writer wrote");
+    assert_eq!(
+        replayed.records,
+        u64::try_from(count).expect("a count"),
+        "{replayed:?}"
+    );
+}
+
+/// Issue #495: a repeated preparation writes nothing and moves nothing, so a snapshot after it
+/// names a state a full replay from the launch reaches.
+#[tokio::test]
+async fn a_repeated_preparation_then_a_snapshot_replays_from_the_launch() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let (preparation, first) = w27_first_preparation();
+    let count = writer.records().await.expect("records").len();
+    assert_eq!(
+        writer
+            .prepared(preparation, pilot_later())
+            .await
+            .expect("a repeat of the journaled preparation"),
+        first,
+        "the repeat answers the first record"
+    );
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "the repeat writes nothing"
+    );
+    writer
+        .snapshot(pilot_later())
+        .await
+        .expect("a snapshot after the repeat");
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+}
+
+/// Issue #495: a preparation refused after the writer read its own clock writes nothing and
+/// moves nothing, so a snapshot after it names a state a full replay from the launch reaches.
+#[tokio::test]
+async fn a_refused_preparation_then_a_snapshot_replays_from_the_launch() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let count = writer.records().await.expect("records").len();
+    refused(
+        "a bump with no authorization",
+        writer
+            .prepared(
+                w27_preparation(2, AttemptKind::Bump, 0).event,
+                pilot_later(),
+            )
+            .await,
+    );
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "the refusal writes nothing"
+    );
+    writer
+        .snapshot(pilot_later())
+        .await
+        .expect("a snapshot after the refusal");
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+}
+
+/// Issue #495, sequence A: withdrawal 27's send is in flight and a bump of it is authorized but
+/// not prepared; custody repeats the send's preparation later and the same pass completes the
+/// withdrawal. The snapshot after it is reached by a full replay from the launch, and by a
+/// restore of the older snapshot, written before the repeat, and its tail.
+#[tokio::test]
+async fn a_repeat_beside_an_unprepared_bump_replays_from_the_launch_and_an_older_snapshot() {
+    let w = world().await;
+    let other = world().await;
+    let records = mainnet_journal();
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_authorized(&mut writer, 2, "bump", &[W27_COIN, W27_OTHER_COIN])
+        .await
+        .expect("a bump of the send, authorized and not prepared");
+    let older = writer
+        .snapshot(pilot_now())
+        .await
+        .expect("the older snapshot, of the unprepared bump");
+    let (preparation, first) = w27_first_preparation();
+    assert_eq!(
+        writer
+            .prepared(preparation, pilot_later())
+            .await
+            .expect("custody repeats the send's preparation"),
+        first,
+        "the repeat answers the first record"
+    );
+    writer
+        .completed(W27, landing_of(&records[32]), pilot_later())
+        .await
+        .expect("the same pass completes the send");
+    let newer = writer
+        .snapshot(pilot_later())
+        .await
+        .expect("the newer snapshot, after the completion");
+    let reads = w27_reads(&writer);
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+    older_kept_newer_damaged(&w, &other, older, newer).await;
+    let db = JournalDb::connect(&w.writer_url, "standby", LEASE)
+        .await
+        .expect("the lease is free");
+    let restarted = Writer::start(
+        db,
+        other.store.clone(),
+        records[0].position.generation(),
+        pilot_later(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the older snapshot and its tail reach the newer snapshot record");
+    assert_eq!(
+        restarted.restored_from(),
+        Some(older),
+        "the start restores the older snapshot"
+    );
+    assert_eq!(
+        w27_reads(&restarted),
+        reads,
+        "the restored writer reads as the one that wrote the journal"
+    );
+}
+
 #[tokio::test]
 async fn the_writer_launches_no_pilot_rules_journal() {
     let rehearsal: serde_json::Value = serde_json::from_str(include_str!(
