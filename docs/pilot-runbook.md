@@ -1285,9 +1285,31 @@ made. It prints what it found. A new incident needs `--after <that recovery id> 
 prints (it names both recoveries and the instance to fence), kept in the record folder. It is
 accepted only for an instance launched after that fence (or a vanished one that is Terraform's
 exchange instance), and the earlier denies are kept. **It refuses a recovery whose statements the
-policy holds when this machine has no record of its R1: this recovery was started elsewhere; copy
-its record folder (`~/.config/fbx/recovery-<id>.jsonl` and `recovery-<id>/`) here, or stop.** One
-operator machine owns a recovery (plan 1zp 19.9).
+policy holds when this machine has no record of its R1: this recovery was started elsewhere.** One
+operator machine owns a recovery (plan 1zp 19.9). After every event R1 and R2 copy the record
+(`~/.config/fbx/recovery-<id>.jsonl` and `recovery-<id>/`) to
+`s3://fbx-pilot-database-backup-688090942172-us-west-2-an/recoveries/<id>/` with the operator's
+credentials, so the refusal names the copy and the command that puts it in place:
+`aws s3 cp --recursive --region us-west-2 s3://fbx-pilot-database-backup-688090942172-us-west-2-an/recoveries/<id>/ ~/.config/fbx/`.
+A copy R1 could not make does not stop the fence: R1 records it and prints `RECORD NOT COPIED`
+last, with the commands to copy it by hand; R2 does not start until the copy is present and equal
+by digest. R1 writes the role the old host's profile resolves to first (production's
+`fbx-pilot-writer` when it has none), so a stop between the two writes leaves the live role fenced.
+
+**A record lost with no copy** (the operator machine died before any copy was made): stop, and
+reconcile with the owner by hand; nothing scripts it. Read what the policy holds on both roles:
+`aws iam get-role-policy --role-name fbx-pilot-writer --policy-name recovery-fence` and the same for
+`fbx-pilot-cert-writer`. The statement Sids name the recovery (`R` and the id in hex): its
+`...Sessions` (or `...SessionsCompromised`) cutoff and its `...Instance` ARN. Keep the cutoff and the
+compromise Sid exactly as they are; if one role lacks the recovery's statements, the owner copies
+them from the other role, unchanged, with `aws iam put-role-policy`. Then rebuild the record on
+the new machine with the owner: `aws ec2 describe-instances --region us-east-1 --instance-ids <the
+ARN's instance>` for the old host, `bash deploy/aws/pilot-tf.sh state show -no-color aws_instance.exchange`
+for what R2 had done, and write the R1 `begin` and `pass` lines the scripts write (same fields,
+the fence time from the policy) into `~/.config/fbx/recovery-<id>.jsonl`, then run R1 again, which
+fetches the seal and the owners lists and keeps the cutoff. If R2 had already made a host, the owner
+decides between finishing it by hand and a new recovery id with `--after <id>` and the
+new-incident approvals.
 Then it stops the instance, removes its instance profile association, and puts on
 `fbx-pilot-cert-writer` and `fbx-pilot-writer` two statements named for this recovery: one denies
 every session issued before the fence time (`aws:TokenIssueTime`), the other every request from the
@@ -1346,9 +1368,13 @@ other resource and output a plain no-op, with no moved or imported object. Anyth
 applied**; the old instance can be put back with `terraform import aws_instance.exchange <old id>`.
 It copies the saved plan into the record folder (owner-only), checks that copy and applies that
 copy, by digest. After `apply` it requires a new instance id and `describe-addresses` showing the
-Elastic IP on it; an apply that made the instance but not the move, or a re-run that finds an
-instance launched since the apply began that Terraform did not record, or a state read that fails,
-**stops for reconciliation with the owner**. Then it moves the old
+Elastic IP on it. When `describe-addresses` does not show the address yet right after the apply,
+run R2 again: a re-run reconciles it from the state. An apply that made the instance but not the
+move, or a state read that fails, **stops for reconciliation with the owner**; an instance named
+`fbx-pilot-exchange` launched since the apply began (by AWS's clock) that Terraform did not record
+stops R2 until the operator has established whose it is. Before the plan R2 describes the old
+instance again: an old host terminated since R1 is recorded, and its unassociated address accepted.
+Then it moves the old
 host's pinned SSH key from `~/.config/fbx/pilot-exchange-known_hosts` into the evidence folder,
 pins the new host's key, runs the plays with `stack_running=false` (and the custody overlay with
 the two lists), and on the new host moves the play's fresh secrets directory to
@@ -1519,10 +1545,14 @@ result.** The witness repeats the following proofs.
    journal never opened (prove-accounts ignores it), `other-journal` for a list of an earlier
    journal on the same host (lists name their journal's launch; older lists without one are left
    out too), and `PASS owners: ...`. With no list of the recovered journal it stops; the owner's
-   path is two signatures of the line
-   `bash deploy/recovery/verify-approvals.sh <recovery id> no-owners-list --steps <steps.jsonl> --print` prints,
-   given to `bash deploy/recovery/new-host.sh <recovery id> waive-owners --steps <steps.jsonl> <signature> <signature>`,
-   which puts the waiver into the host's `r2.json`; then `recover.sh <recovery id> retry R8.prove_owners`. The witness compares each line's balances with the archive's last `balance` record for
+   path is two signatures of the line (with `D=~/.config/fbx/recovery-<recovery id>` and the new
+   host's `steps.jsonl` copied there)
+   `bash deploy/recovery/verify-approvals.sh <recovery id> no-owners-list --steps "$D/steps.jsonl" --print` prints,
+   given to `bash deploy/recovery/new-host.sh <recovery id> waive-owners --steps "$D/steps.jsonl" "$D/a.sig" "$D/b.sig"`,
+   which puts the waiver into the host's `r2.json`; then `recover.sh <recovery id> retry R8.prove_owners '<what was done>'`.
+   R8 rebuilds the signed line from its own evidence (this recovery, the old and new instance,
+   the commit, `H_archive` and the steps file as it stood at the stop) and refuses a waiver approved
+   for another stop or another recovery. The witness compares each line's balances with the archive's last `balance` record for
    that account at `H_archive`, and repeats the owners comparison from the lists in
    `/opt/fbx/recovery/<recovery id>/owners/`.
 

@@ -69,7 +69,16 @@ def compare(lists, host, proved, opened, journal):
         except ValueError as e:
             problems.append(f"the owners list {name} is not JSON: {e}")
             continue
-        named = raw.get("journal") if isinstance(raw, dict) and raw.get("format") == FORMAT else None
+        if not isinstance(raw, dict) or raw.get("format") not in (FORMAT, "fbx-owners-2") or not isinstance(raw.get("owners"), list):
+            problems.append(f"the owners list {name} is not a list these scripts know (format {raw.get('format') if isinstance(raw, dict) else '?'})")
+            continue
+        if raw.get("host") != host:
+            problems.append(f"the owners list {name} was taken on {raw.get('host')}, not the fenced host {host}")
+            continue
+        if raw.get("owners_sha256") != digest(raw["owners"]):
+            problems.append(f"the owners list {name} does not match its own digest: it was changed or cut short")
+            continue
+        named = raw.get("journal") if raw.get("format") == FORMAT else None
         if named != journal:
             others += 1
             lines.append(f"other-journal {name} journal {named or 'none'} (taken {raw.get('taken_at') if isinstance(raw, dict) else '?'}): left out")

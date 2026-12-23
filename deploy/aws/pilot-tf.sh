@@ -23,7 +23,12 @@ done
 umask 077
 module="$here/terraform/pilot"
 terraform -chdir="$module" init -input=false -reconfigure -backend-config="bucket=fbx-pilot-tfstate-$pilot_account" >/dev/null
-recovery_plan() { local d; d="$(dirname "$1")"; [ "$(basename "$1")" = R2-plan.tfplan ] && [ "$(dirname "$d")" = "$config" ] && [[ "$(basename "$d")" =~ ^recovery-[a-z0-9][a-z0-9-]{0,39}$ ]] && [ -f "$1" ]; }
+recovery_plan() {
+  local d
+  d="$(dirname "$1")"
+  [ "$(basename "$1")" = R2-plan.tfplan ] && [ "$(dirname "$d")" = "$config" ] && [[ "$(basename "$d")" =~ ^recovery-[a-z0-9][a-z0-9-]{0,39}$ ]] \
+    && [ ! -L "$1" ] && [ ! -L "$d" ] && [ -f "$1" ] && [ "$(cd "$d" && pwd -P)" = "$(cd "$config" && pwd -P)/$(basename "$d")" ]
+}
 case "${1:-}" in
   plan) exec terraform -chdir="$module" plan -input=false -var-file="$vars" "${@:2}" -out="$saved" ;;
   apply)

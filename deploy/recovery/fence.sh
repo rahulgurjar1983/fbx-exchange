@@ -35,12 +35,29 @@ here="$(cd "$(dirname "$0")" && pwd -P)"
 config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
 record="$config/recovery-$id.jsonl"
 evidence="$config/recovery-$id"
+bucket="fbx-pilot-database-backup-$pilot_account-$backup_region-an"
 began=0
+copy_failed=0
 json() { python3 -I -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
-note() { printf '{"recovery":"%s","step":"R1","event":"%s","time":"%s"%s}\n' "$id" "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${2:-}" >> "$record"; }
+mirror() {
+  aws s3 cp --recursive --only-show-errors --region "$backup_region" "$evidence" "s3://$bucket/recoveries/$id/recovery-$id" > "$config/.recovery-$id.copy.err" 2>&1 \
+    && aws s3 cp --only-show-errors --region "$backup_region" "$record" "s3://$bucket/recoveries/$id/recovery-$id.jsonl" >> "$config/.recovery-$id.copy.err" 2>&1
+}
+note() {
+  printf '{"recovery":"%s","step":"R1","event":"%s","time":"%s"%s}\n' "$id" "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${2:-}" >> "$record"
+  if ! mirror; then
+    copy_failed=1
+    printf '{"recovery":"%s","step":"R1","event":"mirror_failed","time":"%s","after":"%s"}\n' "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$record"
+  fi
+}
+copy_warning() {
+  [ "$copy_failed" = 1 ] || return 0
+  echo "RECORD NOT COPIED to s3://$bucket/recoveries/$id/ ($(tail -1 "$config/.recovery-$id.copy.err" 2>/dev/null)): copy it now, or R2 cannot start: aws s3 cp --recursive --region $backup_region $evidence s3://$bucket/recoveries/$id/recovery-$id && aws s3 cp --region $backup_region $record s3://$bucket/recoveries/$id/recovery-$id.jsonl" | tee /dev/stderr
+}
 refuse() {
   echo "FAIL R1: $*" >&2
   if [ "$began" = 1 ]; then note stop ",\"why\":$(json "$*")"; fi
+  copy_warning
   exit 1
 }
 account="$(aws sts get-caller-identity --query Account --output text)"
@@ -68,10 +85,10 @@ for r in "${roles[@]}"; do
     echo '{"PolicyDocument":{"Statement":[]}}' > "$evidence/R1-$r-before.json"
   fi
 done
-facts="$(python3 -I - "$id" "$after" "$evidence" "$arn" "$instance" "$host_given" "$record" "${roles[@]}" 2>&1 <<'PY'
+facts="$(python3 -I - "$id" "$after" "$evidence" "$arn" "$instance" "$host_given" "$record" "s3://$bucket/recoveries/$id" "$config" "${roles[@]}" 2>&1 <<'PY'
 import json, re, sys
 from datetime import datetime
-rid, after, evidence, arn, instance, given, record, roles = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8:]
+rid, after, evidence, arn, instance, given, record, copy, config, roles = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8], sys.argv[9], sys.argv[10:]
 fences, compromised, foreign, mine = {}, set(), [], set()
 for role in roles:
     for s in json.load(open(f"{evidence}/R1-{role}-before.json"))["PolicyDocument"].get("Statement", []):
@@ -91,7 +108,8 @@ if foreign:
 begins = [json.loads(l) for l in open(record) if l.strip() and '"step":"R1","event":"begin"' in l]
 if (rid in fences or mine) and not begins:
     sys.exit(f"recovery-fence holds recovery {rid}'s statements and this machine has no record of its R1: this recovery was started elsewhere. "
-             f"Copy its record folder (recovery-{rid}.jsonl and recovery-{rid}/) here, or stop")
+             f"Its record is copied at {copy}/: fetch it with 'aws s3 cp --recursive --region us-west-2 {copy}/ {config}/' and run this again, "
+             f"or stop (a record lost with no copy: runbook R1)")
 if mine and mine != {arn}:
     sys.exit(f"recovery-fence already holds recovery {rid}'s fence of {sorted(mine)}; {arn} is another instance, perhaps the host this recovery made. "
              f"If this is a new incident, use a new recovery id with --after {rid} and the new-incident approvals. Nothing was fenced")
@@ -162,10 +180,12 @@ if [ -n "$after" ]; then
   bash "$here/verify-approvals.sh" "$id" new-incident --after "$after" --instance "$instance" "${approvals[@]}" > "$evidence/R1-new-incident.txt" 2>&1 \
     || refuse "the new-incident approvals do not verify: $(tail -2 "$evidence/R1-new-incident.txt"). Nothing was fenced"
 fi
+roles=(fbx-pilot-writer fbx-pilot-cert-writer)
 if [ -n "$profile" ]; then
   aws iam get-instance-profile --instance-profile-name "$profile" --output json > "$evidence/R1-profile.json" || refuse "the instance profile $profile could not be read. Nothing was fenced"
   role="$(python3 -I -c 'import json, sys; print(" ".join(r["RoleName"] for r in json.load(open(sys.argv[1]))["InstanceProfile"]["Roles"]))' "$evidence/R1-profile.json")"
   case " ${roles[*]} " in *" $role "*) ;; *) refuse "the instance profile $profile holds the role '$role', not one of the fenced roles ${roles[*]}. Nothing was fenced" ;; esac
+  [ "$role" = fbx-pilot-writer ] || roles=(fbx-pilot-cert-writer fbx-pilot-writer)
 fi
 fence_doc() {
   python3 -I - "$id" "$1" "$arn" "$evidence/R1-$2-before.json" "$3" <<'PY'
@@ -270,7 +290,6 @@ case "$state" in
     [ "$after_state" = stopped ] || refuse "instance $instance is $after_state, not stopped"
     ;;
 esac
-bucket="$(bash "$here/../aws/pilot-tf.sh" output -raw database_backup_bucket)"
 aws s3api list-objects-v2 --region "$backup_region" --bucket "$bucket" --prefix "secrets/$host-" --query "sort_by(Contents || \`[]\`, &LastModified)[-1].Key" --output json > "$evidence/R1-seal.json" \
   || refuse "the sealed secrets of $host could not be listed"
 seal="$(python3 -I -c 'import json, sys; k = json.load(open(sys.argv[1])); print(k if isinstance(k, str) else "none")' "$evidence/R1-seal.json")"
@@ -305,3 +324,4 @@ echo "seal $seal"
 echo "owners $lists lists of $host kept in $evidence/owners"
 [ "$seal" != none ] || echo "no sealed secrets of $host: R2 refuses; stop and tell the owner"
 [ "$compromise" = no ] || echo "a suspected compromise is recorded: R2 refuses the restore path (plan 1zp 19.3 B); stop and tell the owner"
+copy_warning

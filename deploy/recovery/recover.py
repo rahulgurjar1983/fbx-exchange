@@ -355,6 +355,10 @@ def r8_owners(rec, inputs, ctx):
         stop_unless(waiver.get("statement") and len(waiver.get("principals") or []) == 2,
                     f"R8: {problems[0]}. The owner's path: two signed no-owners-list approvals (verify-approvals.sh {rec.rid} no-owners-list --steps <this steps.jsonl>), "
                     f"given to new-host.sh {rec.rid} waive-owners, then retry R8.prove_owners")
+        expected = waiver_lines(rec, r2, journal, bool(lists))
+        stop_unless(waiver["statement"] in expected,
+                    f"R8: the owners waiver in r2.json is not the line this recovery's evidence rebuilds ({waiver['statement']!r}; this recovery's: {expected}): "
+                    f"it was approved for another stop or another recovery")
         line = f"PASS owners: no list of the recovered journal; waived by {waiver['principals'][0]} and {waiver['principals'][1]} ({waiver['statement']})"
         print(line)
         rec.say(line)
@@ -362,6 +366,28 @@ def r8_owners(rec, inputs, ctx):
     stop_unless(not problems, "R8: " + "; ".join(problems))
     return {"accounts": len(re.findall(r"^account ", proof.stdout, re.M)), "lost_owners": re.findall(r"^lost-owner (\S+) ", proof.stdout, re.M),
             "owners_lists": len(lists), "journal": journal}
+
+
+def waiver_lines(rec, r2, journal, had_lists):
+    lines = []
+    common = f"fbx-recovery-approval-1 recovery={rec.rid} gate=no-owners-list old={r2['old_instance']}"
+    if not had_lists and r2.get("owners_evidence"):
+        lines.append(f"{common} new=- commit={r2['commit']} head=- evidence={r2['owners_evidence']}")
+    raw = rec.record.read_bytes().splitlines(keepends=True)
+    stops = []
+    for n, line in enumerate(raw):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("step") == "R8.prove_owners" and event.get("event") == "stop":
+            stops.append((n, event))
+    if stops:
+        n, event = stops[-1]
+        if str(event.get("why", "")).startswith(f"R8: {owners.NO_LIST} {journal} "):
+            evidence = hashlib.sha256(b"".join(raw[:n + 1])).hexdigest()
+            lines.append(f"{common} new={r2['new_instance']} commit={r2['commit']} head={rec.value('R6.catch_up', 'h_archive')} evidence={evidence}")
+    return lines
 
 
 FUNCTIONS = dict(zip(STEPS, (r4, r5, r6, r7, r8_keys, r8_owners)))

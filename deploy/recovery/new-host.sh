@@ -41,9 +41,34 @@ config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
 record="$config/recovery-$id.jsonl"
 evidence="$config/recovery-$id"
 known="$config/pilot-exchange-known_hosts"
+bucket="fbx-pilot-database-backup-$pilot_account-us-west-2-an"
 began=0
 json() { python3 -I -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
-note() { printf '{"recovery":"%s","step":"R2","event":"%s","time":"%s"%s}\n' "$id" "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${2:-}" >> "$record"; }
+mirror() {
+  aws s3 cp --recursive --only-show-errors --region us-west-2 "$evidence" "s3://$bucket/recoveries/$id/recovery-$id" > "$config/.recovery-$id.copy.err" 2>&1 \
+    && aws s3 cp --only-show-errors --region us-west-2 "$record" "s3://$bucket/recoveries/$id/recovery-$id.jsonl" >> "$config/.recovery-$id.copy.err" 2>&1
+}
+note() {
+  printf '{"recovery":"%s","step":"R2","event":"%s","time":"%s"%s}\n' "$id" "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${2:-}" >> "$record"
+  if [ "$1" != stop ] && ! mirror; then refuse "the record could not be copied to s3://$bucket/recoveries/$id/ after '$1': $(tail -1 "$config/.recovery-$id.copy.err"); copy it, then run this again"; fi
+  [ "$1" != stop ] || mirror || echo "the record could not be copied after the stop: $(tail -1 "$config/.recovery-$id.copy.err")" >&2
+}
+copy_confirmed() {
+  local got
+  mirror || refuse "the record could not be copied to s3://$bucket/recoveries/$id/: $(tail -1 "$config/.recovery-$id.copy.err"); R2 starts only with the record's copy in place"
+  got="$(mktemp -d)"
+  aws s3 cp --recursive --only-show-errors --region us-west-2 "s3://$bucket/recoveries/$id" "$got" > "$config/.recovery-$id.copy.err" 2>&1 \
+    || { rm -rf "$got"; refuse "the record's copy at s3://$bucket/recoveries/$id/ could not be read back: $(tail -1 "$config/.recovery-$id.copy.err")"; }
+  python3 -I - "$record" "$evidence" "$got" "$id" <<'PY' || { rm -rf "$got"; refuse "the record's copy at s3://$bucket/recoveries/$id/ is not equal to this record by digest; R2 starts only with an equal copy"; }
+import hashlib, sys
+from pathlib import Path
+record, evidence, got, rid = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+pairs = [(record, got / f"recovery-{rid}.jsonl")] + [(p, got / f"recovery-{rid}" / p.relative_to(evidence)) for p in evidence.rglob("*") if p.is_file()]
+sys.exit(0 if all(digest(a) == digest(b) for a, b in pairs) else 1)
+PY
+  rm -rf "$got"
+}
 has() { grep -qF "\"step\":\"R2\",\"event\":\"$1\"" "$record"; }
 field() { python3 -I -c 'import json, sys; r = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]; m = [l for l in r if l.get("step") == sys.argv[2] and l.get("event") == sys.argv[3]]; print(m[-1].get(sys.argv[4], "") if m else "")' "$record" "$1" "$2" "$3"; }
 refuse() {
@@ -104,9 +129,10 @@ PY
 account="$(aws sts get-caller-identity --query Account --output text)"
 [ "$account" = "$pilot_account" ] || refuse "these AWS credentials are account $account, not the pilot's $pilot_account; use AWS_PROFILE=fbx-pilot"
 if [ ! -f "$record" ] || ! grep -qF '"step":"R1","event":"pass"' "$record"; then
-  [ "$(server_fence)" = absent ] || refuse "recovery-fence holds recovery $id's statements and this machine has no record of its R1: this recovery was started elsewhere. Copy its record folder (recovery-$id.jsonl and recovery-$id/) here, or stop"
+  [ "$(server_fence)" = absent ] || refuse "recovery-fence holds recovery $id's statements and this machine has no record of its R1: this recovery was started elsewhere. Its record is copied at s3://$bucket/recoveries/$id/: fetch it with 'aws s3 cp --recursive --region us-west-2 s3://$bucket/recoveries/$id/ $config/' and run this again, or stop (a record lost with no copy: runbook R1)"
   refuse "recovery $id has no passed R1: fence the old host first (deploy/recovery/fence.sh)"
 fi
+copy_confirmed
 if [ "$mode" = waive-owners ]; then
   has pass || refuse "waive-owners follows a passed R2; recovery $id has none"
   bash "$here/verify-approvals.sh" "$id" no-owners-list --steps "$waive_steps" "${waive_sigs[@]}" > "$evidence/R2-waive-owners.txt" 2>&1 \
@@ -133,7 +159,7 @@ fence_state="$(server_fence)"
 case "$fence_state" in
   fenced) ;;
   compromised) refuse "recovery-fence records a suspected compromise for recovery $id: the restore path brings back the old secrets, and the rotation procedure is not written (plan 1zp 19.3 B); stop and tell the owner" ;;
-  *) refuse "recovery-fence does not hold recovery $id's whole fence on both writer roles ($fence_state): run R1 again on this machine" ;;
+  *) refuse "recovery-fence does not hold recovery $id's whole fence on both writer roles ($fence_state). R1 refuses after its pass, so do not run it again: wait a minute and run R2 again (IAM is eventually consistent); if this persists, the policy was changed by hand: reconcile it with the owner as for a lost record (runbook R1)" ;;
 esac
 old="$(field R1 pass old_instance)"
 old_host="$(field R1 pass old_host)"
@@ -219,11 +245,11 @@ if ! has applied && has applying; then
       note applied ",\"new_instance\":\"$made\",\"reconciled\":\"yes\""
       ;;
     absent)
-      mark="$(field R2 applying time)"
+      mark="$(field R2 applying aws_time)"
       aws ec2 describe-instances --region "$region" --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=pending,running --output json > "$evidence/R2-running.json" \
         || refuse "the running exchange instances could not be listed"
       stray="$(python3 -I -c 'import json, sys; from datetime import datetime; m = datetime.fromisoformat(sys.argv[2].replace("Z", "+00:00")); print(" ".join(i["InstanceId"] for r in json.load(open(sys.argv[1]))["Reservations"] for i in r["Instances"] if i["InstanceId"] != sys.argv[3] and datetime.fromisoformat(i["LaunchTime"].replace("Z", "+00:00")) >= m))' "$evidence/R2-running.json" "$mark" "$old")"
-      [ -z "$stray" ] || refuse "an apply began at $mark and Terraform's state holds no instance, but $stray was launched since: reconcile it by hand with the owner (import it or terminate it) before running this again"
+      [ -z "$stray" ] || refuse "an apply began at $mark (AWS's clock) and Terraform's state holds no instance, but an instance named fbx-pilot-exchange ($stray) was launched since: first establish whose it is (this apply's, or another's) with the owner and reconcile it, before running this again"
       ;;
     *) refuse "Terraform's state could not be read ($(tail -2 "$evidence/R2-state-after.txt.err")): a failed read is not proof the apply made nothing" ;;
   esac
@@ -245,6 +271,17 @@ if ! has applied; then
       tf state rm aws_instance.exchange > "$evidence/R2-state-rm.txt" || refuse "terraform state rm aws_instance.exchange failed; run this again: it checks whether the entry is gone"
       note removed ",\"old_instance\":\"$old\""
     fi
+  fi
+  if [ "$old_state" != terminated ] && [ "$old_state" != shutting-down ] && [ "$old_state" != gone ]; then
+    rc=0
+    aws ec2 describe-instances --region "$region" --instance-ids "$old" --output json > "$evidence/R2-old.json" 2> "$evidence/R2-old.err" || rc=$?
+    if [ "$rc" != 0 ]; then
+      grep -qF InvalidInstanceID.NotFound "$evidence/R2-old.err" || refuse "the old instance $old could not be described: $(cat "$evidence/R2-old.err")"
+      old_state=gone
+    else
+      old_state="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["Reservations"][0]["Instances"][0]["State"]["Name"])' "$evidence/R2-old.json")"
+    fi
+    note old_state ",\"old_instance\":\"$old\",\"state\":\"$old_state\""
   fi
   tf plan -var "exchange_ami=$image" > "$evidence/R2-plan.txt" || refuse "terraform plan failed: $(tail -5 "$evidence/R2-plan.txt")"
   copy="$evidence/R2-plan.tfplan"
@@ -317,11 +354,14 @@ PY
   note planned ",\"plan_sha256\":\"$checked\""
   checkout
   [ "$(sha256sum "$copy" | cut -d' ' -f1)" = "$checked" ] || refuse "the checked plan copy changed after it was checked; nothing was applied"
-  note applying ",\"plan_sha256\":\"$checked\""
+  curl -sSI --max-time 10 https://sts.us-east-1.amazonaws.com/ > "$evidence/R2-aws-clock.txt" || refuse "AWS's clock could not be read (curl -I https://sts.us-east-1.amazonaws.com/); the apply's mark comes from it"
+  aws_time="$(python3 -I -c 'import sys; from email.utils import parsedate_to_datetime; d = next((l.split(":", 1)[1].strip() for l in open(sys.argv[1]).read().splitlines() if l.lower().startswith("date:")), None); d or sys.exit("no Date header"); print(parsedate_to_datetime(d).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$evidence/R2-aws-clock.txt")" \
+    || refuse "AWS's clock could not be read: no Date header"
+  note applying ",\"plan_sha256\":\"$checked\",\"aws_time\":\"$aws_time\""
   tf apply "$copy" > "$evidence/R2-apply.txt" || refuse "terraform apply failed: $(tail -5 "$evidence/R2-apply.txt"); run this again: it reads the state and the Elastic IP to see what the apply did"
   new="$(tf output -raw exchange_instance_id)"
   [[ "$new" =~ ^i-[0-9a-f]{8,17}$ ]] && [ "$new" != "$old" ] || refuse "the apply left exchange_instance_id '$new', not a new instance"
-  address_on "$new" || refuse "the apply made $new but the Elastic IP is not on it: reconcile it by hand with the owner before running this again"
+  address_on "$new" || refuse "the apply made $new but describe-addresses does not show the Elastic IP on it yet: run R2 again; a re-run reconciles it from the state (if the address still is not on it, the apply did not finish: reconcile it with the owner)"
   note applied ",\"new_instance\":\"$new\""
 fi
 new="$(field R2 applied new_instance)"
@@ -374,10 +414,10 @@ PY
 [ -z "$problems" ] || refuse "the new host is not ready for R3: $problems"
 rm -rf "$evidence/host"
 mkdir -p "$evidence/host/owners"
-python3 -I - "$evidence" "$id" "$old" "$old_host" "$new" "$commit" "$phase" "$(field R1 pass fence)" "$seal" "$waiver_statement" "$waiver_principals" <<'PY' || refuse "the host record could not be made"
+python3 -I - "$evidence" "$id" "$old" "$old_host" "$new" "$commit" "$phase" "$(field R1 pass fence)" "$seal" "$waiver_statement" "$waiver_principals" "$(field R1 pass owners_evidence)" <<'PY' || refuse "the host record could not be made"
 import hashlib, json, shutil, sys
 from pathlib import Path
-evidence, rid, old, old_host, new, commit, phase, fence, seal, statement, principals = sys.argv[1:12]
+evidence, rid, old, old_host, new, commit, phase, fence, seal, statement, principals, owners_evidence = sys.argv[1:13]
 evidence = Path(evidence)
 listing = json.load(open(evidence / "R1-owners.json"))
 owners = []
@@ -389,7 +429,7 @@ for item in listing["lists"]:
     owners.append(item)
 waiver = {"statement": statement, "principals": principals.split()} if statement else None
 record = {"format": "fbx-recovery-r2-1", "recovery": rid, "old_instance": old, "old_host": old_host, "new_instance": new, "commit": commit,
-          "phase": phase, "fence": fence, "seal": seal, "owners": owners, "owners_waiver": waiver}
+          "phase": phase, "fence": fence, "seal": seal, "owners": owners, "owners_waiver": waiver, "owners_evidence": owners_evidence}
 (evidence / "host" / "r2.json").write_text(json.dumps(record, sort_keys=True, indent=1) + "\n")
 PY
 host_record_copy
