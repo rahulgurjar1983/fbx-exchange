@@ -210,7 +210,8 @@ active.
   under US$90 (US$450 in phase 2) and priced. The lifetime funding budget (US$300 for the first phase) is a procedure,
   not code (plan 1zs section 3.6).
 - **Gas.** The ETH house is funded only up to 0.01 ETH, and a gas top-up to a deposit address is
-  1.5 times the sweep's estimated fee. ETH counts in holdings like the rest.
+  1.5 times the sweep's fee bound less the address's final ETH balance, never below 0
+  (fbx-custody spec 6, decision 5). ETH counts in holdings like the rest.
 - **The certification profile's budget.** The profile of section 1 is funded once, with no
   replenishment: at most 30,000 sat of BTC, of which one customer deposit is 10,000 sat (the rail's
   minimum) and the remaining 20,000 sat is the house fee allowance (`python3 -c
@@ -308,17 +309,24 @@ These amend fbx-custody's spec 3.
 - **The node backend on mainnet.** `chain_network` accepts `main` only for the authorised pilot
   journal (section 1). It refuses `main` for a test journal and a test chain for a mainnet one.
 - **Finality.** Bitcoin: 6 confirmations. Ethereum: at or below the agreed finalized cut (below).
-- **Bitcoin wallet.** On mainnet the backend never creates a wallet. It refuses a wallet that is
-  missing, unencrypted or not a descriptor wallet. It unlocks the wallet for one signing call and
-  locks it again at once. The passphrase is an AWS SSM SecureString (KMS) that only the instance
-  role reads. Change pays the rail's journaled house address (Bitcoin Core's `changeAddress`
-  option), never a fresh internal address, so replay can hold every output of a signed
-  transaction to an active owner wallet or the house. In a mainnet journal `house_address` carries
+- **Bitcoin wallet.** On mainnet the backend never creates a wallet. Under Variant M (plan 1zs),
+  the only form a mainnet journal runs in the pilot, it refuses a wallet that is missing, not a
+  descriptor wallet, holds a private key or is encrypted: the node holds a watch-only wallet of
+  the hardware wallet's public keys, nothing is unlocked, the device signs a PSBT the wallet made,
+  and the automated custody service refuses a mainnet journal (fbx-custody spec 6, decision 1).
+  The automated variant instead refuses a wallet that is missing, unencrypted or not a descriptor
+  wallet, unlocks it for one signing call and locks it again at once; its passphrase is an AWS SSM
+  SecureString (KMS) that only the instance role reads. In both, change pays the rail's journaled
+  house address (Bitcoin Core's `changeAddress` option), never a fresh internal address, so
+  replay can hold every output of a signed transaction to an active owner wallet or the house. In a mainnet journal `house_address` carries
   both operators' signatures (spec 1c).
-- **Ethereum keys.** One BIP-39 seed in SSM like the passphrase. Account `i`'s address is
-  `m/44'/60'/0'/0/<i>`, and `i` is journaled with its `deposit_address`. The house address is index
-  0. Signing follows spec 3b: Alloy's primitives and RLP, and an EIP-1559 envelope proved against
-  anvil and the step-0 parser.
+- **Ethereum keys.** Account `i`'s address is `m/44'/60'/0'/0/<i>`, and `i` is journaled with its
+  `deposit_address`. The house address is index 0. Under Variant M no seed is on a server: the
+  adapter derives addresses from the account extended public key the hardware wallet exports, each
+  checked on the device's screen, and the device signs (fbx-custody spec 6, decision 2). The
+  automated variant keeps one BIP-39 seed in SSM like the passphrase. Transactions are EIP-1559
+  envelopes built and checked by custody's own codec, proved against anvil and the step-0 parser
+  (fbx-custody spec 6, decision 4).
 - **Sweeps.** USDT at a deposit address must reach the house address before it can pay a
   withdrawal, and the deposit address first needs gas. Spec 3b (slice 7) designs their records and
   state machine: authorisation, nonce ownership, the backup gate, fees from the ETH house,
@@ -452,8 +460,12 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
 
 - The two operator Ed25519 keys are made on Rahul's two devices; only their public halves go into
   the launch.
-- The Bitcoin wallet's descriptors (with private keys, ranged, so every derived address is covered)
-  and the Ethereum seed are encrypted with `age` to two of Rahul's `age` keys. **Either key alone
+- Under Variant M no private descriptor or seed exists off the hardware wallet: its seed words,
+  kept offline by Rahul, are the key backup, the `age` backups below hold only the public
+  descriptors and the account extended public keys, and the drill's test signature comes from the
+  recovery signer (plan 1zs section 2.3; fbx-custody spec 6, decision 2). For the automated
+  variant: the Bitcoin wallet's descriptors (with private keys, ranged, so every derived address
+  is covered) and the Ethereum seed are encrypted with `age` to two of Rahul's `age` keys. **Either key alone
   decrypts:** this is for recovery, not two-person control. Copies go to S3 (versioned, Object
   Lock) and to one offline device.
 - **The restore drill**, before funding and again whenever the wallet's descriptor range grows: load

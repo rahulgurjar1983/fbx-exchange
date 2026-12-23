@@ -132,12 +132,13 @@ wallet, so the second job is gone. The first job is done by five mechanisms inst
 4. **The adapter checks the whole transaction, twice.** The journal authorizes only destination,
    amount and inputs or nonce, not the full transaction or its fee (spec 1c, "What replay cannot
    check"), and a format change to authorize a digest is not worth it here. So before the device is
-   asked, the adapter decodes the unsigned transaction itself (rust-bitcoin; Alloy for Ethereum) and
-   refuses it unless it matches its attempt kind and rail. Every kind: the inputs are exactly the
-   authorized outpoints (Bitcoin) or the sender and nonce are the authorized ones (Ethereum), and
-   the fee, from input values read on our own node or the fee bound, is at most the cap. The chain
-   id and token are the rail's, per plan 1zr section 3: chain id 1 and Tether's pinned contract on
-   a mainnet journal, the network's chain id (11,155,111 Sepolia, 31,337 anvil) and the rail's
+   asked, the adapter decodes the unsigned transaction itself (rust-bitcoin; for Ethereum the
+   adapter's own EIP-1559 codec, fbx-custody spec 6 decision 4) and refuses it unless it matches
+   its attempt kind and rail. Every kind: the inputs are exactly the authorized outpoints
+   (Bitcoin) or the sender and nonce are the authorized ones (Ethereum), and the fee, from input
+   values read on our own node or the fee bound, is at most the cap. The chain id and token are
+   the rail's, per plan 1zr section 3: chain id 1 and Tether's pinned contract on a mainnet
+   journal, the network's chain id (11,155,111 Sepolia, 31,337 anvil) and the rail's
    `token` on a rehearsal journal; `tb` or `bcrt` Bitcoin addresses there. **`send` or `bump` of a
    withdrawal:** on Bitcoin one output pays exactly `amount` to `destination` and any other pays
    the journaled house address; on Ethereum the house is the sender, `to` is the token,
@@ -401,8 +402,10 @@ So the holdings stop, not any flow key, is the real bound, as spec 1m says.
 ### 3.5 The holdings stop: code, with a procedure for the phase change
 
 **Code.** In Variant M the unattended monitor prices all holdings each minute and posts
-`funding_stop` (spec 1m section 3), as the custody service would. Its threshold is a constant with
-two allowed values, US$100 and US$500 (resume under US$90 and US$450). It starts at US$100.
+`funding_stop` (spec 1m section 3), as the custody service would. The monitor and the device
+sessions are one long-running adapter process, the one lease holder; a device session is a
+sub-task of it, and a lost lease ends both (fbx-custody spec 6, decision 7). Its threshold is a
+constant with two allowed values, US$100 and US$500 (resume under US$90 and US$450). It starts at US$100.
 Replay cannot check the dollar figure (spec 1c, "What replay cannot check").
 
 **Procedure for US$500.** Phase 2 starts only when all of these hold, and the owner signs the
@@ -2297,7 +2300,7 @@ alone; the age rule adds the rest). Slice 4 sits inside Variant M's adapter esti
 | Need | Considered | Choice |
 | --- | --- | --- |
 | Signing a Bitcoin PSBT on a hardware wallet with no broadcast | Our own device code; vendor apps (they can broadcast); Bitcoin Core's external signer with HWI | **HWI** (Bitcoin Core's Hardware Wallet Interface, 2.0 or newer, which Bitcoin Core's `-signer` uses) to sign a PSBT our watch-only wallet made. Sources: [HWI with Bitcoin Core](https://hwi.readthedocs.io/en/latest/examples/bitcoin-core-usage.html), [Bitcoin Core external signer](https://github.com/bitcoin/bitcoin/blob/master/doc/external-signer.md). **Not spiked:** slice 4 runs it against the emulator first and pins its real output |
-| Signing an EIP-1559 transaction on a hardware wallet with no broadcast | Our own Ledger APDU code; Foundry's `cast mktx --ledger` / `--trezor` | **`cast mktx`**, which "builds and signs a transaction, without publishing it" ([Foundry](https://getfoundry.sh/cast/reference/cast-mktx)). **Not spiked** |
+| Signing an EIP-1559 transaction on a hardware wallet with no broadcast | Our own Ledger APDU code; Foundry's `cast mktx --ledger` / `--trezor` | **Per fbx-custody spec 6, decision 4:** the adapter builds and checks the bytes with its own codec, and the tool that drives the device is chosen by custody's H3 spike against that decision's requirement. `cast mktx`, which "builds and signs a transaction, without publishing it" ([Foundry](https://getfoundry.sh/cast/reference/cast-mktx)), is one candidate. **Not spiked** |
 | A per-account daily deposit cap | A provider's limits; an outside rate limiter | **A journal key:** only the journal can make replay reach the same answer years later |
 | The lifetime budget in dollars | A key per asset | **A procedure with a report:** two per-asset keys would not add up to dollars, and a second format change is not worth it for a US$300 phase |
 
