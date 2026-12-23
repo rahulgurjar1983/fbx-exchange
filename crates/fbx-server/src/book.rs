@@ -31,6 +31,30 @@ pub(crate) const EXECUTION_PAUSED: &str = "a failed execution waits while its ra
 /// Why a recovery preparation alone is refused (plan 1zs R1x; plan 1zzc, recovery form (b)).
 pub(crate) const RECOVERY_ALONE: &str = "a recovery preparation is taken only with its final completion or, on Ethereum, its final failed execution";
 
+/// Why a custody call of recovery form (b) is refused unless its withdrawal is `ambiguous` (plan
+/// 1zzc section 15): on R1x's expired, paused-rail path the failed execution waits, as
+/// [`EXECUTION_PAUSED`] says. Replay's own path is not changed by it.
+pub(crate) const RECOVERY_EXECUTED_AMBIGUOUS: &str =
+    "a recovery with its failed execution is taken only from an ambiguous withdrawal";
+
+/// The withdrawal a pilot-rules `withdrawal_prepared` names, if `event` is one.
+fn preparation_id(event: &CustodyEvent) -> Option<u64> {
+    let CustodyEvent::Pilot(pilot) = event else {
+        return None;
+    };
+    let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_ref() else {
+        return None;
+    };
+    let CustodyEvent::WithdrawalPrepared { id, .. } = base.as_ref() else {
+        return None;
+    };
+    Some(*id)
+}
+
+/// Why the writer refuses a recovery call of a journaled preparation whose final outcome is not
+/// that attempt's live one (plan 1zzc section 15).
+pub(crate) const RECOVERY_REPEAT: &str = "a recovery of a journaled preparation answers only its live final outcome with the same fields";
+
 /// What a recovery preparation is journaled with, in its transaction (plan 1zs R1x; plan
 /// 1zzc, recovery form (b)).
 #[derive(Debug, Clone, Copy)]
@@ -1508,6 +1532,97 @@ impl Book {
             return Err(WriterError::refused("not a recovery preparation"));
         }
         self.prepare_inner(tx, event, Some(RecoveryFinal::Execution(landing, gas)))
+    }
+
+    /// Writes a custody call of a recovery and its final outcome `then` (plan 1zzc section 15):
+    /// a call whose preparation the journal holds is answered by [`Self::recovery_repeat`],
+    /// any other is written as [`Self::prepare_recovery`], [`Self::prepare_recovery_with_gas`]
+    /// or [`Self::prepare_recovery_executed`] writes it, the last only for an `ambiguous`
+    /// withdrawal. Replay calls those three, never this.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, on a test-rules journal, as those three refuse, for a failed
+    /// execution of a withdrawal
+    /// that is not `ambiguous` ([`RECOVERY_EXECUTED_AMBIGUOUS`]), and for a journaled
+    /// preparation called with other terms or another final outcome.
+    pub(crate) fn recover(
+        &mut self,
+        tx: &mut Tx,
+        event: &CustodyEvent,
+        then: RecoveryFinal,
+    ) -> Result<Position, WriterError> {
+        if !self.custody()?.terms().is_pilot_rules() {
+            return Err(WriterError::refused(
+                "pilot records require a pilot-rules journal: a pilot-rules kind is refused in a test journal",
+            ));
+        }
+        if let Some(first) = self.recovery_repeat(event, then)? {
+            return Ok(first);
+        }
+        match then {
+            RecoveryFinal::Completion(landing, None) => self.prepare_recovery(tx, event, landing),
+            RecoveryFinal::Completion(landing, Some(gas)) => {
+                self.prepare_recovery_with_gas(tx, event, landing, gas)
+            }
+            RecoveryFinal::Execution(landing, gas) => {
+                if let Some(id) = preparation_id(event)
+                    && !self.custody()?.operation_ambiguous(id)?
+                {
+                    return Err(WriterError::refused(RECOVERY_EXECUTED_AMBIGUOUS));
+                }
+                self.prepare_recovery_executed(tx, event, landing, gas)
+            }
+        }
+    }
+
+    /// The journaled preparation a repeated recovery call answers (plan 1zzc section 15): `None`
+    /// when the journal holds no preparation of the call's attempt; its position when it holds
+    /// one with the call's terms whose live completion, or live failed execution, is `then` with
+    /// the same fields and gas. Changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a stale fence, other terms, and a final outcome that is not the attempt's live
+    /// one.
+    fn recovery_repeat(
+        &self,
+        event: &CustodyEvent,
+        then: RecoveryFinal,
+    ) -> Result<Option<Position>, WriterError> {
+        let CustodyEvent::Pilot(pilot) = event else {
+            return Ok(None);
+        };
+        let fbx_journal::PilotEvent::Prepared { base, fence } = pilot.as_ref() else {
+            return Ok(None);
+        };
+        let CustodyEvent::WithdrawalPrepared { id, attempt, .. } = base.as_ref() else {
+            return Ok(None);
+        };
+        let custody = self.custody()?;
+        let Some(first) = custody.preparation_of(*id, *attempt) else {
+            return Ok(None);
+        };
+        custody.check_fence(*fence)?;
+        custody.prepare_repeat_check(event)?;
+        let (RecoveryFinal::Completion(landing, _) | RecoveryFinal::Execution(landing, _)) = then;
+        if landing.attempt != *attempt {
+            return Err(WriterError::refused(RECOVERY_REPEAT));
+        }
+        let outcome = match then {
+            RecoveryFinal::Completion(landing, None) => {
+                custody.refuse_without_gas(*id, crate::ledgers::GAS_NEEDED)?;
+                custody.complete_check(*id, landing)?
+            }
+            RecoveryFinal::Completion(landing, Some(gas)) => {
+                custody.complete_gas_check(*id, landing, gas)?
+            }
+            RecoveryFinal::Execution(landing, gas) => custody.execution_check(*id, landing, gas)?,
+        };
+        match outcome {
+            Outcomes::Repeat(_) => Ok(Some(first)),
+            Outcomes::New(..) => Err(WriterError::refused(RECOVERY_REPEAT)),
+        }
     }
 
     fn prepare_inner(

@@ -88,6 +88,17 @@ fn fence_of(token: i64) -> Result<u64, CustodyError> {
     u64::try_from(token).ok().ok_or(CustodyError::Lease)
 }
 
+/// A pilot-rules `withdrawal_prepared` with the call's token as its `fence` (spec 1o section 3,
+/// "`prepared`'s fence").
+fn fenced_preparation(prepared: CustodyEvent, token: i64) -> Result<CustodyEvent, CustodyError> {
+    Ok(CustodyEvent::Pilot(Box::new(
+        fbx_journal::PilotEvent::Prepared {
+            base: Box::new(prepared),
+            fence: fence_of(token)?,
+        },
+    )))
+}
+
 /// The live record whose occurrence a plan 1zr custody call answers.
 enum Live {
     Execution(u64, u64),
@@ -156,6 +167,34 @@ pub enum ZrCall {
         proof: serde_json::Value,
         /// The network fee.
         network_fee: u128,
+    },
+    /// A `recovered` (plan 1zzc section 15, form (a)): a recovery preparation and its final
+    /// completion.
+    Recovered {
+        /// The operation.
+        id: u64,
+        /// The `withdrawal_prepared` without its fence, which is the call's token.
+        prepared: CustodyEvent,
+        /// Where the attempt landed.
+        landing: Landing,
+        /// The receipt's gas on an Ethereum rail, `None` on a Bitcoin one.
+        gas: Option<fbx_server::Gas>,
+    },
+    /// A `recovered_executed` (plan 1zzc section 15, form (b)): a recovery preparation and its
+    /// final failed execution.
+    RecoveredExecuted {
+        /// The operation.
+        id: u64,
+        /// The `withdrawal_prepared` without its fence, which is the call's token.
+        prepared: CustodyEvent,
+        /// The attempt.
+        attempt: u64,
+        /// The attempt's txid.
+        txid: [u8; 32],
+        /// The block whose receipt has status 0.
+        block: Block,
+        /// The receipt's gas.
+        gas: fbx_server::Gas,
     },
 }
 
@@ -1012,7 +1051,10 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         if !self.writer.mainnet()
             && !matches!(
                 call,
-                ZrCall::HouseRequest { .. } | ZrCall::ExecutionFailed { .. }
+                ZrCall::HouseRequest { .. }
+                    | ZrCall::ExecutionFailed { .. }
+                    | ZrCall::Recovered { .. }
+                    | ZrCall::RecoveredExecuted { .. }
             )
         {
             return Err(CustodyError::Malformed);
@@ -1070,6 +1112,9 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 .failed_with_gas(id, &proof, network_fee, now)
                 .await
                 .map(|position| (position, Some(Live::Failure(id)))),
+            call @ (ZrCall::Recovered { .. } | ZrCall::RecoveredExecuted { .. }) => {
+                self.recovery_written(call, token, now).await?
+            }
         };
         let (position, live) = written.map_err(|e| custody_failure(&e))?;
         self.wrote();
@@ -1089,6 +1134,65 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             ),
         };
         Ok((position, occurrence))
+    }
+
+    /// Writes a `recovered` or `recovered_executed` call (plan 1zzc section 15), its preparation
+    /// fenced by the call's token: the writer's answer and the live record whose occurrence the
+    /// call answers.
+    async fn recovery_written(
+        &mut self,
+        call: ZrCall,
+        token: i64,
+        now: UtcMicros,
+    ) -> Result<Result<(Position, Option<Live>), WriterError>, CustodyError> {
+        Ok(match call {
+            ZrCall::Recovered {
+                id,
+                prepared,
+                landing,
+                gas,
+            } => {
+                let event = fenced_preparation(prepared, token)?;
+                match gas {
+                    Some(gas) => {
+                        self.writer
+                            .recovery_prepared_with_gas(event, landing, gas, now)
+                            .await
+                    }
+                    None => self.writer.recovery_prepared(event, landing, now).await,
+                }
+                .map(|position| (position, Some(Live::Completion(id, landing.attempt))))
+            }
+            ZrCall::RecoveredExecuted {
+                id,
+                prepared,
+                attempt,
+                txid,
+                block,
+                gas,
+            } => {
+                let event = fenced_preparation(prepared, token)?;
+                let network_fee = gas.used.checked_mul(gas.price).ok_or_else(|| {
+                    CustodyError::Refused("a failed execution's gas out of range".to_owned())
+                })?;
+                let landing = Landing {
+                    attempt,
+                    txid,
+                    block,
+                    network_fee,
+                };
+                self.writer
+                    .recovery_executed(event, landing, gas, now)
+                    .await
+                    .map(|position| (position, Some(Live::Execution(id, attempt))))
+            }
+            ZrCall::HouseRequest { .. }
+            | ZrCall::SignedAddress { .. }
+            | ZrCall::ExecutionFailed { .. }
+            | ZrCall::Completed { .. }
+            | ZrCall::PaidTwice { .. }
+            | ZrCall::Failed { .. } => return Err(CustodyError::Malformed),
+        })
     }
 
     /// Checks a custody lease and writes a cursor in one service turn.
