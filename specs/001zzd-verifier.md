@@ -1,7 +1,7 @@
 # Plan 1zzd: the remote verifier that gates real money
 
-Status: plan, draft 4, 2026-12-23 (drafts `244b6325`, `8bf1446d`, `2d337fc6`; Codex and Opus reviews
-rounds 1 to 3: REWORK, answered in section 18). Class A (journal backup, custody gates, keys, IAM).
+Status: plan, draft 5, 2026-12-23 (drafts `244b6325`, `8bf1446d`, `2d337fc6`, `92f46701`; Codex and Opus
+reviews rounds 1 to 4, answered in section 18). Class A (journal backup, custody gates, keys, IAM).
 Read at fbx-exchange `1e088cd3` (origin/main) and fbx-custody `main` (read through `gh api` on
 2026-12-23); line numbers are there. Amends specs 1n, 1o, 1zp, 1p and 1zs (section 16). No product
 code changes before this plan is approved. Nothing here is applied to AWS without the owner's word
@@ -23,7 +23,7 @@ code changes before this plan is approved. Nothing here is applied to AWS withou
 - **What it does not do.** The verifier is a trusted signer: if its host and the exchange host are
   both compromised, custody can be made to act on a made-up record. It does not cover an AWS
   administrator. A second witness and a separate account are production items (section 11).
-- **The cost.** About US$35 a month in the first month, US$40 at one year and US$71 at seven years,
+- **The cost.** About US$39 a month in the first month, US$45 at one year and US$79 at seven years,
   plus about US$9 once for the AWS proof (estimates at the measured pilot rate, section 14). No
   journal record, replay rule or snapshot encoding changes (section 13).
 - **Your decision.** One open question: the KMS spike (section 17).
@@ -287,8 +287,9 @@ slice 18 onward, not built), which applies this section when built.
 2. If any backup finding is open (section 7.3): stop, sign nothing.
 3. Ask the source for definitions from the checkpoint, as today.
 4. Read versions **by page**: one `ListObjectVersions` from the last verified key, covering it and
-   up to 1,000 keys after it, plus one for the launch key. Each key read must have exactly one
-   version and no delete marker.
+   up to 1,000 keys after it, plus one for the launch key; during a catch-up the walk fetches the next
+   page when it passes the end of the current one. Each key read must have exactly one version and
+   no delete marker; a key absent from the page is Missing until the next pass.
 5. Read up to 16 segment bodies ahead concurrently (GET, then HEAD for lock and hold), then process
    the results **strictly in sequence order**:
 
@@ -333,7 +334,7 @@ A finding is stored in the checkpoint file and stays open until a re-list of its
 
 | Finding | On | Effect while open | Cleared by |
 | --- | --- | --- | --- |
-| Second version, delete marker, weak lock, hold differs | the backup copy | **Sign nothing**; `IntegrityBreach` pages | `fbx-exchange verifier clear-latch <key>`: re-lists and re-reads that key in the backup, and clears only if clean |
+| Content or hash mismatch (bytes, records or chain binding), second version, delete marker, weak lock, hold differs | the backup copy | **Sign nothing**; `IntegrityBreach` pages | `fbx-exchange verifier clear-latch <key>`: re-lists the key and re-reads its bytes, chain binding to its neighbours, versions and lock, and clears only if all are clean. A second version or delete marker can never re-list clean (deletes are denied to everyone); the remedy is 1n's backup-bucket replacement |
 | Second version, delete marker, missing in backup or in primary, size or ETag differs, lock or hold differs | a primary key of the active chain (a key of the exchange's current definitions) | `PrimaryFinding` pages; signing continues | a clean re-list only (each hourly run re-lists it); **never by acknowledgement** |
 | Any of the above | a primary key outside the active chain (orphans after a cut, `snapshots/`, `recoveries/`, `verifier-notes/`, `audit-checkpoints/`) | `PrimaryFinding` pages | a clean re-list, or `ack-finding <key> <reason>`, run by an operator with SSH to the verifier host; it pages `verifier_finding_acknowledged`, is recorded with operator, reason and time, and expires after 30 days |
 
@@ -371,6 +372,8 @@ accepted), `IntegrityBreach`, `AuditIncomplete`, `PrimaryFinding` and `OldestUnv
 first record of the first unverified definition. The definitions answer gains that record's `time`
 (read from its stored line by the exchange), so the value is exact, needs no state and survives a
 restart. It is 0 when nothing is pending, and grows under a backlog even while the prefix advances.
+When the verifier cannot read definitions, it keeps growing from the last time it read, which the
+checkpoint file keeps.
 
 ## 8. The consumers
 
@@ -391,7 +394,8 @@ It takes a note only when all hold, in this order, and otherwise keeps what it h
    `ArchiveReader::segment` does, `reader.rs:105-108`). List the backup for that key with one
    `ListObjectsV2`. Its size must equal the bytes' length and its ETag the bytes' MD5. No definition
    or a failed rebuild is `note_rebuild_failed`; a missing or different object is
-   `note_not_in_backup`. Both keep the previous note and page.
+   `note_not_in_backup`. Both keep the previous note and page. The rebuild runs within the existing
+   `STATEMENT_BOUND` (`fbx-budget/src/lib.rs:183`).
 
 The signature is checked before any lookup; S3 moves today's hash lookup (`http.rs:284-297`) after
 step 1. Rule 8 makes no primary call. It shows that a compromised verifier alone cannot sign ahead of
@@ -429,24 +433,41 @@ copies notes to the backup, where R2 reads them.
 
 ### 9.2 What R2 does
 
+R2 reads two buckets: its own archive, `FBX_BUCKET`, as today, and the backup through a second
+storage client (`FBX_BACKUP_BUCKET`, `FBX_BACKUP_REGION`).
+
 1. As today: the exchange is stopped and the journal caught up from its archive.
-2. **Level the backup.** Run R2's reconcile against the backup bucket until its acknowledged head
-   equals the journal's tail, for at most 15 minutes (`R2_BACKUP_LEVEL_WAIT`, the RTC threshold). In a
-   region loss the journal was caught up from the backup, so it is level at once.
-3. **If the backup is unreachable or not level in time,** no note is used: R2 reads the primary with
-   no skip (genesis within its bound of 350,000 records and 20 minutes; over it, a clean `restore
-   audit` stands for R2, section 9.3).
-4. **Ahead listing.** List `verifier-notes/<head generation>/` keys that sort before the first key of
-   sequence head + 1 (notes claiming a later sequence). More than 16 such keys, or any valid note
-   among them, refuses and pages `r2_note_ahead`; a few invalid ones page `r2_note_junk`.
-5. **Candidates.** From `start-after` the last key of sequence head + 1, at most 16 objects. Take the
+2. **Ahead listing.** List `verifier-notes/<head generation>/` keys that sort before the first key of
+   sequence head + 1 (notes claiming a later sequence), at most 16. A valid note among them refuses and
+   pages `r2_note_ahead`. More than 16 keys ahead pages `r2_note_junk` and takes the primary path
+   (step 7) rather than refusing: junk is not evidence of truncation, refusing would let one
+   compromise force full audits for seven years, and the primary path skips nothing (a journal
+   behind its archive is still refused there, `archive.rs:66-140`).
+3. **Candidates.** From `start-after` the last key of sequence head + 1, at most 16 objects. Take the
    first whose key matches its body, that passes section 5.4 under pinned unrevoked keys, names this
-   launch and the head's generation, and whose `fbx-bucket` is the backup R2 reads. None among 16:
-   page `r2_note_none` and use step 3's path. No age is checked: an archived note is evidence about
-   a locked chain.
-6. **Walk.** In the backup, check that the segment ending at the note's `seq` ends with the journal's
-   hash there (else refuse and page `r2_note_fork`), then walk the suffix to the head, as R2 walks
-   today.
+   launch and the head's generation, and whose `fbx-bucket` is the backup. None among 16: page
+   `r2_note_none` and take the primary path. No age is checked: an archived note is evidence about a
+   locked chain.
+4. **Level.** With one `ListObjectVersions` of the backup (more pages if needed), check that every
+   segment key from the note's segment through the head's segment is present with one version.
+   Missing keys mean "not level yet": list again until the level deadline. `Archiver::reconcile` is
+   not used for this; it checks only the last two segments (`archive.rs:86-118`).
+5. **Bind to the signed hash.** The note's `seq` and signed `hash` must equal both the journal's hash
+   at `seq` and the end hash of the backup segment ending there, rebuilt from its bytes. Any
+   disagreement refuses the note, pages `r2_note_mismatch`, and takes the primary path.
+6. **Walk.** From exactly that checkpoint, walk the journal against the backup's objects to the head.
+   A missing, mismatched or under-locked backup object pages `r2_backup_fault` and takes the primary
+   path. It **never latches an archive breach**: `db.latch_archive_breach` (`restore.rs:167`) stays for
+   a breach in R2's own archive, `FBX_BUCKET`, as today (`archive.rs:72-77`, `:612-622`).
+7. **Primary path.** R2 reads `FBX_BUCKET` with no skip: genesis within its bound of 350,000 records.
+   Over the bound, or past its deadline, a clean `restore audit` stands for R2 (section 9.3).
+
+**Deadlines.** Today one `RECOVERY_VERIFY_BOUND` (20 minutes) wraps the whole verification
+(`main.rs:1159`). It becomes two: the level wait of step 4 has its own `R2_BACKUP_LEVEL_WAIT`
+(15 minutes, the RTC threshold), runs outside the 20 minutes and keeps the lease (`keep_lease`,
+`restore.rs:129`); then the verification, the backup walk or the primary path, has the 20 minutes. A
+fallback to the primary path after a backup fault starts its own 20 minutes. A backup that never
+levels costs 15 minutes, then the primary path with its full bound.
 
 **What it reads and costs.** R2 runs on the exchange host in us-east-1 and reads the backup in
 us-west-2. The writer role gains `s3:GetObject`, `s3:GetObjectVersion` and `s3:GetObjectRetention` on
@@ -458,7 +479,7 @@ cross-region transfer. At an assumed 120 ms a cross-region segment that is about
 **In a region loss** only the old backup exists. The runbook sets both `FBX_BUCKET` and
 `FBX_BACKUP_BUCKET` to it.
 
-**On the primary path** (step 3), R2 is the existing check with no skip. When it is over its bound the
+**On the primary path** (step 7), R2 is the existing check with no skip. When it is over its bound the
 cost is a full `restore audit` with the exchange stopped: about 40 minutes at one month and 121
 minutes at three months (`001zp:800-801`); extended linearly, about 8 hours at one year and 57 hours
 at seven years.
@@ -475,7 +496,7 @@ at seven years.
 - `verifier-notes/` is never a cut source; the cut stays 1n's backup first gap (`001n:216-221`), and
   `new-generation` refuses a cut below the newest valid archived note's `seq`.
 - Recovery's segment reads skip non-generation prefixes (`store.rs:191-224`).
-- After an emergency revocation, notes signed by the revoked key are ignored, so R2 uses step 3.
+- After an emergency revocation, notes signed by the revoked key are ignored, so R2 takes the primary path (step 7).
 - A replaced backup bucket has a new name: notes for the old one fail rule 3 and custody's step 4
   until the verifier has walked the new bucket through `published_bound` and custody is redeployed.
   The replacement manifest carries `verifier-notes/` objects.
@@ -586,7 +607,10 @@ bucket. "Before" is 1n and 1o as written.
 **Limits.** No note covers administrator changes to policies, roles or replication. Legal holds stay
 mutable (the operator role sets them) and the audit reads each key's locks once. ETag equality is an
 MD5 match; the writer role creates objects, so it could create a colliding pair, which matters only
-when both hosts are compromised. R2 may use an older valid note; that only shortens what it skips.
+when both hosts are compromised. R2 may use an older valid note; that only shortens what it skips. A change to an old key (a second
+version, delete marker, size or ETag) can go unseen for up to 7 days, until the weekly sweep, while
+each note re-asserts the prefix: "verified at the time it carries" holds for the keys read in that
+pass, and older keys were verified once.
 
 **Production items:** a second, independent witness whose signature custody and R2 also require; a
 verifier account apart from the exchange's. Plan 1zze (branch `q/27`) puts production in its own
@@ -634,15 +658,18 @@ recheck at apply; not a quote. Retained objects per bucket: about 2.6 million (f
 | Per-pass reads | 259,200 passes × (2 LISTs, the batched page and launch, at $0.005/1,000, + 3 GET-class) | 2.90 | 2.90 | 2.90 |
 | Primary lock reads | 2 per new key × 5.22 million × $0.0004/1,000 | 4.18 | 4.18 | 4.18 |
 | Incremental audit | about 13,000 LISTs | 0.07 | 0.07 | 0.07 |
+| Backup lock re-reads | the audit's comparison reads the backup copy's retention and hold: 2 per new key | 4.18 | 4.18 | 4.18 |
+| `verifier-notes/` listing | the incremental pass lists every note key hourly (96 notes a day), requests and transfer | 0.02 | 0.48 | 3.36 |
+| Archived notes stored | up to 49 KB each, both buckets, $0.023/GB-month | <0.01 | 0.08 | 0.55 |
 | Weekly sweep, requests | pages × 2 buckets × 4.3 weeks × $0.005/1,000 | 0.11 | 2.73 | 19.12 |
 | Weekly sweep, transfer | primary pages listed from us-west-2, about 0.45 MB a page (estimate), $0.02/GB | 0.10 | 2.46 | 17.21 |
 | Rule 8 | one LIST per new sequence, 259,200 × $0.005/1,000 | 1.30 | 1.30 | 1.30 |
 | Across regions | notes (worst 49 KB) and definition pages (15 KB) every 10 s, $0.02/GB | 0.33 | 0.33 | 0.33 |
 | Metrics and alarms | 8 metrics × $0.30, 8 alarms × $0.10 | 3.20 | 3.20 | 3.20 |
 | Metric calls | three hosts once a minute, 129,600 × $0.01/1,000 (rate to confirm) | 1.30 | 1.30 | 1.30 |
-| **Total** | | **~34.96** | **~39.94** | **~71.08** |
+| **Total** | | **~39.16** | **~44.68** | **~79.17** |
 
-Totals: `python3 -c 'N=7250*24*30;f=lambda o:o/1000*2*4.3*0.005/1000+o/1000*4.3*0.45/1000*0.02;b=17.30+2*N*4e-7+259200*(2*5e-6+3*4e-7)+2*N*4e-7+0.07+259200*5e-6+0.33+3.20+1.30;print([round(b+f(o),2) for o in (N/2,N*12.17,N*85.19)])'`.
+Totals: `python3 -c 'N=7250*24*30;f=lambda o:o/1000*2*4.3*0.005/1000+o/1000*4.3*0.45/1000*0.02;n=lambda k:k/1000*2*720*0.005/1000+k/1000*720*0.45/1000*0.02+k*2*49e3/1e9*0.023;b=17.30+3*2*N*4e-7+259200*(2*5e-6+3*4e-7)+0.07+259200*5e-6+0.33+3.20+1.30;print([round(b+f(o)+n(k),2) for o,k in ((N/2,1440),(N*12.17,35040),(N*85.19,245280))])'`.
 
 - **Batching** the version reads (one page per pass, section 7.1 step 4) keeps per-segment listing
   out; one LIST per segment would add $26.10 a month.
@@ -765,17 +792,22 @@ locks and holds replicate and how late. If not, the harness copies with retentio
 
 - **Files.** `crates/fbx-io/src/restore.rs` (section 9.2), `store.rs` (notes put, skip and read;
   remove the audit-checkpoint pair), `http.rs` (archive per 9.1), `main.rs` (`restore verify` reads
-  keys and both buckets; cut rule), `check/recovery/rehearsal.py`, a rig verifier with a rig key, the
-  1zp runbook.
+  keys, `FBX_BACKUP_BUCKET` and `FBX_BACKUP_REGION`, and opens a second storage client for the
+  backup; the two deadlines; cut rule), `check/recovery/rehearsal.py`, a rig verifier with a rig key,
+  the 1zp runbook.
 - **Approved edits:** `bounded_start.rs:1475` plants a validly signed note with a disagreeing hash and
   expects `r2_note_fork`; `:1511` plants a signed note at `key(5)`; `writer.rs:12208` plants an
   unsigned checkpoint and no note, its R2 assertions change to `from == None` and the full count, and
   its rail refusal stays.
 - **Tests.** `r2_levels_the_backup_then_walks_only_the_suffix_after_a_note`;
+  `r2_refuses_a_note_whose_signed_hash_differs_from_a_journal_and_backup_that_agree`;
+  `a_suffix_segment_missing_from_the_backup_falls_back_to_the_primary_and_latches_nothing`;
+  `a_backup_that_never_levels_takes_the_primary_path_with_its_full_bound`;
+  `more_than_16_junk_keys_ahead_take_the_primary_path_and_page`;
   `r2_with_an_unreachable_or_lagging_backup_checks_the_primary_in_full`;
   `a_forged_unsigned_audit_checkpoint_no_longer_shortens_r2`;
   `a_note_by_an_unpinned_or_revoked_key_or_for_another_bucket_is_ignored`;
-  `a_valid_note_ahead_or_more_than_16_keys_ahead_refuses_and_pages`;
+  `a_valid_note_ahead_refuses_and_pages`;
   `sixteen_invalid_candidates_fall_back_to_the_full_path_and_page`;
   `two_keys_at_one_sequence_both_serve`;
   `the_exchange_archives_every_15_minutes_and_at_once_on_a_key_change`;
@@ -796,7 +828,9 @@ locks and holds replicate and how late. If not, the harness copies with retentio
   writer and replication roles; and one proof host, `fbx-pilot-proof-exchange` (`t3.medium`,
   us-east-1, 60 GB gp3), running the exchange, the custody container and a pruned testnet4 node as
   the staging stack does (`deploy/staging/compose.staging.yaml:29-82`), with its /32 route and 9445
-  rule.
+  rule, and outbound TCP 48333 for testnet4 peers (to confirm in S6). The pilot registry has no
+  `fbx-custody` or `fbx-bitcoind` repository (`main.tf:25`), so S5 adds both. The proof exchange reads
+  real chrony, not staging's `check/fixtures/trusted-chronyc` (`compose.staging.yaml:17-19`).
 - **Approved edits:** `the_verifier_reads_both_buckets` (`records.tftest.hcl:226`) becomes
   `the_verifier_reads_the_backup_and_only_lock_metadata_of_the_primary`; `:623` and `:645` count the
   new resources.
@@ -826,7 +860,8 @@ journal on testnet4 with `FBX_RETENTION_DAYS=1`; everything is removed once the 
    private address answers mutual TLS; 9445 to its Elastic IP and to other addresses does not.
 3. A real segment in the backup: one version, compliance lock, replicated.
 4. A held note from custody's `GET verified_run`, verified by `fbx-note` on the operator's machine.
-5. A candidate address, deposit disposition and preparation on testnet4.
+5. A candidate address, deposit disposition and preparation on testnet4. The testnet4 coins for the
+   deposit are an owner input.
 6. Stop the verifier: every gate refuses the candidate and still refuses 5 minutes after the last
    `verified_at`; heartbeat and held-note-age alarms fire, with their real delay recorded.
 7. Start it: the next note lists the exact record, and each gate passes it.
@@ -903,7 +938,7 @@ Codex (C), Opus (O). Rebutted: none in any round.
 | C P1 Incremental audit signs over uncompared segments | Moot: nothing signs about the primary (decision 10). The mark no longer passes a young or one-sided key (7.2). |
 | C P1 A reset loses to an older note | Moot: no reset or `fbx-primary`; the archive key is `<seq>-<key ID>` (9.1). |
 | C P2 Changes behind the mark; lag bound unsupported | Monitoring only; the weekly sweep sees versions; lock re-reads are a stated limit (11). The 30-minute claim is gone. |
-| C P2 R2's bounded listings | Section 9.2 steps 4–5: ahead exhaustion refuses and pages; candidate exhaustion falls back and pages. |
+| C P2 R2's bounded listings | Section 9.2 steps 2–3 (ahead exhaustion changed in round 4); candidate exhaustion falls back and pages. |
 | C P2 Lag page timing | Sections 7.5 (origin) and 10.3 (budget: the page may follow the gate; the gate is the fail-safe). |
 | C P2 `HoldDiffers` acknowledgement | Section 7.3: never on an active-chain key; backup findings clear only by a clean re-read. |
 | O P2-C Sweep finding forgotten | Section 7.3: findings persist until their key re-lists clean. |
@@ -921,3 +956,14 @@ Codex (C), Opus (O). Rebutted: none in any round.
 | O P3-12 MD5 sentence | Section 11. |
 | O P3-13 CloudWatch stand-in | S2. |
 | O Cost at the measured rate | Section 14. |
+
+### Round 4
+
+| Finding | Answer |
+| --- | --- |
+| C P1 R2 does not bind to the signed hash | Section 9.2 step 5 (`r2_note_mismatch`, primary path); the walk starts from that checkpoint; S4 test. |
+| C P2 One timeout for the wait and the walk | Section 9.2, "Deadlines"; S4 test for a backup that never levels. |
+| C P2 Backup content mismatch has no clearing path | Section 7.3, backup row; `clear-latch` re-reads bytes, chain binding, versions and lock. |
+| O P2-E A lagging replica latches a permanent breach | Section 9.2 steps 4 and 6: level by listing, never `reconcile`; a backup fault falls back and never latches (`restore.rs:167`, `archive.rs:72-77`, `:86-118`, `:612-622`); S4 test. |
+| O A backup version or marker never re-lists clean | Section 7.3: bucket replacement is the remedy. |
+| O P3 notes | R2's second client and region (S4); junk ahead falls back (9.2 step 2); rule 8 within `STATEMENT_BOUND` (8.1); the lag metric without definitions (7.5); paging past 1,000 keys (7.1); the weekly-sweep window (11); registry, real chrony, coins, peer egress (S5, S6); three cost items (14). |
