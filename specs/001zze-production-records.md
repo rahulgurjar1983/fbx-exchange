@@ -373,6 +373,37 @@ preflight's control), the named test file run with `terraform test -filter`; eve
 | hop limit 2 without the #496 guard task, or a guard that drops nothing | P11 in `check/production_preflight_selftest.py` (hop limit 1 with no guard passes) |
 | the wipe's phase and environment checks | `check/pilot_play.py` 3.9 (the tests-only commit's `pilot-wipe.sh` wipes the production play's host) |
 
+Review round 1, measured 2026-12-23 the same way; every plant exits 1. Module plants run the named
+test file; wrapper plants run `check/production_deploy.sh`'s wrapper section; preflight plants run
+the preflight selftest; wipe plants run the stand-in host of check 3.9 (locally in an unprivileged
+namespace with a stand-in metadata service, and for real in `check/pilot_play.py`).
+
+| Guard removed or value planted | Goes red (measured) |
+| --- | --- |
+| an alarm breaching on silence while unarmed | `unarmed_alarms_sit_in_insufficient_data_and_page_nothing` |
+| email accepted as the alert subscription | `an_email_alert_subscription_is_refused` |
+| the budget's tag filter back | `the_records_have_their_own_production_budget` |
+| a records bucket policy without its lifecycle deny | `no_records_bucket_takes_a_lifecycle_rule_by_policy` |
+| termination protection off, or the disk deleted on termination | `daily_snapshots_keep_seven_of_the_encrypted_exchange_disk` |
+| the B1 delete-marker alarm at 200,000, or the event not reported | `s3_reports_every_b1_delete_marker_to_an_alarm_the_writer_cannot_feed` |
+| the replication trust without its source ARN | `every_role_trusts_only_production` |
+| the wrapper's environment refusal removed | PD.6 |
+| any second `plan` argument accepted | PD.6 |
+| module-folder tfvars allowed | PD.6 |
+| the provenance check skipped | PD.7 |
+| the plan-action check skipped | PD.7 |
+| P12 not judged | PF.1 |
+| P11 ignoring `when` and `check_mode` | PF.1 |
+| P10 blind to ignored files | PF.1 |
+| P6 passing with no pilot key to compare | PF.1 |
+| the wipe's account check removed | the "another account" case wipes the host |
+| the wipe's symlink check removed | the symlink-to-certification case wipes the host |
+| the wipe's missing-marker reason removed | the "both markers missing" case wipes the host |
+
+The verification task's name contains ` #496`, which YAML reads as a comment in a plain scalar, so
+#496's task must quote it: `name: "The #496 metadata guard holds on every Docker network but the
+exempt one"`.
+
 ## 10. What only an owner-authorised AWS run can prove
 
 A real plan's resource count and Access Analyzer findings; that pilot and management credentials are
