@@ -254,11 +254,13 @@ preflight's control), the named test file run with `terraform test -filter`; eve
 | disk key policy without the deletion deny | `each_disk_key_denies_other_accounts_and_its_own_deletion` |
 | operator trusting the management account | `every_role_trusts_only_production`, `no_policy_names_the_pilot`, `the_operator_trusts_production_mfa_sign_ins_alone` |
 | writer policy naming the pilot's test bucket | `no_policy_names_the_pilot` |
-| each preflight item, 38 plants | its own planted case in `check/production_preflight_selftest.py` (PF.1) |
-| verifier role allowed `s3:GetObject` on the primary | `the_verifier_reads_the_backup_and_only_lock_metadata_of_the_primary` (planned) |
-| verifier role without its SSM, Secrets Manager or database-backup deny | `the_verifier_role_denies_ssm_secrets_and_the_database_backup_bucket` (planned) |
-| exchange hop limit 3, or the verifier's 2 | `each_host_takes_its_metadata_hop_limit` (planned) and P11 |
-| hop limit 2 without the #496 guard task | P11 in `check/production_preflight_selftest.py` (planned) |
+| each preflight item, 43 plants | its own planted case in `check/production_preflight_selftest.py` (PF.1) |
+| verifier role allowed `s3:GetObject` on the primary | `the_verifier_reads_the_backup_and_only_lock_metadata_of_the_primary` |
+| verifier role without its SSM and Secrets Manager deny | `the_verifier_role_denies_ssm_secrets_and_the_database_backup_bucket` |
+| verifier role allowed, not denied, the database-backup bucket | that, and `the_verifier_reads_the_backup_and_only_lock_metadata_of_the_primary` |
+| exchange hop limit 3 | `each_host_takes_its_metadata_hop_limit`, and P11 in the preflight selftest |
+| verifier hop limit 2 | `each_host_takes_its_metadata_hop_limit`, and P11 in the preflight selftest |
+| hop limit 2 without the #496 guard task, or a guard that drops nothing | P11 in `check/production_preflight_selftest.py` (hop limit 1 with no guard passes) |
 | the wipe's phase and environment checks | `check/pilot_play.py` 3.9 (the tests-only commit's `pilot-wipe.sh` wipes the production play's host) |
 
 ## 10. What only an owner-authorised AWS run can prove
