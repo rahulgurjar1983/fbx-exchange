@@ -845,11 +845,11 @@ impl Journal {
     }
 
     /// Waits until the exchange serves a verified position, and gives it. Serving one needs the
-    /// position and a trusted clock reading: while the clock is not trusted nothing is inside, so
-    /// the route answers `503 backup` (spec 1o section 1), and the exchange reads chrony again on
-    /// its own schedule. `503 backup` is therefore "not yet", read again every 100 ms up to 300
-    /// times, as `verified_run_answers_503_until_the_new_generation_is_acknowledged` waits for
-    /// its acknowledgement; past that bound the last answer fails the test.
+    /// position and a trusted clock reading: while the clock is not trusted the route answers
+    /// `503 clock` (spec 1o section 1, #450), and the exchange reads chrony again on its own
+    /// schedule. `503 clock` is therefore "not yet", read again every 100 ms up to 300 times;
+    /// any other answer, `503 backup` among them, or the last answer past that bound fails the
+    /// test.
     async fn served_run(&self, x: &mut Exchange) -> serde_json::Value {
         let mut last = serde_json::Value::Null;
         for _ in 0..300 {
@@ -859,8 +859,8 @@ impl Journal {
             }
             assert_eq!(
                 (status, answer["code"].as_str()),
-                (503, Some("backup")),
-                "the verified run answers 200 or 503 backup: {answer}"
+                (503, Some("clock")),
+                "the verified run answers 200 or 503 clock: {answer}"
             );
             last = answer;
             x.alive().await;
@@ -873,13 +873,12 @@ impl Journal {
         panic!("the exchange never served a verified position after 300 reads: {last}");
     }
 
-    /// Waits until the exchange's verified run answers `503 backup`: with the fake chronyc
-    /// hanging, its reads fail and the clock is not trusted, so nothing is inside (spec 1o
-    /// section 1).
+    /// Waits until the exchange's verified run answers `503 clock`: with the fake chronyc
+    /// hanging, its reads fail and the clock is not trusted (spec 1o section 1, #450).
     async fn clock_untrusted(&self, x: &mut Exchange) {
         for _ in 0..300 {
             let (status, answer) = self.verified_run(x).await;
-            if status == 503 && answer["code"] == "backup" {
+            if status == 503 && answer["code"] == "clock" {
                 return;
             }
             assert_eq!(status, 200, "{answer}");
@@ -890,7 +889,7 @@ impl Journal {
             )]
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("the verified run never answered 503 backup while chronyc hung");
+        panic!("the verified run never answered 503 clock while chronyc hung");
     }
 
     /// Waits until the bucket holds the unbroken run through `seq`.

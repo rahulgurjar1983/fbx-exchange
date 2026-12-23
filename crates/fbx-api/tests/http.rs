@@ -10724,6 +10724,14 @@ async fn backup_position_is_no_store_and_fails_closed() {
         (503, Some("no-store"), Some("backup")),
         "no verified position is no-store and closed: {missing}"
     );
+    let behind = s.open("/v1/backup-position").await;
+    behind.refused("backup", "unknown");
+    assert_eq!(
+        behind.retry_after,
+        Some(fbx_budget::RETRY_AFTER.as_secs()),
+        "a backup 503 keeps the short wait: {}",
+        behind.body
+    );
     let verified_at = clock.now();
     let (status, answer) =
         post_submission(verifier(), "backup", &s.generation, &record, verified_at).await;
@@ -10761,6 +10769,18 @@ async fn backup_position_is_no_store_and_fails_closed() {
         ),
         (503, Some("no-store"), Some("clock"), Some("not_applied")),
         "an untrusted clock is no-store, closed and answers clock, never backup: {untrusted}"
+    );
+    let faulted = s.open("/v1/backup-position").await;
+    faulted.refused("clock", "not_applied");
+    assert_eq!(
+        faulted.retry_after,
+        Some(
+            fbx_api::unavailable::Unavailable::Clock
+                .retry_after()
+                .as_secs()
+        ),
+        "a clock 503 asks for the clock answer's own wait: {}",
+        faulted.body
     );
     let (status, unavailable) =
         post_submission(verifier(), "backup", &s.generation, &record, verified_at).await;
