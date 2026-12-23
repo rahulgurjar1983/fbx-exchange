@@ -469,6 +469,25 @@ The verification task's name contains ` #496`, which YAML reads as a comment in 
 #496's task must quote it: `name: "The #496 metadata guard holds on every Docker network but the
 exempt one"`.
 
+Review round 2, measured 2026-12-23 the same way; every plant exits 1.
+
+| Guard removed or value planted | Goes red (measured) |
+| --- | --- |
+| `verifier_host` allowed with the alarms unarmed | `custody_cannot_open_with_the_alarms_unarmed` |
+| the backup-region topic left unsubscribed | `the_alerts_go_to_the_agent_endpoint_slice_28_sets` |
+| the S3 replication-failure event dropped | `s3_reports_failed_and_late_replication_to_the_alerts_topic` |
+| the wrapper accepting `TF_CLI_CONFIG_FILE` and `AWS_ENDPOINT_URL*` | PD.6 |
+| the wrapper ignoring `provider_installation` | PD.6 |
+| the checker trusting the plan's own configuration block | PD.7 |
+| the checker accepting any update | PD.7 |
+| the checker writing a record when asked | PD.7 |
+| P12 accepting organization membership | PF.1 |
+| P12 ignoring identity providers | PF.1 |
+| P12 accepting federated trusts | PF.1 |
+| P11 comparing only task names | PF.1 |
+| P11 skipping the `check/pilot_play.py` row | PF.1 |
+| the wipe's metadata read honouring proxies | a proxy claiming the pilot account makes another account's certification-marked host wipe (local stand-in); check 3.10's proxy case refuses with the fix |
+
 ## 10. What only an owner-authorised AWS run can prove
 
 A real plan's resource count and Access Analyzer findings; that pilot and management credentials are
