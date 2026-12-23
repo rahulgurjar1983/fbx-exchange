@@ -1111,7 +1111,7 @@
       "get": {
         "operationId": "listKeys",
         "summary": "List the account's API keys",
-        "description": "With a signed-in session only. Each key's id, scope (`trade` or `read`), every permission it holds (`permissions`) and whether it can withdraw (`withdraw`), ranges, state and the addresses it has been used from. Secrets are never listed. Never cached.",
+        "description": "With a signed-in session only. Each key's id, scope (`trade` or `read`), every permission it holds (`permissions`) and whether it can withdraw (`withdraw`), ranges, state, the addresses it has been used from, and a scope change still waiting for archival (`pending`: the permissions, withdraw and ranges it will install; null when none). Until archival the key can do only what `permissions` says. Secrets are never listed. Never cached.",
         "tags": [
           "Keys and session"
         ],
@@ -2549,6 +2549,40 @@
             "items": {
               "type": "string"
             }
+          },
+          "pending": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "A scope change waiting for archival, installed once archived; null when none. Until then the key can do only what `permissions` says.",
+            "properties": {
+              "permissions": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "read",
+                    "trade",
+                    "withdraw"
+                  ]
+                }
+              },
+              "withdraw": {
+                "type": "boolean"
+              },
+              "ranges": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "permissions",
+              "withdraw",
+              "ranges"
+            ]
           }
         },
         "required": [
@@ -2558,7 +2592,8 @@
           "withdraw",
           "ranges",
           "state",
-          "addresses"
+          "addresses",
+          "pending"
         ]
       },
       "KeyList": {

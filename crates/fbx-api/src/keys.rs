@@ -136,6 +136,18 @@ pub struct Listed {
     /// The address units it has been used from, in the order it first was (a key with ranges
     /// remembers none).
     pub addresses: Vec<IpAddr>,
+    /// The scope change waiting for archival, if any: the permissions and ranges it installs.
+    pub pending: Option<(Permissions, Vec<IpNet>)>,
+}
+
+fn read_ranges(ranges: &[String]) -> Result<Vec<IpNet>, KeyError> {
+    ranges
+        .iter()
+        .map(|r| {
+            r.parse()
+                .map_err(|_e| KeyError::Other(format!("a bad range {r}")))
+        })
+        .collect()
 }
 
 /// A key's state.
@@ -1414,7 +1426,9 @@ impl Keys {
             .client.lock().await
             .query(
                 "SELECT k.id, k.permissions, k.ranges, k.state, \
-                 coalesce(array_agg(a.address ORDER BY a.slot) FILTER (WHERE a.address IS NOT NULL), '{}') \
+                 coalesce(array_agg(a.address ORDER BY a.slot) FILTER (WHERE a.address IS NOT NULL), '{}'), \
+                 CASE WHEN k.pending_kind = 'scopes' THEN k.pending_permissions END, \
+                 CASE WHEN k.pending_kind = 'scopes' THEN k.pending_ranges END \
                  FROM api_key k LEFT JOIN api_key_address a ON a.key = k.id \
                  WHERE k.account = $1 GROUP BY k.id ORDER BY k.id",
                 &[&account.get().to_be_bytes().as_slice()],
@@ -1426,20 +1440,22 @@ impl Keys {
                 let permissions: Vec<String> = row.get(1);
                 let ranges: Vec<String> = row.get(2);
                 let state: String = row.get(3);
+                let pending_permissions: Option<Vec<String>> = row.get(5);
+                let pending_ranges: Option<Vec<String>> = row.get(6);
                 Ok(Listed {
                     id: id
                         .try_into()
                         .map_err(|_e| KeyError::Other("an id of the wrong length".into()))?,
                     permissions: read_permissions(&permissions)?,
-                    ranges: ranges
-                        .iter()
-                        .map(|r| {
-                            r.parse()
-                                .map_err(|_e| KeyError::Other(format!("a bad range {r}")))
-                        })
-                        .collect::<Result<_, _>>()?,
+                    ranges: read_ranges(&ranges)?,
                     state: state.parse()?,
                     addresses: row.get(4),
+                    pending: match (pending_permissions, pending_ranges) {
+                        (Some(permissions), Some(ranges)) => {
+                            Some((read_permissions(&permissions)?, read_ranges(&ranges)?))
+                        }
+                        _ => None,
+                    },
                 })
             })
             .collect()

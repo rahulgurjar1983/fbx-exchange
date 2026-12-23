@@ -3387,13 +3387,14 @@
       const addresses = Array.isArray(k.addresses) ? k.addresses.map(String) : [];
       const ranges = Array.isArray(k.ranges) ? k.ranges.map(String) : [];
       const permissions = Array.isArray(k.permissions) ? k.permissions.map(String) : [String(k.scope)];
+      const pending = k.pending && Array.isArray(k.pending.permissions) ? ` (pending: ${k.pending.permissions.map(String).join(", ")})` : "";
       const buttons = [];
       if (k.state === "suspended") buttons.push(el("button", { type: "button", text: "Re-enable", on: { click: () => once(() => keyAction("POST", `/v1/keys/${k.id}/confirm`, "key re-enabled")) } }));
       if (addresses.length) buttons.push(el("button", { type: "button", text: "Clear addresses", on: { click: () => once(() => keyAction("DELETE", `/v1/keys/${k.id}/addresses`, "addresses cleared")) } }));
       if (k.state !== "revoked") buttons.push(el("button", { type: "button", text: "Revoke", on: { click: () => once(() => keyAction("DELETE", `/v1/keys/${k.id}`, "key revoked")) } }));
       return el("tr", {},
         el("td", { text: k.id }),
-        el("td", { "aria-label": "Permissions", text: permissions.join(", ") }),
+        el("td", { "aria-label": "Permissions", text: permissions.join(", ") + pending }),
         el("td", { "aria-label": "State", text: String(k.state) }),
         el("td", { text: ranges.length ? ranges.join(", ") : "any" }),
         el("td", { "aria-label": "Addresses", text: addresses.length ? addresses.join(", ") : "none" }),
