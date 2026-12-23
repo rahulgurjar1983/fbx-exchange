@@ -3,9 +3,17 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in aws bash python3 openssl sha256sum ssh git tar date grep sed cut mv; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/recovery/new-host.sh <recovery id> <deployed commit> certification|production [--ami <ami>] [--no-owners-list <signature> <signature>] [<custody client cert> <operator 1 cert> <operator 2 cert>]"
+usage="usage: deploy/recovery/new-host.sh <recovery id> <deployed commit> certification|production [--ami <ami>] [--no-owners-list <signature> <signature>] [<custody client cert> <operator 1 cert> <operator 2 cert>] | <recovery id> waive-owners --steps <the host's steps.jsonl> <signature> <signature>"
 id="${1:?$usage}"
 commit="${2:?$usage}"
+mode="new-host"
+if [ "$commit" = waive-owners ]; then
+  mode=waive-owners
+  [ "$#" = 6 ] && [ "$3" = --steps ] || { echo "$usage" >&2; exit 2; }
+  waive_steps="$4"
+  waive_sigs=("$5" "$6")
+  set -- "$id" waive-owners production
+fi
 phase="${3:?$usage}"
 shift 3
 ami_given=""
@@ -19,7 +27,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [[ "$id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "the recovery id is lower-case letters, digits and dashes, at most 40" >&2; exit 2; }
-[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "the deployed commit is 40 hex characters" >&2; exit 2; }
+[ "$mode" = waive-owners ] || [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "the deployed commit is 40 hex characters" >&2; exit 2; }
 [ -z "$ami_given" ] || [[ "$ami_given" =~ ^ami-[0-9a-f]{8,17}$ ]] || { echo "--ami takes an AMI id" >&2; exit 2; }
 case "$phase" in certification) want_profile=fbx-pilot-cert-writer ;; production) want_profile=fbx-pilot-writer ;; *) echo "$usage" >&2; exit 2 ;; esac
 [ "$#" = 0 ] || [ "$#" = 3 ] || { echo "$usage" >&2; exit 2; }
@@ -47,11 +55,86 @@ tf() { bash "$aws_dir/pilot-tf.sh" "$@"; }
 checkout() {
   [ "$(git -C "$repo" rev-parse HEAD)" = "$(git -C "$repo" rev-parse --verify "$commit^{commit}" 2>/dev/null)" ] || refuse "the checkout is at $(git -C "$repo" rev-parse HEAD), not $commit: Terraform and the plays must be that commit's"
   [ -z "$(git -C "$repo" status --porcelain)" ] || refuse "the checkout has changes; Terraform and the plays must be $commit's, clean"
+  git -C "$repo" merge-base --is-ancestor "$commit" origin/main 2>/dev/null || refuse "$commit is not on origin/main: a recovery deploys a reviewed, merged commit"
+}
+server_fence() {
+  mkdir -p "$evidence"
+  local r rc
+  for r in fbx-pilot-cert-writer fbx-pilot-writer; do
+    rc=0
+    aws iam get-role-policy --role-name "$r" --policy-name recovery-fence --output json > "$evidence/R2-$r-fence.json" 2> "$evidence/R2-$r-fence.err" || rc=$?
+    if [ "$rc" != 0 ]; then
+      grep -qF NoSuchEntity "$evidence/R2-$r-fence.err" || refuse "the fence policy of $r could not be read: $(cat "$evidence/R2-$r-fence.err")"
+      echo '{"PolicyDocument":{"Statement":[]}}' > "$evidence/R2-$r-fence.json"
+    fi
+  done
+  python3 -I - "$id" "$evidence/R2-fbx-pilot-cert-writer-fence.json" "$evidence/R2-fbx-pilot-writer-fence.json" <<'PY'
+import json, sys
+mark = "R" + sys.argv[1].encode().hex()
+states = []
+for f in sys.argv[2:]:
+    sids = {s.get("Sid") for s in json.load(open(f))["PolicyDocument"].get("Statement", [])}
+    if mark + "SessionsCompromised" in sids:
+        states.append("compromised")
+    elif mark + "Sessions" in sids and mark + "Instance" in sids:
+        states.append("fenced")
+    elif sids & {mark + "Sessions", mark + "SessionsCompromised", mark + "Instance"}:
+        states.append("partial")
+    else:
+        states.append("absent")
+print("compromised" if "compromised" in states else states[0] if len(set(states)) == 1 else "partial")
+PY
+}
+ssh_host() {
+  ssh -o UserKnownHostsFile="$known" -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes \
+    -o ConnectTimeout=30 -i "$config/try-host-ssh" "admin@$(tf output -raw exchange_public_ip)" "$@"
+}
+host_record_copy() {
+  tar -C "$evidence/host" -cf - . | ssh_host sudo -n sh -c "'umask 077 && mkdir -p /opt/fbx/recovery/$id && tar -C /opt/fbx/recovery/$id -xf - && find /opt/fbx/recovery/$id -type f \\( -name r2.json -o -path \"*/owners/*\" \\) -exec sha256sum {} +'" \
+    > "$evidence/R2-host-record.txt" || refuse "the record could not be copied to the new host"
+  python3 -I - "$evidence/host" "$evidence/R2-host-record.txt" "$id" <<'PY' || refuse "the record on the new host is not the one sent: $(cat "$evidence/R2-host-record.txt")"
+import hashlib, sys
+from pathlib import Path
+local, remote, rid = Path(sys.argv[1]), open(sys.argv[2]).read().splitlines(), sys.argv[3]
+want = {f"/opt/fbx/recovery/{rid}/{p.relative_to(local)}": hashlib.sha256(p.read_bytes()).hexdigest() for p in local.rglob("*") if p.is_file()}
+got = {l.split(None, 1)[1].strip(): l.split(None, 1)[0] for l in remote if l.strip()}
+sys.exit(0 if all(got.get(k) == v for k, v in want.items()) else 1)
+PY
 }
 account="$(aws sts get-caller-identity --query Account --output text)"
 [ "$account" = "$pilot_account" ] || refuse "these AWS credentials are account $account, not the pilot's $pilot_account; use AWS_PROFILE=fbx-pilot"
-if [ ! -f "$record" ] || ! grep -qF '"step":"R1","event":"pass"' "$record"; then refuse "recovery $id has no passed R1: fence the old host first (deploy/recovery/fence.sh)"; fi
+if [ ! -f "$record" ] || ! grep -qF '"step":"R1","event":"pass"' "$record"; then
+  [ "$(server_fence)" = absent ] || refuse "recovery-fence holds recovery $id's statements and this machine has no record of its R1: this recovery was started elsewhere. Copy its record folder (recovery-$id.jsonl and recovery-$id/) here, or stop"
+  refuse "recovery $id has no passed R1: fence the old host first (deploy/recovery/fence.sh)"
+fi
+if [ "$mode" = waive-owners ]; then
+  has pass || refuse "waive-owners follows a passed R2; recovery $id has none"
+  bash "$here/verify-approvals.sh" "$id" no-owners-list --steps "$waive_steps" "${waive_sigs[@]}" > "$evidence/R2-waive-owners.txt" 2>&1 \
+    || refuse "the no-owners-list approvals do not verify: $(tail -2 "$evidence/R2-waive-owners.txt")"
+  waiver_statement="$(sed -nE 's/^PASS: (fbx-recovery-approval-1 .*)$/\1/p' "$evidence/R2-waive-owners.txt")"
+  waiver_principals="$(sed -nE 's/^PASS: approved by ([^ ]+) \(.*\) and ([^ ]+) \(.*\)$/\1 \2/p' "$evidence/R2-waive-owners.txt")"
+  [ -n "$waiver_statement" ] && [ -n "$waiver_principals" ] || refuse "verify-approvals.sh did not name the statement and its approvers"
+  python3 -I - "$evidence/host/r2.json" "$waiver_statement" "$waiver_principals" <<'PY' || refuse "the host record could not be updated"
+import json, sys
+path, statement, principals = sys.argv[1:4]
+record = json.load(open(path))
+record["owners_waiver"] = {"statement": statement, "principals": principals.split()}
+open(path, "w").write(json.dumps(record, sort_keys=True, indent=1) + "\n")
+PY
+  cp "${waive_sigs[0]}" "$evidence/R2-waive-1.sig"
+  cp "${waive_sigs[1]}" "$evidence/R2-waive-2.sig"
+  host_record_copy
+  note waived ",\"statement\":$(json "$waiver_statement")"
+  echo "PASS: the owners waiver is in /opt/fbx/recovery/$id/r2.json; run recover.sh $id retry R8.prove_owners '<what was done>'"
+  exit 0
+fi
 ! has pass || refuse "recovery $id made its new host at $(field R2 pass time) ($(field R2 pass new_instance))"
+fence_state="$(server_fence)"
+case "$fence_state" in
+  fenced) ;;
+  compromised) refuse "recovery-fence records a suspected compromise for recovery $id: the restore path brings back the old secrets, and the rotation procedure is not written (plan 1zp 19.3 B); stop and tell the owner" ;;
+  *) refuse "recovery-fence does not hold recovery $id's whole fence on both writer roles ($fence_state): run R1 again on this machine" ;;
+esac
 old="$(field R1 pass old_instance)"
 old_host="$(field R1 pass old_host)"
 image="$(field R1 pass image_id)"
@@ -60,6 +143,11 @@ volume="$(field R1 pass volume)"
 disaster="$(field R1 pass disaster)"
 seal="$(field R1 pass seal)"
 lists="$(field R1 pass owners_lists)"
+old_state="$(field R1 pass state)"
+[ -f "$evidence/R1-owners.json" ] && [ "$(sha256sum "$evidence/R1-owners.json" | cut -d' ' -f1)" = "$(field R1 pass owners_evidence)" ] \
+  || refuse "the owners manifest R1-owners.json is not the one R1 recorded (its sha256 differs from R1's record)"
+[ "$(python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["lists"]))' "$evidence/R1-owners.json")" = "$lists" ] \
+  || refuse "the owners manifest does not hold the $lists lists R1 recorded"
 [ "$(field R1 pass compromise)" != yes ] || refuse "R1 recorded a suspected compromise: the restore path brings back the old secrets, and the rotation procedure is not written (plan 1zp 19.3 B); stop and tell the owner"
 [ -n "$seal" ] && [ "$seal" != none ] || refuse "R1 found no sealed secrets of $old_host: there is nothing to restore the secrets from; stop and tell the owner"
 [ -z "$profile" ] || [ "$profile" = "$want_profile" ] || refuse "the old host ran with the instance profile $profile, not $phase's $want_profile"
@@ -93,7 +181,8 @@ if [ "$lists" = 0 ]; then
   waiver_statement="$(sed -nE 's/^PASS: (fbx-recovery-approval-1 .*)$/\1/p' "$evidence/R2-no-owners-list.txt")"
   waiver_principals="$(sed -nE 's/^PASS: approved by ([^ ]+) \(.*\) and ([^ ]+) \(.*\)$/\1 \2/p' "$evidence/R2-no-owners-list.txt")"
   [ -n "$waiver_statement" ] && [ -n "$waiver_principals" ] || refuse "verify-approvals.sh did not name the statement and its approvers"
-  cp "${waiver_sigs[@]}" "$evidence/"
+  cp "${waiver_sigs[0]}" "$evidence/R2-no-owners-list-1.sig"
+  cp "${waiver_sigs[1]}" "$evidence/R2-no-owners-list-2.sig"
 elif [ "${#waiver_sigs[@]}" != 0 ]; then
   refuse "R1 kept $lists owners lists of $old_host; --no-owners-list is only for a recovery that found none"
 fi
@@ -107,25 +196,49 @@ if [ "$disaster" = D2 ] && ! has snapshot; then
   aws ec2 wait snapshot-completed --region "$region" --snapshot-ids "$snapshot" || refuse "the evidence snapshot $snapshot did not complete; run this again to wait for the same snapshot"
   note snapshot ",\"volume\":\"$volume\",\"snapshot\":\"$snapshot\""
 fi
+state_read() {
+  local rc=0
+  tf state show -no-color aws_instance.exchange > "$1" 2> "$1.err" || rc=$?
+  if [ "$rc" = 0 ]; then echo present; elif grep -qF "No instance found for the given address" "$1.err"; then echo absent; else echo error; fi
+}
+address_on() {
+  local ip
+  ip="$(tf output -raw exchange_public_ip)"
+  aws ec2 describe-addresses --region "$region" --public-ips "$ip" --output json > "$evidence/R2-address.json" || refuse "the Elastic IP $ip could not be described"
+  [ "$(python3 -I -c 'import json, sys; a = json.load(open(sys.argv[1]))["Addresses"]; print(a[0].get("InstanceId", "") if len(a) == 1 else "")' "$evidence/R2-address.json")" = "$1" ]
+}
 if ! has applied && has applying; then
-  if tf state show -no-color aws_instance.exchange > "$evidence/R2-state-after.txt" 2>/dev/null; then
-    made="$(sed -nE 's/^ *id *= *"([^"]+)"$/\1/p' "$evidence/R2-state-after.txt")"
-    [ -n "$made" ] && [ "$made" != "$old" ] || refuse "an apply began and the state's aws_instance.exchange is '$made'; reconcile it by hand with the owner"
-    aws ec2 describe-instances --region "$region" --instance-ids "$made" --output json > "$evidence/R2-made.json" || refuse "the instance $made in the state cannot be described"
-    python3 -I -c 'import json, sys; i = json.load(open(sys.argv[1]))["Reservations"][0]["Instances"][0]; t = {x["Key"]: x["Value"] for x in i.get("Tags", [])}; sys.exit(not (t.get("Name") == "fbx-pilot-exchange" and i["State"]["Name"] in ("pending", "running")))' "$evidence/R2-made.json" \
-      || refuse "the instance $made in the state is not a running fbx-pilot-exchange"
-    note applied ",\"new_instance\":\"$made\",\"reconciled\":\"yes\""
-  fi
+  case "$(state_read "$evidence/R2-state-after.txt")" in
+    present)
+      made="$(sed -nE 's/^ *id *= *"([^"]+)"$/\1/p' "$evidence/R2-state-after.txt")"
+      [ -n "$made" ] && [ "$made" != "$old" ] || refuse "an apply began and the state's aws_instance.exchange is '$made'; reconcile it by hand with the owner"
+      aws ec2 describe-instances --region "$region" --instance-ids "$made" --output json > "$evidence/R2-made.json" || refuse "the instance $made in the state cannot be described"
+      python3 -I -c 'import json, sys; i = json.load(open(sys.argv[1]))["Reservations"][0]["Instances"][0]; t = {x["Key"]: x["Value"] for x in i.get("Tags", [])}; sys.exit(not (t.get("Name") == "fbx-pilot-exchange" and i["State"]["Name"] in ("pending", "running")))' "$evidence/R2-made.json" \
+        || refuse "the instance $made in the state is not a running fbx-pilot-exchange; reconcile it by hand with the owner"
+      address_on "$made" || refuse "the apply made $made but the Elastic IP is not on it (the apply did not finish): reconcile it by hand with the owner before running this again"
+      note applied ",\"new_instance\":\"$made\",\"reconciled\":\"yes\""
+      ;;
+    absent)
+      mark="$(field R2 applying time)"
+      aws ec2 describe-instances --region "$region" --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=pending,running --output json > "$evidence/R2-running.json" \
+        || refuse "the running exchange instances could not be listed"
+      stray="$(python3 -I -c 'import json, sys; from datetime import datetime; m = datetime.fromisoformat(sys.argv[2].replace("Z", "+00:00")); print(" ".join(i["InstanceId"] for r in json.load(open(sys.argv[1]))["Reservations"] for i in r["Instances"] if i["InstanceId"] != sys.argv[3] and datetime.fromisoformat(i["LaunchTime"].replace("Z", "+00:00")) >= m))' "$evidence/R2-running.json" "$mark" "$old")"
+      [ -z "$stray" ] || refuse "an apply began at $mark and Terraform's state holds no instance, but $stray was launched since: reconcile it by hand with the owner (import it or terminate it) before running this again"
+      ;;
+    *) refuse "Terraform's state could not be read ($(tail -2 "$evidence/R2-state-after.txt.err")): a failed read is not proof the apply made nothing" ;;
+  esac
 fi
 if ! has applied; then
   aws ec2 describe-images --region "$region" --image-ids "$image" --output json > "$evidence/R2-image.json" || refuse "the AMI $image the old host ran is not available: give a successor only with the owner's decision"
   python3 -I -c 'import json, sys; i = json.load(open(sys.argv[1]))["Images"]; sys.exit(not (len(i) == 1 and i[0]["State"] == "available"))' "$evidence/R2-image.json" || refuse "the AMI $image is not available"
   if ! has removed; then
-    if has removing && ! tf state show -no-color aws_instance.exchange > /dev/null 2>&1; then
+    seen="$(state_read "$evidence/R2-state-check.txt")"
+    [ "$seen" != error ] || refuse "Terraform's state could not be read ($(tail -2 "$evidence/R2-state-check.txt.err")): a failed read is not proof the entry is gone"
+    if has removing && [ "$seen" = absent ]; then
       note removed ",\"old_instance\":\"$old\",\"reconciled\":\"yes\""
     else
-      tf state show -no-color aws_instance.exchange > "$evidence/R2-state.txt" \
-        || refuse "Terraform's state holds no aws_instance.exchange and this recovery did not remove it"
+      [ "$seen" = present ] || refuse "Terraform's state holds no aws_instance.exchange and this recovery did not remove it"
+      cp "$evidence/R2-state-check.txt" "$evidence/R2-state.txt"
       in_state="$(sed -nE 's/^ *id *= *"([^"]+)"$/\1/p' "$evidence/R2-state.txt")"
       [ "$in_state" = "$old" ] || refuse "Terraform's aws_instance.exchange is '$in_state', not the fenced $old; nothing was changed"
       note removing ",\"old_instance\":\"$old\""
@@ -134,11 +247,16 @@ if ! has applied; then
     fi
   fi
   tf plan -var "exchange_ami=$image" > "$evidence/R2-plan.txt" || refuse "terraform plan failed: $(tail -5 "$evidence/R2-plan.txt")"
-  tf show -json > "$evidence/R2-plan.json" || refuse "terraform show -json failed"
-  verdict="$(python3 -I - "$evidence/R2-plan.json" "$image" "$want_profile" "$old" 2>&1 <<'PY'
+  copy="$evidence/R2-plan.tfplan"
+  rm -f "$copy"
+  cp "$config/pilot.plan" "$copy"
+  chmod 600 "$copy"
+  checked="$(sha256sum "$copy" | cut -d' ' -f1)"
+  tf show -json "$copy" > "$evidence/R2-plan.json" || refuse "terraform show -json failed"
+  verdict="$(python3 -I - "$evidence/R2-plan.json" "$image" "$want_profile" "$old" "$old_state" 2>&1 <<'PY'
 import json, sys
 plan = json.load(open(sys.argv[1]))
-image, profile, old = sys.argv[2], sys.argv[3], sys.argv[4]
+image, profile, old, old_state = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 problems = []
 if (plan.get("variables", {}).get("exchange_ami") or {}).get("value") != image:
     problems.append(f"exchange_ami is {(plan.get('variables', {}).get('exchange_ami') or {}).get('value')}, not the old host's {image}")
@@ -154,6 +272,8 @@ for c in plan.get("resource_changes", []):
         problems.append(f"{c['address']} has a deposed object {c['deposed']} ({ch['actions']})")
     if c.get("action_reason") or ch.get("replace_paths"):
         problems.append(f"{c['address']} carries {c.get('action_reason') or ''} {ch.get('replace_paths') or ''}")
+    if c.get("previous_address") or ch.get("importing"):
+        problems.append(f"{c['address']} moves or imports an object ({c.get('previous_address') or ''} {ch.get('importing') or ''})")
     if c["address"] in want:
         if ch["actions"] != want[c["address"]]:
             problems.append(f"{c['address']} {ch['actions']}, not {want[c['address']]}")
@@ -170,8 +290,9 @@ eip = (seen.get(("aws_eip.exchange", None)) or {}).get("change", {})
 if eip:
     before, after, unknown = eip.get("before") or {}, eip.get("after") or {}, eip.get("after_unknown") or {}
     moving = {"instance", "association_id", "network_interface", "private_ip", "private_dns"}
-    if before.get("instance") != old:
-        problems.append(f"aws_eip.exchange is on {before.get('instance')}, not the fenced {old}")
+    gone = old_state in ("terminated", "shutting-down", "gone")
+    if before.get("instance") != old and not (gone and not before.get("instance") and not before.get("association_id")):
+        problems.append(f"aws_eip.exchange is on {before.get('instance')!r}, not the fenced {old}" + ("" if gone else " (an unassociated address is accepted only after a terminated or gone old host)"))
     if unknown.get("instance") is not True:
         problems.append(f"aws_eip.exchange's instance does not move to the instance being created: {after.get('instance')}")
     for key in sorted(set(before) | set(after) | set(unknown)):
@@ -193,15 +314,14 @@ print("ok" if not problems else "; ".join(problems))
 PY
 )" || refuse "the plan could not be read: $verdict"
   [ "$verdict" = ok ] || refuse "the plan is not only aws_instance.exchange created and aws_eip.exchange moved to it: $verdict. Nothing was applied; the old instance is out of the state (terraform import aws_instance.exchange $old puts it back)"
-  checked="$(sha256sum "$evidence/R2-plan.json" | cut -d' ' -f1)"
   note planned ",\"plan_sha256\":\"$checked\""
   checkout
-  tf show -json > "$evidence/R2-plan-again.json" || refuse "terraform show -json failed before the apply"
-  [ "$(sha256sum "$evidence/R2-plan-again.json" | cut -d' ' -f1)" = "$checked" ] || refuse "the saved plan changed after it was checked; nothing was applied"
+  [ "$(sha256sum "$copy" | cut -d' ' -f1)" = "$checked" ] || refuse "the checked plan copy changed after it was checked; nothing was applied"
   note applying ",\"plan_sha256\":\"$checked\""
-  tf apply > "$evidence/R2-apply.txt" || refuse "terraform apply failed: $(tail -5 "$evidence/R2-apply.txt"); run this again: it reads the state to see whether the instance was made"
+  tf apply "$copy" > "$evidence/R2-apply.txt" || refuse "terraform apply failed: $(tail -5 "$evidence/R2-apply.txt"); run this again: it reads the state and the Elastic IP to see what the apply did"
   new="$(tf output -raw exchange_instance_id)"
   [[ "$new" =~ ^i-[0-9a-f]{8,17}$ ]] && [ "$new" != "$old" ] || refuse "the apply left exchange_instance_id '$new', not a new instance"
+  address_on "$new" || refuse "the apply made $new but the Elastic IP is not on it: reconcile it by hand with the owner before running this again"
   note applied ",\"new_instance\":\"$new\""
 fi
 new="$(field R2 applied new_instance)"
@@ -218,10 +338,6 @@ if [ -n "$operator_keys" ]; then
     custody_leaf_keys="$custody_keys" operator_leaf_keys="$operator_keys" > "$evidence/R2-play-custody.txt" 2>&1 \
     || refuse "the custody overlay play failed: $(tail -5 "$evidence/R2-play-custody.txt")"
 fi
-ssh_host() {
-  ssh -o UserKnownHostsFile="$known" -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes \
-    -o ConnectTimeout=30 -i "$config/try-host-ssh" "admin@$ip" "$@"
-}
 ssh_host sudo -n bash -s > "$evidence/R2-host.txt" <<'HOST' || refuse "the new host's checks did not run: $(tail -5 "$evidence/R2-host.txt")"
 set -eu
 if [ -e /opt/fbx/state/secrets ]; then
@@ -276,16 +392,7 @@ record = {"format": "fbx-recovery-r2-1", "recovery": rid, "old_instance": old, "
           "phase": phase, "fence": fence, "seal": seal, "owners": owners, "owners_waiver": waiver}
 (evidence / "host" / "r2.json").write_text(json.dumps(record, sort_keys=True, indent=1) + "\n")
 PY
-tar -C "$evidence/host" -cf - . | ssh_host sudo -n sh -c "'umask 077 && mkdir -p /opt/fbx/recovery/$id && tar -C /opt/fbx/recovery/$id -xf - && find /opt/fbx/recovery/$id -type f \\( -name r2.json -o -path \"*/owners/*\" \\) -exec sha256sum {} +'" \
-  > "$evidence/R2-host-record.txt" || refuse "the record could not be copied to the new host"
-python3 -I - "$evidence/host" "$evidence/R2-host-record.txt" "$id" <<'PY' || refuse "the record on the new host is not the one sent: $(cat "$evidence/R2-host-record.txt")"
-import hashlib, sys
-from pathlib import Path
-local, remote, rid = Path(sys.argv[1]), open(sys.argv[2]).read().splitlines(), sys.argv[3]
-want = {f"/opt/fbx/recovery/{rid}/{p.relative_to(local)}": hashlib.sha256(p.read_bytes()).hexdigest() for p in local.rglob("*") if p.is_file()}
-got = {l.split(None, 1)[1].strip(): l.split(None, 1)[0] for l in remote if l.strip()}
-sys.exit(0 if all(got.get(k) == v for k, v in want.items()) else 1)
-PY
+host_record_copy
 note pass ",\"old_instance\":\"$old\",\"new_instance\":\"$new\",\"ip\":\"$ip\",\"commit\":\"$commit\""
 echo "PASS R2: $new replaces $old (kept stopped and fenced, outside Terraform) at $ip; the stack is stopped, the fresh secrets are in /opt/fbx/state/secrets.fresh, and /opt/fbx/recovery/$id/r2.json holds this recovery's record"
 echo "next R3 on the new host with $seal"

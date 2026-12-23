@@ -354,7 +354,10 @@ bash deploy/aws/pilot-play.sh <commit>
 
 Expected: the plan adds only the verifier instance, its Elastic IP, key pair, security group with
 its two rules and instance profile, and changes nothing else; `pilot-play.sh` then configures both
-hosts. This adds about $17.30 a month.
+hosts. This adds about $17.30 a month. **Stop if the plan destroys or replaces anything** (it must
+say `0 to destroy`): a command-line `-var` now wins over `pilot.tfvars`, and
+`aws_instance.verifier` has no `ignore_changes`, so a `verifier_ami` other than the running
+verifier's would replace it.
 
 ## Shell helpers
 
@@ -1268,18 +1271,33 @@ Use `D2` for a corrupted database on a live host. The instance comes from Terraf
 A terminated instance has no DNS name left, and one terminated more than about an hour ago is no
 longer described at all: add `--host <old host name>` (the `hostname -s` it had, as in its sealed
 secrets' names) and the script puts the session and instance denies, the only fence left for it.
+An instance that is no longer described is fenced only when its id is Terraform's
+`aws_instance.exchange` (the script reads the state first), so a typed id cannot fence nothing;
+with no readable state, fence it by hand with the owner.
 
 The script refuses credentials of another account, an instance not found in us-east-1 (unless
 `--host` names a gone one), an instance not named `fbx-pilot-exchange`, and a profile whose role
 is not one of the two writer roles. **It refuses when `recovery-fence` already holds another
 recovery's fence**, from any machine: the instance in front of you may be the host that recovery
-made. It prints what it found; for a new incident, run it again with `--after <that recovery id>`,
-which is accepted only for an instance launched after that fence, and the earlier denies are kept.
+made. It prints what it found. A new incident needs `--after <that recovery id> --approvals
+<signature> <signature>`: both approvers sign the line
+`bash deploy/recovery/verify-approvals.sh <new id> new-incident --after <that id> --instance <instance> --print`
+prints (it names both recoveries and the instance to fence), kept in the record folder. It is
+accepted only for an instance launched after that fence (or a vanished one that is Terraform's
+exchange instance), and the earlier denies are kept. **It refuses a recovery whose statements the
+policy holds when this machine has no record of its R1: this recovery was started elsewhere; copy
+its record folder (`~/.config/fbx/recovery-<id>.jsonl` and `recovery-<id>/`) here, or stop.** One
+operator machine owns a recovery (plan 1zp 19.9).
 Then it stops the instance, removes its instance profile association, and puts on
 `fbx-pilot-cert-writer` and `fbx-pilot-writer` two statements named for this recovery: one denies
 every session issued before the fence time (`aws:TokenIssueTime`), the other every request from the
-old instance's ARN, built from the account the credentials proved. The fence time is AWS's clock
-(the `Date` of an answer from `sts.us-east-1.amazonaws.com`), not the laptop's. It prints each
+old instance's ARN, built from the account the credentials proved. The cutoff is the second after
+AWS's clock (the `Date` of an answer from `sts.us-east-1.amazonaws.com`), not the laptop's, so
+credentials issued in that second are denied too. A re-run of the same recovery keeps the cutoff it
+already wrote, never a later one (a later one would deny the new host), and a suspected compromise,
+once written, stays in the policy (`...SessionsCompromised`) even if a re-run omits the flag. Before
+changing either role it adds up each role's inline policies with the new statements against IAM's
+10,240 characters per role and stops if they would not fit. It prints each
 statement it keeps and adds, reads the policy back, and waits for `stopped`; an instance stuck in
 `stopping` needs `aws ec2 stop-instances --force`, then the same command again. Last it keeps the
 old host's newest sealed secrets key and every version of its owners lists (fetched by version,
@@ -1288,7 +1306,11 @@ with their digests, in the evidence folder). Expected: `PASS R1: ...`, then `sea
 and R2 refuses: **stop and tell the owner**. **Stop on any FAIL.** A second run of the same
 recovery after a pass is refused: a later fence time would also deny the new host's credentials.
 Instance credentials live up to 6 hours, so the session revocation is the fence, not the stop. Never
-remove `recovery-fence` while an old instance exists. The rig disables the old host's separate
+remove `recovery-fence` while an old instance exists. **Retiring old statements is a manual step
+the owner reviews**, needed only when R1 stops on the size limit: once an earlier recovery's old
+instance is terminated, its `R<hex id>Instance` statement may go, and every `Sessions` statement
+older than the newest may go (the newest denies everything they deny). Write the reduced document,
+have the owner read it, and put it with `aws iam put-role-policy` on both roles; nothing scripts it. The rig disables the old host's separate
 records and database backup MinIO users.
 
 **R2 (operator, then new host). A new host, stack stopped.** `aws_instance.exchange` has
@@ -1306,8 +1328,11 @@ from a clean checkout of the deployed commit:
 bash deploy/recovery/new-host.sh <recovery id> <deployed commit> production custody-client.pem op1.pem op2.pem
 ```
 
-It refuses without a passed R1, after R1 recorded no sealed secrets or a suspected compromise, from
-a checkout that is not the commit or not clean, and when R1 kept no owners list unless
+It refuses without a passed R1 (and says "started elsewhere" when the policy holds this recovery
+and this machine does not), when the policy does not hold this recovery's whole fence on both roles
+or records a suspected compromise, after R1 recorded no sealed secrets, from a checkout that is not
+the commit, not clean or not on `origin/main`, when `R1-owners.json` is not the manifest R1
+recorded (its digest and count), and when R1 kept no owners list unless
 `--no-owners-list <signature> <signature>` gives two signed approvals of the statement
 `bash deploy/recovery/verify-approvals.sh <recovery id> no-owners-list --print` prints (the owner's
 path when no list existed). In D2 it first keeps an EBS snapshot of the old root volume. It checks
@@ -1315,10 +1340,15 @@ that the old AMI still exists, records `terraform state show aws_instance.exchan
 the fenced instance) before `terraform state rm aws_instance.exchange`, plans with the old AMI and
 checks `terraform show -json` of the saved plan: the AMI variable is the old host's, and the only
 changes are `aws_instance.exchange` created (the old AMI, profile and name) and `aws_eip.exchange`
-moved to it, every other attribute of the address kept and every other resource and output a plain
-no-op. Anything else is **not applied**; the old instance can be put back with
-`terraform import aws_instance.exchange <old id>`. It reads the plan again just before `apply`
-and applies only if it is unchanged. After `apply` it requires a new instance id, moves the old
+moved to it, every other attribute of the address kept (after a terminated or gone old host the
+address is already unassociated, and only then is an empty `before.instance` accepted) and every
+other resource and output a plain no-op, with no moved or imported object. Anything else is **not
+applied**; the old instance can be put back with `terraform import aws_instance.exchange <old id>`.
+It copies the saved plan into the record folder (owner-only), checks that copy and applies that
+copy, by digest. After `apply` it requires a new instance id and `describe-addresses` showing the
+Elastic IP on it; an apply that made the instance but not the move, or a re-run that finds an
+instance launched since the apply began that Terraform did not record, or a state read that fails,
+**stops for reconciliation with the owner**. Then it moves the old
 host's pinned SSH key from `~/.config/fbx/pilot-exchange-known_hosts` into the evidence folder,
 pins the new host's key, runs the plays with `stack_running=false` (and the custody overlay with
 the two lists), and on the new host moves the play's fresh secrets directory to
@@ -1367,7 +1397,9 @@ a secrets directory without R3's `master_key`, `kratos.env` and `pgbackrest.env`
 container of an earlier attempt still running, and a second `recover.sh` while one holds the
 record's lock. R4 never restores into an existing `fbx_postgres` volume and never removes one: keep
 `docker volume inspect fbx_postgres` in the evidence, and the owner decides whether it is removed
-before a retry, or the recovery starts again from R2 on a fresh host. Every later step checks that
+before a retry, or the recovery starts again on a fresh host: R2 refuses a second pass for the
+same id, so that is a new recovery id, whose R1 needs `--after <this id>` and the new-incident
+approvals and fences the host this recovery made, then R2 to R8 as written. Every later step checks that
 the volume is the one R4 made (its creation time). R5's 600 s run from the start of PostgreSQL to
 the end of its recovery. Expected: `PASS` for each step and `PASS R4-R8:
 cut <seq>, H_archive <gen:seq:hash>`. On `STOP <step>`: stop, keep everything and tell the owner.
@@ -1483,8 +1515,14 @@ result.** The witness repeats the following proofs.
    knows, and an account opened before a list's journal head that the list leaves out (so an empty
    list taken after accounts existed is refused, and one taken before any is accepted). It prints
    `unlisted` for accounts opened after the newest list, `lost-owner-listed` with the identity for a
-   lost owner a list names, and `PASS owners: ...`; with no list it passes only on R2's signed
-   waiver. The witness compares each line's balances with the archive's last `balance` record for
+   lost owner a list names, `opening-never-opened` for a key-store row still opening that the
+   journal never opened (prove-accounts ignores it), `other-journal` for a list of an earlier
+   journal on the same host (lists name their journal's launch; older lists without one are left
+   out too), and `PASS owners: ...`. With no list of the recovered journal it stops; the owner's
+   path is two signatures of the line
+   `bash deploy/recovery/verify-approvals.sh <recovery id> no-owners-list --steps <steps.jsonl> --print` prints,
+   given to `bash deploy/recovery/new-host.sh <recovery id> waive-owners --steps <steps.jsonl> <signature> <signature>`,
+   which puts the waiver into the host's `r2.json`; then `recover.sh <recovery id> retry R8.prove_owners`. The witness compares each line's balances with the archive's last `balance` record for
    that account at `H_archive`, and repeats the owners comparison from the lists in
    `/opt/fbx/recovery/<recovery id>/owners/`.
 
@@ -1518,9 +1556,10 @@ starts again only in R13.
 R4 and R6 marked the exchange data volume. The exchange cannot verify that operators completed
 R6, R7 and R8. Both operators review the recorded heads, verification output, key suspension,
 session count and account proofs, copy the new host's `/opt/fbx/recovery/<recovery id>/steps.jsonl`
-to their machines, and sign the statement
-`bash deploy/recovery/verify-approvals.sh <recovery id> r9-signoff --steps steps.jsonl --print`
-prints, as in R11; the same command with the two signatures instead of `--print` checks them. This two-key pause sign-off
+(and, for the witness, its `r2.json`) into the recovery's record folder, and sign the line
+`bash deploy/recovery/verify-approvals.sh <recovery id> r9-signoff --steps <record folder>/steps.jsonl --print`
+prints, as in R11 (the witness adds `--r2 <record folder>/r2.json`); the operator's same command
+with the two signatures instead of `--print` checks them. This two-key pause sign-off
 is the operators' attestation that R6 through R8 passed. One operator uses one key for each
 on-wire pause. R13 separately requires both keys to resume a rail.
 
@@ -1686,13 +1725,19 @@ successfully`, `sealed s3://...`, and `systemctl list-timers 'fbx-*'` lists the 
 
 **R11. Two approvals, then reopen trading.** The operator and the witness each sign one line that
 names this recovery and this decision. From a clean checkout of the deployed commit, with the new
-host's `steps.jsonl`:
+host's `steps.jsonl` (and, for the witness, `r2.json`) copied into the record folder, so nothing is
+written into the checkout:
 
 ```bash
-bash deploy/recovery/verify-approvals.sh <recovery id> r11-reopen --steps steps.jsonl --print > r11.txt
-ssh-keygen -Y sign -f <own key> -n fbx-recovery r11.txt
-bash deploy/recovery/verify-approvals.sh <recovery id> r11-reopen --steps steps.jsonl operator.sig witness.sig
+D=~/.config/fbx/recovery-<recovery id>
+bash deploy/recovery/verify-approvals.sh <recovery id> r11-reopen --steps "$D/steps.jsonl" --print > "$D/r11.txt"
+ssh-keygen -Y sign -f <own key> -n fbx-recovery "$D/r11.txt"
+bash deploy/recovery/verify-approvals.sh <recovery id> r11-reopen --steps "$D/steps.jsonl" "$D/operator.sig" "$D/witness.sig"
 ```
+
+The witness, without the operator's record, prints the same line with
+`--steps <their copy of steps.jsonl> --r2 <their copy of r2.json> --print`, in their own folder
+`~/.config/fbx/recovery-<recovery id>/`.
 
 The line is `fbx-recovery-approval-1 recovery=<id> gate=r11-reopen old=<old instance> new=<new
 instance> commit=<release> head=<H_archive> evidence=<sha256 of steps.jsonl>`, rebuilt from the
@@ -1702,7 +1747,8 @@ approvers, one line each: `<principal> namespaces="fbx-recovery" ssh-ed25519 <ke
 `,valid-before="YYYYMMDD"` to let a key expire). It is read from the release commit itself
 (`git show <commit>:deploy/recovery/allowed_signers`), so an uncommitted line counts for nothing,
 and it is committed empty; the owner adds the two keys in a reviewed change. The script refuses
-fewer than two signatures, a checkout that is not the release commit or not clean, a signers file
+fewer than two signatures, a checkout that is not the release commit, not clean or not on
+`origin/main`, a signers file
 with fewer than two keys, a key or principal listed twice, a wildcard principal, any option but
 the namespace and validity (never `cert-authority`), an unknown or expired key and two signatures
 by one key. Expected: `PASS: <the line>` and `PASS: approved by <principal> (<fingerprint>) and

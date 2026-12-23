@@ -23,16 +23,20 @@ done
 umask 077
 module="$here/terraform/pilot"
 terraform -chdir="$module" init -input=false -reconfigure -backend-config="bucket=fbx-pilot-tfstate-$pilot_account" >/dev/null
+recovery_plan() { local d; d="$(dirname "$1")"; [ "$(basename "$1")" = R2-plan.tfplan ] && [ "$(dirname "$d")" = "$config" ] && [[ "$(basename "$d")" =~ ^recovery-[a-z0-9][a-z0-9-]{0,39}$ ]] && [ -f "$1" ]; }
 case "${1:-}" in
   plan) exec terraform -chdir="$module" plan -input=false -var-file="$vars" "${@:2}" -out="$saved" ;;
   apply)
-    [ "$#" = 1 ] || { echo "pilot-tf.sh apply takes no arguments; it reads $saved" >&2; exit 1; }
-    exec terraform -chdir="$module" apply -input=false "$saved"
+    [ "$#" = 1 ] && exec terraform -chdir="$module" apply -input=false "$saved"
+    [ "$#" = 2 ] && recovery_plan "$2" && exec terraform -chdir="$module" apply -input=false "$2"
+    echo "pilot-tf.sh apply takes no arguments (it reads $saved), or a recovery's own plan copy $config/recovery-<id>/R2-plan.tfplan" >&2
+    exit 1
     ;;
   destroy) exec terraform -chdir="$module" destroy -input=false "${@:2}" ;;
   show)
     [ "$#" = 1 ] && exec terraform -chdir="$module" show "$saved"
     [ "$#" = 2 ] && [ "$2" = -json ] && exec terraform -chdir="$module" show -json "$saved"
+    [ "$#" = 3 ] && [ "$2" = -json ] && recovery_plan "$3" && exec terraform -chdir="$module" show -json "$3"
     echo "pilot-tf.sh show takes only -json; it reads $saved" >&2
     exit 1
     ;;

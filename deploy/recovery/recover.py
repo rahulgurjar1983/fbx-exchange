@@ -258,19 +258,24 @@ def r4(rec, inputs, ctx):
 def r5(rec, inputs, ctx):
     same_volume(rec, ctx)
     deadline = time.monotonic() + promote_bound()
-    up = rec.run([*compose_args(), "up", "-d", "--wait", "postgres"], timeout=max(1.0, deadline - time.monotonic()))
+
+    def left(what):
+        remaining = deadline - time.monotonic()
+        stop_unless(remaining > 0, f"R5: the {promote_bound()} s bound ran out before {what}")
+        return remaining
+
+    up = rec.run([*compose_args(), "up", "-d", "--wait", "postgres"], timeout=left("PostgreSQL started"))
     stop_unless(up.returncode == 0, f"R5: PostgreSQL did not start (exit {up.returncode})")
     while True:
-        left = deadline - time.monotonic()
         state = rec.run([*compose_args(), "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-c", "SELECT pg_is_in_recovery()"],
-                        timeout=max(1.0, left))
+                        timeout=left("PostgreSQL left recovery"))
         in_recovery = state.stdout.strip()
-        left = deadline - time.monotonic()
-        if in_recovery == "f" or left <= 0:
+        if in_recovery == "f":
             break
-        time.sleep(min(2.0, left))
+        time.sleep(min(2.0, left("PostgreSQL left recovery")))
     held = rec.run([*compose_args(), "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-d", "journal", "-c",
-                    "SELECT max(seq) FROM journal"])
+                    "SELECT max(seq) FROM journal"], timeout=left("the cut was read"))
+    left("R5 ended")
     stoplines.promoted(in_recovery, held.returncode, held.stdout.strip())
     return {"cut": int(held.stdout.strip())}
 
@@ -323,15 +328,9 @@ def r8_owners(rec, inputs, ctx):
     stoplines.owners_proved(proof.returncode, proof.stdout)
     r2 = ctx["r2"]
     lists = r2.get("owners") or []
-    if not lists:
-        waiver = r2.get("owners_waiver") or {}
-        stop_unless(waiver.get("statement") and len(waiver.get("principals") or []) == 2,
-                    "R8: R1 found no owners list for the old host and R2 carries no signed waiver: stop and tell the owner; "
-                    "the owner's path is two signed approvals (verify-approvals.sh <id> no-owners-list) given to new-host.sh --no-owners-list")
-        line = f"PASS owners: no list existed; waived by {waiver['principals'][0]} and {waiver['principals'][1]} ({waiver['statement']})"
-        print(line)
-        rec.say(line)
-        return {"accounts": len(re.findall(r"^account ", proof.stdout, re.M)), "owners_lists": 0, "owners_waived": True}
+    launch = psql(rec, "journal", "SELECT encode(hash, 'hex') FROM journal WHERE seq = 1")
+    journal = launch.stdout.strip()
+    stop_unless(launch.returncode == 0 and re.fullmatch(r"[0-9a-f]{64}", journal), "R8: the restored journal's launch could not be read")
     opened_rows = psql(rec, "journal", "SELECT line::jsonb->>'account', min(seq) FROM journal WHERE line::jsonb->>'kind' = 'account_opened' GROUP BY 1")
     stop_unless(opened_rows.returncode == 0, "R8: the journal's account openings could not be read")
     opened = {}
@@ -344,13 +343,25 @@ def r8_owners(rec, inputs, ctx):
         path = rec.dir / item["file"]
         stop_unless(path.is_file() and path.resolve().is_relative_to(rec.dir.resolve()), f"R8: the owners list {item['file']} R2 copied is missing")
         texts.append((item["file"], path.read_bytes().decode(), item["sha256"]))
-    lines, problems = owners.compare(texts, r2["old_host"], proof.stdout, opened)
+    if texts:
+        lines, problems = owners.compare(texts, r2["old_host"], proof.stdout, opened, journal)
+    else:
+        lines, problems = [], [f"{owners.NO_LIST} {journal} (R1 found no list)"]
     for line in lines:
         print(line)
         rec.say(line)
+    waiver = r2.get("owners_waiver") or {}
+    if len(problems) == 1 and problems[0].startswith(owners.NO_LIST):
+        stop_unless(waiver.get("statement") and len(waiver.get("principals") or []) == 2,
+                    f"R8: {problems[0]}. The owner's path: two signed no-owners-list approvals (verify-approvals.sh {rec.rid} no-owners-list --steps <this steps.jsonl>), "
+                    f"given to new-host.sh {rec.rid} waive-owners, then retry R8.prove_owners")
+        line = f"PASS owners: no list of the recovered journal; waived by {waiver['principals'][0]} and {waiver['principals'][1]} ({waiver['statement']})"
+        print(line)
+        rec.say(line)
+        return {"accounts": len(re.findall(r"^account ", proof.stdout, re.M)), "owners_lists": len(lists), "owners_waived": True, "journal": journal}
     stop_unless(not problems, "R8: " + "; ".join(problems))
     return {"accounts": len(re.findall(r"^account ", proof.stdout, re.M)), "lost_owners": re.findall(r"^lost-owner (\S+) ", proof.stdout, re.M),
-            "owners_lists": len(lists)}
+            "owners_lists": len(lists), "journal": journal}
 
 
 FUNCTIONS = dict(zip(STEPS, (r4, r5, r6, r7, r8_keys, r8_owners)))

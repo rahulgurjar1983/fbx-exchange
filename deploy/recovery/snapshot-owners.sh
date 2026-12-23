@@ -12,10 +12,12 @@ trap 'rm -rf "$work"' EXIT
 host="$(hostname -s)"
 docker exec -u postgres "$container" psql -X -At -v ON_ERROR_STOP=1 -d journal -c "SELECT coalesce(max(seq), 0) FROM journal" </dev/null > "$work/head" \
   || { echo "FAIL: the journal head could not be read from $container; no owners list was written" >&2; exit 1; }
+docker exec -u postgres "$container" psql -X -At -v ON_ERROR_STOP=1 -d journal -c "SELECT encode(hash, 'hex') FROM journal WHERE seq = 1" </dev/null > "$work/journal" \
+  || { echo "FAIL: the journal's launch could not be read from $container; no owners list was written" >&2; exit 1; }
 docker exec -u postgres "$container" psql -X -At -F ' ' -v ON_ERROR_STOP=1 -d identity \
   -c "SELECT encode(account, 'hex'), identity, state FROM account ORDER BY 1, 2" </dev/null > "$work/rows" \
   || { echo "FAIL: the identity database could not be read from $container; no owners list was written" >&2; exit 1; }
-python3 -I "$here/owners.py" make "$host" "$work/head" "$work/rows" > "$work/owners.json"
+python3 -I "$here/owners.py" make "$host" "$work/head" "$work/journal" "$work/rows" > "$work/owners.json"
 key="owners/$host-$(date -u +%Y%m%dT%H%M%SZ).json"
 endpoint=()
 [ -z "${FBX_S3_ENDPOINT:-}" ] || endpoint=(--endpoint-url "$FBX_S3_ENDPOINT")
