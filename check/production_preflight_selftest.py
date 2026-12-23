@@ -129,7 +129,7 @@ def control(base):
     if "  tasks:\n" in text:
         play.write_text(text.replace("  tasks:\n", "  tasks:\n" + GUARD, 1))
     (repo / "check").mkdir(exist_ok=True)
-    (repo / "check/pilot_play.py").write_text("def the_row(problems):\n    " + ROW)
+    (repo / "check/pilot_play.py").write_text("def the_row(problems):\n    " + ROW + "\n\ndef main():\n    the_row([])\n")
     (repo / MODULE / ".terraform").mkdir(parents=True, exist_ok=True)
     (repo / MODULE / ".terraform" / "terraform.tfstate").write_text("{}\n")
     git(repo, "init", "-q")
@@ -315,6 +315,9 @@ PLANTS = [
     ("P11", "no persistence task", lambda r, c: edit(r, PLAY, "        state: saved\n", "        state: restored\n"), ACCOUNT, {"P11"}),
     ("P11", "a verification that is a debug task with the right name", lambda r, c: edit(r, PLAY, VERIFY_MODULE, "      ansible.builtin.debug:\n        msg: ok\n"), ACCOUNT, {"P11"}),
     ("P11", "no pilot_play row", lambda r, c: ((r / "check/pilot_play.py").write_text("def nothing():\n    pass\n"), commit(r)), ACCOUNT, {"P11"}),
+    ("P11", "the row in a function main() never calls", lambda r, c: ((r / "check/pilot_play.py").write_text("def the_row(problems):\n    " + ROW + "\n\ndef main():\n    pass\n"), commit(r)), ACCOUNT, {"P11"}),
+    ("P11", "the tasks in a second play run in check mode", lambda r, c: move_to_second_play(r, "  check_mode: true\n"), ACCOUNT, {"P11"}),
+    ("P11", "the tasks in a second play tagged never", lambda r, c: move_to_second_play(r, "  tags: [never]\n"), ACCOUNT, {"P11"}),
     ("P11", "the row's name only in a comment", lambda r, c: ((r / "check/pilot_play.py").write_text("# the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint\n"), commit(r)), ACCOUNT, {"P11"}),
     ("P11", "an exchange hop limit of 3", lambda r, c: edit(r, HOSTS, "exchange_metadata_hops = 2", "exchange_metadata_hops = 3"), ACCOUNT, {"P11"}),
     ("P11", "a verifier hop limit of 2", lambda r, c: edit(r, HOSTS, "verifier_metadata_hops = 1", "verifier_metadata_hops = 2"), ACCOUNT, {"P11"}),
@@ -339,8 +342,17 @@ PLANTS = [
 PASSES = [
     ("an exchange hop limit of 1 with no #496 tasks", lambda r, c: (edit(r, PLAY, GUARD, ""), edit(r, HOSTS, "exchange_metadata_hops = 2", "exchange_metadata_hops = 1"))),
     ("the canonical tasks inside a plain block", lambda r, c: edit(r, PLAY, GUARD, block_wrap(GUARD, ""))),
+    ("the canonical tasks in a second, plain pilot play", lambda r, c: move_to_second_play(r, "")),
     ("an IAM user as the caller", aws_answer("sts", {"Account": ACCOUNT, "Arn": f"arn:aws:iam::{ACCOUNT}:user/owner"})),
 ]
+
+
+def move_to_second_play(repo, key_line):
+    path = repo / PLAY
+    text = path.read_text().replace(GUARD, "", 1)
+    second = "- name: A second pilot play\n  hosts: pilot\n" + key_line + "  tasks:\n" + GUARD
+    path.write_text(text.rstrip("\n") + "\n\n" + second)
+    commit(repo)
 
 
 def block_wrap(text, key_line):
