@@ -197,24 +197,34 @@ then one wrong setting at a time), `check/pilot_play.py` check 3.9 (the wipe on 
 play's host), and `check/runbook_tfvars.py`'s production entry. `check/pilot_deploy.sh infra` runs
 the first four.
 
-| Guard removed or value planted | Goes red |
+Measured 2026-12-23 on gurjar: each row planted alone into a copy of the module (or the
+preflight's control), the named test file run with `terraform test -filter`; every plant exits 1.
+
+| Guard removed or value planted | Goes red (measured) |
 | --- | --- |
-| records default retention 2556 or GOVERNANCE | `records_buckets_lock_in_compliance_for_2557_days` |
-| `record_retention_days` not 2555 | `the_writer_band_is_one_day_around_the_rule` |
-| versioning Suspended on either records bucket | `records_buckets_are_versioned_private_and_owner_enforced` |
-| replication time control Disabled, or 30 minutes | `replication_copies_every_key_with_rtc_in_15_minutes` |
+| records default retention 2556 | `records_buckets_lock_in_compliance_for_2557_days` |
+| primary records lock GOVERNANCE | `records_buckets_lock_in_compliance_for_2557_days` |
+| `record_retention_days` 2556 | that, `the_writer_band_is_one_day_around_the_rule`, `the_primary_takes_only_seven_year_compliance_locks_and_new_keys` |
+| primary versioning Suspended | `records_buckets_are_versioned_private_and_owner_enforced` |
+| replication time control Disabled | `replication_copies_every_key_with_rtc_in_15_minutes` |
+| replication at 30 minutes | that, `replication_failure_and_latency_page_the_production_topic` |
 | delete marker replication Disabled | `replication_copies_every_key_with_rtc_in_15_minutes` |
-| a lifecycle rule on a records bucket | `check/production_deploy.sh` graph check |
-| database backup lock 30 days, or a current-object expiry | `database_backup_bucket_is_locked_35_days_in_the_backup_region`, `database_backup_lifecycle_removes_only_noncurrent_versions` |
-| DLM keeps 6, or the root disk untagged or on `aws/ebs` | `daily_snapshots_keep_seven_of_the_encrypted_exchange_disk` |
-| account validation removed | `the_pilot_account_is_refused_as_production`, `the_management_account_is_refused_as_production` |
-| caller postcondition removed | `pilot_credentials_fail_the_plan` |
-| a bucket policy without the other-account deny | `every_bucket_policy_denies_other_accounts` |
-| a key policy without the other-account or deletion deny | `each_disk_key_denies_other_accounts_and_its_own_deletion` |
-| operator trusting the management account | `every_role_trusts_only_production` |
-| a policy naming an `fbx-pilot` resource | `no_policy_names_the_pilot` |
-| each preflight item | its own planted case in `check/production_preflight_selftest.py` |
-| the wipe's phase check | `check/pilot_play.py` 3.9 |
+| a lifecycle rule on the primary records bucket | PD.2 (`check/production_deploy.sh`): "a lifecycle rule acts on a production records bucket" |
+| the exchange disk without the production key | PD.2: the graph lacks `aws_instance.exchange -> aws_kms_key.disk_primary` |
+| database backup lock 30 days | `database_backup_bucket_is_locked_35_days_in_the_backup_region`, `database_backup_lifecycle_removes_only_noncurrent_versions` |
+| a current-object expiry on the database backup | `database_backup_lifecycle_removes_only_noncurrent_versions` |
+| DLM keeps 6 | `daily_snapshots_keep_seven_of_the_encrypted_exchange_disk` |
+| exchange root disk untagged | `daily_snapshots_keep_seven_of_the_encrypted_exchange_disk` |
+| pilot account accepted as production | `the_pilot_account_is_refused_as_production` |
+| management account accepted as production | `the_management_account_is_refused_as_production` |
+| caller postcondition weakened to any account | `pilot_credentials_fail_the_plan` |
+| primary bucket policy without the other-account deny | `every_bucket_policy_denies_other_accounts` |
+| disk key policy without the other-account deny | `each_disk_key_denies_other_accounts_and_its_own_deletion` |
+| disk key policy without the deletion deny | `each_disk_key_denies_other_accounts_and_its_own_deletion` |
+| operator trusting the management account | `every_role_trusts_only_production`, `no_policy_names_the_pilot`, `the_operator_trusts_production_mfa_sign_ins_alone` |
+| writer policy naming the pilot's test bucket | `no_policy_names_the_pilot` |
+| each preflight item, 38 plants | its own planted case in `check/production_preflight_selftest.py` (PF.1) |
+| the wipe's phase and environment checks | `check/pilot_play.py` 3.9 (the tests-only commit's `pilot-wipe.sh` wipes the production play's host) |
 
 ## 10. What only an owner-authorised AWS run can prove
 
