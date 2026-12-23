@@ -16,9 +16,9 @@ now_ms() {
   echo $((ns / 1000000))
 }
 diagnose() {
-  local ps prc=0
+  local ps line prc=0
   ps="$(timeout -k 10 "$bound" docker ps -a 2>&1)" || prc=$?
-  sed 's/^/docker ps -a: /' <<<"$ps" >&2
+  while IFS= read -r line; do echo "docker ps -a: $line"; done <<<"$ps" >&2
   [ "$prc" = 0 ] || echo "docker ps -a exited $prc" >&2
   grep -i 'removal in progress' <<<"$ps" | sed 's/^/removal in progress: /' >&2 || echo "removal in progress: none listed" >&2
   sed 's/^/io pressure: /' /proc/pressure/io >&2 || echo "io pressure: /proc/pressure/io could not be read" >&2
