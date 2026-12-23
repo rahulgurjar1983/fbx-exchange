@@ -1111,7 +1111,7 @@
       "get": {
         "operationId": "listKeys",
         "summary": "List the account's API keys",
-        "description": "With a signed-in session only. Each key's id, scope, ranges, state and the addresses it has been used from. Secrets are never listed. Never cached.",
+        "description": "With a signed-in session only. Each key's id, scope (`trade` or `read`), every permission it holds (`permissions`) and whether it can withdraw (`withdraw`), ranges, state and the addresses it has been used from. Secrets are never listed. Never cached.",
         "tags": [
           "Keys and session"
         ],
@@ -2513,6 +2513,22 @@
               "trade"
             ]
           },
+          "permissions": {
+            "type": "array",
+            "description": "Every permission the key holds, in this order: `read`, then `trade` and `withdraw` when granted.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "read",
+                "trade",
+                "withdraw"
+              ]
+            }
+          },
+          "withdraw": {
+            "type": "boolean",
+            "description": "Whether the key can submit and cancel withdrawals."
+          },
           "ranges": {
             "type": "array",
             "items": {
@@ -2538,6 +2554,8 @@
         "required": [
           "id",
           "scope",
+          "permissions",
+          "withdraw",
           "ranges",
           "state",
           "addresses"
