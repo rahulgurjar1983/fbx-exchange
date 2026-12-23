@@ -132,16 +132,33 @@ run "replication_copies_every_key_with_rtc_in_15_minutes" {
   }
 }
 
-run "the_verifier_reads_both_buckets_and_writes_nothing" {
+run "the_verifier_reads_the_backup_and_only_lock_metadata_of_the_primary" {
   command = plan
   assert {
     condition = (
-      alltrue([for s in jsondecode(aws_iam_role_policy.verifier.policy).Statement : s.Effect == "Allow" && alltrue([for a in flatten([s.Action]) : startswith(a, "s3:Get") || startswith(a, "s3:List")])]) &&
-      contains(flatten([for s in jsondecode(aws_iam_role_policy.verifier.policy).Statement : flatten([s.Resource])]), "arn:aws:s3:::fbx-production-records-primary-111122223333-us-east-1-an/*") &&
-      contains(flatten([for s in jsondecode(aws_iam_role_policy.verifier.policy).Statement : flatten([s.Resource])]), "arn:aws:s3:::fbx-production-records-backup-111122223333-us-west-2-an/*") &&
-      aws_iam_role.verifier.name == "fbx-production-verifier"
+      aws_iam_role.verifier.name == "fbx-production-verifier" &&
+      sort(distinct(flatten([for s in jsondecode(aws_iam_role_policy.verifier.policy).Statement : flatten([s.Action]) if s.Effect == "Allow" && contains(flatten([s.Resource]), "arn:aws:s3:::fbx-production-records-backup-111122223333-us-west-2-an/*")]))) ==
+      sort(["s3:GetObject", "s3:GetObjectLegalHold", "s3:GetObjectRetention", "s3:GetObjectVersion"]) &&
+      sort(distinct(flatten([for s in jsondecode(aws_iam_role_policy.verifier.policy).Statement : flatten([s.Action]) if s.Effect == "Allow" && anytrue([for r in flatten([s.Resource]) : startswith(r, "arn:aws:s3:::fbx-production-records-primary-")])]))) ==
+      sort(["s3:GetObjectLegalHold", "s3:GetObjectRetention", "s3:GetReplicationConfiguration", "s3:ListBucket", "s3:ListBucketVersions"]) &&
+      anytrue([for s in jsondecode(aws_iam_role_policy.verifier.policy).Statement : s.Effect == "Allow" && flatten([s.Action]) == ["cloudwatch:PutMetricData"] && try(s.Condition.StringEquals["cloudwatch:namespace"], "") == "FBX/Verifier"]) &&
+      alltrue([for s in jsondecode(aws_iam_role_policy.verifier.policy).Statement : alltrue([for a in flatten([s.Action]) : startswith(a, "s3:Get") || startswith(a, "s3:List") || a == "cloudwatch:PutMetricData"]) if s.Effect == "Allow"])
     )
-    error_message = "the production verifier identity must only get and list both records buckets."
+    error_message = "the production verifier must read objects of the backup bucket only, list and read lock metadata of the primary without s3:GetObject (plan 1zzd D1), and put metrics in FBX/Verifier alone."
+  }
+}
+
+run "the_verifier_role_denies_ssm_secrets_and_the_database_backup_bucket" {
+  command = plan
+  assert {
+    condition = (
+      anytrue([for s in jsondecode(aws_iam_role_policy.verifier.policy).Statement : s.Effect == "Deny" && contains(flatten([s.Action]), "ssm:*") && contains(flatten([s.Action]), "secretsmanager:*") && contains(flatten([s.Action]), "kms:Decrypt") && flatten([s.Resource]) == ["*"]]) &&
+      anytrue([for s in jsondecode(aws_iam_role_policy.verifier.policy).Statement : s.Effect == "Deny" && flatten([s.Action]) == ["s3:*"] && toset(flatten([s.Resource])) == toset(["arn:aws:s3:::fbx-production-database-backup-111122223333-us-west-2-an", "arn:aws:s3:::fbx-production-database-backup-111122223333-us-west-2-an/*"])]) &&
+      anytrue([for s in jsondecode(aws_iam_role_policy.verifier.policy).Statement : s.Effect == "Deny" && toset(flatten([s.Action])) == toset(["s3:Put*", "s3:Delete*", "s3:BypassGovernanceRetention", "s3:Replicate*"]) && flatten([s.Resource]) == ["*"]]) &&
+      toset(flatten([for s in jsondecode(aws_iam_role_policy.verifier_ecr.policy).Statement : flatten([s.Resource]) if contains(flatten([s.Action]), "ecr:BatchGetImage")])) == toset(["arn:aws:ecr:us-east-1:111122223333:repository/fbx-exchange"]) &&
+      aws_iam_role_policy.verifier_ecr.role == aws_iam_role.verifier.name
+    )
+    error_message = "the production verifier role must deny SSM, Secrets Manager, kms:Decrypt, the database-backup bucket and every S3 write, and pull only the fbx-exchange image (plan 1zzd D9)."
   }
 }
 

@@ -83,12 +83,22 @@ for want in ' key = "fbx-production/records.tfstate"' ' region = "us-east-1"' ' 
 done
 echo "PASS PD.4 production_state_and_providers_are_its_own: both aws providers allow only var.production_account and tag fbx-env=production, the module names no pilot account or resource, and the state is fbx-production/records.tfstate under fbx-production-tflock"
 
-mkdir -p "$fake/bin" "$fake/config" "$fake/repo/deploy/aws/ansible"
+mkdir -p "$fake/bin" "$fake/config" "$fake/repo/deploy/aws/terraform/production"
 for f in production-tf.sh production-state-bucket.sh production-preflight.py age-recipients.py; do
   [ -f "$aws/$f" ] || { echo "FAIL PD.5: deploy/aws/$f does not exist" >&2; exit 1; }
   cp "$aws/$f" "$fake/repo/deploy/aws/"
 done
-cp "$aws/ansible/pilot-phase.yml" "$fake/repo/deploy/aws/ansible/"
+cp -r "$aws/ansible" "$fake/repo/deploy/aws/ansible"
+cp "$module/hosts.tf" "$fake/repo/deploy/aws/terraform/production/"
+python3 -I - "$fake/repo/deploy/aws/ansible/pilot.yml" <<'GUARD'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+guard = "  tasks:\n    - name: The #496 metadata guard, a stand-in for the real task\n      ansible.builtin.command:\n        argv: [iptables, -I, DOCKER-USER, \"!\", -i, fbx-default, -d, 169.254.169.254/32, -j, DROP]\n"
+if "  tasks:\n" not in text:
+    sys.exit(f"FAIL PD.6: {path} has no tasks list for the stand-in #496 guard")
+open(path, "w").write(text.replace("  tasks:\n", guard, 1))
+GUARD
 git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
 git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy

@@ -93,7 +93,7 @@ run "no_policy_names_the_pilot" {
     condition = alltrue([
       for p in [
         aws_iam_role_policy.writer.policy, aws_iam_role_policy.writer_database_backup.policy, aws_iam_role_policy.writer_ecr.policy,
-        aws_iam_role_policy.verifier.policy, aws_iam_role_policy.replication.policy, aws_iam_role_policy.operator.policy, aws_iam_role_policy.dlm.policy,
+        aws_iam_role_policy.verifier.policy, aws_iam_role_policy.verifier_ecr.policy, aws_iam_role_policy.replication.policy, aws_iam_role_policy.operator.policy, aws_iam_role_policy.dlm.policy,
         aws_iam_role.writer.assume_role_policy, aws_iam_role.verifier.assume_role_policy, aws_iam_role.replication.assume_role_policy,
         aws_iam_role.operator.assume_role_policy, aws_iam_role.dlm.assume_role_policy,
         aws_s3_bucket_policy.primary.policy, aws_s3_bucket_policy.backup.policy, aws_s3_bucket_policy.database_backup.policy,
@@ -182,4 +182,17 @@ run "the_backup_region_must_differ" {
     backup_region = "us-east-1"
   }
   expect_failures = [var.backup_region]
+}
+
+run "each_host_takes_its_metadata_hop_limit" {
+  command = plan
+  assert {
+    condition = (
+      aws_instance.exchange.metadata_options[0].http_tokens == "required" &&
+      aws_instance.exchange.metadata_options[0].http_put_response_hop_limit == 2 &&
+      aws_instance.verifier[0].metadata_options[0].http_tokens == "required" &&
+      aws_instance.verifier[0].metadata_options[0].http_put_response_hop_limit == 1
+    )
+    error_message = "the production exchange host must require IMDSv2 with hop limit 2 (its bridged containers use the role, under the #496 guard) and the verifier host hop limit 1 (plan 1zze section 6a)."
+  }
 }

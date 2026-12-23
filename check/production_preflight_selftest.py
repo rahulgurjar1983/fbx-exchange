@@ -8,8 +8,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PREFLIGHT = "deploy/aws/production-preflight.py"
-COPIED = (PREFLIGHT, "deploy/aws/age-recipients.py", "deploy/aws/ansible/pilot-phase.yml")
-ITEMS = [f"P{n}" for n in range(1, 11)]
+COPIED = (PREFLIGHT, "deploy/aws/age-recipients.py", "deploy/aws/terraform/production/hosts.tf")
+ITEMS = [f"P{n}" for n in range(1, 12)]
+GUARD = (
+    "  tasks:\n"
+    "    - name: The #496 metadata guard, a stand-in for the real task\n"
+    "      ansible.builtin.command:\n"
+    "        argv: [iptables, -I, DOCKER-USER, \"!\", -i, fbx-default, -d, 169.254.169.254/32, -j, DROP]\n"
+)
 ACCOUNT = "111122223333"
 PILOT = "688090942172"
 MANAGEMENT = "361248982964"
@@ -50,7 +56,11 @@ def control(base):
             continue
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, repo / name)
-    repo.mkdir(exist_ok=True)
+    shutil.copytree(ROOT / "deploy/aws/ansible", repo / "deploy/aws/ansible")
+    play = repo / "deploy/aws/ansible/pilot.yml"
+    text = play.read_text()
+    if "  tasks:\n" in text:
+        play.write_text(text.replace("  tasks:\n", GUARD, 1))
     git(repo, "init", "-q")
     git(repo, "add", "-A")
     git(repo, "-c", "user.name=check", "-c", "user.email=check@example.invalid", "commit", "-q", "--allow-empty", "-m", "copy")
@@ -92,6 +102,19 @@ def edit_phase(repo, old, new):
         raise SystemExit(f"FAIL: the plant {old!r} is not in pilot-phase.yml; the selftest is stale")
     path.write_text(text.replace(old, new))
     git(repo, "-c", "user.name=check", "-c", "user.email=check@example.invalid", "commit", "-q", "-am", "plant")
+
+
+def edit(repo, name, old, new):
+    path = repo / name
+    text = path.read_text()
+    if old not in text:
+        raise SystemExit(f"FAIL: the plant {old!r} is not in {name}; the selftest is stale")
+    path.write_text(text.replace(old, new, 1))
+    git(repo, "-c", "user.name=check", "-c", "user.email=check@example.invalid", "commit", "-q", "-am", "plant")
+
+
+HOSTS = "deploy/aws/terraform/production/hosts.tf"
+PLAY = "deploy/aws/ansible/pilot.yml"
 
 
 def tfvars(config, change):
@@ -153,6 +176,11 @@ PLANTS = [
     ("P9", "an archive expiry in production", lambda r, c: edit_phase(r, PROD_EXCHANGE, '      production: "FBX_ARCHIVE_EXPIRY_DAYS=2\\n"'), ACCOUNT, {"P9"}),
     ("P9", "host.env not taking the backup position", lambda r, c: edit_phase(r, "FBX_BACKUP_POSITION={{ phases[phase].backup_position }}", "FBX_BACKUP_POSITION=primary"), ACCOUNT, {"P9"}),
     ("P9", "no production phase", lambda r, c: edit_phase(r, PROD_PHASE, ""), ACCOUNT, {"P9"}),
+    ("P11", "hop limit 2 without the #496 guard", lambda r, c: edit(r, PLAY, GUARD, "  tasks:\n"), ACCOUNT, {"P11"}),
+    ("P11", "a guard that drops nothing", lambda r, c: edit(r, PLAY, "-j, DROP]", "-j, ACCEPT]"), ACCOUNT, {"P11"}),
+    ("P11", "an exchange hop limit of 3", lambda r, c: edit(r, HOSTS, "exchange_metadata_hops = 2", "exchange_metadata_hops = 3"), ACCOUNT, {"P11"}),
+    ("P11", "a verifier hop limit of 2", lambda r, c: edit(r, HOSTS, "verifier_metadata_hops = 1", "verifier_metadata_hops = 2"), ACCOUNT, {"P11"}),
+    ("P11", "no exchange hop limit in hosts.tf", lambda r, c: edit(r, HOSTS, "exchange_metadata_hops = 2", "exchange_hops = 2"), ACCOUNT, {"P11"}),
     ("P10", "an untracked file", lambda r, c: (r / "stray").write_text("x\n"), ACCOUNT, {"P10"}),
     ("P10", "a changed file", lambda r, c: (r / "deploy/aws/age-recipients.py").write_text((r / "deploy/aws/age-recipients.py").read_text() + "\n"), ACCOUNT, {"P10"}),
 ]
@@ -180,12 +208,21 @@ def main():
                 problems.append(f"{item} {what}: exited {rc} with FAIL {sorted(failed)}, not 1 with FAIL {sorted(expected)} and every other item passing: {out[-600:]}")
             if "alerts@example.invalid" in out:
                 problems.append(f"{item} {what}: printed the owner's alert address")
+        base = Path(tmp) / "hop-one"
+        base.mkdir()
+        repo, config = control(base)
+        edit(repo, PLAY, GUARD, "  tasks:\n")
+        edit(repo, HOSTS, "exchange_metadata_hops = 2", "exchange_metadata_hops = 1")
+        rc, out = run(repo, config, ACCOUNT)
+        passed, failed = judged(out)
+        if rc != 0 or failed:
+            problems.append(f"an exchange hop limit of 1 with no #496 guard exited {rc} with FAIL {sorted(failed)}, not 0: hop limit 1 needs no guard: {out[-600:]}")
     name = "the_production_preflight_fails_closed_on_each_wrong_item"
     if problems:
         for p in problems:
             print(f"FAIL PF.1 {name}: {p}")
         sys.exit(1)
-    print(f"PASS PF.1 {name}: a valid control passes {', '.join(ITEMS)}; each of {len(PLANTS)} planted wrong settings, one at a time, exits 1 naming its item (an account file that cannot be read also fails P2 and P3, a tfvars file that cannot be read also fails P5), and the owner's address is never printed")
+    print(f"PASS PF.1 {name}: a valid control passes {', '.join(ITEMS)}; each of {len(PLANTS)} planted wrong settings, one at a time, exits 1 naming its item (an account file that cannot be read also fails P2 and P3, a tfvars file that cannot be read also fails P5), hop limit 1 passes P11 with no #496 guard, and the owner's address is never printed")
 
 
 if __name__ == "__main__":
