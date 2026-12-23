@@ -5895,6 +5895,7 @@ async fn backup_position(State(st): Shared) -> Response {
     if let Err(e) = st.leased() {
         return st.error(e);
     }
+    let mut wait = fbx_budget::RETRY_AFTER;
     let (status, body) = match st.service_handle().verified_run_position().await {
         Ok(run) => (
             StatusCode::OK,
@@ -5902,6 +5903,9 @@ async fn backup_position(State(st): Shared) -> Response {
                 .expect("an answer"),
         ),
         Err(error) => {
+            if error == crate::CustodyError::Clock {
+                wait = Unavailable::Clock.retry_after();
+            }
             let (status, body) = crate::internal_protocol::error_answer(&error);
             (StatusCode::from_u16(status).expect("a valid status"), body)
         }
@@ -5914,7 +5918,7 @@ async fn backup_position(State(st): Shared) -> Response {
     if response.status() == Unavailable::STATUS {
         response.headers_mut().insert(
             header::RETRY_AFTER,
-            axum::http::HeaderValue::from(fbx_budget::RETRY_AFTER.as_secs()),
+            axum::http::HeaderValue::from(wait.as_secs()),
         );
     }
     response
