@@ -15,17 +15,28 @@ now_ms() {
   ns="$(date +%s%N)"
   echo $((ns / 1000000))
 }
+grace=10
 diagnose() {
-  local ps line prc=0
-  ps="$(timeout -k 10 "$bound" docker ps -a 2>&1)" || prc=$?
-  while IFS= read -r line; do echo "docker ps -a: $line"; done <<<"$ps" >&2
-  [ "$prc" = 0 ] || echo "docker ps -a exited $prc" >&2
-  grep -i 'removal in progress' <<<"$ps" | sed 's/^/removal in progress: /' >&2 || echo "removal in progress: none listed" >&2
+  local ps line prc=0 room
+  room=$((deadline + grace * 1000 - $(now_ms)))
+  if [ "$room" -le 0 ]; then
+    echo "docker ps -a was not run: nothing was left of the bound and its $grace s kill grace" >&2
+  else
+    ps="$(timeout -s KILL "$((room / 1000)).$(printf '%03d' $((room % 1000)))" docker ps -a 2>&1)" || prc=$?
+    case "$prc" in
+      124 | 137) echo "docker ps -a did not answer within the $room ms left of the bound and its $grace s kill grace (exit $prc)" >&2 ;;
+      *)
+        while IFS= read -r line; do echo "docker ps -a: $line"; done <<<"$ps" >&2
+        [ "$prc" = 0 ] || echo "docker ps -a exited $prc" >&2
+        grep -i 'removal in progress' <<<"$ps" | sed 's/^/removal in progress: /' >&2 || echo "removal in progress: none listed" >&2
+        ;;
+    esac
+  fi
   sed 's/^/io pressure: /' /proc/pressure/io >&2 || echo "io pressure: /proc/pressure/io could not be read" >&2
 }
 deadline=$(($(now_ms) + bound * 1000))
 rc=0
-out="$(timeout -k 10 "$bound" docker rm -f -v "$@" 2>&1)" || rc=$?
+out="$(timeout -k "$grace" "$bound" docker rm -f -v "$@" 2>&1)" || rc=$?
 [ "$rc" != 0 ] || exit 0
 case "$rc" in
   124 | 137)
@@ -50,7 +61,14 @@ while :; do
     left=1
   fi
   lrc=0
-  still="$(timeout -k 10 "$(((left + 999) / 1000))" docker ps -aq --filter "$filter")" || lrc=$?
+  still="$(timeout -k "$grace" "$(((left + 999) / 1000))" docker ps -aq --filter "$filter")" || lrc=$?
+  case "$lrc" in
+    124 | 137)
+      echo "could not list the test containers within its time bound while another removal of them was in progress (exit $lrc)" >&2
+      diagnose
+      exit 1
+      ;;
+  esac
   if [ "$lrc" != 0 ]; then
     echo "could not list the test databases while another removal of them was in progress (exit $lrc)" >&2
     exit 1
