@@ -37,18 +37,23 @@ pub(crate) const RECOVERY_ALONE: &str = "a recovery preparation is taken only wi
 pub(crate) const RECOVERY_EXECUTED_AMBIGUOUS: &str =
     "a recovery with its failed execution is taken only from an ambiguous withdrawal";
 
-/// The withdrawal a pilot-rules `withdrawal_prepared` names, if `event` is one.
-fn preparation_id(event: &CustodyEvent) -> Option<u64> {
+/// Why a custody call of a recovery is refused when its final outcome names another attempt
+/// than its preparation (plan 1zzc section 15): replay refuses such a transaction.
+pub(crate) const RECOVERY_OTHER_ATTEMPT: &str =
+    "a recovery's final outcome names another attempt than its preparation";
+
+/// The withdrawal and attempt a pilot-rules `withdrawal_prepared` names, if `event` is one.
+fn preparation_id(event: &CustodyEvent) -> Option<(u64, u64)> {
     let CustodyEvent::Pilot(pilot) = event else {
         return None;
     };
     let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_ref() else {
         return None;
     };
-    let CustodyEvent::WithdrawalPrepared { id, .. } = base.as_ref() else {
+    let CustodyEvent::WithdrawalPrepared { id, attempt, .. } = base.as_ref() else {
         return None;
     };
-    Some(*id)
+    Some((*id, *attempt))
 }
 
 /// Why the writer refuses a recovery call of a journaled preparation whose final outcome is not
@@ -1542,7 +1547,8 @@ impl Book {
     ///
     /// # Errors
     ///
-    /// Refused, writing nothing, on a test-rules journal, as those three refuse, for a failed
+    /// Refused, writing nothing, on a test-rules journal, for a final outcome of another attempt
+    /// than the preparation's ([`RECOVERY_OTHER_ATTEMPT`]), as those three refuse, for a failed
     /// execution of a withdrawal
     /// that is not `ambiguous` ([`RECOVERY_EXECUTED_AMBIGUOUS`]), and for a journaled
     /// preparation called with other terms or another final outcome.
@@ -1557,6 +1563,10 @@ impl Book {
                 "pilot records require a pilot-rules journal: a pilot-rules kind is refused in a test journal",
             ));
         }
+        let (RecoveryFinal::Completion(landing, _) | RecoveryFinal::Execution(landing, _)) = then;
+        if preparation_id(event).is_some_and(|(_, attempt)| attempt != landing.attempt) {
+            return Err(WriterError::refused(RECOVERY_OTHER_ATTEMPT));
+        }
         if let Some(first) = self.recovery_repeat(event, then)? {
             return Ok(first);
         }
@@ -1566,7 +1576,7 @@ impl Book {
                 self.prepare_recovery_with_gas(tx, event, landing, gas)
             }
             RecoveryFinal::Execution(landing, gas) => {
-                if let Some(id) = preparation_id(event)
+                if let Some((id, _)) = preparation_id(event)
                     && !self.custody()?.operation_ambiguous(id)?
                 {
                     return Err(WriterError::refused(RECOVERY_EXECUTED_AMBIGUOUS));
@@ -1605,10 +1615,6 @@ impl Book {
         };
         custody.check_fence(*fence)?;
         custody.prepare_repeat_check(event)?;
-        let (RecoveryFinal::Completion(landing, _) | RecoveryFinal::Execution(landing, _)) = then;
-        if landing.attempt != *attempt {
-            return Err(WriterError::refused(RECOVERY_REPEAT));
-        }
         let outcome = match then {
             RecoveryFinal::Completion(landing, None) => {
                 custody.refuse_without_gas(*id, crate::ledgers::GAS_NEEDED)?;
