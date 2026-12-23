@@ -1740,7 +1740,123 @@ fn pilot(v: &Value, zr: bool) -> Enc {
     fields.push(("clock_high", &time));
     fields.push(("deposit_day", &deposit_day));
     fields.push(("deposit_daily", &deposit_daily));
+    fields.push(("kill_switches", &kill_switches));
+    fields.push(("switch_nonces", &switch_nonces));
+    fields.push(("held", &held_arrivals));
+    fields.push(("certification_profile", &|b: &Value| {
+        boolean(b, "certification_profile")
+    }));
     cmap(v, &fields, "pilot")
+}
+
+/// Plan 1zt's `kill_switches`: each switch null, or its active stop's `position` and scope:
+/// `book`, only the listed book, for `market_halt`, and `rail`, only null, for the other two.
+fn kill_switches(v: &Value) -> Enc {
+    let listed = |b: &Value| {
+        need(*b == Value::Text(fbx_journal::BOOK.to_owned()), || {
+            format!(
+                "kill_switches: market_halt's book {} is not the listed book",
+                repr(b)
+            )
+        })?;
+        text(b)
+    };
+    let every_rail = |r: &Value| {
+        need(*r == Value::Null, || {
+            format!(
+                "kill_switches: a stop's rail {} is not null, every rail",
+                repr(r)
+            )
+        })?;
+        Ok(vec![0xf6])
+    };
+    let halt = |x: &Value| {
+        null_or(x, |e| {
+            cmap(
+                e,
+                &[("position", &position), ("book", &listed)],
+                "kill_switches market_halt",
+            )
+        })
+    };
+    let deposits = |x: &Value| {
+        null_or(x, |e| {
+            cmap(
+                e,
+                &[("position", &position), ("rail", &every_rail)],
+                "kill_switches deposits_stop",
+            )
+        })
+    };
+    let withdrawals = |x: &Value| {
+        null_or(x, |e| {
+            cmap(
+                e,
+                &[("position", &position), ("rail", &every_rail)],
+                "kill_switches withdrawals_stop",
+            )
+        })
+    };
+    cmap(
+        v,
+        &[
+            ("market_halt", &halt),
+            ("deposits_stop", &deposits),
+            ("withdrawals_stop", &withdrawals),
+        ],
+        "kill_switches",
+    )
+}
+
+/// Plan 1zt's `switch_nonces`: the stop and resume domains, each rising and unique.
+fn switch_nonces(v: &Value) -> Enc {
+    let domain = |x: &Value| {
+        rising(x, Clone::clone, "switch nonces")?;
+        array(x, |n| hexbytes(n, 16, "switch nonce"))
+    };
+    cmap(
+        v,
+        &[("stop", &domain), ("resume", &domain)],
+        "switch_nonces",
+    )
+}
+
+/// Plan 1zt's `held`: arrays [`position`, `identity`, `occurrence`, `seat`], by position
+/// rising, identities unique.
+fn held_arrivals(v: &Value) -> Enc {
+    let what = "held: not an array of [position, identity, occurrence, seat]";
+    need(
+        items(v).is_some_and(|l| l.iter().all(|x| items(x).is_some_and(|x| x.len() == 4))),
+        || what.to_owned(),
+    )?;
+    let out = array(v, |x| {
+        let Some([at, ident, number_of, seat]) = items(x).map(Vec::as_slice) else {
+            return Err(what.to_owned());
+        };
+        let mut out = len_head(4, 4)?;
+        out.extend(position(at)?);
+        out.extend(identity(ident)?);
+        out.extend(occurrence(number_of)?);
+        out.extend(account(seat)?);
+        Ok(out)
+    })?;
+    rising(
+        v,
+        |x| {
+            list(x)
+                .first()
+                .map_or(Value::Null, |at| get(at, "seq").clone())
+        },
+        "held",
+    )?;
+    let identities: BTreeSet<&str> = list(v)
+        .iter()
+        .map(|x| list(x).get(1).map_or("", text_str))
+        .collect();
+    need(identities.len() == list(v).len(), || {
+        "held: an identity is held twice".to_owned()
+    })?;
+    Ok(out)
 }
 
 /// What the checks report as they read list entries (failed executions, and an operation's
@@ -2836,7 +2952,75 @@ fn pilot_consistent<R: Reads>(state: &Value, executions: &Executions<'_, R>) -> 
     }
     owner_wallets_consistent(p, &known, &own, at, &tokens)?;
     authorizations_consistent(state, !eth.is_empty(), &tokens, executions)?;
-    deposit_day_consistent(p)
+    deposit_day_consistent(p)?;
+    kill_switches_consistent(state)
+}
+
+/// Plan 1zt's group on the object alone (section 5.1, decision 9): each active stop's `seq` at
+/// most the snapshot's and no two equal; as many stop nonces as resumes plus active stops; and
+/// each held arrival a live, uncredited `rail_stopped` entry at an address bound to its seat.
+fn kill_switches_consistent(state: &Value) -> Result<(), String> {
+    let p = get(state, "pilot");
+    let c = get(state, "custody");
+    let at = number(get(get(state, "position"), "seq"));
+    let active: Vec<i128> = fbx_journal::KillSwitch::ALL
+        .iter()
+        .map(|s| get(get(p, "kill_switches"), s.kind()))
+        .filter(|v| **v != Value::Null)
+        .map(|v| number(get(get(v, "position"), "seq")))
+        .collect();
+    need(active.iter().all(|n| *n <= at), || {
+        "kill_switches: an active stop after the snapshot".to_owned()
+    })?;
+    need(
+        active.iter().collect::<BTreeSet<_>>().len() == active.len(),
+        || "kill_switches: two switches share one stop".to_owned(),
+    )?;
+    let nonces = get(p, "switch_nonces");
+    need(
+        list(get(nonces, "stop")).len()
+            == list(get(nonces, "resume"))
+                .len()
+                .saturating_add(active.len()),
+        || "switch_nonces: the stops are not the resumes plus the active stops".to_owned(),
+    )?;
+    let dispositions: BTreeMap<&str, &Value> = list(get(c, "dispositions"))
+        .iter()
+        .map(|e| (key_text(e, 0), pair(e).1))
+        .collect();
+    let bound: BTreeSet<(&str, &str, &str)> = list(get(c, "addresses"))
+        .iter()
+        .map(|e| (key_text(e, 0), key_text(e, 1), text_str(pair(e).1)))
+        .collect();
+    for h in list(get(p, "held")) {
+        let [pos, ident, number_of, seat] = list(h) else {
+            return Err("held: not an array of [position, identity, occurrence, seat]".to_owned());
+        };
+        need(number(get(pos, "seq")) <= at, || {
+            "held: a disposition after the snapshot".to_owned()
+        })?;
+        let d = dispositions.get(text_str(ident)).copied();
+        let entry = d.filter(|d| {
+            get(d, "occurrence") == number_of
+                && text_str(get(d, "kind")) == "suspense"
+                && *get(d, "live") == Value::Bool(true)
+                && *get(d, "credited_to") == Value::Null
+                && text_str(get(d, "reason")) == "rail_stopped"
+        });
+        let Some(d) = entry else {
+            return Err("held: not a live, uncredited rail_stopped suspense entry".to_owned());
+        };
+        let to = identity_of(ident)?
+            .get("to")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_default();
+        need(
+            bound.contains(&(text_str(seat), text_str(get(d, "rail")), to.as_str())),
+            || "held: its seat is not the address's bound seat".to_owned(),
+        )?;
+    }
+    Ok(())
 }
 
 /// Plan 1zs's group: `deposit_day` for exactly `BTC` and `USDT`, since every pilot-rules journal

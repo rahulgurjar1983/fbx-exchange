@@ -7,8 +7,9 @@ use fbx_core::AccountId;
 use fbx_core::engine::Engine;
 use fbx_journal::{
     Asset, AssetLimits, AttemptKind, Block, BroadcastResult, Custody, Feed, Generation, Identity,
-    InputsOrNonce, Ledger, Limits, MarketLimits, OperatorKey, Outpoint, Position, ProofAttempt,
-    QuarantineReason, Rail, RecordHash, Spender, SuspenseReason, UtcMicros, ledger_id,
+    InputsOrNonce, KillSwitch, Ledger, Limits, MarketLimits, OperatorKey, Outpoint, Position,
+    ProofAttempt, QuarantineReason, Rail, RecordHash, Spender, SuspenseReason, UtcMicros,
+    ledger_id,
 };
 
 use super::{
@@ -608,6 +609,7 @@ impl Ledgers {
             .then(|| u64_of(clock).map(UtcMicros::new))
             .transpose()?;
         self.restore_deposit_day(p)?;
+        self.restore_kill_switches(p)?;
         let fence = get(p, "highest_fence");
         self.key_state.highest_fence = (*fence != Value::Null)
             .then(|| u64_of(fence))
@@ -753,6 +755,40 @@ impl Ledgers {
                 },
             );
             self.auth_times.insert((id, n), authorization_times(a)?);
+        }
+        Ok(())
+    }
+
+    /// Plan 1zt's switches and nonce domains. A held arrival and a certification profile are
+    /// refused: no record makes either before plan 1zt slices 2 and 1.
+    fn restore_kill_switches(&mut self, p: &Value) -> Result<(), String> {
+        for s in KillSwitch::ALL {
+            let at = get(get(p, "kill_switches"), s.kind());
+            if *at != Value::Null {
+                self.key_state
+                    .switches
+                    .insert(s, position_of(get(at, "position"))?);
+            }
+        }
+        let nonces = get(p, "switch_nonces");
+        for (name, set) in [
+            ("stop", &mut self.key_state.stop_nonces),
+            ("resume", &mut self.key_state.resume_nonces),
+        ] {
+            for n in list(get(nonces, name)) {
+                set.insert(u128::from_be_bytes(bytes::<16>(n, "switch nonce")?));
+            }
+        }
+        if !list(get(p, "held")).is_empty() {
+            return Err(
+                "held: a held arrival, which no record makes before plan 1zt slice 2".to_owned(),
+            );
+        }
+        if *get(p, "certification_profile") != Value::Bool(false) {
+            return Err(
+                "certification_profile: a certification profile, which Rust reads from plan 1zt slice 1"
+                    .to_owned(),
+            );
         }
         Ok(())
     }
@@ -1047,7 +1083,41 @@ impl Ledgers {
             ),
             ("deposit_day", self.deposit_day_value()?),
             ("deposit_daily", self.deposit_daily_value()?),
+            ("kill_switches", self.kill_switches_value()),
+            ("switch_nonces", self.switch_nonces_value()),
+            ("held", Value::Array(Vec::new())),
+            ("certification_profile", Value::Bool(false)),
         ]))
+    }
+
+    /// Plan 1zt's `kill_switches`: each switch's active stop with its scope, the whole pilot
+    /// (the one listed book, or every rail), or null when it is off.
+    pub(super) fn kill_switches_value(&self) -> Value {
+        map(KillSwitch::ALL.map(|s| {
+            let scope = if s == KillSwitch::MarketHalt {
+                ("book", text(fbx_journal::BOOK))
+            } else {
+                ("rail", Value::Null)
+            };
+            (
+                s.kind(),
+                self.key_state
+                    .switches
+                    .get(&s)
+                    .map_or(Value::Null, |at| map([("position", position(*at)), scope])),
+            )
+        }))
+    }
+
+    /// Plan 1zt's `switch_nonces`: the stop domain and the resume domain, each rising.
+    pub(super) fn switch_nonces_value(&self) -> Value {
+        let domain = |set: &BTreeSet<u128>| {
+            Value::Array(set.iter().map(|n| hex(&n.to_be_bytes())).collect())
+        };
+        map([
+            ("stop", domain(&self.key_state.stop_nonces)),
+            ("resume", domain(&self.key_state.resume_nonces)),
+        ])
     }
 
     /// Plan 1zs's `deposit_day` in force: `BTC` and `USDT`, since every pilot-rules journal

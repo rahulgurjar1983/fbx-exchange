@@ -19,9 +19,9 @@ use crate::error::WriterError;
 use crate::ledgers::Ledgers;
 use crate::writer::{RULE_VERSION, check};
 
-/// Every custody kind of section 4's table and plan 1zr's three new kinds: the records a restore
-/// reads back and books as replay books them.
-const CUSTODY_KINDS: [&str; 41] = [
+/// Every custody kind of section 4's table, plan 1zr's three new kinds and plan 1zt's three kill
+/// switches: the records a restore reads back and books as replay books them.
+const CUSTODY_KINDS: [&str; 44] = [
     "key_created",
     "key_scopes_changed",
     "key_revoked",
@@ -63,6 +63,9 @@ const CUSTODY_KINDS: [&str; 41] = [
     "sweep_requested",
     "top_up_requested",
     "attempt_execution_failed",
+    "market_halt",
+    "deposits_stop",
+    "withdrawals_stop",
 ];
 
 type Restored = Result<Result<(Checkpoint, Book), String>, WriterError>;

@@ -28,10 +28,10 @@ pub use custody::{
 };
 pub use custody_kinds::{
     AMOUNT_BOUND, AdjustReason, AttemptKind, Block, BroadcastResult, CustodyBalance, CustodyEvent,
-    Feed, FinalOut, GAS_FLOOR, INDEX_TOP, Identity, InputsOrNonce, Ledger, OperatorSignature,
-    Outpoint, PilotBlock, PilotEvent, PilotKind, PilotSignature, ProofAttempt, QuarantineReason,
-    RailHeight, Spender, SuspenseReason, ZrEvent, canonical_ip_range, is_ledger, ledger_id,
-    ledger_of,
+    Feed, FinalOut, GAS_FLOOR, INDEX_TOP, Identity, InputsOrNonce, KillSwitch, Ledger,
+    OperatorSignature, Outpoint, PilotBlock, PilotEvent, PilotKind, PilotSignature, PilotStop,
+    ProofAttempt, QuarantineReason, RailHeight, Spender, SuspenseReason, SwitchRecord, ZrEvent,
+    canonical_ip_range, is_ledger, ledger_id, ledger_of,
 };
 pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};
