@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 
 [ "$#" -ge 2 ] || { echo "usage: $0 <pins file> <tool@version>..." >&2; exit 1; }
-for t in tar sha256sum mktemp awk; do
+for t in tar sha256sum mktemp awk cp; do
   command -v "$t" >/dev/null || { echo "$t is required" >&2; exit 1; }
 done
 : "${FBX_CI_TOOLS:?FBX_CI_TOOLS is required: check/ci_slot.sh sets the tool home of the slot}"
@@ -32,11 +32,15 @@ for want in "$@"; do
   rm -f "$bin/$tool"
   archive="$("$here/ci_download.sh" "$url" "$sha" "$tool-$ver.tar.gz")"
   work="$(mktemp -d "$bin/.$tool.XXXXXX.part")"
-  tar -xzf "$archive" -C "$work" || { echo "could not unpack $archive" >&2; exit 1; }
-  [ -f "$work/$member" ] && [ -x "$work/$member" ] || { echo "$archive has no executable $member" >&2; exit 1; }
-  got="$("$work/$member" "${tool#cargo-}" --version)" || { echo "$member ${tool#cargo-} --version failed" >&2; exit 1; }
+  cp -- "$archive" "$work/archive.tar.gz"
+  echo "$sha  $work/archive.tar.gz" | sha256sum -c --quiet - \
+    || { echo "$archive changed after its check: it does not have the pinned SHA-256" >&2; exit 1; }
+  mkdir "$work/unpacked"
+  tar -xzf "$work/archive.tar.gz" -C "$work/unpacked" || { echo "could not unpack $archive" >&2; exit 1; }
+  [ -f "$work/unpacked/$member" ] && [ -x "$work/unpacked/$member" ] || { echo "$archive has no executable $member" >&2; exit 1; }
+  got="$("$work/unpacked/$member" "${tool#cargo-}" --version)" || { echo "$member ${tool#cargo-} --version failed" >&2; exit 1; }
   [ "$got" = "$says" ] || { echo "$tool from $archive says '$got', not '$says'" >&2; exit 1; }
-  mv -f "$work/$member" "$bin/$tool"
+  mv -f "$work/unpacked/$member" "$bin/$tool"
   rm -rf "$work"
   work=""
   installed+=("$tool $ver")
