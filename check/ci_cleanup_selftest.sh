@@ -40,8 +40,11 @@ case "$STUB_REFUSE $*" in
   "hang compose -p fbx-smoke-selftest down "*) trap '' TERM; exec sleep 60 ;;
   "rm rm "*) echo "Error response from daemon: stand-in refusal of rm" >&2; exit 3 ;;
   "rmhang rm "*) exec sleep 60 ;;
-  "inprogress rm "* | "stuck rm "*)
-    tick 2000000
+  "unresponsive rm "*) tick "$STUB_RM_TICK"; exit 124 ;;
+  "unresponsive ps -a") exec sleep 60 ;;
+  "listhang ps -aq --filter "*) [ ! -e "$STUB_STATE/rm-called" ] || exec sleep 60 ;;
+  "inprogress rm "* | "stuck rm "* | "late rm "* | "slow rm "* | "listhang rm "*)
+    tick "$STUB_RM_TICK"
     touch "$STUB_STATE/rm-called"
     echo "Error response from daemon: removal of container 0123456789ab is already in progress" >&2
     exit 1
@@ -61,11 +64,12 @@ case "$*" in
     done <"$STUB_STATE/hosts"
     ;;
   "ps -aq --filter "*)
-    tick 1000000000
-    echo poll >>"$STUB_STATE/polls"
+    tick "$STUB_LIST_TICK"
+    [ ! -e "$STUB_STATE/rm-called" ] || echo poll >>"$STUB_STATE/polls"
     case "$STUB_REFUSE" in
-      rm | stuck | rmhang) echo 0123456789ab ;;
-      inprogress) [ -e "$STUB_STATE/rm-called" ] || echo 0123456789ab ;;
+      rm | stuck | rmhang | unresponsive) echo 0123456789ab ;;
+      inprogress | late | listhang) [ -e "$STUB_STATE/rm-called" ] || echo 0123456789ab ;;
+      slow) [ -e "$STUB_STATE/rm-called" ] && [ "$(wc -l <"$STUB_STATE/polls")" -ge 2 ] || echo 0123456789ab ;;
     esac
     ;;
   "rm -f -v "*)
@@ -106,8 +110,9 @@ fresh_state() {
 run() {
   rc=0
   fresh_state
-  env PATH="$2:$PATH" STUB_REFUSE="$1" STUB_STATE="$work/state" STUB_REAL_DATE="$real_date" STUB_WS="$work/ws" GITHUB_WORKSPACE="$work/ws" FBX_CI_DOCKER_BOUND_S=1 FBX_CI_DOCKER_DOWN_BOUND_S=1 \
-    FBX_CI_MINIO_DATA="$work/minio-data" timeout 40 "$work/check/ci_cleanup.sh" >"$work/out" 2>"$work/err" || rc=$?
+  env PATH="$2:$PATH" STUB_REFUSE="$1" STUB_STATE="$work/state" STUB_REAL_DATE="$real_date" STUB_RM_TICK="${rm_tick:-2000000}" STUB_LIST_TICK="${list_tick:-1000000000}" \
+    STUB_WS="$work/ws" GITHUB_WORKSPACE="$work/ws" FBX_CI_DOCKER_BOUND_S="${bound_s:-1}" FBX_CI_DOCKER_DOWN_BOUND_S=1 \
+    FBX_CI_MINIO_DATA="$work/minio-data" timeout "${outer_s:-40}" "$work/check/ci_cleanup.sh" >"$work/out" 2>"$work/err" || rc=$?
 }
 
 run none "$work/bin"
@@ -157,6 +162,29 @@ grep -qF "removal in progress: 0123456789ab   postgres:17.6   Removal In Progres
 grep -q "^io pressure: some avg10=" "$work/err" \
   || { echo "FAIL: the clean-up's timeout did not show /proc/pressure/io" >&2; cat "$work/err" >&2; exit 1; }
 
+rm_tick=1500000000 run late "$work/bin"
+[ "$rc" = 0 ] || { echo "FAIL: the clean-up exited $rc when Docker said 'already in progress' only after the bound and the first listing found the test database gone" >&2; cat "$work/err" >&2; exit 1; }
+
+list_tick=500000000 run slow "$work/bin"
+[ "$rc" = 0 ] || { echo "FAIL: the clean-up exited $rc when its test database was gone at a second listing begun within its 1 s bound (the bound starting half way through a second)" >&2; cat "$work/err" >&2; exit 1; }
+
+run listhang "$work/bin"
+[ "$rc" != 124 ] || { echo "FAIL: the clean-up was still running 40 s after its listing hung" >&2; cat "$work/err" >&2; exit 1; }
+[ "$rc" != 0 ] || { echo "FAIL: the clean-up passed when its listing of a test database another removal was taking away hung" >&2; cat "$work/out" >&2; exit 1; }
+grep -qF "within its time bound" "$work/err" || { echo "FAIL: the clean-up did not say its hung listing ran out its bound" >&2; cat "$work/err" >&2; exit 1; }
+grep -qF "removal in progress: 0123456789ab   postgres:17.6   Removal In Progress" "$work/err" \
+  || { echo "FAIL: the clean-up's listing timeout did not show the removals Docker had in progress" >&2; cat "$work/err" >&2; exit 1; }
+grep -q "^io pressure: some avg10=" "$work/err" || { echo "FAIL: the clean-up's listing timeout did not show /proc/pressure/io" >&2; cat "$work/err" >&2; exit 1; }
+
+bound_s=30 rm_tick=39500000000 outer_s=20 run unresponsive "$work/bin"
+[ "$rc" != 124 ] || { echo "FAIL: with a 30 s bound already run out to within 0.5 s of its 10 s kill grace, the diagnostics kept the clean-up running past 20 s" >&2; cat "$work/err" >&2; exit 1; }
+[ "$rc" != 0 ] || { echo "FAIL: the clean-up passed when Docker did not answer" >&2; cat "$work/out" >&2; exit 1; }
+grep -qF "could not remove a test environment's database within its time bound (exit 124)" "$work/err" \
+  || { echo "FAIL: the clean-up did not say the removal ran out its bound" >&2; cat "$work/err" >&2; exit 1; }
+grep -qF "docker ps -a did not answer within the 500 ms left of the bound and its 10 s kill grace" "$work/err" \
+  || { echo "FAIL: the clean-up did not say its diagnostics could not finish in what was left of the bound" >&2; cat "$work/err" >&2; exit 1; }
+grep -q "^io pressure: some avg10=" "$work/err" || { echo "FAIL: the clean-up did not show /proc/pressure/io when Docker did not answer" >&2; cat "$work/err" >&2; exit 1; }
+
 hosts="aaaa11112222 $ws_root
 bbbb33334444 $other_root
 " run host "$work/bin"
@@ -171,7 +199,7 @@ grep -q "^bbbb33334444 " "$work/state/hosts" || { echo "FAIL: another checkout's
 stop_run() {
   rc=0
   fresh_state
-  env PATH="$work/bin:$PATH" STUB_REFUSE="$1" STUB_STATE="$work/state" STUB_REAL_DATE="$real_date" FBX_TEST_ENV_REMOVE_BOUND_S=1 \
+  env PATH="$work/bin:$PATH" STUB_REFUSE="$1" STUB_STATE="$work/state" STUB_REAL_DATE="$real_date" STUB_RM_TICK=2000000 STUB_LIST_TICK=1000000000 FBX_TEST_ENV_REMOVE_BOUND_S=1 \
     timeout 40 "$work/check/test_env.sh" stop >"$work/out" 2>"$work/err" || rc=$?
 }
 stop_run inprogress
@@ -238,4 +266,4 @@ env HOME="$work/two-runners" DOCKER_CONFIG="${DOCKER_CONFIG:-$HOME/.docker}" MIN
 serving "$(field FBX_TEST_S3_ENDPOINT "$env_b")" || { echo "FAIL: slot a's clean-up stopped slot b's test_env.sh MinIO" >&2; exit 1; }
 serving "$ci_b" || { echo "FAIL: slot a's clean-up stopped slot b's MinIO" >&2; exit 1; }
 [ -d "$shm/b-minio-data" ] || { echo "FAIL: slot a's clean-up removed slot b's MinIO data" >&2; exit 1; }
-echo "PASS: a slot's clean-up removes its checkout's test_env.sh PostgreSQL and MinIO and its slot's MinIO and leaves another slot's serving, on a host with two fbx-exchange runners registered; ci_cleanup.sh fails when the leftover stopper prints no count, shows the error text and exit code of each refused Docker call and of a failed sort, waits within its bound, measured in milliseconds and judged only after a listing, for a test database another removal is already taking away and fails if it is still there (so does test_env.sh stop), shows Docker's containers, its removals in progress and /proc/pressure/io when a removal runs out its bound, removes the test hosts its own checkout left and no other checkout's, and stops a hung Docker call at its bound"
+echo "PASS: a slot's clean-up removes its checkout's test_env.sh PostgreSQL and MinIO and its slot's MinIO and leaves another slot's serving, on a host with two fbx-exchange runners registered; ci_cleanup.sh fails when the leftover stopper prints no count, shows the error text and exit code of each refused Docker call and of a failed sort, waits within its bound, measured in milliseconds and judged only after a listing (also when 'already in progress' comes after the bound), for a test database another removal is already taking away and fails if it is still there (so does test_env.sh stop), shows Docker's containers, its removals in progress and /proc/pressure/io when a removal or its listing runs out its bound, within what is left of the bound and its 10 s kill grace, removes the test hosts its own checkout left and no other checkout's, and stops a hung Docker call at its bound"
