@@ -348,6 +348,90 @@ def bitcoin_tx(raw):
         return None
 
 
+BITCOIN_SHAPE = {
+    "whole": "a Bitcoin preparation is one whole consensus-encoded transaction",
+    "segwit": "a Bitcoin preparation is in segwit serialization",
+    "script_sig": "every input of a Bitcoin preparation has an empty scriptSig",
+    "version": "a Bitcoin preparation is version 2",
+    "sequence": "every input of a Bitcoin preparation has sequence 0xfffffffd",
+    "lock_time": "a Bitcoin preparation's lock time is below 500,000,000",
+    "witness": "every input's witness is exactly a signature and a public key",
+    "der": "every input's signature is strict DER (BIP 66)",
+    "range": "every input's signature has r below the curve order and a low s, neither zero",
+    "sighash": "every input's signature ends in sighash byte 0x01 (SIGHASH_ALL)",
+    "key": "every input's public key is a 33-byte compressed point",
+}
+
+
+def strict_der(sig):
+    size = len(sig)
+    if not 9 <= size <= 73 or sig[0] != 0x30 or sig[1] != size - 3:
+        return False
+    len_r = sig[3]
+    if 5 + len_r >= size:
+        return False
+    len_s = sig[5 + len_r]
+    return (
+        len_r + len_s + 7 == size and sig[2] == 0x02 and len_r != 0 and not sig[4] & 0x80
+        and (len_r == 1 or sig[4] != 0 or sig[5] & 0x80)
+        and sig[len_r + 4] == 0x02 and len_s != 0 and not sig[len_r + 6] & 0x80
+        and (len_s == 1 or sig[len_r + 6] != 0 or sig[len_r + 7] & 0x80)
+    )
+
+
+def bitcoin_shape_problem(raw):
+    try:
+        segwit = raw[4] == 0 and raw[5] == 1
+        i = 6 if segwit else 4
+        count, i = varint(raw, i)
+        inputs = []
+        for _ in range(count):
+            length, i = varint(raw, i + 36)
+            inputs.append((raw[i:i + length], int.from_bytes(raw[i + length:i + length + 4], "little"), []))
+            i += length + 4
+        count, i = varint(raw, i)
+        for _ in range(count):
+            length, i = varint(raw, i + 8)
+            i += length
+        for _, _, items in inputs if segwit else []:
+            n, i = varint(raw, i)
+            for _ in range(n):
+                length, i = varint(raw, i)
+                items.append(raw[i:i + length])
+                i += length
+        lock = int.from_bytes(raw[i:i + 4], "little")
+        if i + 4 != len(raw) or not inputs or (segwit and not any(items for _, _, items in inputs)):
+            return BITCOIN_SHAPE["whole"]
+    except (IndexError, ValueError, KeyError):
+        return BITCOIN_SHAPE["whole"]
+    if not segwit:
+        return BITCOIN_SHAPE["segwit"]
+    if raw[:4] != (2).to_bytes(4, "little"):
+        return BITCOIN_SHAPE["version"]
+    for script_sig, sequence, items in inputs:
+        if script_sig:
+            return BITCOIN_SHAPE["script_sig"]
+        if sequence != 0xFFFFFFFD:
+            return BITCOIN_SHAPE["sequence"]
+        if len(items) != 2:
+            return BITCOIN_SHAPE["witness"]
+        signature, key = (items + [b"", b""])[:2]
+        if not strict_der(signature):
+            return BITCOIN_SHAPE["der"]
+        if signature[-1] != 0x01:
+            return BITCOIN_SHAPE["sighash"]
+        len_r = signature[3]
+        r = int.from_bytes(signature[4:4 + len_r], "big")
+        s = int.from_bytes(signature[6 + len_r:6 + len_r + signature[5 + len_r]], "big")
+        if not (0 < r < SECP256K1_ORDER and 0 < s <= SECP256K1_ORDER // 2):
+            return BITCOIN_SHAPE["range"]
+        if len(key) != 33 or key[0] not in (2, 3) or secp256k1_sec1.lift_x(int.from_bytes(key[1:], "big"), key[0] & 1) is None:
+            return BITCOIN_SHAPE["key"]
+    if lock >= 500_000_000:
+        return BITCOIN_SHAPE["lock_time"]
+    return None
+
+
 def script_address(script, hrp):
     if len(script) == 22 and script[:2] == b"\x00\x14":
         return bech32_bip350.encode(hrp, 0, script[2:])
@@ -1538,6 +1622,9 @@ class Replay:
                 checks["a mainnet withdrawal_prepared's destination is an active owner wallet at its time, except a cancel (spec 1m section 5)"] = body["kind"] == "cancel" or recovery or self.active_wallet(w.rail, w.to)
             parsed = parsed_tx(w.rail, body["tx"], None if gen.zr else 1)
             checks["a mainnet withdrawal_prepared's txid is computed from its tx: Bitcoin's double SHA-256 without witnesses, Ethereum's Keccak-256 (spec 1m section 2)"] = parsed is None or parsed["txid"] == body["txid"]
+            if networks.is_bitcoin(network_of(w.rail)) and parsed is not None and terms is not None and terms["kind"] == body["kind"]:
+                shape = bitcoin_shape_problem(bytes.fromhex(body["tx"]))
+                checks[f"a pilot-rules Bitcoin withdrawal_prepared has the house wallet's signed shape (plan 1zs section 2.5) ({shape or 'ok'})"] = shape is None
             if is_ethereum(w.rail):
                 checks["an Ethereum withdrawal_prepared's network_fee is its tx's gas limit times its max fee per gas (spec 1m section 2)"] = parsed is None or parsed["fee"] == int(body["network_fee"])
                 if gen.zr and parsed is not None and terms is not None:

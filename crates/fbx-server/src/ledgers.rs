@@ -4499,6 +4499,11 @@ impl Ledgers {
             .collect()
     }
 
+    /// Checks the signed bytes of a Bitcoin preparation (section 4, "Preparation"): one whole
+    /// transaction with the house wallet's signed shape (plan 1zs section 2.5), spending exactly
+    /// the authorized outpoints, paying the destination the amount (a cancel: only the
+    /// destination), any change to a house address of the rail, and with the journaled txid.
+    /// Changes nothing.
     fn bitcoin_terms(
         &self,
         w: &Withdrawal,
@@ -4511,6 +4516,7 @@ impl Ledgers {
         let amount = auth.amount.parse::<u128>().map_err(WriterError::refused)?;
         let parsed = fbx_journal::bitcoin_transaction(tx)
             .ok_or_else(|| WriterError::refused("invalid Bitcoin transaction"))?;
+        fbx_journal::bitcoin_shape(tx).map_err(WriterError::refused)?;
         let fbx_journal::InputsOrNonce::Outpoints(points) = &auth.input else {
             return Err(WriterError::refused("wrong authorization input"));
         };

@@ -178,6 +178,165 @@ pub fn bitcoin_transaction(raw: &[u8]) -> Option<BitcoinTransaction> {
     })
 }
 
+/// A rule of the house wallet's signed shape that a Bitcoin preparation breaks.
+///
+/// Plan 1zs section 2.5 (issue #503) holds a pilot-rules journal's preparations to these rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitcoinShape {
+    /// B0: the bytes are not one whole consensus-encoded transaction.
+    Whole,
+    /// B1: the bytes are not in segwit serialization.
+    Segwit,
+    /// B2: an input has a `scriptSig`.
+    ScriptSig,
+    /// B3: the version is not 2.
+    Version,
+    /// B4: an input's sequence is not `0xfffffffd`.
+    Sequence,
+    /// B5: the lock time is a time, 500,000,000 or above.
+    LockTime,
+    /// B6: an input's witness is not exactly two items.
+    Witness,
+    /// B7: a signature is not strict DER.
+    Der,
+    /// B8: a signature's `r` is not in 1 to n-1 or its `s` not in 1 to n/2.
+    Range,
+    /// B9: a signature's hash type byte is not `SIGHASH_ALL`.
+    Sighash,
+    /// B10: a public key is not a 33-byte compressed point.
+    Key,
+}
+
+impl BitcoinShape {
+    /// The rule, as the writer's refusal and the line checker name it.
+    #[must_use]
+    pub const fn rule(self) -> &'static str {
+        match self {
+            Self::Whole => "a Bitcoin preparation is one whole consensus-encoded transaction",
+            Self::Segwit => "a Bitcoin preparation is in segwit serialization",
+            Self::ScriptSig => "every input of a Bitcoin preparation has an empty scriptSig",
+            Self::Version => "a Bitcoin preparation is version 2",
+            Self::Sequence => "every input of a Bitcoin preparation has sequence 0xfffffffd",
+            Self::LockTime => "a Bitcoin preparation's lock time is below 500,000,000",
+            Self::Witness => "every input's witness is exactly a signature and a public key",
+            Self::Der => "every input's signature is strict DER (BIP 66)",
+            Self::Range => {
+                "every input's signature has r below the curve order and a low s, neither zero"
+            }
+            Self::Sighash => "every input's signature ends in sighash byte 0x01 (SIGHASH_ALL)",
+            Self::Key => "every input's public key is a 33-byte compressed point",
+        }
+    }
+}
+
+impl std::fmt::Display for BitcoinShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.rule())
+    }
+}
+
+/// The secp256k1 group order, hex.
+const SECP256K1_ORDER: &[u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141";
+
+/// Half the secp256k1 group order, rounded down, hex: the highest low `s`.
+const SECP256K1_HALF_ORDER: &[u8] =
+    b"7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0";
+
+/// Whether `sig`, a signature with its hash type byte last, is strict DER: BIP 66's
+/// `IsValidSignatureEncoding`, transcribed from BIP 66's reference code.
+fn strict_der(sig: &[u8]) -> bool {
+    let b = |i: usize| sig.get(i).copied().unwrap_or(0);
+    let size = sig.len();
+    if !(9..=73).contains(&size) || b(0) != 0x30 || usize::from(b(1)) + 3 != size {
+        return false;
+    }
+    let len_r = usize::from(b(3));
+    if 5 + len_r >= size {
+        return false;
+    }
+    let len_s = usize::from(b(5 + len_r));
+    len_r.checked_add(len_s).and_then(|n| n.checked_add(7)) == Some(size)
+        && b(2) == 0x02
+        && len_r != 0
+        && (b(4) & 0x80) == 0
+        && (len_r == 1 || b(4) != 0 || (b(5) & 0x80) != 0)
+        && b(len_r + 4) == 0x02
+        && len_s != 0
+        && (b(len_r + 6) & 0x80) == 0
+        && (len_s == 1 || b(len_r + 6) != 0 || (b(len_r + 7) & 0x80) != 0)
+}
+
+/// Whether DER signature `sig` has `r` in 1 to n-1 and `s` in 1 to n/2 (low S).
+fn low_s_in_range(sig: &[u8]) -> bool {
+    let len_r = usize::from(sig.get(3).copied().unwrap_or(0));
+    let len_s = usize::from(sig.get(5 + len_r).copied().unwrap_or(0));
+    let (Some(r), Some(s), Some(order), Some(half)) = (
+        sig.get(4..4 + len_r),
+        sig.get(6 + len_r..(6 + len_r).saturating_add(len_s)),
+        BigUint::parse_bytes(SECP256K1_ORDER, 16),
+        BigUint::parse_bytes(SECP256K1_HALF_ORDER, 16),
+    ) else {
+        return false;
+    };
+    let (r, s) = (BigUint::from_bytes_be(r), BigUint::from_bytes_be(s));
+    let zero = BigUint::from(0_u8);
+    r > zero && r < order && s > zero && s <= half
+}
+
+/// Checks that `raw` has the house wallet's signed shape (plan 1zs section 2.5).
+///
+/// The shape: one whole segwit transaction of version 2, each input with an empty `scriptSig`,
+/// sequence `0xfffffffd` and a witness of a strict-DER low-S `SIGHASH_ALL` signature and a 33-byte
+/// compressed key, and a lock time below 500,000,000.
+///
+/// It reads the shape and the hash type byte only: it verifies no signature and matches no key
+/// to the coin it spends, which need the coins' values and scripts (custody's adapter checks
+/// both).
+///
+/// # Errors
+///
+/// The first rule `raw` breaks, in the order B0, B1, B3, then input by input B2, B4, B6, B7, B9,
+/// B8, B10, then B5.
+pub fn bitcoin_shape(raw: &[u8]) -> Result<(), BitcoinShape> {
+    let tx = bitcoin::consensus::deserialize::<bitcoin::Transaction>(raw)
+        .map_err(|_e| BitcoinShape::Whole)?;
+    if raw.get(4..6) != Some(&[0, 1][..]) {
+        return Err(BitcoinShape::Segwit);
+    }
+    if tx.version != bitcoin::transaction::Version::TWO {
+        return Err(BitcoinShape::Version);
+    }
+    for input in &tx.input {
+        if !input.script_sig.is_empty() {
+            return Err(BitcoinShape::ScriptSig);
+        }
+        if input.sequence != bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME {
+            return Err(BitcoinShape::Sequence);
+        }
+        if input.witness.len() != 2 {
+            return Err(BitcoinShape::Witness);
+        }
+        let signature = input.witness.nth(0).unwrap_or_default();
+        let key = input.witness.nth(1).unwrap_or_default();
+        if !strict_der(signature) {
+            return Err(BitcoinShape::Der);
+        }
+        if signature.last() != Some(&0x01) {
+            return Err(BitcoinShape::Sighash);
+        }
+        if !low_s_in_range(signature) {
+            return Err(BitcoinShape::Range);
+        }
+        if key.len() != 33 || bitcoin::secp256k1::PublicKey::from_slice(key).is_err() {
+            return Err(BitcoinShape::Key);
+        }
+    }
+    if !tx.lock_time.is_block_height() {
+        return Err(BitcoinShape::LockTime);
+    }
+    Ok(())
+}
+
 fn rlp(c: &mut Cursor<'_>) -> Option<(bool, Vec<u8>)> {
     let head = *c.take(1)?.first()?;
     if head < 128 {
