@@ -1312,3 +1312,717 @@ async fn watch_lists_house_operations_and_failed_executions() {
     }
     let _ = ids;
 }
+
+const RECOVERED: &str = "/internal/v1/recovered";
+const RECOVERED_EXECUTED: &str = "/internal/v1/recovered_executed";
+
+/// Anvil's account 0's secret key, the rehearsal's Ethereum house, which signs withdrawals.
+const HOUSE_KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
+/// The gas limit of withdrawal 36's bump.
+const BUMP_GAS: u128 = 70_000;
+
+/// The gas the mined bump's receipt reports: its gas used and effective price.
+const MINED: (u128, u128) = (52_000, 30_000_000_000);
+
+/// Where the mined bump landed.
+const MINED_AT: (u8, u64) = (0x51, 26_404_060);
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// The `withdrawal_prepared` fields of withdrawal 36's bump at its send's nonce, signed by the
+/// house and never prepared: the five USDT to the owner's wallet at a gas limit of 70,000.
+fn w36_bump() -> Value {
+    let (tx, txid) = hj::signed_tx(
+        HOUSE_KEY,
+        1,
+        TOKEN,
+        0,
+        &hj::transfer_data(PILOT_OWNER_WALLET, 5_000_000),
+        BUMP_GAS,
+    );
+    json!({
+        "id": 36, "attempt": 2, "kind": "bump", "tx": tx, "txid": txid,
+        "network_fee": (BUMP_GAS * MAX_FEE).to_string(), "change": null, "expiry": null,
+    })
+}
+
+/// The bump's preparation as the writer's own call takes it, at `fence`.
+fn w36_bump_event(fence: u64) -> CustodyEvent {
+    let bump = w36_bump();
+    CustodyEvent::Pilot(Box::new(PilotEvent::Prepared {
+        base: Box::new(CustodyEvent::WithdrawalPrepared {
+            id: 36,
+            attempt: 2,
+            kind: AttemptKind::Bump,
+            change: None,
+            expiry: None,
+            network_fee: BUMP_GAS * MAX_FEE,
+            tx: hex_bytes(bump["tx"].as_str().expect("tx")),
+            txid: unhex::<32>(bump["txid"].as_str().expect("txid")),
+        }),
+        fence,
+    }))
+}
+
+fn mined_fee() -> u128 {
+    MINED.0 * MINED.1
+}
+
+/// A builder of one route's call at a token, with a receipt's gas.
+type RecoveryCall = fn(i64, Value) -> Value;
+
+/// A `recovered` call of the bump: its preparation, final in the mined block, with `gas`.
+fn recovered_call(token: i64, gas_value: Value) -> Value {
+    let mut body = leased(w36_bump(), token);
+    body["landing"] = json!({
+        "txid": body["txid"], "block": block(MINED_AT.0, MINED_AT.1),
+        "network_fee": mined_fee().to_string(),
+    });
+    body["gas"] = gas_value;
+    body
+}
+
+/// A `recovered_executed` call of the bump: its preparation, mined and reverted in the mined
+/// block, with `gas`.
+fn recovered_executed_call(token: i64, gas_value: Value) -> Value {
+    let mut body = leased(w36_bump(), token);
+    body["landing"] = json!({"txid": body["txid"], "block": block(MINED_AT.0, MINED_AT.1)});
+    body["gas"] = gas_value;
+    body
+}
+
+fn mined_gas() -> Value {
+    gas(MINED.0, MINED.1)
+}
+
+/// Withdrawal 36's bump at its send's nonce, authorized and never prepared.
+async fn w36_bump_authorized(c: &InProcess<'_>, token: i64) {
+    taken(
+        c,
+        "/internal/v1/authorize",
+        &leased(
+            json!({"id": 36, "attempt": 2, "kind": "bump", "destination": PILOT_OWNER_WALLET, "amount": "5000000", "inputs_or_nonce": 1}),
+            token,
+        ),
+    )
+    .await;
+}
+
+/// A failure naming both of withdrawal 36's attempts, spent by a stranger no attempt relates to.
+async fn w36_failed_by_a_stranger(c: &InProcess<'_>, token: i64) {
+    let entry = |attempt: u64| json!({"attempt": attempt, "spenders": [{"block": block(0x41, 26_404_050), "gas": null, "txid": "5a".repeat(32)}]});
+    taken(
+        c,
+        "/internal/v1/failed",
+        &leased(
+            json!({"id": 36, "network_fee": "0", "proof": [entry(1), entry(2)]}),
+            token,
+        ),
+    )
+    .await;
+    assert_eq!(w36_state(c).await, json!("ambiguous"));
+}
+
+/// The rehearsal journal through record 53, withdrawal 36's send in flight, served; its bump
+/// authorized and never prepared, then the stranger's failure, which makes it ambiguous.
+/// Answers the server and the custody lease's token.
+async fn w36_ambiguous() -> (Server, Arc<ManualClock>, i64) {
+    let (s, clock) = Box::pin(rehearsal(53)).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    let token = lease_at_fence_2(&c).await;
+    w36_bump_authorized(&c, token).await;
+    w36_failed_by_a_stranger(&c, token).await;
+    (s, clock, token)
+}
+
+async fn w36_state(c: &InProcess<'_>) -> Value {
+    let watch = read(c, format!("/internal/v1/watch?rail={USDT}")).await;
+    of_id(&watch["withdrawals"], 36)["state"].clone()
+}
+
+/// The records the journal holds after `seq`, each as its kind, account and body, but those the
+/// service's own schedule writes.
+async fn records_after(admin: &str, seq: u64) -> Vec<Value> {
+    connect(admin)
+        .await
+        .query(
+            "SELECT line FROM journal WHERE seq > $1 AND kind NOT IN ('clock_sample', 'seal', \
+             'seal_skipped', 'outcome', 'snapshot', 'segment_confirmed') ORDER BY seq",
+            &[&i64::try_from(seq).expect("a seq")],
+        )
+        .await
+        .expect("the records")
+        .iter()
+        .map(|row| {
+            let line: Value = serde_json::from_str(row.get(0)).expect("json");
+            json!({"kind": line["kind"], "account": line["account"], "body": line["body"]})
+        })
+        .collect()
+}
+
+/// The two recovery forms, as the writer's own functions write them.
+#[derive(Debug, Clone, Copy)]
+enum Form {
+    /// Form (a): `Writer::recovery_prepared_with_gas`.
+    Completed,
+    /// Form (b): `Writer::recovery_executed`.
+    Executed,
+}
+
+/// What the writer journals when its own function is called where the route was: withdrawal 36
+/// made ambiguous through the routes on a journal of its own, the served writer stopped, a writer
+/// started on the same journal, and the bump's recovery in `form` written by it directly at the
+/// fence `token`. Answers the records it wrote, as [`records_after`] reads them.
+async fn writer_journals(form: Form, token: i64) -> Vec<Value> {
+    let (s, clock, own) = Box::pin(w36_ambiguous()).await;
+    assert_eq!(own, token, "both journeys hold the same fence");
+    let now = clock.now_utc();
+    let Server { app, parts, .. } = s;
+    drop(app);
+    release_the_writer_lease(&parts).await;
+    let db = JournalDb::connect(&parts.journal_url, "direct", parts.lease)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(
+        db,
+        parts.store.clone(),
+        Generation::new(0x5108),
+        now,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a restart");
+    let head: i64 = connect(&parts.journal_admin)
+        .await
+        .query_one(hj::HEAD_SQL, &[])
+        .await
+        .expect("the head")
+        .get(0);
+    let event = w36_bump_event(u64::try_from(token).expect("a fence"));
+    let bump = w36_bump();
+    let txid = unhex::<32>(bump["txid"].as_str().expect("txid"));
+    let landing = Landing {
+        attempt: 2,
+        txid,
+        block: Block {
+            hash: [MINED_AT.0; 32],
+            height: MINED_AT.1,
+        },
+        network_fee: mined_fee(),
+    };
+    let gas = fbx_server::Gas {
+        used: MINED.0,
+        price: MINED.1,
+    };
+    let written = match form {
+        Form::Completed => {
+            writer
+                .recovery_prepared_with_gas(event, landing, gas, now)
+                .await
+        }
+        Form::Executed => writer.recovery_executed(event, landing, gas, now).await,
+    };
+    written.expect("the writer's own recovery");
+    records_after(&parts.journal_admin, u64::try_from(head).expect("a head")).await
+}
+
+/// Plan 1zzc section 15, E1: form (a) on Ethereum through `recovered` journals what
+/// `Writer::recovery_prepared_with_gas` journals; the hold leaves once and the ETH house pays the
+/// receipt's gas once. Without gas it is refused.
+#[tokio::test]
+async fn a_recovered_ethereum_bump_journals_what_the_writer_journals_and_completes_once_with_its_gas()
+ {
+    let (s, clock, token) = Box::pin(w36_ambiguous()).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    refused(
+        &c,
+        RECOVERED,
+        &recovered_call(token, Value::Null),
+        "carries its gas",
+    )
+    .await;
+    let before = eth_house(&c).await;
+    let head = c.head().await;
+    let answer = taken(&c, RECOVERED, &recovered_call(token, mined_gas())).await;
+    let at = answer["position"]["seq"].as_u64().expect("a seq");
+    let written = records_after(&s.parts.journal_admin, head).await;
+    let prepared = c.line_at(at).await;
+    assert_eq!(
+        (&prepared["kind"], &prepared["body"]),
+        (
+            &json!("withdrawal_prepared"),
+            &with(w36_bump(), "fence", json!(token))
+        ),
+        "the answer names the preparation, the call's, fenced by its token: {answer}"
+    );
+    assert_eq!(
+        (&written[1]["kind"], &written[1]["body"]["gas"]),
+        (&json!("withdrawal_completed"), &mined_gas()),
+        "its final completion carries the receipt's gas"
+    );
+    assert_eq!(
+        answer["occurrence"], written[1]["body"]["occurrence"],
+        "the answer names the live completion: {answer}"
+    );
+    assert_eq!(
+        written,
+        Box::pin(writer_journals(Form::Completed, token)).await,
+        "the route journals what the writer's own function journals"
+    );
+    assert_eq!(
+        eth_house(&c).await,
+        before - i128::try_from(mined_fee()).expect("fee"),
+        "the ETH house pays the receipt's gas once"
+    );
+    let balance = user_balance_after(&c, at).await;
+    assert_eq!(
+        (balance["held"].as_str(), balance["available"].as_str()),
+        (Some("0"), Some("18000000")),
+        "the hold leaves as paid: {balance}"
+    );
+    assert_eq!(w36_state(&c).await, json!("completed"));
+}
+
+/// Plan 1zzc section 15, E2: form (b) through `recovered_executed` journals what
+/// `Writer::recovery_executed` journals; the ETH house pays the gas once, the hold stays and the
+/// withdrawal stays ambiguous. Gas above the bump's terms is refused.
+#[tokio::test]
+async fn a_recovered_reverted_ethereum_bump_journals_what_the_writer_journals_and_stays_ambiguous()
+{
+    let (s, clock, token) = Box::pin(w36_ambiguous()).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    refused(
+        &c,
+        RECOVERED_EXECUTED,
+        &recovered_executed_call(token, gas(BUMP_GAS + 1, MINED.1)),
+        "gas used above",
+    )
+    .await;
+    let before = eth_house(&c).await;
+    let head = c.head().await;
+    let answer = taken(
+        &c,
+        RECOVERED_EXECUTED,
+        &recovered_executed_call(token, mined_gas()),
+    )
+    .await;
+    let written = records_after(&s.parts.journal_admin, head).await;
+    let prepared = c
+        .line_at(answer["position"]["seq"].as_u64().expect("a seq"))
+        .await;
+    assert_eq!(
+        (&prepared["kind"], &prepared["body"]),
+        (
+            &json!("withdrawal_prepared"),
+            &with(w36_bump(), "fence", json!(token))
+        ),
+        "the answer names the preparation, the call's, fenced by its token: {answer}"
+    );
+    assert_eq!(
+        written
+            .iter()
+            .map(|r| r["kind"].clone())
+            .collect::<Vec<_>>(),
+        ["withdrawal_prepared", "attempt_execution_failed", "balance"],
+        "the preparation, its failed execution and one balance"
+    );
+    assert_eq!(
+        written[2]["account"],
+        json!(ETH_HOUSE),
+        "the one balance is the ETH house's: the hold stays"
+    );
+    assert_eq!(
+        (
+            &written[1]["body"]["gas"],
+            &written[1]["body"]["network_fee"]
+        ),
+        (&mined_gas(), &json!(mined_fee().to_string())),
+        "the failed execution books the receipt's gas"
+    );
+    assert_eq!(
+        answer["occurrence"], written[1]["body"]["occurrence"],
+        "the answer names the live failed execution: {answer}"
+    );
+    assert_eq!(
+        written,
+        Box::pin(writer_journals(Form::Executed, token)).await,
+        "the route journals what the writer's own function journals"
+    );
+    assert_eq!(
+        eth_house(&c).await,
+        before - i128::try_from(mined_fee()).expect("fee"),
+        "the ETH house pays the gas once"
+    );
+    assert_eq!(
+        w36_state(&c).await,
+        json!("ambiguous"),
+        "a reverted send ends nothing"
+    );
+}
+
+/// Plan 1zzc section 15, E3: on each route a repeat answers the recovery's preparation with
+/// `first` false and writes nothing; a call with another landing, gas or terms is refused; after
+/// a replay from the launch and after a snapshot restore the watch is the same and the repeat
+/// still answers.
+#[tokio::test]
+async fn a_repeated_recovery_answers_its_record_through_a_replay_and_a_restore_and_another_is_refused()
+ {
+    let calls: [(&str, RecoveryCall); 2] = [
+        (RECOVERED, recovered_call),
+        (RECOVERED_EXECUTED, recovered_executed_call),
+    ];
+    for (path, call) in calls {
+        let (s, clock, token) = Box::pin(w36_ambiguous()).await;
+        let c = InProcess {
+            s: &s,
+            clock: &clock,
+        };
+        let body = call(token, mined_gas());
+        let answer = taken(&c, path, &body).await;
+        let at = answer["position"].clone();
+        let (status, again) = post(&c, path, &body).await;
+        assert_eq!(
+            (status, &again["occurrence"]),
+            (200, &answer["occurrence"]),
+            "{path}: the repeat names the same occurrence: {again}"
+        );
+        answers_first(&c, path, &body, &at, "a repeat").await;
+        let mut elsewhere = body.clone();
+        elsewhere["landing"]["block"] = block(0x52, MINED_AT.1 + 1);
+        refused(&c, path, &elsewhere, "").await;
+        refused(&c, path, &call(token, gas(MINED.0 + 1, MINED.1)), "").await;
+        refused(
+            &c,
+            path,
+            &with(
+                body.clone(),
+                "network_fee",
+                json!((BUMP_GAS * MAX_FEE - 1).to_string()),
+            ),
+            "different terms",
+        )
+        .await;
+        let watch = read(&c, format!("/internal/v1/watch?rail={USDT}")).await;
+        let (s, clock) = Box::pin(restarted(s, false)).await;
+        let c = InProcess {
+            s: &s,
+            clock: &clock,
+        };
+        assert_eq!(
+            read(&c, format!("/internal/v1/watch?rail={USDT}")).await,
+            watch,
+            "{path}: a replay from the launch gives the same watch"
+        );
+        let token = lease(&c, HOLDER).await;
+        answers_first(
+            &c,
+            path,
+            &with(body.clone(), "token", json!(token)),
+            &at,
+            "after a replay",
+        )
+        .await;
+        let (s, clock) = Box::pin(restarted(s, true)).await;
+        let c = InProcess {
+            s: &s,
+            clock: &clock,
+        };
+        assert_eq!(
+            read(&c, format!("/internal/v1/watch?rail={USDT}")).await,
+            watch,
+            "{path}: a snapshot restore gives the same watch"
+        );
+        let token = lease(&c, HOLDER).await;
+        answers_first(
+            &c,
+            path,
+            &with(body, "token", json!(token)),
+            &at,
+            "after a restore",
+        )
+        .await;
+    }
+}
+
+/// Plan 1zzc section 15, E4: a recovery on a stale lease, of an unknown withdrawal or attempt,
+/// of a withdrawal that is not ambiguous, as a cancel, with terms the authorization does not
+/// hold or a landing that is not the attempt's, or malformed, is refused and writes nothing.
+#[tokio::test]
+async fn a_recovery_is_refused_on_a_stale_lease_an_unknown_withdrawal_or_attempt_or_a_wrong_state_and_writes_nothing()
+ {
+    let (s, clock) = Box::pin(rehearsal(53)).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    let token = lease_at_fence_2(&c).await;
+    w36_bump_authorized(&c, token).await;
+    refused(
+        &c,
+        RECOVERED,
+        &recovered_call(token, mined_gas()),
+        "not a recovery preparation",
+    )
+    .await;
+    refused(
+        &c,
+        RECOVERED_EXECUTED,
+        &recovered_executed_call(token, mined_gas()),
+        "only from an ambiguous withdrawal",
+    )
+    .await;
+    w36_failed_by_a_stranger(&c, token).await;
+    for (path, body) in [
+        (RECOVERED, recovered_call(token, mined_gas())),
+        (
+            RECOVERED_EXECUTED,
+            recovered_executed_call(token, mined_gas()),
+        ),
+    ] {
+        let head = c.head().await;
+        let (status, answer) = post(&c, path, &with(body.clone(), "token", json!(token + 5))).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (409, Some("lease")),
+            "{path}: a stale token: {answer}"
+        );
+        assert_eq!(c.head().await, head, "{path}: a stale token writes nothing");
+        refused(
+            &c,
+            path,
+            &with(body.clone(), "id", json!(999)),
+            "no withdrawal with that id",
+        )
+        .await;
+        refused(
+            &c,
+            path,
+            &with(body.clone(), "attempt", json!(3)),
+            "not a recovery preparation",
+        )
+        .await;
+        refused(
+            &c,
+            path,
+            &with(body.clone(), "kind", json!("cancel")),
+            "not a recovery preparation",
+        )
+        .await;
+        let (tx, txid) = hj::signed_tx(
+            HOUSE_KEY,
+            1,
+            TOKEN,
+            0,
+            &hj::transfer_data(PILOT_OWNER_WALLET, 4_000_000),
+            BUMP_GAS,
+        );
+        let mut other_terms = with(with(body.clone(), "tx", json!(tx)), "txid", json!(txid));
+        other_terms["landing"]["txid"] = json!(txid);
+        refused(&c, path, &other_terms, "").await;
+        let mut elsewhere = body.clone();
+        elsewhere["landing"]["txid"] = json!("7c".repeat(32));
+        refused(&c, path, &elsewhere, "a txid other than the attempt's").await;
+        for name in ["landing", "gas", "tx"] {
+            let mut missing = body.clone();
+            missing.as_object_mut().expect("a body").remove(name);
+            if path == RECOVERED && name == "gas" {
+                continue;
+            }
+            let head = c.head().await;
+            let (status, answer) = post(&c, path, &missing).await;
+            assert_eq!(
+                (status, answer["code"].as_str()),
+                (400, Some("malformed")),
+                "{path} without {name}: {answer}"
+            );
+            assert_eq!(c.head().await, head, "{path}: nothing is written");
+        }
+        let head = c.head().await;
+        let (status, answer) = post(&c, path, &with(body, "extra", json!(1))).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{path} with an unknown field: {answer}"
+        );
+        assert_eq!(c.head().await, head, "{path}: nothing is written");
+    }
+    assert_eq!(w36_state(&c).await, json!("ambiguous"));
+}
+
+/// Plan 1zzc section 15, E5: on a test journal both routes are fenced as `execution_failed` is,
+/// and with a live lease the writer refuses them as calls of a pilot-rules journal, even for an
+/// attempt the test journal prepared; nothing is written.
+#[tokio::test]
+async fn a_recovery_on_a_test_journal_is_refused_after_its_lease_and_writes_nothing() {
+    let (s, clock, ids) = matrix_test_journal(LEASE).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    let token = lease(&c, OTHER_HOLDER).await;
+    let calls: [(&str, RecoveryCall); 2] = [
+        (RECOVERED, recovered_call),
+        (RECOVERED_EXECUTED, recovered_executed_call),
+    ];
+    for (path, call) in calls {
+        for attempt in [1, 2] {
+            let mut body = call(token, mined_gas());
+            body["holder"] = json!(OTHER_HOLDER);
+            body["id"] = json!(ids.w1);
+            body["attempt"] = json!(attempt);
+            let head = c.head().await;
+            let (status, answer) = c.call("POST", path, Some(&body)).await;
+            assert_eq!(
+                (status, answer["code"].as_str()),
+                (409, Some("refused")),
+                "{path}, attempt {attempt}: {answer}"
+            );
+            assert!(
+                answer["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("pilot-rules journal")),
+                "{path}, attempt {attempt}: refused as a pilot-rules call: {answer}"
+            );
+            assert_eq!(c.head().await, head, "{path}: nothing is written");
+        }
+    }
+}
+
+/// Plan 1zzc section 15, E8 (issue #489): on R1x's own path, an unprepared bump past its age on
+/// a paused rail of a withdrawal in flight, form (b) is refused with its own reason and writes
+/// nothing, while form (a) of the same bump is taken.
+#[tokio::test]
+async fn a_recovered_failed_execution_outside_ambiguous_is_refused_on_a_paused_rail_and_writes_nothing()
+ {
+    let (s, clock) = Box::pin(rehearsal(53)).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    let token = lease_at_fence_2(&c).await;
+    w36_bump_authorized(&c, token).await;
+    taken(
+        &c,
+        "/internal/v1/rail_pause",
+        &leased(json!({"rail": USDT, "cause": "uncertain_send"}), token),
+    )
+    .await;
+    clock.advance(fbx_budget::UNPREPARED_MAX * 2);
+    let token = lease(&c, HOLDER).await;
+    assert_eq!(w36_state(&c).await, json!("in_flight"));
+    let before = eth_house(&c).await;
+    refused(
+        &c,
+        RECOVERED_EXECUTED,
+        &recovered_executed_call(token, mined_gas()),
+        "a recovery with its failed execution is taken only from an ambiguous withdrawal",
+    )
+    .await;
+    assert_eq!(eth_house(&c).await, before, "no gas is booked");
+    assert_eq!(w36_state(&c).await, json!("in_flight"));
+    taken(&c, RECOVERED, &recovered_call(token, mined_gas())).await;
+    assert_eq!(
+        w36_state(&c).await,
+        json!("completed"),
+        "R1x's own form, the completion, is taken on that path"
+    );
+}
+
+/// Plan 1zzc section 15, E9 (issue #489, the Ethereum sequence): a signed, never-prepared bump
+/// of an ambiguous withdrawal is mined and reverts; `recovered_executed` books its gas once and
+/// keeps the hold through a replay, then the failure that names the execution returns the hold
+/// once, and a snapshot restore keeps that.
+#[tokio::test]
+async fn an_unprepared_ethereum_bump_mined_and_reverted_while_ambiguous_ends_once_through_its_recovery_and_a_restart()
+ {
+    let (s, clock, token) = Box::pin(w36_ambiguous()).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    let before = eth_house(&c).await;
+    let answer = taken(
+        &c,
+        RECOVERED_EXECUTED,
+        &recovered_executed_call(token, mined_gas()),
+    )
+    .await;
+    let at = answer["position"].clone();
+    let paid = before - i128::try_from(mined_fee()).expect("fee");
+    assert_eq!(eth_house(&c).await, paid, "the gas is booked once");
+    let (s, clock) = Box::pin(restarted(s, false)).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    assert_eq!(
+        (w36_state(&c).await, eth_house(&c).await),
+        (json!("ambiguous"), paid),
+        "a replay keeps the hold and books the gas once"
+    );
+    let token = lease(&c, HOLDER).await;
+    answers_first(
+        &c,
+        RECOVERED_EXECUTED,
+        &recovered_executed_call(token, mined_gas()),
+        &at,
+        "the recovery after a replay",
+    )
+    .await;
+    let bump = w36_bump();
+    let killer = json!({"block": block(MINED_AT.0, MINED_AT.1), "gas": null, "txid": bump["txid"]});
+    let relates = leased(
+        json!({"id": 36, "network_fee": "0", "proof": [
+            {"attempt": 1, "spenders": [killer.clone()]},
+            {"attempt": 2, "spenders": [killer]},
+        ]}),
+        token,
+    );
+    let failure = taken(&c, "/internal/v1/failed", &relates).await;
+    let balance = user_balance_after(&c, failure["position"]["seq"].as_u64().expect("a seq")).await;
+    assert_eq!(
+        (balance["held"].as_str(), balance["available"].as_str()),
+        (Some("0"), Some("23000000")),
+        "the hold returns once: {balance}"
+    );
+    assert_eq!(eth_house(&c).await, paid, "the failure books no gas again");
+    answers_first(
+        &c,
+        "/internal/v1/failed",
+        &relates,
+        &failure["position"],
+        "the failure again",
+    )
+    .await;
+    let watch = read(&c, format!("/internal/v1/watch?rail={USDT}")).await;
+    let (s, clock) = Box::pin(restarted(s, true)).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    assert_eq!(
+        read(&c, format!("/internal/v1/watch?rail={USDT}")).await,
+        watch,
+        "a snapshot restore gives the same watch"
+    );
+    assert_eq!(
+        (w36_state(&c).await, eth_house(&c).await),
+        (json!("failed"), paid),
+        "after a restore the withdrawal is failed once and the gas booked once"
+    );
+}
