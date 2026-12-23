@@ -1179,6 +1179,49 @@ def a_withdraw_key_is_shown_as_able_to_withdraw(run, page):
         fail("a permission carrying markup ran it")
     page.unroute(re.compile(r".*/v1/keys$"))
     passed("a_withdraw_key_is_shown_as_able_to_withdraw: the list names each key's permissions and withdraw; the page shows read, read, trade, read, withdraw and read, trade, withdraw in words with each key's ranges, a key upgraded to withdraw shows withdraw on the next read, and a permission carrying markup appears as text")
+    a_pending_withdraw_grant_is_shown_as_pending(page, made)
+
+
+def a_pending_withdraw_grant_is_shown_as_pending(page, made):
+    granting, narrowing = "7b" * 16, "8c" * 16
+    state = {"archived": False}
+
+    def listed(route):
+        if route.request.method != "GET":
+            route.continue_()
+            return
+        body = route.fetch().json()
+        if state["archived"]:
+            body["keys"].append({"id": granting, "scope": "read", "permissions": ["read", "withdraw"], "withdraw": True, "pending": None,
+                                 "ranges": ["192.0.2.0/24"], "state": "active", "addresses": []})
+            body["keys"].append({"id": narrowing, "scope": "read", "permissions": ["read"], "withdraw": False, "pending": None,
+                                 "ranges": [], "state": "active", "addresses": []})
+        else:
+            body["keys"].append({"id": granting, "scope": "read", "permissions": ["read"], "withdraw": False,
+                                 "pending": {"permissions": ["read", "withdraw"], "withdraw": True, "ranges": ["192.0.2.0/24"]},
+                                 "ranges": [], "state": "active", "addresses": []})
+            body["keys"].append({"id": narrowing, "scope": "read", "permissions": ["read"], "withdraw": False,
+                                 "pending": {"permissions": ["read"], "withdraw": False, "ranges": []},
+                                 "ranges": [], "state": "active", "addresses": []})
+        route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json=body)
+
+    listing = page.request.get("/v1/keys").json()["keys"]
+    pending = {k["id"]: k.get("pending", "absent") for k in listing if k["id"] in made.values()}
+    if pending != {id: None for id in made.values()}:
+        fail(f"GET /v1/keys lists the page's keys with pending {pending}, not with pending null")
+    cell = lambda id: page.get_by_role("row").filter(has_text=id).get_by_label("Permissions")
+    page.route(re.compile(r".*/v1/keys$"), listed)
+    page.get_by_role("button", name="Refresh keys").click()
+    expect(cell(granting)).to_have_text("read (pending: read, withdraw)")
+    expect(cell(narrowing)).to_have_text("read (pending: read)")
+    expect(cell(made["read"])).to_have_text("read")
+    expect(cell(made["trade"])).to_have_text("read, trade")
+    state["archived"] = True
+    page.get_by_role("button", name="Refresh keys").click()
+    expect(cell(granting)).to_have_text("read, withdraw")
+    expect(cell(narrowing)).to_have_text("read")
+    page.unroute(re.compile(r".*/v1/keys$"))
+    passed("a_pending_withdraw_grant_is_shown_as_pending: the list says pending null for keys with no change on the way; a key whose withdraw grant waits for archival shows read (pending: read, withdraw), a narrowing change shows read (pending: read), and once archived the key shows read, withdraw with no pending words")
 
 
 def stale_key(run, page):

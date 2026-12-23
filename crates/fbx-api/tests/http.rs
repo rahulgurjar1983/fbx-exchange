@@ -5859,6 +5859,100 @@ async fn the_keys_list_names_every_permission_and_whether_a_key_can_withdraw() {
     );
 }
 
+fn listed_pending(listed: &[Value], id: &str) -> (Value, Value, Value) {
+    let key = listed
+        .iter()
+        .find(|k| k["id"].as_str() == Some(id))
+        .unwrap_or_else(|| panic!("key {id} is listed: {listed:?}"));
+    (
+        key["permissions"].clone(),
+        key["withdraw"].clone(),
+        key.get("pending").cloned().unwrap_or(json!("absent")),
+    )
+}
+
+async fn a_pending_change_is_listed_until_archived(
+    form: &Value,
+    change: &Value,
+    before: (Value, Value),
+    during: Value,
+    pending: Value,
+    after: (Value, Value),
+) {
+    let p = Box::pin(production_page()).await;
+    let (status, made) = p.make(form).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id").to_owned();
+    let listed = p.list().await;
+    assert_eq!(
+        listed_pending(&listed, &id),
+        (before.0, before.1, Value::Null),
+        "{listed:?}"
+    );
+    until_archived(&p.s).await;
+    p.s.parts.cut.cut();
+    let (status, answer, _) =
+        p.s.with_cookie(
+            &p.cookie,
+            "PATCH",
+            &format!("/v1/keys/{id}"),
+            &p.write,
+            change,
+        )
+        .await;
+    assert_eq!(status, 202, "{answer}");
+    let listed = p.list().await;
+    assert_eq!(
+        listed_pending(&listed, &id),
+        (during, json!(false), pending),
+        "{listed:?}"
+    );
+    p.s.parts.cut.mend();
+    for _ in 0..200 {
+        let listed = p.list().await;
+        if listed_pending(&listed, &id).2.is_null() {
+            assert_eq!(
+                listed_pending(&listed, &id),
+                (after.0, after.1, Value::Null),
+                "{listed:?}"
+            );
+            return;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 50 ms until the archived scope change is installed, as granted_withdraw_is_usable_only_after_archival does"
+        )]
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the scope change was still pending after archival");
+}
+
+#[tokio::test]
+async fn a_pending_withdraw_grant_is_listed_until_it_is_archived() {
+    a_pending_change_is_listed_until_archived(
+        &production_form(),
+        &json!({"permissions": ["read", "withdraw"], "ip_ranges": ["192.0.2.0/24"], "withdraw": true}),
+        (json!(["read"]), json!(false)),
+        json!(["read"]),
+        json!({"permissions": ["read", "withdraw"], "withdraw": true, "ranges": ["192.0.2.0/24"]}),
+        (json!(["read", "withdraw"]), json!(true)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_pending_narrowing_is_listed_until_it_is_archived() {
+    a_pending_change_is_listed_until_archived(
+        &json!({"operation_id": "02020202020202020202020202020202", "permissions": ["read", "trade"], "ip_ranges": [], "withdraw": false}),
+        &json!({"permissions": ["read"], "ip_ranges": [], "withdraw": false}),
+        (json!(["read", "trade"]), json!(false)),
+        json!(["read"]),
+        json!({"permissions": ["read"], "withdraw": false, "ranges": []}),
+        (json!(["read"]), json!(false)),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_key_upgraded_to_withdraw_is_listed_as_able_to_withdraw() {
     let p = Box::pin(production_page()).await;
