@@ -1580,11 +1580,17 @@ impl Book {
             .push(Some(account), Body::Custody(event.clone()))
             .map_err(WriterError::refused)?;
         next.prepared(event, position)?;
-        if let Some((account, last)) = recovery_final(&next, *id, then)? {
-            Tx::new(tx.chain.clone(), tx.time)
-                .push(Some(account), Body::Custody(last))
-                .map_err(WriterError::refused)?;
-        }
+        let probed = match recovery_final(&next, *id, then)? {
+            Some((account, last)) => {
+                let mut probe = Tx::new(tx.chain.clone(), tx.time);
+                probe
+                    .push(Some(account), Body::Custody(last))
+                    .map_err(WriterError::refused)?;
+                probe.records
+            }
+            None => Vec::new(),
+        };
+        let at = tx.records.len();
         self.ledgers = Some(next);
         match then {
             None => {}
@@ -1601,6 +1607,11 @@ impl Book {
                     .map_err(WriterError::after_change)?;
             }
         }
+        debug_assert_eq!(
+            tx.records.get(at),
+            probed.first(),
+            "a recovery preparation journals the final record its probe built"
+        );
         Ok(position)
     }
 
