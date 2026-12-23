@@ -10928,6 +10928,7 @@ mod tests {
 
     mod deposit_day;
     mod expiry;
+    mod kill_switches;
     mod rehearsal;
     mod sweeps;
     mod zr;

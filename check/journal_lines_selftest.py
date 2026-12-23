@@ -2585,7 +2585,7 @@ def put_origin(record, origin):
     return record
 
 
-CONFIRMED = {"stage": 0, "refused": 0, "taken": 0, "mainnet refused": 0, "mainnet taken": 0, "more than one check": 0, "pilot-eth refused": 0, "pilot-eth taken": 0}
+CONFIRMED = {"stage": 0, "refused": 0, "taken": 0, "mainnet refused": 0, "mainnet taken": 0, "more than one check": 0, "pilot-eth refused": 0, "pilot-eth taken": 0, "kill-switch refused": 0, "kill-switch taken": 0}
 
 
 def pilot_eth_taken(path):
@@ -2833,6 +2833,8 @@ def replay_state(journal, seq):
             users.append([wid, {"account": w.account, "rail": w.rail, "to": w.to, "amount": w.amount, "fee": w.fee, "client_id": seqs[wid]["body"]["client_id"], "state": w.state, **zr["withdrawals"][wid]}])
     opened = sorted(r["account"] for r in records if r["kind"] == "account_opened")
     last_seal = max((r["seq"] for r in records if r["kind"] == "seal"), default=0)
+    last_skip = max((r["seq"] for r in records if r["kind"] in ("seal", "seal_skipped")), default=0)
+    recovery = next((r for r in reversed(records) if r["kind"] == "region_loss_recovery" and r["seq"] > last_skip), None)
     def funds(account):
         btc, usdt = replay.balance_of(account, "BTC"), replay.balance_of(account, "USDT")
         return {"btc_available": max(btc[0], 0), "btc_reserved": btc[2], "usdt_available": max(usdt[0], 0), "usdt_reserved": usdt[2]}
@@ -2847,7 +2849,7 @@ def replay_state(journal, seq):
         "terms": {k: (2 if k == "rule_version" else v) for k, v in jl.snapshot_encoding_4.TERMS},
         "book": {
             "engine": {"accounts": [[a, {"funds": funds(a), "faucet_day": None, "answers": []}] for a in opened], "live": [], "gone": [], "rotation": [], "opened_this_batch": sorted(r["account"] for r in records if r["kind"] == "account_opened" and r["seq"] > last_seal), "sealed": None, "queued": [], "fee_account": 0},
-            "batches": [], "sealed": None, "reference": None, "placed": [], "last_clear": None, "last_scheduled": None, "recovered_at": None, "launched_at": micros(launch["time"]),
+            "batches": [], "sealed": None, "reference": None, "placed": [], "last_clear": None, "last_scheduled": None, "recovered_at": None if recovery is None else micros(recovery["time"]), "launched_at": micros(launch["time"]),
         },
         "custody": {
             "ledgers": [[a, signed_(v[0])] for (a, asset), v in sorted(replay.bal.items()) if a in jl.LEDGERS and jl.LEDGERS[a][0] in ("01", "02") and v[0]],
@@ -2884,6 +2886,10 @@ def replay_state(journal, seq):
             "clock_high": since(replay.clock_high),
             "deposit_day": caps,
             "deposit_daily": [[account, asset, {"day": day}, amount] for (account, asset), (day, amount) in sorted(replay.deposit_daily.items()) if amount] if caps else [],
+            "kill_switches": jl.switch_state(replay),
+            "switch_nonces": {"stop": sorted(replay.stop_nonces), "resume": sorted(replay.resume_nonces)},
+            "held": copy.deepcopy(replay.held),
+            "certification_profile": gen.profile,
         },
     }
 
@@ -2933,7 +2939,7 @@ def nonce_control():
 
 
 def write_snapshot_fixtures():
-    for fixture, state in snapshot_fixtures().items():
+    for fixture, state in {**snapshot_fixtures(), **kill_switch_fixtures()}.items():
         if fixture == "mainnet_early_zr":
             continue
         path = HERE / f"snapshot_encoding_4_{fixture}_state.json"
@@ -3699,9 +3705,12 @@ def main():
                 print(f"FAIL {what} is refused: {outcome}")
             else:
                 CONFIRMED["pilot-eth taken"] += 1
+        for failure in kill_switch_problems(tmp):
+            fails += 1
+            print(f"FAIL kill switches: {failure}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: each of the {len(modules()[0].STAGES)} stages of the mainnet vectors takes its own form and refuses every other form and every mix of two forms by their fields, and stage S2 refuses each new kind and a house account on an attempt kind ({CONFIRMED['stage']} judgements); RFC 8032's test vectors 1 and 2 sign and verify; BIP 350's addresses and Keccak-256 check; the journal line oracle takes the published vectors and refuses {CONFIRMED['refused']} planted journals, each by the check that names its breach, and takes {CONFIRMED['taken']} journals that bend no rule; of the spec 1m mainnet journal it refuses {CONFIRMED['mainnet refused']} planted journals, each by exactly the checks it names ({CONFIRMED['more than one check']} name more than one), and takes {CONFIRMED['mainnet taken']}; of the plan 1zr pilot-eth journals it refuses {CONFIRMED['pilot-eth refused']} planted journals, each after its valid control is taken, by exactly the checks it names, and takes {CONFIRMED['pilot-eth taken']}; anvil's test keys derive their addresses and RFC 6979 signs as published; a format-1 account whose random id starts with ff stays a user account")
+    print(f"PASS: each of the {len(modules()[0].STAGES)} stages of the mainnet vectors takes its own form and refuses every other form and every mix of two forms by their fields, and stage S2 refuses each new kind and a house account on an attempt kind ({CONFIRMED['stage']} judgements); RFC 8032's test vectors 1 and 2 sign and verify; BIP 350's addresses and Keccak-256 check; the journal line oracle takes the published vectors and refuses {CONFIRMED['refused']} planted journals, each by the check that names its breach, and takes {CONFIRMED['taken']} journals that bend no rule; of the spec 1m mainnet journal it refuses {CONFIRMED['mainnet refused']} planted journals, each by exactly the checks it names ({CONFIRMED['more than one check']} name more than one), and takes {CONFIRMED['mainnet taken']}; of the plan 1zr pilot-eth journals it refuses {CONFIRMED['pilot-eth refused']} planted journals, each after its valid control is taken, by exactly the checks it names, and takes {CONFIRMED['pilot-eth taken']}; of the plan 1zt kill-switch journals it refuses {CONFIRMED['kill-switch refused']} planted journals, each after its valid control is taken, by exactly the checks it names, and takes {CONFIRMED['kill-switch taken']}; anvil's test keys derive their addresses and RFC 6979 signs as published; a format-1 account whose random id starts with ff stays a user account")
 
 
 def expiry_clock_problems():
@@ -3753,6 +3762,409 @@ def reuse_nonce(doc):
     doc["journals"][0]["lines"] = rechain(lines, b)
     return doc
 
+KILL_SWITCHES = TESTS / "record_lines_kill_switches.json"
+SWITCH_KINDS = ("market_halt", "deposits_stop", "withdrawals_stop")
+SWITCH_TAGS = {kind: ("fbx-" + kind.replace("_", "-") + "-v1").encode() for kind in SWITCH_KINDS}
+SWITCH_JOURNALS = ("mainnet_switches", "rehearsal_switches", "rehearsal_profile")
+SWITCH_GEN = {name: label_hex(f"kill-switch {name} generation", 32) for name in SWITCH_JOURNALS}
+SWITCH_GEN_2 = label_hex("kill-switch mainnet_switches generation 2", 32)
+SWITCH_CUTS = (("kill_switches", "mainnet_switches", "withdrawals 1"), ("kill_switches_rehearsal", "rehearsal_switches", "deposits"), ("kill_switches_recovered", "mainnet_switches", "recovery"))
+ZT_NAMES = {
+    "test": "a kill switch exists only in a pilot-rules journal",
+    "stop": "a stop's stop is null and a resume's is a position",
+    "signers": "a stop is signed by one of the generation's operator keys and a resume by both",
+    "verifies": "each kill switch signature verifies over its tag",
+    "off": "a stop is taken only while its switch is off",
+    "active": "a resume names its own switch's active stop",
+    "stop_nonce": "a stop's nonce is new to the stop domain",
+    "resume_nonce": "a resume's nonce is new to the resume domain",
+    "profile": "a certification profile journal never resumes trading",
+    "profile_launch": "certification_profile is true, and only in a pilot-rules launch",
+    "skip": "a seal_skipped names clock, records, outcome, late or restart, or market_halted",
+    "scope": "a kill switch covers the whole pilot",
+}
+
+
+class StopOf:
+    def __init__(self, name):
+        self.name = name
+
+
+def switch(kind, on, label, time, signers=None, stop=None, nonce=None):
+    scope = {"book": "BTC-USDT"} if kind == "market_halt" else {"rail": None}
+    spec = mk(kind, dict(scope, nonce=label_hex("nonce " + (nonce or label), 32), on=on, operators=[], stop=StopOf(stop) if stop else None), time, name=label)
+    spec["signers"] = signers if signers is not None else ([0] if on else [0, 1])
+    return spec
+
+
+def halted_skip(time, scheduled, name):
+    return mk("seal_skipped", {"book": "BTC-USDT", "reason": "market_halted", "scheduled": scheduled}, time, name=name)
+
+
+def switch_specs(name):
+    jl, _, ed = modules()
+    operators = sorted(ed.secret_to_public(bytes.fromhex(s)).hex() for s in SECRETS)
+    sets = {
+        "mainnet_switches": (("BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"), TETHER),
+        "rehearsal_switches": (("BTC/bitcoin-testnet4", "ETH/ethereum-sepolia", "USDT/ethereum-sepolia"), SEPOLIA_TOKEN),
+        "rehearsal_profile": (("BTC/bitcoin-regtest", "ETH/ethereum-anvil", "USDT/ethereum-anvil"), eth_address("tusdt on anvil")),
+    }
+    (btc_rail, eth_rail, usdt_rail), token = sets[name]
+    rails = [{"minimum": "10000", "rail": btc_rail, "token": None}, {"minimum": "0", "rail": eth_rail, "token": None}, {"minimum": "1000000", "rail": usdt_rail, "token": token}]
+    launch = {"assets": jl.ASSETS_2, "limits": copy.deepcopy(PILOT_FIVE_LIMITS), "markets": PILOT_MARKETS, "operators": operators, "rails": rails, "rule_version": 2}
+    if name != "mainnet_switches":
+        launch["pilot_rules"] = True
+    if name == "rehearsal_profile":
+        launch["certification_profile"] = True
+    specs = [mk("launch", launch, at(0), name="launch"), mk("book_listed", dict(jl.LISTING, rule_version=2), at(0), name="listed")]
+    if name == "mainnet_switches":
+        specs += [
+            switch("market_halt", True, "halt 1", at(1), [0]),
+            switch("market_halt", False, "resume halt 1", at(2), stop="halt 1"),
+            switch("market_halt", True, "halt 2", at(2), [1]),
+            switch("deposits_stop", True, "deposits 1", at(3), [0]),
+            switch("withdrawals_stop", True, "withdrawals 1", at(4), [1], nonce="resume halt 2"),
+            switch("market_halt", False, "resume halt 2", at(5), stop="halt 2"),
+            mk("rail_paused", {"cause": "operator", "nonce": label_hex("nonce resume deposits 1", 32), "operators": [], "rail": btc_rail}, at(5), name="pause") | {"signers": [0]},
+            switch("deposits_stop", False, "resume deposits 1", at(6), stop="deposits 1"),
+            mk("region_loss_recovery", {}, at(7), name="recovery") | {"gen": SWITCH_GEN_2},
+            switch("withdrawals_stop", False, "resume withdrawals 1", at(8), stop="withdrawals 1"),
+            switch("withdrawals_stop", True, "withdrawals 2", at(8), [0]),
+        ]
+    elif name == "rehearsal_switches":
+        specs += [
+            switch("market_halt", True, "halt", at(1), [1]),
+            switch("deposits_stop", True, "deposits", at(1), [0]),
+            halted_skip(at(1, 1), at(1, 1), "skip"),
+            switch("market_halt", False, "resume halt", at(2), stop="halt"),
+            switch("deposits_stop", False, "resume deposits", at(2), stop="deposits"),
+            switch("withdrawals_stop", True, "withdrawals", at(3), [1]),
+        ]
+    else:
+        specs += [
+            switch("market_halt", True, "halt", at(0), [0]),
+            halted_skip(at(1), at(1), "skip"),
+            switch("deposits_stop", True, "deposits", at(2), [1]),
+            switch("deposits_stop", False, "resume deposits", at(3), stop="deposits"),
+        ]
+    return specs
+
+
+def switch_journal(name, specs):
+    jl, _, ed = modules()
+    keys = sorted((ed.secret_to_public(bytes.fromhex(s)).hex(), bytes.fromhex(s)) for s in SECRETS)
+    tags = dict(SWITCH_TAGS, rail_paused=b"fbx-rail-paused-v1")
+    named = {}
+    items, gen, launch_hash = [], SWITCH_GEN[name], ""
+    for n, spec in enumerate(specs, 1):
+        kind = spec["kind"]
+        body = copy.deepcopy(spec["body"])
+        if kind == "region_loss_recovery":
+            parent = json.loads(items[-1]["line"])
+            gen = spec["gen"]
+            body = {"orphaned": [], "parent_gen": parent["gen"], "parent_hash": items[-1]["hash"], "parent_seq": parent["seq"]}
+        if spec.get("name"):
+            named[spec["name"]] = {"gen": gen, "seq": n}
+        if isinstance(body.get("stop"), StopOf):
+            body["stop"] = named[body["stop"].name]
+        if kind in tags:
+            unsigned = {k: v for k, v in body.items() if k != "operators" and k not in spec.get("unsigned_drop", ())}
+            message = spec.get("tag", tags[kind]) + (spec.get("launch", launch_hash) + spec.get("sign_gen", gen)).encode() + canonical(unsigned).encode()
+            body["operators"] = [{"operator": keys[i][0], "signature": ed.sign(keys[i][1], message).hex()} if i in (0, 1) else stranger_signature(message) for i in spec["signers"]]
+            if not spec.get("unsorted"):
+                body["operators"].sort(key=lambda o: o["operator"])
+            if spec.get("bad_signature"):
+                sig = body["operators"][0]["signature"]
+                body["operators"][0]["signature"] = sig[:-2] + ("00" if sig[-2:] != "00" else "01")
+        for field in spec.get("drop", ()):
+            del body[field]
+        body.update(spec.get("extra", {}))
+        record = {"account": spec["account"], "body": body, "fmt": 2, "gen": gen, "kind": kind, "prev": items[-1]["hash"] if items else "0" * 64, "seq": n, "time": spec["time"]}
+        record.update(spec.get("envelope", {}))
+        line = canonical(record)
+        items.append({"line": line, "hash": hashlib.sha256(line.encode()).hexdigest()})
+        if kind == "launch":
+            launch_hash = items[-1]["hash"]
+    return {"name": name, "lines": items}
+
+
+def switch_mutated(journal, *steps):
+    def build():
+        journals = []
+        for name in SWITCH_JOURNALS:
+            specs = switch_specs(name)
+            if name == journal:
+                for step in steps:
+                    step(specs)
+            journals.append(switch_journal(name, specs))
+        return {"operator_secrets": SECRETS, "journals": journals}
+    return build
+
+
+def kill_switches_rendered():
+    return render(switch_mutated(None)())
+
+
+def switch_taken(path):
+    r = oracle([str(LINES), str(LINES_FORMAT_2), str(LINES_MAINNET), str(LINES_FAUCET), str(PILOT_ETH), str(path)])
+    if r.returncode == 0:
+        return None
+    return [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:3] or r.stderr.strip().splitlines()[-1:]
+
+
+def kill_switch_plants():
+    """Each plant names the journal, its valid control, the fault and the checks it must fail by.
+    The control is the published journal unless the fault needs another one first."""
+    Z = ZT_NAMES
+    other = label_hex("another journal's launch", 64)
+    refusing = {
+        "a stop signed by a stranger's key": ("mainnet_switches", (), (put("halt 1", signers=[2]),), Z["signers"], ()),
+        "a stop whose signature does not verify": ("mainnet_switches", (), (put("halt 1", bad_signature=True),), Z["verifies"], ()),
+        "a stop with two signatures": ("mainnet_switches", (), (put("deposits 1", signers=[0, 1]),), Z["signers"], ()),
+        "a stop with no signature": ("mainnet_switches", (), (put("withdrawals 2", signers=[]),), "withdrawals_stop.operators has its type and grammar", ()),
+        "a resume signed by one key": ("mainnet_switches", (), (put("resume halt 1", signers=[0]),), Z["signers"], ()),
+        "a resume signed twice by the same key": ("mainnet_switches", (), (put("resume halt 1", signers=[1, 1]),), Z["signers"], ()),
+        "a resume with its keys falling": ("mainnet_switches", (), (put("resume halt 1", signers=[1, 0], unsorted=True),), Z["signers"], ()),
+        "a resume signed by a stranger and one key": ("mainnet_switches", (), (put("resume deposits 1", signers=[0, 2]),), Z["signers"], ()),
+        "a resume signed over the parent generation after a recovery": ("mainnet_switches", (), (put("resume withdrawals 1", sign_gen=SWITCH_GEN["mainnet_switches"]),), Z["verifies"], ()),
+        "a stop signed for another journal's launch": ("mainnet_switches", (), (put("halt 2", launch=other),), Z["verifies"], ()),
+        "a deposits stop signed with the market halt's tag": ("mainnet_switches", (), (put("deposits 1", tag=SWITCH_TAGS["market_halt"]),), Z["verifies"], ()),
+        "a resume signed with another kind's tag": ("mainnet_switches", (), (put("resume halt 1", tag=b"fbx-rail-resumed-v1"),), Z["verifies"], ()),
+        "a reassertion journaled as a second stop": ("mainnet_switches", (), (after("halt 2", switch("market_halt", True, "halt 2 again", at(2), [0])),), Z["off"], ()),
+        "a resume naming the stop already resumed": ("mainnet_switches", (), (fields("resume halt 2", stop=StopOf("halt 1")),), Z["active"], ()),
+        "a resume naming another switch's stop": ("mainnet_switches", (), (fields("resume deposits 1", stop=StopOf("halt 2")),), Z["active"], ()),
+        "a resume naming a position that is no stop": ("mainnet_switches", (drop("withdrawals 2"),), (fields("resume withdrawals 1", stop={"gen": SWITCH_GEN["mainnet_switches"], "seq": 4}),), Z["active"], ()),
+        "a resume naming its stop's seq in another generation": ("mainnet_switches", (drop("withdrawals 2"),), (fields("resume withdrawals 1", stop={"gen": SWITCH_GEN_2, "seq": 7}),), Z["active"], ()),
+        "a resume naming a parent-generation position past the recovery's parent, which no record holds": ("mainnet_switches", (drop("withdrawals 2"),), (fields("resume withdrawals 1", stop={"gen": SWITCH_GEN["mainnet_switches"], "seq": 11}),), Z["active"], ()),
+        "a resume while the switch is off": ("mainnet_switches", (), (after("resume deposits 1", switch("deposits_stop", False, "resume deposits again", at(6), stop="deposits 1")),), Z["active"], ()),
+        "a stop reusing a stop nonce": ("mainnet_switches", (), (fields("deposits 1", nonce=label_hex("nonce halt 1", 32)),), Z["stop_nonce"], ()),
+        "a stop reusing another switch's stop nonce after its resume": ("mainnet_switches", (), (fields("withdrawals 2", nonce=label_hex("nonce deposits 1", 32)),), Z["stop_nonce"], ()),
+        "a resume reusing a resume nonce": ("mainnet_switches", (), (fields("resume deposits 1", nonce=label_hex("nonce resume halt 1", 32)),), Z["resume_nonce"], ()),
+        "a resume reusing a resume nonce across a recovery": ("mainnet_switches", (), (fields("resume withdrawals 1", nonce=label_hex("nonce resume halt 2", 32)),), Z["resume_nonce"], ()),
+        "a stop carrying a stop position": ("mainnet_switches", (), (fields("halt 2", stop=StopOf("halt 1")),), Z["stop"], ()),
+        "a resume with a null stop": ("mainnet_switches", (), (fields("resume deposits 1", stop=None),), Z["stop"], [Z["active"]]),
+        "a stop with an account": ("mainnet_switches", (), (put("halt 1", account=SEAT_A),), "market_halt's account is null", ()),
+        "a stop without its stop field": ("mainnet_switches", (), (put("withdrawals 2", drop=("stop",)),), "withdrawals_stop has exactly its fields", ()),
+        "a stop with an extra field": ("mainnet_switches", (), (put("withdrawals 2", extra={"evidence": "x"}),), "withdrawals_stop has exactly its fields", ()),
+        "a stop with a book": ("mainnet_switches", (), (put("withdrawals 2", extra={"book": "BTC-USDT"}),), "withdrawals_stop has exactly its fields", ["a record about no book has no book field"]),
+        "a nonce of 31 hex": ("mainnet_switches", (), (fields("withdrawals 2", nonce="0" * 31),), "withdrawals_stop.nonce has its type and grammar", ()),
+        "a nonce in upper case": ("mainnet_switches", (), (fields("withdrawals 2", nonce="A" * 32),), "withdrawals_stop.nonce has its type and grammar", ()),
+        "on as a string": ("mainnet_switches", (), (fields("withdrawals 2", on="true"),), "withdrawals_stop.on has its type and grammar", ()),
+        "a stop position of seq 0": ("mainnet_switches", (), (fields("resume deposits 1", stop={"gen": SWITCH_GEN["mainnet_switches"], "seq": 0}),), "deposits_stop.stop has its type and grammar", ()),
+        "a market_halted skip while the halt is off": ("rehearsal_switches", (), (after("resume halt", halted_skip(at(2), at(2, 1), "late skip")),), Z["skip"], ()),
+        "a skip reason no record names": ("rehearsal_switches", (), (fields("skip", reason="halted"),), Z["skip"], ()),
+        "a certification profile resuming its market": ("rehearsal_profile", (), (after("resume deposits", switch("market_halt", False, "resume halt", at(4), stop="halt")),), Z["profile"], ()),
+        "a certification profile that is false": ("rehearsal_profile", (), (edit("launch", lambda s: s["body"].update(certification_profile=False)),), Z["profile_launch"], ()),
+    }
+    halt_3 = switch("market_halt", True, "halt 3", at(9), [0])
+    scoped = lambda: (after("withdrawals 2", halt_3),)
+    refusing.update({
+        "a market halt of another book": ("mainnet_switches", scoped(), (fields("halt 3", book="ETH-USDT"),), Z["scope"], ()),
+        "a market halt resume of another book": ("mainnet_switches", (), (fields("resume halt 2", book="ETH-USDT"),), Z["scope"], ()),
+        "a market halt whose book is no book id": ("mainnet_switches", scoped(), (fields("halt 3", book="btc-usdt"),), "market_halt.book has its type and grammar", ()),
+        "a market halt with a null book": ("mainnet_switches", scoped(), (fields("halt 3", book=None),), "market_halt.book has its type and grammar", ()),
+        "a market halt without its book": ("mainnet_switches", scoped(), (put("halt 3", drop=("book",)),), "market_halt has exactly its fields", ()),
+        "a market halt with a rail": ("mainnet_switches", scoped(), (fields("halt 3", rail=None),), "market_halt has exactly its fields", ()),
+        "a withdrawals stop of one rail": ("mainnet_switches", (), (fields("withdrawals 2", rail="BTC/bitcoin"),), Z["scope"], ()),
+        "a deposits resume of one rail": ("mainnet_switches", (), (fields("resume deposits 1", rail="USDT/ethereum"),), Z["scope"], ()),
+        "a withdrawals stop whose rail is no rail id": ("mainnet_switches", (), (fields("withdrawals 2", rail="nowhere"),), "withdrawals_stop.rail has its type and grammar", ()),
+        "a withdrawals stop without its rail": ("mainnet_switches", (), (put("withdrawals 2", drop=("rail",)),), "withdrawals_stop has exactly its fields", ()),
+        "a deposits stop with a book": ("mainnet_switches", (), (fields("withdrawals 2", book="BTC-USDT"),), "withdrawals_stop has exactly its fields", ["a record about no book has no book field"]),
+        "a withdrawals stop whose signature leaves out its rail": ("mainnet_switches", (), (put("withdrawals 2", unsigned_drop=("rail",)),), Z["verifies"], ()),
+        "a market halt whose signature leaves out its book": ("mainnet_switches", scoped(), (put("halt 3", unsigned_drop=("book",)),), Z["verifies"], ()),
+    })
+    taking = {
+        "an ordinary journal that halts right after book_listed resumes": ("rehearsal_profile", (edit("launch", lambda s: s["body"].pop("certification_profile")), after("resume deposits", switch("market_halt", False, "resume halt", at(4), stop="halt")))),
+        "a one-key stop by either key and a resume at once after it": ("mainnet_switches", (after("withdrawals 2", switch("withdrawals_stop", False, "resume withdrawals 2", at(9), stop="withdrawals 2"), switch("withdrawals_stop", True, "withdrawals 3", at(9), [1])),)),
+    }
+    return refusing, taking
+
+
+def switch_test_journal_plants():
+    """A kill switch, a halted skip and a certification profile in an ordinary test journal, and a
+    kill switch in record format 1: each with its valid control, the published file."""
+    jl = modules()[0]
+    format_2 = json.loads(LINES_FORMAT_2.read_text())
+    format_1 = json.loads(LINES.read_text())
+    def appended(doc, journal, kind, body, fmt=2):
+        doc = copy.deepcopy(doc)
+        lines = doc if journal is None else doc["journals"][journal]["lines"]
+        tail = json.loads(lines[-1]["line"])
+        lines.append({"line": canonical(dict(tail, kind=kind, account=None, body=body, fmt=fmt, seq=tail["seq"] + 1)), "hash": ""})
+        rechained = rechain(lines, len(lines) - 1)
+        if journal is None:
+            return rechained
+        doc["journals"][journal]["lines"] = rechained
+        return doc
+    halt = {"book": "BTC-USDT", "nonce": "5a" * 16, "on": True, "operators": [{"operator": "00" * 32, "signature": "00" * 64}], "stop": None}
+    stop = {"nonce": "5a" * 16, "on": True, "operators": [{"operator": "00" * 32, "signature": "00" * 64}], "rail": None, "stop": None}
+    skip_journal = next(i for i, j in enumerate(format_2["journals"]) if any(json.loads(x["line"])["kind"] == "seal_skipped" for x in j["lines"]))
+    return {
+        "a market_halt in an ordinary test journal": ((LINES, None), (LINES, appended(format_2, 1, "market_halt", halt)), ZT_NAMES["test"], ()),
+        "a withdrawals_stop in an ordinary test journal": ((LINES, None), (LINES, appended(format_2, 1, "withdrawals_stop", stop)), ZT_NAMES["test"], ()),
+        "a market_halt in record format 1": ((LINES, None), (appended(format_1, None, "market_halt", halt, fmt=1), None), "market_halt exists only in format 2", ()),
+        "a market_halted skip in an ordinary test journal": ((LINES, None), (LINES, plant(format_2, skip_journal, "seal_skipped", body(reason="market_halted"))), ZT_NAMES["skip"], ()),
+        "a certification profile in an ordinary test journal's launch": ((LINES, None), (LINES, plant(format_2, 1, "launch", lambda r: r["body"].update(certification_profile=True))), ZT_NAMES["profile_launch"], ()),
+    }
+
+
+def orphaned_tail(tail):
+    """The mainnet kill-switch journal through its tenth record, a deposits stop on an eleventh
+    record that a region_loss_recovery with the tenth as its parent then orphans, and `tail` in
+    the recovery's generation: the lines a journal holds across a real orphaned tail."""
+    base = switch_specs("mainnet_switches")[:10]
+    orphaned = switch_journal("mainnet_switches", base + [switch("deposits_stop", True, "orphaned stop", at(7), [0])])["lines"]
+    recovered = switch_journal("mainnet_switches", base + [mk("region_loss_recovery", {}, at(7), name="recovery") | {"gen": SWITCH_GEN_2}] + tail)["lines"]
+    doc = switch_mutated(None)()
+    doc["journals"][SWITCH_JOURNALS.index("mainnet_switches")]["lines"] = orphaned[:11] + recovered[10:]
+    return doc
+
+
+def orphaned_tail_plants(tmp):
+    """A stop on a tail a recovery orphans is not active in the recovery's generation: a resume
+    naming it is refused, and its nonce is free again in the stop domain (plan 1zt section 5.1,
+    decisions 5 and 6)."""
+    failures = []
+    path = Path(tmp) / "orphaned-tail.json"
+    resume = switch("deposits_stop", False, "resume orphaned stop", at(8))
+    resume["body"]["stop"] = {"gen": SWITCH_GEN["mainnet_switches"], "seq": 11}
+    again = switch("deposits_stop", True, "stop again", at(8), [1], nonce="orphaned stop")
+    for what, tail in (("the orphaned tail and its recovery", []), ("a stop reusing the orphaned stop's nonce", [again])):
+        path.write_text(json.dumps(orphaned_tail(tail)))
+        outcome = switch_taken(path)
+        if outcome:
+            failures.append(f"{what} is refused: {outcome}")
+        else:
+            CONFIRMED["kill-switch taken"] += 1
+    path.write_text(json.dumps(orphaned_tail([resume])))
+    outcome = refused_exactly([LINES, LINES_FORMAT_2, LINES_MAINNET, LINES_FAUCET, PILOT_ETH, path], ZT_NAMES["active"])
+    if outcome:
+        failures.append(f"a resume naming a stop on a tail the recovery orphaned: {outcome}")
+    else:
+        CONFIRMED["kill-switch refused"] += 1
+    return failures
+
+
+def kill_switch_snapshot_problems():
+    """The kill-switch fixtures against the line checker's replay at their cuts, and each snapshot
+    plant refused by exactly the comparison it breaks."""
+    jl = modules()[0]
+    failures = []
+    doc = json.loads(KILL_SWITCHES.read_text())
+    for fixture, name, label in SWITCH_CUTS:
+        journal = jl.Journal(f"{fixture} snapshot", stage=jl.MAINNET_FILE_STAGE)
+        with contextlib.redirect_stdout(io.StringIO()):
+            failed = jl.run(journal, doc["journals"][SWITCH_JOURNALS.index(name)]["lines"])
+        if failed:
+            failures.append(f"{name} replay failed before the snapshot checks")
+            continue
+        state = json.loads((HERE / f"snapshot_encoding_4_{fixture}_state.json").read_text())
+        baseline = jl.snapshot_pilot_checks(journal, state)
+        if not all(baseline.values()):
+            failures.append(f"{fixture} baseline: {[k for k, v in baseline.items() if not v]}")
+        if fixture != "kill_switches":
+            continue
+        switches = state["pilot"]["kill_switches"]
+        if not all(switches.values()):
+            failures.append("the mainnet kill-switch fixture does not hold all three switches on")
+        plants = {
+            "an omitted active stop": (lambda s: s["pilot"]["kill_switches"].update(deposits_stop=None), "snapshot kill switches match replay"),
+            "an active stop at a resumed stop's position": (lambda s: s["pilot"]["kill_switches"]["market_halt"].update(position={"gen": s["position"]["gen"], "seq": 3}), "snapshot kill switches match replay"),
+            "an omitted stop nonce": (lambda s: s["pilot"]["switch_nonces"]["stop"].pop(), "snapshot switch nonces match replay"),
+            "an omitted resume nonce": (lambda s: s["pilot"]["switch_nonces"]["resume"].pop(), "snapshot switch nonces match replay"),
+            "a held arrival the journal does not hold": (lambda s: s["pilot"]["held"].append([{"gen": s["position"]["gen"], "seq": 3}, "{}", 1, SEAT_A]), "snapshot held arrivals match replay"),
+            "a certification profile the launch does not carry": (lambda s: s["pilot"].update(certification_profile=True), "snapshot certification profile matches replay"),
+        }
+        for what, (change, expected) in plants.items():
+            changed = copy.deepcopy(state)
+            change(changed)
+            refused = {k for k, ok in jl.snapshot_pilot_checks(journal, changed).items() if not ok}
+            if refused != {expected}:
+                failures.append(f"kill-switch snapshot plant {what}: refused by {sorted(refused)}")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        jl.check_kill_switches(KILL_SWITCHES)
+    lines = out.getvalue().splitlines()
+    for fixture, name, _ in SWITCH_CUTS:
+        if f"PASS {fixture.replace('_', ' ')} snapshot fixture: encoded bytes and digest match" not in lines:
+            failures.append(f"the line checker does not compare the {fixture} fixture's bytes")
+        if not any(line.startswith(f"PASS kill-switch journal {name} snapshot snapshot_encoding_4_{fixture}_state.json: ") for line in lines):
+            failures.append(f"the line checker does not apply the {fixture} fixture to {name}")
+    return failures
+
+
+def kill_switch_problems(tmp):
+    failures = []
+    jl = modules()[0]
+    for flag in ("HALT_EFFECTS_LATER", "DEPOSIT_STOP_EFFECTS_LATER", "WITHDRAWAL_STOP_EFFECTS_LATER"):
+        if getattr(jl, flag, None) is not True:
+            failures.append(f"check/journal_lines.py does not state {flag} = True: slice 0 builds no effect of a switch (plan 1zt section 5.1, decision 12)")
+    if KILL_SWITCHES.read_text() != kill_switches_rendered():
+        failures.append("the kill-switch vectors are not the generator's output: run python3 -I check/journal_lines_selftest.py --write-kill-switches")
+    path = Path(tmp) / "kill-switches.json"
+    path.write_text(kill_switches_rendered())
+    outcome = switch_taken(path)
+    if outcome:
+        failures.append(f"the published kill-switch journals are refused: {outcome}")
+    refusing, taking = kill_switch_plants()
+    for what, (journal, control, fault, fragment, also) in refusing.items():
+        path.write_text(json.dumps(switch_mutated(journal, *control)()))
+        outcome = switch_taken(path)
+        if outcome:
+            failures.append(f"{what}: its valid control is refused: {outcome}")
+            continue
+        path.write_text(json.dumps(switch_mutated(journal, *control, *fault)()))
+        outcome = refused_exactly([LINES, LINES_FORMAT_2, LINES_MAINNET, LINES_FAUCET, PILOT_ETH, path], fragment, also)
+        if outcome:
+            failures.append(f"{what}: {outcome}")
+        else:
+            CONFIRMED["kill-switch refused"] += 1
+    for what, (journal, steps) in taking.items():
+        path.write_text(json.dumps(switch_mutated(journal, *steps)()))
+        outcome = switch_taken(path)
+        if outcome:
+            failures.append(f"{what} is refused: {outcome}")
+        else:
+            CONFIRMED["kill-switch taken"] += 1
+    for what, ((control_1, control_2), (fault_1, fault_2), fragment, also) in switch_test_journal_plants().items():
+        def paths(first, second):
+            out = []
+            for i, doc in enumerate((first, second if second is not None else LINES_FORMAT_2)):
+                if isinstance(doc, Path):
+                    out.append(doc)
+                else:
+                    p = Path(tmp) / f"test-journal-{i}.json"
+                    p.write_text(json.dumps(doc))
+                    out.append(p)
+            return out + [LINES_MAINNET, LINES_FAUCET, PILOT_ETH, KILL_SWITCHES]
+        control = oracle([str(p) for p in paths(control_1, control_2)])
+        if control.returncode != 0:
+            failures.append(f"{what}: its valid control is refused")
+            continue
+        outcome = refused_exactly(paths(fault_1, fault_2), fragment, also)
+        if outcome:
+            failures.append(f"{what}: {outcome}")
+        else:
+            CONFIRMED["kill-switch refused"] += 1
+    failures.extend(orphaned_tail_plants(tmp))
+    failures.extend(kill_switch_snapshot_problems())
+    return failures
+
+
+def kill_switch_fixtures():
+    """Each kill-switch fixture's state as the line checker's replay gives it at its cut."""
+    jl = modules()[0]
+    doc = json.loads(KILL_SWITCHES.read_text())
+    out = {}
+    for fixture, name, label in SWITCH_CUTS:
+        seq = find(switch_specs(name), label) + 1
+        journal = jl.Journal(f"{fixture} snapshot", stage=jl.MAINNET_FILE_STAGE)
+        with contextlib.redirect_stdout(io.StringIO()):
+            jl.run(journal, doc["journals"][SWITCH_JOURNALS.index(name)]["lines"][:seq])
+        out[fixture] = replay_state(journal, seq)
+    return out
+
+
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--write-mainnet"]:
@@ -3761,5 +4173,7 @@ if __name__ == "__main__":
         PILOT_ETH.write_text(pilot_eth_rendered())
     elif sys.argv[1:] == ["--write-snapshots"]:
         write_snapshot_fixtures()
+    elif sys.argv[1:] == ["--write-kill-switches"]:
+        KILL_SWITCHES.write_text(kill_switches_rendered())
     else:
         main()

@@ -926,6 +926,20 @@ fn every_valid_oracle_state_restores_to_a_book_that_gives_it_back() {
             panic!("a taken case has no name")
         };
         let given = field(&case, "state");
+        if let Value::Map(map) = &case
+            && let Some(Value::Text(later)) = map.get("restore_later")
+        {
+            let Err(why) = parts(given) else {
+                panic!(
+                    "{name}: restored, though the oracle says a restore takes it only from {later}"
+                )
+            };
+            assert!(
+                why.contains(later.as_str()),
+                "{name}: refused for {why:?}, not as waiting for {later}"
+            );
+            continue;
+        }
         let (head, book) = parts(given).unwrap_or_else(|e| panic!("{name}: restore: {e}"));
         assert_eq!(
             &state(head, &book).unwrap_or_else(|e| panic!("{name}: state: {e}")),

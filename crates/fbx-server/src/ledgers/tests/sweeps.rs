@@ -3509,7 +3509,7 @@ async fn scan_reads(records: &[Record]) -> (BTreeMap<String, usize>, i64, usize)
 
 /// Plan 1zs slice 15 part 3, merge A2 (3.2, scan cost): over a house journal of 1 and of 1,100
 /// sweep cycles, the restore reads the custody records through the cut in exactly one pass of
-/// pages of at most `REPLAY_CHUNK` per kind of its 41 (`restore4::CUSTODY_KINDS`), a short page
+/// pages of at most `REPLAY_CHUNK` per kind of its 44 (`restore4::CUSTODY_KINDS`), a short page
 /// ending each kind, so no record is read again; besides the scan's pages it runs three
 /// statements: the newest `format_upgrade`, the oldest `launch` and the record at the cut. And
 /// the rows the database reads for it do not grow with the records of other kinds: the same 10
@@ -3520,7 +3520,7 @@ async fn a_restore_over_a_long_custody_history_reads_each_custody_record_once() 
     let chunk = fbx_budget::REPLAY_CHUNK;
     for cycles in [1, 1_100] {
         let (kinds, rows, statements) = scan_reads(&sweep_cycles(cycles, 0).records).await;
-        let absent = 41_usize
+        let absent = 44_usize
             .checked_sub(kinds.len())
             .expect("every custody kind is one the scan reads");
         let custody = kinds

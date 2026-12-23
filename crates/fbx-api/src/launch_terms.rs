@@ -185,9 +185,10 @@ mod tests {
         assert!(refused.contains("owned by uid 0"), "{refused}");
     }
 
-    #[test]
-    fn the_oracles_staged_mainnet_form_and_a_launchable_pilot_journal_never_coexist() {
-        let oracle = include_str!("../../../check/journal_lines.py");
+    /// What `check/journal_lines.py` still stages, or `None` when nothing is: the mainnet vectors'
+    /// stage (plan 1zr section 9), plan 1zs's two switches, and each kill switch's effect that
+    /// still waits for its slice (plan 1zt section 5.1, decision 12).
+    fn staged_form(oracle: &str) -> Option<String> {
         let stage = ["S1", "S2", "final"]
             .into_iter()
             .find(|stage| oracle.contains(&format!("\nMAINNET_FILE_STAGE = \"{stage}\"\n")))
@@ -206,9 +207,34 @@ mod tests {
             age_later || oracle.contains("\nUNPREPARED_AGE_WRITER_LATER = False\n"),
             "check/journal_lines.py states whether the writer still waits for plan 1zs's slice 2 to enforce R1 to R3"
         );
-        if stage == "final" && !later && !age_later {
+        let effects_later: Vec<&str> = [
+            "HALT_EFFECTS_LATER",
+            "DEPOSIT_STOP_EFFECTS_LATER",
+            "WITHDRAWAL_STOP_EFFECTS_LATER",
+        ]
+        .into_iter()
+        .filter(|flag| {
+            let on = oracle.contains(&format!("\n{flag} = True\n"));
+            assert!(
+                on || oracle.contains(&format!("\n{flag} = False\n")),
+                "check/journal_lines.py states whether {flag}: a kill switch's effect still waits for its slice (plan 1zt section 5.1, decision 12)"
+            );
+            on
+        })
+        .collect();
+        (stage != "final" || later || age_later || !effects_later.is_empty()).then(|| {
+            format!(
+                "stage {stage}, deposit_day later {later}, unprepared age later {age_later}, kill-switch effects later {effects_later:?}"
+            )
+        })
+    }
+
+    #[test]
+    fn the_oracles_staged_mainnet_form_and_a_launchable_pilot_journal_never_coexist() {
+        let oracle = include_str!("../../../check/journal_lines.py");
+        let Some(staged) = staged_form(oracle) else {
             return;
-        }
+        };
         let doc: serde_json::Value = serde_json::from_str(include_str!(
             "../../fbx-journal/tests/record_lines_mainnet.json"
         ))
@@ -262,7 +288,7 @@ mod tests {
                 .expect("owner-only");
             match super::read(super::open(&path).expect("opens")) {
                 Ok(terms) => panic!(
-                    "{what} launches while the oracle checks the mainnet vectors at stage {stage}, deposit_day later {later}, unprepared age later {age_later}: {terms:?}"
+                    "{what} launches while the oracle checks the mainnet vectors at {staged}: {terms:?}"
                 ),
                 Err(refused) => assert!(
                     refused.contains("launches test journals only")
@@ -280,7 +306,7 @@ mod tests {
                 panic!("{what} launches with terms")
             };
             let refused = fbx_server::pilot_launch_refusal(custody).expect_err(&format!(
-                "the writer launches {what} while the oracle checks the mainnet vectors at stage {stage}"
+                "the writer launches {what} while the oracle checks the mainnet vectors at {staged}"
             ));
             assert!(
                 refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
