@@ -35,7 +35,7 @@ SAVE = (
     "        path: /etc/iptables/rules.v4\n"
 )
 VERIFY = (
-    "    - name: The #496 metadata guard holds on every Docker network but the exempt one\n"
+    "    - name: \"The #496 metadata guard holds on every Docker network but the exempt one\"\n"
     "      ansible.builtin.command:\n"
     "        argv: [/opt/fbx/deploy/imds-guard-check.sh]\n"
     "      changed_when: false\n"

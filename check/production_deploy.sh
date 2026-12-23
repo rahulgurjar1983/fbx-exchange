@@ -116,7 +116,7 @@ guard = """  tasks:
       community.general.iptables_state:
         state: saved
         path: /etc/iptables/rules.v4
-    - name: The #496 metadata guard holds on every Docker network but the exempt one
+    - name: "The #496 metadata guard holds on every Docker network but the exempt one"
       ansible.builtin.command:
         argv: [/opt/fbx/deploy/imds-guard-check.sh]
       changed_when: false
