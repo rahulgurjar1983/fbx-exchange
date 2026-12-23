@@ -244,6 +244,192 @@ is clean.
 time) and `time_high` (its high-water time at the snapshot's position), so a restore computes the
 age as replay does. This is a step-0 format change (slice 0).
 
+### 2.5 The signed shape of a Bitcoin preparation (issue #503, plan, class A)
+
+**The gap.** On a pilot-rules journal the writer checks a Bitcoin preparation's signed bytes in
+`bitcoin_terms` (`crates/fbx-server/src/ledgers.rs:4502-4557`): the authorized outpoints, one
+output paying the destination the amount, change only to a house address, and the txid. Its parser
+(`crates/fbx-journal/src/transaction.rs:102-178`) skips the witnesses and takes legacy bytes.
+Nothing reads the witness or the sighash byte. A signature whose hash type is not `ALL` does not
+commit to the outputs, so whoever holds the signed transaction can change them. Custody's adapter
+checks this before a preparation is posted (fbx-custody spec 005, items 3 and 4); the exchange is
+the independent second check, and today it has none.
+
+**One path for the writer and replay.** The writer reaches `bitcoin_terms` through `Book::prepare`
+(`book.rs:1577`, `prepare_event_check`), and replay calls the same `Book::prepare`
+(`replay.rs:797`). The new check goes inside `bitcoin_terms`, after today's parse succeeds and
+before the terms are compared, so both refuse the same bytes with the same text. Today's refusal
+of bytes that are not one whole transaction ("invalid Bitcoin transaction", a trailing byte
+included: `transaction.rs:163-166`, pinned by `transaction_parsers.rs:86`) stays as it is, so the
+writer and replay never reach B0 below; B0 makes the shape check itself read nothing else.
+
+**The rules.** Every Bitcoin preparation of a pilot-rules journal must meet all eleven. The check
+reports the first rule broken, in the order B0, B1, B3, then input by input B2, B4, B6, B7, B9, B8,
+B10, then B5. The refusal's text is the rule's text below, from a typed rule (`fbx_journal::BitcoinShape`)
+that the writer and the line checker word alike.
+
+| Rule | The bytes must | Where the rule comes from |
+| --- | --- | --- |
+| B0 | be one whole consensus-encoded transaction, no byte left over | Consensus encoding; already true of every preparation the writer takes (`transaction.rs:163-166`) |
+| B1 | be in segwit serialization: marker `00`, flag `01` | BIP 144. The house wallet spends only P2WPKH coins (fbx-custody `planned.rs:199-205`, spec 005 item 3), which need a witness |
+| B2 | give every input an empty scriptSig | BIP 141: a native P2WPKH spend has none; a nested one (P2SH) would carry a push. Custody refuses any other (`planned.rs:206`) |
+| B3 | be version 2 | What Bitcoin Core's wallet writes; custody's answer must have the planned txid, which covers the version (spec 005 item 1) |
+| B4 | give every input sequence `0xfffffffd` | Custody funds with `"replaceable": true` (`planned.rs:89`), which Bitcoin Core turns into BIP 125's `0xfffffffd` |
+| B5 | have a lock time below 500,000,000 (a block height, or 0) | Custody passes lock time 0 (`planned.rs:94-105`, the `0` at line 100); Core's own wallet writes the tip height. 500,000,000 is the consensus split between heights and times (`bitcoin::absolute::LOCK_TIME_THRESHOLD`) |
+| B6 | give every input a witness of exactly two items, a signature and a public key | BIP 141's P2WPKH witness; custody refuses any other count (`planned.rs:206`) |
+| B7 | have every signature in strict DER, its hash type byte last | BIP 66 (`IsValidSignatureEncoding`, consensus since 2015) |
+| B8 | have every signature's `r` in 1 to n-1 and `s` in 1 to n/2 (low S) | BIP 62 rule 5 and Core's `LOW_S` policy; custody refuses high S (`planned.rs:228-232`). Any signature that can verify has `r` and `s` in 1 to n-1 (SEC 1, 4.1.4) |
+| B9 | have every signature end in `01`, `SIGHASH_ALL` | Issue #503; custody refuses `NONE`, `SINGLE` and any `ANYONECANPAY` (`planned.rs:214-220`, spec 005 item 3) |
+| B10 | have every public key 33 bytes, a compressed point on secp256k1 | BIP 143 (only compressed keys in P2WPKH, Core's `WITNESS_PUBKEYTYPE` policy); custody decodes it as a `CompressedPublicKey` (`planned.rs:221`) |
+
+The rule texts, as the refusal and the checker name them:
+B0 "a Bitcoin preparation is one whole consensus-encoded transaction";
+B1 "a Bitcoin preparation is in segwit serialization";
+B2 "every input of a Bitcoin preparation has an empty scriptSig";
+B3 "a Bitcoin preparation is version 2";
+B4 "every input of a Bitcoin preparation has sequence 0xfffffffd";
+B5 "a Bitcoin preparation's lock time is below 500,000,000";
+B6 "every input's witness is exactly a signature and a public key";
+B7 "every input's signature is strict DER (BIP 66)";
+B8 "every input's signature has r below the curve order and a low s, neither zero";
+B9 "every input's signature ends in sighash byte 0x01 (SIGHASH_ALL)";
+B10 "every input's public key is a 33-byte compressed point".
+
+**The house wallet's real shape matches every rule.** Two transactions signed by a Bitcoin Core
+30.2 regtest wallet are kept in `check/fixtures/pilot_custody_smoke_answers.json` (spike 16). Both
+are version 2, segwit, one input with an empty scriptSig and sequence `0xfffffffd`, lock times 101
+and 107 (heights), and a witness of a 71-byte strict-DER low-S signature ending `01` and a 33-byte
+key starting `03`. Command: a script that splits each hex transaction there into its fields and
+runs BIP 66's reference check (kept with the PR's evidence). Custody's planned send
+(`walletcreatefundedpsbt` with lock time 0 and `replaceable`, `planned.rs:87-105`) gives the same
+shape. Custody plans only sends for a device today (`planned.rs:74-76`); its Bitcoin bumps and
+cancels must keep this shape too (open item 1).
+
+**(a) The key is not matched to the coin's script here.** An authorization carries only outpoints
+(txid and output index, `InputsOrNonce::Outpoints`), not the scripts they pay. The journal knows
+the script of some coins (a deposit's identity, a journaled preparation's own change) but not of
+every coin an authorization may name, and requiring that would be a new cross-record rule. So the
+exchange does not check that each key is the one its coin pays. Custody does
+(`planned.rs:223-227`).
+
+**(b) Signatures are not verified here: this check is shape and flag only.** BIP 143's digest
+needs each spent coin's value, which the journal does not carry for every input. Custody's adapter
+is the one that verifies each signature against the planned transaction and its coins' values
+(`planned.rs:233-247`, spec 005 item 4). The flag alone still closes the swap: a signature's last
+byte is the hash type its own verification uses. With `01` on every input, any journaled
+transaction that can be mined commits to every input and output. A signature made under `NONE` but
+ending `01` does not verify, so that transaction cannot be mined and moves no money; the node
+refuses its broadcast, the journal records the refusal, and a cancel ends the withdrawal as today.
+
+**(c) Compatibility.** `prepare_event_check` returns at once unless the journal is pilot-rules
+(`ledgers.rs:4269-4271`), and the line checker runs its terms only in a mainnet or rehearsal
+journal (`journal_lines.py:1519`). So a test-rules journal, the live pilot's included, keeps today's
+acceptance exactly. The code shows it, and these existing tests show it unchanged: the format-2
+vector's four Bitcoin preparations on a test journal are 64 bytes that are no transaction at all
+(`02000000` then `11…`, `22…`, `33…`, `44…`) and still pass `check/journal_lines.py`; the writer's
+`an_attempt_is_prepared_broadcast_and_sent_and_a_restart_shows_it_in_watch` (`writer.rs:7269`)
+prepares 40 bytes of one repeated byte on a test journal and replays them. No test-rules vector or
+fixture changes. On a pilot-rules journal this is a new replay check, so a format change under
+001a section 2. It is made in place under 001zzc section 8's condition: no pilot-rules journal is
+retained anywhere (the rollout's `journal_rules` fact refuses a pilot-rules host), and gate G5 is
+closed. An older release accepts everything this release writes, so a rollback can always replay
+the journal; the full replay of 001zzc section 8 condition 2 refuses a release that could not.
+After G5 lifts, a change like this needs a new journal and key ceremony.
+
+**(d) Every kind of Bitcoin preparation.** `bitcoin_terms` runs for every Bitcoin preparation that
+reaches the terms: send, bump, cancel, and both kinds of recovery preparation (an expired attempt
+under R1x, and a live attempt from `ambiguous`, plan 1zzc), so all meet the same rules. A repeat of a
+journaled preparation must equal the first byte for byte (`prepare_repeat_check`), so it meets them
+too. No kind needs an exception. One case for custody: low S is policy, not consensus, so a miner
+could mine our transaction with `s` flipped to `n - s` (the same txid). If R1x then reads those
+bytes back from the node, B8 refuses them; the adapter posts the low-S form, which is the same
+transaction and txid (open item 2). Completions match a preparation by txid, not by bytes.
+
+**Build or buy.** rust-bitcoin 0.32 is already a dependency of `fbx-journal`
+(`crates/fbx-journal/Cargo.toml`, `bitcoin = "0.32"`, 0.32.102 in `Cargo.lock`) and already used in
+`transaction.rs`. It decodes the transaction (version, scriptSigs, sequences, witness items, lock
+time: `bitcoin::consensus::deserialize::<Transaction>`), splits heights from times
+(`LockTime::is_block_height`), and checks the key is a point (`secp256k1::PublicKey::from_slice`,
+after a length check, because it also takes 65-byte keys). BIP 66's check is transcribed from
+BIP 66's reference code (about 20 lines). Neither rust-bitcoin nor secp256k1 exposes it:
+`ecdsa::Signature::from_slice` uses libsecp256k1's DER parser, which takes negative and over-long
+integers that BIP 66 refuses. A web search (2026-12-24, "rust crate BIP66 strict DER") found no
+crate with BIP 66's exact check; `bitcoin-rs-consensus` wraps that same rust-bitcoin parser. The `r`
+and `s` bounds use `num-bigint`, as the Ethereum parser in the same file does. No new dependency;
+`deny.toml` is unchanged. The line checker stays standard-library Python, like its own
+`bitcoin_tx`, and uses `check/secp256k1_sec1.py`'s `lift_x` for B10.
+
+**Fixtures the rules reach.** Two pilot-rules vector lines carry a Bitcoin preparation, and both
+have a made-up witness: 71 bytes starting `30` but not DER and not ending `01`
+(`record_lines_mainnet.json` line 30, `record_lines_pilot_eth.json` `rehearsal_deposit_day` line
+38). They come from the generator's `bitcoin_tx` (`check/journal_lines_selftest.py:846-860`). The
+process is fixed, not the output: `bitcoin_tx` writes a 71-byte strict-DER signature with `r` and
+`s` below n/2 and `01` last, and a 33-byte key on the curve, both drawn from the same labels, the
+same lengths as before. Then `--write-mainnet`, `--write-pilot-eth` and `--write-snapshots`
+regenerate the two vector files and the `mainnet` and `rehearsal` snapshot states and their `.hex`.
+These signatures do not verify: nothing in the exchange can verify them (b). Only witness bytes
+change, so every txid stays; the record hashes from those lines on change. The same made-up witness
+is written by hand in `writer.rs` (`W27_CANCEL_TX`, `btc_tx`), `sweeps.rs` (`bitcoin_bump`),
+`http.rs` (`W27_CANCEL_TX`) and the golden watch answer
+`crates/fbx-api/tests/fixtures/watch_without_resolutions_btc.json`; each takes the generator's
+witness. The `mainnet_edge` and `pilot_eth` snapshot fixtures keep theirs: a snapshot restore never
+parses Bitcoin bytes. No line is appended to a vector file, so the plan 1zt slice 0 lines still
+append after a mechanical regeneration. `APPEND_FUZZ_V21_ACCEPTS` (6,169) and
+`APPEND_FUZZ_V21_MULTI_LINE_ACCEPTS` (4,261) draw on every vector line; same-length lines should not
+move them, but that is measured on the build server, and if they move both are updated in the
+tests commit with the fbx-io suite run whole.
+
+**Tests by outcome (all fail before the code).**
+- `crates/fbx-server/src/ledgers/tests/bitcoin_shape.rs`, one test per rule. Each takes the
+  mainnet vector's preparation as the control (taken by `prepare_event_check` and by replay), then
+  its plants, each refused by `prepare_event_check` and by replay of the vector with the plant in
+  its place, both naming the rule: B1 legacy serialization; B2 a nested-segwit scriptSig; B3
+  version 1; B4 sequence `0xffffffff`; B5 lock time 500,000,000 (and 499,999,999 taken); B6 a
+  witness of one item and of three; B7 a signature with excess zero padding; B8 a high-S signature
+  and a zero `r`; B9 `NONE`, `SINGLE` and `ALL|ANYONECANPAY`; B10 a 65-byte key and a 33-byte key
+  off the curve. A plant changes only its rule's field and re-derives the txid, so with its rule
+  removed it would pass every other check.
+- `crates/fbx-journal/tests/transaction_parsers.rs`,
+  `the_house_wallet_shape_check_reads_only_one_whole_transaction`: B0. The vector's preparation is
+  taken; a trailing byte and a missing byte are refused by B0. Through the writer the same bytes
+  are refused earlier by today's parse, so no writer test is added for them: it would pass without
+  this change.
+- `crates/fbx-server/tests/writer.rs`,
+  `a_bitcoin_preparation_off_the_house_wallet_shape_is_refused_live_and_on_replay`: on
+  the mainnet journal, withdrawal 27's cancel, the live writer refuses every plant above naming its
+  rule and writes nothing, then takes the control, and a replay from the launch reads alike; a
+  journal with the `NONE` plant appended past the writer is refused by replay, naming B9.
+- `check/journal_lines_selftest.py`: the same plants in `mainnet_plants`, each refused by exactly
+  the check "a pilot-rules Bitcoin withdrawal_prepared has the house wallet's signed shape (plan
+  1zs section 2.5)" naming its rule.
+
+**Planned wrong-build table.** Each build removes one rule alone; the named test goes red on its
+own assertion (the plant is taken, or refused by a later rule's text).
+
+| Build | Red |
+| --- | --- |
+| B0 removed (a partial decode) | the fbx-journal B0 test: the trailing byte is taken |
+| B1 removed | B1's test: the legacy plant is refused by B6's text, not B1's |
+| B2 removed | B2's test: the scriptSig plant is taken |
+| B3 removed | B3's test: version 1 is taken |
+| B4 removed | B4's test: `0xffffffff` is taken |
+| B5 removed | B5's test: 500,000,000 is taken |
+| B6 removed | B6's test: three items are taken; one item is refused by B10's text |
+| B7 removed | B7's test: the padded signature is taken |
+| B8 removed | B8's test: high S and zero `r` are taken |
+| B9 removed | B9's test and the writer test: `NONE` is taken |
+| B10 removed | B10's test: both keys are taken |
+| the checker's rule removed (each) | its selftest plant: refused by no check |
+
+**Commands.** Locally: `python3 -I check/journal_lines.py`, `python3 -I
+check/journal_lines_selftest.py`, `python3 check/snapshot_encoding_4_selftest.py`,
+`check/timing_literals.py`. On the build server: fmt, clippy, the fbx-journal, fbx-server, fbx-io
+and fbx-api suites, and the wrong builds above.
+
+**Open items.** 1. Custody's Bitcoin bump and cancel, when built, must sign version 2,
+`0xfffffffd`, a height lock time and `SIGHASH_ALL`; else the exchange refuses them. 2. Custody's
+R1x path should post the low-S form of a mined transaction (d).
+
 ## 3. Part B: the caps
 
 ### 3.1 Can today's keys express each number?
