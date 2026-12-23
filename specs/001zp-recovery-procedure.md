@@ -1,7 +1,8 @@
 # Plan 1zp: the production recovery procedure (gate G14, issue #268)
 
 Status: plan, parts 1 (inventory and gaps) and 2 (design, spike). Class A. The backups, the runbook and the
-rehearsal follow in later parts of this file.
+rehearsal follow in later parts of this file. Section 19 turns the runbook's hand-run steps into
+scripts and settles where this file contradicts itself.
 
 `fbx-recover-at` is a test fixture (spec 1y section 3). It is not this procedure, it is never
 shipped, and no step below runs it.
@@ -163,6 +164,9 @@ $0.45; alarm $0.10 + metric $0.30.** About $1.35 a month in all.
 
 ### 3.4 Restore order (every disaster that loses the database)
 
+Steps 3 and 4 differ from what was built and rehearsed (section 4: the whole sealed directory
+comes back, no password reset); section 19.3 B leaves that to the owner.
+
 1. **Fence** (3.5) before anything is restored.
 2. **New host** from Terraform and `pilot-play.sh` at the deployed commit, stack stopped.
 3. **Secrets**: `make-secrets.sh` makes a fresh set; `age -d` overwrites `master_key`,
@@ -214,6 +218,9 @@ its head H ≥ T (step 5). Between T and H (at most about 60 s of WAL):
   so that nothing else changes).
 
 ### 3.7 The restore tool (production replacement for the test fixture)
+
+Superseded in part (section 19.3 A): there is no `rebuild` and no `new-generation`; section 4
+lists the subcommands as built.
 
 `fbx-exchange restore <check|catch-up|rebuild|new-generation>`, in the production image, reading
 the same settings as `fbx-exchange` (`FBX_ADMIN_URL`, `FBX_JOURNAL_URL`, bucket settings,
@@ -541,7 +548,7 @@ detected, so every Kratos session ends at R7b (a session from before the disaste
 and the R9 notice tells users to change a password changed in the hour before `T_d`. Account →
 API keys explains suspension and gives each suspended key a Re-enable and a Revoke action.
 
-**R2 bounded.** Run R2 after catch-up and before the keys and sessions step. Reuse the bounded
+**R2 bounded** (runbook R7, section 19.3 C). Run R2 after catch-up and before the keys and sessions step. Reuse the bounded
 start's two-segment probe and page walker (plans 1j and 1zp). `restore verify` takes the journal lease, probes the archive head and checks the latest
 archive audit checkpoint against both the restored journal and its archived segment. It
 compares the segments from that checkpoint through the reconciled head, or starts at genesis
@@ -789,7 +796,7 @@ that cannot lose or strand money and record it here.
 
 ## 14. Accepted design: trading reopens before the full audit; money does not
 
-Ruling on attempt 11: **trading** reopens after the bounded check R2 (`fbx-exchange restore
+Ruling on attempt 11: **trading** reopens after the bounded check R2 (runbook R7, `fbx-exchange restore
 verify`, 20 minutes / 350,000 records), before the full genesis audit finishes. **Deposits
 and withdrawals do not**: they wait for the writer gate of section 13, and the recovery pause of
 section 17 keeps every rail paused until the two-key `rail_resumed`.
@@ -1020,3 +1027,153 @@ rollout's SSH and the real host's unit.
 **Build-or-buy.** Nothing here is a new capability: an allow-list in an axum middleware
 ([axum middleware](https://docs.rs/axum/latest/axum/middleware/index.html)), a subcommand on the
 existing marker, and moving a shell probe into a file.
+
+## 19. The procedure as reviewed scripts (plan, 2026-12-23)
+
+Status: plan. Class A: it recovers a money system, and a wrong step destroys or forks it. Nothing
+here touches AWS or the pilot; every script is proven with stand-in tools, as
+`check/pilot_rollout_selftest.py` proves `deploy/aws/pilot-rollout.sh`.
+
+### 19.1 What an audit found, checked on main 1e088cd3
+
+| Step | Gap | Checked by |
+| --- | --- | --- |
+| R1 | The fence is hand-run AWS CLI: an association id to paste and the pilot account typed into an ARN | `grep -n 'arn:aws:ec2:us-east-1:688090942172' docs/pilot-runbook.md` (one line, in R1) |
+| R2 | `pilot-tf.sh plan -replace=aws_instance.exchange` with a typed AMI, the plan read by eye, leaf-key digests computed by hand. **It cannot work**: `aws_instance.exchange` has `lifecycle { prevent_destroy = true }` (`deploy/aws/terraform/pilot/main.tf`), and Terraform refuses any plan that destroys such a resource, a `-replace` included | spike below |
+| R4-R8 | The commands exist; their stop lines are judged by eye on the host. Only `check/recovery/rehearsal.py` checks them, on the rig | runbook R4-R8 |
+| R8 | The witness compares the owners with "the list kept before the disaster"; nothing makes that list | `grep -rn owners deploy/` finds only `prove-accounts.sh`'s own query |
+| R11 | `~/.config/fbx/recovery-allowed-signers` (runbook R11) exists nowhere; this plan (3.7, 3.10, 4) and the runbook's operator keys step 3 name `deploy/recovery/allowed_signers`, which is absent | `ls deploy/recovery/allowed_signers` fails |
+| all | `check/production_binary.sh` refuses three test hooks, not `fbx-recover-at` | `grep -n marker check/production_binary.sh` |
+
+**The R2 spike** (Terraform 1.9.8, the version CI pins; a local state with two `terraform_data`
+resources, the first with `prevent_destroy`, the second taking its id, as `aws_eip.exchange` takes
+the instance's): `terraform plan -replace=terraform_data.exchange` ended with "Resource
+terraform_data.exchange has lifecycle.prevent_destroy set, but the plan calls for this resource
+to be destroyed". After `terraform state rm terraform_data.exchange`, `terraform show -json` of the
+next plan gave exactly `terraform_data.eip ["update"]` and `terraform_data.exchange ["create"]`
+(format version 1.2).
+
+### 19.2 Build or buy (searched 2026-12-23)
+
+- Plan checking: OPA/Conftest policies and HCP Terraform's policy sets read the same
+  `terraform show -json` output and allow-list `resource_changes[].change.actions`
+  ([OPA Terraform](https://openpolicyagent.org/docs/terraform),
+  [JSON format](https://developer.hashicorp.com/terraform/internals/json-format)). Chosen: the
+  documented JSON format checked by a short Python function against one exact set of changes;
+  OPA would add a tool the repo does not pin for one rule.
+- Leaving a protected resource: HashiCorp prefers a `removed` block to `terraform state rm`
+  ([state rm](https://developer.hashicorp.com/terraform/language/state/remove)). A `removed`
+  block is a code change to the module for one recovery; `state rm` changes only the state, and
+  the script records the resource first.
+- Signatures: `ssh-keygen -Y verify` and `-Y find-principals` with an `allowed_signers` file (its
+  `namespaces=` and `valid-before=` options), the scheme section 3.11 already names. Spike (OpenSSH
+  9.6): a good signature prints `Good "fbx-recovery" signature for <principal> with ED25519 key
+  SHA256:<fingerprint>`; an expired key prints `key has expired` and exits 255; an unknown key
+  `No principal matched.`, 255; a wrong namespace `namespace does not match`, 255.
+- Stop lines: the rehearsal's own verifier functions, moved into a module both use (19.4).
+- Nothing new is hand-rolled where a tool exists: AWS CLI, Terraform, pgBackRest, `age`,
+  `ssh-keygen` and Docker do the work; the scripts order the calls, record them and refuse.
+
+### 19.3 Decisions on the contradictions
+
+- **A. Section 3.7's `rebuild` and `new-generation`.** The code has neither (`RESTORE_USAGE` in
+  `crates/fbx-api/src/main.rs`: `check | catch-up | verify | audit | suspend-keys | mark | replay`).
+  A rebuild is `restore catch-up` on an empty journal (test
+  `catch_up_rebuilds_an_empty_journal_from_the_archive_alone`). `new-generation` is region loss,
+  issue #324, and stays outside this gate (section 6). Section 4's table is the tool as built.
+- **B. Section 3.4 steps 3-4 (fresh secrets, role passwords reset) against section 4 and runbook
+  R2-R3 (the whole sealed directory restored, no reset).** Not decided here: whether a host loss
+  rotates the secrets that protect no stored data is a safety question for the owner. The scripts
+  follow the procedure as rehearsed (section 4, attempts 6-10): R3 restores the whole sealed
+  directory. Recommendation: keep that for D1 and D2 with no sign of compromise (sessions end and
+  keys are suspended at R8 either way); treat a suspected compromise of the host as a separate
+  procedure that also rotates `csrf_key`, the Kratos cookie key and the role passwords.
+- **C. "R2".** The runbook's numbers are the procedure's: R1 fence, R2 new host, R3 unseal, R4
+  database, R5 PostgreSQL, R6 catch-up, R7 bounded verify, R8 keys, sessions and owners, R9
+  start, R10 backups, R11 approvals, R12 full walk, R13 resume, R14 old host. Where sections 10,
+  13, 14 and 15 say "R2" for the bounded verification, read runbook R7 (`restore verify`);
+  sections 5-12 record attempts in the numbering of their day and stay as written. The rehearsal's
+  step records already use runbook numbers; its verifier names (`verify_r2`, `verify_r4` ...) are
+  older and stay as aliases.
+- **D. R2 leaves the old instance outside Terraform instead of replacing it.** `prevent_destroy`
+  stays. The script records the state's `aws_instance.exchange` (its id must be the fenced
+  instance), removes it from the state, and applies only a plan of exactly `aws_instance.exchange`
+  created and `aws_eip.exchange` updated with its address kept. The old instance stays stopped,
+  fenced and whole for evidence in every disaster; R14 terminates it after the owner's decision.
+  The new instance uses the AMI the old one ran (R1 records its `ImageId`), not a typed one.
+- **E. One signers file: `deploy/recovery/allowed_signers`** in the repository, so the deployed
+  commit fixes who may approve and a change to it is reviewed. It is committed empty: the owner
+  adds two lines (`<principal> namespaces="fbx-recovery" ssh-ed25519 <key>`); no key is invented
+  or committed by an agent. The runbook's `~/.config/fbx/recovery-allowed-signers` goes.
+- **F. The owners list kept before the disaster.** `fbx-seal-secrets.service` (daily, 04:00 UTC)
+  also runs `snapshot-owners.sh`: every `account` row (account, identity, state) read from the
+  identity database, put as `owners/<host>-<time>.json` in the database backup bucket (Object Lock
+  COMPLIANCE, the host may not delete a version), with `--checksum-algorithm SHA256`, holding the
+  sha256 of its own owners list. R1 names the old host's newest list; R8 fetches it and refuses a
+  missing list, another host's list, or a list whose digest does not match. A list is compared
+  whatever its age, and the result names its time. R8 then stops on any account listed before the
+  disaster that now has another owner, or
+  that the restored journal and key store no longer know; an account opened after the list is
+  reported unlisted, one listed but opened after the database cut is reported as a lost owner whose
+  identity is known.
+- **G. `fbx-recover-at` never ships.** Three checks: `check/production_binary.sh` refuses a binary
+  holding the name (the production Docker build runs it); `recover.sh` refuses to run when the
+  exchange image it would use holds a file of that name (`docker export` listing) or when any
+  recovery script in its own directory calls it.
+
+### 19.4 The scripts
+
+| Step | Script (runs on) | Inputs | Refuses | Records |
+| --- | --- | --- | --- | --- |
+| R1 | `deploy/recovery/fence.sh <recovery id> D1\|D2 [<instance id>]` (operator) | the instance id from Terraform's output or the argument | credentials of another account; an instance not found in us-east-1 or not tagged `fbx-pilot-exchange`; no sealed secrets of the old host; a second fence after the first passed; any failed call; an instance that does not reach `stopped` | the instance as described before any change, its associations before removal, any earlier `recovery-fence` policy before replacing it, the fence time, both policies as read back, the seal and owners list keys |
+| R2 | `deploy/recovery/new-host.sh <recovery id> <deployed commit> certification\|production [<custody client cert> <operator 1 cert> <operator 2 cert>]` (operator) | R1's record | no passed R1; a state entry that is not the fenced instance; a plan that is not exactly the two changes; an address that would change; a new instance id equal to the old; two operator certificates with one key; the unit enabled, a `fbx_postgres` volume, a missing custody drop-in or leaf-key list on the new host | the state entry before `state rm`, the plan JSON, the D2 evidence snapshot id, the leaf-key digests, the new instance id, the host checks |
+| R4-R8 | `/opt/fbx/deploy/recovery/recover.sh <recovery id> run <owners list key> [<restore target> [<repo time>]] \| retry <step> <what was done> \| status` (new host) | R3's secrets directory, `FBX_COMPOSE`, the owners list key from R1 | a missing tool or input; an image or script holding `fbx-recover-at`; a secrets directory without `master_key`, `kratos.env` and `pgbackrest.env`; inputs that differ from the first run's; a step whose earlier attempt stopped or was cut off, unless `retry` names it and what was done; a step before its predecessors passed; every stop line of R4-R8 | each command's output in `<dir>/<step>.txt` and its sha256, each step's begin, pass or stop with the reason, the cut, `H_archive`, the session count before truncating |
+| R8 list | `deploy/recovery/snapshot-owners.sh <bucket>` (host, daily) | the running stack | an empty or unreadable identity database | the key, owner count and digest |
+| R9, R11 | `deploy/recovery/verify-approvals.sh <evidence file> <signature> <signature>` (operator) | `deploy/recovery/allowed_signers` | fewer than two signatures; a signers file with fewer than two keys, a key listed twice or a line without `namespaces="fbx-recovery"`; an unknown, expired or wrong-namespace key; a changed file; two signatures by one key | prints both principals and fingerprints |
+
+`deploy/recovery/stoplines.py` holds the stop lines R4-R8 judge: the functions the rehearsal
+had (`check/recovery/rehearsal.py` now imports them under its old names), so the rig and the host
+apply one definition. `recover.py` (run by `recover.sh`) adds only what the harness did not check:
+`restore check` exits 0 or 3 with `level` or `behind`, `catch-up` says `level`, the final `check`
+is level with the same head, and the owners list comparison (`owners.py`). The waits are the
+runbook's own: PostgreSQL leaves recovery within 600 s; the script may be told a shorter bound,
+never a longer one. Nothing is retried. Each script fails hard on a missing tool or input.
+
+The play installs `recover.sh`, `recover.py`, `stoplines.py`, `owners.py` and
+`snapshot-owners.sh` in `/opt/fbx/deploy/recovery`. `fence.sh`, `new-host.sh`,
+`verify-approvals.sh` and `allowed_signers` stay in the operator's checkout of the deployed
+commit; `check/pilot_deploy.sh` accepts exactly those four checkout paths in the runbook's
+recovery section and still refuses any other.
+
+### 19.5 Tests (failing first): `check/recovery_scripts_selftest.py`
+
+Stand-in `aws`, `terraform` (through `pilot-tf.sh`'s stub), `ssh`, `docker`, `host-key.sh` and
+`pilot-play.sh` on `PATH`, recording every call, as the rollout selftest does; real `ssh-keygen`
+with keys made in a temporary directory. For each script a valid control, then plants:
+
+- fence: another account; the instance missing in us-east-1 (every EC2 call names the region even
+  with `AWS_REGION=us-west-2` set); an instance with another name tag; no seal (nothing written);
+  a refused policy write; an instance that never stops; a second run after a pass (no second
+  policy); the ARN built from the verified account.
+- new host: no R1; a state entry for another instance (no `state rm`); a plan with one extra
+  change, a deletion, or an address change (no apply); the same instance id after apply; one key
+  in both operator certificates; the unit enabled on the new host.
+- recover: `fbx-recover-at` in the image's file list; a recovery script calling it; R3 not done;
+  each stop line failing (restore not reported, PostgreSQL staying in recovery, catch-up head not
+  the final check's, a verify head that differs, sessions left, a `FAIL` from prove-accounts);
+  resume after a failed step (refused; `retry` runs that step and skips the passed ones); an
+  interrupted step; changed inputs; a missing owners list, a list from another host, a list
+  whose digest is wrong, an owner who changed.
+- approvals: one signature; two by one key; one key under two principals; an expired key; an
+  unknown key; a changed evidence file; an empty signers file.
+- `production_binary.sh`: a binary holding `fbx-recover-at` (its selftest's marker list).
+
+The wrong-build table (each guard removed, the case that turns red) is in the PR.
+
+### 19.6 Unproven until the rig or AWS
+
+The selftests prove the scripts' order, records and refusals against stand-ins. Still needed: a
+rehearsal that runs `recover.sh` on the rig instead of the harness's own calls; IAM's evaluation of
+the fence policy and the 6-hour credentials; `state rm`, the plan and the apply against the real
+module and state; `docker export` of the real image on the host; the owners list under real
+Object Lock and the instance role; the owner's two real keys in `allowed_signers`.
