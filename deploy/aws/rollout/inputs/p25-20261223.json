@@ -1,0 +1,10 @@
+{
+  "from": "3c51eb1e185fcb0f1b1c08b5e2c85c5270b0457d",
+  "expected_changed_tasks": ["The stack's settings", "The stack's files", "Restart the stack"],
+  "expected_migrations": {"journal": [], "identity": []},
+  "expected_new_settings": [],
+  "expected_changed_files": ["compose.pilot.yaml"],
+  "sign_up": "invited",
+  "account_open_max": 20,
+  "compressed_snapshots": true
+}
