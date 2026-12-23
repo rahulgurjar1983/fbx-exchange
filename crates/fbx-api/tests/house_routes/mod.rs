@@ -2009,6 +2009,14 @@ async fn an_unprepared_ethereum_bump_mined_and_reverted_while_ambiguous_ends_onc
         "the failure again",
     )
     .await;
+    answers_first(
+        &c,
+        RECOVERED_EXECUTED,
+        &recovered_executed_call(token, mined_gas()),
+        &at,
+        "the recovery after the failure that relates, answered before the ambiguous check",
+    )
+    .await;
     let watch = read(&c, format!("/internal/v1/watch?rail={USDT}")).await;
     let (s, clock) = Box::pin(restarted(s, true)).await;
     let c = InProcess {
@@ -2021,8 +2029,91 @@ async fn an_unprepared_ethereum_bump_mined_and_reverted_while_ambiguous_ends_onc
         "a snapshot restore gives the same watch"
     );
     assert_eq!(
-        (w36_state(&c).await, eth_house(&c).await),
-        (json!("failed"), paid),
-        "after a restore the withdrawal is failed once and the gas booked once"
+        w36_state(&c).await,
+        json!("failed"),
+        "after a restore the withdrawal is failed once"
     );
+    let key = s.key(A001, Scope::Read, &[]).await;
+    let (status, balance) = ticking(&clock, s.call(&key, "GET", "/v1/balance", Value::Null)).await;
+    assert_eq!(status, 200, "{balance}");
+    assert_eq!(
+        (
+            balance["usdt_held"].as_str(),
+            balance["usdt_available"].as_str()
+        ),
+        (Some("0"), Some("23000000")),
+        "the restored writer serves the hold returned once: {balance}"
+    );
+}
+
+/// Plan 1zzc section 15, PR E review round 1 (P3-3): a `recovered` call of an attempt prepared and
+/// completed through the ordinary routes, with its preparation's terms and its live completion's
+/// fields and gas, answers that preparation with `first` false and writes nothing.
+#[tokio::test]
+async fn a_recovery_call_of_an_attempt_prepared_and_completed_by_the_ordinary_routes_answers_its_preparation()
+ {
+    let (s, clock) = Box::pin(rehearsal(56)).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    let token = lease_at_fence_2(&c).await;
+    let prepared = hj::line(REHEARSAL, 39)["body"].clone();
+    let completed = hj::line(REHEARSAL, 54)["body"].clone();
+    let mut body = leased(prepared.clone(), token);
+    body.as_object_mut().expect("a body").remove("fence");
+    body["landing"] = json!({
+        "txid": completed["txid"], "block": completed["block"], "network_fee": completed["network_fee"],
+    });
+    body["gas"] = completed["gas"].clone();
+    let at = json!({"generation": hj::line(REHEARSAL, 39)["gen"], "seq": 39});
+    answers_first(
+        &c,
+        RECOVERED,
+        &body,
+        &at,
+        "an ordinary preparation and its live completion",
+    )
+    .await;
+}
+
+/// Plan 1zzc section 15, PR E review round 1 (Codex P2): each refusal of a `recovered` call that
+/// reaches the writer's preparation (no gas on Ethereum, gas above the bump's terms, a landing that
+/// is not the bump's txid) leaves the journal's head and the watch as they were. What the
+/// listener cannot show, the ledgers' clock, is pinned by the fbx-server tests.
+#[tokio::test]
+async fn the_refusals_that_reach_a_recoverys_preparation_leave_the_head_and_the_watch_as_they_were()
+{
+    let (s, clock, token) = Box::pin(w36_ambiguous()).await;
+    let c = InProcess {
+        s: &s,
+        clock: &clock,
+    };
+    let watch = read(&c, format!("/internal/v1/watch?rail={USDT}")).await;
+    let mut elsewhere = recovered_call(token, mined_gas());
+    elsewhere["landing"]["txid"] = json!("7c".repeat(32));
+    for (what, body, why) in [
+        (
+            "no gas on Ethereum",
+            recovered_call(token, Value::Null),
+            "carries its gas",
+        ),
+        (
+            "gas above the bump's terms",
+            recovered_call(token, gas(BUMP_GAS + 1, MINED.1)),
+            "gas used above",
+        ),
+        (
+            "a landing that is not the bump's txid",
+            elsewhere,
+            "a txid other than the attempt's",
+        ),
+    ] {
+        refused(&c, RECOVERED, &body, why).await;
+        assert_eq!(
+            read(&c, format!("/internal/v1/watch?rail={USDT}")).await,
+            watch,
+            "{what}: the watch is as it was"
+        );
+    }
 }

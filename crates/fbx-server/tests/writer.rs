@@ -22570,3 +22570,81 @@ async fn a_switch_whose_put_is_refused_prunes_nothing_and_the_next_snapshot_swit
     assert_eq!(full, engine, "a full replay meets the successor's engine");
     assert_eq!(full_held, pruned, "and its batch map");
 }
+
+/// Plan 1zzc section 15, PR E review round 1 (Codex P2, issue #495): a recovery call with
+/// receipt gas on a Bitcoin rail, as the `recovered` route sends one, is refused by the
+/// completion's check, writes nothing and moves nothing: a snapshot right after it is reached by a
+/// full replay from the launch.
+#[tokio::test]
+async fn a_recovery_with_gas_on_bitcoin_is_refused_and_moves_nothing() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let bump = w27_ambiguous_with_bump(&mut writer, false).await;
+    let count = writer.records().await.expect("records").len();
+    refused_because(
+        "a recovery completion with gas on Bitcoin",
+        writer
+            .recovery_prepared_with_gas(
+                bump.event.clone(),
+                Landing {
+                    attempt: 2,
+                    txid: bump.txid,
+                    block: block(870_013),
+                    network_fee: 21_000,
+                },
+                fbx_server::Gas {
+                    used: 21_000,
+                    price: 1,
+                },
+                pilot_later(),
+            )
+            .await,
+        "receipt gas only on an Ethereum rail",
+    );
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "the refusal writes nothing"
+    );
+    snapshot_after_the_refusal(&mut writer).await;
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+}
+
+/// Plan 1zzc section 15 (PR E review, question i): a recovery call whose final completion names
+/// another attempt than its preparation, here the send's own completion beside the bump's
+/// preparation, is refused before anything is checked or written, since replay refuses such a
+/// transaction; the bump's own recovery is then taken and every snapshot replays.
+#[tokio::test]
+async fn a_recovery_whose_final_outcome_names_another_attempt_is_refused() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let bump = w27_ambiguous_with_bump(&mut writer, false).await;
+    let count = writer.records().await.expect("records").len();
+    refused_because(
+        "a recovery of the bump with the send's completion",
+        writer
+            .recovery_prepared(
+                bump.event.clone(),
+                Landing {
+                    attempt: 1,
+                    txid: txid32(W27_SEND_TXID),
+                    block: block(870_013),
+                    network_fee: 1_410,
+                },
+                pilot_later(),
+            )
+            .await,
+        "a recovery's final outcome names another attempt than its preparation",
+    );
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "the refusal writes nothing"
+    );
+    w27_recovered(&mut writer, &bump).await;
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+}

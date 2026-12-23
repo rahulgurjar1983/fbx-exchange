@@ -17852,6 +17852,29 @@ async fn renewed_post(
     ticking(clock, custody_post(s, path, body)).await
 }
 
+/// The BTC house's ledger account.
+const BTC_HOUSE_ACCOUNT: &str = "ff010000000000000000000000425443";
+
+/// The BTC house's newest journaled `available`; a house no balance record names yet holds 0.
+async fn btc_house_available(s: &Server) -> i128 {
+    let row = connect(&s.parts.journal_admin)
+        .await
+        .query_opt(
+            "SELECT line FROM journal WHERE kind = 'balance' AND line LIKE $1 ORDER BY seq DESC LIMIT 1",
+            &[&format!("%\"account\":\"{BTC_HOUSE_ACCOUNT}\"%\"asset\":\"BTC\"%")],
+        )
+        .await
+        .expect("the BTC house's balances");
+    row.map_or(0, |row| {
+        let line: Value = serde_json::from_str(row.get(0)).expect("json");
+        line["body"]["available"]
+            .as_str()
+            .expect("available")
+            .parse()
+            .expect("a number")
+    })
+}
+
 fn as_written(record: &Record) -> Value {
     let line = record_json(record);
     json!({"kind": line["kind"], "account": line["account"], "body": line["body"]})
@@ -17902,6 +17925,7 @@ async fn a_recovered_bitcoin_bump_journals_what_the_writer_journals_and_takes_no
         "a failed execution on Bitcoin: {answer}"
     );
     assert_head(&s, head, "the refusals write nothing").await;
+    let btc_house_before = btc_house_available(&s).await;
     let (status, answer) = renewed_post(&s, &clock, "/internal/v1/recovered", &body).await;
     assert_eq!(
         (status, answer["first"].as_bool()),
@@ -17927,16 +17951,27 @@ async fn a_recovered_bitcoin_bump_journals_what_the_writer_journals_and_takes_no
     assert_eq!(
         (
             &written[2]["account"],
-            &written[2]["body"]["held"],
-            &written[2]["body"]["asset"]
+            &written[2]["body"]["asset"],
+            &written[2]["body"]["available"],
+            &written[2]["body"]["held"]
         ),
         (
             &json!(format!("{:032x}", PILOT_A001.get())),
-            &json!("0"),
-            &json!("BTC")
+            &json!("BTC"),
+            &json!("10000"),
+            &json!("0")
         ),
-        "the hold leaves as paid, once: {}",
+        "the hold of 20,000 sat leaves as paid, once, and the available 10,000 stays: {}",
         written[2]
+    );
+    assert_eq!(
+        (&written[3]["account"], &written[3]["body"]["available"]),
+        (
+            &json!(BTC_HOUSE_ACCOUNT),
+            &json!((btc_house_before - 2_000).to_string())
+        ),
+        "the BTC house pays the bump's 2,000 sat fee, once: {}",
+        written[3]
     );
     assert_eq!(
         Some(at),
@@ -18029,6 +18064,31 @@ async fn a_recovered_bitcoin_bump_journals_what_the_writer_journals_and_takes_no
         "after a replay the repeat answers the preparation: {again}"
     );
     assert_head(&s, head, "a repeat after a replay writes nothing").await;
+    let now = clock.now_utc();
+    let parts = stop_serving(s).await;
+    let writer = pilot_writer_after_serving(&parts, now).await;
+    let writer = Box::pin(pilot_snapshot_restore(&parts, writer, now)).await;
+    let (s, clock) = pilot_server_at(parts, writer, now).await;
+    assert_eq!(
+        watched(&s, "BTC/bitcoin").await,
+        watch,
+        "a snapshot restore gives the same watch, the completion's null receipt gas included"
+    );
+    let token = lease_for(&s, SECOND_HOLDER).await;
+    let head = journal_head(&s).await;
+    let (status, again) = renewed_post(
+        &s,
+        &clock,
+        "/internal/v1/recovered",
+        &w27_recovered(SECOND_HOLDER, token),
+    )
+    .await;
+    assert_eq!(
+        (status, again["first"].as_bool(), answered_position(&again)),
+        (200, Some(false), at),
+        "after a restore the repeat answers the preparation: {again}"
+    );
+    assert_head(&s, head, "a repeat after a restore writes nothing").await;
 }
 
 #[tokio::test]
