@@ -1,3 +1,4 @@
+import ast
 import ipaddress
 import json
 import re
@@ -33,8 +34,10 @@ HOST_ENV_LINES = (
 BLANK = re.compile(r"\s*(#.*)?$")
 SPEC = "specs/001zze-production-records.md"
 CANONICAL = re.compile(r"\*\*Canonical #496 tasks[^\n]*\n\n```yaml\n(.*?)```", re.S)
+ROW_NAME = "the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint"
 ROW = re.compile(r'^\s*check\("[0-9A-Za-z.]+", "the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint"', re.M)
 CONTAINER_KEYS = {"block", "name"}
+PLAY_DISABLING = ("check_mode", "tags")
 IMPORT_KEYS = {"ansible.builtin.import_tasks", "name"}
 
 results = []
@@ -256,8 +259,26 @@ def walk(items, plain, seen, base):
 def production_play():
     play = ROOT / "deploy/aws/ansible/pilot.yml"
     plays = yaml.safe_load(play.read_text()) or []
-    tasks = [t for p in plays if isinstance(p, dict) and p.get("hosts") == "pilot" for t in (p.get("tasks") or [])]
+    tasks = [t for p in plays if isinstance(p, dict) and p.get("hosts") == "pilot" and not any(k in p for k in PLAY_DISABLING) for t in (p.get("tasks") or [])]
     return walk(tasks, True, {play}, play.parent)
+
+
+def row_runs(source):
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+    def holds_row(node):
+        return any(isinstance(call, ast.Call) and getattr(call.func, "id", None) == "check" and len(call.args) >= 2
+                   and isinstance(call.args[1], ast.Constant) and call.args[1].value == ROW_NAME for call in ast.walk(node))
+
+    main = functions.get("main")
+    if main is None:
+        return False
+    called = {getattr(call.func, "id", None) for call in ast.walk(main) if isinstance(call, ast.Call)}
+    return holds_row(main) or any(name in called and holds_row(node) for name, node in functions.items())
 
 
 def guard_problem(tasks):
@@ -277,8 +298,8 @@ def guard_problem(tasks):
         play_check = (ROOT / "check/pilot_play.py").read_text()
     except OSError:
         play_check = ""
-    if not ROW.search(play_check):
-        return "check/pilot_play.py has no row the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint proving the guard on the test host"
+    if not ROW.search(play_check) or not row_runs(play_check):
+        return "check/pilot_play.py has no row the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint in a function its main() runs, proving the guard on the test host"
     return None
 
 

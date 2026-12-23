@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 MODULE = "deploy/aws/terraform/production"
 UPDATES = ROOT / MODULE / "updates-allowed.json"
 DECLARED = re.compile(r'^(resource|data) "([a-z0-9_]+)" "([a-z0-9_]+)"', re.M)
-USAGE = "usage: production-plan-check.py provenance <plan> <record> <account> | actions <plan json>; it never writes a provenance record, production-tf.sh plan does"
+INPUTS = ("production.tfvars.json", "production-operator-cidr", "production-ssh.pub")
+USAGE = "usage: production-plan-check.py provenance <plan> <record> <account> <config> | actions <plan json>; it never writes a provenance record, production-tf.sh plan does"
 
 
 def git(*args):
@@ -19,7 +20,14 @@ def git(*args):
     return r.stdout.strip()
 
 
-def provenance(plan, path, account):
+def digest(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def provenance(plan, path, account, config):
     try:
         saved = json.loads(Path(path).read_text())
     except (OSError, json.JSONDecodeError):
@@ -30,7 +38,9 @@ def provenance(plan, path, account):
         "commit": git("rev-parse", "HEAD"),
         "module_tree": git("rev-parse", f"HEAD:{MODULE}"),
         "account": account,
-        "plan_sha256": hashlib.sha256(Path(plan).read_bytes()).hexdigest(),
+        "checkout": str(ROOT),
+        "inputs": {name: digest(Path(config) / name) for name in INPUTS},
+        "plan_sha256": digest(plan),
     }
     wrong = sorted(k for k in now if saved.get(k) != now[k]) or sorted(set(saved) ^ set(now))
     if wrong:
@@ -95,7 +105,7 @@ def actions(path):
 
 def main():
     args = sys.argv[1:]
-    if len(args) == 4 and args[0] == "provenance":
+    if len(args) == 5 and args[0] == "provenance":
         provenance(*args[1:])
     elif len(args) == 2 and args[0] == "actions":
         actions(args[1])

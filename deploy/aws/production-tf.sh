@@ -8,6 +8,9 @@ done
 for rc in "$HOME/.terraformrc" "$HOME/terraform.rc"; do
   if [ -e "$rc" ] && grep -q 'provider_installation' "$rc"; then echo "refused: $rc has a provider_installation block; dev_overrides or a mirror would swap the provider the lock file names" >&2; exit 2; fi
 done
+for shared in "${AWS_CONFIG_FILE:-$HOME/.aws/config}" "${AWS_SHARED_CREDENTIALS_FILE:-$HOME/.aws/credentials}"; do
+  if [ -e "$shared" ] && grep -Eq '^[[:space:]]*\[services[[:space:]]|endpoint_url' "$shared"; then echo "refused: $shared holds an endpoint_url or a services section; a configured endpoint could redirect the AWS calls" >&2; exit 2; fi
+done
 refuse() { echo "refused: production-tf.sh takes exactly plan, plan -detailed-exitcode, apply, show, show -json, output, output -json or output -raw <name>; production records are never destroyed, targeted, replaced, imported or edited in state through it" >&2; exit 1; }
 case "$#:${1:-}:${2:-}" in
   "1:plan:" | "2:plan:-detailed-exitcode" | "1:apply:" | "1:show:" | "2:show:-json" | "1:output:" | "2:output:-json") ;;
@@ -33,11 +36,12 @@ python3 -I "$here/production-preflight.py" "$config" "$account"
 operator_cidr="$(cat "$config/production-operator-cidr")"
 ssh_public_key="$(cat "$config/production-ssh.pub")"
 export TF_DATA_DIR="$config/production-records-terraform"
+export TF_CLI_CONFIG_FILE=/dev/null
 vars="$config/production.tfvars.json"
 saved="$config/production.plan"
 record="$saved.provenance.json"
 umask 077
-terraform -chdir="$module" init -input=false -reconfigure -backend-config="bucket=fbx-production-tfstate-$production_account" >/dev/null
+terraform -chdir="$module" init -input=false -lockfile=readonly -reconfigure -backend-config="bucket=fbx-production-tfstate-$production_account" >/dev/null
 case "$1" in
   plan)
     rm -f "$saved" "$record"
@@ -51,7 +55,12 @@ case "$1" in
       commit="$(git -C "$root" rev-parse HEAD)"
       tree="$(git -C "$root" rev-parse HEAD:deploy/aws/terraform/production)"
       digest="$(sha256sum "$saved" | cut -c1-64)"
-      printf '{"account": "%s", "commit": "%s", "module_tree": "%s", "plan_sha256": "%s"}\n' "$account" "$commit" "$tree" "$digest" > "$record.new"
+      checkout="$(cd "$root" && pwd -P)"
+      tfvars_sha="$(sha256sum "$vars" | cut -c1-64)"
+      cidr_sha="$(sha256sum "$config/production-operator-cidr" | cut -c1-64)"
+      key_sha="$(sha256sum "$config/production-ssh.pub" | cut -c1-64)"
+      printf '{"account": "%s", "checkout": "%s", "commit": "%s", "inputs": {"production-operator-cidr": "%s", "production-ssh.pub": "%s", "production.tfvars.json": "%s"}, "module_tree": "%s", "plan_sha256": "%s"}\n' \
+        "$account" "$checkout" "$commit" "$cidr_sha" "$key_sha" "$tfvars_sha" "$tree" "$digest" > "$record.new"
       mv "$record.new" "$record"
     else
       rm -f "$saved"
@@ -59,7 +68,7 @@ case "$1" in
     exit "$rc"
     ;;
   apply)
-    python3 -I "$here/production-plan-check.py" provenance "$saved" "$record" "$account"
+    python3 -I "$here/production-plan-check.py" provenance "$saved" "$record" "$account" "$config"
     json="$(mktemp "$config/production.plan.json.XXXXXX")"
     trap 'rm -f "$json"' EXIT
     terraform -chdir="$module" show -json "$saved" > "$json"

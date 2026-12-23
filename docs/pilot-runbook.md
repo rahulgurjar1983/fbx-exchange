@@ -665,14 +665,21 @@ bash deploy/aws/production-tf.sh apply
 ```
 
 The wrapper accepts exactly these commands, `show -json` and `output`. It refuses to run with
-`TF_CLI_ARGS*`, `TF_WORKSPACE`, `TF_VAR_*`, `TF_CLI_CONFIG_FILE` or `AWS_ENDPOINT_URL*` set, or with a
-`provider_installation` block in `~/.terraformrc` or `~/terraform.rc`. Each call refuses other
+`TF_CLI_ARGS*`, `TF_WORKSPACE`, `TF_VAR_*`, `TF_CLI_CONFIG_FILE` or `AWS_ENDPOINT_URL*` set, with a
+`provider_installation` block in `~/.terraformrc` or `~/terraform.rc`, or with any `endpoint_url` or
+`[services ...]` section in the shared AWS config or credentials file it would use. It runs
+Terraform with `TF_CLI_CONFIG_FILE=/dev/null` and `init -lockfile=readonly`. The lock file covers
+linux_amd64 (this machine and the build server) by `h1:` hash and every published platform package
+by `zh:` hash; on another platform, stop: add it with `terraform providers lock -platform=<os_arch>`
+in a reviewed pull request first. Each call refuses other
 accounts first, then runs `deploy/aws/production-preflight.py`, which prints
 `PASS` or `FAIL` for items P1 to P12 (plan 1zze section 6) and stops on any `FAIL` before
 Terraform runs. P11 fails on main today, by design: the exchange host keeps metadata hop limit 2
 for its bridged containers, so the apply waits for issue #496's guard in the play (plan 1zze
 section 6a). `plan` writes `production.plan.provenance.json` beside the plan (the checker never
-does); `apply` refuses unless it matches this clean checkout, account and plan file. It accepts
+does); `apply` refuses unless it matches this clean checkout (commit, module tree and real path),
+the account, the three operator input files as they were at plan time, and the plan file. Plan
+again after changing any input. It accepts
 creates, and updates only of the attributes `deploy/aws/terraform/production/updates-allowed.json`
 lists for an address (arming the alarms is the first entry); any other update needs a reviewed pull
 request adding its pair, and a delete or replace is never applied. A resource left tainted by a
