@@ -607,6 +607,29 @@ def wipe_and_restart(run, image):
     check("3.7", "wipe_leaves_neither_volume_nor_secrets_and_restart_keeps_both", problems)
 
 
+def wipe_refuses_production(prod):
+    problems = []
+    for label, setup, undo in (
+        ("the production play's host", None, None),
+        ("the production play's host with its phase marker gone", "mv /opt/fbx/phase /opt/fbx/phase.held", "mv /opt/fbx/phase.held /opt/fbx/phase"),
+    ):
+        if setup:
+            sh(prod.name, setup)
+        sh(prod.name, ": > /var/log/systemctl.calls")
+        before = prod.held()
+        rc, out = prod.wipe()
+        if rc == 0 or "production" not in out:
+            problems.append(f"pilot-wipe.sh on {label} exited {rc} without refusing a production host: {out[-300:]}")
+        if prod.held() != before:
+            problems.append(f"the refused wipe changed {label}")
+        calls = sh(prod.name, "cat /var/log/systemctl.calls", check=False).stdout.split()
+        if calls:
+            problems.append(f"the refused wipe called systemctl on {label}: {calls}")
+        if undo:
+            sh(prod.name, undo)
+    check("3.9", "the_wipe_refuses_a_production_host_before_it_stops_anything", problems)
+
+
 RESOLVED_DROP_IN = "/etc/systemd/resolved.conf.d/10-fbx.conf"
 RESOLVED_WANT = "[Resolve]\nLLMNR=no\nMulticastDNS=no\n"
 RESOLVED_HANDLER = {"name": "Restart systemd-resolved", "ansible.builtin.systemd_service": {"name": "systemd-resolved", "state": "restarted"}}
@@ -1250,6 +1273,7 @@ def main():
         book_limit(cert, prod)
         compressed_snapshots(cert, prod)
         pruned_snapshots(cert, prod)
+        wipe_refuses_production(prod)
         production_refuses_certification(cert, prod)
         invite_replace(cert)
         unmarked_host_fails_closed(run, image)
@@ -1276,7 +1300,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 19:
+    if failed or len(results) != 20:
         sys.exit(1)
 
 
