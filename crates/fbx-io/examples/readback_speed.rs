@@ -4,7 +4,10 @@
 //! The read-back's rebuild of a segment body near `SEGMENT_BODY_MAX` is CPU work: in a debug build
 //! on a loaded host it takes seconds, so its wall-clock bound is checked here, alone and in the
 //! build the exchange runs, not in the debug test suite. The body is the launch and six
-//! cancel-alls of 100,000 orders each, a single segment within a tenth of the body limit. Each of
+//! cancel-alls of 100,000 orders each, a single segment within a tenth of the body limit. The
+//! set-up journals each record in its own writer transaction, as the exchange journals a body
+//! over many batches and defines the segment over them later: one append of the whole body would
+//! put the set-up, not the read-back, under the writer's `transaction_timeout`. Each of
 //! five read-backs must rebuild the committed bytes exactly, and the slowest must end inside half
 //! of the bound: the margin for a slower host than the one measuring.
 //!
@@ -79,6 +82,62 @@ fn body() -> Result<Vec<Record>, String> {
     Ok(all)
 }
 
+/// Journals each record of `all` in its own writer transaction, checks the journal holds exactly
+/// the body's records and the cut segment holds the body's `bytes` of lines before its trailer,
+/// and defines that segment.
+async fn journal(
+    w: &mut JournalDb,
+    admin: &Client,
+    all: &[Record],
+    bytes: usize,
+) -> Result<(Segment, i64), String> {
+    for (seq, record) in (1_u64..).zip(all) {
+        w.append(std::slice::from_ref(record))
+            .await
+            .map_err(|e| format!("the append of record {seq}: {e}"))?;
+    }
+    let expected = Segment::cut(all).map_err(|e| format!("the segment: {e:?}"))?;
+    let mut lines = Vec::with_capacity(bytes);
+    for record in all {
+        let line = record.to_line().map_err(|e| format!("a line: {e:?}"))?;
+        lines.extend_from_slice(line.as_bytes());
+        lines.push(b'\n');
+    }
+    if lines.len() != bytes || !expected.bytes().starts_with(&lines) {
+        return Err(format!(
+            "the segment of {} bytes does not start with the generated body's {bytes} bytes \
+             of lines",
+            expected.bytes().len()
+        ));
+    }
+    let last = i64::try_from(all.len()).map_err(|e| format!("the record count: {e}"))?;
+    let records = CANCELS.saturating_add(1);
+    if u64::try_from(all.len()).ok() != Some(records) {
+        return Err(format!(
+            "the body is {} records, not the launch and {CANCELS} cancel-alls",
+            all.len()
+        ));
+    }
+    let journaled: i64 = admin
+        .query_one("SELECT count(*) FROM public.journal", &[])
+        .await
+        .map_err(|e| format!("the journal's rows: {e}"))?
+        .get(0);
+    if journaled != last {
+        return Err(format!(
+            "the journal holds {journaled} rows, not the body's {last}"
+        ));
+    }
+    admin
+        .execute(
+            "SELECT public.fbx_define_segment($1, $2, $3)",
+            &[&w.epoch(), &1_i64, &last],
+        )
+        .await
+        .map_err(|e| format!("the definition: {e}"))?;
+    Ok((expected, last))
+}
+
 async fn run() -> Result<bool, String> {
     let base = std::env::var("FBX_TEST_DATABASE_URL").map_err(|_e| {
         "FBX_TEST_DATABASE_URL must name a PostgreSQL 17 superuser URL, as the crate's tests use"
@@ -115,18 +174,9 @@ async fn run() -> Result<bool, String> {
             "the generated body is {bytes} bytes, not within a tenth of the limit {body_max}"
         ));
     }
-    w.append(&all)
-        .await
-        .map_err(|e| format!("the append: {e}"))?;
-    let expected = Segment::cut(&all).map_err(|e| format!("the segment: {e:?}"))?;
-    let last = i64::try_from(all.len()).map_err(|e| format!("the record count: {e}"))?;
-    admin
-        .execute(
-            "SELECT public.fbx_define_segment($1, $2, $3)",
-            &[&w.epoch(), &1_i64, &last],
-        )
-        .await
-        .map_err(|e| format!("the definition: {e}"))?;
+    let journaling = Instant::now();
+    let (expected, last) = journal(&mut w, &admin, &all, bytes).await?;
+    let journaled = journaling.elapsed();
     let limit = fbx_budget::SEGMENT_READ_BOUND
         .checked_div(2)
         .unwrap_or_default();
@@ -150,8 +200,9 @@ async fn run() -> Result<bool, String> {
     let median = times.get(RUNS / 2).copied().unwrap_or_default();
     let slowest = times.last().copied().unwrap_or_default();
     println!(
-        "READBACK body_bytes={bytes} runs={RUNS} min_ms={} median_ms={} max_ms={} limit_ms={} \
-         (half of SEGMENT_READ_BOUND)",
+        "READBACK body_bytes={bytes} records={last} journal_ms={} runs={RUNS} min_ms={} \
+         median_ms={} max_ms={} limit_ms={} (half of SEGMENT_READ_BOUND)",
+        journaled.as_millis(),
         fastest.as_millis(),
         median.as_millis(),
         slowest.as_millis(),
