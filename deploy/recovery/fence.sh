@@ -38,13 +38,28 @@ evidence="$config/recovery-$id"
 bucket="fbx-pilot-database-backup-$pilot_account-$backup_region-an"
 began=0
 copy_failed=0
+fence_written=0
 json() { python3 -I -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
 mirror() {
-  aws s3 cp --recursive --only-show-errors --region "$backup_region" "$evidence" "s3://$bucket/recoveries/$id/recovery-$id" > "$config/.recovery-$id.copy.err" 2>&1 \
-    && aws s3 cp --only-show-errors --region "$backup_region" "$record" "s3://$bucket/recoveries/$id/recovery-$id.jsonl" >> "$config/.recovery-$id.copy.err" 2>&1
+  local stage rc=0
+  stage="$(mktemp -d)"
+  python3 -I - "$evidence" "$stage" <<'PY'
+import shutil, sys
+from pathlib import Path
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+for f in src.rglob("*"):
+    if f.is_file() and not f.name.startswith(("R2-plan", "R2-apply")):
+        (dst / f.relative_to(src)).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, dst / f.relative_to(src))
+PY
+  aws s3 cp --recursive --only-show-errors --checksum-algorithm SHA256 --region "$backup_region" "$stage" "s3://$bucket/recoveries/$id/recovery-$id" > "$config/.recovery-$id.copy.err" 2>&1 \
+    && aws s3 cp --only-show-errors --checksum-algorithm SHA256 --region "$backup_region" "$record" "s3://$bucket/recoveries/$id/recovery-$id.jsonl" >> "$config/.recovery-$id.copy.err" 2>&1 || rc=$?
+  rm -rf "$stage"
+  return "$rc"
 }
 note() {
   printf '{"recovery":"%s","step":"R1","event":"%s","time":"%s"%s}\n' "$id" "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${2:-}" >> "$record"
+  [ "$fence_written" = 1 ] || return 0
   if ! mirror; then
     copy_failed=1
     printf '{"recovery":"%s","step":"R1","event":"mirror_failed","time":"%s","after":"%s"}\n' "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$record"
@@ -108,7 +123,8 @@ if foreign:
 begins = [json.loads(l) for l in open(record) if l.strip() and '"step":"R1","event":"begin"' in l]
 if (rid in fences or mine) and not begins:
     sys.exit(f"recovery-fence holds recovery {rid}'s statements and this machine has no record of its R1: this recovery was started elsewhere. "
-             f"Its record is copied at {copy}/: fetch it with 'aws s3 cp --recursive --region us-west-2 {copy}/ {config}/' and run this again, "
+             f"Its record is copied at {copy}/: fetch it with 'aws s3 cp --recursive --region us-west-2 {copy}/ {config}/' and run this again "
+             f"(the copy holds no plan files; R2 makes a fresh plan), "
              f"or stop (a record lost with no copy: runbook R1)")
 if mine and mine != {arn}:
     sys.exit(f"recovery-fence already holds recovery {rid}'s fence of {sorted(mine)}; {arn} is another instance, perhaps the host this recovery made. "
@@ -278,6 +294,11 @@ PY
   python3 -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["PolicyDocument"] != json.load(open(sys.argv[2])))' "$evidence/R1-$r-after.json" "$evidence/R1-$r-policy.json" \
     || refuse "the fence policy read back from $r is not the one written"
 done
+fence_written=1
+if ! mirror; then
+  copy_failed=1
+  printf '{"recovery":"%s","step":"R1","event":"mirror_failed","time":"%s","after":"fence"}\n' "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$record"
+fi
 case "$state" in
   shutting-down | terminated | gone) ;;
   *)

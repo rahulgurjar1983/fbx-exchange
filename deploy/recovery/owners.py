@@ -78,7 +78,13 @@ def compare(lists, host, proved, opened, journal):
         if raw.get("owners_sha256") != digest(raw["owners"]):
             problems.append(f"the owners list {name} does not match its own digest: it was changed or cut short")
             continue
-        named = raw.get("journal") if raw.get("format") == FORMAT else None
+        named = None
+        if raw.get("format") == FORMAT:
+            named = raw.get("journal")
+            if not isinstance(named, str) or (named and not re.fullmatch(r"[0-9a-f]{64}", named)):
+                problems.append(f"the owners list {name} names no valid journal ({named!r}): a {FORMAT} list names its journal's launch hash, or nothing before the launch")
+                continue
+            named = named or None
         if named != journal:
             others += 1
             lines.append(f"other-journal {name} journal {named or 'none'} (taken {raw.get('taken_at') if isinstance(raw, dict) else '?'}): left out")

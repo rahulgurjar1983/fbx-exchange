@@ -1291,6 +1291,9 @@ operator machine owns a recovery (plan 1zp 19.9). After every event R1 and R2 co
 `s3://fbx-pilot-database-backup-688090942172-us-west-2-an/recoveries/<id>/` with the operator's
 credentials, so the refusal names the copy and the command that puts it in place:
 `aws s3 cp --recursive --region us-west-2 s3://fbx-pilot-database-backup-688090942172-us-west-2-an/recoveries/<id>/ ~/.config/fbx/`.
+The copy holds no plan or apply file (they carry `pilot.tfvars` values: the alert address, the
+testers' addresses, the operator's address); the record keeps their digests, and R2 run from a
+fetched record makes a fresh plan. R1 makes its first copy after the deny is written.
 A copy R1 could not make does not stop the fence: R1 records it and prints `RECORD NOT COPIED`
 last, with the commands to copy it by hand; R2 does not start until the copy is present and equal
 by digest. R1 writes the role the old host's profile resolves to first (production's
@@ -1302,38 +1305,15 @@ reconcile with the owner by hand; nothing scripts it. Read what the policy holds
 `fbx-pilot-cert-writer`. The statement Sids name the recovery (`R` and the id in hex): its
 `...Sessions` (or `...SessionsCompromised`) cutoff and its `...Instance` ARN. Keep the cutoff and the
 compromise Sid exactly as they are; if one role lacks the recovery's statements, the owner copies
-them from the other role, unchanged, with `aws iam put-role-policy`. Then rebuild the record on
-the new machine with the owner: `aws ec2 describe-instances --region us-east-1 --instance-ids <the
-ARN's instance>` for the old host, `bash deploy/aws/pilot-tf.sh state show -no-color aws_instance.exchange`
-for what R2 had done, and write the R1 `begin` and `pass` lines the scripts write (same fields,
-the fence time from the policy) into `~/.config/fbx/recovery-<id>.jsonl`, then run R1 again, which
-fetches the seal and the owners lists and keeps the cutoff. If R2 had already made a host, the owner
-decides between finishing it by hand and a new recovery id with `--after <id>` and the
-new-incident approvals.
-Then it stops the instance, removes its instance profile association, and puts on
-`fbx-pilot-cert-writer` and `fbx-pilot-writer` two statements named for this recovery: one denies
-every session issued before the fence time (`aws:TokenIssueTime`), the other every request from the
-old instance's ARN, built from the account the credentials proved. The cutoff is the second after
-AWS's clock (the `Date` of an answer from `sts.us-east-1.amazonaws.com`), not the laptop's, so
-credentials issued in that second are denied too. A re-run of the same recovery keeps the cutoff it
-already wrote, never a later one (a later one would deny the new host), and a suspected compromise,
-once written, stays in the policy (`...SessionsCompromised`) even if a re-run omits the flag. Before
-changing either role it adds up each role's inline policies with the new statements against IAM's
-10,240 characters per role and stops if they would not fit. It prints each
-statement it keeps and adds, reads the policy back, and waits for `stopped`; an instance stuck in
-`stopping` needs `aws ec2 stop-instances --force`, then the same command again. Last it keeps the
-old host's newest sealed secrets key and every version of its owners lists (fetched by version,
-with their digests, in the evidence folder). Expected: `PASS R1: ...`, then `seal ...` and
-`owners <n> lists ...`. With no sealed secrets the fence is still put (it is right in every case),
-and R2 refuses: **stop and tell the owner**. **Stop on any FAIL.** A second run of the same
-recovery after a pass is refused: a later fence time would also deny the new host's credentials.
-Instance credentials live up to 6 hours, so the session revocation is the fence, not the stop. Never
-remove `recovery-fence` while an old instance exists. **Retiring old statements is a manual step
-the owner reviews**, needed only when R1 stops on the size limit: once an earlier recovery's old
-instance is terminated, its `R<hex id>Instance` statement may go, and every `Sessions` statement
-older than the newest may go (the newest denies everything they deny). Write the reduced document,
-have the owner read it, and put it with `aws iam put-role-policy` on both roles; nothing scripts it. The rig disables the old host's separate
-records and database backup MinIO users.
+them from the other role, unchanged, with `aws iam put-role-policy`. Then rebuild the R1 `begin` line only
+in `~/.config/fbx/recovery-<id>.jsonl` with the owner, with the fields the script writes
+(`old_instance` from the policy's ARN, `old_host`, `state`, `image_id`, `profile` and `volume` from
+`aws ec2 describe-instances --region us-east-1 --instance-ids <that instance>` and its sealed
+secrets' names, and `disaster`, `compromise` and `after` as decided). Run R1 again: it keeps the
+policy's cutoff and compromise, fetches the seal and the owners lists, and writes its own `pass`.
+`bash deploy/aws/pilot-tf.sh state show -no-color aws_instance.exchange` shows what R2 had done; if
+R2 had already made a host, the owner decides between finishing it by hand and a new recovery id
+with `--after <id>` and the new-incident approvals.
 
 **R2 (operator, then new host). A new host, stack stopped.** `aws_instance.exchange` has
 `prevent_destroy`, so Terraform refuses to replace it (plan 1zp section 19.1). The script leaves the

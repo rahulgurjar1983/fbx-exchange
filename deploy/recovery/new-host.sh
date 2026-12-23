@@ -45,8 +45,21 @@ bucket="fbx-pilot-database-backup-$pilot_account-us-west-2-an"
 began=0
 json() { python3 -I -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
 mirror() {
-  aws s3 cp --recursive --only-show-errors --region us-west-2 "$evidence" "s3://$bucket/recoveries/$id/recovery-$id" > "$config/.recovery-$id.copy.err" 2>&1 \
-    && aws s3 cp --only-show-errors --region us-west-2 "$record" "s3://$bucket/recoveries/$id/recovery-$id.jsonl" >> "$config/.recovery-$id.copy.err" 2>&1
+  local stage rc=0
+  stage="$(mktemp -d)"
+  python3 -I - "$evidence" "$stage" <<'PY'
+import shutil, sys
+from pathlib import Path
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+for f in src.rglob("*"):
+    if f.is_file() and not f.name.startswith(("R2-plan", "R2-apply")):
+        (dst / f.relative_to(src)).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, dst / f.relative_to(src))
+PY
+  aws s3 cp --recursive --only-show-errors --checksum-algorithm SHA256 --region us-west-2 "$stage" "s3://$bucket/recoveries/$id/recovery-$id" > "$config/.recovery-$id.copy.err" 2>&1 \
+    && aws s3 cp --only-show-errors --checksum-algorithm SHA256 --region us-west-2 "$record" "s3://$bucket/recoveries/$id/recovery-$id.jsonl" >> "$config/.recovery-$id.copy.err" 2>&1 || rc=$?
+  rm -rf "$stage"
+  return "$rc"
 }
 note() {
   printf '{"recovery":"%s","step":"R2","event":"%s","time":"%s"%s}\n' "$id" "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${2:-}" >> "$record"
@@ -64,7 +77,8 @@ import hashlib, sys
 from pathlib import Path
 record, evidence, got, rid = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
 digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
-pairs = [(record, got / f"recovery-{rid}.jsonl")] + [(p, got / f"recovery-{rid}" / p.relative_to(evidence)) for p in evidence.rglob("*") if p.is_file()]
+pairs = [(record, got / f"recovery-{rid}.jsonl")] + [(p, got / f"recovery-{rid}" / p.relative_to(evidence)) for p in evidence.rglob("*")
+                                                    if p.is_file() and not p.name.startswith(("R2-plan", "R2-apply"))]
 sys.exit(0 if all(digest(a) == digest(b) for a, b in pairs) else 1)
 PY
   rm -rf "$got"
@@ -129,7 +143,7 @@ PY
 account="$(aws sts get-caller-identity --query Account --output text)"
 [ "$account" = "$pilot_account" ] || refuse "these AWS credentials are account $account, not the pilot's $pilot_account; use AWS_PROFILE=fbx-pilot"
 if [ ! -f "$record" ] || ! grep -qF '"step":"R1","event":"pass"' "$record"; then
-  [ "$(server_fence)" = absent ] || refuse "recovery-fence holds recovery $id's statements and this machine has no record of its R1: this recovery was started elsewhere. Its record is copied at s3://$bucket/recoveries/$id/: fetch it with 'aws s3 cp --recursive --region us-west-2 s3://$bucket/recoveries/$id/ $config/' and run this again, or stop (a record lost with no copy: runbook R1)"
+  [ "$(server_fence)" = absent ] || refuse "recovery-fence holds recovery $id's statements and this machine has no record of its R1: this recovery was started elsewhere. Its record is copied at s3://$bucket/recoveries/$id/: fetch it with 'aws s3 cp --recursive --region us-west-2 s3://$bucket/recoveries/$id/ $config/' and run this again (the copy holds no plan files; R2 makes a fresh plan), or stop (a record lost with no copy: runbook R1)"
   refuse "recovery $id has no passed R1: fence the old host first (deploy/recovery/fence.sh)"
 fi
 copy_confirmed

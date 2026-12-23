@@ -89,6 +89,9 @@ elif gate == "no-owners-list":
     owners = [l for l in lines if l.get("step") == "R8.prove_owners"]
     if not owners or owners[-1].get("event") != "stop" or not str(owners[-1].get("why", "")).startswith("R8: no owners list of the recovered journal"):
         sys.exit(f"R8 did not stop for no owners list of the recovered journal in {steps}; this approval is only for that stop")
+    raw = Path(steps).read_bytes().splitlines(keepends=True)
+    last = max(n for n, line in enumerate(raw) if line.strip() and json.loads(line).get("step") == "R8.prove_owners" and json.loads(line).get("event") == "stop")
+    evidence = hashlib.sha256(b"".join(raw[:last + 1])).hexdigest()
 else:
     r2 = last("R2", "pass")
     if not r2:
