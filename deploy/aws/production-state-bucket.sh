@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+bash "$(cd "$(dirname "$0")" && pwd)/production-endpoints.sh"
 command -v aws >/dev/null || { echo "aws is required" >&2; exit 1; }
 pilot_account=688090942172
 management_account=361248982964

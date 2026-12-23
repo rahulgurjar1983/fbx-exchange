@@ -37,7 +37,7 @@ CANONICAL = re.compile(r"\*\*Canonical #496 tasks[^\n]*\n\n```yaml\n(.*?)```", r
 ROW_NAME = "the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint"
 ROW = re.compile(r'^\s*check\("[0-9A-Za-z.]+", "the_metadata_guard_lets_only_the_exempt_network_reach_the_endpoint"', re.M)
 CONTAINER_KEYS = {"block", "name"}
-PLAY_DISABLING = ("check_mode", "tags")
+PLAY_DISABLING = ("check_mode", "tags", "ignore_errors")
 IMPORT_KEYS = {"ansible.builtin.import_tasks", "name"}
 
 results = []
