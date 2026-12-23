@@ -66,6 +66,7 @@ HOSTED_RUNNER = "ubuntu-24.04"
 HOSTED_TRIGGERS = {"push": {"branches": ["gha/**"]}}
 HOSTED_TOOLS = "/home/runner/.cache/fbx-ci"
 HOSTED_CACHES = {"actions/cache", "swatinem/rust-cache"}
+DOWNLOADERS = {"taiki-e/install-action"}
 CRATE_PATHS = [
     "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs", "crates/fbx-server/src/ledgers.rs",
     "crates/fbx-io/src/archive.rs", "crates/fbx-api/src/service.rs", "crates/fbx-api/src/http.rs", "crates/fbx-new/src/lib.rs",
@@ -89,6 +90,8 @@ def step_problems(steps, where, caches=frozenset()):
         name = action.lower()
         if name.rsplit("/", 1)[-1].startswith("setup-"):
             found.append(f"{where}: {action} is a setup action, which may refuse a runner that is not a GitHub image")
+        if name in DOWNLOADERS:
+            found.append(f"{where}: {action} downloads tools on every run; check/ci_cargo_tools.sh installs them from the slot's SHA-256 checked cache")
         if "cache" in name and name not in caches:
             found.append(f"{where}: {action} keeps state in a cache this repo does not use")
         if not SHA.fullmatch(ref):
