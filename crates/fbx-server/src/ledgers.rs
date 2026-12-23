@@ -10926,6 +10926,7 @@ mod tests {
         assert_not_a_refusal(result, "a failure reversal");
     }
 
+    mod bitcoin_shape;
     mod deposit_day;
     mod expiry;
     mod rehearsal;

@@ -1,6 +1,6 @@
 #![doc = "Transaction parser tests."]
 
-use fbx_journal::{bitcoin_transaction, ethereum_transaction};
+use fbx_journal::{BitcoinShape, bitcoin_shape, bitcoin_transaction, ethereum_transaction};
 use num_bigint::BigUint;
 use serde_json::Value;
 
@@ -164,4 +164,21 @@ fn ethereum_rejects_noncanonical_type_two_transactions() {
     let mut trailing = tx;
     trailing.push(0);
     assert!(ethereum_transaction(&trailing).is_none());
+}
+
+/// Plan 1zs section 2.5, B0: the house wallet's shape check takes the mainnet vectors' Bitcoin
+/// preparation and reads nothing but one whole transaction, so a trailing or a missing byte is
+/// refused by its own rule even where no earlier parse ran.
+#[test]
+fn the_house_wallet_shape_check_reads_only_one_whole_transaction() {
+    let (tx, _) = fixture(0);
+    assert_eq!(bitcoin_shape(&tx), Ok(()));
+    let mut trailing = tx.clone();
+    trailing.push(0);
+    assert_eq!(bitcoin_shape(&trailing), Err(BitcoinShape::Whole));
+    assert_eq!(bitcoin_shape(&tx[..tx.len() - 1]), Err(BitcoinShape::Whole));
+    assert_eq!(
+        BitcoinShape::Whole.rule(),
+        "a Bitcoin preparation is one whole consensus-encoded transaction"
+    );
 }
