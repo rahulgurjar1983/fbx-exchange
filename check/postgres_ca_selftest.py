@@ -10,11 +10,14 @@ ROOT = Path(__file__).resolve().parent.parent
 NAME = "postgres_ca_names_and_removes_only_its_own_image"
 STAND_IN = """#!/usr/bin/env bash
 printf '%s\\n' "$*" | head -n 1 >> "$FAKE_DOCKER_LOG"
+if [ "$1" = image ] && [ -s "${FAKE_DOCKER_HOLD:-}" ] && kill -0 "$(cat "$FAKE_DOCKER_HOLD")" 2>/dev/null; then
+  echo "build still running" >> "$FAKE_DOCKER_LOG"
+fi
 [ "$1" = build ] || exit 0
 if [ -n "${FAKE_DOCKER_HOLD:-}" ]; then
-  : > "$FAKE_DOCKER_HOLD"
-  sleep 60
-  exit 1
+  printf '%s' "$$" > "$FAKE_DOCKER_HOLD.new"
+  mv "$FAKE_DOCKER_HOLD.new" "$FAKE_DOCKER_HOLD"
+  exec sleep 60
 fi
 : > "$FAKE_DOCKER_LOG.built"
 for _ in $(seq 600); do
@@ -74,32 +77,35 @@ def main():
             tags.append(tag)
         if tags[0] == tags[1]:
             fail(f"two copies run at once with one process id, as in two containers, both built and removed {tags[0]}")
-        log = tmp / "held.log"
-        hold = tmp / "held.building"
-        env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "FAKE_DOCKER_LOG": str(log),
-               "FAKE_DOCKER_HOLD": str(hold)}
-        proc = subprocess.Popen([sys.executable, "-I", str(ROOT / "check" / "postgres_ca.py")], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        for _ in range(600):
-            if hold.exists() or proc.poll() is not None:
-                break
-            time.sleep(0.1)
-        if not hold.exists():
-            proc.kill()
-            fail(f"check/postgres_ca.py never started its build: {proc.communicate(timeout=60)[0][-800:]}")
-        proc.send_signal(signal.SIGINT)
-        out, _ = proc.communicate(timeout=60)
-        if proc.returncode == 0:
-            fail("check/postgres_ca.py exited 0 though its build was interrupted")
-        lines = log.read_text().splitlines()
-        built = [line.split()[line.split().index("-t") + 1] for line in lines if line.startswith("build ") and " -t " in line]
-        removed = [line.split()[-1] for line in lines if line.startswith("image rm ")]
-        if len(built) != 1 or removed != built:
-            fail(f"an interrupted build of {built} left its tag behind: it removed {removed}: {out[-800:]}")
+        for stop in (signal.SIGINT, signal.SIGTERM):
+            log = tmp / f"held-{stop.name}.log"
+            hold = tmp / f"held-{stop.name}.building"
+            env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "FAKE_DOCKER_LOG": str(log),
+                   "FAKE_DOCKER_HOLD": str(hold)}
+            proc = subprocess.Popen([sys.executable, "-I", str(ROOT / "check" / "postgres_ca.py")], env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for _ in range(600):
+                if hold.exists() or proc.poll() is not None:
+                    break
+                time.sleep(0.1)
+            if not hold.exists():
+                proc.kill()
+                fail(f"check/postgres_ca.py never started its build: {proc.communicate(timeout=60)[0][-800:]}")
+            proc.send_signal(stop)
+            out, _ = proc.communicate(timeout=60)
+            if proc.returncode == 0:
+                fail(f"check/postgres_ca.py exited 0 though {stop.name} ended its build")
+            lines = log.read_text().splitlines()
+            built = [line.split()[line.split().index("-t") + 1] for line in lines if line.startswith("build ") and " -t " in line]
+            removed = [line.split()[-1] for line in lines if line.startswith("image rm ")]
+            if len(built) != 1 or removed != built:
+                fail(f"a build ended by {stop.name} left its tag {built} behind: it removed {removed}: {out[-800:]}")
+            if "build still running" in lines:
+                fail(f"after {stop.name} check/postgres_ca.py removed {built[0]} while its build was still running")
     print(f"PASS {NAME}: two copies of check/postgres_ca.py with one process id, as in two containers, each build, "
           f"check and remove their own image ({tags[0]}, {tags[1]}), and neither removes anything until both have built, "
-          "so a CI job and a builder run on one Docker daemon never remove each other's image; an interrupted build "
-          "still removes its tag")
+          "so a CI job and a builder run on one Docker daemon never remove each other's image; a build ended by "
+          "SIGINT or SIGTERM is stopped, then its tag removed")
 
 
 if __name__ == "__main__":
