@@ -9,6 +9,6 @@ home	jamatxt
 home	192\.168\.
 home	dl380
 home	m93p
-home	/home/
+home	/home/(?!runner/)
 home	arn:aws:sns
 home	8774525255

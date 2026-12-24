@@ -1,0 +1,28 @@
+host	github.com	the code host: Cargo.lock registry sources, release downloads of pinned tools, upstream sources in the MinIO build
+host	crates.io	the Rust package registry (Cargo.lock, advisory links)
+host	releases.hashicorp.com	public Terraform release downloads, pinned by SHA-256 in check/ci_tools.sh
+host	nodejs.org	public Node.js release downloads, pinned by SHA-256 in check/ci_tools.sh
+host	go.dev	public Go toolchain downloads for the MinIO build in check/ci_tools.sh
+host	rustsec.org	the public RustSec advisory database, linked from audit reports
+host	s3.amazonaws.com	the public AWS S3 endpoint name, used as a stand-in host in tests
+host	s3.us-east-1.amazonaws.com	the public regional AWS S3 endpoint, where the public RDS CA bundle is fetched
+host	llmstxt.org	the public llms.txt format documentation, cited by the docs check
+host	mcr.microsoft.com	the public Microsoft container registry (Playwright image)
+host	www.w3.org	XML and SVG namespace URIs
+host	api.exchange.coinbase.com	Coinbase public market data API, the reference price feed (no key)
+host	pool.ntp.org	the public NTP pool in the local stack chrony.conf
+host	www.d-project.com	the vendored MIT qrcode.js author link
+host	www.opensource.org	the MIT licence link in the vendored qrcode.js
+host	www.denso-wave.com	the QR Code trademark note in the vendored qrcode.js
+host	stackoverflow.com	a link in the vendored qrcode.js
+host	json-schema.org	the JSON Schema draft URI
+host	snapshot.debian.org	the public Debian snapshot archive for pinned apt sources
+arn	arn:aws:s3:::{backup}	a format string: the S3 ARN syntax for the configured backup bucket, no identifier
+arn	arn:aws:s3:::{destination}	a format string in a unit test, no identifier
+arn	arn:aws:iam::123456789012:role/replication	AWS documentation example account 123456789012 in a unit test
+arn	arn:aws:iam::123456789012:role/fbx-replication	AWS documentation example account 123456789012 in a test fixture
+arn	arn:aws:s3:::fbx-pilot-backup	a test bucket name with no account number, in a stand-in S3 reply
+arn	arn:aws:s3:::fbx-journal	the local MinIO stack bucket, named in its policy; not a cloud resource
+arn	arn:aws:s3:::fbx-journal/*	the local MinIO stack bucket, named in its policy; not a cloud resource
+bucket	arn:aws:s3:::fbx-pilot-backup	the same test bucket inside the stand-in replication reply
+bucket	backup	a test bucket name in API tests

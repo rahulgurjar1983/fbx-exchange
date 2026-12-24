@@ -30,7 +30,7 @@ BUCKETS = [
     re.compile(r"\bbucket\(\s*\"([^\"]+)\"\s*\)"),
 ]
 IPV4 = re.compile(r"(?<![\w.=:])(\d{1,3}(?:\.\d{1,3}){3})(?![\w]|\.\d)")
-IPV6 = re.compile(r"(?<![\w:.])((?:(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:)(?:\d{1,3}(?:\.\d{1,3}){3})?)(?![\w:])")
+IPV6 = re.compile(r"(?<![\w:.])((?:[0-9a-fA-F]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]{1,4})?)(?![\w:.])")
 DOC_NETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "0.0.0.0/32", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "::1/128", "::/128", "2001:db8::/32")]
 NEVER = {"SETTINGS.md"}
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -157,7 +157,8 @@ def scan_line(rel, n, line, cfg, add, in_key_array=False):
             add(rel, n, "ip", text)
     for m in IPV6.finditer(line):
         text = m.group(1)
-        if text.count(":") >= 2 and re.search(r"[0-9]", text) and not ip_allowed(text):
+        short = text.count(":") < 3 and not text.startswith("::") and max(len(g) for g in re.split(r"[:.]", text)) < 2
+        if text.count(":") >= 2 and not short and re.search(r"[0-9]", text) and not ip_allowed(text):
             try:
                 ipaddress.IPv6Address(text)
             except ValueError:
