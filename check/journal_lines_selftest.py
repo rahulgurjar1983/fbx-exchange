@@ -816,8 +816,23 @@ def network_part_problems():
     return found
 
 
+OWNER_WALLET_DIGESTS = {f"owner wallet {i}": bytes.fromhex(h) for i, h in enumerate([
+    "9414a047a64fe78886ba974892a981f664b1d76392b55f212c5dc9d79980f3d6",
+    "2dab38adbaa3000ba2e16914e86cb6b30445cb6bbfe60b3a81cef63a4c8e13b8",
+    "35f435594757d88527065ed697cfaf5f32dc33512178686809e48c3050c85951",
+    "dccca9b9bdd7bfe47e827c8354d18752bf7018de75c76550742898907cba5873",
+    "ec043f7f3da6738fbccc1e99f208aad725f4447d2d76cc4eb18456f8319cbd00",
+    "1bae2e472bf9dd89980d02960ad4048363cd67d5014d02a0c330d329aad7123d",
+    "dd0e6a3f66ae129823c76d3d2a6c25501536804b7e275ea9218589ddfb5f0b31",
+]), 1)}
+
+
+def label_digest(label):
+    return OWNER_WALLET_DIGESTS.get(label) or hashlib.sha256(label.encode()).digest()
+
+
 def label_hex(label, n=64):
-    return hashlib.sha256(label.encode()).hexdigest()[:n]
+    return label_digest(label).hex()[:n]
 
 
 def label_bytes(label, n):
@@ -829,7 +844,7 @@ def label_bytes(label, n):
 
 def btc_address(label, taproot=False):
     _, bech, _ = modules()
-    program = hashlib.sha256(label.encode()).digest()[:32 if taproot else 20]
+    program = label_digest(label)[:32 if taproot else 20]
     return bech.encode("bc", 1 if taproot else 0, program)
 
 
@@ -959,9 +974,9 @@ def signed(kind, label, time, name=None, **fields):
 ANVIL_ADDRESSES = ["0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266", "0x70997970c51812dc3a010c7d01b50e0d17dc79c8", "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc", "0x90f79bf6eb2c4f870365e785982e1f101e93b906"]
 ADDRESSES = {
     "btc house": btc_address("btc house"), "deposit A btc": btc_address("deposit A btc"), "deposit B btc": btc_address("deposit B btc"),
-    "W1": btc_address("rahul wallet 1"), "W3": btc_address("rahul wallet 3", taproot=True), "W5": btc_address("rahul wallet 5"),
+    "W1": btc_address("owner wallet 1"), "W3": btc_address("owner wallet 3", taproot=True), "W5": btc_address("owner wallet 5"),
     "stranger btc": btc_address("stranger btc"), "eth house": ANVIL_ADDRESSES[0], "deposit A usdt": eth_address("deposit A usdt"),
-    "W2": eth_address("rahul wallet 2"), "W4": eth_address("rahul wallet 4"), "W6": eth_address("rahul wallet 6"), "stranger eth": eth_address("stranger eth"),
+    "W2": eth_address("owner wallet 2"), "W4": eth_address("owner wallet 4"), "W6": eth_address("owner wallet 6"), "stranger eth": eth_address("stranger eth"),
 }
 GEN_1 = label_hex("mainnet generation 1", 32)
 GEN_2 = label_hex("mainnet generation 2", 32)
@@ -1048,10 +1063,10 @@ def mainnet_specs(tail=True):
         mk("deposit_suspense", {"asset": "USDT", "block": block("eth 5", 26403765), "identity": STOPPED_USDT, "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum", "reason": "rail_stopped"}, at(1575), suspense, "stopped"),
         balance(suspense, "USDT", 16000000, at(1575), name="stopped balance"),
         signed("rail_resumed", "resume usdt", at(1580), "resume usdt", rail="USDT/ethereum"),
-        mk("suspense_credited", {"evidence": "Rahul's own deposit held while the rail was paused", "identity": STOPPED_USDT, "occurrence": 1, "operator": operators[0]}, at(1585), SEAT_A, "stopped out"),
+        mk("suspense_credited", {"evidence": "the owner's own deposit held while the rail was paused", "identity": STOPPED_USDT, "occurrence": 1, "operator": operators[0]}, at(1585), SEAT_A, "stopped out"),
         balance(SEAT_A, "USDT", 36000000, at(1585), name="stopped out balance"),
         balance(suspense, "USDT", 15000000, at(1585), name="stopped out suspense"),
-        mk("suspense_credited", {"evidence": "Rahul's own over-limit deposit, credited once room freed", "identity": OVER_USDT, "occurrence": 1, "operator": operators[0]}, at(1590), SEAT_A, "credit out"),
+        mk("suspense_credited", {"evidence": "the owner's own over-limit deposit, credited once room freed", "identity": OVER_USDT, "occurrence": 1, "operator": operators[0]}, at(1590), SEAT_A, "credit out"),
         balance(SEAT_A, "USDT", 46000000, at(1590), name="credit out balance"),
         balance(suspense, "USDT", 5000000, at(1590), name="credit out suspense"),
         mk("order_accepted", {"book": "BTC-USDT", "client_id": 1, "lots": 1, "price": 10200000, "reference": 10200000, "side": "sell", "tif": "gtc"}, at(1600), SEAT_A, "order"),
@@ -1067,7 +1082,7 @@ def mainnet_specs(tail=True):
         signed("rail_resumed", "resume closing btc", at(1812), "resume closing btc", rail="BTC/bitcoin"),
         wallet("owner_wallet_added", "BTC/bitcoin", a["W5"], "add W5", at(1813), "add W5", active_at=at(3253)),
         wallet("owner_wallet_added", "USDT/ethereum", a["W6"], "add W6", at(1813), "add W6", active_at=at(3253)),
-        signed("house_adjusted", "gain", at(1814), "gain", amount="1410", asset="BTC", evidence="the BTC house's network fee, funded from Rahul's own wallet", reason="gain") | {"account": house["BTC"]},
+        signed("house_adjusted", "gain", at(1814), "gain", amount="1410", asset="BTC", evidence="the BTC house's network fee, funded from the owner's own wallet", reason="gain") | {"account": house["BTC"]},
         balance(house["BTC"], "BTC", 0, at(1814), name="gain balance"),
         *(deposit_day_tail(a, operators, suspense, lowered) if tail else []),
     ])
@@ -1092,7 +1107,7 @@ def deposit_day_tail(a, operators, suspense, lowered):
         balance(SEAT_A, "USDT", 146000000, at(2883), name="day credit 2 balance"),
         mk("deposit_suspense", {"asset": "USDT", "block": block("eth 22", 26403802), "identity": day_over, "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum", "reason": "over_limit"}, at(2884), suspense, "day over"),
         balance(suspense, "USDT", 10000000, at(2884), name="day over balance"),
-        mk("suspense_credited", {"evidence": "Rahul's own over-limit deposit, credited on the next UTC day", "identity": day_over, "occurrence": 1, "operator": operators[0]}, at(4321), SEAT_A, "day credit out"),
+        mk("suspense_credited", {"evidence": "the owner's own over-limit deposit, credited on the next UTC day", "identity": day_over, "occurrence": 1, "operator": operators[0]}, at(4321), SEAT_A, "day credit out"),
         balance(SEAT_A, "USDT", 151000000, at(4321), name="day credit out balance"),
         balance(suspense, "USDT", 5000000, at(4321), name="day credit out suspense"),
         change("lower btc deposit_day", at(4322), btc_lowered),
@@ -1321,7 +1336,7 @@ def mainnet_plants():
     lower_net = mk("limits_changed", {"limits": lowered_net, "markets": PILOT_MARKETS, "nonce": label_hex("nonce lower net", 32), "operators": []}, at(1584))
     stopped_on_open = mk("deposit_suspense", {"asset": "USDT", "block": block("eth 6", 26403770), "identity": identity(1000000, 5, "ethereum", a["deposit A usdt"], TETHER, "deposit usdt on an open rail"), "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum", "reason": "rail_stopped"}, at(1581), suspense)
     enrol_c = signed("pilot_account_enrolled", "enrol C", at(1741), account=NOT_ENROLLED, seat="maker")
-    add_w6 = wallet("owner_wallet_added", "USDT/ethereum", eth_address("rahul wallet 7"), "add W7", at(1741), active_at=at(3181))
+    add_w6 = wallet("owner_wallet_added", "USDT/ethereum", eth_address("owner wallet 7"), "add W7", at(1741), active_at=at(3181))
     w5_testnet = bech.encode("tb", 0, bytes(bech.decode("bc", a["W5"])[1]))
     w5_regtest = bech.encode("bcrt", 0, bytes(bech.decode("bc", a["W5"])[1]))
     w5_bad = a["W5"][:-1] + ("q" if a["W5"][-1] != "q" else "p")
@@ -1961,9 +1976,9 @@ def pilot_specs(name):
     token = SEPOLIA_TOKEN if rehearsal else TETHER
     chain = 11_155_111 if rehearsal else 1
     hrp = "tb" if rehearsal else "bc"
-    btc = lambda label: bech.encode(hrp, 0, hashlib.sha256(label.encode()).digest()[:20])
+    btc = lambda label: bech.encode(hrp, 0, label_digest(label)[:20])
     H, SA, SB = ANVIL_ADDRESSES[0], ANVIL_ADDRESSES[1], ANVIL_ADDRESSES[2]
-    W1, W2 = btc("rahul wallet 1"), eth_address("rahul wallet 2")
+    W1, W2 = btc("owner wallet 1"), eth_address("owner wallet 2")
     E, U = jl.ledger_id("01", "ETH"), jl.ledger_id("01", "USDT")
     rails = [{"minimum": "10000", "rail": btc_rail, "token": None}, {"minimum": "0", "rail": eth_rail, "token": None}, {"minimum": "1000000", "rail": usdt_rail, "token": token}]
     launch = {"assets": jl.ASSETS_2, "limits": copy.deepcopy(PILOT_FIVE_LIMITS), "markets": PILOT_MARKETS, "operators": operators, "rails": rails, "rule_version": 2}
@@ -2019,7 +2034,7 @@ def pilot_specs(name):
 def journey_specs(house, chain, credit, net, token, eth_rail, usdt_rail, name):
     jl = modules()[0]
     H, SA, SB = ANVIL_ADDRESSES[0], ANVIL_ADDRESSES[1], ANVIL_ADDRESSES[2]
-    W2 = eth_address("rahul wallet 2")
+    W2 = eth_address("owner wallet 2")
     E, U = jl.ledger_id("01", "ETH"), jl.ledger_id("01", "USDT")
     g_s2f, g_s2, g_w, g_s3, g_c = gas(45000, 30 * GWEI), gas(50000, 30 * GWEI), gas(50000, 30 * GWEI), gas(50000, 25 * GWEI), gas(21000, 55 * GWEI)
     after_w = house - gas_total(g_s2f) - gas_total(g_s2) - gas_total(g_w)
@@ -2133,22 +2148,22 @@ def dd_limits_changed(label, time, limits):
 
 
 def dd_credit(amount, k, to, label, account, time, name, net=DD_NET, rail=DD_USDT, origin=None):
-    origin = origin or eth_address("rahul wallet 2")
+    origin = origin or eth_address("owner wallet 2")
     return mk("deposit_credited", {"block": block(label, 26403700 + k), "identity": identity(amount, k, net, to, SEPOLIA_TOKEN, label), "occurrence": 1, "origin": [origin], "rail": rail}, time, account, name)
 
 
 def dd_over(amount, k, to, label, time, name, net=DD_NET, rail=DD_USDT, reason="over_limit"):
     suspense = modules()[0].ledger_id("02", "USDT")
-    return mk("deposit_suspense", {"asset": "USDT", "block": block(label, 26403700 + k), "identity": identity(amount, k, net, to, SEPOLIA_TOKEN, label), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": rail, "reason": reason}, time, suspense, name)
+    return mk("deposit_suspense", {"asset": "USDT", "block": block(label, 26403700 + k), "identity": identity(amount, k, net, to, SEPOLIA_TOKEN, label), "occurrence": 1, "origin": [eth_address("owner wallet 2")], "rail": rail, "reason": reason}, time, suspense, name)
 
 
 def deposit_day_specs():
     jl, bech, ed = modules()
     operators = sorted(ed.secret_to_public(bytes.fromhex(s)).hex() for s in SECRETS)
-    btc = lambda label: bech.encode("bcrt", 0, hashlib.sha256(label.encode()).digest()[:20])
+    btc = lambda label: bech.encode("bcrt", 0, label_digest(label)[:20])
     SA, SB = ANVIL_ADDRESSES[1], ANVIL_ADDRESSES[2]
-    W1 = btc("rahul wallet 1")
-    W2 = eth_address("rahul wallet 2")
+    W1 = btc("owner wallet 1")
+    W2 = eth_address("owner wallet 2")
     suspense_btc = jl.ledger_id("02", "BTC")
     suspense_usdt = jl.ledger_id("02", "USDT")
     rails = [{"minimum": "10000", "rail": DD_BTC, "token": None}, {"minimum": "0", "rail": DD_ETH, "token": None}, {"minimum": "1000000", "rail": DD_USDT, "token": SEPOLIA_TOKEN}]
@@ -2185,7 +2200,7 @@ def deposit_day_specs():
         balance(SEAT_A, "USDT", 60000000, at(1506), name="removal balance"),
         dd_over(10000000, 5, SA, "over A 2", at(1507), "over A 2"),
         balance(suspense_usdt, "USDT", 15000000, at(1507), name="over A 2 balance"),
-        mk("suspense_credited", {"evidence": "Rahul's own over-limit deposit, credited on the next UTC day", "identity": identity(5000000, 4, DD_NET, SA, SEPOLIA_TOKEN, "over A 1"), "occurrence": 1, "operator": operators[0]}, at(2882), SEAT_A, "credit out"),
+        mk("suspense_credited", {"evidence": "the owner's own over-limit deposit, credited on the next UTC day", "identity": identity(5000000, 4, DD_NET, SA, SEPOLIA_TOKEN, "over A 1"), "occurrence": 1, "operator": operators[0]}, at(2882), SEAT_A, "credit out"),
         balance(SEAT_A, "USDT", 65000000, at(2882), name="credit out balance"),
         balance(suspense_usdt, "USDT", 10000000, at(2882), name="credit out suspense"),
         btc_in,
@@ -2298,7 +2313,7 @@ def pilot_eth_plants():
     jl = modules()[0]
     E, U = jl.ledger_id("01", "ETH"), jl.ledger_id("01", "USDT")
     H, SA, SB = ANVIL_ADDRESSES[:3]
-    W2 = eth_address("rahul wallet 2")
+    W2 = eth_address("owner wallet 2")
     ZR = ZR_NAMES
     g = gas(45000, 30 * GWEI)
     gc = gas(21000, 55 * GWEI)
@@ -2345,13 +2360,13 @@ def pilot_eth_plants():
         "heights": [{"block": block("usdt reconciled", 26404410), "rail": "USDT/ethereum"}], "holdings": "25000000", "owed": "25000000",
     }, at(1590)))
     btc_identity_a = identity(30000, 0, "bitcoin", btc_address("deposit A btc"), None, "deposit A btc 1")
-    btc_tx_a, btc_txid_a = bitcoin_tx([(btc_identity_a["txid"], 0)], [(btc_address("rahul wallet 1"), 20000), (btc_address("btc house"), 8590)])
+    btc_tx_a, btc_txid_a = bitcoin_tx([(btc_identity_a["txid"], 0)], [(btc_address("owner wallet 1"), 20000), (btc_address("btc house"), 8590)])
     btc_failure = lambda with_gas: [
-        mk("deposit_credited", {"block": block("btc credit", 870001), "identity": btc_identity_a, "occurrence": 1, "origin": [btc_address("rahul wallet 1")], "rail": "BTC/bitcoin"}, at(1590), SEAT_A),
+        mk("deposit_credited", {"block": block("btc credit", 870001), "identity": btc_identity_a, "occurrence": 1, "origin": [btc_address("owner wallet 1")], "rail": "BTC/bitcoin"}, at(1590), SEAT_A),
         balance(SEAT_A, "BTC", 30000, at(1590)),
-        mk("withdrawal_requested", {"amount": "20000", "client_id": 2, "fee": "0", "rail": "BTC/bitcoin", "to": btc_address("rahul wallet 1")}, at(1591), SEAT_A, "btc request"),
+        mk("withdrawal_requested", {"amount": "20000", "client_id": 2, "fee": "0", "rail": "BTC/bitcoin", "to": btc_address("owner wallet 1")}, at(1591), SEAT_A, "btc request"),
         balance(SEAT_A, "BTC", 10000, at(1591), held=20000),
-        attempt("send", "btc request", SEAT_A, 1, btc_address("rahul wallet 1"), 20000, [{"txid": btc_identity_a["txid"], "vout": 0}], at(1592)),
+        attempt("send", "btc request", SEAT_A, 1, btc_address("owner wallet 1"), 20000, [{"txid": btc_identity_a["txid"], "vout": 0}], at(1592)),
         mk("withdrawal_prepared", {"attempt": 1, "change": 1, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": "send", "network_fee": "1410", "tx": btc_tx_a, "txid": btc_txid_a}, at(1592), SEAT_A),
         mk("withdrawal_broadcast", {"attempt": 1, "id": Seq("btc request"), "reason": None, "result": "broadcast"}, at(1592), SEAT_A),
         mk("withdrawal_sent", {"attempt": 1, "id": Seq("btc request"), "txid": btc_txid_a}, at(1592), SEAT_A),
@@ -2451,7 +2466,7 @@ def deposit_day_plants():
     stepped = lambda amount: [credit(amount, 6, "credit A 3", at(1510), "credit A 3"), balance(SEAT_A, "USDT", 65000000 + amount, at(1510), name="credit A 3 balance")]
     resize = lambda amount: [fields("credit A 3", identity=identity(amount, 6, DD_NET, SA, SEPOLIA_TOKEN, "credit A 3")), fields("credit A 3 balance", available=str(65000000 + amount))]
     btc_house = btc_address("btc house")
-    w1 = btc_address("rahul wallet 1")
+    w1 = btc_address("owner wallet 1")
     btc_identity = identity(30000, 0, "bitcoin", btc_address("deposit A btc"), None, "deposit A btc 1")
     outpoints = [{"txid": btc_identity["txid"], "vout": 0}]
     send_tx, send_txid = bitcoin_tx([(btc_identity["txid"], 0)], [(w1, 20000), (btc_house, 8590)])
@@ -2483,11 +2498,11 @@ def deposit_day_plants():
     ]
     second_request = lambda minutes: second_request_at(sent_at + minutes)
     late_credit = lambda minutes: [
-        mk("deposit_credited", {"block": block("credit B 2", 26403710), "identity": identity(3000000, 5, "ethereum", SB, TETHER, "credit B 2"), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": "USDT/ethereum"}, at(sent_at + minutes), SEAT_B, "late credit"),
+        mk("deposit_credited", {"block": block("credit B 2", 26403710), "identity": identity(3000000, 5, "ethereum", SB, TETHER, "credit B 2"), "occurrence": 1, "origin": [eth_address("owner wallet 2")], "rail": "USDT/ethereum"}, at(sent_at + minutes), SEAT_B, "late credit"),
         balance(SEAT_B, "USDT", 13000000, at(sent_at + minutes), name="late credit balance"),
     ]
     late = lambda minutes: [put("late credit", time=at(sent_at + minutes)), put("late credit balance", time=at(sent_at + minutes))]
-    w2 = eth_address("rahul wallet 2")
+    w2 = eth_address("owner wallet 2")
     usdt_in_flight = [
         mk("withdrawal_requested", {"amount": "5000000", "client_id": 9, "fee": "0", "rail": "USDT/ethereum", "to": w2}, at(1600), SEAT_A, "usdt request"),
         balance(SEAT_A, "USDT", 10000000, at(1600), held=5000000),
@@ -2504,7 +2519,7 @@ def deposit_day_plants():
     ]
     replacement = lambda minutes: attempt("send", "btc request", SEAT_A, 2, w1, 20000, outpoints, at(sent_at + minutes), "btc replacement authorized")
     sweep_state = [
-        mk("deposit_credited", {"block": block("credit B 2", 26403710), "identity": identity(3000000, 5, "ethereum", SB, TETHER, "credit B 2"), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": "USDT/ethereum"}, at(1595), SEAT_B),
+        mk("deposit_credited", {"block": block("credit B 2", 26403710), "identity": identity(3000000, 5, "ethereum", SB, TETHER, "credit B 2"), "occurrence": 1, "origin": [eth_address("owner wallet 2")], "rail": "USDT/ethereum"}, at(1595), SEAT_B),
         balance(SEAT_B, "USDT", 13000000, at(1595)),
     ]
     house_ops = lambda minutes: [
@@ -2570,7 +2585,7 @@ def deposit_day_plants():
 
 def gas_credit_problems():
     jl = modules()[0]
-    eth_in = mk("deposit_credited", {"block": block("eth credit", 26403790), "identity": identity(10**15, 9, DD_NET, ANVIL_ADDRESSES[1], None, "eth credit"), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": DD_ETH}, at(1504), SEAT_A, "eth credit")
+    eth_in = mk("deposit_credited", {"block": block("eth credit", 26403790), "identity": identity(10**15, 9, DD_NET, ANVIL_ADDRESSES[1], None, "eth credit"), "occurrence": 1, "origin": [eth_address("owner wallet 2")], "rail": DD_ETH}, at(1504), SEAT_A, "eth credit")
     doc = pilot_mutated("rehearsal_deposit_day", end_with("credit B 1"), append(eth_in))()
     journal = jl.Journal("gas credit", stage=jl.MAINNET_FILE_STAGE)
     with contextlib.redirect_stdout(io.StringIO()):
