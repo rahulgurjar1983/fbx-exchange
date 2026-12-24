@@ -32,7 +32,7 @@ step() {
 
 nightly="$(python3 -c 'import sys; sys.path.insert(0, "check"); import fuzz_journal; print(fuzz_journal.NIGHTLY)')"
 step cargo +1.96.0 metadata --locked --format-version 1 --no-deps -q > /dev/null
-step cargo "+$nightly" metadata --offline --format-version 1 -q --manifest-path fuzz/Cargo.toml > /dev/null
+step cargo "+$nightly" metadata --format-version 1 -q --manifest-path fuzz/Cargo.toml > /dev/null
 step cargo +1.96.0 fmt --all --check
 step cargo +1.96.0 clippy --workspace --all-targets --locked -j 8 -- -D warnings
 step cargo +1.96.0 test --workspace --locked --no-run -j 8
