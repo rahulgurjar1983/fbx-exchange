@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-for tool in aws bash cmp curl date docker git grep mktemp python3 sed sh sha256sum ssh tar; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+for tool in aws bash cmp curl date docker git grep mktemp python3 sed sh sha256sum ssh tail tar tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 usage="usage: deploy/aws/page-release.sh <commit>"
 [ "$#" = 1 ] || { echo "$usage" >&2; exit 1; }
 pilot_account=688090942172
@@ -22,15 +22,26 @@ ip="$(bash "$here/pilot-tf.sh" output -raw exchange_public_ip)"
 instance="$(aws ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text)"
 [[ "$instance" =~ ^i-[0-9a-f]+$ ]] || refuse "not one running exchange host: $instance"
 bash "$here/host-key.sh" "$ip" "$instance" "$config/pilot-exchange-known_hosts" us-east-1 || refuse "host-key.sh could not pin the exchange host's key"
-page_host() {
-  local out
+host() {
+  local script="$1" out
+  shift
   out="$(ssh -o UserKnownHostsFile="$config/pilot-exchange-known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes \
-    -o ConnectTimeout="$ssh_connect_s" -i "$config/try-host-ssh" "admin@$ip" sudo -n bash -s -- "$@" < "$here/rollout/host/page.sh")" || { printf '%s\n' "$out" >&2; return 1; }
+    -o ConnectTimeout="$ssh_connect_s" -i "$config/try-host-ssh" "admin@$ip" sudo -n bash -s -- "$@" < "$here/rollout/host/$script.sh")" || { printf '%s\n' "$out" >&2; return 1; }
   [ "$(tail -n 1 <<<"$out")" = DONE ] || { printf '%s\n' "$out" >&2; return 1; }
   printf '%s\n' "$out"
 }
+owner="page-release-$(date -u +%Y%m%d%H%M%S)-$$"
+locked=no
+work="$(mktemp -d)"
+cleanup() {
+  rm -rf "$work"
+  if [ "$locked" = yes ] && ! host lock drop "$owner" >/dev/null; then echo "page-release: the host lock $owner was not dropped; drop it by hand (docs/pilot-runbook.md)" >&2; fi
+}
+trap cleanup EXIT
+host lock take "$owner" >/dev/null || refuse "the host lock is held, so a full rollout or another page release is open; nothing changed"
+locked=yes
 said() { sed -nE "s/^PAGE $1 (.*)$/\1/p" <<<"$facts" | head -n 1; }
-facts="$(page_host facts)" || refuse "the host's page.sh facts did not finish"
+facts="$(host page facts)" || refuse "the host's page.sh facts did not finish"
 read -r _ exchange_commit <<<"$(said exchange)"
 read -r front_ref page_commit <<<"$(said front)"
 previous="$(said env)"
@@ -46,8 +57,6 @@ case "$rc" in
   3) echo "FAIL page-release: $answer" >&2; echo "FAIL page-release: use the full rollout (deploy/aws/pilot-rollout.sh, docs/pilot-runbook.md)" >&2; exit 3 ;;
   *) refuse "no page evidence for $commit (check/ci_release_evidence.sh exited $rc): $answer" ;;
 esac
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
 built() {
   local dir="$work/built-$1"
   if [ ! -d "$dir" ]; then
@@ -58,14 +67,18 @@ built() {
   printf '%s\n' "$dir/deploy/front/site"
 }
 proves() {
-  local site path got
+  local site ref file got count=0
   site="$(built "$1")" || return 1
-  for path in index.html app.js app.css; do
-    got="$(curl -sS --max-time 20 -o "$work/live-$path" -w '%{http_code}' "https://$domain/${path/index.html/}")" || got="${got:-000}"
-    [ "$got" = 200 ] || { echo "https://$domain/${path/index.html/} answers $got, not 200" >&2; return 1; }
-    cmp -s "$work/live-$path" "$site/$path" || { echo "the live /$path is not byte-identical to $1's deploy/front/site/$path as the image build makes it" >&2; return 1; }
-  done
-  echo "the live /, /app.js and /app.css answer 200 and are byte-identical to $1's"
+  while read -r ref; do
+    file="${ref%%\?*}"
+    got="$(curl -sS --max-time 20 -D "$work/headers" -o "$work/live" -w '%{http_code}' "https://$domain/$ref")" || got="${got:-000}"
+    [ "$got" = 200 ] || { echo "https://$domain/$ref answers $got, not 200" >&2; return 1; }
+    cmp -s "$work/live" "$site/${file:-index.html}" || { echo "the live /$ref is not byte-identical to $1's deploy/front/site/${file:-index.html} as the image build makes it" >&2; return 1; }
+    tr -d '\r' < "$work/headers" | grep -qix 'cache-control: no-cache' || { echo "the live /$ref does not answer Cache-Control: no-cache, as deploy/aws/Caddyfile.pilot.j2 promises" >&2; return 1; }
+    count=$((count + 1))
+  done < <(printf '\n'; grep -oE '(href|src)="/[^"]+"' "$site/index.html" | sed -E 's/^(href|src)="\/(.*)"$/\2/')
+  [ "$count" -ge 2 ] || { echo "$1's built index.html names no file of the site" >&2; return 1; }
+  echo "the live / and the $((count - 1)) addresses its index.html loads answer 200 with Cache-Control: no-cache and are byte-identical to $1's build"
   printf '{"new_routes":[]}\n' > "$work/routes-input.json"
   python3 -I "$here/rollout/routes.py" "https://$domain" "$here/rollout/routes.json" "$work/routes-input.json" "$site/openapi.json"
 }
@@ -80,7 +93,7 @@ digest="$(aws ecr describe-images --region us-east-1 --repository-name fbx-front
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "ECR holds no fbx-front image for $commit after the push: $digest"
 image="${front_ref%@*}@$digest"
 built "$commit" >/dev/null
-if page_host switch "$image" "$commit" && proves "$commit"; then
+if host page switch "$image" "$commit" && proves "$commit"; then
   record released
   echo "PASS page-release: the pilot's page runs $commit ($image); the exchange, its database and the journal were not touched; /opt/fbx/page.env on the host names it, and $log keeps this line"
   exit 0
@@ -88,7 +101,7 @@ fi
 echo "page-release: $commit's page failed a proof; putting back the front image $front_ref ($page_commit)" >&2
 back=(base)
 [ "$previous" = none ] || back=("$previous" "$page_commit")
-if page_host switch "${back[@]}" && proves "$page_commit"; then
+if host page switch "${back[@]}" && proves "$page_commit"; then
   record "rolled back"
   echo "ROLLED BACK page-release: $commit's page failed its proof; the pilot serves $page_commit's page again ($front_ref), proved byte for byte" >&2
   exit 1

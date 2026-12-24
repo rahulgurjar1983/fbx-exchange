@@ -11,8 +11,12 @@ REPO = "repos/{owner}/{repo}"
 FULL_EVENTS = {"schedule", "workflow_dispatch"}
 ALWAYS = ["changes", "docs", "ci-gate"]
 FOLLOWERS = {"docs", "page"}
-PAGE_CLASSES = FOLLOWERS | {"page-pilot"}
 PAGE_JOBS = ("page-main", "page-funds")
+PAGE_FILES = {f"deploy/front/site/{f}" for f in ("index.html", "app.js", "app.css", "icon.svg", "logo.svg", "logo-dark.svg", "logo-mono.svg", "vendor/qrcode.js")}
+PAGE_INERT = re.compile(r"README\.md|specs/[A-Za-z0-9._-]+\.md|check/page_e2e/[a-z0-9_]+\.py")
+JOB_ROOT = {"crates", "Cargo.lock", "Cargo.toml", "Dockerfile", ".dockerignore", "rust-toolchain.toml"}
+JOB_DEPLOY_SKIP = {"aws", "pilot", "pilot-cert", "staging", "recovery"}
+JOB_CHECK = ("page_", "front_fingerprint", "openapi_check", "try_page", "kratos_flows", "fbx_request", "ci_slot", "ci_tools", "ci_cleanup")
 COMPARE_FILES_CAP = 300
 SNAPSHOTS = "upgrade-snapshots"
 FORMAT_PATHS = ["Cargo.lock", "crates/fbx-budget/src/lib.rs", "crates/fbx-io/src", "crates/fbx-journal", "crates/fbx-server/src"]
@@ -139,12 +143,22 @@ def verdict(target):
     return ok, why + more
 
 
-def site(sha):
-    entries = api(f"{REPO}/contents/deploy/front?ref={sha}")
-    found = [e.get("sha") for e in entries if isinstance(e, dict) and e.get("name") == "site" and e.get("type") == "dir"] if isinstance(entries, list) else []
-    if len(found) != 1 or not isinstance(found[0], str):
-        raise ApiError(f"deploy/front at {sha} has no single site directory")
-    return found[0]
+def listing(path, sha):
+    entries = api(f"{REPO}/contents{'/' + path if path else ''}?ref={sha}")
+    if not isinstance(entries, list) or not all(isinstance(e, dict) and isinstance(e.get("name"), str) and isinstance(e.get("sha"), str) for e in entries):
+        raise ApiError(f"the listing of {path or 'the root'} at {sha} is not a list of named entries")
+    return {e["name"]: e["sha"] for e in entries}
+
+
+def job_inputs(sha):
+    found = {n: s for n, s in listing("", sha).items() if n in JOB_ROOT}
+    found.update({f"deploy/{n}": s for n, s in listing("deploy", sha).items() if n not in JOB_DEPLOY_SKIP})
+    found.update({f"check/{n}": s for n, s in listing("check", sha).items() if n.startswith(JOB_CHECK)})
+    return found
+
+
+def page_only(name):
+    return name in PAGE_FILES or bool(PAGE_INERT.fullmatch(name))
 
 
 def page_runs(target):
@@ -162,7 +176,6 @@ def page_runs(target):
 
 
 def page_verdict(target, running):
-    classes, paths = ci_classes.load()
     if not ancestor(target, "main"):
         return "no", [f"{target} is not on main"]
     why = []
@@ -172,11 +185,11 @@ def page_verdict(target, running):
         names, cap = ([], None) if sha == target else changed(sha, target)
         if names is None:
             return "full", [cap]
-        above = sorted(f"{n} ({ci_classes.classify(n, paths)[0]})" for n in names if ci_classes.classify(n, paths)[0] not in PAGE_CLASSES)
+        above = sorted(n for n in names if not page_only(n))
         if above:
-            return "full", [f"since {sha}, which the pilot's {name} runs, {len(above)} changed path(s) are not in the page or docs classes: {', '.join(above[:20])}"]
-        why.append(f"since {sha}, which the pilot's {name} runs, {len(names)} changed path(s), all in the page or docs classes")
-    want = site(target)
+            return "full", [f"since {sha}, which the pilot's {name} runs, {len(above)} changed path(s) are not files a page release may change: {', '.join(above[:20])}"]
+        why.append(f"since {sha}, which the pilot's {name} runs, {len(names)} changed path(s), all files a page release may change")
+    want = job_inputs(target)
     for run in page_runs(target):
         said = f"ci.yml run {run['id']} ({run.get('event')}) on {run.get('head_sha')}"
         if run.get("conclusion") != "success":
@@ -187,11 +200,13 @@ def page_verdict(target, running):
         if not_green:
             why.append(f"{said} did not pass the page jobs: {', '.join(not_green)}")
             continue
-        if site(run["head_sha"]) != want:
-            why.append(f"{said} tested another deploy/front/site tree than {target}'s")
+        tested = job_inputs(run["head_sha"])
+        other = sorted(k for k in set(tested) | set(want) if tested.get(k) != want.get(k))
+        if other:
+            why.append(f"{said} tested other page job inputs than {target}: {', '.join(other[:20])}")
             continue
-        return "yes", why + [f"{said} passed {' and '.join(PAGE_JOBS)} on the deploy/front/site tree {target} holds"]
-    return "no", why + [f"neither the pull request that made {target} nor a FULL run on it passed {' and '.join(PAGE_JOBS)} on the deploy/front/site tree it holds"]
+        return "yes", why + [f"{said} passed {' and '.join(PAGE_JOBS)} on the same page job inputs as {target} (crates, the Rust build files, deploy/ but aws, pilot, pilot-cert, staging and recovery, and the page checks)"]
+    return "no", why + [f"neither the pull request that made {target} nor a FULL run on it passed {' and '.join(PAGE_JOBS)} on the page job inputs {target} holds; start a FULL run on it (docs/pilot-runbook.md)"]
 
 
 def main():

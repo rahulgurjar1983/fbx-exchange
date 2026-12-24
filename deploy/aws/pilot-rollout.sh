@@ -271,6 +271,7 @@ w8() {
     done
   fi
   if [ -n "$input" ]; then
+    host_script lock take rollout >/dev/null
     facts="$(host_script facts "$id")"
     readers_first "$facts"
     rules_first "$facts" "$from" "$commit"
@@ -923,6 +924,7 @@ u1() {
   evidence "$commit" >/dev/null
   [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
   said="$(python3 -I "$here/rollout/tasks.py" "$input" "$commit" 2>&1)" || refuse "the input's expected_changed_tasks do not match the diff from $from to $commit: $(tr '\n' ' ' <<<"$said")"
+  host_script lock take rollout >/dev/null
   facts="$(host_script facts "$id")"
   readers_first "$facts"
   rules_first "$facts" "$from"
@@ -1183,6 +1185,7 @@ u12() {
     echo "-- unproven: whether a tester noticed the outage; the catch-up path for more than 50 rows; real tester feedback"
   } > "$record_file"
   chmod 600 "$record_file"
+  host_script lock drop rollout >/dev/null
   if [ "$(git -C "$root" show origin/main:deploy/aws/pilot-release 2>/dev/null)" = "$commit" ]; then
     pass "the record is in $record_file and main already names $commit in deploy/aws/pilot-release; identities: none lost since U7, $new new"
     return
