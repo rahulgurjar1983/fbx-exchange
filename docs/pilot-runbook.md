@@ -779,6 +779,30 @@ deploy/aws/pilot-rollout.sh <rollout id> probe
 deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json
 ```
 
+**A page-only change is one command too: the page release.** Use it when a commit on `main` changes
+only the page (`deploy/front/site`) and docs since what the pilot runs. It needs no input file, no
+FULL run and no pull request. It never restarts the exchange and never touches the database, the
+journal, backups or snapshots. Run it from a clean checkout with `AWS_PROFILE=fbx-pilot` and the
+GitHub token set, as above, but not while a full rollout is open:
+
+```
+deploy/aws/page-release.sh <commit>
+```
+
+It refuses (exit 3, "use the full rollout") when any changed path since the commits the pilot's
+exchange and page run is outside the page and docs classes of `check/ci_classes.toml`. It refuses
+(exit 1) unless the pull request that made the commit, or a FULL run on it, passed `page-main` and
+`page-funds` on the same `deploy/front/site` tree. It then builds and pushes the front image alone,
+writes `/opt/fbx/page.env` on the host, and makes only the `front` container again. It proves that
+the live `/`, `/app.js` and `/app.css` answer 200 and are byte for byte what the commit's image build
+makes, and that every public route in `deploy/aws/rollout/routes.json` answers as listed. If a proof
+fails, it puts the previous front image back, proves that too, and exits 1 with `ROLLED BACK`. Exit 2
+means the rollback did not prove: the owner decides. Each run adds one line to
+`~/.config/fbx/pilot-page-releases.jsonl`. `deploy/aws/pilot-rollout.sh` reads `/opt/fbx/page.env` at
+U1: it refuses a commit that does not hold the page release, and its play removes the file, so the
+rollout's own front image takes over. The first page release needs a full rollout of a commit that
+holds this command, so that the host's unit reads `/opt/fbx/page.env`.
+
 **Before upgrading any pilot-rules journal (a mainnet or rehearsal journal) to a release with
 plan 1zs's unprepared age, scan it.** A preparation more than 60 minutes of record time after its
 authorization fails replay under R1 after the upgrade, so the new writer would not start; an

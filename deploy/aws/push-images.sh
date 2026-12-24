@@ -2,9 +2,16 @@
 set -euo pipefail
 for tool in git docker aws mktemp; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 docker compose version >/dev/null || { echo "docker compose is required" >&2; exit 1; }
-usage="usage: deploy/aws/push-images.sh <commit> [pilot]"
+usage="usage: deploy/aws/push-images.sh <commit> [try|pilot [front]]"
 commit="${1:?$usage}"
-[ "$#" -le 2 ] || { echo "$usage" >&2; exit 1; }
+[ "$#" -le 3 ] || { echo "$usage" >&2; exit 1; }
+services=(exchange minio chrony front postgres)
+built=(minio chrony install front postgres)
+case "${3:-}" in
+  "") ;;
+  front) services=(front); built=(front) ;;
+  *) echo "$usage" >&2; exit 1 ;;
+esac
 account="$(aws sts get-caller-identity --query Account --output text)"
 case "${2:-try}" in
   try) region=ap-southeast-2 ;;
@@ -37,13 +44,13 @@ aws ecr get-login-password --region "$region" | docker login --username AWS --pa
 labels="$work/labels.yaml"
 {
   echo "services:"
-  for built in minio chrony install front postgres; do
-    printf '  %s:\n    build:\n      labels:\n        org.opencontainers.image.revision: "%s"\n' "$built" "$commit"
+  for service in "${built[@]}"; do
+    printf '  %s:\n    build:\n      labels:\n        org.opencontainers.image.revision: "%s"\n' "$service" "$commit"
   done
 } > "$labels"
 FBX_TAG="$commit" FBX_ENVIRONMENT=certification FBX_UID=65532 FBX_GID=65532 \
   FBX_DATABASE_BACKUP_BUCKET=unused FBX_DATABASE_BACKUP_REGION=unused FBX_DATABASE_BACKUP_ENDPOINT=unused \
-  docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" -f "$work/src/deploy/compose.backup.yaml" -f "$labels" build minio chrony install front postgres
+  docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" -f "$work/src/deploy/compose.backup.yaml" -f "$labels" build "${built[@]}"
 site="$work/Caddyfile"
 case "$region" in
   us-east-1) sed 's/{{ pilot_domain }}/pilot.fbatchex.com/g' "$work/src/deploy/aws/Caddyfile.pilot.j2" > "$site" ;;
@@ -69,7 +76,7 @@ runs_as_deployed() {
   docker run "${flags[@]}" --entrypoint sh "$2" -c "$script"
 }
 declare -A deploy
-for service in exchange minio chrony front postgres; do
+for service in "${services[@]}"; do
   target="$registry/fbx-$service:$commit"
   if found="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" 2>&1 >/dev/null)"; then
     digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
@@ -85,7 +92,7 @@ for service in exchange minio chrony front postgres; do
     exit 1
   fi
 done
-for service in exchange minio chrony front postgres; do
+for service in "${services[@]}"; do
   if ! why="$(runs_as_deployed "$service" "${deploy[$service]}" 2>&1 >/dev/null)"; then
     why="${why//$'\n'/; }"
     if [ "${deploy[$service]}" = "fbx-$service:$commit" ]; then
@@ -96,7 +103,7 @@ for service in exchange minio chrony front postgres; do
     exit 1
   fi
 done
-for service in exchange minio chrony front postgres; do
+for service in "${services[@]}"; do
   if [ "${deploy[$service]}" = "fbx-$service:$commit" ]; then
     docker tag "fbx-$service:$commit" "$registry/fbx-$service:$commit"
     docker push -q "$registry/fbx-$service:$commit" >/dev/null

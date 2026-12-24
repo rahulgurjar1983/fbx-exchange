@@ -11,6 +11,8 @@ REPO = "repos/{owner}/{repo}"
 FULL_EVENTS = {"schedule", "workflow_dispatch"}
 ALWAYS = ["changes", "docs", "ci-gate"]
 FOLLOWERS = {"docs", "page"}
+PAGE_CLASSES = FOLLOWERS | {"page-pilot"}
+PAGE_JOBS = ("page-main", "page-funds")
 COMPARE_FILES_CAP = 300
 SNAPSHOTS = "upgrade-snapshots"
 FORMAT_PATHS = ["Cargo.lock", "crates/fbx-budget/src/lib.rs", "crates/fbx-io/src", "crates/fbx-journal", "crates/fbx-server/src"]
@@ -137,12 +139,76 @@ def verdict(target):
     return ok, why + more
 
 
+def site(sha):
+    entries = api(f"{REPO}/contents/deploy/front?ref={sha}")
+    found = [e.get("sha") for e in entries if isinstance(e, dict) and e.get("name") == "site" and e.get("type") == "dir"] if isinstance(entries, list) else []
+    if len(found) != 1 or not isinstance(found[0], str):
+        raise ApiError(f"deploy/front at {sha} has no single site directory")
+    return found[0]
+
+
+def page_runs(target):
+    pulls = api(f"{REPO}/commits/{target}/pulls")
+    if not isinstance(pulls, list):
+        raise ApiError(f"the pull requests answer for {target} is not a list")
+    runs = []
+    for head in [p["head"]["sha"] for p in pulls if p.get("merge_commit_sha") == target and p.get("merged_at")]:
+        found = api(f"{REPO}/actions/workflows/ci.yml/runs?head_sha={head}&event=pull_request&status=completed&per_page=100").get("workflow_runs")
+        if not isinstance(found, list):
+            raise ApiError(f"the pull request runs answer for {head} has no workflow_runs list")
+        runs += sorted((r for r in found if r.get("head_sha") == head and r.get("event") == "pull_request"
+                        and r.get("path") == ".github/workflows/ci.yml"), key=lambda r: r["created_at"], reverse=True)[:1]
+    return runs + [r for r in completed("ci.yml") if r.get("head_sha") == target][:1]
+
+
+def page_verdict(target, running):
+    classes, paths = ci_classes.load()
+    if not ancestor(target, "main"):
+        return "no", [f"{target} is not on main"]
+    why = []
+    for name, sha in running:
+        if not ancestor(sha, target):
+            return "full", [f"the pilot's {name} runs {sha}, which is not {target} or an ancestor of it"]
+        names, cap = ([], None) if sha == target else changed(sha, target)
+        if names is None:
+            return "full", [cap]
+        above = sorted(f"{n} ({ci_classes.classify(n, paths)[0]})" for n in names if ci_classes.classify(n, paths)[0] not in PAGE_CLASSES)
+        if above:
+            return "full", [f"since {sha}, which the pilot's {name} runs, {len(above)} changed path(s) are not in the page or docs classes: {', '.join(above[:20])}"]
+        why.append(f"since {sha}, which the pilot's {name} runs, {len(names)} changed path(s), all in the page or docs classes")
+    want = site(target)
+    for run in page_runs(target):
+        said = f"ci.yml run {run['id']} ({run.get('event')}) on {run.get('head_sha')}"
+        if run.get("conclusion") != "success":
+            why.append(f"{said} ended {run.get('conclusion')!r}, not success")
+            continue
+        ended = job_ends(run)
+        not_green = [f"{j} {ended.get(j)}" for j in PAGE_JOBS if ended.get(j) != "success"]
+        if not_green:
+            why.append(f"{said} did not pass the page jobs: {', '.join(not_green)}")
+            continue
+        if site(run["head_sha"]) != want:
+            why.append(f"{said} tested another deploy/front/site tree than {target}'s")
+            continue
+        return "yes", why + [f"{said} passed {' and '.join(PAGE_JOBS)} on the deploy/front/site tree {target} holds"]
+    return "no", why + [f"neither the pull request that made {target} nor a FULL run on it passed {' and '.join(PAGE_JOBS)} on the deploy/front/site tree it holds"]
+
+
 def main():
-    if len(sys.argv) != 2 or not SHA.fullmatch(sys.argv[1]):
-        print("usage: ci_release_evidence.sh <40-hex commit sha>", file=sys.stderr)
+    args = sys.argv[1:]
+    if len(args) == 4 and args[0] == "page" and all(SHA.fullmatch(a) for a in args[1:]):
+        try:
+            said, why = page_verdict(args[1], [("exchange", args[2]), ("page", args[3])])
+        except (ApiError, ci_classes.TableError, KeyError, TypeError, AttributeError) as e:
+            print(f"FAIL: the page evidence could not be read: {e}", file=sys.stderr)
+            sys.exit(2)
+        print(f"{said}: " + "; ".join(why))
+        sys.exit({"yes": 0, "no": 1, "full": 3}[said])
+    if len(args) != 1 or not SHA.fullmatch(args[0]):
+        print("usage: ci_release_evidence.sh <40-hex commit sha> | ci_release_evidence.sh page <commit> <exchange's commit> <page's commit>", file=sys.stderr)
         sys.exit(2)
     try:
-        ok, why = verdict(sys.argv[1])
+        ok, why = verdict(args[0])
     except (ApiError, ci_classes.TableError, KeyError, TypeError, AttributeError) as e:
         print(f"FAIL: the evidence could not be read: {e}", file=sys.stderr)
         sys.exit(2)

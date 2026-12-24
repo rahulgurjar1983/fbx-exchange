@@ -274,6 +274,7 @@ w8() {
     facts="$(host_script facts "$id")"
     readers_first "$facts"
     rules_first "$facts" "$from" "$commit"
+    page_kept "$facts"
     if [ "$(python3 -I "$here/rollout/input.py" "$input" compressed_snapshots)" = true ]; then runs_from "$facts"; fi
   else
     volumes="$(on_host "sudo -n docker volume ls -q")" || refuse "the host's Docker did not list its Docker volumes, so W8 cannot tell whether it holds a journal; run W8 again once Docker answers"
@@ -872,7 +873,7 @@ rules_first() {
   for release in "$@"; do full_replay "$release" "$registry" "$pilots"; done
 }
 runs_from() {
-  local repo want line container ref same known=" " tag kind var rest
+  local repo want line container ref same known=" " tag kind var rest page
   for repo in "${repos[@]}"; do known+="${image_var[$repo]} "; done
   while read -r tag kind var rest; do
     [ "$tag $kind" = "FACT image" ] || continue
@@ -891,13 +892,25 @@ runs_from() {
     [ -n "$line" ] || refuse "live is not the release $from: the host does not name ${image_var[$repo]}, so $repo is new to it, but ECR holds $want for $repo at $from"
     [ "${line##*@}" = "$want" ] || refuse "live is not the release $from: the host's ${image_var[$repo]} is ${line##*@}, ECR has $want for $repo"
   done
+  page="$(fact_of "$1" page_image)"
   while read -r container repo; do
     want="$(digest_of "$repo" "$from")"
     [ "$want" != absent ] || continue
+    if [ "$container" = fbx-front-1 ] && [ -n "$page" ]; then want="${page##*@}"; fi
     line="$(grep -F "FACT running ${container} " <<<"$1" || true)"
     read -r _ _ _ ref same <<<"$line"
     [ "${ref##*@}" = "$want" ] && [ "${same:-}" = yes ] || refuse "live is not the release $from: ${container} runs ${ref:-nothing} (image id matches: ${same:-no}), ECR has $want for $repo"
   done < <(running_pairs)
+}
+page_kept() {
+  local page image
+  page="$(fact_of "$1" page_commit)"
+  image="$(fact_of "$1" page_image)"
+  [ -n "$page$image" ] || return 0
+  [[ "$page" =~ ^[0-9a-f]{40}$ ]] || refuse "the host's /opt/fbx/page.env names no page commit (page_commit: ${page:-empty}); the owner decides"
+  [ "$(digest_of fbx-front "$page")" = "${image##*@}" ] || refuse "the host's /opt/fbx/page.env names $image, which is not ECR's fbx-front image for its page commit $page; the owner decides"
+  git -C "$root" merge-base --is-ancestor "$page" "$commit" 2>/dev/null || refuse "the pilot's page runs $page (a page release, /opt/fbx/page.env), which $commit does not hold: this rollout would put an older page back; roll out a commit that holds it"
+  echo "$step: the pilot's page runs $page (a page release); $commit holds it, so the play's own front image replaces it with a page at least as new"
 }
 u1() {
   local facts line said
@@ -913,6 +926,7 @@ u1() {
   facts="$(host_script facts "$id")"
   readers_first "$facts"
   rules_first "$facts" "$from"
+  page_kept "$facts"
   if [ "$(sign_up_of "$input")" = open ]; then
     line="$(fact_of "$facts" listen_settings)"
     [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
