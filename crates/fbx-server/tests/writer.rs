@@ -19100,6 +19100,357 @@ async fn an_ambiguous_report_with_a_fee_resolved_not_paid_is_refused_and_books_n
     replays_alike(&w, writer).await;
 }
 
+/// Ten minutes after [`PILOT_NOW`]: later than every record of the mainnet journal and every
+/// record a test writes at [`pilot_now`].
+fn pilot_later() -> UtcMicros {
+    UtcMicros::new(PILOT_NOW + 10 * 60 * 1_000_000)
+}
+
+/// Withdrawal 27's first preparation, as the fixture journals it.
+fn w27_first_preparation() -> (CustodyEvent, Position) {
+    let records = mainnet_journal();
+    let Body::Custody(preparation) = records[29].body.clone() else {
+        panic!("the fixture's preparation");
+    };
+    (preparation, records[29].position)
+}
+
+/// Asserts a full replay from the launch of `w`'s journal reaches every snapshot record the
+/// writer wrote in it, and reads all `count` records.
+async fn replays_every_snapshot_from_the_launch(w: &World, count: usize) {
+    let mut reader = JournalDb::connect_read_only(&w.writer_url)
+        .await
+        .expect("a read-only session");
+    let replayed = fbx_server::replay_from_launch(&mut reader)
+        .await
+        .expect("a full replay from the launch reaches the snapshot the writer wrote");
+    assert_eq!(
+        replayed.records,
+        u64::try_from(count).expect("a count"),
+        "{replayed:?}"
+    );
+}
+
+/// Issue #495: a repeated preparation writes nothing and moves nothing, so a snapshot after it
+/// names a state a full replay from the launch reaches.
+#[tokio::test]
+async fn a_repeated_preparation_then_a_snapshot_replays_from_the_launch() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let (preparation, first) = w27_first_preparation();
+    let count = writer.records().await.expect("records").len();
+    assert_eq!(
+        writer
+            .prepared(preparation, pilot_later())
+            .await
+            .expect("a repeat of the journaled preparation"),
+        first,
+        "the repeat answers the first record"
+    );
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "the repeat writes nothing"
+    );
+    writer
+        .snapshot(pilot_later())
+        .await
+        .expect("a snapshot after the repeat");
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+}
+
+/// Issue #495: a preparation refused after the writer read its own clock writes nothing and
+/// moves nothing, so a snapshot after it names a state a full replay from the launch reaches.
+#[tokio::test]
+async fn a_refused_preparation_then_a_snapshot_replays_from_the_launch() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let count = writer.records().await.expect("records").len();
+    refused_because(
+        "a bump with no authorization",
+        writer
+            .prepared(
+                w27_preparation(2, AttemptKind::Bump, 0).event,
+                pilot_later(),
+            )
+            .await,
+        "an attempt that is not one past the withdrawal's last",
+    );
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "the refusal writes nothing"
+    );
+    writer
+        .snapshot(pilot_later())
+        .await
+        .expect("a snapshot after the refusal");
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+}
+
+/// Asserts `result` is a refusal whose reason names `why`.
+fn refused_because<T: std::fmt::Debug>(name: &str, result: Result<T, WriterError>, why: &str) {
+    let e = result.expect_err(name);
+    assert!(
+        e.is_refused() && e.to_string().contains(why),
+        "{name}: {e:?}"
+    );
+}
+
+/// Writes a snapshot right after a refusal, so a state the refusal moved would be in it.
+async fn snapshot_after_the_refusal(writer: &mut Writer) {
+    writer
+        .snapshot(pilot_later())
+        .await
+        .expect("a snapshot right after the refusal");
+}
+
+/// Withdrawal 27's first preparation with a network fee other than the journaled one.
+fn w27_first_preparation_with_other_terms() -> CustodyEvent {
+    let (preparation, _) = w27_first_preparation();
+    let CustodyEvent::Pilot(pilot) = preparation else {
+        panic!("a pilot-rules preparation");
+    };
+    let PilotEvent::Prepared { base, fence } = *pilot else {
+        panic!("a pilot-rules preparation");
+    };
+    let CustodyEvent::WithdrawalPrepared {
+        id,
+        attempt,
+        kind,
+        change,
+        expiry,
+        network_fee,
+        tx,
+        txid,
+    } = *base
+    else {
+        panic!("a withdrawal_prepared");
+    };
+    CustodyEvent::Pilot(Box::new(PilotEvent::Prepared {
+        base: Box::new(CustodyEvent::WithdrawalPrepared {
+            id,
+            attempt,
+            kind,
+            change,
+            expiry,
+            network_fee: network_fee + 1,
+            tx,
+            txid,
+        }),
+        fence,
+    }))
+}
+
+/// Issue #495 review: a repeat of a journaled preparation with other terms is refused by the
+/// repeat's own check, after the writer read its clock, and moves nothing.
+#[tokio::test]
+async fn a_repeat_with_other_terms_is_refused_and_moves_nothing() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let count = writer.records().await.expect("records").len();
+    refused_because(
+        "a repeat of attempt 1 with another fee",
+        writer
+            .prepared(w27_first_preparation_with_other_terms(), pilot_later())
+            .await,
+        "a repeat preparation with different terms",
+    );
+    assert_eq!(writer.records().await.expect("records").len(), count);
+    snapshot_after_the_refusal(&mut writer).await;
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+}
+
+/// Issue #495 review: a preparation the state machine takes but whose kind is not its
+/// authorization's is refused by the preparation's event check and moves nothing.
+#[tokio::test]
+async fn a_preparation_of_another_kind_than_its_authorization_is_refused_and_moves_nothing() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_authorized(&mut writer, 2, "bump", &[W27_COIN, W27_OTHER_COIN])
+        .await
+        .expect("a bump of the send, authorized and not prepared");
+    let count = writer.records().await.expect("records").len();
+    refused_because(
+        "a cancel prepared under a bump's authorization",
+        writer
+            .prepared(
+                w27_preparation(2, AttemptKind::Cancel, 0).event,
+                pilot_later(),
+            )
+            .await,
+        "authorization kind differs",
+    );
+    assert_eq!(writer.records().await.expect("records").len(), count);
+    snapshot_after_the_refusal(&mut writer).await;
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+}
+
+/// Issue #495 review: a recovery preparation whose final completion names another txid is
+/// refused by the completion's check and moves nothing; the right completion is then taken.
+#[tokio::test]
+async fn a_recovery_preparation_refused_by_its_completion_check_moves_nothing() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let bump = w27_ambiguous_with_bump(&mut writer, false).await;
+    let count = writer.records().await.expect("records").len();
+    refused_because(
+        "a recovery completion of another txid",
+        writer
+            .recovery_prepared(
+                bump.event.clone(),
+                Landing {
+                    attempt: 2,
+                    txid: [0x11; 32],
+                    block: block(870_013),
+                    network_fee: bump.fee,
+                },
+                pilot_later(),
+            )
+            .await,
+        "a txid other than the attempt's",
+    );
+    assert_eq!(writer.records().await.expect("records").len(), count);
+    snapshot_after_the_refusal(&mut writer).await;
+    w27_recovered(&mut writer, &bump).await;
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+}
+
+/// Writes withdrawal 27's recovery preparation of `bump` with its final completion, and a
+/// snapshot after it.
+async fn w27_recovered(writer: &mut Writer, bump: &W27Prepared) {
+    writer
+        .recovery_prepared(
+            bump.event.clone(),
+            Landing {
+                attempt: 2,
+                txid: bump.txid,
+                block: block(870_013),
+                network_fee: bump.fee,
+            },
+            pilot_later(),
+        )
+        .await
+        .expect("the mined bump's preparation and its final completion");
+    assert_eq!(w27_books(writer).0, WithdrawalState::Completed);
+    writer
+        .snapshot(pilot_later())
+        .await
+        .expect("a snapshot after the recovery");
+}
+
+/// Issue #495 review: a recovery preparation whose final completion names a block height no
+/// record can carry (above 2^53 - 1) is refused before anything is written or taken, the writer
+/// keeps running, and the right completion is then taken; every snapshot is reached by replay.
+#[tokio::test]
+async fn a_recovery_completion_no_record_can_carry_is_refused_and_moves_nothing() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let bump = w27_ambiguous_with_bump(&mut writer, false).await;
+    let count = writer.records().await.expect("records").len();
+    let reads = w27_reads(&writer);
+    refused_because(
+        "a recovery completion at a height past 2^53 - 1",
+        writer
+            .recovery_prepared(
+                bump.event.clone(),
+                Landing {
+                    attempt: 2,
+                    txid: bump.txid,
+                    block: block(1 << 53),
+                    network_fee: bump.fee,
+                },
+                pilot_later(),
+            )
+            .await,
+        "a number a JSON reader may not read exactly",
+    );
+    assert!(
+        !writer.is_stopped(),
+        "a clean refusal keeps the writer running"
+    );
+    assert_eq!(writer.records().await.expect("records").len(), count);
+    assert_eq!(w27_reads(&writer), reads, "the refusal moves nothing");
+    snapshot_after_the_refusal(&mut writer).await;
+    w27_recovered(&mut writer, &bump).await;
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+}
+
+/// Issue #495, sequence A: withdrawal 27's send is in flight and a bump of it is authorized but
+/// not prepared; custody repeats the send's preparation later and the same pass completes the
+/// withdrawal. The snapshot after it is reached by a full replay from the launch, and by a
+/// restore of the older snapshot, written before the repeat, and its tail.
+#[tokio::test]
+async fn a_repeat_beside_an_unprepared_bump_replays_from_the_launch_and_an_older_snapshot() {
+    let w = world().await;
+    let other = world().await;
+    let records = mainnet_journal();
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_authorized(&mut writer, 2, "bump", &[W27_COIN, W27_OTHER_COIN])
+        .await
+        .expect("a bump of the send, authorized and not prepared");
+    let older = writer
+        .snapshot(pilot_now())
+        .await
+        .expect("the older snapshot, of the unprepared bump");
+    let (preparation, first) = w27_first_preparation();
+    assert_eq!(
+        writer
+            .prepared(preparation, pilot_later())
+            .await
+            .expect("custody repeats the send's preparation"),
+        first,
+        "the repeat answers the first record"
+    );
+    writer
+        .completed(W27, landing_of(&records[32]), pilot_later())
+        .await
+        .expect("the same pass completes the send");
+    let newer = writer
+        .snapshot(pilot_later())
+        .await
+        .expect("the newer snapshot, after the completion");
+    let reads = w27_reads(&writer);
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    replays_every_snapshot_from_the_launch(&w, count).await;
+    older_kept_newer_damaged(&w, &other, older, newer).await;
+    let db = JournalDb::connect(&w.writer_url, "standby", LEASE)
+        .await
+        .expect("the lease is free");
+    let restarted = Writer::start(
+        db,
+        other.store.clone(),
+        records[0].position.generation(),
+        pilot_later(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the older snapshot and its tail reach the newer snapshot record");
+    assert_eq!(
+        restarted.restored_from(),
+        Some(older),
+        "the start restores the older snapshot"
+    );
+    assert_eq!(
+        w27_reads(&restarted),
+        reads,
+        "the restored writer reads as the one that wrote the journal"
+    );
+}
+
 #[tokio::test]
 async fn the_writer_launches_no_pilot_rules_journal() {
     let rehearsal: serde_json::Value = serde_json::from_str(include_str!(
