@@ -529,6 +529,16 @@ correct).** Rework, tests first:
 | Opus P3-12: `mainnet_edge` and `pilot_eth` snapshot fixtures keep the made-up witness | Kept: encoding-only fixtures, never compared with replay |
 | Opus operator note: an already-mined transaction with a fault outside its witness | Added after (d) |
 
+**Measured, round 1 (2026-12-24).** Build server 2: fmt and clippy pass; the fbx-journal suite
+passes 154 and the fbx-server suite 592, none failing. On the round-1 tests commit alone the table
+test fails on its no-input row (`Ok(())`, not B0). Each Rust wrong build turns its own test red:
+the loop on the first input only (`tx.input.iter().take(1)`): the two-input writer test journals
+input 1 signed `SIGHASH_NONE`; `r`'s high-bit condition dropped: the table test refuses the 72-byte
+row by B7; the no-input refusal removed: the table test's no-input row is `Ok(())`. The checker,
+on gurjar: the loop on the first input only turns both two-input plants red ("taken"); `r`'s
+high-bit condition dropped turns the 72-byte row red. `journal_lines.py` exits 0; the selftest
+exits 0, refusing 400 mainnet plants and taking 38.
+
 ## 3. Part B: the caps
 
 ### 3.1 Can today's keys express each number?
