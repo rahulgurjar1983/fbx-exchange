@@ -20463,9 +20463,9 @@ async fn a_request_that_would_queue_past_the_queued_max_is_refused_queue_full_wr
 async fn queued_requests(w: &World) -> i64 {
     let sql = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../deploy/aws/queued-requests.sql"
+        "/../../deploy/sql/queued-requests.sql"
     ))
-    .expect("the operator's queue check, deploy/aws/queued-requests.sql");
+    .expect("the operator's queue check, deploy/sql/queued-requests.sql");
     connect(&w.admin_url)
         .await
         .query_one(sql.as_str(), &[])
