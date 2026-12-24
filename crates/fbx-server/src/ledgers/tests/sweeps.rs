@@ -3960,6 +3960,8 @@ fn bitcoin_bump(spent: &str, destination: &str, house: &str) -> (String, String)
             .assume_checked()
             .script_pubkey()
     };
+    let witness = bitcoin::consensus::encode::deserialize_hex(super::bitcoin_shape::HOUSE_WITNESS)
+        .expect("a witness");
     let tx = bitcoin::Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -3970,7 +3972,7 @@ fn bitcoin_bump(spent: &str, destination: &str, house: &str) -> (String, String)
             },
             script_sig: bitcoin::ScriptBuf::new(),
             sequence: bitcoin::Sequence(0xFFFF_FFFD),
-            witness: bitcoin::Witness::from_slice(&[vec![0x30_u8; 71], vec![0x02_u8; 33]]),
+            witness,
         }],
         output: vec![
             bitcoin::TxOut {

@@ -18111,7 +18111,7 @@ const W27: u64 = 27;
 const W27_SEND_TXID: &str = "3b3b16a5a1b969cd0b3735af1beb9817eb70da874ec726d8bdf33f1c04258d8f";
 const W27_COIN: &str = "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3";
 const BTC_HOUSE_MAINNET: &str = "bc1q7qjvwcn0ae943qldvawkmhaatfvtgxes7mym2g";
-const W27_CANCEL_TX: &str = "02000000000101d38a066f8ff5b1062cbc06ab83e3587ff6bf9597cf84a521ca6bad8978f66a270000000000fdffffff01606d000000000000160014f024c7626fee4b5883ed675d6ddfbd5a58b41b300247307bca8c236050041956911135acf6b87960f8ca1097c8becb680f827413c8449a635411ea35e8b291014f23a077c92caca0ce69996e5846559359835fc92227aa2671ec390aa62102384c07f79d6df7f1926200332c286003fec68a81933b40ecf6d3116b979ffeb400000000";
+const W27_CANCEL_TX: &str = "02000000000101d38a066f8ff5b1062cbc06ab83e3587ff6bf9597cf84a521ca6bad8978f66a270000000000fdffffff01606d000000000000160014f024c7626fee4b5883ed675d6ddfbd5a58b41b30024730440220333a7ab6cfffd4271ec066fabdd8a7c84845db37cc165f6d9e6ceb51bfb3706c02203a97cc10983de926b7630c21b84faf76ffa011ad9317c3ef197762dfc0e69dd601210295736ee7021548ebf327f90115500e4b7c58919daf4de779213ee60bf3bdaebd00000000";
 const W27_CANCEL_TXID: &str = "d6c0254988b9868a66516e9ed77b189d7dc7e3c39036b0c6c5e82d3d3bcd7770";
 const W27_SENT_AT: usize = 32;
 const W27_COMPLETED_AT: usize = 35;
@@ -18189,6 +18189,18 @@ async fn replays_alike(w: &World, writer: Writer) {
 
 /// Writes the cancel of withdrawal 27's coin to the BTC house, authorized and prepared.
 async fn w27_cancel(writer: &mut Writer) {
+    w27_cancel_authorized(writer).await;
+    writer
+        .prepared(
+            w27_cancel_prepared(unhex(W27_CANCEL_TX), txid32(W27_CANCEL_TXID)),
+            pilot_now(),
+        )
+        .await
+        .expect("the cancel's signed bytes");
+}
+
+/// Writes the authorization of the cancel of withdrawal 27's coin to the BTC house.
+async fn w27_cancel_authorized(writer: &mut Writer) {
     writer
         .authorize(
             PilotKind::AttemptAuthorized {
@@ -18209,25 +18221,23 @@ async fn w27_cancel(writer: &mut Writer) {
         )
         .await
         .expect("a cancel of the send's coin");
-    writer
-        .prepared(
-            CustodyEvent::Pilot(Box::new(PilotEvent::Prepared {
-                base: Box::new(CustodyEvent::WithdrawalPrepared {
-                    id: W27,
-                    attempt: 2,
-                    kind: AttemptKind::Cancel,
-                    change: None,
-                    expiry: None,
-                    network_fee: 2_000,
-                    tx: unhex(W27_CANCEL_TX),
-                    txid: txid32(W27_CANCEL_TXID),
-                }),
-                fence: 2,
-            })),
-            pilot_now(),
-        )
-        .await
-        .expect("the cancel's signed bytes");
+}
+
+/// The preparation of withdrawal 27's cancel carrying `tx` with `txid`.
+fn w27_cancel_prepared(tx: Vec<u8>, txid: [u8; 32]) -> CustodyEvent {
+    CustodyEvent::Pilot(Box::new(PilotEvent::Prepared {
+        base: Box::new(CustodyEvent::WithdrawalPrepared {
+            id: W27,
+            attempt: 2,
+            kind: AttemptKind::Cancel,
+            change: None,
+            expiry: None,
+            network_fee: 2_000,
+            tx,
+            txid,
+        }),
+        fence: 2,
+    }))
 }
 
 /// Writes an `attempt_resolved` of withdrawal 27's attempt 1 signed by `keys`.
@@ -18603,9 +18613,16 @@ async fn a_journal_holding_an_ambiguous_not_paid_is_refused_on_replay() {
 /// A coin of the house beside withdrawal 27's, which only its bump spends.
 const W27_OTHER_COIN: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 
+/// The house wallet's witness shape (plan 1zs section 2.5), consensus-encoded: a strict-DER
+/// low-S `SIGHASH_ALL` signature and a 33-byte compressed key, the line checker's generator's for
+/// withdrawal 27's coin. It does not verify; the exchange checks only the shape.
+const HOUSE_WITNESS: &str = "024730440220333a7ab6cfffd4271ec066fabdd8a7c84845db37cc165f6d9e6ceb51bfb3706c02203a97cc10983de926b7630c21b84faf76ffa011ad9317c3ef197762dfc0e69dd601210295736ee7021548ebf327f90115500e4b7c58919daf4de779213ee60bf3bdaebd";
+
 /// A Bitcoin transaction spending `inputs` and paying `outputs`, as custody signs one: its bytes
 /// and its txid.
 fn btc_tx(inputs: &[(&str, u32)], outputs: &[(&str, u64)]) -> (Vec<u8>, [u8; 32]) {
+    let witness = bitcoin::consensus::encode::deserialize_hex::<bitcoin::Witness>(HOUSE_WITNESS)
+        .expect("a witness");
     let tx = bitcoin::Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -18618,7 +18635,7 @@ fn btc_tx(inputs: &[(&str, u32)], outputs: &[(&str, u64)]) -> (Vec<u8>, [u8; 32]
                 },
                 script_sig: bitcoin::ScriptBuf::new(),
                 sequence: bitcoin::Sequence(0xFFFF_FFFD),
-                witness: bitcoin::Witness::from_slice(&[vec![0x30_u8; 71], vec![0x02_u8; 33]]),
+                witness: witness.clone(),
             })
             .collect(),
         output: outputs
@@ -18637,6 +18654,318 @@ fn btc_tx(inputs: &[(&str, u32)], outputs: &[(&str, u64)]) -> (Vec<u8>, [u8; 32]
         bitcoin::consensus::encode::serialize(&tx),
         txid32(&tx.compute_txid().to_string()),
     )
+}
+
+/// A DER signature of the integers `r` and `s`, written as given, then `sighash`.
+fn der_signature(r: &[u8], s: &[u8], sighash: u8) -> Vec<u8> {
+    let mut body = vec![0x02, u8::try_from(r.len()).expect("short")];
+    body.extend_from_slice(r);
+    body.extend([0x02, u8::try_from(s.len()).expect("short")]);
+    body.extend_from_slice(s);
+    let mut signature = vec![0x30, u8::try_from(body.len()).expect("short")];
+    signature.extend(body);
+    signature.push(sighash);
+    signature
+}
+
+/// `control` with `change` made to it.
+fn changed(
+    control: &bitcoin::Transaction,
+    change: impl FnOnce(&mut bitcoin::Transaction),
+) -> bitcoin::Transaction {
+    let mut tx = control.clone();
+    change(&mut tx);
+    tx
+}
+
+/// `control` with input 0's witness `items`.
+fn witnessed(control: &bitcoin::Transaction, items: &[Vec<u8>]) -> bitcoin::Transaction {
+    changed(control, |tx| {
+        tx.input[0].witness = bitcoin::Witness::from_slice(items);
+    })
+}
+
+/// Withdrawal 27's planned cancel with its signed bytes changed so that one rule of the house
+/// wallet's shape breaks (plan 1zs section 2.5): what each is, its transaction, and the rule its
+/// refusal names. Only that rule's field changes, so each would pass every other check.
+fn w27_cancel_plants() -> Vec<(&'static str, bitcoin::Transaction, &'static str)> {
+    let control = bitcoin::consensus::deserialize::<bitcoin::Transaction>(&unhex(W27_CANCEL_TX))
+        .expect("the cancel decodes");
+    let mut plants = w27_cancel_field_plants(&control);
+    plants.extend(w27_cancel_witness_plants(&control));
+    plants
+}
+
+/// The plants of [`w27_cancel_plants`] that change the serialization, a `scriptSig`, the version, a
+/// sequence or the lock time.
+fn w27_cancel_field_plants(
+    control: &bitcoin::Transaction,
+) -> Vec<(&'static str, bitcoin::Transaction, &'static str)> {
+    let mut nested = vec![0x16, 0x00, 0x14];
+    nested.extend([0x5a; 20]);
+    vec![
+        (
+            "legacy serialization",
+            witnessed(control, &[]),
+            "a Bitcoin preparation is in segwit serialization",
+        ),
+        (
+            "a nested-segwit scriptSig",
+            changed(control, |tx| {
+                tx.input[0].script_sig = bitcoin::ScriptBuf::from_bytes(nested);
+            }),
+            "every input of a Bitcoin preparation has an empty scriptSig",
+        ),
+        (
+            "version 1",
+            changed(control, |tx| {
+                tx.version = bitcoin::transaction::Version::ONE;
+            }),
+            "a Bitcoin preparation is version 2",
+        ),
+        (
+            "sequence 0xffffffff",
+            changed(control, |tx| tx.input[0].sequence = bitcoin::Sequence::MAX),
+            "every input of a Bitcoin preparation has sequence 0xfffffffd",
+        ),
+        (
+            "lock time 500,000,000",
+            changed(control, |tx| {
+                tx.lock_time = bitcoin::absolute::LockTime::from_consensus(500_000_000);
+            }),
+            "a Bitcoin preparation's lock time is below 500,000,000",
+        ),
+    ]
+}
+
+/// The plants of [`w27_cancel_plants`] that change input 0's witness: its items, its signature's
+/// encoding, `r`, `s` or hash type byte, or its key.
+fn w27_cancel_witness_plants(
+    control: &bitcoin::Transaction,
+) -> Vec<(&'static str, bitcoin::Transaction, &'static str)> {
+    let signature = control.input[0]
+        .witness
+        .nth(0)
+        .expect("a signature")
+        .to_vec();
+    let key = control.input[0].witness.nth(1).expect("a key").to_vec();
+    let r_len = usize::from(signature[3]);
+    let s_len = usize::from(signature[5 + r_len]);
+    let r = signature[4..4 + r_len].to_vec();
+    let s = signature[6 + r_len..6 + r_len + s_len].to_vec();
+    let order = num_bigint::BigUint::parse_bytes(
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141",
+        16,
+    )
+    .expect("the order");
+    let mut high_s = vec![0x00];
+    high_s.extend((order - num_bigint::BigUint::from_bytes_be(&s)).to_bytes_be());
+    let mut padded_r = vec![0x00];
+    padded_r.extend(&r);
+    let uncompressed = bitcoin::secp256k1::PublicKey::from_slice(&key)
+        .expect("the cancel's key is a point")
+        .serialize_uncompressed()
+        .to_vec();
+    let off_curve = std::iter::once(0x02)
+        .chain([0; 31])
+        .chain([5])
+        .collect::<Vec<u8>>();
+    let items = "every input's witness is exactly a signature and a public key";
+    let range = "every input's signature has r below the curve order and a low s, neither zero";
+    let sighash = "every input's signature ends in sighash byte 0x01 (SIGHASH_ALL)";
+    let point = "every input's public key is a 33-byte compressed point";
+    vec![
+        (
+            "a witness of one item",
+            witnessed(control, std::slice::from_ref(&signature)),
+            items,
+        ),
+        (
+            "a witness of three items",
+            witnessed(control, &[signature.clone(), key.clone(), key.clone()]),
+            items,
+        ),
+        (
+            "an r with excess zero padding",
+            witnessed(control, &[der_signature(&padded_r, &s, 0x01), key.clone()]),
+            "every input's signature is strict DER (BIP 66)",
+        ),
+        (
+            "a high-S signature",
+            witnessed(control, &[der_signature(&r, &high_s, 0x01), key.clone()]),
+            range,
+        ),
+        (
+            "a zero r",
+            witnessed(control, &[der_signature(&[0x00], &s, 0x01), key.clone()]),
+            range,
+        ),
+        (
+            "SIGHASH_NONE",
+            witnessed(control, &[der_signature(&r, &s, 0x02), key.clone()]),
+            sighash,
+        ),
+        (
+            "SIGHASH_SINGLE",
+            witnessed(control, &[der_signature(&r, &s, 0x03), key.clone()]),
+            sighash,
+        ),
+        (
+            "SIGHASH_ALL|ANYONECANPAY",
+            witnessed(control, &[der_signature(&r, &s, 0x81), key]),
+            sighash,
+        ),
+        (
+            "a 65-byte key",
+            witnessed(control, &[signature.clone(), uncompressed]),
+            point,
+        ),
+        (
+            "a 33-byte key whose x is on no point",
+            witnessed(control, &[signature, off_curve]),
+            point,
+        ),
+    ]
+}
+
+/// Withdrawal 27's cancel preparation carrying `tx`, with its txid.
+fn w27_cancel_of(tx: &bitcoin::Transaction) -> CustodyEvent {
+    w27_cancel_prepared(
+        bitcoin::consensus::encode::serialize(tx),
+        txid32(&tx.compute_txid().to_string()),
+    )
+}
+
+/// Plan 1zs section 2.5 (issue #503): the live writer refuses withdrawal 27's cancel whenever
+/// its signed bytes break a rule of the house wallet's shape, naming the rule and writing
+/// nothing, then takes the planned bytes, and a replay from the launch reads alike. A journal
+/// holding the cancel signed `SIGHASH_NONE`, appended past the writer, is refused on replay.
+#[tokio::test]
+async fn a_bitcoin_preparation_off_the_house_wallet_shape_is_refused_live_and_on_replay() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_cancel_authorized(&mut writer).await;
+    let records = writer.records().await.expect("records");
+    for (what, tx, rule) in w27_cancel_plants() {
+        let refused = writer
+            .prepared(w27_cancel_of(&tx), pilot_now())
+            .await
+            .expect_err(what);
+        assert!(
+            refused.to_string().contains(rule),
+            "the writer refuses {what} naming {rule}: {refused}"
+        );
+    }
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        records.len(),
+        "a refused preparation writes nothing"
+    );
+    writer
+        .prepared(
+            w27_cancel_prepared(unhex(W27_CANCEL_TX), txid32(W27_CANCEL_TXID)),
+            pilot_now(),
+        )
+        .await
+        .expect("the planned bytes");
+    replays_alike(&w, writer).await;
+    let (_, none, rule) = w27_cancel_plants()
+        .into_iter()
+        .find(|(what, ..)| *what == "SIGHASH_NONE")
+        .expect("the SIGHASH_NONE plant");
+    let other = world().await;
+    let Err(refused) = try_mainnet_writer_with(
+        &other,
+        &records,
+        &[(Some(PILOT_A001), Body::Custody(w27_cancel_of(&none)))],
+    )
+    .await
+    else {
+        panic!("a journal holding a cancel signed SIGHASH_NONE replayed");
+    };
+    assert!(refused.to_string().contains(rule), "{refused:?}");
+}
+
+/// Withdrawal 27's bump, attempt 2, carrying `tx`: change at output 1 and 2,000 sat of fee.
+fn w27_bump_of(tx: &bitcoin::Transaction) -> CustodyEvent {
+    CustodyEvent::Pilot(Box::new(PilotEvent::Prepared {
+        base: Box::new(CustodyEvent::WithdrawalPrepared {
+            id: W27,
+            attempt: 2,
+            kind: AttemptKind::Bump,
+            change: Some(1),
+            expiry: None,
+            network_fee: 2_000,
+            tx: bitcoin::consensus::encode::serialize(tx),
+            txid: txid32(&tx.compute_txid().to_string()),
+        }),
+        fence: 2,
+    }))
+}
+
+/// Plan 1zs section 2.5, review round 1: the house wallet's shape holds for every input. On
+/// withdrawal 27's bump, which spends both its coins, the live writer refuses the bump when input
+/// 1 alone is signed `SIGHASH_NONE` or alone has sequence `0xfffffffe`, naming the rule and
+/// writing nothing, then takes the planned bump, and a replay from the launch reads alike.
+#[tokio::test]
+async fn a_bitcoin_preparation_off_the_house_wallet_shape_on_its_second_input_is_refused() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_authorized(&mut writer, 2, "bump", &[W27_COIN, W27_OTHER_COIN])
+        .await
+        .expect("a bump of the send on both coins");
+    let (bytes, _) = btc_tx(
+        &[(W27_COIN, 0), (W27_OTHER_COIN, 0)],
+        &[(PILOT_OWNER_BTC, 20_000), (BTC_HOUSE_MAINNET, 8_000)],
+    );
+    let control =
+        bitcoin::consensus::deserialize::<bitcoin::Transaction>(&bytes).expect("the bump decodes");
+    let signature = control.input[1]
+        .witness
+        .nth(0)
+        .expect("a signature")
+        .to_vec();
+    let key = control.input[1].witness.nth(1).expect("a key").to_vec();
+    let r_len = usize::from(signature[3]);
+    let r = signature[4..4 + r_len].to_vec();
+    let s = signature[6 + r_len..signature.len() - 1].to_vec();
+    let records = writer.records().await.expect("records").len();
+    for (what, tx, rule) in [
+        (
+            "input 1 alone signed SIGHASH_NONE",
+            changed(&control, |tx| {
+                tx.input[1].witness =
+                    bitcoin::Witness::from_slice(&[der_signature(&r, &s, 0x02), key]);
+            }),
+            "every input's signature ends in sighash byte 0x01 (SIGHASH_ALL)",
+        ),
+        (
+            "input 1 alone with sequence 0xfffffffe",
+            changed(&control, |tx| {
+                tx.input[1].sequence = bitcoin::Sequence(0xFFFF_FFFE);
+            }),
+            "every input of a Bitcoin preparation has sequence 0xfffffffd",
+        ),
+    ] {
+        let refused = writer
+            .prepared(w27_bump_of(&tx), pilot_now())
+            .await
+            .expect_err(what);
+        assert!(
+            refused.to_string().contains(rule),
+            "the writer refuses {what} naming {rule}: {refused}"
+        );
+    }
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        records,
+        "a refused preparation writes nothing"
+    );
+    writer
+        .prepared(w27_bump_of(&control), pilot_now())
+        .await
+        .expect("the planned bump");
+    replays_alike(&w, writer).await;
 }
 
 /// The outpoints `coins` spend, each at output 0.

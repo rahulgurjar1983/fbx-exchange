@@ -426,6 +426,16 @@ pilot-rules journal is retained anywhere has to be measured, not inferred (Codex
   PR A's description records the inventory output for the pilot and staging. That output is the
   evidence that no pilot-rules journal is exposed before PRs B and C merge.
 
+**Later checks made in place under this condition.**
+- Plan 1zs section 2.5 (issue #503): a pilot-rules Bitcoin preparation's signed bytes must have
+  the house wallet's shape (segwit, version 2, sequence `0xfffffffd`, a height lock time, and each
+  witness a strict-DER low-S `SIGHASH_ALL` signature and a 33-byte key). It is a new replay check
+  reachable only in a pilot-rules journal (`ledgers.rs:4269-4271`); no grammar, kind or snapshot
+  layout changes. Two pilot-rules vector lines get generator-made witnesses of that shape, and no
+  line is added. An older release accepts everything this one writes, so a rollback replays the
+  journal; a journal an older release wrote is covered by condition 2's full replay. It must merge
+  before G5.
+
 ## 8b. The full replay, run for real (follow-up PR)
 
 Codex reviewed the follow-up PR at `a34c24b0`: REWORK, with two P2s. P2-1: a role with no
