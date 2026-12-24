@@ -824,7 +824,7 @@ OWNER_WALLET_DIGESTS = {f"owner wallet {i}": bytes.fromhex(h) for i, h in enumer
     "ec043f7f3da6738fbccc1e99f208aad725f4447d2d76cc4eb18456f8319cbd00",
     "1bae2e472bf9dd89980d02960ad4048363cd67d5014d02a0c330d329aad7123d",
     "dd0e6a3f66ae129823c76d3d2a6c25501536804b7e275ea9218589ddfb5f0b31",
-]), 1)}
+], 1)}
 
 
 def label_digest(label):
