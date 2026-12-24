@@ -35,6 +35,9 @@ pub enum SkipReason {
     Late,
     /// The writer was not running at the time.
     Restart,
+    /// A pilot-rules journal's `market_halt` is on: record format 2 only (plan 1zt section 5.1,
+    /// decision 8).
+    MarketHalted,
 }
 
 impl SkipReason {
@@ -45,6 +48,7 @@ impl SkipReason {
             Self::Outcome => "outcome",
             Self::Late => "late",
             Self::Restart => "restart",
+            Self::MarketHalted => "market_halted",
         }
     }
 
@@ -55,6 +59,7 @@ impl SkipReason {
             "outcome" => Ok(Self::Outcome),
             "late" => Ok(Self::Late),
             "restart" => Ok(Self::Restart),
+            "market_halted" => Ok(Self::MarketHalted),
             other => Err(JournalError::new("unknown seal skip reason", other)),
         }
     }
@@ -661,6 +666,12 @@ impl Body {
     }
 
     fn launch_from_value(value: Value, format: RecordFormat) -> Result<Self, JournalError> {
+        if value.get("certification_profile").is_some() {
+            return Err(JournalError::new(
+                "a certification profile launch, which Rust reads from plan 1zt slice 1",
+                "certification_profile",
+            ));
+        }
         if format == RecordFormat::One {
             let w: LaunchWire = from_value(value)?;
             if w.assets != format_1_assets() {
@@ -810,9 +821,16 @@ impl Body {
             }
             "seal_skipped" => {
                 let w: SkipWire = from_value(value)?;
+                let reason = SkipReason::parse(&w.reason)?;
+                if reason == SkipReason::MarketHalted && format == RecordFormat::One {
+                    return Err(JournalError::new(
+                        "market_halted is a record format 2 skip reason",
+                        w.reason,
+                    ));
+                }
                 Self::SealSkipped {
                     scheduled: parse_time(&w.scheduled)?,
-                    reason: SkipReason::parse(&w.reason)?,
+                    reason,
                 }
             }
             "region_loss_recovery" => {

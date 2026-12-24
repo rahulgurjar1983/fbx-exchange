@@ -76,7 +76,7 @@ pub type Call = (
 
 /// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15, 17, 20 and
 /// 22), in the order its journaled calls run.
-pub const CALLS: [Call; 48] = [
+pub const CALLS: [Call; 50] = [
     (
         Listener::Custody,
         "POST",
@@ -251,6 +251,22 @@ pub const CALLS: [Call; 48] = [
         "/internal/v1/execution_failed",
         Lease::Fenced,
         Some(("attempt_execution_failed", Journal::PilotRules)),
+        Repeat::Answers,
+    ),
+    (
+        Listener::Custody,
+        "POST",
+        "/internal/v1/recovered",
+        Lease::Fenced,
+        Some(("withdrawal_prepared", Journal::PilotRules)),
+        Repeat::Answers,
+    ),
+    (
+        Listener::Custody,
+        "POST",
+        "/internal/v1/recovered_executed",
+        Lease::Fenced,
+        Some(("withdrawal_prepared", Journal::PilotRules)),
         Repeat::Answers,
     ),
     (

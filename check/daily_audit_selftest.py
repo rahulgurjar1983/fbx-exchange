@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -396,10 +397,14 @@ def main():
         wf, ci = None, None
         claim("D12 workflow", False, f"unreadable: {e}")
     if wf is not None:
-        pinned = [s["with"]["tool"] for s in ci["jobs"]["check"]["steps"] if "taiki-e/install-action" in str(s.get("uses"))][0]
-        ci_versions = dict(t.split("@") for t in pinned.split(","))
+        def cargo_tools(steps):
+            return [shlex.split(str(s["run"]))[2:] for s in steps if str(s.get("run", "")).startswith("check/ci_cargo_tools.sh check/ci_cargo_tools.pins ")]
+        pinned = cargo_tools(ci["jobs"]["check"]["steps"])
+        ci_versions = dict(t.split("@") for t in pinned[0]) if len(pinned) == 1 else {}
         env = wf.get("env", {})
-        claim("D12 pins", ci_versions.get("cargo-audit") == env.get("CARGO_AUDIT_VERSION") and ci_versions.get("cargo-deny") == env.get("CARGO_DENY_VERSION"), f"ci.yml {ci_versions}, daily audit {env}")
+        daily = cargo_tools(wf.get("jobs", {}).get("daily-audit", {}).get("steps", []))
+        used = [] if wf.get("jobs") is None else [s.get("uses") for j in wf["jobs"].values() for s in j.get("steps", []) if "install-action" in str(s.get("uses", "")).lower()]
+        claim("D12 pins", ci_versions.get("cargo-audit") == env.get("CARGO_AUDIT_VERSION") and ci_versions.get("cargo-deny") == env.get("CARGO_DENY_VERSION") and daily == [["cargo-audit@$CARGO_AUDIT_VERSION", "cargo-deny@$CARGO_DENY_VERSION"]] and used == [], f"ci.yml {ci_versions}, daily audit {env}, its cargo tools {daily}, install-action steps {used}")
         jobs = wf.get("jobs", {})
         writers = sorted(j for j, spec in jobs.items() if (spec.get("permissions") or {}).get("issues") == "write")
         filing = sorted(j for j in jobs if j.endswith("-file"))

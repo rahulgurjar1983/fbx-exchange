@@ -5,7 +5,9 @@ It is encoding 3 (`snapshot_encoding_3.md`) with the changes below; where this f
 encoding 3's text stands. This file names every field it adds or changes, its CBOR type and its
 place. `snapshot_encoding_4_state.json` holds one fixed writer state in the JSON form below.
 `snapshot_encoding_4.py` encodes that state from these files alone, and writes its bytes and their
-SHA-256 to `snapshot_encoding_4.hex`. The Rust encoder must make exactly those bytes from the same
+SHA-256 to `snapshot_encoding_4.hex`. It and `snapshot_encoding_5.py` share one encoder,
+`snapshot_encoding.py`, whose `VERSIONS` table holds the only differences: the format number, the
+default files, and whether `book.batches` keeps only the batches a live, rotation or sealed order names. The Rust encoder must make exactly those bytes from the same
 state, and the Rust decoder must read them back to it.
 
 The mainnet fixture `snapshot_encoding_4_mainnet_state.json` is the mainnet journal at record 48,
@@ -113,6 +115,14 @@ times are microseconds since the epoch, as in encoding 3.
 | `sender_nonces` | Plan 1zr. Arrays [`network`, `address`, nonce (uint up to 2^53 − 1)], by network then address: each sender's highest nonce consumed by a live final record of ours (a failure spender whose txid two attempts of the operation share is the lower-numbered attempt). One entry per sender that has consumed a nonce, none for any other. |
 | `deposit_day` | Plan 1zs. Pairs [`asset` (`BTC` or `USDT`), `amount`], by asset: each asset's `deposit_day` in force (plan 1zs section 3.2). |
 | `deposit_daily` | Plan 1zs. Arrays [`account`, `asset` (`BTC` or `USDT`), map `day` (uint), `amount`], by account then asset: the account's credits of the asset on the UTC day of its newest credit (plan 1zs section 3.2). No entry before its first credit. |
+| `kill_switches` | Plan 1zt. Map `market_halt`, `deposits_stop`, `withdrawals_stop`, in that order, each null when off, or a map of the switch's active stop (its `on:true` record): `position`, then its scope, `book` (text, exactly `BTC-USDT`) for `market_halt` and `rail` (exactly null, every rail) for the other two. Each `seq` is at most the snapshot's, and no two are equal. |
+| `switch_nonces` | Plan 1zt. Map `stop`, `resume`, each an array of `nonce`, rising, unique: every `on:true` and every `on:false` nonce of the three kinds. `stop` has exactly as many entries as `resume` plus the non-null `kill_switches`. |
+| `held` | Plan 1zt. Arrays [`position` (the arrival's disposition record), `identity`, `occurrence`, `seat` (`account`)], by position rising, identities unique: the live arrivals a deposits stop holds. Each position's `seq` is at most the snapshot's; each identity and occurrence is a `custody.dispositions` entry that is live, `suspense`, not credited out, with reason `rail_stopped`, and `custody.addresses` binds its identity's `to` on its rail to `seat`. Empty until plan 1zt slice 2, which a restore names when it refuses a non-empty one. |
+| `certification_profile` | Plan 1zt. Bool: true exactly when the journal's `launch` carries `certification_profile` (spec 1m section 1). |
+
+**Plan 1zt's form.** The four keys from `kill_switches` to `certification_profile` are required
+in every `pilot` map, after plan 1zs's group (plan 1zt section 5.1, decision 9); a map without
+them is refused ("pilot: keys"). Encoding 5's `pilot` map takes them in the same place.
 
 **Plan 1zs's form.** Plan 1zs's group is required in every `pilot` map (plan 1zs section 4,
 "Slice 15, part 1"): the keys `clock_high`, `deposit_day` and `deposit_daily`; on each `authorizations` entry

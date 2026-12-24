@@ -124,6 +124,22 @@ def main():
         if outcome:
             failures.append(f"the encoder takes an execution whose state_before is requested: {outcome}")
 
+        switches = load("snapshot_encoding_4_kill_switches_state.json")
+        switches["format"] = 5
+        outcome = taken(ENCODER, switches, out)
+        if outcome:
+            failures.append(f"the encoder refuses plan 1zt's kill-switch state: {outcome}")
+        for key in ("kill_switches", "switch_nonces", "held", "certification_profile"):
+            dropped = copy.deepcopy(switches)
+            dropped["pilot"].pop(key)
+            outcome = refused(ENCODER, dropped, out, "pilot: keys")
+            if outcome:
+                failures.append(f"the encoder takes a pilot map without {key}: {outcome}")
+        omitted = copy.deepcopy(switches)
+        omitted["pilot"]["kill_switches"]["withdrawals_stop"] = None
+        outcome = refused(ENCODER, omitted, out, "switch_nonces: the stops are not the resumes plus the active stops")
+        if outcome:
+            failures.append(f"the encoder takes a pilot map that omits an active stop: {outcome}")
         pilot = load("snapshot_encoding_4_mainnet_state.json")
         pilot["format"] = 5
         outcome = taken(ENCODER, pilot, out)

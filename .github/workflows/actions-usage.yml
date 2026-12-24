@@ -1,0 +1,29 @@
+name: actions-usage
+
+on:
+  schedule:
+    - cron: "41 7 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: actions-usage
+  cancel-in-progress: false
+
+jobs:
+  actions-usage:
+    name: GitHub Actions usage per actor, month to date, in one issue
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: actions-usage v1.2.4, wall-clock minutes of this repo's workflow runs per triggering actor, written to the open issue labelled actions-usage
+        uses: gary-quinn/actions-usage@7dcaa0fec3cfc5cac39959067ebc71fe778e9e37
+        with:
+          mode: issue
+          repos: ${{ github.repository }}
+          issue-title: GitHub Actions usage, month to date
+          issue-labels: actions-usage

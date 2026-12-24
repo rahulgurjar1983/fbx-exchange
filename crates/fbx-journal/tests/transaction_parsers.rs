@@ -1,6 +1,6 @@
 #![doc = "Transaction parser tests."]
 
-use fbx_journal::{bitcoin_transaction, ethereum_transaction};
+use fbx_journal::{BitcoinShape, bitcoin_shape, bitcoin_transaction, ethereum_transaction};
 use num_bigint::BigUint;
 use serde_json::Value;
 
@@ -164,4 +164,148 @@ fn ethereum_rejects_noncanonical_type_two_transactions() {
     let mut trailing = tx;
     trailing.push(0);
     assert!(ethereum_transaction(&trailing).is_none());
+}
+
+/// Plan 1zs section 2.5, B0: the house wallet's shape check takes the mainnet vectors' Bitcoin
+/// preparation and reads nothing but one whole transaction, so a trailing or a missing byte is
+/// refused by its own rule even where no earlier parse ran.
+#[test]
+fn the_house_wallet_shape_check_reads_only_one_whole_transaction() {
+    let (tx, _) = fixture(0);
+    assert_eq!(bitcoin_shape(&tx), Ok(()));
+    let mut trailing = tx.clone();
+    trailing.push(0);
+    assert_eq!(bitcoin_shape(&trailing), Err(BitcoinShape::Whole));
+    assert_eq!(bitcoin_shape(&tx[..tx.len() - 1]), Err(BitcoinShape::Whole));
+    assert_eq!(
+        BitcoinShape::Whole.rule(),
+        "a Bitcoin preparation is one whole consensus-encoded transaction"
+    );
+}
+
+/// A DER signature of the integers `r` and `s`, written as given, then `inside` within the
+/// sequence after them, then `flag`.
+fn der(r: &[u8], s: &[u8], inside: &[u8], flag: &[u8]) -> Vec<u8> {
+    let mut body = vec![0x02, u8::try_from(r.len()).unwrap()];
+    body.extend_from_slice(r);
+    body.extend([0x02, u8::try_from(s.len()).unwrap()]);
+    body.extend_from_slice(s);
+    body.extend_from_slice(inside);
+    let mut signature = vec![0x30, u8::try_from(body.len()).unwrap()];
+    signature.extend(body);
+    signature.extend_from_slice(flag);
+    signature
+}
+
+/// The mainnet vectors' Bitcoin preparation with input 0's signature `signature`.
+fn signed_with(signature: Vec<u8>) -> Vec<u8> {
+    let (raw, _) = fixture(0);
+    let mut tx = bitcoin::consensus::deserialize::<bitcoin::Transaction>(&raw).unwrap();
+    let key = tx.input[0].witness.nth(1).unwrap().to_vec();
+    tx.input[0].witness = bitcoin::Witness::from_slice(&[signature, key]);
+    bitcoin::consensus::serialize(&tx)
+}
+
+/// Plan 1zs section 2.5, review round 1: each signature boundary of B7 and B8 is taken or refused
+/// by its own rule, the same rows as the line checker's selftest, and a segwit marker with no input
+/// is B0.
+#[test]
+fn the_house_wallet_shape_takes_and_refuses_each_signature_boundary() {
+    let (raw, _) = fixture(0);
+    let tx = bitcoin::consensus::deserialize::<bitcoin::Transaction>(&raw).unwrap();
+    let vector = tx.input[0].witness.nth(0).unwrap().to_vec();
+    let r_len = usize::from(vector[3]);
+    let r = vector[4..4 + r_len].to_vec();
+    let s = vector[6 + r_len..vector.len() - 1].to_vec();
+    assert!(
+        r[0] < 0x80 && s[0] < 0x80,
+        "the vector's r and s need no padding"
+    );
+    let mut high_r = vec![0x00, 0x80];
+    high_r.extend([0x11; 31]);
+    let mut negative = vec![0x80];
+    negative.extend([0x11; 31]);
+    let mut padded_s = vec![0x00];
+    padded_s.extend(&s);
+    let half = BigUint::parse_bytes(
+        b"7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0",
+        16,
+    )
+    .unwrap();
+    let above_half = (&half + BigUint::from(1_u8)).to_bytes_be();
+    let half = half.to_bytes_be();
+    let mut long = der(&r, &s, &[], &[0x01]);
+    long[1] += 1;
+    let rows: Vec<(&str, Vec<u8>, Result<(), BitcoinShape>)> = vec![
+        (
+            "a 72-byte signature, r at least 2^255 with its pad",
+            der(&high_r, &s, &[], &[0x01]),
+            Ok(()),
+        ),
+        ("s exactly n/2", der(&r, &half, &[], &[0x01]), Ok(())),
+        (
+            "the 9-byte r = 1, s = 1",
+            der(&[1], &[1], &[], &[0x01]),
+            Ok(()),
+        ),
+        (
+            "a negative r",
+            der(&negative, &s, &[], &[0x01]),
+            Err(BitcoinShape::Der),
+        ),
+        (
+            "a negative s",
+            der(&r, &negative, &[], &[0x01]),
+            Err(BitcoinShape::Der),
+        ),
+        (
+            "a zero-length r",
+            der(&[], &s, &[], &[0x01]),
+            Err(BitcoinShape::Der),
+        ),
+        (
+            "a sequence length one too long",
+            long,
+            Err(BitcoinShape::Der),
+        ),
+        (
+            "s with excess zero padding",
+            der(&r, &padded_s, &[], &[0x01]),
+            Err(BitcoinShape::Der),
+        ),
+        (
+            "a byte inside the sequence after s",
+            der(&r, &s, &[0x00], &[0x01]),
+            Err(BitcoinShape::Der),
+        ),
+        (
+            "no flag byte",
+            der(&r, &s, &[], &[]),
+            Err(BitcoinShape::Der),
+        ),
+        (
+            "s = n/2 + 1",
+            der(&r, &above_half, &[], &[0x01]),
+            Err(BitcoinShape::Range),
+        ),
+        (
+            "r = 0",
+            der(&[0], &s, &[], &[0x01]),
+            Err(BitcoinShape::Range),
+        ),
+        (
+            "s = 0",
+            der(&r, &[0], &[], &[0x01]),
+            Err(BitcoinShape::Range),
+        ),
+    ];
+    assert_eq!(rows[0].1.len(), 72, "the padded-r signature is 72 bytes");
+    for (what, signature, want) in rows {
+        assert_eq!(bitcoin_shape(&signed_with(signature)), want, "{what}");
+    }
+    assert_eq!(
+        bitcoin_shape(&[2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]),
+        Err(BitcoinShape::Whole),
+        "a segwit marker with no input"
+    );
 }

@@ -1,8 +1,8 @@
 use super::{
-    AccountId, CustodyEvent, JournalError, Map, OperatorKey, OperatorSignature, Value, address,
-    addressed, amount_126, attempt_money, block, check_address, check_from_1, check_rail,
-    check_signers, check_text, disposition, field, fields, from_1, hex, hex_bytes, json, ledger_of,
-    list, parse_hex32, parse_hex128, parse_time, rising, signers, text,
+    AccountId, CustodyEvent, Generation, JournalError, Map, OperatorKey, OperatorSignature,
+    Position, Value, address, addressed, amount_126, attempt_money, block, check_address,
+    check_from_1, check_rail, check_signers, check_text, disposition, field, fields, from_1, hex,
+    hex_bytes, json, ledger_of, list, parse_hex32, parse_hex128, parse_time, rising, signers, text,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,55 @@ pub struct Outpoint {
     pub txid: String,
     /// The vout.
     pub vout: u32,
+}
+
+/// The active stop a kill switch's resume names (plan 1zt section 5.1, decision 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PilotStop {
+    /// The stop's generation.
+    pub r#gen: String,
+    /// The stop's sequence number.
+    pub seq: u64,
+}
+
+/// One of the three kill switches of a pilot-rules journal (plan 1zt section 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KillSwitch {
+    /// `market_halt`: place, modify and clearing stop at a batch boundary.
+    MarketHalt,
+    /// `deposits_stop`: eligible bound-address arrivals are held without credit.
+    DepositsStop,
+    /// `withdrawals_stop`: new user requests and send or bump authorizations are refused.
+    WithdrawalsStop,
+}
+
+impl KillSwitch {
+    /// The three, in encoding 4's `kill_switches` order.
+    pub const ALL: [Self; 3] = [Self::MarketHalt, Self::DepositsStop, Self::WithdrawalsStop];
+
+    /// The record kind, which is also the switch's key in encoding 4's `kill_switches`.
+    #[must_use]
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Self::MarketHalt => "market_halt",
+            Self::DepositsStop => "deposits_stop",
+            Self::WithdrawalsStop => "withdrawals_stop",
+        }
+    }
+}
+
+/// What a kill switch record says (plan 1zt section 5.1, decisions 2 and 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchRecord {
+    /// The switch.
+    pub switch: KillSwitch,
+    /// True for a stop, false for a resume.
+    pub on: bool,
+    /// The active stop a resume names; `None` for a stop.
+    pub stop: Option<Position>,
+    /// The record's nonce, in the stop domain for a stop and the resume domain for a resume.
+    pub nonce: u128,
 }
 
 /// Bitcoin outpoints or an Ethereum nonce in an authorization.
@@ -177,6 +226,45 @@ pub enum PilotKind {
         /// The rail.
         rail: String,
     },
+    /// A `MarketHalt` record (plan 1zt).
+    MarketHalt {
+        /// The book it halts: in this format only the one listed book, the whole pilot.
+        book: String,
+        /// The nonce.
+        nonce: String,
+        /// True for a stop, false for a resume.
+        on: bool,
+        /// The operators.
+        operators: Vec<PilotSignature>,
+        /// The active stop a resume names.
+        stop: Option<PilotStop>,
+    },
+    /// A `DepositsStop` record (plan 1zt).
+    DepositsStop {
+        /// The rail it stops: in this format only `None`, every rail.
+        rail: Option<String>,
+        /// The nonce.
+        nonce: String,
+        /// True for a stop, false for a resume.
+        on: bool,
+        /// The operators.
+        operators: Vec<PilotSignature>,
+        /// The active stop a resume names.
+        stop: Option<PilotStop>,
+    },
+    /// A `WithdrawalsStop` record (plan 1zt).
+    WithdrawalsStop {
+        /// The rail it stops: in this format only `None`, every rail.
+        rail: Option<String>,
+        /// The nonce.
+        nonce: String,
+        /// True for a stop, false for a resume.
+        on: bool,
+        /// The operators.
+        operators: Vec<PilotSignature>,
+        /// The active stop a resume names.
+        stop: Option<PilotStop>,
+    },
 }
 
 /// A format-2 mainnet pilot body or a mainnet amendment of an existing body.
@@ -222,6 +310,9 @@ const KINDS: &[&str] = &[
     "rail_resumed",
     "rail_closing",
     "funding_stop",
+    "market_halt",
+    "deposits_stop",
+    "withdrawals_stop",
 ];
 
 impl PilotEvent {
@@ -248,7 +339,7 @@ impl PilotEvent {
         let f = value
             .as_object()
             .ok_or_else(|| JournalError::new("not a pilot body", kind))?;
-        if let Some(rail) = f.get("rail") {
+        if let Some(rail) = f.get("rail").filter(|r| !r.is_null()) {
             check_rail(
                 rail.as_str()
                     .ok_or_else(|| JournalError::new("invalid rail", kind))?,
@@ -283,7 +374,28 @@ impl PilotEvent {
             block(field(f, "block")?)?;
         }
         if f.contains_key("operators") {
-            if kind == "rail_paused" {
+            if let Some(on) = KillSwitch::ALL
+                .iter()
+                .any(|s| s.kind() == kind)
+                .then(|| f.get("on").and_then(Value::as_bool))
+            {
+                let signatures = list(f, "operators")?;
+                if signatures.len() != if on == Some(true) { 1 } else { 2 } {
+                    return Err(JournalError::new(
+                        "a stop carries one operator's signature and a resume both",
+                        signatures.len(),
+                    ));
+                }
+                if signatures.len() == 2 {
+                    check_signers(&signers(f)?)?;
+                } else {
+                    for signature in signatures {
+                        let signature = fields(signature, &["operator", "signature"])?;
+                        text(signature, "operator")?.parse::<OperatorKey>()?;
+                        hex_bytes::<64>(text(signature, "signature")?)?;
+                    }
+                }
+            } else if kind == "rail_paused" {
                 let signatures = list(f, "operators")?;
                 if signatures.len() > 1 {
                     return Err(JournalError::new(
@@ -358,6 +470,37 @@ impl PilotEvent {
             {
                 return Err(JournalError::new("invalid pause cause", cause));
             }
+            PilotKind::MarketHalt { book, .. } if book != crate::kinds::BOOK => {
+                return Err(JournalError::new(
+                    "a kill switch covers the whole pilot: market_halt's book is the one listed book",
+                    book,
+                ));
+            }
+            PilotKind::DepositsStop {
+                rail: Some(rail), ..
+            }
+            | PilotKind::WithdrawalsStop {
+                rail: Some(rail), ..
+            } => {
+                return Err(JournalError::new(
+                    "a kill switch covers the whole pilot: a deposits or withdrawals switch's rail is null, every rail",
+                    rail,
+                ));
+            }
+            PilotKind::MarketHalt { on, stop, .. }
+            | PilotKind::DepositsStop { on, stop, .. }
+            | PilotKind::WithdrawalsStop { on, stop, .. } => {
+                if *on != stop.is_none() {
+                    return Err(JournalError::new(
+                        "a stop's stop is null and a resume's is a position",
+                        on,
+                    ));
+                }
+                if let Some(stop) = stop {
+                    parse_hex128(&stop.r#gen)?;
+                    check_from_1("stop seq", stop.seq)?;
+                }
+            }
             PilotKind::OwnerWalletAdded { .. }
             | PilotKind::OwnerWalletRemoved { .. }
             | PilotKind::OwnerWalletConfirmed { .. }
@@ -368,6 +511,45 @@ impl PilotEvent {
             | PilotKind::FundingStop { .. } => {}
         }
         Ok(())
+    }
+
+    /// The switch, direction, named stop and nonce of a kill switch record; `None` for any other
+    /// record.
+    pub(super) fn kill_switch(&self) -> Option<Result<SwitchRecord, JournalError>> {
+        let (switch, nonce, on, stop) = match self {
+            Self::Kind(PilotKind::MarketHalt {
+                nonce, on, stop, ..
+            }) => (KillSwitch::MarketHalt, nonce, on, stop),
+            Self::Kind(PilotKind::DepositsStop {
+                nonce, on, stop, ..
+            }) => (KillSwitch::DepositsStop, nonce, on, stop),
+            Self::Kind(PilotKind::WithdrawalsStop {
+                nonce, on, stop, ..
+            }) => (KillSwitch::WithdrawalsStop, nonce, on, stop),
+            Self::Kind(_)
+            | Self::Deposit { .. }
+            | Self::Prepared { .. }
+            | Self::Zr(_)
+            | Self::HouseAddress { .. } => return None,
+        };
+        let read = || {
+            let stop = stop
+                .as_ref()
+                .map(|s| {
+                    Ok::<_, JournalError>(Position::new(
+                        Generation::new(parse_hex128(&s.r#gen)?),
+                        s.seq,
+                    ))
+                })
+                .transpose()?;
+            Ok(SwitchRecord {
+                switch,
+                on: *on,
+                stop,
+                nonce: parse_hex128(nonce)?,
+            })
+        };
+        Some(read())
     }
 
     fn amendment(kind: &str, value: &Value) -> Result<Self, JournalError> {
@@ -445,6 +627,9 @@ impl PilotEvent {
                 PilotKind::RailResumed { .. } => "rail_resumed",
                 PilotKind::RailClosing { .. } => "rail_closing",
                 PilotKind::FundingStop { .. } => "funding_stop",
+                PilotKind::MarketHalt { .. } => "market_halt",
+                PilotKind::DepositsStop { .. } => "deposits_stop",
+                PilotKind::WithdrawalsStop { .. } => "withdrawals_stop",
             },
             Self::Zr(event) => event.kind(),
             Self::Deposit { base, .. }

@@ -1,0 +1,131 @@
+{
+ "operator_secrets": [
+  "14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8",
+  "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d"
+ ],
+ "journals": [
+  {
+   "name": "mainnet_switches",
+   "lines": [
+    {
+     "line": "{\"account\":null,\"body\":{\"assets\":[{\"asset\":\"BTC\",\"scale\":8},{\"asset\":\"ETH\",\"scale\":18},{\"asset\":\"TRX\",\"scale\":6},{\"asset\":\"USDT\",\"scale\":6}],\"limits\":{\"BTC\":{\"ceiling\":\"2100000000000000\",\"day\":\"1800000\",\"deposit_day\":\"180000\",\"exchange_day\":\"1800000\",\"net\":\"90000\"},\"ETH\":{\"ceiling\":\"1000000000000000000000000000\",\"day\":null,\"deposit_day\":null,\"exchange_day\":null,\"net\":null},\"TRX\":{\"ceiling\":\"1000000000000000000\",\"day\":null,\"deposit_day\":null,\"exchange_day\":null,\"net\":null},\"USDT\":{\"ceiling\":\"1000000000000000000\",\"day\":\"1000000000\",\"deposit_day\":\"100000000\",\"exchange_day\":\"1000000000\",\"net\":\"50000000\"}},\"markets\":{\"BTC-USDT\":{\"max_lots\":10000,\"max_open\":200,\"max_price\":10000000000,\"max_value\":\"1000000000000\",\"min_price\":1}},\"operators\":[\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\"],\"rails\":[{\"minimum\":\"10000\",\"rail\":\"BTC/bitcoin\",\"token\":null},{\"minimum\":\"0\",\"rail\":\"ETH/ethereum\",\"token\":null},{\"minimum\":\"1000000\",\"rail\":\"USDT/ethereum\",\"token\":\"0xdac17f958d2ee523a2206206994597c13d831ec7\"}],\"rule_version\":2},\"fmt\":2,\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"kind\":\"launch\",\"prev\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"time\":\"2026-11-20T00:00:00.000000Z\"}",
+     "hash": "77e027551625f4bd6b97af6c266c8e7c7decb4f3bb38ae5db8288f2b7e8a930f"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"base\":\"BTC\",\"book\":\"BTC-USDT\",\"exercise_style\":null,\"expiry\":null,\"instrument_id\":null,\"lot\":10000,\"max_lots\":10000000,\"option_type\":null,\"product\":\"spot\",\"quote\":\"USDT\",\"rule_version\":2,\"settlement\":\"USDT\",\"settlement_style\":null,\"strike\":null,\"tick\":10000},\"fmt\":2,\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"kind\":\"book_listed\",\"prev\":\"77e027551625f4bd6b97af6c266c8e7c7decb4f3bb38ae5db8288f2b7e8a930f\",\"seq\":2,\"time\":\"2026-11-20T00:00:00.000000Z\"}",
+     "hash": "00835721faf813053ee2fdd87e5c100228b4b44ae934cc0e45c002beb96e9420"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"book\":\"BTC-USDT\",\"nonce\":\"bcc9ac4c62bf42012b900be0d9ff3a8c\",\"on\":true,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"eb9765811cabf46ca7c5914c7eae394643da3e4df87e1ba6c72424f8289d7afdabee666c6684ab9e0e1fe06bf17071bd1dbd30b686a8967d687141d86dd46d09\"}],\"stop\":null},\"fmt\":2,\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"kind\":\"market_halt\",\"prev\":\"00835721faf813053ee2fdd87e5c100228b4b44ae934cc0e45c002beb96e9420\",\"seq\":3,\"time\":\"2026-11-20T00:01:00.000000Z\"}",
+     "hash": "95dfee13d42ff84352782ca86af5df1026d8edbf70a9dac6f02da261d1522fa4"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"book\":\"BTC-USDT\",\"nonce\":\"0cc98ef673e45acfb6bb66e3c0e8e925\",\"on\":false,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"de29256503b7b6a0d3edee8f1f12f54110975f7698b82f32a0743feb1e45e245a3be4a754f9d73d68191b8003951790d259625e41fb2ba3e9eff5d7c8805ba0f\"},{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"7f06859c8d8745bd59294da2a05d18c89c0ea270ec3dd7259dd605c92d2a49a50ece0eddcf602353c87b271e9c24221ed91cc6aae81e1a97fc20ed7c8ed00809\"}],\"stop\":{\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"seq\":3}},\"fmt\":2,\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"kind\":\"market_halt\",\"prev\":\"95dfee13d42ff84352782ca86af5df1026d8edbf70a9dac6f02da261d1522fa4\",\"seq\":4,\"time\":\"2026-11-20T00:02:00.000000Z\"}",
+     "hash": "c541ccacc3efbdca53da83da35f36272cddea924dda6cd0d1e847f338855cd21"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"book\":\"BTC-USDT\",\"nonce\":\"2cedd5cf8c8d00e632eea12dcf545fdb\",\"on\":true,\"operators\":[{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"b35ac30dcc99af08ffbf1ab195866c268cc96c6855c2bc3112a19c073bb14202b44cfe98a03061ea77a696bdb2dd2aca6934bcc4a9f6f987a2c8d1e29828aa08\"}],\"stop\":null},\"fmt\":2,\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"kind\":\"market_halt\",\"prev\":\"c541ccacc3efbdca53da83da35f36272cddea924dda6cd0d1e847f338855cd21\",\"seq\":5,\"time\":\"2026-11-20T00:02:00.000000Z\"}",
+     "hash": "51eaa997aaa20ce63b4f0e14d37e87ed0e8b7d8403dfb564d137f76257259625"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"nonce\":\"79f802751a30df3635d48659ab6d41ac\",\"on\":true,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"f3c9a1fb1b6adba547445d8c5dd13478329332a24732f2d920e5a61bfa078a983ccc86a948bdaaea9ea9aea97b8778ff7fc4b2994fb09b1e4ea2974abbe54e01\"}],\"rail\":null,\"stop\":null},\"fmt\":2,\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"kind\":\"deposits_stop\",\"prev\":\"51eaa997aaa20ce63b4f0e14d37e87ed0e8b7d8403dfb564d137f76257259625\",\"seq\":6,\"time\":\"2026-11-20T00:03:00.000000Z\"}",
+     "hash": "608607eb460ea5dc9074b7a144d2bcff93455736d55dfb28318164aa913f3f11"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"nonce\":\"3c2a8597f9a0caa1cc11becb00d9d5e0\",\"on\":true,\"operators\":[{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"e001fa0a59d8dda8eaca3ef8abaea30cc19b27582b73b534b83b61d1b0497adc514a04961b2e512a9513e68c614c5c4dc6d53e223faa790db271f016e934a605\"}],\"rail\":null,\"stop\":null},\"fmt\":2,\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"kind\":\"withdrawals_stop\",\"prev\":\"608607eb460ea5dc9074b7a144d2bcff93455736d55dfb28318164aa913f3f11\",\"seq\":7,\"time\":\"2026-11-20T00:04:00.000000Z\"}",
+     "hash": "0a91b05b0715de2d459b0848344a9a96b80b11bbbdf37c57a2d5dffc6341c8db"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"book\":\"BTC-USDT\",\"nonce\":\"3c2a8597f9a0caa1cc11becb00d9d5e0\",\"on\":false,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"9519a018ab5fa480104895b64f88a12f956a4cc28d2eaa2c51766a1dd772bf88f33b8b6d08ea4950b7dfb2232ff8ddda3709a2d2ec3caee39001f4d6aa246e01\"},{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"15c8e83affc3eb47a38156efc0906a5ccbdae80cf1b60a34316450ece4940dd829ee11043792020c6922a45e9f8f9152241878edd4ee37b39b7bf05dc4fb8f0e\"}],\"stop\":{\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"seq\":5}},\"fmt\":2,\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"kind\":\"market_halt\",\"prev\":\"0a91b05b0715de2d459b0848344a9a96b80b11bbbdf37c57a2d5dffc6341c8db\",\"seq\":8,\"time\":\"2026-11-20T00:05:00.000000Z\"}",
+     "hash": "366327b2d83139575f4ddbe8fcc09b6b2ba7bd3a17baf277e0d83fdae440dbdd"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"cause\":\"operator\",\"nonce\":\"d48d7a1ef9143756d09d8fdeeb9a9821\",\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"7805794acc769a6cf6264afac62494488fbfefe3eb521343b01e27c533efe2e48363aef7e83f899712bc99d0b027af08a7c29851a8c7969f1672c9bd136ec00d\"}],\"rail\":\"BTC/bitcoin\"},\"fmt\":2,\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"kind\":\"rail_paused\",\"prev\":\"366327b2d83139575f4ddbe8fcc09b6b2ba7bd3a17baf277e0d83fdae440dbdd\",\"seq\":9,\"time\":\"2026-11-20T00:05:00.000000Z\"}",
+     "hash": "59846694aedbfba52c1975f8ced7af7dd4da1e1474531c646197c34743ba00d4"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"nonce\":\"d48d7a1ef9143756d09d8fdeeb9a9821\",\"on\":false,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"00170a71b29f8aa01fc62c6ed7cf06b87b3d5b13060526106896a000cd9b167bd11130ff317a9286b1fe3487df5dfba7a54aea1db1bd6cb8f1ab95350592e202\"},{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"f235c50591a57412445f0fad446619139ed1e45026eea6fc9ab1c6e20debe34de2abceb8f71302c8dc11c308f597731c614f7f99c091447ee6004025a456ca0d\"}],\"rail\":null,\"stop\":{\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"seq\":6}},\"fmt\":2,\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"kind\":\"deposits_stop\",\"prev\":\"59846694aedbfba52c1975f8ced7af7dd4da1e1474531c646197c34743ba00d4\",\"seq\":10,\"time\":\"2026-11-20T00:06:00.000000Z\"}",
+     "hash": "09b49b92cbd5b5b18ed3f0e96c399c2f69c2daefeb53be2b9397d65db9f30c37"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"orphaned\":[],\"parent_gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"parent_hash\":\"09b49b92cbd5b5b18ed3f0e96c399c2f69c2daefeb53be2b9397d65db9f30c37\",\"parent_seq\":10},\"fmt\":2,\"gen\":\"cfbdd38a4dafc29d42ffdc101e0e342e\",\"kind\":\"region_loss_recovery\",\"prev\":\"09b49b92cbd5b5b18ed3f0e96c399c2f69c2daefeb53be2b9397d65db9f30c37\",\"seq\":11,\"time\":\"2026-11-20T00:07:00.000000Z\"}",
+     "hash": "59d09b7fc86b3a91b1765846c988731fe3787c25b72cb99f4a98755ccba77050"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"nonce\":\"2e711df3b67ae368c7898de364af2a79\",\"on\":false,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"5eb927c9bfc9dbe57c40696eb0a19a17d881bb489438026b3819156aa1f6aad7df0b39a65a9496ca0fbd56d1e29cf8977f482c0199555543b79481574dee0703\"},{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"8852875bea64e14e4357ba878d86b13dc9177e0a4daff64758fb0b1300a9100e39f6636099503f121ef5f84480cade0d393e9dac4e554ef23cd2e40ce3ea230a\"}],\"rail\":null,\"stop\":{\"gen\":\"921bdaa3dfe1515851dd0cd08952dd3b\",\"seq\":7}},\"fmt\":2,\"gen\":\"cfbdd38a4dafc29d42ffdc101e0e342e\",\"kind\":\"withdrawals_stop\",\"prev\":\"59d09b7fc86b3a91b1765846c988731fe3787c25b72cb99f4a98755ccba77050\",\"seq\":12,\"time\":\"2026-11-20T00:08:00.000000Z\"}",
+     "hash": "1d8807a45faa68afe48dc0294915b5d2c05697de5196d8773a7c8ed6303ae6e7"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"nonce\":\"474445931b248ad1a12201053d651d29\",\"on\":true,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"ebd99fb8fe156ce7f66be399f850be2d0c64375b7e3bf92f0f0d2c9a55fc3ab48b1ea7dee967c3681c7c87607dff7a7ad36f6b8e7d6f33a6558f06004b36000e\"}],\"rail\":null,\"stop\":null},\"fmt\":2,\"gen\":\"cfbdd38a4dafc29d42ffdc101e0e342e\",\"kind\":\"withdrawals_stop\",\"prev\":\"1d8807a45faa68afe48dc0294915b5d2c05697de5196d8773a7c8ed6303ae6e7\",\"seq\":13,\"time\":\"2026-11-20T00:08:00.000000Z\"}",
+     "hash": "706f707e4a621c270bd2ab0f3e74c5cec731be50e3b44deacc72d40017b88f8f"
+    }
+   ]
+  },
+  {
+   "name": "rehearsal_switches",
+   "lines": [
+    {
+     "line": "{\"account\":null,\"body\":{\"assets\":[{\"asset\":\"BTC\",\"scale\":8},{\"asset\":\"ETH\",\"scale\":18},{\"asset\":\"TRX\",\"scale\":6},{\"asset\":\"USDT\",\"scale\":6}],\"limits\":{\"BTC\":{\"ceiling\":\"2100000000000000\",\"day\":\"1800000\",\"deposit_day\":\"180000\",\"exchange_day\":\"1800000\",\"net\":\"90000\"},\"ETH\":{\"ceiling\":\"1000000000000000000000000000\",\"day\":null,\"deposit_day\":null,\"exchange_day\":null,\"net\":null},\"TRX\":{\"ceiling\":\"1000000000000000000\",\"day\":null,\"deposit_day\":null,\"exchange_day\":null,\"net\":null},\"USDT\":{\"ceiling\":\"1000000000000000000\",\"day\":\"1000000000\",\"deposit_day\":\"100000000\",\"exchange_day\":\"1000000000\",\"net\":\"50000000\"}},\"markets\":{\"BTC-USDT\":{\"max_lots\":10000,\"max_open\":200,\"max_price\":10000000000,\"max_value\":\"1000000000000\",\"min_price\":1}},\"operators\":[\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\"],\"pilot_rules\":true,\"rails\":[{\"minimum\":\"10000\",\"rail\":\"BTC/bitcoin-testnet4\",\"token\":null},{\"minimum\":\"0\",\"rail\":\"ETH/ethereum-sepolia\",\"token\":null},{\"minimum\":\"1000000\",\"rail\":\"USDT/ethereum-sepolia\",\"token\":\"0xad83cea67955006af9c6f4c478eeacaf4545271a\"}],\"rule_version\":2},\"fmt\":2,\"gen\":\"6f9c365ac8fca620dbac4cb56cca5d19\",\"kind\":\"launch\",\"prev\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"time\":\"2026-11-20T00:00:00.000000Z\"}",
+     "hash": "552e3452862da8fd8b1c836db6a33093e08317eadd5f6eaac08e793739fdbb4c"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"base\":\"BTC\",\"book\":\"BTC-USDT\",\"exercise_style\":null,\"expiry\":null,\"instrument_id\":null,\"lot\":10000,\"max_lots\":10000000,\"option_type\":null,\"product\":\"spot\",\"quote\":\"USDT\",\"rule_version\":2,\"settlement\":\"USDT\",\"settlement_style\":null,\"strike\":null,\"tick\":10000},\"fmt\":2,\"gen\":\"6f9c365ac8fca620dbac4cb56cca5d19\",\"kind\":\"book_listed\",\"prev\":\"552e3452862da8fd8b1c836db6a33093e08317eadd5f6eaac08e793739fdbb4c\",\"seq\":2,\"time\":\"2026-11-20T00:00:00.000000Z\"}",
+     "hash": "fa7bd8812c743534413c643bb925d94c02b697d1e5a43b0f6f540620a4bd9de8"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"book\":\"BTC-USDT\",\"nonce\":\"fe560f5157975fb33d73697fbacdff4d\",\"on\":true,\"operators\":[{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"eef4af317ff2ce9bc917548fc3500c30374880c5447db112ecfe352416acf5a90707759ba510af5b989559cfe4c53549bf1f4f40581bfd8260702785aed60508\"}],\"stop\":null},\"fmt\":2,\"gen\":\"6f9c365ac8fca620dbac4cb56cca5d19\",\"kind\":\"market_halt\",\"prev\":\"fa7bd8812c743534413c643bb925d94c02b697d1e5a43b0f6f540620a4bd9de8\",\"seq\":3,\"time\":\"2026-11-20T00:01:00.000000Z\"}",
+     "hash": "7f967c6571e32f479a0ee329bfa297ec40aa4fbcb7d9b37a8e2b5945954eff6a"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"nonce\":\"0d8d85850df6a20f754b553465723d08\",\"on\":true,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"83aa1c71ae97a0ecda9e00475c6116e3bd0ed35b3fbb6d63adf31e7d2e832fdcfb138fa42d140a75e97d68932e39972720ad321e4a968dd2145625ff2d174704\"}],\"rail\":null,\"stop\":null},\"fmt\":2,\"gen\":\"6f9c365ac8fca620dbac4cb56cca5d19\",\"kind\":\"deposits_stop\",\"prev\":\"7f967c6571e32f479a0ee329bfa297ec40aa4fbcb7d9b37a8e2b5945954eff6a\",\"seq\":4,\"time\":\"2026-11-20T00:01:00.000000Z\"}",
+     "hash": "f7fa2d2642ca85191f10be6ebee884dc5e4d841ba345f4b6063be12aa0d941cb"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"book\":\"BTC-USDT\",\"reason\":\"market_halted\",\"scheduled\":\"2026-11-20T00:01:00.000001Z\"},\"fmt\":2,\"gen\":\"6f9c365ac8fca620dbac4cb56cca5d19\",\"kind\":\"seal_skipped\",\"prev\":\"f7fa2d2642ca85191f10be6ebee884dc5e4d841ba345f4b6063be12aa0d941cb\",\"seq\":5,\"time\":\"2026-11-20T00:01:00.000001Z\"}",
+     "hash": "14faa83914cb2fe4d4b68a239aa4db9d76ffe75d21471935e918456f301e8f93"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"book\":\"BTC-USDT\",\"nonce\":\"8400229def46547bb91e99ded0adafe5\",\"on\":false,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"606883e02ec65c55f4389d818ba3094309de4f6041814eca64e0f6e909abcfc06b70a4af7b0248db701932bd711f9251f205304293bbbd9b4bd7cb55649c0006\"},{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"abdb51ec958ca379e336861a9e0c252542849f9f7d5e0a433fb24e7c247f9d99f89479ffcf5d08ba2fbfb75dfd9a5ff992e08c32d7beb1c71c936e1a111b8603\"}],\"stop\":{\"gen\":\"6f9c365ac8fca620dbac4cb56cca5d19\",\"seq\":3}},\"fmt\":2,\"gen\":\"6f9c365ac8fca620dbac4cb56cca5d19\",\"kind\":\"market_halt\",\"prev\":\"14faa83914cb2fe4d4b68a239aa4db9d76ffe75d21471935e918456f301e8f93\",\"seq\":6,\"time\":\"2026-11-20T00:02:00.000000Z\"}",
+     "hash": "e997f929998496ab612e858788f169d1306ec6aaee86ece18c05c639c32174d5"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"nonce\":\"6c4b44ca22405013ddb7813c7e759461\",\"on\":false,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"9756160cd45817e47ae5ef398f56866cf11e2eb5298f543f752e4a472db257b5570999b7107ebfbc9b84d752f9f5e3b1f75e841412f34ee3ae04419c5e5a1c0c\"},{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"a4faf4e76fae8b4d51ea8901e0c8d9fd8df98356d77bfe73a41a89ffd6e6215079c1dfd50f72b8fc72b0e682b08db9ee3140823be39a310b882d1f683ba5e90a\"}],\"rail\":null,\"stop\":{\"gen\":\"6f9c365ac8fca620dbac4cb56cca5d19\",\"seq\":4}},\"fmt\":2,\"gen\":\"6f9c365ac8fca620dbac4cb56cca5d19\",\"kind\":\"deposits_stop\",\"prev\":\"e997f929998496ab612e858788f169d1306ec6aaee86ece18c05c639c32174d5\",\"seq\":7,\"time\":\"2026-11-20T00:02:00.000000Z\"}",
+     "hash": "a58d981b3b66a1e56eaaeaff7b0a7472e26eb1b6548f4c4a6987aba384eb24f6"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"nonce\":\"83311aae174feaeea09cbda4a558e55e\",\"on\":true,\"operators\":[{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"7654af7ab0c757b192af6b554bd59b0b994c0de60ba84d66dedc6337fde4ea3d67cde00e655a9422c7c043b0672d2c31f52e93ade1647556c999483a5868f80d\"}],\"rail\":null,\"stop\":null},\"fmt\":2,\"gen\":\"6f9c365ac8fca620dbac4cb56cca5d19\",\"kind\":\"withdrawals_stop\",\"prev\":\"a58d981b3b66a1e56eaaeaff7b0a7472e26eb1b6548f4c4a6987aba384eb24f6\",\"seq\":8,\"time\":\"2026-11-20T00:03:00.000000Z\"}",
+     "hash": "d23ded008c49f4a8f070a1e3231cf483b2bdd9ff249b30052e68a342bea1e2dc"
+    }
+   ]
+  },
+  {
+   "name": "rehearsal_profile",
+   "lines": [
+    {
+     "line": "{\"account\":null,\"body\":{\"assets\":[{\"asset\":\"BTC\",\"scale\":8},{\"asset\":\"ETH\",\"scale\":18},{\"asset\":\"TRX\",\"scale\":6},{\"asset\":\"USDT\",\"scale\":6}],\"certification_profile\":true,\"limits\":{\"BTC\":{\"ceiling\":\"2100000000000000\",\"day\":\"1800000\",\"deposit_day\":\"180000\",\"exchange_day\":\"1800000\",\"net\":\"90000\"},\"ETH\":{\"ceiling\":\"1000000000000000000000000000\",\"day\":null,\"deposit_day\":null,\"exchange_day\":null,\"net\":null},\"TRX\":{\"ceiling\":\"1000000000000000000\",\"day\":null,\"deposit_day\":null,\"exchange_day\":null,\"net\":null},\"USDT\":{\"ceiling\":\"1000000000000000000\",\"day\":\"1000000000\",\"deposit_day\":\"100000000\",\"exchange_day\":\"1000000000\",\"net\":\"50000000\"}},\"markets\":{\"BTC-USDT\":{\"max_lots\":10000,\"max_open\":200,\"max_price\":10000000000,\"max_value\":\"1000000000000\",\"min_price\":1}},\"operators\":[\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\"],\"pilot_rules\":true,\"rails\":[{\"minimum\":\"10000\",\"rail\":\"BTC/bitcoin-regtest\",\"token\":null},{\"minimum\":\"0\",\"rail\":\"ETH/ethereum-anvil\",\"token\":null},{\"minimum\":\"1000000\",\"rail\":\"USDT/ethereum-anvil\",\"token\":\"0x673eb23853949d937c752cdc7ad3f30376d0d53f\"}],\"rule_version\":2},\"fmt\":2,\"gen\":\"23b32693f3199a6c3d0feb3b0c8c7b7e\",\"kind\":\"launch\",\"prev\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"seq\":1,\"time\":\"2026-11-20T00:00:00.000000Z\"}",
+     "hash": "77e3fc9153aec7984f1f4b1b66a32cb73b34740815f52b3fe10c0211231cf3a6"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"base\":\"BTC\",\"book\":\"BTC-USDT\",\"exercise_style\":null,\"expiry\":null,\"instrument_id\":null,\"lot\":10000,\"max_lots\":10000000,\"option_type\":null,\"product\":\"spot\",\"quote\":\"USDT\",\"rule_version\":2,\"settlement\":\"USDT\",\"settlement_style\":null,\"strike\":null,\"tick\":10000},\"fmt\":2,\"gen\":\"23b32693f3199a6c3d0feb3b0c8c7b7e\",\"kind\":\"book_listed\",\"prev\":\"77e3fc9153aec7984f1f4b1b66a32cb73b34740815f52b3fe10c0211231cf3a6\",\"seq\":2,\"time\":\"2026-11-20T00:00:00.000000Z\"}",
+     "hash": "9840482960748fe8bd66a407799aceb89e202297019fdaefad36041b207a6516"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"book\":\"BTC-USDT\",\"nonce\":\"fe560f5157975fb33d73697fbacdff4d\",\"on\":true,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"fd7f11feb37f4b68bd52b32daad1470be0d8cbddb950dd51a3e150e0b1deba5d224750cfb8d77cd015376c9a16e832a953bc6fc7ad3949e0a7800b5f7507cd07\"}],\"stop\":null},\"fmt\":2,\"gen\":\"23b32693f3199a6c3d0feb3b0c8c7b7e\",\"kind\":\"market_halt\",\"prev\":\"9840482960748fe8bd66a407799aceb89e202297019fdaefad36041b207a6516\",\"seq\":3,\"time\":\"2026-11-20T00:00:00.000000Z\"}",
+     "hash": "2008bf1fb424c8e67f5876ed79642f764b4fc326ca30035a327b8436751e349d"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"book\":\"BTC-USDT\",\"reason\":\"market_halted\",\"scheduled\":\"2026-11-20T00:01:00.000000Z\"},\"fmt\":2,\"gen\":\"23b32693f3199a6c3d0feb3b0c8c7b7e\",\"kind\":\"seal_skipped\",\"prev\":\"2008bf1fb424c8e67f5876ed79642f764b4fc326ca30035a327b8436751e349d\",\"seq\":4,\"time\":\"2026-11-20T00:01:00.000000Z\"}",
+     "hash": "b77f4e217e7d475dbe95f8c5892decbc770073de18414294a78600062d5772fd"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"nonce\":\"0d8d85850df6a20f754b553465723d08\",\"on\":true,\"operators\":[{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"be65ae70c7068de0dfb91252d453564df98d734d6897c31d6400cbc06dc850a112c9f75e25feaf401c1c1ca05f13417ec9e12990fa6b6f99e75191d6a7cdfa01\"}],\"rail\":null,\"stop\":null},\"fmt\":2,\"gen\":\"23b32693f3199a6c3d0feb3b0c8c7b7e\",\"kind\":\"deposits_stop\",\"prev\":\"b77f4e217e7d475dbe95f8c5892decbc770073de18414294a78600062d5772fd\",\"seq\":5,\"time\":\"2026-11-20T00:02:00.000000Z\"}",
+     "hash": "1d392c39d98492d5d0ac537aeeb369f313f81f3ea5b12f731110570ca4ba145d"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"nonce\":\"6c4b44ca22405013ddb7813c7e759461\",\"on\":false,\"operators\":[{\"operator\":\"792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964\",\"signature\":\"87f583728e66ce7a53d800f80a06c43f66f8479aaed8b6b68eaf9b423bd48ab8a35141723ff08578a0db4001be32811de7c121dd9b0544b6d4532fa874a5fa05\"},{\"operator\":\"e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683\",\"signature\":\"2a7dccdb436a84bfce83357b6d07d42ed04cc22a01a933c3081dc278b08c9c4a79d4d7df4448015ab5ba869989c3b33252c5324279423611664cc72e4113e305\"}],\"rail\":null,\"stop\":{\"gen\":\"23b32693f3199a6c3d0feb3b0c8c7b7e\",\"seq\":5}},\"fmt\":2,\"gen\":\"23b32693f3199a6c3d0feb3b0c8c7b7e\",\"kind\":\"deposits_stop\",\"prev\":\"1d392c39d98492d5d0ac537aeeb369f313f81f3ea5b12f731110570ca4ba145d\",\"seq\":6,\"time\":\"2026-11-20T00:03:00.000000Z\"}",
+     "hash": "ef4f3beeda89ee1cb6f1fd6ce1a47e7850989f2d7bb1c1a6ef73d10dbfcc449e"
+    }
+   ]
+  }
+ ]
+}

@@ -4,9 +4,9 @@ use fbx_core::engine::{BTC_FAUCET_SATS, Engine, EngineConfig, USDT_FAUCET_MICROS
 use fbx_core::{AccountId, Lots, Price};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, BroadcastResult, Credit, Custody,
-    CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger, Limits, MAX_JSON_INT, MarketLimits,
-    Opening, PerAsset, Position, ProofAttempt, QuarantineReason, Rail, RailHeight, RecordHash,
-    SuspenseReason, UtcMicros, ledger_id, ledger_of,
+    CustodyEvent, Feed, FinalOut, Generation, Identity, KillSwitch, Ledger, Limits, MAX_JSON_INT,
+    MarketLimits, Opening, PerAsset, Position, ProofAttempt, QuarantineReason, Rail, RailHeight,
+    RecordHash, SuspenseReason, UtcMicros, ledger_id, ledger_of,
 };
 
 use crate::error::{Reason, WriterError};
@@ -121,9 +121,28 @@ struct KeyState {
     highest_fence: u64,
     broadcast_positions: BTreeMap<(u64, u64), (BroadcastResult, Position)>,
     pilot_launch_hash: Option<RecordHash>,
+    /// Each kill switch that is on, at its active stop (plan 1zt section 5.1, decision 5).
+    switches: BTreeMap<KillSwitch, Position>,
+    /// The stop domain: every stop's nonce (plan 1zt section 5.1, decision 6).
+    stop_nonces: BTreeSet<u128>,
+    /// The resume domain: every resume's nonce.
+    resume_nonces: BTreeSet<u128>,
     keys: BTreeMap<[u8; 16], Key>,
     creations: BTreeMap<(AccountId, [u8; 16]), KeyCreation>,
 }
+
+/// What a kill switch record does (plan 1zt section 5.1, decision 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Switched {
+    /// The record is written at this position.
+    Written(Position),
+    /// The switch is already on at this active stop: a reassertion writes nothing.
+    Already(Position),
+}
+
+/// Why a kill switch is refused outside a pilot-rules journal (plan 1zt section 5.1, decision 1).
+pub(crate) const SWITCH_IN_TEST: &str =
+    "pilot records require a pilot-rules journal: a kill switch is refused in a test journal";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WalletStatus {
@@ -1877,6 +1896,65 @@ impl Ledgers {
         self.consume_nonce(event)
     }
 
+    /// The active stop of `switch`, if it is on.
+    pub(crate) fn switch_stop(&self, switch: KillSwitch) -> Option<Position> {
+        self.key_state.switches.get(&switch).copied()
+    }
+
+    /// Books a kill switch record at `at` (plan 1zt section 5.1, decisions 3 to 7): its scope,
+    /// signer and signature first; a stop of a switch already on answers its active stop and
+    /// changes nothing; otherwise the transition and its nonce domain, both checked before
+    /// anything changes.
+    pub(crate) fn kill_switch(
+        &mut self,
+        event: &CustodyEvent,
+        at: Position,
+        time: UtcMicros,
+    ) -> Result<Switched, WriterError> {
+        if !self.is_pilot_rules() {
+            return Err(WriterError::refused(SWITCH_IN_TEST));
+        }
+        let record = event
+            .kill_switch()
+            .ok_or_else(|| WriterError::refused("not a kill switch record"))?
+            .map_err(WriterError::refused)?;
+        event
+            .verify_mainnet_operators(self.terms.operators(), self.pilot_hash()?, at.generation())
+            .map_err(WriterError::refused)?;
+        let active = self.switch_stop(record.switch);
+        if record.on {
+            if let Some(stop) = active {
+                return Ok(Switched::Already(stop));
+            }
+            if self.key_state.stop_nonces.contains(&record.nonce) {
+                return Err(WriterError::refused(
+                    "a stop's nonce is new to the stop domain, which the three switches' stops share",
+                ));
+            }
+        } else {
+            if active.is_none() || active != record.stop {
+                return Err(WriterError::refused(
+                    "a resume names its own switch's active stop",
+                ));
+            }
+            if self.key_state.resume_nonces.contains(&record.nonce) {
+                return Err(WriterError::refused(
+                    "a resume's nonce is new to the resume domain, which the three switches' resumes share",
+                ));
+            }
+        }
+        self.inventory_tick(time);
+        let state = &mut *self.key_state;
+        if record.on {
+            state.stop_nonces.insert(record.nonce);
+            state.switches.insert(record.switch, at);
+        } else {
+            state.resume_nonces.insert(record.nonce);
+            state.switches.remove(&record.switch);
+        }
+        Ok(Switched::Written(at))
+    }
+
     fn consume_nonce(&mut self, event: &CustodyEvent) -> Result<(), WriterError> {
         let nonce = event.mainnet_nonce().map_err(WriterError::refused)?;
         if !self.nonces.insert(nonce) {
@@ -2832,6 +2910,7 @@ impl Ledgers {
         })
     }
 
+    #[expect(clippy::too_many_lines, reason = "the match lists every pilot kind")]
     pub(crate) fn inventory_transition(
         &mut self,
         event: &CustodyEvent,
@@ -2931,6 +3010,13 @@ impl Ledgers {
             PilotEvent::Kind(PilotKind::FundingStop { on, rail }) => {
                 self.rail_flag_transition(rail, RailFlag::FundingStop, *on)
             }
+            PilotEvent::Kind(
+                PilotKind::MarketHalt { .. }
+                | PilotKind::DepositsStop { .. }
+                | PilotKind::WithdrawalsStop { .. },
+            ) => Err(WriterError::refused(
+                "a kill switch is booked by its own call, never as an inventory record",
+            )),
             PilotEvent::Deposit { .. } | PilotEvent::Prepared { .. } => {
                 Err(WriterError::refused("pilot transition is not implemented"))
             }
@@ -4014,6 +4100,16 @@ impl Ledgers {
         Ok(w)
     }
 
+    /// The position of the journaled `withdrawal_prepared` of `attempt` of withdrawal `id`, if
+    /// the journal holds one.
+    pub(crate) fn preparation_of(&self, id: u64, attempt: u64) -> Option<Position> {
+        self.withdrawals
+            .get(&id)?
+            .attempts
+            .get(&attempt)
+            .map(|a| a.prepared)
+    }
+
     /// Checks a `withdrawal_prepared` of withdrawal `id` (section 4): one past its last attempt,
     /// from `requested` only a `send` as attempt 1, from `in_flight` any kind, from `sending`
     /// only after the current attempt's newest broadcast was refused, and from `ambiguous` only
@@ -4499,6 +4595,11 @@ impl Ledgers {
             .collect()
     }
 
+    /// Checks the signed bytes of a Bitcoin preparation (section 4, "Preparation"): one whole
+    /// transaction with the house wallet's signed shape (plan 1zs section 2.5), spending exactly
+    /// the authorized outpoints, paying the destination the amount (a cancel: only the
+    /// destination), any change to a house address of the rail, and with the journaled txid.
+    /// Changes nothing.
     fn bitcoin_terms(
         &self,
         w: &Withdrawal,
@@ -4511,6 +4612,7 @@ impl Ledgers {
         let amount = auth.amount.parse::<u128>().map_err(WriterError::refused)?;
         let parsed = fbx_journal::bitcoin_transaction(tx)
             .ok_or_else(|| WriterError::refused("invalid Bitcoin transaction"))?;
+        fbx_journal::bitcoin_shape(tx).map_err(WriterError::refused)?;
         let fbx_journal::InputsOrNonce::Outpoints(points) = &auth.input else {
             return Err(WriterError::refused("wrong authorization input"));
         };
@@ -10926,8 +11028,10 @@ mod tests {
         assert_not_a_refusal(result, "a failure reversal");
     }
 
+    mod bitcoin_shape;
     mod deposit_day;
     mod expiry;
+    mod kill_switches;
     mod rehearsal;
     mod sweeps;
     mod zr;

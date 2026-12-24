@@ -2315,20 +2315,29 @@ impl Writer {
 
     /// Writes a recovery preparation and its final completion together (plan 1zs R1x): an
     /// expired send or bump read from the chain while its rail is paused, taken only with the
-    /// completion that ends the withdrawal, so its bytes can never be broadcast.
+    /// completion that ends the withdrawal, so its bytes can never be broadcast. A repeat whose
+    /// preparation the journal holds with the same terms, and whose completion is the attempt's
+    /// live one with the same fields, answers the preparation's record (plan 1zzc section 15).
     ///
     /// # Errors
     ///
     /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
-    /// `landing` is that attempt's final completion; any other failure stops the writer.
+    /// `landing` is that attempt's final completion, or the call is such a repeat; any other
+    /// failure stops the writer.
     pub async fn recovery_prepared(
         &mut self,
         event: CustodyEvent,
         landing: Landing,
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
-        self.custody_call(now, |book, tx| book.prepare_recovery(tx, &event, landing))
-            .await
+        self.custody_call(now, |book, tx| {
+            book.recover(
+                tx,
+                &event,
+                crate::book::RecoveryFinal::Completion(landing, None),
+            )
+        })
+        .await
     }
 
     /// Writes a recovery preparation and its final completion with its receipt gas together, on
@@ -2338,8 +2347,8 @@ impl Writer {
     /// # Errors
     ///
     /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
-    /// `landing` with `gas` is that attempt's final completion; any other failure stops the
-    /// writer.
+    /// `landing` with `gas` is that attempt's final completion, or the call repeats a journaled
+    /// one as [`Writer::recovery_prepared`] answers it; any other failure stops the writer.
     pub async fn recovery_prepared_with_gas(
         &mut self,
         event: CustodyEvent,
@@ -2348,7 +2357,11 @@ impl Writer {
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| {
-            book.prepare_recovery_with_gas(tx, &event, landing, gas)
+            book.recover(
+                tx,
+                &event,
+                crate::book::RecoveryFinal::Completion(landing, Some(gas)),
+            )
         })
         .await
     }
@@ -2360,9 +2373,10 @@ impl Writer {
     ///
     /// # Errors
     ///
-    /// Refused, writing nothing, unless `event` is a recovery preparation R1x takes and
-    /// `landing` with `gas` is that attempt's failed execution; any other failure stops the
-    /// writer.
+    /// Refused, writing nothing, unless the withdrawal is `ambiguous`, `event` is a recovery
+    /// preparation R1x takes and `landing` with `gas` is that attempt's failed execution, or the
+    /// call repeats a journaled one whose live failed execution has the same fields and gas,
+    /// which answers the preparation's record; any other failure stops the writer.
     pub async fn recovery_executed(
         &mut self,
         event: CustodyEvent,
@@ -2371,7 +2385,11 @@ impl Writer {
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| {
-            book.prepare_recovery_executed(tx, &event, landing, gas)
+            book.recover(
+                tx,
+                &event,
+                crate::book::RecoveryFinal::Execution(landing, gas),
+            )
         })
         .await
     }

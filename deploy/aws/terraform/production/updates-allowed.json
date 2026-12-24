@@ -1,0 +1,25 @@
+{
+  "aws_cloudwatch_metric_alarm.database_backup_delete_markers": [
+    "actions_enabled"
+  ],
+  "aws_cloudwatch_metric_alarm.database_backup_disk_exhaustion": [
+    "actions_enabled",
+    "treat_missing_data"
+  ],
+  "aws_cloudwatch_metric_alarm.database_backup_full_age": [
+    "actions_enabled",
+    "treat_missing_data"
+  ],
+  "aws_cloudwatch_metric_alarm.database_backup_wal_age": [
+    "actions_enabled",
+    "treat_missing_data"
+  ],
+  "aws_cloudwatch_metric_alarm.replication_failure": [
+    "actions_enabled",
+    "treat_missing_data"
+  ],
+  "aws_cloudwatch_metric_alarm.replication_latency": [
+    "actions_enabled",
+    "treat_missing_data"
+  ]
+}
