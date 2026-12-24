@@ -245,6 +245,18 @@ def keeps_session(t):
     page.evaluate("sessionStorage.removeItem('__watchSignIn')")
 
 
+def restart_words(t):
+    page, stand = t.page, t.stand
+    b.settled(page)
+    stand.rules = [(status_path, typed("standby", "not_applied", 2, "standby")), (anything, typed("standby", "not_applied", 2))]
+    armed = time.monotonic()
+    wait_for(page, "two /v1/status polls answered 503 standby", lambda: len(entries(stand, "GET", STATUS, armed)) >= 2)
+    expect(connection(page)).to_have_text("temporarily unavailable: the exchange is restarting; you stay signed in; retrying by itself")
+    expect(page.locator("body")).not_to_contain_text("standby")
+    stand.clear()
+    expect(connection(page)).to_have_text("")
+
+
 def lost_order(t):
     page, stand = t.page, t.stand
     b.settled(page)
@@ -795,6 +807,7 @@ def tidy(t):
 
 CHECKS = [
     ("the_page_keeps_the_session_through_a_restart", keeps_session),
+    ("a_restart_whose_status_says_standby_reads_restarting_not_a_standby", restart_words),
     ("an_order_whose_answer_is_lost_stays_pending_on_its_id", lost_order),
     ("a_cancel_whose_answer_is_lost_in_an_outage_is_not_sent_again", lost_cancel),
     ("an_unknown_order_answered_429_on_its_resend_stays_pending_on_its_id", lost_order_rate_limited),
