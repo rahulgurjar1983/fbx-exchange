@@ -247,7 +247,7 @@ age as replay does. This is a step-0 format change (slice 0).
 ### 2.5 The signed shape of a Bitcoin preparation (issue #503, plan, class A)
 
 **The gap.** On a pilot-rules journal the writer checks a Bitcoin preparation's signed bytes in
-`bitcoin_terms` (`crates/fbx-server/src/ledgers.rs:4502-4557`): the authorized outpoints, one
+`bitcoin_terms` (`crates/fbx-server/src/ledgers.rs:4502-4557` on main): the authorized outpoints, one
 output paying the destination the amount, change only to a house address, and the txid. Its parser
 (`crates/fbx-journal/src/transaction.rs:102-178`) skips the witnesses and takes legacy bytes.
 Nothing reads the witness or the sighash byte. A signature whose hash type is not `ALL` does not
@@ -260,7 +260,7 @@ the independent second check, and today it has none.
 (`replay.rs:797`). The new check goes inside `bitcoin_terms`, after today's parse succeeds and
 before the terms are compared, so both refuse the same bytes with the same text. Today's refusal
 of bytes that are not one whole transaction ("invalid Bitcoin transaction", a trailing byte
-included: `transaction.rs:163-166`, pinned by `transaction_parsers.rs:86`) stays as it is, so the
+included: `transaction.rs:164-167`, pinned by `transaction_parsers.rs:86`) stays as it is, so the
 writer and replay never reach B0 below; B0 makes the shape check itself read nothing else.
 
 **The rules.** Every Bitcoin preparation of a pilot-rules journal must meet all eleven. The check
@@ -270,7 +270,7 @@ that the writer and the line checker word alike.
 
 | Rule | The bytes must | Where the rule comes from |
 | --- | --- | --- |
-| B0 | be one whole consensus-encoded transaction, no byte left over | Consensus encoding; already true of every preparation the writer takes (`transaction.rs:163-166`) |
+| B0 | be one whole consensus-encoded transaction, no byte left over | Consensus encoding; already true of every preparation the writer takes (`transaction.rs:164-167`) |
 | B1 | be in segwit serialization: marker `00`, flag `01` | BIP 144. The house wallet spends only P2WPKH coins (fbx-custody `planned.rs:199-205`, spec 005 item 3), which need a witness |
 | B2 | give every input an empty scriptSig | BIP 141: a native P2WPKH spend has none; a nested one (P2SH) would carry a push. Custody refuses any other (`planned.rs:206`) |
 | B3 | be version 2 | What Bitcoin Core's wallet writes; custody's answer must have the planned txid, which covers the version (spec 005 item 1) |
@@ -278,7 +278,7 @@ that the writer and the line checker word alike.
 | B5 | have a lock time below 500,000,000 (a block height, or 0) | Custody passes lock time 0 (`planned.rs:94-105`, the `0` at line 100); Core's own wallet writes the tip height. 500,000,000 is the consensus split between heights and times (`bitcoin::absolute::LOCK_TIME_THRESHOLD`) |
 | B6 | give every input a witness of exactly two items, a signature and a public key | BIP 141's P2WPKH witness; custody refuses any other count (`planned.rs:206`) |
 | B7 | have every signature in strict DER, its hash type byte last | BIP 66 (`IsValidSignatureEncoding`, consensus since 2015) |
-| B8 | have every signature's `r` in 1 to n-1 and `s` in 1 to n/2 (low S) | BIP 62 rule 5 and Core's `LOW_S` policy; custody refuses high S (`planned.rs:228-232`). Any signature that can verify has `r` and `s` in 1 to n-1 (SEC 1, 4.1.4) |
+| B8 | have every signature's `r` in 1 to n-1 and `s` in 1 to n/2 (low S) | BIP 146's `LOW_S` rule, a Core standardness rule (not consensus); custody refuses high S (`planned.rs:228-232`). Any signature that can verify has `r` and `s` in 1 to n-1 (SEC 1, 4.1.4) |
 | B9 | have every signature end in `01`, `SIGHASH_ALL` | Issue #503; custody refuses `NONE`, `SINGLE` and any `ANYONECANPAY` (`planned.rs:214-220`, spec 005 item 3) |
 | B10 | have every public key 33 bytes, a compressed point on secp256k1 | BIP 143 (only compressed keys in P2WPKH, Core's `WITNESS_PUBKEYTYPE` policy); custody decodes it as a `CompressedPublicKey` (`planned.rs:221`) |
 
@@ -317,13 +317,17 @@ needs each spent coin's value, which the journal does not carry for every input.
 is the one that verifies each signature against the planned transaction and its coins' values
 (`planned.rs:233-247`, spec 005 item 4). The flag alone still closes the swap: a signature's last
 byte is the hash type its own verification uses. With `01` on every input, any journaled
-transaction that can be mined commits to every input and output. A signature made under `NONE` but
+transaction that can be mined commits to every input and output, as long as every coin it spends
+is P2WPKH. The exchange does not check spent script types: a crafted P2WSH coin, or a P2TR coin of
+an unknown leaf version, could take a two-item witness with no signature check. That needs the
+exchange to authorize such a coin, which custody never asks for (it spends only P2WPKH house
+coins, `planned.rs:199-205`). A signature made under `NONE` but
 ending `01` does not verify, so that transaction cannot be mined and moves no money; the node
 refuses its broadcast, the journal records the refusal, and a cancel ends the withdrawal as today.
 
 **(c) Compatibility.** `prepare_event_check` returns at once unless the journal is pilot-rules
 (`ledgers.rs:4269-4271`), and the line checker runs its terms only in a mainnet or rehearsal
-journal (`journal_lines.py:1519`). So a test-rules journal, the live pilot's included, keeps today's
+journal (`journal_lines.py:1603`). So a test-rules journal, the live pilot's included, keeps today's
 acceptance exactly. The code shows it, and these existing tests show it unchanged: the format-2
 vector's four Bitcoin preparations on a test journal are 64 bytes that are no transaction at all
 (`02000000` then `11…`, `22…`, `33…`, `44…`) and still pass `check/journal_lines.py`; the writer's
@@ -344,6 +348,22 @@ too. No kind needs an exception. One case for custody: low S is policy, not cons
 could mine our transaction with `s` flipped to `n - s` (the same txid). If R1x then reads those
 bytes back from the node, B8 refuses them; the adapter posts the low-S form, which is the same
 transaction and txid (open item 2). Completions match a preparation by txid, not by bytes.
+
+**An already-mined transaction with a fault outside its witness.** A fault in the version, a
+sequence, the lock time or a scriptSig changes the txid, so no fixed form of the bytes can be
+journaled. The coin then looks spent by a stranger. The operator keeps the rail paused and does
+**not** post the withdrawal's failure: that would return the hold to a user who was already paid.
+The only fix is a release, which after G5 means a new journal. No transaction custody builds today
+can reach this case (custody's answer must have the planned txid). A witness-only fault (high S,
+a flag other than `01`, the key's or the signature's encoding) keeps the txid: normalize `s`, or
+sign the same plan again with `SIGHASH_ALL`, and post that.
+
+**The checker's historical stages.** `check/journal_lines.py` also has stages `S1` and `S2`. They
+are plan 1zr's staged record forms (which fields `deposit_address`, `house_address` and the gas
+fields carry), built only by the selftest's `stage_problems` from the same generator; the command
+line always runs `final`, and no staged journal is retained. The shape check is not one of plan
+1zr's staged forms, so it applies at every stage, as the writer applies it to every pilot-rules
+journal.
 
 **Build or buy.** rust-bitcoin 0.32 is already a dependency of `fbx-journal`
 (`crates/fbx-journal/Cargo.toml`, `bitcoin = "0.32"`, 0.32.102 in `Cargo.lock`) and already used in
@@ -466,6 +486,13 @@ of 293 tests (exit 101), among them the vector-driven book, `encoding4`, `deposi
 The append-fuzz counts did not move: the whole fbx-io suite passed with
 `APPEND_FUZZ_V21_ACCEPTS` 6,169 and `APPEND_FUZZ_V21_MULTI_LINE_ACCEPTS` 4,261 unchanged.
 
+**A fixture-migration exception to "every touched test fails without the code".** These touched
+tests pass without the code, because they only carry the house wallet's witness in place of the
+made-up one: `W27_CANCEL_TX` in `writer.rs` and `http.rs`, `btc_tx` in `writer.rs`, `bitcoin_bump`
+in `sweeps.rs`, the golden watch answer `watch_without_resolutions_btc.json`, the two vector files
+and the `mainnet` and `rehearsal` snapshot states. The counter-case is measured above: with the
+old fixtures the code fails 80 of 293 `fbx-server --lib` tests.
+
 **Commands.** Locally: `python3 -I check/journal_lines.py`, `python3 -I
 check/journal_lines_selftest.py`, `python3 check/snapshot_encoding_4_selftest.py`,
 `check/timing_literals.py`. On the build server: fmt, clippy, the fbx-journal, fbx-server, fbx-io
@@ -473,7 +500,34 @@ and fbx-api suites, and the wrong builds above.
 
 **Open items.** 1. Custody's Bitcoin bump and cancel, when built, must sign version 2,
 `0xfffffffd`, a height lock time and `SIGHASH_ALL`; else the exchange refuses them. 2. Custody's
-R1x path should post the low-S form of a mined transaction (d).
+R1x path should post the low-S form of a mined transaction (d). 3. Custody's plan pins
+`replaceable` and the lock time but not the version (`planned.rs:87-101`). If a later Bitcoin Core
+made version 3 its wallet default, every plan would break B3; custody must pin version 2, or have
+`planned()` refuse an unsigned transaction off this shape. 4. These rules write single-key P2WPKH
+custody into the pilot-rules record format. Moving the house to P2WSH multisig or to taproot after
+G5 needs a new journal and key ceremony.
+
+**Review round 1 (2026-12-24: Opus REWORK, two P2s; Codex REWORK, two P3s; both found the code
+correct).** Rework, tests first:
+
+| Finding | Ruling |
+| --- | --- |
+| Opus P2-1: "every input" is never tested; a build checking only input 0 passes every test | Fixed: two plants on withdrawal 27's two-input bump in `writer.rs`, and the same two in `mainnet_plants`: input 1 alone signed `0x02` (B9), input 1 alone with sequence `0xfffffffe` (B4); a two-input control is taken. Wrong build: the loop checks the first input only |
+| Opus P2-2, Codex P3: one DER test, no accept-side test | Fixed: one table test of `bitcoin_shape` in `transaction_parsers.rs`, and the same rows against `bitcoin_shape_problem` in the selftest. Taken: a 72-byte signature (`r` at least 2^255 with its `00` pad), `s` = n/2, the 9-byte `r` = 1, `s` = 1. Refused by B7: negative `r`, negative `s`, a zero-length integer, a length mismatch, `s` padding, a byte inside the sequence after `s`, no flag byte. Refused by B8: `s` = n/2 + 1, `r` = 0, `s` = 0. Wrong build: drop the high-bit condition for `r` (`|| (b(5) & 0x80) != 0`, and `or sig[5] & 0x80` in the checker): the 72-byte row goes red |
+| Opus P3-1: `bitcoin_shape` takes a segwit-flagged string with no inputs; Python names B0 | Fixed: the function refuses no inputs under B0, with a row in the table. The writer's earlier parse already refused it, so no journal changes |
+| Codex P3: the check runs at the checker's stages `S1` and `S2` | Kept, with the reason under "The checker's historical stages" |
+| Opus P3-2: touched fixture tests pass without the code | Named as a fixture-migration exception, with the measured 80 of 293 |
+| Opus P3-3: "commits to every input and output" holds only for P2WPKH coins | Corrected in (b) |
+| Opus P3-4: version 3, sequence `0xfffffffe`, `s` = n/2 against n/2 + 1, `r` = n unpinned | `0xfffffffe`, n/2 and n/2 + 1 are now pinned (above); version 3 and `r` = n stay covered by the same comparisons as version 1 and `r` = 0 |
+| Opus P3-5: no off-shape preparation through `prepare_recovery*` | Kept: every recovery route goes through the same `prepare_inner` and `prepare_event_check` (`book.rs:1513`, `1577`) |
+| Opus P3-6: custody pins `replaceable` and lock time, not the version | Open item 3 |
+| Opus P3-7: single-key P2WPKH is written into the record format | Open item 4 |
+| Opus P3-8: stale line references | Corrected |
+| Opus P3-9: B8 cited the withdrawn BIP 62 | Now BIP 146's `LOW_S` and Core standardness |
+| Opus P3-10: the checker's `strict_der` returns a truthy int | Kept: used only as `not strict_der(...)` |
+| Opus P3-11: a witness over 4 MB is B0 in Rust and B6 or B10 in the checker | Kept: both refuse; only the text differs |
+| Opus P3-12: `mainnet_edge` and `pilot_eth` snapshot fixtures keep the made-up witness | Kept: encoding-only fixtures, never compared with replay |
+| Opus operator note: an already-mined transaction with a fault outside its witness | Added after (d) |
 
 ## 3. Part B: the caps
 
