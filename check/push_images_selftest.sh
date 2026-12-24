@@ -55,7 +55,7 @@ git -C "$fake/repo" remote add origin https://github.com/rahulgurjar1983/fbx-exc
 git -C "$fake/repo" update-ref refs/remotes/origin/main "$commit"
 other="$(printf 'e%.0s' {1..40})"
 registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
-run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" bash "$fake/repo/deploy/aws/push-images.sh" "${pushed:-$commit}" pilot; }
+run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" bash "$fake/repo/deploy/aws/push-images.sh" "${pushed:-$commit}" pilot ${only:+"$only"}; }
 fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $name: $1" >&2; exit 1; }
 digest_of() { echo "sha256:$(printf '%s' "fbx-$1" | sha256sum | cut -c1-64)"; }
 
@@ -119,6 +119,18 @@ pushed="$(git -C "$fake/repo" rev-parse HEAD)" provenance "a commit not on origi
 git -C "$fake/repo" reset -q --hard "$commit"
 : > "$fake/log"
 run > "$fake/out" 2>&1 || fail "it refused origin git@github.com:rahulgurjar1983/fbx-exchange.git with the commit on origin/main: $(tail -n 1 "$fake/out")"
+rm -f "$fake/store/"*
+: > "$fake/log"
+only=front run > "$fake/out" 2>&1 || fail "it refused a push of the front image alone: $(tail -n 1 "$fake/out")"
+for service in minio chrony install postgres; do
+  if grep -qxF "docker-compose-line   $service:" "$fake/log"; then fail "a push of the front image alone labelled the $service build"; fi
+done
+grep -qE '^docker compose .* build front$' "$fake/log" || fail "a push of the front image alone did not build front alone"
+[ "$(grep -c '^docker push ' "$fake/log")" = 1 ] || fail "a push of the front image alone pushed more than one image"
+grep -qxF "docker push -q $registry/fbx-front:$commit" "$fake/log" || fail "a push of the front image alone did not push fbx-front"
+[ "$(grep -c '^fbx-' "$fake/out")" = 1 ] || fail "a push of the front image alone printed more than one image line"
+grep -qxF "fbx-front $registry/fbx-front@$(digest_of front)" "$fake/out" || fail "a push of the front image alone did not print fbx-front's digest"
+echo "PASS push_images_pushes_the_front_image_alone_when_asked: deploy/aws/push-images.sh <commit> pilot front builds, labels, pushes and prints fbx-front alone"
 echo "PASS push_images_builds_only_a_clean_fbx_exchange_commit_on_origin_main: deploy/aws/push-images.sh refuses an origin not github.com/rahulgurjar1983/fbx-exchange (or none), a dirty tree and a commit not on origin/main before Docker or ECR, and takes the ssh origin form"
 echo "PASS $name: deploy/aws/push-images.sh builds the five images with org.opencontainers.image.revision=<commit> through a Compose file of its own; a tag already in ECR is pulled by describe-images's digest and taken only when its label is the commit (another commit's, an empty or a short label is refused with no push and no image line); a describe-images error other than ImageNotFoundException stops it"
 
