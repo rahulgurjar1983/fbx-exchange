@@ -876,6 +876,45 @@ def uncompressed_key(txid):
     return b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
 
 
+def bitcoin_shape_row_problems():
+    jl = modules()[0]
+    shape, n = jl.BITCOIN_SHAPE, jl.SECP256K1_ORDER
+    coin = DEPOSIT_BTC["txid"]
+    r, s = house_rs(coin)
+    r_bytes, s_bytes = r.to_bytes(32, "big"), s.to_bytes(32, "big")
+    def der(r_raw, s_raw, flag=b"\x01", inside=b""):
+        body = b"\x02" + bytes([len(r_raw)]) + r_raw + b"\x02" + bytes([len(s_raw)]) + s_raw + inside
+        return b"\x30" + bytes([len(body)]) + body + flag
+    high_r = b"\x00\x80" + b"\x11" * 31
+    rows = [
+        ("a 72-byte signature, r at least 2^255 with its pad", der(high_r, s_bytes), None),
+        ("s exactly n/2", der(r_bytes, (n // 2).to_bytes(32, "big")), None),
+        ("the 9-byte r = 1, s = 1", der(b"\x01", b"\x01"), None),
+        ("a negative r", der(high_r[1:], s_bytes), shape["der"]),
+        ("a negative s", der(r_bytes, b"\x80" + b"\x11" * 31), shape["der"]),
+        ("a zero-length r", der(b"", s_bytes), shape["der"]),
+        ("a sequence length one too long", (lambda d: d[:1] + bytes([d[1] + 1]) + d[2:])(der(r_bytes, s_bytes)), shape["der"]),
+        ("s with excess zero padding", der(r_bytes, b"\x00" + s_bytes), shape["der"]),
+        ("a byte inside the sequence after s", der(r_bytes, s_bytes, inside=b"\x00"), shape["der"]),
+        ("no flag byte", der(r_bytes, s_bytes, flag=b""), shape["der"]),
+        ("s = n/2 + 1", der(r_bytes, (n // 2 + 1).to_bytes(32, "big")), shape["range"]),
+        ("r = 0", der(b"\x00", s_bytes), shape["range"]),
+        ("s = 0", der(r_bytes, b"\x00"), shape["range"]),
+    ]
+    found = []
+    if len(rows[0][1]) != 72:
+        found.append(f"the 72-byte row is {len(rows[0][1])} bytes")
+    for what, signature, want in rows:
+        tx, _ = bitcoin_tx([(coin, 0)], [(ADDRESSES["W1"], 20000)], witness=lambda t, sig=signature: [sig, house_key(t)])
+        got = jl.bitcoin_shape_problem(bytes.fromhex(tx))
+        if got != want:
+            found.append(f"the house wallet's shape answers {got!r} for {what}, not {want!r} (plan 1zs section 2.5, review round 1)")
+    empty = bytes.fromhex("020000000001000000000000")
+    if jl.bitcoin_shape_problem(empty) != shape["whole"]:
+        found.append(f"the house wallet's shape answers {jl.bitcoin_shape_problem(empty)!r} for a segwit marker with no input, not B0")
+    return found
+
+
 def house_witness(txid):
     return [house_signature(txid), house_key(txid)]
 
@@ -884,7 +923,7 @@ def bitcoin_tx(inputs, outputs, empty_witness=False, version=2, sequence=0xFFFFF
     def serialise(with_witness):
         out = version.to_bytes(4, "little") + (b"\x00\x01" if with_witness else b"") + bytes([len(inputs)])
         for txid, vout in inputs:
-            out += bytes.fromhex(txid)[::-1] + vout.to_bytes(4, "little") + bytes([len(script_sig)]) + script_sig + sequence.to_bytes(4, "little")
+            out += bytes.fromhex(txid)[::-1] + vout.to_bytes(4, "little") + bytes([len(script_sig)]) + script_sig + (sequence(txid) if callable(sequence) else sequence).to_bytes(4, "little")
         out += bytes([len(outputs)])
         for address, value in outputs:
             script = output_script(address)
@@ -1345,6 +1384,7 @@ def mainnet_plants():
     usdt_rebuilt = lambda **kw: rebuilt("usdt prepared", ["usdt sent"], ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000000), **kw))
     spent_two = sorted([{"txid": DEPOSIT_BTC["txid"], "vout": 0}, {"txid": label_hex("a second coin"), "vout": 0}], key=lambda o: o["txid"])
     two_inputs = [(DEPOSIT_BTC["txid"], 0), (label_hex("a second coin"), 0)]
+    two_shaped = lambda **kw: mutated(fields("btc authorized", inputs_or_nonce=spent_two), btc_rebuilt(two_inputs, [(a["W1"], 20000), (a["btc house"], 8590)], **kw))
     btc_auth = lambda attempt, kind, inputs, destination=None, amount="20000": mk("attempt_authorized", {"amount": amount if kind != "cancel" else "0", "attempt": attempt, "destination": destination or (a["btc house"] if kind == "cancel" else a["W1"]), "fence": 2, "id": Seq("btc request"), "inputs_or_nonce": inputs, "kind": kind}, at(1507), SEAT_A)
     usdt_auth = lambda attempt, kind, nonce: mk("attempt_authorized", {"amount": "0" if kind == "cancel" else "10000000", "attempt": attempt, "destination": a["eth house"] if kind == "cancel" else a["W2"], "fence": 3, "id": Seq("usdt request"), "inputs_or_nonce": nonce, "kind": kind}, at(1543), SEAT_A)
     usdt_send_2, usdt_send_2_id = ethereum_tx(1, TETHER, usdt_transfer(a["W2"], 10000000))
@@ -1703,6 +1743,8 @@ def mainnet_plants():
         "a Bitcoin preparation signed SIGHASH_SINGLE": (shaped(witness=lambda t: [house_signature(t, 0x03), house_key(t)]), "every input's signature ends in sighash byte 0x01 (SIGHASH_ALL)"),
         "a Bitcoin preparation signed SIGHASH_ALL|ANYONECANPAY": (shaped(witness=lambda t: [house_signature(t, 0x81), house_key(t)]), "every input's signature ends in sighash byte 0x01 (SIGHASH_ALL)"),
         "a Bitcoin preparation with a 65-byte key": (shaped(witness=lambda t: [house_signature(t), uncompressed_key(t)]), "every input's public key is a 33-byte compressed point"),
+        "a two-input Bitcoin preparation whose second input alone is signed SIGHASH_NONE": (two_shaped(witness=lambda t: [house_signature(t, 0x02 if t == label_hex("a second coin") else 0x01), house_key(t)]), "every input's signature ends in sighash byte 0x01 (SIGHASH_ALL)"),
+        "a two-input Bitcoin preparation whose second input alone has sequence 0xfffffffe": (two_shaped(sequence=lambda t: 0xFFFFFFFE if t == label_hex("a second coin") else 0xFFFFFFFD), "every input of a Bitcoin preparation has sequence 0xfffffffd"),
         "a Bitcoin preparation with a 33-byte key on no point": (shaped(witness=lambda t: [house_signature(t), b"\x02" + (5).to_bytes(32, "big")]), "every input's public key is a 33-byte compressed point"),
         "a USDT preparation sending one micro-USDT more": (mutated(rebuilt("usdt prepared", ["usdt sent"], ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000001)))), "an Ethereum withdrawal's transaction is the authorized token transfer"),
         "a USDT preparation at another nonce": (mutated(rebuilt("usdt prepared", ["usdt sent"], ethereum_tx(1, TETHER, usdt_transfer(a["W2"], 10000000)))), "signed bytes carry exactly its authorization's terms"),
@@ -1740,6 +1782,7 @@ def mainnet_plants():
         "an ambiguous failure resolved not_paid by both operators": (mutated(*ambiguous, after("ambiguous", btc_resolved("not_paid"), *released(0)), end_at("tail")), not_paid_ambiguous),
     }
     taken = {
+        "a two-input Bitcoin preparation with the house wallet's shape on both inputs": two_shaped(),
         "an Ethereum authorization after the other rail journals the network house": mutated(drop("house usdt")),
         "two Ethereum authorizations at consecutive nonces after the network house address": mutated(before("usdt authorized", *early_request), end_at("usdt authorized"), after("usdt authorized", early_auth(1))),
         "an unknown_origin entry with an input of no address and one from an active owner wallet": mutated(after("credit btc", *no_address(("deposit_suspense", "unknown", {"asset": "BTC", "reason": "unknown_origin"}), 10000, 0, btc_suspense))),
@@ -3478,7 +3521,7 @@ def main():
     for problem in problems:
         print(f"FAIL {problem}")
     fails = len(problems)
-    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems() + codec_problems() + network_part_problems() + faucet_assets_problems():
+    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems() + codec_problems() + network_part_problems() + faucet_assets_problems() + bitcoin_shape_row_problems():
         fails += 1
         print(f"FAIL {problem}")
     with tempfile.TemporaryDirectory() as tmp:

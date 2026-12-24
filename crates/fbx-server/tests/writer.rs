@@ -18886,6 +18886,88 @@ async fn a_bitcoin_preparation_off_the_house_wallet_shape_is_refused_live_and_on
     assert!(refused.to_string().contains(rule), "{refused:?}");
 }
 
+/// Withdrawal 27's bump, attempt 2, carrying `tx`: change at output 1 and 2,000 sat of fee.
+fn w27_bump_of(tx: &bitcoin::Transaction) -> CustodyEvent {
+    CustodyEvent::Pilot(Box::new(PilotEvent::Prepared {
+        base: Box::new(CustodyEvent::WithdrawalPrepared {
+            id: W27,
+            attempt: 2,
+            kind: AttemptKind::Bump,
+            change: Some(1),
+            expiry: None,
+            network_fee: 2_000,
+            tx: bitcoin::consensus::encode::serialize(tx),
+            txid: txid32(&tx.compute_txid().to_string()),
+        }),
+        fence: 2,
+    }))
+}
+
+/// Plan 1zs section 2.5, review round 1: the house wallet's shape holds for every input. On
+/// withdrawal 27's bump, which spends both its coins, the live writer refuses the bump when input
+/// 1 alone is signed `SIGHASH_NONE` or alone has sequence `0xfffffffe`, naming the rule and
+/// writing nothing, then takes the planned bump, and a replay from the launch reads alike.
+#[tokio::test]
+async fn a_bitcoin_preparation_off_the_house_wallet_shape_on_its_second_input_is_refused() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_authorized(&mut writer, 2, "bump", &[W27_COIN, W27_OTHER_COIN])
+        .await
+        .expect("a bump of the send on both coins");
+    let (bytes, _) = btc_tx(
+        &[(W27_COIN, 0), (W27_OTHER_COIN, 0)],
+        &[(PILOT_OWNER_BTC, 20_000), (BTC_HOUSE_MAINNET, 8_000)],
+    );
+    let control =
+        bitcoin::consensus::deserialize::<bitcoin::Transaction>(&bytes).expect("the bump decodes");
+    let signature = control.input[1]
+        .witness
+        .nth(0)
+        .expect("a signature")
+        .to_vec();
+    let key = control.input[1].witness.nth(1).expect("a key").to_vec();
+    let r_len = usize::from(signature[3]);
+    let r = signature[4..4 + r_len].to_vec();
+    let s = signature[6 + r_len..signature.len() - 1].to_vec();
+    let records = writer.records().await.expect("records").len();
+    for (what, tx, rule) in [
+        (
+            "input 1 alone signed SIGHASH_NONE",
+            changed(&control, |tx| {
+                tx.input[1].witness =
+                    bitcoin::Witness::from_slice(&[der_signature(&r, &s, 0x02), key]);
+            }),
+            "every input's signature ends in sighash byte 0x01 (SIGHASH_ALL)",
+        ),
+        (
+            "input 1 alone with sequence 0xfffffffe",
+            changed(&control, |tx| {
+                tx.input[1].sequence = bitcoin::Sequence(0xFFFF_FFFE);
+            }),
+            "every input of a Bitcoin preparation has sequence 0xfffffffd",
+        ),
+    ] {
+        let refused = writer
+            .prepared(w27_bump_of(&tx), pilot_now())
+            .await
+            .expect_err(what);
+        assert!(
+            refused.to_string().contains(rule),
+            "the writer refuses {what} naming {rule}: {refused}"
+        );
+    }
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        records,
+        "a refused preparation writes nothing"
+    );
+    writer
+        .prepared(w27_bump_of(&control), pilot_now())
+        .await
+        .expect("the planned bump");
+    replays_alike(&w, writer).await;
+}
+
 /// The outpoints `coins` spend, each at output 0.
 fn w27_outpoints(coins: &[&str]) -> fbx_journal::InputsOrNonce {
     fbx_journal::InputsOrNonce::Outpoints(
