@@ -153,6 +153,8 @@ fn custody() -> Routes {
         .post("/internal/v1/rail_pause", rail_pause)
         .get("/internal/v1/rail_state", rail_state)
         .post("/internal/v1/reconcile", reconcile)
+        .post("/internal/v1/recovered", recovered)
+        .post("/internal/v1/recovered_executed", recovered_executed)
         .get("/internal/v1/reference_price", reference_price)
         .post("/internal/v1/removed", removed)
         .post("/internal/v1/reopened", reopened)
@@ -401,6 +403,58 @@ async fn execution_failed(
             attempt: request.attempt.0,
             txid: request.txid.0,
             block: request.block.0,
+            gas: request.gas.0,
+        },
+    )
+    .await
+}
+
+async fn recovered(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Recovered>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let prepared = request.preparation();
+    let landing = fbx_server::Landing {
+        attempt: request.attempt.0,
+        txid: request.landing.txid.0,
+        block: request.landing.block.0,
+        network_fee: request.landing.network_fee.0,
+    };
+    zr_answered(
+        &service,
+        request.holder.0,
+        request.token,
+        crate::ZrCall::Recovered {
+            id: request.id.0,
+            prepared,
+            landing,
+            gas: request.gas.map(|gas| gas.0),
+        },
+    )
+    .await
+}
+
+async fn recovered_executed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::RecoveredExecuted>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let prepared = request.preparation();
+    zr_answered(
+        &service,
+        request.holder.0,
+        request.token,
+        crate::ZrCall::RecoveredExecuted {
+            id: request.id.0,
+            prepared,
+            attempt: request.attempt.0,
+            txid: request.landing.txid.0,
+            block: request.landing.block.0,
             gas: request.gas.0,
         },
     )

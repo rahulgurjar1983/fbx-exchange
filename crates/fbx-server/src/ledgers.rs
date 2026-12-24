@@ -4100,6 +4100,16 @@ impl Ledgers {
         Ok(w)
     }
 
+    /// The position of the journaled `withdrawal_prepared` of `attempt` of withdrawal `id`, if
+    /// the journal holds one.
+    pub(crate) fn preparation_of(&self, id: u64, attempt: u64) -> Option<Position> {
+        self.withdrawals
+            .get(&id)?
+            .attempts
+            .get(&attempt)
+            .map(|a| a.prepared)
+    }
+
     /// Checks a `withdrawal_prepared` of withdrawal `id` (section 4): one past its last attempt,
     /// from `requested` only a `send` as attempt 1, from `in_flight` any kind, from `sending`
     /// only after the current attempt's newest broadcast was refused, and from `ambiguous` only

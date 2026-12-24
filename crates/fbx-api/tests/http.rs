@@ -17738,6 +17738,359 @@ async fn an_operator_route_refuses_a_not_paid_of_an_ambiguous_withdrawal_and_the
     );
 }
 
+/// A coin of the house beside withdrawal 27's, which only its bump spends.
+const W27_OTHER_COIN: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+/// Withdrawal 27's own coin, which its send spends.
+const W27_COIN: &str = "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3";
+
+/// Withdrawal 27's bump, as custody signs it: it spends both coins and pays the owner wallet
+/// 20,000 sat with 8,000 sat of change to the house. Its bytes and txid.
+fn w27_bump_tx() -> (Vec<u8>, [u8; 32]) {
+    let tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: [W27_COIN, W27_OTHER_COIN]
+            .iter()
+            .map(|txid| bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: txid.parse().expect("a txid"),
+                    vout: 0,
+                },
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence(0xFFFF_FFFD),
+                witness: bitcoin::Witness::from_slice(&[vec![0x30_u8; 71], vec![0x02_u8; 33]]),
+            })
+            .collect(),
+        output: [(PILOT_OWNER, 20_000), (PILOT_BTC_HOUSE, 8_000)]
+            .iter()
+            .map(|(address, value)| bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(*value),
+                script_pubkey: address
+                    .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                    .expect("an address")
+                    .assume_checked()
+                    .script_pubkey(),
+            })
+            .collect(),
+    };
+    let txid: [u8; 32] = unhex(&tx.compute_txid().to_string());
+    (bitcoin::consensus::encode::serialize(&tx), txid)
+}
+
+/// A pilot-rules journal replayed to withdrawal 27's send, then a bump of it on a wider outpoint
+/// set authorized and never prepared, then a failure naming both, spent by a stranger, which
+/// makes it ambiguous.
+async fn w27_ambiguous_with_unprepared_bump(p: &Parts) -> Writer {
+    let (mut writer, _) = pilot_writer(p, W27_SENT_AT).await;
+    let now = UtcMicros::new(PILOT_NOW);
+    writer
+        .authorize(
+            PilotKind::AttemptAuthorized {
+                amount: "20000".to_owned(),
+                attempt: 2,
+                destination: PILOT_OWNER.to_owned(),
+                fence: 2,
+                id: W27_ID,
+                inputs_or_nonce: fbx_journal::InputsOrNonce::Outpoints(
+                    [W27_COIN, W27_OTHER_COIN]
+                        .iter()
+                        .map(|coin| fbx_journal::Outpoint {
+                            txid: (*coin).to_owned(),
+                            vout: 0,
+                        })
+                        .collect(),
+                ),
+                kind: "bump".to_owned(),
+            },
+            now,
+        )
+        .await
+        .expect("a bump of the send on a wider outpoint set");
+    let stranger = |attempt| ProofAttempt {
+        attempt,
+        spenders: vec![Spender {
+            block: Block {
+                hash: [0x88; 32],
+                height: 870_008,
+            },
+            txid: STRANGER_SPEND,
+        }],
+    };
+    writer
+        .failed(W27_ID, vec![stranger(1), stranger(2)], 0, now)
+        .await
+        .expect("the contradictory failure is journaled");
+    writer
+}
+
+/// The fields of a `recovered` call of withdrawal 27's bump, final at height 870,013, with no
+/// gas.
+fn w27_recovered(holder: &str, token: i64) -> Value {
+    let (tx, txid) = w27_bump_tx();
+    fenced_call(
+        holder,
+        token,
+        &json!({
+            "id": W27_ID, "attempt": 2, "kind": "bump", "tx": hex(&tx), "txid": hex(&txid),
+            "network_fee": "2000", "change": 1, "expiry": null,
+            "landing": {"txid": hex(&txid), "block": {"hash": "33".repeat(32), "height": 870_013}, "network_fee": "2000"},
+            "gas": null,
+        }),
+    )
+}
+
+/// Sends `body` to `path` on the custody listener after renewing its holder's lease, which a
+/// ticking clock may otherwise outrun.
+async fn renewed_post(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    path: &str,
+    body: &Value,
+) -> (u16, Value) {
+    lease_for(s, body["holder"].as_str().expect("a holder")).await;
+    ticking(clock, custody_post(s, path, body)).await
+}
+
+/// The BTC house's ledger account.
+const BTC_HOUSE_ACCOUNT: &str = "ff010000000000000000000000425443";
+
+/// The BTC house's newest journaled `available`; a house no balance record names yet holds 0.
+async fn btc_house_available(s: &Server) -> i128 {
+    let row = connect(&s.parts.journal_admin)
+        .await
+        .query_opt(
+            "SELECT line FROM journal WHERE kind = 'balance' AND line LIKE $1 ORDER BY seq DESC LIMIT 1",
+            &[&format!("%\"account\":\"{BTC_HOUSE_ACCOUNT}\"%\"asset\":\"BTC\"%")],
+        )
+        .await
+        .expect("the BTC house's balances");
+    row.map_or(0, |row| {
+        let line: Value = serde_json::from_str(row.get(0)).expect("json");
+        line["body"]["available"]
+            .as_str()
+            .expect("available")
+            .parse()
+            .expect("a number")
+    })
+}
+
+fn as_written(record: &Record) -> Value {
+    let line = record_json(record);
+    json!({"kind": line["kind"], "account": line["account"], "body": line["body"]})
+}
+
+/// Plan 1zzc section 15, E6 (issue #489, the Bitcoin sequence): withdrawal 27's send is
+/// prepared, a bump of it is authorized and signed but never prepared, a stranger's failure makes
+/// it ambiguous, and the bump's signature is mined and final. Form (a) through `recovered`
+/// journals what `Writer::recovery_prepared` journals and books the payment once, the hold
+/// leaving once; gas, and form (b), are refused on Bitcoin; a repeat answers its record, after a
+/// replay too.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the route's journey, the writer's own on another journal, then a replay"
+)]
+async fn a_recovered_bitcoin_bump_journals_what_the_writer_journals_and_takes_no_gas() {
+    let p = parts().await;
+    let writer = w27_ambiguous_with_unprepared_bump(&p).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (_, first) = leased_holder(&s).await;
+    let token = second_holder_takes_over(&s, &clock, first).await;
+    let body = w27_recovered(SECOND_HOLDER, token);
+    let refused_with = |answer: &Value, reason: &str| {
+        answer["code"] == json!("refused")
+            && answer["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains(reason))
+    };
+    let head = journal_head(&s).await;
+    let mut with_gas = body.clone();
+    with_gas["gas"] = json!({"effective_price": "1", "used": "21000"});
+    let (status, answer) = renewed_post(&s, &clock, "/internal/v1/recovered", &with_gas).await;
+    assert!(
+        status == 409 && refused_with(&answer, "receipt gas only on an Ethereum rail"),
+        "gas on Bitcoin: {answer}"
+    );
+    let mut executed = body.clone();
+    executed["gas"] = json!({"effective_price": "1", "used": "21000"});
+    executed["landing"]
+        .as_object_mut()
+        .expect("a landing")
+        .remove("network_fee");
+    let (status, answer) =
+        renewed_post(&s, &clock, "/internal/v1/recovered_executed", &executed).await;
+    assert!(
+        status == 409 && refused_with(&answer, "only on an Ethereum rail"),
+        "a failed execution on Bitcoin: {answer}"
+    );
+    assert_head(&s, head, "the refusals write nothing").await;
+    let btc_house_before = btc_house_available(&s).await;
+    let (status, answer) = renewed_post(&s, &clock, "/internal/v1/recovered", &body).await;
+    assert_eq!(
+        (status, answer["first"].as_bool()),
+        (200, Some(true)),
+        "{answer}"
+    );
+    let at = answered_position(&answer);
+    let requested = requested_after(&s, head).await;
+    let written: Vec<Value> = requested.iter().map(as_written).collect();
+    assert_eq!(
+        written
+            .iter()
+            .map(|r| r["kind"].clone())
+            .collect::<Vec<_>>(),
+        [
+            "withdrawal_prepared",
+            "withdrawal_completed",
+            "balance",
+            "balance"
+        ],
+        "the preparation, its final completion, the account's and the house's balances"
+    );
+    assert_eq!(
+        (
+            &written[2]["account"],
+            &written[2]["body"]["asset"],
+            &written[2]["body"]["available"],
+            &written[2]["body"]["held"]
+        ),
+        (
+            &json!(format!("{:032x}", PILOT_A001.get())),
+            &json!("BTC"),
+            &json!("10000"),
+            &json!("0")
+        ),
+        "the hold of 20,000 sat leaves as paid, once, and the available 10,000 stays: {}",
+        written[2]
+    );
+    assert_eq!(
+        (&written[3]["account"], &written[3]["body"]["available"]),
+        (
+            &json!(BTC_HOUSE_ACCOUNT),
+            &json!((btc_house_before - 2_000).to_string())
+        ),
+        "the BTC house pays the bump's 2,000 sat fee, once: {}",
+        written[3]
+    );
+    assert_eq!(
+        Some(at),
+        requested.first().map(|r| r.position),
+        "the answer names the preparation"
+    );
+    assert_eq!(
+        answer["occurrence"], written[1]["body"]["occurrence"],
+        "the answer names the live completion: {answer}"
+    );
+    let direct = parts().await;
+    let mut writer = w27_ambiguous_with_unprepared_bump(&direct).await;
+    let before = writer.head();
+    let (tx, txid) = w27_bump_tx();
+    writer
+        .recovery_prepared(
+            CustodyEvent::Pilot(Box::new(PilotEvent::Prepared {
+                base: Box::new(CustodyEvent::WithdrawalPrepared {
+                    id: W27_ID,
+                    attempt: 2,
+                    kind: AttemptKind::Bump,
+                    change: Some(1),
+                    expiry: None,
+                    network_fee: 2_000,
+                    tx,
+                    txid,
+                }),
+                fence: u64::try_from(token).expect("a fence"),
+            })),
+            Landing {
+                attempt: 2,
+                txid,
+                block: Block {
+                    hash: [0x33; 32],
+                    height: 870_013,
+                },
+                network_fee: 2_000,
+            },
+            UtcMicros::new(PILOT_NOW),
+        )
+        .await
+        .expect("the writer's own recovery");
+    let own: Vec<Value> = writer
+        .records()
+        .await
+        .expect("records")
+        .iter()
+        .filter(|r| r.position.seq() > before.seq() && !scheduled(r))
+        .map(as_written)
+        .collect();
+    assert_eq!(
+        written, own,
+        "the route journals what the writer's own function journals"
+    );
+    let watch = watched(&s, "BTC/bitcoin").await;
+    assert_eq!(
+        watched_withdrawal(&watch, W27_ID)["state"],
+        "completed",
+        "{watch}"
+    );
+    let head = journal_head(&s).await;
+    let (status, again) = renewed_post(&s, &clock, "/internal/v1/recovered", &body).await;
+    assert_eq!(
+        (status, again["first"].as_bool(), answered_position(&again)),
+        (200, Some(false), at),
+        "a repeat answers the preparation: {again}"
+    );
+    assert_head(&s, head, "a repeat writes nothing").await;
+    let now = clock.now_utc();
+    let parts = stop_serving(s).await;
+    let writer = pilot_writer_after_serving(&parts, now).await;
+    let (s, clock) = pilot_server_at(parts, writer, now).await;
+    assert_eq!(
+        watched(&s, "BTC/bitcoin").await,
+        watch,
+        "a replay gives the same watch"
+    );
+    let token = lease_for(&s, SECOND_HOLDER).await;
+    let head = journal_head(&s).await;
+    let (status, again) = renewed_post(
+        &s,
+        &clock,
+        "/internal/v1/recovered",
+        &w27_recovered(SECOND_HOLDER, token),
+    )
+    .await;
+    assert_eq!(
+        (status, again["first"].as_bool(), answered_position(&again)),
+        (200, Some(false), at),
+        "after a replay the repeat answers the preparation: {again}"
+    );
+    assert_head(&s, head, "a repeat after a replay writes nothing").await;
+    let now = clock.now_utc();
+    let parts = stop_serving(s).await;
+    let writer = pilot_writer_after_serving(&parts, now).await;
+    let writer = Box::pin(pilot_snapshot_restore(&parts, writer, now)).await;
+    let (s, clock) = pilot_server_at(parts, writer, now).await;
+    assert_eq!(
+        watched(&s, "BTC/bitcoin").await,
+        watch,
+        "a snapshot restore gives the same watch, the completion's null receipt gas included"
+    );
+    let token = lease_for(&s, SECOND_HOLDER).await;
+    let head = journal_head(&s).await;
+    let (status, again) = renewed_post(
+        &s,
+        &clock,
+        "/internal/v1/recovered",
+        &w27_recovered(SECOND_HOLDER, token),
+    )
+    .await;
+    assert_eq!(
+        (status, again["first"].as_bool(), answered_position(&again)),
+        (200, Some(false), at),
+        "after a restore the repeat answers the preparation: {again}"
+    );
+    assert_head(&s, head, "a repeat after a restore writes nothing").await;
+}
+
 #[tokio::test]
 async fn watch_exposes_a_paid_two_key_resolution() {
     let p = parts().await;
@@ -18143,6 +18496,34 @@ fn matrix_body(
             "client_id": 2,
             "sweep": ids.w1,
         }),
+        "/internal/v1/recovered" => json!({
+            "holder": holder,
+            "token": token,
+            "id": ids.w1,
+            "attempt": 2,
+            "kind": "bump",
+            "tx": "00",
+            "txid": hex32(5),
+            "network_fee": "300",
+            "change": null,
+            "expiry": null,
+            "landing": {"txid": hex32(5), "block": watch_block(2, 1), "network_fee": "300"},
+            "gas": null,
+        }),
+        "/internal/v1/recovered_executed" => json!({
+            "holder": holder,
+            "token": token,
+            "id": ids.w1,
+            "attempt": 2,
+            "kind": "bump",
+            "tx": "00",
+            "txid": hex32(5),
+            "network_fee": "300",
+            "change": null,
+            "expiry": null,
+            "landing": {"txid": hex32(5), "block": watch_block(2, 1)},
+            "gas": {"effective_price": "1", "used": "21000"},
+        }),
         "/internal/v1/execution_failed" => json!({
             "holder": holder,
             "token": token,
@@ -18242,7 +18623,7 @@ async fn custody_lease_row(s: &Server) -> (i64, Option<String>) {
 }
 
 /// Section 4's custody writes, each fenced by its "Fencing" rule.
-const SECTION_4_FENCED: [&str; 22] = [
+const SECTION_4_FENCED: [&str; 24] = [
     "address",
     "credit",
     "removed",
@@ -18265,6 +18646,8 @@ const SECTION_4_FENCED: [&str; 22] = [
     "sweep",
     "top_up",
     "execution_failed",
+    "recovered",
+    "recovered_executed",
 ];
 
 async fn every_fenced_call_is_refused_for_its_lease(
