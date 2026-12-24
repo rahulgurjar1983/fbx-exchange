@@ -430,6 +430,71 @@ run "the_budget_mails_the_owner" {
   }
 }
 
+run "the_custody_instance_is_a_t3a_medium_on_standard_credits" {
+  command = apply
+  plan_options {
+    target = [
+      aws_route_table_association.public,
+      aws_route_table_association.private,
+      aws_instance.custody,
+      aws_default_security_group.pilot,
+      aws_iam_role_policy_attachment.session_manager,
+      aws_iam_role_policy.node_metrics,
+      aws_iam_role_policy.no_parameter_reads,
+      aws_sns_topic_subscription.alarms_email,
+      aws_cloudwatch_metric_alarm.node_disk,
+      aws_cloudwatch_metric_alarm.node_cpu_credits,
+      aws_cloudwatch_metric_alarm.measure_missing,
+      aws_cloudwatch_metric_alarm.prune,
+      aws_budgets_budget.account,
+    ]
+  }
+  assert {
+    condition     = aws_instance.custody.instance_type == "t3a.medium"
+    error_message = "the custody instance is not a t3a.medium (plan 1zm section 2.1)."
+  }
+  assert {
+    condition     = length(aws_instance.custody.credit_specification) == 1 && try(aws_instance.custody.credit_specification[0].cpu_credits, "") == "standard"
+    error_message = "the custody instance does not set standard CPU credits, so the account's unlimited default could bill surplus credits."
+  }
+}
+
+run "a_spent_cpu_credit_balance_pages" {
+  command = apply
+  plan_options {
+    target = [
+      aws_route_table_association.public,
+      aws_route_table_association.private,
+      aws_instance.custody,
+      aws_default_security_group.pilot,
+      aws_iam_role_policy_attachment.session_manager,
+      aws_iam_role_policy.node_metrics,
+      aws_iam_role_policy.no_parameter_reads,
+      aws_sns_topic_subscription.alarms_email,
+      aws_cloudwatch_metric_alarm.node_disk,
+      aws_cloudwatch_metric_alarm.node_cpu_credits,
+      aws_cloudwatch_metric_alarm.measure_missing,
+      aws_cloudwatch_metric_alarm.prune,
+      aws_budgets_budget.account,
+    ]
+  }
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.node_cpu_credits.namespace == "AWS/EC2" &&
+      aws_cloudwatch_metric_alarm.node_cpu_credits.metric_name == "CPUCreditBalance" &&
+      aws_cloudwatch_metric_alarm.node_cpu_credits.dimensions == tomap({ InstanceId = aws_instance.custody.id }) &&
+      aws_cloudwatch_metric_alarm.node_cpu_credits.statistic == "Minimum" &&
+      aws_cloudwatch_metric_alarm.node_cpu_credits.period == 300 &&
+      aws_cloudwatch_metric_alarm.node_cpu_credits.evaluation_periods == 3 &&
+      aws_cloudwatch_metric_alarm.node_cpu_credits.threshold == 144 &&
+      aws_cloudwatch_metric_alarm.node_cpu_credits.comparison_operator == "LessThanThreshold" &&
+      aws_cloudwatch_metric_alarm.node_cpu_credits.treat_missing_data == "breaching" &&
+      aws_cloudwatch_metric_alarm.node_cpu_credits.alarm_actions == toset([aws_sns_topic.alarms.arn])
+    )
+    error_message = "a CPU credit balance under 144 on the custody instance for 15 minutes does not page."
+  }
+}
+
 run "another_account_is_refused" {
   command = plan
   override_data {
