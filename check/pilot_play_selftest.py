@@ -224,8 +224,32 @@ esac
     return "P.6 a_missing_cipher_pass_is_not_replaced_when_the_backup_repository_exists", problems
 
 
+def hosts_carry_the_checkout_label():
+    problems = []
+    calls = []
+
+    def record(*args, check=True, timeout=600, stdin=None):
+        calls.append(args)
+        return subprocess.CompletedProcess(["docker", *args], 0, "running\n", "")
+    real = play.docker
+    play.docker = record
+    try:
+        play.Host("fbx-test-label-selftest", "debian:13", "plain", docker_up=False)
+        play.SystemdHost("fbx-test-label-selftest", "debian:13", "systemd")
+    finally:
+        play.docker = real
+    want = ["--label", f"fbx.test-host.root={ROOT}"]
+    runs = [list(c) for c in calls if c[0] == "run"]
+    if len(runs) != 2:
+        problems.append(f"the two test hosts made {len(runs)} docker run calls, not 2")
+    for argv in runs:
+        if not any(argv[i:i + 2] == want for i in range(len(argv))):
+            problems.append(f"a test host was started without {' '.join(want)}: docker {' '.join(argv)}")
+    return "hosts_carry_the_checkout_label", problems
+
+
 def main():
-    results = [call_log(), recipients(), play_options(), stanza_after_the_restart(), stanza_says_why_it_cannot_run(), cipher_pass_guard()]
+    results = [call_log(), recipients(), play_options(), stanza_after_the_restart(), stanza_says_why_it_cannot_run(), cipher_pass_guard(), hosts_carry_the_checkout_label()]
     failed = [name for name, problems in results if problems]
     for name, problems in results:
         if problems:
@@ -238,6 +262,7 @@ def main():
     print("PASS P.4 an_upgrade_gets_the_stanza_after_the_running_container_is_the_new_image: pilot.yml flushes the stack restart just before the stanza task, so the old stock container cannot answer it")
     print("PASS P.5 the_stanza_task_says_when_the_running_container_has_no_pgbackrest: database-backup.sh refuses a stock container with its own message and creates the stanza once pgbackrest is there")
     print("PASS P.6 a_missing_cipher_pass_is_not_replaced_when_the_backup_repository_exists: pilot.yml refuses to make a new pgbackrest.env when the backup bucket already holds the repository, and only makes one when the bucket is empty")
+    print(f"PASS P.7 a_test_host_carries_its_checkout_root_so_a_cancelled_job_s_clean_up_removes_it: both kinds of test host are started with --label fbx.test-host.root={ROOT}, the label check/ci_cleanup.sh removes for its own checkout")
 
 
 if __name__ == "__main__":
