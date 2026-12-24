@@ -6192,7 +6192,7 @@ def page_host(rig, name, plant=None):
     base = f"{REGISTRY}/fbx-front@{digest('fbx-front', COMMIT)}"
     files = ",".join(f"{opt}/deploy/{f}" for f in ("compose.yaml", "compose.cert.yaml", "compose.pilot.yaml"))
     caddy = {"type": "bind", "source": f"{opt}/deploy/Caddyfile.pilot", "target": "/etc/caddy/Caddyfile"}
-    h.state["model"] = {"exchange": {"environment": {"FBX_LISTEN": "127.0.0.1:8080"}, "network_mode": "service:net"},
+    h.state["model"] = {"exchange": {"environment": {"FBX_LISTEN": "127.0.0.1:8080", "FBX_ACCOUNT_OPEN_MAX": None}, "network_mode": "service:net"},
                         "net": {"entrypoint": ["sleep", "infinity"], "environment": {}},
                         "front": {"network_mode": "service:net", "volumes": [caddy]}}
     shown = {"exchange": {"network_mode": "container:fbx-net-1"}, "net": {"entrypoint": ["sleep", "infinity"]},
@@ -6201,6 +6201,7 @@ def page_host(rig, name, plant=None):
         h.state["containers"][c]["labels"] = {"com.docker.compose.service": service, "com.docker.compose.project.working_dir": f"{opt}/deploy",
                                               "com.docker.compose.project.config_files": files}
         h.state["containers"][c]["inspect"] = shown[service]
+    h.state["containers"]["fbx-exchange-1"]["env"] = [*h.state["containers"]["fbx-exchange-1"]["env"], "FBX_ACCOUNT_OPEN_MAX"]
     h.state["revisions"] = {PAGE_NEW: "3" * 40, base: COMMIT}
     h.state["envfiles"] = f"{opt}/host.env (ignore_errors=no)\n{opt}/page.env (ignore_errors=yes)"
     if plant:
