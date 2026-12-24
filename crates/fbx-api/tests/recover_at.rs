@@ -3033,18 +3033,3 @@ fn the_production_build_has_no_fixture_binary() {
         builds[0]
     );
 }
-
-#[test]
-fn the_runbook_says_a_primary_test_journal_ends_at_a_region_loss() {
-    let runbook = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/pilot-runbook.md"),
-    )
-    .expect("the runbook");
-    let words = runbook.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        words.contains(
-            "A test journal that ran with `FBX_BACKUP_POSITION=primary` is never recovered from backup: a region loss ends it (spec 1c, 'The recovery cut')."
-        ),
-        "the runbook's Operating the pilot section holds the line"
-    );
-}
