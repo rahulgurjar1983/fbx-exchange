@@ -49,6 +49,7 @@ IPV4 = re.compile(r"(?<![\w.=:])(\d{1,3}(?:\.\d{1,3}){3})(?![\w]|\.\d)")
 IPV6 = re.compile(r"(?<![\w:.])((?:[0-9a-fA-F]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]{1,4})?)(?![\w:.])")
 ESCAPES = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})|%([0-9a-fA-F]{2})")
 DOC_NETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "0.0.0.0/32", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "::1/128", "::/128", "2001:db8::/32")]
+JOIN = re.compile(r"[\"']\s*[+,]?\s*[\"']|\\\n\s*")
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 
@@ -81,14 +82,20 @@ def table(name, columns):
     return rows
 
 
+def b64_middles(raw):
+    found = set()
+    for shift in range(3):
+        b64 = base64.b64encode(b"\0" * shift + raw + b"\0\0").decode()
+        found.add(b64[-(-8 * shift // 6):8 * (shift + len(raw)) // 6])
+    return found
+
+
 def account_patterns(number):
     if not re.fullmatch(r"\d{12}", number):
         die("export/private-patterns.txt: an account is twelve digits")
     spaced = re.compile(r"[^0-9A-Za-z]{0,16}".join(number))
     encoded = {number.encode().hex(), format(int(number), "x")}
-    for shift in range(3):
-        b64 = base64.b64encode(b"\0" * shift + number.encode()).decode()
-        encoded.add(b64[4:-4] if shift else b64[:-4])
+    encoded |= b64_middles(number.encode())
     return spaced, [re.compile(re.escape(e), re.I) for e in sorted(encoded) if len(e) >= 8]
 
 
@@ -205,6 +212,10 @@ def scan_line(rel, n, line, cfg, add, in_key_array):
                 if (kind, value) not in seen:
                     add(rel, n, kind, value)
     open_array = False
+    if on("encoded"):
+        for kind, pattern in cfg["encoded"]:
+            for m in pattern.finditer(line):
+                add(rel, n, kind, m.group(0))
     if on("key-hex"):
         if in_key_array:
             for h in HEX64.finditer(line.split("]")[0]):
@@ -233,6 +244,18 @@ def line_at(text, index):
 
 
 def scan_joined(rel, text, cfg, add):
+    if on("concat"):
+        keep, last = [], 0
+        for m in JOIN.finditer(text):
+            keep += list(range(last, m.start()))
+            last = m.end()
+        keep += list(range(last, len(text)))
+        joined = "".join(text[i] for i in keep)
+        for kind, pattern in cfg["patterns"]:
+            for m in pattern.finditer(joined):
+                start, end = keep[m.start()], keep[m.end() - 1] + 1
+                if end - start != m.end() - m.start():
+                    add(rel, line_at(text, start), kind, m.group(0))
     if on("joined"):
         for spaced, _ in cfg["accounts"]:
             for m in spaced.finditer(text):
@@ -306,14 +329,32 @@ def gitleaks(out):
         return json.loads(report.read_text() or "[]")
 
 
+def encodings(pattern):
+    runs = re.findall(r"[A-Za-z0-9]{4,}", re.sub(r"\\[bdswBDSW]", " ", pattern))
+    if not runs:
+        return []
+    stem = max(runs, key=len).lower()
+    found = set()
+    for variant in {stem, stem.capitalize(), stem.upper()}:
+        raw = variant.encode()
+        found.add(re.compile(re.escape(raw.hex()), re.I))
+        for middle in b64_middles(raw):
+            if len(middle) >= 6:
+                found.add(re.compile(re.escape(middle)))
+    return sorted(found, key=lambda p: p.pattern)
+
+
 def config(add):
     patterns, accounts, counts = [], [], Counter()
+    encoded = []
     for kind, value in table("private-patterns.txt", 2):
         counts[kind] += 1
         if kind == "account":
             accounts.append(account_patterns(value))
         elif kind in ("person", "home"):
             patterns.append((kind, re.compile(value, re.I)))
+            if kind == "person":
+                encoded += [("person", p) for p in encodings(value)]
         else:
             die(f"export/private-patterns.txt: unknown kind {kind}")
     terms = [re.compile(t, re.I) for t in lines_of("narrative-terms.txt")]
@@ -337,7 +378,7 @@ def config(add):
         die("export/bip39-english.txt is missing or is not the BIP-39 English list")
     overlay = HERE / "overlay"
     overlay_files = {str(p.relative_to(overlay)) for p in overlay.rglob("*") if (p.is_file() or p.is_symlink()) and p.name != ".gitkeep" and str(p.relative_to(overlay)) not in NEVER} if overlay.is_dir() else set()
-    return {"patterns": patterns, "accounts": accounts, "narrative": terms, "reviewed": reviewed, "binaries": binaries,
+    return {"patterns": patterns, "encoded": encoded, "accounts": accounts, "narrative": terms, "reviewed": reviewed, "binaries": binaries,
             "bip39": set(bip39.read_text().split()), "allowed": set(lines_of("public-paths.txt")) | overlay_files}
 
 
