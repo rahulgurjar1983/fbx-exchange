@@ -1,6 +1,6 @@
 # Snapshot encoding 3
 
-Encoding 3 is the snapshot object of record format 1 (`specs/001a-record-format-1.md`, section 8).
+Encoding 3 is the snapshot object of record format 1 (spec 1a, section 8, kept in the private operations repository).
 This file names every field, its CBOR type and its place. `snapshot_encoding_3_state.json` holds
 one fixed writer state in the JSON form below. `snapshot_encoding_3.py` encodes that state from
 these two files alone, and writes its bytes and their SHA-256 to `snapshot_encoding_3.hex`. The

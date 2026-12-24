@@ -1,6 +1,6 @@
 # Snapshot encoding 4
 
-Encoding 4 is the snapshot object of record format 2 (`specs/001c-record-format-2.md`, section 6).
+Encoding 4 is the snapshot object of record format 2 (spec 1c, section 6, kept in the private operations repository).
 It is encoding 3 (`snapshot_encoding_3.md`) with the changes below; where this file is silent,
 encoding 3's text stands. This file names every field it adds or changes, its CBOR type and its
 place. `snapshot_encoding_4_state.json` holds one fixed writer state in the JSON form below.

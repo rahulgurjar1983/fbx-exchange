@@ -85,8 +85,9 @@ const STATES: &[&str] = &[
 ];
 /// The states a failed execution may find its operation in, its `state_before` (plan 1zr): an
 /// `ambiguous` one too, which only a pilot-rules journal reaches (plan 1zzc). This constant is the
-/// capability marker `deploy/aws/pilot-rollout.sh` looks for before it rolls a host holding a
-/// pilot-rules journal, so a release without it is never a rollback target or a standby there.
+/// capability marker the pilot rollout (kept in the private operations repository) looks for
+/// before it rolls a host holding a pilot-rules journal, so a release without it is never a
+/// rollback target or a standby there.
 pub(crate) const EXECUTION_STATES_BEFORE: &[&str] = &["sending", "in_flight", "ambiguous"];
 const ATTEMPT_KIND: &[&str] = &["send", "bump", "cancel"];
 const RESULT: &[&str] = &["broadcast", "refused", "unknown"];

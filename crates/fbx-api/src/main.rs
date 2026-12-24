@@ -23,8 +23,9 @@
 //!   Elsewhere each one is locked for these days after the later of its last record and the put
 //!   (spec 1n, "Retention per phase").
 //! - `FBX_ARCHIVE_EXPIRY_DAYS`, the days after which the bucket's lifecycle expires an object
-//!   (certification: `test_expiry_days` in `deploy/aws/terraform/pilot/stack.tf`; the local stacks
-//!   pass 2). A segment missing past them, counted to the next 00:00 UTC, is expired, not a
+//!   (certification: `test_expiry_days` in the pilot Terraform, kept in the private operations
+//!   repository; the local stacks pass 2). A segment missing past them, counted to the next
+//!   00:00 UTC, is expired, not a
 //!   breach (plan 1j section 4.2). Every phase but production needs it, and production refuses
 //!   it, both before anything connects; in production every missing segment is a breach.
 //! - Optional: `FBX_LAUNCH_BESIDE`, comma-separated generations (32 hex digits each) a journal

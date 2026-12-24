@@ -72,7 +72,7 @@ impl Archiver {
         if let Some(breach) = db.walk_mark().await?.breach {
             return Err(IoError::integrity_breach(format!(
                 "a walk recorded a breach at segment {}: {}; every start refuses and no command \
-                 clears it yet: follow \"A recorded archive breach\" in docs/pilot-runbook.md",
+                 clears it yet: follow \"A recorded archive breach\" in the pilot runbook (kept in the private operations repository)",
                 breach.key, breach.why
             )));
         }
@@ -690,7 +690,7 @@ async fn refuse_a_database_behind(
             "the bucket holds segment {next} after {last}, this database's last defined segment: \
              the database is behind the archive (restored from a backup?), and a start would \
              write a different record at the same position; run fbx-exchange restore catch-up \
-             (docs/pilot-runbook.md, Recovery)"
+             (the pilot runbook, Recovery; kept in the private operations repository)"
         )));
     }
     Ok(())
@@ -711,7 +711,7 @@ async fn refuse_another_journal(db: &mut JournalDb, store: &SegmentStore) -> Res
     Err(IoError::chain_break(format!(
         "this journal has archived nothing, but the bucket holds segments of generation {}: \
          empty volumes started against a used bucket would launch a second journal beside it; \
-         restore the database (docs/pilot-runbook.md, Recovery), or, to launch a new journal \
+         restore the database (the pilot runbook, Recovery; kept in the private operations repository), or, to launch a new journal \
          beside those on purpose (certification only), name each in FBX_LAUNCH_BESIDE",
         found.join(", ")
     )))

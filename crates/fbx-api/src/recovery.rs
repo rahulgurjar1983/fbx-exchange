@@ -201,7 +201,7 @@ impl Guard {
         handle.set_recovered(false);
         let startup_head = handle.startup_head();
         eprintln!(
-            "The exchange was restored at startup head {startup_head}: listeners answer 503 recovering until fresh operator pauses are acknowledged for every rail ({}). Follow R9 in docs/pilot-runbook.md.",
+            "The exchange was restored at startup head {startup_head}: listeners answer 503 recovering until fresh operator pauses are acknowledged for every rail ({}). Follow R9 in the pilot runbook (kept in the private operations repository).",
             rails.join(", ")
         );
         Ok(Self {
