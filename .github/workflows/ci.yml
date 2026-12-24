@@ -245,6 +245,8 @@ jobs:
         run: check/minio_lock_race.sh
       - name: test databases live in memory and leave no volume behind (it stops MinIO, so it runs last)
         run: check/test_db_volume_foreign_selftest.sh
+      - name: the runner's clean-up removes a test database and leaves no volume (it stops MinIO, so it runs last)
+        run: check/ci_cleanup_test_db_selftest.sh
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh
@@ -322,6 +324,7 @@ jobs:
           check/test_env_minio_log_selftest.sh
           check/ci_slot_selftest.sh
           check/ci_tools_download_selftest.sh
+          check/pilot_cert_play_download_selftest.sh
           check/minio_lock_race_selftest.sh
           check/ci_minio_build_selftest.sh
           check/ci_leftover_stop_selftest.sh

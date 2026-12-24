@@ -21,6 +21,7 @@ in_memory() {
 gone() {
   [ -z "$(docker ps -aq --filter "name=^${pg}\$")" ] || { echo "FAIL: $1 left the test database $pg" >&2; exit 1; }
 }
+[ -z "${TEST_DB_VOLUME_HARNESS:-}" ] || return 0
 
 "$here/test_env.sh" >/dev/null
 in_memory
@@ -28,15 +29,10 @@ in_memory
 in_memory
 "$here/test_env.sh" stop
 gone "test_env.sh stop"
-"$here/test_env.sh" >/dev/null
-in_memory
-GITHUB_WORKSPACE="$root" "$here/ci_cleanup.sh" >/dev/null
-gone "ci_cleanup.sh"
-"$here/test_env.sh" stop
 left=""
 for volume in $mounted; do
   if docker volume inspect "$volume" >/dev/null 2>&1; then left="$left $volume"; fi
 done
 [ -z "$left" ] || { echo "FAIL: the test environments left volumes:$left" >&2; exit 1; }
 
-echo "PASS: test_env.sh keeps the test database's data on a tmpfs, and it, test_env.sh stop and ci_cleanup.sh leave no database or volume behind"
+echo "PASS: test_env.sh keeps the test database's data on a tmpfs, and it, and test_env.sh stop leave no database or volume behind"

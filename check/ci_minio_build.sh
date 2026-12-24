@@ -9,7 +9,7 @@ for t in git sha256sum mktemp; do
   command -v "$t" >/dev/null || { echo "$t is required" >&2; exit 1; }
 done
 here="$(cd "$(dirname "$0")" && pwd -P)"
-tools="${FBX_CI_TOOLS:?FBX_CI_TOOLS is required: check/ci_slot.sh sets the tool home of the slot}"
+tools="${FBX_CI_TOOLS:?FBX_CI_TOOLS is required: the runner's slot setup sets the tool home of the slot}"
 dir="$tools/minio/${MINIO_SHA256:0:16}"
 bin="$dir/minio"
 
