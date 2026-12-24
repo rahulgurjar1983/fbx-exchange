@@ -34,6 +34,7 @@ env:
   ACTIONLINT_VERSION: 1.7.12
   ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
   FBX_CI_TOOLS: /home/runner/.cache/fbx-ci
+  CARGO_HOME: /home/runner/.cargo
   FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
   CARGO_TERM_COLOR: never
 
@@ -304,9 +305,8 @@ jobs:
         with:
           key: check
           save-if: ${{ github.event_name != 'pull_request' }}
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
-        with:
-          tool: cargo-audit@0.22.2,cargo-deny@0.20.2,cargo-hack@0.6.46,cargo-udeps@0.1.61
+      - name: cargo-audit, cargo-deny, cargo-hack and cargo-udeps from their pinned, SHA-256 checked release archives in the tool home
+        run: check/ci_cargo_tools.sh check/ci_cargo_tools.pins cargo-audit@0.22.2 cargo-deny@0.20.2 cargo-hack@0.6.46 cargo-udeps@0.1.61
       - name: rustfmt
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
@@ -587,6 +587,7 @@ jobs:
           check/ci_minio_stop_selftest.sh
           check/test_env_minio_log_selftest.sh
           check/ci_tools_download_selftest.sh
+          check/ci_cargo_tools_selftest.sh
           check/minio_lock_race_selftest.sh
           check/ci_minio_build_selftest.sh
           python3 -I check/ci_step_shell_selftest.py
@@ -694,9 +695,8 @@ jobs:
           toolchain: ${{ env.FUZZ_NIGHTLY }}
       - name: cargo-fuzz, pinned
         run: cargo "+$FUZZ_NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
-        with:
-          tool: cargo-audit@0.22.2,cargo-deny@0.20.2
+      - name: cargo-audit and cargo-deny from their pinned, SHA-256 checked release archives in the tool home
+        run: check/ci_cargo_tools.sh check/ci_cargo_tools.pins cargo-audit@0.22.2 cargo-deny@0.20.2
       - name: cargo-audit on the fuzz workspace's own lock file
         run: cargo audit --deny warnings --file fuzz/Cargo.lock
       - name: cargo-deny on the fuzz workspace

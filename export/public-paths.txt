@@ -6,6 +6,9 @@ Dockerfile
 check/bech32_bip350.py
 check/ci-deploy-requirements.txt
 check/ci-requirements.txt
+check/ci_cargo_tools.pins
+check/ci_cargo_tools.sh
+check/ci_cargo_tools_selftest.sh
 check/ci_changes.sh
 check/ci_changes_selftest.sh
 check/ci_classes.py
@@ -96,6 +99,7 @@ check/page_logo_selftest.py
 check/pg_ready.py
 check/postgres_ca.py
 check/postgres_ca.sh
+check/postgres_ca_selftest.py
 check/production_binary.sh
 check/production_binary_selftest.sh
 check/remove_test_db.sh
@@ -104,6 +108,7 @@ check/seal_commitment.py
 check/secp256k1_sec1.py
 check/sleep_lint_selftest.sh
 check/smoke.compose.yaml
+check/snapshot_encoding.py
 check/snapshot_encoding_3.hex
 check/snapshot_encoding_3.md
 check/snapshot_encoding_3.py
@@ -116,6 +121,12 @@ check/snapshot_encoding_4_ambiguous.hex
 check/snapshot_encoding_4_ambiguous_state.json
 check/snapshot_encoding_4_house.hex
 check/snapshot_encoding_4_house_state.json
+check/snapshot_encoding_4_kill_switches.hex
+check/snapshot_encoding_4_kill_switches_recovered.hex
+check/snapshot_encoding_4_kill_switches_recovered_state.json
+check/snapshot_encoding_4_kill_switches_rehearsal.hex
+check/snapshot_encoding_4_kill_switches_rehearsal_state.json
+check/snapshot_encoding_4_kill_switches_state.json
 check/snapshot_encoding_4_mainnet.hex
 check/snapshot_encoding_4_mainnet_early.hex
 check/snapshot_encoding_4_mainnet_early_state.json
@@ -317,6 +328,7 @@ crates/fbx-journal/tests/commitment.rs
 crates/fbx-journal/tests/faucet_assets.rs
 crates/fbx-journal/tests/format2.rs
 crates/fbx-journal/tests/format2_lines.rs
+crates/fbx-journal/tests/kill_switch_lines.rs
 crates/fbx-journal/tests/launch_terms.rs
 crates/fbx-journal/tests/mainnet_grammar.rs
 crates/fbx-journal/tests/mainnet_shapes.rs
@@ -328,6 +340,7 @@ crates/fbx-journal/tests/pilot_eth_lines.rs
 crates/fbx-journal/tests/record_lines.json
 crates/fbx-journal/tests/record_lines_faucet.json
 crates/fbx-journal/tests/record_lines_format2.json
+crates/fbx-journal/tests/record_lines_kill_switches.json
 crates/fbx-journal/tests/record_lines_mainnet.json
 crates/fbx-journal/tests/record_lines_pilot_eth.json
 crates/fbx-journal/tests/seal_commitment.json
@@ -354,8 +367,10 @@ crates/fbx-server/src/error.rs
 crates/fbx-server/src/ledgers.rs
 crates/fbx-server/src/ledgers/history.rs
 crates/fbx-server/src/ledgers/state4.rs
+crates/fbx-server/src/ledgers/tests/bitcoin_shape.rs
 crates/fbx-server/src/ledgers/tests/deposit_day.rs
 crates/fbx-server/src/ledgers/tests/expiry.rs
+crates/fbx-server/src/ledgers/tests/kill_switches.rs
 crates/fbx-server/src/ledgers/tests/rehearsal.rs
 crates/fbx-server/src/ledgers/tests/sweeps.rs
 crates/fbx-server/src/ledgers/tests/zr.rs
