@@ -476,7 +476,7 @@ jobs:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-host') }}
     runs-on: [self-hosted, fbx-aux]
-    timeout-minutes: 75
+    timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
