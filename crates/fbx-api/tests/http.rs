@@ -10203,9 +10203,13 @@ async fn the_bound_and_generation_guard_the_held_run(
     });
     let (status, untrusted) = get_json(custody(), "/internal/v1/verified_run").await;
     assert_eq!(
-        (status, untrusted["code"].as_str()),
-        (503, Some("backup")),
-        "{untrusted}"
+        (
+            status,
+            untrusted["code"].as_str(),
+            untrusted["outcome"].as_str(),
+        ),
+        (503, Some("clock"), Some("not_applied")),
+        "a clock fault answers its own code, never backup: {untrusted}"
     );
     clock.set_health(HEALTHY);
     let (status, trusted) = get_json(custody(), "/internal/v1/verified_run").await;
@@ -10325,9 +10329,13 @@ async fn primary_verified_run_tracks_the_acknowledged_checkpoint() {
     });
     let (status, untrusted) = get_json(custody(), "/internal/v1/verified_run").await;
     assert_eq!(
-        (status, untrusted["code"].as_str()),
-        (503, Some("backup")),
-        "{untrusted}"
+        (
+            status,
+            untrusted["code"].as_str(),
+            untrusted["outcome"].as_str(),
+        ),
+        (503, Some("clock"), Some("not_applied")),
+        "a clock fault answers its own code, never backup: {untrusted}"
     );
     clock.set_health(HEALTHY);
     let (status, trusted) = get_json(custody(), "/internal/v1/verified_run").await;
@@ -10916,6 +10924,14 @@ async fn backup_position_is_no_store_and_fails_closed() {
         (503, Some("no-store"), Some("backup")),
         "no verified position is no-store and closed: {missing}"
     );
+    let behind = s.open("/v1/backup-position").await;
+    behind.refused("backup", "unknown");
+    assert_eq!(
+        behind.retry_after,
+        Some(fbx_budget::RETRY_AFTER.as_secs()),
+        "a backup 503 keeps the short wait: {}",
+        behind.body
+    );
     let verified_at = clock.now();
     let (status, answer) =
         post_submission(verifier(), "backup", &s.generation, &record, verified_at).await;
@@ -10945,9 +10961,26 @@ async fn backup_position_is_no_store_and_fails_closed() {
     });
     let (status, cache, untrusted) = public_backup_position(&s).await;
     assert_eq!(
-        (status, cache.as_deref(), untrusted["code"].as_str()),
-        (503, Some("no-store"), Some("backup")),
-        "an untrusted clock is no-store and closed: {untrusted}"
+        (
+            status,
+            cache.as_deref(),
+            untrusted["code"].as_str(),
+            untrusted["outcome"].as_str(),
+        ),
+        (503, Some("no-store"), Some("clock"), Some("not_applied")),
+        "an untrusted clock is no-store, closed and answers clock, never backup: {untrusted}"
+    );
+    let faulted = s.open("/v1/backup-position").await;
+    faulted.refused("clock", "not_applied");
+    assert_eq!(
+        faulted.retry_after,
+        Some(
+            fbx_api::unavailable::Unavailable::Clock
+                .retry_after()
+                .as_secs()
+        ),
+        "a clock 503 asks for the clock answer's own wait: {}",
+        faulted.body
     );
     let (status, unavailable) =
         post_submission(verifier(), "backup", &s.generation, &record, verified_at).await;

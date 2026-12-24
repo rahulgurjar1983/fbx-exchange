@@ -2351,6 +2351,10 @@ pub fn error_answer(error: &crate::CustodyError) -> (u16, serde_json::Value) {
             crate::unavailable::Unavailable::STATUS.as_u16(),
             crate::unavailable::Unavailable::Backup.body(),
         ),
+        crate::CustodyError::Clock => (
+            crate::unavailable::Unavailable::STATUS.as_u16(),
+            crate::unavailable::Unavailable::Clock.body(),
+        ),
         crate::CustodyError::Generation => (409, serde_json::json!({"code": "generation"})),
         crate::CustodyError::Malformed => (400, serde_json::json!({"code": "malformed"})),
         crate::CustodyError::Refused(reason) => (

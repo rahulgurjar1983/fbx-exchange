@@ -115,7 +115,7 @@
       "get": {
         "operationId": "getBackupPosition",
         "summary": "The newest verified backup position",
-        "description": "Where the exchange's records are verified up to in the backup bucket. For monitoring. 503 `backup` until a usable position is known.",
+        "description": "Where the exchange's records are verified up to in the backup bucket. For monitoring. 503 `backup` until a usable position is known; 503 `clock` while the clock cannot be trusted.",
         "tags": [
           "Health"
         ],

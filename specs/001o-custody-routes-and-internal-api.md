@@ -267,7 +267,7 @@ second identical call does:
 | Call | Request | A second call | Extra in the answer |
 | --- | --- | --- | --- |
 | `POST lease` | `{holder}` | section 4 | `token`, `lease_ms` |
-| `GET verified_run` | | read | `bucket`, `generation`, `seq`, `hash`, `verified_at`; 503 `backup` when section 1 holds no position inside the freshness bound |
+| `GET verified_run` | | read | `bucket`, `generation`, `seq`, `hash`, `verified_at`; 503 `backup` when section 1 holds no position inside the freshness bound; 503 `clock` (`not_applied`) while the clock cannot be trusted (#450) |
 | `GET address_requests?rail=` | | read | `accounts` |
 | `POST address` | `{account, rail, address}` | answers the first record | |
 | `POST credit` | `{rail, identity, block}`, and `origin` on a mainnet journal | answers the live record (spec 1c section 5) | `kind` (`credited`, `suspense`, `house_funded`, `foreign`, `quarantined`), `reason` when it has one, `occurrence` |
@@ -680,7 +680,8 @@ Each is a test named for its outcome, and each fails without its code.
 23. **A repeat after a restore answers the same position:** for one call of each "answers the
     first record" row, after a snapshot restore.
 24. **`verified_run` fails closed:** 503 with no position, a stale one, or one of another
-    generation; under `primary` it follows the acknowledged position.
+    generation; under `primary` it follows the acknowledged position. While the clock cannot be
+    trusted it is 503 `clock`, never `backup`, so a `backup` answer means the backup is behind.
 25. **A pending report is display only:** it changes no balance and no record, it shows in
     `GET /v1/deposits`, and it is gone after 5 minutes and after a restart; a report of 1,001
     entries is 400.
