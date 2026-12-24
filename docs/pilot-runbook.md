@@ -354,7 +354,10 @@ bash deploy/aws/pilot-play.sh <commit>
 
 Expected: the plan adds only the verifier instance, its Elastic IP, key pair, security group with
 its two rules and instance profile, and changes nothing else; `pilot-play.sh` then configures both
-hosts. This adds about $17.30 a month.
+hosts. This adds about $17.30 a month. **Stop if the plan destroys or replaces anything** (it must
+say `0 to destroy`): a command-line `-var` now wins over `pilot.tfvars`, and
+`aws_instance.verifier` has no `ignore_changes`, so a `verifier_ami` other than the running
+verifier's would replace it.
 
 ## Shell helpers
 
@@ -1367,6 +1370,12 @@ Two people (or a person and an agent) take part: the **operator**, who runs the 
 | The host answers but PostgreSQL will not start, or its data fails its checks | D2 database corrupted, host alive | stop the host, revoke sessions; keep its volume, never restart its stack | R2–R13 onto a new host, never in place | no |
 | us-east-1 is down for hours, the primary bucket unreadable | D3 region lost | revoke sessions (instances unreachable) | **not covered by this procedure** (issue #324): see "Not yet true" | yes |
 
+**A suspected compromise is a stop line.** If anything suggests the old host or its credentials
+were taken over (an unknown login, a process or key nobody made, writes nobody explains), fence it
+with `--compromise-suspected` added to R1. **Stop** there and tell the owner: R2 then refuses,
+because this procedure brings the old secrets back and the rotation procedure is not written (plan
+1zp 19.3 B).
+
 Record the time you decided (`T_d`, UTC) and the disaster in the evidence file
 `recovery-<date>.txt`; write every command's output there.
 
@@ -1381,111 +1390,123 @@ backup buckets come from `/opt/fbx/host.env` (`FBX_RECORDS_BUCKET`, `FBX_DATABAS
 and images are the digests in `host.env` (`FBX_EXCHANGE_IMAGE`, `FBX_POSTGRES_IMAGE`), pulled
 from the pilot's ECR by the host's credential helper.
 
-**R1 (operator). Fence the old host (stop line).** It must never write to the bucket again.
-First write down the old instance's id and host name, before anything replaces the instance;
-the later steps use both:
+**R1 (operator). Fence the old host (stop line).** It must never write to the bucket again. Pick a
+recovery id (lower-case letters, digits and dashes, for example `r20261223`); every operator step
+records into `~/.config/fbx/recovery-<id>.jsonl` and keeps its evidence in `~/.config/fbx/recovery-<id>/`.
 
 ```bash
 export AWS_PROFILE=fbx-pilot
-OLD_INSTANCE="$(bash deploy/aws/pilot-tf.sh output -raw exchange_instance_id)"
-OLD_HOST="$(aws ec2 describe-instances --region us-east-1 --instance-ids "$OLD_INSTANCE" --query 'Reservations[0].Instances[0].PrivateDnsName' --output text | cut -d. -f1)"
-echo "old instance $OLD_INSTANCE, old host $OLD_HOST"
-aws s3api list-objects-v2 --region us-west-2 --bucket "$(bash deploy/aws/pilot-tf.sh output -raw database_backup_bucket)" --prefix "secrets/$OLD_HOST-" --query 'Contents[].Key' --output text
+bash deploy/recovery/fence.sh <recovery id> D1
 ```
 
-The id is Terraform's `exchange_instance_id`; if the state is gone, take it from
-`aws ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=fbx-pilot-exchange --query 'Reservations[].Instances[].InstanceId' --output text`.
-The host name is the host's `hostname -s`, which on this AMI is the first label of its private DNS
-name (`ip-10-0-1-23`); the sealed secrets are named `secrets/<host name>-<time>.tar.age`, so the
-last command must print at least one key. **Stop if it prints none.** Then fence:
+Use `D2` for a corrupted database on a live host. The instance comes from Terraform's
+`exchange_instance_id`; if the state is gone, add `--instance <id>`
+(`aws ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=fbx-pilot-exchange --query 'Reservations[].Instances[].InstanceId' --output text`).
+A terminated instance has no DNS name left, and one terminated more than about an hour ago is no
+longer described at all: add `--host <old host name>` (the `hostname -s` it had, as in its sealed
+secrets' names) and the script puts the session and instance denies, the only fence left for it.
+An instance that is no longer described is fenced only when its id is Terraform's
+`aws_instance.exchange` (the script reads the state first), so a typed id cannot fence nothing;
+with no readable state, fence it by hand with the owner.
+
+The script refuses credentials of another account, an instance not found in us-east-1 (unless
+`--host` names a gone one), an instance not named `fbx-pilot-exchange`, and a profile whose role
+is not one of the two writer roles. **It refuses when `recovery-fence` already holds another
+recovery's fence**, from any machine: the instance in front of you may be the host that recovery
+made. It prints what it found. A new incident needs `--after <that recovery id> --approvals
+<signature> <signature>`: both approvers sign the line
+`bash deploy/recovery/verify-approvals.sh <new id> new-incident --after <that id> --instance <instance> --print`
+prints (it names both recoveries and the instance to fence), kept in the record folder. It is
+accepted only for an instance launched after that fence (or a vanished one that is Terraform's
+exchange instance), and the earlier denies are kept. **It refuses a recovery whose statements the
+policy holds when this machine has no record of its R1: this recovery was started elsewhere.** One
+operator machine owns a recovery (plan 1zp 19.9). After every event R1 and R2 copy the record
+(`~/.config/fbx/recovery-<id>.jsonl` and `recovery-<id>/`) to
+`s3://fbx-pilot-database-backup-688090942172-us-west-2-an/recoveries/<id>/` with the operator's
+credentials, so the refusal names the copy and the command that puts it in place:
+`aws s3 cp --recursive --region us-west-2 s3://fbx-pilot-database-backup-688090942172-us-west-2-an/recoveries/<id>/ ~/.config/fbx/`.
+The copy holds no plan or apply file (they carry `pilot.tfvars` values: the alert address, the
+testers' addresses, the operator's address); the record keeps their digests, and R2 run from a
+fetched record makes a fresh plan. R1 makes its first copy after the deny is written.
+A copy R1 could not make does not stop the fence: R1 records it and prints `RECORD NOT COPIED`
+last, with the commands to copy it by hand; R2 does not start until the copy is present and equal
+by digest. R1 writes the role the old host's profile resolves to first (production's
+`fbx-pilot-writer` when it has none), so a stop between the two writes leaves the live role fenced.
+
+**A record lost with no copy** (the operator machine died before any copy was made): stop, and
+reconcile with the owner by hand; nothing scripts it. Read what the policy holds on both roles:
+`aws iam get-role-policy --role-name fbx-pilot-writer --policy-name recovery-fence` and the same for
+`fbx-pilot-cert-writer`. The statement Sids name the recovery (`R` and the id in hex): its
+`...Sessions` (or `...SessionsCompromised`) cutoff and its `...Instance` ARN. Keep the cutoff and the
+compromise Sid exactly as they are; if one role lacks the recovery's statements, the owner copies
+them from the other role, unchanged, with `aws iam put-role-policy`. Then rebuild the R1 `begin` line only
+in `~/.config/fbx/recovery-<id>.jsonl` with the owner, with the fields the script writes
+(`old_instance` from the policy's ARN, `old_host`, `state`, `image_id`, `profile` and `volume` from
+`aws ec2 describe-instances --region us-east-1 --instance-ids <that instance>` and its sealed
+secrets' names, and `disaster`, `compromise` and `after` as decided). Run R1 again: it keeps the
+policy's cutoff and compromise, fetches the seal and the owners lists, and writes its own `pass`.
+`bash deploy/aws/pilot-tf.sh state show -no-color aws_instance.exchange` shows what R2 had done; if
+R2 had already made a host, the owner decides between finishing it by hand and a new recovery id
+with `--after <id>` and the new-incident approvals.
+
+**R2 (operator, then new host). A new host, stack stopped.** `aws_instance.exchange` has
+`prevent_destroy`, so Terraform refuses to replace it (plan 1zp section 19.1). The script leaves the
+old instance stopped, fenced and whole for evidence, outside Terraform, and makes a new one from the
+AMI the old one ran (`--ami <ami>` only when R1 could not read it). `PHASE` is the phase the old
+host ran: `production` for the real-money exchange, `certification` for the test one. A journal
+with rails (every real-money journal) is restored with its operator and custody listeners, so give
+the custody service's client certificate (from the custody host) and each operator's `op.pem` (from
+their machines); the script computes the leaf-key digests (SHA-256 of each certificate's public
+key). For certification, `deploy/pilot-cert/evidence/cert-artifacts.json` keeps both lists. Run it
+from a clean checkout of the deployed commit:
 
 ```bash
-aws ec2 stop-instances --region us-east-1 --instance-ids "$OLD_INSTANCE"
-aws ec2 describe-iam-instance-profile-associations --region us-east-1 --filters Name=instance-id,Values="$OLD_INSTANCE" --query 'IamInstanceProfileAssociations[].AssociationId' --output text
-aws ec2 disassociate-iam-instance-profile --region us-east-1 --association-id <id>
-FENCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-OLD="arn:aws:ec2:us-east-1:688090942172:instance/$OLD_INSTANCE"
-for role in fbx-pilot-cert-writer fbx-pilot-writer; do
-  aws iam put-role-policy --role-name "$role" --policy-name recovery-fence --policy-document \
-    '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*","Condition":{"DateLessThan":{"aws:TokenIssueTime":"'"$FENCE"'"}}},{"Effect":"Deny","Action":"*","Resource":"*","Condition":{"StringEquals":{"ec2:SourceInstanceARN":"'"$OLD"'"}}}]}'
-done
-aws ec2 wait instance-stopped --region us-east-1 --instance-ids "$OLD_INSTANCE"
+bash deploy/recovery/new-host.sh <recovery id> <deployed commit> production custody-client.pem op1.pem op2.pem
 ```
 
-Expected: the instance `stopped`; no association left; both `put-role-policy` calls silent.
-**Stop if any call fails, or the instance does not reach `stopped` (D1, D2).** Instance
-credentials live up to 6 hours, so the session revocation is the fence, not the stop; the second
-statement also refuses fresh credentials the old instance might still obtain (D3, where it cannot
-be stopped). Never remove `recovery-fence` while the old instance exists. The rig disables the old
-host's separate records and database backup MinIO users.
+It refuses without a passed R1 (and says "started elsewhere" when the policy holds this recovery
+and this machine does not), when the policy does not hold this recovery's whole fence on both roles
+or records a suspected compromise, after R1 recorded no sealed secrets, from a checkout that is not
+the commit, not clean or not on `origin/main`, when `R1-owners.json` is not the manifest R1
+recorded (its digest and count), and when R1 kept no owners list unless
+`--no-owners-list <signature> <signature>` gives two signed approvals of the statement
+`bash deploy/recovery/verify-approvals.sh <recovery id> no-owners-list --print` prints (the owner's
+path when no list existed). In D2 it first keeps an EBS snapshot of the old root volume. It checks
+that the old AMI still exists, records `terraform state show aws_instance.exchange` (its id must be
+the fenced instance) before `terraform state rm aws_instance.exchange`, plans with the old AMI and
+checks `terraform show -json` of the saved plan: the AMI variable is the old host's, and the only
+changes are `aws_instance.exchange` created (the old AMI, profile and name) and `aws_eip.exchange`
+moved to it, every other attribute of the address kept (after a terminated or gone old host the
+address is already unassociated, and only then is an empty `before.instance` accepted) and every
+other resource and output a plain no-op, with no moved or imported object. Anything else is **not
+applied**; the old instance can be put back with `terraform import aws_instance.exchange <old id>`.
+It copies the saved plan into the record folder (owner-only), checks that copy and applies that
+copy, by digest. After `apply` it requires a new instance id and `describe-addresses` showing the
+Elastic IP on it. When `describe-addresses` does not show the address yet right after the apply,
+run R2 again: a re-run reconciles it from the state. An apply that made the instance but not the
+move, or a state read that fails, **stops for reconciliation with the owner**; an instance named
+`fbx-pilot-exchange` launched since the apply began (by AWS's clock) that Terraform did not record
+stops R2 until the operator has established whose it is. Before the plan R2 describes the old
+instance again: an old host terminated since R1 is recorded, and its unassociated address accepted.
+Then it moves the old
+host's pinned SSH key from `~/.config/fbx/pilot-exchange-known_hosts` into the evidence folder,
+pins the new host's key, runs the plays with `stack_running=false` (and the custody overlay with
+the two lists), and on the new host moves the play's fresh secrets directory to
+`/opt/fbx/state/secrets.fresh` after listing it. It then requires the unit `disabled`, no
+`fbx_postgres` volume and, with the overlay, `compose.pilot-custody.yaml` twice in the drop-in and
+the two lists in `/opt/fbx/custody.env`. Last it writes `/opt/fbx/recovery/<recovery id>/r2.json`
+(the old and new instance, the old host, the commit, the owners lists R1 kept with their digests,
+or the signed waiver) and those lists on the new host, and checks their digests there. Expected:
+`PASS R2: <new id> replaces <old id> ...`. **Stop on any FAIL.** A run after a stop continues from
+the record and from Terraform's state: a state removal or an apply that happened but was not
+recorded is found, never done twice. R4 to R8 run the restore steps through `FBX_COMPOSE` without
+the custody file: they open no listener. R9 starts the unit, whose drop-in carries the overlay.
 
-**R2 (operator, then new host). A new host, stack stopped.** Replace the instance in Terraform,
-keeping its Elastic IP, role and buckets (`pilot-tf.sh plan` passes `-replace` to Terraform;
-`exchange_ami` is the AMI named in "Apply"). Read the plan: it must show `aws_instance.exchange`
-replaced and nothing else destroyed.
-
-In D2 only, keep the old disk as evidence first (its volume is deleted with the instance):
-
-```bash
-VOLUME="$(aws ec2 describe-instances --region us-east-1 --instance-ids "$OLD_INSTANCE" --query 'Reservations[0].Instances[0].BlockDeviceMappings[0].Ebs.VolumeId' --output text)"
-aws ec2 create-snapshot --region us-east-1 --volume-id "$VOLUME" --description "recovery evidence $OLD_INSTANCE"
-```
-
-```bash
-bash deploy/aws/pilot-tf.sh plan -replace=aws_instance.exchange -var exchange_ami=ami-0aa74bed6520568b7
-bash deploy/aws/pilot-tf.sh show
-bash deploy/aws/pilot-tf.sh apply
-bash deploy/aws/pilot-tf.sh output -raw exchange_instance_id
-```
-
-Expected: `show` marks `aws_instance.exchange` as replaced (`-/+`); **stop** if it names a bucket,
-a role or the Elastic IP for destruction. `apply` ends `Apply complete!` and the last command
-prints an instance id that is not `$OLD_INSTANCE`. The old instance stays fenced until this apply
-replaces it. Then run the plays the old host was deployed with, with the stack and its backup
-timers left stopped and disabled. `PHASE` is the phase the old host ran: `production` for the
-real-money exchange, `certification` for the test one.
-
-```bash
-PHASE=production
-FBX_PILOT_DOMAIN=pilot.fbatchex.com FBX_PILOT_PHASE=$PHASE deploy/aws/pilot-play.sh <deployed commit> stack_running=false
-```
-
-A journal with rails (every real-money journal) is restored with its operator and custody
-listeners. R9 needs a fresh signed pause for every rail through the operator listener. The
-restored exchange refuses to start without that listener. Run the custody overlay too, with the same two leaf-key lists
-the old host had. Each digest is the SHA-256 of a client certificate's public key, so recompute
-the lists from the certificates. Use the custody service's client certificate (on the custody
-host) and each operator's `op.pem` (on their machines). For certification,
-`deploy/pilot-cert/evidence/cert-artifacts.json` keeps both lists.
+**R3 (operator, then new host). Unseal the host secrets.** R1 printed the old host's newest
+seal (`seal secrets/<host>-<time>.tar.age`); on the new host, with the owner's age identity file brought by the
+owner (it is never kept on a host), unseal it:
 
 ```bash
-spki() { openssl x509 -in "$1" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1; }
-CUSTODY_KEYS="$(spki custody-client.pem)"
-OPERATOR_KEYS="$(spki op1.pem),$(spki op2.pem)"
-FBX_PILOT_DOMAIN=pilot.fbatchex.com FBX_PILOT_PHASE=$PHASE deploy/aws/pilot-play.sh <deployed commit> stack_running=false overlay=custody custody_leaf_keys="$CUSTODY_KEYS" operator_leaf_keys="$OPERATOR_KEYS"
-```
-
-The plays write the stack files, the recovery scripts these steps run and a fresh
-secrets directory. On the new host, move that directory aside and check:
-
-```bash
-sudo mv /opt/fbx/state/secrets /opt/fbx/state/secrets.fresh
-systemctl is-enabled fbx-pilot; sudo docker volume ls -q --filter name=fbx_postgres
-grep -c compose.pilot-custody.yaml /etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf
-grep -E '^FBX_(CUSTODY|OPERATOR)_LEAF_KEYS=' /opt/fbx/custody.env
-```
-
-Expected: `disabled`, no `fbx_postgres`, and (with the overlay) `2` and the two lists you passed.
-**Stop if the unit is enabled, the volume exists, or a journal with rails has no overlay.**
-R4 to R8 run the restore steps through `FBX_COMPOSE` without the custody file: they open no
-listener. R9 starts the unit, whose drop-in carries the overlay.
-
-**R3 (operator, then new host). Unseal the host secrets.** The operator names the old host's
-newest seal (first command, with `$OLD_HOST` from R1); on the new host, with the owner's age identity file brought by the
-owner (it is never kept on a host), unseal it (second):
-
-```bash
-aws s3api list-objects-v2 --region us-west-2 --bucket fbx-pilot-database-backup-688090942172-us-west-2-an --prefix "secrets/$OLD_HOST-" --query 'sort_by(Contents,&LastModified)[-1].Key' --output text
 cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
 sudo env AWS_REGION="$FBX_DATABASE_BACKUP_REGION" FBX_POSTGRES_IMAGE="$FBX_POSTGRES_IMAGE" /opt/fbx/deploy/recovery/unseal-secrets.sh "$FBX_DATABASE_BACKUP_BUCKET" <that key> <identity file> /opt/fbx/state/secrets
 sudo chown -R fbx:fbx /opt/fbx/state/secrets
@@ -1497,6 +1518,37 @@ earlier recovery, another host's seal can hold another wrapping key.
 Expected: `unsealed secrets/<host>-<time>.tar.age into /opt/fbx/state/secrets: <n> files`, and
 `master_key`, `kratos.env`, `pgbackrest.env` among them. Then shred the identity file copy.
 **Stop if no sealed file is found.**
+
+**R4 to R8 run as one command on the new host** (plan 1zp section 19). It records every command's
+output in `/opt/fbx/recovery/<recovery id>/<step>.txt`, each step's begin, pass or stop in
+`steps.jsonl`, and refuses to go past a failed stop line:
+
+```bash
+export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml"
+cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
+sudo -E /opt/fbx/deploy/recovery/recover.sh <recovery id> run
+```
+
+For a point in time, add `'YYYY-MM-DD HH:MM:SS+00'` and, after tampering, the repository time
+(R4). Before anything it proves where it runs: R2's `r2.json` for this recovery id must be there,
+and the instance metadata service must name the instance R2 made. It refuses an exchange image that
+holds `fbx-recover-at` (it lists the image with `docker export`), a recovery script that calls it,
+a secrets directory without R3's `master_key`, `kratos.env` and `pgbackrest.env`, a one-off
+container of an earlier attempt still running, and a second `recover.sh` while one holds the
+record's lock. R4 never restores into an existing `fbx_postgres` volume and never removes one: keep
+`docker volume inspect fbx_postgres` in the evidence, and the owner decides whether it is removed
+before a retry, or the recovery starts again on a fresh host: R2 refuses a second pass for the
+same id, so that is a new recovery id, whose R1 needs `--after <this id>` and the new-incident
+approvals and fences the host this recovery made, then R2 to R8 as written. Every later step checks that
+the volume is the one R4 made (its creation time). R5's 600 s run from the start of PostgreSQL to
+the end of its recovery. Expected: `PASS` for each step and `PASS R4-R8:
+cut <seq>, H_archive <gen:seq:hash>`. On `STOP <step>`: stop, keep everything and tell the owner.
+After the cause is found and fixed, `recover.sh <recovery id> retry <step> '<what was done>'` runs
+that step again and the ones after it; steps that passed are never run again, and a step that
+began and never ended (a cut connection), or whose record line was cut off, is refused until
+retried; the cut-off line is kept as written. `recover.sh <recovery id> status` prints each step's
+state. The commands below are what each step runs and what it checks;
+type them only to diagnose a stop, never to pass a step.
 
 **R4 (new host). Restore the database cluster.** Journal, key store and Kratos come back at one point:
 
@@ -1525,8 +1577,8 @@ sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -c 
 sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -d journal -c 'SELECT max(seq) FROM journal'
 ```
 
-Expected: `f`, then a sequence number a minute or so of writes behind the archive's head. **Stop if it stays `t` for 10
-minutes, or if the second command fails (`database "journal" does not exist`): R4 restored
+Expected: `f`, then a sequence number a minute or so of writes behind the archive's head. **Stop if it is not `f` 10
+minutes after the start command, or if the second command fails (`database "journal" does not exist`): R4 restored
 nothing and PostgreSQL made a new, empty cluster.** (Rehearsal attempt 3: a broken R5 exited 0
 and R5 alone did not show it.)
 
@@ -1548,7 +1600,7 @@ refuses a database behind the archive, so skipping this step cannot fork the arc
 one listing plus one get per segment archived after the database's cut, about a minute of
 writes (the backup's WAL interval), whatever the history's length.
 
-**R7 (new host). Verify from the archive checkpoint (the R2 timing gate).**
+**R7 (new host). Verify from the archive checkpoint (the R7 timing gate).**
 
 ```bash
 sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore verify
@@ -1569,7 +1621,7 @@ sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore verify
 ```
 
 The offline audit must exit 0 and publish a checkpoint. A breach requires the recorded-breach
-procedure. Count offline audit time separately from the R2 timing gate.
+procedure. Count offline audit time separately from the R7 timing gate.
 
 **R8 (new host). Suspend API keys, end sessions and prove accounts before serving.**
 Keep the exchange stopped through the offline checks below. A key revoked or a password changed after the database cut could work again. Suspend keys
@@ -1593,9 +1645,30 @@ result.** The witness repeats the following proofs.
 
    Expected: one `account <id> identity <uuid> kratos yes balances BTC=<available>/<reserved>
    USDT=...` line per account, a `lost-owner <id> opened at <seq> after the database cut <cut>`
-   line for each account opened after the backup's cut, and `PASS ...`. The witness compares
-   each line's balances with the archive's last `balance` record for that account at
-   `H_archive`, and the owners with the list kept before the disaster.
+   line for each account opened after the backup's cut, and `PASS ...`. Then `recover.sh` compares
+   with the owners lists kept before the disaster (`owners/<old host>-<time>.json`, written daily
+   by `fbx-seal-secrets.service` with `snapshot-owners.sh`, each holding the journal head it was
+   taken at). It uses only the lists R1 fetched by version and R2 copied with their digests
+   (`/opt/fbx/deploy/recovery/owners.py`). It stops on a list whose bytes are not the ones R1 kept,
+   a list of another host than the fenced one, a list that does not match its own digest, an
+   account whose owner differs from any list, an account a list names that the restore no longer
+   knows, and an account opened before a list's journal head that the list leaves out (so an empty
+   list taken after accounts existed is refused, and one taken before any is accepted). It prints
+   `unlisted` for accounts opened after the newest list, `lost-owner-listed` with the identity for a
+   lost owner a list names, `opening-never-opened` for a key-store row still opening that the
+   journal never opened (prove-accounts ignores it), `other-journal` for a list of an earlier
+   journal on the same host (lists name their journal's launch; older lists without one are left
+   out too), and `PASS owners: ...`. With no list of the recovered journal it stops; the owner's
+   path is two signatures of the line (with `D=~/.config/fbx/recovery-<recovery id>` and the new
+   host's `steps.jsonl` copied there)
+   `bash deploy/recovery/verify-approvals.sh <recovery id> no-owners-list --steps "$D/steps.jsonl" --print` prints,
+   given to `bash deploy/recovery/new-host.sh <recovery id> waive-owners --steps "$D/steps.jsonl" "$D/a.sig" "$D/b.sig"`,
+   which puts the waiver into the host's `r2.json`; then `recover.sh <recovery id> retry R8.prove_owners '<what was done>'`.
+   R8 rebuilds the signed line from its own evidence (this recovery, the old and new instance,
+   the commit, `H_archive` and the steps file as it stood at the stop) and refuses a waiver approved
+   for another stop or another recovery. The witness compares each line's balances with the archive's last `balance` record for
+   that account at `H_archive`, and repeats the owners comparison from the lists in
+   `/opt/fbx/recovery/<recovery id>/owners/`.
 
    Each difference has exactly one answer:
 
@@ -1626,8 +1699,11 @@ starts again only in R13.
 
 R4 and R6 marked the exchange data volume. The exchange cannot verify that operators completed
 R6, R7 and R8. Both operators review the recorded heads, verification output, key suspension,
-session count and account proofs, then sign the decision to pause and open the recovery gate
-in the evidence file. Use the two evidence signatures shown in R11. This two-key pause sign-off
+session count and account proofs, copy the new host's `/opt/fbx/recovery/<recovery id>/steps.jsonl`
+(and, for the witness, its `r2.json`) into the recovery's record folder, and sign the line
+`bash deploy/recovery/verify-approvals.sh <recovery id> r9-signoff --steps <record folder>/steps.jsonl --print`
+prints, as in R11 (the witness adds `--r2 <record folder>/r2.json`); the operator's same command
+with the two signatures instead of `--print` checks them. This two-key pause sign-off
 is the operators' attestation that R6 through R8 passed. One operator uses one key for each
 on-wire pause. R13 separately requires both keys to resume a rail.
 
@@ -1791,12 +1867,36 @@ timeline in the same repository), then `sudo systemctl start fbx-seal-secrets.se
 successfully`, `sealed s3://...`, and `systemctl list-timers 'fbx-*'` lists the four timers.
 **Stop on a failed backup, seal or timer check.**
 
-**R11. Two approvals, then reopen trading.** The operator and the witness each sign the evidence file:
+**R11. Two approvals, then reopen trading.** The operator and the witness each sign one line that
+names this recovery and this decision. From a clean checkout of the deployed commit, with the new
+host's `steps.jsonl` (and, for the witness, `r2.json`) copied into the record folder, so nothing is
+written into the checkout:
 
 ```bash
-ssh-keygen -Y sign -f <own key> -n fbx-recovery recovery-<date>.txt
-ssh-keygen -Y verify -f ~/.config/fbx/recovery-allowed-signers -I <signer> -n fbx-recovery -s recovery-<date>.txt.sig < recovery-<date>.txt
+D=~/.config/fbx/recovery-<recovery id>
+bash deploy/recovery/verify-approvals.sh <recovery id> r11-reopen --steps "$D/steps.jsonl" --print > "$D/r11.txt"
+ssh-keygen -Y sign -f <own key> -n fbx-recovery "$D/r11.txt"
+bash deploy/recovery/verify-approvals.sh <recovery id> r11-reopen --steps "$D/steps.jsonl" "$D/operator.sig" "$D/witness.sig"
 ```
+
+The witness, without the operator's record, prints the same line with
+`--steps <their copy of steps.jsonl> --r2 <their copy of r2.json> --print`, in their own folder
+`~/.config/fbx/recovery-<recovery id>/`.
+
+The line is `fbx-recovery-approval-1 recovery=<id> gate=r11-reopen old=<old instance> new=<new
+instance> commit=<release> head=<H_archive> evidence=<sha256 of steps.jsonl>`, rebuilt from the
+operator's record and the steps file, so a signature over another recovery, another gate (R9's
+sign-off), another head or a rehearsal cannot pass. `deploy/recovery/allowed_signers` lists the
+approvers, one line each: `<principal> namespaces="fbx-recovery" ssh-ed25519 <key>` (add
+`,valid-before="YYYYMMDD"` to let a key expire). It is read from the release commit itself
+(`git show <commit>:deploy/recovery/allowed_signers`), so an uncommitted line counts for nothing,
+and it is committed empty; the owner adds the two keys in a reviewed change. The script refuses
+fewer than two signatures, a checkout that is not the release commit, not clean or not on
+`origin/main`, a signers file
+with fewer than two keys, a key or principal listed twice, a wildcard principal, any option but
+the namespace and validity (never `cert-authority`), an unknown or expired key and two signatures
+by one key. Expected: `PASS: <the line>` and `PASS: approved by <principal> (<fingerprint>) and
+<principal> (<fingerprint>)`.
 
 Two different listed keys must verify. **Today both keys would be the owner's**: a known
 weakness that the real-money plan lists as "second key holder before testers". The owner
@@ -1815,7 +1915,7 @@ with the restored database from genesis. A breach stops the writer and is latche
 restarts. **Leave both rails paused on any failure.**
 
 Trading can resume within the bounded recovery path once its other stop lines pass. The
-R2 verification step is bounded at 20 minutes and 350,000 records. Money movement waits
+R7 verification step is bounded at 20 minutes and 350,000 records. Money movement waits
 for the full independent walk. Attempt 10's R12 measured 348.3 s for 1,509,742 records,
 about 4,334 records/s. At the pilot planning rate of 350,000 records/day, the same rig rate
 gives `30 × 350,000 × 348.3 / 1,509,742 ≈ 2,422 s` (40.4 min) and
@@ -1823,7 +1923,7 @@ gives `30 × 350,000 × 348.3 / 1,509,742 ≈ 2,422 s` (40.4 min) and
 extrapolations from the rig measurement, and the AWS time remains unmeasured.
 
 **Trading and money reopen at different times, on purpose.** Trading reopens after the
-bounded R2, before the full audit finishes. Deposits and withdrawals do not: they stay
+bounded R7, before the full audit finishes. Deposits and withdrawals do not: they stay
 behind the startup genesis audit and the two-key resume below. So until the full audit ends,
 orders may trade on a ledger whose early history is unverified; no money can leave; a breach
 latches the writer and stops trading.
@@ -1883,9 +1983,12 @@ drill (`phase rails`) runs these same commands, with the tool binary, an `ssh-ag
 test keys and the real `/operator/v1/pilot/rail_resumed` route, for the early refusal, for the
 acceptance after R12, and for the breach marker's refusal and removal.
 
-**R14. The old host.** Never start its stack again. In D2 keep its volume for evidence, the
-unit disabled (`systemctl disable --now fbx-pilot`), and the fence policy in place until the
-host is terminated.
+**R14. The old host.** Never start it again: its unit is still enabled, so a boot would start its
+stack. R2 left it stopped, fenced and outside Terraform. In D2 keep its volume for evidence; to
+read it, attach a volume made from R2's evidence snapshot to another instance, never boot the old
+one. Keep the fence policy in place while the instance exists. Terminate it only after the owner
+decides, with its id from R1's record:
+`aws ec2 terminate-instances --region us-east-1 --instance-ids <old id>`.
 
 
 **A `restore` subcommand run against a live exchange's volume.** Every `fbx-exchange restore`
@@ -1936,7 +2039,7 @@ AWS bucket policy separately requires create-only writes and denies deletes.
 - **Archive checkpoints are not signed, so they are only as trustworthy as the bucket's write
   role** (plan 1zp section 15). A principal able to add an object to the archive bucket — the
   exchange host's archive write role — can add a self-consistent forged newer checkpoint that
-  makes the bounded R2 check nothing. Under the writer gate (section 13) and the two-stage
+  makes the bounded R7 check nothing. Under the writer gate (section 13) and the two-stage
   reopening that can only reopen trading early; it cannot release money. **Signed checkpoints,
   written by the separate verifier of spec 1n, are required before any tester's money
   (Scope T).** Not built here.
@@ -1964,6 +2067,11 @@ AWS bucket policy separately requires create-only writes and denies deletes.
   The volume is `fbx_exchange-data`: `pilot-play.sh` and a restart keep it, `pilot-wipe.sh` removes
   it with `fbx_postgres`, and `pilot-rollout.sh` records it before W8 and refuses to wipe a host
   that already held one.
+- The owners list (plan 1zp section 19.3 F): the play installs `snapshot-owners.sh`, and
+  `fbx-seal-secrets.service` puts `owners/<host>-<time>.json` beside the sealed secrets daily. Until
+  the first one exists, R2 needs the two signed no-owners-list approvals.
+- `deploy/recovery/allowed_signers`: the owner adds the two approvers' public keys; until then R11
+  approves nothing.
 - The operator listener (`FBX_OPERATOR_LISTEN`, the custody overlay): a restored exchange on a
   journal with rails refuses to start without it, because the recovery pause is made through it.
 - `FBX_DATA_DIR`: a pilot-rules journal (mainnet or rehearsal) refuses to start without it, and
