@@ -211,6 +211,10 @@ def real():
     print(f"PASS F9: the real cargo-fuzz {fuzz_journal.CARGO_FUZZ} minimised a record_line corpus on /dev/shm ({before} -> {after} files) with the checkout on another filesystem")
 
 
+def const(name):
+    return getattr(fuzz_journal, name, None)
+
+
 BOXED = ("BUILD_SECONDS", "TIME_BOX", "FUZZ_GRACE", "REPLAY_FILES", "REPLAY_SECONDS", "RUN_SECONDS", "CMIN_SECONDS", "TMIN_FILES", "TMIN_SECONDS", "TIDY_SECONDS", "MINIMISE_SECONDS", "MARGIN_SECONDS")
 
 
