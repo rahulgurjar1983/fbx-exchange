@@ -509,6 +509,7 @@ if as 361248982964 bash "$copy/pilot-iam-check.sh" > "$fake/out" 2>&1; then echo
 echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy, the certification role pulls the five repositories alone, each writer role may put and lock its own bucket's records with the keys the writer sends, and names what failed"
 
 python3 -I "$root/check/iam_param_reads.py" "$module"
+bash "$root/check/production_deploy.sh"
 python3 -I "$root/check/pilot_rollout_selftest.py"
 
 }

@@ -605,6 +605,140 @@ aws s3api put-object-legal-hold --bucket "$B" --key "$KEY" --version-id "$V" --l
 Expected: every writer call fails `AccessDenied`; the verifier's two reads succeed and its three
 writes fail `AccessDenied`. Row 1 showed the operator alone sets and releases holds.
 
+## Production records (plan 1zze)
+
+The real-money instance is not the pilot. It has its own AWS account, its own module
+`deploy/aws/terraform/production`, its own state `fbx-production/records.tfstate` and its own
+wrapper `deploy/aws/production-tf.sh`. **Applying it costs about $25.83 a month fixed and about
+$32.71 in the first month with `verifier_host` false** (plan 1zze section 8). The owner approves
+that spend before the first apply; this runbook does not make the decision. Nothing in the pilot's
+sections above runs against production: `pilot-tf.sh`, `pilot-play.sh`, `pilot-rollout.sh` and
+`push-images.sh pilot` refuse every account but 688090942172, and `pilot-wipe.sh` acts only on a
+host that proves it is the pilot's certification host.
+
+**The account.** Production is a standalone AWS account, in no organization (plan 1zze section 2).
+Creating it, with its own root email and payment method, is the owner's action. Preflight P12
+refuses organization membership, any SAML or OIDC identity provider in the account, any role that
+trusts anything outside it, and an `OrganizationAccountAccessRole` session. The owner signs in as an
+IAM user with MFA.
+
+**What the wrapper and preflight are.** Guard-rails against mistakes, stale inputs and drift, not a
+defence against someone who controls this machine: that person can run `terraform` directly.
+
+**Owner inputs**, in `$HOME/.config/fbx`, outside the repository:
+
+- `production-account-id`: the production account's twelve-digit ID (never 688090942172 or 361248982964);
+- `production-ssh.pub` (not the pilot's `try-host-ssh.pub`, which must be present to compare) and
+  `production-operator-cidr` (one /32);
+- `production-recovery-recipients`: the owner's age public keys for the sealed secrets (B2), none
+  shared with `pilot-recovery-recipients`, which must be present to compare;
+- `$HOME/.config/fbx/production.tfvars.json`, mode 0600, outside the repository:
+
+  ```json
+  {
+    "budget_email": "<the address the monthly budget mails>",
+    "budget_usd": "<the approved monthly AWS spend in USD>",
+    "exchange_ami": "<a Debian x86_64 AMI in us-east-1 in the production account>",
+    "production_domain": "<the production origin's host name>",
+    "alert_subscription": null
+  }
+  ```
+
+  `alert_subscription` stays `null` until slice 28 sets the agent's endpoint (plan 1zze section
+  6b); alarms stay unarmed (`alarms_armed` false) until then. `verifier_host = true`, which opens
+  custody, is refused until both are set. `production-tf.sh` passes
+  `production_account`, `operator_cidr` and `ssh_public_key` from the files above as the last
+  `-var`, and `check/runbook_tfvars.py` keeps this list complete.
+
+**State, once:** with a profile `fbx-production` whose session P12 accepts,
+`AWS_PROFILE=fbx-production bash deploy/aws/production-state-bucket.sh`. Expected:
+`fbx-production-tfstate-<account>`, with TLS-only and other-account denies on the bucket, and a
+lock table with deletion protection and point-in-time recovery. It refuses the same endpoint
+settings as the wrapper below.
+
+**The apply** (the one owner-authorised command; the first two lines only read):
+
+```bash
+export AWS_PROFILE=fbx-production
+bash deploy/aws/production-tf.sh plan -detailed-exitcode
+bash deploy/aws/production-tf.sh show
+bash deploy/aws/production-tf.sh apply
+```
+
+The wrapper accepts exactly these commands, `show -json` and `output`. It refuses to run with
+`TF_CLI_ARGS*`, `TF_WORKSPACE`, `TF_VAR_*`, `TF_CLI_CONFIG_FILE`, `AWS_ENDPOINT_URL*`,
+`AWS_S3_ENDPOINT`, `AWS_STS_ENDPOINT`, `AWS_IAM_ENDPOINT` or `AWS_DYNAMODB_ENDPOINT` set, with a
+`provider_installation` block in `~/.terraformrc` or `~/terraform.rc`, or with any `endpoint_url` or
+`[services ...]` section in the shared AWS config or credentials file it would use, even in a
+profile it does not use; if yours has one for local work, point `AWS_CONFIG_FILE` (and, if needed,
+`AWS_SHARED_CREDENTIALS_FILE`) at a production-only file that holds just `[profile fbx-production]`. It runs
+Terraform with `TF_CLI_CONFIG_FILE=/dev/null` and `init -lockfile=readonly`. The lock file covers
+linux_amd64 (this machine and the build server) by `h1:` hash and every published platform package
+by `zh:` hash; on another platform, stop: add it with `terraform providers lock -platform=<os_arch>`
+in a reviewed pull request first. Each call refuses other
+accounts first, then runs `deploy/aws/production-preflight.py`, which prints
+`PASS` or `FAIL` for items P1 to P12 (plan 1zze section 6) and stops on any `FAIL` before
+Terraform runs. P11 fails on main today, by design: the exchange host keeps metadata hop limit 2
+for its bridged containers, so the apply waits for issue #496's guard in the play (plan 1zze
+section 6a). `plan` writes `production.plan.provenance.json` beside the plan (the checker never
+does); `apply` refuses unless it matches this clean checkout (commit, module tree and real path),
+the account, the three operator input files as they were at plan time, and the plan file. Plan
+again after changing any input; `plan` itself refuses, keeping no plan, if an input changes while
+Terraform plans. It accepts
+creates, and updates only of the attributes `deploy/aws/terraform/production/updates-allowed.json`
+lists for an address (arming the alarms is the first entry); any other update needs a reviewed pull
+request adding its pair, and a delete or replace is never applied. A resource left tainted by a
+partial first apply plans as a replace: stop, record the plan and open an issue; if a reviewer and
+the owner agree the resource is intact, the owner runs `terraform untaint <address>` once by hand,
+recorded with the evidence, and plans again through the wrapper.
+Expected: the plan exits 2 and lists only `fbx-production-*` names and the five image repositories;
+`apply` ends `Apply complete!`; a second `plan -detailed-exitcode` exits 0 (no drift). Run the Access
+Analyzer loop of "Apply" above on the saved plan's three bucket policies first, with
+`production-tf.sh show -json`.
+
+**Rows 1, 6, 9 and 11 on production.** Run each row above with `P`, `B` and the role names from
+`production-tf.sh output` (`fbx-production-records-primary-<account>-us-east-1-an`,
+`fbx-production-records-backup-<account>-us-west-2-an`, roles `fbx-production-*`, alarms
+`fbx-production-replication-*`, topic `fbx-production-alerts`, rule `production-records`). For row
+11, prove the other-account deny is explicit, from the production operator shell:
+
+```bash
+aws s3api get-bucket-policy --bucket "$P" --query Policy --output text > /tmp/primary-policy.json
+aws iam simulate-custom-policy --policy-input-list '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}' \
+  --resource-policy file:///tmp/primary-policy.json --resource-arns "arn:aws:s3:::$P/runbook/x" --action-names s3:GetObject s3:PutObject \
+  --caller-arn arn:aws:iam::688090942172:role/fbx-pilot-writer --resource-owner "arn:aws:iam::$(aws sts get-caller-identity --query Account --output text):root" \
+  --context-entries ContextKeyName=aws:PrincipalAccount,ContextKeyValues=688090942172,ContextKeyType=string \
+  --query 'EvaluationResults[].[EvalActionName,EvalDecision,MatchedStatements[].SourcePolicyId]' --output text
+```
+
+Expected: `explicitDeny` for each action, the matched statement being the bucket policy's
+`DenyOtherAccounts`; `implicitDeny` would not prove the deny. Then, with the pilot's credentials,
+`aws s3api get-object --bucket "$P" --key runbook/x /tmp/x` fails `AccessDenied` with a message
+naming an explicit deny in a resource-based policy. Row 9's start-up drill runs on the production
+host only before its first deposit.
+
+**Not yet true on production:** the production host play and image push (a later slice); paging
+(slice 28); the verifier (plan 1zzd, `specs/001zzd-verifier.md`), so `verifier_host` stays false
+and no backup position is published: with `FBX_BACKUP_POSITION=verifier` every custody gate stays
+closed.
+
+### Marking an unmarked pilot host
+
+`pilot-wipe.sh` wipes only a host that proves it is the pilot's certification host: `/opt/fbx/phase`
+a regular file saying `certification`, `/opt/fbx/host.env` a regular file with exactly one
+`FBX_ENVIRONMENT=certification`, and the instance metadata naming account 688090942172. A host the
+play refused as unmarked has neither file. Mark it only after checking it is the pilot's, on the
+host:
+
+```bash
+python3 -c 'import json, urllib.request as u; b = "http://169.254.169.254/latest"; t = u.urlopen(u.Request(b + "/api/token", method="PUT", headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"})).read().decode(); print(json.loads(u.urlopen(u.Request(b + "/dynamic/instance-identity/document", headers={"X-aws-ec2-metadata-token": t})).read())["accountId"])'
+sudo sh -c "printf 'certification\n' > /opt/fbx/phase; [ -e /opt/fbx/host.env ] || printf 'FBX_ENVIRONMENT=certification\n' > /opt/fbx/host.env"
+sudo /opt/fbx/deploy/pilot-wipe.sh
+```
+
+Expected: `688090942172`; then the wipe's `wiped:` line. If the account is any
+other, stop: that host is not the pilot's.
+
 ## Operating the pilot
 
 - Pages come from the two alarms, the two replication events and, later, the verifier.
