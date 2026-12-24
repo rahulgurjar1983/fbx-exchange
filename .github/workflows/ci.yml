@@ -79,6 +79,7 @@ jobs:
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
           check/ci_changes_selftest.sh
+          check/ci_changes_private_selftest.sh
           python3 -I check/ci_release_evidence_selftest.py
           python3 -I check/deploy_split.py
           python3 -I check/deploy_split_selftest.py
