@@ -62,6 +62,7 @@ jobs:
           echo "outcome=$(cat "$RUNNER_TEMP/fuzz-journal-outcome.json")" >> "$GITHUB_OUTPUT"
         env:
           FBX_FUZZ_HOME: /srv/data/fbx-fuzz
+          FBX_FUZZ_TIME_BOX: "12000"
       - name: minimise the corpora and the crash inputs, within their budgets
         id: minimise
         timeout-minutes: 40
