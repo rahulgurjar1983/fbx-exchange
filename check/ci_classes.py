@@ -34,6 +34,8 @@ def read(path):
 def load(path=TABLE):
     data = read(path)
     extension = Path(path).with_name(PRIVATE)
+    if extension.exists() and set(data) != {"classes", "paths"}:
+        raise TableError(f"{path}: has tables {sorted(data)}, not only classes and paths")
     if extension.exists():
         more = read(extension)
         if more.get("extends") != Path(path).name or not isinstance(more.get("classes", {}), dict) or not isinstance(more.get("paths", {}), dict) \
