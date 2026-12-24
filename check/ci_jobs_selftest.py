@@ -530,6 +530,83 @@ FLEET_HOSTED_PLANTS = {
     "the hosted workflow's tool home in another workflow": ("ci", GOOD.replace("jobs:\n", f"env:\n  FBX_CI_TOOLS: {HOSTED_TOOLS}\njobs:\n"), "env sets FBX_CI_TOOLS, which only check/ci_slot.sh may set"),
 }
 
+USAGE_NAME = "actions-usage"
+USAGE_SHA = "7dcaa0fec3cfc5cac39959067ebc71fe778e9e37"
+USAGE_USES = f"gary-quinn/actions-usage@{USAGE_SHA}"
+USAGE_REAL = HERE.parent / ".github" / "workflows" / f"{USAGE_NAME}.yml"
+USAGE_ON = 'on:\n  schedule:\n    - cron: "41 7 * * 1"\n  workflow_dispatch:\n'
+USAGE_GRANTS = "    permissions:\n      actions: read\n      issues: write\n"
+USAGE_STEP = f"      - name: report\n        uses: {USAGE_USES}\n"
+USAGE_WITH = "        with:\n          mode: issue\n          repos: ${{ github.repository }}\n          issue-title: GitHub Actions usage, month to date\n          issue-labels: actions-usage\n"
+USAGE = f"""name: actions-usage
+{USAGE_ON}permissions: {{}}
+concurrency:
+  group: actions-usage
+  cancel-in-progress: false
+jobs:
+  actions-usage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+{USAGE_GRANTS}    steps:
+{USAGE_STEP}{USAGE_WITH}"""
+USAGE_ONLY_STEP = f"is not allowed; the job runs only {USAGE_USES!r}"
+USAGE_TRIGGERS = "it may run only on one weekly schedule and by hand"
+USAGE_CRON = "is not one cron line at a weekly UTC time outside 21:00-02:30"
+USAGE_EXACT = "are not exactly {'actions': 'read', 'issues': 'write'}"
+USAGE_QUEUE = "not one group whose runs queue"
+USAGE_INPUTS = "gary-quinn/actions-usage inputs are"
+USAGE_JOB_KEYS = "it may set only name, runs-on, timeout-minutes, permissions and steps"
+USAGE_SECRET = "a secret this third-party action may never see"
+USAGE_ELSEWHERE = f"gary-quinn/actions-usage runs only in {USAGE_NAME}.yml"
+
+USAGE_PLANTS = {
+    "the usage action at another commit": (USAGE.replace(USAGE_SHA, "1" * 40), f"is pinned to {'1' * 40!r}, not the reviewed commit {USAGE_SHA}"),
+    "the usage action pinned to its tag": (USAGE.replace(f"@{USAGE_SHA}", "@v1.2.4"), f"is pinned to 'v1.2.4', not the reviewed commit {USAGE_SHA}"),
+    "the usage action on a branch": (USAGE.replace(f"@{USAGE_SHA}", "@main"), f"is pinned to 'main', not the reviewed commit {USAGE_SHA}"),
+    "a checkout before the usage action": (USAGE.replace(USAGE_STEP, f"      - uses: actions/checkout@{PIN}\n" + USAGE_STEP), USAGE_ONLY_STEP),
+    "a run step after the usage action": (USAGE + "      - run: env\n", USAGE_ONLY_STEP),
+    "the usage action named twice": (USAGE + USAGE_STEP + USAGE_WITH, "runs 2 gary-quinn/actions-usage steps, not one"),
+    "the usage job on the fleet's label": (USAGE.replace("runs-on: ubuntu-24.04", "runs-on: [self-hosted, dl380]"), HOSTED_RUNNER),
+    "the usage job on the aux lane": (USAGE.replace("runs-on: ubuntu-24.04", "runs-on: [self-hosted, fbx-aux]"), HOSTED_RUNNER),
+    "the usage job on the latest image": (USAGE.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-latest"), HOSTED_RUNNER),
+    "the usage job with contents: write": (USAGE.replace(USAGE_GRANTS, USAGE_GRANTS + "      contents: write\n"), USAGE_EXACT),
+    "the usage job with contents: read": (USAGE.replace(USAGE_GRANTS, USAGE_GRANTS + "      contents: read\n"), USAGE_EXACT),
+    "the usage job with actions: write": (USAGE.replace("      actions: read\n", "      actions: write\n"), USAGE_EXACT),
+    "the usage job with write-all": (USAGE.replace(USAGE_GRANTS, "    permissions: write-all\n"), USAGE_EXACT),
+    "the usage job with no permissions of its own": (USAGE.replace(USAGE_GRANTS, ""), USAGE_EXACT),
+    "the usage workflow granting contents: read at the top": (USAGE.replace("permissions: {}\n", "permissions:\n  contents: read\n"), "top permissions are {'contents': 'read'}, not {}"),
+    "the usage workflow with no top permissions": (USAGE.replace("permissions: {}\n", ""), "top permissions are None, not {}"),
+    "a secrets reference in the usage step": (USAGE.replace(USAGE_STEP, USAGE_STEP + "        env:\n          GH_TOKEN: ${{ secrets.FBX_TOKEN }}\n"), USAGE_SECRET),
+    "a secrets reference as a usage input": (USAGE + "          token: ${{ secrets.GITHUB_TOKEN }}\n", USAGE_SECRET),
+    "a second job in the usage workflow": (USAGE + "  other:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    steps:\n      - run: true\n", "has jobs ['actions-usage', 'other'], not one job"),
+    "the usage workflow on pull requests": (USAGE.replace(USAGE_ON, USAGE_ON + "  pull_request:\n"), USAGE_TRIGGERS),
+    "the usage workflow on pull_request_target": (USAGE.replace(USAGE_ON, USAGE_ON + "  pull_request_target:\n"), USAGE_TRIGGERS),
+    "the usage workflow on push": (USAGE.replace(USAGE_ON, USAGE_ON + "  push:\n"), USAGE_TRIGGERS),
+    "the usage workflow started by hand with inputs": (USAGE.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n    inputs:\n      since:\n        type: string\n"), USAGE_TRIGGERS),
+    "the usage workflow at 22:15 UTC": (USAGE.replace('"41 7 * * 1"', '"15 22 * * 1"'), USAGE_CRON),
+    "the usage workflow at 02:29 UTC": (USAGE.replace('"41 7 * * 1"', '"29 2 * * 1"'), USAGE_CRON),
+    "the usage workflow every day": (USAGE.replace('"41 7 * * 1"', '"41 7 * * *"'), USAGE_CRON),
+    "the usage workflow on two schedules": (USAGE.replace('    - cron: "41 7 * * 1"\n', '    - cron: "41 7 * * 1"\n    - cron: "41 7 * * 4"\n'), USAGE_CRON),
+    "the usage workflow with no queue": (USAGE.replace("concurrency:\n  group: actions-usage\n  cancel-in-progress: false\n", ""), USAGE_QUEUE),
+    "the usage workflow cancelling a running report": (USAGE.replace("cancel-in-progress: false", "cancel-in-progress: true"), USAGE_QUEUE),
+    "the usage action in both modes": (USAGE.replace("mode: issue", "mode: both"), USAGE_INPUTS),
+    "the usage action over the whole organisation": (USAGE + "          org: rahulgurjar1983\n", USAGE_INPUTS),
+    "the usage action with no inputs": (USAGE.replace(USAGE_WITH, ""), USAGE_INPUTS),
+    "the usage step that may fail": (USAGE.replace(USAGE_STEP, USAGE_STEP + "        continue-on-error: true\n"), "step sets ['continue-on-error']; it may set only name, uses and with"),
+    "the usage job that may fail": (USAGE.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    continue-on-error: true\n"), "sets ['continue-on-error']; " + USAGE_JOB_KEYS),
+    "the usage job with no time limit": (USAGE.replace("    timeout-minutes: 10\n", ""), "timeout-minutes is None, not a whole number from 1 to 15"),
+    "the usage job with a long time limit": (USAGE.replace("    timeout-minutes: 10\n", "    timeout-minutes: 360\n"), "timeout-minutes is 360, not a whole number from 1 to 15"),
+    "the usage job in a container": (USAGE.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    container: alpine@sha256:" + "a" * 64 + "\n"), USAGE_JOB_KEYS),
+    "the usage job with env": (USAGE.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    env:\n      GH_DEBUG: api\n"), USAGE_JOB_KEYS),
+    "the usage workflow with env": (USAGE.replace("jobs:\n", "env:\n  GH_DEBUG: api\njobs:\n"), "it may set only name, on, permissions, concurrency and jobs"),
+}
+
+USAGE_ELSEWHERE_PLANTS = {
+    "the usage action in a fleet workflow": ("ci", GOOD + f"      - uses: {USAGE_USES}\n", USAGE_ELSEWHERE),
+    "the usage action in the hosted suite": (HOSTED_NAME, HOSTED + f"      - uses: {USAGE_USES}\n", USAGE_ELSEWHERE),
+    "the usage workflow copied under another name": ("actions-usage-copy", USAGE, USAGE_ELSEWHERE),
+}
+
 COMPOSITE_GOOD = f"""
 runs:
   using: composite
@@ -541,6 +618,7 @@ COMPOSITE_PLANTS = {
     "a composite action using setup-python": COMPOSITE_GOOD + f"    - uses: actions/setup-python@{PIN}\n",
     "a composite action using a cache": COMPOSITE_GOOD + f"    - uses: actions/cache@{PIN}\n",
     "a composite action with a run step": COMPOSITE_GOOD + "    - run: true\n      shell: bash\n",
+    "a composite action using the usage action": COMPOSITE_GOOD + f"    - uses: {USAGE_USES}\n",
 }
 
 
@@ -681,6 +759,28 @@ def main():
             if r.returncode == 0 or why not in r.stdout:
                 fails += 1
                 print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+        usage = run(USAGE, tmp, USAGE_NAME)
+        if usage.returncode != 0:
+            fails += 1
+            print(f"FAIL the weekly usage report on a hosted runner is refused: {usage.stdout}{usage.stderr}")
+        for what, (text, why) in USAGE_PLANTS.items():
+            if text == USAGE:
+                fails += 1
+                print(f"FAIL the plant {what!r} changes nothing")
+                continue
+            r = run(text, tmp, USAGE_NAME)
+            if r.returncode == 0 or why not in r.stdout:
+                fails += 1
+                print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+        for what, (name, text, why) in USAGE_ELSEWHERE_PLANTS.items():
+            r = run(text, tmp, name)
+            if r.returncode == 0 or why not in r.stdout:
+                fails += 1
+                print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+        own = subprocess.run([sys.executable, "-I", str(CHECK), str(USAGE_REAL)], capture_output=True, text=True)
+        if own.returncode != 0:
+            fails += 1
+            print(f"FAIL the repo's {USAGE_REAL.name} is missing or refused: {own.stdout}{own.stderr}")
         real = subprocess.run([sys.executable, "-I", str(CHECK), "--root", str(HERE.parent)], capture_output=True, text=True)
         if real.returncode != 0:
             fails += 1
@@ -689,7 +789,8 @@ def main():
         sys.exit(f"{fails} failed")
     total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LANE_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + len(CRATE_PLANTS) + 2
     print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, the repo's own workflow and class table with every crate job in the crate class, and two scheduled DL380 workflows, one per filing command; "
-          f"it passes a hosted workflow on push to gha/** and refuses {len(HOSTED_PLANTS)} hosted and {len(FLEET_HOSTED_PLANTS)} fleet plants each for its own reason, and passes the repo's own tree")
+          f"it passes a hosted workflow on push to gha/** and refuses {len(HOSTED_PLANTS)} hosted and {len(FLEET_HOSTED_PLANTS)} fleet plants each for its own reason; "
+          f"it passes the weekly usage report on {USAGE_USES} and refuses {len(USAGE_PLANTS)} usage plants and {len(USAGE_ELSEWHERE_PLANTS)} uses of it elsewhere each for its own reason, and passes the repo's {USAGE_REAL.name} and the repo's own tree")
 
 
 if __name__ == "__main__":
