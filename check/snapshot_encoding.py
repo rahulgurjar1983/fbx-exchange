@@ -11,6 +11,8 @@ VERSIONS = {
     4: {"state": "snapshot_encoding_4_state.json", "out": "snapshot_encoding_4.hex", "prune": False},
     5: {"state": "snapshot_encoding_5_open_state.json", "out": "snapshot_encoding_5_open.hex", "prune": True},
 }
+STATE = HERE / VERSIONS[VERSION]["state"]
+OUT = HERE / VERSIONS[VERSION]["out"]
 
 MAX53 = 2**53 - 1
 MAX64 = 2**64 - 1
@@ -371,15 +373,15 @@ def projected(v, key, value, keep, what):
     return keyed_pairs([p for p in v if p[0] in keep], key, value, what)
 
 
-def book_batches(v, version):
-    if not VERSIONS[version]["prune"]:
+def book_batches(v):
+    if not VERSIONS[VERSION]["prune"]:
         return lambda b: keyed_pairs(b, batch, batch_entry, "batches")
     kept = kept_batches(v["engine"])
     return lambda b: projected(b, batch, batch_entry, kept, "batches")
 
 
-def book(v, version):
-    batches = book_batches(v, version)
+def book(v):
+    batches = book_batches(v)
     return cmap(
         v,
         [
@@ -921,10 +923,10 @@ def keys(v):
     return cmap(v, [("entries", lambda x: pairs(x, [lambda k: hexbytes(k, 16, "key id")], entry, "keys")), ("creation_operations", operations)], "keys")
 
 
-def snapshot(v, version):
+def snapshot(v):
     PILOT_RULES["on"] = isinstance(v, dict) and isinstance(v.get("pilot"), dict)
     fields = [
-            ("format", fixed(version, "format")),
+            ("format", fixed(VERSION, "format")),
             ("position", position),
             ("hash", lambda h: hexbytes(h, 32, "hash")),
             ("rule_version", fixed((1, 2), "rule_version")),
@@ -936,7 +938,7 @@ def snapshot(v, version):
             ("markets", lambda m: null_or(m, markets)),
             ("markets_next", lambda m: null_or(m, markets)),
             ("terms", terms),
-            ("book", lambda b: book(b, version)),
+            ("book", book),
             ("custody", lambda x: custody(x, "pilot" in v)),
             ("keys", keys),
             ("confirmed", confirmed),
@@ -946,11 +948,11 @@ def snapshot(v, version):
     return cmap(v, fields, "snapshot")
 
 
-def consistent(state, version):
+def consistent(state):
     bk = state["book"]
     eng = bk["engine"]
     known = {k for k, _ in bk["batches"]}
-    referenced = kept_batches(eng) if VERSIONS[version]["prune"] else named_batches(eng)
+    referenced = kept_batches(eng) if VERSIONS[VERSION]["prune"] else named_batches(eng)
     sealed = eng["sealed"]
     for b in referenced:
         need(b in known, f"batch {b} has no batches entry")
@@ -1408,13 +1410,13 @@ def custody_consistent(state):
         need(dict(c["flow"]).get(a, 0) >= covered, f"{a}: flow {dict(c['flow']).get(a, 0)} is below B + I + O + |J| = {covered}, which it counts at least")
 
 
-def main(version):
-    state_path = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / VERSIONS[version]["state"]
-    out_path = Path(sys.argv[2]) if len(sys.argv) > 2 else HERE / VERSIONS[version]["out"]
+def main():
+    state_path = Path(sys.argv[1]) if len(sys.argv) > 1 else STATE
+    out_path = Path(sys.argv[2]) if len(sys.argv) > 2 else OUT
     state = json.loads(state_path.read_text())
     try:
-        data = snapshot(state, version)
-        consistent(state, version)
+        data = snapshot(state)
+        consistent(state)
         custody_consistent(state)
         limits_consistent(state)
         markets_consistent(state)
