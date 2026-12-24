@@ -5,7 +5,7 @@ export LC_ALL=C
 die() { echo "FAIL $*" >&2; exit 1; }
 
 [ "$#" -eq 2 ] || die "usage: export/export.sh <commit> <out-dir>"
-for tool in git tar find sort comm uniq grep xargs mktemp rm python3; do
+for tool in git tar find sort comm uniq grep xargs mktemp rm python3 awk sed; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed; the export needs it"
 done
 
@@ -20,6 +20,7 @@ fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+generated=()
 
 git show "$commit:export/public-paths.txt" > "$work/paths" 2>/dev/null || die "$commit has no export/public-paths.txt"
 bad="$(grep -vxE '[A-Za-z0-9._/+-]+' "$work/paths" || true)"
@@ -31,24 +32,40 @@ private="$(grep -E '^export/' "$work/paths" || true)"
 git ls-tree -r --name-only "$commit" | sort > "$work/tracked"
 missing="$(comm -23 "$work/paths" "$work/tracked")"
 [ -z "$missing" ] || die "the allowlist names paths that $commit does not hold: $missing"
+not_regular() { awk -F'\t' '{split($1, m, " "); if (m[1] != "100644" && m[1] != "100755") print $2 " (mode " m[1] ")"}'; }
+xargs -d '\n' git ls-tree -r "$commit" -- < "$work/paths" | not_regular > "$work/badmodes"
+[ ! -s "$work/badmodes" ] || die "allowlisted entries that are not regular files (a symlink or a gitlink): $(tr '\n' ' ' < "$work/badmodes")"
+
+: > "$work/overlay.list"
+if git cat-file -e "$commit:export/overlay" 2>/dev/null; then
+  git ls-tree -r "$commit" export/overlay | not_regular > "$work/badmodes"
+  [ ! -s "$work/badmodes" ] || die "overlay entries that are not regular files (a symlink or a gitlink): $(tr '\n' ' ' < "$work/badmodes")"
+  git ls-tree -r --name-only "$commit" export/overlay | sed 's#^export/overlay/##' | { grep -vxE '\.gitkeep|SETTINGS\.md' || true; } | sort > "$work/overlay.list"
+fi
 
 xargs -d '\n' git archive --format=tar "$commit" -- < "$work/paths" | tar -x -C "$out" --no-same-owner
-while IFS= read -r path; do
-  [ -e "$out/$path" ] || [ -L "$out/$path" ] || die "$path is allowlisted but the archive did not write it"
-done < "$work/paths"
-
-if git cat-file -e "$commit:export/overlay" 2>/dev/null; then
+if [ -s "$work/overlay.list" ]; then
   mkdir "$work/overlay"
   git archive --format=tar "$commit:export/overlay" | tar -x -C "$work/overlay" --no-same-owner
-  rm -f "$work/overlay/.gitkeep" "$work/overlay/SETTINGS.md"
-  (cd "$work/overlay" && tar -c --sort=name .) | tar -x -C "$out" --no-same-owner
+  (cd "$work/overlay" && xargs -d '\n' tar -c --sort=name -- < "$work/overlay.list") | tar -x -C "$out" --no-same-owner
 fi
 
 [ -f "$out/check/repodocs.py" ] || die "the exported tree has no check/repodocs.py to generate its README with"
 (cd "$out" && PYTHONDONTWRITEBYTECODE=1 python3 check/repodocs.py gen) >&2 || die "repodocs.py gen failed in the exported tree"
 rm -rf "$out/target"
-leftover="$(cd "$out" && find . -name __pycache__ -print -quit)"
-[ -z "$leftover" ] || die "repodocs.py gen left $leftover in the exported tree"
+
+{ cat "$work/paths" "$work/overlay.list"; for g in "${generated[@]}"; do echo "$g"; done; } | sort -u > "$work/expected"
+(cd "$out" && find . -mindepth 1 ! -type f ! -type d -printf '%P\n') | sort > "$work/odd"
+[ ! -s "$work/odd" ] || die "the exported tree holds entries that are neither files nor directories: $(tr '\n' ' ' < "$work/odd")"
+(cd "$out" && find . -type f -printf '%P\n') | sort > "$work/files"
+extra="$(comm -13 "$work/expected" "$work/files")"
+[ -z "$extra" ] || die "the exported tree holds files that are not allowlisted, overlay or generated: $extra"
+gone="$(comm -23 "$work/expected" "$work/files")"
+[ -z "$gone" ] || die "the exported tree lacks permitted files: $gone"
+awk -F/ '{p = ""; for (i = 1; i < NF; i++) {p = (i == 1 ? $1 : p "/" $i); print p}}' "$work/expected" | sort -u > "$work/dirs.expected"
+(cd "$out" && find . -mindepth 1 -type d -printf '%P\n') | sort > "$work/dirs"
+strays="$(comm -13 "$work/dirs.expected" "$work/dirs")"
+[ -z "$strays" ] || die "the exported tree holds directories with no permitted file: $strays"
 
 export GIT_INDEX_FILE="$work/index"
 git --git-dir="$work/tree.git" init -q --bare

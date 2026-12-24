@@ -12,4 +12,5 @@ for tool in python3 gitleaks; do
 done
 have="$(gitleaks version 2>/dev/null || true)"
 [ "$have" = "$want_gitleaks" ] || die "gitleaks is ${have:-unreadable}, not $want_gitleaks"
+python3 -I -c "import yaml" 2>/dev/null || die "PyYAML is not installed for python3; the gate parses the workflows with it"
 exec python3 -I "$(dirname "$(readlink -f "$0")")/gate.py" "$1"
