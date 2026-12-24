@@ -463,11 +463,19 @@ def main():
     run_step = [s for s in steps if "fuzz_journal.py run " in str(s.get("run", ""))]
     min_step = [s for s in steps if "fuzz_journal.py minimise " in str(s.get("run", ""))]
     box = (run_step[0].get("env") or {}).get("FBX_FUZZ_TIME_BOX") if len(run_step) == 1 else None
+    claim("S11 box positive", box is None or (str(box).isdigit() and int(box) > 0), f"the run step's FBX_FUZZ_TIME_BOX is {box!r}, not a positive number of seconds")
     try:
         c = boxed(box)
-    except ValueError as e:
+    except SystemExit as e:
         c = {n: None for n in BOXED}
-        claim("S11 box", False, f"FBX_FUZZ_TIME_BOX {box!r} is not a number of seconds: {e}")
+        claim("S11 box", False, f"FBX_FUZZ_TIME_BOX {box!r} is refused: {e}")
+    for bad in ("0", "-5", "abc", ""):
+        try:
+            boxed(bad)
+            refused = ""
+        except SystemExit as e:
+            refused = str(e)
+        claim(f"S11 box {bad!r} refused", "FBX_FUZZ_TIME_BOX" in refused and "positive" in refused, f"FBX_FUZZ_TIME_BOX={bad!r} gave {refused!r}")
     claim("S11 box read", boxed(12000)["TIME_BOX"] == 12000 and boxed(None)["TIME_BOX"] == 14400, "FBX_FUZZ_TIME_BOX does not set the time box, or unset it is not 14400 s")
     claim("S8 time box", isinstance(c["TIME_BOX"], int) and fj["timeout-minutes"] * 60 >= c["TIME_BOX"] + 3600, f"timeout {fj['timeout-minutes']} min for a {c['TIME_BOX']} s box")
     ok = all(isinstance(v, int) for v in c.values()) and all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in limits) and len(run_step) == 1 and len(min_step) == 1

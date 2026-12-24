@@ -1,3 +1,5 @@
+import gzip
+import hashlib
 import os
 import shutil
 import subprocess
@@ -8,42 +10,86 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PERSON = "zor" + "bulon"
 ACCOUNT = "4000" + "5000" + "6000"
+ACCOUNT2 = "4111" + "5222" + "6333"
+WORKFLOW = "on: pull_request\npermissions:\n  contents: read\njobs:\n  quick:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"
+OVERLAY = {
+    "README.md": "# Engine\n",
+    "SECURITY.md": "# Security\n",
+    "docs/workspace.dsl": "workspace {}\n",
+    ".github/workflows/ci.yml": WORKFLOW,
+    ".github/workflows/daily-audit.yml": WORKFLOW,
+    ".github/workflows/fuzz-journal.yml": WORKFLOW,
+}
 CLEAN = {
+    "Cargo.toml": "[workspace]\n",
+    "Cargo.lock": "version = 4\n",
     "crates/a/src/lib.rs": "pub fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n",
     "check/run.py": "URL = \"https://crates.io/crates/serde\"\nLOCAL = \"http://127.0.0.1:8080\"\nDOC = \"203.0.113.7\"\nMAIL = \"user@example.test\"\n",
-    ".github/workflows/ci.yml": "on: pull_request\njobs:\n  quick:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n",
 }
 GEN = "import sys\nfrom pathlib import Path\nassert sys.argv[1:] == [\"gen\"]\nroot = Path(__file__).resolve().parent.parent\n(root / \"README.md\").write_text((root / \"README.md\").read_text() + \"generated\\n\")\n(root / \"target\" / \"repodocs\").mkdir(parents=True)\n"
+HOMES = "".join(f"home\thomebox{n}\\d+\n" for n in range(6))
+TERMS = "exploit\n" + "".join(f"zzterm{n}\n" for n in range(9))
+
+
+def digest(kind, value):
+    return hashlib.sha256(f"{kind}\0{value}".encode()).hexdigest()[:16]
+
+
+def public_paths(extra=()):
+    return "".join(f"{p}\n" for p in sorted({*CLEAN, "check/repodocs.py", *extra}))
+
+
 CONFIG = {
-    "public-paths.txt": "".join(f"{p}\n" for p in sorted([*CLEAN, "check/repodocs.py"]) if not p.startswith(".github/")),
-    "private-patterns.txt": f"person\t{PERSON}\naccount\t{ACCOUNT}\nhome\thomebox\\d+\n",
-    "public-identifiers.txt": "host\tcrates.io\tthe Rust package registry\n",
+    "public-paths.txt": public_paths(),
+    "private-patterns.txt": f"person\t{PERSON}\nperson\tqq" + "vorn\n" + f"account\t{ACCOUNT}\naccount\t{ACCOUNT2}\n" + HOMES,
+    "public-identifiers.txt": f"host\tcheck/run.py\t1\t{digest('host', 'crates.io')}\tthe Rust package registry\n",
     "fixtures-reviewed.txt": "",
-    "narrative-terms.txt": "exploit\n",
+    "narrative-terms.txt": TERMS,
     "narrative-cleared.txt": "",
+    "binaries-reviewed.txt": "",
 }
 WIF = "5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ"
+TOKEN_A = "ghp_" + "4Xk9TzQ2mLw7Rb1Nc8Vd3Hs6Jf0Gp5Ya2Ue9"
+TOKEN_B = "ghp_" + "8Qw3Er5Ty7Ui9Op1As2Df4Gh6Jk0Lz3Xc5Vb7"
+ESCAPED = "".join(f"\\u{ord(c):04x}" for c in ACCOUNT)
+BYTES = ", ".join(["0x9f"] * 32)
 PLANTS = {
-    "path": ("deploy/secret-host.sh", "true\n"),
-    "path-settings": ("SETTINGS.md", "# settings\n"),
-    "gitleaks": ("check/token.py", "TOKEN = \"" + "ghp_" + "4Xk9TzQ2mLw7Rb1Nc8Vd3Hs6Jf0Gp5Ya2Ue9" + "\"\n"),
-    "account": ("check/run.py", "BUCKET = \"" + "-".join([ACCOUNT[:4], ACCOUNT[4:8], ACCOUNT[8:]]) + "\"\n"),
-    "arn": ("check/run.py", "TOPIC = \"arn:aws:sqs:us-east-1:111122223333:alerts\"\n"),
-    "bucket": ("check/run.py", "TARGET = \"s3://records-primary-west/journal\"\n"),
-    "host": ("check/run.py", "API = \"https://api.internal-corp.com/v1\"\n"),
-    "ip": ("check/run.py", "PEER = \"10.20.30.40\"\n"),
-    "home": ("check/run.py", "RUNNER = \"homebox7\"\n"),
-    "person": ("crates/a/src/lib.rs", f"pub const LABEL: &str = \"{PERSON.capitalize()} wallet\";\n"),
-    "email": ("check/run.py", "OWNER = \"someone@mailhost.com\"\n"),
-    "key": ("check/run.py", "SECRET_KEY = \"" + "9f" * 32 + "\"\n"),
-    "key-block": ("check/run.py", "PEM = \"-----BEGIN " + "PRIVATE KEY-----\"\n"),
-    "key-wif": ("check/run.py", f"W = \"{WIF}\"\n"),
-    "key-mnemonic": ("check/run.py", "WORDS = \"" + "abandon " * 11 + "about\"\n"),
-    "narrative": ("crates/a/src/lib.rs", "pub fn an_exploit_still_open() {}\n"),
-    "runner": (".github/workflows/ci.yml", "    runs-on: [self-hosted, big]\n"),
-    "secret-ref": (".github/workflows/ci.yml", "    env:\n      T: ${{ secrets.DEPLOY }}\n"),
+    "path": ("check/secret-host.sh", "true\n", None),
+    "settings": ("SETTINGS.md", "# settings\n", None),
+    "names": (f"crates/{PERSON}/notes.txt", "notes\n", "allow"),
+    "binary": ("crates/a/blob.bin", b"\x00\x01data\x00", "allow"),
+    "compressed": ("crates/a/blob.gz", gzip.compress(f"id {ACCOUNT}\n".encode(), mtime=0), "allow"),
+    "gitleaks": ("check/run.py", f"TOKEN = \"{TOKEN_A}\"\n", None),
+    "gitleaks-allow": ("check/run.py", "X = 1  # gitleaks:allow\n", None),
+    "account": ("check/run.py", f"BUCKET = \"{ACCOUNT[:4]} - {ACCOUNT[4:8]} . . {ACCOUNT[8:]}\"\n", None),
+    "decode": ("check/run.py", f"J = \"{ESCAPED}\"\n", None),
+    "joined": ("check/run.py", f"PARTS = [\n    \"{ACCOUNT[:4]}\",\n    \"{ACCOUNT[4:8]}\",\n    \"{ACCOUNT[8:]}\",\n]\n", None),
+    "key-split": ("check/run.py", "PEM = (\"-----BEGIN \"\n       \"PRIVATE KEY-----\")\n", None),
+    "arn": ("check/run.py", "TOPIC = \"ARN:AWS:SQS:us-east-1:111122223333:alerts\"\n", None),
+    "bucket": ("check/run.py", "bucket = \"records-primary-west\"\n", None),
+    "host": ("check/run.py", "API = \"https://api.example-corp.com/v1\"\n", None),
+    "private-host": ("check/run.py", "BOX = \"build01.internal\"\n", None),
+    "ip": ("check/run.py", "PEER = \"10.20.30.40\"\n", None),
+    "home": ("check/run.py", "RUNNER = \"homebox37\"\n", None),
+    "person": ("crates/a/src/lib.rs", f"pub const LABEL: &str = \"{PERSON.capitalize()} wallet\";\n", None),
+    "email": ("check/run.py", "OWNER = \"someone@mailhost.com\"\n", None),
+    "key-hex": ("check/run.py", "SECRET_KEY = \"" + "9f" * 32 + "\"\n", None),
+    "key-bytes": ("crates/a/src/lib.rs", f"pub const SEED: [u8; 32] = [{BYTES}];\n", None),
+    "key-block": ("check/run.py", "PEM = \"-----BEGIN " + "PRIVATE KEY-----\"\n", None),
+    "key-extended": ("check/run.py", "X = \"xprv" + "9" * 107 + "\"\n", None),
+    "key-wif": ("check/run.py", f"W = \"{WIF}\"\n", None),
+    "key-mnemonic": ("check/run.py", "WORDS = \"" + "abandon " * 11 + "about\"\n", None),
+    "narrative": ("crates/a/src/lib.rs", "pub fn an_exploit_still_open() {}\n", None),
+    "runner": (".github/workflows/ci.yml", "    runs-on: [Self-Hosted, big]\n", None),
+    "secret-ref": (".github/workflows/ci.yml", "    env:\n      T: ${{\n        SECRETS.deploy }}\n", None),
+    "workflow-event": (".github/workflows/ci.yml", WORKFLOW.replace("on: pull_request", "on:\n  Pull_Request_Target:"), "replace"),
+    "workflow-run": (".github/workflows/ci.yml", WORKFLOW.replace("on: pull_request", "on:\n  workflow_run:\n    workflows: [x]"), "replace"),
+    "workflow-permission": (".github/workflows/ci.yml", WORKFLOW.replace("contents: read", "contents: Write"), "replace"),
 }
-KIND = {"path-settings": "path", "key-block": "key", "key-wif": "key", "key-mnemonic": "key"}
+RULE = {"settings": "path", "compressed": "binary", "workflow-run": "workflow-event"}
+KIND = {"settings": "path", "names": "person", "compressed": "binary", "decode": "account", "joined": "account",
+        "key-split": "key", "key-hex": "key", "key-bytes": "key", "key-block": "key", "key-extended": "key", "key-wif": "key",
+        "key-mnemonic": "key", "private-host": "host", "workflow-run": "workflow-event"}
 failures = []
 
 
@@ -68,27 +114,34 @@ def write(root, files):
     for rel, text in files.items():
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
+        if isinstance(text, bytes):
+            p.write_bytes(text)
+        else:
+            p.write_text(text)
 
 
-def export_cases(tmp):
-    repo = tmp / "repo"
+def export_repo(tmp, name, extra=None, gen=GEN):
+    repo = tmp / name
     repo.mkdir()
     git(repo, "init", "-q")
-    write(repo, {**CLEAN, "check/repodocs.py": GEN, "deploy/private.sh": "true\n", "export/public-paths.txt": CONFIG["public-paths.txt"],
-                 "export/overlay/.gitkeep": "", "export/overlay/README.md": "# Engine\n", "export/overlay/SETTINGS.md": "# operator only\n",
-                 "export/overlay/.github/workflows/ci.yml": CLEAN[".github/workflows/ci.yml"]})
+    files = {**CLEAN, "check/repodocs.py": gen, "deploy/private.sh": "true\n", "export/public-paths.txt": public_paths(),
+             "export/overlay/.gitkeep": "", "export/overlay/SETTINGS.md": "# operator only\n"}
+    files.update({f"export/overlay/{k}": v for k, v in OVERLAY.items()})
+    write(repo, {**files, **(extra or {})})
     (repo / "check/run.py").chmod(0o755)
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "c")
-    head = git(repo, "rev-parse", "HEAD")
+    return repo
+
+
+def export_cases(tmp):
     tool = str(HERE / "export.sh")
+    repo = export_repo(tmp, "repo")
+    head = git(repo, "rev-parse", "HEAD")
     a, b = run(["bash", tool, head, str(tmp / "a")], repo), run(["bash", tool, head, str(tmp / "b")], repo)
     files = sorted(str(p.relative_to(tmp / "a")) for p in (tmp / "a").rglob("*") if p.is_file()) if (tmp / "a").is_dir() else []
-    want = sorted([*CLEAN, "README.md", "check/repodocs.py"])
+    want = sorted([*CLEAN, "check/repodocs.py", *OVERLAY])
     claim("E1 export writes the allowlist and the overlay without SETTINGS.md, nothing else", a.returncode == 0 and files == want, f"exit {a.returncode} {a.stderr} files {files}")
-    readme = (tmp / "a" / "README.md").read_text() if (tmp / "a" / "README.md").is_file() else ""
-    claim("E7 export runs repodocs gen in the exported tree and keeps none of its build output", readme == "# Engine\ngenerated\n" and not (tmp / "a" / "target").exists(), f"README {readme!r}")
     claim("E2 the same commit gives the same tree hash", a.returncode == 0 and a.stdout.split() == b.stdout.split() and len(a.stdout.split()) == 1 and len(a.stdout.split()[0]) == 40, f"{a.stdout!r} vs {b.stdout!r}")
     claim("E3 modes survive", a.returncode == 0 and os.access(tmp / "a" / "check/run.py", os.X_OK), "check/run.py lost its execute bit")
     full = tmp / "full"
@@ -102,56 +155,139 @@ def export_cases(tmp):
         (bin_dir / name).symlink_to(shutil.which(name))
     r = run([str(bin_dir / "bash"), tool, head, str(tmp / "c")], repo, env={"PATH": str(bin_dir)})
     claim("E5 a missing tool fails hard", r.returncode != 0 and "git" in r.stderr, f"exit {r.returncode} {r.stderr}")
-    write(repo, {"export/public-paths.txt": CONFIG["public-paths.txt"] + "crates/gone.rs\n"})
+    readme = (tmp / "a" / "README.md").read_text() if (tmp / "a" / "README.md").is_file() else ""
+    claim("E7 export runs repodocs gen in the exported tree and keeps none of its build output", readme == "# Engine\ngenerated\n" and not (tmp / "a" / "target").exists(), f"README {readme!r}")
+    write(repo, {"export/public-paths.txt": public_paths(["crates/gone.rs"])})
     git(repo, "commit", "-qam", "d")
     r = run(["bash", tool, git(repo, "rev-parse", "HEAD"), str(tmp / "d")], repo)
     claim("E6 an allowlisted path missing from the commit fails", r.returncode != 0 and "crates/gone.rs" in r.stderr, f"exit {r.returncode} {r.stderr}")
+    link = export_repo(tmp, "link")
+    (link / "crates/a/link.rs").symlink_to("lib.rs")
+    write(link, {"export/public-paths.txt": public_paths(["crates/a/link.rs"])})
+    git(link, "add", "-A")
+    git(link, "commit", "-qm", "link")
+    r = run(["bash", tool, git(link, "rev-parse", "HEAD"), str(tmp / "e")], link)
+    claim("E8 an allowlisted symlink is refused", r.returncode != 0 and "crates/a/link.rs" in r.stderr, f"exit {r.returncode} {r.stderr}")
+    sub = export_repo(tmp, "sub")
+    git(sub, "update-index", "--add", "--cacheinfo", f"160000,{git(sub, 'rev-parse', 'HEAD')},crates/vendored")
+    write(sub, {"export/public-paths.txt": public_paths(["crates/vendored"])})
+    git(sub, "add", "export/public-paths.txt")
+    git(sub, "commit", "-qm", "gitlink")
+    r = run(["bash", tool, git(sub, "rev-parse", "HEAD"), str(tmp / "f")], sub)
+    claim("E9 an allowlisted gitlink is refused", r.returncode != 0 and "crates/vendored" in r.stderr, f"exit {r.returncode} {r.stderr}")
+    extra = export_repo(tmp, "extra", gen=GEN + "(root / \"check\" / \"generated.txt\").write_text(\"x\\n\")\n")
+    r = run(["bash", tool, git(extra, "rev-parse", "HEAD"), str(tmp / "g")], extra)
+    claim("E10 a file the generator leaves that is neither allowlisted nor overlay is refused", r.returncode != 0 and "check/generated.txt" in r.stderr, f"exit {r.returncode} {r.stderr}")
+    ovl = export_repo(tmp, "ovl", extra={"export/overlay/link.md": "x\n"})
+    os.remove(ovl / "export/overlay/link.md")
+    (ovl / "export/overlay/link.md").symlink_to("README.md")
+    git(ovl, "add", "-A")
+    git(ovl, "commit", "-qm", "overlay link")
+    r = run(["bash", tool, git(ovl, "rev-parse", "HEAD"), str(tmp / "h")], ovl)
+    claim("E11 a symlink in the overlay is refused", r.returncode != 0 and "link.md" in r.stderr, f"exit {r.returncode} {r.stderr}")
 
 
-def gate_dir(tmp):
-    g = tmp / "gate" / "export"
-    (g / "overlay" / ".github" / "workflows").mkdir(parents=True)
-    for name in ("gate.sh", "gate.py", "bip39-english.txt"):
+def gate_dir(root, config=None, off=None):
+    g = root / "export"
+    for rel, text in OVERLAY.items():
+        p = g / "overlay" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    for name in ("gate.sh", "bip39-english.txt"):
         shutil.copy(HERE / name, g / name)
-    write(g, CONFIG)
-    (g / "overlay" / ".github" / "workflows" / "ci.yml").write_text(CLEAN[".github/workflows/ci.yml"])
+    source = (HERE / "gate.py").read_text()
+    if off:
+        if source.count("OFF = set()\n") != 1:
+            sys.exit("FAIL gate.py has no single OFF = set() line to switch a rule off with")
+        source = source.replace("OFF = set()\n", f"OFF = {{{off!r}}}\n")
+    (g / "gate.py").write_text(source)
+    write(g, config or CONFIG)
     return g
 
 
+def gate(tmp, name, tree_files, config=None, off=None, extra_dirs=()):
+    tree = tmp / f"t-{name}-{off or 'on'}"
+    tree.mkdir(parents=True, exist_ok=True)
+    write(tree, tree_files)
+    for d in extra_dirs:
+        (tree / d).mkdir(parents=True, exist_ok=True)
+    g = gate_dir(tmp / f"g-{name}-{off or 'on'}", config, off)
+    return run(["bash", str(g / "gate.sh"), str(tree)], tmp)
+
+
+def planted(name):
+    rel, content, how = PLANTS[name]
+    files = {**CLEAN, **OVERLAY, "check/repodocs.py": GEN}
+    if how == "replace" or isinstance(content, bytes) or rel not in files:
+        files[rel] = content
+    else:
+        files[rel] = files[rel] + content
+    config = dict(CONFIG)
+    if how == "allow":
+        config["public-paths.txt"] = public_paths([rel])
+    return files, config
+
+
 def gate_cases(tmp):
-    g = gate_dir(tmp)
-    clean = tmp / "clean"
-    write(clean, {**CLEAN, "check/repodocs.py": GEN})
-    r = run(["bash", str(g / "gate.sh"), str(clean)], tmp)
+    clean = {**CLEAN, **OVERLAY, "check/repodocs.py": GEN}
+    r = gate(tmp, "clean", clean)
     claim("G0 a clean tree passes", r.returncode == 0, f"exit {r.returncode}\n{r.stdout}{r.stderr}")
-    for name, (rel, line) in PLANTS.items():
-        tree = tmp / f"t-{name}"
-        shutil.copytree(clean, tree)
-        p = tree / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("a") as f:
-            f.write(line)
-        r = run(["bash", str(g / "gate.sh"), str(tree)], tmp)
-        kind = KIND.get(name, name)
-        named = any(f" {kind} " in f" {row} " for row in r.stdout.splitlines() if rel in row)
-        planted = line.split('"')[1] if '"' in line else ""
-        shown = len(planted) > 4 and planted in r.stdout + r.stderr
+    for name, (rel, content, _) in PLANTS.items():
+        files, config = planted(name)
+        rule, kind = RULE.get(name, name), KIND.get(name, name)
+        r = gate(tmp, name, files, config)
+        named = any(f" {kind} " in f" {row} " for row in r.stdout.splitlines() if rel.split("/")[0] in row)
+        value = content.split('"')[1] if isinstance(content, str) and '"' in content else ""
+        shown = len(value) > 4 and value in r.stdout + r.stderr
         claim(f"G-{name} fails and names {kind} at {rel}", r.returncode != 0 and named and not shown, f"exit {r.returncode}, value shown {shown}\n{r.stdout}{r.stderr}")
-    tree = tmp / "t-cleared"
-    shutil.copytree(clean, tree)
-    with (tree / "crates/a/src/lib.rs").open("a") as f:
-        f.write(PLANTS["narrative"][1])
-    first = run(["bash", str(g / "gate.sh"), str(tree)], tmp)
-    print_line = [row for row in first.stdout.splitlines() if " narrative " in f" {row} "]
-    fp = print_line[0].split()[-1] if print_line else ""
-    (g / "narrative-cleared.txt").write_text(f"crates/a/src/lib.rs\t{fp}\ta defended case, cleared\n")
-    r = run(["bash", str(g / "gate.sh"), str(tree)], tmp)
-    claim("G-cleared a narrative hit listed as cleared passes", r.returncode == 0, f"exit {r.returncode} fingerprint {fp!r}\n{r.stdout}{r.stderr}")
-    (g / "narrative-cleared.txt").write_text("")
+        r = gate(tmp, name, files, config, off=rule)
+        claim(f"G-{name} passes with only the {rule} rule switched off", r.returncode == 0, f"exit {r.returncode}\n{r.stdout}{r.stderr}")
+    r = gate(tmp, "dir", clean, extra_dirs=["crates/empty"])
+    claim("G-dir a directory with no allowed file fails", r.returncode != 0 and "crates/empty:0 dir " in r.stdout, f"exit {r.returncode}\n{r.stdout}{r.stderr}")
+    r = gate(tmp, "dir", clean, off="dir", extra_dirs=["crates/empty"])
+    claim("G-dir passes with only the dir rule switched off", r.returncode == 0, f"exit {r.returncode}\n{r.stdout}{r.stderr}")
+    for name, field in (("policy-terms", "narrative-terms.txt"), ("policy-patterns", "private-patterns.txt")):
+        config = {**CONFIG, field: ""}
+        r = gate(tmp, name, clean, config)
+        claim(f"G-{name} an empty {field} fails", r.returncode != 0 and " policy " in f" {r.stdout} ", f"exit {r.returncode}\n{r.stdout}{r.stderr}")
+        r = gate(tmp, name, clean, config, off="policy")
+        claim(f"G-{name} passes with only the policy rule switched off", r.returncode == 0, f"exit {r.returncode}\n{r.stdout}{r.stderr}")
+    bare = {**CONFIG, "public-identifiers.txt": ""}
+    r = gate(tmp, "tree", {}, bare)
+    claim("G-tree an empty tree fails", r.returncode != 0 and " tree " in f" {r.stdout} ", f"exit {r.returncode}\n{r.stdout}{r.stderr}")
+    r = gate(tmp, "tree", {}, bare, off="tree")
+    claim("G-tree passes with only the tree rule switched off", r.returncode == 0, f"exit {r.returncode}\n{r.stdout}{r.stderr}")
+    occurrence_cases(tmp, clean)
     env = {"PATH": "/usr/bin:/bin"} if not Path("/usr/bin/gitleaks").exists() else None
     if env is not None:
-        r = run(["bash", str(g / "gate.sh"), str(clean)], tmp, env=env)
+        g = gate_dir(tmp / "g-tool")
+        tree = tmp / "t-tool"
+        write(tree, clean)
+        r = run(["bash", str(g / "gate.sh"), str(tree)], tmp, env=env)
         claim("G-tool no gitleaks on PATH fails hard", r.returncode != 0 and "gitleaks" in r.stderr, f"exit {r.returncode} {r.stderr}")
+
+
+def occurrence_cases(tmp, clean):
+    moved = {**clean, "check/run.py": "\n" + clean["check/run.py"]}
+    r = gate(tmp, "moved", moved)
+    claim("X1 a reviewed host on another line is a new hit, and its old entry is stale", r.returncode != 0 and "check/run.py:2 host " in r.stdout and "stale" in r.stdout, f"exit {r.returncode}\n{r.stdout}")
+    twice = {**clean, "check/run.py": clean["check/run.py"].replace("serde\"\n", "serde\"; MIRROR = \"https://crates.io/x\"\n", 1)}
+    r = gate(tmp, "twice", twice)
+    claim("X2 one entry clears one occurrence: a second on the same line fails", r.returncode != 0 and "check/run.py:1 host " in r.stdout, f"exit {r.returncode}\n{r.stdout}")
+    files, _ = planted("gitleaks")
+    first = gate(tmp, "leak-a", files)
+    row = [x for x in first.stdout.splitlines() if " gitleaks " in f" {x} "]
+    entry = ""
+    if row:
+        where, _, _, fp = row[0].split()
+        rel, line = where.rsplit(":", 1)
+        entry = f"gitleaks\t{rel}\t{line}\t{fp}\ta reviewed stand-in token\n"
+    config = {**CONFIG, "fixtures-reviewed.txt": entry}
+    r = gate(tmp, "leak-a-reviewed", files, config)
+    claim("X3 a reviewed gitleaks occurrence passes", bool(entry) and r.returncode == 0, f"exit {r.returncode}\n{r.stdout}")
+    other = {**files, "check/run.py": files["check/run.py"].replace(TOKEN_A, TOKEN_B)}
+    r = gate(tmp, "leak-b", other, config)
+    claim("X4 another secret on the reviewed line fails", r.returncode != 0 and " gitleaks " in f" {r.stdout} ", f"exit {r.returncode}\n{r.stdout}")
 
 
 def main():

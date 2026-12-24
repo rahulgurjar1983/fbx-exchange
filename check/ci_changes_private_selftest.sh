@@ -66,8 +66,11 @@ expect "a scheduled run: FULL, with the upgrade rehearsal" "$all" schedule "" ""
 fresh; put specs/001a-plan.md changed; printf 'extends = "other.toml"\n' > "$repo/check/ci_classes.private.toml"; head="$(commit bad-extension)"
 pr "a private table that extends another file" fail
 
+fresh; put specs/001a-plan.md changed; printf '[pathz]\n"deploy" = "docs"\n' >> "$repo/check/ci_classes.toml"; head="$(commit public-extra-table)"
+pr "a public table with an extra top-level table, beside the private extension" fail
+
 if [ "$fails" != 0 ]; then
   echo "$fails of $cases cases failed" >&2
   exit 1
 fi
-echo "PASS: the private class table extends the public one: deploy, runbook and plan paths start their deployment suites, a push to main runs the main class alone, the scheduled upgrade rehearsal stays out of a pull request, and a private table that extends another file fails ($cases cases)"
+echo "PASS: the private class table extends the public one: deploy, runbook and plan paths start their deployment suites, a push to main runs the main class alone, the scheduled upgrade rehearsal stays out of a pull request, a private table that extends another file fails, and so does a public table with an extra top-level table ($cases cases)"
