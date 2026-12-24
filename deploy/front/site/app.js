@@ -2770,11 +2770,21 @@
     fill();
     if (!had) return;
     const nodes = [...list.querySelectorAll(`[data-${kind}]`)];
-    const node = nodes.find((n) => n.dataset[kind] === had) || nodes[Math.min(index, nodes.length - 1)];
+    const node = nodes.find((n) => n.dataset[kind] === had) || (kind === "cancel" ? null : nodes[Math.min(index, nodes.length - 1)]);
+    if (!node && kind === "cancel") return orderGone(had);
     if (!node) return;
     node.focus({ preventScroll: true });
     const moved = node.getBoundingClientRect().top - top;
     if (moved) scrollerOf(node).scrollBy(0, moved);
+  }
+
+  function orderGone(order) {
+    const heading = document.getElementById("h-c-orders");
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus();
+    }
+    if (!statusLine.textContent.includes(`order ${order} `)) say(`order ${order} is no longer open`);
   }
 
   function scrollerOf(node) {
