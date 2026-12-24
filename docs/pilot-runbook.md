@@ -20,18 +20,19 @@ What one apply creates, before any record is written (rates and sources in spec 
 | Item | Where | Rate | Per 30 days |
 | --- | --- | --- | ---: |
 | Exchange host `t3.small` | us-east-1 | $0.0208/hour × 720 | $14.98 |
-| Exchange 20 GB gp3 root disk | us-east-1 | $0.08/GB-month | $1.60 |
+| Exchange 40 GB gp3 root disk | us-east-1 | $0.08/GB-month | $3.20 |
 | Exchange Elastic IP (public IPv4) | us-east-1 | $0.005/hour × 720 | $3.60 |
 | Two CloudWatch alarms | us-east-1 | $0.10 each | $0.20 |
 | Replication metrics for one rule | us-east-1 | four metrics at $0.30 | $1.20 |
 | Budget and alert email | global | $0.00 | $0.00 |
 | Image registry, four repositories | us-east-1 | $0.10/GB-month, 0.27 GB per deployed commit | about $0.03 per commit |
-| Fixed subtotal, `verifier_host` false | | | about $21.58 |
+| Fixed subtotal, `verifier_host` false | | | about $23.18 |
 | Verifier host `t4g.small`, its disk and Elastic IP | us-west-2 | $0.0168/hour × 720, $1.60, $3.60 | $17.30 |
-| Fixed subtotal, `verifier_host` true | | | about $38.88 |
+| Fixed subtotal, `verifier_host` true | | | about $40.48 |
 
-Storage, requests, transfer and RTC then follow spec 1n section 5's workload estimate: about
-$28.46 in the first month with `verifier_host` false and $52.34 with it true. Recheck every rate on
+Storage, requests, transfer and RTC then follow spec 1n section 5's workload estimate, plus $1.60
+for the exchange disk's second 20 GB (issue #524): about $30.06 in the first month with
+`verifier_host` false and $53.94 with it true. Recheck every rate on
 the AWS pricing pages before applying. The budget `fbx-pilot-records-monthly` emails `alert_email`
 at 50, 80 and 100% of `budget_usd`. It filters on the tag `fbx-part=records` and counts nothing
 until `fbx-part` is an active cost allocation tag; see "Activate the cost tag" below. Spec 1p's
@@ -724,6 +725,23 @@ CA path is blocked, and PostgreSQL will fill its disk.
    stack running so the WAL stays in one place.
 5. Confirm: `aws cloudwatch describe-alarms --region us-east-1 --alarm-names fbx-pilot-database-backup-disk-exhaustion --query 'MetricAlarms[0].StateValue'`
    is `OK`, and `WalAgeSeconds` is reported again.
+
+### Growing the exchange root disk
+
+The exchange host's root disk is `volume_size` in `aws_instance.exchange` (40 GB since issue #524).
+A larger `volume_size` is an in-place EBS change: the plan must show `aws_instance.exchange` as
+`update in-place`, never a replacement. The disk takes the new size at once, but the root
+partition and its file system grow by themselves only at the next boot (cloud-init's `growpart`
+and `resizefs`). Grow them online instead, with the stack running:
+
+1. After the apply, wait until the change is `optimizing` or `completed`:
+   `vol=$(aws ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=running --query 'Reservations[0].Instances[0].BlockDeviceMappings[0].Ebs.VolumeId' --output text)`, then
+   `aws ec2 describe-volumes-modifications --region us-east-1 --volume-ids "$vol" --query 'VolumesModifications[0].[ModificationState,TargetSize]'`.
+2. On the host, read the layout: `lsblk /dev/nvme0n1` (the disk at the new size, `nvme0n1p1` still
+   at the old one) and `findmnt -no SOURCE,FSTYPE /` (`/dev/nvme0n1p1 ext4`).
+3. Grow the partition, then the file system: `sudo growpart /dev/nvme0n1 1`, then
+   `sudo resize2fs /dev/nvme0n1p1` (for `xfs`, `sudo xfs_growfs /` instead).
+4. Confirm: `df -h /` shows the new size.
 
 ## The pilot host stack (spec 1x)
 
