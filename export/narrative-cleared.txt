@@ -1,35 +1,35 @@
-SECURITY.md	3546f88b6e22	the public security policy telling reporters how to report privately (builder review 2026-12-24, for the owner to read)
-SECURITY.md	4c18c9dbee49	the public security policy telling reporters how to report privately (builder review 2026-12-24, for the owner to read)
-SECURITY.md	9636085aec3c	the public security policy telling reporters how to report privately (builder review 2026-12-24, for the owner to read)
-SECURITY.md	eec4b0630e2d	the public security policy telling reporters how to report privately (builder review 2026-12-24, for the owner to read)
-check/daily_audit.py	2c68f2b1427e	the audit tool reading the advisory list of cargo audit output (builder review 2026-12-24, for the owner to read)
-check/daily_audit.py	37f6c6cd96e4	the audit tool reading the advisory list of cargo audit output (builder review 2026-12-24, for the owner to read)
-check/fixtures/daily_audit/clean.json	450c438b6896	recorded cargo-audit/cargo-deny output for a synthetic six-crate lockfile; public RustSec advisories (smallvec 0.6, ansi_term), not this repository: Cargo.lock holds smallvec 1.16.4 (builder review 2026-12-24, for the owner to read)
-check/fixtures/daily_audit/clean.json	62de7d58c94c	recorded cargo-audit/cargo-deny output for a synthetic six-crate lockfile; public RustSec advisories (smallvec 0.6, ansi_term), not this repository: Cargo.lock holds smallvec 1.16.4 (builder review 2026-12-24, for the owner to read)
-check/fixtures/daily_audit/deny_fetch_failed.json	62de7d58c94c	recorded cargo-audit/cargo-deny output for a synthetic six-crate lockfile; public RustSec advisories (smallvec 0.6, ansi_term), not this repository: Cargo.lock holds smallvec 1.16.4 (builder review 2026-12-24, for the owner to read)
-check/fixtures/daily_audit/found.json	30c278cb384a	recorded cargo-audit/cargo-deny output for a synthetic six-crate lockfile; public RustSec advisories (smallvec 0.6, ansi_term), not this repository: Cargo.lock holds smallvec 1.16.4 (builder review 2026-12-24, for the owner to read)
-check/fixtures/daily_audit/found.json	41be2fbb1041	recorded cargo-audit/cargo-deny output for a synthetic six-crate lockfile; public RustSec advisories (smallvec 0.6, ansi_term), not this repository: Cargo.lock holds smallvec 1.16.4 (builder review 2026-12-24, for the owner to read)
-check/fixtures/daily_audit/found.json	62de7d58c94c	recorded cargo-audit/cargo-deny output for a synthetic six-crate lockfile; public RustSec advisories (smallvec 0.6, ansi_term), not this repository: Cargo.lock holds smallvec 1.16.4 (builder review 2026-12-24, for the owner to read)
-check/fuzz_journal.py	270c23aba9a6	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-check/fuzz_journal.py	91a371932dd1	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-check/fuzz_journal_selftest.py	c37f1ab2e1e5	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-check/fuzz_journal_selftest.py	ce91e8b948cf	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-check/page_e2e/funds_browser.py	100f57c38386	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-check/page_e2e/funds_browser.py	5c58af96f9c9	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-check/page_e2e/funds_browser.py	82c5801b27be	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-check/page_e2e/funds_browser.py	aec21a490969	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-check/page_e2e/funds_browser.py	c8eaeeb73877	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-check/page_e2e/invite_browser.py	31307de943bb	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-check/page_e2e/invite_browser.py	6d82a05b1890	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-crates/fbx-api/src/sign_up.rs	823071539ddd	describes the rate limits that defend open sign-up; no unfixed weakness is named (builder review 2026-12-24, for the owner to read)
-crates/fbx-api/src/sign_up.rs	fc7f4de8cd86	describes the rate limits that defend open sign-up; no unfixed weakness is named (builder review 2026-12-24, for the owner to read)
-crates/fbx-api/tests/service.rs	15d04e8c0686	a designed condition the code handles (the writer or journal stopped for a time), stated in a test or an error message; no incident is named (builder review 2026-12-24, for the owner to read)
-crates/fbx-api/tests/service.rs	7f5b5d05f24a	a designed condition the code handles (the writer or journal stopped for a time), stated in a test or an error message; no incident is named (builder review 2026-12-24, for the owner to read)
-crates/fbx-api/tests/service.rs	7fe09c581c88	a designed condition the code handles (the writer or journal stopped for a time), stated in a test or an error message; no incident is named (builder review 2026-12-24, for the owner to read)
-crates/fbx-core/tests/engine.rs	be77a347465e	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
-crates/fbx-io/src/archive.rs	8a759a46e05a	a designed condition the code handles (the writer or journal stopped for a time), stated in a test or an error message; no incident is named (builder review 2026-12-24, for the owner to read)
-crates/fbx-io/src/db.rs	748f85b698c5	a PostgreSQL role attribute (NOBYPASSRLS) that denies the role a bypass; a hardening keyword, not a weakness (builder review 2026-12-24, for the owner to read)
-crates/fbx-io/src/error.rs	76618530bbe5	a designed condition the code handles (the writer or journal stopped for a time), stated in a test or an error message; no incident is named (builder review 2026-12-24, for the owner to read)
-deploy/compose.identity.yaml	861ffb6770d4	a PostgreSQL role attribute (NOBYPASSRLS) that denies the role a bypass; a hardening keyword, not a weakness (builder review 2026-12-24, for the owner to read)
-deploy/compose.yaml	aeb38da151f6	a PostgreSQL role attribute (NOBYPASSRLS) that denies the role a bypass; a hardening keyword, not a weakness (builder review 2026-12-24, for the owner to read)
-deploy/kratos/kratos.yml	1226134ff244	a check that nothing leaks (a sanitizer kind, a page or report that must not show another account or a secret), or a Kratos setting that keeps values out of logs (builder review 2026-12-24, for the owner to read)
+narrative	SECURITY.md	3	9636085aec3c2ff3	the public security policy telling reporters how to report privately
+narrative	SECURITY.md	5	eec4b0630e2d5a76	the public security policy telling reporters how to report privately
+narrative	SECURITY.md	6	4c18c9dbee491651	the public security policy telling reporters how to report privately
+narrative	SECURITY.md	11	3546f88b6e229d3e	the public security policy telling reporters how to report privately
+narrative	check/daily_audit.py	87	37f6c6cd96e41bff	the audit tool reading cargo audit's advisory list
+narrative	check/daily_audit.py	92	2c68f2b1427eeefd	the audit tool reading cargo audit's advisory list
+narrative	check/fixtures/daily_audit/clean.json	31	62de7d58c94c2fb2	recorded cargo-audit/cargo-deny output for a synthetic six-crate lock: public RustSec advisories, not this repository (Cargo.lock holds smallvec 1.16.4)
+narrative	check/fixtures/daily_audit/clean.json	58	450c438b6896c58b	recorded cargo-audit/cargo-deny output for a synthetic six-crate lock: public RustSec advisories, not this repository (Cargo.lock holds smallvec 1.16.4)
+narrative	check/fixtures/daily_audit/deny_fetch_failed.json	31	62de7d58c94c2fb2	recorded cargo-audit/cargo-deny output for a synthetic six-crate lock: public RustSec advisories, not this repository (Cargo.lock holds smallvec 1.16.4)
+narrative	check/fixtures/daily_audit/found.json	31	62de7d58c94c2fb2	recorded cargo-audit/cargo-deny output for a synthetic six-crate lock: public RustSec advisories, not this repository (Cargo.lock holds smallvec 1.16.4)
+narrative	check/fixtures/daily_audit/found.json	58	41be2fbb104168dd	recorded cargo-audit/cargo-deny output for a synthetic six-crate lock: public RustSec advisories, not this repository (Cargo.lock holds smallvec 1.16.4)
+narrative	check/fixtures/daily_audit/found.json	71	30c278cb384a993f	recorded cargo-audit/cargo-deny output for a synthetic six-crate lock: public RustSec advisories, not this repository (Cargo.lock holds smallvec 1.16.4)
+narrative	check/fuzz_journal.py	54	270c23aba9a64326	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	check/fuzz_journal.py	66	91a371932dd14054	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	check/fuzz_journal_selftest.py	295	ce91e8b948cf05be	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	check/fuzz_journal_selftest.py	296	c37f1ab2e1e5f7c3	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	check/page_e2e/funds_browser.py	2720	5c58af96f9c95665	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	check/page_e2e/funds_browser.py	2721	c8eaeeb7387751ff	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	check/page_e2e/funds_browser.py	2732	82c5801b27be7879	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	check/page_e2e/funds_browser.py	2733	aec21a4909690ed8	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	check/page_e2e/funds_browser.py	2734	100f57c383866397	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	check/page_e2e/invite_browser.py	67	31307de943bb10bd	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	check/page_e2e/invite_browser.py	104	6d82a05b1890ab4c	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	crates/fbx-api/src/sign_up.rs	1	fc7f4de8cd869a71	the rate limits that defend open sign-up; no unfixed weakness is named
+narrative	crates/fbx-api/src/sign_up.rs	383	823071539dddeb5e	the rate limits that defend open sign-up; no unfixed weakness is named
+narrative	crates/fbx-api/tests/service.rs	568	7fe09c581c880894	a designed condition the code handles (the writer or journal stopped for a time); no incident is named
+narrative	crates/fbx-api/tests/service.rs	574	7f5b5d05f24a248e	a designed condition the code handles (the writer or journal stopped for a time); no incident is named
+narrative	crates/fbx-api/tests/service.rs	1293	15d04e8c0686b822	a designed condition the code handles (the writer or journal stopped for a time); no incident is named
+narrative	crates/fbx-core/tests/engine.rs	474	be77a347465e9803	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
+narrative	crates/fbx-io/src/archive.rs	110	8a759a46e05a6680	a designed condition the code handles (the writer or journal stopped for a time); no incident is named
+narrative	crates/fbx-io/src/db.rs	155	748f85b698c5427d	a PostgreSQL role attribute (NOBYPASSRLS) that denies a bypass; a hardening keyword, not a weakness
+narrative	crates/fbx-io/src/error.rs	54	76618530bbe521f7	a designed condition the code handles (the writer or journal stopped for a time); no incident is named
+narrative	deploy/compose.identity.yaml	33	861ffb6770d4b23c	a PostgreSQL role attribute (NOBYPASSRLS) that denies a bypass; a hardening keyword, not a weakness
+narrative	deploy/compose.yaml	104	aeb38da151f6eb1e	a PostgreSQL role attribute (NOBYPASSRLS) that denies a bypass; a hardening keyword, not a weakness
+narrative	deploy/kratos/kratos.yml	102	1226134ff244a316	a check that nothing leaks, a sanitizer kind, or a Kratos setting that keeps values out of logs
