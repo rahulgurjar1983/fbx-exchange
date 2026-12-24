@@ -14,13 +14,25 @@ def fail(message):
     sys.exit(f"FAIL: {message}")
 
 
+SIGNALS = {"defer": False, "first": None}
+
+
 def stop(signum, _frame):
-    sys.exit(128 + signum)
+    if SIGNALS["first"] is None:
+        SIGNALS["first"] = signum
+    if not SIGNALS["defer"]:
+        sys.exit(128 + signum)
 
 
 def run(args, timeout, started):
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    started.append(proc)
+    SIGNALS["defer"] = True
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        started.append(proc)
+    finally:
+        SIGNALS["defer"] = False
+    if SIGNALS["first"] is not None:
+        sys.exit(128 + SIGNALS["first"])
     out, _ = proc.communicate(timeout=timeout)
     return proc.returncode, out
 
@@ -31,6 +43,7 @@ def main():
     found = re.findall(r"(?m)^x-debian-snapshot: &debian-snapshot \"(\w+)\"$", (DEPLOY / "compose.yaml").read_text())
     if len(found) != 1:
         fail("deploy/compose.yaml does not name the Debian snapshot once")
+    signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     tag = f"fbx-postgres-ca-{os.getpid()}-{secrets.token_hex(8)}"
     started = []
@@ -45,11 +58,14 @@ def main():
             fail(f"the built image cannot verify S3's certificate: {out[-800:]}")
         print("PASS: the built postgres image lets postgres verify an S3 test chain through its default trust path")
     finally:
+        SIGNALS["defer"] = True
         for proc in started:
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
         subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=120, check=False)
+        if SIGNALS["first"] is not None:
+            sys.exit(128 + SIGNALS["first"])
 
 if __name__ == "__main__":
     main()
