@@ -29,6 +29,10 @@ attempt is broadcast and a cursor is advanced only when the record is inside it.
      `seq`, and an equal `seq` carries the same `hash`;
   5. the API has a trusted time (spec 1's clock rule) and `verified_at` is not after it.
 
+  Plan 1zzd section 8.1 makes the position a signed note: the holder first checks its signature
+  against the pinned verifier keys, and also refuses a note whose `verified_at` is older than the
+  held one, whose custody lines disagree with the journal, or whose last segment the backup lacks (a backup-only check).
+
   A change of the active chain's generation (a recovery) drops the held position at once. Until
   spec 1n lands, a server configured with `verifier` holds no position and so shows no address.
 - **Source `primary`** (certification, CI and local runs, which have one region): the position is

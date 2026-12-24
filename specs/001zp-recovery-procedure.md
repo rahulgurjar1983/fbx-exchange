@@ -560,8 +560,8 @@ R7 still handles the WAL gap separately: `350,000 / 86,400 × 60 ≈ 243` record
 
 The restarted exchange runs the whole DB-to-bucket walk in the background from genesis.
 The database stores the first breach and stops further starts. For a distance or time
-refusal, keep the exchange stopped and run `restore audit` before repeating bounded
-verification. Trading can reopen after the trading stop lines pass. Require an independent
+refusal, keep the exchange stopped and run `restore audit`; once plan 1zzd S4 lands, its clean
+result stands for R2 at that head, since no new checkpoint is published (plan 1zzd section 9.3). Trading can reopen after the trading stop lines pass. Require an independent
 full R12 walk before the two-key rail resume. See runbook R7 for the R2 timing gate and
 R12–R13 for the separate money-movement gate.
 
