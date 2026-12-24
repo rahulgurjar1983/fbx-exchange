@@ -361,6 +361,18 @@ run "the_verifier_runs_on_the_spec_instance" {
   }
 }
 
+run "the_exchange_root_disk_is_40_gb_of_encrypted_gp3" {
+  command = plan
+  assert {
+    condition = (
+      aws_instance.exchange.root_block_device[0].volume_type == "gp3" &&
+      aws_instance.exchange.root_block_device[0].volume_size == 40 &&
+      aws_instance.exchange.root_block_device[0].encrypted
+    )
+    error_message = "the exchange host's root volume is not 40 GB of encrypted gp3 (issue #524)."
+  }
+}
+
 run "the_pilot_instances_pull_their_images" {
   command = plan
   assert {
