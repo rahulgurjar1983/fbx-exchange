@@ -245,10 +245,10 @@ held() {
   for service in exchange minio chrony front postgres; do
     file="$real/held-$service.Dockerfile"
     sed "$1" "$real/repo/deploy/$service/Dockerfile" > "$file"
+    built+=("fake-ecr-$run_id/fbx-$service:held")
     "$real_docker" build -q --label "org.opencontainers.image.revision=$fixture_commit" -t "fake-ecr-$run_id/fbx-$service:held" -f "$file" "$real/repo/deploy/$service" >/dev/null
     echo "label=$fixture_commit" > "$fake/store/fbx-$service"
   done
-  built+=("fake-ecr-$run_id/fbx-exchange:held" "fake-ecr-$run_id/fbx-minio:held" "fake-ecr-$run_id/fbx-chrony:held" "fake-ecr-$run_id/fbx-front:held" "fake-ecr-$run_id/fbx-postgres:held")
   if [ -n "${PUSH_IMAGES_SELFTEST_BARRIER:-}" ]; then
     local peer=b waited=0
     [ "$PUSH_IMAGES_SELFTEST_COPY" = a ] || peer=a
