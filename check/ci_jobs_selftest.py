@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -447,7 +448,16 @@ TABLE_PLANTS = {
 
 CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds", "deploy-cert", "fuzz-smoke"]
 REAL_WORKFLOW = (HERE.parent / ".github" / "workflows" / "ci.yml").read_text()
-REAL_TABLE = (HERE / "ci_classes.toml").read_text()
+def merged_table():
+    sys.path.insert(0, str(HERE))
+    import ci_classes
+    classes, paths = ci_classes.load(HERE / "ci_classes.toml")
+    lines = ["[classes]"] + [f"{name} = [{', '.join(json.dumps(j) for j in jobs)}]" for name, jobs in classes.items()]
+    lines += ["", "[paths]"] + [f"{json.dumps(entry)} = {json.dumps(name)}" for entry, name in paths.items()]
+    return "\n".join(lines) + "\n"
+
+
+REAL_TABLE = merged_table()
 
 
 def without_crate_job(job):
