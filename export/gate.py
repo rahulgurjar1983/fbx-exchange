@@ -13,7 +13,8 @@ HERE = Path(__file__).resolve().parent
 BIP39_SHA256 = "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
 EXAMPLE_DOMAINS = re.compile(r"(^|\.)(example\.(com|org|net)|[a-z0-9-]+\.(test|example|invalid|localhost)|test|example|invalid|localhost)$")
 HEX64 = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
-KEY_WORDS = re.compile(r"key|secret|seed|priv|signing|mnemonic|passphrase|password|token", re.I)
+KEY_WORD = re.compile(r"key|secret|seed|priv|signing|mnemonic|passphrase|password|token", re.I)
+KEY_VALUE = re.compile(r"[\w-]{0,40}\\?[\"']?\s{0,3}(?::\s{0,3}&?'?[\w\[\]; ]{1,20}?\s{0,3}=|:|=>|=)\s{0,3}(\[[^\]]{0,400}\]?|\\?[\"']?(?:0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F]))")
 KEY_BLOCK = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
 EXTENDED = re.compile(r"(?<![1-9A-HJ-NP-Za-km-z])[xtyzuv]prv[1-9A-HJ-NP-Za-km-z]{100,112}")
 WIF = re.compile(r"(?<![1-9A-HJ-NP-Za-km-z])[5KLc9][1-9A-HJ-NP-Za-km-z]{50,51}(?![1-9A-HJ-NP-Za-km-z])")
@@ -28,8 +29,8 @@ BUCKETS = [
     re.compile(r"--bucket[ =]\"?([^\s\"']+)"),
     re.compile(r"\bbucket\(\s*\"([^\"]+)\"\s*\)"),
 ]
-IPV4 = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?![\w]|\.\d)")
-IPV6 = re.compile(r"(?<![\w:.])((?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:)(?![\w:])")
+IPV4 = re.compile(r"(?<![\w.=:])(\d{1,3}(?:\.\d{1,3}){3})(?![\w]|\.\d)")
+IPV6 = re.compile(r"(?<![\w:.])((?:(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:)(?:\d{1,3}(?:\.\d{1,3}){3})?)(?![\w:])")
 DOC_NETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "0.0.0.0/32", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "::1/128", "::/128", "2001:db8::/32")]
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -115,6 +116,8 @@ def ip_allowed(text):
         addr = ipaddress.ip_address(text)
     except ValueError:
         return True
+    if addr.version == 6 and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
     return any(addr in net for net in DOC_NETS if net.version == addr.version)
 
 
@@ -122,7 +125,7 @@ def placeholder(value):
     return any(c in value for c in "{}$<>%")
 
 
-def scan_line(rel, n, line, cfg, add):
+def scan_line(rel, n, line, cfg, add, in_key_array=False):
     for kind, pattern in cfg["patterns"]:
         for m in pattern.finditer(line):
             add(rel, n, kind, m.group(0))
@@ -168,9 +171,17 @@ def scan_line(rel, n, line, cfg, add):
             add(rel, n, "key", m.group(0))
     for phrase in mnemonic_hits(line, cfg["bip39"]):
         add(rel, n, "key", phrase)
-    if KEY_WORDS.search(line):
-        for m in HEX64.finditer(line):
-            add(rel, n, "key", m.group(0))
+    open_array = False
+    if in_key_array:
+        for h in HEX64.finditer(line.split("]")[0]):
+            add(rel, n, "key", h.group(0))
+        open_array = "]" not in line
+    for w in KEY_WORD.finditer(line):
+        m = KEY_VALUE.match(line, w.end())
+        if m:
+            for h in HEX64.finditer(m.group(1)):
+                add(rel, n, "key", h.group(0))
+            open_array = m.group(1).startswith("[") and "]" not in m.group(1)
     if "gitleaks:allow" in line:
         add(rel, n, "gitleaks", "gitleaks:allow")
     if rel.startswith(".github/"):
@@ -182,6 +193,7 @@ def scan_line(rel, n, line, cfg, add):
         if term.search(line):
             add(rel, n, "narrative", line.strip(), fp=fingerprint("narrative", line.strip()))
             break
+    return open_array
 
 
 def gitleaks(out):
@@ -259,8 +271,9 @@ def main():
             add(rel, 0, "path", os.readlink(path))
             continue
         text = path.read_bytes().decode("utf-8", errors="replace")
+        in_key_array = False
         for n, line in enumerate(text.splitlines(), 1):
-            scan_line(rel, n, line, cfg, add)
+            in_key_array = scan_line(rel, n, line, cfg, add, in_key_array)
     for f in gitleaks(out):
         rel = str(Path(f["File"]).resolve().relative_to(out))
         fp = f"{rel}:{f['RuleID']}:{f['StartLine']}"
