@@ -1,0 +1,726 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc check/ci_step_shell.sh {0}
+
+env:
+  MINIO_RELEASE: RELEASE.2025-10-15T17-29-55Z
+  MINIO_COMMIT: 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+  MINIO_SHA256: ac0e948b4a1a1bbeab417ae50468a0a20d4f211f516576df7fd1042a14ef5fcb
+  UV_VERSION: 0.13.5
+  UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
+  PYTHON_VERSION: 3.14.9
+  NODE_VERSION: 24.14.0
+  NODE_SHA256: dbf5b8665dec15e59e6359a517fefb47b23fdb9152d8def975b9bca3dfc6d355
+  GO_VERSION: 1.24.13
+  GO_SHA256: 1fc94b57134d51669c72173ad5d49fd62afb0f1db9bf3f798fd98ee423f8d730
+  TERRAFORM_VERSION: 1.9.8
+  TERRAFORM_SHA256: 186e0145f5e5f2eb97cbd785bc78f21bae4ef15119349f6ad4fa535b83b10df8
+  ACTIONLINT_VERSION: 1.7.12
+  ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+  FBX_CI_TOOLS: /home/runner/.cache/fbx-ci
+  FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+  CARGO_TERM_COLOR: never
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+      crates: ${{ steps.crates.outputs.crates }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the workflows run only on ubuntu-24.04, use no privileged trigger, name no stored credential, grant nothing beyond contents read, keep the checkout token out of the tree and pin every action by commit SHA; every commit of a pull request or merge group is authored and committed under a GitHub noreply address
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          shopt -s nullglob globstar
+          files=(.github/**/*.yml .github/**/*.yaml)
+          [ "${#files[@]}" -gt 0 ] || { echo "no workflow files under .github" >&2; exit 1; }
+          bad=0
+          for pattern in 'self[-]hosted' 'pull_request[_]target' 'workflow[_]run' '(^|[^-A-Za-z0-9_/])secret[s][[:space:]]*(\.|\[|\))' '(read|write)[-]all' '^[[:space:]]+[a-z-]+:[[:space:]]*writ[e][[:space:]]*$'; do
+            if grep -EnH -- "$pattern" "${files[@]}"; then
+              echo "the lines above match the forbidden pattern $pattern" >&2
+              bad=1
+            fi
+          done
+          if grep -EnH '^[[:space:]]*(-[[:space:]]+)?uses:' "${files[@]}" | grep -Ev ':[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}|docker://[^[:space:]@]+@sha256:[0-9a-f]{64})[[:space:]]*$'; then
+            echo "the actions above are not pinned by a 40-character commit SHA (or an image by its digest)" >&2
+            bad=1
+          fi
+          if grep -EnH '^[[:space:]]*runs-on:' "${files[@]}" | grep -Ev ':[[:space:]]*runs-on:[[:space:]]*ubuntu-24\.04[[:space:]]*$'; then
+            echo "the jobs above run somewhere other than GitHub's ubuntu-24.04 runners" >&2
+            bad=1
+          fi
+          for f in "${files[@]}"; do
+            checkouts="$(grep -cE '^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*actions/checkout@' "$f" || true)"
+            kept="$(grep -cE '^[[:space:]]*persist-credentials:[[:space:]]*false[[:space:]]*$' "$f" || true)"
+            [ "$checkouts" = "$kept" ] || { echo "$f has $checkouts checkout(s) but $kept persist-credentials: false" >&2; bad=1; }
+          done
+          case "$GITHUB_EVENT_NAME" in
+            pull_request | merge_group)
+              for name in BASE HEAD; do
+                [[ "${!name}" =~ ^[0-9a-f]{40}$ ]] || { echo "the $name commit '${!name}' is not a full commit SHA" >&2; exit 1; }
+              done
+              log="$(git log --format='%H %ae %ce' "$BASE..$HEAD")"
+              [ -n "$log" ] || { echo "no commit between $BASE and $HEAD" >&2; exit 1; }
+              noreply='^(([0-9]+\+)?[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?@users\.noreply\.github\.com|noreply@github\.com)$'
+              while read -r sha author committer; do
+                [[ "$author" =~ $noreply ]] || { echo "commit $sha: its author address is not a GitHub noreply address" >&2; bad=1; }
+                [[ "$committer" =~ $noreply ]] || { echo "commit $sha: its committer address is not a GitHub noreply address" >&2; bad=1; }
+              done <<<"$log"
+              ;;
+          esac
+          [ "$bad" = 0 ]
+      - name: the workspace's crates, read from Cargo.toml, one test job each
+        id: crates
+        run: |
+          crates="$(python3 -I - <<'EOF'
+          import glob
+          import json
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              members = tomllib.load(f)["workspace"]["members"]
+          names = []
+          for pattern in members:
+              for directory in sorted(glob.glob(pattern)):
+                  with open(f"{directory}/Cargo.toml", "rb") as f:
+                      names.append(tomllib.load(f)["package"]["name"])
+          if not names or len(set(names)) != len(names):
+              raise SystemExit(f"the workspace members {members} give the crates {names}")
+          print(json.dumps(sorted(names), separators=(",", ":")))
+          EOF
+          )"
+          shape='^\["[a-z0-9-]+"(,"[a-z0-9-]+")*\]$'
+          [[ "$crates" =~ $shape ]] || { echo "the crate list '$crates' is not a JSON list of crate names" >&2; exit 1; }
+          echo "crates=$crates" | tee -a "$GITHUB_OUTPUT"
+      - name: which jobs this event and these changed paths need, from check/ci_classes.toml
+        id: decide
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"
+
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - name: restore the pinned tool downloads, Python and the patched MinIO build (a pull request restores only what a push to main saved)
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+          restore-keys: |
+            fbx-ci-tools-push-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked
+        run: check/ci_tools.sh
+      - name: save the tool cache under this event's key, never from a pull request
+        if: github.event_name != 'pull_request' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: actionlint, pinned and hash-checked, on every workflow
+        run: |
+          archive="$(check/ci_download.sh "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" "$ACTIONLINT_SHA256" "actionlint-$ACTIONLINT_VERSION.tar.gz")"
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint" -version | head -n 1 | grep -qxF "$ACTIONLINT_VERSION" || { echo "the unpacked actionlint is not $ACTIONLINT_VERSION" >&2; exit 1; }
+          "$RUNNER_TEMP/actionlint/actionlint" -no-color
+      - name: the README is current and the model covers the repo
+        run: python3 check/repodocs.py check
+      - name: the change classes cover the tree and decide each event's jobs
+        run: |
+          python3 -I check/ci_classes.py check
+          check/ci_changes_selftest.sh
+
+  quick:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'quick') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - name: restore the pinned tool downloads, Python and the patched MinIO build (a pull request restores only what a push to main saved)
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+          restore-keys: |
+            fbx-ci-tools-push-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked
+        run: check/ci_tools.sh
+      - name: save the tool cache under this event's key, never from a pull request
+        if: github.event_name != 'pull_request' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache for this job, saved only by a push, merge queue or manual run
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: quick
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk
+        run: |
+          env_out="$(check/test_env.sh)"
+          eval "$env_out"
+          for v in FBX_TEST_DATABASE_URL FBX_TEST_S3_ENDPOINT FBX_TEST_S3_ACCESS_KEY FBX_TEST_S3_SECRET_KEY; do
+            [ -n "${!v:-}" ] || { echo "check/test_env.sh gave no $v" >&2; exit 1; }
+            echo "$v=${!v}" >> "$GITHUB_ENV"
+          done
+          mapfile -t pg < <(docker ps -q --filter "label=fbx.test-env.root=$(pwd -P)")
+          [ "${#pg[@]}" = 1 ] || { echo "found ${#pg[@]} test databases of this checkout, not 1" >&2; exit 1; }
+          echo "FBX_TEST_PG=${pg[0]}" >> "$GITHUB_ENV"
+          tmpfs="$(docker inspect -f '{{json .HostConfig.Tmpfs}}' "${pg[0]}")"
+          grep -q '"/var/lib/postgresql/data"' <<<"$tmpfs" || { echo "the test database's data is not on a tmpfs: $tmpfs" >&2; exit 1; }
+          for setting in fsync synchronous_commit full_page_writes; do
+            got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW $setting")"
+            [ "$got" = off ] || { echo "$setting is $got, not off" >&2; exit 1; }
+          done
+          got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW log_line_prefix")"
+          [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
+      - name: migrations are additive for one release, so the previous release starts on them
+        run: |
+          python3 -I check/migrations_additive.py
+          python3 -I check/migrations_additive_selftest.py
+      - name: rustfmt
+        run: cargo +1.96.0 fmt --all --check
+      - name: clippy
+        run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
+      - name: clippy, libs and bins without dev-dependencies
+        run: cargo +1.96.0 clippy --workspace --lib --bins --locked -- -D warnings
+      - name: unit tests of every library and binary, every binary reported and nothing failed, ignored or filtered out
+        run: |
+          set -o pipefail
+          cargo +1.96.0 test --workspace --lib --bins --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: every test drops the database it made
+        run: check/test_db_leftovers.sh "$FBX_TEST_PG"
+      - name: timings come from the budget
+        run: python3 check/timing_literals.py
+      - name: every network name in the journal's readers is in the predicate or a listed table
+        run: python3 check/network_literals.py
+
+  check:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'check') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: nightly-2026-08-04
+      - name: restore the pinned tool downloads, Python and the patched MinIO build (a pull request restores only what a push to main saved)
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+          restore-keys: |
+            fbx-ci-tools-push-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked
+        run: check/ci_tools.sh
+      - name: save the tool cache under this event's key, never from a pull request
+        if: github.event_name != 'pull_request' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache for this job, saved only by a push, merge queue or manual run
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: check
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
+        with:
+          tool: cargo-audit@0.22.2,cargo-deny@0.20.2,cargo-hack@0.6.46,cargo-udeps@0.1.61
+      - name: rustfmt
+        run: cargo +1.96.0 fmt --all --check
+      - name: clippy
+        run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
+      - name: clippy, libs and bins without dev-dependencies
+        run: cargo +1.96.0 clippy --workspace --lib --bins --locked -- -D warnings
+      - name: docs
+        run: cargo +1.96.0 doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: lints stop a plain local build
+        run: python3 check/lints_deny.py
+      - name: cargo-hack
+        run: cargo +1.96.0 hack check --workspace --each-feature --locked
+      - name: cargo-udeps
+        run: cargo +nightly-2026-08-04 udeps --workspace --all-targets --locked
+      - name: cargo-audit
+        run: cargo audit --deny warnings
+      - name: cargo-deny (one version of each crate, licences, sources)
+        run: cargo deny check
+      - name: timings come from the budget
+        run: python3 check/timing_literals.py
+      - name: every network name in the journal's readers is in the predicate or a listed table
+        run: python3 check/network_literals.py
+
+  test:
+    name: test ${{ matrix.crate }}
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'test') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ${{ fromJSON(needs.changes.outputs.crates) }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+      - name: restore the pinned tool downloads, Python and the patched MinIO build (a pull request restores only what a push to main saved)
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+          restore-keys: |
+            fbx-ci-tools-push-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked
+        run: check/ci_tools.sh
+      - name: save the tool cache under this event's key, never from a pull request
+        if: github.event_name != 'pull_request' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache for this crate, saved only by a push, merge queue or manual run
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: test-${{ matrix.crate }}
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk
+        run: |
+          env_out="$(check/test_env.sh)"
+          eval "$env_out"
+          for v in FBX_TEST_DATABASE_URL FBX_TEST_S3_ENDPOINT FBX_TEST_S3_ACCESS_KEY FBX_TEST_S3_SECRET_KEY; do
+            [ -n "${!v:-}" ] || { echo "check/test_env.sh gave no $v" >&2; exit 1; }
+            echo "$v=${!v}" >> "$GITHUB_ENV"
+          done
+          mapfile -t pg < <(docker ps -q --filter "label=fbx.test-env.root=$(pwd -P)")
+          [ "${#pg[@]}" = 1 ] || { echo "found ${#pg[@]} test databases of this checkout, not 1" >&2; exit 1; }
+          echo "FBX_TEST_PG=${pg[0]}" >> "$GITHUB_ENV"
+          tmpfs="$(docker inspect -f '{{json .HostConfig.Tmpfs}}' "${pg[0]}")"
+          grep -q '"/var/lib/postgresql/data"' <<<"$tmpfs" || { echo "the test database's data is not on a tmpfs: $tmpfs" >&2; exit 1; }
+          for setting in fsync synchronous_commit full_page_writes; do
+            got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW $setting")"
+            [ "$got" = off ] || { echo "$setting is $got, not off" >&2; exit 1; }
+          done
+          got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW log_line_prefix")"
+          [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
+      - name: at least 18 GiB free on / before the build (a whole-workspace debug target is 14 GB, plus a quarter for the link's output and the test logs), or the job stops here and says so
+        run: |
+          set -o pipefail
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+          free -m | tee -a "$GITHUB_STEP_SUMMARY"
+          avail="$(df --output=avail -B1M / | tail -n 1 | tr -d ' ')"
+          [[ "$avail" =~ ^[0-9]+$ ]] || { echo "could not read the free space on / (got '$avail')" >&2; exit 1; }
+          [ "$avail" -ge $((18 * 1024)) ] || { echo "only ${avail} MiB free on / before the build, under the 18 GiB a cargo test build needs" >&2; exit 1; }
+      - name: cargo test -p ${{ matrix.crate }}, every test binary run even after a failure, every binary reported and nothing failed, ignored or filtered out
+        run: |
+          set -o pipefail
+          [ "$CARGO_TARGET_DIR" = "$GITHUB_WORKSPACE/target" ] || { echo "CARGO_TARGET_DIR is $CARGO_TARGET_DIR" >&2; exit 1; }
+          cargo +1.96.0 test -p "${{ matrix.crate }}" --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: test result lines summed, and the failed tests named
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/cargo-test.log"
+          [ -f "$log" ] || { echo "no cargo test log" >&2; exit 1; }
+          awk '/^test result:/ { p += $4; f += $6; i += $8; b++ } END { printf "binaries %d passed %d failed %d ignored %d\n", b, p, f, i }' "$log" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^test .* \.\.\. FAILED$' "$log" | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - name: every test drops the database it made
+        run: check/test_db_leftovers.sh "$FBX_TEST_PG"
+
+  speed:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'speed') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: runner size (cores, memory, disk), against which the speed bounds below are judged
+        run: |
+          echo "nproc: $(nproc)" | tee -a "$GITHUB_STEP_SUMMARY"
+          free -g | tee -a "$GITHUB_STEP_SUMMARY"
+          df -h / /dev/shm | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+      - name: restore the pinned tool downloads, Python and the patched MinIO build (a pull request restores only what a push to main saved)
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+          restore-keys: |
+            fbx-ci-tools-push-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked
+        run: check/ci_tools.sh
+      - name: save the tool cache under this event's key, never from a pull request
+        if: github.event_name != 'pull_request' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache for this job, saved only by a push, merge queue or manual run
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: speed
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk
+        run: |
+          env_out="$(check/test_env.sh)"
+          eval "$env_out"
+          for v in FBX_TEST_DATABASE_URL FBX_TEST_S3_ENDPOINT FBX_TEST_S3_ACCESS_KEY FBX_TEST_S3_SECRET_KEY; do
+            [ -n "${!v:-}" ] || { echo "check/test_env.sh gave no $v" >&2; exit 1; }
+            echo "$v=${!v}" >> "$GITHUB_ENV"
+          done
+          mapfile -t pg < <(docker ps -q --filter "label=fbx.test-env.root=$(pwd -P)")
+          [ "${#pg[@]}" = 1 ] || { echo "found ${#pg[@]} test databases of this checkout, not 1" >&2; exit 1; }
+          echo "FBX_TEST_PG=${pg[0]}" >> "$GITHUB_ENV"
+          tmpfs="$(docker inspect -f '{{json .HostConfig.Tmpfs}}' "${pg[0]}")"
+          grep -q '"/var/lib/postgresql/data"' <<<"$tmpfs" || { echo "the test database's data is not on a tmpfs: $tmpfs" >&2; exit 1; }
+          for setting in fsync synchronous_commit full_page_writes; do
+            got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW $setting")"
+            [ "$got" = off ] || { echo "$setting is $got, not off" >&2; exit 1; }
+          done
+          got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW log_line_prefix")"
+          [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
+      - name: seal speed (Done when 9, core alone)
+        run: cargo +1.96.0 run --release --locked -p fbx-core --example seal_speed
+      - name: the hourly snapshot encodes and compresses inside WEDGED, encoding 3 at the live shape, encoding 4 at its supported limit and encoding 5 for the switch and a pruned book
+        run: cargo +1.96.0 run --release --locked -p fbx-server --example snapshot_speed
+      - name: a committed segment of the maximum size reads back inside half of SEGMENT_READ_BOUND in a release build
+        run: cargo +1.96.0 run --release --locked -p fbx-io --example readback_speed
+      - name: two checkouts' test environments run side by side
+        run: check/test_env_parallel.sh
+      - name: the test MinIO keeps a new bucket's Object Lock while buckets are listed
+        run: check/minio_lock_race.sh
+      - name: test databases live in memory and leave no volume behind (it stops MinIO, so it runs last)
+        run: check/test_db_volume_foreign_selftest.sh
+
+  selftests:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'selftests') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - name: restore the pinned tool downloads, Python and the patched MinIO build (a pull request restores only what a push to main saved)
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+          restore-keys: |
+            fbx-ci-tools-push-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked
+        run: check/ci_tools.sh
+      - name: save the tool cache under this event's key, never from a pull request
+        if: github.event_name != 'pull_request' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk
+        run: |
+          env_out="$(check/test_env.sh)"
+          eval "$env_out"
+          for v in FBX_TEST_DATABASE_URL FBX_TEST_S3_ENDPOINT FBX_TEST_S3_ACCESS_KEY FBX_TEST_S3_SECRET_KEY; do
+            [ -n "${!v:-}" ] || { echo "check/test_env.sh gave no $v" >&2; exit 1; }
+            echo "$v=${!v}" >> "$GITHUB_ENV"
+          done
+          mapfile -t pg < <(docker ps -q --filter "label=fbx.test-env.root=$(pwd -P)")
+          [ "${#pg[@]}" = 1 ] || { echo "found ${#pg[@]} test databases of this checkout, not 1" >&2; exit 1; }
+          echo "FBX_TEST_PG=${pg[0]}" >> "$GITHUB_ENV"
+          tmpfs="$(docker inspect -f '{{json .HostConfig.Tmpfs}}' "${pg[0]}")"
+          grep -q '"/var/lib/postgresql/data"' <<<"$tmpfs" || { echo "the test database's data is not on a tmpfs: $tmpfs" >&2; exit 1; }
+          for setting in fsync synchronous_commit full_page_writes; do
+            got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW $setting")"
+            [ "$got" = off ] || { echo "$setting is $got, not off" >&2; exit 1; }
+          done
+          got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW log_line_prefix")"
+          [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
+      - name: spec checks and the self-tests of the check scripts
+        run: |
+          node --version | grep -qxF "v$NODE_VERSION" || { echo "node on PATH is not v$NODE_VERSION" >&2; exit 1; }
+          python3 check/clearing_cases.py
+          python3 check/fuzz_tie_price.py
+          python3 check/fuzz_unfilled.py
+          python3 check/seal_commitment.py
+          python3 check/journal_lines.py
+          python3 check/journal_lines_selftest.py
+          python3 check/snapshot_encoding_3_selftest.py
+          python3 check/snapshot_encoding_4_selftest.py
+          python3 check/snapshot_encoding_5_selftest.py
+          python3 -I check/fbx_request_selftest.py
+          check/timing_literals_selftest.sh
+          check/network_literals_selftest.sh
+          check/production_binary_selftest.sh
+          check/sleep_lint_selftest.sh
+          check/docker_smoke_selftest.sh
+          check/storage_setup_selftest.sh
+          check/databases_setup_selftest.sh
+          python3 -I check/daily_audit_selftest.py
+          python3 -I check/fuzz_journal_selftest.py
+          python3 check/test_inventory_selftest.py
+          check/ci_minio_stop_selftest.sh
+          check/test_env_minio_log_selftest.sh
+          check/ci_tools_download_selftest.sh
+          check/minio_lock_race_selftest.sh
+          check/ci_minio_build_selftest.sh
+          python3 -I check/ci_step_shell_selftest.py
+          python3 check/pg_ready.py
+          python3 -I check/unprepared_age_scan_selftest.py
+
+  docker-smoke:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'docker-smoke') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: the image runs as deployed (Compose, real chrony, live Coinbase)
+        run: check/docker_smoke.sh
+      - name: Kratos in the local stack (identity, and the private ports)
+        run: python3 -I check/kratos_flows.py
+
+  page-main:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-main') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: restore the pinned tool downloads, Python and the patched MinIO build (a pull request restores only what a push to main saved)
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+          restore-keys: |
+            fbx-ci-tools-push-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked
+        run: check/ci_tools.sh
+      - name: save the tool cache under this event's key, never from a pull request
+        if: github.event_name != 'pull_request' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ github.event_name }}-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
+      - name: the page's contrast, logo, asset fingerprints and the API description
+        run: |
+          node --version | grep -qxF "v$NODE_VERSION" || { echo "node on PATH is not v$NODE_VERSION" >&2; exit 1; }
+          python3 -I check/page_contrast.py
+          python3 -I check/page_contrast_selftest.py
+          python3 -I check/page_logo.py
+          python3 -I check/page_logo_selftest.py
+          python3 -I check/front_fingerprint_selftest.py
+          python3 -I check/openapi_check.py
+          python3 -I check/openapi_check_selftest.py
+          python3 -I check/page_e2e/waits_selftest.py
+          python3 -I check/page_e2e/clients_selftest.py
+      - name: the web page in a real browser, its sign-in, trading, password, outage, cache and invite journeys
+        run: python3 -I check/page_e2e.py main-check
+
+  page-funds:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-funds') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: the funds page in a real browser, the funds stack's custody driver and the page on a mainnet-mode stack
+        run: python3 -I check/page_e2e.py funds-check
+
+  fuzz-smoke:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'fuzz-smoke') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      FUZZ_NIGHTLY: nightly-2026-08-04
+      CARGO_FUZZ_VERSION: 0.13.2
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ env.FUZZ_NIGHTLY }}
+      - name: cargo-fuzz, pinned
+        run: cargo "+$FUZZ_NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
+        with:
+          tool: cargo-audit@0.22.2,cargo-deny@0.20.2
+      - name: cargo-audit on the fuzz workspace's own lock file
+        run: cargo audit --deny warnings --file fuzz/Cargo.lock
+      - name: cargo-deny on the fuzz workspace
+        run: cargo deny --manifest-path fuzz/Cargo.toml check
+      - name: the journal fuzz targets build, replay their regression inputs and run seeded
+        run: python3 -I check/fuzz_journal.py smoke
+      - name: the corpus is minimised beside itself on another filesystem, with the real cargo-fuzz
+        run: python3 -I check/fuzz_journal_selftest.py real
+
+  ci-gate:
+    needs: [changes, docs, quick, check, test, speed, selftests, docker-smoke, page-main, page-funds, fuzz-smoke]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: python for alls-green, which calls python, and the runner image may have only python3
+        run: |
+          mkdir -p "$RUNNER_TEMP/python-link"
+          ln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"
+          echo "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"
+      - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35
+        with:
+          jobs: ${{ toJSON(needs) }}
+          allowed-skips: ${{ github.event_name != 'merge_group' && join(fromJSON(needs.changes.outputs.skip || '[]'), ',') || '' }}
