@@ -419,6 +419,7 @@ deploy/minio/journal-policy.json
 deploy/minio/storage-setup.sh
 deploy/postgres/Dockerfile
 deploy/snapshot/apt-snapshot
+deploy/sql/queued-requests.sql
 fuzz/.gitignore
 fuzz/Cargo.lock
 fuzz/Cargo.toml

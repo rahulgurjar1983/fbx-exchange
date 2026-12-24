@@ -341,7 +341,7 @@ sealed batch (section 12.1).
   takes any request (`crates/fbx-server/src/writer.rs` line 581). So the pilot's journal, written
   only through the service, holds no queue at a start. An operator confirms it, read only, with
   `ssh <host> docker exec -i -u postgres fbx-postgres-1 psql -X -At -v ON_ERROR_STOP=1 -d journal
-  < deploy/aws/queued-requests.sql`, which prints the number of requests waiting for the last
+  < deploy/sql/queued-requests.sql`, which prints the number of requests waiting for the last
   seal's outcome: 0 when the last seal has its outcome, else its `request_queued` records plus the
   cancels each `cancel_all` queued. The writer test
   `a_journal_with_a_longer_queue_than_the_queued_max_drains_it_at_start` runs that file on a sealed
