@@ -10203,9 +10203,13 @@ async fn the_bound_and_generation_guard_the_held_run(
     });
     let (status, untrusted) = get_json(custody(), "/internal/v1/verified_run").await;
     assert_eq!(
-        (status, untrusted["code"].as_str()),
-        (503, Some("backup")),
-        "{untrusted}"
+        (
+            status,
+            untrusted["code"].as_str(),
+            untrusted["outcome"].as_str(),
+        ),
+        (503, Some("clock"), Some("not_applied")),
+        "a clock fault answers its own code, never backup: {untrusted}"
     );
     clock.set_health(HEALTHY);
     let (status, trusted) = get_json(custody(), "/internal/v1/verified_run").await;
@@ -10325,9 +10329,13 @@ async fn primary_verified_run_tracks_the_acknowledged_checkpoint() {
     });
     let (status, untrusted) = get_json(custody(), "/internal/v1/verified_run").await;
     assert_eq!(
-        (status, untrusted["code"].as_str()),
-        (503, Some("backup")),
-        "{untrusted}"
+        (
+            status,
+            untrusted["code"].as_str(),
+            untrusted["outcome"].as_str(),
+        ),
+        (503, Some("clock"), Some("not_applied")),
+        "a clock fault answers its own code, never backup: {untrusted}"
     );
     clock.set_health(HEALTHY);
     let (status, trusted) = get_json(custody(), "/internal/v1/verified_run").await;
@@ -10916,6 +10924,14 @@ async fn backup_position_is_no_store_and_fails_closed() {
         (503, Some("no-store"), Some("backup")),
         "no verified position is no-store and closed: {missing}"
     );
+    let behind = s.open("/v1/backup-position").await;
+    behind.refused("backup", "unknown");
+    assert_eq!(
+        behind.retry_after,
+        Some(fbx_budget::RETRY_AFTER.as_secs()),
+        "a backup 503 keeps the short wait: {}",
+        behind.body
+    );
     let verified_at = clock.now();
     let (status, answer) =
         post_submission(verifier(), "backup", &s.generation, &record, verified_at).await;
@@ -10945,9 +10961,26 @@ async fn backup_position_is_no_store_and_fails_closed() {
     });
     let (status, cache, untrusted) = public_backup_position(&s).await;
     assert_eq!(
-        (status, cache.as_deref(), untrusted["code"].as_str()),
-        (503, Some("no-store"), Some("backup")),
-        "an untrusted clock is no-store and closed: {untrusted}"
+        (
+            status,
+            cache.as_deref(),
+            untrusted["code"].as_str(),
+            untrusted["outcome"].as_str(),
+        ),
+        (503, Some("no-store"), Some("clock"), Some("not_applied")),
+        "an untrusted clock is no-store, closed and answers clock, never backup: {untrusted}"
+    );
+    let faulted = s.open("/v1/backup-position").await;
+    faulted.refused("clock", "not_applied");
+    assert_eq!(
+        faulted.retry_after,
+        Some(
+            fbx_api::unavailable::Unavailable::Clock
+                .retry_after()
+                .as_secs()
+        ),
+        "a clock 503 asks for the clock answer's own wait: {}",
+        faulted.body
     );
     let (status, unavailable) =
         post_submission(verifier(), "backup", &s.generation, &record, verified_at).await;
@@ -21302,12 +21335,13 @@ async fn rest_a_cross(
     }
 }
 
-fn to_the_next_minute_seal(clock: &ManualClock, feed: &FixedFeed) {
+fn to_the_next_minute_seal(clock: &ManualClock, feed: &FixedFeed) -> UtcMicros {
     let every = micros_of(MINUTE_SEALS);
     let now = clock.now_utc().get();
     let seal = (now / every + 1) * every;
     feed.set(Some(quote_at(10_000_000, UtcMicros::new(seal))));
     clock.advance(Duration::from_micros(seal + 1_000 - now));
+    UtcMicros::new(seal)
 }
 
 async fn outcomes_and_clears(admin: &Client) -> (usize, Vec<(u64, UtcMicros)>) {
@@ -21329,12 +21363,34 @@ async fn outcomes_and_clears(admin: &Client) -> (usize, Vec<(u64, UtcMicros)>) {
     (outcomes, clears)
 }
 
-async fn until_outcomes(admin: &Client, what: &str, outcomes: usize) -> Vec<(u64, UtcMicros)> {
+async fn skipped_at(admin: &Client, seal: UtcMicros) -> Option<String> {
+    journal_records(admin)
+        .await
+        .into_iter()
+        .find_map(|r| match r.body {
+            Body::SealSkipped { scheduled, reason } if scheduled == seal => {
+                Some(format!("{reason:?}"))
+            }
+            _ => None,
+        })
+}
+
+async fn until_outcomes(
+    admin: &Client,
+    what: &str,
+    outcomes: usize,
+    seal: UtcMicros,
+) -> Vec<(u64, UtcMicros)> {
     until(what, || async {
         let (n, _) = outcomes_and_clears(admin).await;
-        (n >= outcomes).then_some((200, Value::Null))
+        (n >= outcomes || skipped_at(admin, seal).await.is_some()).then_some((200, Value::Null))
     })
     .await;
+    assert_eq!(
+        skipped_at(admin, seal).await,
+        None,
+        "{what}: the seal at {seal:?} was skipped"
+    );
     outcomes_and_clears(admin).await.1
 }
 
@@ -21447,9 +21503,10 @@ async fn a_restart_serves_the_clear_it_served_before(format: RecordFormat) {
     let admin = connect(&s.parts.journal_admin).await;
     feed.set(Some(quote_at(10_000_000, clock.now_utc())));
     rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
+    archived_to_the_head(&s, &clock).await;
     let (before, _) = outcomes_and_clears(&admin).await;
-    to_the_next_minute_seal(&clock, &feed);
-    let clears = until_outcomes(&admin, "clear 1 commits", before + 1).await;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    let clears = until_outcomes(&admin, "clear 1 commits", before + 1, seal).await;
     assert_eq!(clears.len(), 1, "{clears:?}");
     let first = json!({
         "reference": {"price": "101000", "time": time_text(clears[0].1)},
@@ -21464,10 +21521,11 @@ async fn a_restart_serves_the_clear_it_served_before(format: RecordFormat) {
     )
     .await;
 
+    archived_to_the_head(&s, &clock).await;
     s.parts.cut.cut();
     let (before, _) = outcomes_and_clears(&admin).await;
-    to_the_next_minute_seal(&clock, &feed);
-    until_outcomes(&admin, "a seal with no trade commits", before + 1).await;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "a seal with no trade commits", before + 1, seal).await;
     s = restart_band_server(s, &clock, &feed, true).await;
     assert_eq!(
         first_answer_once_mended(&s, &clock).await,
@@ -21476,10 +21534,11 @@ async fn a_restart_serves_the_clear_it_served_before(format: RecordFormat) {
     );
 
     rest_a_cross(&s, &clock, &keys, 3, 10_200_000).await;
+    archived_to_the_head(&s, &clock).await;
     s.parts.cut.cut();
     let (before, _) = outcomes_and_clears(&admin).await;
-    to_the_next_minute_seal(&clock, &feed);
-    let clears = until_outcomes(&admin, "clear 2 commits", before + 1).await;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    let clears = until_outcomes(&admin, "clear 2 commits", before + 1, seal).await;
     assert_eq!(clears.len(), 2, "{clears:?}");
     let second = json!({
         "reference": {"price": "102000", "time": time_text(clears[1].1)},

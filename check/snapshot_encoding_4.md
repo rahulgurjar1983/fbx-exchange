@@ -5,7 +5,9 @@ It is encoding 3 (`snapshot_encoding_3.md`) with the changes below; where this f
 encoding 3's text stands. This file names every field it adds or changes, its CBOR type and its
 place. `snapshot_encoding_4_state.json` holds one fixed writer state in the JSON form below.
 `snapshot_encoding_4.py` encodes that state from these files alone, and writes its bytes and their
-SHA-256 to `snapshot_encoding_4.hex`. The Rust encoder must make exactly those bytes from the same
+SHA-256 to `snapshot_encoding_4.hex`. It and `snapshot_encoding_5.py` share one encoder,
+`snapshot_encoding.py`, whose `VERSIONS` table holds the only differences: the format number, the
+default files, and whether `book.batches` keeps only the batches a live, rotation or sealed order names. The Rust encoder must make exactly those bytes from the same
 state, and the Rust decoder must read them back to it.
 
 The mainnet fixture `snapshot_encoding_4_mainnet_state.json` is the mainnet journal at record 48,

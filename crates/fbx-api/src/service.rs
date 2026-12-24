@@ -74,6 +74,8 @@ pub enum CustodyError {
     Lease,
     /// No verified backup position is inside the freshness bound (spec 1o section 1).
     Backup,
+    /// The clock cannot be trusted, so no position can be judged fresh (spec 1o section 1).
+    Clock,
     /// The walk's generation is no longer the active one (spec 1n section 3).
     Generation,
     /// The page request is not a valid cursor, bound or limit (spec 1n section 3).
@@ -1999,7 +2001,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         let active = self.writer.head().generation();
         let reading = self.read();
         let Some(now) = (!reading.fault()).then_some(reading.wall) else {
-            return Err(CustodyError::Backup);
+            return Err(CustodyError::Clock);
         };
         if self.primary_backup {
             let checkpoint = self
