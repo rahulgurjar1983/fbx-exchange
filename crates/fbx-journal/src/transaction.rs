@@ -183,7 +183,7 @@ pub fn bitcoin_transaction(raw: &[u8]) -> Option<BitcoinTransaction> {
 /// Plan 1zs section 2.5 (issue #503) holds a pilot-rules journal's preparations to these rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitcoinShape {
-    /// B0: the bytes are not one whole consensus-encoded transaction.
+    /// B0: the bytes are not one whole consensus-encoded transaction with at least one input.
     Whole,
     /// B1: the bytes are not in segwit serialization.
     Segwit,
@@ -300,6 +300,9 @@ fn low_s_in_range(sig: &[u8]) -> bool {
 pub fn bitcoin_shape(raw: &[u8]) -> Result<(), BitcoinShape> {
     let tx = bitcoin::consensus::deserialize::<bitcoin::Transaction>(raw)
         .map_err(|_e| BitcoinShape::Whole)?;
+    if tx.input.is_empty() {
+        return Err(BitcoinShape::Whole);
+    }
     if raw.get(4..6) != Some(&[0, 1][..]) {
         return Err(BitcoinShape::Segwit);
     }
