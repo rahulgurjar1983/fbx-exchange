@@ -21,6 +21,7 @@ LINES_FORMAT_2 = TESTS / "record_lines_format2.json"
 LINES_MAINNET = TESTS / "record_lines_mainnet.json"
 LINES_FAUCET = TESTS / "record_lines_faucet.json"
 LINES_PILOT_ETH = TESTS / "record_lines_pilot_eth.json"
+LINES_KILL_SWITCHES = TESTS / "record_lines_kill_switches.json"
 STAGES = ("S1", "S2", "final")
 MAINNET_FILE_STAGE = "final"
 VECTORS = TESTS / "seal_commitment.json"
@@ -79,7 +80,14 @@ ATTEMPT_KINDS = {
     "withdrawal_paid_twice", "withdrawal_paid_twice_reversed", "withdrawal_failed", "withdrawal_failure_reversed", "attempt_resolved", "attempt_execution_failed",
 }
 CUSTODY_KINDS |= ZR_KINDS
-PRE_TICK_KINDS = PILOT_KINDS | ZR_KINDS | {"withdrawal_prepared", "withdrawal_requested", "deposit_credited", "deposit_suspense", "suspense_credited", "deposit_address", "house_address"}
+SWITCHES = ("market_halt", "deposits_stop", "withdrawals_stop")
+SWITCH_TAGS = {kind: ("fbx-" + kind.replace("_", "-") + "-v1").encode() for kind in SWITCHES}
+CUSTODY_KINDS |= set(SWITCHES)
+SKIP_REASONS = ("clock", "records", "outcome", "late", "restart")
+HALT_EFFECTS_LATER = True
+DEPOSIT_STOP_EFFECTS_LATER = True
+WITHDRAWAL_STOP_EFFECTS_LATER = True
+PRE_TICK_KINDS = PILOT_KINDS | ZR_KINDS | set(SWITCHES) | {"withdrawal_prepared", "withdrawal_requested", "deposit_credited", "deposit_suspense", "suspense_credited", "deposit_address", "house_address"}
 KEY_KINDS = {"key_created", "key_scopes_changed", "key_revoked"}
 NO_BOOK = KEY_KINDS | {"launch", "clock_sample", "region_loss_recovery", "account_opened", "faucet_credit", "cancel_all", "rotation", "snapshot"} | CUSTODY_KINDS
 LISTING = {
@@ -660,7 +668,7 @@ def rehearsal_rails(rails):
 
 
 class Generation:
-    def __init__(self, fmt, rails, operators, launch_hash=None, faucet=None, pilot_rules=None, stage="final"):
+    def __init__(self, fmt, rails, operators, launch_hash=None, faucet=None, pilot_rules=None, stage="final", profile=False):
         legacy = stage == "S1"
         self.fmt = fmt
         self.faucet = faucet
@@ -677,6 +685,7 @@ class Generation:
         self.launch_hash = launch_hash
         self.deposit_day = self.rehearsal or (self.mainnet_rails and not DEPOSIT_DAY_MAINNET_LATER)
         self.tokens = {TETHER} | {r["token"] for r in self.rails.values() if isinstance(r.get("token"), str)}
+        self.profile = profile is True and self.mainnet
 
     def chain_id(self, rail):
         return networks.chain_id(network_of(rail))
@@ -822,6 +831,13 @@ SCHEMAS.update({
     "rail_closing": {"nonce": NONCE, "operators": signatures_shape, "rail": is_rail_id},
     "funding_stop": {"on": lambda v: type(v) is bool, "rail": is_rail_id},
 })
+SWITCH_SIGNATURES = lambda v: isinstance(v, list) and 1 <= len(v) <= 2 and all(isinstance(s, dict) and set(s) == {"operator", "signature"} and is_operator_key(s["operator"]) and is_str(s["signature"], HEX128) for s in v)
+SWITCH_STOP = lambda v: v is None or (isinstance(v, dict) and set(v) == {"gen", "seq"} and is_str(v["gen"], HEX32) and is_int(v["seq"], 1, LIMIT))
+BOOK_ID = re.compile(r"[A-Z0-9]+(-[A-Z0-9]+)*")
+SWITCH_SCOPE = {"market_halt": "book", "deposits_stop": "rail", "withdrawals_stop": "rail"}
+SCOPE_GRAMMAR = {"book": lambda v: is_str(v, BOOK_ID) and len(v) <= 40, "rail": lambda v: v is None or is_rail_id(v)}
+SCOPE_TAKEN = {"book": LISTING["book"], "rail": None}
+SCHEMAS.update({kind: {"nonce": NONCE, "on": lambda v: type(v) is bool, "operators": SWITCH_SIGNATURES, "stop": SWITCH_STOP, SWITCH_SCOPE[kind]: SCOPE_GRAMMAR[SWITCH_SCOPE[kind]]} for kind in SWITCHES})
 MAINNET_SCHEMAS = {
     "deposit_credited": dict(SCHEMAS["deposit_credited"], origin=is_origin),
     "deposit_suspense": dict(SCHEMAS["deposit_suspense"], origin=is_origin, reason=lambda v: v in ("over_limit", "below_minimum", "unassigned_address", "wrong_asset", "unknown_origin", "rail_stopped")),
@@ -845,7 +861,7 @@ GAS_KINDS = {"withdrawal_completed", "withdrawal_paid_twice", "withdrawal_failed
 NULL_ACCOUNT = {
     "format_upgrade", "foreign_received", "deposit_quarantined", "limits_changed", "custody_cursor", "reconciliation", "segment_confirmed",
     "pilot_account_enrolled", "owner_wallet_added", "owner_wallet_removed", "owner_wallet_confirmed", "rail_paused", "rail_resumed", "rail_closing", "funding_stop",
-}
+} | set(SWITCHES)
 HOUSE_ACCOUNT = {"house_address", "house_funded", "house_adjusted"}
 DISPOSITIONS = {"house_funded": "house", "foreign_received": "foreign", "deposit_quarantined": "quarantined", "deposit_credited": "credited", "deposit_suspense": "suspense"}
 HOUSE_MAY_GO_NEGATIVE = {"withdrawal_completed", "withdrawal_paid_twice", "withdrawal_failed", "deposit_removed", "house_adjusted", "attempt_resolved", "attempt_execution_failed"}
@@ -889,6 +905,20 @@ ZR = {
     "receipt_once": "a not_paid resolution books its receipt's gas once (plan 1zr check 8)",
 }
 OPEN = ("requested", "sending", "in_flight")
+ZT = {
+    "test": "a kill switch exists only in a pilot-rules journal: a mainnet or rehearsal journal (plan 1zt section 5.1, decision 1)",
+    "stop": "a stop's stop is null and a resume's is a position (plan 1zt section 5.1, decision 2)",
+    "signers": "a stop is signed by one of the generation's operator keys and a resume by both, rising, each once (plan 1zt section 5.1, decision 4)",
+    "verifies": "each kill switch signature verifies over its tag, the launch hash, the record's gen and the body without operators (plan 1zt section 5.1, decision 3)",
+    "off": "a stop is taken only while its switch is off: a reassertion writes no record (plan 1zt section 5.1, decisions 5 and 7)",
+    "active": "a resume names its own switch's active stop (plan 1zt section 5.1, decision 5)",
+    "stop_nonce": "a stop's nonce is new to the stop domain, which the three switches' stops share (plan 1zt section 5.1, decision 6)",
+    "resume_nonce": "a resume's nonce is new to the resume domain, which the three switches' resumes share (plan 1zt section 5.1, decision 6)",
+    "profile": "a certification profile journal never resumes trading: every market_halt on:false is refused (spec 1m section 1; plan 1zt section 5.1, decision 11)",
+    "profile_launch": "certification_profile is true, and only in a pilot-rules launch (spec 1m section 1; plan 1zt section 5.1, decision 11)",
+    "skip": "a seal_skipped names clock, records, outcome, late or restart, or market_halted in a pilot-rules journal while market_halt is on (plan 1zt section 5.1, decision 8)",
+    "scope": "a kill switch covers the whole pilot: market_halt's book is the one listed book and a deposits or withdrawals switch's rail is null, every rail (plan 1zt sections 2 and 5.1, decision 2)",
+}
 
 
 def five_keys(limits):
@@ -1004,6 +1034,11 @@ class Replay:
         self.move_rule = None
         self.indices = {}
         self.house_index = {}
+        self.switches = {}
+        self.scopes = {}
+        self.stop_nonces = set()
+        self.resume_nonces = set()
+        self.held = []
 
     def balance_of(self, account, asset):
         return self.bal.get((account, asset), [0, 0, 0])
@@ -2133,6 +2168,35 @@ class Replay:
         self.key(checks, "rail_closing", body["rail"])
         self.flags.setdefault(body["rail"], set()).add("closing")
 
+    def switch(self, checks, record, body, gen):
+        kind = record["kind"]
+        active = self.switches.get(kind)
+        if body["on"]:
+            checks[ZT["off"]] = active is None
+            checks[ZT["stop_nonce"]] = body["nonce"] not in self.stop_nonces
+            self.stop_nonces.add(body["nonce"])
+            if active is None:
+                self.switches[kind] = {"gen": record["gen"], "seq": record["seq"]}
+                self.scopes[kind] = body.get(SWITCH_SCOPE[kind])
+            return
+        named = active is not None and body["stop"] == active
+        checks[ZT["active"]] = named
+        checks[ZT["resume_nonce"]] = body["nonce"] not in self.resume_nonces
+        self.resume_nonces.add(body["nonce"])
+        if kind == "market_halt" and gen.profile:
+            checks[ZT["profile"]] = False
+        if named:
+            del self.switches[kind]
+
+    def on_market_halt(self, checks, record, body, account, gen):
+        self.switch(checks, record, body, gen)
+
+    def on_deposits_stop(self, checks, record, body, account, gen):
+        self.switch(checks, record, body, gen)
+
+    def on_withdrawals_stop(self, checks, record, body, account, gen):
+        self.switch(checks, record, body, gen)
+
     def on_funding_stop(self, checks, record, body, account, gen):
         flags = self.flags.setdefault(body["rail"], set())
         checks["funding_stop turns the rail's funding stop on when it is off and off when it is on (spec 1m section 5)"] = body["on"] != ("funding_stop" in flags)
@@ -2365,6 +2429,10 @@ def custody_checks(j, record, gen):
         checks[f"{kind} exists only in a mainnet journal or a rehearsal journal (spec 1m; plan 1zr section 3)"] = gen.mainnet
         if not gen.mainnet:
             return checks, False
+    if kind in SWITCH_TAGS:
+        checks[ZT["test"]] = gen.mainnet
+        if not gen.mainnet:
+            return checks, False
     if kind in ZR_KINDS:
         checks[ZR["test"]] = gen.zr
         if not gen.zr:
@@ -2450,6 +2518,15 @@ def custody_checks(j, record, gen):
         checks["an owner wallet's evidence is its address's signed message: canonical base64 of one consensus-encoded witness stack of at least one item (BIP-322 simple) for Bitcoin, 0x and 130 lower-case hex (EIP-191) for Ethereum (spec 1m section 2)"] = is_wallet_proof(rail, body["evidence"])
     if gen.mainnet and kind in ("deposit_credited", "deposit_suspense") and is_ethereum(rail):
         checks["an Ethereum deposit's origin is its one Transfer log's from, an address, never null (spec 1m section 2)"] = len(body["origin"]) == 1 and body["origin"][0] is not None
+    if kind in SWITCH_TAGS:
+        checks[ZT["scope"]] = body[SWITCH_SCOPE[kind]] == SCOPE_TAKEN[SWITCH_SCOPE[kind]]
+        sigs = body["operators"]
+        keys = [s["operator"] for s in sigs]
+        checks[ZT["stop"]] = (body["stop"] is None) == body["on"]
+        checks[ZT["signers"]] = (len(keys) == 1 and keys[0] in gen.operators) if body["on"] else keys == gen.operators
+        unsigned = {k: v for k, v in body.items() if k != "operators"}
+        message = SWITCH_TAGS[kind] + (gen.launch_hash or "").encode() + record["gen"].encode() + canonical(unsigned).encode()
+        checks[ZT["verifies"]] = all(ed25519_rfc8032.verify(bytes.fromhex(s["operator"]), message, bytes.fromhex(s["signature"])) for s in sigs)
     if kind in ("house_adjusted", "limits_changed") or kind in PILOT_TAGS or (gen.mainnet and kind == "house_address") or (gen.zr and kind == "deposit_address"):
         sigs = body["operators"]
         if kind == "rail_paused":
@@ -2665,7 +2742,7 @@ def journal_checks(j, record, item):
     if kind in ("launch", "format_upgrade", "region_loss_recovery"):
         if kind == "region_loss_recovery":
             parent = j.generations.get(body.get("parent_gen"))
-            gen = Generation(record["fmt"], list(parent.rails.values()) if parent else [], parent.operators if parent else [], parent.launch_hash if parent else None, parent.faucet if parent else None, parent.pilot_rules if parent else None, j.stage)
+            gen = Generation(record["fmt"], list(parent.rails.values()) if parent else [], parent.operators if parent else [], parent.launch_hash if parent else None, parent.faucet if parent else None, parent.pilot_rules if parent else None, j.stage, parent.profile if parent else False)
             checks["a recovery keeps its parent's format (record format 2, section 1)"] = parent is not None and parent.fmt == record["fmt"]
             checks["a recovery's parent is on the active chain"] = j.active(body.get("parent_gen"), body.get("parent_seq")) is not None
             for (g, s) in list(j.records):
@@ -2679,7 +2756,7 @@ def journal_checks(j, record, item):
         else:
             if kind == "launch":
                 j.launch_hash = item["hash"]
-            gen = Generation(record["fmt"], body.get("rails"), body.get("operators"), j.launch_hash, body.get("faucet_assets") if faucet_list_ok(body) else None, body.get("pilot_rules") if kind == "launch" else None, j.stage)
+            gen = Generation(record["fmt"], body.get("rails"), body.get("operators"), j.launch_hash, body.get("faucet_assets") if faucet_list_ok(body) else None, body.get("pilot_rules") if kind == "launch" else None, j.stage, kind == "launch" and body.get("certification_profile") is True)
         checks["a generation starts once"] = record["gen"] not in j.generations
         j.generations.setdefault(record["gen"], gen)
     if gen is None:
@@ -2706,12 +2783,14 @@ def journal_checks(j, record, item):
             checks["the launch lists format 1's assets (record format 1, section 3)"] = body == {"assets": ASSETS_1, "rule_version": 1}
             r.version = 1
         else:
-            optional = {"faucet_assets"} if j.legacy else {"faucet_assets", "pilot_rules"}
+            optional = {"faucet_assets"} if j.legacy else {"faucet_assets", "pilot_rules", "certification_profile"}
             checks["a format-2 launch has assets, limits, markets, operators, rails and rule_version (record format 2, sections 2 and 9)"] = set(body) - optional == {"assets", "limits", "markets", "operators", "rails", "rule_version"}
             if "pilot_rules" in body and not j.legacy:
                 checks[ZR["launch"]] = body["pilot_rules"] is True and rehearsal_rails(body.get("rails"))
             if gen.rehearsal:
                 checks[ZR["faucet"]] = "faucet_assets" not in body
+            if "certification_profile" in body:
+                checks[ZT["profile_launch"]] = body["certification_profile"] is True and gen.mainnet
             checks[f"a format-2 launch's {FAUCET_LISTED}"] = faucet_list_ok(body)
             checks["a format-2 launch lists format 2's four assets and rule version 2 (section 9)"] = body.get("assets") == ASSETS_2 and type(body.get("rule_version")) is int and body.get("rule_version") == 2
             r.version = 2
@@ -2750,6 +2829,9 @@ def journal_checks(j, record, item):
                 r.markets, r.markets_next = r.markets_next, None
     if kind in BOOK_KINDS:
         checks["a record about the book names it (record format 1, section 4)"] = body.get("book") == "BTC-USDT"
+    if kind == "seal_skipped":
+        reason = body.get("reason")
+        checks[ZT["skip"]] = reason in SKIP_REASONS or (reason == "market_halted" and fmt == 2 and gen.mainnet and "market_halt" in r.switches)
     if kind in ("order_rejected", "request_refused") and body.get("reason") == "frozen":
         checks["the reject name frozen exists only in format 2 (record format 2, section 2)"] = fmt == 2
     if kind in ("order_rejected", "request_refused") and body.get("reason") in ("price_range", "value_too_large"):
@@ -2758,7 +2840,7 @@ def journal_checks(j, record, item):
         checks.update(account_opened_checks(record, fmt))
     if fmt == 2 and record["account"] in LEDGERS and kind not in LEDGER_KINDS and not (gen.gas and kind in ZR_KINDS | ATTEMPT_KINDS):
         checks["a record names a ledger id only in a ledger's own kinds and balances (section 3)"] = False
-    if kind in NO_BOOK:
+    if kind in NO_BOOK and kind != "market_halt":
         checks["a record about no book has no book field"] = "book" not in body
     replayable = True
     if kind == "balance":
@@ -2884,6 +2966,10 @@ def gas_view(ops):
     return {i: ([e.get("gas") for e in op["completions"]], [e.get("gas") for e in op["paid_twice"]], [e.get("gas") for e in op["resolutions"]], [[[s.get("gas") for s in e["spenders"]] for e in f["proof"]] for f in op["failures"]]) for i, op in ops}
 
 
+def switch_state(replay):
+    return {k: None if k not in replay.switches else {"position": replay.switches[k], SWITCH_SCOPE[k]: replay.scopes[k]} for k in SWITCHES}
+
+
 def snapshot_pilot_checks(journal, state):
     position = state["position"]
     saved = journal.states.get((position["gen"], position["seq"]))
@@ -2987,6 +3073,10 @@ def snapshot_pilot_checks(journal, state):
         "snapshot deposit_day and deposit_daily match replay": (p["deposit_day"], p["deposit_daily"]) == deposit_day,
         "snapshot limits match replay": state["limits"] == [[a, *replay.limits[a][:4]] for a in sorted(replay.limits)],
         "snapshot clock_high matches replay": p["clock_high"] == (None if replay.clock_high is None else since_epoch(replay.clock_high)),
+        "snapshot kill switches match replay": p.get("kill_switches") == switch_state(replay),
+        "snapshot switch nonces match replay": p.get("switch_nonces") == {"stop": sorted(replay.stop_nonces), "resume": sorted(replay.resume_nonces)},
+        "snapshot held arrivals match replay": p.get("held") == replay.held,
+        "snapshot certification profile matches replay": p.get("certification_profile") == journal.generations[position["gen"]].profile,
         "snapshot resolutions match replay": set(withdrawals) == set(resolutions) and all(ungassed[k] == v for k, v in resolutions.items()),
         "snapshot broadcasts match replay": set(withdrawals) == set(broadcasts) and all((withdrawals[k]["broadcasts"], withdrawals[k]["newest_broadcast"]) == v for k, v in broadcasts.items()),
         "snapshot origins match replay": expected_origins == origins,
@@ -3076,15 +3166,36 @@ def check_pilot_eth(path):
     return fails + run_doc(pilot_eth, [f"pilot-eth journal {j['name']}" for j in pilot_eth["journals"]], named_states=named)
 
 
+KILL_SWITCH_FIXTURES = (("kill_switches", "mainnet_switches"), ("kill_switches_rehearsal", "rehearsal_switches"), ("kill_switches_recovered", "mainnet_switches"))
+
+
+def check_kill_switches(path):
+    fails = 0
+    doc = json.loads(path.read_text())
+    named = {}
+    if path == LINES_KILL_SWITCHES:
+        here = Path(__file__).resolve().parent
+        for fixture, journal in KILL_SWITCH_FIXTURES:
+            name = f"snapshot_encoding_4_{fixture}_state.json"
+            state = json.loads((here / name).read_text())
+            encoded = snapshot_encoding_4.snapshot(state)
+            lines = (here / f"snapshot_encoding_4_{fixture}.hex").read_text().splitlines()
+            valid = lines == [encoded.hex(), "sha256 " + hashlib.sha256(encoded).hexdigest()]
+            print(f"{'PASS' if valid else 'FAIL'} {fixture.replace('_', ' ')} snapshot fixture: encoded bytes and digest match")
+            fails += not valid
+            named.setdefault(f"kill-switch journal {journal}", []).append((name, state))
+    return fails + run_doc(doc, [f"kill-switch journal {j['name']}" for j in doc["journals"]], named_states=named)
+
+
 def checks(args):
-    lines, lines_2, lines_mainnet, lines_faucet, lines_pilot_eth = [Path(a) for a in args] + [LINES, LINES_FORMAT_2, LINES_MAINNET, LINES_FAUCET, LINES_PILOT_ETH][len(args):]
-    return [(check_format_1, lines), (check_format_2, lines_2), (check_faucet, lines_faucet), (check_mainnet, lines_mainnet), (check_pilot_eth, lines_pilot_eth)]
+    lines, lines_2, lines_mainnet, lines_faucet, lines_pilot_eth, lines_kill_switches = [Path(a) for a in args] + [LINES, LINES_FORMAT_2, LINES_MAINNET, LINES_FAUCET, LINES_PILOT_ETH, LINES_KILL_SWITCHES][len(args):]
+    return [(check_format_1, lines), (check_format_2, lines_2), (check_faucet, lines_faucet), (check_mainnet, lines_mainnet), (check_pilot_eth, lines_pilot_eth), (check_kill_switches, lines_kill_switches)]
 
 
 def main():
     args = sys.argv[1:]
-    if len(args) not in (0, 2, 3, 4, 5):
-        sys.exit("usage: journal_lines.py [FORMAT_1_LINES FORMAT_2_LINES [MAINNET_LINES [FAUCET_LINES [PILOT_ETH_LINES]]]]")
+    if len(args) not in (0, 2, 3, 4, 5, 6):
+        sys.exit("usage: journal_lines.py [FORMAT_1_LINES FORMAT_2_LINES [MAINNET_LINES [FAUCET_LINES [PILOT_ETH_LINES [KILL_SWITCH_LINES]]]]]")
     fails = 0
     for check, path in checks(args):
         fails += check(path)

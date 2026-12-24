@@ -423,6 +423,31 @@ impl Book {
         }
     }
 
+    /// Writes a kill switch record, or answers a stop of a switch already on with its active
+    /// stop and writes nothing (plan 1zt section 5.1, decision 7). Writer and replay share it;
+    /// a refusal changes nothing.
+    pub(crate) fn kill_switch(
+        &mut self,
+        tx: &mut Tx,
+        event: CustodyEvent,
+    ) -> Result<crate::ledgers::Switched, WriterError> {
+        let Some(ledgers) = self.ledgers.as_ref() else {
+            return Err(WriterError::refused(crate::ledgers::SWITCH_IN_TEST));
+        };
+        let mut next = ledgers.clone();
+        let mut probe = Tx::new(tx.chain.clone(), tx.time);
+        let at = probe
+            .push(None, Body::Custody(event.clone()))
+            .map_err(WriterError::refused)?;
+        let answer = next.kill_switch(&event, at, tx.time)?;
+        if let crate::ledgers::Switched::Written(_) = answer {
+            tx.push(None, Body::Custody(event))
+                .map_err(WriterError::refused)?;
+            self.ledgers = Some(next);
+        }
+        Ok(answer)
+    }
+
     #[expect(clippy::too_many_lines, reason = "the match lists every variant")]
     pub(crate) fn pilot_inventory(
         &mut self,
@@ -498,6 +523,15 @@ impl Book {
                 | PilotKind::RailClosing { .. }
                 | PilotKind::FundingStop { .. },
             ) => None,
+            PilotEvent::Kind(
+                PilotKind::MarketHalt { .. }
+                | PilotKind::DepositsStop { .. }
+                | PilotKind::WithdrawalsStop { .. },
+            ) => {
+                return Err(WriterError::refused(
+                    "a kill switch is written by its own call, never as an inventory record",
+                ));
+            }
             PilotEvent::Kind(PilotKind::AttemptAuthorized { id, .. }) => {
                 Some(self.custody()?.withdrawal_account(*id)?)
             }
@@ -1227,6 +1261,15 @@ impl Book {
         scheduled: UtcMicros,
         reason: SkipReason,
     ) -> Result<(), WriterError> {
+        if reason == SkipReason::MarketHalted
+            && !self.ledgers.as_ref().is_some_and(|l| {
+                l.is_pilot_rules() && l.switch_stop(fbx_journal::KillSwitch::MarketHalt).is_some()
+            })
+        {
+            return Err(WriterError::refused(
+                "a market_halted skip is taken only in a pilot-rules journal while market_halt is on",
+            ));
+        }
         tx.push(None, Body::SealSkipped { scheduled, reason })?;
         self.last_scheduled = Some(scheduled);
         self.recovered_at = None;

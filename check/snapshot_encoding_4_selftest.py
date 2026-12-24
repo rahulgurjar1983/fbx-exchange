@@ -386,7 +386,7 @@ def dump(directory):
                 return 1
             cases.append({"name": name, "state": state, "taken": True, "fragment": None, "hex": out.read_text().splitlines()[0]})
     with tempfile.TemporaryDirectory() as work:
-        failures = mainnet_tests(Path(work) / "out.hex", cases) + rehearsal_tests(Path(work) / "out.hex", cases)
+        failures = mainnet_tests(Path(work) / "out.hex", cases) + rehearsal_tests(Path(work) / "out.hex", cases) + kill_switch_tests(Path(work) / "out.hex", cases)
         cases.extend(zr_cases())
         if failures:
             for failure in failures:
@@ -1197,6 +1197,126 @@ def mainnet_tests(out, cases=None):
     return failures
 
 
+SEAT_A = "0000000000000000000000000000a001"
+SEAT_B = "0000000000000000000000000000a002"
+
+
+def held_state():
+    """The published mainnet state at record 48 with its live rail_stopped entry held for its bound
+    seat: plan 1zt's held grammar on an object, which no record makes until slice 2."""
+    s = copy.deepcopy(EXTENDED)
+    ident = next(i for i, d in s["custody"]["dispositions"] if d["reason"] == "rail_stopped")
+    s["pilot"]["held"] = [[{"gen": s["position"]["gen"], "seq": 40}, ident, 1, SEAT_A]]
+    return s
+
+
+def kill_switch_changes():
+    """Plan 1zt's four pilot keys: (fixture, change, fragment); a fragment of None is a state the
+    oracle takes."""
+    def p(s):
+        return s["pilot"]
+    def ident(s, reason):
+        return next(i for i, d in s["custody"]["dispositions"] if d["reason"] == reason)
+    def credited(s):
+        return next(i for i, d in s["custody"]["dispositions"] if d["kind"] == "credited")
+    counted = "switch_nonces: the stops are not the resumes plus the active stops"
+    changes = {
+        "the kill-switch fixture with a resumed halt": ("kill_switches", lambda s: (p(s)["kill_switches"].update(market_halt=None), p(s)["switch_nonces"]["resume"].append("ff" * 16)), None),
+        "a pilot map without kill_switches": ("kill_switches", lambda s: p(s).pop("kill_switches"), "pilot: keys"),
+        "a pilot map without switch_nonces": ("kill_switches", lambda s: p(s).pop("switch_nonces"), "pilot: keys"),
+        "a pilot map without held": ("kill_switches", lambda s: p(s).pop("held"), "pilot: keys"),
+        "a pilot map without certification_profile": ("kill_switches", lambda s: p(s).pop("certification_profile"), "pilot: keys"),
+        "a pilot map with a fifth switch key": ("kill_switches", lambda s: p(s).update(kill_switch=None), "pilot: keys"),
+        "kill_switches without withdrawals_stop": ("kill_switches", lambda s: p(s)["kill_switches"].pop("withdrawals_stop"), "kill_switches: keys"),
+        "switch_nonces without resume": ("kill_switches", lambda s: p(s)["switch_nonces"].pop("resume"), "switch_nonces: keys"),
+        "an active stop after the snapshot": ("kill_switches", lambda s: p(s)["kill_switches"]["market_halt"]["position"].update(seq=s["position"]["seq"] + 1), "kill_switches: an active stop after the snapshot"),
+        "two switches at one stop": ("kill_switches", lambda s: p(s)["kill_switches"]["deposits_stop"].update(position=copy.deepcopy(p(s)["kill_switches"]["market_halt"]["position"])), "kill_switches: two switches share one stop"),
+        "an omitted active stop": ("kill_switches", lambda s: p(s)["kill_switches"].update(deposits_stop=None), counted),
+        "an omitted stop nonce": ("kill_switches", lambda s: p(s)["switch_nonces"]["stop"].pop(), counted),
+        "an extra resume nonce": ("kill_switches", lambda s: p(s)["switch_nonces"]["resume"].append("ff" * 16), counted),
+        "stop nonces out of order": ("kill_switches", lambda s: p(s)["switch_nonces"]["stop"].reverse(), "switch nonces: entries are not rising and unique"),
+        "a repeated resume nonce": ("kill_switches", lambda s: p(s)["switch_nonces"]["resume"].append(p(s)["switch_nonces"]["resume"][0]), "switch nonces: entries are not rising and unique"),
+        "a switch nonce of 15 bytes": ("kill_switches", lambda s: p(s)["switch_nonces"]["stop"].__setitem__(0, "00" * 15), "switch nonce"),
+        "a null certification_profile": ("kill_switches", lambda s: p(s).update(certification_profile=None), "certification_profile"),
+        "a kill switch at seq 0": ("kill_switches", lambda s: p(s)["kill_switches"]["market_halt"]["position"].update(seq=0), "seq"),
+        "a kill switch that is not a map": ("kill_switches", lambda s: p(s)["kill_switches"].update(market_halt=5), "kill_switches market_halt"),
+        "a kill switch whose position is not a position": ("kill_switches", lambda s: p(s)["kill_switches"]["market_halt"].update(position=5), "position"),
+        "a market halt of another book": ("kill_switches", lambda s: p(s)["kill_switches"]["market_halt"].update(book="ETH-USDT"), "kill_switches: market_halt's book"),
+        "a market halt without its book": ("kill_switches", lambda s: p(s)["kill_switches"]["market_halt"].pop("book"), "kill_switches market_halt: keys"),
+        "a deposits stop of one rail": ("kill_switches", lambda s: p(s)["kill_switches"]["deposits_stop"].update(rail="BTC/bitcoin"), "kill_switches: a stop's rail"),
+        "a withdrawals stop with a book": ("kill_switches", lambda s: p(s)["kill_switches"]["withdrawals_stop"].update(book="BTC-USDT"), "kill_switches withdrawals_stop: keys"),
+        "the rehearsal kill-switch fixture as a certification profile": ("kill_switches_rehearsal", lambda s: p(s).update(certification_profile=True), None),
+        "a held arrival for its bound seat": ("held", lambda s: None, None),
+        "a held arrival for another seat": ("held", lambda s: p(s)["held"][0].__setitem__(3, SEAT_B), "held: its seat is not the address's bound seat"),
+        "a held over_limit entry": ("held", lambda s: p(s)["held"][0].__setitem__(1, ident(s, "over_limit")), "held: not a live, uncredited rail_stopped suspense entry"),
+        "a held credit": ("held", lambda s: p(s)["held"][0].__setitem__(1, credited(s)), "held: not a live, uncredited rail_stopped suspense entry"),
+        "a held arrival at another occurrence": ("held", lambda s: p(s)["held"][0].__setitem__(2, 2), "held: not a live, uncredited rail_stopped suspense entry"),
+        "a held arrival credited out": ("held", lambda s: dict(s["custody"]["dispositions"])[p(s)["held"][0][1]].update(credited_to=SEAT_A), "held: not a live, uncredited rail_stopped suspense entry"),
+        "a held arrival after the snapshot": ("held", lambda s: p(s)["held"][0][0].update(seq=s["position"]["seq"] + 1), "held: a disposition after the snapshot"),
+        "an identity held twice": ("held", lambda s: p(s)["held"].append([{"gen": s["position"]["gen"], "seq": 41}] + p(s)["held"][0][1:]), "held: an identity is held twice"),
+        "held arrivals out of order": ("held", lambda s: p(s)["held"].insert(0, [{"gen": s["position"]["gen"], "seq": 41}, ident(s, "over_limit"), 1, SEAT_A]), "held: entries are not rising and unique"),
+        "a held entry of three": ("held", lambda s: p(s)["held"][0].pop(), "held: not an array of [position, identity, occurrence, seat]"),
+        "a held identity that is not canonical": ("held", lambda s: p(s)["held"][0].__setitem__(1, " " + p(s)["held"][0][1]), "identity"),
+    }
+    return changes
+
+
+RESTORED_LATER = {
+    "a held arrival for its bound seat": "plan 1zt slice 2",
+    "the rehearsal kill-switch fixture as a certification profile": "plan 1zt slice 1",
+}
+
+
+def kill_switch_state(fixture):
+    if fixture == "held":
+        return held_state()
+    return json.loads((HERE / f"snapshot_encoding_4_{fixture}_state.json").read_text())
+
+
+def kill_switch_tests(out, cases=None):
+    failures = []
+    for fixture in ("kill_switches", "kill_switches_rehearsal", "kill_switches_recovered"):
+        state = kill_switch_state(fixture)
+        expected = (HERE / f"snapshot_encoding_4_{fixture}.hex").read_text()
+        r = run(state, out)
+        if r.returncode != 0 or out.read_text() != expected:
+            failures.append(f"the {fixture} fixture does not encode to snapshot_encoding_4_{fixture}.hex: {r.stdout.strip()}")
+            continue
+        try:
+            if decode_snapshot(bytes.fromhex(expected.splitlines()[0])) != state:
+                failures.append(f"the {fixture} round trip differs")
+        except (ValueError, ENC.Refused) as e:
+            failures.append(f"the {fixture} round trip: {e}")
+        if cases is not None:
+            cases.append({"name": f"kill switch {fixture} fixture", "state": state, "taken": True, "fragment": None, "hex": expected.splitlines()[0]})
+    switches = kill_switch_state("kill_switches")["pilot"]["kill_switches"]
+    if not all(switches.values()):
+        failures.append("the kill-switch fixture does not hold all three switches on")
+    for name, (fixture, change, fragment) in kill_switch_changes().items():
+        state = kill_switch_state(fixture)
+        change(state)
+        r = run(state, out)
+        if fragment is None:
+            if r.returncode != 0:
+                failures.append(f"kill switch {name} is refused: {r.stdout.strip()}")
+                continue
+            try:
+                if decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != state:
+                    failures.append(f"kill switch {name}: round trip differs")
+            except (ValueError, ENC.Refused) as e:
+                failures.append(f"kill switch {name}: round trip: {e}")
+            if cases is not None:
+                case = {"name": "kill switch " + name, "state": state, "taken": True, "fragment": None, "hex": out.read_text().splitlines()[0]}
+                if name in RESTORED_LATER:
+                    case["restore_later"] = RESTORED_LATER[name]
+                cases.append(case)
+        elif r.returncode == 0 or fragment not in r.stdout:
+            failures.append(f"kill switch plant {name}: {r.stdout.strip() or 'taken'}")
+        elif cases is not None:
+            cases.append({"name": "kill switch " + name, "state": state, "taken": False, "fragment": fragment, "hex": None})
+    return failures
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--dump":
         return dump(sys.argv[2])
@@ -1207,6 +1327,7 @@ def main():
         failures.extend(pilot_rules_tests(out))
         failures.extend(zr_tests(out))
         failures.extend(rehearsal_tests(out))
+        failures.extend(kill_switch_tests(out))
         r = run(STATE, out)
         if r.returncode != 0 or out.read_text() != (HERE / "snapshot_encoding_4.hex").read_text():
             failures.append(f"the fixed state does not encode to the committed snapshot_encoding_4.hex: {r.stdout.strip()}")

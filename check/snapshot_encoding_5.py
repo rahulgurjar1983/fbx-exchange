@@ -743,6 +743,57 @@ def deposit_day_fields():
     return [("clock_high", time), ("deposit_day", per_asset), ("deposit_daily", daily)]
 
 
+SWITCHES = ["market_halt", "deposits_stop", "withdrawals_stop"]
+
+
+def listed_book(v):
+    need(v == "BTC-USDT", f"kill_switches: market_halt's book {v!r} is not the listed book")
+    return text(v)
+
+
+def every_rail(v):
+    need(v is None, f"kill_switches: a stop's rail {v!r} is not null, every rail")
+    return b"\xf6"
+
+
+SWITCH_SCOPE = {"market_halt": ("book", listed_book), "deposits_stop": ("rail", every_rail), "withdrawals_stop": ("rail", every_rail)}
+
+
+def kill_switch_fields():
+    def switch_nonces(xs):
+        rising(xs, lambda x: x, "switch nonces")
+        return array(xs, lambda n: hexbytes(n, 16, "switch nonce"))
+    def held_arrivals(xs):
+        need(isinstance(xs, list) and all(isinstance(x, list) and len(x) == 4 for x in xs), "held: not an array of [position, identity, occurrence, seat]")
+        out = array(xs, lambda x: head(4, 4) + position(x[0]) + identity(x[1]) + occurrence(x[2]) + account(x[3]))
+        rising(xs, lambda x: x[0]["seq"], "held")
+        need(len({x[1] for x in xs}) == len(xs), "held: an identity is held twice")
+        return out
+    return [
+        ("kill_switches", lambda x: cmap(x, [(k, lambda v, k=k: null_or(v, lambda e: cmap(e, [("position", position), SWITCH_SCOPE[k]], f"kill_switches {k}"))) for k in SWITCHES], "kill_switches")),
+        ("switch_nonces", lambda x: cmap(x, [("stop", switch_nonces), ("resume", switch_nonces)], "switch_nonces")),
+        ("held", held_arrivals),
+        ("certification_profile", lambda b: boolean(b, "certification_profile")),
+    ]
+
+
+def kill_switches_consistent(state):
+    p, c = state["pilot"], state["custody"]
+    at = state["position"]["seq"]
+    active = [v["position"]["seq"] for v in p["kill_switches"].values() if v is not None]
+    need(all(n <= at for n in active), "kill_switches: an active stop after the snapshot")
+    need(len(set(active)) == len(active), "kill_switches: two switches share one stop")
+    nonces = p["switch_nonces"]
+    need(len(nonces["stop"]) == len(nonces["resume"]) + len(active), "switch_nonces: the stops are not the resumes plus the active stops")
+    dispositions = dict(c["dispositions"])
+    bound = {(a, r, address) for a, r, address in c["addresses"]}
+    for pos, ident, number, seat in p["held"]:
+        need(pos["seq"] <= at, "held: a disposition after the snapshot")
+        d = dispositions.get(ident)
+        need(d is not None and d["occurrence"] == number and d["kind"] == "suspense" and d["live"] and d["credited_to"] is None and d["reason"] == "rail_stopped", "held: not a live, uncredited rail_stopped suspense entry")
+        need((seat, d["rail"], json.loads(ident)["to"]) in bound, "held: its seat is not the address's bound seat")
+
+
 def disposition(v, mainnet=False):
     fields = [
             ("occurrence", occurrence), ("kind", lambda k: text(k, DISPOSITION, "disposition")), ("account", lambda a: null_or(a, account)),
@@ -834,6 +885,7 @@ def pilot(v):
     if PILOT_RULES["on"]:
         fields += pilot_rules_fields()
     fields += deposit_day_fields()
+    fields += kill_switch_fields()
     return cmap(v, fields, "pilot")
 
 
@@ -1083,6 +1135,7 @@ def pilot_consistent(state):
         indices_consistent(state)
         sender_nonces_consistent(p, operations, auths, sender)
     deposit_day_consistent(state)
+    kill_switches_consistent(state)
 
 
 def house_operations_consistent(state, house, tokens):
