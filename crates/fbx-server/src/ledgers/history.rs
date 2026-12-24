@@ -291,6 +291,7 @@ impl Ledgers {
         Ok(())
     }
 
+    #[expect(clippy::too_many_lines, reason = "the match lists every pilot kind")]
     fn book_pilot(
         &mut self,
         r: &Record,
@@ -379,6 +380,19 @@ impl Ledgers {
             PilotEvent::HouseAddress { .. } => Err(WriterError::refused(
                 "a pilot-rules house address carries its index",
             )),
+            PilotEvent::Kind(
+                PilotKind::MarketHalt { .. }
+                | PilotKind::DepositsStop { .. }
+                | PilotKind::WithdrawalsStop { .. },
+            ) => {
+                let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
+                match self.kill_switch(&event, at, r.time)? {
+                    super::Switched::Written(_) => Ok(()),
+                    super::Switched::Already(_) => Err(WriterError::refused(
+                        "a stop of a switch already on: a reassertion writes no record",
+                    )),
+                }
+            }
             PilotEvent::Kind(kind) => {
                 let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
                 if !matches!(
@@ -731,6 +745,8 @@ impl Ledgers {
             parts.push(("authorizations", self.authorizations_value()?));
             parts.push(("highest fence", self.highest_fence_value()));
             parts.push(("launch hash", self.launch_hash_value()?));
+            parts.push(("kill switches", self.kill_switches_value()));
+            parts.push(("switch nonces", self.switch_nonces_value()));
         }
         if let Some((indices, sender_nonces)) = zr {
             parts.push(("indices", indices));

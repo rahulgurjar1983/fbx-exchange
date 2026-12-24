@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -424,8 +425,10 @@ def main():
     def tools(job):
         found = set()
         for st in ci["jobs"][job]["steps"]:
-            if "install-action" in str(st.get("uses", "")):
-                found |= {t for t in str(st["with"]["tool"]).split(",") if t.startswith(("cargo-audit@", "cargo-deny@"))}
+            if str(st.get("run", "")).startswith("check/ci_cargo_tools.sh check/ci_cargo_tools.pins "):
+                found |= {t for t in shlex.split(str(st["run"]))[2:] if t.startswith(("cargo-audit@", "cargo-deny@"))}
+            if "install-action" in str(st.get("uses", "")).lower():
+                found.add(f"install-action {st.get('uses')}")
         return found
     need = ["cargo audit --deny warnings --file fuzz/Cargo.lock", "cargo deny --manifest-path fuzz/Cargo.toml check", "python3 -I check/fuzz_journal_selftest.py real"]
     claim("S13 fuzz dependencies", all(n in runs for n in need) and len(tools("check")) == 2 and tools("fuzz-smoke") == tools("check"), f"fuzz-smoke runs {runs}, tools {tools('fuzz-smoke')} vs check {tools('check')}")

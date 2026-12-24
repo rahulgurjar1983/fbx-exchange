@@ -1,7 +1,10 @@
 mod pilot;
 mod zr;
 
-pub use pilot::{InputsOrNonce, Outpoint, PilotBlock, PilotEvent, PilotKind, PilotSignature};
+pub use pilot::{
+    InputsOrNonce, KillSwitch, Outpoint, PilotBlock, PilotEvent, PilotKind, PilotSignature,
+    PilotStop, SwitchRecord,
+};
 pub use zr::{GAS_FLOOR, INDEX_TOP, ZrEvent};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -1045,6 +1048,9 @@ impl CustodyEvent {
             "house_adjusted",
             "limits_changed",
             "deposit_address",
+            "market_halt",
+            "deposits_stop",
+            "withdrawals_stop",
         ]
         .contains(&kind)
         {
@@ -1111,7 +1117,15 @@ impl CustodyEvent {
             .and_then(Value::as_array)
             .ok_or_else(|| JournalError::new("missing signatures", self.kind()))?;
         let pause = self.kind() == "rail_paused";
-        if pause {
+        let switch = self.kill_switch().transpose()?;
+        if let Some(switch) = switch {
+            if signatures.len() != if switch.on { 1 } else { 2 } {
+                return Err(JournalError::new(
+                    "a stop carries one operator's signature and a resume both",
+                    self.kind(),
+                ));
+            }
+        } else if pause {
             let operator = match value.get("cause").and_then(Value::as_str) {
                 Some("operator") => true,
                 Some("node" | "provider" | "uncertain_send" | "usdt_check") => false,
@@ -1140,10 +1154,26 @@ impl CustodyEvent {
                 .map_err(|e| JournalError::new("invalid operator signature", e))?;
             given.push(operator);
         }
-        if !pause && given.as_slice() != keys {
+        let one = pause || switch.is_some_and(|s| s.on);
+        if !one && given.as_slice() != keys {
             return Err(JournalError::new("both operators must sign", self.kind()));
         }
         Ok(())
+    }
+
+    /// What a kill switch record says: its switch, whether it stops or resumes, the stop a
+    /// resume names and its nonce (plan 1zt section 5.1); `None` for any other record.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record's nonce or named stop is outside its grammar.
+    #[must_use]
+    pub fn kill_switch(&self) -> Option<Result<SwitchRecord, JournalError>> {
+        if let Self::Pilot(event) = self {
+            event.kill_switch()
+        } else {
+            None
+        }
     }
 
     /// Parses the body of a record an operator signs in a mainnet journal (record format 2,

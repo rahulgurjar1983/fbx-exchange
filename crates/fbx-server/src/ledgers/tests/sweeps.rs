@@ -3509,7 +3509,7 @@ async fn scan_reads(records: &[Record]) -> (BTreeMap<String, usize>, i64, usize)
 
 /// Plan 1zs slice 15 part 3, merge A2 (3.2, scan cost): over a house journal of 1 and of 1,100
 /// sweep cycles, the restore reads the custody records through the cut in exactly one pass of
-/// pages of at most `REPLAY_CHUNK` per kind of its 41 (`restore4::CUSTODY_KINDS`), a short page
+/// pages of at most `REPLAY_CHUNK` per kind of its 44 (`restore4::CUSTODY_KINDS`), a short page
 /// ending each kind, so no record is read again; besides the scan's pages it runs three
 /// statements: the newest `format_upgrade`, the oldest `launch` and the record at the cut. And
 /// the rows the database reads for it do not grow with the records of other kinds: the same 10
@@ -3520,7 +3520,7 @@ async fn a_restore_over_a_long_custody_history_reads_each_custody_record_once() 
     let chunk = fbx_budget::REPLAY_CHUNK;
     for cycles in [1, 1_100] {
         let (kinds, rows, statements) = scan_reads(&sweep_cycles(cycles, 0).records).await;
-        let absent = 41_usize
+        let absent = 44_usize
             .checked_sub(kinds.len())
             .expect("every custody kind is one the scan reads");
         let custody = kinds
@@ -3960,6 +3960,8 @@ fn bitcoin_bump(spent: &str, destination: &str, house: &str) -> (String, String)
             .assume_checked()
             .script_pubkey()
     };
+    let witness = bitcoin::consensus::encode::deserialize_hex(super::bitcoin_shape::HOUSE_WITNESS)
+        .expect("a witness");
     let tx = bitcoin::Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -3970,7 +3972,7 @@ fn bitcoin_bump(spent: &str, destination: &str, house: &str) -> (String, String)
             },
             script_sig: bitcoin::ScriptBuf::new(),
             sequence: bitcoin::Sequence(0xFFFF_FFFD),
-            witness: bitcoin::Witness::from_slice(&[vec![0x30_u8; 71], vec![0x02_u8; 33]]),
+            witness,
         }],
         output: vec![
             bitcoin::TxOut {
@@ -5181,4 +5183,94 @@ async fn two_live_nonces_end_by_a_recovered_reverted_send_and_a_cancel_then_a_fa
     assert_eq!(state_of(&book, &withdrawal), State::InFlight);
     assert_eq!(held(&book), Some(WITHDRAWN), "the hold is held again");
     assert_eq!(eth_house(&book), wei(FUNDED));
+}
+
+/// Plan 1zzc section 15, PR E review round 1 (Codex P2, issue #495): a recovery call of
+/// `unprepared_bump_paid`'s bump through the writer's entry for custody calls, after every record,
+/// that its final outcome's check refuses for `why`, moves nothing: the state after it encodes as
+/// the state before it. What the refused call put in its own transaction is the caller's to drop,
+/// as the writer's custody call drops it.
+async fn a_refused_recovery_moves_nothing(then: crate::book::RecoveryFinal, why: &str) {
+    let (before, s, _, _) = unprepared_bump_paid();
+    let cut = before.records.len();
+    let (chain, mut book) = crate::replay::replay(&before.records, &mut Free)
+        .await
+        .expect("the ambiguous withdrawal with its unprepared bump");
+    let Body::Custody(event) = &s.records[cut].body else {
+        panic!("the bump's preparation")
+    };
+    let unchanged = crate::encoding4::state(chain.head(), &book).expect("the state encodes");
+    let later = UtcMicros::new(before.time.get().checked_add(1).expect("in range"));
+    let mut tx = crate::book::Tx::new(chain.clone(), later);
+    let refused = book
+        .recover(&mut tx, event, then)
+        .expect_err("a recovery its final outcome's check refuses");
+    assert!(
+        refused.is_refused() && refused.to_string().contains(why),
+        "{refused}"
+    );
+    assert_eq!(
+        crate::encoding4::state(chain.head(), &book).expect("the state encodes"),
+        unchanged,
+        "the refusal moves nothing"
+    );
+}
+
+fn paid_bump_landing(txid: [u8; 32], used: u128) -> crate::ledgers::Landing {
+    crate::ledgers::Landing {
+        attempt: 2,
+        txid,
+        block: fbx_journal::Block {
+            hash: [0x12; 32],
+            height: 26_404_002,
+        },
+        network_fee: fee(used),
+    }
+}
+
+/// Plan 1zzc section 15, PR E round 1: a `recovered` call on Ethereum without gas is refused and
+/// moves nothing.
+#[tokio::test]
+async fn a_recovery_without_gas_on_ethereum_is_refused_and_moves_nothing() {
+    let (_, _, _, bump) = unprepared_bump_paid();
+    a_refused_recovery_moves_nothing(
+        crate::book::RecoveryFinal::Completion(paid_bump_landing(txid_bytes(&bump), 50_000), None),
+        GAS_NEEDED,
+    )
+    .await;
+}
+
+/// Plan 1zzc section 15, PR E round 1: a `recovered` call with gas above the bump's gas limit is
+/// refused and moves nothing.
+#[tokio::test]
+async fn a_recovery_with_gas_above_its_terms_is_refused_and_moves_nothing() {
+    let (_, _, _, bump) = unprepared_bump_paid();
+    a_refused_recovery_moves_nothing(
+        crate::book::RecoveryFinal::Completion(
+            paid_bump_landing(txid_bytes(&bump), 70_000),
+            Some(crate::ledgers::Gas {
+                used: 70_000,
+                price: PRICE,
+            }),
+        ),
+        "gas used above the attempt's gas limit",
+    )
+    .await;
+}
+
+/// Plan 1zzc section 15, PR E round 1: a `recovered` call whose landing names another txid than
+/// the bump's is refused and moves nothing.
+#[tokio::test]
+async fn a_recovery_whose_landing_is_another_txid_is_refused_and_moves_nothing() {
+    a_refused_recovery_moves_nothing(
+        crate::book::RecoveryFinal::Completion(
+            paid_bump_landing([0x11; 32], 50_000),
+            Some(crate::ledgers::Gas {
+                used: 50_000,
+                price: PRICE,
+            }),
+        ),
+        "a txid other than the attempt's",
+    )
+    .await;
 }

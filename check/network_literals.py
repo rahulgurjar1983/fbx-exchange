@@ -7,7 +7,7 @@ import tokenize
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUST_TREES = ("crates/fbx-journal/src", "crates/fbx-server/src", "crates/fbx-api/src")
-PYTHON_FILES = ("check/journal_lines.py", "check/snapshot_encoding_4.py", "check/snapshot_encoding_5.py")
+PYTHON_FILES = ("check/journal_lines.py", "check/snapshot_encoding.py", "check/snapshot_encoding_4.py", "check/snapshot_encoding_5.py")
 NAMES = {"bitcoin", "bitcoin-testnet4", "bitcoin-regtest", "ethereum", "ethereum-sepolia", "ethereum-anvil"}
 PREFIXES = {"bitcoin", "ethereum", "bitcoin-", "ethereum-", "tron", "tron-"}
 PARTS = {"bc", "tb", "bcrt", "bc1", "tb1", "bcrt1"}
@@ -42,16 +42,11 @@ ALLOWED = {
     ("check/journal_lines.py", "mainnet_rails_check"): ({"USDT/ethereum": 1}, "row s4: USDT/ethereum names Tether's constant"),
     ("check/journal_lines.py", "on_attempt_resolved"): ({"USDT/ethereum": 1}, "row s1: spec 1m's ungassed resolution"),
     ("check/journal_lines.py", "REHEARSAL_SETS"): ({"BTC/bitcoin-testnet4": 1, "ETH/ethereum-sepolia": 1, "USDT/ethereum-sepolia": 1, "BTC/bitcoin-regtest": 1, "ETH/ethereum-anvil": 1, "USDT/ethereum-anvil": 1}, "row d1: rail-id table"),
-    ("check/snapshot_encoding_4.py", "RAILS"): ({"BTC/bitcoin-regtest": 1, "BTC/bitcoin-testnet4": 1, "ETH/ethereum-anvil": 1, "ETH/ethereum-sepolia": 1, "TRX/tron-nile": 1, "TRX/tron-tre": 1, "USDT/ethereum-anvil": 1, "USDT/ethereum-sepolia": 1, "USDT/tron-nile": 1, "USDT/tron-tre": 1}, "row d1: rail-id table"),
-    ("check/snapshot_encoding_4.py", "MAINNET_RAILS"): ({"BTC/bitcoin": 1, "ETH/ethereum": 1, "USDT/ethereum": 1}, "row d1: rail-id table"),
-    ("check/snapshot_encoding_4.py", "REHEARSAL_SETS"): ({"BTC/bitcoin-testnet4": 1, "ETH/ethereum-sepolia": 1, "USDT/ethereum-sepolia": 1, "BTC/bitcoin-regtest": 1, "ETH/ethereum-anvil": 1, "USDT/ethereum-anvil": 1}, "row d1: rail-id table"),
-    ("check/snapshot_encoding_4.py", "custody_consistent"): ({"USDT/ethereum": 1}, "row s1: spec 1m's ungassed resolution"),
-    ("check/snapshot_encoding_4.py", "rails"): ({"USDT/ethereum": 1}, "row s4: USDT/ethereum names Tether's constant"),
-    ("check/snapshot_encoding_5.py", "RAILS"): ({"BTC/bitcoin-regtest": 1, "BTC/bitcoin-testnet4": 1, "ETH/ethereum-anvil": 1, "ETH/ethereum-sepolia": 1, "TRX/tron-nile": 1, "TRX/tron-tre": 1, "USDT/ethereum-anvil": 1, "USDT/ethereum-sepolia": 1, "USDT/tron-nile": 1, "USDT/tron-tre": 1}, "row d1: rail-id table"),
-    ("check/snapshot_encoding_5.py", "MAINNET_RAILS"): ({"BTC/bitcoin": 1, "ETH/ethereum": 1, "USDT/ethereum": 1}, "row d1: rail-id table"),
-    ("check/snapshot_encoding_5.py", "REHEARSAL_SETS"): ({"BTC/bitcoin-testnet4": 1, "ETH/ethereum-sepolia": 1, "USDT/ethereum-sepolia": 1, "BTC/bitcoin-regtest": 1, "ETH/ethereum-anvil": 1, "USDT/ethereum-anvil": 1}, "row d1: rail-id table"),
-    ("check/snapshot_encoding_5.py", "custody_consistent"): ({"USDT/ethereum": 1}, "row s1: spec 1m's ungassed resolution"),
-    ("check/snapshot_encoding_5.py", "rails"): ({"USDT/ethereum": 1}, "row s4: USDT/ethereum names Tether's constant"),
+    ("check/snapshot_encoding.py", "RAILS"): ({"BTC/bitcoin-regtest": 1, "BTC/bitcoin-testnet4": 1, "ETH/ethereum-anvil": 1, "ETH/ethereum-sepolia": 1, "TRX/tron-nile": 1, "TRX/tron-tre": 1, "USDT/ethereum-anvil": 1, "USDT/ethereum-sepolia": 1, "USDT/tron-nile": 1, "USDT/tron-tre": 1}, "row d1: rail-id table"),
+    ("check/snapshot_encoding.py", "MAINNET_RAILS"): ({"BTC/bitcoin": 1, "ETH/ethereum": 1, "USDT/ethereum": 1}, "row d1: rail-id table"),
+    ("check/snapshot_encoding.py", "REHEARSAL_SETS"): ({"BTC/bitcoin-testnet4": 1, "ETH/ethereum-sepolia": 1, "USDT/ethereum-sepolia": 1, "BTC/bitcoin-regtest": 1, "ETH/ethereum-anvil": 1, "USDT/ethereum-anvil": 1}, "row d1: rail-id table"),
+    ("check/snapshot_encoding.py", "custody_consistent"): ({"USDT/ethereum": 1}, "row s1: spec 1m's ungassed resolution"),
+    ("check/snapshot_encoding.py", "rails"): ({"USDT/ethereum": 1}, "row s4: USDT/ethereum names Tether's constant"),
 }
 
 

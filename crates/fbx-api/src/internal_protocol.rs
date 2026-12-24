@@ -1374,6 +1374,124 @@ pub struct Sent {
     pub txid: Hash32,
 }
 
+/// Where a recovered attempt landed (plan 1zzc section 15, form (a)).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredLanding {
+    /// The attempt's transaction id.
+    pub txid: Hash32,
+    /// The block it is final in.
+    pub block: BlockText,
+    /// The network fee it paid.
+    pub network_fee: Amount,
+}
+
+/// A fenced recovery preparation and its final completion (plan 1zzc section 15, form (a)).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recovered {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The attempt's kind.
+    pub kind: Kind,
+    /// The serialized transaction.
+    pub tx: Tx,
+    /// The transaction id.
+    pub txid: Hash32,
+    /// The network fee.
+    pub network_fee: Amount,
+    /// The change output's value, when there is one.
+    pub change: Change,
+    /// The transaction's expiry, when there is one.
+    pub expiry: Expiry,
+    /// Where it landed.
+    pub landing: RecoveredLanding,
+    /// The receipt's gas on an Ethereum rail; null or absent on a Bitcoin one.
+    #[serde(default)]
+    pub gas: Option<GasText>,
+}
+
+/// Where a recovered attempt was mined and reverted (plan 1zzc section 15, form (b)).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredExecution {
+    /// The attempt's transaction id.
+    pub txid: Hash32,
+    /// The block whose receipt has status 0.
+    pub block: BlockText,
+}
+
+/// A fenced recovery preparation and its final failed execution (plan 1zzc section 15, form
+/// (b)).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredExecuted {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The attempt's kind.
+    pub kind: Kind,
+    /// The serialized transaction.
+    pub tx: Tx,
+    /// The transaction id.
+    pub txid: Hash32,
+    /// The network fee.
+    pub network_fee: Amount,
+    /// The change output's value, when there is one.
+    pub change: Change,
+    /// The transaction's expiry, when there is one.
+    pub expiry: Expiry,
+    /// Where it was mined and reverted.
+    pub landing: RecoveredExecution,
+    /// The receipt's gas.
+    pub gas: GasText,
+}
+
+impl Recovered {
+    /// The `withdrawal_prepared` the call carries, without its fence.
+    #[must_use]
+    pub fn preparation(&self) -> fbx_journal::CustodyEvent {
+        fbx_journal::CustodyEvent::WithdrawalPrepared {
+            id: self.id.0,
+            attempt: self.attempt.0,
+            kind: self.kind.0,
+            change: self.change.0,
+            expiry: self.expiry.0,
+            network_fee: self.network_fee.0,
+            tx: self.tx.0.clone(),
+            txid: self.txid.0,
+        }
+    }
+}
+
+impl RecoveredExecuted {
+    /// The `withdrawal_prepared` the call carries, without its fence.
+    #[must_use]
+    pub fn preparation(&self) -> fbx_journal::CustodyEvent {
+        fbx_journal::CustodyEvent::WithdrawalPrepared {
+            id: self.id.0,
+            attempt: self.attempt.0,
+            kind: self.kind.0,
+            change: self.change.0,
+            expiry: self.expiry.0,
+            network_fee: self.network_fee.0,
+            tx: self.tx.0.clone(),
+            txid: self.txid.0,
+        }
+    }
+}
+
 /// A fenced completion of an attempt in a block.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2350,6 +2468,10 @@ pub fn error_answer(error: &crate::CustodyError) -> (u16, serde_json::Value) {
         crate::CustodyError::Backup => (
             crate::unavailable::Unavailable::STATUS.as_u16(),
             crate::unavailable::Unavailable::Backup.body(),
+        ),
+        crate::CustodyError::Clock => (
+            crate::unavailable::Unavailable::STATUS.as_u16(),
+            crate::unavailable::Unavailable::Clock.body(),
         ),
         crate::CustodyError::Generation => (409, serde_json::json!({"code": "generation"})),
         crate::CustodyError::Malformed => (400, serde_json::json!({"code": "malformed"})),
