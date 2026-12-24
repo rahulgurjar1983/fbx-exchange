@@ -249,6 +249,16 @@ held() {
     echo "label=$fixture_commit" > "$fake/store/fbx-$service"
   done
   built+=("fake-ecr-$run_id/fbx-exchange:held" "fake-ecr-$run_id/fbx-minio:held" "fake-ecr-$run_id/fbx-chrony:held" "fake-ecr-$run_id/fbx-front:held" "fake-ecr-$run_id/fbx-postgres:held")
+  if [ -n "${PUSH_IMAGES_SELFTEST_BARRIER:-}" ]; then
+    local peer=b waited=0
+    [ "$PUSH_IMAGES_SELFTEST_COPY" = a ] || peer=a
+    : > "$PUSH_IMAGES_SELFTEST_BARRIER/$PUSH_IMAGES_SELFTEST_COPY"
+    until [ -e "$PUSH_IMAGES_SELFTEST_BARRIER/$peer" ]; do
+      waited=$((waited + 1))
+      [ "$waited" -le 900 ] || held_fail "copy $peer did not build its held images within 900 s of copy $PUSH_IMAGES_SELFTEST_COPY, so the two copies never held images on one Docker daemon at once"
+      sleep 1
+    done
+  fi
 }
 held_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $held_check: $1" >&2; exit 1; }
 
@@ -318,19 +328,55 @@ grep -q "^docker run .* fbx-postgres:$fixture_commit -c .*pgbackrest version.*ag
 echo "PASS $runtime: deploy/aws/push-images.sh runs fbx-exchange as uid 64999 (the host's fbx user stands in: not root, not 65532, not in its group) read-only with no capabilities and refuses one whose fbx-chronyc is 0750 owned by 65532 or whose binary does not run (it needs fbx-exchange's usage line); it adapts the commit's deploy/aws/Caddyfile.pilot.j2 mounted read-only in fbx-front as the image's user and refuses one Caddy rejects; sound images built with the real Caddy and the real template are pushed"
 
 twice=push_images_selftest_two_runs_at_once_on_one_docker_daemon_both_pass
+failed=push_images_selftest_removes_the_held_images_of_a_failed_build
 if [ -z "${PUSH_IMAGES_SELFTEST_COPY:-}" ]; then
-  PUSH_IMAGES_SELFTEST_COPY=a bash "$0" > "$fake/copy-a" 2>&1 &
+  mkdir -p "$fake/barrier" "$fake/failing"
+  printf '#!/usr/bin/env bash\ntags=%q\nreal=%q\n' "$fake/failing-tags" "$real_docker" > "$fake/failing/docker"
+  cat >> "$fake/failing/docker" <<'FAKE'
+if [ "$1" = build ]; then
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = -t ]; then
+      printf '%s\n' "$a" >> "$tags"
+      [[ "$a" == */fbx-chrony:held ]] && exit 1
+    fi
+    prev="$a"
+  done
+fi
+exec "$real" "$@"
+FAKE
+  chmod +x "$fake/failing/docker"
+  PUSH_IMAGES_SELFTEST_COPY=a PUSH_IMAGES_SELFTEST_BARRIER="$fake/barrier" timeout -k 60 1800 bash "$0" > "$fake/copy-a" 2>&1 &
   copy_a=$!
-  PUSH_IMAGES_SELFTEST_COPY=b bash "$0" > "$fake/copy-b" 2>&1 &
+  PUSH_IMAGES_SELFTEST_COPY=b PUSH_IMAGES_SELFTEST_BARRIER="$fake/barrier" timeout -k 60 1800 bash "$0" > "$fake/copy-b" 2>&1 &
   copy_b=$!
+  PUSH_IMAGES_SELFTEST_COPY=c PATH="$fake/failing:$PATH" timeout -k 60 1800 bash "$0" > "$fake/copy-c" 2>&1 &
+  copy_c=$!
   rc_a=0; wait "$copy_a" || rc_a=$?
   rc_b=0; wait "$copy_b" || rc_b=$?
+  rc_c=0; wait "$copy_c" || rc_c=$?
   if [ "$rc_a" != 0 ] || [ "$rc_b" != 0 ]; then
     tail -n 20 "$fake/copy-a" "$fake/copy-b"
-    echo "FAIL $twice: two copies of this selftest run at once on one Docker daemon exited $rc_a and $rc_b, not both 0" >&2
+    echo "FAIL $twice: two copies of this selftest run at once on one Docker daemon exited $rc_a and $rc_b (124 or 137: past the 1800 s bound), not both 0" >&2
     exit 1
   fi
-  echo "PASS $twice: two copies of this selftest run at the same time on one Docker daemon both pass, so a CI job and a builder run sharing a daemon neither take nor remove each other's images"
+  if [ ! -e "$fake/barrier/a" ] || [ ! -e "$fake/barrier/b" ]; then
+    echo "FAIL $twice: the two copies passed without both reaching the barrier after their held builds" >&2
+    exit 1
+  fi
+  echo "PASS $twice: two copies of this selftest run at the same time on one Docker daemon both pass, and each waited after building its held images until the other had built its own, before either removed any, so a CI job and a builder run sharing a daemon neither take nor remove each other's images"
+  case "$rc_c" in 0|124|137) tail -n 20 "$fake/copy-c"; echo "FAIL $failed: a copy whose fbx-chrony held build fails exited $rc_c, not a failure of its own" >&2; exit 1 ;; esac
+  grep -qs '/fbx-chrony:held$' "$fake/failing-tags" || { tail -n 20 "$fake/copy-c"; echo "FAIL $failed: the copy never reached its failing fbx-chrony held build" >&2; exit 1; }
+  left=()
+  while read -r tag; do
+    if "$real_docker" image inspect "$tag" >/dev/null 2>&1; then left+=("$tag"); fi
+  done < "$fake/failing-tags"
+  if [ "${#left[@]}" != 0 ]; then
+    built+=("${left[@]}")
+    echo "FAIL $failed: a copy whose fbx-chrony held build failed left ${left[*]} on the Docker daemon" >&2
+    exit 1
+  fi
+  echo "PASS $failed: a copy whose third held build fails exits non-zero and leaves none of the held images it built or began on the Docker daemon"
 fi
 
 own=push_images_selftest_names_every_image_for_its_own_run
