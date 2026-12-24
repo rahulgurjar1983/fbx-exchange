@@ -66,6 +66,25 @@ HOSTED_RUNNER = "ubuntu-24.04"
 HOSTED_TRIGGERS = {"push": {"branches": ["gha/**"]}}
 HOSTED_TOOLS = "/home/runner/.cache/fbx-ci"
 HOSTED_CACHES = {"actions/cache", "swatinem/rust-cache"}
+DOWNLOADERS = {"taiki-e/install-action"}
+USAGE_FILE = "actions-usage.yml"
+USAGE_ACTION = "gary-quinn/actions-usage"
+USAGE_SHA = "7dcaa0fec3cfc5cac39959067ebc71fe778e9e37"
+USAGE_VERSION = "v1.2.4"
+USAGE_USES = f"{USAGE_ACTION}@{USAGE_SHA}"
+USAGE_WITH = {
+    "mode": "issue",
+    "repos": "${{ github.repository }}",
+    "issue-title": "GitHub Actions usage, month to date",
+    "issue-labels": "actions-usage",
+}
+USAGE_GRANTS = {"actions": "read", "issues": "write"}
+USAGE_TOP_KEYS = {"name", "on", True, "permissions", "concurrency", "jobs"}
+USAGE_JOB_KEYS = {"name", "runs-on", "timeout-minutes", "permissions", "steps"}
+USAGE_STEP_KEYS = {"name", "uses", "with"}
+USAGE_TIMEOUT_MAX = 15
+USAGE_QUIET = (21 * 60, 2 * 60 + 30)
+SECRETS = re.compile(r"\bsecrets\b")
 CRATE_PATHS = [
     "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs", "crates/fbx-server/src/ledgers.rs",
     "crates/fbx-io/src/archive.rs", "crates/fbx-api/src/service.rs", "crates/fbx-api/src/http.rs", "crates/fbx-new/src/lib.rs",
@@ -87,8 +106,12 @@ def step_problems(steps, where, caches=frozenset()):
             continue
         action, _, ref = uses.partition("@")
         name = action.lower()
+        if name == USAGE_ACTION:
+            found.append(f"{where}: {action} runs only in {USAGE_FILE}, in the shape check/ci_jobs.py reviews there")
         if name.rsplit("/", 1)[-1].startswith("setup-"):
             found.append(f"{where}: {action} is a setup action, which may refuse a runner that is not a GitHub image")
+        if name in DOWNLOADERS:
+            found.append(f"{where}: {action} downloads tools on every run; check/ci_cargo_tools.sh installs them from the slot's SHA-256 checked cache")
         if "cache" in name and name not in caches:
             found.append(f"{where}: {action} keeps state in a cache this repo does not use")
         if not SHA.fullmatch(ref):
@@ -494,12 +517,107 @@ def hosted_problems(workflow, jobs, name):
     return found
 
 
+def texts(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from texts(key)
+            yield from texts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from texts(item)
+    elif isinstance(value, str):
+        yield value
+
+
+def weekly_cron(entries):
+    if not isinstance(entries, list) or len(entries) != 1:
+        return False
+    entry = entries[0]
+    if not isinstance(entry, dict) or set(entry) != {"cron"} or not isinstance(entry["cron"], str):
+        return False
+    fields = entry["cron"].split()
+    if len(fields) != 5 or fields[2:4] != ["*", "*"] or not all(f.isdigit() for f in (fields[0], fields[1], fields[4])):
+        return False
+    minute, hour, day = int(fields[0]), int(fields[1]), int(fields[4])
+    at = hour * 60 + minute
+    return minute < 60 and hour < 24 and day < 7 and USAGE_QUIET[1] <= at < USAGE_QUIET[0]
+
+
+def usage_step_problems(steps, where):
+    if not isinstance(steps, list) or not steps:
+        return [f"{where}: no steps; the job runs only {USAGE_USES!r}"]
+    found = []
+    reports = 0
+    for step in steps:
+        if not isinstance(step, dict):
+            found.append(f"{where}: step {step!r} is not a mapping")
+            continue
+        action, _, ref = str(step.get("uses", "")).partition("@")
+        if action.lower() != USAGE_ACTION:
+            label = step.get("name") or step.get("uses") or step.get("run")
+            found.append(f"{where}: step {label!r} is not allowed; the job runs only {USAGE_USES!r}")
+            continue
+        reports += 1
+        if ref != USAGE_SHA:
+            found.append(f"{where}: {action} is pinned to {ref!r}, not the reviewed commit {USAGE_SHA} ({USAGE_VERSION})")
+        extra = sorted(set(step) - USAGE_STEP_KEYS)
+        if extra:
+            found.append(f"{where}: the {USAGE_ACTION} step sets {extra!r}; it may set only name, uses and with")
+        if step.get("with") != USAGE_WITH:
+            found.append(f"{where}: the {USAGE_ACTION} inputs are {step.get('with')!r}, not {USAGE_WITH!r}")
+    if reports != 1:
+        found.append(f"{where}: runs {reports} {USAGE_ACTION} steps, not one")
+    return found
+
+
+def usage_problems(workflow, jobs, name):
+    found = []
+    extra = sorted(str(key) for key in set(workflow) - USAGE_TOP_KEYS)
+    if extra:
+        found.append(f"{name}: sets {extra!r}; it may set only name, on, permissions, concurrency and jobs")
+    for text in texts(workflow):
+        if SECRETS.search(text):
+            found.append(f"{name}: names {text.strip()[:120]!r}, a secret this third-party action may never see")
+    on = triggers(workflow)
+    if set(on) != {"schedule", "workflow_dispatch"} or on.get("workflow_dispatch") not in (None, {}):
+        found.append(f"{name}: runs on {on!r}; it may run only on one weekly schedule and by hand")
+    if not weekly_cron(on.get("schedule")):
+        found.append(f"{name}: schedule {on.get('schedule')!r} is not one cron line at a weekly UTC time outside 21:00-02:30")
+    if workflow.get("permissions") != {}:
+        found.append(f"{name}: top permissions are {workflow.get('permissions')!r}, not {{}}")
+    concurrency = workflow.get("concurrency")
+    group = concurrency.get("group") if isinstance(concurrency, dict) else None
+    if not isinstance(group, str) or not group or concurrency.get("cancel-in-progress") is not False:
+        found.append(f"{name}: concurrency is {concurrency!r}, not one group whose runs queue (cancel-in-progress false)")
+    if len(jobs) != 1:
+        found.append(f"{name}: has jobs {sorted(jobs)}, not one job")
+    for job_id, job in jobs.items():
+        where = f"{name} job {job_id}"
+        if not isinstance(job, dict):
+            found.append(f"{where}: is not a mapping")
+            continue
+        extra = sorted(set(job) - USAGE_JOB_KEYS)
+        if extra:
+            found.append(f"{where}: sets {extra!r}; it may set only name, runs-on, timeout-minutes, permissions and steps")
+        if job.get("runs-on") != HOSTED_RUNNER:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {HOSTED_RUNNER!r}")
+        timeout = job.get("timeout-minutes")
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= USAGE_TIMEOUT_MAX:
+            found.append(f"{where}: timeout-minutes is {timeout!r}, not a whole number from 1 to {USAGE_TIMEOUT_MAX}")
+        if job.get("permissions") != USAGE_GRANTS:
+            found.append(f"{where}: permissions {job.get('permissions')!r} are not exactly {USAGE_GRANTS!r}")
+        found += usage_step_problems(job.get("steps"), where)
+    return found
+
+
 def workflow_problems(workflow, name, root=ROOT):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
         return [f"{name}: no jobs"]
     if name == HOSTED_FILE:
         return hosted_problems(workflow, jobs, name)
+    if name == USAGE_FILE:
+        return usage_problems(workflow, jobs, name)
     found = []
     top = run_defaults(workflow)
     if top.get("shell") != STEP_SHELL:
@@ -613,7 +731,8 @@ def main():
         f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job, {len(FULL_PATHS)} paths full and {len(CRATE_PATHS)} class A crate paths running {CRATE_JOBS}, "
         f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned; "
-        f"{HOSTED_FILE} alone runs on {HOSTED_RUNNER!r}, only on {HOSTED_TRIGGERS!r}, with contents: read and no job permissions, its tool home {HOSTED_TOOLS!r}, no slot step, and of the cache actions only {sorted(HOSTED_CACHES)}, pinned like every other action"
+        f"{HOSTED_FILE} alone runs on {HOSTED_RUNNER!r}, only on {HOSTED_TRIGGERS!r}, with contents: read and no job permissions, its tool home {HOSTED_TOOLS!r}, no slot step, and of the cache actions only {sorted(HOSTED_CACHES)}, pinned like every other action; "
+        f"{USAGE_FILE} alone runs {USAGE_USES} ({USAGE_VERSION}), its one step in its one job, on {HOSTED_RUNNER!r}, weekly and by hand, with no top permissions, only {USAGE_GRANTS!r} on the job, no secret and only the inputs {USAGE_WITH!r}"
     )
 
 

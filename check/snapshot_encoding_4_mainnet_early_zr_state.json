@@ -25,6 +25,68 @@
       "scale": 6
     }
   ],
+  "rails": [
+    {
+      "rail": "BTC/bitcoin",
+      "minimum": 10000,
+      "token": null
+    },
+    {
+      "rail": "ETH/ethereum",
+      "minimum": 0,
+      "token": null
+    },
+    {
+      "rail": "USDT/ethereum",
+      "minimum": 1000000,
+      "token": "0xdac17f958d2ee523a2206206994597c13d831ec7"
+    }
+  ],
+  "operators": [
+    "792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964",
+    "e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683"
+  ],
+  "limits": [
+    [
+      "BTC",
+      2100000000000000,
+      1800000,
+      40000,
+      90000
+    ],
+    [
+      "ETH",
+      1000000000000000000000000000,
+      null,
+      null,
+      null
+    ],
+    [
+      "TRX",
+      1000000000000000000,
+      null,
+      null,
+      null
+    ],
+    [
+      "USDT",
+      1000000000000000000,
+      1000000000,
+      1000000000,
+      50000000
+    ]
+  ],
+  "markets": [
+    [
+      "BTC-USDT",
+      10000,
+      200,
+      10000000000,
+      1000000000000,
+      1
+    ]
+  ],
+  "markets_next": null,
   "terms": {
     "product": "spot",
     "base": "BTC",
@@ -105,68 +167,6 @@
     "recovered_at": null,
     "launched_at": 1795132800000000
   },
-  "rails": [
-    {
-      "minimum": 10000,
-      "rail": "BTC/bitcoin",
-      "token": null
-    },
-    {
-      "minimum": 0,
-      "rail": "ETH/ethereum",
-      "token": null
-    },
-    {
-      "minimum": 1000000,
-      "rail": "USDT/ethereum",
-      "token": "0xdac17f958d2ee523a2206206994597c13d831ec7"
-    }
-  ],
-  "operators": [
-    "792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964",
-    "e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683"
-  ],
-  "limits": [
-    [
-      "BTC",
-      2100000000000000,
-      1800000,
-      40000,
-      90000
-    ],
-    [
-      "ETH",
-      1000000000000000000000000000,
-      null,
-      null,
-      null
-    ],
-    [
-      "TRX",
-      1000000000000000000,
-      null,
-      null,
-      null
-    ],
-    [
-      "USDT",
-      1000000000000000000,
-      1000000000,
-      1000000000,
-      50000000
-    ]
-  ],
-  "markets": [
-    [
-      "BTC-USDT",
-      10000,
-      200,
-      10000000000,
-      1000000000000,
-      1
-    ]
-  ],
-  "markets_next": null,
   "custody": {
     "ledgers": [
       [
@@ -393,13 +393,13 @@
       ]
     ]
   },
-  "confirmed": {
-    "last": null,
-    "unconfirmed": null
-  },
   "keys": {
     "entries": [],
     "creation_operations": []
+  },
+  "confirmed": {
+    "last": null,
+    "unconfirmed": null
   },
   "pilot": {
     "owner_wallets": [
@@ -596,6 +596,17 @@
         },
         45000000
       ]
-    ]
+    ],
+    "kill_switches": {
+      "market_halt": null,
+      "deposits_stop": null,
+      "withdrawals_stop": null
+    },
+    "switch_nonces": {
+      "stop": [],
+      "resume": []
+    },
+    "held": [],
+    "certification_profile": false
   }
 }

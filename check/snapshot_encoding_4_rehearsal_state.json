@@ -4,7 +4,7 @@
     "gen": "c4f2101474933f9d3fce7eabea8c28ec",
     "seq": 40
   },
-  "hash": "70f7229e17090544834e1e0affcf4474e61022456aaa564b2d15861d0404b2ce",
+  "hash": "51db26b8bb361f5a4245a1cb657babbfc09037358130444c734d82f1bc9e3417",
   "rule_version": 2,
   "record_format": 2,
   "assets": [
@@ -387,7 +387,7 @@
               1,
               {
                 "kind": "send",
-                "tx": "02000000000101f5927481d92bcfbd9bafb4d29986c678b95552b0c594bab08eada5699f78ce8a0000000000fdffffff02204e0000000000001600149414a047a64fe78886ba974892a981f664b1d763fe32010000000000160014f024c7626fee4b5883ed675d6ddfbd5a58b41b3002473024750158df923ebcc38d418a0b58f0849adc9f60bf9a57797c22779d54fce707a967a701115d286b7f2b3e412c7b66a8d98dd2757c6efa2a1e17f3e8b241fb7fa907efade6462102c548fe7cdfccae09faf3d7fc03899911d493a55a44f60a6b9a725323c7980eb600000000",
+                "tx": "02000000000101f5927481d92bcfbd9bafb4d29986c678b95552b0c594bab08eada5699f78ce8a0000000000fdffffff02204e0000000000001600149414a047a64fe78886ba974892a981f664b1d763fe32010000000000160014f024c7626fee4b5883ed675d6ddfbd5a58b41b30024730440220235137abe403d740362d981e2362e1f7656accf3128cf62ec2bd07eacc396b82022037131637ee1a5e4a317527c1ded9dc1ccb9e56c5543f207880e20d0a11747bc301210212284bada54c6c82cf9dde43d8fe6a31eb2bb0dbe505c660dcd804b0050d7ff000000000",
                 "txid": "8efd81d2abe9a4268f330e86a81e16c72ba8276191b4d13d9583e9827da27f34",
                 "network_fee": 1410,
                 "change": 1,
@@ -640,6 +640,17 @@
         },
         30000000
       ]
-    ]
+    ],
+    "kill_switches": {
+      "market_halt": null,
+      "deposits_stop": null,
+      "withdrawals_stop": null
+    },
+    "switch_nonces": {
+      "stop": [],
+      "resume": []
+    },
+    "held": [],
+    "certification_profile": false
   }
 }

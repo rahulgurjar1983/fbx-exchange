@@ -426,6 +426,16 @@ pilot-rules journal is retained anywhere has to be measured, not inferred (Codex
   PR A's description records the inventory output for the pilot and staging. That output is the
   evidence that no pilot-rules journal is exposed before PRs B and C merge.
 
+**Later checks made in place under this condition.**
+- Plan 1zs section 2.5 (issue #503): a pilot-rules Bitcoin preparation's signed bytes must have
+  the house wallet's shape (segwit, version 2, sequence `0xfffffffd`, a height lock time, and each
+  witness a strict-DER low-S `SIGHASH_ALL` signature and a 33-byte key). It is a new replay check
+  reachable only in a pilot-rules journal (`ledgers.rs:4269-4271`); no grammar, kind or snapshot
+  layout changes. Two pilot-rules vector lines get generator-made witnesses of that shape, and no
+  line is added. An older release accepts everything this one writes, so a rollback replays the
+  journal; a journal an older release wrote is covered by condition 2's full replay. It must merge
+  before G5.
+
 ## 8b. The full replay, run for real (follow-up PR)
 
 Codex reviewed the follow-up PR at `a34c24b0`: REWORK, with two P2s. P2-1: a role with no
@@ -487,6 +497,9 @@ lifts:
 2. The inventory facts and the marker check are enforced on main and green in
    `pilot_rollout_selftest.py`.
 3. Section 10's regtest rehearsal passes on the pinned pair.
+4. PR E's routes (section 15) are merged and custody's pin holds them: rehearsal runs 3 and 5
+   record their mined, never-prepared signatures through `recovered` and
+   `recovered_executed`, and have no other route.
 
 **The rehearsal's journal** is made the way custody PR #33 already makes one. The test appends a
 pilot-rules launch and its records under a lapsed fixture lease, as `exchange_on_fixture` does, and
@@ -607,6 +620,147 @@ policy is the rule we follow, not one we write.
    - Scope: section 5 (spike first), the cancel reserve, the pages, recovery form (b) on the custody
      side, the rehearsal and its adapter tests, the reversal of PR #33's two `not_paid` tests, and
      the pin moved to PR C. It closes custody #34.
+5. **PR E, fbx-exchange, class A, after PR C: the custody routes for item 4 (section 15).** PR D
+   calls them.
+
+## 15. PR E: two custody routes that record a recovery
+
+PR C gave the writer both recovery forms (`Writer::recovery_prepared`,
+`Writer::recovery_prepared_with_gas`, `Writer::recovery_executed`). No route called them, so the
+custody service could not record a mined, never-prepared signature. PR E adds two fenced routes
+on the custody listener. They change no record, kind, replay rule or snapshot.
+
+**After issue #495.** #495's fix is on main (`843118cf`) and PR E is rebased on it. Before #495, a refusal that reached
+`prepare_inner` (no gas on Ethereum, gas above the terms, a landing txid that is not the
+attempt's, gas on Bitcoin) had already ticked the live ledgers' clock and wallet high-water, so a
+snapshot could hold a state that a replay of the unchanged journal does not reach (Codex review
+of PR E, round 1, P2). The routes add ways to reach those refusals. With #495, `prepare_inner`
+ticks a clone and installs it only when the recovery can be written. Tests R1 to R4 below show
+each of the four refusals moves nothing.
+
+**Build or buy.** Nothing to buy: the routes expose the writer's own functions through the
+listener, the lease check and the answer every custody route already has.
+
+**The routes.** Both are `POST`, on the custody mutual-TLS listener only. The public, operator and
+verifier listeners answer 404. Both take `holder` and `token` (the custody lease) and the eight
+fields of `prepared` (`id`, `attempt`, `kind`, `tx`, `txid`, `network_fee`, `change`, `expiry`).
+The record's `fence` is the call's token, as for `prepared`. Unknown fields are malformed.
+- `POST /internal/v1/recovered` (form (a)): plus `landing: {txid, block: {hash, height},
+  network_fee}` and `gas`. On Bitcoin `gas` is null or absent. On Ethereum it is `{used,
+  effective_price}`, decimal strings, as on `completed`. It calls
+  `Writer::recovery_prepared` when `gas` is null, else `Writer::recovery_prepared_with_gas`.
+- `POST /internal/v1/recovered_executed` (form (b), Ethereum): plus `landing: {txid, block:
+  {hash, height}}` and `gas: {used, effective_price}`. The network fee is `used` times
+  `effective_price`, as `execution_failed` computes it. It calls `Writer::recovery_executed`.
+
+Changes from the shape custody proposed: `gas` is `{used, effective_price}`, the wire form of
+every receipt route, not `{used, price}`; `recovered_executed`'s landing has no `network_fee`,
+because the writer computes it from the gas.
+
+**What the routes do not check (issue #503).** A Bitcoin preparation's bytes are checked only as
+`prepared` checks them today. The routes add no check of a witness's shape or its sighash byte,
+and nothing in them relies on one. Issue #503 adds that check to the writer and replay before G5,
+as a separate change; the routes then get it with every other preparation.
+
+**The answer.** 200 `{"position": {"generation", "seq"}, "first", "occurrence"}`. `position` is
+the `withdrawal_prepared` record. `occurrence` is the live completion's (form (a)) or the live
+failed execution's (form (b)), as `completed` and `execution_failed` answer.
+
+**What is journaled, in one transaction.** Exactly what the writer function writes:
+- Form (a): `withdrawal_prepared`, then `withdrawal_completed` in plan 1zr's form, then the
+  account's balance (the hold gone) and the fee coin's house balance.
+- Form (b): `withdrawal_prepared`, then `attempt_execution_failed`, then the ETH house balance.
+  The hold stays and the withdrawal stays `ambiguous`.
+
+**Form (b) only from `ambiguous` (issue #489).** Section 4 item 4 allows form (b) only from
+`ambiguous`. PR C's `prepare_recovery_executed`, replay's `recovery_final` and the checker also
+take it on R1x's expired, paused-rail path, past `EXECUTION_PAUSED`; no route reached that until
+now. So `recovered_executed` refuses it unless the withdrawal is `ambiguous`, with its own reason
+`RECOVERY_EXECUTED_AMBIGUOUS` ("a recovery with its failed execution is taken only from an
+ambiguous withdrawal"). The check is at the writer's entry for custody calls, `Book::recover`,
+which only `Writer::recovery_executed` and the other two writer functions call. It runs after the
+repeat, so a repeat of a journaled form (b) is still answered once the failure that relates has
+ended the ambiguity (E9). Replay and the checker are not changed here: making them refuse it too
+is a condition of issue #503 before G5. Until then replay accepts a record the route can no
+longer write. That is harmless: no route ever wrote one, so no journal holds one. Form (a) on
+R1x's own path is unchanged.
+
+**A final outcome of another attempt.** `Book::recover` refuses, first and before any other
+check, a call whose landing names another attempt than its preparation
+(`RECOVERY_OTHER_ATTEMPT`: "a recovery's final outcome names another attempt than its
+preparation"). The routes always send the same attempt, so they cannot reach it; a writer that
+took one would journal a transaction replay refuses (`recovery_final`).
+
+**A repeat.** A call whose preparation the journal holds with the same terms, and whose final
+outcome is that attempt's live completion or live failed execution with the same fields and gas,
+answers the preparation's record with `first` false and writes nothing. This needs one writer
+change: before PR E a repeat was refused, because a journaled attempt is no longer a recovery
+preparation. The repeat branch runs whenever the journal holds a preparation of the call's
+attempt, before the ambiguous check and before any check a new recovery needs, so a journaled
+attempt never reaches `prepare_inner` through these routes. Replay never calls `Book::recover`
+(it calls the three recovery functions directly), so replay is unchanged. Any other call for a
+journaled attempt is refused: other terms, another landing or gas, or a final outcome the journal
+does not hold.
+
+This includes an attempt prepared and ended through the ordinary routes (`prepared`, then
+`completed`): a `recovered` call with its preparation's terms and its live completion's fields and
+gas is answered with `first` false and writes nothing (E10). Nothing is booked twice, since the
+journal already holds both records.
+
+**Refusals.** Nothing is written for any of these.
+| Status, `code` | When |
+|---|---|
+| 400 `malformed` | not JSON, a field missing, unknown or out of its type |
+| 409 `lease` | `holder` and `token` are not the live custody lease |
+| 409 `refused`, `pilot records require a pilot-rules journal: …` | a test-rules journal, after the lease check, as `execution_failed` (spec 1o's fenced-call matrix runs every fenced call on a test journal); checked before any repeat, so a test journal's preparation is never answered |
+| 409 `refused`, `RECOVERY_OTHER_ATTEMPT` | the landing's attempt is not the preparation's (writer only; the routes cannot send it) |
+| 409 `refused`, `no withdrawal with that id` | unknown `id` |
+| 409 `refused`, `RECOVERY_EXECUTED_AMBIGUOUS` | `recovered_executed` of a withdrawal that is not `ambiguous` (checked before the R1x checks) |
+| 409 `refused`, `not a recovery preparation` | the attempt is not an authorized, live, unprepared `send` or `bump`; the withdrawal is not `ambiguous` (or R1x's expired, paused case); a live completion; a `cancel` |
+| 409 `refused`, the writer's reason | bytes or terms not the authorization's; a landing `txid` or `network_fee` not the attempt's; gas above its terms; Ethereum form (a) without gas (`GAS_NEEDED`); gas on Bitcoin; form (b) on Bitcoin; `used` times `effective_price` out of range |
+| 409 `refused`, the repeat's reason | a journaled attempt called with other terms, landing or gas |
+| 503 | records unavailable, or the recovery marker holds (closed by default, plan 1zp) |
+
+**Restart.** Replay and a snapshot restore give the same watch, and a repeat still answers the
+same record.
+
+**Tests** (fbx-api; all red on main, because the routes do not exist). Rows E6 and E9 are the
+two sequences these routes exist for:
+| # | Test | Shows |
+|---|---|---|
+| E1 | `house_routes::a_recovered_ethereum_bump_journals_what_the_writer_journals_and_completes_once_with_its_gas` | form (a) on Ethereum: the route's records equal `Writer::recovery_prepared_with_gas`'s; the hold leaves once; the ETH house pays the gas once; without gas it is refused |
+| E2 | `house_routes::a_recovered_reverted_ethereum_bump_journals_what_the_writer_journals_and_stays_ambiguous` | form (b): the records equal `Writer::recovery_executed`'s; the gas is paid once, the hold stays, the state stays `ambiguous` |
+| E3 | `house_routes::a_repeated_recovery_answers_its_record_through_a_replay_and_a_restore_and_another_is_refused` | both routes: a repeat answers with `first` false and writes nothing; other gas, landing or terms are refused; after a replay and a snapshot restore the watch is the same and the repeat still answers |
+| E4 | `house_routes::a_recovery_is_refused_on_a_stale_lease_an_unknown_withdrawal_or_attempt_or_a_wrong_state_and_writes_nothing` | every refusal above, head unchanged |
+| E5 | `house_routes::a_recovery_on_a_test_journal_is_refused_after_its_lease_and_writes_nothing` | 409 `refused` as a pilot-rules call, for an unprepared and a prepared attempt; with `http::every_fenced_call_rejects_a_missing_stale_or_expired_lease`, which now lists both routes, 409 `lease` first |
+| E6 | `http::a_recovered_bitcoin_bump_journals_what_the_writer_journals_and_takes_no_gas` | issue #489's Bitcoin sequence (withdrawal 27: send prepared, bump authorized and signed but never prepared, a stranger's failure, the bump mined and final): form (a) records equal `Writer::recovery_prepared`'s; the account's balance is available 10,000 and held 0 sat, the BTC house its balance before less 2,000 (the bump's fee, once); gas and form (b) refused; a repeat answers after a replay and after a snapshot restore, whose watch is the same (the completion's null receipt gas round-trips) |
+| E8 | `house_routes::a_recovered_failed_execution_outside_ambiguous_is_refused_on_a_paused_rail_and_writes_nothing` | issue #489: an unprepared bump past its age on a paused rail of a withdrawal in flight; form (b) refused with `RECOVERY_EXECUTED_AMBIGUOUS`, no gas booked, nothing written; form (a) of it taken |
+| E9 | `house_routes::an_unprepared_ethereum_bump_mined_and_reverted_while_ambiguous_ends_once_through_its_recovery_and_a_restart` | issue #489's Ethereum sequence: form (b) books the gas once and keeps the hold through a replay; the failure naming the execution returns the hold once; a form (b) repeat after it is still answered; after a snapshot restore the restored writer serves the account's balance (`GET /v1/balance`) as available 23,000,000, held 0 |
+| E10 | `house_routes::a_recovery_call_of_an_attempt_prepared_and_completed_by_the_ordinary_routes_answers_its_preparation` | an ordinary preparation and its live completion: `recovered` answers record 39 with `first` false, writing nothing |
+| E11 | `house_routes::the_refusals_that_reach_a_recoverys_preparation_leave_the_head_and_the_watch_as_they_were` | no gas on Ethereum, gas above terms, another landing txid: head and watch unchanged (what the listener can see; green with or without #495) |
+| R1 | fbx-server `ledgers::tests::sweeps::a_recovery_without_gas_on_ethereum_is_refused_and_moves_nothing` | through `Book::recover`, after every record: the encoded state after the refusal equals the state before it |
+| R2 | `…::a_recovery_with_gas_above_its_terms_is_refused_and_moves_nothing` | as R1 |
+| R3 | `…::a_recovery_whose_landing_is_another_txid_is_refused_and_moves_nothing` | as R1 |
+| R4 | fbx-server `writer::a_recovery_with_gas_on_bitcoin_is_refused_and_moves_nothing` | a snapshot right after the refusal is reached by a full replay from the launch |
+| R5 | fbx-server `writer::a_recovery_whose_final_outcome_names_another_attempt_is_refused` | `RECOVERY_OTHER_ATTEMPT`, nothing written; the bump's own recovery is then taken and every snapshot replays |
+| E7 | `internal_calls::CALLS` gains both routes, so `binary::every_internal_call_is_registered_only_on_its_listener` shows them served on the custody listener and 404 on the public, operator and verifier listeners | |
+
+**Wrong builds**, measured on the build server (each a commit over the code, `cargo test -p
+fbx-api --test http` on the new tests, the two matrices and the inventory):
+| # | Wrong build | Red |
+|---|---|---|
+| WE1 | no routes (the tests commit) | E1 to E6, E8, E9, both matrices; E7's `every_internal_call_is_registered_only_on_its_listener` |
+| WE2 | the writer's repeat branch left out (a repeat refused) | E3, E6, E9 |
+| WE3 | a repeat answered without checking its final outcome | E3 |
+| WE4 | `recovered` always calls the gasless form | E1, E3, E4, E6, E8 |
+| WE5 | form (b) taken outside `ambiguous` | E4, E8 |
+| WE6 | the stack without #495's fix (its three fix commits reverted) | R1, R2, R3 (at "the refusal moves nothing": the encoded state holds the moved clock), R4 (replay does not reach the snapshot) |
+| WE7 | no `RECOVERY_OTHER_ATTEMPT` check (round 1's tests commit) | R5 |
+| WE8 | the repeat branch left out, on round 1's code | E3, E6, E9, E10 |
+| WE9 | the ambiguous check before the repeat | E9 (the form (b) repeat after the failure that relates) |
+
+E10 and E11 pin behaviour the first version already had: E10 goes red only with the repeat
+branch removed (WE8), E11 never (the listener cannot see the ledgers' clock; R1 to R4 can).
 
 ## Appendix A. Tests and wrong builds
 

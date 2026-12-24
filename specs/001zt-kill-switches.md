@@ -27,7 +27,11 @@ The following references describe this worktree's current code, not the proposed
 ## 2. Records, authority and launch order
 
 Add exactly three switch record kinds to format 2. Each has `account:null`, applies to the
-whole journal, and starts off. There is no rail or market argument.
+whole journal, and starts off. Each names its scope explicitly (amended 2026-12-23, issue #494):
+`market_halt` carries `book`, and `deposits_stop` and `withdrawals_stop` carry `rail`. In this
+format the only values taken are the ones that mean the whole pilot: `book` is the journal's one
+listed book, `BTC-USDT`, and `rail` is `null`, meaning every rail. A later format may admit other
+values without changing the bytes of records written now; any other value is refused here.
 
 | Kind | `on:true` | Signing tag |
 | --- | --- | --- |
@@ -35,14 +39,16 @@ whole journal, and starts off. There is no rail or market argument.
 | `deposits_stop` | Hold eligible bound-address arrivals without credit | `fbx-deposits-stop-v1` |
 | `withdrawals_stop` | Refuse new user requests and send or bump authorizations | `fbx-withdrawals-stop-v1` |
 
-Each body has exactly `nonce`, `on`, `operators`, `stop`, in canonical key order. `nonce` is
+Each body has exactly `nonce`, `on`, `operators`, `stop` and its scope key (`book` for
+`market_halt`, `rail` for the other two), in canonical key order. `nonce` is
 16 random bytes in 32 lower-case hex characters; `on` is a JSON boolean. `stop` is null for a
 stop and otherwise `{"gen":<32 lower-case hex>,"seq":<integer 1 to 2^53 - 1>}`, the active
 stop position of this kind. Each operator entry has exactly `operator` (32-byte Ed25519 public
 key as 64 lower-case hex characters) and `signature` (64 bytes as 128 lower-case hex characters).
 A stop needs exactly one launch key; a resume needs both distinct launch keys in ascending key
 order. Sign the ASCII tag, launch hash as 64 lower-case hex ASCII characters, current generation
-as 32 lower-case hex ASCII characters, and canonical UTF-8 JSON of the body without `operators`,
+as 32 lower-case hex ASCII characters, and canonical UTF-8 JSON of the body without `operators`
+(its scope key included, so a signature cannot be moved to another scope),
 with no separators, following 1c's pilot signature format. Writer and replay verify signatures,
 generation, scope and nonce use. One-key switch stops use a stop nonce domain separate from
 the two-key resume domain, across all three switches; a stop cannot consume a resume nonce.
@@ -233,6 +239,131 @@ including review; G4 and G17 base work remains charged to those gates.
 
 Total **7.5 agent-days**. Keep the controls, exact failures and rehearsal evidence with the
 adversarial review. Obtain the owner's G22 approval before the first real deposit.
+
+### 5.1 Slice 0 as built: the format decisions (2026-12-23)
+
+Slice 0 builds what slices 1 to 3 share: the three records, their signatures and nonce domains,
+each switch's transitions in the line checker and in Rust replay, the halted skip's grammar, and
+four new keys of encoding 4's and encoding 5's `pilot` map. It builds no effect of a switch:
+place, modify, seal, credit, credit-out, request, authorization and closing keep today's rules in
+the checker and in Rust until slice 1, 2 or 3 adds its effect to both. The plan left the details
+below open; each was decided so that no existing journal replays differently: no line of any
+vector on `origin/main` changes, a test journal's snapshot carries no `pilot` map, and every
+pilot-rules launch stays refused (`PILOT_LAUNCH_LATER`, `crates/fbx-server/src/writer.rs`).
+Build or buy: nothing new is hand-rolled. Signatures are Ed25519 (RFC 8032) through
+`ed25519-dalek` and `check/ed25519_rfc8032.py`; bodies are the journal's canonical JSON; the
+snapshot is encoding 4's and 5's CBOR (RFC 8949).
+
+1. **Kinds.** `market_halt`, `deposits_stop` and `withdrawals_stop` are record format 2 kinds of a
+   pilot-rules journal only: mainnet rails, or one of plan 1zr's rehearsal rail sets. `account` is
+   null and the body has no `book`. The checker and Rust replay refuse each in format 1 and in a
+   test journal. The database's `record_kind` does not gain them here: the first slice that lets a
+   writer journal one (slice 1) adds them in its migration, and until then `fbx_append` refuses
+   every switch line. So the vectors are a new file,
+   `crates/fbx-journal/tests/record_lines_kill_switches.json`, kept out of the fbx-io append corpus
+   (`crates/fbx-io/tests/support/append_cases.rs`) and its pinned fuzz counts until that migration.
+2. **Body.** Exactly `nonce`, `on`, `operators`, `stop` and the scope key, in canonical key
+   order: `book`, `nonce`, `on`, `operators`, `stop` for `market_halt`, and `nonce`, `on`,
+   `operators`, `rail`, `stop` for the other two. The scope is an explicit value, never an absent
+   key: `book` is a book id (record format 1's grammar) and this format takes only `BTC-USDT`, the
+   one listed book; `rail` is a rail id or `null`, and this format takes only `null`, every rail.
+   A stop and its resume carry the same scope, which with one value per kind they always do; a
+   later format that admits other values keeps a stop per scope and refuses a resume of another
+   scope. The checker refuses any other value by a named check, and Rust's parse by
+   `check_specific`, so the writer and replay refuse it too. `nonce` is 32
+   lower-case hex (16 bytes, any value). `on` is a JSON boolean. `stop` is `null` exactly when `on`
+   is `true`; otherwise it is exactly `{"gen":<32 lower-case hex>,"seq":<integer 1 to 2^53 − 1>}`.
+   `operators` has exactly one entry for a stop and exactly two for a resume, with `operator`
+   strictly rising; each entry is exactly `operator` (64 lower-case hex, a canonical Ed25519 point)
+   and `signature` (128 lower-case hex).
+3. **Signed bytes.** As 1c's pilot signatures: the ASCII tag (`fbx-market-halt-v1`,
+   `fbx-deposits-stop-v1` or `fbx-withdrawals-stop-v1`), the launch hash as 64 lower-case hex
+   ASCII, the record's own `gen` as 32 lower-case hex ASCII, then the canonical JSON of the body
+   without `operators`, with nothing between. The bytes cover `on`, `stop` and `nonce`, so a stop
+   never verifies as a resume, one switch's record never as another's, and a record signed in one
+   generation never in another.
+4. **Signers.** A stop carries one signature, by either of the generation's two operator keys. A
+   resume carries both keys, rising, each once, so the same key twice is refused. A stranger's key
+   and a signature that does not verify over decision 3's bytes are refused.
+5. **Transitions.** Each switch is off at the launch, or on at its active stop: the position of the
+   `on:true` record that set it. An `on:true` is taken only while its switch is off, and sets it
+   on at the record's own position. An `on:false` is taken only while its switch is on and its
+   `stop` is that active stop's position, and turns it off. So these are refused: a second
+   `on:true` while on (a reassertion writes no record, decision 7), an `on:false` while off, and
+   an `on:false` naming any other position: an earlier stop already resumed, another switch's
+   stop, a stop on a tail a recovery orphaned, or a position that is no stop. A recovery's
+   generation takes each switch as it stood at the parent, so a stop on the orphaned tail is not
+   active. In a journal whose launch carries `certification_profile`, every `market_halt on:false`
+   is refused (decision 11).
+6. **Nonce domains.** Two journal-wide sets: the stop domain holds the nonce of every `on:true` of
+   the three kinds, and the resume domain that of every `on:false`. A switch record's nonce must be
+   new to its own domain only: it is not checked against the other domain or against the signed
+   kinds' one set (`custody.nonces`), and no other signed kind is checked against either domain. So
+   neither a one-key stop nor any other signed record can consume a nonce a pending two-key
+   resume carries. One message cannot be journaled twice: within a domain the nonce refuses it,
+   and across domains, kinds and generations decision 3's bytes do. A recovery keeps both domains
+   as they stood at its parent.
+7. **Reassertion.** A stop of a switch that is already on answers its active stop position and
+   writes nothing: no record, no nonce, no epoch. Rust's `Book::kill_switch`, the admission every
+   later writer call and replay share, checks the scope, signer and signature first, and then
+   answers `Switched::Already` with the position. A pending resume naming that position stays
+   valid. The route, its authentication and its rate limit are slice 4's.
+8. **The halted skip.** `seal_skipped.reason` gains `market_halted`: record format 2 only, in a
+   pilot-rules journal only, and only while `market_halt` is on. Rust refuses it in a format-1
+   line (`SkipReason::MarketHalted`), and `Book::skipped` refuses it in a test journal and while
+   the halt is off. Slice 1 adds the halted schedule: no seal or outcome after the halt, slots in
+   order, the fresh batch on resume, and the schedule state a snapshot needs for them. The
+   checker now refuses an unrecognised `seal_skipped` reason in every line, format 1 and test
+   rules included, as Rust always did; no vector or fixture line on `origin/main` has one.
+9. **Encoding 4's and 5's `pilot` map** gains four keys after `deposit_daily`, in this order, in
+   every pilot map. There is no staged form: the Rust writer writes them from this slice.
+   - `kill_switches`: a map `market_halt`, `deposits_stop`, `withdrawals_stop`, in that order, each
+     null when the switch is off, or a map of the active stop: `position` and then its scope,
+     `book` (text, only `BTC-USDT`) for `market_halt` and `rail` (only null) for the other two.
+   - `switch_nonces`: a map `stop`, `resume`, each an array of `nonce`, rising and unique.
+   - `held`: an array of arrays [`position` (the held arrival's disposition record), `identity`,
+     `occurrence`, `seat` (`account`)], by position rising, identities unique.
+   - `certification_profile`: a bool, true exactly when the launch carries `certification_profile`.
+
+   On the object alone: each active stop's `seq` is at most the snapshot's, and no two are equal;
+   `stop` holds exactly as many nonces as `resume` plus the number of active stops, since every
+   stop consumes one stop nonce and every resume ends one stop; each `held` entry's `seq` is at
+   most the snapshot's, its identity and occurrence are a live, uncredited `suspense` entry with
+   reason `rail_stopped` in `custody.dispositions`, and `custody.addresses` binds the identity's
+   `to` on that entry's rail to `seat`. A restore compares `kill_switches` and `switch_nonces`
+   with what the journal's records give at the cut: Rust's `fill_from` books the switch records
+   as replay books them, and the line checker compares its replay, `certification_profile`
+   included. Until slice 1 the Rust restore refuses `certification_profile` true. The
+   line checker requires `held` to be its replay's held set, empty until slice 2. Every existing
+   pilot fixture gains the four keys (all off, empty and false). No stored object changes: no
+   pilot-rules journal or snapshot exists anywhere, and a test journal's snapshot has no `pilot`
+   map.
+10. **Held arrivals and binding evidence.** The record form that holds an arrival (its marker) and
+    the per-arrival admission record are slice 2's, with their checker rules and vectors; slice 2
+    may amend `held` in place, before G5. Until then the Rust writer writes `held` empty and a
+    restore refuses a non-empty one, naming plan 1zt slice 2. Binding evidence needs no new key:
+    a `deposit_address` binding is never replaced or removed (1c section 4, "Keys"), so
+    `custody.addresses` at the cut is each bound address's seat at every earlier disposition, and
+    a held entry's `seat` must equal it.
+11. **The certification profile: where the line is.** Slice 0 takes its grammar: the launch key
+    `certification_profile`, value `true` only, in a pilot-rules launch only (refused in a test
+    journal's launch), decision 5's resume refusal in the checker, and decision 9's snapshot key.
+    Rust's launch parse does not take the key yet: it refuses a profile journal's launch by its own
+    reason, naming slice 1, and writes `certification_profile` false and refuses true. Slice 1 makes Rust read the
+    key, with spec 1m Done-when 33's `a_certification_profile_refuses_a_market_halt_resume` and
+    `an_ordinary_journal_that_halts_after_book_listed_can_resume`. The first-record halt and the
+    funding refusals are the preflight's (plan 1zb).
+12. **The checker runs ahead of the effects, and launch stays shut.** `check/journal_lines.py`
+    states `HALT_EFFECTS_LATER`, `DEPOSIT_STOP_EFFECTS_LATER` and `WITHDRAWAL_STOP_EFFECTS_LATER`,
+    all `True` after slice 0. Slices 1, 2 and 3 each set theirs `False` in the commit that adds
+    its effect to the checker and the writer, so 2 and 3 do not touch each other's switch.
+    `the_oracles_staged_mainnet_form_and_a_launchable_pilot_journal_never_coexist`
+    (`crates/fbx-api/src/launch_terms.rs`) fails while any of the three is `True` and the launch
+    path takes a mainnet or rehearsal journal's terms.
+13. **Rollout.** No capability marker is needed for slice 0: no release can journal a switch
+    record (the database refuses the kinds, and every release refuses a pilot-rules launch), and
+    a test journal's snapshot does not change. Slice 1, which adds the kinds to the database,
+    adds the marker the rollout's `rules_first` checks on a pilot-rules host's rollback target.
 
 ## 6. Out of scope
 

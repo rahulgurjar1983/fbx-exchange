@@ -29,6 +29,15 @@ import try_host
 sys.path.insert(0, str(HERE))
 import rails
 
+sys.path.insert(0, str(ROOT / "deploy" / "recovery"))
+from stoplines import StopLine, stop_unless
+from stoplines import keys_and_sessions as verify_r7b
+from stoplines import level as verify_r7
+from stoplines import owners_proved as verify_r8
+from stoplines import promoted as verify_r6
+from stoplines import restored as verify_r5
+from stoplines import verified as verify_r2
+
 DEPLOY = ROOT / "deploy"
 RIG = Path(os.environ.get("FBX_RIG_DIR") or sys.exit("FBX_RIG_DIR must name an empty rig directory")).resolve()
 TAG = os.environ.get("FBX_RIG_NAME", "g14")
@@ -155,15 +164,6 @@ def stack_env(secrets_dir, invites_dir, host="primary"):
         "FBX_RIG_KEY_BURST": "200" if GROW_TO else "5",
     })
     return e
-
-
-class StopLine(Exception):
-    pass
-
-
-def stop_unless(ok, why):
-    if not ok:
-        raise StopLine(why)
 
 
 def dbbackup_mc(env, script):
@@ -873,17 +873,6 @@ def verify_full_walk(rc, stdout):
     return f"{end.group(1)}:{end.group(2)}"
 
 
-def verify_r2(rc, result, expected_head):
-    head = result.get("head")
-    records = result.get("records")
-    segments = result.get("segments")
-    limit = result.get("limit")
-    stop_unless(rc == 0 and head and (expected_head is None or head == expected_head)
-                and all(isinstance(n, int) for n in (records, segments, limit))
-                and 0 <= segments <= records <= limit == 350_000,
-                f"R2: verification failed or disagreed with R7 (exit {rc}): {result}")
-
-
 def recovery_verify(project, env, artifact, expected_head=None):
     outcome = compose(project, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "verify",
                       check=False, timeout=3600)
@@ -904,36 +893,9 @@ def verify_r4(rc, stdout, master_key_present):
     stop_unless(rc == 0 and "unsealed secrets/" in stdout and master_key_present, f"R4: unseal failed (exit {rc}): {stdout[-300:]}")
 
 
-def verify_r5(rc, said):
-    stop_unless(rc == 0 and "restore command end: completed successfully" in said and "restored into" in said,
-                f"R5: the database restore did not report success (exit {rc}): {said[-300:]}")
-
-
-def verify_r6(in_recovery, head_rc, head):
-    stop_unless(in_recovery == "f" and head_rc == 0 and head.isdigit(),
-                f"R6: PostgreSQL is in recovery ({in_recovery}) or the restored cluster holds no journal ({head_rc} {head!r})")
-
-
-def verify_r7(rc, head, h_archive):
-    stop_unless(rc == 0 and head is not None and head == h_archive,
-                f"R7: catch-up exit {rc}, head {head} is not the archive's {h_archive}")
-
-
-def verify_r7b(suspended_rc, suspended, sessions_rc, sessions):
-    count = suspended.get("suspended")
-    stop_unless(suspended_rc == 0 and isinstance(count, int) and count >= 0, "R8: key suspension failed")
-    stop_unless(sessions_rc == 0 and sessions == "0", "R8: sessions were not all ended")
-
-
 def verify_r10(rc, stdout, seal_rc):
     stop_unless(rc == 0 and "backup command end: completed successfully" in stdout and seal_rc == 0,
                 f"R10: backup {rc} or seal {seal_rc} failed")
-
-
-def verify_r8(rc, stdout, lost_expected):
-    lost = sorted(re.findall(r"^lost-owner (\S+) ", stdout, re.M))
-    stop_unless(rc == 0 and re.search(r"^PASS ", stdout, re.M), f"R8: prove-accounts refused (exit {rc}): {stdout[-400:]}")
-    stop_unless(lost == sorted(lost_expected), f"R8: lost owners {lost}, expected exactly {sorted(lost_expected)}")
 
 
 def verify_r9a(status, answer):

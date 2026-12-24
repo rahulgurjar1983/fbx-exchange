@@ -246,6 +246,6 @@
 - name: An unmarked host holds no state
   ansible.builtin.assert:
     that: held_state.matched == 0 and not held_volume_folder.stat.exists and (held_volume.stdout | default('') | trim) == ''
-    fail_msg: "this host has no phase marker but holds state ({{ held_state.matched }} entries in /opt/fbx/state, fbx_postgres {{ 'there' if (held_volume.stdout | default('') | trim) or held_volume_folder.stat.exists else 'absent' }}); a {{ phase }} play refuses it: wipe it with pilot-wipe.sh, or the owner decides"
+    fail_msg: "this host has no phase marker but holds state ({{ held_state.matched }} entries in /opt/fbx/state, fbx_postgres {{ 'there' if (held_volume.stdout | default('') | trim) or held_volume_folder.stat.exists else 'absent' }}); a {{ phase }} play refuses it: if it is the pilot's certification host, mark it first (docs/pilot-runbook.md, Marking an unmarked pilot host) and then wipe it; otherwise the owner decides"
     quiet: true
   when: phase_marker.content is not defined

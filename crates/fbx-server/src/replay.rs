@@ -593,6 +593,14 @@ fn pilot_again(
         && matches!(pilot.as_ref(), fbx_journal::PilotEvent::Prepared { .. })
     {
         prepared_again(book, tx, r, event, rest).map_err(again)
+    } else if event.kill_switch().is_some() {
+        match book.kill_switch(tx, event.clone()).map_err(again)? {
+            crate::ledgers::Switched::Written(_) => Ok(()),
+            crate::ledgers::Switched::Already(_) => Err(WriterError::replay(
+                r.position,
+                "a stop of a switch already on: a reassertion writes no record",
+            )),
+        }
     } else if zr == Some("deposit_address") {
         let account = r
             .account

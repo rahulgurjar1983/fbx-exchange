@@ -1020,6 +1020,17 @@
         },
         20000000
       ]
-    ]
+    ],
+    "kill_switches": {
+      "market_halt": null,
+      "deposits_stop": null,
+      "withdrawals_stop": null
+    },
+    "switch_nonces": {
+      "stop": [],
+      "resume": []
+    },
+    "held": [],
+    "certification_profile": false
   }
 }

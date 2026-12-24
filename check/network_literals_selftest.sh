@@ -10,7 +10,7 @@ fresh() {
     mkdir -p "$work/tree/crates/$crate"
     cp -R "$root/crates/$crate/src" "$work/tree/crates/$crate/src"
   done
-  cp "$root/check/network_literals.py" "$root/check/journal_lines.py" "$root/check/snapshot_encoding_4.py" "$root/check/snapshot_encoding_5.py" "$work/tree/check/"
+  cp "$root/check/network_literals.py" "$root/check/journal_lines.py" "$root/check/snapshot_encoding.py" "$root/check/snapshot_encoding_4.py" "$root/check/snapshot_encoding_5.py" "$work/tree/check/"
 }
 lint() {
   python3 "$work/tree/check/network_literals.py" "$work/tree" >"$work/out" 2>&1
