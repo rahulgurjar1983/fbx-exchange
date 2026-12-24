@@ -45,6 +45,7 @@ check/fuzz_journal_selftest.py
 check/fuzz_tie_price.py
 check/fuzz_unfilled.py
 check/gen_vectors.py
+check/identity_local.py
 check/journal_lines.py
 check/journal_lines_selftest.py
 check/kratos.compose.yaml
