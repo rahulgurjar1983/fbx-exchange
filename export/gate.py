@@ -32,6 +32,7 @@ BUCKETS = [
 IPV4 = re.compile(r"(?<![\w.=:])(\d{1,3}(?:\.\d{1,3}){3})(?![\w]|\.\d)")
 IPV6 = re.compile(r"(?<![\w:.])((?:(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:)(?:\d{1,3}(?:\.\d{1,3}){3})?)(?![\w:])")
 DOC_NETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "0.0.0.0/32", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "::1/128", "::/128", "2001:db8::/32")]
+NEVER = {"SETTINGS.md"}
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 
@@ -234,7 +235,7 @@ def config():
     if not bip39.is_file() or hashlib.sha256(bip39.read_bytes()).hexdigest() != BIP39_SHA256:
         die("export/bip39-english.txt is missing or is not the BIP-39 English list")
     overlay = HERE / "overlay"
-    overlay_files = {str(p.relative_to(overlay)) for p in overlay.rglob("*") if (p.is_file() or p.is_symlink()) and p.name != ".gitkeep"} if overlay.is_dir() else set()
+    overlay_files = {str(p.relative_to(overlay)) for p in overlay.rglob("*") if (p.is_file() or p.is_symlink()) and p.name != ".gitkeep" and str(p.relative_to(overlay)) not in NEVER} if overlay.is_dir() else set()
     return {
         "patterns": patterns,
         "hosts": identifiers["host"], "arns": identifiers["arn"], "buckets": identifiers["bucket"], "emails": identifiers["email"],
@@ -265,7 +266,7 @@ def main():
     files = sorted(p for p in out.rglob("*") if p.is_file() or p.is_symlink())
     for path in files:
         rel = str(path.relative_to(out))
-        if rel not in cfg["allowed"]:
+        if rel not in cfg["allowed"] or rel in NEVER:
             add(rel, 0, "path", rel)
         if path.is_symlink():
             add(rel, 0, "path", os.readlink(path))

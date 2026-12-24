@@ -5,7 +5,7 @@ export LC_ALL=C
 die() { echo "FAIL $*" >&2; exit 1; }
 
 [ "$#" -eq 2 ] || die "usage: export/export.sh <commit> <out-dir>"
-for tool in git tar find sort comm uniq grep xargs mktemp rm; do
+for tool in git tar find sort comm uniq grep xargs mktemp rm python3; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed; the export needs it"
 done
 
@@ -40,9 +40,15 @@ done < "$work/paths"
 if git cat-file -e "$commit:export/overlay" 2>/dev/null; then
   mkdir "$work/overlay"
   git archive --format=tar "$commit:export/overlay" | tar -x -C "$work/overlay" --no-same-owner
-  rm -f "$work/overlay/.gitkeep"
+  rm -f "$work/overlay/.gitkeep" "$work/overlay/SETTINGS.md"
   (cd "$work/overlay" && tar -c --sort=name .) | tar -x -C "$out" --no-same-owner
 fi
+
+[ -f "$out/check/repodocs.py" ] || die "the exported tree has no check/repodocs.py to generate its README with"
+(cd "$out" && PYTHONDONTWRITEBYTECODE=1 python3 check/repodocs.py gen) >&2 || die "repodocs.py gen failed in the exported tree"
+rm -rf "$out/target"
+leftover="$(cd "$out" && find . -name __pycache__ -print -quit)"
+[ -z "$leftover" ] || die "repodocs.py gen left $leftover in the exported tree"
 
 export GIT_INDEX_FILE="$work/index"
 git --git-dir="$work/tree.git" init -q --bare

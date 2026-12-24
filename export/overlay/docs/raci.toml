@@ -1,0 +1,155 @@
+[actors.trader]
+expects = ["Signs every request with its own API key and a fresh nonce", "Keeps to 20 requests a second", "Reads its fills and history from the API, not from the screen alone"]
+
+[actors.maker]
+expects = ["Quotes through signed requests, as a trader does", "Pulls its quotes with cancel or cancel-all, which work even in a clock fault"]
+
+[actors.operator]
+expects = ["Sets up each shard once, with its own secrets", "Watches the clock, the records outage and the writer's lease, and answers pages", "Never edits the journal or the bucket by hand"]
+
+[actors.auditor]
+expects = ["Checks the chain, seals and outcomes from the bucket alone", "Reports any gap or broken link"]
+
+[actors.owner]
+expects = ["Approves each spec before it is built", "Reviews the work at each milestone", "Answers the decisions the builders raise"]
+
+[actors.builder]
+expects = ["Writes a spec for each request, then failing tests, then the code", "Keeps every check green, and the README current", "Fixes or rebuts each review finding, and shows both"]
+
+[actors.reviewer]
+expects = ["Reviews every push, adversarially and read-only", "Cites file and line, says how it fails, and gives a fix", "Ends with READY or NOT READY"]
+
+[actors.front]
+expects = ["Is the only part that faces the network", "Passes requests to the server on loopback, and passes nothing else"]
+
+[actors.server]
+expects = ["Seals each batch on the clock, or journals why it skipped", "Writes nothing until the clock is trusted, and nothing without the lease", "Acknowledges a write only once its record is in the bucket", "Answers every request within 6 s"]
+
+[actors.setup]
+expects = ["Makes the databases, roles, journal and locked bucket", "Gives the server only the rights it needs", "Can be run again without harm"]
+
+[actors.db]
+expects = ["Refuses an append from a writer whose lease has passed", "Keeps the journal's order and hash chain"]
+
+[actors.bucket]
+expects = ["Refuses to overwrite or delete a record inside its retention", "Holds every acknowledged record"]
+
+[actors.identity]
+expects = ["Gives no session until the email is verified", "Asks for TOTP once an identity has it", "Keeps its ports off every network but the one it shares with the exchange (and the front in its namespace)"]
+
+[actors.mail]
+expects = ["Holds every email the local stack sends, and sends nothing on"]
+
+[actors.chrony]
+expects = ["Selects a trusted source from its configured NTP servers", "Reports its error bound truthfully"]
+
+[actors.tool]
+expects = ["Refuses a record for another journal, generation or network before anything is signed", "Never reads a private key: signatures come from the operator's ssh-agent", "Shows every signed field in plain words, and changes nothing on a dry run"]
+
+[actors.ci]
+expects = ["Runs every check a change class can break on its pull request, and every check on main and in the merge queue, against real PostgreSQL and MinIO", "Fails hard when a tool is missing"]
+
+[[activity]]
+name = "Trade on the market"
+r = ["trader"]
+a = "trader"
+c = []
+i = ["auditor"]
+
+[[activity]]
+name = "Quote both sides"
+r = ["maker"]
+a = "maker"
+c = []
+i = ["auditor"]
+
+[[activity]]
+name = "Answer every request within 6 s"
+r = ["front", "server"]
+a = "operator"
+c = []
+i = ["trader", "maker"]
+
+[[activity]]
+name = "Seal each batch on the clock, or journal the skip"
+r = ["server"]
+a = "operator"
+c = ["chrony"]
+i = ["trader", "maker", "auditor"]
+
+[[activity]]
+name = "Keep the journal's order and hash chain"
+r = ["server", "db"]
+a = "operator"
+c = []
+i = ["auditor"]
+
+[[activity]]
+name = "Archive every record write-once"
+r = ["server", "bucket"]
+a = "operator"
+c = []
+i = ["auditor"]
+
+[[activity]]
+name = "Set up a shard"
+r = ["operator", "setup"]
+a = "operator"
+c = ["builder"]
+i = ["owner"]
+
+[[activity]]
+name = "Audit the records"
+r = ["auditor"]
+a = "auditor"
+c = ["operator"]
+i = ["owner"]
+
+[[activity]]
+name = "Approve a spec"
+r = ["owner"]
+a = "owner"
+c = ["builder", "reviewer"]
+i = ["operator"]
+
+[[activity]]
+name = "Change the exchange"
+r = ["builder"]
+a = "builder"
+c = ["reviewer"]
+i = ["owner", "operator"]
+
+[[activity]]
+name = "Review each push"
+r = ["reviewer"]
+a = "builder"
+c = []
+i = ["owner"]
+
+[[activity]]
+name = "Check a pull request"
+r = ["ci"]
+a = "builder"
+c = []
+i = ["reviewer"]
+
+[[activity]]
+name = "Merge to main, on green CI and a READY review"
+r = ["builder"]
+a = "owner"
+c = ["reviewer"]
+i = ["operator"]
+
+[[activity]]
+name = "Sign up and sign in with a verified email, password and TOTP (local stack)"
+r = ["identity", "mail"]
+a = "builder"
+c = []
+i = ["owner"]
+
+[[activity]]
+name = "Sign and submit an operator record (plan 1zq)"
+r = ["operator", "tool"]
+a = "owner"
+c = ["server"]
+i = ["auditor"]
