@@ -54,6 +54,16 @@ fi
 (cd "$out" && PYTHONDONTWRITEBYTECODE=1 python3 check/repodocs.py gen) >&2 || die "repodocs.py gen failed in the exported tree"
 rm -rf "$out/target"
 
+normalise() {
+  local when
+  when="$(git show -s --format=%ct "$commit")"
+  find "$1" -type d -exec chmod 755 {} +
+  find "$1" -type f -perm -u+x -exec chmod 755 {} +
+  find "$1" -type f ! -perm -u+x -exec chmod 644 {} +
+  find "$1" -exec touch -h -d "@$when" {} +
+}
+normalise "$out"
+
 { cat "$work/paths" "$work/overlay.list"; for g in "${generated[@]}"; do echo "$g"; done; } | sort -u > "$work/expected"
 (cd "$out" && find . -mindepth 1 ! -type f ! -type d -printf '%P\n') | sort > "$work/odd"
 [ ! -s "$work/odd" ] || die "the exported tree holds entries that are neither files nor directories: $(tr '\n' ' ' < "$work/odd")"
@@ -70,4 +80,6 @@ strays="$(comm -13 "$work/dirs.expected" "$work/dirs")"
 export GIT_INDEX_FILE="$work/index"
 git --git-dir="$work/tree.git" init -q --bare
 git --git-dir="$work/tree.git" --work-tree="$out" add -A -f
-git --git-dir="$work/tree.git" write-tree
+hash="$(git --git-dir="$work/tree.git" write-tree)"
+echo "export: git tree hash $hash is the one to compare; file times and modes are fixed to the commit's time and 644 or 755" >&2
+echo "$hash"
