@@ -1,3 +1,4 @@
+import base64
 import gzip
 import hashlib
 import os
@@ -85,9 +86,18 @@ PLANTS = {
     "workflow-event": (".github/workflows/ci.yml", WORKFLOW.replace("on: pull_request", "on:\n  Pull_Request_Target:"), "replace"),
     "workflow-run": (".github/workflows/ci.yml", WORKFLOW.replace("on: pull_request", "on:\n  workflow_run:\n    workflows: [x]"), "replace"),
     "workflow-permission": (".github/workflows/ci.yml", WORKFLOW.replace("contents: read", "contents: Write"), "replace"),
+    "concat": ("check/run.py", "LABEL = \"Zor\" + \"bulon wallet\"\n", None),
+    "concat-rust": ("crates/a/src/lib.rs", "pub const L: &str = concat!(\"zor\", \"bul\", \"on\");\n", None),
+    "concat-lines": ("check/run.py", "LABEL = (\"ZOR\"\n         \"BULON\")\n", None),
+    "concat-continued": ("check/run.py", "LABEL = \"zor\\\nbulon\"\n", None),
+    "concat-home": ("check/run.py", "BOX = \"homebox3\" + \"7\"\n", None),
+    "encoded-base64": ("check/run.py", "B = \"" + base64.b64encode(b"x" + PERSON.capitalize().encode() + b" wallet").decode() + "\"\n", None),
+    "encoded-hex": ("check/run.py", "H = \"" + PERSON.encode().hex() + "\"\n", None),
 }
-RULE = {"settings": "path", "compressed": "binary", "workflow-run": "workflow-event"}
-KIND = {"settings": "path", "names": "person", "compressed": "binary", "decode": "account", "joined": "account",
+RULE = {"settings": "path", "compressed": "binary", "workflow-run": "workflow-event", "concat-rust": "concat", "concat-lines": "concat",
+        "concat-continued": "concat", "concat-home": "concat", "encoded-base64": "encoded", "encoded-hex": "encoded"}
+KIND = {"concat": "person", "concat-rust": "person", "concat-lines": "person", "concat-continued": "person", "concat-home": "home",
+        "encoded-base64": "person", "encoded-hex": "person", "settings": "path", "names": "person", "compressed": "binary", "decode": "account", "joined": "account",
         "key-split": "key", "key-hex": "key", "key-bytes": "key", "key-block": "key", "key-extended": "key", "key-wif": "key",
         "key-mnemonic": "key", "private-host": "host", "workflow-run": "workflow-event"}
 failures = []
@@ -185,6 +195,36 @@ def export_cases(tmp):
     git(ovl, "commit", "-qm", "overlay link")
     r = run(["bash", tool, git(ovl, "rev-parse", "HEAD"), str(tmp / "h")], ovl)
     claim("E11 a symlink in the overlay is refused", r.returncode != 0 and "link.md" in r.stderr, f"exit {r.returncode} {r.stderr}")
+
+
+def stamps(root):
+    return sorted((str(p.relative_to(root)), oct(p.stat().st_mode & 0o777), int(p.stat().st_mtime)) for p in [root, *root.rglob("*")])
+
+
+def determinism_cases(tmp):
+    repo = export_repo(tmp, "stamps", extra={"export/overlay/docs/extra.md": "x\n"})
+    head = git(repo, "rev-parse", "HEAD")
+    when = int(git(repo, "show", "-s", "--format=%ct", head))
+    tool = HERE / "export.sh"
+    off = tmp / "export-off.sh"
+    source = tool.read_text()
+    if source.count('normalise "$out"\n') != 1:
+        sys.exit("FAIL export.sh has no single normalise \"$out\" line to switch off")
+    off.write_text(source.replace('normalise "$out"\n', ":\n"))
+    for name, script in (("on", tool), ("off", off)):
+        out = tmp / f"stamps-{name}"
+        os.umask(0o002)
+        r = run(["bash", str(script), head, str(out)], repo)
+        os.umask(0o022)
+        seen = stamps(out) if out.is_dir() else []
+        modes = {m for _, m, _ in seen}
+        times = {t for _, _, t in seen}
+        ok = r.returncode == 0 and modes <= {"0o644", "0o755"} and times == {when}
+        if name == "on":
+            claim("E12 every exported file and directory has mode 644 or 755 and the commit's time", ok, f"exit {r.returncode} {r.stderr} modes {modes} times {sorted(times)[:3]} want {when}")
+            claim("E13 export.sh names the git tree hash as the one to compare", "git tree hash" in r.stderr and r.stdout.strip() in r.stderr, r.stderr[-300:])
+        else:
+            claim("E12 without the normalisation the modes or times differ", r.returncode == 0 and not ok, f"exit {r.returncode} modes {modes} times {len(times)}")
 
 
 def gate_dir(root, config=None, off=None):
@@ -294,6 +334,7 @@ def main():
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         export_cases(tmp)
+        determinism_cases(tmp)
         gate_cases(tmp)
     if failures:
         sys.exit(f"FAIL {len(failures)} export and gate cases failed")
