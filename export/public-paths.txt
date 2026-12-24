@@ -37,7 +37,6 @@ check/fixtures/fuzz_journal/w2-oom.log
 check/fixtures/fuzz_journal/w3-timeout.log
 check/fixtures/fuzz_journal/w5-chain.log
 check/fixtures/fuzz_journal/w6-replay.log
-check/fixtures/s1_sadf.json
 check/fixtures/trusted-chronyc
 check/front_fingerprint_selftest.py
 check/fuzz_journal.py
@@ -101,8 +100,6 @@ check/production_binary.sh
 check/production_binary_selftest.sh
 check/remove_test_db.sh
 check/repodocs.py
-check/s1_gate.py
-check/s1_gate_selftest.py
 check/seal_commitment.py
 check/secp256k1_sec1.py
 check/sleep_lint_selftest.sh
@@ -387,11 +384,9 @@ crates/fbx-verifier/tests/verifier/audit.rs
 deny.toml
 deploy/chrony/Dockerfile
 deploy/chrony/chrony.conf
-deploy/compose.backup.yaml
 deploy/compose.identity.yaml
 deploy/compose.invites.yaml
 deploy/compose.yaml
-deploy/database-backup.sh
 deploy/fbx-chronyc
 deploy/front/Caddyfile
 deploy/front/Dockerfile

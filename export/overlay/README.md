@@ -16,6 +16,11 @@ Operations, deployment and issue tracking are private and are not part of this r
   journal's record lines, the test environment, the Docker smoke, the browser checks and `repodocs.py`.
 - `docs/` holds the architecture model and the RACI that the sections below are made from.
 
+No licence is granted for this repository's own code. Third-party material keeps its own licence:
+`deploy/front/site/vendor/qrcode.js` (Kazuhiko Arase, MIT, header kept in the file) and
+`check/minio-getconfig-race.patch` (a patch to MinIO, offered under MinIO's licence, the GNU AGPL
+version 3).
+
 ## Use it
 
 - **Tools:** Rust 1.96.0 (`rust-toolchain.toml`), Docker with Compose, Python 3, and the patched

@@ -65,7 +65,6 @@ python3 -I check/migrations_additive.py
 python3 -I check/migrations_additive_selftest.py
 python3 -I check/openapi_check.py
 python3 -I check/openapi_check_selftest.py
-python3 -I check/s1_gate_selftest.py
 python3 -I check/page_contrast_selftest.py
 python3 -I check/page_logo_selftest.py
 python3 -I check/front_fingerprint_selftest.py

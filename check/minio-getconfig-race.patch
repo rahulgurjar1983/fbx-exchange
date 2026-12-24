@@ -1,3 +1,8 @@
+A patch to MinIO's cmd/bucket-metadata-sys.go at release RELEASE.2025-10-15T17-29-55Z
+(commit 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a), applied by check/ci_minio_build.sh to the
+test MinIO build. MinIO is licensed under the GNU Affero General Public License version 3, and
+this patch is offered under that licence.
+
 diff --git a/cmd/bucket-metadata-sys.go b/cmd/bucket-metadata-sys.go
 index 20be4ff..1c81724 100644
 --- a/cmd/bucket-metadata-sys.go
