@@ -17744,9 +17744,18 @@ const W27_OTHER_COIN: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
 /// Withdrawal 27's own coin, which its send spends.
 const W27_COIN: &str = "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3";
 
-/// Withdrawal 27's bump, as custody signs it: it spends both coins and pays the owner wallet
-/// 20,000 sat with 8,000 sat of change to the house. Its bytes and txid.
+/// The house wallet's witness shape (plan 1zs section 2.5), consensus-encoded: a strict-DER
+/// low-S `SIGHASH_ALL` signature and a 33-byte compressed key, as the fbx-server writer tests carry
+/// it. It does not verify; the exchange checks only the shape (issue #503).
+const W27_HOUSE_WITNESS: &str = "024730440220333a7ab6cfffd4271ec066fabdd8a7c84845db37cc165f6d9e6ceb51bfb3706c02203a97cc10983de926b7630c21b84faf76ffa011ad9317c3ef197762dfc0e69dd601210295736ee7021548ebf327f90115500e4b7c58919daf4de779213ee60bf3bdaebd";
+
+/// Withdrawal 27's bump, as custody signs it, in the house wallet's shape (issue #503): it spends
+/// both coins and pays the owner wallet 20,000 sat with 8,000 sat of change to the house, with a
+/// block-height lock time of 0. Its bytes and txid.
 fn w27_bump_tx() -> (Vec<u8>, [u8; 32]) {
+    let witness =
+        bitcoin::consensus::encode::deserialize_hex::<bitcoin::Witness>(W27_HOUSE_WITNESS)
+            .expect("a witness");
     let tx = bitcoin::Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -17758,8 +17767,8 @@ fn w27_bump_tx() -> (Vec<u8>, [u8; 32]) {
                     vout: 0,
                 },
                 script_sig: bitcoin::ScriptBuf::new(),
-                sequence: bitcoin::Sequence(0xFFFF_FFFD),
-                witness: bitcoin::Witness::from_slice(&[vec![0x30_u8; 71], vec![0x02_u8; 33]]),
+                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: witness.clone(),
             })
             .collect(),
         output: [(PILOT_OWNER, 20_000), (PILOT_BTC_HOUSE, 8_000)]
