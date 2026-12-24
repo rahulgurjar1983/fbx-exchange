@@ -1,0 +1,14 @@
+person	rahul
+person	gurjar
+person	\balvins?(82)?\b
+person	luhar
+account	688090942172
+account	361248982964
+home	fbatchex\.com
+home	jamatxt
+home	192\.168\.
+home	dl380
+home	m93p
+home	/home/
+home	arn:aws:sns
+home	8774525255

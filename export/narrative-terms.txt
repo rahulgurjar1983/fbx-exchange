@@ -1,0 +1,29 @@
+vulnerab
+exploit
+bypass
+incident
+weakness
+unfixed
+not yet fixed
+known (issue|bug|hole)
+attack
+CVE-\d
+backdoor
+compromis
+\bflaw
+\bleak
+abuse
+security hole
+zero.day
+unpatched
+loophole
+\bsteal
+(was|went) down
+post.?mortem
+root cause
+hotfix
+lost (funds|money|coins)
+double.spend
+exfiltrat
+privilege escalation
+(outage|breach).{0,40}(20\d\d-\d\d-\d\d|\b1[0-2]-[0-3]\d\b)
