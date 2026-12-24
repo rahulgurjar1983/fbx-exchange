@@ -13,8 +13,9 @@ CLEAN = {
     "check/run.py": "URL = \"https://crates.io/crates/serde\"\nLOCAL = \"http://127.0.0.1:8080\"\nDOC = \"203.0.113.7\"\nMAIL = \"user@example.test\"\n",
     ".github/workflows/ci.yml": "on: pull_request\njobs:\n  quick:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n",
 }
+GEN = "import sys\nfrom pathlib import Path\nassert sys.argv[1:] == [\"gen\"]\nroot = Path(__file__).resolve().parent.parent\n(root / \"README.md\").write_text((root / \"README.md\").read_text() + \"generated\\n\")\n(root / \"target\" / \"repodocs\").mkdir(parents=True)\n"
 CONFIG = {
-    "public-paths.txt": "".join(f"{p}\n" for p in sorted(CLEAN) if not p.startswith(".github/")),
+    "public-paths.txt": "".join(f"{p}\n" for p in sorted([*CLEAN, "check/repodocs.py"]) if not p.startswith(".github/")),
     "private-patterns.txt": f"person\t{PERSON}\naccount\t{ACCOUNT}\nhome\thomebox\\d+\n",
     "public-identifiers.txt": "host\tcrates.io\tthe Rust package registry\n",
     "fixtures-reviewed.txt": "",
@@ -24,6 +25,7 @@ CONFIG = {
 WIF = "5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ"
 PLANTS = {
     "path": ("deploy/secret-host.sh", "true\n"),
+    "path-settings": ("SETTINGS.md", "# settings\n"),
     "gitleaks": ("check/token.py", "TOKEN = \"" + "ghp_" + "4Xk9TzQ2mLw7Rb1Nc8Vd3Hs6Jf0Gp5Ya2Ue9" + "\"\n"),
     "account": ("check/run.py", "BUCKET = \"" + "-".join([ACCOUNT[:4], ACCOUNT[4:8], ACCOUNT[8:]]) + "\"\n"),
     "arn": ("check/run.py", "TOPIC = \"arn:aws:sqs:us-east-1:111122223333:alerts\"\n"),
@@ -41,7 +43,7 @@ PLANTS = {
     "runner": (".github/workflows/ci.yml", "    runs-on: [self-hosted, big]\n"),
     "secret-ref": (".github/workflows/ci.yml", "    env:\n      T: ${{ secrets.DEPLOY }}\n"),
 }
-KIND = {"key-block": "key", "key-wif": "key", "key-mnemonic": "key"}
+KIND = {"path-settings": "path", "key-block": "key", "key-wif": "key", "key-mnemonic": "key"}
 failures = []
 
 
@@ -73,8 +75,8 @@ def export_cases(tmp):
     repo = tmp / "repo"
     repo.mkdir()
     git(repo, "init", "-q")
-    write(repo, {**CLEAN, "deploy/private.sh": "true\n", "export/public-paths.txt": CONFIG["public-paths.txt"],
-                 "export/overlay/.gitkeep": "", "export/overlay/README.md": "# Engine\n",
+    write(repo, {**CLEAN, "check/repodocs.py": GEN, "deploy/private.sh": "true\n", "export/public-paths.txt": CONFIG["public-paths.txt"],
+                 "export/overlay/.gitkeep": "", "export/overlay/README.md": "# Engine\n", "export/overlay/SETTINGS.md": "# operator only\n",
                  "export/overlay/.github/workflows/ci.yml": CLEAN[".github/workflows/ci.yml"]})
     (repo / "check/run.py").chmod(0o755)
     git(repo, "add", "-A")
@@ -83,8 +85,10 @@ def export_cases(tmp):
     tool = str(HERE / "export.sh")
     a, b = run(["bash", tool, head, str(tmp / "a")], repo), run(["bash", tool, head, str(tmp / "b")], repo)
     files = sorted(str(p.relative_to(tmp / "a")) for p in (tmp / "a").rglob("*") if p.is_file()) if (tmp / "a").is_dir() else []
-    want = sorted([*CLEAN, "README.md"])
-    claim("E1 export writes the allowlist and the overlay, nothing else", a.returncode == 0 and files == want, f"exit {a.returncode} {a.stderr} files {files}")
+    want = sorted([*CLEAN, "README.md", "check/repodocs.py"])
+    claim("E1 export writes the allowlist and the overlay without SETTINGS.md, nothing else", a.returncode == 0 and files == want, f"exit {a.returncode} {a.stderr} files {files}")
+    readme = (tmp / "a" / "README.md").read_text() if (tmp / "a" / "README.md").is_file() else ""
+    claim("E7 export runs repodocs gen in the exported tree and keeps none of its build output", readme == "# Engine\ngenerated\n" and not (tmp / "a" / "target").exists(), f"README {readme!r}")
     claim("E2 the same commit gives the same tree hash", a.returncode == 0 and a.stdout.split() == b.stdout.split() and len(a.stdout.split()) == 1 and len(a.stdout.split()[0]) == 40, f"{a.stdout!r} vs {b.stdout!r}")
     claim("E3 modes survive", a.returncode == 0 and os.access(tmp / "a" / "check/run.py", os.X_OK), "check/run.py lost its execute bit")
     full = tmp / "full"
@@ -117,7 +121,7 @@ def gate_dir(tmp):
 def gate_cases(tmp):
     g = gate_dir(tmp)
     clean = tmp / "clean"
-    write(clean, CLEAN)
+    write(clean, {**CLEAN, "check/repodocs.py": GEN})
     r = run(["bash", str(g / "gate.sh"), str(clean)], tmp)
     claim("G0 a clean tree passes", r.returncode == 0, f"exit {r.returncode}\n{r.stdout}{r.stderr}")
     for name, (rel, line) in PLANTS.items():
