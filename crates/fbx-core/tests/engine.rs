@@ -162,7 +162,7 @@ fn an_order_before_the_seal_joins_this_batch_and_one_after_joins_the_next() {
 }
 
 #[test]
-fn rahuls_example_a_cancel_before_the_seal_removes_the_order_at_once() {
+fn example_a_cancel_before_the_seal_removes_the_order_at_once() {
     let mut w = Writer::new();
     let buy = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 5));
     let (_, answer) = w.cancel(A, buy);
