@@ -76,7 +76,7 @@ for c in running:
     said = lambda what, got, model: found.append("%s (%s): %s is %r, the files and settings give %r" % (c["Name"].lstrip("/"), service, what, got, model))
     if service != "front" and c["Config"]["Image"] != s.get("image"):
         said("the image", c["Config"]["Image"], s.get("image"))
-    env = dict(e.split("=", 1) for e in c["Config"].get("Env") or [])
+    env = {k: v for k, _, v in (e.partition("=") for e in c["Config"].get("Env") or [])}
     for k, v in (s.get("environment") or {}).items():
         if v is not None and env.get(k) != v:
             said("the setting " + k, env.get(k), v)
