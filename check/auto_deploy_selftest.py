@@ -310,6 +310,7 @@ class Rig:
         if real:
             subprocess.run(["git", "clone", "-q", "--bare", "--no-local", str(ROOT), str(self.origin)], check=True, env={**os.environ, **IDENT})
             subprocess.run(["git", "clone", "-q", str(self.origin), str(self.seed)], check=True, env={**os.environ, **IDENT})
+            self.g(self.seed, "checkout", "-q", "-B", "main")
             aws = self.seed / "deploy" / "aws"
             (aws / "standin.py").write_text(STANDIN)
             (aws / "pilot-rollout.sh").write_text(WRAPPER.format(name="pilot-rollout.sh"))
@@ -354,7 +355,7 @@ class Rig:
     def commit(self, message):
         self.g(self.seed, "add", "-A")
         self.g(self.seed, "commit", "-q", "-m", message)
-        self.g(self.seed, "push", "-q", "origin", "HEAD:main")
+        self.g(self.seed, "push", "-q", "origin", "HEAD:refs/heads/main")
         return self.g(self.seed, "rev-parse", "HEAD")
 
     def advance(self, rel="crates/next.rs"):

@@ -526,7 +526,8 @@ python3 -I "$root/check/pilot_smoke_selftest.py"
 python3 -I "$root/check/pilot_secret_paths_selftest.py"
 python3 -I "$root/check/pilot_invite_switch.py"
 
-shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/launch-terms.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$aws/page-release.sh" "$aws/pilot-host-state.sh" "$aws/pgbackrest-pass-guard.sh" "$aws/tf-auto.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh" "$root/check/postgres_ca.sh"
+shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/launch-terms.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$aws/pilot-host-state.sh" "$aws/pgbackrest-pass-guard.sh" "$aws/tf-auto.sh" "$aws/auto-deploy.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh" "$root/check/postgres_ca.sh"
+shellcheck -e SC2329 "$aws/page-release.sh"
 shellcheck -s bash -e SC2012 "$aws"/rollout/host/*.sh
 for f in "$aws"/rollout/*.py "$root"/check/pilot_signup_closed.py "$root"/check/pilot_signup_open.py "$root"/check/pilot_rollout_smoke.py; do python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f"; done
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
@@ -538,7 +539,7 @@ bash "$root/check/recovery/restore_database_selftest.sh"
 python3 -I "$root/check/recovery_scripts_selftest.py" | tail -1
 shellcheck "$aws/database-backup-metrics.sh" "$root/deploy/database-backup.sh" "$root/deploy/recovery/seal-secrets.sh" "$root/deploy/recovery/unseal-secrets.sh" "$root/deploy/recovery/restore-database.sh" "$root/deploy/recovery/prove-accounts.sh" "$root/deploy/recovery/fence.sh" "$root/deploy/recovery/new-host.sh" "$root/deploy/recovery/recover.sh" "$root/deploy/recovery/snapshot-owners.sh" "$root/deploy/recovery/verify-approvals.sh" "$root/check/recovery/rehearse.sh" "$root/check/recovery/restore_database_selftest.sh"
 echo "PASS: shellcheck database-backup.sh and the recovery scripts seal-secrets.sh, unseal-secrets.sh, restore-database.sh, prove-accounts.sh, fence.sh, new-host.sh, recover.sh, snapshot-owners.sh, verify-approvals.sh, rehearse.sh and restore_database_selftest.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot-host-state.sh tf-auto.sh pilot_deploy.sh push_images_selftest.sh, the rollout command's host scripts and Python files parse, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh page-release.sh pilot-host-state.sh tf-auto.sh auto-deploy.sh pilot_deploy.sh push_images_selftest.sh, the rollout command's host scripts and Python files parse, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
 
 python3 -I - "$root" <<'PY'
 import re, sys
