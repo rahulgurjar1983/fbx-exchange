@@ -428,9 +428,32 @@ def binary(data):
         return True
 
 
+def message(path):
+    hits = []
+
+    def add(rel, n, kind, value):
+        hits.append((n, kind, value))
+
+    cfg = config(add)
+    text = Path(path).read_text()
+    for n, line in enumerate(text.splitlines(), 1):
+        for kind, value in identifiers(line, cfg):
+            add("message", n, kind, value)
+        if on("encoded"):
+            for kind, pattern in cfg["encoded"]:
+                hits += [(n, kind, m.group(0)) for m in pattern.finditer(line)]
+    scan_joined("message", text, cfg, add)
+    for n, kind, value in hits:
+        print(f"message:{n} {kind} {value[:4]}…")
+    if hits:
+        sys.exit(1)
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--message":
+        return message(sys.argv[2])
     if len(sys.argv) != 2:
-        die("usage: export/gate.py <out-dir>")
+        die("usage: export/gate.py <out-dir> | export/gate.py --message <file>")
     out = Path(sys.argv[1]).resolve()
     hits = []
 

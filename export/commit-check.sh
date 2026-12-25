@@ -12,6 +12,14 @@ repo="$1"
 want="$2"
 head="$(git -C "$repo" rev-parse --verify --quiet 'HEAD^{commit}')" || die "$repo has no commit to push"
 fails=()
+here="$(dirname "$(readlink -f "$0")")"
+only_main() {
+  local refs
+  refs="$(git -C "$repo" for-each-ref --format='%(refname)' | grep -vx 'refs/heads/main' || true)"
+  [ -z "$refs" ] || fails+=("the repository holds refs beside refs/heads/main, which a push could carry: $(tr '\n' ' ' <<<"$refs")")
+  [ "$(git -C "$repo" symbolic-ref -q HEAD || true)" = "refs/heads/main" ] || fails+=("HEAD is not refs/heads/main")
+}
+only_main
 [ "$(git -C "$repo" rev-list --count HEAD)" = 1 ] || fails+=("the commit has history; the first public commit has no parent")
 [ -z "$(git -C "$repo" log -1 --format=%P HEAD)" ] || fails+=("the commit has a parent")
 [ "$(git -C "$repo" log -1 --format=%an HEAD)" = "$login" ] || fails+=("the author name is not the account login $login")
@@ -25,6 +33,14 @@ while IFS= read -r line; do
   grep -qiE 'noreply' <<<"$line" || fails+=("a co-author trailer names a personal address")
 done < <(grep -iE '^[[:space:]]*co-authored-by[[:space:]]*:' <<<"$message" || true)
 grep -qiE '@gmail\.com' <<<"$message" && fails+=("the message names a personal address")
+command -v python3 >/dev/null 2>&1 || die "python3 is not installed; the message check needs it"
+python3 -I -c "import yaml" 2>/dev/null || die "PyYAML is not installed for python3; the message check runs the gate, which needs it"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+printf '%s\n' "$message" > "$work/message"
+if ! python3 -I "$here/gate.py" --message "$work/message" > "$work/hits" 2>&1; then
+  fails+=("the message holds what the gate refuses: $(tr '\n' ' ' < "$work/hits")")
+fi
 if [ "${#fails[@]}" -gt 0 ]; then
   printf 'FAIL %s\n' "${fails[@]}"
   exit 1
