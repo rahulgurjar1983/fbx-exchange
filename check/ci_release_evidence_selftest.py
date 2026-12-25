@@ -373,7 +373,7 @@ def gate_cases(p):
             ("a docs-only change, no host release given, so the run's release is not compared", "yes", p.touched(base, "README.md"), other, {}),
             ("a page-only change", "no", p.touched(base, "deploy/front/site/app.css"), RELEASE, {}),
             ("a replaying crate change", "no", p.touched(base, "crates/fbx-server/src/lib.rs"), RELEASE, {}),
-            ("a docs-only change, FBX_PILOT_RELEASE naming another release than the run upgraded from", "no", p.touched(base, "README.md"), other,
+            ("a docs-only change, FBX_PILOT_RELEASE naming another release, which only needs-snapshots compares", "yes", p.touched(base, "README.md"), other,
              {"FBX_PILOT_RELEASE": base}),
             ("a docs-only change, FBX_PILOT_RELEASE naming the release the run upgraded from", "yes", p.touched(base, "README.md"), other,
              {"FBX_PILOT_RELEASE": other})):
