@@ -1117,6 +1117,40 @@ def split_run():
         need(bool(found) == bad, f"{what}: {'refused' if bad else 'taken'}, got {found}")
 
 
+def cleanup_fails_when_the_daemon_cannot_remove_images():
+    original = ur.docker
+    tags = list(ur.image_tags("123-1").values())
+
+    def fake(inspect, rmi):
+        def docker(*args, timeout=600, input=None):
+            table = inspect if args[0] == "image" else rmi if args[0] == "rmi" else {}
+            rc, stderr = table.get(args[-1], (0, ""))
+            return subprocess.CompletedProcess(args, rc, "", stderr)
+        return docker
+
+    try:
+        gone = (1, "Error response from daemon: No such image")
+        down = (1, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")
+        in_use = (1, "Error response from daemon: conflict: unable to delete: image is being used by running container")
+        for what, inspect, rmi, bad in (
+                ("every image removed", {}, {}, False),
+                ("images already absent", {tag: gone for tag in tags}, {tag: gone for tag in tags}, False),
+                ("the daemon unavailable", {tag: down for tag in tags}, {tag: down for tag in tags}, True),
+                ("an image in use", {}, {tags[0]: in_use}, True)):
+            ur.docker = fake(inspect, rmi)
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    ur.remove_images("123-1")
+                rc = 0
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+            need((rc != 0) == bad,
+                 f"clean-up {what}: expected {'failure' if bad else 'success'}, exit {rc}: {out.getvalue().strip()[-160:]}")
+    finally:
+        ur.docker = original
+
+
 def records_a_real_play():
     text = (HERE / "upgrade_rehearsal.py").read_text()
     need("--record" in text and "--play-log" in text and "--settings-before" in text and "--settings-after" in text,
@@ -1205,6 +1239,7 @@ def main():
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     scheduled_snapshots_run()
     split_run()
+    cleanup_fails_when_the_daemon_cannot_remove_images()
     records_a_real_play()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
