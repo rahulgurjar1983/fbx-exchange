@@ -83,7 +83,7 @@ def decide(event, files, classes, paths):
             chosen = {classify(f, paths)[0] for f in files}
             why = f"{len(files)} changed file(s)"
     elif event == "push":
-        chosen, why = {MAIN}, "a push runs the main class"
+        chosen, why = {FULL}, "a push to main runs everything, so each merge carries the evidence its deploy needs"
     else:
         chosen, why = {FULL}, f"a {event or 'missing'} event runs everything"
     held_back = set(classes.get(SCHEDULED, [])) if event == "pull_request" else set()
