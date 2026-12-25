@@ -2234,6 +2234,52 @@ def roll_close_recounts_and_reruns(rig):
     check("R.19", "u12_finds_every_identity_of_u7s_after_record_and_reruns_after_a_partial_push", problems)
 
 
+def roll_release_recorded_by_github_deployments(rig):
+    problems = []
+    r = RollRig(rig.tmp / "deployed-release")
+    (r.repo / "pilot-release").write_text("3" * 40 + "\n")
+    r.git("add", "-A")
+    r.git("commit", "-q", "-m", "the pointer file goes stale")
+    r.git("push", "-q", "origin", "main")
+    r.commit = r.git("rev-parse", "HEAD").strip()
+    (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+    for phase in ("before", "after"):
+        for name, content in canned(phase, r.commit).items():
+            (r.fake / "host" / phase / f"{name}.txt").write_text(content)
+    r.env["FBX_PILOT_RELEASE"] = FROM_SHA
+    rc, out, err = 0, "", ""
+    for clock in ("5000000", "5001000", "5003000", "5006000"):
+        (r.fake / "clock").write_text(clock + "\n")
+        rc, out, err = r.go()
+    ends = [l for l in r.record("r") if l["step"] == "U12" and l["event"] == "end"]
+    if rc != 0 or not ends or ends[-1]["exit"] != 0 or "PASS all" not in out:
+        problems.append(f"with FBX_PILOT_RELEASE naming the input's from, all should pass U1 although deploy/aws/pilot-release names another commit, and end through U12: {rc} {ends[-1:]} {(out + err)[-300:]}")
+    if [l for l in r.log().splitlines() if l.startswith("gh pr")]:
+        problems.append("with FBX_PILOT_RELEASE set, U12 asked gh about a pull request")
+    branch = subprocess.run(["git", "-C", str(r.tmp / "origin.git"), "rev-parse", "--verify", "--quiet", "refs/heads/pilot-release-r"], capture_output=True, text=True)
+    if branch.returncode == 0:
+        problems.append("with FBX_PILOT_RELEASE set, U12 pushed a pilot-release branch")
+    if not (r.config / "rollout-r.txt").exists() or "GitHub deployment" not in out + err:
+        problems.append(f"with FBX_PILOT_RELEASE set, U12 should still write its record and say the caller records the release: {(out + err)[-300:]}")
+    for name, value, want in (("other", "2" * 40, "not the input's from"), ("short", "abc123", "not a full 40-hex commit")):
+        x = RollRig(rig.tmp / f"deployed-release-{name}")
+        x.env["FBX_PILOT_RELEASE"] = value
+        rc, out, err = x.go()
+        if rc == 0 or want not in out + err or "FBX_PILOT_RELEASE" not in out + err or x.began("r", "U2"):
+            problems.append(f"{name}: FBX_PILOT_RELEASE={value} should stop U1 before U2 with '{want}': {rc} {(out + err)[-250:]}")
+    lost = RollRig(rig.tmp / "deployed-release-lost")
+    lost.env["FBX_PILOT_RELEASE"] = FROM_SHA
+    lost.host("after", "sessions", lambda t: sessions_text(ids=IDS + [NEW_ID]))
+    through(lost)
+    (lost.fake / "clock").write_text("5006000\n")
+    lost.go(step="F3")
+    lost.host("after", "sessions", lambda t: sessions_text(ids=IDS))
+    rc, out, err = lost.go()
+    if rc != 24 or (lost.config / "rollout-r.txt").exists() or "1 identities" not in out + err:
+        problems.append(f"with FBX_PILOT_RELEASE set, an identity gone since U7 should still stop U12 with 24 before its record: {rc} {(out + err)[-300:]}")
+    check("R.51", "a_release_recorded_as_a_github_deployment_replaces_the_pointer_file_at_u1_and_the_pull_request_at_u12", problems)
+
+
 def roll_outage_measured(rig):
     problems = []
     r = RollRig(rig.tmp / "outage")
@@ -6046,7 +6092,7 @@ def main():
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, host_facts_use_the_last_arming,
                 roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
-                roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
+                roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
