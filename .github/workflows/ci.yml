@@ -80,7 +80,7 @@ jobs:
           python3 check/ci_jobs_selftest.py
           check/ci_changes_selftest.sh
           python3 -I check/ci_release_evidence_selftest.py
-          python3 -I check/pilot_release_selftest.py
+          python3 -I check/stack_release_selftest.py
           python3 -I check/deploy_split.py
           python3 -I check/deploy_split_selftest.py
           python3 -I check/auto_input_selftest.py
