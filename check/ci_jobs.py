@@ -16,6 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "dl380"]
 LIGHT = ["self-hosted", "fbx-light"]
 AUX = ["self-hosted", "fbx-aux"]
+DEPLOY = "fbx-deploy"
+DEPLOY_FILES = {"deploy-pilot.yml", "infra-pilot.yml"}
+DEPLOY_GROUP = "deploy-pilot"
 AUX_JOBS = {"selftests", "deploy-records", "deploy-host", "deploy-node", "deploy-cert", "fuzz-smoke"}
 CARGO_CAP = {"heavy": 6, "aux": 2}
 LIGHT_USES = {"actions/checkout", "dtolnay/rust-toolchain", "re-actors/alls-green"}
@@ -610,6 +613,37 @@ def usage_problems(workflow, jobs, name):
     return found
 
 
+def deploy_problems(workflow, jobs, name):
+    found = []
+    on = triggers(workflow)
+    for trigger in ("pull_request", "pull_request_target"):
+        if trigger in on:
+            found.append(f"{name}: runs on {trigger}; a job holding deploy credentials never runs for a pull request")
+    if workflow.get("permissions") != {"contents": "read"}:
+        found.append(f"{name}: top permissions are {workflow.get('permissions')!r}, not contents: read")
+    concurrency = workflow.get("concurrency")
+    if not isinstance(concurrency, dict) or concurrency.get("group") != DEPLOY_GROUP or concurrency.get("cancel-in-progress") is not False:
+        found.append(f"{name}: concurrency is {concurrency!r}, not group {DEPLOY_GROUP!r} with cancel-in-progress: false, so a rollout and an apply could overlap")
+    if run_defaults(workflow).get("shell") != STEP_SHELL:
+        found.append(f"{name}: defaults.run.shell is not {STEP_SHELL!r}")
+    found += knob_problems(workflow, name)
+    found += env_problems(workflow, name)
+    for job_id, job in jobs.items():
+        where = f"{name} job {job_id}"
+        if not isinstance(job, dict):
+            found.append(f"{where}: not a mapping")
+            continue
+        if job.get("runs-on") != DEPLOY:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {DEPLOY!r} alone")
+        found += soft_problems(job, where)
+        found += image_and_port_problems(job, where)
+        found += env_problems(job, where)
+        found += step_problems(job.get("steps"), where)
+        found += knob_problems(job, where)
+        found += shell_problems(job, job.get("steps"), where)
+    return found
+
+
 def workflow_problems(workflow, name, root=ROOT):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
@@ -618,6 +652,8 @@ def workflow_problems(workflow, name, root=ROOT):
         return hosted_problems(workflow, jobs, name)
     if name == USAGE_FILE:
         return usage_problems(workflow, jobs, name)
+    if name in DEPLOY_FILES:
+        return deploy_problems(workflow, jobs, name)
     found = []
     top = run_defaults(workflow)
     if top.get("shell") != STEP_SHELL:

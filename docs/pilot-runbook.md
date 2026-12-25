@@ -282,6 +282,18 @@ bash deploy/aws/pilot-tf.sh output
 
 Expected: `apply` ends `Apply complete!`; a second plan exits 0.
 
+### Automatic applies and drift
+
+`.github/workflows/infra-pilot.yml` runs on the `fbx-deploy` runner, in the `deploy-pilot` queue, so
+it never overlaps a rollout. A push to main that touches the module or `pilot-tf.sh` runs
+`deploy/aws/tf-auto.sh plan`, then `apply`. The plan is judged by `deploy/aws/pilot-plan-class.py`.
+Only a plan judged `safe` is applied, from its saved file, and the next plan must then be empty. Any
+other change stops the run and opens a `deploy-halt` issue. That issue holds every automatic deploy
+until it is closed. To clear it, run the steps above by hand from the same commit, then close the
+issue. Each day the same plan runs, and never applies. A plan that is not empty opens or updates the
+one `infra-drift` issue; an empty plan closes it. The log and the issues show only counts, resource
+types and names. The full plan JSON stays in `$HOME/.config/fbx/pilot-auto/` on the runner.
+
 ### Activate the cost tag
 
 The budget counts only costs tagged `fbx-part=records`, and AWS shows a new tag key to Billing up to
