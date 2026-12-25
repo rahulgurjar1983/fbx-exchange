@@ -339,20 +339,34 @@ def occurrence_cases(tmp, clean):
 NOREPLY = "6424678+rahulgurjar@users.noreply.github.com"
 
 
+def commit_tool(tmp, name, off=None):
+    g = gate_dir(tmp / f"cc-{name}", off=None if off == "refs" else off)
+    source = (HERE / "commit-check.sh").read_text()
+    if off == "refs":
+        if source.count("only_main\n") != 1:
+            sys.exit("FAIL commit-check.sh has no single only_main line to switch off")
+        source = source.replace("only_main\n", ":\n")
+    (g / "commit-check.sh").write_text(source)
+    return str(g / "commit-check.sh")
+
+
 def commit_cases(tmp):
-    tool = str(HERE / "commit-check.sh")
     base = {"GIT_AUTHOR_NAME": "rahulgurjar", "GIT_AUTHOR_EMAIL": NOREPLY, "GIT_COMMITTER_NAME": "rahulgurjar", "GIT_COMMITTER_EMAIL": NOREPLY}
     cases = {
-        "C0 a fresh commit by the no-reply identity passes": ({}, "The engine, first public commit", False, True),
-        "C1 a personal author address fails": ({"GIT_AUTHOR_EMAIL": "someone@mailhost.com"}, "x", False, False),
-        "C2 a personal committer name fails": ({"GIT_COMMITTER_NAME": "Some Person"}, "x", False, False),
-        "C3 a session trailer fails": ({}, "x\n\nClaude-Session: https://claude.ai/code/session_x", False, False),
-        "C4 a co-author with a personal address fails": ({}, "x\n\nCo-Authored-By: Some One <someone@mailhost.com>", False, False),
-        "C5 a commit with a parent fails": ({}, "x", True, False),
-        "C6 a tree other than the export's fails": ({}, "x", False, False),
+        "C0 a fresh commit by the no-reply identity passes": ({}, "The engine, first public commit", False, True, None, None),
+        "C1 a personal author address fails": ({"GIT_AUTHOR_EMAIL": "someone@mailhost.com"}, "x", False, False, None, None),
+        "C2 a personal committer name fails": ({"GIT_COMMITTER_NAME": "Some Person"}, "x", False, False, None, None),
+        "C3 a session trailer fails": ({}, "x\n\nClaude-Session: https://claude.ai/code/session_x", False, False, None, None),
+        "C4 a co-author with a personal address fails": ({}, "x\n\nCo-Authored-By: Some One <someone@mailhost.com>", False, False, None, None),
+        "C5 a commit with a parent fails": ({}, "x", True, False, None, None),
+        "C6 a tree other than the export's fails": ({}, "x", False, False, None, None),
+        "C7 a configured name in the message fails": ({}, f"With thanks to {PERSON.capitalize()}", False, False, None, "person"),
+        "C8 a personal address in the message fails": ({}, "Questions to someone@mailhost.com", False, False, None, "email"),
+        "C9 a tag beside main fails": ({}, "x", False, False, ["tag", "v1"], "refs"),
+        "C10 a second branch beside main fails": ({}, "x", False, False, ["branch", "other"], "refs"),
     }
-    for name, (env_over, message, parent, ok) in cases.items():
-        repo = tmp / f"pub-{name[:2]}"
+    for name, (env_over, message, parent, ok, ref, rule) in cases.items():
+        repo = tmp / f"pub-{name.split()[0]}"
         repo.mkdir()
         git(repo, "init", "-q", "-b", "main")
         env = {**os.environ, **base, **env_over}
@@ -363,11 +377,15 @@ def commit_cases(tmp):
         write(repo, {"crates/a/src/lib.rs": CLEAN["crates/a/src/lib.rs"]})
         git(repo, "add", "-A")
         subprocess.run(["git", "commit", "-q", "-m", message], cwd=repo, env=env, check=True)
+        if ref:
+            git(repo, *ref)
         tree = git(repo, "rev-parse", "HEAD^{tree}")
         want = "0" * 40 if name.startswith("C6") else tree
-        r = run(["bash", tool, str(repo), want], tmp)
+        r = run(["bash", commit_tool(tmp, name.split()[0]), str(repo), want], tmp)
         claim(name, (r.returncode == 0) == ok and (ok or "FAIL" in r.stdout + r.stderr), f"exit {r.returncode} {r.stdout}{r.stderr}")
-
+        if rule:
+            r = run(["bash", commit_tool(tmp, name.split()[0] + "-off", off=rule), str(repo), want], tmp)
+            claim(f"{name.split()[0]} passes with only the {rule} rule switched off", r.returncode == 0, f"exit {r.returncode} {r.stdout}{r.stderr}")
 
 def main():
     with tempfile.TemporaryDirectory() as t:
