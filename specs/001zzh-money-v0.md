@@ -9,8 +9,8 @@ points here, appended so no line this plan cites moves. Where this plan and spec
 Every rule not named here stays as written. Nothing here is built. No record kind, key or format
 changes in this plan: a mainnet journal's format is frozen before launch
 (`specs/001c-record-format-2.md:74`, as plan 1zp section 17 reads it). Where a finding below
-needs the format changed, it is gap G6 and a slice before launch. Decisions D4 and D5 are taken;
-the owner still decides D1, D2, D3, D6, D7 and D8.
+needs the format changed, it is gap G6 and a slice before launch. Decisions D4, D5 and D9 are
+taken; the owner still decides D1, D2, D3, D6, D7 and D8.
 
 Facts about code are read at fbx-exchange `origin/main` 57fe97f3 and fbx-custody `main` fd0ad79.
 Line numbers are there. No cargo, test or tool was run for this plan.
@@ -30,7 +30,7 @@ Line numbers are there. No cargo, test or tool was run for this plan.
 
 ## 1. What this plan replaces, by rule
 
-The rules below (V1 to V17) replace or narrow these rules, for the money journal only. Test
+The rules below (V1 to V21) replace or narrow these rules, for the money journal only. Test
 journals and plan 1zr's rehearsal journals keep them.
 
 | Existing rule (file:line) | What it says today | Replaced or narrowed by |
@@ -131,11 +131,9 @@ transfer. The preflight checks the approval (V2.7) and each transfer's go before
 
 ### V4. No sweep and no gas top-up
 
-1. No sweep and no gas top-up is authorized, prepared or broadcast on the money journal while it is
-   open. The daemon offers neither. This replaces 1m:322-326, 1m:28-29 and gate 1 decision 1
-   (1m:646): no funding waits for spec 3b's sweeps. The one named exception is V17's single ETH
-   transfer to the deposit address for its USDT gas after closing (V17.4-5); it is outside the
-   journal (G4).
+1. No sweep and no gas top-up is authorized, prepared or broadcast on the money journal by
+   exchange software, ever. The daemon offers neither. This replaces 1m:322-326, 1m:28-29 and
+   gate 1 decision 1 (1m:646): no funding waits for spec 3b's sweeps.
 2. The owner funds each house address (index 0 on Ethereum; the journaled `house_address` on
    Bitcoin) directly from his own wallet. The writer records a final transfer to a house address as
    `house_funded`, never as a deposit (`ledgers.rs:6723-6728`; spec 3:69-70). This holds for BTC,
@@ -164,7 +162,10 @@ transfer. The preflight checks the approval (V2.7) and each transfer's go before
    (V6). For USDT: the house holds `amount` USDT and `(90,000 + 21,000) × F` wei, the withdrawal's
    gas and one cancel's (gas units from 1m:262-266; F is V16's maximum fee per gas). For BTC: the
    house's spendable outputs cover `amount` plus 5,000 sat, the fee cap 1m:380-382 states. A
-   cancel needs only its own fee (1m:286-290). V20 limits a rail to one live withdrawal.
+   cancel needs only its own fee (1m:286-290). The reserve is per authorization: on Ethereum the
+   withdrawal's gas and one cancel's, and nothing for closing; after closing, gas for the owner's
+   own transfers is his own matter (he may send ETH to an address from any wallet). V20 limits a
+   rail to one live withdrawal.
 4. The credited deposit is an asset of the journal. It never refills the house. Liquidity is per
    house address, not per rail. This narrows spec 3:83-85. A withdrawal that waits is shown as
    `waiting for liquidity`, and the agent is paged.
@@ -297,34 +298,9 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    (`ledgers.rs:4450-4462`).
 3. A transaction that fails either check is discarded, never journaled, and the agent is paged.
 4. Only bytes already in a journaled `withdrawal_prepared` inside the verified run are broadcast
-   (1zs 2.2 items 3 and 7), except the post-closing transfers of V10.6 and V10.7, whose exact
-   unsigned transaction is in the approved plan (V17.5) and the durable intent (V17.6), compared
-   before broadcast, and broadcast once from it; after a crash V17.6 may sign and broadcast the
-   same kept unsigned transaction again at the same nonce. The laptop client never broadcasts.
+   (1zs 2.2 items 3 and 7). The laptop client never broadcasts.
 5. On the device the owner reads the address, amount and fee. If the device lists the change as a
    recipient (spike case 6), its address must be the house address on his packet.
-6. **The post-closing ETH gas transfer.** V17.4's single ETH transfer to the journal's deposit
-   address is the only exit that does not pay owner inventory. The daemon decodes the signed bytes
-   and compares every field with the plan: chain id 1; the house address's next nonce read at the
-   finalized cut on both providers; gas limit 21,000; max fee and priority fee at or under F
-   (V16.3); `to` the journal's deposit address on Ethereum (index 1, V9.4); value exactly
-   `90,000 × F` wei (V16.3); data empty; the recovered signer the house address. The laptop
-   derives the deposit address from the device xpub itself (V11.2), refuses any other
-   destination, value or data, and accepts this one despite V11.1's list. The owner approves it by
-   exact destination, amount and fee (V17.5). No other transfer pays a journal address.
-7. **The post-closing transfers from the deposit address.** After the final snapshot (V17.2), the
-   journal's deposit address (Ethereum index 1, V9.4) returns its USDT, and any ETH left to it,
-   to an address in the owner's enrolled inventory: at most one transfer per asset, outside the
-   journal (G4; V17.9). The daemon decodes the signed bytes and compares every field with the
-   approved plan: chain id 1; the deposit address's next nonce read at the finalized cut on both
-   providers; gas limit 90,000 for the USDT transfer and 21,000 for ETH (V16.3); max fee and
-   priority fee at or under F; for USDT, `to` the pinned Tether contract, value 0 and data exactly
-   `transfer(destination, amount)`; for ETH, `to` the inventory destination, value the stated
-   amount and data empty; the recovered signer the journal's deposit address. The laptop derives
-   the deposit address from the device xpub itself (V11.2), requires the sender to be that
-   address and the destination on its list (V11.1), and refuses any other destination, value or
-   data. The owner approves each transfer by its exact destination, amount and fee (V17.5). The
-   writer cannot record the transfer (V17.9).
 
 ### V11. The second allowlist on the laptop
 
@@ -335,16 +311,11 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    other output (Bitcoin) pays its own derived house address, and every input (Bitcoin) spends an
    output paying that house address whose value and script it reads from the node's own view of
    the outpoint, not from the PSBT (V5.2). On Ethereum it also requires the sender to be the house
-   address. Three exceptions:
+   address. One exception:
    - **A cancel.** Its destination is the house address the client derives itself (V11.2), not an
      inventory address, on either rail. The client accepts it and checks the plan under V10.2; on
      Bitcoin every output pays that house address and there is no change (V19.4). The writer
      accepts a cancel only to a house address with amount 0 (`ledgers.rs:2732-2741`, `:4475-4498`).
-   - **The gas transfer of V17.4.** Its destination is the journal's deposit address, which the
-     client derives itself (V11.2), checked under V10.6.
-   - **A post-closing transfer out of the deposit address.** Its sender is the deposit address the
-     client derives itself (V11.2), not the house; its destination is on its list and it is
-     checked under V10.7.
 4. This list is a second check on the writer's owner inventory (1m:110-149), not a replacement.
 5. For a replacement, the client refuses unless it conflicts with every earlier live attempt of
    that withdrawal (V12.2).
@@ -357,7 +328,12 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    kind `bump` (or `cancel`) at the same nonce on Ethereum, or spending an authorized outpoint on
    Bitcoin. Before it is authorized:
    - the original attempt's `withdrawal_prepared` is inside the verified run (the backup is
-     verified first);
+     verified first). A recovery cancel under V19.4 of an attempt that was never prepared is
+     exempt from this condition when all hold: the attempt is authorized, no `withdrawal_prepared`
+     exists for it, it is past its expiry (the writer's 60-minute age, V19.4), and the device
+     confirmed it was not asked or the signature is not recoverable. Then the cancel is authorized,
+     prepared and broadcast as V19.4 states, and the rail resumes after it is final on a clean
+     reconciliation and the two-key `rail_resumed` (V13.4, V19.4);
    - the replacement is fenced. The writer's real rule: on Bitcoin the new outpoints must overlap
      every earlier authorization of the withdrawal (`ledgers.rs:2749-2752`); on Ethereum a `send`
      needs no live attempt and no overlap with any earlier attempt (`ledgers.rs:2753-2757`), and a
@@ -460,86 +436,45 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    `python3 -c "print(60000/1e8*48000 + 40 + 0.005*1600)"` gives 76.8. The preflight prices it
    again on the day (V2.6).
 3. F, the maximum fee per gas, is set before launch. **Owner decision; proposed 20 gwei.** The ETH
-   house must cover one USDT withdrawal (90,000 × F), one cancel (21,000 × F), and at wind-down an
-   ETH transfer to the deposit address (21,000 × F) carrying the deposit address's own USDT gas
-   (90,000 × F): 222,000 × F in all. At 20 gwei that is 4,440,000,000,000,000 wei
-   (`python3 -c "print(222000*20*10**9)"`), under 0.005 ETH; 0.005 ETH covers F up to about 22.5
-   gwei (`python3 -c "print(5*10**15/222000/10**9)"`). The preflight refuses a launch whose F
-   passes this.
+   house must cover one USDT withdrawal (90,000 × F) and one cancel (21,000 × F): 111,000 × F in
+   all. At 20 gwei that is 2,220,000,000,000,000 wei (`python3 -c "print(111000*20*10**9)"`),
+   under 0.005 ETH; 0.005 ETH covers F up to about 45 gwei (`python3 -c
+   "print(5*10**15/111000/10**9)"`). The preflight refuses a launch whose F passes this.
 4. Each house funding is admitted by the preflight against these totals with a durable reservation
    per transfer, reconciled with the chain on every start, as 1m:233-260 states for the profile,
    read with these amounts. An arrival is always recorded (1m:249-251).
 5. This replaces the US$300 lifetime budget (1zs 3.6) and 1m:212-213 for the money journal.
 
-### V17. Wind-down
+### V17. Closing
 
 This replaces 1m:484-488 (sweeps and top-ups go on during closing), 1m:491-496 (sweep USDT to the
 house before withdrawing) and 1m:497-502 (remainders wait for spec 3e; last reconciliation, then
 pause) for the money journal. Step 1's deposits-stop order and step 2's empty book stay.
 
-1. Both operators sign `rail_closing` on each rail (1m:401). Every exit, in operation and at
-   wind-down, pays only an address in the owner's enrolled inventory and passes the same
-   whole-transaction device comparison and second allowlist (V10, V11; 1m:110-149). The
-   exceptions are the gas transfer of V17.4, compared under V10.6, whose destination is the
-   journal's deposit address; and the post-closing transfers out of the deposit address, compared
-   under V10.7, whose sender is the deposit address and whose destination is in the owner's
-   inventory. The writer requires a journaled withdrawal's destination to be an active inventory
-   address at request (`book.rs:1450-1455`) and preparation (`ledgers.rs:4406-4415`); exits
-   outside the journal (G4) follow the same procedure. The owner withdraws what the house can pay
-   to his inventory.
-2. **Final reconciled snapshot.** The final snapshot is taken only when every attempt of every
-   withdrawal is finalized as paid or fenced as dead under V19. A clean reconciliation of every
-   asset at one position and one cut (V13), and the snapshot at that position, are kept. Then
-   every rail is paused and the journal is closed for good (G7).
-3. **Inventory.** A list of every address the journal controls (house and deposit per rail, and
-   every address in the watch-only ranges) with its balance at that cut.
-4. **Gas budget and gas transfer.** The ETH left must cover V16.3's wind-down share. The deposit
-   address has no ether, so its USDT moves only after the single ETH transfer to it (V4.1's named
-   exception to the top-up ban): from the house address to the journal's deposit address
-   (Ethereum index 1, V9.4), value `90,000 × F` wei and gas limit 21,000 (V16.3), both fee caps
-   at or under F, chain id 1, the house address's next nonce read at the finalized cut on both
-   providers, data empty. It is compared under V10.6. No other transfer may pay a journal
-   address.
-5. **Approval.** The owner approves each transfer, by its exact destination, amount and fee,
-   before it is signed. Every transfer except the gas transfer of V17.4 pays a destination in the
-   owner's enrolled inventory; the gas transfer's destination is the journal's deposit address.
-   The gas transfer passes V10.6; the post-closing transfers out of the deposit address pass
-   V10.7; journaled exits pass V10 and V11.
-6. **Evidence, durable intent and recovery.** For each transfer after the final snapshot: the plan
-   (including the exact unsigned transaction), the transaction id, the final block and both
-   sources' receipts. No signed copy is kept beside the journal: for journaled attempts the
-   signed bytes remain only in the journal (V19.3, D4), and for the post-closing transfers they
-   are held in memory only until broadcast and then discarded. A durable intent file beside the
-   journal is written before a post-closing transfer is signed: it holds the exact unsigned
-   transaction, its sender address and its nonce read at the finalized cut on both providers;
-   after the signed bytes pass V10.6 or V10.7, the transaction id is added before broadcast. The
-   intent, its outcome and these records are kept with the closed journal's archive, under its
-   retention (1m:503).
-   **After a crash at any boundary** — before the device is asked; after it signed and before the
-   intent records the transaction id; after that record and before broadcast; after broadcast and
-   before the final block is recorded — the tool reads the intent and, at a finalized cut on both
-   providers, looks for a transaction from the intent's sender at its nonce. A final transaction
-   there matching the intent's `to`, value and data (with V8.3's receipt evidence for USDT) is
-   the transfer, done. A status 0 execution, or an empty self-send from that sender at that nonce,
-   is dead: the nonce is consumed and the owner decides the next step. A final transaction that
-   differs, or a status 1 USDT transfer whose evidence is missing, extra or inconsistent, stops
-   and pages, and nothing more is signed or broadcast. If no final transaction at that nonce
-   exists, the device signs the same kept unsigned transaction again (V19.3) and the tool
-   broadcasts it; the chain allows only one transaction at a nonce, so a second broadcast cannot
-   pay twice. No new post-closing transfer is signed or broadcast until the intent is resolved.
-7. **Movement ledger.** A movement ledger from the opening balances to zero, over every address
-   the journal ever used, is checked against both chains by a second tool or person.
-8. **Closed for good.** Today's code has no closed state: `rail_closing` stops orders, credits and
-   address display only, leaves withdrawal requests and preparations open
-   (`ledgers.rs:1764-1812`, `:6621-6625`, `:9721-9781`), and no record lifts it
-   (`ledgers.rs:3042-3050`). So a reopen is not refused by the code. The outside control is the
-   journal volume made read-only and its launch hash listed as closed in the runbook (G7).
-9. **Why outside the journal.** The journal can move money out of a deposit address only by a 1zr
-   sweep to the house, which V4 removes. An ETH transfer on the ETH rail to the USDT rail's
-   deposit address is refused as a transfer to another rail's deposit address
-   (`ledgers.rs:6729-6754`); it is not a general ban on sending ETH. There is no house withdrawal
-   (1m:500). So these movements — the gas transfer of V17.4 and the deposit address's exits of
-   V10.7 — are evidence kept beside the journal, not records in it. See gap G4.
+1. **Withdraw the balance.** Before closing, the owner withdraws his whole balance through the
+   normal withdrawal path: journaled, device-compared and to his enrolled inventory addresses (V10,
+   V11; 1m:110-149). Both operators sign `rail_closing` on each rail (1m:401). Every exit while
+   the journal is open pays only an address in the owner's enrolled inventory and passes the same
+   whole-transaction device comparison and second allowlist (V10, V11). The writer requires a
+   journaled withdrawal's destination to be an active inventory address at request
+   (`book.rs:1450-1455`) and preparation (`ledgers.rs:4406-4415`).
+2. **When closing is allowed.** Closing is allowed only when every withdrawal attempt is paid or
+   dead under V19 and every customer balance is zero; or, if a balance remains because the house
+   cannot pay it, when the owner's signed acknowledgement that he takes that amount from the
+   addresses he controls is kept with the closing evidence.
+3. **Final reconciliation.** A final reconciliation at one position and one cut (V13) lists every
+   address the journal ever used (house and deposit per rail, and every address in the watch-only
+   ranges), with its balance on chain, and both operators sign that list's digest. The snapshot at
+   that position is kept.
+4. **Closed for good.** Then every rail is paused and the journal is closed for good (G7). Today's
+   code has no closed state: `rail_closing` stops orders, credits and address display only, leaves
+   withdrawal requests and preparations open (`ledgers.rs:1764-1812`, `:6621-6625`, `:9721-9781`),
+   and no record lifts it (`ledgers.rs:3042-3050`). So a reopen is not refused by the code. The
+   outside control is the journal volume made read-only and its launch hash listed as closed in
+   the runbook (G7).
+5. **After closing.** After closing, the exchange's software sends nothing. The owner moves the
+   leftovers himself with Trezor Suite on his own computer; those transfers are outside this
+   spec's rules. He may note their transaction ids beside the closing evidence.
 
 ### V18. Launch
 
@@ -578,12 +513,12 @@ pause) for the money journal. Step 1's deposits-stop order and step 2's empty bo
 ### V19. Signing recovery: the journaled unsigned transaction and fences
 
 1. **The authorization record holds the complete unsigned transaction.** A signed copy exists
-   nowhere outside the journal (D4 option A); the post-closing transfers of V17.6 keep no signed
-   copy. For Bitcoin the record holds the complete unsigned transaction as the transaction id
-   preimage: version, every input in serialization order (outpoint, empty scriptSig and sequence),
-   every output in serialization order (amount and script), and the lock time. The transaction id
-   is the double SHA-256 of those bytes with the witness stripped (`crates/fbx-journal/src/transaction.rs:103-179`,
-   `:168-173`), so the version, field order and every field fix the transaction id before signing;
+   nowhere outside the journal (D4 option A). For Bitcoin the record holds the complete unsigned
+   transaction as the transaction id preimage: version, every input in serialization order
+   (outpoint, empty scriptSig and sequence), every output in serialization order (amount and
+   script), and the lock time. The transaction id is the double SHA-256 of those bytes with the
+   witness stripped (`crates/fbx-journal/src/transaction.rs:103-179`, `:168-173`), so the version,
+   field order and every field fix the transaction id before signing;
    the house wallet's shape requires version 2, sequence `0xfffffffd` and a lock time below
    500,000,000 (`transaction.rs:210-229`, `:286-339`). The house address is single-key P2WPKH
    (BIP84, native segwit; `custody.rs:1021-1024` accepts P2WPKH or P2TR, and the house wallet
@@ -601,11 +536,8 @@ pause) for the money journal. Step 1's deposits-stop order and step 2's empty bo
    sender, gas limit, max fee, priority fee, chain id, `to`, value or data for USDT. That is gap
    G6; slice S1c signing recovery closes it with a record format amendment before launch.
 3. **The device signs only the journaled unsigned transaction.** The device is asked to sign only
-   what a journaled `attempt_authorized` holds, byte for byte, except the post-closing transfers
-   of V17.6, which the device signs from the approved plan's exact unsigned transaction (V17.5),
-   and signs again from the same kept transaction after a crash (V17.6). So every signature that
-   can exist is for a journaled unsigned transaction or a kept plan, and recovery never needs
-   signed bytes.
+   what a journaled `attempt_authorized` holds, byte for byte. So every signature that can exist
+   is for a journaled unsigned transaction, and recovery never needs signed bytes.
 4. **Before a rail resumes after a restore or a crash.** Each authorized attempt without
    `withdrawal_prepared` is either signed again from the same journaled unsigned transaction and
    journaled as prepared, or fenced. Signing it again is an ordinary preparation, so the writer's
@@ -616,7 +548,8 @@ pause) for the money journal. Step 1's deposits-stop order and step 2's empty bo
    never signed and nothing broadcast, is fenced by an owner-commanded cancel on the same
    resource: on Bitcoin spending the same authorized outpoints with every output paying the house
    address and no change; on Ethereum at the same nonce, empty data to the house address (V10.2).
-   Once finalized, the cancel is a fence below. A fence uses finalized evidence (V6):
+   For an attempt that was never prepared this is the recovery cancel of V12.2. Once finalized,
+   the cancel is a fence below. A fence uses finalized evidence (V6):
    - **Bitcoin:** a finalized transaction spends one of its inputs. The same transaction id as
      the journaled unsigned transaction means paid; another transaction id spending an input
      means dead (`ledgers.rs:4616-4625`, `:4658` fixes the txid and inputs). A finalized cancel
@@ -657,6 +590,28 @@ pause) for the money journal. Step 1's deposits-stop order and step 2's empty bo
 3. Reconciliation checks afterwards that each rail has at most one open withdrawal and every
    live attempt is accounted for (V13).
 
+### V21. Addresses the owner can always reach
+
+1. Every address the journal uses (BTC deposit, BTC house and change, Ethereum deposit and
+   Ethereum house) is derived on a standard path that Trezor Suite shows for the same passphrase
+   wallet:
+   - Bitcoin, BIP84 native segwit account `m/84'/0'/0'`: receive `m/84'/0'/0'/0/i`, with the house
+     address at index 0 and the deposit address at index 1, and change `m/84'/0'/0'/1/i`.
+   - Ethereum, standard account `m/44'/60'/0'/0/i`: the house address at index 0 and the deposit
+     address at index 1.
+   These match V9.3's BIP84 descriptor wallet from the hidden wallet's account xpub, V9.4's and
+   spec 1m:318-320's `m/44'/60'/0'/0/<i>` with house index 0, spec 1zr:97-98's index, V19.1's
+   single-key P2WPKH house address (`custody.rs:1021-1024` accepts P2WPKH or P2TR), and the
+   test-journal fixture's deposit derivation `m/84h/1h/0h/0/1`, the testnet coin-type form of the
+   same path (`check/fixtures/pilot_custody_smoke_answers.json:204-205`). No conflict.
+   This plan does not claim Trezor Suite's display beyond those standard paths; the gate below is
+   the proof.
+2. **Gate before funding.** On a second computer, Trezor Suite with the device and the passphrase
+   shows each of those addresses, compared character by character with the journal's; and in the
+   dress rehearsal Suite sends a dust amount from a deposit address.
+3. **Safety net.** If every exchange program is lost, the money is still reachable with the device
+   alone.
+
 ## 3. Deferred, and what brings each back (plan section 5)
 
 | Deferred | Brought back by |
@@ -683,11 +638,10 @@ None is closed by a new record kind here.
   address (V5.2). Only the daemon, the laptop and reconciliation enforce it.
 - **G3. Ethereum house liquidity.** No record carries the house balance an authorization relied on.
   The daemon checks it at the cut (V5.3); the writer cannot.
-- **G4. Wind-down movements.** The journal cannot record a transfer out of a deposit address, ETH
-  into one, or a house payout (V17.9). A two-key `house_adjusted` (`custody_kinds.rs:463-477`, reason
-  `loss` or `gain`) could book the net effect before the final pause, but "loss" would misname a
-  return to the owner, and the gas transfer would still leave an unexplained difference. This plan
-  keeps the movements outside the journal.
+- **G4. Closed by removal.** The post-closing movements the earlier drafts kept outside the journal
+  are removed with the post-close exit machinery (V17): after closing, the exchange's software
+  sends nothing, and the owner's own transfers with Trezor Suite are outside this spec's rules. So
+  no movement needs a record the journal cannot hold.
 - **G5. Pause causes.** A changed ancestry pauses as `node` or `provider`; no cause says
   "reorganisation past finality" (`custody_kinds/pilot.rs:461-472`).
 - **G6. Authorization terms.** Today's `attempt_authorized` holds only amount, attempt, destination,
@@ -699,24 +653,23 @@ None is closed by a new record kind here.
 - **G7. Closed journal.** No closed state exists in today's code: `rail_closing` stops orders,
   credits and address display only, and the writer leaves withdrawal requests and preparations
   open (`ledgers.rs:1764-1812`, `:6621-6625`, `:9721-9781`). The outside control after the final
-  snapshot (V17.2, V17.8) is the journal volume made read-only and the launch hash listed as
+  snapshot (V17.3, V17.4) is the journal volume made read-only and the launch hash listed as
   closed in the runbook.
 - **D1 (owner decision).** Approve this amendment, naming the launch hash (V3).
 - **D2 (owner decision).** The caps and the stop (V15); recommended as proposed.
 - **D3 (owner decision).** The funding amounts, the BTC split and F (V16); recommended as proposed.
 - **D4 (decided: option A).** No signed copy is kept outside the journal: 1m:47-48 and 1zs 2.3
   item 3 keep that rule. The device signs only what a journaled `attempt_authorized` holds, byte
-  for byte, except the post-closing transfers of V17.6; the device signs their exact unsigned
-  transaction from the approved plan, or the same kept one again after a crash, and the signature
-  is held in memory only until broadcast with no copy kept (V19.3). So every signature that can
-  exist is for a journaled unsigned transaction or a kept plan, and recovery never needs signed
-  bytes (V19). Option B is refused.
+  for byte, and the signature is held in memory only until broadcast with no copy kept (V19.3). So
+  every signature that can exist is for a journaled unsigned transaction, and recovery never needs
+  signed bytes (V19). Option B is refused.
 - **D5 (decided: accept G1 for v0).** G1 stays; V7.2 and V7.4 add the control: the reversal tool
   refuses without an evidence file and two operator signatures over its digest, kept beside the
   journal and in the backup. A later format may sign reversals.
 - **D6 (owner decision).** The `active_at` delay, at least 24 hours (1m:138).
 - **D7 (owner decision).** Whether counsel's advice (old G21) still applies.
 - **D8 (owner decision).** A "go" for each transfer (V3).
+- **D9 (owner decision).** "After closing I move the leftovers myself with Trezor Suite" (V17.5).
 
 ## 5. Gates: each rule and its proof
 
@@ -729,23 +682,26 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | V1 | `a_money_journal_with_a_test_rail_is_refused`; `a_money_journal_launch_with_certification_profile_is_refused` (exists as a refusal: `record.rs:669-674`); `an_order_by_the_one_account_never_fills` | 2, 3 |
 | V2 | `the_money_preflight_refuses_the_faucet`, `_an_invite`, `_the_bot`, `_a_second_enrolment`, `_unnarrowed_caps`, `_funding_priced_over_the_stop`, `_an_unpriced_funding`, `_a_stale_or_behind_verified_run`, `_without_both_rehearsals_passed`, `_without_the_owners_go_for_that_transfer` | 2 |
 | V3 | `the_money_preflight_requires_the_owners_approval`; `the_money_preflight_refuses_a_transfer_without_its_own_go` | 2 |
-| V4 | `a_sweep_or_top_up_on_the_money_journal_is_refused_by_the_daemon`; `a_house_receipt_is_house_funded`; `the_only_post_closing_eth_transfer_is_the_named_gas_exit` | 6 |
+| V4 | `a_sweep_or_top_up_on_the_money_journal_is_refused_by_the_daemon`; `a_house_receipt_is_house_funded` | 6 |
 | V5 | `a_withdrawal_waits_while_the_house_address_is_short`; `a_bitcoin_input_not_paying_the_house_is_refused_by_the_client`; `the_client_reads_a_btc_inputs_value_and_script_from_the_node_not_the_psbt` | 5, 6 |
 | V6 | `a_credit_waits_for_six_confirmations`; `a_credit_waits_for_the_finalized_cut`; `a_changed_hash_at_a_credited_height_pauses_the_rail`; `provider_disagreement_pauses_the_rail` | 6, 9 |
 | V7 | `a_reversal_after_a_lost_block_takes_back_the_credit_into_debt`; `a_lost_completion_is_reopened_and_the_hold_returns`; `the_rail_resumes_only_after_a_clean_reconciliation_and_two_keys`; `a_reversal_naming_a_still_canonical_credit_is_refused`; `a_reversal_with_one_signature_is_refused` | 6 |
 | V8 | `a_usdt_transfer_with_a_fee_switched_on_is_not_counted`; `_paused_token_`; `_odd_logs_`; `_balance_change_mismatch_`; `_providers_disagree_` (anvil, then Sepolia) | 7 |
 | V9 | `the_client_refuses_a_host_passphrase`; `the_backend_refuses_a_wallet_with_private_keys` | 5, 11 |
-| V10 | The five Bitcoin tamper cases and the four USDT tamper cases of the spike, each refused before broadcast, on the emulator through the real-device client class; `a_usdt_cancel_with_other_to_value_data_nonce_or_gas_is_refused_before_broadcast`; `a_gas_transfer_with_another_destination_value_or_data_is_refused_before_broadcast`; `a_post_closing_deposit_transfer_with_another_destination_value_data_sender_or_nonce_is_refused_before_broadcast`; `a_bitcoin_payment_with_a_fee_not_matching_the_nodes_input_values_is_refused` | 5, 6 |
-| V11 | `the_client_refuses_a_destination_not_on_its_list`; `the_client_refuses_change_not_to_its_derived_house`; `the_client_refuses_a_replacement_not_conflicting_with_every_live_attempt`; `the_client_accepts_only_the_journals_deposit_address_for_the_gas_transfer`; `the_client_accepts_a_cancels_derived_house_destination_on_both_rails`; `the_client_requires_the_derived_deposit_address_as_a_post_closing_sender` | 5, 6 |
+| V10 | The five Bitcoin tamper cases and the four USDT tamper cases of the spike, each refused before broadcast, on the emulator through the real-device client class; `a_usdt_cancel_with_other_to_value_data_nonce_or_gas_is_refused_before_broadcast`; `a_bitcoin_payment_with_a_fee_not_matching_the_nodes_input_values_is_refused` | 5, 6 |
+| V11 | `the_client_refuses_a_destination_not_on_its_list`; `the_client_refuses_change_not_to_its_derived_house`; `the_client_refuses_a_replacement_not_conflicting_with_every_live_attempt`; `the_client_accepts_a_cancels_derived_house_destination_on_both_rails` | 5, 6 |
 | V12 | `no_bump_is_made_without_the_owners_command`; `a_replacement_waits_for_the_original_in_the_verified_run`; `both_attempts_are_watched_until_one_is_final`; `the_hold_stays_until_final_evidence_names_the_winner`; `two_replacements_race_exactly_one_finalizes_and_the_others_are_fenced` | 6, 9, 10 |
+| V12, V19 (recovery cancel) | `a_recovery_cancel_of_an_expired_unprepared_attempt_is_exempt_from_the_original_prepared_rule`; crash before the device is asked, wait past expiry, cancel, the rail resumes | 12 |
 | V13 | `a_planted_shortage_pauses_and_pages`; `a_planted_surplus_pauses_and_pages`; `an_in_flight_payment_is_no_difference` | 8 |
 | V14 | The recovery rehearsal on the money stack: every exposed address, authorization and signed transaction recovered and fenced under V19 before resume; the recovery device signs from seed and passphrase | 12 |
 | V15 | `the_money_limits_are_50000_sat_and_20000000_micro_usdt` | 3 |
 | V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
-| V17 | Wind-down rehearsed on testnet4 and Sepolia: final snapshot only after every attempt paid or fenced dead, inventory, the gas transfer to the journal's deposit address compared by V10.6 and approved, the deposit address's post-closing transfers compared by V10.7 and approved, every other transfer to inventory approved, evidence kept as the plan and exact unsigned transaction with a durable intent and no signed copy beside the journal, the post-closing crash rehearsal at each boundary resolving paid once or dead, movement ledger from opening balances to zero checked on both chains, closed volume read-only and launch hash listed closed | 14 |
+| V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path; final reconciliation lists every address the journal ever used with its balance on chain and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
+| V17(b) | `a_closing_with_a_remaining_balance_needs_the_owners_signed_acknowledgement`; a closing with every attempt paid or dead and every balance zero needs no acknowledgement | 14 |
 | V18 (slice S1b launch path) | Launch, stop, restart and replay from the resulting journal on the real host image; refusals: a server-side key is configured, a cap is above the limit, a testnet rail is mixed in, an upgrade cannot add a mainnet rail. Files S1b changes: `crates/fbx-journal/src/launch_terms.rs` (new; today `crates/fbx-journal/src/custody.rs:797-831`), `crates/fbx-api/src/launch_terms.rs:110-130`, `crates/fbx-server/src/writer.rs:314-328`, `crates/fbx-server/src/ledgers.rs:1642-1695`, `crates/fbx-operator/src/main.rs:9-16` (launch command; spec 1p section 16 item 1, `001p:370`, unbuilt), `deploy/aws/launch-terms.sh:15-28`, and `check/pilot_prelaunch.py` (1p section 9, `001p:218`, `:356`) | 2, 3 |
-| V19 | Crash rehearsal at each boundary: before the device is asked; after it signed and before the record; after the record and before broadcast; after broadcast and before the first observation; each ends paid once or dead, never unknown; an unresolved attempt blocks resume and new withdrawals; the authorization holds the complete unsigned transaction on both rails, with version, input and output order and lock time fixing the Bitcoin txid, and the fee and each input's value read from the node; a reverted USDT send matching `to`, value and data is dead, not paid; a USDT payment requires V8 receipt evidence; an expired unprepared attempt is fenced by an authorized cancel after the 60 minutes and the crash rehearsal after expiry frees the rail; the watch finds it from authorization | 5, 12 |
+| V19 | Crash rehearsal at each boundary: before the device is asked; after it signed and before the record; after the record and before broadcast; after broadcast and before the first observation; each ends paid once or dead, never unknown; an unresolved attempt blocks resume and new withdrawals; the authorization holds the complete unsigned transaction on both rails, with version, input and output order and lock time fixing the Bitcoin txid, and the fee and each input's value read from the node; a reverted USDT send matching `to`, value and data is dead, not paid; a USDT payment requires V8 receipt evidence; an expired unprepared attempt is fenced by an authorized cancel after the 60 minutes, and the crash rehearsal before the device is asked, past expiry, cancels and the rail resumes; the watch finds it from authorization | 5, 12 |
 | V20 | A second live withdrawal authorization on a busy rail is refused by the daemon and the laptop client; reconciliation detects a rail with more than one live withdrawal or attempt | 6, 8 |
+| V21 | Before funding, on a second computer Trezor Suite with the device and passphrase shows each journal address (BTC house, deposit and change; Ethereum house and deposit), compared character by character with the journal's; in the dress rehearsal Suite sends a dust amount from a deposit address | 11, 14 |
 | V2, V9, V12 | Duplicate withdrawal across a crash and across two daemons: `a_duplicate_withdrawal_after_a_crash_answers_the_first_id_once`; `two_daemons_cannot_duplicate_a_withdrawal` | 9, 13 |
 | All | Dress rehearsal on both rails (testnet4, Sepolia), exact release, real device; then 24 h of clean reconciliation zero-funded and the owner's go | 11, 13 |
 
