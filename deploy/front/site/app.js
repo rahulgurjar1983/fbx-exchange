@@ -3497,7 +3497,7 @@
   async function cancel(order) {
     const r = await guarded("DELETE", `/v1/orders/${order}`);
     if (unknownOutcome(r)) {
-      say("outcome unknown: reading your orders; the cancel is not sent again");
+      say(`order ${order} cancel: outcome unknown; reading your orders; the cancel is not sent again`);
       if (r !== null) outage(r);
       return refresh();
     }

@@ -349,7 +349,7 @@ the action, the region is inside the viewport and its rectangle is within 64 px 
 | --- | --- | --- | --- |
 | Place order | "Order outcome" (holds 1zg's `#pending-order` and the Retry button) | under the Buy/Sell button | "outcome unknown: reading your orders and history", then Retry; 1zg's "not confirmed yet" lines |
 | Price or size not valid | the field's own error, linked by `aria-describedby` | under the field | — |
-| Cancel one order | the card's state line, and "Open orders outcome" | in the card; under the Open orders heading | "outcome unknown: reading your orders; the cancel is not sent again" |
+| Cancel one order | the card's state line, and "Open orders outcome" | in the card; under the Open orders heading | "order <id> cancel: outcome unknown; reading your orders; the cancel is not sent again" |
 | Cancel all | "Open orders outcome" | beside Cancel all | "…cancel all is not sent again" |
 | Claim faucet | "Faucet outcome" | beside the button | "outcome unknown: reading your balance" |
 | Create, confirm, revoke key | "API keys outcome" (the new key stays in `#new-key`) | under the key form | "outcome unknown: revoke any key you do not recognise and create it again" |
