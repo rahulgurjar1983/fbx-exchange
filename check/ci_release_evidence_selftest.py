@@ -123,7 +123,7 @@ def full_on_target(snapshots):
 
 
 def recorded_with(*extra):
-    return [*extra, *copy.deepcopy(RECORDED_RUNS["workflow_runs"])]
+    return [*extra, *(dict(r, event="pull_request") for r in copy.deepcopy(RECORDED_RUNS["workflow_runs"]))]
 
 
 def cases():
@@ -151,7 +151,12 @@ def cases():
         {(EARLIER, TARGET): compare("ahead"), (OLDER, TARGET): compare("ahead")})
     yield "the latest FULL run was cancelled", "no", answers(
         recorded_with(full_run(5, TARGET, conclusion="cancelled")), {5: jobs(5, TARGET)}, {(TARGET, TARGET): compare("identical")})
-    yield "only push and pull request runs, no FULL run", "no", answers(recorded_with(), {}, {})
+    yield "only pull request runs, no FULL run", "no", answers(recorded_with(), {}, {})
+    yield "a push run on main, every FULL job green, counts as FULL now that a push to main runs everything", "yes", answers(
+        recorded_with(full_run(9, TARGET, event="push")), {9: jobs(9, TARGET)}, {(TARGET, TARGET): compare("identical")})
+    yield "a push run on main that ran only the main class is not a whole FULL run", "no", answers(
+        recorded_with(full_run(9, TARGET, event="push")), {9: jobs(9, TARGET, lambda js: [j for j in js if j["name"] in ("changes", "quick", "ci-gate")])},
+        {(TARGET, TARGET): compare("identical")})
     yield "a FULL run on a branch other than main", "no", answers(
         recorded_with(full_run(6, TARGET, branch="ci/risk-selected-jobs")), {6: jobs(6, TARGET)}, {(TARGET, TARGET): compare("identical")})
     yield "a manual run on main counts as FULL", "yes", answers(
