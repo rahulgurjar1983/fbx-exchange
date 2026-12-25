@@ -14,6 +14,8 @@ if [ -n "${GITHUB_RUN_ID:-}" ]; then run_url="${GITHUB_SERVER_URL:-https://githu
 shown_logs="${logs/#$HOME/\~}"
 repo="repos/{owner}/{repo}"
 name_rule='^[A-Za-z0-9_.:/=+@()-]+$'
+stops_rule='^[A-Za-z0-9:,._-]+$'
+if [ -n "$accept" ] && [[ ! "$accept" =~ $stops_rule ]]; then echo "auto-deploy: FBX_DEPLOY_ACCEPT is not a stops value" >&2; exit 2; fi
 step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F1 F2 F3 U12 page-release "
 
 say() { echo "auto-deploy: $*"; }
@@ -48,15 +50,53 @@ for r in json.load(sys.stdin)["workflow_runs"]:
   stop "CI run $green on $to succeeded, but the $1 says no; its answer is in the run of check/ci_release_evidence.sh on this runner"
 }
 
-issues="$(gh issue list --label deploy-halt --state all --json number,title,state,body,labels --limit 1000 2>/dev/null | python3 -I -c '
+login="$(gh api user -q .login 2>/dev/null)" || stop "could not read the pipeline's GitHub login"
+[ -n "$login" ] || stop "gh api user gave no login"
+issues="$(gh issue list --label deploy-halt --state all --json number,title,state,body,labels,comments --limit 1000 2>/dev/null | python3 -I -c '
 import json, re, sys
+login = sys.argv[1]
+name_rule = re.compile(r"^[A-Za-z0-9:,._-]+$")
+accepted_line = re.compile(r"accepted-stops: ([^\n]*) head: ([0-9a-f]{40})")
+def comment_login(c):
+    for key in ("author", "user"):
+        v = c.get(key)
+        if isinstance(v, dict) and v.get("login"):
+            return v["login"]
+    return ""
+rows = []
 for i in json.load(sys.stdin):
-    rollout = re.search(r"\[rollout ([a-z0-9-]+)\]", i["title"])
-    stops = re.search(r"^stops: (.*)$", i.get("body") or "", re.M)
-    kind = "plan" if i["title"].startswith("deploy-halt (plan):") else "other"
-    accepted = "accepted" if "deploy-accepted" in [label["name"] for label in i["labels"]] else "-"
-    print("\t".join([i["state"].upper(), str(i["number"]), kind, rollout.group(1) if rollout else "-", stops.group(1) if stops else "-", accepted]))' 2>/dev/null)" || stop "could not list the deploy-halt issues"
-issue_of() { awk -F'\t' -v r="$1" '$4 == r { print $1 " " $2; exit }' <<<"$issues"; }
+    title = i.get("title") or ""
+    body = i.get("body") or ""
+    kind = "plan" if title.startswith("deploy-halt (plan):") else "other"
+    rollout = re.search(r"\[rollout ([a-z0-9-]+)\]", title)
+    labels = [label.get("name") if isinstance(label, dict) else label for label in (i.get("labels") or [])]
+    labelled = "deploy-accepted" in labels
+    acc = None
+    comments = list(enumerate(i.get("comments") or []))
+    comments.sort(key=lambda c: ((c[1].get("createdAt") or c[1].get("created_at") or ""), c[0]))
+    for _, c in comments:
+        if comment_login(c) != login:
+            continue
+        m = accepted_line.fullmatch((c.get("body") or "").strip())
+        if m:
+            acc = m
+    acc_stops = None
+    if acc is not None and name_rule.fullmatch(acc.group(1)):
+        acc_stops = acc.group(1)
+    m = re.search(r"^stops: (.*)$", body, re.M)
+    body_stops = m.group(1) if m and name_rule.fullmatch(m.group(1)) else None
+    rows.append({"state": (i.get("state") or "").upper(), "number": i["number"], "kind": kind,
+                 "rollout": rollout.group(1) if rollout else "-", "label": "yes" if labelled else "no",
+                 "accepted": labelled and acc_stops is not None, "stops": acc_stops if acc is not None else body_stops})
+print(json.dumps(rows))' "$login" 2>/dev/null)" || stop "could not list the deploy-halt issues"
+issue_of() {
+  python3 -I -c '
+import json, sys
+for i in json.load(sys.stdin):
+    if i["rollout"] == sys.argv[1]:
+        print(i["state"], i["number"])
+        break' "$1" <<<"$issues"
+}
 
 page=1
 newest=yes
@@ -114,9 +154,39 @@ What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh
   page=$((page + 1))
 done
 
-others="$(awk -F'\t' '$1 == "OPEN" && $3 == "other" { print $2 }' <<<"$issues" | paste -sd' ' -)"
-plan_rows="$(awk -F'\t' '$1 == "OPEN" && $3 == "plan"' <<<"$issues")"
-plans="$(awk -F'\t' '{ print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
+open_plans="$(python3 -I -c '
+import json, sys
+print(" ".join(str(r["number"]) for r in sorted(json.load(sys.stdin), key=lambda r: r["number"]) if r["state"] == "OPEN" and r["kind"] == "plan"))
+' <<<"$issues")" || stop "could not read the open plan halts"
+plan_list=()
+[ -z "$open_plans" ] || read -r -a plan_list <<<"$open_plans"
+if [ "${#plan_list[@]}" -gt 1 ]; then
+  newest_plan="${plan_list[${#plan_list[@]}-1]}"
+  closed_plans=""
+  for n in "${plan_list[@]}"; do
+    if [ "$n" != "$newest_plan" ]; then
+      gh issue close "$n" --comment "superseded by $newest_plan" >/dev/null 2>&1 || stop "could not close deploy-halt #$n"
+      say "closed deploy-halt #$n as superseded by the newer plan halt #$newest_plan"
+      closed_plans="$closed_plans $n"
+    fi
+  done
+  issues="$(python3 -I -c '
+import json, sys
+closed = set(sys.argv[1].split())
+rows = json.load(sys.stdin)
+for r in rows:
+    if str(r["number"]) in closed:
+        r["state"] = "CLOSED"
+print(json.dumps(rows))' "$closed_plans" <<<"$issues")" || stop "could not update the deploy-halt issues"
+fi
+others="$(python3 -I -c '
+import json, sys
+print(" ".join(str(r["number"]) for r in sorted(json.load(sys.stdin), key=lambda r: r["number"]) if r["state"] == "OPEN" and r["kind"] == "other"))
+' <<<"$issues")"
+plans="$(python3 -I -c '
+import json, sys
+print(" ".join(str(r["number"]) for r in sorted(json.load(sys.stdin), key=lambda r: r["number"]) if r["state"] == "OPEN" and r["kind"] == "plan"))
+' <<<"$issues")"
 if [ -n "$others" ]; then
   [ -z "$accept" ] || stop "accept passes only a plan halt whose stops it names exactly, and deploy-halt #${others// / #} is open"
   say "the open deploy-halt issue #${others// / #} stops every automatic deploy until a person closes it"
@@ -125,23 +195,43 @@ fi
 sticky=no
 if [ -n "$plans" ]; then
   if [ -z "$accept" ]; then
-    waiting="$(awk -F'\t' '$6 != "accepted" || $5 == "-" { print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
+    waiting="$(python3 -I -c '
+import json, sys
+print(" ".join(str(r["number"]) for r in sorted(json.load(sys.stdin), key=lambda r: r["number"]) if r["state"] == "OPEN" and r["kind"] == "plan" and not r["accepted"]))
+' <<<"$issues")"
     if [ -n "$waiting" ]; then say "the open deploy-halt issue #${waiting// / #} waits for a person to accept its stops (gh workflow run deploy-pilot.yml -f accept=<names>)"; exit 0; fi
-    accept="$(head -n 1 <<<"$plan_rows" | cut -f5)"
+    accept="$(python3 -I -c '
+import json, sys
+for r in sorted(json.load(sys.stdin), key=lambda r: r["number"]):
+    if r["state"] == "OPEN" and r["kind"] == "plan" and r["accepted"]:
+        print(r["stops"] or "")
+        break
+' <<<"$issues")"
+    [ -n "$accept" ] || stop "the accepted plan halt has no accepted stops"
     sticky=yes
     say "deploy-halt #${plans// / #} carries deploy-accepted; this run goes on with its accepted stops"
+  else
+    unmatched="$(python3 -I -c '
+import json, sys
+accept = sys.argv[1]
+print(" ".join(str(r["number"]) for r in sorted(json.load(sys.stdin), key=lambda r: r["number"]) if r["state"] == "OPEN" and r["kind"] == "plan" and r["stops"] != accept))
+' "$accept" <<<"$issues")"
+    [ -z "$unmatched" ] || stop "accept is not exactly the stops of deploy-halt #${unmatched// / #}"
   fi
-  unmatched="$(awk -F'\t' -v a="$accept" '$5 != a { print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
-  [ -z "$unmatched" ] || stop "accept is not exactly the stops of deploy-halt #${unmatched// / #}"
-  unlabelled="$(awk -F'\t' '$6 != "accepted" { print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
-  for n in $unlabelled; do
-    gh issue edit "$n" --add-label deploy-accepted >/dev/null 2>&1 || stop "could not label deploy-halt #$n deploy-accepted"
-    say "labelled deploy-halt #$n deploy-accepted; later runs go on with its stops accepted"
-  done
 fi
 
 git -C "$root" fetch -q origin main 2>/dev/null || stop "git fetch origin main failed"
 to="$(git -C "$root" rev-parse refs/remotes/origin/main)"
+if [ "$sticky" = no ] && [ -n "$accept" ] && [ -n "$plans" ]; then
+  for n in $plans; do
+    gh issue comment "$n" --body "accepted-stops: $accept head: $to" >/dev/null 2>&1 || stop "could not record the accepted stops on deploy-halt #$n"
+  done
+  gh label create deploy-accepted --force --color 0E8A16 --description "A person accepted this plan halt's stops" >/dev/null 2>&1 || stop "could not create the deploy-accepted label"
+  for n in $plans; do
+    gh issue edit "$n" --add-label deploy-accepted >/dev/null 2>&1 || stop "could not label deploy-halt #$n deploy-accepted"
+    say "labelled deploy-halt #$n deploy-accepted; later runs go on with its stops accepted"
+  done
+fi
 bootstrap=no
 if [ -z "$last_stack" ]; then
   if [ "$any" = yes ]; then
@@ -228,13 +318,22 @@ case "$rc:$first" in
   "0:AUTO page") kind=page ;;
   "0:AUTO stack") kind=stack ;;
   "3:PLAN "*)
-    if [ "$sticky" = yes ]; then
-      for n in $plans; do gh issue close "$n" --comment "The stops accepted here do not clear main's head $to (run $run_url). The next run classes $to again and opens a new plan halt if it needs a person." >/dev/null 2>&1 || stop "could not close deploy-halt #$n"; done
-      say "the accepted stops of deploy-halt #${plans// / #} do not clear $to; closed it, and the next run classes $to again"
-      exit 0
-    fi
-    [ -z "$accept" ] || stop "the accepted stops do not clear $to; auto_input.py still needs a person"
     names="${first#PLAN }"
+    if [ "$sticky" = yes ]; then
+      if [ "$names" != "$accept" ]; then
+        for n in $plans; do gh issue close "$n" --comment "superseded by the next plan halt: the stops accepted here do not clear main's head $to (run $run_url). The next run classes $to again and opens a new plan halt if it needs a person." >/dev/null 2>&1 || stop "could not close deploy-halt #$n"; done
+        say "the accepted stops of deploy-halt #${plans// / #} do not clear $to; closed it as superseded, and the next run classes $to again"
+        exit 0
+      fi
+      stop "the accepted stops do not clear $to; auto_input.py still needs a person"
+    fi
+    if [ -n "$accept" ]; then
+      if [ "$names" != "$accept" ] && [ -n "$plans" ]; then
+        for n in $plans; do gh issue close "$n" --comment "superseded by the next plan halt: the stops accepted here do not clear main's head $to (run $run_url). The next run classes $to again and opens a new plan halt if it needs a person." >/dev/null 2>&1 || stop "could not close deploy-halt #$n"; done
+        say "the accepted stops of deploy-halt #${plans// / #} do not clear $to; closed it as superseded, and the next run classes $to again"
+      fi
+      stop "the accepted stops do not clear $to; auto_input.py still needs a person"
+    fi
     valid=yes
     why=""
     count=0

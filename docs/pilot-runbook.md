@@ -946,7 +946,9 @@ labelled `fbx-deploy`. Runs go one at a time. Merges that land during a deploy c
 newest commit, so not every commit between them is deployed. The script:
 
 - stops quietly while an open issue carries the label `deploy-halt`, except a `deploy-halt (plan)`
-  issue that also carries the label `deploy-accepted` (see below);
+  issue that carries the label `deploy-accepted` and a comment `accepted-stops: <names> head: <sha>`
+  written by the pipeline's own GitHub login (see below); with more than one open `deploy-halt (plan)`
+  issue, it closes every one but the newest with a comment `superseded by <newer issue number>`;
 - reads the newest `pilot` deployment first. If it ended `failure` or `error`, or still shows in
   progress, the run needs a closed `deploy-halt` issue whose title names `[rollout <id>]`. With none, it
   opens one and stops;
@@ -995,10 +997,15 @@ on a `stops:` line, quotes each name's explanation and gives the one command tha
 `gh workflow run deploy-pilot.yml --ref main -f accept=<names>`. That dispatch is the person's act.
 It passes the plan issue only when `accept` equals its stops exactly and no other `deploy-halt` issue
 is open; otherwise it refuses. It closes the plan issue when the deploy succeeds.
-One dispatch is enough: it labels the plan issue `deploy-accepted` before it goes on, and every later
-run, after a `WAIT` or a snapshot run too, goes on as if `accept` were the issue's `stops:` line. If
-main moves and those stops no longer clear its head, a run closes the issue with a comment, and the
-next run classes the head again.
+One dispatch is enough: it writes one comment `accepted-stops: <names> head: <main's commit>` on the
+plan issue, creates the label `deploy-accepted` with `gh label create ... --force` if missing, then
+adds the label, before it goes on. A later run with no `accept` input takes the accepted stops only
+from the newest such comment written by the pipeline's own GitHub login (`gh api user -q .login`), so
+editing the issue body cannot change them; a label with no such comment waits for a person. After a
+`WAIT` or a snapshot run too, a run goes on as if `accept` were the comment's stops. If main moves and
+those stops no longer clear its head, the plan issue is closed as superseded before the next plan
+issue opens; a run that finds more than one open plan issue closes every one but the newest with a
+comment `superseded by <newer issue number>` and goes on with the newest.
 
 After a person recovers the host by hand, record what it runs, then close the issue:
 
