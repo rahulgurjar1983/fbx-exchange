@@ -292,8 +292,8 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    check alone catches all four tamper cases (spike, B tamper table). The writer's chain id and
    signer check stays (`ledgers.rs:4445-4462`). **A cancel** has its own list: chain id 1; the nonce
    of the live attempt it replaces; gas limit 21,000 (1m:265-267; V16.3); both fee caps as the
-   plan states, no more than F (except the one recovery cancel at the operator-approved higher fee
-   of V19.7, no more than that approved fee); `to` the journaled house address, which is the
+   plan states, no more than F (except the one cancel at the operator-approved higher fee of
+   V19.7, no more than that approved fee); `to` the journaled house address, which is the
    recovered signer (V5.1); value 0; data empty. The writer's cancellation terms are zero value
    and empty data to a house address (`ledgers.rs:2732-2741`, `:4475-4498`), signed by the sender
    (`ledgers.rs:4450-4462`).
@@ -317,8 +317,8 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
      inventory address, on either rail. The client accepts it and checks the plan under V10.2; on
      Bitcoin every output pays that house address and there is no change (V19.4). The writer
      accepts a cancel only to a house address with amount 0 (`ledgers.rs:2732-2741`, `:4475-4498`).
-     On the higher-fee recovery cancel of V19.7 the client also requires the two operator
-     signatures and the evidence file.
+     On the higher-fee cancel of V19.7 the client also requires the two operator signatures and
+     the evidence file.
 4. This list is a second check on the writer's owner inventory (1m:110-149), not a replacement.
 5. For a replacement, the client refuses unless it conflicts with every earlier live attempt of
    that withdrawal (V12.2).
@@ -355,7 +355,7 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    attempt, with the actual gas on Ethereum (1zr check 6, `001zr:206-211`). A payment that cannot
    be explained stays `ambiguous` and is refunded only by a failure that relates (plan 1zzc
    section 4).
-6. A replacement whose fee would pass the cap is not made, except the one recovery cancel at an
+6. A replacement whose fee would pass the cap is not made, except the one cancel at an
    operator-approved higher fee of V19.7. Else the hold stays and the agent is paged (1zzc
    prove-on run 4, `001zzc:523`).
 7. Issues #518 (paying twice) and #521 (releasing an ambiguous payment), which the plan lists under
@@ -488,8 +488,9 @@ rules that apply while the journal is open (V9, V10, V11, one live withdrawal pe
    below the minimum, `ledgers.rs:6733-6736`); a debt; an open withdrawal request with its hold
    (the owner may instead release an unattempted request with its hold through the cancel route
    in V17.1); and a live attempt, with its journaled unsigned transaction id (Bitcoin) or sender
-   and nonce (USDT). The final reconciliation (V17.3) lists the same items. With this, the owner
-   can always close.
+   and nonce (USDT). The journal holds those under V19.1; gap G6 (V19.2) closes in S1c before
+   launch. The final reconciliation (V17.3) lists the same items. With this, the owner can
+   always close.
 3. **Final reconciliation.** A final reconciliation at one position and one cut (V13) lists every
    address the journal used (house and deposit per rail) and every address in the watch-only
    ranges, with its balance on chain, and the items of V17.2 that are not zero, one line each with
@@ -610,20 +611,27 @@ rules that apply while the journal is open (V9, V10, V11, one live withdrawal pe
    before the first observation — each ends paid once or dead, never unknown. The rehearsal also
    repeats the first boundary with a crash longer than 60 minutes and shows the authorized cancel
    frees the rail. See the gate table.
-7. **Fee cap stall.** An expired attempt whose recovery cancel (V19.4, V12.2) cannot finalize
-   because network fees are above the rail's cap (F on Ethereum, V16.3; 5,000 sat on Bitcoin,
+7. **Fee cap stall.** An expired attempt (V19.4) whose cancel at the rail's cap (V12.2: the
+   recovery cancel of a never-prepared attempt, a replacement cancel of a prepared one) cannot
+   finalize because network fees are above the cap (F on Ethereum, V16.3; 5,000 sat on Bitcoin,
    V5.3) stays live and blocks every new withdrawal on that rail (V20.1). The exits, in order:
-   - (a) **Wait.** Fees fall and the cancel or the original finalizes. This stall is accepted and
-     named; the hold stays.
+   - (a) **Wait.** Fees fall and the cancel finalizes, or the original finalizes where it was
+     prepared and broadcast (a never-prepared attempt has no original to wait for). This stall
+     is accepted and named; the hold stays.
    - (b) **One higher fee, by both operators.** Both operators approve one higher fee for that
      one cancel, at most ten times the rail's cap (10 × F on Ethereum, 50,000 sat on Bitcoin;
-     proposed) and never more than the house address holds above the reserve V5.3 sets at the
-     finalized cut. The approval requires an evidence file naming the withdrawal and attempt,
-     the cancel, its fee and the house balance, with two operator signatures over its digest,
-     kept beside the journal and in the backup — the same evidence-and-two-signatures control
-     as the reversal rule (V7.4, D5). The laptop client refuses a cancel whose fee is above the
-     cap unless it carries this approval and checks it under V10.2's cancel list. This one
-     cancel is the only exception to V12.6.
+     proposed) and never more than the house address holds in the fee coin above the reserve
+     V5.3 sets at the finalized cut: on Ethereum, ETH above `(90,000 + 21,000) × F` wei (the
+     USDT amount is another asset and cannot pay gas); on Bitcoin, sat above the withdrawal's
+     amount plus 5,000 sat. Where the house holds nothing in the fee coin above the reserve
+     (for example the largest Bitcoin withdrawal V16.1 admits from the proposed 30,000 sat
+     house, where V5.3's reserve of amount plus 5,000 sat is the whole 30,000 sat), (b) is
+     unavailable and (a) or (c) applies. The approval requires an evidence file naming the
+     withdrawal and attempt, the cancel, its fee and the house address's fee-coin balance, with
+     two operator signatures over its digest, kept beside the journal and in the backup — the
+     same evidence-and-two-signatures control as the reversal rule (V7.4, D5). The laptop
+     client refuses a cancel whose fee is above the cap unless it carries this approval and
+     checks it under V10.2's cancel list. This one cancel is the only exception to V12.6.
    - (c) **Close under V17.2.** The live attempt is listed in the owner's signed acknowledgement
      with its journaled unsigned transaction id (Bitcoin) or sender and nonce (USDT); the owner
      can then close.
@@ -760,7 +768,7 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | V11 | `the_client_refuses_a_destination_not_on_its_list`; `the_client_refuses_change_not_to_its_derived_house`; `the_client_refuses_a_replacement_not_conflicting_with_every_live_attempt`; `the_client_accepts_a_cancels_derived_house_destination_on_both_rails` | 5, 6 |
 | V12 | `no_bump_is_made_without_the_owners_command`; `a_replacement_waits_for_the_original_in_the_verified_run`; `both_attempts_are_watched_until_one_is_final`; `the_hold_stays_until_final_evidence_names_the_winner`; `two_replacements_race_exactly_one_finalizes_and_the_others_are_fenced` | 6, 9, 10 |
 | V12, V19 (recovery cancel) | `a_recovery_cancel_of_an_expired_unprepared_attempt_is_exempt_from_the_original_prepared_rule`; crash before the device is asked, wait past expiry, cancel, the rail resumes | 12 |
-| V12.6, V19.7 (fee cap stall) | Rehearsal with network fees held above the rail's cap on each rail: wait until fees fall and the cancel or the original finalizes; both operators' evidence file and two signatures approve one higher fee for that one cancel at most ten times the cap and within what the house holds above V5.3's reserve, the laptop accepts it and it finalizes; closing under V17.2 lists the live attempt with its journaled unsigned transaction id or sender and nonce; a cancel above the cap without both operator signatures, or above the ceiling or the house's balance above the reserve, is refused before broadcast | 12, 14 |
+| V12.6, V19.7 (fee cap stall) | Rehearsal with network fees held above the rail's cap on each rail: wait until fees fall and the cancel finalizes, or the original finalizes where it was prepared and broadcast; with a live withdrawal that leaves the house address's fee-coin balance above V5.3's reserve, both operators' evidence file and two signatures approve one higher fee for that one cancel at most ten times the cap and within that balance above the reserve, the laptop accepts it and it finalizes; closing under V17.2 lists the live attempt with its journaled unsigned transaction id or sender and nonce; a cancel above the cap without both operator signatures, or above the ceiling or the house address's fee-coin balance above the reserve, is refused before broadcast; where the reserve equals the whole fee-coin balance (the largest Bitcoin withdrawal at V16.1's proposed funding), the laptop refuses any fee above the cap and (a) or (c) applies | 12, 14 |
 | V13 | `a_planted_shortage_pauses_and_pages`; `a_planted_surplus_pauses_and_pages`; `an_in_flight_payment_is_no_difference` | 8 |
 | V14 | The recovery rehearsal on the money stack: every exposed address, authorization and signed transaction recovered and fenced under V19 before resume; the recovery device signs from seed and passphrase | 12 |
 | V15 | `the_money_limits_are_50000_sat_and_20000000_micro_usdt` | 3 |
