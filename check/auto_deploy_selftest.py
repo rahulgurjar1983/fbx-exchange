@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
@@ -26,13 +27,20 @@ TOOLS = ["awk", "bash", "chmod", "cp", "cut", "date", "dirname", "env", "git", "
 IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid",
          "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0", "GIT_CONFIG_KEY_1": "maintenance.auto", "GIT_CONFIG_VALUE_1": "false"}
 
+
+def stamp(n):
+    return (datetime(2026, 12, 25, tzinfo=timezone.utc) + timedelta(seconds=n)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
 FAKE_GH = """#!{python} -I
 import json, os, re, subprocess, sys, time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 path = os.path.join(os.environ["FAKE"], "gh.json")
 st = json.load(open(path))
 st.setdefault("labels", ["deploy-halt", "infra-drift"])
-st.setdefault("login", "pipeline-bot")
+st.setdefault("login", "github-actions[bot]")
+def stamp(n):
+    return (datetime(2026, 12, 25, tzinfo=timezone.utc) + timedelta(seconds=n)).strftime("%Y-%m-%dT%H:%M:%SZ")
 args = sys.argv[1:]
 st["calls"].append(args)
 def save():
@@ -73,7 +81,7 @@ if args[:2] == ["issue", "list"]:
     pos, o = flags(args[2:], {{"--label": "label", "-l": "label", "--state": "state", "-s": "state", "--json": "json", "--limit": "limit", "-L": "limit"}}, 0)
     state = o.get("state", "open")
     fields = o.get("json", "").split(",")
-    if state not in ("open", "closed", "all") or not o.get("json") or not set(fields) <= {{"number", "title", "body", "labels", "state", "comments"}}:
+    if state not in ("open", "closed", "all") or not o.get("json") or not set(fields) <= {{"number", "title", "body", "labels", "state"}}:
         die("invalid --state or --json")
     rows = [dict(i, state=i["state"].upper()) for i in st["issues"] if ("label" not in o or o["label"] in i["labels"]) and state in ("all", i["state"])]
     save()
@@ -96,8 +104,8 @@ elif args[:2] == ["issue", "close"]:
         die("could not resolve to an issue")
     found[0]["state"] = "closed"
     if "comment" in o:
-        found[0]["comments"].append({{"author": {{"login": st.get("login", "pipeline-bot")}}, "body": o["comment"],
-                                       "createdAt": "2026-12-25T00:00:%02dZ" % len(found[0]["comments"])}})
+        found[0]["comments"].append({{"user": {{"login": st.get("login", "github-actions[bot]"), "type": "Bot"}}, "body": o["comment"],
+                                       "created_at": stamp(len(found[0]["comments"]))}})
     save()
 elif args[:2] == ["issue", "comment"]:
     pos, o = flags(args[2:], {{"--body": "body", "-b": "body", "--body-file": "file", "-F": "file"}}, 1)
@@ -107,8 +115,8 @@ elif args[:2] == ["issue", "comment"]:
     if ("body" in o) == ("file" in o):
         die("specify exactly one of --body or --body-file")
     text = open(o["file"]).read() if "file" in o else o["body"]
-    found[0]["comments"].append({{"author": {{"login": st.get("login", "pipeline-bot")}}, "body": text,
-                                   "createdAt": "2026-12-25T00:00:%02dZ" % len(found[0]["comments"])}})
+    found[0]["comments"].append({{"user": {{"login": st.get("login", "github-actions[bot]"), "type": "Bot"}}, "body": text,
+                                   "created_at": stamp(len(found[0]["comments"]))}})
     save()
     print(f"https://github.com/owner/repo/issues/{{found[0]['number']}}#issuecomment-{{len(found[0]['comments'])}}")
 elif args[:2] == ["issue", "edit"]:
@@ -146,22 +154,9 @@ elif args[:2] == ["workflow", "run"]:
     st["runs"].append({{"id": 7000 + len(st["runs"]), "workflow": pos[0], "head_sha": st["main"], "status": "queued", "conclusion": None, "event": "workflow_dispatch"}})
     save()
 elif args[:1] == ["api"]:
-    pos, o = flags(args[1:], {{"-X": "method", "--method": "method", "--input": "input", "-q": "jq", "--jq": "jq", "-f": "field", "--field": "field", "-F": "rawfield", "--raw-field": "rawfield"}}, 1)
-    if pos == ["user"]:
+    pos, o = flags(args[1:], {{"-X": "method", "--method": "method", "--input": "input", "-q": "jq", "--jq": "jq", "-f": "field", "--field": "field", "-F": "rawfield", "--raw-field": "rawfield"}}, 1, ("--paginate",))
+    if pos == ["user"] or pos == ["graphql"]:
         die("HTTP 403: Resource not accessible by integration (the workflow token is an installation token)")
-    if pos == ["graphql"]:
-        q = o.get("field") or o.get("rawfield") or ""
-        if "viewer" not in q or "login" not in q:
-            die(f"fake gh: unsupported graphql query: {{q}}")
-        save()
-        login = st.get("login", "pipeline-bot")
-        if o.get("jq") in (".data.viewer.login", ".data.viewer.login // empty"):
-            print(login)
-        elif o.get("jq"):
-            die(f"fake gh: unsupported graphql jq: {{o.get('jq')}}")
-        else:
-            print(json.dumps({{"data": {{"viewer": {{"login": login}}}}}}))
-        sys.exit(0)
     prefix = "repos/{{owner}}/{{repo}}/"
     if len(pos) != 1 or not pos[0].startswith(prefix):
         die(f"HTTP 404: Not Found ({{pos}})")
@@ -221,6 +216,20 @@ elif args[:1] == ["api"]:
         names = subprocess.run(["git", "-C", origin, "diff", "--no-renames", "--name-only", base, head], capture_output=True, text=True, check=True).stdout.split()
         save()
         print(json.dumps({{"status": status, "files": [{{"filename": n, "status": "modified"}} for n in names]}}))
+    elif method == "GET" and len(parts) == 3 and parts[0] == "issues" and parts[1].isdigit() and parts[2] == "comments" and set(q) <= {{"per_page", "page"}}:
+        if os.path.exists(os.path.join(os.environ["FAKE"], "gh-fail-comments")):
+            die("HTTP 502: Server Error")
+        n = int(parts[1])
+        issue = next((i for i in st["issues"] if i["number"] == n), None)
+        if issue is None:
+            die("HTTP 404: Not Found")
+        per = int(q.get("per_page", "30"))
+        comments = issue.get("comments", [])
+        pages = [comments[i:i + per] for i in range(0, len(comments), per)] or [[]]
+        if not o.get("--paginate"):
+            pages = pages[:1]
+        save()
+        print("\\n".join(json.dumps(p) for p in pages))
     else:
         die(f"HTTP 404: Not Found ({{method}} {{pos[0]}})")
 else:
@@ -405,7 +414,7 @@ class Rig:
         self.checkout = tmp / "checkout"
         subprocess.run(["git", "clone", "-q", "--branch", "main", str(self.origin), str(self.checkout)], check=True, env={**os.environ, **IDENT})
         self.save({"issues": [], "deployments": [], "runs": [], "jobs": {}, "dispatches": [], "calls": [], "main": self.to,
-                   "labels": ["deploy-halt", "infra-drift"], "login": "pipeline-bot"})
+                   "labels": ["deploy-halt", "infra-drift"], "login": "github-actions[bot]"})
 
     def g(self, where, *args):
         return subprocess.run(["git", "-C", str(where), *args], capture_output=True, text=True, check=True, env={**os.environ, **IDENT}).stdout.strip()
@@ -460,11 +469,14 @@ class Rig:
         st["issues"].append({"number": len(st["issues"]) + 1, "title": title, "body": body, "labels": list(labels), "state": state, "comments": []})
         self.save(st)
 
-    def comment(self, number, body, login=None):
+    def comment(self, number, body, login=None, kind=None):
         st = self.state()
         issue = next(i for i in st["issues"] if i["number"] == number)
-        issue["comments"].append({"author": {"login": login or st.get("login", "pipeline-bot")}, "body": body,
-                                  "createdAt": f"2026-12-25T00:00:{len(issue['comments']):02d}Z"})
+        who = login or st.get("login", "github-actions[bot]")
+        if kind is None:
+            kind = "Bot" if who == st.get("login", "github-actions[bot]") else "User"
+        issue["comments"].append({"user": {"login": who, "type": kind}, "body": body,
+                                  "created_at": stamp(len(issue["comments"]))})
         self.save(st)
 
     def run(self, workflow, sha, status="completed", conclusion="success", event="push", jobs=None):
@@ -484,7 +496,7 @@ class Rig:
         (self.fake / name).write_text(text)
 
     def env(self, extra=None, path=None):
-        env = {k: v for k, v in os.environ.items() if k not in ("AWS_PROFILE", "GH_TOKEN", "GITHUB_TOKEN", "FBX_DEPLOY_ACCEPT", "FBX_PILOT_RELEASE")}
+        env = {k: v for k, v in os.environ.items() if k not in ("AWS_PROFILE", "GH_TOKEN", "GITHUB_TOKEN", "FBX_DEPLOY_ACCEPT", "FBX_DEPLOY_ACTOR", "FBX_PILOT_RELEASE")}
         env.update(IDENT)
         env.update({"PATH": path or f"{self.bin}:{os.environ['PATH']}", "FAKE": str(self.fake), "FAKE_ORIGIN": str(self.origin), "FBX_PILOT_CONFIG": str(self.tmp / "config"),
                     "FBX_DEPLOY_LOGS": str(self.tmp / "logs"), "RUNNER_TEMP": str(self.tmp / "runner"),
@@ -708,7 +720,7 @@ def acceptance_follows_the_pipeline_comment(tmp):
     if rc != 0 or "WAIT idle containers" not in out.splitlines() or r.state()["issues"][0]["labels"] != list(ACCEPTED):
         return [f"the accepting run should write the comment, label the halt and wait: {rc} {r.state()['issues']} {out[-300:]}"]
     comments = r.state()["issues"][0]["comments"]
-    if not any(c["author"]["login"] == r.state()["login"] and c["body"] == f"accepted-stops: {PLAN_STOPS} head: {r.to}" for c in comments):
+    if not any(c["user"]["login"] == r.state()["login"] and c["user"]["type"] == "Bot" and c["body"] == f"accepted-stops: {PLAN_STOPS} head: {r.to}" for c in comments):
         problems.append(f"the accepting run should record the accepted stops and main's head in one comment: {comments}")
     st = r.state()
     st["issues"][0]["body"] = "stops: something:else\ncommit: x\n"
@@ -769,21 +781,79 @@ def a_comment_from_another_login_is_ignored(tmp):
     return problems
 
 
-def the_workflow_token_reads_the_login_from_the_viewer(tmp):
+def the_pipeline_bot_rest_comment_is_accepted(tmp):
     problems = []
-    r = Rig(tmp / "accept-app-token")
-    st = r.state()
-    st["login"] = "github-actions[bot]"
-    r.save(st)
+    r = Rig(tmp / "accept-rest-bot")
     r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
     r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
     rc, out = r.go()
-    calls = r.state()["calls"]
     inputs = r.lines("auto-input-calls.jsonl")
+    calls = r.state()["calls"]
+    if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or not inputs or inputs[-1][3:] != ["--accept", PLAN_STOPS] or r.open_issues():
+        problems.append(f"a REST-shaped comment by github-actions[bot] of type Bot should accept the plan and deploy: {rc} {inputs[-1:]} {out[-300:]}")
+    if any(c[:2] == ["api", "graphql"] for c in calls) or any(c[:2] == ["api", "user"] for c in calls):
+        problems.append(f"the run should read no viewer or user login, only the REST comments: {calls[:3]}")
+    return problems
+
+
+def only_a_bot_with_the_pipeline_login_accepts(tmp):
+    problems = []
+    for name, login, kind in (("person", "rahul", "User"), ("no-suffix", "github-actions", "Bot"), ("other-bot", "other-bot[bot]", "Bot")):
+        r = Rig(tmp / f"accept-ignored-{name}")
+        r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+        r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}", login=login, kind=kind)
+        rc, out = r.go()
+        if rc != 0 or r.calls() or r.lines("auto-input-calls.jsonl") or r.posted() or "waits for a person" not in out:
+            problems.append(f"an accepted-stops comment by {login} ({kind}) should not accept: {rc} {out[-300:]}")
+    return problems
+
+
+def another_actor_accepts_only_its_bot_comment(tmp):
+    problems = []
+    r = Rig(tmp / "accept-other-actor")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    r.comment(1, "accepted-stops: tasks:sshd head: " + r.to, login="other-bot[bot]", kind="Bot")
+    r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
+    rc, out = r.go({"FBX_DEPLOY_ACTOR": "other-bot[bot]"})
+    inputs = r.lines("auto-input-calls.jsonl")
+    if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or not inputs or inputs[-1][3:] != ["--accept", "tasks:sshd"]:
+        problems.append(f"FBX_DEPLOY_ACTOR should accept only that bot's comment, not the newer pipeline one: {rc} {inputs[-1:]} {out[-300:]}")
+    g = Rig(tmp / "accept-other-actor-ignores-pipeline")
+    g.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    g.comment(1, f"accepted-stops: {PLAN_STOPS} head: {g.to}")
+    rc, out = g.go({"FBX_DEPLOY_ACTOR": "other-bot[bot]"})
+    if rc != 0 or g.calls() or g.lines("auto-input-calls.jsonl") or g.posted() or "waits for a person" not in out:
+        problems.append(f"with FBX_DEPLOY_ACTOR set, the default github-actions[bot] comment should not accept: {rc} {out[-300:]}")
+    return problems
+
+
+def comments_beyond_one_page_are_read(tmp):
+    problems = []
+    r = Rig(tmp / "accept-pages")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    r.comment(1, "accepted-stops: tasks:sshd head: " + r.to)
+    for i in range(35):
+        r.comment(1, f"note {i}", login="rahul", kind="User")
+    r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
+    rc, out = r.go()
+    inputs = r.lines("auto-input-calls.jsonl")
+    asked = [c for c in r.state()["calls"] if c[:1] == ["api"] and c[1].split("/")[-1] == "comments"]
     if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or not inputs or inputs[-1][3:] != ["--accept", PLAN_STOPS]:
-        problems.append(f"a run with the workflow's installation token should accept from the pipeline's viewer login comment and deploy: {rc} {inputs[-1:]} {out[-300:]}")
-    if not any(c[:2] == ["api", "graphql"] for c in calls) or any(c[:2] == ["api", "user"] for c in calls):
-        problems.append(f"the run should read its login with gh api graphql viewer alone, never gh api user: {calls[:2]}")
+        problems.append(f"the newest matching comment on a later page should win: {rc} {inputs[-1:]} {out[-300:]}")
+    if not asked or "--paginate" not in asked[0]:
+        problems.append(f"open plan comments should be read with gh api --paginate: {asked}")
+    return problems
+
+
+def an_unreadable_comment_list_stops_the_run(tmp):
+    problems = []
+    r = Rig(tmp / "accept-comments-fail")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
+    r.touch("gh-fail-comments")
+    rc, out = r.go()
+    if rc != 1 or r.calls() or r.lines("auto-input-calls.jsonl") or r.posted() or "could not read the comments" not in out or "waits for a person" in out:
+        problems.append(f"a failed comments read should stop the run with its reason, never treat it as no comments: {rc} {out[-300:]}")
     return problems
 
 
@@ -1550,7 +1620,8 @@ def workflow_reads_only_main(tmp):
 CASES = (halt_in_force, an_accepted_plan_deploys_after_its_wait, an_unlabelled_plan_halt_still_waits, an_acceptance_never_passes_another_halt,
          an_acceptance_main_outgrew_is_retired, acceptance_follows_the_pipeline_comment, a_hand_label_without_a_comment_does_not_accept,
          a_tabbed_body_that_says_accepted_does_not_accept, a_comment_from_another_login_is_ignored, a_crash_after_the_comment_leaves_a_hand_label_unaccepted,
-         the_workflow_token_reads_the_login_from_the_viewer, the_newest_plan_halt_supersedes_the_older,
+         the_pipeline_bot_rest_comment_is_accepted, only_a_bot_with_the_pipeline_login_accepts, another_actor_accepts_only_its_bot_comment,
+         comments_beyond_one_page_are_read, an_unreadable_comment_list_stops_the_run, the_newest_plan_halt_supersedes_the_older,
          the_accepted_label_is_created_before_it_is_added, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed,
          evidence_pending_or_failed, plan_needed, stack_success,
          stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block, page_state_after_a_resolved_failure,
@@ -1577,7 +1648,7 @@ def main():
                 print(f"FAIL {case.__name__}: {p}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue, reads the pipeline login through the graphql viewer, binds an accepted plan halt to the pipeline's own accepted-stops comment and its deploy-accepted label, clears a hand-added label before the comment, creates the label before adding it, and passes a plan halt only with accept equal to its stops and no other halt open, closing older open plan halts as superseded; "
+    print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue, reads open plan comments through REST and binds an accepted plan halt to the pipeline's own accepted-stops comment and its deploy-accepted label, clears a hand-added label before the comment, creates the label before adding it, and passes a plan halt only with accept equal to its stops and no other halt open, closing older open plan halts as superseded; "
           f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; finds the stack release across pages and never falls back once deployments exist; "
           f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, and ends 1 with no halt on failed evidence or a failed snapshot run, never starting one twice; "
           f"opens a plan halt with the command that clears it; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
