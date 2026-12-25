@@ -72,6 +72,25 @@ KEPT = """
   return { rows, active: a && a.dataset && a.dataset.receipt ? { key: a.dataset.receipt, ...band(a) } : null };
 }
 """
+REDRAWS = """
+([want, wait]) => new Promise((done, failed) => {
+  const list = document.getElementById("open-orders");
+  let n = 0;
+  const seen = new MutationObserver(() => {
+    n += 1;
+    if (n >= want) {
+      seen.disconnect();
+      done(n);
+    }
+  });
+  seen.observe(list, { childList: true });
+  setTimeout(() => {
+    seen.disconnect();
+    failed(new Error(`Open orders was redrawn ${n} times, not ${want}`));
+  }, wait);
+})
+"""
+ACTIVE_LABEL = "() => document.activeElement && document.activeElement.getAttribute('aria-label')"
 WORDMARK = """
 () => {
   const mark = document.querySelector(".wordmark");
@@ -707,6 +726,69 @@ def focus_kept(page):
         expect(count).to_have_text(str(int(n) - 1))
         done.append(unmoved(name, size, before, page.evaluate(KEPT, "#open-orders")["active"], held["key"]))
     b.passed(f"{name}: at {' and '.join(done)} cancelling the focused order through the API moved focus to the next order's Receipt, which took its place inside the clear area")
+
+    name = "OP3e a_focused_cancel_button_keeps_focus_across_redraws_and_enter_cancels_its_own_order"
+    done = []
+    for size in (PHONE, DESKTOP):
+        rows = orders_view(page, size)
+        inside = [r for r in rows if clear(r)]
+        if not inside:
+            b.fail(f"{name}: at {size} no open order has its Receipt inside the clear area")
+        order = inside[0]["key"].removeprefix("o:")
+        label = f"Cancel order {order}"
+        page.locator(f'#open-orders button[aria-label="{label}"]').focus()
+        if page.evaluate(ACTIVE_LABEL) != label:
+            b.fail(f"{name}: at {size} focusing {label} left focus on {page.evaluate(ACTIVE_LABEL)!r}")
+        redraws = page.evaluate(REDRAWS, [2, b.WAIT_MS])
+        if page.evaluate(ACTIVE_LABEL) != label:
+            b.fail(f"{name}: at {size} after {redraws} redraws of Open orders focus left {label} for {page.evaluate(ACTIVE_LABEL)!r}")
+        others = {r["key"] for r in page.evaluate(KEPT, "#open-orders")["rows"]} - {f"o:{order}"}
+        n = count.inner_text()
+        page.keyboard.press("Enter")
+        expect(count).to_have_text(str(int(n) - 1))
+        expect(b.status_line(page)).to_contain_text(f"order {order} cancelled")
+        left = {r["key"] for r in page.evaluate(KEPT, "#open-orders")["rows"]}
+        if left != others:
+            b.fail(f"{name}: at {size} Enter on {label} left orders {sorted(left)}, not every other order {sorted(others)}")
+        done.append(f"{size['width']}x{size['height']}")
+    b.passed(f"{name}: at {' and '.join(done)} a focused Cancel button kept focus across two redraws of Open orders, and Enter then cancelled that order and no other")
+
+    name = "OP3f a_focused_cancel_follows_its_order_and_never_lands_on_another_orders_cancel"
+    done = []
+    for size in (PHONE, DESKTOP):
+        rows = orders_view(page, size)
+        inside = [i for i, r in enumerate(rows) if clear(r) and i > 0 and i + 1 < len(rows)]
+        if not inside:
+            b.fail(f"{name}: at {size} no open order with one above and one below has its Receipt inside the clear area")
+        i = inside[0]
+        order = rows[i]["key"].removeprefix("o:")
+        label = f"Cancel order {order}"
+        page.locator(f'#open-orders button[aria-label="{label}"]').focus()
+        n = count.inner_text()
+        api_cancel(page, rows[i - 1]["key"])
+        expect(count).to_have_text(str(int(n) - 1))
+        moved = [r["key"] for r in page.evaluate(KEPT, "#open-orders")["rows"]].index(f"o:{order}")
+        if moved != i - 1 or page.evaluate(ACTIVE_LABEL) != label:
+            b.fail(f"{name}: at {size} after the order above went, order {order} is at row {moved} (was {i}) and focus is on {page.evaluate(ACTIVE_LABEL)!r}, not {label}")
+        placed = page.evaluate(KEPT, "#open-orders")["rows"][moved + 1]["key"]
+        n = count.inner_text()
+        api_cancel(page, f"o:{order}")
+        expect(count).to_have_text(str(int(n) - 1))
+        if page.evaluate(KEPT, "#open-orders")["rows"][moved]["key"] != placed:
+            b.fail(f"{name}: at {size} order {placed} did not take the place of the cancelled order {order}")
+        active = page.evaluate(ACTIVE_LABEL) or ""
+        heading = page.evaluate("() => document.activeElement && document.activeElement.id")
+        if active.startswith("Cancel order") or heading != "h-c-orders":
+            b.fail(f"{name}: at {size} when order {order} went, focus moved to {active or heading!r}, not the Open orders heading")
+        before = {r["key"] for r in page.evaluate(KEPT, "#open-orders")["rows"]}
+        n = count.inner_text()
+        page.keyboard.press("Enter")
+        page.evaluate(REDRAWS, [2, b.WAIT_MS])
+        after = {r["key"] for r in page.evaluate(KEPT, "#open-orders")["rows"]}
+        if count.inner_text() != n or after != before:
+            b.fail(f"{name}: at {size} Enter after order {order} went changed the open orders from {sorted(before)} to {sorted(after)}")
+        done.append(f"{size['width']}x{size['height']}")
+    b.passed(f"{name}: at {' and '.join(done)} a focused Cancel kept focus when its order moved up a row; when its order went, focus moved to the Open orders heading, not the next order's Cancel, and Enter cancelled nothing")
 
     name = "OP3d a_focused_history_entry_keeps_its_place_when_a_record_arrives"
     done = []
