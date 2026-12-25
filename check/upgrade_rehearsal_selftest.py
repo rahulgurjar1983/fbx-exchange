@@ -1089,8 +1089,9 @@ def split_run():
     old, new = "1" * 40, "2" * 40
     commits = ur.image_commits(old, new)
     need(commits == {"from-exchange": old, "from-front": old, "to-exchange": new, "to-front": new, "minio": new, "chrony": new,
-                     "older-exchange": ur.PRE_S2A_READER}, f"each shared image is labelled with the commit it was built from: {commits}")
-    labels = {names[k]: commits[k] for k in keys}
+                     "older-exchange": None}, f"each shared image but the pinned older reader is labelled with the commit it was built from: {commits}")
+    labels = {names[k]: commits[k] or "" for k in keys}
+    need(ur.image_problems({**labels, names["older-exchange"]: ""}.get, names, commits) == [], "the pinned older reader needs no label, only to be there")
     need(ur.image_problems(labels.get, names, commits) == [], "images present with their commits pass")
     gone = dict(labels)
     del gone[names["to-exchange"]]
