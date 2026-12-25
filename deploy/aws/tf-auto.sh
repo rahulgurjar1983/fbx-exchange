@@ -67,9 +67,10 @@ apply() {
   return 2
 }
 
+fence="$(printf '\140\140\140')"
 body() {
   if [ -s "$summary" ]; then
-    printf '%s\n\n```\n%s\n```\n\nRun: %s\n' "$1" "$(cat "$summary")" "$run_url"
+    printf '%s\n\n%s\n%s\n%s\n\nRun: %s\n' "$1" "$fence" "$(cat "$summary")" "$fence" "$run_url"
   else
     printf '%s\n\nThe plan or apply failed before a summary existed; the run says where it stopped.\n\nRun: %s\n' "$1" "$run_url"
   fi

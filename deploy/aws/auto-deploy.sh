@@ -417,12 +417,12 @@ failed_step="$(grep -oE '^FAIL [A-Za-z0-9-]{1,20}:' "$log" | tail -n 1 | sed -E 
 [ -n "$failed_step" ] || failed_step="$(grep -oE '^(STOP|CLOSED) [A-Za-z0-9-]{1,20}:' "$log" | tail -n 1 | sed -E 's/^[A-Z]+ //; s/:$//')" || true
 [ -n "$failed_step" ] || failed_step="unknown"
 case "$log_failed:$kind:$rc" in
-  yes:*) reason=log-write-failed ;;
+  yes:*) reason="log-write-failed" ;;
   *:*:130 | *:*:143) reason=interrupted ;;
-  *:stack:46) reason=snapshot-breach ;;
-  *:page:2) reason=page-lock-held ;;
-  *:page:*) reason=page-failed ;;
-  *) reason=rollout-failed ;;
+  *:stack:46) reason="snapshot-breach" ;;
+  *:page:2) reason="page-lock-held" ;;
+  *:page:*) reason="page-failed" ;;
+  *) reason="rollout-failed" ;;
 esac
 status failure "failed $id ($reason)" || say "could not record the failure status of deployment $dep"
 title="deploy-halt (failed): $kind rollout exited $rc at $failed_step [rollout $id]"
