@@ -521,13 +521,19 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
    leftovers himself with Trezor Suite on his own computer, with what V21.3 names he needs; those
    transfers are outside this spec's rules, and V19.3's statements apply only to exchange
    operations while the journal is open. Before the owner spends from the house address after
-   closing, he checks each live attempt listed in the acknowledgement: on Bitcoin, whether the
-   journaled transaction id is confirmed or one of its inputs is spent; on USDT, whether the house
-   nonce is used. If he wants a live attempt dead, he spends one of its inputs (Bitcoin, with the
-   wallet's coin control) or sends any transaction at that nonce (Ethereum). That is his own act
-   with his own wallet. He may note their transaction ids beside the closing evidence. Dust that
-   costs more to move than it is worth may be left by the owner's choice; it is listed in the
-   final reconciliation (V17.3).
+   closing, he checks each live attempt listed in the acknowledgement from finalized chain
+   evidence, as V19.4 states: on Bitcoin, whether a finalized transaction spends one of its inputs,
+   the journaled transaction id meaning paid and another transaction id spending an input meaning
+   dead; on USDT, whether a finalized transaction from the house address at that nonce is the
+   journaled unsigned transaction (paid, with V8's evidence), a failed execution or an empty
+   self-send (dead), or otherwise uncertain (resolved only by 1m:342-348 and 1zzc). A pending
+   transaction is not evidence: a pending replacement can lose to the original withdrawal, and a
+   confirmation can be reorganized, so he waits until it is final. If he wants a live attempt dead,
+   he spends one of its inputs (Bitcoin, with the wallet's coin control) or sends any transaction
+   at that nonce (Ethereum), and waits until that transaction is final. That is his own act with
+   his own wallet. He may note their transaction ids beside the closing evidence. Dust that costs
+   more to move than it is worth may be left by the owner's choice; it is listed in the final
+   reconciliation (V17.3).
 
 ### V18. Launch
 
