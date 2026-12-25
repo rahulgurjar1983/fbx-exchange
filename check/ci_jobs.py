@@ -85,6 +85,9 @@ USAGE_STEP_KEYS = {"name", "uses", "with"}
 USAGE_TIMEOUT_MAX = 15
 USAGE_QUIET = (21 * 60, 2 * 60 + 30)
 SECRETS = re.compile(r"\bsecrets\b")
+DEPLOY_LABEL = "fbx-deploy"
+DEPLOY_FILES = {"deploy-pilot.yml", "infra-pilot.yml"}
+DEPLOY_REFUSED_TRIGGERS = {"push", "pull_request", "pull_request_target", "merge_group", "workflow_call"}
 CRATE_PATHS = [
     "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs", "crates/fbx-server/src/ledgers.rs",
     "crates/fbx-io/src/archive.rs", "crates/fbx-api/src/service.rs", "crates/fbx-api/src/http.rs", "crates/fbx-new/src/lib.rs",
@@ -610,15 +613,85 @@ def usage_problems(workflow, jobs, name):
     return found
 
 
+def could_take_the_deploy_runner(runs_on):
+    if isinstance(runs_on, dict):
+        if "group" in runs_on:
+            return "names a runner group, which could hold it"
+        runs_on = runs_on.get("labels", [])
+    labels = [runs_on] if isinstance(runs_on, str) else runs_on
+    if not isinstance(labels, list):
+        return f"names {runs_on!r}, which is not a label list"
+    if any(not isinstance(label, str) or "${{" in label for label in labels):
+        return "takes its labels from an expression, which could name it"
+    if set(labels) <= {DEPLOY_LABEL}:
+        return f"asks for no label but {DEPLOY_LABEL!r}"
+    return None
+
+
+def deploy_label_problems(workflow, jobs, name):
+    if name in DEPLOY_FILES:
+        return []
+    found = []
+    for text in texts(workflow):
+        if DEPLOY_LABEL in text:
+            found.append(f"{name}: names {text.strip()[:120]!r}; only {sorted(DEPLOY_FILES)} may name the deploy runner label {DEPLOY_LABEL!r}")
+            break
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        if "runs-on" not in job:
+            uses = str(job.get("uses", ""))
+            if uses and not uses.startswith("./"):
+                found.append(f"{name} job {job_id}: calls {uses}, a workflow outside this repo whose jobs could pick the deploy runner")
+            continue
+        why = could_take_the_deploy_runner(job["runs-on"])
+        if why:
+            found.append(f"{name} job {job_id}: could run on the deploy runner, whose only label is {DEPLOY_LABEL!r}: its runs-on {why}")
+    return found
+
+
+def deploy_problems(workflow, jobs, name):
+    found = []
+    top = run_defaults(workflow)
+    if top.get("shell") != STEP_SHELL:
+        found.append(f"{name}: defaults.run.shell is {top.get('shell')!r}, not {STEP_SHELL!r}, so a cancelled step would leave its processes")
+    if "working-directory" in top:
+        found.append(f"{name}: defaults.run.working-directory moves {STEP_SHELL!r} off the checkout")
+    found += knob_problems(workflow, name)
+    found += env_problems(workflow, name)
+    refused = sorted(set(triggers(workflow)) & DEPLOY_REFUSED_TRIGGERS)
+    if refused:
+        found.append(f"{name}: runs on {refused}; a workflow holding deploy credentials never runs for a push, a pull request or another workflow's call")
+    if workflow.get("permissions") != {}:
+        found.append(f"{name}: top permissions are {workflow.get('permissions')!r}, not {{}}; its job asks for what it needs")
+    for job_id, job in jobs.items():
+        where = f"{name} job {job_id}"
+        if not isinstance(job, dict):
+            found.append(f"{where}: is not a mapping")
+            continue
+        found += soft_problems(job, where)
+        if job.get("runs-on") != DEPLOY_LABEL:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {DEPLOY_LABEL!r} alone")
+        found += image_and_port_problems(job, where)
+        found += env_problems(job, where)
+        found += step_problems(job.get("steps"), where)
+        found += knob_problems(job, where)
+        found += shell_problems(job, job.get("steps"), where)
+    return found
+
+
 def workflow_problems(workflow, name, root=ROOT):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
         return [f"{name}: no jobs"]
+    labels = deploy_label_problems(workflow, jobs, name)
     if name == HOSTED_FILE:
-        return hosted_problems(workflow, jobs, name)
+        return labels + hosted_problems(workflow, jobs, name)
     if name == USAGE_FILE:
-        return usage_problems(workflow, jobs, name)
-    found = []
+        return labels + usage_problems(workflow, jobs, name)
+    if name in DEPLOY_FILES:
+        return deploy_problems(workflow, jobs, name)
+    found = labels
     top = run_defaults(workflow)
     if top.get("shell") != STEP_SHELL:
         found.append(f"{name}: defaults.run.shell is {top.get('shell')!r}, not {STEP_SHELL!r}, so a cancelled step would leave its processes")
@@ -732,7 +805,9 @@ def main():
         f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned; "
         f"{HOSTED_FILE} alone runs on {HOSTED_RUNNER!r}, only on {HOSTED_TRIGGERS!r}, with contents: read and no job permissions, its tool home {HOSTED_TOOLS!r}, no slot step, and of the cache actions only {sorted(HOSTED_CACHES)}, pinned like every other action; "
-        f"{USAGE_FILE} alone runs {USAGE_USES} ({USAGE_VERSION}), its one step in its one job, on {HOSTED_RUNNER!r}, weekly and by hand, with no top permissions, only {USAGE_GRANTS!r} on the job, no secret and only the inputs {USAGE_WITH!r}"
+        f"{USAGE_FILE} alone runs {USAGE_USES} ({USAGE_VERSION}), its one step in its one job, on {HOSTED_RUNNER!r}, weekly and by hand, with no top permissions, only {USAGE_GRANTS!r} on the job, no secret and only the inputs {USAGE_WITH!r}; "
+        f"only {sorted(DEPLOY_FILES)} name the deploy runner label {DEPLOY_LABEL!r}, each of their jobs on it alone, never for {sorted(DEPLOY_REFUSED_TRIGGERS)}, with empty top permissions, "
+        f"and no other job could run on a runner whose only label it is"
     )
 
 

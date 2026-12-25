@@ -921,9 +921,46 @@ the reason and the script's answer in its `begin` line.
 `upgrade-rehearsal`: it builds the release the pilot runs, named by the one commit in
 `deploy/aws/pilot-release`, and the commit under test, starts the first on volumes, stops it with
 the volumes kept, starts the second on them, and compares 15 named checks, then plants six breaks
-and needs each red. A pull request never runs it. After a rollout, change `deploy/aws/pilot-release`
-to the commit now live in a pull request of its own (docs class, no other job runs). To run it by
+and needs each red. A pull request never runs it. Automatic deploys record the live release as GitHub
+deployments, not in this file, so it can name an older release than the pilot runs; to rehearse from
+the live one, change it in a pull request of its own (docs class, no other job runs). To run it by
 hand on an idle box: `python3 -I check/upgrade_rehearsal.py --plants` (not between 10:30 and 13:30 AEDT).
+
+### Automatic deploys: every merge to main deploys itself
+
+Every push to `main` runs CI in full. When CI or `upgrade-snapshots` ends green on `main`, and every
+15 minutes, `.github/workflows/deploy-pilot.yml` runs `deploy/aws/auto-deploy.sh` on the runner
+labelled `fbx-deploy`. Runs go one at a time. Merges that land during a deploy collapse into the
+newest commit, so not every commit between them is deployed. The script:
+
+- stops quietly while an open issue carries the label `deploy-halt`;
+- deploys `main`'s head from the last successful GitHub deployment in environment `pilot` (or, before
+  the first one, from `deploy/aws/pilot-release`);
+- starts `upgrade-snapshots` once when a format path moved, and waits for its end;
+- needs CI evidence for the head, then asks `deploy/aws/rollout/auto_input.py` for the input;
+- runs `pilot-rollout.sh <id> all <head> <input> --wait`, or `page-release.sh` for a page-only change;
+- records the deployment as in progress, then success or failure.
+
+Any failure, an F1 to F3 breach among them, opens a `deploy-halt` issue. That issue names the
+rollout id, the failing line and the logs, and nothing retries or rolls back. The issue blocks
+every later deploy until a person closes it. A run that stops while its deployment shows in progress
+blocks the next run the same way.
+
+When the input builder names a dangerous class, the `deploy-halt (plan)` issue quotes the stops and
+the one command that clears them: `gh workflow run deploy-pilot.yml --ref main -f accept=<names>`.
+That run proceeds while that issue is open and closes it on success.
+
+After a person recovers the host by hand, record what it runs, then close the issue:
+
+```
+gh api -X POST "repos/{owner}/{repo}/deployments/<id>/statuses" -f state=success -f environment=pilot -f description="stack <rollout id>"
+gh api "repos/{owner}/{repo}/deployments?environment=pilot&per_page=5"
+```
+
+The control on the deploy runner is its runner group. The group allows only `deploy-pilot.yml` and
+`infra-pilot.yml` at `refs/heads/main` of this repository. Read it back with
+`gh api orgs/<org>/actions/runner-groups/1`. `check/ci_jobs.py` is a second line: no other
+workflow may name `fbx-deploy` or ask for labels that runner could match.
 
 **An upgrade rollout is one command (plan 1zv).** From the owner's box, with the config directory
 and `AWS_PROFILE=fbx-pilot`, and a clean checkout detached at the commit:

@@ -908,7 +908,12 @@ u1() {
   git -C "$root" fetch -q origin || refuse "git fetch origin failed"
   [ -z "$(git -C "$root" rev-list "$commit..origin/main")" ] || refuse "main has moved past $commit; re-read the diff and rehearse what main now holds"
   evidence "$commit" >/dev/null
-  [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
+  if [ -n "${FBX_PILOT_RELEASE:-}" ]; then
+    [[ "$FBX_PILOT_RELEASE" =~ ^[0-9a-f]{40}$ ]] || refuse "FBX_PILOT_RELEASE is '$FBX_PILOT_RELEASE', not a full 40-hex commit"
+    [ "$FBX_PILOT_RELEASE" = "$from" ] || refuse "FBX_PILOT_RELEASE, the release GitHub's pilot deployments record, is $FBX_PILOT_RELEASE, not the input's from, $from"
+  else
+    [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
+  fi
   said="$(python3 -I "$here/rollout/tasks.py" "$input" "$commit" 2>&1)" || refuse "the input's expected_changed_tasks do not match the diff from $from to $commit: $(tr '\n' ' ' <<<"$said")"
   facts="$(host_script facts "$id")"
   readers_first "$facts"
@@ -1169,6 +1174,10 @@ u12() {
     echo "-- unproven: whether a tester noticed the outage; the catch-up path for more than 50 rows; real tester feedback"
   } > "$record_file"
   chmod 600 "$record_file"
+  if [ -n "${FBX_PILOT_RELEASE:-}" ]; then
+    pass "the record is in $record_file; FBX_PILOT_RELEASE is set, so the caller records the release as a GitHub deployment and no pilot-release pull request is opened; identities: none lost since U7, $new new"
+    return
+  fi
   if [ "$(git -C "$root" show origin/main:deploy/aws/pilot-release 2>/dev/null)" = "$commit" ]; then
     pass "the record is in $record_file and main already names $commit in deploy/aws/pilot-release; identities: none lost since U7, $new new"
     return
