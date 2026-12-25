@@ -128,6 +128,8 @@ elif args[:2] == ["issue", "edit"]:
     save()
     print(f"https://github.com/owner/repo/issues/{{found[0]['number']}}")
 elif args[:2] == ["label", "create"]:
+    if os.path.exists(os.path.join(os.environ["FAKE"], "gh-fail-label-create")):
+        die("HTTP 502: Server Error")
     pos, o = flags(args[2:], {{"--color": "color", "-c": "color", "--description": "description", "-d": "description"}}, 1, ("--force", "-f"))
     if not pos:
         die("label create takes one name")
@@ -144,12 +146,21 @@ elif args[:2] == ["workflow", "run"]:
     st["runs"].append({{"id": 7000 + len(st["runs"]), "workflow": pos[0], "head_sha": st["main"], "status": "queued", "conclusion": None, "event": "workflow_dispatch"}})
     save()
 elif args[:1] == ["api"]:
-    pos, o = flags(args[1:], {{"-X": "method", "--method": "method", "--input": "input", "-q": "jq", "--jq": "jq"}}, 1)
+    pos, o = flags(args[1:], {{"-X": "method", "--method": "method", "--input": "input", "-q": "jq", "--jq": "jq", "-f": "field", "--field": "field", "-F": "rawfield", "--raw-field": "rawfield"}}, 1)
     if pos == ["user"]:
-        if o.get("jq") != ".login":
-            die("fake gh: api user takes -q .login")
+        die("HTTP 403: Resource not accessible by integration (the workflow token is an installation token)")
+    if pos == ["graphql"]:
+        q = o.get("field") or o.get("rawfield") or ""
+        if "viewer" not in q or "login" not in q:
+            die(f"fake gh: unsupported graphql query: {{q}}")
         save()
-        print(st.get("login", "pipeline-bot"))
+        login = st.get("login", "pipeline-bot")
+        if o.get("jq") in (".data.viewer.login", ".data.viewer.login // empty"):
+            print(login)
+        elif o.get("jq"):
+            die(f"fake gh: unsupported graphql jq: {{o.get('jq')}}")
+        else:
+            print(json.dumps({{"data": {{"viewer": {{"login": login}}}}}}))
         sys.exit(0)
     prefix = "repos/{{owner}}/{{repo}}/"
     if len(pos) != 1 or not pos[0].startswith(prefix):
@@ -755,6 +766,43 @@ def a_comment_from_another_login_is_ignored(tmp):
     inputs = n.lines("auto-input-calls.jsonl")
     if rc != 0 or len(n.calls("pilot-rollout.sh")) != 1 or not inputs or inputs[-1][3:] != ["--accept", PLAN_STOPS]:
         problems.append(f"a newer accepted-stops comment by another login should be ignored in favour of the pipeline's: {rc} {inputs[-1:]} {out[-300:]}")
+    return problems
+
+
+def the_workflow_token_reads_the_login_from_the_viewer(tmp):
+    problems = []
+    r = Rig(tmp / "accept-app-token")
+    st = r.state()
+    st["login"] = "github-actions[bot]"
+    r.save(st)
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
+    rc, out = r.go()
+    calls = r.state()["calls"]
+    inputs = r.lines("auto-input-calls.jsonl")
+    if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or not inputs or inputs[-1][3:] != ["--accept", PLAN_STOPS]:
+        problems.append(f"a run with the workflow's installation token should accept from the pipeline's viewer login comment and deploy: {rc} {inputs[-1:]} {out[-300:]}")
+    if not any(c[:2] == ["api", "graphql"] for c in calls) or any(c[:2] == ["api", "user"] for c in calls):
+        problems.append(f"the run should read its login with gh api graphql viewer alone, never gh api user: {calls[:2]}")
+    return problems
+
+
+def a_crash_after_the_comment_leaves_a_hand_label_unaccepted(tmp):
+    problems = []
+    r = Rig(tmp / "accept-crash-hand-label")
+    st = r.state()
+    st["labels"].append("deploy-accepted")
+    r.save(st)
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    r.touch("gh-fail-label-create")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": PLAN_STOPS})
+    issue = r.state()["issues"][0]
+    if rc != 1 or not any(c["body"] == f"accepted-stops: {PLAN_STOPS} head: {r.to}" for c in issue["comments"]) or "could not create the deploy-accepted label" not in out:
+        return [f"the accepting run should write the accepted-stops comment and stop when the next label step fails: {rc} {issue['comments']} {out[-300:]}"]
+    (r.fake / "gh-fail-label-create").unlink()
+    rc, out = r.go()
+    if rc != 0 or r.calls() or r.lines("auto-input-calls.jsonl") or r.posted() or "waits for a person" not in out:
+        problems.append(f"after a crash between the comment and the label, the hand-added label must not accept the plan: {rc} {r.state()['issues']} {out[-300:]}")
     return problems
 
 
@@ -1501,7 +1549,8 @@ def workflow_reads_only_main(tmp):
 
 CASES = (halt_in_force, an_accepted_plan_deploys_after_its_wait, an_unlabelled_plan_halt_still_waits, an_acceptance_never_passes_another_halt,
          an_acceptance_main_outgrew_is_retired, acceptance_follows_the_pipeline_comment, a_hand_label_without_a_comment_does_not_accept,
-         a_tabbed_body_that_says_accepted_does_not_accept, a_comment_from_another_login_is_ignored, the_newest_plan_halt_supersedes_the_older,
+         a_tabbed_body_that_says_accepted_does_not_accept, a_comment_from_another_login_is_ignored, a_crash_after_the_comment_leaves_a_hand_label_unaccepted,
+         the_workflow_token_reads_the_login_from_the_viewer, the_newest_plan_halt_supersedes_the_older,
          the_accepted_label_is_created_before_it_is_added, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed,
          evidence_pending_or_failed, plan_needed, stack_success,
          stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block, page_state_after_a_resolved_failure,
@@ -1528,7 +1577,7 @@ def main():
                 print(f"FAIL {case.__name__}: {p}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue, binds an accepted plan halt to the pipeline's own accepted-stops comment and its deploy-accepted label, creates the label before adding it, and passes a plan halt only with accept equal to its stops and no other halt open, closing older open plan halts as superseded; "
+    print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue, reads the pipeline login through the graphql viewer, binds an accepted plan halt to the pipeline's own accepted-stops comment and its deploy-accepted label, clears a hand-added label before the comment, creates the label before adding it, and passes a plan halt only with accept equal to its stops and no other halt open, closing older open plan halts as superseded; "
           f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; finds the stack release across pages and never falls back once deployments exist; "
           f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, and ends 1 with no halt on failed evidence or a failed snapshot run, never starting one twice; "
           f"opens a plan halt with the command that clears it; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
