@@ -1,7 +1,12 @@
+import hashlib
 import json
+import os
+import posixpath
 import re
 import subprocess
 import sys
+import tomllib
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -13,11 +18,32 @@ ALWAYS = ["changes", "docs", "ci-gate"]
 FOLLOWERS = {"docs", "page"}
 COMPARE_FILES_CAP = 300
 SNAPSHOTS = "upgrade-snapshots"
-FORMAT_PATHS = ["Cargo.lock", "crates/fbx-budget/src/lib.rs", "crates/fbx-io/src", "crates/fbx-journal", "crates/fbx-server/src"]
 SHA = re.compile(r"[0-9a-f]{40}")
+ROOT = Path(__file__).resolve().parent.parent
+SNAPSHOT_EVENTS = {"schedule", "workflow_dispatch", "push"}
+SNAPSHOT_WORKFLOW = f".github/workflows/{SNAPSHOTS}.yml"
+DEFINITION = "check/ci_release_evidence.py"
+POINTER = "deploy/aws/pilot-release"
+FRESH_S = 36 * 3600
+NOW = "FBX_EVIDENCE_NOW"
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
+NOT_READ = ("README.md", ".gitignore", "docs", "specs", "clippy.toml", "deny.toml")
+INERT = ("deploy/front/site",)
+TOOLING = (".github", "check", "fuzz", "deploy/aws", "deploy/pilot", "deploy/pilot-cert", "deploy/staging", "deploy/recovery")
+SEPARATE_TARGETS = ("tests", "examples", "benches")
+BUILD_ROOT = re.compile(r"\bcargo build\b[^\n]*?\s-p\s+([A-Za-z0-9_-]+)")
+WORD = re.compile(r"[A-Za-z0-9_.\-/]+")
+JOINED = re.compile(r"""(["'])[^"'\n]+\1\)?(?:\s*/\s*(["'])[^"'\n]+\2)+""")
+IMPORT = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))", re.M)
+QUOTED = re.compile(r"""["']([^"'\n]+)["']""")
+RUST_READS = re.compile(r"""\b\w*(?:include|embed)\w*!\s*[(\[{]\s*b?r?#*"([^"]*)"|#\[path\s*=\s*"([^"]*)"\]""")
 
 
 class ApiError(Exception):
+    pass
+
+
+class GitError(Exception):
     pass
 
 
@@ -70,32 +96,275 @@ def changed(evidence, target):
     return sorted({f["filename"] for f in files} | {f["previous_filename"] for f in files if f.get("previous_filename")}), None
 
 
-def formats(name):
-    return any(name == p or name.startswith(p + "/") for p in FORMAT_PATHS)
+def under(path, prefixes):
+    return any(path == p or path.startswith(p + "/") for p in prefixes)
 
 
-def snapshot_verdict(target):
-    runs = completed(f"{SNAPSHOTS}.yml")
+def words(path, text):
+    if path.endswith((".md", ".log")):
+        return []
+    if path.endswith(".rs") and not path.endswith("build.rs"):
+        return [w for m in RUST_READS.finditer(text) for w in WORD.findall(m.group(1) or m.group(2) or "")]
+    joined = ["/".join(QUOTED.findall(m.group(0))) for m in JOINED.finditer(text)]
+    return WORD.findall(text) + joined
+
+
+def modules(path, text):
+    if not path.endswith(".py"):
+        return set()
+    found = set()
+    for m in IMPORT.finditer(text):
+        for name in (m.group(1) or m.group(2)).split(","):
+            found.add(name.strip().split(".")[0])
+    return found
+
+
+def candidates(path, word):
+    here = posixpath.dirname(path)
+    tries = [word.lstrip("/"), posixpath.join(here, word.lstrip("/"))]
+    head, _, rest = word.partition("/")
+    if head and rest.startswith(".."):
+        tries.append(posixpath.join(here, rest))
+    out = set()
+    for raw in tries:
+        n = posixpath.normpath(raw)
+        if n not in (".", "") and not n.startswith(".."):
+            out.add(n)
+    return out
+
+
+def separate_target(path):
+    parts = path.split("/")
+    return len(parts) > 3 and parts[0] == "crates" and parts[2] in SEPARATE_TARGETS
+
+
+def home(path):
+    return next((t for t in TOOLING if under(path, [t])), None)
+
+
+class Tree:
+    def __init__(self, root=ROOT):
+        self.root, self.listed, self.blobs, self.sets, self.said = root, {}, {}, {}, {}
+
+    def git(self, *args, data=None):
+        try:
+            r = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, input=data, timeout=300, check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise GitError(f"git {' '.join(args)}: {e}") from e
+        if r.returncode != 0:
+            raise GitError(f"git {' '.join(args)} exited {r.returncode}: {r.stderr.decode(errors='replace').strip()[-300:]}")
+        return r.stdout
+
+    def entries(self, sha):
+        if sha not in self.listed:
+            self.git("cat-file", "-e", f"{sha}^{{commit}}")
+            found = {}
+            for item in self.git("ls-tree", "-r", "-z", "--full-tree", sha).split(b"\0"):
+                if item:
+                    head, path = item.split(b"\t", 1)
+                    mode, _, oid = head.decode().split(" ")
+                    found[path.decode()] = (mode, oid)
+            self.listed[sha] = found
+        return self.listed[sha]
+
+    def read(self, oids):
+        need = sorted({o for o in oids if o not in self.blobs})
+        if need:
+            out, at = self.git("cat-file", "--batch", data="".join(f"{o}\n" for o in need).encode()), 0
+            for oid in need:
+                end = out.index(b"\n", at)
+                head = out[at:end].decode().split(" ")
+                if len(head) != 3 or head[0] != oid:
+                    raise GitError(f"git cat-file --batch answered {out[at:end][:80]!r} for {oid}")
+                size = int(head[2])
+                self.blobs[oid] = out[end + 1:end + 1 + size]
+                at = end + 2 + size
+        return [self.blobs[o] for o in oids]
+
+    def text(self, sha, path):
+        entry = self.entries(sha).get(path)
+        if entry is None:
+            return None
+        try:
+            return self.read([entry[1]])[0].decode()
+        except UnicodeDecodeError:
+            return None
+
+    def references(self, path, oid):
+        key = (path, oid)
+        if key not in self.said:
+            try:
+                text = self.read([oid])[0].decode()
+            except UnicodeDecodeError:
+                text = ""
+            said = set(words(path, text))
+            tree_like = path.endswith((".yaml", ".yml")) or posixpath.basename(path).endswith("Dockerfile")
+            files = {c for w in said for c in candidates(path, w)}
+            dirs = [c for w in said if tree_like and w.startswith(".") for c in candidates(path, w)]
+            names = {posixpath.basename(w) for w in said if "." in posixpath.basename(w)}
+            self.said[key] = files, dirs, names, {f"{m}.py" for m in modules(path, text)}
+        return self.said[key]
+
+    def crates_outside(self, sha):
+        entries = self.entries(sha)
+        dockerfile, lock = self.text(sha, "Dockerfile"), self.text(sha, "Cargo.lock")
+        roots = BUILD_ROOT.findall(dockerfile or "")
+        try:
+            packages = tomllib.loads(lock or "")["package"]
+            local = {p["name"]: [d.split(" ")[0] for d in p.get("dependencies", [])] for p in packages if "source" not in p}
+            dirs = {}
+            for path in entries:
+                parts = path.split("/")
+                if len(parts) == 3 and parts[0] == "crates" and parts[2] == "Cargo.toml":
+                    dirs[tomllib.loads(self.text(sha, path) or "")["package"]["name"]] = "/".join(parts[:2])
+        except (tomllib.TOMLDecodeError, KeyError, TypeError, AttributeError):
+            return set(), "Cargo.lock or a crate's Cargo.toml cannot be read, so every crate is an input"
+        if not roots or any(r not in local for r in roots) or set(dirs) != set(local):
+            return set(), f"the Dockerfile builds {roots}, which Cargo.lock's workspace packages {sorted(local)} do not place, so every crate is an input"
+        closure, queue = set(), list(roots)
+        while queue:
+            name = queue.pop()
+            if name in local and name not in closure:
+                closure.add(name)
+                queue += local[name]
+        outside = [dirs[n] for n in sorted(local) if n not in closure]
+        manifests = {f"{d}/Cargo.toml" for d in outside}
+        return {p for p in entries if under(p, outside) and p not in manifests}, f"the exchange image builds {roots}, whose Cargo.lock closure leaves out {outside}"
+
+    def inputs(self, sha):
+        if sha in self.sets:
+            return self.sets[sha]
+        entries = self.entries(sha)
+        outside, _ = self.crates_outside(sha)
+        placed = {}
+        for path in entries:
+            if path in (SNAPSHOT_WORKFLOW, DEFINITION) or under(path, INERT):
+                continue
+            if under(path, NOT_READ):
+                placed[path] = "not read"
+            elif under(path, TOOLING) or path in outside or separate_target(path):
+                placed[path] = "tooling"
+        chosen = {p for p in entries if p not in placed and not under(p, INERT)}
+        queue = sorted(chosen - {DEFINITION})
+        while queue:
+            self.read([entries[p][1] for p in queue])
+            found = set()
+            tooling = [p for p, k in placed.items() if k == "tooling"]
+            for path in queue:
+                files, dirs, names, imported = self.references(path, entries[path][1])
+                found |= {c for c in files if c in placed}
+                where = home(path)
+                found |= {p for p in tooling if under(p, dirs) or posixpath.basename(p) in imported
+                          or (where and posixpath.basename(p) in names and under(p, [where]))}
+            queue = sorted(found)
+            for path in queue:
+                del placed[path]
+            chosen |= found
+        self.sets[sha] = {p: entries[p] for p in chosen}
+        return self.sets[sha]
+
+    def digest(self, sha, without=None):
+        listed = "".join(f"{m} {o} {p}\n" for p, (m, o) in sorted(self.inputs(sha).items()) if p != without)
+        return hashlib.sha256(("fbx-snapshot-inputs-v1\n" + listed).encode()).hexdigest()
+
+    def differ(self, a, b, without=None):
+        x, y = self.inputs(a), self.inputs(b)
+        return sorted(p for p in set(x) | set(y) if x.get(p) != y.get(p) and p != without)
+
+
+def stamp(text):
+    try:
+        return datetime.strptime(str(text), STAMP).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def now_utc():
+    text = os.environ.get(NOW)
+    if text is None:
+        return datetime.now(timezone.utc)
+    at = stamp(text)
+    if at is None:
+        raise GitError(f"{NOW}={text!r} is not a time written like 2026-12-25T12:00:00Z")
+    return at
+
+
+def snapshot_runs():
+    runs = api(f"{REPO}/actions/workflows/{SNAPSHOTS}.yml/runs?branch=main&status=completed&per_page=100").get("workflow_runs")
+    if not isinstance(runs, list):
+        raise ApiError(f"the {SNAPSHOTS} runs answer has no workflow_runs list")
+    return sorted((r for r in runs if r.get("event") in SNAPSHOT_EVENTS and r.get("head_branch") == "main" and r.get("path") == SNAPSHOT_WORKFLOW),
+                  key=lambda r: str(r.get("updated_at") or r.get("created_at")), reverse=True)
+
+
+def listed(paths):
+    return ", ".join(paths[:20]) + (f" and {len(paths) - 20} more" if len(paths) > 20 else "")
+
+
+def snapshot_cover(target, host=None, tree=None):
+    tree = tree or Tree()
+    hours = FRESH_S // 3600
+    runs = snapshot_runs()
     if not runs:
-        return False, [f"no completed {SNAPSHOTS} run (schedule or workflow_dispatch) on main among the last 100 completed runs"]
-    run = latest_on(runs, target)
+        return False, [f"no completed {SNAPSHOTS} run (schedule, workflow_dispatch or push) on main among the last 100 completed runs"]
+    now = now_utc()
+    for r in runs:
+        if stamp(r.get("updated_at")) is None:
+            return False, [f"{SNAPSHOTS} run {r.get('id')} on {r.get('head_sha')} has no end time ({r.get('updated_at')!r}), so its age cannot be judged"]
+    fresh = [r for r in runs if (now - stamp(r["updated_at"])).total_seconds() <= FRESH_S]
+    if not fresh:
+        return False, [f"none of the {len(runs)} completed {SNAPSHOTS} runs ended within {hours} h of {now.strftime(STAMP)} (the newest ended "
+                       f"{runs[0]['updated_at']}): the pilot's journal has grown since"]
+    for r in fresh:
+        if not SHA.fullmatch(str(r.get("head_sha"))):
+            raise ApiError(f"{SNAPSHOTS} run {r.get('id')} has no 40-hex head_sha")
+    want = None
+    run = None
+    for r in fresh:
+        if r["head_sha"] == target:
+            run = r
+            break
+        want = want or tree.digest(target)
+        if tree.digest(r["head_sha"]) == want:
+            run = r
+            break
     if run is None:
-        return False, [f"none of the {len(runs)} completed {SNAPSHOTS} runs is on {target} or an ancestor of it"]
-    why = [f"the latest {SNAPSHOTS} run on {target} or an ancestor is run {run['id']} on {run['head_sha']}"]
+        newest = fresh[0]["head_sha"]
+        return False, [f"the snapshot inputs digest of {target} is {want}; none of the {len(fresh)} {SNAPSHOTS} runs that ended within {hours} h is on a commit "
+                       f"with that digest; the newest, run {fresh[0]['id']} on {newest} (digest {tree.digest(newest)}), differs in "
+                       f"{listed(tree.differ(newest, target))}"]
+    sha = run["head_sha"]
+    age = (now - stamp(run["updated_at"])).total_seconds() / 3600
+    same = "it is the candidate itself" if sha == target else f"its snapshot inputs digest {tree.digest(sha)} equals the digest of {target}, {want}"
+    why = [f"the newest {SNAPSHOTS} run within {hours} h with the snapshot inputs of {target} is run {run['id']} on {sha}, ended {run['updated_at']} "
+           f"({age:.1f} h before {now.strftime(STAMP)}); {same}"]
     if run.get("conclusion") != "success":
         return False, why + [f"it ended {run.get('conclusion')!r}, not success; an older green run does not count"]
     ended = job_ends(run).get(SNAPSHOTS)
     if ended != "success":
         return False, why + [f"its {SNAPSHOTS} job ended {ended!r}, not success"]
-    if run["head_sha"] == target:
-        return True, why + [f"its {SNAPSHOTS} job succeeded on the target"]
-    names, cap = changed(run["head_sha"], target)
-    if names is None:
-        return False, why + [cap]
-    moved = [n for n in names if formats(n)]
-    if moved:
-        return False, why + [f"since {run['head_sha']}, {len(moved)} journal or snapshot format path(s) changed: {', '.join(moved[:20])}"]
-    return True, why + [f"since {run['head_sha']}, {len(names)} changed path(s), none a journal or snapshot format path"]
+    if host is not None:
+        pointer = (tree.text(sha, POINTER) or "").strip()
+        if not SHA.fullmatch(pointer):
+            return False, why + [f"{POINTER} at {sha} does not name one commit, so the release run {run['id']} upgraded from is unknown"]
+        if host == pointer:
+            why.append(f"it upgraded from {pointer}, the release the host runs")
+        else:
+            a, b = tree.digest(host, POINTER), tree.digest(pointer, POINTER)
+            if a != b:
+                return False, why + [f"it upgraded from {pointer} ({POINTER} at {sha}), but the host runs {host}, whose snapshot inputs digest without "
+                                     f"{POINTER} is {a}, not {b}: {listed(tree.differ(host, pointer, POINTER))} differ"]
+            why.append(f"it upgraded from {pointer}, and the host's {host} has the same snapshot inputs digest without {POINTER}, {a}")
+    return True, why + [f"its {SNAPSHOTS} job succeeded"]
+
+
+def snapshot_verdict(target):
+    return snapshot_cover(target)
+
+
+def needs_snapshots(host, target):
+    ok, why = snapshot_cover(target, host)
+    return ("no" if ok else "yes"), [f"to deploy {target} on a host running {host}"] + why
 
 
 def full_verdict(target):
@@ -138,12 +407,23 @@ def verdict(target):
 
 
 def main():
+    if sys.argv[1:2] == ["needs-snapshots"]:
+        if len(sys.argv) != 4 or not all(SHA.fullmatch(a) for a in sys.argv[2:]):
+            print("usage: ci_release_evidence.sh needs-snapshots <host's 40-hex commit> <candidate's 40-hex commit>", file=sys.stderr)
+            sys.exit(2)
+        try:
+            said, why = needs_snapshots(sys.argv[2], sys.argv[3])
+        except (ApiError, GitError, KeyError, TypeError, AttributeError, ValueError) as e:
+            print(f"FAIL: the snapshot evidence could not be read: {e}", file=sys.stderr)
+            sys.exit(2)
+        print(f"{said} " + "; ".join(why))
+        sys.exit(0)
     if len(sys.argv) != 2 or not SHA.fullmatch(sys.argv[1]):
         print("usage: ci_release_evidence.sh <40-hex commit sha>", file=sys.stderr)
         sys.exit(2)
     try:
         ok, why = verdict(sys.argv[1])
-    except (ApiError, ci_classes.TableError, KeyError, TypeError, AttributeError) as e:
+    except (ApiError, GitError, ci_classes.TableError, KeyError, TypeError, AttributeError) as e:
         print(f"FAIL: the evidence could not be read: {e}", file=sys.stderr)
         sys.exit(2)
     print(("yes: " if ok else "no: ") + "; ".join(why))

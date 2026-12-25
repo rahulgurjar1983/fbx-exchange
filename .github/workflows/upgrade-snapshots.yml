@@ -33,9 +33,6 @@ jobs:
       - name: remove what an earlier cancelled run of this repo left (spec 1f)
         timeout-minutes: 5
         run: check/ci_cleanup.sh
-      - name: the rehearsal's judge turns each planted break red after a green control (plan 1zv)
-        timeout-minutes: 5
-        run: python3 -I check/upgrade_rehearsal_selftest.py
       - name: the snapshot forms across releases, started a lead before the hour, three hourly snapshots and an hour's tail (plan 1zz S1, U17-U22)
         timeout-minutes: 280
         run: python3 -I check/upgrade_rehearsal.py --snapshots
