@@ -312,6 +312,7 @@ class Rig:
         for phase in ("before", "after"):
             (self.fake / "host" / phase).mkdir(parents=True, exist_ok=True)
             (self.fake / "host" / phase / "facts.txt").write_text(canned(phase, COMMIT)["facts"])
+            (self.fake / "host" / phase / "lock.txt").write_text(canned(phase, COMMIT)["lock"])
 
     def bucket(self, name, rows):
         (self.fake / f"bucket-{name}").write_text("".join("\t".join(r) + "\n" for r in rows))
@@ -2329,7 +2330,7 @@ def roll_host_script_arguments(rig):
     for line in lines:
         parts = line.split(" ", 2)
         name, args = parts[1], (parts[2] if len(parts) > 2 else "").split()
-        want = {"facts": [["r"]], "chain": None, "backup": [["r", "run"]], "prepull": None, "lock": [["take", "rollout"], ["drop", "rollout"]]}.get(name, [[]])
+        want = {"facts": [["r"]], "chain": None, "backup": [["r", "run"]], "prepull": None, "lock": [["take", "rollout-r"], ["drop", "rollout-r"]]}.get(name, [[]])
         if name == "chain":
             ok = len(args) == 1 and args[0].isdigit()
         elif name == "prepull":
@@ -2341,8 +2342,8 @@ def roll_host_script_arguments(rig):
     if not lines:
         problems.append("no host script ran")
     for mode in ("take", "drop"):
-        if f"hostscript lock {mode} rollout" not in lines:
-            problems.append(f"the rollout should {mode} the host lock (lock.sh {mode} rollout), so a page release cannot run while it is open: {sorted(set(lines))[:8]}")
+        if f"hostscript lock {mode} rollout-r" not in lines:
+            problems.append(f"the rollout should {mode} the host lock under its own id (lock.sh {mode} rollout-r), so a page release cannot run while it is open: {sorted(set(lines))[:8]}")
     check("R.21", "each_host_script_gets_its_own_arguments_first", problems)
 
 
@@ -2377,7 +2378,7 @@ if a[0] == "inspect" and a[1] != "-f":
     for name in a[1:]:
         c = st["containers"][name]
         cfg = c.get("inspect", {})
-        out.append({"Name": "/" + name, "Id": c.get("cid", name),
+        out.append({"Name": "/" + name, "Id": c.get("cid", name), "Image": c.get("id", ""),
                     "Config": {"Image": c.get("ref", ""), "Labels": c.get("labels", {}), "Env": c.get("env", []), "Entrypoint": cfg.get("entrypoint"),
                                "Cmd": cfg.get("command"), "User": cfg.get("user", "")},
                     "HostConfig": {"NetworkMode": cfg.get("network_mode", "fbx_default"), "ReadonlyRootfs": cfg.get("read_only", False), "Tmpfs": cfg.get("tmpfs")},
@@ -2403,6 +2404,8 @@ if a[0] == "inspect":
                          ("{{.State.Health.Status}}", "healthy"), ("{{.State.Status}}", "running")):
         out = out.replace(token, value)
     print(out)
+elif a[:2] == ["image", "inspect"] and a[2] != "-f":
+    print(json.dumps([{"Id": ref, "Config": st.get("image_cfg", {}).get(ref, {})} for ref in a[2:]]))
 elif a[:2] == ["image", "inspect"]:
     ref = a[-1]
     if ref not in st["images"]:
@@ -6192,12 +6195,20 @@ def page_host(rig, name, plant=None):
     base = f"{REGISTRY}/fbx-front@{digest('fbx-front', COMMIT)}"
     files = ",".join(f"{opt}/deploy/{f}" for f in ("compose.yaml", "compose.cert.yaml", "compose.pilot.yaml"))
     caddy = {"type": "bind", "source": f"{opt}/deploy/Caddyfile.pilot", "target": "/etc/caddy/Caddyfile"}
+    postgres, exchange = (f"{REGISTRY}/{r}@{digest(r, COMMIT)}" for r in ("fbx-postgres", "fbx-exchange"))
     h.state["model"] = {"exchange": {"environment": {"FBX_LISTEN": "127.0.0.1:8080", "FBX_ACCOUNT_OPEN_MAX": None}, "network_mode": "service:net"},
-                        "net": {"entrypoint": ["sleep", "infinity"], "environment": {}},
-                        "front": {"network_mode": "service:net", "volumes": [caddy]}}
-    shown = {"exchange": {"network_mode": "container:fbx-net-1"}, "net": {"entrypoint": ["sleep", "infinity"]},
-             "front": {"network_mode": "container:fbx-net-1", "mounts": [{"Type": "bind", "Source": caddy["source"], "Destination": caddy["target"]}]}}
-    for c, service in (("fbx-exchange-1", "exchange"), ("fbx-net-1", "net"), ("fbx-front-1", "front")):
+                        "net": {"entrypoint": ["sleep", "infinity"], "environment": {}, "user": "65532:65532"},
+                        "front": {"network_mode": "service:net", "volumes": [caddy]},
+                        "postgres": {"image": postgres, "volumes": [{"type": "volume", "source": "postgres", "target": "/var/lib/postgresql/data"}]},
+                        "install": {"image": exchange}}
+    shown = {"exchange": {"network_mode": "container:fbx-net-1"}, "net": {"entrypoint": ["sleep", "infinity"], "user": "65532:65532"},
+             "front": {"network_mode": "container:fbx-net-1", "user": "65532:65532",
+                       "mounts": [{"Type": "bind", "Source": caddy["source"], "Destination": caddy["target"]}, {"Type": "volume", "Name": "a" * 64, "Destination": "/srv/cache"}]},
+             "postgres": {"mounts": [{"Type": "volume", "Name": "postgres", "Destination": "/var/lib/postgresql/data"}]}, "install": {}}
+    h.state["image_cfg"] = {i: {"User": "65532:65532", "Volumes": {"/srv/cache": {}}} for i in ("sha256:f1", "sha256:pulled")}
+    h.state["containers"]["fbx-postgres-1"]["ref"] = postgres
+    h.state["containers"]["fbx-install-1"]["ref"] = exchange
+    for c, service in (("fbx-exchange-1", "exchange"), ("fbx-net-1", "net"), ("fbx-front-1", "front"), ("fbx-postgres-1", "postgres"), ("fbx-install-1", "install")):
         h.state["containers"][c]["labels"] = {"com.docker.compose.service": service, "com.docker.compose.project.working_dir": f"{opt}/deploy",
                                               "com.docker.compose.project.config_files": files}
         h.state["containers"][c]["inspect"] = shown[service]
@@ -6221,7 +6232,11 @@ def host_page_switch_replaces_the_front_alone(rig):
             ("net-setting", lambda h: h.state["model"]["net"]["environment"].update(TZ="UTC"), "fbx-net-1 (net): the setting TZ"),
             ("unit", lambda h: h.state.update(envfiles=""), "does not read"),
             ("up-fails", lambda h: h.state.update(up_fails="before"), "docker compose up of the front failed"),
-            ("up-half", lambda h: h.state.update(up_fails="after"), "docker compose up of the front failed"))
+            ("up-half", lambda h: h.state.update(up_fails="after"), "docker compose up of the front failed"),
+            ("user-drift", lambda h: h.state["containers"]["fbx-front-1"]["inspect"].update(user="0:0"), "fbx-front-1 (front): the user"),
+            ("orphan", lambda h: h.state["containers"].update({"fbx-old-1": dict(h.state["containers"]["fbx-install-1"], labels={"com.docker.compose.service": "old"})}),
+             "is not a service of the files"),
+            ("missing", lambda h: h.state["model"].update(kratos={}), "the service kratos, but no container of it"))
     for name, plant, refused in rows:
         h, opt, base = page_host(rig, name, plant)
         rc, out, err = h.run("page", "switch", PAGE_NEW, "3" * 40)
@@ -6237,6 +6252,19 @@ def host_page_switch_replaces_the_front_alone(rig):
             problems.append(f"{name}: switch should refuse before any change, saying {refused!r}: {rc} {err[-300:]} {ups} {page!r}")
         if name.startswith("up-") and (rc == 0 or refused not in err or page or front != base or not kept):
             problems.append(f"{name}: a failed Compose up should leave page.env as it was (none) and the old front serving: {rc} {err[-300:]} {page!r} {front}")
+    for name, fails in (("kept", "before"), ("replaced", None)):
+        older = f"{REGISTRY}/fbx-front@{digest('fbx-front', '2' * 40)}"
+        before = f"FBX_PAGE_IMAGE={older}\nFBX_PAGE_COMMIT={'2' * 40}\n"
+        h, opt, base = page_host(rig, f"had-{name}", lambda h: h.state.update(up_fails=fails) if fails else None)
+        (opt / "page.env").write_text(before)
+        inode = (opt / "page.env").stat().st_ino
+        rc, out, err = h.run("page", "switch", PAGE_NEW, "3" * 40)
+        left = sorted(x.name for x in opt.glob("page.env.*"))
+        page = text(opt / "page.env")
+        if fails and (rc == 0 or page != before or left):
+            problems.append(f"a failed Compose up over an earlier page release should leave page.env byte for byte as it was and no temporary file: {rc} {page!r} {left} {err[-200:]}")
+        if not fails and (rc != 0 or page != f"FBX_PAGE_IMAGE={PAGE_NEW}\nFBX_PAGE_COMMIT={'3' * 40}\n" or (opt / "page.env").stat().st_ino == inode or left):
+            problems.append(f"switch should rename a new page.env into place, not write over the old one, and leave no temporary file: {rc} {page!r} {left} {err[-200:]}")
     h, opt, base = page_host(rig, "half-way", lambda h: h.state["containers"]["fbx-front-1"].update(ref=PAGE_NEW, id="sha256:pulled"))
     h.state["images"][PAGE_NEW] = "sha256:pulled"
     h.save()
@@ -6247,13 +6275,49 @@ def host_page_switch_replaces_the_front_alone(rig):
     check("G.8", "the_host_switch_makes_only_the_front_again_refuses_any_drift_and_puts_page_env_back_when_compose_fails", problems)
 
 
+def roll_holds_its_own_lock_at_every_step_that_changes_the_host(rig):
+    problems = []
+    held = []
+    for step in ("U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8", "U7", "U8", "U9", "U10"):
+        rc, out, err = rig.go(step=step)
+        if rc != 0:
+            problems.append(f"{step} exited {rc}: {(out + err)[-200:]}")
+            break
+        if "take rollout-r" in rig.hostscript_args("lock"):
+            held.append(step)
+        if [a for a in rig.hostscript_args("lock") if a != "take rollout-r"]:
+            problems.append(f"{step} used the host lock under another name or dropped it: {rig.hostscript_args('lock')}")
+    if held != ["U1", "U3", "U4", "U6", "W8", "U9"]:
+        problems.append(f"the rollout should hold the lock rollout-r at U1 and at each later step that changes the host (U3, U4, U6, W8, U9), not {held}")
+    check("G.13", "a_rollout_holds_the_host_lock_under_its_own_id_at_every_step_that_changes_the_host", problems)
+
+
+def w8_without_an_input_holds_the_lock_until_it_passes(rig):
+    problems = []
+    rc, out, err = rig.run("bare", "W8", COMMIT)
+    log = rig.log().splitlines()
+    locks = [l for l in log if l.startswith("hostscript lock ")]
+    play = next((i for i, l in enumerate(log) if l.startswith("pilot-play.sh ")), None)
+    if rc != 0 or locks != ["hostscript lock take rollout-bare", "hostscript lock drop rollout-bare"] or play is None \
+            or not log.index(locks[0]) < play < log.index(locks[1]):
+        problems.append(f"W8 without an input should take the lock rollout-bare before the play and drop it after it passes: {rc} {locks} {err[-200:]}")
+    (rig.fake / "fail-play").touch()
+    rc, out, err = rig.run("bare-fails", "W8", COMMIT)
+    (rig.fake / "fail-play").unlink()
+    locks = [l for l in rig.log().splitlines() if l.startswith("hostscript lock ")]
+    if rc == 0 or locks != ["hostscript lock take rollout-bare-fails"]:
+        problems.append(f"a failed W8 without an input should keep its lock, so no page release runs on a host it left half changed: {rc} {locks}")
+    check("B.18", "w8_without_an_input_holds_the_host_lock_from_before_the_play_until_it_passes", problems)
+
+
 def host_lock_is_shared_by_rollouts_and_page_releases(rig):
     problems = []
     h = HostRig(rig.tmp / "lock")
-    steps = (("take", "rollout", 0, "LOCK taken rollout"), ("take", "page-release-1", 1, "held by rollout"), ("take", "rollout", 0, "LOCK held rollout"),
-             ("drop", "page-release-1", 1, "not page-release-1"), ("drop", "rollout", 0, "LOCK dropped rollout"),
-             ("take", "page-release-1", 0, "LOCK taken page-release-1"), ("take", "page-release-2", 1, "held by page-release-1"),
-             ("take", "rollout", 1, "held by page-release-1"), ("drop", "page-release-1", 0, "LOCK dropped page-release-1"))
+    steps = (("take", "rollout-a", 0, "LOCK taken rollout-a"), ("take", "rollout-b", 1, "held by rollout-a"), ("take", "page-release-1", 1, "held by rollout-a"),
+             ("take", "rollout-a", 0, "LOCK held rollout-a"), ("drop", "rollout-b", 1, "not rollout-b"), ("drop", "page-release-1", 1, "not page-release-1"),
+             ("drop", "rollout-a", 0, "LOCK dropped rollout-a"), ("take", "page-release-1", 0, "LOCK taken page-release-1"),
+             ("take", "page-release-2", 1, "held by page-release-1"), ("take", "rollout-a", 1, "held by page-release-1"),
+             ("drop", "page-release-1", 0, "LOCK dropped page-release-1"))
     for mode, owner, want, says in steps:
         rc, out, err = h.run("lock", mode, owner)
         if (rc != 0) != bool(want) or says not in out + err or (rc == 0) != out.rstrip().endswith("DONE"):
@@ -6398,7 +6462,7 @@ def main():
               r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound,
               w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound,
               w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record, w8_without_an_input_reads_the_journal_rules_when_the_host_holds_a_database,
-              rollout_needs_ci_evidence)
+              rollout_needs_ci_evidence, w8_without_an_input_holds_the_lock_until_it_passes)
     parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_registry_failures_stop_u1, roll_box_checks_before_w1_and_w8,
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, host_facts_use_the_last_arming,
@@ -6427,7 +6491,8 @@ def main():
                 page_release_ships_a_page_only_change, page_release_refuses_a_rust_change, page_release_needs_green_page_jobs,
                 page_release_rolls_back_a_page_that_differs, page_release_needs_every_tool, roll_keeps_a_newer_page_release,
                 host_facts_report_a_page_release, host_page_switch_replaces_the_front_alone,
-                page_release_needs_the_job_inputs_of_the_target, page_release_waits_for_the_host_lock, host_lock_is_shared_by_rollouts_and_page_releases)
+                page_release_needs_the_job_inputs_of_the_target, page_release_waits_for_the_host_lock, host_lock_is_shared_by_rollouts_and_page_releases,
+                roll_holds_its_own_lock_at_every_step_that_changes_the_host)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
