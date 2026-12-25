@@ -6150,9 +6150,26 @@ def page_release_waits_for_the_host_lock(rig):
     check("G.11", "a_page_release_refuses_while_a_rollout_or_another_page_release_holds_the_host_lock", problems)
 
 
+PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
+
+
+def page_on_host(r, page, listed=True):
+    old = f"FACT running fbx-front-1 {REGISTRY}/fbx-front@{digest('fbx-front', FROM_SHA)} yes\n"
+    ref = f"{REGISTRY}/fbx-front@{digest('fbx-front', page)}"
+    r.host("before", "facts", lambda t: swap(t, old, f"FACT page_image {ref}\nFACT page_commit {page}\nFACT running fbx-front-1 {ref} yes\n"))
+    if listed:
+        page_task_listed(r)
+
+
+def page_task_listed(r):
+    i = json.loads(r.input.read_text())
+    i["expected_changed_tasks"] = [*i["expected_changed_tasks"], PAGE_TASK]
+    r.input.write_text(json.dumps(i))
+    (r.fake / "play-output").write_text(swap(PLAY, "TASK [Anything unchanged]", f"TASK [{PAGE_TASK}] ***\nchanged: [pilot]\nTASK [Anything unchanged]"))
+
+
 def roll_keeps_a_newer_page_release(rig):
     problems = []
-    old = f"FACT running fbx-front-1 {REGISTRY}/fbx-front@{digest('fbx-front', FROM_SHA)} yes\n"
     for name, held in (("held", True), ("older", False)):
         r = RollRig(rig.tmp / name)
         page = r.commit
@@ -6163,14 +6180,50 @@ def roll_keeps_a_newer_page_release(rig):
             r.git("commit", "-q", "-m", "a page release main does not hold")
             page = r.git("rev-parse", "HEAD").strip()
             r.git("checkout", "-q", "main")
-        ref = f"{REGISTRY}/fbx-front@{digest('fbx-front', page)}"
-        r.host("before", "facts", lambda t: swap(t, old, f"FACT page_image {ref}\nFACT page_commit {page}\nFACT running fbx-front-1 {ref} yes\n"))
+        page_on_host(r, page)
         rc, out, err = r.go()
         if held and (rc != 75 or not r.began("r", "W8") or "holds it" not in out + err):
             problems.append(f"a rollout of a commit that holds the page release should pass U1 with the front already newer and go on: {rc} {(out + err)[-400:]}")
         if not held and (rc == 0 or "would put an older page back" not in out + err or r.began("r", "U2")):
             problems.append(f"a rollout of a commit that does not hold the page release should stop at U1: {rc} {(out + err)[-400:]}")
     check("G.6", "a_full_rollout_after_a_page_release_keeps_the_newer_page", problems)
+
+
+def roll_input_names_the_page_env_task_exactly_when_the_host_has_a_page_release(rig):
+    problems = []
+    for name, page, listed, says in (("page-unlisted", True, False, "add it to the input's expected_changed_tasks"),
+                                     ("none-listed", False, True, "remove it from the input's expected_changed_tasks")):
+        for step in ("U1", "W8"):
+            r = RollRig(rig.tmp / f"{name}-{step}")
+            if page:
+                page_on_host(r, r.commit, listed=False)
+            if listed:
+                page_task_listed(r)
+            rc, out, err = r.go(step=step)
+            if rc == 0 or says not in out + err or PAGE_TASK not in out + err or "pilot-play.sh" in r.log() or r.hostscript_args("lock") and step == "U1":
+                problems.append(f"{name}: {step} should refuse before anything changes, naming the task and saying to {says.split(' it ')[0]} it: {rc} {(out + err)[-300:]} {r.hostscript_args('lock')}")
+    check("G.14", "u1_and_w8_refuse_an_input_that_does_not_name_the_page_env_task_exactly_when_the_host_has_a_page_release", problems)
+
+
+def roll_u1_refusal_takes_no_lock(rig):
+    problems = []
+    rig.host("before", "facts", lambda t: t.replace(digest("fbx-exchange", FROM_SHA), digest("fbx-exchange", "2" * 40)))
+    rc, out, err = rig.go(step="U1")
+    if rc == 0 or "live is not the release" not in out + err or rig.hostscript_args("lock"):
+        problems.append(f"a U1 refusal should leave the host lock untaken, so the next rollout id is not blocked: {rc} {rig.hostscript_args('lock')} {(out + err)[-200:]}")
+    check("G.16", "a_u1_refusal_takes_no_host_lock", problems)
+
+
+def page_release_keeps_the_lock_when_its_rollback_does_not_prove(rig):
+    problems = []
+    r = page_rig(rig, "rollback-fails")
+    (r.fake / "site-2" / "app.js").write_text("console.log('other')\n")
+    (r.fake / "site-3" / "app.js").write_text("console.log('neither')\n")
+    rc, out, err = page_go(r)
+    locks = r.hostscript_args("lock")
+    if rc != 2 or "stays held" not in err or len(locks) != 1 or not locks[0].startswith("take page-release-"):
+        problems.append(f"a rollback that does not prove should exit 2 and keep the host lock: {rc} {locks} {err[-300:]}")
+    check("G.15", "a_page_release_whose_rollback_does_not_prove_keeps_the_host_lock", problems)
 
 
 def host_facts_report_a_page_release(rig):
@@ -6196,15 +6249,17 @@ def page_host(rig, name, plant=None):
     files = ",".join(f"{opt}/deploy/{f}" for f in ("compose.yaml", "compose.cert.yaml", "compose.pilot.yaml"))
     caddy = {"type": "bind", "source": f"{opt}/deploy/Caddyfile.pilot", "target": "/etc/caddy/Caddyfile"}
     postgres, exchange = (f"{REGISTRY}/{r}@{digest(r, COMMIT)}" for r in ("fbx-postgres", "fbx-exchange"))
-    h.state["model"] = {"exchange": {"environment": {"FBX_LISTEN": "127.0.0.1:8080", "FBX_ACCOUNT_OPEN_MAX": None}, "network_mode": "service:net"},
+    h.state["model"] = {"exchange": {"environment": {"FBX_LISTEN": "127.0.0.1:8080", "FBX_ACCOUNT_OPEN_MAX": None, "FBX_PRICE": "$$5"}, "network_mode": "service:net"},
                         "net": {"entrypoint": ["sleep", "infinity"], "environment": {}, "user": "65532:65532"},
                         "front": {"network_mode": "service:net", "volumes": [caddy]},
-                        "postgres": {"image": postgres, "volumes": [{"type": "volume", "source": "postgres", "target": "/var/lib/postgresql/data"}]},
+                        "postgres": {"image": postgres, "command": ["sh", "-c", "echo $$POSTGRES_PASSWORD"],
+                                     "volumes": [{"type": "volume", "source": "postgres", "target": "/var/lib/postgresql/data"}]},
                         "install": {"image": exchange}}
     shown = {"exchange": {"network_mode": "container:fbx-net-1"}, "net": {"entrypoint": ["sleep", "infinity"], "user": "65532:65532"},
              "front": {"network_mode": "container:fbx-net-1", "user": "65532:65532",
                        "mounts": [{"Type": "bind", "Source": caddy["source"], "Destination": caddy["target"]}, {"Type": "volume", "Name": "a" * 64, "Destination": "/srv/cache"}]},
-             "postgres": {"mounts": [{"Type": "volume", "Name": "postgres", "Destination": "/var/lib/postgresql/data"}]}, "install": {}}
+             "postgres": {"command": ["sh", "-c", "echo $POSTGRES_PASSWORD"], "mounts": [{"Type": "volume", "Name": "postgres", "Destination": "/var/lib/postgresql/data"}]},
+             "install": {}}
     h.state["image_cfg"] = {i: {"User": "65532:65532", "Volumes": {"/srv/cache": {}}} for i in ("sha256:f1", "sha256:pulled")}
     h.state["containers"]["fbx-postgres-1"]["ref"] = postgres
     h.state["containers"]["fbx-install-1"]["ref"] = exchange
@@ -6212,7 +6267,7 @@ def page_host(rig, name, plant=None):
         h.state["containers"][c]["labels"] = {"com.docker.compose.service": service, "com.docker.compose.project.working_dir": f"{opt}/deploy",
                                               "com.docker.compose.project.config_files": files}
         h.state["containers"][c]["inspect"] = shown[service]
-    h.state["containers"]["fbx-exchange-1"]["env"] = [*h.state["containers"]["fbx-exchange-1"]["env"], "FBX_ACCOUNT_OPEN_MAX"]
+    h.state["containers"]["fbx-exchange-1"]["env"] = [*h.state["containers"]["fbx-exchange-1"]["env"], "FBX_ACCOUNT_OPEN_MAX", "FBX_PRICE=$5"]
     h.state["revisions"] = {PAGE_NEW: "3" * 40, base: COMMIT}
     h.state["envfiles"] = f"{opt}/host.env (ignore_errors=no)\n{opt}/page.env (ignore_errors=yes)"
     if plant:
@@ -6492,7 +6547,8 @@ def main():
                 page_release_rolls_back_a_page_that_differs, page_release_needs_every_tool, roll_keeps_a_newer_page_release,
                 host_facts_report_a_page_release, host_page_switch_replaces_the_front_alone,
                 page_release_needs_the_job_inputs_of_the_target, page_release_waits_for_the_host_lock, host_lock_is_shared_by_rollouts_and_page_releases,
-                roll_holds_its_own_lock_at_every_step_that_changes_the_host)
+                roll_holds_its_own_lock_at_every_step_that_changes_the_host, roll_input_names_the_page_env_task_exactly_when_the_host_has_a_page_release,
+                roll_u1_refusal_takes_no_lock, page_release_keeps_the_lock_when_its_rollback_does_not_prove)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
