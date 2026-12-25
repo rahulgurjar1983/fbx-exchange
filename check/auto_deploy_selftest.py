@@ -567,13 +567,13 @@ def snapshots_needed(tmp):
     s.run("upgrade-snapshots.yml", s.to, event="schedule")
     rc, out = s.go()
     if rc != 0 or s.state()["dispatches"] != [{"workflow": "upgrade-snapshots.yml", "ref": "main"}] or s.calls():
-        problems.append(f"a successful scheduled run on main's head that does not qualify should start one fresh run and never fall through to the gate: {rc} {s.state()['dispatches']} {out[-300:]}")
+        problems.append(f"a successful run on main's head that this deploy did not start and that does not qualify should start one fresh run and never fall through to the gate: {rc} {s.state()['dispatches']} {out[-300:]}")
     if [c for c in s.lines("evidence-calls.jsonl") if len(c) == 1]:
         problems.append(f"needs-snapshots yes must never reach the evidence gate: {s.lines('evidence-calls.jsonl')}")
     for conclusion in ("failure", "cancelled", "timed_out"):
         f = Rig(tmp / f"snapshots-{conclusion}")
         f.touch("needs", "yes Cargo.lock changed")
-        f.run("upgrade-snapshots.yml", f.to, event="schedule")
+        f.run("upgrade-snapshots.yml", f.to, event="workflow_dispatch")
         f.run("upgrade-snapshots.yml", f.to, conclusion=conclusion, event="workflow_dispatch")
         rc, out = f.go()
         if rc != 1 or f.state()["dispatches"] or f.calls() or f.open_issues() or f"upgrade-snapshots ended {conclusion}" not in out:
@@ -1036,7 +1036,7 @@ def evidenced(r):
     r.deployed(r.release)
     classes = __import__("tomllib").loads((r.seed / "check" / "ci_classes.toml").read_text())["classes"]
     r.run("ci.yml", r.to, event="schedule", jobs=sorted(set(classes["full"]) | {"changes", "docs", "ci-gate"}))
-    r.run("upgrade-snapshots.yml", r.to, event="schedule", jobs=["upgrade-snapshots"])
+    r.run("upgrade-snapshots.yml", r.to, event="workflow_dispatch", jobs=["upgrade-snapshots"])
 
 
 def unit_and_chrony(seed):
