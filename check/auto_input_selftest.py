@@ -120,7 +120,7 @@ def auto(repo, base, tmp, label, mutate, want_class, fields, *extra):
     return problems
 
 
-def plan(repo, base, tmp, label, mutate, want, *extra, exact=False):
+def plan(repo, base, tmp, label, mutate, want, *extra, exact=False, words=()):
     to = prepare(repo, base, label, mutate)
     if to is None:
         return [f"the {label} fixture could not be made"]
@@ -136,6 +136,9 @@ def plan(repo, base, tmp, label, mutate, want, *extra, exact=False):
     for name in want:
         if not exact and name not in got:
             problems.append(f"the stop names {sorted(got)} lack {name}: {lines[0][:400]}")
+    for word in words:
+        if word not in lines[0]:
+            problems.append(f"the PLAN line does not quote {word!r}: {lines[0][:400]}")
     if out.exists():
         problems.append("a PLAN run wrote the input file; only an AUTO run may")
     return problems
@@ -156,6 +159,21 @@ def refused(repo, base, tmp, label, mutate, words, *extra):
     if out.exists():
         problems.append("a refused accept wrote the input file")
     return problems
+
+
+def exits_2(repo, base, tmp, label, mutate, kept):
+    to = prepare(repo, base, label, mutate)
+    if to is None:
+        return [f"the {label} fixture could not be made"]
+    out = tmp / f"{label}.json"
+    (repo / kept).write_text(git(repo, "show", f"{base}:{kept}") + "\n")
+    try:
+        code, stdout, stderr = run(repo, base, to, out)
+    finally:
+        (repo / kept).unlink()
+    if code != 2 or stdout.strip() or not stderr.startswith("FAIL: "):
+        return [f"want exit 2, nothing on stdout and a FAIL line, got exit {code}: {(stdout + stderr).strip()[:300]}"]
+    return ["an exit-2 run wrote the input file"] if out.exists() else []
 
 
 def nothing(repo):
@@ -194,6 +212,11 @@ def wipe_run(repo):
     classify(repo, "Wipe the host", "host")
 
 
+def open_template(repo):
+    edit(repo, "deploy/aws/ansible/pilot-phase.yml",
+         "FBX_OPEN_REGISTRATION={{ 'true' if (invites_enforced | default(true)) in [false, 'false'] else 'false' }}", "FBX_OPEN_REGISTRATION=true")
+
+
 def without_backup_units(repo):
     path = repo / "deploy" / "aws" / "ansible" / "pilot.yml"
     text = path.read_text()
@@ -222,9 +245,9 @@ def main():
         check("a_site_template_change_lists_the_site_task_and_the_caddyfile",
               auto(repo, base, tmp, "site", lambda r: append(r, "deploy/aws/Caddyfile.pilot.j2", "\n"), "stack",
                    {"expected_changed_tasks": [*ALWAYS, "The pilot's site file"], "expected_changed_files": ["Caddyfile.pilot"]}))
-        check("a_wipe_script_merely_copied_to_the_host_deploys_alone",
-              auto(repo, base, tmp, "wipe-copy", lambda r: append(r, "deploy/aws/pilot-wipe.sh", "true\n"), "stack",
-                   {"expected_changed_tasks": [*ALWAYS, WIPE_TASK]}))
+        check("the_wipe_script_the_rollout_runs_on_the_host_stops_as_host_commands",
+              plan(repo, base, tmp, "wipe-copy", lambda r: append(r, "deploy/aws/pilot-wipe.sh", "true\n"),
+                   ["host-commands:the-script-that-wipes-the-host-s-state"], exact=True))
         check("a_recovery_script_merely_copied_to_the_host_deploys_alone",
               auto(repo, base, tmp, "recovery-copy", lambda r: append(r, "deploy/recovery/recover.sh", "true\n"), "stack",
                    {"expected_changed_tasks": [*ALWAYS, "The recovery scripts (docs/pilot-runbook.md, Recovery)"]}))
@@ -247,15 +270,15 @@ def main():
                                                                   "      FBX_LISTEN: 127.0.0.1:8080\n      FBX_LEASE_MS:\n"),
                    "stack", {"expected_changed_tasks": [*ALWAYS, "The stack's files"], "expected_changed_files": ["compose.pilot.yaml"]}))
         check("a_setting_under_a_condition_the_standing_settings_do_not_meet_is_not_new",
-              auto(repo, base, tmp, "conditional", lambda r: edit(r, "deploy/aws/ansible/pilot-phase.yml", HOST_ENV_ANCHOR,
+              plan(repo, base, tmp, "conditional", lambda r: edit(r, "deploy/aws/ansible/pilot-phase.yml", HOST_ENV_ANCHOR,
                                                                  HOST_ENV_ANCHOR + "      {% if order_cap is defined %}FBX_ORDER_CAP={{ order_cap }}\n      {% endif %}\n"),
-                   "stack", {}))
+                   ["host-commands:the-stack-s-settings"], exact=True))
         check("a_new_setting_without_a_placement_rule_stops",
               plan(repo, base, tmp, "unplaced", lambda r: edit(r, "deploy/aws/ansible/pilot-phase.yml", HOST_ENV_ANCHOR,
-                                                              HOST_ENV_ANCHOR + "      FBX_AUTO_PROBE=1\n"), ["unplaced-setting:FBX_AUTO_PROBE"], exact=True))
+                                                              HOST_ENV_ANCHOR + "      FBX_AUTO_PROBE=1\n"), ["unplaced-setting:FBX_AUTO_PROBE", "host-commands:the-stack-s-settings"], exact=True))
         check("a_removed_setting_stops",
               plan(repo, base, tmp, "removed", lambda r: edit(r, "deploy/aws/ansible/pilot-phase.yml", "      FBX_SEAL_INTERVAL_MS={{ seal_interval_ms | default(500) }}\n", ""),
-                   ["removed-setting:FBX_SEAL_INTERVAL_MS"], exact=True))
+                   ["removed-setting:FBX_SEAL_INTERVAL_MS", "host-commands:the-stack-s-settings"], exact=True))
         check("a_settings_template_construct_the_tool_cannot_read_stops",
               plan(repo, base, tmp, "jinja", lambda r: edit(r, "deploy/aws/ansible/pilot-phase.yml", HOST_ENV_ANCHOR,
                                                            HOST_ENV_ANCHOR + "      {% for x in y %}FBX_LOOP=1{% endfor %}\n"), ["unclassifiable-settings"]))
@@ -282,7 +305,8 @@ def main():
               plan(repo, base, tmp, "resolver", lambda r: edit(r, "deploy/aws/ansible/pilot-resolved.yml", "      MulticastDNS=no\n",
                                                               "      MulticastDNS=no\n      DNSSEC=no\n"), ["resolver"], exact=True))
         check("a_change_to_the_smoke_cleanup_that_runs_on_the_host_stops",
-              plan(repo, base, tmp, "smoke", lambda r: append(r, "deploy/aws/pilot-smoke-cleanup.sh", "true\n"), ["smoke-cleanup"], exact=True))
+              plan(repo, base, tmp, "smoke", lambda r: append(r, "deploy/aws/pilot-smoke-cleanup.sh", "true\n"),
+                   ["host-commands:the-smoke-and-reset-scripts"], exact=True))
         check("a_record_format_change_stops", plan(repo, base, tmp, "format", record_format, ["record-format"], exact=True))
         check("a_launch_terms_change_stops", plan(repo, base, tmp, "terms", launch_terms, ["launch-terms"], exact=True))
         check("sign_up_other_than_invited_stops", plan(repo, base, tmp, "signup", lambda r: settings(r, sign_up="open"), ["sign-up"]))
@@ -301,6 +325,79 @@ def main():
         no_backup = commit(repo, "a release without the backup units")
         check("a_release_that_brings_the_backup_units_first_stops_for_the_first_backup",
               plan(repo, no_backup, tmp, "first-backup", lambda r: git(r, "checkout", base, "--", "deploy/aws/ansible/pilot.yml"), ["first-backup"]))
+        check("sign_up_opened_in_the_settings_template_stops",
+              plan(repo, base, tmp, "open-template", open_template, ["sign-up"]))
+        check("sign_up_opened_in_the_settings_template_can_never_be_accepted",
+              refused(repo, base, tmp, "open-template-accept", open_template, ["sign-up"], "--accept", "sign-up,host-commands:the-stack-s-settings"))
+        check("sign_up_opened_in_the_compose_overlay_stops",
+              plan(repo, base, tmp, "open-compose", lambda r: edit(r, "deploy/aws/compose.pilot-identity.yaml",
+                                                                  "FBX_OPEN_REGISTRATION: ${FBX_OPEN_REGISTRATION:-false}", 'FBX_OPEN_REGISTRATION: "true"'), ["sign-up"]))
+        check("the_invite_list_dropped_from_the_exchange_stops_as_sign_up",
+              plan(repo, base, tmp, "no-invites", lambda r: edit(r, "deploy/aws/compose.pilot-identity.yaml",
+                                                                "      FBX_REGISTRATION_INVITES: /run/fbx-invites/invites\n", ""), ["sign-up"]))
+        check("a_kratos_registration_change_that_does_not_open_sign_up_stops_as_a_protected_line",
+              plan(repo, base, tmp, "kratos-registration", lambda r: edit(r, "deploy/aws/kratos.pilot.yml.j2", "      login_hints: false\n",
+                                                                         "      login_hints: true\n"), ["protected-line:kratos-registration"], exact=True,
+                   words=("login_hints: false", "login_hints: true")))
+        check("a_limit_value_edited_in_the_settings_template_stops_as_a_protected_line",
+              plan(repo, base, tmp, "limit-template", lambda r: edit(r, "deploy/aws/ansible/pilot-phase.yml",
+                                                                    "FBX_ACCOUNT_OPEN_MAX={{ account_open_max }}", "FBX_ACCOUNT_OPEN_MAX=50"),
+                   ["protected-line:account_open_max", "host-commands:the-stack-s-settings"], exact=True,
+                   words=("FBX_ACCOUNT_OPEN_MAX={{ account_open_max }}", "FBX_ACCOUNT_OPEN_MAX=50")))
+        check("the_book_limit_default_edited_in_the_play_stops_as_a_protected_line",
+              plan(repo, base, tmp, "book-default", lambda r: edit(r, "deploy/aws/ansible/pilot-inputs.yml", "default(190)", "default(150)"),
+                   ["protected-line:book_open_max", "host-commands:the-book-s-open-order-limit-190-unless-the-play-names-one-spec-1zu-section-13"], exact=True, words=("default(190)", "default(150)")))
+        check("a_changed_invite_enforcement_line_that_keeps_the_list_stops_as_a_protected_line",
+              plan(repo, base, tmp, "invites-path", lambda r: edit(r, "deploy/compose.invites.yaml", "/run/fbx-invites/invites", "/run/fbx-invites/list"),
+                   ["protected-line:sign-up"], exact=True, words=("/run/fbx-invites/invites", "/run/fbx-invites/list")))
+        check("invites_enforced_set_false_in_the_play_stops_as_sign_up",
+              plan(repo, base, tmp, "invites-off", lambda r: edit(r, "deploy/aws/ansible/pilot.yml", '    running: "{{ stack_running | default(true) | bool }}"\n',
+                                                                 '    running: "{{ stack_running | default(true) | bool }}"\n    invites_enforced: false\n'),
+                   ["sign-up", "protected-line:sign-up"], exact=True))
+        check("a_neighbouring_key_added_beside_protected_ones_is_not_a_stop",
+              auto(repo, base, tmp, "neighbour", lambda r: edit(r, "deploy/aws/pilot-play.sh", "session_lifespan, account_open_max", "session_lifespan, auto_probe, account_open_max"),
+                   "stack", {}))
+        check("whitespace_around_a_protected_value_is_not_a_stop",
+              auto(repo, base, tmp, "whitespace", lambda r: edit(r, "deploy/aws/compose.pilot-identity.yaml", "FBX_OPEN_REGISTRATION: ${FBX_OPEN_REGISTRATION:-false}",
+                                                                "FBX_OPEN_REGISTRATION:   ${FBX_OPEN_REGISTRATION:-false}"),
+                   "stack", {"expected_changed_tasks": [*ALWAYS, "The stack's files"], "expected_changed_files": ["compose.pilot-identity.yaml"]}))
+        check("a_backup_unit_change_stops_as_host_commands",
+              plan(repo, base, tmp, "seal-unit", lambda r: edit(r, "deploy/aws/fbx-seal-secrets.service", "Description=The fbx pilot's sealed secrets copy",
+                                                               "Description=The fbx pilot's sealed secrets copy, renamed"),
+                   ["host-commands:the-backup-and-sealing-units"], exact=True))
+        check("a_script_a_unit_runs_stops_as_host_commands",
+              plan(repo, base, tmp, "seal-script", lambda r: append(r, "deploy/recovery/seal-secrets.sh", "true\n"),
+                   ["host-commands:the-recovery-scripts-docs-pilot-runbook-md-recovery"], exact=True))
+        check("the_backup_script_a_unit_and_the_play_run_stops_as_host_commands",
+              plan(repo, base, tmp, "backup-script", lambda r: append(r, "deploy/database-backup.sh", "true\n"),
+                   ["host-commands:the-smoke-and-reset-scripts"], exact=True))
+        check("a_script_an_executed_script_sources_stops_as_host_commands",
+              plan(repo, base, tmp, "sourced", lambda r: append(r, "deploy/aws/pilot-kratos-admin.sh", "true\n"),
+                   ["host-commands:the-smoke-and-reset-scripts"], exact=True))
+        check("a_changed_body_of_a_read_only_task_stops_as_host_commands",
+              plan(repo, base, tmp, "assert-body", lambda r: edit(r, "deploy/aws/ansible/pilot-inputs.yml", "must name test_expiry_days once,",
+                                                                 "must name test_expiry_days exactly once,"),
+                   ["host-commands:stack-tf-names-the-test-bucket-s-expiry-once"], exact=True))
+        check("a_removed_task_stops_as_host_commands",
+              plan(repo, base, tmp, "removed-task", lambda r: edit(r, "deploy/aws/ansible/pilot.yml",
+                                                                  "    - name: The recovery directory\n      ansible.builtin.file:\n        path: /opt/fbx/deploy/recovery\n"
+                                                                  "        state: directory\n        mode: \"0755\"\n\n", ""),
+                   ["host-commands:the-recovery-directory"], exact=True))
+        check("a_host_script_the_rollout_runs_stops_as_host_commands",
+              plan(repo, base, tmp, "rollout-host", lambda r: append(r, "deploy/aws/rollout/host/disk.sh", "true\n"),
+                   ["host-commands:rollout-host-scripts"], exact=True))
+        check("a_new_migration_the_additive_rule_judges_stops_without_a_marker",
+              plan(repo, base, tmp, "unmarked", lambda r: (r / "crates/fbx-io/migrations/V25__unmarked.sql").write_text(
+                  "ALTER TABLE journal DROP COLUMN auto_input_probe;\n"), ["non-additive-migration:crates/fbx-io/migrations/V25"], exact=True))
+        check("a_deleted_page_file_is_not_a_page_release",
+              auto(repo, base, tmp, "page-deleted", lambda r: (r / "deploy/front/site/logo-mono.svg").unlink(), "stack", {}))
+        check("a_page_file_deleted_beside_a_page_change_is_not_a_page_release",
+              auto(repo, base, tmp, "page-mixed", lambda r: ((r / "deploy/front/site/logo-mono.svg").unlink(),
+                                                            append(r, "deploy/front/site/app.js", "\n")), "stack", {}))
+        check("a_target_without_pilot_settings_exits_2",
+              exits_2(repo, base, tmp, "no-settings", lambda r: (r / "deploy/aws/pilot-settings.json").unlink(), "deploy/aws/pilot-settings.json"))
+        check("a_target_without_the_task_classes_exits_2",
+              exits_2(repo, base, tmp, "no-classes", lambda r: (r / "deploy/aws/rollout/tasks.json").unlink(), "deploy/aws/rollout/tasks.json"))
         check("an_accept_equal_to_the_stop_set_deploys_as_a_stack",
               auto(repo, base, tmp, "accept-exact", stack_unit, "stack",
                    {"expected_changed_tasks": [*ALWAYS, UNIT_TASK], "expected_changed_files": ["fbx-pilot.service"]}, "--accept", "stack-unit"))
@@ -323,16 +420,20 @@ def main():
         check("a_task_that_runs_the_wipe_can_never_be_accepted",
               refused(repo, base, tmp, "accept-wipe", wipe_run, ["wipe"], "--accept", ",".join(sorted(names(stdout)))) if code == 3
               else [f"the wipe run should exit 3 before its names can be accepted, got exit {code}: {stdout.strip()[:300]}"])
+        lone = git(repo, "commit-tree", f"{base}^{{tree}}", "-m", "a commit with no parent")
         problems = []
         for label, args in (("no arguments", []), ("two arguments", [base, base]), ("an unknown option", [base, wipe_to, str(tmp / "x.json"), "--allow", "x"]),
                             ("an empty accept", [base, wipe_to, str(tmp / "x.json"), "--accept", ""]),
                             ("a from the checkout does not hold", ["5" * 40, wipe_to, str(tmp / "x.json")]),
-                            ("the same from and to", [base, base, str(tmp / "x.json")])):
+                            ("the same from and to", [base, base, str(tmp / "x.json")]),
+                            ("a to older than from", [wipe_to, base, str(tmp / "x.json")]),
+                            ("a from unrelated to to", [lone, wipe_to, str(tmp / "x.json")]),
+                            ("a tree, not a commit", [git(repo, "rev-parse", f"{base}^{{tree}}"), wipe_to, str(tmp / "x.json")])):
             code, stdout, stderr = run(repo, *args) if len(args) == 3 else (lambda r: (r.returncode, r.stdout, r.stderr))(
                 subprocess.run([sys.executable, "-I", str(repo / "deploy" / "aws" / "rollout" / "auto_input.py"), *args], capture_output=True, text=True))
             if code != 2 or stdout.startswith(("AUTO", "PLAN")) or not stderr.startswith(("usage: auto_input.py", "FAIL: ")):
                 problems.append(f"{label} should exit 2 with neither AUTO nor PLAN and say usage or FAIL, got exit {code}: {(stdout + stderr).strip()[:200]}")
-        check("usage_errors_unknown_commits_and_an_empty_range_exit_2", problems)
+        check("usage_errors_unknown_commits_an_empty_range_and_a_from_that_is_not_an_ancestor_exit_2", problems)
     failed = 0
     for name, problems in results:
         print(f"{'FAIL' if problems else 'PASS'} {name}" + (f": {'; '.join(problems)}" if problems else ""))
