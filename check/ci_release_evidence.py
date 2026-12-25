@@ -1,6 +1,5 @@
 import hashlib
 import json
-import os
 import posixpath
 import re
 import subprocess
@@ -31,7 +30,6 @@ SNAPSHOT_WORKFLOW = f".github/workflows/{SNAPSHOTS}.yml"
 DEFINITION = "check/ci_release_evidence.py"
 POINTER = "deploy/aws/pilot-release"
 UPGRADE_FROM = "upgrade-from"
-HOST_RELEASE = "FBX_PILOT_RELEASE"
 FRESH_S = 36 * 3600
 RERUN_WINDOW_S = 30 * 24 * 3600
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -353,13 +351,12 @@ def snapshot_cover(target, host=None, tree=None, now=None, read=None):
     job = snapshot_job(run, read)
     if job.get("conclusion") != "success":
         return False, why + [f"its {SNAPSHOTS} job ended {job.get('conclusion')!r}, not success"]
-    host = host or host_release()
     froms = upgraded_from(job, read)
     if len(froms) != 1 or not SHA.fullmatch(next(iter(froms))):
         return False, why + [f"its {SNAPSHOTS} job left {sorted(froms) or 'no'} {UPGRADE_FROM} notice(s), not one commit, so the release it upgraded from is unknown"]
     start = next(iter(froms))
     if host is None:
-        why.append(f"it upgraded from {start}; {HOST_RELEASE} is not set, so the host's release is not compared here (needs-snapshots compares it)")
+        why.append(f"it upgraded from {start}; the gate alone does not know the host's release, so needs-snapshots compares it")
     elif host == start:
         why.append(f"it upgraded from {start}, the release the host runs")
     else:
@@ -384,13 +381,6 @@ def upgraded_from(job, read):
     if not isinstance(notes, list):
         raise ApiError(f"the annotations of job {job['id']} are not a list")
     return {str(n.get("message", "")).strip() for n in notes if n.get("title") == UPGRADE_FROM}
-
-
-def host_release():
-    named = os.environ.get(HOST_RELEASE)
-    if named is not None and not SHA.fullmatch(named):
-        raise ApiError(f"{HOST_RELEASE} is {named!r}, not a 40-hex commit")
-    return named
 
 
 def snapshot_verdict(target):
