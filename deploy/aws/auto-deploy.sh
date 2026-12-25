@@ -14,12 +14,16 @@ if [ -n "${GITHUB_RUN_ID:-}" ]; then run_url="${GITHUB_SERVER_URL:-https://githu
 shown_logs="${logs/#$HOME/\~}"
 repo="repos/{owner}/{repo}"
 name_rule='^[A-Za-z0-9_.:/=+@()-]+$'
+step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F1 F2 F3 U12 page-release "
 
 say() { echo "auto-deploy: $*"; }
 stop() { echo "auto-deploy: STOP: $*" >&2; exit 1; }
 api() { gh api "$@" 2>/dev/null || stop "gh api ${*: -1} failed"; }
 steps_only() {
-  sed -u -n -E 's/^(PASS|FAIL|SKIP) ([A-Za-z0-9-]{1,20}):.*/\2 \1/p; s/^STOP ([A-Za-z0-9-]{1,20}): exit ([0-9]{1,3})([^0-9].*)?$/\1 STOP exit \2/p; s/^STOP ([A-Za-z0-9-]{1,20}):.*/\1 STOP/p; s/^CLOSED ([A-Za-z0-9-]{1,20}):.*\(exit ([0-9]{1,3})\).*/\1 STOP exit \2/p'
+  local line
+  sed -u -n -E 's/^(PASS|FAIL|SKIP) ([A-Za-z0-9-]{1,20}):.*/\2 \1/p; s/^STOP ([A-Za-z0-9-]{1,20}): exit ([0-9]{1,3})([^0-9].*)?$/\1 STOP exit \2/p; s/^STOP ([A-Za-z0-9-]{1,20}):.*/\1 STOP/p; s/^CLOSED ([A-Za-z0-9-]{1,20}):.*\(exit ([0-9]{1,3})\).*/\1 STOP exit \2/p' | while IFS= read -r line; do
+    case "$step_ids" in *" ${line%% *} "*) printf '%s\n' "$line" ;; esac
+  done
 }
 halt() {
   local file
@@ -59,6 +63,7 @@ any=no
 last_any=""
 last_stack=""
 live_kind=""
+resolved=no
 while :; do
   listed="$(api "$repo/deployments?environment=pilot&per_page=100&page=$page" | python3 -I -c '
 import json, sys
@@ -83,7 +88,7 @@ for x in s:
           read -r held number <<<"$(issue_of "$rollout")" || true
           case "${held:-}" in
             OPEN) say "deploy-halt #$number for rollout $rollout ($latest) is open; every automatic deploy waits until a person closes it"; exit 0 ;;
-            CLOSED) say "the newest deployment, rollout $rollout, ended $latest, and a person closed deploy-halt #$number; going on" ;;
+            CLOSED) say "the newest deployment, rollout $rollout, ended $latest, and a person closed deploy-halt #$number; going on"; resolved=yes ;;
             *)
               halt "deploy-halt (host unknown): the newest deployment ended $latest with no halt issue [rollout $rollout]" "rollout: $rollout
 deployment: $dep for $sha
@@ -173,7 +178,26 @@ A person records the release the host runs as a stack deployment (docs/pilot-run
     *) stop "pilot-rollout.sh $id runs exited $rc without RUNS or DIFFERS; the release is unconfirmed (log on the runner: $shown_logs/$id.runs.log)" ;;
   esac
 fi
-say "the pilot runs $from (last deployed $last_any${live_kind:+, a $live_kind deployment}); main's head is $to"
+page_commit="$from"
+[ "$live_kind" != page ] || page_commit="$last_any"
+if [ "$resolved" = yes ]; then
+  set +e
+  state="$(cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$id" page-state 2>/dev/null)"
+  rc=$?
+  set -e
+  printf '%s\n' "$state" > "$logs/$id.page-state.log"
+  case "$rc:$(head -n 1 <<<"$state")" in
+    "0:PAGE none") live_kind=stack; page_commit="$from"; say "a person resolved the newest deployment, so the page state comes from the host: no page release is live" ;;
+    "0:PAGE live "*)
+      page_commit="$(head -n 1 <<<"$state" | cut -d' ' -f3)"
+      [[ "$page_commit" =~ ^[0-9a-f]{40}$ ]] || stop "pilot-rollout.sh $id page-state named no page commit"
+      live_kind=page
+      say "a person resolved the newest deployment, so the page state comes from the host: page release $page_commit is live"
+      ;;
+    *) stop "pilot-rollout.sh $id page-state exited $rc without a PAGE line; after a resolved failure the page state comes from the host" ;;
+  esac
+fi
+say "the pilot runs $from (last deployed $last_any${live_kind:+, a $live_kind release live}); main's head is $to"
 
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fbx-auto-deploy.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -242,8 +266,10 @@ A person fixes the input builder or its inputs and closes this issue."
 esac
 echo "AUTO $kind"
 
-page_commit="$from"
-[ "$live_kind" != page ] || page_commit="$last_any"
+if [ "$kind" = page ] && [ ! -f "$root/deploy/aws/page-release.sh" ]; then
+  say "AUTO page, but deploy/aws/page-release.sh is not in this checkout; $to goes through the stack path"
+  kind=stack
+fi
 if [ "$kind" = page ]; then
   set +e
   (cd "$root" && bash check/ci_release_evidence.sh page "$to" "$from" "$page_commit") > /dev/null 2>&1
@@ -257,7 +283,7 @@ if [ "$kind" = page ]; then
   esac
 fi
 
-if [ "$kind" = stack ]; then
+stack_evidence() {
   set +e
   needs="$(cd "$root" && python3 -I check/ci_release_evidence.py needs-snapshots "$from" "$to" 2>/dev/null)"
   rc=$?
@@ -292,7 +318,8 @@ for r in json.load(sys.stdin)["workflow_runs"]:
     1) ci_wait_or_fail "evidence gate" ;;
     *) stop "check/ci_release_evidence.sh exited $rc" ;;
   esac
-fi
+}
+[ "$kind" != stack ] || stack_evidence
 
 set +e
 idle="$(cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$id" idle 2>/dev/null)"
@@ -327,13 +354,17 @@ log="$logs/$id.log"
 chmod 600 "$log"
 cp "$out" "$logs/$id.input.json"
 
-python3 -I -c '
+record() {
+  python3 -I -c '
 import json, sys
 to, rid, url, frm = sys.argv[1:]
 print(json.dumps({"ref": to, "environment": "pilot", "auto_merge": False, "required_contexts": [], "task": "deploy",
                   "transient_environment": False, "description": f"rollout {rid}", "payload": {"rollout": rid, "from": frm, "run": url}}))' \
-  "$to" "$id" "$run_url" "$from" > "$work/deployment.json"
-dep="$(api -X POST "$repo/deployments" --input "$work/deployment.json" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])' 2>/dev/null)" || stop "GitHub did not record a deployment for $to"
+    "$to" "$id" "$run_url" "$from" > "$work/deployment.json"
+  dep="$(api -X POST "$repo/deployments" --input "$work/deployment.json" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])' 2>/dev/null)" || stop "GitHub did not record a deployment for $to"
+  status in_progress "running $id"
+  say "deployment $dep for $to is in progress as rollout $id; the full log stays on the deploy runner at $shown_logs/$id.log"
+}
 status() {
   python3 -I -c '
 import json, sys
@@ -344,8 +375,7 @@ if url.startswith("http"):
 print(json.dumps(s))' "$1" "$2" "$run_url" > "$work/status.json"
   api -X POST "$repo/deployments/$dep/statuses" --input "$work/status.json" >/dev/null
 }
-status in_progress "running $id"
-say "deployment $dep for $to is in progress as rollout $id; the full log stays on the deploy runner at $shown_logs/$id.log"
+record
 trap 'say "interrupted; the failure is recorded when the step ends"' INT TERM
 
 log_failed=no
@@ -361,13 +391,15 @@ logged() {
 export FBX_PILOT_RELEASE="$from"
 rc=0
 if [ "$kind" = page ]; then
-  if [ -f "$root/deploy/aws/page-release.sh" ]; then
-    say "AUTO page: deploy/aws/page-release.sh $to"
-    logged bash deploy/aws/page-release.sh "$to"
-    if [ "$rc" = 3 ] && [ "$log_failed" = no ]; then say "page-release.sh exited 3: the full rollout ships $to"; kind=stack; rc=0; fi
-  else
-    say "AUTO page, but deploy/aws/page-release.sh is not in this checkout; the full rollout ships $to"
+  say "AUTO page: deploy/aws/page-release.sh $to"
+  logged bash deploy/aws/page-release.sh "$to"
+  if [ "$rc" = 3 ] && [ "$log_failed" = no ]; then
+    status inactive "declined $id: page-release.sh asks for the full rollout"
+    say "page-release.sh exited 3: $to goes through the stack path's evidence before any stack rollout"
+    stack_evidence
     kind=stack
+    rc=0
+    record
   fi
 fi
 if [ "$kind" = stack ]; then

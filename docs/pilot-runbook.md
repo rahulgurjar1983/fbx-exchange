@@ -959,7 +959,12 @@ newest commit, so not every commit between them is deployed. The script:
   it. `auto_input.py` answers `AUTO page`, `AUTO stack`, or `PLAN <name>,<name>` with one
   `<name>: <why>` line per name below;
 - for a page-only change, asks only the page evidence (`ci_release_evidence.sh page`). If that says
-  the full path is needed, the change deploys as a stack;
+  the full path is needed, the change deploys as a stack. If `page-release.sh` itself exits 3, the
+  page deployment is marked `inactive` and the change goes through the stack path below from its
+  evidence checks, with its own deployment record, before any stack rollout;
+- after a failure a person resolved (a closed halt for the newest deployment), reads the page state
+  from the host with the read-only `pilot-rollout.sh <id> page-state` (the host's `page.env`) instead
+  of the deployment history, and passes `--page-live` only when it names a page release;
 - for a stack change, deploys only when `needs-snapshots` answers `no`. On `yes`: a snapshot run on
   the head that is queued or running prints `WAIT`. If the newest finished run failed or was
   cancelled, the run ends 1. A successful run that this deploy started but that still does not cover
@@ -974,7 +979,8 @@ newest commit, so not every commit between them is deployed. The script:
 - records the deployment as in progress, then success or failure.
 
 The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, `<step> SKIP`,
-`<step> STOP exit <n>` from the rollout, and the script's own fixed lines (`WAIT`, `AUTO`, `PLAN`).
+`<step> STOP exit <n>` from the rollout, for the step ids listed in `auto-deploy.sh` (every step
+`pilot-rollout.sh` dispatches, and `page-release`), and the script's own fixed lines (`WAIT`, `AUTO`, `PLAN`).
 The full log stays on the deploy runner in `~/.local/state/fbx-deploy/<id>.log`, mode 600 in a
 directory of mode 700.
 
