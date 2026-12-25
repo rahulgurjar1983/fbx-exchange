@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | idle | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | idle | runs <commit> | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -53,7 +53,7 @@ mkdir -p "$config"
 record="$config/pilot-rollout-$id.jsonl"
 rolldir="$config/pilot-rollout-$id"
 case "$step" in
-  probe | idle) ;;
+  probe | idle | runs) ;;
   *)
     touch "$record"
     chmod 600 "$record"
@@ -1354,6 +1354,18 @@ idle() {
   echo "IDLE the box is idle, and the rollout's longest path, $horizon_s s, from $hhmm ends before $timeshift_from in Sydney"
 }
 
+runs_now() {
+  local facts why rc=0
+  from="$1"
+  facts="$(host_script facts "$id")"
+  why="$( (runs_from "$facts") 2>&1 >/dev/null)" || rc=$?
+  [ "$rc" = 0 ] || case "${why#FAIL runs: }" in
+    "live is not the release "* | "the host's host.env names an image variable "*) echo "DIFFERS ${why#FAIL runs: }"; exit 3 ;;
+    *) refuse "the host's release could not be compared with $from: ${why#FAIL runs: }" ;;
+  esac
+  echo "RUNS the host runs $from's images (host.env and the running containers)"
+}
+
 probe_host() {
   local name out rc failed=0 head="" verdict args tz signup="" release=""
   release="$(git -C "$root" rev-parse --verify --quiet "$(cat "$root/deploy/aws/pilot-release" 2>/dev/null)" 2>/dev/null || true)"
@@ -1408,6 +1420,7 @@ case "$step" in
   rollback) rollback ;;
   probe) probe_host ;;
   idle) [ "$#" = 0 ] || refuse "idle takes no commit or input"; idle ;;
+  runs) [ "$#" = 1 ] && [[ "$1" =~ ^[0-9a-f]{40}$ ]] || refuse "runs takes one full 40-hex commit"; runs_now "$1" ;;
   all) extra_args wait "$@"; pin_roll "$@"; all "$@" ;;
   U1) extra_args none "$@"; pin_roll "$@"; run u1 "$@" ;;
   U2) extra_args none "$@"; pin_roll "$@"; run u2 "$@" ;;

@@ -91,6 +91,7 @@ DEPLOY_LABEL = "fbx-deploy"
 DEPLOY_FILES = {"deploy-pilot.yml", "infra-pilot.yml"}
 DEPLOY_REFUSED_TRIGGERS = {"pull_request", "pull_request_target", "merge_group", "workflow_call"}
 DEPLOY_TOP_GRANTS = ({}, {"contents": "read"})
+DEPLOY_JOB_GRANTS = {"deploy-pilot.yml": {"actions": "write", "checks": "read", "contents": "read", "deployments": "write", "issues": "write"}}
 CRATE_PATHS = [
     "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs", "crates/fbx-server/src/ledgers.rs",
     "crates/fbx-io/src/archive.rs", "crates/fbx-api/src/service.rs", "crates/fbx-api/src/http.rs", "crates/fbx-new/src/lib.rs",
@@ -689,6 +690,9 @@ def deploy_problems(workflow, jobs, name):
         found += soft_problems(job, where)
         if job.get("runs-on") != DEPLOY_LABEL:
             found.append(f"{where}: runs on {job.get('runs-on')!r}, not {DEPLOY_LABEL!r} alone")
+        want = DEPLOY_JOB_GRANTS.get(name)
+        if want is not None and job.get("permissions") != want:
+            found.append(f"{where}: permissions {job.get('permissions')!r} are not exactly {want!r}")
         lane = job.get("concurrency", top_lane)
         if not isinstance(lane, dict) or lane.get("group") != DEPLOY_GROUP or lane.get("cancel-in-progress") is not False:
             found.append(f"{where}: concurrency is {lane!r}, not group {DEPLOY_GROUP!r} with cancel-in-progress: false (the job's own or the workflow's), so a rollout and an apply could overlap")
@@ -828,7 +832,7 @@ def main():
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned; "
         f"{HOSTED_FILE} alone runs on {HOSTED_RUNNER!r}, only on {HOSTED_TRIGGERS!r}, with contents: read and no job permissions, its tool home {HOSTED_TOOLS!r}, no slot step, and of the cache actions only {sorted(HOSTED_CACHES)}, pinned like every other action; "
         f"{USAGE_FILE} alone runs {USAGE_USES} ({USAGE_VERSION}), its one step in its one job, on {HOSTED_RUNNER!r}, weekly and by hand, with no top permissions, only {USAGE_GRANTS!r} on the job, no secret and only the inputs {USAGE_WITH!r}; "
-        f"only {sorted(DEPLOY_FILES)} name the deploy runner label {DEPLOY_LABEL!r}, each of their jobs on it alone and in the {DEPLOY_GROUP!r} queue, never for {sorted(DEPLOY_REFUSED_TRIGGERS)}, for a push only to main, with top permissions {{}} or contents: read, "
+        f"only {sorted(DEPLOY_FILES)} name the deploy runner label {DEPLOY_LABEL!r}, each of their jobs on it alone and in the {DEPLOY_GROUP!r} queue, never for {sorted(DEPLOY_REFUSED_TRIGGERS)}, for a push only to main, with top permissions {{}} or contents: read, the deploy job holding exactly {DEPLOY_JOB_GRANTS['deploy-pilot.yml']!r}, "
         f"and no other job could run on a runner whose only label it is"
     )
 

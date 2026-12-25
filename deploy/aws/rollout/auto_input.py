@@ -20,11 +20,12 @@ import migrations_additive
 import tasks
 from ci_release_evidence import page_only
 
-USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--accept <name>,<name>...]"
+USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--accept <name>,<name>...] [--page-live]"
 SETTINGS = "deploy/aws/pilot-settings.json"
 STANDING = ("sign_up", "account_open_max", "compressed_snapshots")
 SNAPSHOT_SETTINGS = ("compressed_snapshots", "pruned_snapshots")
 ALWAYS = ("The stack's settings", "Restart the stack")
+PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
 HOST_ENV_TASK = "The stack's settings"
 UNIT = "/etc/systemd/system/fbx-pilot.service"
 DEPLOYED = "/opt/fbx/deploy/"
@@ -502,7 +503,7 @@ def format_lines(rev):
     return sorted(re.sub(r":\d+:", ":", ln.split(":", 1)[1], count=1) for ln in r.stdout.splitlines())
 
 
-def classify(frm, to):
+def classify(frm, to, page_live=False):
     stops = []
     settings_before, settings_after = standing(frm, to, stops)
     old, new = format_lines(frm), format_lines(to)
@@ -522,7 +523,7 @@ def classify(frm, to):
     for problem in problems:
         name = re.search(r"has the task '(.*?)', which", problem)
         stops.append((f"unclassed-task:{slug(name.group(1)) if name else 'unknown'}", problem))
-    roots = set(must) | set(ALWAYS)
+    roots = set(must) | set(ALWAYS) | ({PAGE_TASK} if page_live else set())
     handlers = {h for n in roots for t in after.get(n, []) for h in notified(t)}
     expected = [n for n in after if n in roots or n in handlers]
     for name in list(after) + [n for n in before if n not in after]:
@@ -582,18 +583,33 @@ def write(spec, table, to, out):
     os.replace(tmp, out)
 
 
-def main():
-    args = sys.argv[1:]
-    accept = None
-    if len(args) == 5 and args[3] == "--accept":
-        accept = args[4].split(",")
-        if not all(n.strip() for n in accept):
+def options(rest):
+    accept, page_live = None, False
+    while rest:
+        if rest[0] == "--accept" and accept is None and len(rest) >= 2 and all(n.strip() for n in rest[1].split(",")):
+            accept, rest = rest[1].split(","), rest[2:]
+        elif rest[0] == "--page-live" and not page_live:
+            page_live, rest = True, rest[1:]
+        else:
             print(USAGE, file=sys.stderr)
             sys.exit(2)
-        args = args[:3]
-    if len(args) != 3:
+    return accept, page_live
+
+
+def plan(stops):
+    print("PLAN " + ",".join(name for name, _ in stops))
+    for name, detail in stops:
+        print(f"{name}: {' '.join(detail.split())}")
+    sys.exit(3)
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) < 3:
         print(USAGE, file=sys.stderr)
         sys.exit(2)
+    accept, page_live = options(args[3:])
+    args = args[:3]
     frm, to = resolve(args[0]), resolve(args[1])
     if frm == to:
         fail(f"from and to are the same commit {to}; there is nothing to roll out")
@@ -602,22 +618,20 @@ def main():
         fail(f"{frm} is not an ancestor of {to}; a rollout only moves the pilot forward along main")
     if ancestry.returncode != 0:
         fail(f"git merge-base --is-ancestor {frm} {to} failed: {ancestry.stderr.strip()}")
-    computed, stops, page = classify(frm, to)
+    computed, stops, page = classify(frm, to, page_live)
     stops = unique(stops)
-    reasons = "; ".join(f"{name} ({detail.replace(';', ',')})" for name, detail in stops)
     found = {name for name, _ in stops}
     if accept is None:
         if stops:
-            print(f"PLAN {reasons}")
-            sys.exit(3)
+            plan(stops)
     else:
         never = sorted(n for n in found if n.split(":")[0] in NEVER or n.startswith("unclassifiable"))
         if never:
-            print(f"PLAN {', '.join(never)} can never be accepted (only a declared input with the owner's yes clears it); {reasons}")
-            sys.exit(3)
+            print(f"FAIL: {', '.join(never)} can never be accepted (only a declared input with the owner's yes clears it)", file=sys.stderr)
+            plan(stops)
         if set(accept) != found:
-            print(f"PLAN the accepted names ({', '.join(sorted(set(accept)))}) are not exactly the stop set ({', '.join(sorted(found)) or 'none'})" + (f"; {reasons}" if reasons else ""))
-            sys.exit(3)
+            print(f"FAIL: the accepted names ({', '.join(sorted(set(accept)))}) are not exactly the stop set ({', '.join(sorted(found)) or 'none'})", file=sys.stderr)
+            plan(stops)
     spec, table = computed
     write(spec, table, to, args[2])
     print(f"AUTO {'page' if page and not stops else 'stack'}")

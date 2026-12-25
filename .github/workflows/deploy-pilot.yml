@@ -37,6 +37,7 @@ jobs:
     timeout-minutes: 600
     permissions:
       actions: write
+      checks: read
       contents: read
       deployments: write
       issues: write

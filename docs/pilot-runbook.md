@@ -950,30 +950,41 @@ newest commit, so not every commit between them is deployed. The script:
   progress, the run needs a closed `deploy-halt` issue whose title names `[rollout <id>]`. With none, it
   opens one and stops;
 - deploys `main`'s head from the last successful stack deployment, read across every page of the
-  deployments. The pointer file `deploy/aws/pilot-release` counts only before the first deployment;
-- starts `upgrade-snapshots` once per commit when a format path moved and prints `WAIT` until it ends.
-  If that run failed or was cancelled, the run ends 1 and nothing starts it again;
-- needs CI evidence for the head. Pending CI prints `WAIT`. Failed CI ends the run 1 with no halt,
-  so a later green commit may deploy;
-- asks `deploy/aws/rollout/auto_input.py` for the input;
-- asks `pilot-rollout.sh <id> idle`, which runs only the box checks. A busy box prints `WAIT <reason>`
-  and the run ends with nothing recorded; the 15-minute schedule tries again. Busy means the 10:30 to
-  13:30 Sydney window, a container, IO pressure or Timeshift. It also waits when the longest path
-  (U5, U6 and W8 bounds, then F3) would reach that window;
+  deployments. A deployment's kind is the first word of its `success` status description, `stack`
+  or `page`. The pointer file `deploy/aws/pilot-release` counts only before the first deployment,
+  and only once `pilot-rollout.sh <id> runs <commit>` confirms the host runs it. Otherwise the run
+  opens a `deploy-halt (bootstrap)` issue and classes, rehearses and deploys nothing;
+- classes the change first with `deploy/aws/rollout/auto_input.py`, passing `--page-live` when a page
+  release is live on top of the last stack deployment, so the stack input lists the task that removes
+  it. `auto_input.py` answers `AUTO page`, `AUTO stack`, or `PLAN <name>,<name>` with one
+  `<name>: <why>` line per name below;
+- for a page-only change, asks only the page evidence (`ci_release_evidence.sh page`). If that says
+  the full path is needed, the change deploys as a stack;
+- for a stack change, deploys only when `needs-snapshots` answers `no`. On `yes`: a snapshot run on
+  the head that is queued or running prints `WAIT`. If the newest finished run failed or was
+  cancelled, the run ends 1. A successful run that this deploy started but that still does not cover
+  the release also ends the run 1. Otherwise one new run starts and the run prints `WAIT`. Then
+  the stack needs the CI evidence gate;
+- pending CI prints `WAIT`; failed CI ends the run 1 with no halt, so a later green commit may deploy;
+- asks `pilot-rollout.sh <id> idle`, which runs only the box checks. A busy box prints
+  `WAIT idle <code>` (`timeshift-window`, `timeshift`, `io-pressure`, `containers`, `horizon` or
+  `busy`). The run then ends with nothing recorded, and the 15-minute schedule tries again. `horizon`
+  means the longest path (U5, U6 and W8 bounds, then F3) would reach the 10:30 to 13:30 Sydney window;
 - runs `pilot-rollout.sh <id> all <head> <input> --wait`, or `page-release.sh` for a page-only change;
 - records the deployment as in progress, then success or failure.
 
-The Actions log shows only the rollout's step lines (`PASS`, `FAIL`, `STOP`, `SKIP`, `OUTAGE`) with
-addresses and keys removed. The full log stays on the deploy runner in
-`~/.local/state/fbx-deploy/<id>.log`, mode 600 in a directory of mode 700.
+The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, `<step> SKIP`,
+`<step> STOP exit <n>` from the rollout, and the script's own fixed lines (`WAIT`, `AUTO`, `PLAN`).
+The full log stays on the deploy runner in `~/.local/state/fbx-deploy/<id>.log`, mode 600 in a
+directory of mode 700.
 
 Any failure, an F1 to F3 breach among them, records the deployment as failed. It also opens a
 `deploy-halt` issue. That issue carries the rollout id, the failing step, a reason code, the run link
 and the log path, and no output of any tool. Nothing retries or rolls back. The issue blocks every
 later deploy until a person closes it.
 
-When the input builder names a dangerous class, the `deploy-halt (plan)` issue lists the stops on a
-`stops:` line and gives the one command that clears them:
+When the input builder names a dangerous class, the `deploy-halt (plan)` issue lists the stop names
+on a `stops:` line, quotes each name's explanation and gives the one command that clears them:
 `gh workflow run deploy-pilot.yml --ref main -f accept=<names>`. That dispatch is the person's act.
 It passes the plan issue only when `accept` equals its stops exactly and no other `deploy-halt` issue
 is open; otherwise it refuses. It closes the plan issue when the deploy succeeds.
