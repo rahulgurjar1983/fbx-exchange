@@ -1030,7 +1030,7 @@ def scheduled_snapshots_run():
     need(re.search(r'^  schedule:\n    - cron: "[0-9]+ [0-9]+ \* \* \*"$', wf, re.M) is not None, "the workflow runs daily on a cron")
     need("python3 -I check/upgrade_rehearsal.py --snapshots" in wf, "the workflow runs the rehearsal's snapshot stages")
     need("python3 -I check/upgrade_rehearsal.py --switch" in wf, "the workflow runs the rehearsal's switch stages")
-    need("python3 -I check/upgrade_rehearsal_selftest.py" in wf, "the workflow runs this selftest first")
+    need("upgrade_rehearsal_selftest.py" not in wf, "the workflow leaves this selftest to ci.yml's upgrade-rehearsal job, so ci.yml is not a snapshot input")
     need("github.ref == 'refs/heads/main'" in wf, "the workflow runs on main only")
     need("pull_request" not in wf, "no pull request starts it")
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
