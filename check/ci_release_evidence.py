@@ -1,6 +1,5 @@
 import hashlib
 import json
-import os
 import posixpath
 import re
 import subprocess
@@ -31,10 +30,9 @@ SNAPSHOT_WORKFLOW = f".github/workflows/{SNAPSHOTS}.yml"
 DEFINITION = "check/ci_release_evidence.py"
 POINTER = "deploy/aws/pilot-release"
 FRESH_S = 36 * 3600
-NOW = "FBX_EVIDENCE_NOW"
+RERUN_WINDOW_S = 30 * 24 * 3600
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 NOT_READ = ("README.md", ".gitignore", "docs", "specs", "clippy.toml", "deny.toml")
-INERT = ("deploy/front/site",)
 TOOLING = (".github", "check", "fuzz", "deploy/aws", "deploy/pilot", "deploy/pilot-cert", "deploy/staging", "deploy/recovery")
 SEPARATE_TARGETS = ("tests", "examples", "benches")
 BUILD_ROOT = re.compile(r"\bcargo build\b[^\n]*?\s-p\s+([A-Za-z0-9_-]+)")
@@ -85,8 +83,8 @@ def latest_on(runs, target):
     return next((r for r in runs if SHA.fullmatch(str(r.get("head_sha"))) and ancestor(r["head_sha"], target)), None)
 
 
-def job_ends(run):
-    jobs = api(f"{REPO}/actions/runs/{run['id']}/jobs?per_page=100").get("jobs")
+def job_ends(run, read=None):
+    jobs = (read or api)(f"{REPO}/actions/runs/{run['id']}/jobs?per_page=100").get("jobs")
     if not isinstance(jobs, list):
         raise ApiError(f"run {run['id']}'s jobs answer has no jobs list")
     return {j.get("name"): j.get("conclusion") for j in jobs}
@@ -244,13 +242,13 @@ class Tree:
         outside, _ = self.crates_outside(sha)
         placed = {}
         for path in entries:
-            if path in (SNAPSHOT_WORKFLOW, DEFINITION) or under(path, INERT):
+            if path in (SNAPSHOT_WORKFLOW, DEFINITION):
                 continue
             if under(path, NOT_READ):
                 placed[path] = "not read"
             elif under(path, TOOLING) or path in outside or separate_target(path):
                 placed[path] = "tooling"
-        chosen = {p for p in entries if p not in placed and not under(p, INERT)}
+        chosen = {p for p in entries if p not in placed}
         queue = sorted(chosen - {DEFINITION})
         while queue:
             self.read([entries[p][1] for p in queue])
@@ -285,20 +283,20 @@ def stamp(text):
         return None
 
 
-def now_utc():
-    text = os.environ.get(NOW)
-    if text is None:
-        return datetime.now(timezone.utc)
-    at = stamp(text)
-    if at is None:
-        raise GitError(f"{NOW}={text!r} is not a time written like 2026-12-25T12:00:00Z")
-    return at
-
-
-def snapshot_runs():
-    runs = api(f"{REPO}/actions/workflows/{SNAPSHOTS}.yml/runs?branch=main&status=completed&per_page=100").get("workflow_runs")
-    if not isinstance(runs, list):
-        raise ApiError(f"the {SNAPSHOTS} runs answer has no workflow_runs list")
+def snapshot_runs(now, read):
+    base = f"{REPO}/actions/workflows/{SNAPSHOTS}.yml/runs?branch=main&status=completed&per_page=100"
+    runs, page = [], 1
+    while True:
+        listed_runs = read(base if page == 1 else f"{base}&page={page}").get("workflow_runs")
+        if not isinstance(listed_runs, list):
+            raise ApiError(f"page {page} of the {SNAPSHOTS} runs answer has no workflow_runs list")
+        runs += listed_runs
+        created = [stamp(r.get("created_at")) for r in listed_runs]
+        if None in created:
+            raise ApiError(f"page {page} of the {SNAPSHOTS} runs answer holds a run with no readable created_at")
+        if len(listed_runs) < 100 or (now - min(created)).total_seconds() > RERUN_WINDOW_S + FRESH_S:
+            break
+        page += 1
     return sorted((r for r in runs if r.get("event") in SNAPSHOT_EVENTS and r.get("head_branch") == "main" and r.get("path") == SNAPSHOT_WORKFLOW),
                   key=lambda r: str(r.get("updated_at") or r.get("created_at")), reverse=True)
 
@@ -307,16 +305,19 @@ def listed(paths):
     return ", ".join(paths[:20]) + (f" and {len(paths) - 20} more" if len(paths) > 20 else "")
 
 
-def snapshot_cover(target, host=None, tree=None):
-    tree = tree or Tree()
+def snapshot_cover(target, host=None, tree=None, now=None, read=None):
+    tree, read = tree or Tree(), read or api
+    now = now or datetime.now(timezone.utc)
     hours = FRESH_S // 3600
-    runs = snapshot_runs()
+    runs = snapshot_runs(now, read)
     if not runs:
-        return False, [f"no completed {SNAPSHOTS} run (schedule, workflow_dispatch or push) on main among the last 100 completed runs"]
-    now = now_utc()
+        return False, [f"no completed {SNAPSHOTS} run (schedule, workflow_dispatch or push) on main among the completed runs a rerun could still change"]
     for r in runs:
-        if stamp(r.get("updated_at")) is None:
+        at = stamp(r.get("updated_at"))
+        if at is None:
             return False, [f"{SNAPSHOTS} run {r.get('id')} on {r.get('head_sha')} has no end time ({r.get('updated_at')!r}), so its age cannot be judged"]
+        if at > now:
+            return False, [f"{SNAPSHOTS} run {r.get('id')} on {r.get('head_sha')} ended {r['updated_at']}, in the future of {now.strftime(STAMP)}, so its age cannot be judged"]
     fresh = [r for r in runs if (now - stamp(r["updated_at"])).total_seconds() <= FRESH_S]
     if not fresh:
         return False, [f"none of the {len(runs)} completed {SNAPSHOTS} runs ended within {hours} h of {now.strftime(STAMP)} (the newest ended "
@@ -346,7 +347,7 @@ def snapshot_cover(target, host=None, tree=None):
            f"({age:.1f} h before {now.strftime(STAMP)}); {same}"]
     if run.get("conclusion") != "success":
         return False, why + [f"it ended {run.get('conclusion')!r}, not success; an older green run does not count"]
-    ended = job_ends(run).get(SNAPSHOTS)
+    ended = job_ends(run, read).get(SNAPSHOTS)
     if ended != "success":
         return False, why + [f"its {SNAPSHOTS} job ended {ended!r}, not success"]
     if host is not None:
@@ -368,8 +369,8 @@ def snapshot_verdict(target):
     return snapshot_cover(target)
 
 
-def needs_snapshots(host, target):
-    ok, why = snapshot_cover(target, host)
+def needs_snapshots(host, target, tree=None, now=None, read=None):
+    ok, why = snapshot_cover(target, host, tree, now, read)
     return ("no" if ok else "yes"), [f"to deploy {target} on a host running {host}"] + why
 
 
