@@ -1,5 +1,3 @@
-import base64
-import binascii
 import hashlib
 import json
 import os
@@ -355,12 +353,14 @@ def snapshot_cover(target, host=None, tree=None, now=None, read=None):
     job = snapshot_job(run, read)
     if job.get("conclusion") != "success":
         return False, why + [f"its {SNAPSHOTS} job ended {job.get('conclusion')!r}, not success"]
-    host = host or host_release(target, read)
+    host = host or host_release()
     froms = upgraded_from(job, read)
     if len(froms) != 1 or not SHA.fullmatch(next(iter(froms))):
         return False, why + [f"its {SNAPSHOTS} job left {sorted(froms) or 'no'} {UPGRADE_FROM} notice(s), not one commit, so the release it upgraded from is unknown"]
     start = next(iter(froms))
-    if host == start:
+    if host is None:
+        why.append(f"it upgraded from {start}; {HOST_RELEASE} is not set, so the host's release is not compared here (needs-snapshots compares it)")
+    elif host == start:
         why.append(f"it upgraded from {start}, the release the host runs")
     else:
         a, b = tree.digest(host), tree.digest(start)
@@ -386,20 +386,11 @@ def upgraded_from(job, read):
     return {str(n.get("message", "")).strip() for n in notes if n.get("title") == UPGRADE_FROM}
 
 
-def host_release(target, read):
+def host_release():
     named = os.environ.get(HOST_RELEASE)
-    if named is not None:
-        if not SHA.fullmatch(named):
-            raise ApiError(f"{HOST_RELEASE} is {named!r}, not a 40-hex commit")
-        return named
-    answer = read(f"{REPO}/contents/{POINTER}?ref={target}")
-    try:
-        text = base64.b64decode(answer["content"]).decode().strip()
-    except (KeyError, TypeError, ValueError, binascii.Error) as e:
-        raise ApiError(f"{POINTER} at {target} could not be read: {e}") from e
-    if not SHA.fullmatch(text):
-        raise ApiError(f"{POINTER} at {target} holds {text[:60]!r}, not one commit, and {HOST_RELEASE} is not set")
-    return text
+    if named is not None and not SHA.fullmatch(named):
+        raise ApiError(f"{HOST_RELEASE} is {named!r}, not a 40-hex commit")
+    return named
 
 
 def snapshot_verdict(target):
