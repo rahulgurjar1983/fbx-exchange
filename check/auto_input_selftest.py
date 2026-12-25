@@ -120,7 +120,7 @@ def auto(repo, base, tmp, label, mutate, want_class, fields, *extra):
     return problems
 
 
-def plan(repo, base, tmp, label, mutate, want, *extra, exact=False):
+def plan(repo, base, tmp, label, mutate, want, *extra, exact=False, words=()):
     to = prepare(repo, base, label, mutate)
     if to is None:
         return [f"the {label} fixture could not be made"]
@@ -136,6 +136,9 @@ def plan(repo, base, tmp, label, mutate, want, *extra, exact=False):
     for name in want:
         if not exact and name not in got:
             problems.append(f"the stop names {sorted(got)} lack {name}: {lines[0][:400]}")
+    for word in words:
+        if word not in lines[0]:
+            problems.append(f"the PLAN line does not quote {word!r}: {lines[0][:400]}")
     if out.exists():
         problems.append("a PLAN run wrote the input file; only an AUTO run may")
     return problems
@@ -332,16 +335,32 @@ def main():
         check("the_invite_list_dropped_from_the_exchange_stops_as_sign_up",
               plan(repo, base, tmp, "no-invites", lambda r: edit(r, "deploy/aws/compose.pilot-identity.yaml",
                                                                 "      FBX_REGISTRATION_INVITES: /run/fbx-invites/invites\n", ""), ["sign-up"]))
-        check("a_kratos_registration_change_stops_as_sign_up",
+        check("a_kratos_registration_change_that_does_not_open_sign_up_stops_as_a_protected_line",
               plan(repo, base, tmp, "kratos-registration", lambda r: edit(r, "deploy/aws/kratos.pilot.yml.j2", "      login_hints: false\n",
-                                                                         "      login_hints: true\n"), ["sign-up"]))
-        check("a_limit_value_edited_in_the_settings_template_stops",
+                                                                         "      login_hints: true\n"), ["protected-line:kratos-registration"], exact=True,
+                   words=("login_hints: false", "login_hints: true")))
+        check("a_limit_value_edited_in_the_settings_template_stops_as_a_protected_line",
               plan(repo, base, tmp, "limit-template", lambda r: edit(r, "deploy/aws/ansible/pilot-phase.yml",
                                                                     "FBX_ACCOUNT_OPEN_MAX={{ account_open_max }}", "FBX_ACCOUNT_OPEN_MAX=50"),
-                   ["pilot-settings:account_open_max"]))
-        check("the_book_limit_default_edited_in_the_play_stops",
+                   ["protected-line:account_open_max", "host-commands:the-stack-s-settings"], exact=True,
+                   words=("FBX_ACCOUNT_OPEN_MAX={{ account_open_max }}", "FBX_ACCOUNT_OPEN_MAX=50")))
+        check("the_book_limit_default_edited_in_the_play_stops_as_a_protected_line",
               plan(repo, base, tmp, "book-default", lambda r: edit(r, "deploy/aws/ansible/pilot-inputs.yml", "default(190)", "default(150)"),
-                   ["pilot-settings:book_open_max"]))
+                   ["protected-line:book_open_max", "host-commands:the-book-s-open-order-limit-190-unless-the-play-names-one-spec-1zu-section-13"], exact=True, words=("default(190)", "default(150)")))
+        check("a_changed_invite_enforcement_line_that_keeps_the_list_stops_as_a_protected_line",
+              plan(repo, base, tmp, "invites-path", lambda r: edit(r, "deploy/compose.invites.yaml", "/run/fbx-invites/invites", "/run/fbx-invites/list"),
+                   ["protected-line:sign-up"], exact=True, words=("/run/fbx-invites/invites", "/run/fbx-invites/list")))
+        check("invites_enforced_set_false_in_the_play_stops_as_sign_up",
+              plan(repo, base, tmp, "invites-off", lambda r: edit(r, "deploy/aws/ansible/pilot.yml", '    running: "{{ stack_running | default(true) | bool }}"\n',
+                                                                 '    running: "{{ stack_running | default(true) | bool }}"\n    invites_enforced: false\n'),
+                   ["sign-up", "protected-line:sign-up"], exact=True))
+        check("a_neighbouring_key_added_beside_protected_ones_is_not_a_stop",
+              auto(repo, base, tmp, "neighbour", lambda r: edit(r, "deploy/aws/pilot-play.sh", "session_lifespan, account_open_max", "session_lifespan, auto_probe, account_open_max"),
+                   "stack", {}))
+        check("whitespace_around_a_protected_value_is_not_a_stop",
+              auto(repo, base, tmp, "whitespace", lambda r: edit(r, "deploy/aws/compose.pilot-identity.yaml", "FBX_OPEN_REGISTRATION: ${FBX_OPEN_REGISTRATION:-false}",
+                                                                "FBX_OPEN_REGISTRATION:   ${FBX_OPEN_REGISTRATION:-false}"),
+                   "stack", {"expected_changed_tasks": [*ALWAYS, "The stack's files"], "expected_changed_files": ["compose.pilot-identity.yaml"]}))
         check("a_backup_unit_change_stops_as_host_commands",
               plan(repo, base, tmp, "seal-unit", lambda r: edit(r, "deploy/aws/fbx-seal-secrets.service", "Description=The fbx pilot's sealed secrets copy",
                                                                "Description=The fbx pilot's sealed secrets copy, renamed"),
