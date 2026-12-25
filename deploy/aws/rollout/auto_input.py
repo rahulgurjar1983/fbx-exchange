@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from collections import Counter
 from pathlib import Path
 
 import yaml
@@ -304,7 +305,7 @@ def key_items(lines, pattern):
 
 
 def quoted(old, new):
-    gone, came = [ln for ln in old if ln not in new], [ln for ln in new if ln not in old]
+    gone, came = list((Counter(old) - Counter(new)).elements()), list((Counter(new) - Counter(old)).elements())
     return f"was {' | '.join(ln[:200] for ln in gone[:2]) or 'nothing'}, now {' | '.join(ln[:200] for ln in came[:2]) or 'nothing'}"
 
 
@@ -323,8 +324,9 @@ def opening(item):
 def protected(frm, to, deployed_before, deployed_after, stops):
     for name, pattern, paths in PROTECTED:
         old, new = grep_lines(frm, pattern, paths), grep_lines(to, pattern, paths)
-        if key_items(old, pattern) != key_items(new, pattern):
-            stops.append((f"protected-line:{name}", f"a line that sets {name} changed and the two commits do not show its value is the same: {quoted(old, new)}"))
+        was, now = key_items(old, pattern), key_items(new, pattern)
+        if was != now:
+            stops.append((f"protected-line:{name}", f"a line that sets {name} changed and the two commits do not show its value is the same: {quoted(was, now)}"))
     sets = grep_lines(to, "FBX_OPEN_REGISTRATION", PLAY_PATHS)
     for item in key_items(sets, "FBX_OPEN_REGISTRATION"):
         if opening(item):
