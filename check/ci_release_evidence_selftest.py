@@ -1,4 +1,3 @@
-import base64
 import copy
 import json
 import os
@@ -113,7 +112,6 @@ def answers(runs, job_lists, compares, on_main=True, target=TARGET, snapshots=No
         out[f"{REPO}/actions/runs/{run_id}/jobs?per_page=100"] = listed
     for run_id in snap_jobs:
         out[notes_url(run_id)] = [note(RELEASE)]
-    out[f"{REPO}/contents/{POINTER}?ref={target}"] = {"type": "file", "encoding": "base64", "content": base64.b64encode(f"{RELEASE}\n".encode()).decode()}
     out[f"{REPO}/compare/{target}...main"] = compare("ahead" if on_main is True else on_main)
     for (base, head), answer in [*snap_compares.items(), *compares.items()]:
         out[f"{REPO}/compare/{base}...{head}"] = answer
@@ -367,19 +365,17 @@ def gate_cases(p):
     base = p.base
     other = p.touched(base, "crates/fbx-server/src/lib.rs")
     for what, want, target, release, env in (
-            ("a docs-only change, the run upgrading from the release the target names", "yes", p.touched(base, "README.md"), RELEASE, {}),
+            ("a docs-only change, no host release given, so the run's release is not compared", "yes", p.touched(base, "README.md"), other, {}),
             ("a page-only change", "no", p.touched(base, "deploy/front/site/app.css"), RELEASE, {}),
             ("a replaying crate change", "no", p.touched(base, "crates/fbx-server/src/lib.rs"), RELEASE, {}),
-            ("a docs-only change, the run upgrading from another release than the target names", "no", p.touched(base, "README.md"), other, {"named": base}),
+            ("a docs-only change, FBX_PILOT_RELEASE naming another release than the run upgraded from", "no", p.touched(base, "README.md"), other,
+             {"FBX_PILOT_RELEASE": base}),
             ("a docs-only change, FBX_PILOT_RELEASE naming the release the run upgraded from", "yes", p.touched(base, "README.md"), other,
              {"FBX_PILOT_RELEASE": other})):
         made = green_on(61, base, ended=WALL_FRESH, upgrade_from=release)
         answer = answers(recorded_with(full_run(1, target)), {1: jobs(1, target)}, {(target, target): compare("identical")}, target=target,
                          snapshots=([made[0]], made[1], {}))
         answer[notes_url(61)] = made[2][61]
-        if "named" in env:
-            named = env.pop("named")
-            answer[f"{REPO}/contents/{POINTER}?ref={target}"] = {"type": "file", "encoding": "base64", "content": base64.b64encode(f"{named}\n".encode()).decode()}
         yield f"the gate on {what}, with a green FULL run on it and a green upgrade-snapshots run on its parent", want, target, answer, env
 
 

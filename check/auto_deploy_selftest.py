@@ -142,6 +142,10 @@ elif args[:1] == ["api"]:
         jobs = st.get("jobs", {{}}).get(parts[2], [])
         save()
         print(json.dumps({{"total_count": len(jobs), "jobs": jobs}}))
+    elif method == "GET" and len(parts) == 3 and parts[0] == "check-runs" and parts[2] == "annotations" and q == {{"per_page": "100"}}:
+        notes = st.get("notes", {{}}).get(parts[1], [])
+        save()
+        print(json.dumps(notes))
     elif method == "GET" and len(parts) == 2 and parts[0] == "compare" and "..." in parts[1] and not q:
         origin = os.environ["FAKE_ORIGIN"]
         def sha(ref):
@@ -355,9 +359,14 @@ class Rig:
     def run(self, workflow, sha, status="completed", conclusion="success", event="push", jobs=None):
         st = self.state()
         rid = 8000 + len(st["runs"])
-        st["runs"].append({"id": rid, "workflow": workflow, "head_sha": sha, "status": status, "conclusion": conclusion, "event": event})
+        st["runs"].append({"id": rid, "workflow": workflow, "head_sha": sha, "status": status, "conclusion": conclusion, "event": event,
+                           "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        stack = next((d["sha"] for d in reversed(st["deployments"]) if any(x["state"] == "success" and x["description"].startswith("stack ") for x in d["statuses"])), None)
         if jobs is not None:
             st["jobs"][str(rid)] = [{"id": rid * 100 + i, "name": n, "conclusion": "success"} for i, n in enumerate(jobs)]
+            if workflow == "upgrade-snapshots.yml" and stack:
+                st.setdefault("notes", {}).update({str(rid * 100 + i): [{"path": ".github", "annotation_level": "notice", "title": "upgrade-from", "message": stack}]
+                                                   for i in range(len(jobs))})
         self.save(st)
 
     def touch(self, name, text=""):
