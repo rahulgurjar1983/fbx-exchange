@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_classes
 
 REPO = "repos/{owner}/{repo}"
-FULL_EVENTS = {"schedule", "workflow_dispatch"}
+FULL_EVENTS = {"push", "schedule", "workflow_dispatch"}
 ALWAYS = ["changes", "docs", "ci-gate"]
 FOLLOWERS = {"docs", "page"}
 PAGE_JOBS = ("page-main", "page-funds")
@@ -409,7 +409,7 @@ def full_verdict(target):
         return False, [f"{target} is not on main"]
     full = completed("ci.yml")
     if not full:
-        return False, ["no completed FULL run (schedule or workflow_dispatch) of ci.yml on main among the last 100 completed runs"]
+        return False, ["no completed FULL run (push, schedule or workflow_dispatch) of ci.yml on main among the last 100 completed runs"]
     run = latest_on(full, target)
     if run is None:
         return False, [f"none of the {len(full)} completed FULL runs is on {target} or an ancestor of it"]
