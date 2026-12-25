@@ -16,8 +16,6 @@ ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "dl380"]
 LIGHT = ["self-hosted", "fbx-light"]
 AUX = ["self-hosted", "fbx-aux"]
-DEPLOY = "fbx-deploy"
-DEPLOY_FILES = {"deploy-pilot.yml", "infra-pilot.yml"}
 DEPLOY_GROUP = "deploy-pilot"
 AUX_JOBS = {"selftests", "deploy-records", "deploy-host", "deploy-node", "deploy-cert", "fuzz-smoke"}
 CARGO_CAP = {"heavy": 6, "aux": 2}
@@ -89,6 +87,10 @@ USAGE_STEP_KEYS = {"name", "uses", "with"}
 USAGE_TIMEOUT_MAX = 15
 USAGE_QUIET = (21 * 60, 2 * 60 + 30)
 SECRETS = re.compile(r"\bsecrets\b")
+DEPLOY_LABEL = "fbx-deploy"
+DEPLOY_FILES = {"deploy-pilot.yml", "infra-pilot.yml"}
+DEPLOY_REFUSED_TRIGGERS = {"pull_request", "pull_request_target", "merge_group", "workflow_call"}
+DEPLOY_TOP_GRANTS = ({}, {"contents": "read"})
 CRATE_PATHS = [
     "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs", "crates/fbx-server/src/ledgers.rs",
     "crates/fbx-io/src/archive.rs", "crates/fbx-api/src/service.rs", "crates/fbx-api/src/http.rs", "crates/fbx-new/src/lib.rs",
@@ -622,29 +624,74 @@ def usage_problems(workflow, jobs, name):
     return found
 
 
+def could_take_the_deploy_runner(runs_on):
+    if isinstance(runs_on, dict):
+        if "group" in runs_on:
+            return "names a runner group, which could hold it"
+        runs_on = runs_on.get("labels", [])
+    labels = [runs_on] if isinstance(runs_on, str) else runs_on
+    if not isinstance(labels, list):
+        return f"names {runs_on!r}, which is not a label list"
+    if any(not isinstance(label, str) or "${{" in label for label in labels):
+        return "takes its labels from an expression, which could name it"
+    if set(labels) <= {DEPLOY_LABEL}:
+        return f"asks for no label but {DEPLOY_LABEL!r}"
+    return None
+
+
+def deploy_label_problems(workflow, jobs, name):
+    if name in DEPLOY_FILES:
+        return []
+    found = []
+    for text in texts(workflow):
+        if DEPLOY_LABEL in text:
+            found.append(f"{name}: names {text.strip()[:120]!r}; only {sorted(DEPLOY_FILES)} may name the deploy runner label {DEPLOY_LABEL!r}")
+            break
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        if "runs-on" not in job:
+            uses = str(job.get("uses", ""))
+            if uses and not uses.startswith("./"):
+                found.append(f"{name} job {job_id}: calls {uses}, a workflow outside this repo whose jobs could pick the deploy runner")
+            continue
+        why = could_take_the_deploy_runner(job["runs-on"])
+        if why:
+            found.append(f"{name} job {job_id}: could run on the deploy runner, whose only label is {DEPLOY_LABEL!r}: its runs-on {why}")
+    return found
+
+
 def deploy_problems(workflow, jobs, name):
     found = []
-    on = triggers(workflow)
-    for trigger in ("pull_request", "pull_request_target"):
-        if trigger in on:
-            found.append(f"{name}: runs on {trigger}; a job holding deploy credentials never runs for a pull request")
-    if workflow.get("permissions") != {"contents": "read"}:
-        found.append(f"{name}: top permissions are {workflow.get('permissions')!r}, not contents: read")
-    concurrency = workflow.get("concurrency")
-    if not isinstance(concurrency, dict) or concurrency.get("group") != DEPLOY_GROUP or concurrency.get("cancel-in-progress") is not False:
-        found.append(f"{name}: concurrency is {concurrency!r}, not group {DEPLOY_GROUP!r} with cancel-in-progress: false, so a rollout and an apply could overlap")
-    if run_defaults(workflow).get("shell") != STEP_SHELL:
-        found.append(f"{name}: defaults.run.shell is not {STEP_SHELL!r}")
+    top = run_defaults(workflow)
+    if top.get("shell") != STEP_SHELL:
+        found.append(f"{name}: defaults.run.shell is {top.get('shell')!r}, not {STEP_SHELL!r}, so a cancelled step would leave its processes")
+    if "working-directory" in top:
+        found.append(f"{name}: defaults.run.working-directory moves {STEP_SHELL!r} off the checkout")
     found += knob_problems(workflow, name)
     found += env_problems(workflow, name)
+    on = triggers(workflow)
+    refused = sorted(set(on) & DEPLOY_REFUSED_TRIGGERS)
+    if refused:
+        found.append(f"{name}: runs on {refused}; a workflow holding deploy credentials never runs for a pull request, a merge queue or another workflow's call")
+    if "push" in on:
+        push = on.get("push") if isinstance(on.get("push"), dict) else {}
+        if push.get("branches") != ["main"] or set(push) - {"branches", "paths"}:
+            found.append(f"{name}: runs on push {on.get('push')!r}; a workflow holding deploy credentials runs for a push only to main (branches: [main], paths allowed)")
+    if workflow.get("permissions") not in DEPLOY_TOP_GRANTS:
+        found.append(f"{name}: top permissions are {workflow.get('permissions')!r}, not {{}} or contents: read; its jobs ask for what they need")
+    top_lane = workflow.get("concurrency")
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
         if not isinstance(job, dict):
-            found.append(f"{where}: not a mapping")
+            found.append(f"{where}: is not a mapping")
             continue
-        if job.get("runs-on") != DEPLOY:
-            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {DEPLOY!r} alone")
         found += soft_problems(job, where)
+        if job.get("runs-on") != DEPLOY_LABEL:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {DEPLOY_LABEL!r} alone")
+        lane = job.get("concurrency", top_lane)
+        if not isinstance(lane, dict) or lane.get("group") != DEPLOY_GROUP or lane.get("cancel-in-progress") is not False:
+            found.append(f"{where}: concurrency is {lane!r}, not group {DEPLOY_GROUP!r} with cancel-in-progress: false (the job's own or the workflow's), so a rollout and an apply could overlap")
         found += image_and_port_problems(job, where)
         found += env_problems(job, where)
         found += step_problems(job.get("steps"), where)
@@ -657,13 +704,14 @@ def workflow_problems(workflow, name, root=ROOT):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
         return [f"{name}: no jobs"]
+    labels = deploy_label_problems(workflow, jobs, name)
     if name == HOSTED_FILE:
-        return hosted_problems(workflow, jobs, name)
+        return labels + hosted_problems(workflow, jobs, name)
     if name == USAGE_FILE:
-        return usage_problems(workflow, jobs, name)
+        return labels + usage_problems(workflow, jobs, name)
     if name in DEPLOY_FILES:
         return deploy_problems(workflow, jobs, name)
-    found = []
+    found = labels
     top = run_defaults(workflow)
     if top.get("shell") != STEP_SHELL:
         found.append(f"{name}: defaults.run.shell is {top.get('shell')!r}, not {STEP_SHELL!r}, so a cancelled step would leave its processes")
@@ -779,7 +827,9 @@ def main():
         f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned; "
         f"{HOSTED_FILE} alone runs on {HOSTED_RUNNER!r}, only on {HOSTED_TRIGGERS!r}, with contents: read and no job permissions, its tool home {HOSTED_TOOLS!r}, no slot step, and of the cache actions only {sorted(HOSTED_CACHES)}, pinned like every other action; "
-        f"{USAGE_FILE} alone runs {USAGE_USES} ({USAGE_VERSION}), its one step in its one job, on {HOSTED_RUNNER!r}, weekly and by hand, with no top permissions, only {USAGE_GRANTS!r} on the job, no secret and only the inputs {USAGE_WITH!r}"
+        f"{USAGE_FILE} alone runs {USAGE_USES} ({USAGE_VERSION}), its one step in its one job, on {HOSTED_RUNNER!r}, weekly and by hand, with no top permissions, only {USAGE_GRANTS!r} on the job, no secret and only the inputs {USAGE_WITH!r}; "
+        f"only {sorted(DEPLOY_FILES)} name the deploy runner label {DEPLOY_LABEL!r}, each of their jobs on it alone and in the {DEPLOY_GROUP!r} queue, never for {sorted(DEPLOY_REFUSED_TRIGGERS)}, for a push only to main, with top permissions {{}} or contents: read, "
+        f"and no other job could run on a runner whose only label it is"
     )
 
 

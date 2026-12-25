@@ -2248,6 +2248,134 @@ def roll_close_recounts_and_reruns(rig):
     check("R.19", "u12_finds_every_identity_of_u7s_after_record_and_reruns_after_a_partial_push", problems)
 
 
+def roll_release_recorded_by_github_deployments(rig):
+    problems = []
+    r = RollRig(rig.tmp / "deployed-release")
+    (r.repo / "pilot-release").write_text("3" * 40 + "\n")
+    r.git("add", "-A")
+    r.git("commit", "-q", "-m", "the pointer file goes stale")
+    r.git("push", "-q", "origin", "main")
+    r.commit = r.git("rev-parse", "HEAD").strip()
+    (r.fake / "gh.json").write_text(json.dumps(evidence(sha=r.commit)))
+    for phase in ("before", "after"):
+        for name, content in canned(phase, r.commit).items():
+            (r.fake / "host" / phase / f"{name}.txt").write_text(content)
+    r.env["FBX_PILOT_RELEASE"] = FROM_SHA
+    rc, out, err = 0, "", ""
+    for clock in ("5000000", "5001000", "5003000", "5006000"):
+        (r.fake / "clock").write_text(clock + "\n")
+        rc, out, err = r.go()
+    ends = [l for l in r.record("r") if l["step"] == "U12" and l["event"] == "end"]
+    if rc != 0 or not ends or ends[-1]["exit"] != 0 or "PASS all" not in out:
+        problems.append(f"with FBX_PILOT_RELEASE naming the input's from, all should pass U1 although deploy/aws/pilot-release names another commit, and end through U12: {rc} {ends[-1:]} {(out + err)[-300:]}")
+    if [l for l in r.log().splitlines() if l.startswith("gh pr")]:
+        problems.append("with FBX_PILOT_RELEASE set, U12 asked gh about a pull request")
+    branch = subprocess.run(["git", "-C", str(r.tmp / "origin.git"), "rev-parse", "--verify", "--quiet", "refs/heads/pilot-release-r"], capture_output=True, text=True)
+    if branch.returncode == 0:
+        problems.append("with FBX_PILOT_RELEASE set, U12 pushed a pilot-release branch")
+    if not (r.config / "rollout-r.txt").exists() or "GitHub deployment" not in out + err:
+        problems.append(f"with FBX_PILOT_RELEASE set, U12 should still write its record and say the caller records the release: {(out + err)[-300:]}")
+    for name, value, want in (("other", "2" * 40, "not the input's from"), ("short", "abc123", "not a full 40-hex commit")):
+        x = RollRig(rig.tmp / f"deployed-release-{name}")
+        x.env["FBX_PILOT_RELEASE"] = value
+        rc, out, err = x.go()
+        if rc == 0 or want not in out + err or "FBX_PILOT_RELEASE" not in out + err or x.began("r", "U2"):
+            problems.append(f"{name}: FBX_PILOT_RELEASE={value} should stop U1 before U2 with '{want}': {rc} {(out + err)[-250:]}")
+    lost = RollRig(rig.tmp / "deployed-release-lost")
+    lost.env["FBX_PILOT_RELEASE"] = FROM_SHA
+    lost.host("after", "sessions", lambda t: sessions_text(ids=IDS + [NEW_ID]))
+    through(lost)
+    (lost.fake / "clock").write_text("5006000\n")
+    lost.go(step="F3")
+    lost.host("after", "sessions", lambda t: sessions_text(ids=IDS))
+    rc, out, err = lost.go()
+    if rc != 24 or (lost.config / "rollout-r.txt").exists() or "1 identities" not in out + err:
+        problems.append(f"with FBX_PILOT_RELEASE set, an identity gone since U7 should still stop U12 with 24 before its record: {rc} {(out + err)[-300:]}")
+    check("R.51", "a_release_recorded_as_a_github_deployment_replaces_the_pointer_file_at_u1_and_the_pull_request_at_u12", problems)
+
+
+def script_number(name):
+    found = re.search(rf"^{name}=([0-9]+)$", SCRIPT.read_text(), re.M)
+    return int(found.group(1)) if found else None
+
+
+def roll_idle_asks_the_box_and_writes_nothing(rig):
+    problems = []
+    parts = [script_number(n) for n in ("gap_wait_s", "watch_wait_s", "ready_wait_s", "f3_minutes")]
+    outage = re.search(r"^pub const RECORDS_OUTAGE: Duration = ms\(([0-9_]+)\);$", (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text(), re.M)
+    if None in parts or outage is None:
+        check("R.52", "idle_runs_the_box_checks_alone_and_waits_for_the_timeshift_window_and_the_longest_path", [f"the script holds no gap_wait_s, watch_wait_s, ready_wait_s or f3_minutes, or the budget no RECORDS_OUTAGE: {parts}"])
+        return
+    gap, watch, ready, f3 = parts
+    horizon_m = -(-(gap + watch + ready + -(-int(outage.group(1).replace("_", "")) // 1000) + f3 * 60) // 60)
+    last = 10 * 60 + 30 - horizon_m
+    clear, late = f"{last // 60:02d}{last % 60:02d}", f"{(last + 1) // 60:02d}{(last + 1) % 60:02d}"
+
+    def idle(name, setup):
+        r = RollRig(rig.tmp / f"idle-{name}")
+        setup(r)
+        env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
+        p = subprocess.run(["bash", str(r.repo / "pilot-rollout.sh"), "r", "idle"], env=env, capture_output=True, text=True, timeout=60, check=False, cwd=r.root)
+        wrote = (r.config / "pilot-rollout-r.jsonl").exists() or r.ssh_names() or "push-images.sh" in r.log()
+        return p.returncode, p.stdout + p.stderr, wrote
+
+    def at(hhmm):
+        return lambda r: (r.fake / "hhmm").write_text(hhmm + "\n")
+
+    def busy(r):
+        (r.proc / "pressure" / "io").write_text("some avg10=30.00 avg60=25.00 avg300=9.00 total=1\n")
+
+    def timeshift(r):
+        at(clear)(r)
+        (r.proc / "77").mkdir()
+        (r.proc / "77" / "comm").write_text("timeshift\n")
+
+    cases = (("clear", at(clear), 0, "IDLE"), ("after-the-window", at("1400"), 0, "IDLE"),
+             ("in-the-window", at("1100"), 3, "10:30 and 13:30"), ("timeshift", timeshift, 3, "timeshift"),
+             ("busy-io", lambda r: (at(clear)(r), busy(r)), 3, "io pressure"),
+             ("container", lambda r: (at(clear)(r), (r.fake / "docker-ps").write_text("some-other-stack-web-1\n")), 3, "container"),
+             ("horizon", at(late), 3, "longest path"), ("horizon-at-nine", at("0900"), 3, "longest path"))
+    for name, setup, want_rc, want in cases:
+        rc, out, wrote = idle(name, setup)
+        first = out.strip().splitlines()[:1]
+        tag = "IDLE " if want_rc == 0 else "WAIT "
+        if rc != want_rc or not first or not first[0].startswith(tag) or want not in out or wrote:
+            problems.append(f"{name}: idle should exit {want_rc} with one '{tag.strip()}' line naming '{want}', writing no record and touching no host: {rc} {wrote} {out[-250:]}")
+    r = RollRig(rig.tmp / "idle-args")
+    rc, out, err = r.go(step="idle")
+    if rc == 0 or (r.config / "pilot-rollout-r.jsonl").exists():
+        problems.append(f"idle takes no commit or input: {rc} {(out + err)[-200:]}")
+    check("R.52", "idle_runs_the_box_checks_alone_and_waits_for_the_timeshift_window_and_the_longest_path", problems)
+
+
+def roll_u1_takes_a_commit_on_main_in_automatic_mode(rig):
+    problems = []
+    for auto in (True, False):
+        r = RollRig(rig.tmp / f"on-main-{auto}")
+        if auto:
+            r.env["FBX_PILOT_RELEASE"] = FROM_SHA
+        (r.root / "x").write_text("x")
+        r.git("add", "-A")
+        r.git("commit", "-q", "-m", "a later merge")
+        r.git("push", "-q", "origin", "main")
+        r.git("checkout", "-q", "--detach", r.commit)
+        rc, out, err = r.go(step="U1")
+        if auto and (rc != 0 or "main has moved" in out + err):
+            problems.append(f"with FBX_PILOT_RELEASE set, a commit on main that is no longer its head should pass U1: {rc} {(out + err)[-300:]}")
+        if not auto and (rc == 0 or "main has moved" not in out + err):
+            problems.append(f"by hand, a commit that is no longer main's head should still stop U1: {rc} {(out + err)[-300:]}")
+    o = RollRig(rig.tmp / "off-main")
+    o.env["FBX_PILOT_RELEASE"] = FROM_SHA
+    (o.root / "y").write_text("y")
+    o.git("add", "-A")
+    o.git("commit", "-q", "-m", "never pushed")
+    o.commit = o.git("rev-parse", "HEAD").strip()
+    rc, out, err = o.go(step="U1")
+    if rc == 0 or "not on main" not in out + err or o.began("r", "U2"):
+        problems.append(f"with FBX_PILOT_RELEASE set, a commit main never held should stop U1: {rc} {(out + err)[-300:]}")
+    check("R.53", "u1_in_automatic_mode_takes_a_commit_on_main_and_by_hand_needs_mains_head", problems)
+
+
 def roll_outage_measured(rig):
     problems = []
     r = RollRig(rig.tmp / "outage")
@@ -6552,7 +6680,8 @@ def main():
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, host_facts_use_the_last_arming,
                 roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
-                roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
+                roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments, roll_idle_asks_the_box_and_writes_nothing,
+                roll_u1_takes_a_commit_on_main_in_automatic_mode, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
