@@ -185,6 +185,15 @@ if tool == "pilot-rollout.sh" and len(args) == 3 and args[1] == "runs":
     said = fake / "runs-out"
     print(said.read_text() if said.exists() else f"RUNS the host runs {args[2]}'s images", flush=True)
     sys.exit(int((fake / "runs-rc").read_text()) if (fake / "runs-rc").exists() else 0)
+if tool == "pilot-rollout.sh" and args[1:] == ["page-state"]:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]):
+        sys.exit("the rollout id is lower-case letters, digits and dashes, at most 40")
+    seen["tool"] = "pilot-rollout.sh page-state"
+    with open(fake / "calls.jsonl", "a") as f:
+        f.write(json.dumps(seen) + "\\n")
+    said = fake / "page-state-out"
+    print(said.read_text() if said.exists() else "PAGE none", flush=True)
+    sys.exit(int((fake / "page-state-rc").read_text()) if (fake / "page-state-rc").exists() else 0)
 if tool == "pilot-rollout.sh" and args[1:] == ["idle"]:
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]):
         sys.exit("the rollout id is lower-case letters, digits and dashes, at most 40")
@@ -690,6 +699,32 @@ FAILING = "FAIL W8: these AWS credentials are account 688090942172 at 10.1.2.3, 
 SECRETS = ("688090942172", "10.1.2.3", "10.9.8.7", "AKIAABCDEFGHIJKLMNOP", "ghs_abcdef0123456789", "ops@example.com")
 
 
+def steps_of_the_rollout_script():
+    text = (ROOT / "deploy" / "aws" / "pilot-rollout.sh").read_text()
+    block = text[text.rindex('case "$step" in'):]
+    block = block[:block.index("\nesac")]
+    return set(re.findall(r"^  ([A-Za-z0-9-]+)\)", block, re.M))
+
+
+def step_lines_only_for_real_steps(tmp):
+    problems = []
+    listed = re.search(r'^step_ids=" ([A-Za-z0-9 -]+) "$', SCRIPT.read_text(), re.M)
+    steps = steps_of_the_rollout_script()
+    if not listed or len(steps) < 20:
+        return [f"auto-deploy.sh should hold one step_ids line and pilot-rollout.sh its step dispatch: {bool(listed)} {sorted(steps)}"]
+    allowed = set(listed.group(1).split())
+    if steps - allowed:
+        problems.append(f"steps pilot-rollout.sh has that auto-deploy.sh's allowlist lacks: {sorted(steps - allowed)}")
+    if allowed - steps - {"page-release"}:
+        problems.append(f"allowlisted step ids that neither pilot-rollout.sh nor page-release.sh has: {sorted(allowed - steps - {'page-release'})}")
+    r = Rig(tmp / "allowlist")
+    r.touch("pilot-rollout-out", "PASS U1: ok\nFAIL secretvalue: x\nSTOP hunter2-token: exit 1\nSKIP C1: W1 has ended\nPASS all: rollout done\n")
+    rc, out = r.go()
+    if rc != 0 or "secretvalue" in out or "hunter2" in out or not {"U1 PASS", "C1 SKIP", "all PASS"} <= set(out.splitlines()):
+        problems.append(f"only lines of real step ids should reach the Actions log: {rc} {out[-400:]}")
+    return problems
+
+
 def stack_failure(tmp):
     problems = []
     r = Rig(tmp / "failure")
@@ -785,7 +820,26 @@ def page_path(tmp):
     rc, out = t.go()
     pages, stacks = t.calls("page-release.sh"), t.calls("pilot-rollout.sh")
     if rc != 0 or len(pages) != 1 or len(stacks) != 1 or stacks[0]["argv"][2] != t.to:
-        problems.append(f"page-release.sh exit 3 should fall through to the stack path with the same input: {rc} {out[-300:]}")
+        problems.append(f"page-release.sh exit 3 with no new snapshot run needed and CI green should deploy one stack rollout: {rc} {out[-300:]}")
+    if t.order()[-2:] != ["evidence needs-snapshots", "evidence gate"] or [d[1] for d in deployment_states(t)] != [["in_progress", "inactive"], ["in_progress", "success"]] \
+            or not deployment_states(t)[1][2][-1].startswith("stack "):
+        problems.append(f"the fallback should leave the page deployment inactive, pass needs-snapshots and the gate, then record its own stack deployment: {t.order()} {deployment_states(t)}")
+    n = Rig(tmp / "page-three-snapshots", page=True)
+    n.touch("auto-said", "AUTO page")
+    n.touch("page-release-rc", "3")
+    n.touch("needs", "yes Cargo.lock changed")
+    rc, out = n.go()
+    if rc != 0 or n.calls("pilot-rollout.sh") or n.state()["dispatches"] != [{"workflow": "upgrade-snapshots.yml", "ref": "main"}] \
+            or "WAIT upgrade-snapshots started" not in out.splitlines() or [d[1] for d in deployment_states(n)] != [["in_progress", "inactive"]] or n.open_issues():
+        problems.append(f"the fallback with a new snapshot run needed should start one, print WAIT and record and roll out nothing more: {rc} {deployment_states(n)} {out[-300:]}")
+    g = Rig(tmp / "page-three-ci", page=True)
+    g.touch("auto-said", "AUTO page")
+    g.touch("page-release-rc", "3")
+    g.touch("evidence", "no")
+    g.run("ci.yml", g.to, conclusion="failure")
+    rc, out = g.go()
+    if rc != 1 or g.calls("pilot-rollout.sh") or [d[1] for d in deployment_states(g)] != [["in_progress", "inactive"]] or g.open_issues():
+        problems.append(f"the fallback with failed CI should end 1 with no stack rollout, record or halt: {rc} {deployment_states(g)} {out[-300:]}")
     for code, mark, reason in (("1", "deploy-halt (failed): page rollout", "page-failed"), ("2", "a person now", "page-lock-held"), ("130", "deploy-halt (failed): page rollout", "interrupted")):
         f = Rig(tmp / f"page-{code}", page=True)
         f.touch("auto-said", "AUTO page")
@@ -851,6 +905,39 @@ def unresolved_deployments_block(tmp):
     issues = f.open_issues()
     if rc != 1 or len(f.calls("pilot-rollout.sh")) != 1 or len(issues) != 1 or f"[rollout {rid}]" not in issues[0]["title"]:
         problems.append(f"a failure recorded with no issue (the runner died first) should block the next run with a halt naming {rid}: {rc} {issues} {out[-300:]}")
+    return problems
+
+
+def page_state_after_a_resolved_failure(tmp):
+    problems = []
+    for name, history, host, flagged in (("history-page-host-none", "page", "PAGE none\n", False),
+                                         ("history-stack-host-live", "stack", "PAGE live " + "3" * 40 + "\n", True)):
+        r = Rig(tmp / f"resolved-{name}")
+        r.deployed(r.release)
+        if history == "page":
+            r.deployed(r.release, kind="page", rollout="auto-page")
+        r.deployed(r.release, states=("in_progress", "failure"), rollout="auto-failed")
+        r.issue("deploy-halt (failed): stack rollout exited 1 at W8 [rollout auto-failed]", state="closed")
+        r.touch("page-state-out", host)
+        rc, out = r.go()
+        inputs = r.lines("auto-input-calls.jsonl")
+        asked = r.calls("pilot-rollout.sh page-state")
+        if rc != 0 or len(asked) != 1 or asked[0]["profile"] != "fbx-pilot" or not inputs or ("--page-live" in inputs[-1]) != flagged:
+            problems.append(f"{name}: after a failure a person resolved, --page-live should follow the host's page state, not the history: {rc} {asked} {inputs} {out[-300:]}")
+    k = Rig(tmp / "resolved-unread")
+    k.deployed(k.release)
+    k.deployed(k.release, states=("in_progress", "failure"), rollout="auto-failed")
+    k.issue("deploy-halt (failed): x [rollout auto-failed]", state="closed")
+    k.touch("page-state-out", "FAIL page-state: the host's facts.sh exited non-zero\n")
+    k.touch("page-state-rc", "1")
+    rc, out = k.go()
+    if rc != 1 or k.calls() or k.lines("auto-input-calls.jsonl") or "facts.sh" in out:
+        problems.append(f"a host page state that cannot be read after a resolved failure should end the run 1 before classing: {rc} {out[-300:]}")
+    s = Rig(tmp / "resolved-not-needed")
+    s.deployed(s.release)
+    rc, out = s.go()
+    if rc != 0 or s.calls("pilot-rollout.sh page-state"):
+        problems.append(f"with a successful newest deployment the page state comes from the history and the host is not asked: {rc} {s.calls('pilot-rollout.sh page-state')}")
     return problems
 
 
@@ -1092,7 +1179,8 @@ def workflow_reads_only_main(tmp):
 
 
 CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed, plan_needed, stack_success,
-         stack_failure, page_path, unresolved_deployments_block, desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
+         stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block, page_state_after_a_resolved_failure,
+         desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
          workflow_reads_only_main, integration_with_the_real_interfaces, integration_plan_then_accept)
 
 

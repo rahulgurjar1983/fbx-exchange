@@ -2347,6 +2347,28 @@ def roll_idle_asks_the_box_and_writes_nothing(rig):
     check("R.52", "idle_runs_the_box_checks_alone_and_waits_for_the_timeshift_window_and_the_longest_path", problems)
 
 
+def roll_page_state_reads_the_host_page_and_writes_nothing(rig):
+    problems = []
+
+    def state(name, args, setup=lambda r: None):
+        r = RollRig(rig.tmp / f"page-state-{name}")
+        setup(r)
+        env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
+        p = subprocess.run(["bash", str(r.repo / "pilot-rollout.sh"), "r", "page-state", *args], env=env, capture_output=True, text=True, timeout=120, check=False, cwd=r.root)
+        wrote = (r.config / "pilot-rollout-r.jsonl").exists() or [n for n in r.ssh_names() if n != "facts"]
+        return p.returncode, p.stdout + p.stderr, wrote
+
+    page = "3" * 40
+    live = lambda r: r.host("before", "facts", lambda t: t.replace("\nDONE\n", f"\nFACT page_image {REGISTRY}/fbx-front@{digest('fbx-front', page)}\nFACT page_commit {page}\nDONE\n"))
+    broken = lambda r: r.host("before", "facts", lambda t: t.replace("\nDONE\n", f"\nFACT page_image {REGISTRY}/fbx-front@{digest('fbx-front', page)}\nFACT page_commit \nDONE\n"))
+    for name, args, setup, want_rc, want in (("none", [], lambda r: None, 0, "PAGE none"), ("live", [], live, 0, f"PAGE live {page}"),
+                                             ("no-commit", [], broken, 1, "page commit"), ("args", [page], lambda r: None, 1, "page-state takes")):
+        rc, out, wrote = state(name, args, setup)
+        if rc != want_rc or want not in out or wrote or (want_rc == 0 and out.strip().splitlines()[:1] != [want]):
+            problems.append(f"{name}: page-state should exit {want_rc} saying '{want}', read only facts and write no record: {rc} {wrote} {out[-300:]}")
+    check("R.55", "page_state_reads_the_hosts_page_release_read_only", problems)
+
+
 def roll_runs_compares_the_host_with_a_release_and_writes_nothing(rig):
     problems = []
 
@@ -6707,7 +6729,7 @@ def main():
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, host_facts_use_the_last_arming,
                 roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments, roll_idle_asks_the_box_and_writes_nothing,
-                roll_u1_takes_a_commit_on_main_in_automatic_mode, roll_runs_compares_the_host_with_a_release_and_writes_nothing, roll_outage_measured, roll_probe,
+                roll_u1_takes_a_commit_on_main_in_automatic_mode, roll_runs_compares_the_host_with_a_release_and_writes_nothing, roll_page_state_reads_the_host_page_and_writes_nothing, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
