@@ -29,7 +29,7 @@ def plant(script, workflow, classes, name):
         "a job that runs all": (script, workflow.replace("check/pilot_deploy.sh host", "check/pilot_deploy.sh all"), classes),
         "a part job ci-gate does not wait for": (script, workflow.replace("deploy-records, deploy-host,", "deploy-records,"), classes),
         "a part job decided by another name": (script, workflow.replace("'deploy-host') }}", "'deploy-records') }}"), classes),
-        "a part job with another time limit": (script, workflow.replace("timeout-minutes: 90", "timeout-minutes: 60", 1), classes),
+        "a part job with another time limit": (script, workflow.replace("timeout-minutes: 75", "timeout-minutes: 60", 1), classes),
         "a part job without the cleanup step": (script, drop_cleanup(workflow), classes),
         "a part step that ends in || true": (script, workflow.replace("        run: check/pilot_deploy.sh host\n", "        run: check/pilot_deploy.sh host || true\n"), classes),
         "a part step that only echoes the command": (script, workflow.replace("        run: check/pilot_deploy.sh host\n", "        run: echo check/pilot_deploy.sh host\n"), classes),

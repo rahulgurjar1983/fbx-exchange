@@ -1,0 +1,10 @@
+{
+  "from": "166a467a62094492e3098ecc5fcefe56d64b266f",
+  "expected_changed_tasks": ["The script that wipes the host's state", "The recovery scripts (docs/pilot-runbook.md, Recovery)", "The backup and sealing units", "The stack's settings", "Restart the stack"],
+  "expected_migrations": {"journal": [], "identity": []},
+  "expected_new_settings": [],
+  "expected_changed_files": [],
+  "sign_up": "invited",
+  "account_open_max": 20,
+  "compressed_snapshots": true
+}

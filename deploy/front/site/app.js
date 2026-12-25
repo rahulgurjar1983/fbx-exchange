@@ -92,7 +92,7 @@
   const OUTAGE_WORDS = {
     serving: "a part of the exchange is not answering",
     starting: "the exchange is starting; you stay signed in",
-    standby: "the exchange is switching to its standby; you stay signed in",
+    standby: RESTARTING,
     resuming: "the exchange is catching up",
     paused: "trading paused: records unavailable",
     stopped: RESTARTING,
@@ -2763,17 +2763,28 @@
 
   function keepFocus(list, fill) {
     const was = list.contains(document.activeElement) ? document.activeElement : null;
-    const had = was ? was.dataset.receipt : undefined;
-    const index = had ? [...list.querySelectorAll("[data-receipt]")].indexOf(was) : -1;
+    const kind = was && was.dataset.cancel ? "cancel" : "receipt";
+    const had = was ? was.dataset[kind] : undefined;
+    const index = had ? [...list.querySelectorAll(`[data-${kind}]`)].indexOf(was) : -1;
     const top = had ? was.getBoundingClientRect().top : 0;
     fill();
     if (!had) return;
-    const nodes = [...list.querySelectorAll("[data-receipt]")];
-    const node = nodes.find((n) => n.dataset.receipt === had) || nodes[Math.min(index, nodes.length - 1)];
+    const nodes = [...list.querySelectorAll(`[data-${kind}]`)];
+    const node = nodes.find((n) => n.dataset[kind] === had) || (kind === "cancel" ? null : nodes[Math.min(index, nodes.length - 1)]);
+    if (!node && kind === "cancel") return orderGone(had);
     if (!node) return;
     node.focus({ preventScroll: true });
     const moved = node.getBoundingClientRect().top - top;
     if (moved) scrollerOf(node).scrollBy(0, moved);
+  }
+
+  function orderGone(order) {
+    const heading = document.getElementById("h-c-orders");
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus();
+    }
+    if (!statusLine.textContent.includes(`order ${order} `)) say(`order ${order} is no longer open`);
   }
 
   function scrollerOf(node) {
@@ -2795,7 +2806,7 @@
       el("span", { class: "row-actions" },
         el("button", { type: "button", text: "Receipt", "aria-label": `Receipt of order ${o.id}`, "aria-haspopup": "dialog", "data-receipt": `o:${o.id}`,
           on: { click: () => openReceipt(`o:${o.id}`, o.id, null) } }),
-        el("button", { type: "button", text: "Cancel", "aria-label": `Cancel order ${o.id}`, on: { click: () => once(() => cancel(o.id)) } }))))));
+        el("button", { type: "button", text: "Cancel", "aria-label": `Cancel order ${o.id}`, "data-cancel": String(o.id), on: { click: () => once(() => cancel(o.id)) } }))))));
     const n = orders.length;
     setText("orders-count", String(n));
     const box = document.getElementById("cancel-confirm");
