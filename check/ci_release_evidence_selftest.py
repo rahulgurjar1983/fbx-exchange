@@ -88,13 +88,26 @@ def note(message, title="upgrade-from"):
     return {"path": ".github", "start_line": 1, "end_line": 1, "annotation_level": "notice", "title": title, "message": message, "raw_details": ""}
 
 
-def notes_url(run_id):
-    return f"{REPO}/check-runs/{9000 + run_id}/annotations?per_page=100"
+STAGES = ("snapshots", "switch", "prune")
 
 
-def snapshot_jobs(run_id, sha, conclusion="success"):
-    job = dict(RECORDED_JOBS["jobs"][0], id=9000 + run_id, run_id=run_id, name="upgrade-snapshots", head_sha=sha, conclusion=conclusion)
-    return {"total_count": 1, "jobs": [job]}
+def notes_url(run_id, stage):
+    return f"{REPO}/check-runs/{90000 + run_id * 10 + STAGES.index(stage)}/annotations?per_page=100"
+
+
+def snapshot_jobs(run_id, sha, conclusion="success", only=None):
+    shape = dict(RECORDED_JOBS["jobs"][0], run_id=run_id, head_sha=sha)
+    listed = [dict(shape, id=90000 + run_id * 10 + 8, name="images", conclusion="success")]
+    for stage in STAGES:
+        ended = conclusion if only in (None, stage) else "success"
+        listed.append(dict(shape, id=90000 + run_id * 10 + STAGES.index(stage), name=stage, conclusion=ended))
+    listed.append(dict(shape, id=90000 + run_id * 10 + 9, name="remove-images", conclusion="success"))
+    return {"total_count": len(listed), "jobs": listed}
+
+
+def put_notes(out, run_id, listed):
+    for stage in STAGES:
+        out[notes_url(run_id, stage)] = listed.get(stage, []) if isinstance(listed, dict) else listed
 
 
 def compare(status, files=()):
@@ -111,7 +124,7 @@ def answers(runs, job_lists, compares, on_main=True, target=TARGET, snapshots=No
     for run_id, listed in [*job_lists.items(), *snap_jobs.items()]:
         out[f"{REPO}/actions/runs/{run_id}/jobs?per_page=100"] = listed
     for run_id in snap_jobs:
-        out[notes_url(run_id)] = [note(RELEASE)]
+        put_notes(out, run_id, [note(RELEASE)])
     out[f"{REPO}/compare/{target}...main"] = compare("ahead" if on_main is True else on_main)
     for (base, head), answer in [*snap_compares.items(), *compares.items()]:
         out[f"{REPO}/compare/{base}...{head}"] = answer
@@ -273,7 +286,7 @@ class Planted:
 def snapshot_answers(runs, job_lists, later=(), notes=None):
     out = {SNAPSHOT_RUNS: {"total_count": len(runs) + sum(len(r) for r in later), "workflow_runs": runs}}
     for run_id, listed in (notes or {}).items():
-        out[notes_url(run_id)] = listed
+        put_notes(out, run_id, listed)
     for n, page in enumerate(later, start=2):
         out[f"{SNAPSHOT_RUNS}&page={n}"] = {"total_count": out[SNAPSHOT_RUNS]["total_count"], "workflow_runs": page}
     for run_id, listed in job_lists.items():
@@ -363,6 +376,15 @@ def needs_cases(p):
     yield "the covering run left two different upgrade-from annotations", "yes", host, page, covered_by(two), ["upgrade-from"]
     yield "an annotation with another title does not name the release", "yes", host, page, covered_by(
         (lambda m: (m[0], m[1], {85: [note(host, title="something-else")]}))(green_on(85, base))), ["upgrade-from"]
+    one_red = green_on(86, base)
+    one_red[1][86] = snapshot_jobs(86, base, "failure", only="switch")
+    yield "a run whose switch job failed while the other stages passed", "yes", host, page, covered_by(one_red), ["switch"]
+    split = green_on(87, base)
+    split[2][87] = {"snapshots": [note(host)], "switch": [note(host)], "prune": [note("d" * 40)]}
+    yield "a run whose prune job upgraded from another release than its other stages", "yes", host, page, covered_by(split), ["upgrade-from"]
+    single = green_on(88, base)
+    single[1][88] = {"total_count": 1, "jobs": [dict(RECORDED_JOBS["jobs"][0], id=90880, run_id=88, name="upgrade-snapshots", head_sha=base, conclusion="success")]}
+    yield "a run of the single-job workflow before the split", "yes", host, page, covered_by(single), ["prune"]
     yield "a fresh run on a commit this clone does not have", "error", host, page, covered_by(green_on(80, ELSEWHERE)), []
 
 
@@ -380,7 +402,7 @@ def gate_cases(p):
         made = green_on(61, base, ended=WALL_FRESH, upgrade_from=release)
         answer = answers(recorded_with(full_run(1, target)), {1: jobs(1, target)}, {(target, target): compare("identical")}, target=target,
                          snapshots=([made[0]], made[1], {}))
-        answer[notes_url(61)] = made[2][61]
+        put_notes(answer, 61, made[2][61])
         yield f"the gate on {what}, with a green FULL run on it and a green upgrade-snapshots run on its parent", want, target, answer, env
 
 
