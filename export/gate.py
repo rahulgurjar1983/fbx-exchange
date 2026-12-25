@@ -21,7 +21,7 @@ REQUIRED_PREFIX = "crates/"
 MINIMUM = {"person": 2, "account": 2, "home": 6}
 TERMS_MINIMUM = 10
 NEVER = {"SETTINGS.md"}
-REVIEWABLE = {"public-identifiers.txt": {"host", "arn", "bucket", "email"}, "fixtures-reviewed.txt": {"gitleaks", "key", "ip"},
+REVIEWABLE = {"public-identifiers.txt": {"host", "arn", "bucket", "email"}, "fixtures-reviewed.txt": {"gitleaks", "key", "ip", "name-digest"},
               "narrative-cleared.txt": {"narrative"}}
 COMPRESSED = (b"\x1f\x8b", b"PK\x03\x04", b"\x28\xb5\x2f\xfd", b"BZh", b"\xfd7zXZ", b"7z\xbc\xaf", b"\x04\x22\x4d\x18")
 EXAMPLE_DOMAINS = re.compile(r"(^|\.)(example\.(com|org|net)|[a-z0-9-]+\.(test|example|invalid|localhost)|test|example|invalid|localhost)$")
@@ -45,7 +45,7 @@ BUCKETS = [
     re.compile(r"--bucket[ =][\"']?([^\s\"']+)", re.I),
     re.compile(r"\bbucket\(\s*[\"']([^\"']+)[\"']\s*\)", re.I),
 ]
-IPV4 = re.compile(r"(?<![\w.=:])(\d{1,3}(?:\.\d{1,3}){3})(?![\w]|\.\d)")
+IPV4 = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?![\w]|\.\d)")
 IPV6 = re.compile(r"(?<![\w:.])((?:[0-9a-fA-F]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]{1,4})?)(?![\w:.])")
 ESCAPES = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})|%([0-9a-fA-F]{2})")
 DOC_NETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "0.0.0.0/32", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "::1/128", "::/128", "2001:db8::/32")]
@@ -137,6 +137,8 @@ def host_allowed(host):
 
 
 def ip_allowed(text):
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", text):
+        text = ".".join(str(int(o)) for o in text.split("."))
     try:
         addr = ipaddress.ip_address(text)
     except ValueError:
@@ -171,7 +173,12 @@ def identifiers(line, cfg):
     if on("bucket"):
         out += [("bucket", m.group(1)) for p in BUCKETS for m in p.finditer(line) if not placeholder(m.group(1))]
     if on("ip"):
-        out += [("ip", m.group(1)) for m in IPV4.finditer(line) if all(int(o) <= 255 for o in m.group(1).split(".")) and not ip_allowed(m.group(1))]
+        for m in IPV4.finditer(line):
+            before = line[:m.start()]
+            if before.endswith(("==", "@")) or re.search(r"::(?:[0-9a-fA-F]{1,4}:)*$", before):
+                continue
+            if all(int(o) <= 255 for o in m.group(1).split(".")) and not ip_allowed(m.group(1)):
+                out.append(("ip", m.group(1)))
         for m in IPV6.finditer(line):
             text = m.group(1)
             short = text.count(":") < 3 and not text.startswith("::") and max(len(g) for g in re.split(r"[:.]", text)) < 2
@@ -280,6 +287,14 @@ def scan_joined(rel, text, cfg, add):
             add(rel, line_at(text, m.start()), "secret-ref", "secrets")
 
 
+def scan_digests(rel, text, cfg, add):
+    if not on("name-digest"):
+        return
+    found = [(line_at(text, m.start()), m.group(0).lower()) for m in HEX64.finditer(text) if m.group(0).lower() in cfg["digests"]]
+    if found:
+        add(rel, found[0][0], "name-digest", "\n".join(sorted({v for _, v in found})))
+
+
 def first_line(text, pattern):
     m = re.search(pattern, text, re.I)
     return line_at(text, m.start()) if m else 1
@@ -301,6 +316,12 @@ def scan_workflow(rel, text, add):
         for name in names:
             if str(name).lower() in ("pull_request_target", "workflow_run"):
                 add(rel, first_line(text, re.escape(str(name))), "workflow-event", str(name))
+    jobs = {job: spec for job, spec in (data.get("jobs") or {}).items() if isinstance(spec, dict)}
+    for job, spec in jobs.items():
+        if on("runner") and "uses" not in spec and spec.get("runs-on") != "ubuntu-24.04":
+            add(rel, first_line(text, rf"^\s*{re.escape(job)}\s*:"), "runner", f"{job} runs-on {spec.get('runs-on')!r}")
+        if on("workflow-reuse") and "uses" in spec and not str(spec["uses"]).startswith("./"):
+            add(rel, first_line(text, re.escape(str(spec["uses"]))), "workflow-reuse", str(spec["uses"]))
     if on("workflow-permission"):
         scopes = [("top", data.get("permissions"))]
         scopes += [(job, (spec or {}).get("permissions")) for job, spec in (data.get("jobs") or {}).items() if isinstance(spec, dict) and "permissions" in spec]
@@ -329,11 +350,25 @@ def gitleaks(out):
         return json.loads(report.read_text() or "[]")
 
 
-def encodings(pattern):
+def stem_of(pattern):
     runs = re.findall(r"[A-Za-z0-9]{4,}", re.sub(r"\\[bdswBDSW]", " ", pattern))
-    if not runs:
+    return max(runs, key=len).lower() if runs else None
+
+
+def name_digests(pattern):
+    stem = stem_of(pattern)
+    if stem is None:
+        return set()
+    labels = []
+    for v in {stem, stem.capitalize()}:
+        labels += [v, f"{v} wallet"] + [f"{v} wallet {n}" for n in range(100)]
+    return {hashlib.sha256(label.encode()).hexdigest() for label in labels}
+
+
+def encodings(pattern):
+    stem = stem_of(pattern)
+    if stem is None:
         return []
-    stem = max(runs, key=len).lower()
     found = set()
     for variant in {stem, stem.capitalize(), stem.upper()}:
         raw = variant.encode()
@@ -346,7 +381,7 @@ def encodings(pattern):
 
 def config(add):
     patterns, accounts, counts = [], [], Counter()
-    encoded = []
+    encoded, digests = [], set()
     for kind, value in table("private-patterns.txt", 2):
         counts[kind] += 1
         if kind == "account":
@@ -355,6 +390,7 @@ def config(add):
             patterns.append((kind, re.compile(value, re.I)))
             if kind == "person":
                 encoded += [("person", p) for p in encodings(value)]
+                digests |= name_digests(value)
         else:
             die(f"export/private-patterns.txt: unknown kind {kind}")
     terms = [re.compile(t, re.I) for t in lines_of("narrative-terms.txt")]
@@ -378,7 +414,7 @@ def config(add):
         die("export/bip39-english.txt is missing or is not the BIP-39 English list")
     overlay = HERE / "overlay"
     overlay_files = {str(p.relative_to(overlay)) for p in overlay.rglob("*") if (p.is_file() or p.is_symlink()) and p.name != ".gitkeep" and str(p.relative_to(overlay)) not in NEVER} if overlay.is_dir() else set()
-    return {"patterns": patterns, "encoded": encoded, "accounts": accounts, "narrative": terms, "reviewed": reviewed, "binaries": binaries,
+    return {"patterns": patterns, "encoded": encoded, "digests": digests, "accounts": accounts, "narrative": terms, "reviewed": reviewed, "binaries": binaries,
             "bip39": set(bip39.read_text().split()), "allowed": set(lines_of("public-paths.txt")) | overlay_files}
 
 
@@ -446,6 +482,7 @@ def main():
         for n, line in enumerate(text.splitlines(), 1):
             in_key_array = scan_line(rel, n, line, cfg, add, in_key_array)
         scan_joined(rel, text, cfg, add)
+        scan_digests(rel, text, cfg, add)
         scan_workflow(rel, text, add)
     if on("gitleaks"):
         for f in gitleaks(out):
