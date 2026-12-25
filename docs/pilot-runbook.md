@@ -934,10 +934,16 @@ labelled `fbx-deploy`. Runs go one at a time. Merges that land during a deploy c
 newest commit, so not every commit between them is deployed. The script:
 
 - stops quietly while an open issue carries the label `deploy-halt`;
-- deploys `main`'s head from the last successful GitHub deployment in environment `pilot` (or, before
-  the first one, from `deploy/aws/pilot-release`);
-- starts `upgrade-snapshots` once when a format path moved, and waits for its end;
-- needs CI evidence for the head, then asks `deploy/aws/rollout/auto_input.py` for the input;
+- reads the newest `pilot` deployment first. If it ended `failure` or `error`, or still shows in
+  progress, the run needs a closed `deploy-halt` issue whose title names `[rollout <id>]`. With none, it
+  opens one and stops;
+- deploys `main`'s head from the last successful stack deployment, read across every page of the
+  deployments. The pointer file `deploy/aws/pilot-release` counts only before the first deployment;
+- starts `upgrade-snapshots` once per commit when a format path moved and prints `WAIT` until it ends.
+  If that run failed or was cancelled, the run ends 1 and nothing starts it again;
+- needs CI evidence for the head. Pending CI prints `WAIT`. Failed CI ends the run 1 with no halt,
+  so a later green commit may deploy;
+- asks `deploy/aws/rollout/auto_input.py` for the input;
 - asks `pilot-rollout.sh <id> idle`, which runs only the box checks. A busy box prints `WAIT <reason>`
   and the run ends with nothing recorded; the 15-minute schedule tries again. Busy means the 10:30 to
   13:30 Sydney window, a container, IO pressure or Timeshift. It also waits when the longest path
@@ -945,14 +951,20 @@ newest commit, so not every commit between them is deployed. The script:
 - runs `pilot-rollout.sh <id> all <head> <input> --wait`, or `page-release.sh` for a page-only change;
 - records the deployment as in progress, then success or failure.
 
-Any failure, an F1 to F3 breach among them, opens a `deploy-halt` issue. That issue names the
-rollout id, the failing line and the logs, and nothing retries or rolls back. The issue blocks
-every later deploy until a person closes it. A run that stops while its deployment shows in progress
-blocks the next run the same way.
+The Actions log shows only the rollout's step lines (`PASS`, `FAIL`, `STOP`, `SKIP`, `OUTAGE`) with
+addresses and keys removed. The full log stays on the deploy runner in
+`~/.local/state/fbx-deploy/<id>.log`, mode 600 in a directory of mode 700.
 
-When the input builder names a dangerous class, the `deploy-halt (plan)` issue quotes the stops and
-the one command that clears them: `gh workflow run deploy-pilot.yml --ref main -f accept=<names>`.
-That run proceeds while that issue is open and closes it on success.
+Any failure, an F1 to F3 breach among them, records the deployment as failed. It also opens a
+`deploy-halt` issue. That issue carries the rollout id, the failing step, a reason code, the run link
+and the log path, and no output of any tool. Nothing retries or rolls back. The issue blocks every
+later deploy until a person closes it.
+
+When the input builder names a dangerous class, the `deploy-halt (plan)` issue lists the stops on a
+`stops:` line and gives the one command that clears them:
+`gh workflow run deploy-pilot.yml --ref main -f accept=<names>`. That dispatch is the person's act.
+It passes the plan issue only when `accept` equals its stops exactly and no other `deploy-halt` issue
+is open; otherwise it refuses. It closes the plan issue when the deploy succeeds.
 
 After a person recovers the host by hand, record what it runs, then close the issue:
 
