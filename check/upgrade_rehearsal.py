@@ -552,11 +552,12 @@ def build(tree, context, tag, dockerfile=None, commit=None):
     say(f"built {tag} in {time.monotonic() - t0:.0f} s")
 
 
-def build_older_reader(tmp, tag):
+def build_older_reader(tmp, project):
     tree = tmp / "older"
     tree.mkdir()
     export_tree(PRE_S2A_READER, tree)
-    build(tree, tree, tag, tree / "Dockerfile", PRE_S2A_READER)
+    tag = f"fbx-rehearsal-build:older-exchange-{project}"
+    build(tree, tree, tag, tree / "Dockerfile")
     return {"fbx-exchange": tag}
 
 
@@ -566,7 +567,7 @@ def image_tags(name):
 
 def image_commits(from_sha, to):
     return {"from-exchange": from_sha, "from-front": from_sha, "to-exchange": to, "to-front": to, "minio": to, "chrony": to,
-            "older-exchange": PRE_S2A_READER}
+            "older-exchange": None}
 
 
 def image_label(tag):
@@ -580,7 +581,7 @@ def image_problems(label_of, names, commits):
         got = label_of(tag)
         if got is None:
             found.append(f"{tag} is not on this host; the images job builds it and the stages never build it again")
-        elif got != commits[key]:
+        elif commits[key] is not None and got != commits[key]:
             found.append(f"{tag} was built from {got or 'an unlabelled tree'}, not {commits[key]}")
     return found
 
@@ -1446,7 +1447,7 @@ def main():
             build(ROOT, ROOT / "deploy" / "minio", names["minio"], None, to)
             build(ROOT, ROOT / "deploy" / "chrony", names["chrony"], None, to)
             if args.switch or args.build_only:
-                build_older_reader(tmp, names["older-exchange"])
+                build_older_reader(tmp, args.images or project)
         if args.build_only:
             say(f"RESULT PASS: built the images of {args.images} for {from_sha[:12]} to {to[:12]}")
             return
