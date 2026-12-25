@@ -2076,7 +2076,8 @@ def csrf(run, page):
     page.reload()
     heading(page, "Trading")
     row = open_rows(page, "95000.00")
-    target = BASE + "/v1/orders/" + re.search(r"order (\d+)", row.inner_text()).group(1)
+    order = re.search(r"order (\d+)", row.inner_text()).group(1)
+    target = BASE + "/v1/orders/" + order
     calls = {"n": 0}
 
     def lose_retry(route):
@@ -2096,11 +2097,14 @@ def csrf(run, page):
         if time.monotonic() > deadline:
             fail("the page stopped reading open orders after a lost cancel")
         page.wait_for_timeout(100)
+    expect(open_rows(page, "95000.00")).to_have_count(0)
+    expect(status_line(page)).to_contain_text(f"order {order} cancel: outcome unknown")
+    expect(status_line(page)).to_contain_text("the cancel is not sent again")
     if calls["n"] != 2:
         fail(f"a cancel whose retry lost its answer was sent {calls['n']} times, not twice")
     page.unroute(target)
     page.unroute("**/v1/session")
-    passed("writes from the test with no token, a wrong token or a wrong Origin are 403 csrf; the page retries a cancel once after a definite 403 csrf, and never again when that retry's answer is lost")
+    passed("writes from the test with no token, a wrong token or a wrong Origin are 403 csrf; the page retries a cancel once after a definite 403 csrf, and never again when that retry's answer is lost; its status keeps naming the order as outcome unknown after the list drops it")
 
 
 def failures(run, email, password, secret, step):
