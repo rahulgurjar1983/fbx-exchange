@@ -392,7 +392,7 @@ Each mainnet rail carries three independent flags, each journaled, so each survi
 snapshots and recovery: **paused**, **closing** and **funding stop**. Its effective state is the
 strictest flag that is set: paused, then closing, then funding stop; with none set it is open. A
 `rail_resumed` clears only paused: a rail that was closing stays closing. The service journals
-`funding_stop {rail, on}` each time the holdings rule turns it on or off.
+`funding_stop {rail, on}` each time the holdings rule turns it on or off. **Two-key approvals are tied to the state they approve:** plan 1zzf, `specs/001zzf-two-key-approval-state.md`.
 
 | State | Entered by | Stops | Keeps | Left by |
 | --- | --- | --- | --- | --- |

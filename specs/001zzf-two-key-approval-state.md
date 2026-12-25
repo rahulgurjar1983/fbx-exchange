@@ -4,7 +4,7 @@ Status: plan, 2026-12-25. Class A (journal, custody records). Read at fbx-exchan
 `57fe97f3` (origin/main). Issue #490 P2; its five P3 hardening items are sorted in section 5.
 Spec only: no code or tests here. Plan 1zzh (not on this branch) relies on two-key resume after a
 pause. Today's two-key records are specified in spec 1c section 4 ("Pilot signatures",
-`001c-record-format-2.md:76`, kind rows at `:132` and `:146-148`) and spec 1m section 5.
+`001c-record-format-2.md:76`, kind rows at `:134` and `:149-150`) and spec 1m section 5.
 
 **Summary for the owner.**
 - **The hazard.** A co-signed `rail_resumed`, `limits_changed` or `rail_closing` that is not
@@ -37,7 +37,7 @@ Pauses are `(cause, Position)` pairs pushed by `rail_paused` (`:2997-3001`, `:20
 `RailState.paused` (`:597-611`, `:2104`) already keep each cause's record position; the resume
 never names or checks them.
 
-Sequence (the runbook's R13 path, `docs/pilot-runbook.md:2115-2152`):
+Sequence (the runbook's R13 path, `docs/pilot-runbook.md:2115-2147`):
 1. The rail is paused for cause A at P1. Both operators draft and sign `rail_resumed`
    (`fbx-operator draft` builds the body from `--set rail=...`,
    `crates/fbx-operator/src/lib.rs:319-390`; `message` `:484-499`); the body names no pause.
@@ -45,9 +45,10 @@ Sequence (the runbook's R13 path, `docs/pilot-runbook.md:2115-2152`):
    returns `409`/`ArchiveAuditPending` before `custody_call` (`crates/fbx-server/src/writer.rs:2852-2880`),
    so nothing is journaled and the nonce is untouched (runbook: `submit` exits 1, "neither writes
    a record").
-3. Hours later the audit completes and the service or one operator pauses the rail for a new
-   cause B at P2 (`writer.rs:1849-1872`; `ledgers.rs:2997-3001`); or one operator pauses by hand
-   while the co-signed file is held.
+3. Hours later the audit completes and the service pauses the rail for a new cause B at P2
+   (`writer.rs:1849-1872`; `ledgers.rs:2997-3001`), or one operator pauses by hand (one signed
+   `rail_paused` with cause `operator`: `fbx-operator/src/lib.rs:367-368`,
+   `crates/fbx-api/src/internal.rs:1230-1236`), while the co-signed file is held.
 4. Re-submitting the same file verifies and consumes its nonce (`crates/fbx-server/src/book.rs:662-665`;
    `ledgers.rs:1862-1877`), `inventory_transition` sees paused set and clears every cause: the
    rail resumes with neither signer having seen cause B.
@@ -65,7 +66,8 @@ Same class:
 Latent today: no pilot-rules journal can launch (`PILOT_LAUNCH_LATER`, `writer.rs:311-328`,
 checked at `:568`; launch terms refuse mainnet rails, `crates/fbx-api/src/launch_terms.rs:124-126`),
 so no real journal holds these. Issue #490's citations have moved: `custody_kinds/pilot.rs:155-163`
-is now `OwnerWalletConfirmed`; `rail_resumed` and `rail_closing` are `:204-221`; booking is
+now falls on the end of `OwnerWalletConfirmed` and the start of `AttemptAuthorized`; `rail_resumed`
+and `rail_closing` are `:204-221`; booking is
 `ledgers.rs:2997-3009` and `:3026-3060`, not `:2923-2955`; signed bytes are
 `custody_kinds.rs:1001-1074`, not `:1022-1068`.
 
@@ -78,7 +80,7 @@ exist today:
 | Kind | State it names | Existing journal fact that serves | New body field |
 | --- | --- | --- | --- |
 | `rail_resumed` | every live pause cause and the position of the record that set it | `KeyState.pauses` (`ledgers.rs:113`, `:2053-2059`, `:2078-2085`) and `RailState.paused` (`:600`, `:2104`) already carry `(cause, Position)` | `pauses`: array of `{cause, gen, seq}` in journal order; `rail` only selects the rail and `nonce` is fresh |
-| `limits_changed` | the record whose limits it replaces (the limits generation) | spec 1c defines the limits in force as the last setter (`001c-record-format-2.md:169`), so the journal holds the position; `Ledgers` keeps only `limits` (`ledgers.rs:52`, set at `:3401`) and `markets_at` tracks publication only (`book.rs:1043-1045`) | `replaces`: `{gen, seq}`; writer, replay and snapshot must keep the setter's position |
+| `limits_changed` | the record whose limits it replaces (the limits generation) | spec 1c defines the limits in force as the last setter (`001c-record-format-2.md:171`), so the journal holds the position; `Ledgers` keeps only `limits` (`ledgers.rs:52`, set at `:3401`) and `markets_at` tracks publication only (`book.rs:1043-1045`) | `replaces`: `{gen, seq}`; writer, replay and snapshot must keep the setter's position |
 | `rail_closing` | the rail state and the position of the newest record that changed it | `RailState` (`ledgers.rs:597-611`, `:2089-2110`) holds the pause causes with positions, `closing` and `funding_stop`; plan 1zt adds deposits stop and held arrivals (`001zt-kill-switches.md:171-173`); the rail's newest-change position is not kept | `state` (`paused` as above, `closing`, `funding_stop`, and 1zt's deposits stop and live held arrival count) and `position`: `{gen, seq}` |
 
 Checks, in the writer and in replay:
@@ -95,19 +97,26 @@ Checks, in the writer and in replay:
   pause or cause, a funding stop, a 1zt deposits stop or held arrival, and a recovery do.
 - A `rail_resumed`, `limits_changed` or `rail_closing` whose named state is stale is refused with
   a distinct reason, changes nothing and leaves its nonce unused, as every refusal does today.
+- `rail_paused` is one key (or none for a service cause) and is not bound: a held-back signed
+  operator pause can later pause a healthy rail, which is the fail-safe direction. The plan leaves
+  it unbound; `not_after` could apply to it too.
 
 Snapshot gap: encoding 4 writes only the three rail flag booleans
 (`check/snapshot_encoding_4.md:107`; `crates/fbx-server/src/ledgers/state4.rs:572-588`, `:956-975`)
 and `limits` without its setter position. A restored writer therefore loses pause causes and the
 limits position. The next snapshot encoding must carry the pause causes with positions, the limits
 setter position and the rail position, checked against the journal; an object lacking them cannot
-serve a format-3 writer.
+serve a format-3 writer. Today this is also a restart defect: a restored writer has the paused flag
+set with an empty pause list (`state4.rs:572-588`), so a service `rail_pause` re-journals a
+duplicate for a live cause (`writer.rs:1857-1864`, accepted at `ledgers.rs:3035`, `:2998`) and
+`rail_state` loses cause provenance (`ledgers.rs:2104`). No pilot-rules journal can launch today
+(section 1).
 
 ## 3. Journals that exist and the format
 
 The bodies are signed formats (`custody_kinds.rs:1067-1072`), so a required field changes the
 signed bytes and the exact-field grammar. **A new format generation is needed: format 3** (already
-planned in spec 1c section 8, `001c-record-format-2.md:293`, and plan 1zx section 7,
+planned in spec 1c section 8, `001c-record-format-2.md:295`, and plan 1zx section 7,
 `001zx-book-capacity-and-order-life.md:224-234`). Format 2's rule stays frozen:
 - Old format-2 records replay unchanged: each record is decoded and checked under its own `fmt`
   (`001a-record-format-1.md:45`). A format-2 test-journal `limits_changed` or `house_adjusted` keeps
