@@ -1036,7 +1036,7 @@ def evidenced(r):
     r.deployed(r.release)
     classes = __import__("tomllib").loads((r.seed / "check" / "ci_classes.toml").read_text())["classes"]
     r.run("ci.yml", r.to, event="schedule", jobs=sorted(set(classes["full"]) | {"changes", "docs", "ci-gate"}))
-    r.run("upgrade-snapshots.yml", r.to, event="schedule", jobs=["upgrade-snapshots"])
+    r.run("upgrade-snapshots.yml", r.to, event="schedule", jobs=["images", "snapshots", "switch", "prune", "remove-images"])
 
 
 def unit_and_chrony(seed):

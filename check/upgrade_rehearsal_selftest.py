@@ -1049,6 +1049,108 @@ def scheduled_snapshots_run():
     need("--switch" not in ci, "the pull request workflow never runs the switch stages")
 
 
+def ns(**given):
+    base = dict(plants=False, snapshots=False, switch=False, prune=False, record=None, play_log=None, settings_before=None, settings_after=None,
+                from_sha=None, build_only=False, images=None, remove_images=None)
+    base.update(given)
+    return SimpleNamespace(**base)
+
+
+def split_run():
+    import yaml
+    text = (ROOT / ".github" / "workflows" / "upgrade-snapshots.yml").read_text()
+    wf = yaml.safe_load(text)
+    jobs = wf.get("jobs") or {}
+    stages = ("snapshots", "switch", "prune")
+    need(set(jobs) == {"images", *stages, "remove-images"}, f"the workflow runs an images job, the three stages and a clean-up job, not {sorted(jobs)}")
+    need((wf.get("env") or {}).get("FBX_IMAGES") == "${{ github.run_id }}-${{ github.run_attempt }}", "the run's images are named by the run and its attempt")
+    steps = lambda job: "\n".join(str(s.get("run", "")) for s in (job.get("steps") or []))
+    images = jobs.get("images") or {}
+    need('python3 -I check/upgrade_rehearsal.py --build-only --from "$FBX_UPGRADE_FROM" --images "$FBX_IMAGES"' in steps(images),
+         "the images job builds every image the stages need, once, from the release the helper names")
+    need((images.get("outputs") or {}).get("from") == "${{ steps.release.outputs.from }}", "the images job hands that release to the stages")
+    need('echo "from=$from" >> "$GITHUB_OUTPUT"' in steps(images), "the release step writes its output")
+    need(images.get("permissions") == {"contents": "read", "deployments": "read"}, "only the images job reads the deployments")
+    for stage in stages:
+        job = jobs.get(stage) or {}
+        need(job.get("needs") in ("images", ["images"]), f"the {stage} job waits for the images job")
+        need(job.get("runs-on") == ["self-hosted", "fbx-aux"], f"the {stage} job runs on the aux runners, the same host as the images")
+        need((job.get("env") or {}).get("FBX_UPGRADE_FROM") == "${{ needs.images.outputs.from }}", f"the {stage} job upgrades from the images job's release")
+        need(f'python3 -I check/upgrade_rehearsal.py --{stage} --from "$FBX_UPGRADE_FROM" --images "$FBX_IMAGES"' in steps(job),
+             f"the {stage} job runs its stage on the images built once")
+        need('echo "::notice title=upgrade-from::$from"' in steps(job), f"the {stage} job leaves the release it upgraded from for the gate")
+        need("permissions" not in job, f"the {stage} job needs no token grant")
+    clean = jobs.get("remove-images") or {}
+    need(clean.get("if") == "always()" and set(clean.get("needs") or []) == {"images", *stages}, "the clean-up job runs after every other job, even a failed one")
+    need('python3 -I check/upgrade_rehearsal.py --remove-images "$FBX_IMAGES"' in steps(clean), "the clean-up job removes this run's images")
+    names = ur.image_tags("123-1")
+    keys = ("from-exchange", "from-front", "to-exchange", "to-front", "minio", "chrony", "older-exchange")
+    need(names == {k: f"fbx-rehearsal-build:{k}-123-1" for k in keys}, f"each image the stages share has one tag per run: {names}")
+    old, new = "1" * 40, "2" * 40
+    commits = ur.image_commits(old, new)
+    need(commits == {"from-exchange": old, "from-front": old, "to-exchange": new, "to-front": new, "minio": new, "chrony": new,
+                     "older-exchange": None}, f"each shared image but the pinned older reader is labelled with the commit it was built from: {commits}")
+    labels = {names[k]: commits[k] or "" for k in keys}
+    need(ur.image_problems({**labels, names["older-exchange"]: ""}.get, names, commits) == [], "the pinned older reader needs no label, only to be there")
+    need(ur.image_problems(labels.get, names, commits) == [], "images present with their commits pass")
+    gone = dict(labels)
+    del gone[names["to-exchange"]]
+    found = ur.image_problems(gone.get, names, commits)
+    need(len(found) == 1 and names["to-exchange"] in found[0], f"a missing image is named, not built again: {found}")
+    wrong = dict(labels, **{names["from-front"]: new})
+    found = ur.image_problems(wrong.get, names, commits)
+    need(len(found) == 1 and names["from-front"] in found[0] and old in found[0], f"an image built from another commit is named: {found}")
+    for what, args, bad in (
+            ("a stage on shared images", ns(snapshots=True, images="123-1"), False),
+            ("the build of shared images", ns(build_only=True, images="123-1"), False),
+            ("the removal of shared images", ns(remove_images="123-1"), False),
+            ("a build with no images name", ns(build_only=True), True),
+            ("a build that also runs a stage", ns(build_only=True, images="123-1", snapshots=True), True),
+            ("shared images for the plants", ns(plants=True, images="123-1"), True),
+            ("an images name with a capital", ns(snapshots=True, images="Run-1"), True),
+            ("an images name with a slash", ns(snapshots=True, images="a/b"), True),
+            ("shared images with no stage", ns(images="123-1"), True),
+            ("a removal with a stage", ns(remove_images="123-1", prune=True), True),
+            ("a removal with a release", ns(remove_images="123-1", from_sha=old), True),
+            ("plants and snapshots together", ns(plants=True, snapshots=True), True)):
+        found = ur.arg_problems(args)
+        need(bool(found) == bad, f"{what}: {'refused' if bad else 'taken'}, got {found}")
+
+
+def cleanup_fails_when_the_daemon_cannot_remove_images():
+    original = ur.docker
+    tags = list(ur.image_tags("123-1").values())
+
+    def fake(inspect, rmi):
+        def docker(*args, timeout=600, input=None):
+            table = inspect if args[0] == "image" else rmi if args[0] == "rmi" else {}
+            rc, stderr = table.get(args[-1], (0, ""))
+            return subprocess.CompletedProcess(args, rc, "", stderr)
+        return docker
+
+    try:
+        gone = (1, "Error response from daemon: No such image")
+        down = (1, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")
+        in_use = (1, "Error response from daemon: conflict: unable to delete: image is being used by running container")
+        for what, inspect, rmi, bad in (
+                ("every image removed", {}, {}, False),
+                ("images already absent", {tag: gone for tag in tags}, {tag: gone for tag in tags}, False),
+                ("the daemon unavailable", {tag: down for tag in tags}, {tag: down for tag in tags}, True),
+                ("an image in use", {}, {tags[0]: in_use}, True)):
+            ur.docker = fake(inspect, rmi)
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    ur.remove_images("123-1")
+                rc = 0
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+            need((rc != 0) == bad,
+                 f"clean-up {what}: expected {'failure' if bad else 'success'}, exit {rc}: {out.getvalue().strip()[-160:]}")
+    finally:
+        ur.docker = original
+
+
 def records_a_real_play():
     text = (HERE / "upgrade_rehearsal.py").read_text()
     need("--record" in text and "--play-log" in text and "--settings-before" in text and "--settings-after" in text,
@@ -1136,6 +1238,8 @@ def main():
     a_counted_start_excludes_the_rehearsals_own_reads()
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     scheduled_snapshots_run()
+    split_run()
+    cleanup_fails_when_the_daemon_cannot_remove_images()
     records_a_real_play()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
