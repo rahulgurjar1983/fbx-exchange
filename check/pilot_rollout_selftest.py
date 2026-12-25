@@ -238,6 +238,7 @@ if [[ "$*" == *"bash -s"* ]]; then
   phase=before; [ -e "$FAKE/upgraded" ] && phase=after
   [ ! -e "$FAKE/ssh-fail-$name" ] || { echo "ssh: connect to host failed" >&2; exit 255; }
   n=$(( $(cat "$FAKE/calls-$name" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/calls-$name"
+  if [ -e "$FAKE/hang-$name.$n" ]; then echo x > "$FAKE/hanging"; sleep 30; fi
   f="$FAKE/host/$phase/$name.txt"; [ ! -f "$FAKE/host/$phase/$name.$n.txt" ] || f="$FAKE/host/$phase/$name.$n.txt"
   [ -f "$f" ] || { echo "fake host: no $f" >&2; exit 3; }
   cat "$f"
@@ -6214,6 +6215,31 @@ def roll_u1_refusal_takes_no_lock(rig):
     check("G.16", "a_u1_refusal_takes_no_host_lock", problems)
 
 
+def page_release_interrupted(rig):
+    import signal
+    import time
+    problems = []
+    for call, keeps in ((1, False), (2, True)):
+        r = page_rig(rig, f"interrupted-{call}")
+        (r.fake / f"hang-page.{call}").touch()
+        (r.fake / "log").write_text("")
+        env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
+        proc = subprocess.Popen([shutil.which("bash"), str(r.repo / "page-release.sh"), r.new], env=env, cwd=r.root, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        for _ in range(600):
+            if (r.fake / "hanging").exists():
+                break
+            time.sleep(0.1)
+        os.killpg(proc.pid, signal.SIGINT)
+        out, err = proc.communicate(timeout=60)
+        locks = r.hostscript_args("lock")
+        dropped = any(l.startswith("drop ") for l in locks)
+        if proc.returncode == 0 or dropped == keeps or ("stays held" in err) != keeps:
+            problems.append(f"Ctrl-C {'while the front was changing should keep' if keeps else 'before anything changed should drop'} the host lock and say so: "
+                            f"{proc.returncode} {locks} {err[-300:]}")
+    check("G.17", "ctrl_c_before_the_switch_drops_the_host_lock_and_during_it_keeps_it", problems)
+
+
 def page_release_keeps_the_lock_when_its_rollback_does_not_prove(rig):
     problems = []
     r = page_rig(rig, "rollback-fails")
@@ -6548,7 +6574,7 @@ def main():
                 host_facts_report_a_page_release, host_page_switch_replaces_the_front_alone,
                 page_release_needs_the_job_inputs_of_the_target, page_release_waits_for_the_host_lock, host_lock_is_shared_by_rollouts_and_page_releases,
                 roll_holds_its_own_lock_at_every_step_that_changes_the_host, roll_input_names_the_page_env_task_exactly_when_the_host_has_a_page_release,
-                roll_u1_refusal_takes_no_lock, page_release_keeps_the_lock_when_its_rollback_does_not_prove)
+                roll_u1_refusal_takes_no_lock, page_release_keeps_the_lock_when_its_rollback_does_not_prove, page_release_interrupted)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
