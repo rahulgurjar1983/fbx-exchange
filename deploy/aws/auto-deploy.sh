@@ -50,19 +50,10 @@ for r in json.load(sys.stdin)["workflow_runs"]:
   stop "CI run $green on $to succeeded, but the $1 says no; its answer is in the run of check/ci_release_evidence.sh on this runner"
 }
 
-login="$(gh api graphql -f query='query { viewer { login } }' -q .data.viewer.login 2>/dev/null)" || stop "could not read the pipeline's GitHub login"
-[ -n "$login" ] || stop "gh api graphql gave no login"
-issues="$(gh issue list --label deploy-halt --state all --json number,title,state,body,labels,comments --limit 1000 2>/dev/null | python3 -I -c '
+actor="${FBX_DEPLOY_ACTOR:-github-actions[bot]}"
+issues="$(gh issue list --label deploy-halt --state all --json number,title,state,body,labels --limit 1000 2>/dev/null | python3 -I -c '
 import json, re, sys
-login = sys.argv[1]
 name_rule = re.compile(r"^[A-Za-z0-9:,._-]+$")
-accepted_line = re.compile(r"accepted-stops: ([^\n]*) head: ([0-9a-f]{40})")
-def comment_login(c):
-    for key in ("author", "user"):
-        v = c.get(key)
-        if isinstance(v, dict) and v.get("login"):
-            return v["login"]
-    return ""
 rows = []
 for i in json.load(sys.stdin):
     title = i.get("title") or ""
@@ -70,25 +61,12 @@ for i in json.load(sys.stdin):
     kind = "plan" if title.startswith("deploy-halt (plan):") else "other"
     rollout = re.search(r"\[rollout ([a-z0-9-]+)\]", title)
     labels = [label.get("name") if isinstance(label, dict) else label for label in (i.get("labels") or [])]
-    labelled = "deploy-accepted" in labels
-    acc = None
-    comments = list(enumerate(i.get("comments") or []))
-    comments.sort(key=lambda c: ((c[1].get("createdAt") or c[1].get("created_at") or ""), c[0]))
-    for _, c in comments:
-        if comment_login(c) != login:
-            continue
-        m = accepted_line.fullmatch((c.get("body") or "").strip())
-        if m:
-            acc = m
-    acc_stops = None
-    if acc is not None and name_rule.fullmatch(acc.group(1)):
-        acc_stops = acc.group(1)
     m = re.search(r"^stops: (.*)$", body, re.M)
     body_stops = m.group(1) if m and name_rule.fullmatch(m.group(1)) else None
     rows.append({"state": (i.get("state") or "").upper(), "number": i["number"], "kind": kind,
-                 "rollout": rollout.group(1) if rollout else "-", "label": "yes" if labelled else "no",
-                 "accepted": labelled and acc_stops is not None, "stops": acc_stops if acc is not None else body_stops})
-print(json.dumps(rows))' "$login" 2>/dev/null)" || stop "could not list the deploy-halt issues"
+                 "rollout": rollout.group(1) if rollout else "-", "label": "yes" if "deploy-accepted" in labels else "no",
+                 "accepted": False, "stops": body_stops})
+print(json.dumps(rows))')" || stop "could not list the deploy-halt issues"
 issue_of() {
   python3 -I -c '
 import json, sys
@@ -158,6 +136,56 @@ open_plans="$(python3 -I -c '
 import json, sys
 print(" ".join(str(r["number"]) for r in sorted(json.load(sys.stdin), key=lambda r: r["number"]) if r["state"] == "OPEN" and r["kind"] == "plan"))
 ' <<<"$issues")" || stop "could not read the open plan halts"
+if [ -n "$open_plans" ]; then
+  plan_updates=()
+  for n in $open_plans; do
+    comments_raw="$(gh api "$repo/issues/$n/comments" --paginate 2>/dev/null)" || stop "could not read the comments of deploy-halt #$n"
+    row="$(python3 -I -c '
+import json, re, sys
+actor = sys.argv[1]
+raw = sys.stdin.read()
+decoder = json.JSONDecoder()
+pos, comments = 0, []
+while True:
+    while pos < len(raw) and raw[pos].isspace():
+        pos += 1
+    if pos >= len(raw):
+        break
+    page, pos = decoder.raw_decode(raw, pos)
+    if not isinstance(page, list):
+        raise ValueError
+    comments.extend(page)
+accepted_line = re.compile(r"accepted-stops: ([^\n]*) head: ([0-9a-f]{40})")
+name_rule = re.compile(r"^[A-Za-z0-9:,._-]+$")
+ordered = sorted(enumerate(comments), key=lambda x: ((x[1].get("created_at") or x[1].get("createdAt") or ""), x[0]))
+acc = None
+for _, c in ordered:
+    user = c.get("user") or {}
+    if user.get("type") != "Bot" or user.get("login") != actor:
+        continue
+    m = accepted_line.fullmatch((c.get("body") or "").strip())
+    if m:
+        acc = m
+acc_stops = None
+if acc is not None and name_rule.fullmatch(acc.group(1)):
+    acc_stops = acc.group(1)
+print(json.dumps({"has_acc": acc is not None, "acc_stops": acc_stops}))' "$actor" <<<"$comments_raw" 2>/dev/null)" || stop "could not read the comments of deploy-halt #$n"
+    plan_updates+=("$n" "$row")
+  done
+  issues="$(python3 -I -c '
+import json, sys
+args = sys.argv[1:]
+updates = {int(args[i]): json.loads(args[i + 1]) for i in range(0, len(args), 2)}
+rows = json.load(sys.stdin)
+for r in rows:
+    u = updates.get(r["number"])
+    if u is None:
+        continue
+    if u["has_acc"]:
+        r["stops"] = u["acc_stops"]
+    r["accepted"] = r["label"] == "yes" and u["acc_stops"] is not None
+print(json.dumps(rows))' "${plan_updates[@]}" <<<"$issues")" || stop "could not apply the plan comments"
+fi
 plan_list=()
 [ -z "$open_plans" ] || read -r -a plan_list <<<"$open_plans"
 if [ "${#plan_list[@]}" -gt 1 ]; then
