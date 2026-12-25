@@ -38,6 +38,18 @@ cleanup() {
   if [ "$locked" = yes ] && ! host lock drop "$owner" >/dev/null; then echo "page-release: the host lock $owner was not dropped; drop it by hand (docs/pilot-runbook.md)" >&2; fi
 }
 trap cleanup EXIT
+changing=no
+interrupted() {
+  if [ "$changing" = yes ]; then
+    locked=no
+    echo "page-release: interrupted while the front was changing; the host lock $owner stays held, as the host is in an unknown state; the owner decides and drops it by hand (docs/pilot-runbook.md)" >&2
+  else
+    echo "page-release: interrupted before anything changed on the host; the host lock is dropped" >&2
+  fi
+  exit "$1"
+}
+trap 'interrupted 130' INT
+trap 'interrupted 143' TERM
 host lock take "$owner" >/dev/null || refuse "the host lock is held, so a full rollout or another page release is open; nothing changed"
 locked=yes
 said() { sed -nE "s/^PAGE $1 (.*)$/\1/p" <<<"$facts" | head -n 1; }
@@ -93,8 +105,10 @@ digest="$(aws ecr describe-images --region us-east-1 --repository-name fbx-front
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "ECR holds no fbx-front image for $commit after the push: $digest"
 image="${front_ref%@*}@$digest"
 built "$commit" >/dev/null
+changing=yes
 if host page switch "$image" "$commit" && proves "$commit"; then
   record released
+  changing=no
   echo "PASS page-release: the pilot's page runs $commit ($image); the exchange, its database and the journal were not touched; /opt/fbx/page.env on the host names it, and $log keeps this line"
   exit 0
 fi
@@ -103,6 +117,7 @@ back=(base)
 [ "$previous" = none ] || back=("$previous" "$page_commit")
 if host page switch "${back[@]}" && proves "$page_commit"; then
   record "rolled back"
+  changing=no
   echo "ROLLED BACK page-release: $commit's page failed its proof; the pilot serves $page_commit's page again ($front_ref), proved byte for byte" >&2
   exit 1
 fi

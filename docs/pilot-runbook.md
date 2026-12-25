@@ -974,6 +974,11 @@ s=(ssh -i ~/.config/fbx/try-host-ssh -o UserKnownHostsFile=~/.config/fbx/pilot-e
 "${s[@]}" sudo -n bash -s -- drop <owner> < deploy/aws/rollout/host/lock.sh
 ```
 
+A `rollback` (R1 wipes the host) leaves `/opt/fbx/release.lock`; drop it as above before the next
+rollout. Never run a bare `W8 <commit>` with the id of an open rollout: it drops that rollout's lock
+when it passes. Ctrl-C on a page release before the switch drops its lock; after the switch began it
+keeps it, as the host is in an unknown state, so drop it by hand once the front is checked.
+
 The first full rollout after a page release must list the task "A rollout runs its own front image,
 so no page release outlives it" in its input's `expected_changed_tasks`, and no other rollout may
 list it. U1 and W8 refuse the input otherwise, before anything changes. A page release also needs
