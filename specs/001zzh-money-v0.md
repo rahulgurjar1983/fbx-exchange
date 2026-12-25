@@ -455,7 +455,9 @@ pause) for the money journal. Step 1's deposits-stop order and step 2's empty bo
 
 1. **Withdraw the balance.** Before closing, the owner withdraws his whole balance through the
    normal withdrawal path: journaled, device-compared and to his enrolled inventory addresses (V10,
-   V11; 1m:110-149). Both operators sign `rail_closing` on each rail (1m:401). Every exit while
+   V11; 1m:110-149). A remainder the house cannot pay or that is below the withdrawal minimum
+   (V5.5) cannot leave by that path and stays for V17.2's signed acknowledgement. Both operators
+   sign `rail_closing` on each rail (1m:401). Every exit while
    the journal is open pays only an address in the owner's enrolled inventory and passes the same
    whole-transaction device comparison and second allowlist (V10, V11). The writer requires a
    journaled withdrawal's destination to be an active inventory address at request
@@ -616,9 +618,9 @@ pause) for the money journal. Step 1's deposits-stop order and step 2's empty bo
    deposit addresses), compared character by character with the journal's; and in the dress
    rehearsal, on the real device with the supported Suite version and configuration, Suite
    completes a dust send of each relevant asset from each address: BTC from the BTC house address
-   and from the BTC deposit address, and USDT from the Ethereum deposit address and from the
-   Ethereum house address (each Ethereum send also spends that address's ETH gas). These four
-   sends complete before real funding; no other Suite behaviour is claimed here.
+   and from the BTC deposit address; USDT and a separate ETH send from the Ethereum house address
+   and from the Ethereum deposit address. These six sends complete before real funding; no other
+   Suite behaviour is claimed here.
 3. **Safety net.** If every exchange program is lost, the money is still reachable with the device
    alone.
 
@@ -706,12 +708,12 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | V14 | The recovery rehearsal on the money stack: every exposed address, authorization and signed transaction recovered and fenced under V19 before resume; the recovery device signs from seed and passphrase | 12 |
 | V15 | `the_money_limits_are_50000_sat_and_20000000_micro_usdt` | 3 |
 | V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
-| V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path; closing waits for every attempt paid or dead and no hold; final reconciliation lists every address the journal used and every watch-only address with its balance on chain and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
+| V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path, except a remainder the house cannot pay or that is below the withdrawal minimum which V17.2's acknowledgement covers; closing waits for every attempt paid or dead and no hold; final reconciliation lists every address the journal used and every watch-only address with its balance on chain and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
 | V17(b) | `a_closing_with_a_remaining_balance_needs_the_owners_signed_acknowledgement`; `a_closing_with_a_balance_below_the_withdrawal_minimum_needs_the_owners_signed_acknowledgement`; `a_closing_with_a_live_attempt_or_hold_is_refused`; a closing with every attempt paid or dead, no hold and every balance zero needs no acknowledgement | 14 |
 | V18 (slice S1b launch path) | Launch, stop, restart and replay from the resulting journal on the real host image; refusals: a server-side key is configured, a cap is above the limit, a testnet rail is mixed in, an upgrade cannot add a mainnet rail. Files S1b changes: `crates/fbx-journal/src/launch_terms.rs` (new; today `crates/fbx-journal/src/custody.rs:797-831`), `crates/fbx-api/src/launch_terms.rs:110-130`, `crates/fbx-server/src/writer.rs:314-328`, `crates/fbx-server/src/ledgers.rs:1642-1695`, `crates/fbx-operator/src/main.rs:9-16` (launch command; spec 1p section 16 item 1, `001p:370`, unbuilt), `deploy/aws/launch-terms.sh:15-28`, and `check/pilot_prelaunch.py` (1p section 9, `001p:218`, `:356`) | 2, 3 |
 | V19 | Crash rehearsal at each boundary: before the device is asked; after it signed and before the record; after the record and before broadcast; after broadcast and before the first observation; each ends paid once or dead, never unknown; an unresolved attempt blocks resume and new withdrawals; the authorization holds the complete unsigned transaction on both rails, with version, input and output order and lock time fixing the Bitcoin txid, and the fee and each input's value read from the node; a reverted USDT send matching `to`, value and data is dead, not paid; a USDT payment requires V8 receipt evidence; an expired unprepared attempt is fenced by an authorized cancel after the 60 minutes, and the crash rehearsal before the device is asked, past expiry, cancels and the rail resumes; the watch finds it from authorization | 5, 12 |
 | V20 | A second live withdrawal authorization on a busy rail is refused by the daemon and the laptop client; reconciliation detects a rail with more than one live withdrawal or attempt | 6, 8 |
-| V21 | Before funding, on a second computer Trezor Suite with the device and passphrase shows each journal address (BTC house and deposit; Ethereum house and deposit), compared character by character with the journal's; in the dress rehearsal on the real device and supported Suite configuration Suite completes a dust send of BTC from the BTC house address and from the BTC deposit address, and of USDT from the Ethereum deposit address and from the Ethereum house address | 11, 14 |
+| V21 | Before funding, on a second computer Trezor Suite with the device and passphrase shows each journal address (BTC house and deposit; Ethereum house and deposit), compared character by character with the journal's; in the dress rehearsal on the real device and supported Suite configuration Suite completes a dust send of BTC from the BTC house address and from the BTC deposit address, of USDT from the Ethereum house address and from the Ethereum deposit address, and of a separate ETH send from the Ethereum house address and from the Ethereum deposit address | 11, 14 |
 | V2, V9, V12 | Duplicate withdrawal across a crash and across two daemons: `a_duplicate_withdrawal_after_a_crash_answers_the_first_id_once`; `two_daemons_cannot_duplicate_a_withdrawal` | 9, 13 |
 | All | Dress rehearsal on both rails (testnet4, Sepolia), exact release, real device; then 24 h of clean reconciliation zero-funded and the owner's go | 11, 13 |
 
@@ -731,6 +733,8 @@ pinned. Two hosted Ethereum providers stay (1m:516).
   not capture the screen).
 - Node sync today, and whether the node host has room for the second database.
 - Whether the device shows the house change as change or as a recipient on mainnet (V10.5).
+- Whether Trezor Suite, on the supported version and configuration, displays each journal address
+  and completes each dust send; V21's gate is the proof before real funding.
 - The prices in V16.2 are the plan's, not read today.
 - That a mainnet journal takes `deposit_removed` and `withdrawal_reopened` as a test journal does.
   The internal-call matrix journals the removal on a test journal
