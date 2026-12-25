@@ -946,8 +946,9 @@ labelled `fbx-deploy`. Runs go one at a time. Merges that land during a deploy c
 newest commit, so not every commit between them is deployed. The script:
 
 - stops quietly while an open issue carries the label `deploy-halt`, except a `deploy-halt (plan)`
-  issue that carries the label `deploy-accepted` and a comment `accepted-stops: <names> head: <sha>`
-  written by the pipeline's own GitHub account `github-actions[bot]`, a `Bot` user (see below); with more than one open `deploy-halt (plan)`
+  issue that carries the label `deploy-accepted`, a comment `accepted-stops: <names> head: <sha>`
+  written by the pipeline's own GitHub account `github-actions[bot]`, a `Bot` user, and a matching
+  GitHub deployment record in environment `plan-acceptance` (see below); with more than one open `deploy-halt (plan)`
   issue, it closes every one but the newest with a comment `superseded by <newer issue number>`;
 - reads the newest `pilot` deployment first. If it ended `failure` or `error`, or still shows in
   progress, the run needs a closed `deploy-halt` issue whose title names `[rollout <id>]`. With none, it
@@ -998,14 +999,20 @@ on a `stops:` line, quotes each name's explanation and gives the one command tha
 It passes the plan issue only when `accept` equals its stops exactly and no other `deploy-halt` issue
 is open; otherwise it refuses. It closes the plan issue when the deploy succeeds.
 One dispatch is enough: it writes one comment `accepted-stops: <names> head: <main's commit>` on the
-plan issue, creates the label `deploy-accepted` with `gh label create ... --force` if missing, then
-adds the label, before it goes on. It removes any `deploy-accepted` label already on the plan issue
-before writing the comment, so a crash after the comment and before the label is added leaves the
-plan unaccepted. A later run with no `accept` input reads each open plan issue's comments through the
-REST API (`gh api repos/<repo>/issues/<n>/comments --paginate`) and takes the accepted stops only from
-the newest such comment whose `user.type` is `Bot` and `user.login` is `github-actions[bot]` (what the
-workflow's `github.token` writes; `FBX_DEPLOY_ACTOR` names another bot login), so editing the issue
-body cannot change them; a label with no such comment waits for a person. After a `WAIT` or a snapshot run too, a run goes on as if `accept` were the
+plan issue, records the same acceptance as a GitHub deployment in environment `plan-acceptance` with
+payload `plan` (the issue number), `stops` and `head`, creates the label `deploy-accepted` with
+`gh label create ... --force` if missing, then adds the label, before it goes on. It removes any
+`deploy-accepted` label already on the plan issue before writing the comment, so a crash after the
+comment and before the label is added leaves the plan unaccepted. A later run with no `accept` input
+reads each open plan issue's comments through the REST API (`gh api repos/<repo>/issues/<n>/comments --paginate`)
+and the `plan-acceptance` deployments (`gh api "repos/<repo>/deployments?environment=plan-acceptance&per_page=100&page=<n>"`),
+and takes the accepted stops only from the newest such comment whose `user.type` is `Bot` and
+`user.login` is `github-actions[bot]` (what the workflow's `github.token` writes; `FBX_DEPLOY_ACTOR`
+names another bot login) when a `plan-acceptance` deployment holds the same plan, stops and head, so
+editing the issue body cannot change them and a workflow token with only `issues: write` cannot forge
+the acceptance: only `deploy-pilot.yml` holds `deployments: write` (`check/ci_jobs.py`). A label with
+no such comment and record waits for a person; a failed comments or deployments read stops the run.
+After a `WAIT` or a snapshot run too, a run goes on as if `accept` were the
 comment's stops. If main moves and those stops no longer clear its head, the plan issue is closed as
 superseded before the next plan issue opens; a run that finds more than one open plan issue closes
 every one but the newest with a comment `superseded by <newer issue number>` and goes on with the

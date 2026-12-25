@@ -51,6 +51,7 @@ for r in json.load(sys.stdin)["workflow_runs"]:
 }
 
 actor="${FBX_DEPLOY_ACTOR:-github-actions[bot]}"
+accept_env=plan-acceptance
 issues="$(gh issue list --label deploy-halt --state all --json number,title,state,body,labels --limit 1000 2>/dev/null | python3 -I -c '
 import json, re, sys
 name_rule = re.compile(r"^[A-Za-z0-9:,._-]+$")
@@ -137,10 +138,29 @@ import json, sys
 print(" ".join(str(r["number"]) for r in sorted(json.load(sys.stdin), key=lambda r: r["number"]) if r["state"] == "OPEN" and r["kind"] == "plan"))
 ' <<<"$issues")" || stop "could not read the open plan halts"
 if [ -n "$open_plans" ]; then
+  accept_rows=""
+  adpage=1
+  while :; do
+    listed="$(api "$repo/deployments?environment=$accept_env&per_page=100&page=$adpage" | python3 -I -c '
+import json, sys
+for d in json.load(sys.stdin):
+    p = d.get("payload")
+    if isinstance(p, str):
+        try:
+            p = json.loads(p)
+        except ValueError:
+            p = {}
+    if not isinstance(p, dict):
+        p = {}
+    print(json.dumps({"plan": p.get("plan"), "stops": p.get("stops"), "head": p.get("head")}))' 2>/dev/null)" || stop "the plan-acceptance deployments answer is not a list of deployments"
+    [ -n "$listed" ] || break
+    accept_rows="$accept_rows$listed"$'\n'
+    adpage=$((adpage + 1))
+  done
   plan_updates=()
   for n in $open_plans; do
     comments_raw="$(gh api "$repo/issues/$n/comments" --paginate 2>/dev/null)" || stop "could not read the comments of deploy-halt #$n"
-    row="$(python3 -I -c '
+    parsed="$(python3 -I -c '
 import json, re, sys
 actor = sys.argv[1]
 raw = sys.stdin.read()
@@ -166,10 +186,17 @@ for _, c in ordered:
     m = accepted_line.fullmatch((c.get("body") or "").strip())
     if m:
         acc = m
-acc_stops = None
+acc_stops, acc_head = None, None
 if acc is not None and name_rule.fullmatch(acc.group(1)):
-    acc_stops = acc.group(1)
-print(json.dumps({"has_acc": acc is not None, "acc_stops": acc_stops}))' "$actor" <<<"$comments_raw" 2>/dev/null)" || stop "could not read the comments of deploy-halt #$n"
+    acc_stops, acc_head = acc.group(1), acc.group(2)
+print(json.dumps({"has_acc": acc is not None, "acc_stops": acc_stops, "acc_head": acc_head}))' "$actor" <<<"$comments_raw" 2>/dev/null)" || stop "could not read the comments of deploy-halt #$n"
+    row="$(python3 -I -c '
+import json, sys
+number, comment = int(sys.argv[1]), json.loads(sys.argv[2])
+records = [json.loads(line) for line in sys.stdin if line.strip()]
+ok = comment["has_acc"] and comment["acc_stops"] is not None and any(
+    r.get("plan") == number and r.get("stops") == comment["acc_stops"] and r.get("head") == comment["acc_head"] for r in records)
+print(json.dumps({"has_acc": comment["has_acc"], "acc_stops": comment["acc_stops"] if ok else None}))' "$n" "$parsed" <<<"$accept_rows" 2>/dev/null)" || stop "could not match the acceptance record of deploy-halt #$n"
     plan_updates+=("$n" "$row")
   done
   issues="$(python3 -I -c '
@@ -250,6 +277,9 @@ fi
 
 git -C "$root" fetch -q origin main 2>/dev/null || stop "git fetch origin main failed"
 to="$(git -C "$root" rev-parse refs/remotes/origin/main)"
+work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fbx-auto-deploy.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+case "$work/" in "$root"/*) stop "the input file would be inside the checkout ($work)" ;; esac
 if [ "$sticky" = no ] && [ -n "$accept" ] && [ -n "$plans" ]; then
   labelled_plans="$(python3 -I -c '
 import json, sys
@@ -262,6 +292,16 @@ print(" ".join(str(r["number"]) for r in sorted(json.load(sys.stdin), key=lambda
   done
   for n in $plans; do
     gh issue comment "$n" --body "accepted-stops: $accept head: $to" >/dev/null 2>&1 || stop "could not record the accepted stops on deploy-halt #$n"
+  done
+  for n in $plans; do
+    python3 -I -c '
+import json, sys
+n, stops, head, env = sys.argv[1:]
+print(json.dumps({"ref": head, "environment": env, "auto_merge": False, "required_contexts": [],
+                  "task": env, "transient_environment": False,
+                  "description": f"accepted-stops: {stops} head: {head}",
+                  "payload": {"plan": int(n), "stops": stops, "head": head}}))' "$n" "$accept" "$to" "$accept_env" > "$work/accept.json" || stop "could not build the acceptance record of deploy-halt #$n"
+    gh api -X POST "$repo/deployments" --input "$work/accept.json" >/dev/null 2>&1 || stop "could not record the accepted stops of deploy-halt #$n"
   done
   gh label create deploy-accepted --force --color 0E8A16 --description "A person accepted this plan halt's stops" >/dev/null 2>&1 || stop "could not create the deploy-accepted label"
   for n in $plans; do
@@ -339,9 +379,6 @@ if [ "$resolved" = yes ]; then
 fi
 say "the pilot runs $from (last deployed $last_any${live_kind:+, a $live_kind release live}); main's head is $to"
 
-work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fbx-auto-deploy.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
-case "$work/" in "$root"/*) stop "the input file would be inside the checkout ($work)" ;; esac
 out="$work/input.json"
 args=("$from" "$to" "$out")
 [ -z "$accept" ] || args+=(--accept "$accept")
