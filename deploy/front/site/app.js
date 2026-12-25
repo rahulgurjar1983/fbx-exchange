@@ -101,6 +101,10 @@
   };
 
   const FUNDS_ASSET = "BTC";
+  const ASSET_BALANCE = {
+    BTC: ["btc_available", "btc_reserved", "btc_held"],
+    USDT: ["usdt_available", "usdt_reserved", "usdt_held"],
+  };
   const RAIL_NAMES = {
     "BTC/bitcoin": "Bitcoin mainnet",
     "USDT/ethereum": "USDT on Ethereum",
@@ -119,7 +123,7 @@
   const UNKNOWN_SENDER = "it came from a wallet that is not on the owner's list. Contact us.";
   const UNKNOWN_STATUS = `Received, not credited: ${UNKNOWN_SENDER}`;
   const SUSPENSE_HELD = "The coins are held, not lost; contact us and the operators will credit them or send them back.";
-  const DEPOSIT_LIMIT_HELD = "A deposit over the exchange's daily cap is held, not lost; the operators will credit it or send it back.";
+  const DEPOSIT_LIMIT_HELD = "A deposit that would put your total credited today over the exchange's daily cap is held, not lost; the operators will credit it or send it back.";
   const AMBIGUOUS = "Under review: custody reported this withdrawal as failed, but we could not confirm it. The amount stays held until the operators check the chain. It is not lost.";
   let MODE = null;
   const mainnet = () => MODE === "mainnet";
@@ -138,6 +142,8 @@
   const ADDRESS_WAIT_MS = 120000;
   const COPIED_MS = 2000;
   const FUNDS_PAGE = 10;
+  const HELD_PAGE = 100;
+  const HELD_SCAN_MS = 60000;
   const SVG = "http://www.w3.org/2000/svg";
   const QR_CELL = 4;
   const QR_MARGIN = 4;
@@ -1360,20 +1366,38 @@
     renderLive();
   }
 
-  function zeroBalance(b) {
-    return ["usdt_available", "usdt_reserved", "btc_available", "btc_reserved", "btc_held", "usdt_held", "fee_reserved"]
-      .every((k) => typeof b[k] === "string" && /^0(?:\.0+)?$/.test(b[k]));
+  function noAssetBalance(b, asset) {
+    const keys = ASSET_BALANCE[asset];
+    if (!keys) return false;
+    if (!b) return true;
+    return keys.every((k) => typeof b[k] === "string" && /^0(?:\.0+)?$/.test(b[k]));
   }
 
-  function heldDeposit(f) {
-    if (!f || !f.first) return false;
-    return [...f.first.listed, ...f.older].some((d) => d && d.state === "suspense");
+  function heldDeposits(f) {
+    if (!f || !f.first) return [];
+    const seen = new Set();
+    const out = [];
+    for (const d of [...f.first.listed, ...f.older, ...f.held]) {
+      if (!d || d.state !== "suspense") continue;
+      const key = `${String(d.txid)}:${String(d.k)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(d);
+    }
+    return out;
+  }
+
+  function olderHeldUnknown(f) {
+    return Boolean(f && f.firstNext !== null && f.scanKey !== f.listedKey);
   }
 
   function renderFaucet() {
     const slot = document.getElementById("faucet-slot");
     if (!slot) return;
-    const show = Boolean(s.market && s.market.faucet === true) && !(heldDeposit(s.funds) && (!s.balance || zeroBalance(s.balance)));
+    const held = heldDeposits(s.funds);
+    const hide = held.some((d) => noAssetBalance(s.balance, d.asset))
+      || (olderHeldUnknown(s.funds) && noAssetBalance(s.balance, FUNDS_ASSET));
+    const show = Boolean(s.market && s.market.faucet === true) && !hide;
     if (!show) {
       slot.replaceChildren();
       return;
@@ -1747,6 +1771,9 @@
           el("p", { text: mainnet() ? REAL_OWNERS : "Testnet coins only. Testnet coins have no value." }),
           el("div", { id: "withdraw" }),
           el("p", { id: "funds-limits", "aria-label": "Withdrawal limits" }))),
+      el("section", { "aria-label": "Held transfers", id: "held-block", hidden: "" },
+        el("h4", { text: "Held deposits" }),
+        el("ul", { id: "held-deposits", "aria-label": "Held by the exchange", class: "list" })),
       el("section", { "aria-label": "Funds history" },
         el("h4", { text: "Funds history" }),
         el("p", { id: "pending-more" }),
@@ -1762,8 +1789,8 @@
   function startFunds() {
     stopFunds();
     if (s.leaving || (!mainnet() && !certification())) return;
-    const f = { rails: null, railsAt: "", railsStale: false, address: null, shown: null, pendingSince: null, first: null, firstKey: "",
-      older: [], next: null, goodAt: "", interval: FUNDS_POLL_MS, polling: false, olderBusy: false, timer: null, staleTimer: null,
+    const f = { rails: null, railsAt: "", railsStale: false, address: null, shown: null, pendingSince: null, first: null, firstKey: "", listedKey: "", firstNext: null,
+      older: [], next: null, held: [], scanKey: null, scanAt: 0, scanBusy: false, goodAt: "", interval: FUNDS_POLL_MS, polling: false, olderBusy: false, timer: null, staleTimer: null,
       w: null, wFirst: null, wKey: "", wOlder: [], wNext: null, wOlderBusy: false, resolving: false };
     s.funds = f;
     f.w = lockable() ? intentView("") : { view: "nolocks" };
@@ -1888,8 +1915,47 @@
       renderAddress(f);
     }
     syncWithdraw(f);
+    maybeScanHeld(mine, f);
     resolveFromHistory(mine, f);
     return true;
+  }
+
+  function maybeScanHeld(mine, f) {
+    if (!f || typeof f.firstNext !== "string" || f.goodAt === "" || f.scanBusy) return;
+    const key = f.listedKey;
+    if (f.scanKey === key && Date.now() - f.scanAt < HELD_SCAN_MS) return;
+    f.scanBusy = true;
+    scanHeld(mine, f, key, f.firstNext);
+  }
+
+  async function scanHeld(mine, f, key, before) {
+    const held = [];
+    try {
+      while (before !== null) {
+        let r;
+        try {
+          r = await request("GET", `/v1/deposits?limit=${HELD_PAGE}&before=${encodeURIComponent(before)}`);
+        } catch (e) {
+          return;
+        }
+        if (s !== mine || s.funds !== f || !fundsRead(r)) return;
+        if (r.data.account !== mine.account) {
+          sessionEnded();
+          return;
+        }
+        for (const d of Array.isArray(r.data.deposits) ? r.data.deposits : []) {
+          if (d && d.state === "suspense") held.push(d);
+        }
+        before = typeof r.data.next === "string" ? r.data.next : null;
+      }
+    } finally {
+      f.scanBusy = false;
+    }
+    if (s !== mine || s.funds !== f || f.listedKey !== key) return;
+    f.held = held;
+    f.scanKey = key;
+    f.scanAt = Date.now();
+    renderDeposits(f);
   }
 
   function renderRails(f) {
@@ -2039,10 +2105,17 @@
     const more = data.pending_more === true;
     const key = JSON.stringify([pending, listed, next, more]);
     if (key === f.firstKey) return;
+    const listedKey = JSON.stringify([listed, next]);
     f.firstKey = key;
+    f.listedKey = listedKey;
     f.first = { pending, listed, more };
+    f.firstNext = next;
     f.older = [];
     f.next = next;
+    if (next === null) {
+      f.held = [];
+      f.scanKey = listedKey;
+    }
     renderDeposits(f);
   }
 
@@ -2109,7 +2182,17 @@
     return el("li", {}, el("span", { text: words }), " ", el("span", { text: `Transaction ${String(d.txid)}` }));
   }
 
+  function renderHeld(f) {
+    const block = document.getElementById("held-block");
+    const list = document.getElementById("held-deposits");
+    if (!block || !list) return;
+    const held = heldDeposits(f);
+    block.hidden = held.length === 0;
+    list.replaceChildren(...held.map((d) => depositLine(d, false)));
+  }
+
   function renderDeposits(f) {
+    renderHeld(f);
     const list = document.getElementById("deposits");
     if (!list || !f.first) return;
     list.replaceChildren(...f.first.pending.map((d) => depositLine(d, true)),
