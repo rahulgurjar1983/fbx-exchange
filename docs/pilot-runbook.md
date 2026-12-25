@@ -945,7 +945,8 @@ Every push to `main` runs CI in full. When CI or `upgrade-snapshots` ends green 
 labelled `fbx-deploy`. Runs go one at a time. Merges that land during a deploy collapse into the
 newest commit, so not every commit between them is deployed. The script:
 
-- stops quietly while an open issue carries the label `deploy-halt`;
+- stops quietly while an open issue carries the label `deploy-halt`, except a `deploy-halt (plan)`
+  issue that also carries the label `deploy-accepted` (see below);
 - reads the newest `pilot` deployment first. If it ended `failure` or `error`, or still shows in
   progress, the run needs a closed `deploy-halt` issue whose title names `[rollout <id>]`. With none, it
   opens one and stops;
@@ -994,6 +995,10 @@ on a `stops:` line, quotes each name's explanation and gives the one command tha
 `gh workflow run deploy-pilot.yml --ref main -f accept=<names>`. That dispatch is the person's act.
 It passes the plan issue only when `accept` equals its stops exactly and no other `deploy-halt` issue
 is open; otherwise it refuses. It closes the plan issue when the deploy succeeds.
+One dispatch is enough: it labels the plan issue `deploy-accepted` before it goes on, and every later
+run, after a `WAIT` or a snapshot run too, goes on as if `accept` were the issue's `stops:` line. If
+main moves and those stops no longer clear its head, a run closes the issue with a comment, and the
+next run classes the head again.
 
 After a person recovers the host by hand, record what it runs, then close the issue:
 

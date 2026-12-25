@@ -48,13 +48,14 @@ for r in json.load(sys.stdin)["workflow_runs"]:
   stop "CI run $green on $to succeeded, but the $1 says no; its answer is in the run of check/ci_release_evidence.sh on this runner"
 }
 
-issues="$(gh issue list --label deploy-halt --state all --json number,title,state,body --limit 1000 2>/dev/null | python3 -I -c '
+issues="$(gh issue list --label deploy-halt --state all --json number,title,state,body,labels --limit 1000 2>/dev/null | python3 -I -c '
 import json, re, sys
 for i in json.load(sys.stdin):
     rollout = re.search(r"\[rollout ([a-z0-9-]+)\]", i["title"])
     stops = re.search(r"^stops: (.*)$", i.get("body") or "", re.M)
     kind = "plan" if i["title"].startswith("deploy-halt (plan):") else "other"
-    print("\t".join([i["state"].upper(), str(i["number"]), kind, rollout.group(1) if rollout else "-", stops.group(1) if stops else "-"]))' 2>/dev/null)" || stop "could not list the deploy-halt issues"
+    accepted = "accepted" if "deploy-accepted" in [label["name"] for label in i["labels"]] else "-"
+    print("\t".join([i["state"].upper(), str(i["number"]), kind, rollout.group(1) if rollout else "-", stops.group(1) if stops else "-", accepted]))' 2>/dev/null)" || stop "could not list the deploy-halt issues"
 issue_of() { awk -F'\t' -v r="$1" '$4 == r { print $1 " " $2; exit }' <<<"$issues"; }
 
 page=1
@@ -121,10 +122,22 @@ if [ -n "$others" ]; then
   say "the open deploy-halt issue #${others// / #} stops every automatic deploy until a person closes it"
   exit 0
 fi
+sticky=no
 if [ -n "$plans" ]; then
-  if [ -z "$accept" ]; then say "the open deploy-halt issue #${plans// / #} waits for a person to accept its stops (gh workflow run deploy-pilot.yml -f accept=<names>)"; exit 0; fi
+  if [ -z "$accept" ]; then
+    waiting="$(awk -F'\t' '$6 != "accepted" || $5 == "-" { print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
+    if [ -n "$waiting" ]; then say "the open deploy-halt issue #${waiting// / #} waits for a person to accept its stops (gh workflow run deploy-pilot.yml -f accept=<names>)"; exit 0; fi
+    accept="$(head -n 1 <<<"$plan_rows" | cut -f5)"
+    sticky=yes
+    say "deploy-halt #${plans// / #} carries deploy-accepted; this run goes on with its accepted stops"
+  fi
   unmatched="$(awk -F'\t' -v a="$accept" '$5 != a { print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
   [ -z "$unmatched" ] || stop "accept is not exactly the stops of deploy-halt #${unmatched// / #}"
+  unlabelled="$(awk -F'\t' '$6 != "accepted" { print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
+  for n in $unlabelled; do
+    gh issue edit "$n" --add-label deploy-accepted >/dev/null 2>&1 || stop "could not label deploy-halt #$n deploy-accepted"
+    say "labelled deploy-halt #$n deploy-accepted; later runs go on with its stops accepted"
+  done
 fi
 
 git -C "$root" fetch -q origin main 2>/dev/null || stop "git fetch origin main failed"
@@ -215,6 +228,11 @@ case "$rc:$first" in
   "0:AUTO page") kind=page ;;
   "0:AUTO stack") kind=stack ;;
   "3:PLAN "*)
+    if [ "$sticky" = yes ]; then
+      for n in $plans; do gh issue close "$n" --comment "The stops accepted here do not clear main's head $to (run $run_url). The next run classes $to again and opens a new plan halt if it needs a person." >/dev/null 2>&1 || stop "could not close deploy-halt #$n"; done
+      say "the accepted stops of deploy-halt #${plans// / #} do not clear $to; closed it, and the next run classes $to again"
+      exit 0
+    fi
     [ -z "$accept" ] || stop "the accepted stops do not clear $to; auto_input.py still needs a person"
     names="${first#PLAN }"
     valid=yes
@@ -244,7 +262,7 @@ To deploy it as it is, a person runs:
 
     gh workflow run deploy-pilot.yml --ref main -f accept='$names'
 
-That run passes this issue only while no other deploy-halt issue is open, and closes it when the deploy succeeds."
+One dispatch is enough. That run labels this issue deploy-accepted, which shows it was accepted, and every later run goes on with these stops accepted, after a WAIT or a snapshot run too. It passes this issue only while no other deploy-halt issue is open, and closes it when the deploy succeeds."
       echo "PLAN $names"
       exit 1
     fi
