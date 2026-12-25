@@ -72,6 +72,7 @@ import json, sys
 now, nxt = (json.loads(a) for a in sys.argv[1:3])
 running, want, base = json.loads(sys.argv[3]), sys.argv[4], sys.argv[5]
 made = {i["Id"]: i.get("Config") or {} for i in json.loads(sys.argv[6])}
+plain = lambda v: v.replace("$$", "$") if isinstance(v, str) else [plain(x) for x in v] if isinstance(v, list) else v
 services, volumes = now["services"], now.get("volumes") or {}
 ids = {c["Config"]["Labels"].get("com.docker.compose.service"): c["Id"] for c in running}
 found = []
@@ -89,11 +90,11 @@ for c in running:
         said("the image", c["Config"]["Image"], s.get("image"))
     env = {k: v for k, _, v in (e.partition("=") for e in c["Config"].get("Env") or [])}
     for k, v in (s.get("environment") or {}).items():
-        if v is not None and env.get(k) != v:
-            said("the setting " + k, env.get(k), v)
+        if v is not None and env.get(k) != plain(v):
+            said("the setting " + k, env.get(k), plain(v))
     for key, field in (("entrypoint", "Entrypoint"), ("command", "Cmd")):
-        if s.get(key) is not None and c["Config"].get(field) != s[key]:
-            said("the " + key, c["Config"].get(field), s[key])
+        if s.get(key) is not None and c["Config"].get(field) != plain(s[key]):
+            said("the " + key, c["Config"].get(field), plain(s[key]))
     if (s.get("user") or image.get("User") or "") != (c["Config"].get("User") or ""):
         said("the user", c["Config"].get("User"), s.get("user") or image.get("User"))
     if bool(s.get("read_only")) != bool(c["HostConfig"].get("ReadonlyRootfs")):

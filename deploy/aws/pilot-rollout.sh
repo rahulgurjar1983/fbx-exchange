@@ -270,7 +270,6 @@ w8() {
       [ -z "$named" ] || open_args+=("$form=$named")
     done
   fi
-  hold
   if [ -n "$input" ]; then
     facts="$(host_script facts "$id")"
     readers_first "$facts"
@@ -284,6 +283,7 @@ w8() {
       rules_first "$facts"
     fi
   fi
+  hold
   if [ "$signup" = open ]; then
     done_ok U1 || refuse "the input opens sign-up and U1 has not passed: U1 refuses a host with custody listeners before anything changes"
     open_args+=(invites_enforced=false)
@@ -905,11 +905,17 @@ runs_from() {
     [ "${ref##*@}" = "$want" ] && [ "${same:-}" = yes ] || refuse "live is not the release $from: ${container} runs ${ref:-nothing} (image id matches: ${same:-no}), ECR has $want for $repo"
   done < <(running_pairs)
 }
+page_task="A rollout runs its own front image, so no page release outlives it"
 page_kept() {
-  local page image
+  local page image listed
   page="$(fact_of "$1" page_commit)"
   image="$(fact_of "$1" page_image)"
-  [ -n "$page$image" ] || return 0
+  listed="$(python3 -I -c 'import json, sys; print("yes" if sys.argv[2] in json.loads(sys.argv[1]) else "no")' "$(python3 -I "$here/rollout/input.py" "$input" expected_changed_tasks)" "$page_task")"
+  if [ -z "$page$image" ]; then
+    [ "$listed" = no ] || refuse "the host runs no page release (no /opt/fbx/page.env), so the play reports the task \"$page_task\" unchanged; remove it from the input's expected_changed_tasks"
+    return 0
+  fi
+  [ "$listed" = yes ] || refuse "the host runs a page release (/opt/fbx/page.env), so the play removes it and reports the task \"$page_task\" changed; add it to the input's expected_changed_tasks, or U7 fails after the restart"
   [[ "$page" =~ ^[0-9a-f]{40}$ ]] || refuse "the host's /opt/fbx/page.env names no page commit (page_commit: ${page:-empty}); the owner decides"
   [ "$(digest_of fbx-front "$page")" = "${image##*@}" ] || refuse "the host's /opt/fbx/page.env names $image, which is not ECR's fbx-front image for its page commit $page; the owner decides"
   git -C "$root" merge-base --is-ancestor "$page" "$commit" 2>/dev/null || refuse "the pilot's page runs $page (a page release, /opt/fbx/page.env), which $commit does not hold: this rollout would put an older page back; roll out a commit that holds it"
@@ -926,7 +932,6 @@ u1() {
   evidence "$commit" >/dev/null
   [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
   said="$(python3 -I "$here/rollout/tasks.py" "$input" "$commit" 2>&1)" || refuse "the input's expected_changed_tasks do not match the diff from $from to $commit: $(tr '\n' ' ' <<<"$said")"
-  hold
   facts="$(host_script facts "$id")"
   readers_first "$facts"
   rules_first "$facts" "$from"
@@ -941,6 +946,7 @@ u1() {
     echo "U1 does not judge the task $(python3 -I -c 'import json, sys; e = json.loads(sys.argv[1]); print(json.dumps(e["task"]), "because", e["reason"])' "$excepted") (expected_task_exceptions)"
     note U1 exception ",\"excepted\":$excepted"
   done <<<"$said"
+  hold
   pass "the box is idle, the checkout is clean at $commit, main has not moved, CI evidence is yes, and the host runs $from"
 }
 u2() {

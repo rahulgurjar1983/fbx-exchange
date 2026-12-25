@@ -960,10 +960,24 @@ It takes the host lock `/opt/fbx/release.lock` first. A full rollout takes the s
 `rollout-<rollout id>` at U1, holds it again at each step that changes the host (U3, U4, U6, W8,
 U9) and drops it at U12. `W8 <commit>` without an input file takes it before the play and drops it
 when it passes. So a page release refuses while a rollout is open, a second rollout refuses while
-the first is open, and a rollout refuses while a page release runs. A failed step keeps the lock.
-A rollout closed as superseded, or one given up, leaves it: drop it by hand before the next one,
-and only when no rollout or page release is open:
-`ssh admin@<host> sudo -n bash -s -- drop <owner> < deploy/aws/rollout/host/lock.sh`.
+the first is open, and a rollout refuses while a page release runs. A failed step keeps the lock,
+and so does a page release whose rollback did not prove (exit 2). U1 takes the lock only after its
+own checks pass. When a W8 failed and the stack was recovered by hand, the later rollout cannot pass
+U1 while the failed rollout's lock is held: drop that lock first, then run the later rollout, and
+close the failed one as superseded after it. Drop a lock only when no rollout or page release is
+running. Read the owner first, then drop exactly that owner:
+
+```
+ip="$(deploy/aws/pilot-tf.sh output -raw exchange_public_ip)"
+s=(ssh -i ~/.config/fbx/try-host-ssh -o UserKnownHostsFile=~/.config/fbx/pilot-exchange-known_hosts -o StrictHostKeyChecking=yes "admin@$ip")
+"${s[@]}" sudo -n cat /opt/fbx/release.lock
+"${s[@]}" sudo -n bash -s -- drop <owner> < deploy/aws/rollout/host/lock.sh
+```
+
+The first full rollout after a page release must list the task "A rollout runs its own front image,
+so no page release outlives it" in its input's `expected_changed_tasks`, and no other rollout may
+list it. U1 and W8 refuse the input otherwise, before anything changes. A page release also needs
+ECR to keep the front image of the page it put on the host, which `page_kept` checks.
 
 Then it builds and pushes the front image alone, writes `/opt/fbx/page.env` on the host and makes
 only the `front` container again. Before that it checks that every container runs what the Compose

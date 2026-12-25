@@ -107,5 +107,6 @@ if host page switch "${back[@]}" && proves "$page_commit"; then
   exit 1
 fi
 record "rollback failed"
-echo "FAIL page-release: $commit's page failed its proof and putting back $front_ref ($page_commit) did not prove either; the owner decides (docs/pilot-runbook.md)" >&2
+locked=no
+echo "FAIL page-release: $commit's page failed its proof and putting back $front_ref ($page_commit) did not prove either; the host lock $owner stays held, as the host is in an unknown state; the owner decides and drops it by hand (docs/pilot-runbook.md)" >&2
 exit 2
