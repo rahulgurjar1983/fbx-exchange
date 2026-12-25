@@ -191,6 +191,9 @@ SCHEDULED_PLANTS = {
     "the writer job runs the fuzz run": SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py run out.json\n"),
 }
 
+SCHEDULED_READS_DEPLOYMENTS = SCHEDULED.replace("    timeout-minutes: 30\n", "    timeout-minutes: 30\n    permissions:\n      contents: read\n      deployments: read\n")
+SCHEDULED_PLANTS["a scheduled job asking for deployments: write"] = SCHEDULED_READS_DEPLOYMENTS.replace("deployments: read", "deployments: write")
+
 FUZZ_FILING = SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py file\n")
 
 ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
@@ -407,6 +410,17 @@ full = ["check", "deploy-records"]
 "crates/fbx-api/src/retention.rs" = "full"
 "deploy/aws" = "deploy"
 """
+DEPLOYMENTS_READ = "    timeout-minutes: 50\n    permissions:\n      contents: read\n      deployments: read\n"
+TABLE_HELD = TABLE.replace('deploy = ["deploy-records"]', "deploy = []").replace("main = [", 'scheduled = ["deploy-records"]\nmain = [')
+GATED_HELD = GATED.replace("    timeout-minutes: 50\n", DEPLOYMENTS_READ)
+GATED_HELD_PLANTS = {
+    "a gated job outside the scheduled class reading deployments": (GATED_HELD, TABLE),
+    "a scheduled-class gated job asking for deployments: write": (GATED_HELD.replace("deployments: read", "deployments: write"), TABLE_HELD),
+    "a scheduled-class gated job asking for issues: write as well": (GATED_HELD.replace("deployments: read\n", "deployments: read\n      issues: write\n"), TABLE_HELD),
+    "a gated job in the always set reading deployments": (GATED_HELD.replace(DEPLOYMENTS_READ, "    timeout-minutes: 50\n").replace(
+        "    timeout-minutes: 10\n    outputs:", "    timeout-minutes: 10\n    permissions:\n      contents: read\n      deployments: read\n    outputs:"), TABLE_HELD),
+}
+
 TABLE_PLANTS = {
     "an empty class table": "",
     "a class table with no paths": TABLE[:TABLE.index("[paths]")],
@@ -698,6 +712,19 @@ def main():
         if gated.returncode != 0:
             fails += 1
             print(f"FAIL a gated pull request workflow with its class table is refused: {gated.stdout}{gated.stderr}")
+        held = run_tree(GATED_HELD, None, "yml", tmp, TABLE_HELD)
+        if held.returncode != 0:
+            fails += 1
+            print(f"FAIL a scheduled-class gated job reading contents and deployments is refused: {held.stdout}{held.stderr}")
+        for what, (text, table) in GATED_HELD_PLANTS.items():
+            r = run_tree(text, None, "yml", tmp, table)
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
+        reads = run(SCHEDULED_READS_DEPLOYMENTS, tmp, "scheduled-deployments")
+        if reads.returncode != 0:
+            fails += 1
+            print(f"FAIL a scheduled job reading contents and deployments is refused: {reads.stdout}{reads.stderr}")
         for what, text in GATED_PLANTS.items():
             r = run_tree(text, None, "yml", tmp, TABLE)
             if r.returncode == 0:

@@ -155,7 +155,9 @@ def evidence(green=True, sha=COMMIT, snapshots=True):
             GH_RUNS: {"total_count": len(runs), "workflow_runs": runs},
             GH_SNAPSHOT_RUNS: {"total_count": len(snapshot_runs), "workflow_runs": snapshot_runs},
             f"{GH_REPO}/actions/runs/7/jobs?per_page=100": {"jobs": [{"name": n, "conclusion": "success"} for n in full_jobs()]},
-            f"{GH_REPO}/actions/runs/8/jobs?per_page=100": {"jobs": [{"name": "upgrade-snapshots", "conclusion": "success"}]},
+            f"{GH_REPO}/actions/runs/8/jobs?per_page=100": {"jobs": [{"id": 9008, "name": "upgrade-snapshots", "conclusion": "success"}]},
+            f"{GH_REPO}/check-runs/9008/annotations?per_page=100": [{"path": ".github", "annotation_level": "notice", "title": "upgrade-from", "message": FROM_SHA}],
+            f"{GH_REPO}/contents/deploy/aws/pilot-release?ref={sha}": {"type": "file", "encoding": "base64", "content": "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQo="},
             f"{GH_REPO}/compare/{sha}...{sha}": {"status": "identical", "files": []}}
 
 
