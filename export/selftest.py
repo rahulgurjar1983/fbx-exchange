@@ -86,6 +86,12 @@ PLANTS = {
     "workflow-event": (".github/workflows/ci.yml", WORKFLOW.replace("on: pull_request", "on:\n  Pull_Request_Target:"), "replace"),
     "workflow-run": (".github/workflows/ci.yml", WORKFLOW.replace("on: pull_request", "on:\n  workflow_run:\n    workflows: [x]"), "replace"),
     "workflow-permission": (".github/workflows/ci.yml", WORKFLOW.replace("contents: read", "contents: Write"), "replace"),
+    "name-digest": ("check/run.py", "D = \"" + hashlib.sha256(f"{PERSON} wallet 3".encode()).hexdigest() + "\"\n", None),
+    "ip-assign": ("check/run.sh", "HOST=10.20.30.40\n", "allow"),
+    "ip-zero": ("check/run.py", "PEER = \"10.020.030.042\"\n", None),
+    "runner-expr": (".github/workflows/ci.yml", WORKFLOW.replace("runs-on: ubuntu-24.04", "runs-on: ${{ vars.RUNNER }}"), "replace"),
+    "runner-group": (".github/workflows/ci.yml", WORKFLOW.replace("runs-on: ubuntu-24.04", "runs-on:\n      group: big"), "replace"),
+    "workflow-reuse": (".github/workflows/ci.yml", WORKFLOW + "  shared:\n    uses: someone/else/.github/workflows/x.yml@main\n", "replace"),
     "concat": ("check/run.py", "LABEL = \"Zor\" + \"bulon wallet\"\n", None),
     "concat-rust": ("crates/a/src/lib.rs", "pub const L: &str = concat!(\"zor\", \"bul\", \"on\");\n", None),
     "concat-lines": ("check/run.py", "LABEL = (\"ZOR\"\n         \"BULON\")\n", None),
@@ -94,9 +100,9 @@ PLANTS = {
     "encoded-base64": ("check/run.py", "B = \"" + base64.b64encode(b"x" + PERSON.capitalize().encode() + b" wallet").decode() + "\"\n", None),
     "encoded-hex": ("check/run.py", "H = \"" + PERSON.encode().hex() + "\"\n", None),
 }
-RULE = {"settings": "path", "compressed": "binary", "workflow-run": "workflow-event", "concat-rust": "concat", "concat-lines": "concat",
+RULE = {"ip-assign": "ip", "ip-zero": "ip", "runner-expr": "runner", "runner-group": "runner", "settings": "path", "compressed": "binary", "workflow-run": "workflow-event", "concat-rust": "concat", "concat-lines": "concat",
         "concat-continued": "concat", "concat-home": "concat", "encoded-base64": "encoded", "encoded-hex": "encoded"}
-KIND = {"concat": "person", "concat-rust": "person", "concat-lines": "person", "concat-continued": "person", "concat-home": "home",
+KIND = {"ip-assign": "ip", "ip-zero": "ip", "runner-expr": "runner", "runner-group": "runner", "concat": "person", "concat-rust": "person", "concat-lines": "person", "concat-continued": "person", "concat-home": "home",
         "encoded-base64": "person", "encoded-hex": "person", "settings": "path", "names": "person", "compressed": "binary", "decode": "account", "joined": "account",
         "key-split": "key", "key-hex": "key", "key-bytes": "key", "key-block": "key", "key-extended": "key", "key-wif": "key",
         "key-mnemonic": "key", "private-host": "host", "workflow-run": "workflow-event"}
@@ -330,9 +336,43 @@ def occurrence_cases(tmp, clean):
     claim("X4 another secret on the reviewed line fails", r.returncode != 0 and " gitleaks " in f" {r.stdout} ", f"exit {r.returncode}\n{r.stdout}")
 
 
+NOREPLY = "6424678+rahulgurjar@users.noreply.github.com"
+
+
+def commit_cases(tmp):
+    tool = str(HERE / "commit-check.sh")
+    base = {"GIT_AUTHOR_NAME": "rahulgurjar", "GIT_AUTHOR_EMAIL": NOREPLY, "GIT_COMMITTER_NAME": "rahulgurjar", "GIT_COMMITTER_EMAIL": NOREPLY}
+    cases = {
+        "C0 a fresh commit by the no-reply identity passes": ({}, "The engine, first public commit", False, True),
+        "C1 a personal author address fails": ({"GIT_AUTHOR_EMAIL": "someone@mailhost.com"}, "x", False, False),
+        "C2 a personal committer name fails": ({"GIT_COMMITTER_NAME": "Some Person"}, "x", False, False),
+        "C3 a session trailer fails": ({}, "x\n\nClaude-Session: https://claude.ai/code/session_x", False, False),
+        "C4 a co-author with a personal address fails": ({}, "x\n\nCo-Authored-By: Some One <someone@mailhost.com>", False, False),
+        "C5 a commit with a parent fails": ({}, "x", True, False),
+        "C6 a tree other than the export's fails": ({}, "x", False, False),
+    }
+    for name, (env_over, message, parent, ok) in cases.items():
+        repo = tmp / f"pub-{name[:2]}"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        env = {**os.environ, **base, **env_over}
+        if parent:
+            write(repo, {"old.txt": "old\n"})
+            git(repo, "add", "-A")
+            subprocess.run(["git", "commit", "-q", "-m", "old"], cwd=repo, env=env, check=True)
+        write(repo, {"crates/a/src/lib.rs": CLEAN["crates/a/src/lib.rs"]})
+        git(repo, "add", "-A")
+        subprocess.run(["git", "commit", "-q", "-m", message], cwd=repo, env=env, check=True)
+        tree = git(repo, "rev-parse", "HEAD^{tree}")
+        want = "0" * 40 if name.startswith("C6") else tree
+        r = run(["bash", tool, str(repo), want], tmp)
+        claim(name, (r.returncode == 0) == ok and (ok or "FAIL" in r.stdout + r.stderr), f"exit {r.returncode} {r.stdout}{r.stderr}")
+
+
 def main():
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
+        commit_cases(tmp)
         export_cases(tmp)
         determinism_cases(tmp)
         gate_cases(tmp)
