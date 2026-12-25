@@ -330,10 +330,11 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    - the original attempt's `withdrawal_prepared` is inside the verified run (the backup is
      verified first). A recovery cancel under V19.4 of an attempt that was never prepared is
      exempt from this condition when all hold: the attempt is authorized, no `withdrawal_prepared`
-     exists for it, it is past its expiry (the writer's 60-minute age, V19.4), and the device
-     confirmed it was not asked or the signature is not recoverable. Then the cancel is authorized,
-     prepared and broadcast as V19.4 states, and the rail resumes after it is final on a clean
-     reconciliation and the two-key `rail_resumed` (V13.4, V19.4);
+     exists for it, it is past its expiry (the writer's 60-minute age, V19.4), and the operator
+     records that the device was not asked or the signature is not recoverable (V9.5, V14.2); a
+     false record is harmless because V19.4 decides paid or dead from the final chain transaction.
+     Then the cancel is authorized, prepared and broadcast as V19.4 states, and the rail resumes
+     after it is final on a clean reconciliation and the two-key `rail_resumed` (V13.4, V19.4);
    - the replacement is fenced. The writer's real rule: on Bitcoin the new outpoints must overlap
      every earlier authorization of the withdrawal (`ledgers.rs:2749-2752`); on Ethereum a `send`
      needs no live attempt and no overlap with any earlier attempt (`ledgers.rs:2753-2757`), and a
@@ -431,7 +432,8 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
 
    The plan states the totals and the USDT split. The BTC split is proposed here: with the 5,000
    sat fee cap, a 30,000 sat house pays a withdrawal of at most 25,000 sat
-   (`python3 -c "print(30000-5000)"`). **Owner decision.**
+   (`python3 -c "print(30000-5000)"`). A Bitcoin balance above 25,000 sat cannot leave through
+   the normal path; its remainder closes with V17.2's signed acknowledgement. **Owner decision.**
 2. At the plan's prices (US$48,000 a bitcoin, US$1,600 an ether) the total is about US$77:
    `python3 -c "print(60000/1e8*48000 + 40 + 0.005*1600)"` gives 76.8. The preflight prices it
    again on the day (V2.6).
@@ -459,13 +461,15 @@ pause) for the money journal. Step 1's deposits-stop order and step 2's empty bo
    journaled withdrawal's destination to be an active inventory address at request
    (`book.rs:1450-1455`) and preparation (`ledgers.rs:4406-4415`).
 2. **When closing is allowed.** Closing is allowed only when every withdrawal attempt is paid or
-   dead under V19 and every customer balance is zero; or, if a balance remains because the house
-   cannot pay it, when the owner's signed acknowledgement that he takes that amount from the
-   addresses he controls is kept with the closing evidence.
+   dead under V19, no withdrawal is open and no hold remains, and either every customer balance
+   is zero or, if a balance remains because the house cannot pay it, the owner's signed
+   acknowledgement that he takes that amount from the addresses he controls is kept with the
+   closing evidence.
 3. **Final reconciliation.** A final reconciliation at one position and one cut (V13) lists every
-   address the journal ever used (house and deposit per rail, and every address in the watch-only
-   ranges), with its balance on chain, and both operators sign that list's digest. The snapshot at
-   that position is kept.
+   address the journal used (house and deposit per rail) and every address in the watch-only
+   ranges, with its balance on chain, and both operators sign that list's digest. The snapshot at
+   that position is kept. A deposit confirming after that cut is not credited (V6 needs that cut)
+   and is among the leftovers V17.5 leaves to the owner.
 4. **Closed for good.** Then every rail is paused and the journal is closed for good (G7). Today's
    code has no closed state: `rail_closing` stops orders, credits and address display only, leaves
    withdrawal requests and preparations open (`ledgers.rs:1764-1812`, `:6621-6625`, `:9721-9781`),
@@ -592,23 +596,25 @@ pause) for the money journal. Step 1's deposits-stop order and step 2's empty bo
 
 ### V21. Addresses the owner can always reach
 
-1. Every address the journal uses (BTC deposit, BTC house and change, Ethereum deposit and
-   Ethereum house) is derived on a standard path that Trezor Suite shows for the same passphrase
-   wallet:
+1. Every address the journal uses (BTC deposit, BTC house, Ethereum deposit and Ethereum house) is
+   derived on a standard path that Trezor Suite shows for the same passphrase wallet:
    - Bitcoin, BIP84 native segwit account `m/84'/0'/0'`: receive `m/84'/0'/0'/0/i`, with the house
-     address at index 0 and the deposit address at index 1, and change `m/84'/0'/0'/1/i`.
+     address at index 0 and the deposit address at index 1. Change pays the house address (V10.1),
+     so no journal transaction pays a change-branch address `m/84'/0'/0'/1/i`.
    - Ethereum, standard account `m/44'/60'/0'/0/i`: the house address at index 0 and the deposit
      address at index 1.
-   These match V9.3's BIP84 descriptor wallet from the hidden wallet's account xpub, V9.4's and
-   spec 1m:318-320's `m/44'/60'/0'/0/<i>` with house index 0, spec 1zr:97-98's index, V19.1's
-   single-key P2WPKH house address (`custody.rs:1021-1024` accepts P2WPKH or P2TR), and the
-   test-journal fixture's deposit derivation `m/84h/1h/0h/0/1`, the testnet coin-type form of the
-   same path (`check/fixtures/pilot_custody_smoke_answers.json:204-205`). No conflict.
-   This plan does not claim Trezor Suite's display beyond those standard paths; the gate below is
-   the proof.
+   This agrees with V9.3's BIP84 descriptor wallet from the hidden wallet's account xpub (it
+   imports the receive and change ranges without naming indices), V19.1's single-key P2WPKH house
+   address (`custody.rs:1021-1024` accepts P2WPKH or P2TR), V9.4's and spec 1m:318-320's Ethereum
+   `m/44'/60'/0'/0/<i>` with house index 0, the Ethereum index grammar of spec 1zr:97-98, and the
+   test-journal fixture's Bitcoin deposit derivation `m/84h/1h/0h/0/1`, the testnet coin-type form
+   of the same path (`check/fixtures/pilot_custody_smoke_answers.json:204-205`). No conflict. The
+   plan does not claim Trezor Suite's display beyond those standard paths, and the Bitcoin house
+   index 0 is not named by a line in this checkout; the gate below is the proof.
 2. **Gate before funding.** On a second computer, Trezor Suite with the device and the passphrase
-   shows each of those addresses, compared character by character with the journal's; and in the
-   dress rehearsal Suite sends a dust amount from a deposit address.
+   shows each journal address (the BTC house and deposit addresses and the Ethereum house and
+   deposit addresses), compared character by character with the journal's; and in the dress
+   rehearsal Suite sends a dust amount from a deposit address.
 3. **Safety net.** If every exchange program is lost, the money is still reachable with the device
    alone.
 
@@ -696,12 +702,12 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | V14 | The recovery rehearsal on the money stack: every exposed address, authorization and signed transaction recovered and fenced under V19 before resume; the recovery device signs from seed and passphrase | 12 |
 | V15 | `the_money_limits_are_50000_sat_and_20000000_micro_usdt` | 3 |
 | V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
-| V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path; final reconciliation lists every address the journal ever used with its balance on chain and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
-| V17(b) | `a_closing_with_a_remaining_balance_needs_the_owners_signed_acknowledgement`; a closing with every attempt paid or dead and every balance zero needs no acknowledgement | 14 |
+| V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path; closing waits for every attempt paid or dead and no hold; final reconciliation lists every address the journal used and every watch-only address with its balance on chain and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
+| V17(b) | `a_closing_with_a_remaining_balance_needs_the_owners_signed_acknowledgement`; `a_closing_with_a_live_attempt_or_hold_is_refused`; a closing with every attempt paid or dead, no hold and every balance zero needs no acknowledgement | 14 |
 | V18 (slice S1b launch path) | Launch, stop, restart and replay from the resulting journal on the real host image; refusals: a server-side key is configured, a cap is above the limit, a testnet rail is mixed in, an upgrade cannot add a mainnet rail. Files S1b changes: `crates/fbx-journal/src/launch_terms.rs` (new; today `crates/fbx-journal/src/custody.rs:797-831`), `crates/fbx-api/src/launch_terms.rs:110-130`, `crates/fbx-server/src/writer.rs:314-328`, `crates/fbx-server/src/ledgers.rs:1642-1695`, `crates/fbx-operator/src/main.rs:9-16` (launch command; spec 1p section 16 item 1, `001p:370`, unbuilt), `deploy/aws/launch-terms.sh:15-28`, and `check/pilot_prelaunch.py` (1p section 9, `001p:218`, `:356`) | 2, 3 |
 | V19 | Crash rehearsal at each boundary: before the device is asked; after it signed and before the record; after the record and before broadcast; after broadcast and before the first observation; each ends paid once or dead, never unknown; an unresolved attempt blocks resume and new withdrawals; the authorization holds the complete unsigned transaction on both rails, with version, input and output order and lock time fixing the Bitcoin txid, and the fee and each input's value read from the node; a reverted USDT send matching `to`, value and data is dead, not paid; a USDT payment requires V8 receipt evidence; an expired unprepared attempt is fenced by an authorized cancel after the 60 minutes, and the crash rehearsal before the device is asked, past expiry, cancels and the rail resumes; the watch finds it from authorization | 5, 12 |
 | V20 | A second live withdrawal authorization on a busy rail is refused by the daemon and the laptop client; reconciliation detects a rail with more than one live withdrawal or attempt | 6, 8 |
-| V21 | Before funding, on a second computer Trezor Suite with the device and passphrase shows each journal address (BTC house, deposit and change; Ethereum house and deposit), compared character by character with the journal's; in the dress rehearsal Suite sends a dust amount from a deposit address | 11, 14 |
+| V21 | Before funding, on a second computer Trezor Suite with the device and passphrase shows each journal address (BTC house and deposit; Ethereum house and deposit), compared character by character with the journal's; in the dress rehearsal Suite sends a dust amount from a deposit address | 11, 14 |
 | V2, V9, V12 | Duplicate withdrawal across a crash and across two daemons: `a_duplicate_withdrawal_after_a_crash_answers_the_first_id_once`; `two_daemons_cannot_duplicate_a_withdrawal` | 9, 13 |
 | All | Dress rehearsal on both rails (testnet4, Sepolia), exact release, real device; then 24 h of clean reconciliation zero-funded and the owner's go | 11, 13 |
 
