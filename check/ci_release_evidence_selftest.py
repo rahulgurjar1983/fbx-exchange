@@ -1,5 +1,6 @@
 import copy
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import sys
@@ -18,6 +19,13 @@ TARGET = "f83d0a087d035ce066c5c2ca1f6760834e7acd47"
 EARLIER = "e74ad09fc7f3b059769745fcf8a0b9f57710bf35"
 OLDER = "5a60e44d0cef065c5f290a42ab5a3c994d31c181"
 ELSEWHERE = "a" * 40
+NOW = "2026-12-25T12:00:00Z"
+FRESH = "2026-12-25T02:00:00Z"
+FRESHER = "2026-12-25T06:00:00Z"
+STALE = "2026-12-23T20:00:00Z"
+COPIED = ("ci_release_evidence.sh", "ci_release_evidence.py", "ci_classes.py", "ci_classes.toml")
+WORKFLOW = ".github/workflows/upgrade-snapshots.yml"
+POINTER = "deploy/aws/pilot-release"
 
 FAKE_GH = """#!/usr/bin/env python3
 import json, os, sys
@@ -57,9 +65,9 @@ def jobs(run_id, sha, change=None):
     return {"total_count": len(listed), "jobs": listed}
 
 
-def snapshot_run(run_id, sha, conclusion="success", created="2026-12-04T09:41:00Z", event="schedule", branch="main"):
-    run = full_run(run_id, sha, conclusion, created, event, branch)
-    run.update({"name": "upgrade-snapshots", "path": ".github/workflows/upgrade-snapshots.yml"})
+def snapshot_run(run_id, sha, conclusion="success", ended=FRESH, event="schedule", branch="main"):
+    run = full_run(run_id, sha, conclusion, ended, event, branch)
+    run.update({"name": "upgrade-snapshots", "path": WORKFLOW, "updated_at": ended})
     return run
 
 
@@ -89,10 +97,6 @@ def answers(runs, job_lists, compares, on_main=True, target=TARGET, snapshots=No
 
 def full_on_target(snapshots):
     return answers(recorded_with(full_run(1, TARGET)), {1: jobs(1, TARGET)}, {(TARGET, TARGET): compare("identical")}, snapshots=snapshots)
-
-
-def snapshots_since(files, sha=EARLIER):
-    return [snapshot_run(61, sha)], {61: snapshot_jobs(61, sha)}, {(sha, TARGET): compare("ahead", files)}
 
 
 def recorded_with(*extra):
@@ -155,32 +159,19 @@ def cases():
     yield "a target that is not on main", "no", answers(
         recorded_with(green), {1: jobs(1, TARGET)}, {(TARGET, TARGET): compare("identical")}, on_main="diverged")
     yield "a green FULL run with no upgrade-snapshots run", "no", full_on_target(([], {}, {}))
-    yield "a green upgrade-snapshots run on an ancestor with no journal or snapshot format path changed since", "yes", full_on_target(
-        snapshots_since([("crates/fbx-api/src/http.rs", None), ("crates/fbx-server/README.md", None), ("deploy/aws/main.tf", None)]))
-    for path in ("crates/fbx-journal/src/record.rs", "crates/fbx-server/src/encoding4.rs", "crates/fbx-server/src/encoding4/tests.rs",
-                 "crates/fbx-server/src/ledgers.rs", "crates/fbx-io/src/store.rs", "crates/fbx-budget/src/lib.rs", "Cargo.lock"):
-        yield f"a green upgrade-snapshots run on an ancestor with {path} changed since", "no", full_on_target(snapshots_since([(path, None)]))
-    yield "a rename out of the snapshot code into specs since the upgrade-snapshots run", "no", full_on_target(
-        snapshots_since([("specs/snapshot.rs", "crates/fbx-server/src/snapshot.rs")]))
-    yield "300 docs files since the upgrade-snapshots run, the compare API's cap", "no", full_on_target(
-        snapshots_since([(f"specs/many/{i}.md", None) for i in range(300)]))
-    yield "the latest upgrade-snapshots run on an ancestor failed, an older one was green", "no", full_on_target((
-        [snapshot_run(62, EARLIER, conclusion="failure", created="2026-12-05T09:41:00Z"), snapshot_run(63, OLDER)],
-        {62: snapshot_jobs(62, EARLIER, "failure"), 63: snapshot_jobs(63, OLDER)},
-        {(EARLIER, TARGET): compare("ahead"), (OLDER, TARGET): compare("ahead")}))
+    yield "a green FULL run and a green upgrade-snapshots run on the target that ended 10 h ago", "yes", full_on_target(None)
+    yield "a green FULL run and a green upgrade-snapshots run on the target that ended 40 h ago", "no", full_on_target((
+        [snapshot_run(64, TARGET, ended=STALE)], {64: snapshot_jobs(64, TARGET)}, {}))
     yield "an upgrade-snapshots run that was cancelled", "no", full_on_target((
         [snapshot_run(64, TARGET, conclusion="cancelled")], {64: snapshot_jobs(64, TARGET, "cancelled")}, {}))
     yield "an upgrade-snapshots run whose job was skipped", "no", full_on_target((
         [snapshot_run(65, TARGET)], {65: snapshot_jobs(65, TARGET, "skipped")}, {}))
     yield "an upgrade-snapshots run on a branch other than main", "no", full_on_target((
         [snapshot_run(66, TARGET, branch="ci/risk-selected-jobs")], {66: snapshot_jobs(66, TARGET)}, {}))
-    yield "an upgrade-snapshots run started by a push", "no", full_on_target((
+    yield "an upgrade-snapshots run started by a pull request", "no", full_on_target((
+        [snapshot_run(67, TARGET, event="pull_request")], {67: snapshot_jobs(67, TARGET)}, {}))
+    yield "an upgrade-snapshots run started by a push to main counts", "yes", full_on_target((
         [snapshot_run(67, TARGET, event="push")], {67: snapshot_jobs(67, TARGET)}, {}))
-    yield "a newer upgrade-snapshots run on a commit that is not an ancestor is passed over", "yes", full_on_target((
-        [snapshot_run(68, ELSEWHERE, created="2026-12-06T09:41:00Z"), snapshot_run(69, TARGET)],
-        {68: snapshot_jobs(68, ELSEWHERE), 69: snapshot_jobs(69, TARGET)}, {(ELSEWHERE, TARGET): compare("diverged")}))
-    yield "upgrade-snapshots runs only on commits that are not ancestors", "no", full_on_target((
-        [snapshot_run(68, ELSEWHERE)], {68: snapshot_jobs(68, ELSEWHERE)}, {(ELSEWHERE, TARGET): compare("behind")}))
     broken = full_on_target(None)
     broken[SNAPSHOT_RUNS] = None
     yield "the API fails on the upgrade-snapshots runs", "error", broken
@@ -193,11 +184,139 @@ def cases():
     yield "the API cannot say whether the target is on main", "error", broken
 
 
-def run(tmp, answer, args):
-    path = Path(tmp) / "answers.json"
+def run(tmp, answer, args, script=SCRIPT, now=NOW):
+    handle, name = tempfile.mkstemp(dir=tmp, suffix=".json")
+    os.close(handle)
+    path = Path(name)
     path.write_text(json.dumps(answer))
-    env = dict(os.environ, FAKE_GH_ANSWERS=str(path), PATH=f"{tmp}/bin:{os.environ['PATH']}")
-    return subprocess.run([str(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=120)
+    env = dict(os.environ, FAKE_GH_ANSWERS=str(path), PATH=f"{tmp}/bin:{os.environ['PATH']}", FBX_EVIDENCE_NOW=now)
+    return subprocess.run([str(script), *args], capture_output=True, text=True, env=env, timeout=300)
+
+
+def git(root, *args, env=None, data=None):
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, env=env, input=data, check=False)
+    if r.returncode != 0:
+        sys.exit(f"FAIL: git {' '.join(args)} exited {r.returncode}: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout.decode().strip()
+
+
+class Planted:
+    def __init__(self, tmp):
+        self.tmp = Path(tmp)
+        self.root = self.tmp / "repo"
+        self.tmp.mkdir()
+        git(self.tmp, "init", "-q", str(self.root))
+        common = git(HERE.parent, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        (self.root / ".git" / "objects" / "info" / "alternates").write_text(f"{common}/objects\n")
+        self.base = git(HERE.parent, "rev-parse", "HEAD")
+        (self.root / "check").mkdir()
+        for name in COPIED:
+            (self.root / "check" / name).write_bytes((HERE / name).read_bytes())
+            (self.root / "check" / name).chmod((HERE / name).stat().st_mode)
+        self.script = self.root / "check" / "ci_release_evidence.sh"
+        self.count = 0
+
+    def text(self, sha, path):
+        return git(self.root, "cat-file", "blob", f"{sha}:{path}") + "\n"
+
+    def plant(self, parent, changes):
+        self.count += 1
+        env = dict(os.environ, GIT_INDEX_FILE=str(self.tmp / f"index-{self.count}"), GIT_AUTHOR_NAME="selftest", GIT_AUTHOR_EMAIL="selftest@invalid",
+                   GIT_COMMITTER_NAME="selftest", GIT_COMMITTER_EMAIL="selftest@invalid", GIT_AUTHOR_DATE="2026-12-25T00:00:00Z",
+                   GIT_COMMITTER_DATE="2026-12-25T00:00:00Z")
+        git(self.root, "read-tree", parent, env=env)
+        for path, content in changes.items():
+            if content is None:
+                git(self.root, "update-index", "--force-remove", path, env=env)
+                continue
+            oid = git(self.root, "hash-object", "-w", "--stdin", data=content.encode())
+            git(self.root, "update-index", "--add", "--cacheinfo", f"100644,{oid},{path}", env=env)
+        tree = git(self.root, "write-tree", env=env)
+        return git(self.root, "commit-tree", tree, "-p", parent, "-m", f"planted {self.count}", env=env)
+
+    def touched(self, parent, *paths):
+        return self.plant(parent, {p: self.text(parent, p) + "planted\n" for p in paths})
+
+
+def snapshot_answers(runs, job_lists):
+    out = {SNAPSHOT_RUNS: {"total_count": len(runs), "workflow_runs": runs}}
+    for run_id, listed in job_lists.items():
+        out[f"{REPO}/actions/runs/{run_id}/jobs?per_page=100"] = listed
+    return out
+
+
+def green_on(run_id, sha, ended=FRESH, conclusion="success", job="success", event="schedule"):
+    return snapshot_run(run_id, sha, conclusion=conclusion, ended=ended, event=event), {run_id: snapshot_jobs(run_id, sha, job)}
+
+
+def covered_by(*made):
+    runs, listed = [], {}
+    for run_, jobs_ in sorted(made, key=lambda m: m[0]["updated_at"], reverse=True):
+        runs.append(run_)
+        listed.update(jobs_)
+    return snapshot_answers(runs, listed)
+
+
+def needs_cases(p):
+    host = p.base
+    base = p.plant(host, {POINTER: host + "\n"})
+    on_base = covered_by(green_on(70, base))
+    for what, paths in (("a page-only change", ["deploy/front/site/app.css"]),
+                        ("a docs-only change", ["README.md", "docs/pilot-runbook.md"]),
+                        ("a CI change outside the snapshot run", [".github/workflows/ci.yml", "check/page_contrast.py"]),
+                        ("a deploy-tooling change", ["deploy/aws/pilot-rollout.sh"]),
+                        ("a change to a workspace crate the exchange binary does not depend on", ["crates/fbx-verifier/src/lib.rs"])):
+        yield f"{what} after a green run on the parent", "no", host, p.touched(base, *paths), on_base, ["run 70", base]
+    yield "a change to a replaying crate's integration test and example after a green run on the parent", "no", host, p.touched(
+        base, "crates/fbx-server/tests/writer.rs", "crates/fbx-io/examples/readback_speed.rs"), on_base, ["run 70"]
+    for what, paths in (("a change to a replaying crate", ["crates/fbx-server/src/lib.rs"]),
+                        ("a change to the journal crate", ["crates/fbx-journal/src/lib.rs"]),
+                        ("a Cargo.lock change", ["Cargo.lock"]),
+                        ("a toolchain file change", ["rust-toolchain.toml"]),
+                        ("a Dockerfile change", ["Dockerfile"]),
+                        ("a change to the upgrade-snapshots workflow", [WORKFLOW]),
+                        ("a change to the judge script the workflow calls", ["check/upgrade_rehearsal.py"]),
+                        ("a change to a module the judge script imports", ["check/kratos_flows.py"]),
+                        ("a change to a shell step the workflow calls", ["check/ci_slot.sh"]),
+                        ("a change to a fixture a replaying crate includes", ["check/switch_fixture.json"]),
+                        ("a change to the set definition", ["check/ci_release_evidence.py"]),
+                        ("a change to the release the run upgrades from", [POINTER])):
+        yield f"{what} after a green run on the parent", "yes", host, p.touched(base, *paths), on_base, ["run 70"]
+    yield "a new migration after a green run on the parent", "yes", host, p.plant(
+        base, {"crates/fbx-io/migrations/V999__planted.sql": "SELECT 1;\n"}), on_base, []
+    yield "a new top-level path after a green run on the parent", "yes", host, p.plant(base, {"newtool/run.sh": "#!/bin/sh\n"}), on_base, []
+    page = p.touched(base, "deploy/front/site/app.css")
+    yield "no completed upgrade-snapshots run at all", "yes", host, page, snapshot_answers([], {}), ["no completed upgrade-snapshots run"]
+    yield "only pull request runs of upgrade-snapshots", "yes", host, page, covered_by(green_on(73, base, event="pull_request")), []
+    yield "the covering run ended 40 h ago", "yes", host, page, covered_by(green_on(74, base, ended=STALE)), ["36 h"]
+    yield "the covering run has no end time", "yes", host, page, snapshot_answers(
+        [{k: v for k, v in snapshot_run(75, base).items() if k != "updated_at"}], {75: snapshot_jobs(75, base)}), []
+    yield "the newest run with the same digest failed, an older one was green", "yes", host, page, covered_by(
+        green_on(76, base), green_on(77, page, ended=FRESHER, conclusion="failure", job="failure")), ["run 77"]
+    yield "the newest run with the same digest has its job skipped", "yes", host, page, covered_by(
+        green_on(78, page, ended=FRESHER, job="skipped")), ["run 78"]
+    changed = p.touched(base, "crates/fbx-server/src/lib.rs")
+    reverted = p.plant(changed, {"crates/fbx-server/src/lib.rs": p.text(base, "crates/fbx-server/src/lib.rs")})
+    yield "inputs changed then reverted, a newer green run on the changed commit", "no", host, reverted, covered_by(
+        green_on(71, base), green_on(72, changed, ended=FRESHER)), ["run 71", base]
+    yield "a newer green run on a commit with other inputs is passed over", "no", host, page, covered_by(
+        green_on(70, base), green_on(72, changed, ended=FRESHER)), ["run 70"]
+    yield "only a green run on a commit with other inputs", "yes", host, page, covered_by(green_on(72, changed)), [changed]
+    yield "the host runs a release whose snapshot inputs match the one the covering run upgraded from", "no", p.touched(
+        host, "README.md"), page, on_base, ["run 70"]
+    yield "the host runs a release with other snapshot inputs than the one the covering run upgraded from", "yes", p.touched(
+        host, "crates/fbx-server/src/lib.rs"), page, on_base, [host]
+    yield "a fresh run on a commit this clone does not have", "error", host, page, covered_by(green_on(80, ELSEWHERE)), []
+
+
+def gate_cases(p):
+    base = p.base
+    for what, want, target in (("a page-only change", "yes", p.touched(base, "deploy/front/site/app.css")),
+                               ("a replaying crate change", "no", p.touched(base, "crates/fbx-server/src/lib.rs"))):
+        made = green_on(61, base)
+        yield f"the gate on {what} with a green FULL run on it and a green upgrade-snapshots run on its parent", want, target, answers(
+            recorded_with(full_run(1, target)), {1: jobs(1, target)}, {(target, target): compare("identical")}, target=target,
+            snapshots=([made[0]], made[1], {}))
 
 
 def main():
@@ -215,16 +334,44 @@ def main():
             if got != want or not said:
                 fails += 1
                 print(f"FAIL {what}: {got}, want {want}: {r.stdout.strip()} {r.stderr.strip()}")
-        for args in ([], [TARGET[:12]], ["main"], [TARGET, TARGET]):
+        for args in ([], [TARGET[:12]], ["main"], [TARGET, TARGET], ["needs-snapshots"], ["needs-snapshots", TARGET],
+                     ["needs-snapshots", TARGET[:12], TARGET], ["needs-snapshots", TARGET, TARGET, TARGET]):
             total += 1
             r = run(tmp, {}, args)
             if r.returncode != 2:
                 fails += 1
                 print(f"FAIL the arguments {args} exited {r.returncode}, not 2")
+        p = Planted(Path(tmp) / "planted")
+        planted = list(needs_cases(p))
+        with ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
+            ran = list(pool.map(lambda c: run(tmp, c[4], ["needs-snapshots", c[2], c[3]], script=p.script), planted))
+        for (what, want, source, target, answer, named), r in zip(planted, ran):
+            total += 1
+            if want == "error":
+                ok = r.returncode == 2 and not r.stdout and "FAIL" in r.stderr
+            else:
+                ok = r.returncode == 0 and r.stdout.startswith(f"{want} ") and r.stdout.count("\n") == 1 and all(n in r.stdout for n in named)
+                ok = ok and (want == "yes" or r.stdout.count("digest") >= 2)
+            if not ok:
+                fails += 1
+                print(f"FAIL needs-snapshots, {what}: exit {r.returncode}, want {want} naming {named}: {r.stdout.strip()} {r.stderr.strip()[-600:]}")
+        for what, want, target, answer in gate_cases(p):
+            total += 1
+            r = run(tmp, answer, [target], script=p.script)
+            got = {0: "yes", 1: "no", 2: "error"}.get(r.returncode, f"exit {r.returncode}")
+            if got != want or not r.stdout.startswith(f"{want}: "):
+                fails += 1
+                print(f"FAIL {what}: {got}, want {want}: {r.stdout.strip()} {r.stderr.strip()[-600:]}")
+        total += 1
+        page = p.touched(p.base, "deploy/front/site/app.css")
+        r = run(tmp, covered_by(green_on(70, p.base)), ["needs-snapshots", p.base, page], script=p.script, now="yesterday")
+        if r.returncode != 2:
+            fails += 1
+            print(f"FAIL an unreadable FBX_EVIDENCE_NOW exited {r.returncode}, not 2: {r.stdout.strip()} {r.stderr.strip()}")
     if fails:
         sys.exit(f"{fails} of {total} cases failed")
     print(f"PASS: ci_release_evidence.sh says yes only for a target on main whose latest FULL run on it or an ancestor is green in every FULL job, "
-          f"with only docs and page paths changed since, and whose latest upgrade-snapshots run on it or an ancestor is green with no journal or snapshot format path changed since, no otherwise, and fails on a broken API answer or bad arguments ({total} cases, recorded API answers)")
+          f"with only docs and page paths changed since, and whose newest upgrade-snapshots run on a commit with the same snapshot inputs digest is green and ended within 36 h; needs-snapshots says no only then, and only when the host runs the release that run upgraded from or one with the same inputs; yes otherwise, and fails on a broken API answer, a missing commit or bad arguments ({total} cases, recorded API answers, planted commits on this checkout's HEAD)")
 
 
 if __name__ == "__main__":
