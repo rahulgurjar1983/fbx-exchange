@@ -7,6 +7,7 @@ lock=/opt/fbx/release.lock
 held() { if [ -f "$lock" ]; then cat "$lock"; fi; }
 case "$mode" in
   take)
+    mkdir -p "${lock%/*}"
     if ( set -o noclobber; printf '%s %s\n' "$owner" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$lock" ) 2>/dev/null; then
       echo "LOCK taken $owner"
     elif [ "$(held | cut -d' ' -f1)" = "$owner" ]; then

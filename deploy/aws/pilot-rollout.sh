@@ -270,8 +270,8 @@ w8() {
       [ -z "$named" ] || open_args+=("$form=$named")
     done
   fi
+  hold
   if [ -n "$input" ]; then
-    host_script lock take rollout >/dev/null
     facts="$(host_script facts "$id")"
     readers_first "$facts"
     rules_first "$facts" "$from" "$commit"
@@ -304,6 +304,7 @@ w8() {
   wait "$w8_poller" 2>/dev/null || true
   w8_poller=""
   outage "$rolldir/w8-outage.txt"
+  if [ -z "$input" ]; then host_script lock drop "rollout-$id" >/dev/null; fi
   pass "https://$domain/ and https://$domain/v1/markets, through the front to the exchange, answer 200 with a verified certificate, and /v1/markets still does after RECORDS_OUTAGE ($outage_ms ms)"
 }
 records_outage() {
@@ -705,6 +706,7 @@ host_script() {
   [ "$(tail -n 1 <<<"$out")" = DONE ] || { printf '%s\n' "$out" >&2; refuse "the host's $name.sh did not finish: its last line is not DONE"; }
   printf '%s\n' "$out"
 }
+hold() { host_script lock take "rollout-$id" >/dev/null; }
 stop_watcher() {
   local dir="/var/tmp/fbx-$id"
   on_host "sudo -n sh -c 'test ! -f $dir/watch.sh || bash $dir/watch.sh stop'" >/dev/null \
@@ -924,7 +926,7 @@ u1() {
   evidence "$commit" >/dev/null
   [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
   said="$(python3 -I "$here/rollout/tasks.py" "$input" "$commit" 2>&1)" || refuse "the input's expected_changed_tasks do not match the diff from $from to $commit: $(tr '\n' ' ' <<<"$said")"
-  host_script lock take rollout >/dev/null
+  hold
   facts="$(host_script facts "$id")"
   readers_first "$facts"
   rules_first "$facts" "$from"
@@ -958,6 +960,7 @@ u2() {
 u3() {
   local kb out first=()
   roll_args "$@"
+  hold
   kb="$(host_script disk | sed -nE 's/^DISK_AVAIL_KB ([0-9]+)$/\1/p')"
   [[ "$kb" =~ ^[0-9]+$ ]] || refuse "the host gave no free disk figure"
   [ "$kb" -gt "$free_kb_min" ] || refuse "the host has $kb KB free, under $free_kb_min KB, which the backup needs"
@@ -990,6 +993,7 @@ c2() {
 u4() {
   local out refs=() repo
   roll_args "$@"
+  hold
   [ -s "$rolldir/w1-images.env" ] || refuse "W1 wrote no image list"
   while read -r repo; do refs+=("${repo#*=}"); done < "$rolldir/w1-images.env"
   [ "${#refs[@]}" = "${#repos[@]}" ] || refuse "W1's image list does not hold one image for each of the ${#repos[@]} repositories"
@@ -1016,6 +1020,7 @@ u5() {
 u6() {
   local f dir="/var/tmp/fbx-$id"
   roll_args "$@"
+  hold
   stop_watcher
   on_host "sudo -n mkdir -p $dir && sudo -n chmod 700 $dir"
   for f in warm.sh watch.sh; do on_host "sudo -n tee $dir/$f >/dev/null" < "$here/rollout/host/$f"; done
@@ -1072,6 +1077,7 @@ u8() {
 }
 u9() {
   roll_args "$@"
+  hold
   local mode=()
   if [ "$(sign_up_of "$input")" = open ]; then mode=(open); fi
   python3 -I "$root/check/pilot_rollout_smoke.py" "https://$domain" ${mode[@]+"${mode[@]}"} | tee "$rolldir/smoke.txt"
@@ -1185,7 +1191,7 @@ u12() {
     echo "-- unproven: whether a tester noticed the outage; the catch-up path for more than 50 rows; real tester feedback"
   } > "$record_file"
   chmod 600 "$record_file"
-  host_script lock drop rollout >/dev/null
+  host_script lock drop "rollout-$id" >/dev/null
   if [ "$(git -C "$root" show origin/main:deploy/aws/pilot-release 2>/dev/null)" = "$commit" ]; then
     pass "the record is in $record_file and main already names $commit in deploy/aws/pilot-release; identities: none lost since U7, $new new"
     return

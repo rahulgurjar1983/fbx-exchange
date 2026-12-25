@@ -956,15 +956,19 @@ It refuses (exit 1) unless the pull request that made the commit, or a FULL run 
 files, `deploy/` (not `aws`, `pilot`, `pilot-cert`, `staging` or `recovery`) and the page checks. If
 main moved under the pull request, start a FULL run on the commit and run the command again.
 
-It takes the host lock `/opt/fbx/release.lock` first. A full rollout takes the same lock at U1 and
-drops it at U12, so a page release refuses while a rollout is open, and a rollout refuses while a
-page release runs. A lock left by a stopped run names its owner and time. Drop it by hand only when
-no rollout or page release is open:
+It takes the host lock `/opt/fbx/release.lock` first. A full rollout takes the same lock as
+`rollout-<rollout id>` at U1, holds it again at each step that changes the host (U3, U4, U6, W8,
+U9) and drops it at U12. `W8 <commit>` without an input file takes it before the play and drops it
+when it passes. So a page release refuses while a rollout is open, a second rollout refuses while
+the first is open, and a rollout refuses while a page release runs. A failed step keeps the lock.
+A rollout closed as superseded, or one given up, leaves it: drop it by hand before the next one,
+and only when no rollout or page release is open:
 `ssh admin@<host> sudo -n bash -s -- drop <owner> < deploy/aws/rollout/host/lock.sh`.
 
 Then it builds and pushes the front image alone, writes `/opt/fbx/page.env` on the host and makes
 only the `front` container again. Before that it checks that every container runs what the Compose
-files and settings give. If Compose fails, it puts `page.env` back as it was. It proves that `/` and
+files and settings give, with the image's own user where the files name none, and that no container
+is missing or left over. If Compose fails, it puts `page.env` back as it was. It proves that `/` and
 every address the built `index.html` loads answer 200 with `Cache-Control: no-cache`, byte for byte
 what the image build makes, and that every route in `deploy/aws/rollout/routes.json` answers. If a
 proof fails, it puts the previous front image back, proves that too and exits 1 with `ROLLED BACK`.

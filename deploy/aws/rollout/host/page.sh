@@ -47,7 +47,8 @@ case "$mode" in
     for f in "${listed[@]}"; do compose+=(-f "$f"); done
     new="$(mktemp "$page.new.XXXXXX")"
     keep="$(mktemp "$page.keep.XXXXXX")"
-    trap 'rm -f "$new" "$keep"' EXIT
+    changing=no
+    trap 'rm -f "$new"; [ "$changing" = yes ] || rm -f "$keep"' EXIT
     had=no
     if [ -f "$page" ]; then cp -p "$page" "$keep"; had=yes; fi
     current=()
@@ -60,19 +61,29 @@ case "$mode" in
     next="$("${compose[@]}" "${envs[@]}" --env-file "$new" config --format json)" || fail "docker compose config refused the stack with the new page image"
     mapfile -t names < <(project)
     running="[]"
-    [ "${#names[@]}" = 0 ] || running="$(docker inspect "${names[@]}")"
+    images="[]"
+    if [ "${#names[@]}" != 0 ]; then
+      running="$(docker inspect "${names[@]}")"
+      mapfile -t made < <(python3 -I -c 'import json, sys; print("\n".join(sorted({c["Image"] for c in json.loads(sys.argv[1])})))' "$running")
+      images="$(docker image inspect "${made[@]}")"
+    fi
     python3 -I -c '
 import json, sys
 now, nxt = (json.loads(a) for a in sys.argv[1:3])
 running, want, base = json.loads(sys.argv[3]), sys.argv[4], sys.argv[5]
+made = {i["Id"]: i.get("Config") or {} for i in json.loads(sys.argv[6])}
 services, volumes = now["services"], now.get("volumes") or {}
 ids = {c["Config"]["Labels"].get("com.docker.compose.service"): c["Id"] for c in running}
 found = []
+for service in sorted(set(services) - set(ids)):
+    found.append("the files give the service %s, but no container of it is there, so the next start of the unit would make one" % service)
 for c in running:
     service = c["Config"]["Labels"].get("com.docker.compose.service")
     s = services.get(service)
     if s is None:
+        found.append("%s (%s) is not a service of the files, so the next start of the unit would remove it" % (c["Name"].lstrip("/"), service))
         continue
+    image = made.get(c.get("Image"), {})
     said = lambda what, got, model: found.append("%s (%s): %s is %r, the files and settings give %r" % (c["Name"].lstrip("/"), service, what, got, model))
     if service != "front" and c["Config"]["Image"] != s.get("image"):
         said("the image", c["Config"]["Image"], s.get("image"))
@@ -83,8 +94,8 @@ for c in running:
     for key, field in (("entrypoint", "Entrypoint"), ("command", "Cmd")):
         if s.get(key) is not None and c["Config"].get(field) != s[key]:
             said("the " + key, c["Config"].get(field), s[key])
-    if (s.get("user") or "") != (c["Config"].get("User") or ""):
-        said("the user", c["Config"].get("User"), s.get("user"))
+    if (s.get("user") or image.get("User") or "") != (c["Config"].get("User") or ""):
+        said("the user", c["Config"].get("User"), s.get("user") or image.get("User"))
     if bool(s.get("read_only")) != bool(c["HostConfig"].get("ReadonlyRootfs")):
         said("read_only", c["HostConfig"].get("ReadonlyRootfs"), s.get("read_only"))
     mode = s.get("network_mode") or ""
@@ -94,8 +105,10 @@ for c in running:
         said("the network mode", held, mode)
     model = sorted((v["type"], volumes.get(v["source"], {}).get("name", v["source"]) if v["type"] == "volume" else v.get("source"), v["target"])
                    for v in s.get("volumes") or [] if v.get("type") in ("bind", "volume"))
+    targets = {v["target"] for v in s.get("volumes") or []}
     mounts = sorted((m["Type"], m.get("Name") if m["Type"] == "volume" else m.get("Source"), m["Destination"])
-                    for m in c.get("Mounts") or [] if m.get("Type") in ("bind", "volume"))
+                    for m in c.get("Mounts") or [] if m.get("Type") in ("bind", "volume")
+                    and not (m["Type"] == "volume" and m["Destination"] in (image.get("Volumes") or {}) and m["Destination"] not in targets))
     if model != mounts:
         said("the mounts", mounts, model)
     tmpfs = sorted(t.split(":")[0] for t in s.get("tmpfs") or [])
@@ -109,19 +122,27 @@ if moved:
     found.append("the new page image changes more than the front image: %s" % ", ".join(moved))
 print("; ".join(found))
 sys.exit(1 if found else 0)
-' "$now" "$next" "$running" "$want" "$base" >&2 || fail "what runs is not what the files and settings give, or the new page image changes more than the front image; nothing changed"
+' "$now" "$next" "$running" "$want" "$base" "$images" >&2 || fail "what runs is not what the files and settings give, or the new page image changes more than the front image; nothing changed"
     before="$(state | grep -v '^/fbx-front-1 ')"
     put_back() {
-      if [ "$had" = yes ]; then cp -p "$keep" "$page"; else rm -f "$page"; fi
+      local back
+      if [ "$had" = yes ]; then
+        if ! { back="$(mktemp "$page.back.XXXXXX")" && cp -p "$keep" "$back" && mv -f "$back" "$page"; }; then fail "$1; putting $page back failed: its previous content is kept in $keep"; fi
+      else
+        rm -f "$page" || fail "$1; removing $page failed"
+      fi
       "${compose[@]}" "${envs[@]}" "${current[@]}" up -d --no-deps --no-build front >/dev/null 2>&1 || echo "PAGE FAIL the front could not be made again on the file put back" >&2
+      rm -f "$keep"
       fail "$1; $page is as it was before this switch"
     }
     target=()
-    if [ "$ref" = base ]; then rm -f "$page"; else cp -p "$new" "$page"; target=(--env-file "$page"); fi
+    changing=yes
+    if [ "$ref" = base ]; then rm -f "$page"; else mv -f "$new" "$page"; target=(--env-file "$page"); fi
     "${compose[@]}" "${envs[@]}" "${target[@]}" up -d --no-deps --no-build front >/dev/null || put_back "docker compose up of the front failed"
     after="$(state | grep -v '^/fbx-front-1 ')"
     [ "$before" = "$after" ] || put_back "a container other than fbx-front-1 changed: before [$before], after [$after]"
     [ "$(docker inspect -f '{{.Config.Image}} {{.Image}}' fbx-front-1)" = "$want $have" ] || put_back "fbx-front-1 does not run $want"
+    rm -f "$keep"
     echo "PAGE switched $want $(revision "$want")"
     ;;
   *) fail "$usage" ;;
