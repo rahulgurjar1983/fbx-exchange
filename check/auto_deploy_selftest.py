@@ -140,14 +140,6 @@ else:
     die(f"unknown command {{args}}")
 """
 
-FAKE_PGREP = """#!/usr/bin/env bash
-[ "$#" = 2 ] && [ "$1" = -x ] || { echo "pgrep: this stand-in takes -x <name>, got: $*" >&2; exit 2; }
-echo "$2" >> "$FAKE/pgrep-calls"
-n="$(cat "$FAKE/timeshift-runs" 2>/dev/null || echo 0)"
-if [ "$2" = timeshift ] && [ "$n" -gt 0 ]; then echo "$((n - 1))" > "$FAKE/timeshift-runs"; echo 4242; exit 0; fi
-exit 1
-"""
-
 STANDIN = """import json, os, re, subprocess, sys, time
 from pathlib import Path
 fake = Path(os.environ["FAKE"])
@@ -157,6 +149,15 @@ def git(*a):
     return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True).stdout.strip()
 seen = {"tool": tool, "argv": args, "cwd": os.getcwd(), "head": git("rev-parse", "HEAD"), "dirty": git("status", "--porcelain"),
         "release": os.environ.get("FBX_PILOT_RELEASE"), "profile": os.environ.get("AWS_PROFILE"), "agent": "SSH_AUTH_SOCK" in os.environ}
+if tool == "pilot-rollout.sh" and args[1:] == ["idle"]:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]):
+        sys.exit("the rollout id is lower-case letters, digits and dashes, at most 40")
+    seen["tool"] = "pilot-rollout.sh idle"
+    with open(fake / "calls.jsonl", "a") as f:
+        f.write(json.dumps(seen) + "\\n")
+    said = fake / "idle-out"
+    print(said.read_text() if said.exists() else "IDLE the box is idle and the longest path ends before 10:30 in Sydney", flush=True)
+    sys.exit(int((fake / "idle-rc").read_text()) if (fake / "idle-rc").exists() else 0)
 if tool == "pilot-rollout.sh":
     if len(args) not in (4, 5) or args[1] != "all" or (len(args) == 5 and args[4] != "--wait"):
         sys.exit("usage: deploy/aws/pilot-rollout.sh <rollout id> ... | all <commit> <input file> [--wait]")
@@ -229,9 +230,7 @@ class Rig:
         for d in (self.fake, self.bin, tmp / "config", tmp / "runner", tmp / "home"):
             d.mkdir(parents=True)
         (self.bin / "gh").write_text(FAKE_GH.format(python=sys.executable))
-        (self.bin / "pgrep").write_text(FAKE_PGREP)
-        for f in ("gh", "pgrep"):
-            (self.bin / f).chmod(0o755)
+        (self.bin / "gh").chmod(0o755)
         self.origin = tmp / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
         self.seed = tmp / "seed"
@@ -504,18 +503,15 @@ def stack_success(tmp):
     calls = r.calls("pilot-rollout.sh")
     if rc != 0 or len(calls) != 2 or calls[1]["release"] != r.state()["deployments"][0]["sha"] or calls[1]["argv"][2] != nxt:
         problems.append(f"the next merge should deploy from the last successful deployment, not the pointer file: {rc} {calls[-1:]} {out[-300:]}")
-    t = Rig(tmp / "timeshift")
-    t.touch("timeshift-runs", "2")
-    rc, out = t.go()
-    if rc != 0 or out.count("timeshift is taking a disk snapshot") != 2 or len(t.calls("pilot-rollout.sh")) != 1:
-        problems.append(f"a running timeshift should make the run wait, then deploy: {rc} {out[-300:]}")
+    idles = r.calls("pilot-rollout.sh idle")
+    if not idles or idles[0]["argv"] != [r.calls("pilot-rollout.sh")[0]["argv"][0], "idle"] or idles[0]["profile"] != "fbx-pilot" or idles[0]["agent"]:
+        problems.append(f"the run should ask pilot-rollout.sh '<its rollout id> idle' first, as fbx-pilot and with no agent: {idles}")
     o = Rig(tmp / "only-listed-tools")
     only = o.tmp / "only"
     only.mkdir()
     for tool in TOOLS:
         (only / tool).symlink_to(shutil.which(tool))
-    for f in ("gh", "pgrep"):
-        (only / f).symlink_to(o.bin / f)
+    (only / "gh").symlink_to(o.bin / "gh")
     rc, out = o.go(path=str(only))
     if rc != 0 or len(o.calls("pilot-rollout.sh")) != 1:
         problems.append(f"the script should need no tool beyond its listed ones: {rc} {out[-300:]}")
@@ -634,6 +630,35 @@ def in_progress_blocks(tmp):
     return problems
 
 
+def desktop_conditions_wait(tmp):
+    problems = []
+    for n, reason in enumerate(("it is 1100 in Sydney, between 10:30 and 13:30, when Timeshift runs on this box", "a timeshift process is running on this box",
+                   "io pressure avg60 is 25.00 on this box, not under 20", "containers are running on this box: some-other-stack-web-1",
+                   "the rollout's longest path, 9425 s, from 0900 would reach 1030 in Sydney, when Timeshift runs on this box")):
+        r = Rig(tmp / f"wait-{n}", page=True)
+        r.touch("idle-out", f"WAIT {reason}\n")
+        r.touch("idle-rc", "3")
+        rc, out = r.go()
+        if rc != 0 or f"WAIT {reason}" not in out.splitlines() or r.calls("pilot-rollout.sh") or r.calls("page-release.sh") or r.state()["deployments"] or r.open_issues():
+            problems.append(f"a box that is not idle ({reason}) should print its WAIT line and exit 0 with no rollout, no deployment and no issue: {rc} {out[-300:]}")
+        if not r.lines("auto-input-calls.jsonl") or len(r.calls("pilot-rollout.sh idle")) != 1:
+            problems.append(f"the idle question comes after the input and before anything is recorded: {r.calls()}")
+    p = Rig(tmp / "wait-page", page=True)
+    p.touch("auto-said", "AUTO page")
+    p.touch("idle-out", "WAIT a timeshift process is running on this box\n")
+    p.touch("idle-rc", "3")
+    rc, out = p.go()
+    if rc != 0 or p.calls("page-release.sh") or p.state()["deployments"]:
+        problems.append(f"the page path should wait on a busy box too: {rc} {out[-200:]}")
+    b = Rig(tmp / "idle-broken")
+    b.touch("idle-out", "these AWS credentials are account 1, not the pilot's\n")
+    b.touch("idle-rc", "1")
+    rc, out = b.go()
+    if rc != 1 or b.calls("pilot-rollout.sh") or b.state()["deployments"]:
+        problems.append(f"an idle step that cannot answer should fail the run before anything is recorded: {rc} {out[-200:]}")
+    return problems
+
+
 def refusals_fail_hard(tmp):
     problems = []
     r = Rig(tmp / "args")
@@ -644,7 +669,6 @@ def refusals_fail_hard(tmp):
     nogh.mkdir()
     for tool in TOOLS:
         (nogh / tool).symlink_to(shutil.which(tool))
-    (nogh / "pgrep").symlink_to(r.bin / "pgrep")
     rc, out = r.go(path=str(nogh))
     if rc != 1 or "gh is required" not in out or r.state()["calls"]:
         problems.append(f"a missing gh should fail hard before any work: {rc} {out[-200:]}")
@@ -699,9 +723,9 @@ def workflow_reads_only_main(tmp):
     if j.get("permissions") != {"actions": "write", "contents": "read", "deployments": "write", "issues": "write"}:
         problems.append(f"the job should hold only actions write, contents read, deployments write and issues write: {j.get('permissions')}")
     steps = j.get("steps") or []
-    if len(steps) != 2 or not PIN.fullmatch(str(steps[0].get("uses"))) or steps[0].get("with", {}).get("ref") != "refs/heads/main" \
+    if len(steps) != 2 or not PIN.fullmatch(str(steps[0].get("uses"))) or steps[0].get("with", {}).get("ref") != "refs/heads/main" or steps[0].get("with", {}).get("fetch-depth") != 0 \
             or steps[1].get("run") != "deploy/aws/auto-deploy.sh" or steps[1].get("env", {}).get("FBX_DEPLOY_ACCEPT") != "${{ inputs.accept }}":
-        problems.append(f"the job should check out main by a pinned action and run deploy/aws/auto-deploy.sh with accept passed through env: {steps}")
+        problems.append(f"the job should check out main with its whole history by a pinned action and run deploy/aws/auto-deploy.sh with accept passed through env: {steps}")
     for step in steps:
         if "${{" in str(step.get("run", "")):
             problems.append(f"a run line takes an expression, which a dispatch input could inject into: {step}")
@@ -741,7 +765,7 @@ def workflow_reads_only_main(tmp):
 
 
 CASES = (halt_in_force, nothing_to_deploy, not_an_ancestor, snapshots_needed, plan_needed, stack_success, stack_failure, page_path,
-         in_progress_blocks, refusals_fail_hard, workflow_reads_only_main)
+         in_progress_blocks, desktop_conditions_wait, refusals_fail_hard, workflow_reads_only_main)
 
 
 def main():
@@ -765,7 +789,7 @@ def main():
         sys.exit(f"{fails} failed")
     print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue (a plan halt only without accept), on nothing to deploy and on missing evidence; "
           f"refuses a release main never held, a deployment left in progress, a failed snapshot run and a broken input with a deploy-halt issue; starts upgrade-snapshots once when needed; "
-          f"opens a plan halt with the command that clears it; deploys the stack or the page from a clean checkout and records each deployment in progress, then success or failure; "
+          f"opens a plan halt with the command that clears it; prints the rollout script's WAIT line and exits 0 while the box is not idle; deploys the stack or the page from a clean checkout and records each deployment in progress, then success or failure; "
           f"a failure opens a deploy-halt issue with no address, account or key, and nothing retries; and deploy-pilot.yml runs only for main ({len(CASES)} case families)")
 
 
