@@ -1,13 +1,15 @@
 import copy
 import json
-from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import ci_release_evidence as ev
 SCRIPT = HERE / "ci_release_evidence.sh"
 FIXTURES = HERE / "fixtures" / "ci_release_evidence"
 REPO = "repos/{owner}/{repo}"
@@ -19,10 +21,19 @@ TARGET = "f83d0a087d035ce066c5c2ca1f6760834e7acd47"
 EARLIER = "e74ad09fc7f3b059769745fcf8a0b9f57710bf35"
 OLDER = "5a60e44d0cef065c5f290a42ab5a3c994d31c181"
 ELSEWHERE = "a" * 40
-NOW = "2026-12-25T12:00:00Z"
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
+NOW = datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)
 FRESH = "2026-12-25T02:00:00Z"
 FRESHER = "2026-12-25T06:00:00Z"
 STALE = "2026-12-23T20:00:00Z"
+FUTURE = "2026-12-25T13:00:00Z"
+LONG_AGO = "2026-12-22T00:00:00Z"
+TEN_DAYS = "2026-12-15T00:00:00Z"
+OUT_OF_WINDOW = "2026-11-01T00:00:00Z"
+WALL = datetime.now(timezone.utc)
+WALL_FRESH = (WALL - timedelta(hours=10)).strftime(STAMP)
+WALL_STALE = (WALL - timedelta(hours=40)).strftime(STAMP)
+WALL_LATER = (WALL + timedelta(hours=80)).strftime(STAMP)
 COPIED = ("ci_release_evidence.sh", "ci_release_evidence.py", "ci_classes.py", "ci_classes.toml")
 WORKFLOW = ".github/workflows/upgrade-snapshots.yml"
 POINTER = "deploy/aws/pilot-release"
@@ -65,9 +76,9 @@ def jobs(run_id, sha, change=None):
     return {"total_count": len(listed), "jobs": listed}
 
 
-def snapshot_run(run_id, sha, conclusion="success", ended=FRESH, event="schedule", branch="main"):
-    run = full_run(run_id, sha, conclusion, ended, event, branch)
-    run.update({"name": "upgrade-snapshots", "path": WORKFLOW, "updated_at": ended})
+def snapshot_run(run_id, sha, conclusion="success", ended=WALL_FRESH, event="schedule", branch="main", created=None, attempt=1):
+    run = full_run(run_id, sha, conclusion, created or ended, event, branch)
+    run.update({"name": "upgrade-snapshots", "path": WORKFLOW, "updated_at": ended, "run_attempt": attempt})
     return run
 
 
@@ -161,7 +172,7 @@ def cases():
     yield "a green FULL run with no upgrade-snapshots run", "no", full_on_target(([], {}, {}))
     yield "a green FULL run and a green upgrade-snapshots run on the target that ended 10 h ago", "yes", full_on_target(None)
     yield "a green FULL run and a green upgrade-snapshots run on the target that ended 40 h ago", "no", full_on_target((
-        [snapshot_run(64, TARGET, ended=STALE)], {64: snapshot_jobs(64, TARGET)}, {}))
+        [snapshot_run(64, TARGET, ended=WALL_STALE)], {64: snapshot_jobs(64, TARGET)}, {}))
     yield "an upgrade-snapshots run that was cancelled", "no", full_on_target((
         [snapshot_run(64, TARGET, conclusion="cancelled")], {64: snapshot_jobs(64, TARGET, "cancelled")}, {}))
     yield "an upgrade-snapshots run whose job was skipped", "no", full_on_target((
@@ -184,12 +195,14 @@ def cases():
     yield "the API cannot say whether the target is on main", "error", broken
 
 
-def run(tmp, answer, args, script=SCRIPT, now=NOW):
+def run(tmp, answer, args, script=SCRIPT, env_now=None):
     handle, name = tempfile.mkstemp(dir=tmp, suffix=".json")
     os.close(handle)
     path = Path(name)
     path.write_text(json.dumps(answer))
-    env = dict(os.environ, FAKE_GH_ANSWERS=str(path), PATH=f"{tmp}/bin:{os.environ['PATH']}", FBX_EVIDENCE_NOW=now)
+    env = dict(os.environ, FAKE_GH_ANSWERS=str(path), PATH=f"{tmp}/bin:{os.environ['PATH']}")
+    if env_now:
+        env["FBX_EVIDENCE_NOW"] = env_now
     return subprocess.run([str(script), *args], capture_output=True, text=True, env=env, timeout=300)
 
 
@@ -238,15 +251,18 @@ class Planted:
         return self.plant(parent, {p: self.text(parent, p) + "planted\n" for p in paths})
 
 
-def snapshot_answers(runs, job_lists):
-    out = {SNAPSHOT_RUNS: {"total_count": len(runs), "workflow_runs": runs}}
+def snapshot_answers(runs, job_lists, later=()):
+    out = {SNAPSHOT_RUNS: {"total_count": len(runs) + sum(len(r) for r in later), "workflow_runs": runs}}
+    for n, page in enumerate(later, start=2):
+        out[f"{SNAPSHOT_RUNS}&page={n}"] = {"total_count": out[SNAPSHOT_RUNS]["total_count"], "workflow_runs": page}
     for run_id, listed in job_lists.items():
         out[f"{REPO}/actions/runs/{run_id}/jobs?per_page=100"] = listed
     return out
 
 
-def green_on(run_id, sha, ended=FRESH, conclusion="success", job="success", event="schedule"):
-    return snapshot_run(run_id, sha, conclusion=conclusion, ended=ended, event=event), {run_id: snapshot_jobs(run_id, sha, job)}
+def green_on(run_id, sha, ended=FRESH, conclusion="success", job="success", event="schedule", created=None, attempt=1):
+    return (snapshot_run(run_id, sha, conclusion=conclusion, ended=ended, event=event, created=created, attempt=attempt),
+            {run_id: snapshot_jobs(run_id, sha, job)})
 
 
 def covered_by(*made):
@@ -261,15 +277,15 @@ def needs_cases(p):
     host = p.base
     base = p.plant(host, {POINTER: host + "\n"})
     on_base = covered_by(green_on(70, base))
-    for what, paths in (("a page-only change", ["deploy/front/site/app.css"]),
-                        ("a docs-only change", ["README.md", "docs/pilot-runbook.md"]),
+    for what, paths in (("a docs-only change", ["README.md", "docs/pilot-runbook.md"]),
                         ("a CI change outside the snapshot run", [".github/workflows/ci.yml", "check/page_contrast.py"]),
                         ("a deploy-tooling change", ["deploy/aws/pilot-rollout.sh"]),
                         ("a change to a workspace crate the exchange binary does not depend on", ["crates/fbx-verifier/src/lib.rs"])):
         yield f"{what} after a green run on the parent", "no", host, p.touched(base, *paths), on_base, ["run 70", base]
     yield "a change to a replaying crate's integration test and example after a green run on the parent", "no", host, p.touched(
         base, "crates/fbx-server/tests/writer.rs", "crates/fbx-io/examples/readback_speed.rs"), on_base, ["run 70"]
-    for what, paths in (("a change to a replaying crate", ["crates/fbx-server/src/lib.rs"]),
+    for what, paths in (("a page-only change, which the rehearsal builds into its front image", ["deploy/front/site/app.css"]),
+                        ("a change to a replaying crate", ["crates/fbx-server/src/lib.rs"]),
                         ("a change to the journal crate", ["crates/fbx-journal/src/lib.rs"]),
                         ("a Cargo.lock change", ["Cargo.lock"]),
                         ("a toolchain file change", ["rust-toolchain.toml"]),
@@ -285,10 +301,11 @@ def needs_cases(p):
     yield "a new migration after a green run on the parent", "yes", host, p.plant(
         base, {"crates/fbx-io/migrations/V999__planted.sql": "SELECT 1;\n"}), on_base, []
     yield "a new top-level path after a green run on the parent", "yes", host, p.plant(base, {"newtool/run.sh": "#!/bin/sh\n"}), on_base, []
-    page = p.touched(base, "deploy/front/site/app.css")
+    page = p.touched(base, "README.md")
     yield "no completed upgrade-snapshots run at all", "yes", host, page, snapshot_answers([], {}), ["no completed upgrade-snapshots run"]
     yield "only pull request runs of upgrade-snapshots", "yes", host, page, covered_by(green_on(73, base, event="pull_request")), []
     yield "the covering run ended 40 h ago", "yes", host, page, covered_by(green_on(74, base, ended=STALE)), ["36 h"]
+    yield "the covering run ended in the future", "yes", host, page, covered_by(green_on(81, base, ended=FUTURE)), ["future"]
     yield "the covering run has no end time", "yes", host, page, snapshot_answers(
         [{k: v for k, v in snapshot_run(75, base).items() if k != "updated_at"}], {75: snapshot_jobs(75, base)}), []
     yield "the newest run with the same digest failed, an older one was green", "yes", host, page, covered_by(
@@ -306,17 +323,45 @@ def needs_cases(p):
         host, "README.md"), page, on_base, ["run 70"]
     yield "the host runs a release with other snapshot inputs than the one the covering run upgraded from", "yes", p.touched(
         host, "crates/fbx-server/src/lib.rs"), page, on_base, [host]
+    fillers = [snapshot_run(1000 + i, ELSEWHERE, ended=LONG_AGO, created=LONG_AGO) for i in range(99)]
+    green = snapshot_run(90, base, ended=FRESH, created=FRESH)
+    rerun = green_on(91, page, ended=FRESHER, created=TEN_DAYS, conclusion="cancelled", job="cancelled", attempt=2)
+    full_page = sorted([green, *fillers], key=lambda r: r["created_at"], reverse=True)
+    yield "a newer cancelled rerun with the same digest on the second page of runs blocks a green run on the first", "yes", host, page, snapshot_answers(
+        full_page, {90: snapshot_jobs(90, base), **rerun[1]}, later=[[rerun[0]]]), ["run 91"]
+    old_fillers = [snapshot_run(1000 + i, ELSEWHERE, ended=OUT_OF_WINDOW, created=OUT_OF_WINDOW) for i in range(99)]
+    yield "a full first page whose oldest run is older than any rerun can be is the last page read", "no", host, page, snapshot_answers(
+        sorted([green, *old_fillers], key=lambda r: r["created_at"], reverse=True), {90: snapshot_jobs(90, base)}), ["run 90"]
     yield "a fresh run on a commit this clone does not have", "error", host, page, covered_by(green_on(80, ELSEWHERE)), []
 
 
 def gate_cases(p):
     base = p.base
-    for what, want, target in (("a page-only change", "yes", p.touched(base, "deploy/front/site/app.css")),
+    for what, want, target in (("a docs-only change", "yes", p.touched(base, "README.md")),
+                               ("a page-only change", "no", p.touched(base, "deploy/front/site/app.css")),
                                ("a replaying crate change", "no", p.touched(base, "crates/fbx-server/src/lib.rs"))):
-        made = green_on(61, base)
+        made = green_on(61, base, ended=WALL_FRESH)
         yield f"the gate on {what} with a green FULL run on it and a green upgrade-snapshots run on its parent", want, target, answers(
             recorded_with(full_run(1, target)), {1: jobs(1, target)}, {(target, target): compare("identical")}, target=target,
             snapshots=([made[0]], made[1], {}))
+
+
+def reader(answer):
+    def read(endpoint):
+        if endpoint not in answer:
+            raise ev.ApiError(f"gh: Not Found (HTTP 404) for {endpoint}")
+        if answer[endpoint] is None:
+            raise ev.ApiError("gh: Server Error (HTTP 502)")
+        return copy.deepcopy(answer[endpoint])
+    return read
+
+
+def decide(tree, host, target, answer):
+    try:
+        said, why = ev.needs_snapshots(host, target, tree=tree, now=NOW, read=reader(answer))
+    except (ev.ApiError, ev.GitError) as e:
+        return "error", str(e)
+    return said, f"{said} " + "; ".join(why)
 
 
 def main():
@@ -342,19 +387,14 @@ def main():
                 fails += 1
                 print(f"FAIL the arguments {args} exited {r.returncode}, not 2")
         p = Planted(Path(tmp) / "planted")
-        planted = list(needs_cases(p))
-        with ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
-            ran = list(pool.map(lambda c: run(tmp, c[4], ["needs-snapshots", c[2], c[3]], script=p.script), planted))
-        for (what, want, source, target, answer, named), r in zip(planted, ran):
+        tree = ev.Tree(p.root)
+        for what, want, source, target, answer, named in needs_cases(p):
             total += 1
-            if want == "error":
-                ok = r.returncode == 2 and not r.stdout and "FAIL" in r.stderr
-            else:
-                ok = r.returncode == 0 and r.stdout.startswith(f"{want} ") and r.stdout.count("\n") == 1 and all(n in r.stdout for n in named)
-                ok = ok and (want == "yes" or r.stdout.count("digest") >= 2)
+            got, text = decide(tree, source, target, answer)
+            ok = got == want and (want == "error" or (all(n in text for n in named) and (want == "yes" or text.count("digest") >= 2)))
             if not ok:
                 fails += 1
-                print(f"FAIL needs-snapshots, {what}: exit {r.returncode}, want {want} naming {named}: {r.stdout.strip()} {r.stderr.strip()[-600:]}")
+                print(f"FAIL needs-snapshots, {what}: {got}, want {want} naming {named}: {text[-700:]}")
         for what, want, target, answer in gate_cases(p):
             total += 1
             r = run(tmp, answer, [target], script=p.script)
@@ -362,12 +402,15 @@ def main():
             if got != want or not r.stdout.startswith(f"{want}: "):
                 fails += 1
                 print(f"FAIL {what}: {got}, want {want}: {r.stdout.strip()} {r.stderr.strip()[-600:]}")
-        total += 1
-        page = p.touched(p.base, "deploy/front/site/app.css")
-        r = run(tmp, covered_by(green_on(70, p.base)), ["needs-snapshots", p.base, page], script=p.script, now="yesterday")
-        if r.returncode != 2:
-            fails += 1
-            print(f"FAIL an unreadable FBX_EVIDENCE_NOW exited {r.returncode}, not 2: {r.stdout.strip()} {r.stderr.strip()}")
+        pointed = p.plant(p.base, {POINTER: p.base + "\n"})
+        docs = p.touched(pointed, "README.md")
+        for what, env_now, want in (("the command line on a run that ended 10 h ago", None, "no "),
+                                    ("the command line with FBX_EVIDENCE_NOW set 80 h ahead, which the real gate ignores", WALL_LATER, "no ")):
+            total += 1
+            r = run(tmp, covered_by(green_on(70, pointed, ended=WALL_FRESH)), ["needs-snapshots", p.base, docs], script=p.script, env_now=env_now)
+            if r.returncode != 0 or not r.stdout.startswith(want) or "run 70" not in r.stdout:
+                fails += 1
+                print(f"FAIL {what}: exit {r.returncode}, want {want.strip()}: {r.stdout.strip()} {r.stderr.strip()[-400:]}")
     if fails:
         sys.exit(f"{fails} of {total} cases failed")
     print(f"PASS: ci_release_evidence.sh says yes only for a target on main whose latest FULL run on it or an ancestor is green in every FULL job, "
