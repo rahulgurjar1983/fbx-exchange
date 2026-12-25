@@ -391,6 +391,7 @@ From `grep -n "get_by_\|status_line\|open_rows\|select_option" check/page_e2e/*.
 | browser.py:441; funds_browser.py | "Claim faucet" | design |
 | browser.py:1040, 1046, 1161; invite_browser.py:41 | one `role=alert` per form | design |
 | `funds`, funds_browser.py:55 and its texts | region "Funds" and its lists | design |
+| funds deposit limits and held-deposit lines, funds_browser.py (`deposit_limits_show_before_any_deposit`, `a_held_deposit_shows_amount_reason_and_next_step_and_no_faucet`) | the deposit limits line beside the deposit address; a held deposit's amount, reason and next step; no "Claim faucet" with a held deposit and no balance | design |
 | browser.py:448; 1zg outage_browser.py:258 | "seq N", "order N" in the order's row | design |
 | `status_line`, browser.py:378-379, with every `status_line(page)` call (browser.py:501-1141; funds_browser.py:160, 2177-2237; outage_browser.py on #250) and browser.py:881 | one `role=status` | check, slice 3: `outcome(page, name)` |
 | `keys_section`, browser.py:656-780 | Scope, ranges, Create key visible | check, slice 5: open "API keys (advanced)" first |
