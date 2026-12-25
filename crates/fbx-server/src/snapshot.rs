@@ -39,8 +39,7 @@ pub(crate) fn encode_5(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
     encoding4::encode_state_5(&state).map_err(WriterError::unexpected)
 }
 
-/// The zstd level a compressed snapshot is written at (plan 1zz S1b): 16.7 times smaller than
-/// the pilot's object of 2026-12-11 in 0.31 s on a t3.small (RIG-RUN C, libzstd 1.5.7).
+/// The zstd level a compressed snapshot is written at (plan 1zz S1b, libzstd 1.5.7).
 const LEVEL: i32 = 3;
 
 /// The object a compressed snapshot stores: `bytes` as one zstd frame at [`LEVEL`]. The same
