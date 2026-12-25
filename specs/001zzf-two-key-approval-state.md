@@ -11,10 +11,10 @@ pause. Today's two-key records are specified in spec 1c section 4 ("Pilot signat
   submitted when signed can be submitted later, by one person, to a state neither signer saw: a
   resume clears a pause cause that arrived after it was signed. So can a held-back
   `owner_wallet_added` after the wallet was added and removed, and a held-back
-  `owner_wallet_removed` after a re-add.
+  `owner_wallet_removed` after a re-add, after a confirmation, or after a recovery suspended it.
 - **The rule.** Every two-key record whose effect depends on a state value names that state (the
   live pause causes, the limits it replaces, the rail state and position, the wallet's latest
-  event); writer and replay refuse it when the named state is no longer current. The three
+  event and state); writer and replay refuse it when the named state is no longer current. The three
   rail/limits records and the two wallet records are bound; all other signed kinds are enumerated
   in section 2. A `not_after` time on the three rail/limits records bounds how long a
   still-current approval lives.
@@ -75,8 +75,12 @@ and the 24-hour rule compares `active_at` with the record's own `time` (`:2148-2
 while the wallet is not already removed (`:2199-2215`). Both operators can sign an add with a far
 `active_at`; another add of that address is submitted and removed; the held add is then accepted
 from `removed`, re-adding an address a later removal ended. The same way a held removal submitted
-after a re-add ends the new add. `InventoryWallet.events` (`:162-176`, appended at `:2253-2272`)
-already holds each add, removal and confirmation position.
+after a re-add ends the new add. A removal signed while the wallet is suspended after a recovery
+is accepted by the same check after `owner_wallet_confirmed` restores it active or pending
+(`:2232-2248` changes the state and appends a confirmation event), removing a wallet the
+operators restored. `InventoryWallet.events` (`:163-176`, appended at `:2253-2272`) already holds
+each add, removal and confirmation position, and `InventoryWallet.state` (`:170-176`) holds the
+pending, active, suspended or removed state.
 
 Latent today: no pilot-rules journal can launch (`PILOT_LAUNCH_LATER`, `writer.rs:311-328`,
 checked at `:568`; launch terms refuse mainnet rails, `crates/fbx-api/src/launch_terms.rs:124-126`),
@@ -98,8 +102,8 @@ two-key approvals whose effect is conditional on a state value that a later reco
 | `rail_resumed` | every live pause cause and the position of the record that set it | `KeyState.pauses` (`ledgers.rs:113`, `:2053-2059`, `:2078-2085`) and `RailState.paused` (`:600`, `:2104`) already carry `(cause, Position)` | `pauses`: array of `{cause, gen, seq}` in journal order; `not_after`; `rail` only selects the rail and `nonce` is fresh |
 | `limits_changed` | the record whose limits it replaces (the limits generation) | spec 1c defines the limits in force as the last setter (`001c-record-format-2.md:171`), so the journal holds the position; `Ledgers` keeps only `limits` (`ledgers.rs:52`, set at `:3401`) and `markets_at` tracks publication only (`book.rs:1043-1045`) | `replaces`: `{gen, seq}`; `not_after`; writer, replay and snapshot must keep the setter's position |
 | `rail_closing` | the rail state and the position of the newest record that changed it | `RailState` (`ledgers.rs:597-611`, `:2089-2110`) holds the pause causes with positions, `closing` and `funding_stop`; plan 1zt adds deposits stop and held arrivals (`001zt-kill-switches.md:171-173`); the rail's newest-change position is not kept | `state` (`paused` as above, `closing`, `funding_stop`, and 1zt's deposits stop and live held arrival count), `position`: `{gen, seq}`, and `not_after` |
-| `owner_wallet_added` | the wallet's latest event: no event, or the `owner_wallet_removed` that ended its last add | `InventoryWallet.events` (`ledgers.rs:162-176`, `:2253-2272`) holds every add, removal and confirmation position, and encoding 4 carries `events` (`check/snapshot_encoding_4.md:105`) | `after`: `null`, or `{gen, seq}` of that removal |
-| `owner_wallet_removed` | the `owner_wallet_added` it ends | the same `events` (its latest `added`) | `added`: `{gen, seq}` |
+| `owner_wallet_added` | the wallet's latest event: no event, or the `owner_wallet_removed` that ended its last add | `InventoryWallet.events` (`ledgers.rs:163-176`, `:2253-2272`) holds every add, removal and confirmation position, and encoding 4 carries `events` (`check/snapshot_encoding_4.md:105`) | `after`: `null`, or `{gen, seq}` of that removal |
+| `owner_wallet_removed` | the wallet's latest event (its current add or a later confirmation) and its current state | `InventoryWallet.events` (`ledgers.rs:163-176`, appended at `:2253-2272`) holds every add, removal and confirmation position in order, and `InventoryWallet.state` (`:170-176`) holds pending, active, suspended or removed; encoding 4 carries both (`check/snapshot_encoding_4.md:105`) | `event`: `{gen, seq}` of the latest event; `state`: `pending`, `active` or `suspended` |
 
 The remaining signed kinds need no new field:
 - Already bound to a subject or state named in the signed bytes: `owner_wallet_confirmed` names
@@ -134,9 +138,10 @@ Checks, in the writer and in replay:
 - `owner_wallet_added` is refused unless `after` is null and the wallet is absent, or `after` is
   the position of the wallet's latest `owner_wallet_removed` and the wallet is `removed`. On
   acceptance the add is the latest event.
-- `owner_wallet_removed` is refused unless `added` is the position of the wallet's current
-  `owner_wallet_added` and the wallet is pending, active or suspended. On acceptance the removal
-  is the latest event.
+- `owner_wallet_removed` is refused unless `event` is the position of the wallet's latest event
+  (its current `owner_wallet_added`, or a later `owner_wallet_confirmed`) and `state` equals the
+  wallet's current state, one of pending, active or suspended. On acceptance the removal is the
+  latest event.
 - A `rail_resumed`, `limits_changed` or `rail_closing` is also refused when its record `time` is
   after `not_after` (section 4). A record whose named state is stale, or whose `not_after` has
   passed, is refused with a distinct reason, changes nothing and leaves its nonce unused, as every
@@ -194,7 +199,8 @@ applies. **All three rail/limits bodies carry `not_after`, required: a time in t
 grammar `YYYY-MM-DDThh:mm:ss.ffffffZ` (`crates/fbx-journal/src/record.rs:1274`). Writer and replay
 refuse the record when its own `time` is after `not_after` (equal is accepted), with a distinct
 reason, changing nothing and leaving the nonce unused.** The two wallet records do not carry it: a
-later add, remove or confirmation changes their named state and refuses the old approval. Cost:
+later add, removal, confirmation or recovery, or a pending wallet becoming active, changes their
+named state or latest event and refuses the old approval. Cost:
 operator and writer clocks must agree within a stated margin, so a wrong device clock can expire a
 valid approval or stretch it; the signer needs the current time, and one more field is signed. A
 latest position instead of a time needs no clock agreement and is replay-exact, but the exchange
@@ -246,9 +252,9 @@ for each refusal turns its test red. Run: `python3 -I check/journal_lines.py`,
 
 | Slice | Class | Content | Proof |
 | --- | --- | --- | --- |
-| S0 Format 3 grammar and oracle | A | The five bodies and `-v2` tags; test-journal `house_adjusted`/`limits_changed` bind launch hash and generation; snapshot grammar carries pause causes, limits position and rail position; `check/journal_lines.py` grammar, checks and selftest; format-2 records unchanged | `check/journal_lines_selftest.py` plants: missing, extra or wrong `pauses`, `replaces`, `state`/`position`, `after`, `added`, `not_after`; wrong tag; a format-3 record with a format-2 body; a pilot-rules launch or upgrade at format 2. The pre-change `record_lines_mainnet.json` and a format-2 test journal with `limits_changed` still pass |
-| S1 Writer, replay, snapshot binding | A | Writer and replay refuse a stale or expired approval for the five kinds; keep the limits setter position and the rail position (wallet event positions are already carried); snapshot carries and checks the new state | `a_stale_two_key_approval_is_refused`: a co-signed `rail_resumed` for pause P1 is refused after a new cause P2; a held-back `limits_changed` is refused after another; a held-back `rail_closing` is refused after a rail-state change; a held-back `owner_wallet_added` is refused after the wallet was added and removed; a held-back `owner_wallet_removed` is refused after a re-add; each changes nothing and leaves the nonce unused. `an_expired_two_key_approval_is_refused`: each of `rail_resumed`, `limits_changed` and `rail_closing` whose `not_after` is before its record `time` is refused, at equality it is accepted, and the refusal leaves nothing changed and the nonce unused. `a_pre_change_journal_replays_unchanged`: replay of format-2 `record_lines_mainnet.json` and of a seeded format-2 test journal with `limits_changed`. A pre-change snapshot at a format-2 position restores; a format-3 restore refuses missing or mismatched carried state |
-| S2 Operator tool | A | Extend the listener's state read so `draft`, `verify` and `show` require and display the named state and `not_after` (today `identity` returns only the pin, `fbx-operator/src/lib.rs:929-950`) | `the_operator_tool_refuses_a_body_that_does_not_name_the_state`: `draft` with an old body or a hand-written body lacking `pauses`, `replaces`, `state`, `after`, `added` or `not_after` is refused before signing; `show` prints the pause, limits, rail or wallet state in words and the expiry; a stale or expired signed request is refused by the writer; a wrong build that signs the old body goes red |
+| S0 Format 3 grammar and oracle | A | The five bodies and `-v2` tags; test-journal `house_adjusted`/`limits_changed` bind launch hash and generation; snapshot grammar carries pause causes, limits position and rail position; `check/journal_lines.py` grammar, checks and selftest; format-2 records unchanged | `check/journal_lines_selftest.py` plants: missing, extra or wrong `pauses`, `replaces`, `state`/`position`, `after`, `event`, `state` (wallet), `not_after`; wrong tag; a format-3 record with a format-2 body; a pilot-rules launch or upgrade at format 2. The pre-change `record_lines_mainnet.json` and a format-2 test journal with `limits_changed` still pass |
+| S1 Writer, replay, snapshot binding | A | Writer and replay refuse a stale or expired approval for the five kinds; keep the limits setter position and the rail position (wallet event positions are already carried); snapshot carries and checks the new state | `a_stale_two_key_approval_is_refused`: a co-signed `rail_resumed` for pause P1 is refused after a new cause P2; a held-back `limits_changed` is refused after another; a held-back `rail_closing` is refused after a rail-state change; a held-back `owner_wallet_added` is refused after the wallet was added and removed; a held-back `owner_wallet_removed` is refused after a re-add, a held-back `owner_wallet_removed` signed while suspended is refused after `owner_wallet_confirmed`, a held-back `owner_wallet_removed` signed while active is refused after a recovery suspends the wallet, and a removal after confirmation is accepted; each changes nothing and leaves the nonce unused. `an_expired_two_key_approval_is_refused`: each of `rail_resumed`, `limits_changed` and `rail_closing` whose `not_after` is before its record `time` is refused, at equality it is accepted, and the refusal leaves nothing changed and the nonce unused. `a_pre_change_journal_replays_unchanged`: replay of format-2 `record_lines_mainnet.json` and of a seeded format-2 test journal with `limits_changed`. A pre-change snapshot at a format-2 position restores; a format-3 restore refuses missing or mismatched carried state |
+| S2 Operator tool | A | Extend the listener's state read so `draft`, `verify` and `show` require and display the named state and `not_after` (today `identity` returns only the pin, `fbx-operator/src/lib.rs:929-950`) | `the_operator_tool_refuses_a_body_that_does_not_name_the_state`: `draft` with an old body or a hand-written body lacking `pauses`, `replaces`, `state`, `position`, `after`, `event` or `not_after` is refused before signing; `show` prints the pause, limits, rail or wallet state in words and the expiry; a stale or expired signed request is refused by the writer; a wrong build that signs the old body goes red |
 | S3 Weak operator keys (M1) | A | One-line red test first; refuse weak or non-torsion-free keys in `Custody::new` and/or use `verify_strict` | The identity-point key test confirms the hazard before the fix; the refused key cannot launch or verify; a valid key still launches |
 | S4 Snapshot restore bounds (M2) | A | Bound carried `clock_high`/`time_high` by the snapshot's own record time and position; compare `available` in `balances_at` | A restored object carrying a mark above the snapshot's time or position is passed over; one whose `available` differs from the newest balance is passed over |
 | C1, C2 Custody hardening | A (fbx-custody) | Pinned-chain paired reader wired into the service; `k` = vout or log index and `(network, txid, k)` de-duplication with conflict refusal | In the custody repository: paired providers pinned to the chain; a duplicate output with other fields refused; not run in this repo |
