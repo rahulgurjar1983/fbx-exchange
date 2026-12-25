@@ -369,8 +369,9 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    address; every attempt broadcast but not final at H (in neither side); every attempt final at H
    but not completed at W (`final_unjournaled_out`); every deposit final at H but not disposed at W
    (`final_unjournaled_in`); foreign tokens (listed, in no equation).
-3. Owed at W includes the account's balance and holds, debt as negative, suspense, the fee account
-   and the house (spec 3:79-81; `001c:158`).
+3. Owed at W includes two groups: amounts owed to the customer (the account's balance and holds,
+   suspense, and debt as negative) and the exchange's own accounts (the fee account and the house)
+   (spec 3:79-81; `001c:158`).
 4. **A shortage or a surplus** pauses every rail of the asset and its fee coin (the writer does this
    on any non-zero difference, `ledgers.rs:7234-7248`; 1m:409, 1m:559). The agent is paged at once,
    the owner after 5 minutes. The rail resumes only once the cause is written down, a later
@@ -457,13 +458,16 @@ This replaces 1m:484-488 (sweeps and top-ups go on during closing), 1m:491-496 (
 house before withdrawing) and 1m:497-502 (remainders wait for spec 3e; last reconciliation, then
 pause) for the money journal. Step 1's deposits-stop order and step 2's empty book stay.
 
-The principle closing rests on: in Money v0 the only customer is the owner. Every withdrawal and
-every cancel pays an address of the owner (an enrolled inventory address or the house address his
-device holds), and every coin sits under keys only his device holds. So a transaction that lands
-late moves the owner's coins to the owner: nothing can be lost to a third party by closing. What
-closing must guarantee is that nothing is hidden. This holds only while there is one customer; the
-rule must be redone before any second customer. The acknowledgement below never replaces the
-rules that apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
+The principle closing rests on: in Money v0 the only customer is the owner. Every withdrawal pays
+an address the owner enrolled as his own. That the address really is his is an operational
+assumption, held up by the two-key enrolment with its 24-hour delay (1m:110-149) and his check of
+each address on the device, and V15's table already names a wrong enrolment as the weakness; a
+withdrawal to a wrongly enrolled address pays whoever controls it. A withdrawal or cancel that
+lands late, after closing, also pays a network fee to miners or validators. So by closing, nothing
+can leave the owner except network fees and what a wrong enrolment already exposes; what closing
+must guarantee is that nothing is hidden. This holds only while there is one customer; the rule
+must be redone before any second customer. The acknowledgement below never replaces the rules that
+apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
 
 1. **Withdraw the balance.** Before closing, the owner withdraws his whole balance through the
    normal withdrawal path: journaled, device-compared and to his enrolled inventory addresses (V10,
@@ -477,29 +481,36 @@ rules that apply while the journal is open (V9, V10, V11, one live withdrawal pe
    (`crates/fbx-server/src/ledgers.rs:4010-4037`), sets the withdrawal cancelled and returns the
    hold (`crates/fbx-server/src/ledgers.rs:6534-6550`); the route's test shows the hold returned
    (`crates/fbx-api/tests/http.rs:8750-8776`). Both operators sign `rail_closing` on each rail
-   (1m:401). Every exit while
-   the journal is open pays only an address in the owner's enrolled inventory and passes the same
-   whole-transaction device comparison and second allowlist (V10, V11). The writer requires a
-   journaled withdrawal's destination to be an active inventory address at request
-   (`book.rs:1450-1455`) and preparation (`ledgers.rs:4406-4415`).
-2. **When closing is allowed.** Closing is allowed when every amount owed in V13's sense (customer
-   balance, holds, suspense, debt) is zero and every withdrawal request is completed, failed or
-   cancelled and every attempt is paid or dead under V19; or when each thing that is not so is
-   listed, one line each with its amount and identifier, in the owner's signed acknowledgement
-   kept with the closing evidence: a remaining balance (including a balance blocked by a live
-   attempt on its rail, V20.1); a suspense amount (for example a deposit
+   (1m:401). Every withdrawal while the journal is open pays an enrolled inventory address; a
+   cancel (including the recovery cancel of an expired attempt) pays the device-derived house
+   address (V11.3). Both pass the same whole-transaction device comparison and second allowlist
+   (V10, V11). The writer requires a journaled withdrawal's destination to be an active inventory
+   address at request (`book.rs:1450-1455`) and preparation, except for a cancel, a house
+   operation, an expired attempt or a recovery preparation (`ledgers.rs:4406-4415`).
+2. **When closing is allowed.** Closing is allowed when every amount owed to the customer in
+   V13's sense (customer balance, holds, suspense, debt) is zero and every withdrawal request is
+   completed, failed or cancelled and every attempt is paid or dead under V19; or when each thing
+   that is not so is listed, one line each with its amount and identifier, in the owner's signed
+   acknowledgement kept with the closing evidence: a remaining balance (including a balance
+   blocked by a live attempt on its rail, V20.1); a suspense amount (for example a deposit
    below the minimum, `ledgers.rs:6733-6736`); a debt; an open withdrawal request with its hold
    (the owner may instead release an unattempted request with its hold through the cancel route
    in V17.1); and a live attempt, with its journaled unsigned transaction id (Bitcoin) or sender
    and nonce (USDT). The journal holds those under V19.1; gap G6 (V19.2) closes in S1c before
-   launch. The final reconciliation (V17.3) lists the same items. With this, the owner can
-   always close.
+   launch. The final reconciliation (V17.3) lists the same items. The exchange's own accounts —
+   the fee account and the house — are not claims of a customer; they need not be zero at
+   closing; their balances at the cut are listed in the final reconciliation (V17.3) and belong
+   to the owner. With this, the owner can close once the final reconciliation at a finalized cut
+   can be produced; that cut needs the node and the independent source for both chains (V6.1).
+   While a source is unavailable, closing waits: every rail is paused, nothing new is authorized,
+   and the journal stays open until the evidence can be produced.
 3. **Final reconciliation.** A final reconciliation at one position and one cut (V13) lists every
    address the journal used (house and deposit per rail) and every address in the watch-only
-   ranges, with its balance on chain, and the items of V17.2 that are not zero, one line each with
-   its amount and identifier, and both operators sign that list's digest. The snapshot at that
-   position is kept. A deposit confirming after that cut is not credited (V6 needs that cut) and
-   is among the leftovers V17.5 leaves to the owner.
+   ranges, with its balance on chain, the balances of the exchange's own accounts (the fee
+   account and the house) at the cut, and the items of V17.2 that are not zero, one line each
+   with its amount and identifier, and both operators sign that list's digest. The snapshot at
+   that position is kept. A deposit confirming after that cut is not credited (V6 needs that
+   cut) and is among the leftovers V17.5 leaves to the owner.
 4. **Closed for good.** Then every rail is paused and the journal is closed for good (G7). Today's
    code has no closed state: `rail_closing` stops orders, credits and address display only, leaves
    withdrawal requests and preparations open (`ledgers.rs:1764-1812`, `:6621-6625`, `:9721-9781`),
@@ -509,9 +520,14 @@ rules that apply while the journal is open (V9, V10, V11, one live withdrawal pe
 5. **After closing.** After closing, the exchange's software sends nothing. The owner moves the
    leftovers himself with Trezor Suite on his own computer, with what V21.3 names he needs; those
    transfers are outside this spec's rules, and V19.3's statements apply only to exchange
-   operations while the journal is open. He may note their transaction ids beside the closing
-   evidence. Dust that costs more to move than it is worth may be left by the owner's choice; it
-   is listed in the final reconciliation (V17.3).
+   operations while the journal is open. Before the owner spends from the house address after
+   closing, he checks each live attempt listed in the acknowledgement: on Bitcoin, whether the
+   journaled transaction id is confirmed or one of its inputs is spent; on USDT, whether the house
+   nonce is used. If he wants a live attempt dead, he spends one of its inputs (Bitcoin, with the
+   wallet's coin control) or sends any transaction at that nonce (Ethereum). That is his own act
+   with his own wallet. He may note their transaction ids beside the closing evidence. Dust that
+   costs more to move than it is worth may be left by the owner's choice; it is listed in the
+   final reconciliation (V17.3).
 
 ### V18. Launch
 
@@ -779,7 +795,7 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | V14 | The recovery rehearsal on the money stack: every exposed address, authorization and signed transaction recovered and fenced under V19 before resume; the recovery device signs from seed and passphrase | 12 |
 | V15 | `the_money_limits_are_50000_sat_and_20000000_micro_usdt` | 3 |
 | V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
-| V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path, except a remainder the house cannot pay or that is below the withdrawal minimum, or a balance blocked by a live attempt on its rail (V20.1), which V17.2's acknowledgement covers; an unattempted withdrawal request and its hold are released by the owner's cancel route; closing is allowed when every amount owed (balance, holds, suspense, debt) is zero and every request is completed, failed or cancelled and every attempt paid or dead, or when each remaining item is listed with its amount and identifier in the owner's signed acknowledgement; final reconciliation lists every address the journal used, every watch-only address with its balance on chain, and the same items, and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
+| V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path, except a remainder the house cannot pay or that is below the withdrawal minimum, or a balance blocked by a live attempt on its rail (V20.1), which V17.2's acknowledgement covers; an unattempted withdrawal request and its hold are released by the owner's cancel route; closing is allowed when every amount owed to the customer in V13's sense (balance, holds, suspense, debt) is zero and every request is completed, failed or cancelled and every attempt paid or dead, or when each remaining item is listed with its amount and identifier in the owner's signed acknowledgement; the exchange's own accounts (the fee account and the house) are not claims of a customer, need not be zero at closing, and their balances at the cut are listed in the final reconciliation and belong to the owner; while the node or the independent source for either chain is unavailable, closing waits: every rail paused, nothing new authorized, the journal open until the evidence can be produced; final reconciliation lists every address the journal used, every watch-only address with its balance on chain, the exchange's own account balances and the same items, and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
 | V17(b) | `a_closing_with_nothing_owed_needs_no_acknowledgement`; `a_closing_with_a_remaining_balance_suspense_or_debt_needs_the_owners_signed_acknowledgement_listing_its_amount_and_identifier`; `a_closing_with_a_balance_blocked_by_a_live_attempt_needs_the_owners_signed_acknowledgement_listing_its_amount_and_identifier`; `a_closing_with_an_open_request_or_live_attempt_needs_the_owners_signed_acknowledgement_listing_its_identifier`; `the_cancel_route_releases_an_unattempted_request_and_its_hold_and_refuses_one_with_an_authorization`; `the_final_reconciliation_lists_the_acknowledged_items` | 14 |
 | V18 (slice S1b launch path) | Launch, stop, restart and replay from the resulting journal on the real host image; refusals: a server-side key is configured, a cap is above the limit, a testnet rail is mixed in, an upgrade cannot add a mainnet rail. Files S1b changes: `crates/fbx-journal/src/launch_terms.rs` (new; today `crates/fbx-journal/src/custody.rs:797-831`), `crates/fbx-api/src/launch_terms.rs:110-130`, `crates/fbx-server/src/writer.rs:314-328`, `crates/fbx-server/src/ledgers.rs:1642-1695`, `crates/fbx-operator/src/main.rs:9-16` (launch command; spec 1p section 16 item 1, `001p:370`, unbuilt), `deploy/aws/launch-terms.sh:15-28`, and `check/pilot_prelaunch.py` (1p section 9, `001p:218`, `:356`) | 2, 3 |
 | V19 | Crash rehearsal at each boundary: before the device is asked; after it signed and before the record; after the record and before broadcast; after broadcast and before the first observation; each ends paid once or dead, never unknown; an unresolved attempt blocks resume and new withdrawals; the authorization holds the complete unsigned transaction on both rails, with version, input and output order and lock time fixing the Bitcoin txid, and the fee and each input's value read from the node; a reverted USDT send matching `to`, value and data is dead, not paid; a USDT payment requires V8 receipt evidence; an expired unprepared attempt is fenced by an authorized cancel after the 60 minutes, and the crash rehearsal before the device is asked, past expiry, cancels and the rail resumes; the watch finds it from authorization | 5, 12 |
