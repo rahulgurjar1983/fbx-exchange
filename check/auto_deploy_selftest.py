@@ -22,7 +22,7 @@ WORKFLOW = ROOT / ".github" / "workflows" / "deploy-pilot.yml"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 PIN = re.compile(r"actions/checkout@[0-9a-f]{40}")
 ROLLOUT_ID = re.compile(r"auto-[0-9]{8}-[0-9]{6}-([0-9a-f]{8})")
-TOOLS = ["bash", "cp", "cut", "date", "dirname", "env", "git", "grep", "head", "mkdir", "mktemp", "paste", "python3", "rm", "sed", "sleep", "tail", "tee", "tr"]
+TOOLS = ["bash", "cp", "cut", "date", "dirname", "env", "git", "grep", "head", "mkdir", "mktemp", "paste", "python3", "rm", "sed", "tail", "tee", "tr"]
 IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid",
          "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0", "GIT_CONFIG_KEY_1": "maintenance.auto", "GIT_CONFIG_VALUE_1": "false"}
 
@@ -316,7 +316,7 @@ class Rig:
         env = {k: v for k, v in os.environ.items() if k not in ("AWS_PROFILE", "GH_TOKEN", "GITHUB_TOKEN", "FBX_DEPLOY_ACCEPT", "FBX_PILOT_RELEASE")}
         env.update(IDENT)
         env.update({"PATH": path or f"{self.bin}:{os.environ['PATH']}", "FAKE": str(self.fake), "FBX_PILOT_CONFIG": str(self.tmp / "config"),
-                    "FBX_DEPLOY_LOGS": str(self.tmp / "logs"), "FBX_DEPLOY_WAIT_EVERY": "1", "RUNNER_TEMP": str(self.tmp / "runner"),
+                    "FBX_DEPLOY_LOGS": str(self.tmp / "logs"), "RUNNER_TEMP": str(self.tmp / "runner"),
                     "HOME": str(self.tmp / "home"), "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "owner/repo",
                     "GITHUB_RUN_ID": "4242", "SSH_AUTH_SOCK": str(self.tmp / "agent.sock")})
         env.update(extra or {})
@@ -677,10 +677,6 @@ def refusals_fail_hard(tmp):
     rc, out = d.go()
     if rc == 0 or d.calls():
         problems.append(f"GitHub not answering should fail the run, not deploy or pass: {rc} {out[-200:]}")
-    w = Rig(tmp / "wait-every")
-    rc, out = w.go({"FBX_DEPLOY_WAIT_EVERY": "0"})
-    if rc != 2 or w.state()["calls"]:
-        problems.append(f"a zero wait should be refused before any call: {rc} {out[-200:]}")
     return problems
 
 
