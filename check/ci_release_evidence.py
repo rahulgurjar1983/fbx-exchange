@@ -1,5 +1,8 @@
+import base64
+import binascii
 import hashlib
 import json
+import os
 import posixpath
 import re
 import subprocess
@@ -29,6 +32,8 @@ SNAPSHOT_EVENTS = {"schedule", "workflow_dispatch", "push"}
 SNAPSHOT_WORKFLOW = f".github/workflows/{SNAPSHOTS}.yml"
 DEFINITION = "check/ci_release_evidence.py"
 POINTER = "deploy/aws/pilot-release"
+UPGRADE_FROM = "upgrade-from"
+HOST_RELEASE = "FBX_PILOT_RELEASE"
 FRESH_S = 36 * 3600
 RERUN_WINDOW_S = 30 * 24 * 3600
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -264,16 +269,16 @@ class Tree:
             for path in queue:
                 del placed[path]
             chosen |= found
-        self.sets[sha] = {p: entries[p] for p in chosen}
+        self.sets[sha] = {p: entries[p] for p in chosen if p != POINTER}
         return self.sets[sha]
 
-    def digest(self, sha, without=None):
-        listed = "".join(f"{m} {o} {p}\n" for p, (m, o) in sorted(self.inputs(sha).items()) if p != without)
+    def digest(self, sha):
+        listed = "".join(f"{m} {o} {p}\n" for p, (m, o) in sorted(self.inputs(sha).items()))
         return hashlib.sha256(("fbx-snapshot-inputs-v1\n" + listed).encode()).hexdigest()
 
-    def differ(self, a, b, without=None):
+    def differ(self, a, b):
         x, y = self.inputs(a), self.inputs(b)
-        return sorted(p for p in set(x) | set(y) if x.get(p) != y.get(p) and p != without)
+        return sorted(p for p in set(x) | set(y) if x.get(p) != y.get(p))
 
 
 def stamp(text):
@@ -347,22 +352,54 @@ def snapshot_cover(target, host=None, tree=None, now=None, read=None):
            f"({age:.1f} h before {now.strftime(STAMP)}); {same}"]
     if run.get("conclusion") != "success":
         return False, why + [f"it ended {run.get('conclusion')!r}, not success; an older green run does not count"]
-    ended = job_ends(run, read).get(SNAPSHOTS)
-    if ended != "success":
-        return False, why + [f"its {SNAPSHOTS} job ended {ended!r}, not success"]
-    if host is not None:
-        pointer = (tree.text(sha, POINTER) or "").strip()
-        if not SHA.fullmatch(pointer):
-            return False, why + [f"{POINTER} at {sha} does not name one commit, so the release run {run['id']} upgraded from is unknown"]
-        if host == pointer:
-            why.append(f"it upgraded from {pointer}, the release the host runs")
-        else:
-            a, b = tree.digest(host, POINTER), tree.digest(pointer, POINTER)
-            if a != b:
-                return False, why + [f"it upgraded from {pointer} ({POINTER} at {sha}), but the host runs {host}, whose snapshot inputs digest without "
-                                     f"{POINTER} is {a}, not {b}: {listed(tree.differ(host, pointer, POINTER))} differ"]
-            why.append(f"it upgraded from {pointer}, and the host's {host} has the same snapshot inputs digest without {POINTER}, {a}")
+    job = snapshot_job(run, read)
+    if job.get("conclusion") != "success":
+        return False, why + [f"its {SNAPSHOTS} job ended {job.get('conclusion')!r}, not success"]
+    host = host or host_release(target, read)
+    froms = upgraded_from(job, read)
+    if len(froms) != 1 or not SHA.fullmatch(next(iter(froms))):
+        return False, why + [f"its {SNAPSHOTS} job left {sorted(froms) or 'no'} {UPGRADE_FROM} notice(s), not one commit, so the release it upgraded from is unknown"]
+    start = next(iter(froms))
+    if host == start:
+        why.append(f"it upgraded from {start}, the release the host runs")
+    else:
+        a, b = tree.digest(host), tree.digest(start)
+        if a != b:
+            return False, why + [f"it upgraded from {start} (its {UPGRADE_FROM} notice), but the host runs {host}, whose snapshot inputs digest is {a}, "
+                                 f"not {b}: {listed(tree.differ(host, start))} differ"]
+        why.append(f"it upgraded from {start}, and the host's {host} has the same snapshot inputs digest, {a}")
     return True, why + [f"its {SNAPSHOTS} job succeeded"]
+
+
+def snapshot_job(run, read):
+    jobs = read(f"{REPO}/actions/runs/{run['id']}/jobs?per_page=100").get("jobs")
+    if not isinstance(jobs, list):
+        raise ApiError(f"run {run['id']}'s jobs answer has no jobs list")
+    named = [j for j in jobs if j.get("name") == SNAPSHOTS]
+    return named[0] if len(named) == 1 else {"conclusion": f"{len(named)} jobs named {SNAPSHOTS}"}
+
+
+def upgraded_from(job, read):
+    notes = read(f"{REPO}/check-runs/{job['id']}/annotations?per_page=100")
+    if not isinstance(notes, list):
+        raise ApiError(f"the annotations of job {job['id']} are not a list")
+    return {str(n.get("message", "")).strip() for n in notes if n.get("title") == UPGRADE_FROM}
+
+
+def host_release(target, read):
+    named = os.environ.get(HOST_RELEASE)
+    if named is not None:
+        if not SHA.fullmatch(named):
+            raise ApiError(f"{HOST_RELEASE} is {named!r}, not a 40-hex commit")
+        return named
+    answer = read(f"{REPO}/contents/{POINTER}?ref={target}")
+    try:
+        text = base64.b64decode(answer["content"]).decode().strip()
+    except (KeyError, TypeError, ValueError, binascii.Error) as e:
+        raise ApiError(f"{POINTER} at {target} could not be read: {e}") from e
+    if not SHA.fullmatch(text):
+        raise ApiError(f"{POINTER} at {target} holds {text[:60]!r}, not one commit, and {HOST_RELEASE} is not set")
+    return text
 
 
 def snapshot_verdict(target):

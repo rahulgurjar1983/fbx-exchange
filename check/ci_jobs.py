@@ -35,7 +35,8 @@ PROTOCOL = re.compile(r"/(?:tcp|udp|sctp)$")
 PUBLISH_FLAGS = {"-p", "--publish"}
 HOST_NETWORK = {"--network=host", "--net=host"}
 SCHEDULED_TRIGGERS = {"schedule", "workflow_dispatch"}
-JOB_GRANTS = {("contents", "read"), ("issues", "write")}
+JOB_GRANTS = {("contents", "read"), ("issues", "write"), ("deployments", "read")}
+HELD_GRANTS = {"contents": "read", "deployments": "read"}
 FILING_RUNS = ("python3 -I check/daily_audit.py file", "python3 -I check/fuzz_journal.py file")
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
@@ -323,7 +324,7 @@ def scheduled_problems(workflow, on, name):
         where = f"{name} job {job_id}"
         grants = job.get("permissions") if isinstance(job, dict) else None
         if grants is not None and (not isinstance(grants, dict) or not set(grants.items()) <= JOB_GRANTS):
-            found.append(f"{where}: permissions {grants!r} ask for more than contents: read and issues: write")
+            found.append(f"{where}: permissions {grants!r} ask for more than contents: read, deployments: read and issues: write")
         if isinstance(grants, dict) and grants.get("issues") == "write":
             writers.append(job_id)
             found += writer_problems(job, where)
@@ -430,6 +431,14 @@ def decided_problems(jobs, name):
         if CHANGES not in needs_of(job):
             found.append(f"{where}: does not need {CHANGES!r}, whose answer decides it")
     return found
+
+
+def held_jobs(root):
+    try:
+        classes, _ = ci_classes.load(root / CLASS_TABLE)
+    except ci_classes.TableError:
+        return set()
+    return set(classes.get(ci_classes.SCHEDULED, []))
 
 
 def class_table_problems(jobs, root):
@@ -670,9 +679,11 @@ def workflow_problems(workflow, name, root=ROOT):
     if scheduled or gated_full:
         found += scheduled_problems(workflow, on, name)
     if gated_full:
+        held = held_jobs(root)
         for job_id, job in jobs.items():
-            if isinstance(job, dict) and "permissions" in job:
-                found.append(f"{name} job {job_id}: the gated workflow also runs on pull requests, so no job in it may ask for permissions")
+            if isinstance(job, dict) and "permissions" in job and not (job_id in held and job_id not in ALWAYS and job["permissions"] == HELD_GRANTS):
+                found.append(f"{name} job {job_id}: the gated workflow also runs on pull requests, so only a job of the scheduled class, which no pull request "
+                             f"starts, may ask for permissions, and only for {HELD_GRANTS!r}")
     if "pull_request" in on or "pull_request_target" in on:
         found += pull_request_problems(jobs, name, root)
     gated = "pull_request" in on or "pull_request_target" in on
