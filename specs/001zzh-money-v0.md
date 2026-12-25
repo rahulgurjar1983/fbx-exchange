@@ -1,0 +1,509 @@
+# Plan 1zzh: Money v0, the owner's own money on a separate journal (an amendment to spec 1m)
+
+Status: plan, draft 1, 2026-12-26. Class A (money, custody, journal). Slice S1 of the plan "Own
+money on the pilot under caps" (version 2.1), which answers two Codex reviews (round 1 and round 2,
+both SOUND WITH CHANGES) and the device spike of 2026-12-24. It amends spec 1m (the mainnet pilot)
+and, through it, fbx-custody's spec 3 and plans 1zs and 1zp. Spec 1m gains a closing section that
+points here, appended so no line this plan cites moves. Where this plan and spec 1m or plan 1zs differ for the money journal, this plan wins.
+Every rule not named here stays as written. Nothing here is built. No record kind, key or format
+changes: a mainnet journal's format is frozen before launch (`specs/001c-record-format-2.md:74`,
+as plan 1zp section 17 reads it).
+
+Facts about code are read at fbx-exchange `origin/main` 57fe97f3 and fbx-custody `main` fd0ad79.
+Line numbers are there. No cargo, test or tool was run for this plan.
+
+**Summary for the owner.**
+- **What.** One journal holds real BTC and USDT for one account, yours. No one else can deposit,
+  trade or be invited. The testers' pilot stays a test journal.
+- **Simpler than spec 1m.** No sweeps and no gas top-ups. You fund the house address yourself.
+  Your deposit stays at your deposit address. Withdrawals pay from the house address.
+- **Only final money counts.** A deposit or payment counts only at Ethereum `finalized` or six
+  Bitcoin confirmations. If a counted block ever disappears, the rail stops, and a person reverses
+  the record by hand before anything resumes.
+- **The device is not the check.** The spike showed the Trezor signs every tampered transaction.
+  Our software compares the whole signed transaction with the plan before anything is broadcast.
+- **Your decisions** are marked "owner decision". The caps and funding amounts are proposed, not
+  confirmed.
+
+## 1. What this plan replaces, by rule
+
+The rules below (V1 to V17) replace or narrow these rules, for the money journal only. Test
+journals and plan 1zr's rehearsal journals keep them.
+
+| Existing rule (file:line) | What it says today | Replaced or narrowed by |
+| --- | --- | --- |
+| 1m:28-29 | Funding needs gate 2: sweeps (spec 3b) built and tested | V4 |
+| 1m:79-106, 1m:214-302, 1m:373-387, 1m:475-480, 1m:504-509, 1m:608-636 | The certification profile, its budget, rails, residuals, closing and table | V1 (the profile is not used: the code refuses its launch key) |
+| 1m:205-211 | Phase 2 at US$500 and the US$300 lifetime budget | V15, V16, section 3 |
+| 1m:212-213 | ETH house up to 0.01 ETH; top-up 1.5 times the sweep fee | V4, V16 |
+| 1m:311-317 | An encrypted hot Bitcoin wallet, unlocked per call, passphrase in SSM | V9 |
+| 1m:318-321 | An Ethereum seed in SSM | V9 |
+| 1m:322-326 | USDT must reach the house before a withdrawal; no money before sweeps | V4, V5 |
+| 1m:361-362 | "A bump reuses the nonce with a higher fee" | V12 |
+| 1m:447 | Reorganisation: "Finality, then removals at any depth (spec 3)" | V6, V7 |
+| 1m:453-463 | `age` backups of private descriptors and the seed; a restore drill that signs on a fresh instance | V9, V14 |
+| 1m:484-488, 1m:491-502 | Closing: sweeps go on, sweep before withdrawing, remainders wait for spec 3e, then pause | V17 |
+| 1m:560-561 (Done when 16), 1m:565-566 (19), 1m:599-601 (30), 1m:616-618 (33) | Sweep and top-up gates, the hot-wallet restore, closing with unswept USDT, the original rehearsal | section 5 |
+| 1m:646 (gate 1 decision 1) | Sweeps approved at gate 2 before real money | V4 |
+| 1m:674-675 (decision of 2026-12-04, item 4) | The bot may trade the owner's money | V2 |
+| 1zs section 2.3 item 3 (`001zs:128-131`) | No copy of a signature outside the adapter and the journal | Kept; see open decision D4 |
+| 1zs section 3.5 (`001zs:696-714`), 3.6 (`001zs:716-736`) | Phase 2 procedure; the US$300 lifetime budget | V16; phase 2 deferred (section 3) |
+| spec 3:83-85 | Liquidity is per rail | V5 (per house address) |
+| spec 3:98-100 | Blocks are watched until finality plus a day | V6 (for the journal's whole life) |
+| spec 3:219-221 | The service reports removals automatically | V7 (by hand) |
+| spec 3:230-233 | Past a rail's patience the service bumps | V12 (never automatic) |
+| 1zp section 3.10 (`001zp:293-294`), 1zzd decision 12 (`001zzd:99-100`) | The verifier host runs in the backup region, in its own VPC | Deferred (section 3); the verifier runs on the node host |
+
+## 2. The rules
+
+### V1. Scope: one journal, one account, mainnet rails only
+
+1. The money journal is spec 1m's pilot journal (1m:31-60). It is a new format-2 journal whose
+   rails are exactly `BTC/bitcoin`, `ETH/ethereum` and `USDT/ethereum`, the three in
+   `MAINNET_RAILS` (`crates/fbx-journal/src/custody.rs:13`). `Custody::new` refuses a mix of mainnet
+   and test rails (`custody.rs:529-536`), so it cannot be the testers' journal.
+2. It is an ordinary mainnet journal, not the certification profile. Its `launch` carries no
+   `certification_profile`: the code refuses that key today
+   (`crates/fbx-journal/src/record.rs:669-674`). So 1m's profile rules (table in section 1) do not
+   apply. V2, V15 and V16 take their place.
+3. Its launch is the ceremony's (spec 1p). The launch-terms setting refuses a mainnet rail
+   (`crates/fbx-api/src/launch_terms.rs:6-7`, `:124-128`), and a `format_upgrade` naming a
+   mainnet rail is refused (`record.rs:740-748`).
+4. It is disposable: it is never upgraded into, or reused as, a later money journal. Its archive
+   is kept for seven years like any journal (1m:503).
+5. It runs the same release as the testers' pilot, deployed by the same pipeline after the pilot
+   ran that release. It has its own database, buckets, backup and credentials. It runs on the
+   existing mainnet node instance. No spending key is on any server.
+6. It has no public ingress. The owner reaches it through a Session Manager port-forward (spec 1p;
+   1m:437).
+7. Exactly one account is enrolled, the owner's, in one seat, by one `pilot_account_enrolled`
+   (1m:73-78). The writer and replay refuse an order, an address, a credit and a withdrawal for any
+   other account (1m:75-77; `check_address` calls `require_enrolled`,
+   `crates/fbx-server/src/ledgers.rs:6596`; `request_check` does too, `ledgers.rs:3894`).
+8. Order entry stays on. Nothing can fill: there is one account, and the engine refuses an order
+   that would cross the same account's live order (`crates/fbx-core/src/engine.rs:728-733`). 1m's
+   first-record `market_halt` (1m:96-100) is not used. V2 refuses everything that could add a
+   second party.
+
+### V2. The launch preflight refuses
+
+The preflight (plan slice S2) runs before the first funding and before each later house funding.
+It refuses, and makes no transfer, when any of these holds:
+
+1. The faucet, certification liquidity or the certification key command is configured. (The
+   server's own start already refuses them on a mainnet journal, 1m:61-64; the preflight checks
+   the configuration too.)
+2. The invite file is not empty (1m:87-89, adopted from the profile).
+3. The quoting bot is configured, running or holds a key for the money journal. This replaces
+   1m:674-675 (decision of 2026-12-04, item 4) for the money journal.
+4. The journal holds a second `pilot_account_enrolled` (1m:85-87, adopted from the profile).
+5. The narrowing `limits_changed` of V15 is not in force, or more than one narrowing exists.
+6. The planned funding of V16, priced as 1m:202-204 prices holdings (BTC at the higher of the
+   reference price and the last hour's high on two public sources; ETH at the higher of two; USDT
+   at 1; a price older than 5 minutes or a missing source is no price), is over US$100 or cannot
+   be priced.
+7. The use gate (V3) has no recorded approval naming this journal's launch hash.
+8. Issues #518 and #521 are not closed by a merged change or a recorded owner decision (plan gate
+   10; see V12).
+9. Gate 13's 24 hours of clean reconciliation on the zero-funded journal are not in the journal.
+
+### V3. Use gate
+
+The owner approves this amendment before the money journal holds money. The approval names the
+launch hash and is kept with it, as 1m:103-106 asks of the profile. **Owner decision.** Each
+transfer also needs the owner's own "go" (plan section 6). Neither approval is a go for any other
+transfer.
+
+### V4. No sweep and no gas top-up
+
+1. No sweep and no gas top-up is authorized, prepared or broadcast on the money journal. The daemon
+   offers neither. This replaces 1m:322-326, 1m:28-29 and gate 1 decision 1 (1m:646): no funding
+   waits for spec 3b's sweeps.
+2. The owner funds each house address (index 0 on Ethereum; the journaled `house_address` on
+   Bitcoin) directly from his own wallet. The writer records a final transfer to a house address as
+   `house_funded`, never as a deposit (`ledgers.rs:6722-6727`; spec 3:69-70). This holds for BTC,
+   USDT and ETH gas.
+3. The owner's deposit lands at his deposit address (index 1 on Ethereum) and is credited there
+   under the caps (1m:165-192). It stays there for the journal's life.
+4. The house address and the deposit address stay different. The writer refuses a deposit address
+   the house holds (`ledgers.rs:6636`) and a house address an account holds (`ledgers.rs:6678`).
+5. No other Ethereum index is used. The daemon refuses to derive or show one.
+6. The ETH house holds at most 0.005 ETH (proposed, V16). This replaces 1m:212-213.
+
+### V5. Withdrawals pay from the house, only with real house liquidity
+
+1. A withdrawal pays from the house address. On Ethereum the writer already requires the signer
+   to be the operation's sender, and a withdrawal's sender is the first house address
+   (`ledgers.rs:4450-4461`, `:4510-4527`). On Bitcoin the change goes to the house (V10).
+2. **Bitcoin inputs.** Every input of a Bitcoin attempt spends an output that pays the house
+   address. The daemon builds the PSBT with these inputs named and no others. The laptop client
+   checks each input's previous output (from the PSBT) pays the house address it derived itself
+   (V11). The writer cannot check this: it compares inputs with the authorized outpoints only
+   (`ledgers.rs:4616-4625`, `:4657`), and an identity carries no output index (spec 3:103-109).
+   See gap G2.
+3. **When an attempt may be authorized.** The daemon asks for `attempt_authorized` only while the
+   house address itself holds the amount plus the attempt's maximum fee, read at the finalized cut
+   (V6). For USDT: the house holds `amount` USDT and `(90,000 + 21,000) × F` wei, the withdrawal's
+   gas and one cancel's (gas units from 1m:262-266; F is V16's maximum fee per gas). For BTC: the
+   house's spendable outputs cover `amount` plus 5,000 sat, the fee cap 1m:380-382 states. A
+   cancel needs only its own fee (1m:286-290).
+4. The credited deposit is an asset of the journal. It never refills the house. Liquidity is per
+   house address, not per rail. This narrows spec 3:83-85. A withdrawal that waits is shown as
+   `waiting for liquidity`, and the agent is paged.
+5. The account's checks stay: available balance, `day`, `exchange_day`, frozen and minimum
+   (`ledgers.rs:3885-3938`). `net` bounds credits, not withdrawals (`ledgers.rs:6738-6741`).
+
+### V6. Finalized only, and the ancestry of every counted block
+
+1. A deposit is credited, and an attempt completed, failed or resolved, only from a block that is
+   final: six confirmations on Bitcoin (1m:310; spec 3:138, the depth the existing specs use) on
+   the node with an agreeing explorer (1m:363-372); at or below the Ethereum finalized cut on both
+   providers (1m:353-360).
+2. **The ancestry is the journal.** Every disposition, completion and paid-twice record carries its
+   `block` (hash and height; `crates/fbx-journal/src/custody_kinds.rs:43-48`), kept as state
+   (`001c:170`). Every cursor advance is a journaled `custody_cursor` with its block
+   (`custody_kinds.rs:488-496`). The daemon keeps no disk of its own (`001c:223`), so it adds no
+   store.
+3. Every minute, for the journal's whole life, the daemon checks that each block named by a live
+   disposition, completion, paid-twice record, resolution or journaled cursor still has the same
+   hash at its height: on the node and a reachable explorer (Bitcoin), and on both providers
+   (Ethereum). This replaces spec 3's watch window of "finality plus a day" (spec 3:98-100).
+4. **What pauses the rail.** A changed hash at any of those heights. The two providers disagreeing,
+   a stale head, an error or a missing answer (1m:358-359). The node diverging, behind or stalled
+   (1m:367-372). The pause uses the existing causes: `node` on Bitcoin, `provider` on Ethereum
+   (`crates/fbx-journal/src/custody_kinds/pilot.rs:461-472`).
+5. The daemon does not report removals by itself. No automatic reorganisation handling. V7 is the
+   only path.
+
+### V7. Manual reversal and resume after a changed ancestry
+
+1. The rail is paused (V6.4). The agent is paged at once, the owner after 5 minutes.
+2. The daemon writes nothing for the affected records. It keeps an evidence file: for each record,
+   the old block, each source's hash at that height now, and whether the same transfer identity is
+   in a final block of the new chain.
+3. The reversal waits until the new chain is itself final past every affected height, and both
+   sources agree on it.
+4. **Who acts.** The owner, as operator, runs the daemon's reversal command. The daemon posts,
+   under its custody lease, through the existing fenced route (`POST /internal/v1/removed`,
+   `crates/fbx-api/tests/internal_calls/mod.rs:120-126`; spec 1o):
+   - `deposit_removed` for each disposition whose block left the chain (`001c:119`). A credit is
+     taken back from the account, into debt if it was spent; an account with debt is frozen
+     (`001c:57`, `:165`). House funding leaves the house (`ledgers.rs:3782-3786`).
+   - `withdrawal_reopened` for each completion or resolution whose block left the chain (`001c:127`,
+     `:155`, `:186`). The hold returns and the withdrawal is `in_flight` again.
+   The writer refuses a removal of a disposition that is not live (`ledgers.rs:3628-3646`). It
+   refuses a credit of the same transfer in another block until its removal is journaled
+   (`ledgers.rs:6791-6798`).
+5. A transfer that is in a final block of the new chain is then credited as a new occurrence, under
+   the caps (spec 3:103-109).
+6. **Before the rail resumes:** a reconciliation (V13) at a cut after the reversal shows no
+   difference on every asset of the rail; no live attempt of the rail lacks a final outcome or a
+   live hold; the evidence file is kept with the journal's archive. Debt may remain; the account
+   stays frozen until it is paid (`001c:165`).
+7. Both operators sign `rail_resumed` (1m:402, 1m:411-412).
+8. **What the records cannot carry.** `deposit_removed` and `withdrawal_reopened` carry no
+   operator signature (`001c:119`, `:127`, column "signed": no). The lease is their only
+   authority. `rail_resumed` is signed by both operators but has no evidence field
+   (`custody_kinds/pilot.rs:205-212`). So the journal shows that both keys resumed the rail, not
+   what they saw. See open decision D5. No new record kind is proposed here.
+
+### V8. USDT receipt evidence
+
+1. 1m's pinned code hash and contract checks stay (1m:327-337), as do the outcomes (1m:338-341),
+   the exact-evidence rule (1m:349-352) and the two-provider rule (1m:353-360).
+2. Narrowed for every USDT transfer the daemon counts, deposit or payment: at the transfer's own
+   block, on both providers, the contract is not `paused`, not `deprecated`, and `basisPointsRate`
+   and `maximumFee` are 0. The minute check of 1m:333-335 stays as well.
+3. The transfer counts only with all of: receipt status 1; exactly the expected `Transfer` log from
+   the pinned contract; the token balance change of each address involved equal to that block's
+   logs for it (1m:349-352); the same block hash, receipt and log on both providers.
+4. Otherwise the rail pauses (`usdt_check` or `provider`), nothing is credited, and a payment keeps
+   its hold. An uncertain payment is resolved only by 1m:342-348 and 1zzc's rules.
+
+### V9. Signing devices and keys
+
+1. The signer is a Trezor Safe 3, Safe 5 or Model T. Not a Safe 7: HWI 3.2.0 cannot open it (spike,
+   "Version traps" 1). Firmware 2.13.2 was measured. The laptop pins `hwi==3.2.0` and
+   `trezor==0.20.2`, on Python 3.12 with libusb and Trezor's udev rules (spike, "Owner's laptop").
+2. Both seeds live in one passphrase wallet on the device, used only for FBX. The passphrase is
+   typed on the device only: trezorlib with `PassphraseSetting.ON_DEVICE`, HWI without `-p`. The
+   laptop client refuses to start with a host passphrase configured.
+3. **Bitcoin.** The node keeps a watch-only BIP84 descriptor wallet with private keys disabled,
+   built from the hidden wallet's account xpub, receive and change ranges imported. This replaces
+   1m:311-317: the backend refuses a wallet that has private keys, is missing, or is not a
+   descriptor wallet. There is no wallet passphrase in SSM.
+4. **Ethereum.** Addresses come from the hidden wallet's xpub at `m/44'/60'/0'/0/<i>`, index 0 the
+   house, index 1 the deposit (1m:318-320). No seed is in SSM. This replaces 1m:318-319.
+5. A keyless daemon on the node host holds the custody lease, watches, credits, asks for
+   authorizations and reconciles. A client on the owner's laptop carries each plan to the device and
+   returns the signature to the daemon. The lease rules of 1zs section 2.2 and 2.3 items 1, 2 and 5
+   bind the daemon. The laptop keeps the signature in memory only and sends it only to the daemon;
+   the daemon discards it on any lease change (1zs 2.3 item 2).
+6. The owner treats any "Unknown contract address" warning on a USDT send as a stop (spike D5).
+7. Backups: the device's recovery seed and the passphrase, checked offline on the second device on
+   arrival (plan section 6). No private descriptor or seed is backed up to S3. This replaces
+   1m:455-458. 1m:459-463's drill becomes V14.5.
+
+### V10. The whole-transaction comparison; only journaled bytes are broadcast
+
+The device signs whatever it is given (spike, tamper tables A5 and B). So:
+
+1. **Bitcoin.** When the daemon builds the PSBT it journals the attempt's terms by
+   `attempt_authorized` and records the planned unsigned txid. After signing and finalising, the
+   finalised transaction's txid must equal the planned unsigned txid, and its inputs, outputs and
+   fee must equal the plan's. Change goes to the journaled house address, never a fresh internal
+   path (1m:313-316; custody already sets `changeAddress` to the house, fbx-custody
+   `crates/fbx-custody-node/src/write.rs:833`). The client refuses any change path outside the
+   imported range (spike D2). The writer's own check stays (`ledgers.rs:4598-4661`; 1zs section 2.5).
+2. **USDT.** The daemon decodes the signed bytes and compares every field with the plan: chain id
+   1, nonce, both fee caps, gas limit, `to` the pinned contract, value 0, data exactly
+   `transfer(destination, amount)`. It recovers the signer and requires the house address. Each
+   check alone catches all four tamper cases (spike, B tamper table). The writer's signer check
+   stays (`ledgers.rs:4450-4461`).
+3. A transaction that fails either check is discarded, never journaled, and the agent is paged.
+4. Only bytes already in a journaled `withdrawal_prepared` inside the verified run are broadcast
+   (1zs 2.2 items 3 and 7). The laptop client never broadcasts.
+5. On the device the owner reads the address, amount and fee. If the device lists the change as a
+   recipient (spike case 6), its address must be the house address on his packet.
+
+### V11. The second allowlist on the laptop
+
+1. The laptop holds its own list of the owner's withdrawal addresses, one per asset, which he
+   writes from his own wallet. It is not read from the journal or the daemon.
+2. The laptop derives the house and deposit addresses from the device's xpub itself.
+3. The client refuses to send a plan to the device unless the destination is on its list, every
+   other output (Bitcoin) pays its own derived house address, every input (Bitcoin) spends an
+   output paying that house address, and the sender (Ethereum) is that house address.
+4. This list is a second check on the writer's owner inventory (1m:110-149), not a replacement.
+
+### V12. Replacement: never automatic
+
+1. The daemon never bumps by itself. Each send carries the fee cap of V16. A stuck payment keeps
+   its hold. This replaces 1m:361-362's bump and spec 3:230-233's patience rule.
+2. A replacement is made only on the owner's command. It is a new attempt of the same withdrawal:
+   kind `bump` (or `cancel`) at the same nonce on Ethereum, or spending an authorized outpoint on
+   Bitcoin. Before it is authorized:
+   - the original attempt's `withdrawal_prepared` is inside the verified run (the backup is
+     verified first);
+   - the nonce is fenced: the writer refuses an authorization that does not conflict with every
+     earlier live attempt (`ledgers.rs:2764`), a nonce another operation of the same sender
+     reserves (`ledgers.rs:2838`), and a stale fence (`ledgers.rs:2768`); the daemon asks for no
+     other authorization from the house while the replacement is open (one attempt at a time per
+     sender, 1m:361).
+3. The replacement follows V10: authorized, its record inside the verified run before the device
+   signs, its signed bytes journaled and inside the verified run before broadcast.
+4. Both attempts are kept and watched until one is final. No `withdrawal_cancelled` once an attempt
+   is authorized (1zs 2.2 item 5).
+5. The hold stays until final chain evidence names the winner and its fee: a completion naming that
+   attempt, with the actual gas on Ethereum (1zr check 6, `001zr:206-211`). A payment that cannot
+   be explained stays `ambiguous` and is refunded only by a failure that relates (plan 1zzc
+   section 4).
+6. A replacement whose fee would pass the cap is not made; the hold stays and the agent is paged
+   (1zzc prove-on run 4, `001zzc:523`).
+7. Issues #518 (paying twice) and #521 (releasing an ambiguous payment), which the plan lists under
+   its risks 3 and 4 and gate 10, are decided before funding (V2.8).
+
+### V13. Reconciliation at one position and one cut
+
+1. Spec 3's reconciliation stays (spec 3:238-249), with its record (`custody_kinds.rs:522-544`).
+   Each run fixes one journal position W and one finalized height H per rail.
+2. It names, per asset: the house address balance; the deposit address balance; ETH gas at every
+   address; every attempt broadcast but not final at H (in neither side); every attempt final at H
+   but not completed at W (`final_unjournaled_out`); every deposit final at H but not disposed at W
+   (`final_unjournaled_in`); foreign tokens (listed, in no equation).
+3. Owed at W includes the account's balance and holds, debt as negative, suspense, the fee account
+   and the house (spec 3:79-81; `001c:158`).
+4. **A shortage or a surplus** pauses every rail of the asset and its fee coin (the writer does this
+   on any non-zero difference, `ledgers.rs:7234-7248`; 1m:409, 1m:559). The agent is paged at once,
+   the owner after 5 minutes. The rail resumes only once the cause is written down, a later
+   reconciliation is clean, and both operators sign `rail_resumed`.
+
+### V14. Recovery
+
+1. A restore follows plan 1zp: the restore order (`001zp:165-186`), the proofs before reopening
+   (`001zp:264-277`), money waiting for the full audit (`001zp:797-809`) and every rail paused
+   until the two-key resume (`001zp:852`).
+2. Before any rail resumes after a restore, every exposed address, authorization and signed
+   transaction is recovered and fenced:
+   - from the restored journal: every `deposit_address` and `house_address`, every live
+     `attempt_authorized` and every `withdrawal_prepared` (the watch view carries them,
+     `001c:223`);
+   - from the chain at a finalized cut: every address in the watch-only wallet's imported ranges and
+     Ethereum indices 0 and 1, with its balance and history since launch; for each authorized
+     attempt, whether its outpoints or nonce were spent, and by which transaction;
+   - the laptop: the client is restarted, so it is a new lease holder and holds no signature
+     (1zs 2.3 items 2 and 3). Under open decision D4 option B, its log is read and every entry
+     matched.
+3. Every authorized attempt not proven final or dead is live. It is ended by spec 1m's cancel
+   (1m:158-162) and plan 1zzc's rules. A mined signature that was never prepared is journaled by
+   R1x (1zs section 2.4; 1zzc section 4 item 4).
+4. The journal is compared with the chain: a clean reconciliation (V13), and every transfer to an
+   exposed address since launch has a live disposition or is listed as final and unjournaled.
+5. The recovery device signs from the seed and passphrase in the rehearsal (plan gate 12).
+6. `fbx-recover-at` is never used. It is a test fixture and refuses every mainnet journal
+   (`001y:17-20`; absent from the real-money image, `001zp:297`).
+
+### V15. Caps (proposed; owner decision)
+
+1. The launch carries plan 1zs's launch values (1m:68-70). Before any funding, both operator keys
+   sign one `limits_changed` that sets, for both BTC and USDT, `deposit_day`, `day`, `exchange_day`
+   and `net` to **50,000 sat** and **20,000,000 micro-USDT** (20 USDT). These are inside plan 1zs's
+   maxima (`001zs:662-665`). **Proposed; the owner has not confirmed them (owner decision).**
+2. The holdings stop stays at **US$100**, resuming under US$90 (1m:205-211). **Proposed as
+   unchanged; owner decision.** Phase 2 at US$500 is deferred (section 3).
+3. What bounds a mistake. These layers are not independent; several share one input.
+
+| Layer | What enforces it | What it bounds | Weakness |
+| --- | --- | --- | --- |
+| Writer | `net`, `day`, `exchange_day`, `deposit_day`, narrowed once by a two-key `limits_changed` | Credits (`net`, `deposit_day`) and withdrawals (`day`, `exchange_day`): 50,000 sat, 20 USDT | `day` resets each UTC day; `net` frees after a withdrawal (1zs 3.3, `001zs:682-683`) |
+| Writer | Two-key owner inventory with a 24-hour delay (1m:110-149) | Destinations: his addresses only | A wrong address entered at set-up |
+| Daemon and laptop client | Whole-transaction comparison (V10) and the second allowlist (V11) | The exact bytes | Both read one plan; V11.2 derives the house address from the device to narrow this |
+| Device | He reads address, amount and fee | Each send | Relies on him noticing; no fee warning even at 100 times (spike A5 case 4) |
+| Chain | Funded only to V16's amounts | Everything | The funding itself must be priced right (V2.6) |
+| Monitor | Funding stop on priced holdings (1m:205-211) | Addresses shown | Cannot undo a broadcast; arrivals at a shown address still land |
+
+### V16. Funding (proposed; owner decision)
+
+1. One-shot funding, no replenishment:
+
+| Asset | House address | Deposit address | Total |
+| --- | --- | --- | --- |
+| BTC | 30,000 sat | 30,000 sat | 60,000 sat |
+| USDT | 20 USDT | 20 USDT | 40 USDT |
+| ETH (gas) | 0.005 ETH | none | 0.005 ETH |
+
+   The plan states the totals and the USDT split. The BTC split is proposed here: with the 5,000
+   sat fee cap, a 30,000 sat house pays a withdrawal of at most 25,000 sat
+   (`python3 -c "print(30000-5000)"`). **Owner decision.**
+2. At the plan's prices (US$48,000 a bitcoin, US$1,600 an ether) the total is about US$77:
+   `python3 -c "print(60000/1e8*48000 + 40 + 0.005*1600)"` gives 76.8. The preflight prices it
+   again on the day (V2.6).
+3. F, the maximum fee per gas, is set before launch. **Owner decision; proposed 20 gwei.** The ETH
+   house must cover one USDT withdrawal (90,000 × F), one cancel (21,000 × F), and at wind-down an
+   ETH transfer to the deposit address (21,000 × F) carrying the deposit address's own USDT gas
+   (90,000 × F): 222,000 × F in all. At 20 gwei that is 4,440,000,000,000,000 wei
+   (`python3 -c "print(222000*20*10**9)"`), under 0.005 ETH; 0.005 ETH covers F up to about 22.5
+   gwei (`python3 -c "print(5*10**15/222000/10**9)"`). The preflight refuses a launch whose F
+   passes this.
+4. Each house funding is admitted by the preflight against these totals with a durable reservation
+   per transfer, reconciled with the chain on every start, as 1m:233-260 states for the profile,
+   read with these amounts. An arrival is always recorded (1m:249-251).
+5. This replaces the US$300 lifetime budget (1zs 3.6) and 1m:212-213 for the money journal.
+
+### V17. Wind-down
+
+This replaces 1m:484-488 (sweeps and top-ups go on during closing), 1m:491-496 (sweep USDT to the
+house before withdrawing) and 1m:497-502 (remainders wait for spec 3e; last reconciliation, then
+pause) for the money journal. Step 1's deposits-stop order and step 2's empty book stay.
+
+1. Both operators sign `rail_closing` on each rail (1m:401). The owner withdraws what the house
+   can pay to his inventory.
+2. **Final reconciled snapshot.** A clean reconciliation of every asset at one position and one cut
+   (V13), and the snapshot at that position, are kept. Then every rail is paused.
+3. **Inventory.** A list of every address the journal controls (house and deposit per rail, and
+   every address in the watch-only ranges) with its balance at that cut.
+4. **Gas budget.** The ETH left must cover V16.3's wind-down share. The deposit address has no
+   ether, so its USDT moves only after an ETH transfer to it.
+5. **Approval.** The owner approves each transfer, by its exact destination, amount and fee, before
+   it is signed.
+6. **Evidence.** For each transfer after the final snapshot: the plan, the signed bytes, the txid,
+   the final block and both sources' receipts. They are kept with the closed journal's archive,
+   under its retention (1m:503).
+7. **Why outside the journal.** The journal can move money out of a deposit address only by a 1zr
+   sweep to the house, which V4 removes. The writer refuses ETH sent to a deposit address
+   (`ledgers.rs:6752-6754`). There is no house withdrawal (1m:500). So these movements are evidence
+   kept beside the journal, not records in it. See gap G4.
+
+## 3. Deferred, and what brings each back (plan section 5)
+
+| Deferred | Brought back by |
+| --- | --- |
+| Sweeps and gas top-ups (spec 3b; plan 1zr) | A second depositor, or a float that must be recycled |
+| Automatic reorganisation handling and fee bumping | More than a few payments a day |
+| A separate production AWS account | A second depositor, or holdings over US$500 |
+| The remote verifier host with signed notes (1zzd decisions 4, 5 and 12, `001zzd:84-100`; 1zp 3.10) | Trading on a money journal, or holdings over US$500 |
+| Kill switches (plan 1zt), `market_halt`, `certification_profile` | Trading on the next money journal |
+| Provider custody (spec 3e) | Testers' money, or holdings over US$1,000 |
+| Paging from outside AWS; a 7-day soak; phase 2 (1zs 3.5) | Before the stop rises to US$500 |
+
+## 4. Open decisions and gaps
+
+Gaps are places where an existing record kind or rule cannot express what the plan asks for.
+None is closed by a new record kind here.
+
+- **G1. Reversal authority.** `deposit_removed` and `withdrawal_reopened` are unsigned and posted
+  under the lease (V7.8). The owner's decision is visible only as the two-key `rail_resumed`, which
+  has no evidence field.
+- **G2. Bitcoin house liquidity.** The writer cannot check that a Bitcoin input pays the house
+  address (V5.2). Only the daemon, the laptop and reconciliation enforce it.
+- **G3. Ethereum house liquidity.** No record carries the house balance an authorization relied on.
+  The daemon checks it at the cut (V5.3); the writer cannot.
+- **G4. Wind-down movements.** The journal cannot record a transfer out of a deposit address, ETH
+  into one, or a house payout (V17.7). A two-key `house_adjusted` (`custody_kinds.rs:463-477`, reason
+  `loss` or `gain`) could book the net effect before the final pause, but "loss" would misname a
+  return to the owner, and the gas transfer would still leave an unexplained difference. This plan
+  keeps the movements outside the journal.
+- **G5. Pause causes.** A changed ancestry pauses as `node` or `provider`; no cause says
+  "reorganisation past finality" (`custody_kinds/pilot.rs:461-472`).
+- **D1 (owner decision).** Approve this amendment, naming the launch hash (V3).
+- **D2 (owner decision).** The caps and the stop (V15); recommended as proposed.
+- **D3 (owner decision).** The funding amounts, the BTC split and F (V16); recommended as proposed.
+- **D4 (owner decision).** The plan's risk 7 says "the laptop keeps every signed transaction", but
+  1m:47-48 and 1zs 2.3 item 3 forbid any copy outside the adapter's memory and the journal. Option
+  A (recommended): keep the rule; recovery proves the laptop holds none. The device signs only once
+  the authorization is in the verified run, so every exposed attempt survives a restore in the
+  journal. Option B: the laptop keeps an encrypted append-only log, read in recovery, never
+  broadcast; this amends 1zs 2.3 item 3 and puts a usable signature on the laptop's disk.
+- **D5 (owner decision).** Accept G1 for v0 (recommended: a block lost past finality stops the
+  pilot anyway), or require a later format to sign reversals before funding.
+- **D6 (owner decision).** The `active_at` delay, at least 24 hours (1m:138).
+- **D7 (owner decision).** Whether counsel's advice (old G21) still applies.
+- **D8 (owner decision).** A "go" for each transfer (V3).
+
+## 5. Gates: each rule and its proof
+
+Tests come first, named by outcome, and each fails without its code. These are the proofs that
+will exist; none exists yet unless the row says so. The names are planned. Each check family gets
+one README Verify row when it is built, in the existing form (what, command, expected).
+
+| Rule | Proof (planned) | Plan gate |
+| --- | --- | --- |
+| V1 | `a_money_journal_with_a_test_rail_is_refused`; `a_money_journal_launch_with_certification_profile_is_refused` (exists as a refusal: `record.rs:669-674`); `an_order_by_the_one_account_never_fills` | 2, 3 |
+| V2 | `the_money_preflight_refuses_the_faucet`, `_an_invite`, `_the_bot`, `_a_second_enrolment`, `_unnarrowed_caps`, `_funding_priced_over_the_stop`, `_an_unpriced_funding` | 2 |
+| V3 | `the_money_preflight_requires_the_owners_approval` | 2 |
+| V4 | `a_sweep_or_top_up_on_the_money_journal_is_refused_by_the_daemon`; `a_house_receipt_is_house_funded` | 6 |
+| V5 | `a_withdrawal_waits_while_the_house_address_is_short`; `a_bitcoin_input_not_paying_the_house_is_refused_by_the_client` | 5, 6 |
+| V6 | `a_credit_waits_for_six_confirmations`; `a_credit_waits_for_the_finalized_cut`; `a_changed_hash_at_a_credited_height_pauses_the_rail`; `provider_disagreement_pauses_the_rail` | 6, 9 |
+| V7 | `a_reversal_after_a_lost_block_takes_back_the_credit_into_debt`; `a_lost_completion_is_reopened_and_the_hold_returns`; `the_rail_resumes_only_after_a_clean_reconciliation_and_two_keys` | 6 |
+| V8 | `a_usdt_transfer_with_a_fee_switched_on_is_not_counted`; `_paused_token_`; `_odd_logs_`; `_balance_change_mismatch_`; `_providers_disagree_` (anvil, then Sepolia) | 7 |
+| V9 | `the_client_refuses_a_host_passphrase`; `the_backend_refuses_a_wallet_with_private_keys` | 5, 11 |
+| V10 | The five Bitcoin tamper cases and the four USDT tamper cases of the spike, each refused before broadcast, on the emulator through the real-device client class | 5, 6 |
+| V11 | `the_client_refuses_a_destination_not_on_its_list`; `the_client_refuses_change_not_to_its_derived_house` | 5, 6 |
+| V12 | `no_bump_is_made_without_the_owners_command`; `a_replacement_waits_for_the_original_in_the_verified_run`; `both_attempts_are_watched_until_one_is_final`; `the_hold_stays_until_final_evidence_names_the_winner` | 6, 9, 10 |
+| V13 | `a_planted_shortage_pauses_and_pages`; `a_planted_surplus_pauses_and_pages`; `an_in_flight_payment_is_no_difference` | 8 |
+| V14 | The recovery rehearsal on the money stack: every exposed address, authorization and signed transaction recovered and fenced before resume; the recovery device signs from seed and passphrase | 12 |
+| V15 | `the_money_limits_are_50000_sat_and_20000000_micro_usdt` | 3 |
+| V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
+| V17 | Wind-down rehearsed on testnet4 and Sepolia: final snapshot, inventory, gas, each transfer approved, evidence kept | 14 |
+| All | Dress rehearsal on both rails (testnet4, Sepolia), exact release, real device; then 24 h of clean reconciliation zero-funded and the owner's go | 11, 13 |
+
+This replaces, for the money journal, 1m's Done-when items 16 (sweeps and top-ups), 19 (the hot
+wallet restore), 30 (closing with unswept USDT) and 33 (the profile table and "the original
+rehearsal"). The other Done-when items stand.
+
+## 6. Build or buy
+
+No new tool is chosen here. The device path (HWI 3.2.0, trezorlib 0.20.2, Bitcoin Core's
+watch-only descriptor wallet) is the one plan 1zs's search chose (`001zs:2594`) and the spike
+pinned. Two hosted Ethereum providers stay (1m:516).
+
+## 7. Not verified
+
+- Whether HWI shows the passphrase prompt on a real device (the spike got the hidden xpub but did
+  not capture the screen).
+- Node sync today, and whether the node host has room for the second database.
+- Whether the device shows the house change as change or as a recipient on mainnet (V10.5).
+- The prices in V16.2 are the plan's, not read today.
+- That a mainnet journal takes `deposit_removed` and `withdrawal_reopened` as a test journal does.
+  The internal-call matrix journals the removal on a test journal
+  (`crates/fbx-api/tests/internal_calls/mod.rs:125`); no mainnet test of V7.4 was read.
