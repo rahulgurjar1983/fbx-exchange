@@ -612,7 +612,8 @@ def arg_problems(args):
 def remove_images(name):
     left = []
     for tag in image_tags(name).values():
-        if docker("image", "inspect", tag).returncode == 0 and docker("rmi", tag).returncode != 0:
+        r = docker("rmi", tag)
+        if r.returncode != 0 and "No such image" not in r.stderr:
             left.append(tag)
     if left:
         die(f"could not remove {left}")
