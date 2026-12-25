@@ -51,9 +51,12 @@ RUNNER_PATHS = ("deploy/aws/pilot-rollout.sh", "deploy/aws/auto-deploy.sh")
 PROTECTED = (
     ("sign-up", "invites_enforced|registration", PLAY_PATHS),
     ("sign-up", "invites_enforced", RUNNER_PATHS),
-    *((f"pilot-settings:{key}", key, PLAY_PATHS) for key in ("account_open_max", "book_open_max", "account_order_max", "order_window")),
-    *((f"record-format:{key}", key, PLAY_PATHS) for key in SNAPSHOT_SETTINGS),
+    *((key, key, PLAY_PATHS) for key in ("account_open_max", "book_open_max", "account_order_max", "order_window", *SNAPSHOT_SETTINGS)),
 )
+ITEM = re.compile(r"(?:\{\{.*?\}\}|\{%.*?%\}|[^\s|,])+")
+OPENS = re.compile(r"^FBX_OPEN_REGISTRATION[=:] ?(.*)$")
+INVITES_OFF = re.compile(r"invites_enforced\s*[:=]\s*['\"]?false\b|invites_enforced\s*\|\s*default\(\s*false\s*\)", re.I)
+INVITE_SETTINGS = {"host": "FBX_INVITES_DIR", "exch": "FBX_REGISTRATION_INVITES"}
 FORMAT_PATHS = ("crates/fbx-journal/src", "crates/fbx-io/src", "crates/fbx-server/src", "crates/fbx-budget/src/lib.rs")
 FORMAT_LINE = r"^pub(\(crate\))? const \w*(FORMAT|RULE_VERSION)\w*\b"
 MIGRATIONS = {"journal": "crates/fbx-io/migrations", "identity": "crates/fbx-api/migrations"}
@@ -279,15 +282,61 @@ def registration(rev, deployed):
     return block
 
 
+def items(line):
+    found, out = ITEM.findall(line), []
+    i = 0
+    while i < len(found):
+        item = found[i]
+        while item.endswith((":", "=")) and i + 1 < len(found):
+            i += 1
+            item += " " + found[i]
+        out.append(item)
+        i += 1
+    return out
+
+
+def key_items(lines, pattern):
+    out = []
+    for line in lines:
+        path, _, text = line.partition(":")
+        out += [f"{path}:{item}" for item in items(text) if re.search(pattern, item, re.I)]
+    return sorted(out)
+
+
+def quoted(old, new):
+    gone, came = [ln for ln in old if ln not in new], [ln for ln in new if ln not in old]
+    return f"was {' | '.join(ln[:200] for ln in gone[:2]) or 'nothing'}, now {' | '.join(ln[:200] for ln in came[:2]) or 'nothing'}"
+
+
+def opening(item):
+    value = item.split(":", 1)[1] if item.count(":") >= 1 else ""
+    m = OPENS.match(value.strip())
+    if not m:
+        return False
+    v = m.group(1).strip().strip("'\"")
+    default = re.fullmatch(r"\$\{FBX_OPEN_REGISTRATION:-([^}]*)\}", v)
+    if default:
+        return default.group(1).strip().strip("'\"").lower() != "false"
+    return "{{" not in v and "${" not in v and v.lower() not in ("", "false")
+
+
 def protected(frm, to, deployed_before, deployed_after, stops):
     for name, pattern, paths in PROTECTED:
         old, new = grep_lines(frm, pattern, paths), grep_lines(to, pattern, paths)
-        if old != new:
-            moved = sorted(set(old) ^ set(new))
-            stops.append((name, f"a line that sets it changed: {', '.join(m[:120] for m in moved[:3])}"))
+        if key_items(old, pattern) != key_items(new, pattern):
+            stops.append((f"protected-line:{name}", f"a line that sets {name} changed and the two commits do not show its value is the same: {quoted(old, new)}"))
+    sets = grep_lines(to, "FBX_OPEN_REGISTRATION", PLAY_PATHS)
+    for item in key_items(sets, "FBX_OPEN_REGISTRATION"):
+        if opening(item):
+            stops.append(("sign-up", f"{item} opens sign-up at {to}"))
+    off_before = {ln for ln in grep_lines(frm, "invites_enforced", PLAY_PATHS + RUNNER_PATHS) if INVITES_OFF.search(ln)}
+    for line in grep_lines(to, "invites_enforced", PLAY_PATHS + RUNNER_PATHS):
+        if INVITES_OFF.search(line) and line not in off_before:
+            stops.append(("sign-up", f"{line[:200]} turns the invite list off at {to}"))
     try:
-        if registration(frm, deployed_before) != registration(to, deployed_after):
-            stops.append(("sign-up", "the Kratos registration flow changed"))
+        old, new = registration(frm, deployed_before), registration(to, deployed_after)
+        if old != new:
+            stops.append(("protected-line:kratos-registration", f"the Kratos registration flow changed: {quoted([s.strip() for s in old], [s.strip() for s in new])}"))
     except (Unclassifiable, tasks.Refused) as e:
         stops.append(("unclassifiable-settings", str(e)))
 
@@ -377,6 +426,9 @@ def settings_change(frm, to, before, after, settings_before, settings_after, dep
     for key in old:
         added |= new[key] - old[key]
         gone |= old[key] - new[key]
+    for key, name in INVITE_SETTINGS.items():
+        if name in old[key] and name not in new[key]:
+            stops.append(("sign-up", f"{name} leaves the stack's settings, so the invite list is no longer enforced"))
     for name in sorted(gone):
         stops.append((f"removed-setting:{name}", f"{name} leaves the stack's settings, which compare.py refuses"))
     for name in sorted(added):
