@@ -165,18 +165,30 @@ elif args[:1] == ["api"]:
     q = {{k: v[0] for k, v in parse_qs(u.query).items()}}
     parts = u.path.split("/")
     body = json.load(open(o["input"])) if "input" in o else None
-    if method == "GET" and parts == ["deployments"] and set(q) == {{"environment", "per_page", "page"}} and q["environment"] == "pilot" and q["per_page"] == "100":
+    if method == "GET" and parts == ["deployments"] and set(q) == {{"environment", "per_page", "page"}} and q["environment"] in ("pilot", "plan-acceptance") and q["per_page"] == "100":
+        if q["environment"] == "plan-acceptance" and os.path.exists(os.path.join(os.environ["FAKE"], "gh-fail-accept-list")):
+            die("HTTP 502: Server Error")
         n = int(q["page"])
+        rows = [d for d in reversed(st["deployments"]) if d["environment"] == q["environment"]]
         save()
-        print(json.dumps([{{k: v for k, v in d.items() if k != "statuses"}} for d in list(reversed(st["deployments"]))[(n - 1) * 100 : n * 100]]))
+        print(json.dumps([{{k: v for k, v in d.items() if k != "statuses"}} for d in rows[(n - 1) * 100 : n * 100]]))
     elif method == "GET" and len(parts) == 3 and parts[0] == "deployments" and parts[2] == "statuses" and q == {{"per_page": "100"}}:
         d = deployment(int(parts[1]))
         save()
         print(json.dumps(list(reversed(d["statuses"]))))
     elif method == "POST" and parts == ["deployments"] and not q:
-        if not re.fullmatch(r"[0-9a-f]{{40}}", str(body.get("ref"))) or body.get("environment") != "pilot" or body.get("required_contexts") != [] or body.get("auto_merge") is not False:
-            die(f"HTTP 422: the deployment is not for one commit in pilot with no required contexts and no auto merge: {{body}}")
-        d = {{"id": 500 + len(st["deployments"]), "sha": body["ref"], "ref": body["ref"], "environment": "pilot", "task": body.get("task", "deploy"),
+        env = body.get("environment")
+        if not re.fullmatch(r"[0-9a-f]{{40}}", str(body.get("ref"))) or env not in ("pilot", "plan-acceptance") or body.get("required_contexts") != [] or body.get("auto_merge") is not False:
+            die(f"HTTP 422: the deployment is not for one commit in pilot or plan-acceptance with no required contexts and no auto merge: {{body}}")
+        if env == "plan-acceptance":
+            p = body.get("payload")
+            if not isinstance(p, dict) or isinstance(p.get("plan"), bool) or not isinstance(p.get("plan"), int) or not isinstance(p.get("stops"), str) \
+                    or not re.fullmatch(r"[A-Za-z0-9:,._-]+", p["stops"]) or not isinstance(p.get("head"), str) or not re.fullmatch(r"[0-9a-f]{{40}}", p["head"]) \
+                    or body.get("task") != "plan-acceptance" or not isinstance(body.get("description"), str):
+                die(f"HTTP 422: the plan acceptance deployment is not for one plan, its stops and head: {{body}}")
+            if os.path.exists(os.path.join(os.environ["FAKE"], "gh-fail-accept-deploy")):
+                die("HTTP 502: Server Error")
+        d = {{"id": 500 + len(st["deployments"]), "sha": body["ref"], "ref": body["ref"], "environment": env, "task": body.get("task", "deploy"),
              "description": body.get("description"), "payload": body.get("payload", {{}}), "statuses": []}}
         st["deployments"].append(d)
         save()
@@ -454,6 +466,14 @@ class Rig:
     def save(self, st):
         (self.fake / "gh.json").write_text(json.dumps(st))
 
+    def accept_deployment(self, plan, stops, head, many=1):
+        st = self.state()
+        for _ in range(many):
+            st["deployments"].append({"id": 500 + len(st["deployments"]), "sha": head, "ref": head, "environment": "plan-acceptance",
+                                      "task": "plan-acceptance", "description": f"accepted-stops: {stops} head: {head}",
+                                      "payload": {"plan": plan, "stops": stops, "head": head}, "statuses": []})
+        self.save(st)
+
     def deployed(self, sha, kind="stack", states=("in_progress", "success"), rollout="auto-earlier", many=1):
         st = self.state()
         for _ in range(many):
@@ -668,6 +688,7 @@ def an_acceptance_main_outgrew_is_retired(tmp):
     r = Rig(tmp / "accept-moved")
     r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
     r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
+    r.accept_deployment(1, PLAN_STOPS, r.to)
     r.advance()
     r.touch("auto-said", PLAN_SAID)
     r.touch("auto-rc", "3")
@@ -690,6 +711,7 @@ def an_acceptance_main_outgrew_is_retired(tmp):
     n = Rig(tmp / "accept-moved-clear")
     n.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
     n.comment(1, f"accepted-stops: {PLAN_STOPS} head: {n.to}")
+    n.accept_deployment(1, PLAN_STOPS, n.to)
     n.advance()
     n.touch("auto-said", PLAN_SAID)
     n.touch("auto-rc", "3")
@@ -740,12 +762,14 @@ def a_hand_label_without_a_comment_does_not_accept(tmp):
     problems = []
     r = Rig(tmp / "accept-hand-label")
     r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    r.accept_deployment(1, PLAN_STOPS, r.to)
     rc, out = r.go()
     if rc != 0 or r.calls() or r.lines("auto-input-calls.jsonl") or r.posted() or "waits for a person" not in out:
-        problems.append(f"a deploy-accepted label with no pipeline comment should wait quietly, never deploy: {rc} {out[-300:]}")
+        problems.append(f"a deploy-accepted label and an acceptance deployment record with no pipeline comment should wait quietly, never deploy: {rc} {out[-300:]}")
     g = Rig(tmp / "accept-bad-stops-comment")
     g.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
     g.comment(1, f"accepted-stops: tasks:sshd;reboot head: {g.release}")
+    g.accept_deployment(1, "tasks:sshd;reboot", g.release)
     rc, out = g.go()
     if rc != 0 or g.calls() or g.lines("auto-input-calls.jsonl") or g.posted() or "waits for a person" not in out:
         problems.append(f"a pipeline comment whose stops fail the stops rule should not accept: {rc} {out[-300:]}")
@@ -767,6 +791,7 @@ def a_comment_from_another_login_is_ignored(tmp):
     r = Rig(tmp / "accept-other-login")
     r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
     r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.release}", login="someone-else")
+    r.accept_deployment(1, PLAN_STOPS, r.release)
     rc, out = r.go()
     if rc != 0 or r.calls() or r.lines("auto-input-calls.jsonl") or r.posted() or "waits for a person" not in out:
         problems.append(f"an accepted-stops comment by another login should not accept: {rc} {out[-300:]}")
@@ -774,6 +799,8 @@ def a_comment_from_another_login_is_ignored(tmp):
     n.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
     n.comment(1, f"accepted-stops: {PLAN_STOPS} head: {n.release}")
     n.comment(1, f"accepted-stops: other:stops head: {n.release}", login="someone-else")
+    n.accept_deployment(1, PLAN_STOPS, n.release)
+    n.accept_deployment(1, "other:stops", n.release)
     rc, out = n.go()
     inputs = n.lines("auto-input-calls.jsonl")
     if rc != 0 or len(n.calls("pilot-rollout.sh")) != 1 or not inputs or inputs[-1][3:] != ["--accept", PLAN_STOPS]:
@@ -784,15 +811,25 @@ def a_comment_from_another_login_is_ignored(tmp):
 def the_pipeline_bot_rest_comment_is_accepted(tmp):
     problems = []
     r = Rig(tmp / "accept-rest-bot")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
-    r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    r.touch("idle-rc", "3")
+    r.touch("idle-out", "WAIT 2 containers are running")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": PLAN_STOPS})
+    comments = r.state()["issues"][0]["comments"]
+    if rc != 0 or "WAIT idle containers" not in out.splitlines() or r.state()["issues"][0]["labels"] != list(ACCEPTED) \
+            or not any(c["user"] == {"login": "github-actions[bot]", "type": "Bot"} and c["body"] == f"accepted-stops: {PLAN_STOPS} head: {r.to}" for c in comments):
+        return [f"the accepting run should write accepted stops and main's head as a Bot comment whose login is github-actions[bot], then label the halt and wait: {rc} {comments} {out[-300:]}"]
+    (r.fake / "idle-rc").unlink()
+    (r.fake / "idle-out").unlink()
     rc, out = r.go()
     inputs = r.lines("auto-input-calls.jsonl")
     calls = r.state()["calls"]
     if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or not inputs or inputs[-1][3:] != ["--accept", PLAN_STOPS] or r.open_issues():
-        problems.append(f"a REST-shaped comment by github-actions[bot] of type Bot should accept the plan and deploy: {rc} {inputs[-1:]} {out[-300:]}")
+        problems.append(f"a REST-shaped comment by github-actions[bot] of type Bot with its acceptance deployment record should accept the plan and deploy: {rc} {inputs[-1:]} {out[-300:]}")
     if any(c[:2] == ["api", "graphql"] for c in calls) or any(c[:2] == ["api", "user"] for c in calls):
         problems.append(f"the run should read no viewer or user login, only the REST comments: {calls[:3]}")
+    if not any(c[:1] == ["api"] and "environment=plan-acceptance" in c[1] and "comments" not in c[1] for c in calls):
+        problems.append(f"the run should read the plan-acceptance deployments: {calls[:6]}")
     return problems
 
 
@@ -802,9 +839,10 @@ def only_a_bot_with_the_pipeline_login_accepts(tmp):
         r = Rig(tmp / f"accept-ignored-{name}")
         r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
         r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}", login=login, kind=kind)
+        r.accept_deployment(1, PLAN_STOPS, r.to)
         rc, out = r.go()
         if rc != 0 or r.calls() or r.lines("auto-input-calls.jsonl") or r.posted() or "waits for a person" not in out:
-            problems.append(f"an accepted-stops comment by {login} ({kind}) should not accept: {rc} {out[-300:]}")
+            problems.append(f"an accepted-stops comment by {login} ({kind}) should not accept, even with a matching acceptance deployment record: {rc} {out[-300:]}")
     return problems
 
 
@@ -814,6 +852,8 @@ def another_actor_accepts_only_its_bot_comment(tmp):
     r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
     r.comment(1, "accepted-stops: tasks:sshd head: " + r.to, login="other-bot[bot]", kind="Bot")
     r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
+    r.accept_deployment(1, "tasks:sshd", r.to)
+    r.accept_deployment(1, PLAN_STOPS, r.to)
     rc, out = r.go({"FBX_DEPLOY_ACTOR": "other-bot[bot]"})
     inputs = r.lines("auto-input-calls.jsonl")
     if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or not inputs or inputs[-1][3:] != ["--accept", "tasks:sshd"]:
@@ -821,6 +861,7 @@ def another_actor_accepts_only_its_bot_comment(tmp):
     g = Rig(tmp / "accept-other-actor-ignores-pipeline")
     g.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
     g.comment(1, f"accepted-stops: {PLAN_STOPS} head: {g.to}")
+    g.accept_deployment(1, PLAN_STOPS, g.to)
     rc, out = g.go({"FBX_DEPLOY_ACTOR": "other-bot[bot]"})
     if rc != 0 or g.calls() or g.lines("auto-input-calls.jsonl") or g.posted() or "waits for a person" not in out:
         problems.append(f"with FBX_DEPLOY_ACTOR set, the default github-actions[bot] comment should not accept: {rc} {out[-300:]}")
@@ -835,6 +876,8 @@ def comments_beyond_one_page_are_read(tmp):
     for i in range(35):
         r.comment(1, f"note {i}", login="rahul", kind="User")
     r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
+    r.accept_deployment(1, "tasks:sshd", r.to)
+    r.accept_deployment(1, PLAN_STOPS, r.to)
     rc, out = r.go()
     inputs = r.lines("auto-input-calls.jsonl")
     asked = [c for c in r.state()["calls"] if c[:1] == ["api"] and c[1].split("/")[-1] == "comments"]
@@ -842,6 +885,96 @@ def comments_beyond_one_page_are_read(tmp):
         problems.append(f"the newest matching comment on a later page should win: {rc} {inputs[-1:]} {out[-300:]}")
     if not asked or "--paginate" not in asked[0]:
         problems.append(f"open plan comments should be read with gh api --paginate: {asked}")
+    return problems
+
+
+def a_comment_without_the_acceptance_record_does_not_accept(tmp):
+    problems = []
+    r = Rig(tmp / "accept-forged-comment")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
+    rc, out = r.go()
+    if rc != 0 or r.calls() or r.lines("auto-input-calls.jsonl") or r.posted() or "waits for a person" not in out:
+        problems.append(f"a github-actions[bot] Bot comment and the deploy-accepted label without an acceptance deployment record should wait quietly, never deploy: {rc} {out[-300:]}")
+    for name, plan, stops, head in (("other-plan", 2, PLAN_STOPS, r.to), ("other-stops", 1, "tasks:sshd", r.to), ("other-head", 1, PLAN_STOPS, r.release)):
+        n = Rig(tmp / f"accept-record-wrong-{name}")
+        n.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+        n.comment(1, f"accepted-stops: {PLAN_STOPS} head: {n.to}")
+        n.accept_deployment(plan, stops, head)
+        rc, out = n.go()
+        if rc != 0 or n.calls() or n.lines("auto-input-calls.jsonl") or n.posted() or "waits for a person" not in out:
+            problems.append(f"an acceptance deployment record for {name} should not accept the comment: {rc} {out[-300:]}")
+    return problems
+
+
+def the_accepting_run_records_the_acceptance_deployment(tmp):
+    problems = []
+    r = Rig(tmp / "accept-record-written")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    r.touch("idle-rc", "3")
+    r.touch("idle-out", "WAIT 2 containers are running")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": PLAN_STOPS})
+    recs = [d for d in r.state()["deployments"] if d["environment"] == "plan-acceptance"]
+    if rc != 0 or "WAIT idle containers" not in out.splitlines() or len(recs) != 1 or recs[0]["payload"] != {"plan": 1, "stops": PLAN_STOPS, "head": r.to} \
+            or recs[0]["ref"] != r.to or recs[0]["sha"] != r.to or recs[0]["task"] != "plan-acceptance":
+        return [f"the accepting run should record the accepted stops as one plan-acceptance deployment of main's head with payload plan, stops and head: {rc} {recs} {out[-300:]}"]
+    calls = r.state()["calls"]
+    comment_i = next((i for i, c in enumerate(calls) if c[:2] == ["issue", "comment"]), -1)
+    deploy_i = next((i for i, c in enumerate(calls) if c[:1] == ["api"] and "POST" in c and any("deployments" in str(a) for a in c)), -1)
+    create_i = next((i for i, c in enumerate(calls) if c[:2] == ["label", "create"]), -1)
+    edit_i = next((i for i, c in enumerate(calls) if c[:2] == ["issue", "edit"] and "deploy-accepted" in c), -1)
+    if min(comment_i, deploy_i, create_i, edit_i) < 0 or not comment_i < deploy_i < create_i < edit_i:
+        problems.append(f"the accepting run should write the comment, then the acceptance deployment, then create and add the label: {calls}")
+    return problems
+
+
+def an_acceptance_record_on_a_later_page_is_read(tmp):
+    problems = []
+    r = Rig(tmp / "accept-record-pages")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
+    r.accept_deployment(1, PLAN_STOPS, r.to)
+    for _ in range(100):
+        r.accept_deployment(2, "tasks:sshd", r.release)
+    rc, out = r.go()
+    inputs = r.lines("auto-input-calls.jsonl")
+    pages = sorted({re.search(r"&page=([0-9]+)$", c[1]).group(1) for c in r.state()["calls"] if c[:1] == ["api"] and "environment=plan-acceptance" in c[1]})
+    if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or not inputs or inputs[-1][3:] != ["--accept", PLAN_STOPS] or pages != ["1", "2", "3"]:
+        problems.append(f"the acceptance deployment record on the second page should be found: {rc} {pages} {inputs[-1:]} {out[-300:]}")
+    return problems
+
+
+def an_unreadable_acceptance_record_list_stops_the_run(tmp):
+    problems = []
+    r = Rig(tmp / "accept-records-fail")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    r.comment(1, f"accepted-stops: {PLAN_STOPS} head: {r.to}")
+    r.accept_deployment(1, PLAN_STOPS, r.to)
+    r.touch("gh-fail-accept-list")
+    rc, out = r.go()
+    if rc != 1 or r.calls() or r.lines("auto-input-calls.jsonl") or r.posted() or "plan-acceptance deployments" not in out or "waits for a person" in out:
+        problems.append(f"a failed acceptance deployments read should stop the run with its reason, never treat it as no acceptance record: {rc} {out[-300:]}")
+    return problems
+
+
+def a_crash_after_the_comment_before_the_record_leaves_no_acceptance(tmp):
+    problems = []
+    r = Rig(tmp / "accept-crash-before-record")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    r.touch("gh-fail-accept-deploy")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": PLAN_STOPS})
+    issue = r.state()["issues"][0]
+    if rc != 1 or not any(c["body"] == f"accepted-stops: {PLAN_STOPS} head: {r.to}" for c in issue["comments"]) or "could not record the accepted stops" not in out \
+            or issue["labels"] != ["deploy-halt"]:
+        return [f"the accepting run should write the comment and stop when the acceptance record fails, before any label: {rc} {issue} {out[-300:]}"]
+    (r.fake / "gh-fail-accept-deploy").unlink()
+    st = r.state()
+    st["issues"][0]["labels"] = list(ACCEPTED)
+    r.save(st)
+    posted_before = len(r.posted())
+    rc, out = r.go()
+    if rc != 0 or r.calls() or r.lines("auto-input-calls.jsonl") or len(r.posted()) != posted_before or "waits for a person" not in out:
+        problems.append(f"a hand-added label after a crash before the acceptance record must not accept the plan: {rc} {out[-300:]}")
     return problems
 
 
@@ -870,8 +1003,9 @@ def a_crash_after_the_comment_leaves_a_hand_label_unaccepted(tmp):
     if rc != 1 or not any(c["body"] == f"accepted-stops: {PLAN_STOPS} head: {r.to}" for c in issue["comments"]) or "could not create the deploy-accepted label" not in out:
         return [f"the accepting run should write the accepted-stops comment and stop when the next label step fails: {rc} {issue['comments']} {out[-300:]}"]
     (r.fake / "gh-fail-label-create").unlink()
+    posted_before = len(r.posted())
     rc, out = r.go()
-    if rc != 0 or r.calls() or r.lines("auto-input-calls.jsonl") or r.posted() or "waits for a person" not in out:
+    if rc != 0 or r.calls() or r.lines("auto-input-calls.jsonl") or len(r.posted()) != posted_before or "waits for a person" not in out:
         problems.append(f"after a crash between the comment and the label, the hand-added label must not accept the plan: {rc} {r.state()['issues']} {out[-300:]}")
     return problems
 
@@ -881,8 +1015,10 @@ def the_newest_plan_halt_supersedes_the_older(tmp):
     r = Rig(tmp / "accept-two-plans")
     r.issue("deploy-halt (plan): older needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
     r.comment(1, f"accepted-stops: tasks:sshd head: {r.release}")
+    r.accept_deployment(1, "tasks:sshd", r.release)
     r.issue("deploy-halt (plan): newest needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
     r.comment(2, f"accepted-stops: {PLAN_STOPS} head: {r.release}")
+    r.accept_deployment(2, PLAN_STOPS, r.release)
     rc, out = r.go()
     issues = r.state()["issues"]
     inputs = r.lines("auto-input-calls.jsonl")
@@ -1621,7 +1757,9 @@ CASES = (halt_in_force, an_accepted_plan_deploys_after_its_wait, an_unlabelled_p
          an_acceptance_main_outgrew_is_retired, acceptance_follows_the_pipeline_comment, a_hand_label_without_a_comment_does_not_accept,
          a_tabbed_body_that_says_accepted_does_not_accept, a_comment_from_another_login_is_ignored, a_crash_after_the_comment_leaves_a_hand_label_unaccepted,
          the_pipeline_bot_rest_comment_is_accepted, only_a_bot_with_the_pipeline_login_accepts, another_actor_accepts_only_its_bot_comment,
-         comments_beyond_one_page_are_read, an_unreadable_comment_list_stops_the_run, the_newest_plan_halt_supersedes_the_older,
+         comments_beyond_one_page_are_read, an_unreadable_comment_list_stops_the_run, a_comment_without_the_acceptance_record_does_not_accept,
+         the_accepting_run_records_the_acceptance_deployment, an_acceptance_record_on_a_later_page_is_read, an_unreadable_acceptance_record_list_stops_the_run,
+         a_crash_after_the_comment_before_the_record_leaves_no_acceptance, the_newest_plan_halt_supersedes_the_older,
          the_accepted_label_is_created_before_it_is_added, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed,
          evidence_pending_or_failed, plan_needed, stack_success,
          stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block, page_state_after_a_resolved_failure,
@@ -1648,7 +1786,7 @@ def main():
                 print(f"FAIL {case.__name__}: {p}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue, reads open plan comments through REST and binds an accepted plan halt to the pipeline's own accepted-stops comment and its deploy-accepted label, clears a hand-added label before the comment, creates the label before adding it, and passes a plan halt only with accept equal to its stops and no other halt open, closing older open plan halts as superseded; "
+    print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue, reads open plan comments through REST and binds an accepted plan halt to the pipeline's own accepted-stops comment, its deploy-accepted label and its plan-acceptance deployment record, clears a hand-added label before the comment, records the acceptance before creating and adding the label, and passes a plan halt only with accept equal to its stops and no other halt open, closing older open plan halts as superseded; "
           f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; finds the stack release across pages and never falls back once deployments exist; "
           f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, and ends 1 with no halt on failed evidence or a failed snapshot run, never starting one twice; "
           f"opens a plan halt with the command that clears it; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
