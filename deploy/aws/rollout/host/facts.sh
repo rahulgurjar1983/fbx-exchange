@@ -117,6 +117,12 @@ echo "FACT migrations_applied $(grep -c 'migrations applied' <<<"$inlog" || true
 echo "FACT sqlstate_25p04 $(printf '%s\n%s\n' "$exlog" "$inlog" | grep -c '25P04' || true)"
 sed -nE 's/^(FBX_[A-Z0-9_]*_IMAGE=.*)$/FACT image \1/p' /opt/fbx/host.env
 images="$(sed -nE 's/^FBX_[A-Z0-9_]*_IMAGE=(.*)$/\1/p' /opt/fbx/host.env)"
+if [ -f /opt/fbx/page.env ]; then
+  page="$(sed -nE 's/^FBX_PAGE_IMAGE=(.*)$/\1/p' /opt/fbx/page.env)"
+  echo "FACT page_image $page"
+  echo "FACT page_commit $(sed -nE 's/^FBX_PAGE_COMMIT=(.*)$/\1/p' /opt/fbx/page.env)"
+  images="$(printf '%s\n%s' "$images" "$page")"
+fi
 for c in $(docker ps --format '{{.Names}}'); do
   ref="$(docker inspect -f '{{.Config.Image}}' "$c")"
   [ -n "$ref" ] || continue

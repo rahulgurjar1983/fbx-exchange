@@ -60,7 +60,7 @@ fresh; put crates/fbx-io/migrations/V21__next.sql; head="$(commit migration)"
 pr "a pull request that is FULL still leaves the scheduled-only upgrade rehearsal out" "$full_pr"
 
 fresh; put specs/001a-plan.md changed; head="$(commit docs-push)"
-expect "a push to main with a docs-only diff: the main class alone" "quick" push "$base" "$head"
+expect "a push to main, even a docs-only diff: FULL, so each merge carries its deploy's evidence" "$all" push "$base" "$head"
 expect "a scheduled run: FULL, with the upgrade rehearsal" "$all" schedule "" ""
 
 fresh; put specs/001a-plan.md changed; printf 'extends = "other.toml"\n' > "$repo/check/ci_classes.private.toml"; head="$(commit bad-extension)"
@@ -73,4 +73,4 @@ if [ "$fails" != 0 ]; then
   echo "$fails of $cases cases failed" >&2
   exit 1
 fi
-echo "PASS: the private class table extends the public one: deploy, runbook and plan paths start their deployment suites, a push to main runs the main class alone, the scheduled upgrade rehearsal stays out of a pull request, a private table that extends another file fails, and so does a public table with an extra top-level table ($cases cases)"
+echo "PASS: the private class table extends the public one: deploy, runbook and plan paths start their deployment suites, a push to main runs FULL, the scheduled upgrade rehearsal stays out of a pull request, a private table that extends another file fails, and so does a public table with an extra top-level table ($cases cases)"

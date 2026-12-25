@@ -192,6 +192,9 @@ SCHEDULED_PLANTS = {
     "the writer job runs the fuzz run": SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py run out.json\n"),
 }
 
+SCHEDULED_READS_DEPLOYMENTS = SCHEDULED.replace("    timeout-minutes: 30\n", "    timeout-minutes: 30\n    permissions:\n      contents: read\n      deployments: read\n")
+SCHEDULED_PLANTS["a scheduled job asking for deployments: write"] = SCHEDULED_READS_DEPLOYMENTS.replace("deployments: read", "deployments: write")
+
 FUZZ_FILING = SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py file\n")
 
 ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
@@ -408,6 +411,17 @@ full = ["check", "deploy-records"]
 "crates/fbx-api/src/retention.rs" = "full"
 "deploy/aws" = "deploy"
 """
+DEPLOYMENTS_READ = "    timeout-minutes: 50\n    permissions:\n      contents: read\n      deployments: read\n"
+TABLE_HELD = TABLE.replace('deploy = ["deploy-records"]', "deploy = []").replace("main = [", 'scheduled = ["deploy-records"]\nmain = [')
+GATED_HELD = GATED.replace("    timeout-minutes: 50\n", DEPLOYMENTS_READ)
+GATED_HELD_PLANTS = {
+    "a gated job outside the scheduled class reading deployments": (GATED_HELD, TABLE),
+    "a scheduled-class gated job asking for deployments: write": (GATED_HELD.replace("deployments: read", "deployments: write"), TABLE_HELD),
+    "a scheduled-class gated job asking for issues: write as well": (GATED_HELD.replace("deployments: read\n", "deployments: read\n      issues: write\n"), TABLE_HELD),
+    "a gated job in the always set reading deployments": (GATED_HELD.replace(DEPLOYMENTS_READ, "    timeout-minutes: 50\n").replace(
+        "    timeout-minutes: 10\n    outputs:", "    timeout-minutes: 10\n    permissions:\n      contents: read\n      deployments: read\n    outputs:"), TABLE_HELD),
+}
+
 TABLE_PLANTS = {
     "an empty class table": "",
     "a class table with no paths": TABLE[:TABLE.index("[paths]")],
@@ -617,6 +631,83 @@ USAGE_ELSEWHERE_PLANTS = {
     "the usage workflow copied under another name": ("actions-usage-copy", USAGE, USAGE_ELSEWHERE),
 }
 
+DEPLOY_NAME = "deploy-pilot"
+DEPLOY_REAL = HERE.parent / ".github" / "workflows" / f"{DEPLOY_NAME}.yml"
+DEPLOY_ON = 'on:\n  schedule:\n    - cron: "*/15 * * * *"\n  workflow_dispatch:\n'
+DEPLOY = f"""name: deploy-pilot
+{DEPLOY_ON}permissions: {{}}
+defaults:
+  run:
+    shell: {SHELL}
+jobs:
+  deploy:
+    runs-on: fbx-deploy
+    concurrency:
+      group: deploy-pilot
+      cancel-in-progress: false
+    timeout-minutes: 600
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      deployments: write
+      issues: write
+    steps:
+      - uses: actions/checkout@{PIN}
+      - run: deploy/aws/auto-deploy.sh
+"""
+DEPLOY_GRANTS = "are not exactly {'actions': 'write', 'checks': 'read', 'contents': 'read', 'deployments': 'write', 'issues': 'write'}"
+INFRA = (DEPLOY.replace("name: deploy-pilot", "name: infra-pilot").replace(DEPLOY_ON, 'on:\n  push:\n    branches: [main]\n    paths:\n      - deploy/aws/terraform/**\n  schedule:\n    - cron: "37 4 * * *"\n')
+         .replace("permissions: {}\n", "permissions:\n  contents: read\nconcurrency:\n  group: deploy-pilot\n  cancel-in-progress: false\n")
+         .replace("    concurrency:\n      group: deploy-pilot\n      cancel-in-progress: false\n", ""))
+DEPLOY_ONLY = "only ['deploy-pilot.yml', 'infra-pilot.yml'] may name the deploy runner label 'fbx-deploy'"
+DEPLOY_MATCH = "could run on the deploy runner, whose only label is 'fbx-deploy'"
+DEPLOY_ALONE = "not 'fbx-deploy' alone"
+DEPLOY_TRIGGERS = "a workflow holding deploy credentials never runs for a pull request, a merge queue or another workflow's call"
+DEPLOY_PUSH = "runs for a push only to main"
+DEPLOY_LANE = "not group 'deploy-pilot' with cancel-in-progress: false"
+
+DEPLOY_PLANTS = {
+    "the deploy job without checks: read, which the evidence gate needs for job annotations": (DEPLOY.replace("      checks: read\n", ""), DEPLOY_GRANTS),
+    "the deploy job with checks: write": (DEPLOY.replace("      checks: read\n", "      checks: write\n"), DEPLOY_GRANTS),
+    "the deploy job with contents: write": (DEPLOY.replace("      contents: read\n", "      contents: write\n"), DEPLOY_GRANTS),
+    "the deploy job with pull-requests: write too": (DEPLOY.replace("      issues: write\n", "      issues: write\n      pull-requests: write\n"), DEPLOY_GRANTS),
+    "the deploy job with write-all": (DEPLOY.replace("    permissions:\n      actions: write\n      checks: read\n      contents: read\n      deployments: write\n      issues: write\n", "    permissions: write-all\n"), DEPLOY_GRANTS),
+    "the deploy job asking for self-hosted too, which the deploy runner does not carry": (DEPLOY.replace("runs-on: fbx-deploy", "runs-on: [self-hosted, fbx-deploy]"), DEPLOY_ALONE),
+    "the deploy job on the fleet": (DEPLOY.replace("runs-on: fbx-deploy", f"runs-on: {FLEET}"), DEPLOY_ALONE),
+    "the deploy job on a hosted runner": (DEPLOY.replace("runs-on: fbx-deploy", "runs-on: ubuntu-24.04"), DEPLOY_ALONE),
+    "the deploy workflow on pull requests": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  pull_request:\n"), DEPLOY_TRIGGERS),
+    "the deploy workflow on pull_request_target": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  pull_request_target:\n"), DEPLOY_TRIGGERS),
+    "the deploy workflow on every push": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  push:\n"), DEPLOY_PUSH),
+    "the deploy workflow on a push to another branch": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  push:\n    branches: [main, release]\n"), DEPLOY_PUSH),
+    "the deploy workflow on a pushed tag": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  push:\n    branches: [main]\n    tags: [v1]\n"), DEPLOY_PUSH),
+    "the deploy workflow in a merge queue": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  merge_group:\n"), DEPLOY_TRIGGERS),
+    "the deploy job outside the deploy queue": (DEPLOY.replace("      group: deploy-pilot\n", "      group: other\n"), DEPLOY_LANE),
+    "the deploy job that cancels a running deploy": (DEPLOY.replace("      cancel-in-progress: false\n", "      cancel-in-progress: true\n"), DEPLOY_LANE),
+    "the deploy job with no queue": (DEPLOY.replace("    concurrency:\n      group: deploy-pilot\n      cancel-in-progress: false\n", ""), DEPLOY_LANE),
+    "the deploy workflow called by another": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  workflow_call:\n"), DEPLOY_TRIGGERS),
+    "the deploy workflow granting contents: write at the top": (DEPLOY.replace("permissions: {}\n", "permissions:\n  contents: write\n"), "top permissions are {'contents': 'write'}, not {} or contents: read"),
+    "the deploy workflow with no top permissions": (DEPLOY.replace("permissions: {}\n", ""), "top permissions are None, not {} or contents: read"),
+    "the deploy job with an action pinned to a tag": (DEPLOY.replace(f"actions/checkout@{PIN}", "actions/checkout@v6"), "actions/checkout is pinned to 'v6', not a full commit SHA"),
+    "the deploy job with no time limit": (DEPLOY.replace("    timeout-minutes: 600\n", ""), "timeout-minutes is None, not a positive number"),
+    "the deploy job that may fail": (DEPLOY.replace("    timeout-minutes: 600\n", "    timeout-minutes: 600\n    continue-on-error: true\n"), "continue-on-error lets a failed job count as passed"),
+    "the deploy workflow with another step shell": (DEPLOY.replace(SHELL, "bash -e {0}"), "defaults.run.shell is 'bash -e {0}'"),
+}
+
+DEPLOY_ELSEWHERE_PLANTS = {
+    "a fleet job asking for the deploy runner": ("ci", GOOD.replace(FLEET, "fbx-deploy"), DEPLOY_ONLY),
+    "a fleet job asking for the fleet and the deploy runner": ("ci", GOOD.replace(FLEET, "[self-hosted, fbx-deploy]"), DEPLOY_ONLY),
+    "the deploy label in a fleet workflow's env": ("ci", GOOD.replace("jobs:\n", "env:\n  RUNNER: fbx-deploy\njobs:\n"), DEPLOY_ONLY),
+    "a job whose runs-on is an empty list": ("ci", GOOD.replace(FLEET, "[]"), DEPLOY_MATCH),
+    "a job whose runs-on comes from an expression": ("ci", GOOD.replace(FLEET, "${{ vars.RUNNER }}"), DEPLOY_MATCH),
+    "a job whose runs-on label list holds an expression": ("ci", GOOD.replace(FLEET, "[self-hosted, '${{ vars.RUNNER }}']"), DEPLOY_MATCH),
+    "a job on a runner group": ("ci", GOOD.replace("    runs-on: [self-hosted, dl380]\n", "    runs-on:\n      group: deployers\n"), DEPLOY_MATCH),
+    "a job calling a workflow from another repo": ("ci", GOOD + "  outside:\n    uses: someone/else/.github/workflows/deploy.yml@" + PIN + "\n", "a workflow outside this repo whose jobs could pick the deploy runner"),
+    "the hosted suite on the deploy runner": (HOSTED_NAME, HOSTED.replace("runs-on: ubuntu-24.04", "runs-on: fbx-deploy"), DEPLOY_ONLY),
+    "the usage report on the deploy runner": (USAGE_NAME, USAGE.replace("runs-on: ubuntu-24.04", "runs-on: fbx-deploy"), DEPLOY_ONLY),
+    "the deploy workflow copied under another name": ("deploy-pilot-copy", DEPLOY, DEPLOY_ONLY),
+}
+
 COMPOSITE_GOOD = f"""
 runs:
   using: composite
@@ -708,6 +799,19 @@ def main():
         if gated.returncode != 0:
             fails += 1
             print(f"FAIL a gated pull request workflow with its class table is refused: {gated.stdout}{gated.stderr}")
+        held = run_tree(GATED_HELD, None, "yml", tmp, TABLE_HELD)
+        if held.returncode != 0:
+            fails += 1
+            print(f"FAIL a scheduled-class gated job reading contents and deployments is refused: {held.stdout}{held.stderr}")
+        for what, (text, table) in GATED_HELD_PLANTS.items():
+            r = run_tree(text, None, "yml", tmp, table)
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
+        reads = run(SCHEDULED_READS_DEPLOYMENTS, tmp, "scheduled-deployments")
+        if reads.returncode != 0:
+            fails += 1
+            print(f"FAIL a scheduled job reading contents and deployments is refused: {reads.stdout}{reads.stderr}")
         for what, text in GATED_PLANTS.items():
             r = run_tree(text, None, "yml", tmp, TABLE)
             if r.returncode == 0:
@@ -787,6 +891,32 @@ def main():
             if r.returncode == 0 or why not in r.stdout:
                 fails += 1
                 print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+        deploy = run(DEPLOY, tmp, DEPLOY_NAME)
+        if deploy.returncode != 0:
+            fails += 1
+            print(f"FAIL a deploy workflow on the deploy runner alone is refused: {deploy.stdout}{deploy.stderr}")
+        infra = run(INFRA, tmp, "infra-pilot")
+        if infra.returncode != 0:
+            fails += 1
+            print(f"FAIL an infra workflow on a push to main, contents: read at the top and the deploy queue for the workflow is refused: {infra.stdout}{infra.stderr}")
+        for what, (text, why) in DEPLOY_PLANTS.items():
+            if text == DEPLOY:
+                fails += 1
+                print(f"FAIL the plant {what!r} changes nothing")
+                continue
+            r = run(text, tmp, DEPLOY_NAME)
+            if r.returncode == 0 or why not in r.stdout:
+                fails += 1
+                print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+        for what, (name, text, why) in DEPLOY_ELSEWHERE_PLANTS.items():
+            r = run(text, tmp, name)
+            if r.returncode == 0 or why not in r.stdout:
+                fails += 1
+                print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+        mine = subprocess.run([sys.executable, "-I", str(CHECK), str(DEPLOY_REAL)], capture_output=True, text=True)
+        if mine.returncode != 0:
+            fails += 1
+            print(f"FAIL the repo's {DEPLOY_REAL.name} is missing or refused: {mine.stdout}{mine.stderr}")
         own = subprocess.run([sys.executable, "-I", str(CHECK), str(USAGE_REAL)], capture_output=True, text=True)
         if own.returncode != 0:
             fails += 1
@@ -800,7 +930,8 @@ def main():
     total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LANE_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + len(CRATE_PLANTS) + 2
     print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, the repo's own workflow and class table with every crate job in the crate class, and two scheduled DL380 workflows, one per filing command; "
           f"it passes a hosted workflow on push to gha/** and refuses {len(HOSTED_PLANTS)} hosted and {len(FLEET_HOSTED_PLANTS)} fleet plants each for its own reason; "
-          f"it passes the weekly usage report on {USAGE_USES} and refuses {len(USAGE_PLANTS)} usage plants and {len(USAGE_ELSEWHERE_PLANTS)} uses of it elsewhere each for its own reason, and passes the repo's {USAGE_REAL.name} and the repo's own tree")
+          f"it passes the weekly usage report on {USAGE_USES} and refuses {len(USAGE_PLANTS)} usage plants and {len(USAGE_ELSEWHERE_PLANTS)} uses of it elsewhere each for its own reason, and passes the repo's {USAGE_REAL.name} and the repo's own tree; "
+          f"it passes a deploy workflow on the deploy runner alone and the repo's {DEPLOY_REAL.name}, and refuses {len(DEPLOY_PLANTS)} deploy plants and {len(DEPLOY_ELSEWHERE_PLANTS)} other workflows that name or could match the deploy runner, each for its own reason")
 
 
 if __name__ == "__main__":

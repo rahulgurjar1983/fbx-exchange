@@ -226,7 +226,7 @@ fresh; g checkout -q --orphan rewritten; g rm -rqf .; mkdir -p "$repo/check"; cp
 pr "a head force-pushed onto a history unrelated to its base: FULL" "$full_pr"
 
 fresh; put docs/guide.md changed; head="$(commit docs)"
-expect "a push to main with a docs-only diff: the main class, which runs every job so the caches stay warm" "$all" push "$base" "$head"
+expect "a push to main, even a docs-only diff: FULL, so each merge carries its deploy's evidence" "$all" push "$base" "$head"
 expect "a scheduled run: FULL" "$all" schedule "" ""
 expect "a manual run: FULL" "$all" workflow_dispatch "" ""
 expect "a merge queue run: FULL" "$all" merge_group "$base" "$head"
@@ -282,4 +282,4 @@ if [ "$fails" != 0 ]; then
   echo "$fails of $cases cases failed" >&2
   exit 1
 fi
-echo "PASS: ci_changes.sh selects jobs by change class from the merge base, a mixed pull request takes the union, a crate path the crate jobs, an unknown path, a migration, the workflow, a push to main's own class and every other event as stated, renames both ways, a missing commit or bad table fails, and every tracked path maps to one class ($cases cases)"
+echo "PASS: ci_changes.sh selects jobs by change class from the merge base, a mixed pull request takes the union, a crate path the crate jobs, an unknown path, a migration, the workflow, a push to main FULL and every other event as stated, renames both ways, a missing commit or bad table fails, and every tracked path maps to one class ($cases cases)"

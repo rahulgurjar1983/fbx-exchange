@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -81,8 +81,11 @@ jobs:
           check/ci_changes_selftest.sh
           check/ci_changes_private_selftest.sh
           python3 -I check/ci_release_evidence_selftest.py
+          python3 -I check/stack_release_selftest.py
+          python3 -I check/auto_deploy_selftest.py
           python3 -I check/deploy_split.py
           python3 -I check/deploy_split_selftest.py
+          python3 -I check/auto_input_selftest.py
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh
@@ -133,6 +136,16 @@ jobs:
         run: |
           python3 -I check/migrations_additive.py
           python3 -I check/migrations_additive_selftest.py
+      - name: no migration takes a long lock or rewrites a table, linted by Squawk (pinned release, SHA-256 checked)
+        env:
+          SQUAWK_VERSION: 2.77.0
+          SQUAWK_SHA256: 791241f1555455a3685e1eceb3c760e35c2410e48f5911321292fa06829657fd
+        run: |
+          squawk="$(check/ci_download.sh "https://github.com/sbdchd/squawk/releases/download/v$SQUAWK_VERSION/squawk-linux-musl-x64" "$SQUAWK_SHA256" "squawk-$SQUAWK_VERSION")"
+          chmod 755 "$squawk"
+          export SQUAWK_BIN="$squawk"
+          python3 -I check/migrations_squawk.py
+          python3 -I check/migrations_squawk_selftest.py
       - name: rustfmt
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
@@ -671,6 +684,9 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'upgrade-rehearsal') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 60
+    permissions:
+      contents: read
+      deployments: read
     env:
       CARGO_BUILD_JOBS: "6"
     steps:
@@ -682,10 +698,19 @@ jobs:
         run: check/ci_slot.sh
       - name: remove what an earlier cancelled run of this repo left (spec 1f)
         run: check/ci_cleanup.sh
+      - name: the release the pilot runs, from its last successful stack deployment (deploy/aws/pilot-release only before the first deployment)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          said="$(python3 -I deploy/aws/rollout/pilot_release.py)"
+          from="${said%% *}"
+          echo "upgrade from $said"
+          echo "::notice title=upgrade-from::$from"
+          echo "FBX_UPGRADE_FROM=$from" >> "$GITHUB_ENV"
       - name: the rehearsal's judge turns each planted break red after a green control (plan 1zv)
         run: python3 -I check/upgrade_rehearsal_selftest.py
       - name: the pilot's release upgraded to this commit on its own volumes, then the same six breaks planted for real (plan 1zv)
-        run: python3 -I check/upgrade_rehearsal.py --plants
+        run: python3 -I check/upgrade_rehearsal.py --plants --from "$FBX_UPGRADE_FROM"
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh

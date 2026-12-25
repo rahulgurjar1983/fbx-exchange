@@ -1030,8 +1030,19 @@ def scheduled_snapshots_run():
     need(re.search(r'^  schedule:\n    - cron: "[0-9]+ [0-9]+ \* \* \*"$', wf, re.M) is not None, "the workflow runs daily on a cron")
     need("python3 -I check/upgrade_rehearsal.py --snapshots" in wf, "the workflow runs the rehearsal's snapshot stages")
     need("python3 -I check/upgrade_rehearsal.py --switch" in wf, "the workflow runs the rehearsal's switch stages")
-    need("python3 -I check/upgrade_rehearsal_selftest.py" in wf, "the workflow runs this selftest first")
+    need("upgrade_rehearsal_selftest.py" not in wf, "the workflow leaves this selftest to ci.yml's upgrade-rehearsal job, so ci.yml is not a snapshot input")
     need("github.ref == 'refs/heads/main'" in wf, "the workflow runs on main only")
+    ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = ci_text[ci_text.index("\n  upgrade-rehearsal:\n"):]
+    job = job[:job.index("\n  ci-gate:\n")] if "\n  ci-gate:\n" in job else job
+    for where, text, stage in (("upgrade-snapshots.yml", wf, "--snapshots"), ("upgrade-snapshots.yml", wf, "--switch"), ("upgrade-snapshots.yml", wf, "--prune"),
+                               ("ci.yml's upgrade-rehearsal job", job, "--plants")):
+        need(f'python3 -I check/upgrade_rehearsal.py {stage} --from "$FBX_UPGRADE_FROM"' in text,
+             f"{where} upgrades from the release the pilot's last stack deployment names, not deploy/aws/pilot-release ({stage})")
+    for where, text in (("upgrade-snapshots.yml", wf), ("ci.yml's upgrade-rehearsal job", job)):
+        need("python3 -I deploy/aws/rollout/pilot_release.py" in text, f"{where} asks deploy/aws/rollout/pilot_release.py for the release")
+        need('echo "::notice title=upgrade-from::$from"' in text, f"{where} leaves the release it upgrades from as an upgrade-from notice the gate reads")
+        need("deployments: read" in text and "GH_TOKEN: ${{ github.token }}" in text, f"{where} reads the deployments with its own token")
     need("pull_request" not in wf, "no pull request starts it")
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     need("--snapshots" not in ci, "the pull request workflow never runs the snapshot stages")

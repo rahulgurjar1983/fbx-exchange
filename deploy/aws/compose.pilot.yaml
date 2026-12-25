@@ -46,6 +46,7 @@ services:
       - ${FBX_SECRETS:-./secrets}/pilot-exchange.env
       - ${FBX_PHASE_ENV:?FBX_PHASE_ENV must name the phase's exchange settings file}
   front:
+    image: ${FBX_PAGE_IMAGE:-${FBX_FRONT_IMAGE:?FBX_FRONT_IMAGE must name the front image by digest}}
     volumes: !override
       - ./Caddyfile.pilot:/etc/caddy/Caddyfile:ro
       - /opt/fbx/caddy/data:/data

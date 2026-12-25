@@ -65,6 +65,7 @@
     "The stack's unit": {"class": "repo", "why": "a copy of deploy/aws/fbx-pilot.service"},
     "The unit's drop-in directory": {"class": "host", "why": "a directory; it changes only when the host lacks it or its mode differs"},
     "What an older release made for open registration is gone, the setting being FBX_OPEN_REGISTRATION in host.env now": {"class": "host", "why": "it changes only when the host still holds those files"},
+    "A rollout runs its own front image, so no page release outlives it": {"class": "host", "why": "it changes only when a page release (deploy/aws/page-release.sh) wrote /opt/fbx/page.env since the last rollout, which git cannot show"},
     "The custody listeners' settings": {"class": "host", "why": "its content is made from custody_listeners, a variable the play is given"},
     "The custody overlay in the stack's unit": {"class": "host", "why": "it runs only when the play is given custody_listeners"},
     "No custody overlay without custody_listeners": {"class": "host", "why": "it changes only when the host holds a custody overlay and the play is not given custody_listeners"},
