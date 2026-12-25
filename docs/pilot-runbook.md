@@ -938,6 +938,10 @@ newest commit, so not every commit between them is deployed. The script:
   the first one, from `deploy/aws/pilot-release`);
 - starts `upgrade-snapshots` once when a format path moved, and waits for its end;
 - needs CI evidence for the head, then asks `deploy/aws/rollout/auto_input.py` for the input;
+- asks `pilot-rollout.sh <id> idle`, which runs only the box checks. A busy box prints `WAIT <reason>`
+  and the run ends with nothing recorded; the 15-minute schedule tries again. Busy means the 10:30 to
+  13:30 Sydney window, a container, IO pressure or Timeshift. It also waits when the longest path
+  (U5, U6 and W8 bounds, then F3) would reach that window;
 - runs `pilot-rollout.sh <id> all <head> <input> --wait`, or `page-release.sh` for a page-only change;
 - records the deployment as in progress, then success or failure.
 

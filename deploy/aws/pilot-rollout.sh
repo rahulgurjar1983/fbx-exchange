@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | idle | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -27,6 +27,9 @@ io_avg60_max=20
 io_calm_wait_s=300
 io_calm_every_s=10
 follow_every_s=30
+f3_minutes=70
+timeshift_from=1030
+timeshift_to=1330
 ready_wait_s=300
 ready_every_s=5
 before_age_max_s=7200
@@ -49,10 +52,13 @@ account="$(aws sts get-caller-identity --query Account --output text)"
 mkdir -p "$config"
 record="$config/pilot-rollout-$id.jsonl"
 rolldir="$config/pilot-rollout-$id"
-if [ "$step" != probe ]; then
-  touch "$record"
-  chmod 600 "$record"
-fi
+case "$step" in
+  probe | idle) ;;
+  *)
+    touch "$record"
+    chmod 600 "$record"
+    ;;
+esac
 
 note() { printf '{"rollout":"%s","step":"%s","event":"%s","time":"%s"%s}\n' "$id" "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${3:-}" >> "$record"; }
 began() { grep -qF "\"step\":\"$1\",\"event\":\"begin\"" "$record"; }
@@ -766,7 +772,7 @@ idle_box() {
   local proc="${FBX_PILOT_PROC:-/proc}" p io hhmm containers
   case "$(TZ=Australia/Sydney date +%z)" in +1000 | +1100) ;; *) refuse "TZ=Australia/Sydney does not resolve on this box (date +%z gives $(TZ=Australia/Sydney date +%z)); install tzdata" ;; esac
   hhmm="$(TZ=Australia/Sydney date +%H%M)"
-  if [ "$((10#$hhmm))" -ge 1030 ] && [ "$((10#$hhmm))" -lt 1330 ]; then refuse "it is $hhmm in Sydney, between 10:30 and 13:30, when Timeshift runs on this box"; fi
+  if [ "$((10#$hhmm))" -ge "$timeshift_from" ] && [ "$((10#$hhmm))" -lt "$timeshift_to" ]; then refuse "it is $hhmm in Sydney, between ${timeshift_from:0:2}:${timeshift_from:2} and ${timeshift_to:0:2}:${timeshift_to:2}, when Timeshift runs on this box"; fi
   for p in "$proc"/[0-9]*/comm; do
     if [ -r "$p" ] && grep -qi timeshift "$p"; then refuse "a timeshift process is running on this box"; fi
   done
@@ -906,7 +912,11 @@ u1() {
   [ -z "$(git -C "$root" status --porcelain)" ] || refuse "the checkout has changes; the rollout runs a clean checkout"
   [ "$(git -C "$root" rev-parse HEAD)" = "$commit" ] || refuse "HEAD is not $commit; check it out first"
   git -C "$root" fetch -q origin || refuse "git fetch origin failed"
-  [ -z "$(git -C "$root" rev-list "$commit..origin/main")" ] || refuse "main has moved past $commit; re-read the diff and rehearse what main now holds"
+  if [ -n "${FBX_PILOT_RELEASE:-}" ]; then
+    git -C "$root" merge-base --is-ancestor "$commit" origin/main || refuse "$commit is not on main"
+  else
+    [ -z "$(git -C "$root" rev-list "$commit..origin/main")" ] || refuse "main has moved past $commit; re-read the diff and rehearse what main now holds"
+  fi
   evidence "$commit" >/dev/null
   if [ -n "${FBX_PILOT_RELEASE:-}" ]; then
     [[ "$FBX_PILOT_RELEASE" =~ ^[0-9a-f]{40}$ ]] || refuse "FBX_PILOT_RELEASE is '$FBX_PILOT_RELEASE', not a full 40-hex commit"
@@ -1127,7 +1137,7 @@ follow() {
 }
 f1() { follow 15 "$@"; }
 f2() { follow 40 "$@"; }
-f3() { follow 70 "$@"; }
+f3() { follow "$f3_minutes" "$@"; }
 u12() {
   local record_file="$config/rollout-$id.txt" branch url wt now lost new f n
   roll_args "$@"
@@ -1294,6 +1304,27 @@ all() {
   echo "PASS all: rollout $id is done"
 }
 
+idle() {
+  local why rc=0 hhmm now_m from_m to_m end_m horizon_s
+  why="$( (idle_box) 2>&1 >/dev/null)" || rc=$?
+  if [ "$rc" != 0 ]; then
+    echo "WAIT ${why#FAIL idle: }"
+    exit 3
+  fi
+  records_outage
+  horizon_s=$((gap_wait_s + watch_wait_s + ready_wait_s + (outage_ms + 999) / 1000 + f3_minutes * 60))
+  hhmm="$(TZ=Australia/Sydney date +%H%M)"
+  now_m=$((10#${hhmm:0:2} * 60 + 10#${hhmm:2:2}))
+  from_m=$((10#${timeshift_from:0:2} * 60 + 10#${timeshift_from:2:2}))
+  to_m=$((10#${timeshift_to:0:2} * 60 + 10#${timeshift_to:2:2}))
+  end_m=$((now_m + (horizon_s + 59) / 60))
+  if { [ "$now_m" -lt "$to_m" ] && [ "$end_m" -gt "$from_m" ]; } || [ "$((end_m - 1440))" -gt "$from_m" ]; then
+    echo "WAIT the rollout's longest path, $horizon_s s (U5 $gap_wait_s s, U6 $watch_wait_s s, W8 $ready_wait_s s and RECORDS_OUTAGE, F3 $f3_minutes min), from $hhmm would reach $timeshift_from in Sydney, when Timeshift runs on this box"
+    exit 3
+  fi
+  echo "IDLE the box is idle, and the rollout's longest path, $horizon_s s, from $hhmm ends before $timeshift_from in Sydney"
+}
+
 probe_host() {
   local name out rc failed=0 head="" verdict args tz signup="" release=""
   release="$(git -C "$root" rev-parse --verify --quiet "$(cat "$root/deploy/aws/pilot-release" 2>/dev/null)" 2>/dev/null || true)"
@@ -1347,6 +1378,7 @@ case "$step" in
   W9) echo "W9 runs inside W8: Caddy asks for the certificate when the play starts it" >&2; exit 1 ;;
   rollback) rollback ;;
   probe) probe_host ;;
+  idle) [ "$#" = 0 ] || refuse "idle takes no commit or input"; idle ;;
   all) extra_args wait "$@"; pin_roll "$@"; all "$@" ;;
   U1) extra_args none "$@"; pin_roll "$@"; run u1 "$@" ;;
   U2) extra_args none "$@"; pin_roll "$@"; run u2 "$@" ;;

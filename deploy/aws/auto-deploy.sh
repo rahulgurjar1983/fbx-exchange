@@ -2,15 +2,13 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-for tool in bash cp cut date dirname env gh git grep head mkdir mktemp paste pgrep python3 rm sed sleep tail tee tr; do command -v "$tool" >/dev/null || { echo "auto-deploy: $tool is required" >&2; exit 1; }; done
+for tool in bash cp cut date dirname env gh git grep head mkdir mktemp paste python3 rm sed tail tee tr; do command -v "$tool" >/dev/null || { echo "auto-deploy: $tool is required" >&2; exit 1; }; done
 [ "$#" = 0 ] || { echo "usage: deploy/aws/auto-deploy.sh (no arguments; FBX_DEPLOY_ACCEPT names the stops a person accepts, comma-separated)" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
 logs="${FBX_DEPLOY_LOGS:-$HOME/.local/state/fbx-deploy}"
-every="${FBX_DEPLOY_WAIT_EVERY:-60}"
 accept="${FBX_DEPLOY_ACCEPT:-}"
-[[ "$every" =~ ^[1-9][0-9]*$ ]] || { echo "auto-deploy: FBX_DEPLOY_WAIT_EVERY must be a positive whole number of seconds, not '$every'" >&2; exit 2; }
 [[ "$accept" != *$'\n'* ]] || { echo "auto-deploy: FBX_DEPLOY_ACCEPT holds a line break" >&2; exit 2; }
 if [ -n "${GITHUB_RUN_ID:-}" ]; then run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/$GITHUB_RUN_ID"; else run_url="no GitHub Actions run"; fi
 shown_logs="${logs/#$HOME/\~}"
@@ -177,16 +175,16 @@ id="auto-$(date -u +%Y%m%d-%H%M%S)-${to:0:8}"
 [[ "$id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || stop "the rollout id $id breaks the rollout script's id rule"
 [ ! -e "$config/pilot-rollout-$id.jsonl" ] || stop "a rollout record for $id already exists"
 
-while :; do
-  rc=0
-  pgrep -x timeshift >/dev/null || rc=$?
-  case "$rc" in
-    0) say "timeshift is taking a disk snapshot on this box; waiting $every s" ;;
-    1) break ;;
-    *) stop "pgrep -x timeshift exited $rc" ;;
-  esac
-  sleep "$every"
-done
+export AWS_PROFILE="${AWS_PROFILE:-fbx-pilot}"
+set +e
+idle="$(cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$id" idle 2>&1)"
+rc=$?
+set -e
+case "$rc:$(head -n 1 <<<"$idle")" in
+  "0:IDLE "*) say "$(head -n 1 <<<"$idle")" ;;
+  "3:WAIT "*) head -n 1 <<<"$idle"; exit 0 ;;
+  *) stop "pilot-rollout.sh $id idle exited $rc: $(tail -n 1 <<<"$idle" | scrub)" ;;
+esac
 
 git -C "$root" fetch -q origin main || stop "git fetch origin main failed"
 now="$(git -C "$root" rev-parse refs/remotes/origin/main)"
@@ -217,7 +215,6 @@ trap 'say "interrupted; the failure is recorded when the step ends"' INT TERM
 
 log="$logs/$id.log"
 cp "$out" "$logs/$id.input.json"
-export AWS_PROFILE="${AWS_PROFILE:-fbx-pilot}"
 export FBX_PILOT_RELEASE="$from"
 rc=0
 if [ "$kind" = page ]; then
