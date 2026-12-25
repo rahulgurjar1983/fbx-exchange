@@ -765,7 +765,7 @@ def page_path(tmp):
     w.touch("page-evidence", "no")
     w.run("ci.yml", w.to, status="in_progress", conclusion=None)
     rc, out = w.go()
-    if rc != 0 or "WAIT CI run 8000 on" not in out or w.calls() or w.state()["deployments"]:
+    if rc != 0 or "WAIT CI run 8000 on" not in out or w.calls() or len(w.state()["deployments"]) != 1:
         problems.append(f"page evidence not yet there with CI running should print WAIT and deploy nothing: {rc} {out[-300:]}")
     full = Rig(tmp / "page-full", page=True)
     full.deployed(full.release)
