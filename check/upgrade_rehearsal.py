@@ -81,6 +81,9 @@ BUCKET_SNAPSHOTS = "/data/fbx-journal/snapshots"
 SNAPSHOT_LEAD_S = 360
 ROLLBACK_LEAD_S = 120
 QUIET_S = 60
+IMAGES_NAME = re.compile(r"[0-9a-z][0-9a-z-]{0,62}")
+IMAGE_KEYS = ("from-exchange", "from-front", "to-exchange", "to-front", "minio", "chrony", "older-exchange")
+COMMIT_LABEL = "fbx.rehearsal.commit"
 
 
 class Refusal(Exception):
@@ -535,9 +538,11 @@ def snapshot_value(tree):
     return m.group(1)
 
 
-def build(tree, context, tag, dockerfile=None):
+def build(tree, context, tag, dockerfile=None, commit=None):
     cmd = ["build", "--quiet", "-t", tag, "--build-arg", f"DEBIAN_SNAPSHOT={snapshot_value(tree)}",
            "--build-context", f"snapshot={tree / 'deploy' / 'snapshot'}"]
+    if commit:
+        cmd += ["--label", f"{COMMIT_LABEL}={commit}"]
     if dockerfile:
         cmd += ["-f", str(dockerfile)]
     t0 = time.monotonic()
@@ -547,13 +552,70 @@ def build(tree, context, tag, dockerfile=None):
     say(f"built {tag} in {time.monotonic() - t0:.0f} s")
 
 
-def build_older_reader(tmp, project):
+def build_older_reader(tmp, tag):
     tree = tmp / "older"
     tree.mkdir()
     export_tree(PRE_S2A_READER, tree)
-    tag = f"fbx-rehearsal-build:older-exchange-{project}"
-    build(tree, tree, tag, tree / "Dockerfile")
+    build(tree, tree, tag, tree / "Dockerfile", PRE_S2A_READER)
     return {"fbx-exchange": tag}
+
+
+def image_tags(name):
+    return {k: f"fbx-rehearsal-build:{k}-{name}" for k in IMAGE_KEYS}
+
+
+def image_commits(from_sha, to):
+    return {"from-exchange": from_sha, "from-front": from_sha, "to-exchange": to, "to-front": to, "minio": to, "chrony": to,
+            "older-exchange": PRE_S2A_READER}
+
+
+def image_label(tag):
+    r = docker("image", "inspect", "-f", f'{{{{ index .Config.Labels "{COMMIT_LABEL}" }}}}', tag)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def image_problems(label_of, names, commits):
+    found = []
+    for key, tag in names.items():
+        got = label_of(tag)
+        if got is None:
+            found.append(f"{tag} is not on this host; the images job builds it and the stages never build it again")
+        elif got != commits[key]:
+            found.append(f"{tag} was built from {got or 'an unlabelled tree'}, not {commits[key]}")
+    return found
+
+
+def arg_problems(args):
+    found = []
+    stages = [n for n in ("plants", "snapshots", "switch", "prune") if getattr(args, n)]
+    if args.plants and args.snapshots:
+        found.append("--plants and --snapshots are separate runs: the plants change the state the snapshot stages compare")
+    if args.switch and (args.plants or args.snapshots):
+        found.append("--switch is a separate run: it truncates the journal the other stages compare")
+    if args.prune and (args.plants or args.snapshots or args.switch):
+        found.append("--prune is a separate run: it launches a record format 2 journal")
+    if args.record and not (args.play_log and args.settings_before and args.settings_after):
+        found.append("--record needs --play-log, --settings-before and --settings-after")
+    for flag, name in (("--images", args.images), ("--remove-images", args.remove_images)):
+        if name is not None and not IMAGES_NAME.fullmatch(name):
+            found.append(f"{flag} {name!r} is not a name of lower-case letters, digits and hyphens")
+    if args.build_only and (args.images is None or stages or args.record):
+        found.append("--build-only builds the shared images under --images and runs no stage")
+    if args.images is not None and not args.build_only and (not stages or args.plants):
+        found.append("--images serves --snapshots, --switch or --prune from images --build-only made")
+    if args.remove_images is not None and (stages or args.build_only or args.images or args.from_sha or args.record):
+        found.append("--remove-images runs alone")
+    return found
+
+
+def remove_images(name):
+    left = []
+    for tag in image_tags(name).values():
+        if docker("image", "inspect", tag).returncode == 0 and docker("rmi", tag).returncode != 0:
+            left.append(tag)
+    if left:
+        die(f"could not remove {left}")
+    say(f"RESULT PASS: removed the images of {name}")
 
 
 def export_tree(sha, dest):
@@ -1331,16 +1393,17 @@ def main():
     parser.add_argument("--play-log", metavar="FILE")
     parser.add_argument("--settings-before", metavar="FILE")
     parser.add_argument("--settings-after", metavar="FILE")
+    parser.add_argument("--build-only", action="store_true")
+    parser.add_argument("--images", metavar="NAME")
+    parser.add_argument("--remove-images", metavar="NAME")
     args = parser.parse_args()
-    if args.plants and args.snapshots:
-        die("--plants and --snapshots are separate runs: the plants change the state the snapshot stages compare")
-    if args.switch and (args.plants or args.snapshots):
-        die("--switch is a separate run: it truncates the journal the other stages compare")
-    if args.prune and (args.plants or args.snapshots or args.switch):
-        die("--prune is a separate run: it launches a record format 2 journal")
-    if args.record and not (args.play_log and args.settings_before and args.settings_after):
-        die("--record needs --play-log, --settings-before and --settings-after")
+    found = arg_problems(args)
+    if found:
+        die("; ".join(found))
     tools()
+    if args.remove_images:
+        remove_images(args.remove_images)
+        return
     rc, head, err = git(ROOT, "rev-parse", "HEAD")
     if rc != 0:
         die(f"git rev-parse HEAD: {err}")
@@ -1363,24 +1426,33 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         os.chmod(tmp, 0o755)
-        from_tree = tmp / "from"
-        from_tree.mkdir()
-        export_tree(from_sha, from_tree)
-        images = {}
-        for label, tree in (("from", from_tree), ("to", ROOT)):
-            build(tree, tree, f"fbx-rehearsal-build:{label}-exchange-{project}", tree / "Dockerfile")
-            build(tree, tree / "deploy" / "front", f"fbx-rehearsal-build:{label}-front-{project}")
-        build(ROOT, ROOT / "deploy" / "minio", f"fbx-rehearsal-build:minio-{project}")
-        build(ROOT, ROOT / "deploy" / "chrony", f"fbx-rehearsal-build:chrony-{project}")
-        pre = f"fbx-rehearsal-build:"
-        from_images = {"fbx-exchange": f"{pre}from-exchange-{project}", "fbx-front": f"{pre}from-front-{project}",
-                       "fbx-minio": f"{pre}minio-{project}", "fbx-chrony": f"{pre}chrony-{project}"}
-        to_images = {"fbx-exchange": f"{pre}to-exchange-{project}", "fbx-front": f"{pre}to-front-{project}"}
-        older_images = {}
-        if args.switch:
-            if git(ROOT, "merge-base", "--is-ancestor", PRE_S2A_READER, head)[0] != 0:
-                die(f"the older reader {PRE_S2A_READER} is not an ancestor of {head} in this clone; fetch the history")
-            older_images = build_older_reader(tmp, project)
+        names = image_tags(args.images or project)
+        commits = image_commits(from_sha, to)
+        if (args.switch or args.build_only) and git(ROOT, "merge-base", "--is-ancestor", PRE_S2A_READER, head)[0] != 0:
+            die(f"the older reader {PRE_S2A_READER} is not an ancestor of {head} in this clone; fetch the history")
+        if args.images and not args.build_only:
+            wanted = {k: v for k, v in names.items() if args.switch or k != "older-exchange"}
+            found = image_problems(image_label, wanted, commits)
+            if found:
+                die("; ".join(found))
+            say(f"using the images of {args.images}, each labelled with the commit it was built from")
+        else:
+            from_tree = tmp / "from"
+            from_tree.mkdir()
+            export_tree(from_sha, from_tree)
+            for label, tree, commit in (("from", from_tree, from_sha), ("to", ROOT, to)):
+                build(tree, tree, names[f"{label}-exchange"], tree / "Dockerfile", commit)
+                build(tree, tree / "deploy" / "front", names[f"{label}-front"], None, commit)
+            build(ROOT, ROOT / "deploy" / "minio", names["minio"], None, to)
+            build(ROOT, ROOT / "deploy" / "chrony", names["chrony"], None, to)
+            if args.switch or args.build_only:
+                build_older_reader(tmp, names["older-exchange"])
+        if args.build_only:
+            say(f"RESULT PASS: built the images of {args.images} for {from_sha[:12]} to {to[:12]}")
+            return
+        from_images = {"fbx-exchange": names["from-exchange"], "fbx-front": names["from-front"], "fbx-minio": names["minio"], "fbx-chrony": names["chrony"]}
+        to_images = {"fbx-exchange": names["to-exchange"], "fbx-front": names["to-front"]}
+        older_images = {"fbx-exchange": names["older-exchange"]} if args.switch else {}
         secrets_dir, fixture, invites_dir, keys = tmp / "secrets", tmp / "fixture", tmp / "invites", tmp / "keys"
         for d in (fixture, invites_dir, keys):
             d.mkdir(mode=0o700)
@@ -1429,7 +1501,7 @@ def main():
                 rollout_play_truth.record(args.record, Path(args.play_log).read_text(), Path(args.settings_before).read_text(),
                                           Path(args.settings_after).read_text())
                 say(f"recorded the play's changed tasks and the before and after settings in {args.record}")
-            for ref in [*from_images.values(), *to_images.values(), *older_images.values()]:
+            for ref in [] if args.images else [*from_images.values(), *to_images.values(), *older_images.values()]:
                 docker("rmi", ref)
             r.teardown()
     say(f"RESULT PASS: from {from_sha[:12]} to {to[:12]}, {len(CHECK_IDS)} checks green" + (f", {len(PLANTS)} planted breaks red as declared" if args.plants else "")

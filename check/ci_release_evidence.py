@@ -30,6 +30,7 @@ SNAPSHOT_WORKFLOW = f".github/workflows/{SNAPSHOTS}.yml"
 DEFINITION = "check/ci_release_evidence.py"
 POINTER = "deploy/aws/pilot-release"
 UPGRADE_FROM = "upgrade-from"
+SNAPSHOT_STAGES = ("snapshots", "switch", "prune")
 FRESH_S = 36 * 3600
 RERUN_WINDOW_S = 30 * 24 * 3600
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -348,13 +349,16 @@ def snapshot_cover(target, host=None, tree=None, now=None, read=None):
            f"({age:.1f} h before {now.strftime(STAMP)}); {same}"]
     if run.get("conclusion") != "success":
         return False, why + [f"it ended {run.get('conclusion')!r}, not success; an older green run does not count"]
-    job = snapshot_job(run, read)
-    if job.get("conclusion") != "success":
-        return False, why + [f"its {SNAPSHOTS} job ended {job.get('conclusion')!r}, not success"]
-    froms = upgraded_from(job, read)
-    if len(froms) != 1 or not SHA.fullmatch(next(iter(froms))):
-        return False, why + [f"its {SNAPSHOTS} job left {sorted(froms) or 'no'} {UPGRADE_FROM} notice(s), not one commit, so the release it upgraded from is unknown"]
-    start = next(iter(froms))
+    stages = stage_jobs(run, read)
+    red = [f"{name} {job.get('conclusion')!r}" for name, job in stages.items() if job.get("conclusion") != "success"]
+    if red:
+        return False, why + [f"its stage jobs {', '.join(red)} did not succeed; each of {', '.join(SNAPSHOT_STAGES)} must"]
+    froms = {name: upgraded_from(job, read) for name, job in stages.items()}
+    every = set().union(*froms.values())
+    if any(len(f) != 1 for f in froms.values()) or len(every) != 1 or not SHA.fullmatch(next(iter(every))):
+        return False, why + [f"its stage jobs left the {UPGRADE_FROM} notices {({n: sorted(f) for n, f in froms.items()})}, not one commit for all three, "
+                             "so the release they upgraded from is unknown"]
+    start = next(iter(every))
     if host is None:
         why.append(f"it upgraded from {start}; the gate alone does not know the host's release, so needs-snapshots compares it")
     elif host == start:
@@ -365,15 +369,18 @@ def snapshot_cover(target, host=None, tree=None, now=None, read=None):
             return False, why + [f"it upgraded from {start} (its {UPGRADE_FROM} notice), but the host runs {host}, whose snapshot inputs digest is {a}, "
                                  f"not {b}: {listed(tree.differ(host, start))} differ"]
         why.append(f"it upgraded from {start}, and the host's {host} has the same snapshot inputs digest, {a}")
-    return True, why + [f"its {SNAPSHOTS} job succeeded"]
+    return True, why + [f"its stage jobs {', '.join(SNAPSHOT_STAGES)} succeeded"]
 
 
-def snapshot_job(run, read):
+def stage_jobs(run, read):
     jobs = read(f"{REPO}/actions/runs/{run['id']}/jobs?per_page=100").get("jobs")
     if not isinstance(jobs, list):
         raise ApiError(f"run {run['id']}'s jobs answer has no jobs list")
-    named = [j for j in jobs if j.get("name") == SNAPSHOTS]
-    return named[0] if len(named) == 1 else {"conclusion": f"{len(named)} jobs named {SNAPSHOTS}"}
+    found = {}
+    for stage in SNAPSHOT_STAGES:
+        named = [j for j in jobs if j.get("name") == stage]
+        found[stage] = named[0] if len(named) == 1 else {"conclusion": f"{len(named)} jobs named {stage}"}
+    return found
 
 
 def upgraded_from(job, read):
