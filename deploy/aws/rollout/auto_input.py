@@ -27,7 +27,9 @@ ALWAYS = ("The stack's settings", "Restart the stack")
 HOST_ENV_TASK = "The stack's settings"
 UNIT = "/etc/systemd/system/fbx-pilot.service"
 DEPLOYED = "/opt/fbx/deploy/"
-HOST_FILES = {name: ("kratos/kratos.yml" if name == "kratos.yml" else name) for name in compare.FILES if name != "invites"}
+HOST_FILES = {name: UNIT if name == "fbx-pilot.service" else DEPLOYED + ("kratos/kratos.yml" if name == "kratos.yml" else name)
+              for name in compare.FILES if name != "invites"}
+KRATOS = DEPLOYED + "kratos/kratos.yml"
 TERMS_OVERLAY = "compose.pilot-terms.yaml"
 TASK_STOPS = {
     "The stack's unit": "stack-unit",
@@ -39,7 +41,19 @@ BACKUP_TASK = "The backup and sealing units"
 WIPE_SCRIPT = "pilot-wipe.sh"
 RUNS = ("command", "shell", "script", "raw", "systemd_service")
 TERMS_PATHS = ("deploy/aws/launch-terms.sh", "deploy/aws/compose.pilot-terms.yaml")
-SMOKE_PATHS = ("deploy/aws/pilot-smoke-cleanup.sh", "deploy/aws/pilot-kratos-admin.sh", "check/pilot_rollout_smoke.py")
+UNIT_DIRS = ("/etc/systemd/system/", "/etc/cron")
+SCRIPT = re.compile(r"/opt/fbx/deploy/[A-Za-z0-9_./@-]*\.(?:sh|py)\b")
+REPO_SCRIPT = re.compile(r"\{\{\s*(aws|deploy)\s*\}\}/([A-Za-z0-9_./@-]+)")
+ROLLOUT = ("deploy/aws/pilot-rollout.sh", "deploy/aws/auto-deploy.sh", "check/pilot_rollout_smoke.py")
+ROLLOUT_HOST = "deploy/aws/rollout/host"
+PLAY_PATHS = ("deploy/aws/ansible", "deploy/aws/pilot-play.sh", "deploy/compose*.yaml", "deploy/aws/compose*.yaml", "deploy/aws/*.j2", "deploy/kratos")
+RUNNER_PATHS = ("deploy/aws/pilot-rollout.sh", "deploy/aws/auto-deploy.sh")
+PROTECTED = (
+    ("sign-up", "invites_enforced|registration", PLAY_PATHS),
+    ("sign-up", "invites_enforced", RUNNER_PATHS),
+    *((f"pilot-settings:{key}", key, PLAY_PATHS) for key in ("account_open_max", "book_open_max", "account_order_max", "order_window")),
+    *((f"record-format:{key}", key, PLAY_PATHS) for key in SNAPSHOT_SETTINGS),
+)
 FORMAT_PATHS = ("crates/fbx-journal/src", "crates/fbx-io/src", "crates/fbx-server/src", "crates/fbx-budget/src/lib.rs")
 FORMAT_LINE = r"^pub(\(crate\))? const \w*(FORMAT|RULE_VERSION)\w*\b"
 MIGRATIONS = {"journal": "crates/fbx-io/migrations", "identity": "crates/fbx-api/migrations"}
@@ -122,10 +136,7 @@ def standing_at(rev):
 def standing(frm, to, stops):
     after = standing_at(to)
     if after is None:
-        try:
-            after = json.loads((ROOT / SETTINGS).read_text())
-        except (OSError, ValueError) as e:
-            fail(f"{SETTINGS} is in neither {to} nor this checkout: {e}")
+        fail(f"{SETTINGS} is not in {to}; the pilot's standing settings come from the commit rolled out")
     before = standing_at(frm)
     if after["sign_up"] != "invited":
         stops.append(("sign-up", f"{SETTINGS} sets sign_up {after['sign_up']}; an automatic deploy never opens sign-up"))
@@ -139,7 +150,7 @@ def standing(frm, to, stops):
 def table_at(to):
     text = show(to, str(tasks.DATA.relative_to(ROOT)))
     if text is None:
-        return tasks.classes()
+        fail(f"{tasks.DATA.relative_to(ROOT)} is not in {to}, so its play's tasks cannot be classed")
     with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
         f.write(text)
         f.flush()
@@ -184,15 +195,101 @@ def dests(rev, play):
                         return item[m.group(1)]
                     raise Unclassifiable(f"the task {name!r} at {rev} copies to {dest}, whose item this tool cannot read")
                 where = re.sub(r"\{\{\s*item(?:\.(\w+))?\s*\}\}", value, dest)
-                if where == UNIT:
-                    rel = "fbx-pilot.service"
-                elif where.startswith(DEPLOYED) and "{" not in where:
-                    rel = where[len(DEPLOYED):]
-                else:
+                if "{" in where or not where.startswith("/"):
                     continue
                 one = tasks.Task(task.name, task.block, task.indent, task.module, {**task.args, "loop": [lines[i]] if lines else []})
-                out[rel] = (name, one)
+                out[where] = (name, one)
     return out
+
+
+def src_of(rev, entry):
+    if entry is None or tasks.arg(entry[1].args["args"], entry[1].indent, "src") is None:
+        return None
+    return source(rev, entry)
+
+
+def creates(task):
+    return any(tasks.lead(ln) == task.indent + 4 and ln.strip().startswith("creates:") for ln in task.block)
+
+
+def executed(rev, play, deployed):
+    found, direct = set(), {}
+    for where, entry in deployed.items():
+        if where.startswith(UNIT_DIRS):
+            found.add(where)
+            src = src_of(rev, entry)
+            found |= set(SCRIPT.findall(show(rev, src) or "" if src else entry[1].text()))
+    for name, listed in play.items():
+        for task in listed:
+            if task.module in RUNS and not creates(task):
+                found |= set(SCRIPT.findall(task.text()))
+                for var, rest in REPO_SCRIPT.findall(task.text()):
+                    direct[posixpath.normpath(f"{tasks.REPO_VARS[var]}/{rest}")] = name
+    runners = list(ROLLOUT) + [f"{ROLLOUT_HOST}/{n}" for n in git("ls-tree", "--name-only", f"{rev}:{ROLLOUT_HOST}").stdout.split()]
+    for path in runners:
+        found |= set(SCRIPT.findall(show(rev, path) or ""))
+    queue = [w for w in found if w.startswith(DEPLOYED)]
+    while queue:
+        src = src_of(rev, deployed.get(queue.pop()))
+        text = show(rev, src) or "" if src else ""
+        for where in deployed:
+            if where.startswith(DEPLOYED) and where.endswith((".sh", ".py")) and where not in found and posixpath.basename(where) in text:
+                found.add(where)
+                queue.append(where)
+    return found, direct
+
+
+def host_commands(frm, to, before, after, deployed_before, deployed_after, stops):
+    ran_before, direct_before = executed(frm, before, deployed_before)
+    ran_after, direct_after = executed(to, after, deployed_after)
+    for where in sorted(ran_before | ran_after):
+        entry = deployed_after.get(where) or deployed_before.get(where)
+        if entry is None:
+            continue
+        src, was = src_of(to, deployed_after.get(where)), src_of(frm, deployed_before.get(where))
+        if src != was or (src and changed(frm, to, src)):
+            name = entry[0]
+            stops.append((TASK_STOPS.get(name, f"host-commands:{slug(name)}"), f"{where}, which the host runs, changes (the task {name!r})"))
+    for path, name in sorted({**direct_before, **direct_after}.items()):
+        if changed(frm, to, path):
+            stops.append((TASK_STOPS.get(name, f"host-commands:{slug(name)}"), f"{path}, which the task {name!r} runs on the host, changed"))
+    moved = changed(frm, to, ROLLOUT_HOST)
+    if moved:
+        stops.append(("host-commands:rollout-host-scripts", f"{', '.join(moved)}, which the rollout runs on the host as root, changed"))
+
+
+def grep_lines(rev, pattern, paths):
+    r = git("grep", "-n", "-i", "-E", pattern, rev, "--", *paths)
+    if r.returncode not in (0, 1):
+        fail(f"git grep at {rev} failed: {r.stderr.strip()}")
+    return sorted(re.sub(r":\d+:", ":", ln.split(":", 1)[1], count=1) for ln in r.stdout.splitlines())
+
+
+def registration(rev, deployed):
+    src = src_of(rev, deployed.get(KRATOS))
+    lines = (show(rev, src) or "").splitlines() if src else []
+    heads = [i for i, ln in enumerate(lines) if ln.strip() == "registration:"]
+    if len(heads) != 1:
+        raise Unclassifiable(f"the Kratos configuration at {rev} has {len(heads)} registration blocks")
+    block = [lines[heads[0]]]
+    for ln in lines[heads[0] + 1:]:
+        if ln.strip() and tasks.lead(ln) <= tasks.lead(lines[heads[0]]):
+            break
+        block.append(ln)
+    return block
+
+
+def protected(frm, to, deployed_before, deployed_after, stops):
+    for name, pattern, paths in PROTECTED:
+        old, new = grep_lines(frm, pattern, paths), grep_lines(to, pattern, paths)
+        if old != new:
+            moved = sorted(set(old) ^ set(new))
+            stops.append((name, f"a line that sets it changed: {', '.join(m[:120] for m in moved[:3])}"))
+    try:
+        if registration(frm, deployed_before) != registration(to, deployed_after):
+            stops.append(("sign-up", "the Kratos registration flow changed"))
+    except (Unclassifiable, tasks.Refused) as e:
+        stops.append(("unclassifiable-settings", str(e)))
 
 
 def source(rev, entry):
@@ -230,7 +327,7 @@ def host_env_names(rev, play, settings):
 
 
 def exchange_names(rev, deployed, host):
-    unit = deployed.get("fbx-pilot.service")
+    unit = deployed.get(UNIT)
     text = show(rev, source(rev, unit)) if unit else None
     starts = [ln for ln in (text or "").splitlines() if ln.startswith("ExecStart=")]
     if len(starts) != 1:
@@ -239,10 +336,10 @@ def exchange_names(rev, deployed, host):
     files = [words[i + 1] for i, w in enumerate(words) if w == "-f" and i + 1 < len(words)] + [TERMS_OVERLAY]
     names = set()
     for rel in files:
-        if rel not in deployed:
+        if DEPLOYED + rel not in deployed:
             continue
         try:
-            model = yaml.load(show(rev, source(rev, deployed[rel])) or "", Loader=ComposeLoader) or {}
+            model = yaml.load(show(rev, source(rev, deployed[DEPLOYED + rel])) or "", Loader=ComposeLoader) or {}
         except yaml.YAMLError as e:
             raise Unclassifiable(f"{rel} at {rev} is not YAML: {e}")
         services = model.get("services") or {}
@@ -339,8 +436,7 @@ def exception(to, d, v, sql):
     created, new_functions = set(), set()
     for s, markers in migrations_additive.statements(sql):
         why = migrations_additive.judged(s, earlier, created, new_functions)
-        kinds = {k for k, _ in markers}
-        if "contract" in kinds or (why and kinds):
+        if why or "contract" in {k for k, _ in markers}:
             return True
     return False
 
@@ -361,8 +457,6 @@ def classify(frm, to):
         stops.append(("record-format", f"a record format or rule version declaration changed: {', '.join(moved[:4])}"))
     if changed(frm, to, *TERMS_PATHS):
         stops.append(("launch-terms", f"{', '.join(changed(frm, to, *TERMS_PATHS))} changed"))
-    if changed(frm, to, *SMOKE_PATHS):
-        stops.append(("smoke-cleanup", f"{', '.join(changed(frm, to, *SMOKE_PATHS))} changed; the rollout's smoke runs the cleanup on the host"))
     migrations = migrations_change(frm, to, stops)
     try:
         table = table_at(to)
@@ -377,15 +471,15 @@ def classify(frm, to):
     roots = set(must) | set(ALWAYS)
     handlers = {h for n in roots for t in after.get(n, []) for h in notified(t)}
     expected = [n for n in after if n in roots or n in handlers]
-    for name in after:
+    for name in list(after) + [n for n in before if n not in after]:
         moved = text_of(before, name) != text_of(after, name)
         if name in TASK_STOPS and (name in must or moved):
             stops.append((TASK_STOPS[name], f"the task {name!r} changes on the host"))
-        elif moved and name in table and name not in must and name not in cannot and name not in ALWAYS and name not in handlers:
-            stops.append((f"task-text:{slug(name)}", f"the task {name!r} changed and the diff cannot say whether the host will report it changed"))
+        elif moved:
+            stops.append((f"host-commands:{slug(name)}", f"the task {name!r} is {'new' if name not in before else 'gone' if name not in after else 'changed'} in the play, which runs as root on the host"))
         if "terms" in name.lower() and moved:
             stops.append(("launch-terms", f"the task {name!r} changed"))
-        if any(WIPE_SCRIPT in ln for t in after[name] if t.module in RUNS for ln in t.block):
+        if any(WIPE_SCRIPT in ln for t in after.get(name, []) if t.module in RUNS for ln in t.block):
             stops.append(("wipe", f"the task {name!r} runs {WIPE_SCRIPT} on the host"))
     if BACKUP_TASK in after and BACKUP_TASK not in before:
         stops.append(("first-backup", f"the play at {frm} has no {BACKUP_TASK!r}, so the host holds no earlier backup and U3 needs first_backup"))
@@ -394,12 +488,20 @@ def classify(frm, to):
     except Unclassifiable as e:
         stops.append(("unclassifiable-files", str(e)))
         return None, stops, False
+    try:
+        host_commands(frm, to, before, after, deployed_before, deployed_after, stops)
+    except (Unclassifiable, tasks.Refused) as e:
+        stops.append(("unclassifiable-host-commands", str(e)))
+    protected(frm, to, deployed_before, deployed_after, stops)
     settings = settings_change(frm, to, before, after, settings_before, settings_after, deployed_before, deployed_after, stops)
     files = files_change(frm, to, deployed_before, deployed_after, stops)
     spec = {"from": frm, "expected_changed_tasks": expected, "expected_migrations": migrations, "expected_new_settings": settings,
             "expected_changed_files": files, **settings_after}
-    paths = changed(frm, to)
-    return (spec, table), stops, bool(paths) and all(page_only(p) for p in paths)
+    r = git("diff", "--name-status", "--no-renames", frm, to)
+    if r.returncode != 0:
+        fail(f"git diff {frm} {to} failed: {r.stderr.strip()}")
+    rows = [line.split("\t", 1) for line in r.stdout.splitlines()]
+    return (spec, table), stops, bool(rows) and all(status in ("A", "M") and page_only(path) for status, path in rows)
 
 
 def unique(stops):
@@ -441,6 +543,11 @@ def main():
     frm, to = resolve(args[0]), resolve(args[1])
     if frm == to:
         fail(f"from and to are the same commit {to}; there is nothing to roll out")
+    ancestry = git("merge-base", "--is-ancestor", frm, to)
+    if ancestry.returncode == 1:
+        fail(f"{frm} is not an ancestor of {to}; a rollout only moves the pilot forward along main")
+    if ancestry.returncode != 0:
+        fail(f"git merge-base --is-ancestor {frm} {to} failed: {ancestry.stderr.strip()}")
     computed, stops, page = classify(frm, to)
     stops = unique(stops)
     reasons = "; ".join(f"{name} ({detail.replace(';', ',')})" for name, detail in stops)
