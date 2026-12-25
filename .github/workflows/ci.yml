@@ -82,6 +82,7 @@ jobs:
           python3 -I check/ci_release_evidence_selftest.py
           python3 -I check/deploy_split.py
           python3 -I check/deploy_split_selftest.py
+          python3 -I check/auto_input_selftest.py
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh
