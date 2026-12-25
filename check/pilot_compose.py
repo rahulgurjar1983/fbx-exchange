@@ -377,6 +377,26 @@ def compressed_snapshots_from_host_env(deploy, env, name="FBX_COMPRESSED_SNAPSHO
     return problems
 
 
+def front_takes_the_page_image_alone(deploy, env):
+    problems = []
+    page = f"registry.example.test/fbx-front@sha256:{'1' * 64}"
+    for given, want in ((dict(env), env["FBX_FRONT_IMAGE"]), ({**env, "FBX_PAGE_IMAGE": page}, page)):
+        m, error = model(deploy, given)
+        if error is not None:
+            problems.append(f"the eight files do not merge with FBX_PAGE_IMAGE={given.get('FBX_PAGE_IMAGE')}: {error}")
+            continue
+        images = {name: s.get("image") for name, s in (m.get("services") or {}).items()}
+        if images.get("front") != want or images.get("net") != env["FBX_FRONT_IMAGE"]:
+            problems.append(f"FBX_PAGE_IMAGE={given.get('FBX_PAGE_IMAGE')} gives front {images.get('front')} and net {images.get('net')}, not front {want} and net {env['FBX_FRONT_IMAGE']}")
+        moved = sorted(n for n, i in images.items() if n != "front" and i == page)
+        if moved:
+            problems.append(f"FBX_PAGE_IMAGE also reaches {moved}")
+    unit = (AWS / "fbx-pilot.service").read_text().splitlines()
+    if "EnvironmentFile=-/opt/fbx/page.env" not in unit or unit.index("EnvironmentFile=-/opt/fbx/page.env") < unit.index("EnvironmentFile=/opt/fbx/host.env"):
+        problems.append("fbx-pilot.service does not read /opt/fbx/page.env, optional and after host.env, so a restart would drop a page release")
+    return problems
+
+
 def main():
     for tool in ("docker", "openssl"):
         if shutil.which(tool) is None:
@@ -410,6 +430,8 @@ def main():
         check("1.12", "pilot_exchange_takes_pruned_snapshots_from_host_env_and_none_without_it",
               compressed_snapshots_from_host_env(deploy, host_env(secrets, invites, "certification"), "FBX_PRUNED_SNAPSHOTS")
               if not missing else [f"the play does not ship {missing}"])
+        check("1.13", "pilot_front_alone_takes_a_page_release_image_and_the_unit_reads_it",
+              front_takes_the_page_image_alone(deploy, host_env(secrets, invites, "certification")) if not missing else [f"the play does not ship {missing}"])
         check("1.10", "every_host_stack_network_has_its_own_subnet_outside_dockers_pools_and_chrony_takes_nets",
               every_network_has_its_own_subnet(deploy, host_env(secrets, invites, "certification")) if not missing else [f"the play does not ship {missing}"])
     if error is not None:

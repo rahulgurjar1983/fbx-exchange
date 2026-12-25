@@ -274,6 +274,7 @@ w8() {
     facts="$(host_script facts "$id")"
     readers_first "$facts"
     rules_first "$facts" "$from" "$commit"
+    page_kept "$facts"
     if [ "$(python3 -I "$here/rollout/input.py" "$input" compressed_snapshots)" = true ]; then runs_from "$facts"; fi
   else
     volumes="$(on_host "sudo -n docker volume ls -q")" || refuse "the host's Docker did not list its Docker volumes, so W8 cannot tell whether it holds a journal; run W8 again once Docker answers"
@@ -282,6 +283,7 @@ w8() {
       rules_first "$facts"
     fi
   fi
+  hold
   if [ "$signup" = open ]; then
     done_ok U1 || refuse "the input opens sign-up and U1 has not passed: U1 refuses a host with custody listeners before anything changes"
     open_args+=(invites_enforced=false)
@@ -302,6 +304,7 @@ w8() {
   wait "$w8_poller" 2>/dev/null || true
   w8_poller=""
   outage "$rolldir/w8-outage.txt"
+  if [ -z "$input" ]; then host_script lock drop "rollout-$id" >/dev/null; fi
   pass "https://$domain/ and https://$domain/v1/markets, through the front to the exchange, answer 200 with a verified certificate, and /v1/markets still does after RECORDS_OUTAGE ($outage_ms ms)"
 }
 records_outage() {
@@ -703,6 +706,7 @@ host_script() {
   [ "$(tail -n 1 <<<"$out")" = DONE ] || { printf '%s\n' "$out" >&2; refuse "the host's $name.sh did not finish: its last line is not DONE"; }
   printf '%s\n' "$out"
 }
+hold() { host_script lock take "rollout-$id" >/dev/null; }
 stop_watcher() {
   local dir="/var/tmp/fbx-$id"
   on_host "sudo -n sh -c 'test ! -f $dir/watch.sh || bash $dir/watch.sh stop'" >/dev/null \
@@ -872,7 +876,7 @@ rules_first() {
   for release in "$@"; do full_replay "$release" "$registry" "$pilots"; done
 }
 runs_from() {
-  local repo want line container ref same known=" " tag kind var rest
+  local repo want line container ref same known=" " tag kind var rest page
   for repo in "${repos[@]}"; do known+="${image_var[$repo]} "; done
   while read -r tag kind var rest; do
     [ "$tag $kind" = "FACT image" ] || continue
@@ -891,13 +895,31 @@ runs_from() {
     [ -n "$line" ] || refuse "live is not the release $from: the host does not name ${image_var[$repo]}, so $repo is new to it, but ECR holds $want for $repo at $from"
     [ "${line##*@}" = "$want" ] || refuse "live is not the release $from: the host's ${image_var[$repo]} is ${line##*@}, ECR has $want for $repo"
   done
+  page="$(fact_of "$1" page_image)"
   while read -r container repo; do
     want="$(digest_of "$repo" "$from")"
     [ "$want" != absent ] || continue
+    if [ "$container" = fbx-front-1 ] && [ -n "$page" ]; then want="${page##*@}"; fi
     line="$(grep -F "FACT running ${container} " <<<"$1" || true)"
     read -r _ _ _ ref same <<<"$line"
     [ "${ref##*@}" = "$want" ] && [ "${same:-}" = yes ] || refuse "live is not the release $from: ${container} runs ${ref:-nothing} (image id matches: ${same:-no}), ECR has $want for $repo"
   done < <(running_pairs)
+}
+page_task="A rollout runs its own front image, so no page release outlives it"
+page_kept() {
+  local page image listed
+  page="$(fact_of "$1" page_commit)"
+  image="$(fact_of "$1" page_image)"
+  listed="$(python3 -I -c 'import json, sys; print("yes" if sys.argv[2] in json.loads(sys.argv[1]) else "no")' "$(python3 -I "$here/rollout/input.py" "$input" expected_changed_tasks)" "$page_task")"
+  if [ -z "$page$image" ]; then
+    [ "$listed" = no ] || refuse "the host runs no page release (no /opt/fbx/page.env), so the play reports the task \"$page_task\" unchanged; remove it from the input's expected_changed_tasks"
+    return 0
+  fi
+  [ "$listed" = yes ] || refuse "the host runs a page release (/opt/fbx/page.env), so the play removes it and reports the task \"$page_task\" changed; add it to the input's expected_changed_tasks, or U7 fails after the restart"
+  [[ "$page" =~ ^[0-9a-f]{40}$ ]] || refuse "the host's /opt/fbx/page.env names no page commit (page_commit: ${page:-empty}); the owner decides"
+  [ "$(digest_of fbx-front "$page")" = "${image##*@}" ] || refuse "the host's /opt/fbx/page.env names $image, which is not ECR's fbx-front image for its page commit $page; the owner decides"
+  git -C "$root" merge-base --is-ancestor "$page" "$commit" 2>/dev/null || refuse "the pilot's page runs $page (a page release, /opt/fbx/page.env), which $commit does not hold: this rollout would put an older page back; roll out a commit that holds it"
+  echo "$step: the pilot's page runs $page (a page release); $commit holds it, so the play's own front image replaces it with a page at least as new"
 }
 u1() {
   local facts line said
@@ -913,6 +935,7 @@ u1() {
   facts="$(host_script facts "$id")"
   readers_first "$facts"
   rules_first "$facts" "$from"
+  page_kept "$facts"
   if [ "$(sign_up_of "$input")" = open ]; then
     line="$(fact_of "$facts" listen_settings)"
     [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
@@ -923,6 +946,7 @@ u1() {
     echo "U1 does not judge the task $(python3 -I -c 'import json, sys; e = json.loads(sys.argv[1]); print(json.dumps(e["task"]), "because", e["reason"])' "$excepted") (expected_task_exceptions)"
     note U1 exception ",\"excepted\":$excepted"
   done <<<"$said"
+  hold
   pass "the box is idle, the checkout is clean at $commit, main has not moved, CI evidence is yes, and the host runs $from"
 }
 u2() {
@@ -942,6 +966,7 @@ u2() {
 u3() {
   local kb out first=()
   roll_args "$@"
+  hold
   kb="$(host_script disk | sed -nE 's/^DISK_AVAIL_KB ([0-9]+)$/\1/p')"
   [[ "$kb" =~ ^[0-9]+$ ]] || refuse "the host gave no free disk figure"
   [ "$kb" -gt "$free_kb_min" ] || refuse "the host has $kb KB free, under $free_kb_min KB, which the backup needs"
@@ -974,6 +999,7 @@ c2() {
 u4() {
   local out refs=() repo
   roll_args "$@"
+  hold
   [ -s "$rolldir/w1-images.env" ] || refuse "W1 wrote no image list"
   while read -r repo; do refs+=("${repo#*=}"); done < "$rolldir/w1-images.env"
   [ "${#refs[@]}" = "${#repos[@]}" ] || refuse "W1's image list does not hold one image for each of the ${#repos[@]} repositories"
@@ -1000,6 +1026,7 @@ u5() {
 u6() {
   local f dir="/var/tmp/fbx-$id"
   roll_args "$@"
+  hold
   stop_watcher
   on_host "sudo -n mkdir -p $dir && sudo -n chmod 700 $dir"
   for f in warm.sh watch.sh; do on_host "sudo -n tee $dir/$f >/dev/null" < "$here/rollout/host/$f"; done
@@ -1056,6 +1083,7 @@ u8() {
 }
 u9() {
   roll_args "$@"
+  hold
   local mode=()
   if [ "$(sign_up_of "$input")" = open ]; then mode=(open); fi
   python3 -I "$root/check/pilot_rollout_smoke.py" "https://$domain" ${mode[@]+"${mode[@]}"} | tee "$rolldir/smoke.txt"
@@ -1169,6 +1197,7 @@ u12() {
     echo "-- unproven: whether a tester noticed the outage; the catch-up path for more than 50 rows; real tester feedback"
   } > "$record_file"
   chmod 600 "$record_file"
+  host_script lock drop "rollout-$id" >/dev/null
   if [ "$(git -C "$root" show origin/main:deploy/aws/pilot-release 2>/dev/null)" = "$commit" ]; then
     pass "the record is in $record_file and main already names $commit in deploy/aws/pilot-release; identities: none lost since U7, $new new"
     return

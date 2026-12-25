@@ -934,6 +934,69 @@ deploy/aws/pilot-rollout.sh <rollout id> probe
 deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json
 ```
 
+**A page-only change is one command too: the page release.** Use it when a commit on `main` changes
+only the page's own files since what the pilot runs. It needs no input file and no pull request. It
+never restarts the exchange and never touches the database, the journal, backups or snapshots. Run it
+from a clean checkout with `AWS_PROFILE=fbx-pilot` and the GitHub token set, as above:
+
+```
+deploy/aws/page-release.sh <commit>
+```
+
+The files a page release may change are listed in `check/ci_release_evidence.py` (`PAGE_FILES`):
+`index.html`, `app.js`, `app.css`, the icon and logos and `vendor/qrcode.js` under `deploy/front/site`.
+`README.md`, `specs/*.md` and the page's browser checks (`check/page_e2e/*.py`) may change too, as
+the pilot never reads them. Any other path since the commits the pilot's exchange and page run means
+exit 3, "use the full rollout". That includes `openapi.json` (the route check and `openapi_check.py`
+read it), `docs/` and `llms.txt` (`openapi_check.py` checks them against the server),
+`terms/` (it states what the server does) and `deploy/aws/pilot-release`.
+
+It refuses (exit 1) unless the pull request that made the commit, or a FULL run on it, passed
+`page-main` and `page-funds` on the same page job inputs as the commit: `crates`, the Rust build
+files, `deploy/` (not `aws`, `pilot`, `pilot-cert`, `staging` or `recovery`) and the page checks. If
+main moved under the pull request, start a FULL run on the commit and run the command again.
+
+It takes the host lock `/opt/fbx/release.lock` first. A full rollout takes the same lock as
+`rollout-<rollout id>` at U1, holds it again at each step that changes the host (U3, U4, U6, W8,
+U9) and drops it at U12. `W8 <commit>` without an input file takes it before the play and drops it
+when it passes. So a page release refuses while a rollout is open, a second rollout refuses while
+the first is open, and a rollout refuses while a page release runs. A failed step keeps the lock,
+and so does a page release whose rollback did not prove (exit 2). U1 takes the lock only after its
+own checks pass. When a W8 failed and the stack was recovered by hand, the later rollout cannot pass
+U1 while the failed rollout's lock is held: drop that lock first, then run the later rollout, and
+close the failed one as superseded after it. Drop a lock only when no rollout or page release is
+running. Read the owner first, then drop exactly that owner:
+
+```
+ip="$(deploy/aws/pilot-tf.sh output -raw exchange_public_ip)"
+s=(ssh -i ~/.config/fbx/try-host-ssh -o UserKnownHostsFile=~/.config/fbx/pilot-exchange-known_hosts -o StrictHostKeyChecking=yes "admin@$ip")
+"${s[@]}" sudo -n cat /opt/fbx/release.lock
+"${s[@]}" sudo -n bash -s -- drop <owner> < deploy/aws/rollout/host/lock.sh
+```
+
+A `rollback` (R1 wipes the host) leaves `/opt/fbx/release.lock`; drop it as above before the next
+rollout. Never run a bare `W8 <commit>` with the id of an open rollout: it drops that rollout's lock
+when it passes. Ctrl-C on a page release before the switch drops its lock; after the switch began it
+keeps it, as the host is in an unknown state, so drop it by hand once the front is checked.
+
+The first full rollout after a page release must list the task "A rollout runs its own front image,
+so no page release outlives it" in its input's `expected_changed_tasks`, and no other rollout may
+list it. U1 and W8 refuse the input otherwise, before anything changes. A page release also needs
+ECR to keep the front image of the page it put on the host, which `page_kept` checks.
+
+Then it builds and pushes the front image alone, writes `/opt/fbx/page.env` on the host and makes
+only the `front` container again. Before that it checks that every container runs what the Compose
+files and settings give, with the image's own user where the files name none, and that no container
+is missing or left over. If Compose fails, it puts `page.env` back as it was. It proves that `/` and
+every address the built `index.html` loads answer 200 with `Cache-Control: no-cache`, byte for byte
+what the image build makes, and that every route in `deploy/aws/rollout/routes.json` answers. If a
+proof fails, it puts the previous front image back, proves that too and exits 1 with `ROLLED BACK`.
+Exit 2 means the rollback did not prove, and the owner decides. Each run adds one line to
+`~/.config/fbx/pilot-page-releases.jsonl`. At U1 a full rollout refuses a commit that does not hold
+the page release, and its play removes `page.env`, so the rollout's own front image takes over. The
+first page release needs a full rollout of a commit that holds this command, so that the host's unit
+reads `/opt/fbx/page.env`.
+
 **Before upgrading any pilot-rules journal (a mainnet or rehearsal journal) to a release with
 plan 1zs's unprepared age, scan it.** A preparation more than 60 minutes of record time after its
 authorization fails replay under R1 after the upgrade, so the new writer would not start; an
