@@ -132,6 +132,16 @@ jobs:
         run: |
           python3 -I check/migrations_additive.py
           python3 -I check/migrations_additive_selftest.py
+      - name: no migration takes a long lock or rewrites a table, linted by Squawk (pinned release, SHA-256 checked)
+        env:
+          SQUAWK_VERSION: 2.77.0
+          SQUAWK_SHA256: 791241f1555455a3685e1eceb3c760e35c2410e48f5911321292fa06829657fd
+        run: |
+          squawk="$(check/ci_download.sh "https://github.com/sbdchd/squawk/releases/download/v$SQUAWK_VERSION/squawk-linux-musl-x64" "$SQUAWK_SHA256" "squawk-$SQUAWK_VERSION")"
+          chmod 755 "$squawk"
+          export SQUAWK_BIN="$squawk"
+          python3 -I check/migrations_squawk.py
+          python3 -I check/migrations_squawk_selftest.py
       - name: rustfmt
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
