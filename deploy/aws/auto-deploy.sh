@@ -50,8 +50,8 @@ for r in json.load(sys.stdin)["workflow_runs"]:
   stop "CI run $green on $to succeeded, but the $1 says no; its answer is in the run of check/ci_release_evidence.sh on this runner"
 }
 
-login="$(gh api user -q .login 2>/dev/null)" || stop "could not read the pipeline's GitHub login"
-[ -n "$login" ] || stop "gh api user gave no login"
+login="$(gh api graphql -f query='query { viewer { login } }' -q .data.viewer.login 2>/dev/null)" || stop "could not read the pipeline's GitHub login"
+[ -n "$login" ] || stop "gh api graphql gave no login"
 issues="$(gh issue list --label deploy-halt --state all --json number,title,state,body,labels,comments --limit 1000 2>/dev/null | python3 -I -c '
 import json, re, sys
 login = sys.argv[1]
@@ -223,6 +223,15 @@ fi
 git -C "$root" fetch -q origin main 2>/dev/null || stop "git fetch origin main failed"
 to="$(git -C "$root" rev-parse refs/remotes/origin/main)"
 if [ "$sticky" = no ] && [ -n "$accept" ] && [ -n "$plans" ]; then
+  labelled_plans="$(python3 -I -c '
+import json, sys
+print(" ".join(str(r["number"]) for r in sorted(json.load(sys.stdin), key=lambda r: r["number"]) if r["state"] == "OPEN" and r["kind"] == "plan" and r["label"] == "yes"))
+' <<<"$issues")"
+  for n in $plans; do
+    if [[ " $labelled_plans " == *" $n "* ]]; then
+      gh issue edit "$n" --remove-label deploy-accepted >/dev/null 2>&1 || stop "could not remove deploy-halt #$n deploy-accepted"
+    fi
+  done
   for n in $plans; do
     gh issue comment "$n" --body "accepted-stops: $accept head: $to" >/dev/null 2>&1 || stop "could not record the accepted stops on deploy-halt #$n"
   done
