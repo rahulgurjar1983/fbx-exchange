@@ -68,3 +68,4 @@ gitleaks	deploy/front/site/docs/index.html	113	5161575caff1389f	the API docs' fa
 gitleaks	deploy/front/site/docs/index.html	136	5161575caff1389f	the API docs' fake key, sequential bytes; the page says the requests use a fake key
 gitleaks	deploy/front/site/docs/index.html	164	5161575caff1389f	the API docs' fake key, sequential bytes; the page says the requests use a fake key
 gitleaks	deploy/front/site/docs/index.html	203	5161575caff1389f	the API docs' fake key, sequential bytes; the page says the requests use a fake key
+name-digest	check/journal_lines_selftest.py	820	205d715ba6ea4c73	the seven SHA-256 digests in OWNER_WALLET_DIGESTS: digests of the former owner-wallet labels, which contain the owner first name; kept so the vector addresses keep their bytes; accepted by the overseer on 2026-12-25 because the repository is published under the owner organisation, whose handle is his name
