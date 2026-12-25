@@ -71,7 +71,8 @@ if args[:2] == ["issue", "list"]:
         die("invalid --state or --json")
     rows = [dict(i, state=i["state"].upper()) for i in st["issues"] if ("label" not in o or o["label"] in i["labels"]) and state in ("all", i["state"])]
     save()
-    print(json.dumps([{{f: i[f] for f in fields}} for i in rows][: int(o.get("limit", "30"))]))
+    shown = lambda i, f: [{{"id": "LA_" + n, "name": n, "description": "", "color": "ededed"}} for n in i[f]] if f == "labels" else i[f]
+    print(json.dumps([{{f: shown(i, f) for f in fields}} for i in rows][: int(o.get("limit", "30"))]))
 elif args[:2] == ["issue", "create"]:
     pos, o = flags(args[2:], {{"--label": "label", "-l": "label", "--title": "title", "-t": "title", "--body-file": "body", "-F": "body"}}, 0)
     if os.path.exists(os.path.join(os.environ["FAKE"], "gh-fail-issue-create")):
@@ -91,6 +92,22 @@ elif args[:2] == ["issue", "close"]:
     if "comment" in o:
         found[0]["comments"].append(o["comment"])
     save()
+elif args[:2] == ["issue", "edit"]:
+    pos, o = flags(args[2:], {{"--add-label": "add", "--remove-label": "remove"}}, 1)
+    found = [i for i in st["issues"] if pos and str(i["number"]) == pos[0]]
+    if not found:
+        die("could not resolve to an issue")
+    if not o:
+        die("specify properties to edit when not running interactively")
+    for name in o.values():
+        if name not in ("deploy-halt", "deploy-accepted", "infra-drift"):
+            die(f"'{{name}}' not found")
+    if "add" in o and o["add"] not in found[0]["labels"]:
+        found[0]["labels"].append(o["add"])
+    if "remove" in o and o["remove"] in found[0]["labels"]:
+        found[0]["labels"].remove(o["remove"])
+    save()
+    print(f"https://github.com/owner/repo/issues/{{found[0]['number']}}")
 elif args[:2] == ["workflow", "run"]:
     pos, o = flags(args[2:], {{"--ref": "ref", "-r": "ref"}}, 1)
     if pos != ["upgrade-snapshots.yml"]:
@@ -392,9 +409,9 @@ class Rig:
             st["deployments"].append(d)
         self.save(st)
 
-    def issue(self, title, state="open", body=""):
+    def issue(self, title, state="open", body="", labels=("deploy-halt",)):
         st = self.state()
-        st["issues"].append({"number": len(st["issues"]) + 1, "title": title, "body": body, "labels": ["deploy-halt"], "state": state, "comments": []})
+        st["issues"].append({"number": len(st["issues"]) + 1, "title": title, "body": body, "labels": list(labels), "state": state, "comments": []})
         self.save(st)
 
     def run(self, workflow, sha, status="completed", conclusion="success", event="push", jobs=None):
@@ -486,6 +503,139 @@ def halt_in_force(tmp):
     rc, out = closed.go()
     if rc != 0 or len(closed.calls("pilot-rollout.sh")) != 1:
         problems.append(f"a closed deploy-halt issue should not stop a deploy: {rc} {out[-300:]}")
+    return problems
+
+
+PLAN_STOPS = "tasks:sshd,migration:V30"
+ACCEPTED = ("deploy-halt", "deploy-accepted")
+
+
+def edits(rig):
+    return [c for c in rig.state()["calls"] if c[:2] == ["issue", "edit"]]
+
+
+def an_accepted_plan_deploys_after_its_wait(tmp):
+    problems = []
+    r = Rig(tmp / "accept-sticks")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    r.touch("needs", "yes crates/fbx-journal/src/kinds.rs changed")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": PLAN_STOPS})
+    if rc != 0 or "WAIT upgrade-snapshots started" not in out.splitlines() or r.calls():
+        return [f"an accepted plan whose snapshot evidence is missing should start the snapshot run and print WAIT: {rc} {out[-300:]}"]
+    issue = r.state()["issues"][0]
+    if issue["state"] != "open" or issue["labels"] != list(ACCEPTED) or edits(r) != [["issue", "edit", "1", "--add-label", "deploy-accepted"]]:
+        problems.append(f"the accepting run should label the plan halt deploy-accepted once, with gh issue edit, and leave it open: {issue} {edits(r)}")
+    st = r.state()
+    st["runs"][0].update({"status": "completed", "conclusion": "success"})
+    r.save(st)
+    r.touch("needs", "no the run on main's head covers it")
+    rc, out = r.go()
+    inputs = r.lines("auto-input-calls.jsonl")
+    if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or inputs[-1][3:] != ["--accept", PLAN_STOPS]:
+        problems.append(f"the next run with no accept input should deploy as accepted, passing the halt's own stops to auto_input.py: {rc} {inputs[-1:]} {out[-300:]}")
+    if r.open_issues() or not r.state()["issues"][0]["comments"]:
+        problems.append(f"the deploy should close the accepted plan halt with a comment: {r.state()['issues']}")
+    if len(edits(r)) != 1:
+        problems.append(f"a run on an already labelled halt should not label it again: {edits(r)}")
+    b = Rig(tmp / "accept-sticks-busy")
+    b.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    b.touch("idle-rc", "3")
+    b.touch("idle-out", "WAIT 3 containers are running")
+    rc, out = b.go({"FBX_DEPLOY_ACCEPT": PLAN_STOPS})
+    if rc != 0 or "WAIT idle containers" not in out.splitlines() or b.calls() or b.state()["issues"][0]["labels"] != list(ACCEPTED):
+        problems.append(f"an accepted plan on a busy box should print WAIT and keep the acceptance as the label: {rc} {b.state()['issues']} {out[-300:]}")
+    (b.fake / "idle-rc").unlink()
+    (b.fake / "idle-out").unlink()
+    rc, out = b.go()
+    if rc != 0 or len(b.calls("pilot-rollout.sh")) != 1 or b.open_issues():
+        problems.append(f"once the box is idle a run with no accept input should deploy the accepted plan and close its halt: {rc} {out[-300:]}")
+    return problems
+
+
+def an_unlabelled_plan_halt_still_waits(tmp):
+    problems = []
+    r = Rig(tmp / "accept-unlabelled")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    r.touch("needs", "yes Cargo.lock changed")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": PLAN_STOPS})
+    if rc != 0 or r.state()["issues"][0]["labels"] != list(ACCEPTED):
+        return [f"the accepting run should label its plan halt: {rc} {r.state()['issues']} {out[-300:]}"]
+    r.issue("deploy-halt (plan): def needs a person to accept its stops", body=PLAN_BODY)
+    before = len(r.lines("auto-input-calls.jsonl")), len(r.lines("evidence-calls.jsonl")), len(r.posted()), len(r.state()["dispatches"])
+    rc, out = r.go()
+    after = len(r.lines("auto-input-calls.jsonl")), len(r.lines("evidence-calls.jsonl")), len(r.posted()), len(r.state()["dispatches"])
+    if rc != 0 or r.calls() or before != after or len(edits(r)) != 1 or len(r.open_issues()) != 2:
+        problems.append(f"a run with no accept input and an open plan halt without the label should exit quietly before any input, evidence, record or host call: {rc} {before} {after} {out[-300:]}")
+    if "deploy-halt issue #2 waits for a person to accept its stops" not in out:
+        problems.append(f"the quiet exit should name only the plan halt that lacks deploy-accepted: {out[-300:]}")
+    return problems
+
+
+def an_acceptance_never_passes_another_halt(tmp):
+    problems = []
+    r = Rig(tmp / "accept-other")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    r.touch("idle-rc", "3")
+    r.touch("idle-out", "WAIT the timeshift process is running")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": PLAN_STOPS})
+    if rc != 0 or "WAIT idle timeshift" not in out.splitlines() or r.state()["issues"][0]["labels"] != list(ACCEPTED):
+        return [f"the accepting run should label its plan halt before it waits: {rc} {r.state()['issues']} {out[-300:]}"]
+    (r.fake / "idle-rc").unlink()
+    (r.fake / "idle-out").unlink()
+    r.issue("deploy-halt (failed): stack rollout exited 1 at W8 [rollout auto-x]")
+    rc, out = r.go()
+    if rc != 0 or r.calls() or "deploy-halt issue #2 stops every automatic deploy" not in out or len(r.open_issues()) != 2:
+        problems.append(f"a labelled plan halt beside another halt should stop quietly and touch nothing: {rc} {out[-300:]}")
+    st = r.state()
+    st["issues"][1]["state"] = "closed"
+    r.save(st)
+    rc, out = r.go()
+    if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or r.open_issues():
+        problems.append(f"once the other halt is closed, the acceptance should still hold and deploy: {rc} {out[-300:]}")
+    return problems
+
+
+def an_acceptance_main_outgrew_is_retired(tmp):
+    problems = []
+    r = Rig(tmp / "accept-moved")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    r.advance()
+    r.touch("auto-said", PLAN_SAID)
+    r.touch("auto-rc", "3")
+    rc, out = r.go()
+    inputs = r.lines("auto-input-calls.jsonl")
+    issues = r.state()["issues"]
+    if rc != 0 or r.calls() or r.posted() or len(inputs) != 1 or inputs[0][1] != r.to or inputs[0][3:] != ["--accept", PLAN_STOPS]:
+        problems.append(f"a labelled plan halt whose stops do not clear main's new head should be tried as accepted, then end 0 with no deploy: {rc} {inputs} {out[-300:]}")
+    if len(issues) != 1 or issues[0]["state"] != "closed" or not any(r.to in c for c in issues[0]["comments"]) or "do not clear" not in out:
+        problems.append(f"the outgrown plan halt should be closed with a comment naming main's head, and nothing else opened: {issues} {out[-300:]}")
+    rc, out = r.go()
+    issues = r.state()["issues"]
+    if rc != 1 or r.calls() or len(issues) != 2 or r.lines("auto-input-calls.jsonl")[-1][3:] != [] or f"PLAN {PLAN_NAMES}" not in out.splitlines():
+        problems.append(f"the next run should class main's head afresh, with no accept, and stop on its own stops: {rc} {out[-300:]}")
+    elif issues[1]["state"] != "open" or issues[1]["labels"] != ["deploy-halt"] or f"stops: {PLAN_NAMES}\n" not in issues[1]["body"]:
+        problems.append(f"a new unlabelled plan halt should list the stops main's head needs: {issues[1]}")
+    rc, out = r.go()
+    if rc != 0 or r.calls() or "waits for a person to accept its stops" not in out:
+        problems.append(f"a run after that with no accept input should wait for a person on the new halt: {rc} {out[-300:]}")
+    n = Rig(tmp / "accept-moved-clear")
+    n.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY, labels=ACCEPTED)
+    n.advance()
+    n.touch("auto-said", PLAN_SAID)
+    n.touch("auto-rc", "3")
+    rc, out = n.go()
+    (n.fake / "auto-said").unlink()
+    (n.fake / "auto-rc").unlink()
+    rc2, out2 = n.go()
+    if rc != 0 or rc2 != 0 or len(n.calls("pilot-rollout.sh")) != 1 or n.open_issues() or len(n.state()["issues"]) != 1 or n.lines("auto-input-calls.jsonl")[-1][3:] != []:
+        problems.append(f"when main's new head needs no person, the run after the outgrown halt closes should deploy it with no accept: {rc} {rc2} {out2[-300:]}")
+    d = Rig(tmp / "accept-moved-dispatch")
+    d.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    d.touch("auto-said", PLAN_SAID)
+    d.touch("auto-rc", "3")
+    rc, out = d.go({"FBX_DEPLOY_ACCEPT": PLAN_STOPS})
+    if rc != 1 or d.calls() or "the accepted stops do not clear" not in out or len(d.state()["issues"]) != 1:
+        problems.append(f"a person's accept that does not clear main's head should still stop as before, opening nothing: {rc} {d.state()['issues']} {out[-300:]}")
     return problems
 
 
@@ -1085,12 +1235,19 @@ def integration_plan_then_accept(tmp):
     names = stops[0]
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": ",".join(names.split(",")[:-1])})
     problems = []
-    if rc != 1 or r.calls() or len(r.open_issues()) != 1:
-        problems.append(f"a dispatch whose accept lacks one stop name should refuse: {rc} {out[-300:]}")
+    if rc != 1 or r.calls() or len(r.open_issues()) != 1 or r.open_issues()[0]["labels"] != ["deploy-halt"]:
+        problems.append(f"a dispatch whose accept lacks one stop name should refuse and record no acceptance: {rc} {out[-300:]}")
+    r.touch("idle-rc", "3")
+    r.touch("idle-out", "WAIT 2 containers are running")
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": names})
+    if rc != 0 or r.calls() or "WAIT idle containers" not in out.splitlines() or [i["labels"] for i in r.open_issues()] != [["deploy-halt", "deploy-accepted"]]:
+        return problems + [f"a dispatch with exactly the halt's stop names on a busy box should label the halt deploy-accepted and print WAIT: {rc} {r.state()['issues']} {out[-600:]}"]
+    (r.fake / "idle-rc").unlink()
+    (r.fake / "idle-out").unlink()
+    rc, out = r.go()
     calls = r.calls("pilot-rollout.sh")
     if rc != 0 or len(calls) != 1 or calls[0]["argv"][2] != r.to or r.open_issues():
-        return problems + [f"a dispatch with exactly the halt's stop names should deploy and close the halt: {rc} {[c['argv'] for c in calls]} {out[-600:]}"]
+        return problems + [f"the next run with no accept input should deploy the accepted halt and close it: {rc} {[c['argv'] for c in calls]} {out[-600:]}"]
     kept = r.tmp / "logs" / f"{calls[0]['argv'][0]}.input.json"
     checked = subprocess.run([sys.executable, "-I", str(r.checkout / "deploy" / "aws" / "rollout" / "tasks.py"), str(kept), r.to], capture_output=True, text=True, cwd=r.checkout)
     if checked.returncode != 0:
@@ -1179,7 +1336,8 @@ def workflow_reads_only_main(tmp):
     return problems
 
 
-CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed, plan_needed, stack_success,
+CASES = (halt_in_force, an_accepted_plan_deploys_after_its_wait, an_unlabelled_plan_halt_still_waits, an_acceptance_never_passes_another_halt,
+         an_acceptance_main_outgrew_is_retired, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed, plan_needed, stack_success,
          stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block, page_state_after_a_resolved_failure,
          desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
          workflow_reads_only_main, integration_with_the_real_interfaces, integration_plan_then_accept)
