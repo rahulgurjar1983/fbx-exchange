@@ -14,6 +14,7 @@ GIT_IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid", "GIT_COMMI
 ALWAYS = ["The stack's settings", "Restart the stack"]
 STANDING = {"sign_up": "invited", "account_open_max": 20, "compressed_snapshots": True}
 UNIT_TASK = "The stack's unit"
+PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
 WIPE_TASK = "The script that wipes the host's state"
 BACKUP_TASK = "The backup and sealing units"
 HOST_ENV_ANCHOR = "      FBX_SECRETS=/opt/fbx/state/secrets\n"
@@ -78,8 +79,9 @@ def tool(repo, script, *args):
     return r.returncode, (r.stdout + r.stderr).strip()[-400:]
 
 
-def names(line):
-    return {reason.split(" ", 1)[0] for reason in line[len("PLAN "):].split("; ")} if line.startswith("PLAN ") else set()
+def names(stdout):
+    first = stdout.splitlines()[0] if stdout else ""
+    return set(first[len("PLAN "):].split(",")) if first.startswith("PLAN ") else set()
 
 
 def prepare(repo, base, label, mutate):
@@ -128,17 +130,22 @@ def plan(repo, base, tmp, label, mutate, want, *extra, exact=False, words=()):
     code, stdout, stderr = run(repo, base, to, out, *extra)
     problems = []
     lines = stdout.splitlines()
-    if code != 3 or len(lines) != 1 or not lines[0].startswith("PLAN "):
-        return [f"want exit 3 and one line starting PLAN, got exit {code}: {(stdout + stderr).strip()[-400:]}"]
-    got = names(lines[0])
+    if code != 3 or not lines or not lines[0].startswith("PLAN "):
+        return [f"want exit 3 and a first line starting PLAN, got exit {code}: {(stdout + stderr).strip()[-400:]}"]
+    listed = lines[0][len("PLAN "):].split(",")
+    got = set(listed)
+    if any(not n or " " in n for n in listed) or len(got) != len(listed):
+        problems.append(f"the first line should be PLAN and the bare stop names, comma-separated, once each: {lines[0][:400]}")
+    if len(lines) != 1 + len(listed) or any(not lines[1 + i].startswith(f"{n}: ") for i, n in enumerate(listed)):
+        problems.append(f"each stop name should have one explanation line after the names line, in order, as '<name>: <why>': {stdout[:600]}")
     if exact and got != set(want):
         problems.append(f"the stop names are {sorted(got)}, want exactly {sorted(want)}: {lines[0][:400]}")
     for name in want:
         if not exact and name not in got:
             problems.append(f"the stop names {sorted(got)} lack {name}: {lines[0][:400]}")
     for word in words:
-        if word not in lines[0]:
-            problems.append(f"the PLAN line does not quote {word!r}: {lines[0][:400]}")
+        if word not in stdout:
+            problems.append(f"the PLAN answer does not quote {word!r}: {stdout[:400]}")
     if out.exists():
         problems.append("a PLAN run wrote the input file; only an AUTO run may")
     return problems
@@ -151,11 +158,11 @@ def refused(repo, base, tmp, label, mutate, words, *extra):
     out = tmp / f"{label}.json"
     code, stdout, stderr = run(repo, base, to, out, *extra)
     problems = []
-    if code != 3 or not stdout.startswith("PLAN ") or len(stdout.splitlines()) != 1:
-        return [f"want exit 3 and one PLAN line, got exit {code}: {(stdout + stderr).strip()[-400:]}"]
+    if code != 3 or not stdout.splitlines() or not (stdout.splitlines()[0] + " ").startswith("PLAN "):
+        return [f"want exit 3 and a first line starting PLAN, got exit {code}: {(stdout + stderr).strip()[-400:]}"]
     for word in words:
-        if word not in stdout:
-            problems.append(f"the PLAN line does not name {word!r}: {stdout.strip()[:400]}")
+        if word not in stdout + stderr:
+            problems.append(f"the refusal does not name {word!r}: {(stdout + stderr).strip()[:400]}")
     if out.exists():
         problems.append("a refused accept wrote the input file")
     return problems
@@ -401,6 +408,13 @@ def main():
         check("an_accept_equal_to_the_stop_set_deploys_as_a_stack",
               auto(repo, base, tmp, "accept-exact", stack_unit, "stack",
                    {"expected_changed_tasks": [*ALWAYS, UNIT_TASK], "expected_changed_files": ["fbx-pilot.service"]}, "--accept", "stack-unit"))
+        check("a_live_page_release_adds_its_removal_to_a_stack_deploy_and_tasks_py_takes_it",
+              auto(repo, base, tmp, "page-live", crates, "stack", {"expected_changed_tasks": [*ALWAYS, PAGE_TASK]}, "--page-live"))
+        check("a_live_page_release_and_an_accept_go_together",
+              auto(repo, base, tmp, "page-live-accept", stack_unit, "stack",
+                   {"expected_changed_tasks": [*ALWAYS, UNIT_TASK, PAGE_TASK], "expected_changed_files": ["fbx-pilot.service"]}, "--accept", "stack-unit", "--page-live"))
+        check("the_plan_answer_names_each_stop_bare_on_its_first_line_and_explains_each_below",
+              plan(repo, base, tmp, "names-line", unit_and_chrony, ["stack-unit", "chrony"], exact=True))
         check("an_accept_that_is_a_subset_of_the_stop_set_stops",
               refused(repo, base, tmp, "accept-subset", unit_and_chrony, ["chrony", "stack-unit"], "--accept", "stack-unit"))
         check("an_accept_that_is_a_superset_of_the_stop_set_stops",

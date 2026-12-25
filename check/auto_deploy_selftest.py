@@ -135,7 +135,7 @@ elif args[:1] == ["api"]:
         print(json.dumps(body))
     elif method == "GET" and len(parts) == 4 and parts[:2] == ["actions", "workflows"] and parts[3] == "runs" and q.get("per_page") == "100" and set(q) <= {{"head_sha", "branch", "status", "per_page"}}:
         rows = [dict({{"path": f".github/workflows/{{parts[2]}}", "head_branch": "main", "created_at": "2026-12-25T00:00:00Z", "event": "push"}}, **r) for r in st["runs"] if r["workflow"] == parts[2]]
-        rows = [r for r in rows if all(r.get(k) == q[k] for k in ("head_sha", "status") if k in q) and ("branch" not in q or r["head_branch"] == q["branch"])]
+        rows = [r for r in reversed(rows) if all(r.get(k) == q[k] for k in ("head_sha", "status") if k in q) and ("branch" not in q or r["head_branch"] == q["branch"])]
         save()
         print(json.dumps({{"total_count": len(rows), "workflow_runs": rows}}))
     elif method == "GET" and len(parts) == 4 and parts[:2] == ["actions", "runs"] and parts[3] == "jobs" and q == {{"per_page": "100"}}:
@@ -174,6 +174,17 @@ def git(*a):
     return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True).stdout.strip()
 seen = {"tool": tool, "argv": args, "cwd": os.getcwd(), "head": git("rev-parse", "HEAD"), "dirty": git("status", "--porcelain"),
         "release": os.environ.get("FBX_PILOT_RELEASE"), "profile": os.environ.get("AWS_PROFILE"), "agent": "SSH_AUTH_SOCK" in os.environ}
+if tool == "pilot-rollout.sh" and len(args) == 3 and args[1] == "runs":
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]) or not re.fullmatch(r"[0-9a-f]{40}", args[2]):
+        sys.exit("usage: deploy/aws/pilot-rollout.sh <rollout id> runs <commit>")
+    seen["tool"] = "pilot-rollout.sh runs"
+    with open(fake / "calls.jsonl", "a") as f:
+        f.write(json.dumps(seen) + "\\n")
+    with open(fake / "order", "a") as f:
+        f.write("runs\\n")
+    said = fake / "runs-out"
+    print(said.read_text() if said.exists() else f"RUNS the host runs {args[2]}'s images", flush=True)
+    sys.exit(int((fake / "runs-rc").read_text()) if (fake / "runs-rc").exists() else 0)
 if tool == "pilot-rollout.sh" and args[1:] == ["idle"]:
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]):
         sys.exit("the rollout id is lower-case letters, digits and dashes, at most 40")
@@ -225,7 +236,14 @@ fake = Path(os.environ["FAKE"])
 args = sys.argv[1:]
 with open(fake / "evidence-calls.jsonl", "a") as f:
     f.write(json.dumps(args) + "\\n")
+with open(fake / "order", "a") as f:
+    f.write("evidence " + (args[0] if args and args[0] in ("needs-snapshots", "page") else "gate") + "\\n")
 sha = re.compile(r"[0-9a-f]{40}")
+if len(args) == 4 and args[0] == "page" and all(sha.fullmatch(a) for a in args[1:]):
+    p = fake / "page-evidence"
+    said = p.read_text().strip() if p.exists() else "yes"
+    print(said + ": the stand-in's page answer")
+    sys.exit({"yes": 0, "no": 1, "full": 3}[said])
 if len(args) == 3 and args[0] == "needs-snapshots" and all(sha.fullmatch(a) for a in args[1:]):
     p = fake / "needs"
     print(p.read_text().strip() if p.exists() else "no no journal or snapshot format path changed")
@@ -245,9 +263,19 @@ fake = Path(os.environ["FAKE"])
 args = sys.argv[1:]
 with open(fake / "auto-input-calls.jsonl", "a") as f:
     f.write(json.dumps(args) + "\\n")
+with open(fake / "order", "a") as f:
+    f.write("auto_input\\n")
 sha = re.compile(r"[0-9a-f]{40}")
-if not (len(args) in (3, 5) and sha.fullmatch(args[0]) and sha.fullmatch(args[1]) and (len(args) == 3 or (args[3] == "--accept" and args[4]))):
-    print("usage: auto_input.py <from-commit> <to-commit> <out-file> [--accept <names>]", file=sys.stderr)
+rest, ok = args[3:], len(args) >= 3 and bool(sha.fullmatch(args[0])) and bool(sha.fullmatch(args[1]))
+while ok and rest:
+    if rest[0] == "--accept" and len(rest) >= 2 and rest[1]:
+        rest = rest[2:]
+    elif rest[0] == "--page-live":
+        rest = rest[1:]
+    else:
+        ok = False
+if not ok:
+    print("usage: auto_input.py <from-commit> <to-commit> <out-file> [--accept <name>,<name>...] [--page-live]", file=sys.stderr)
     sys.exit(2)
 Path(args[2]).write_text(json.dumps({"from": args[0], "expected_changed_tasks": [], "expected_migrations": {"journal": [], "identity": []},
                                      "expected_new_settings": [], "expected_changed_files": [], "new_routes": []}))
@@ -260,7 +288,7 @@ WRAPPER = '#!/usr/bin/env bash\nexec python3 -I "$(dirname "$0")/standin.py" {na
 
 
 class Rig:
-    def __init__(self, tmp, page=False, real=False):
+    def __init__(self, tmp, page=False, real=False, real_change=None):
         self.tmp = tmp
         self.fake = tmp / "fake"
         self.bin = tmp / "bin"
@@ -277,7 +305,10 @@ class Rig:
             (aws / "standin.py").write_text(STANDIN)
             (aws / "pilot-rollout.sh").write_text(WRAPPER.format(name="pilot-rollout.sh"))
             self.release = self.commit("the rollout script stands in for the pilot")
-            self.put("docs/auto-deploy-integration.md", "A docs-only change for the integration case.\n")
+            if real_change is None:
+                self.put("docs/auto-deploy-integration.md", "A docs-only change for the integration case.\n")
+            else:
+                real_change(self.seed)
         else:
             subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
             subprocess.run(["git", "init", "-q", "-b", "main", str(self.seed)], check=True)
@@ -390,7 +421,11 @@ class Rig:
     def calls(self, tool=None):
         p = self.fake / "calls.jsonl"
         rows = [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
-        return [c for c in rows if tool is None or c["tool"] == tool]
+        return [c for c in rows if (tool is None and c["tool"] in ("pilot-rollout.sh", "page-release.sh")) or c["tool"] == tool]
+
+    def order(self):
+        p = self.fake / "order"
+        return p.read_text().split("\n")[:-1] if p.exists() else []
 
     def lines(self, name):
         p = self.fake / name
@@ -498,26 +533,41 @@ def snapshots_needed(tmp):
     r.touch("needs", "yes crates/fbx-journal/src/kinds.rs changed")
     rc, out = r.go()
     st = r.state()
-    if rc != 0 or not out.startswith("auto-deploy") or "\nWAIT started upgrade-snapshots" not in "\n" + out or st["dispatches"] != [{"workflow": "upgrade-snapshots.yml", "ref": "main"}] or r.calls() or r.lines("auto-input-calls.jsonl"):
+    if rc != 0 or "WAIT upgrade-snapshots started" not in out.splitlines() or st["dispatches"] != [{"workflow": "upgrade-snapshots.yml", "ref": "main"}] or r.calls():
         problems.append(f"needed snapshot evidence with no run on main's head should start upgrade-snapshots on main once and print WAIT: {rc} {st['dispatches']} {out[-300:]}")
-    if r.lines("evidence-calls.jsonl")[:1] != [["needs-snapshots", r.release, r.to]]:
+    if [c for c in r.lines("evidence-calls.jsonl") if c[0] == "needs-snapshots"][:1] != [["needs-snapshots", r.release, r.to]]:
         problems.append(f"needs-snapshots should be asked from the release to main's head: {r.lines('evidence-calls.jsonl')}")
+    if r.order()[:3] != ["runs", "auto_input", "evidence needs-snapshots"]:
+        problems.append(f"the run should confirm the release, then class the change, then ask needs-snapshots: {r.order()}")
     rc, out = r.go()
-    if rc != 0 or len(r.state()["dispatches"]) != 1 or "WAIT upgrade-snapshots run" not in out or r.calls():
+    if rc != 0 or len(r.state()["dispatches"]) != 1 or "WAIT upgrade-snapshots running" not in out.splitlines() or r.calls():
         problems.append(f"a second run while the snapshot run is queued should print WAIT and start no other: {rc} {r.state()['dispatches']} {out[-300:]}")
     st = r.state()
     st["runs"][0].update({"status": "completed", "conclusion": "success"})
     r.save(st)
     rc, out = r.go()
-    if rc != 0 or len(r.state()["dispatches"]) != 1 or len(r.calls("pilot-rollout.sh")) != 1:
-        problems.append(f"once the snapshot run on main's head succeeded the deploy should go on: {rc} {out[-300:]}")
+    if rc != 1 or len(r.state()["dispatches"]) != 1 or r.calls() or r.open_issues():
+        problems.append(f"a snapshot run this deploy started that succeeded but still does not cover main's head should end the run 1, never deploy and never start another: {rc} {out[-300:]}")
+    r.touch("needs", "no the run on main's head covers it")
+    rc, out = r.go()
+    if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1:
+        problems.append(f"once needs-snapshots says no the deploy should go on: {rc} {out[-300:]}")
+    s = Rig(tmp / "snapshots-stale")
+    s.touch("needs", "yes the run on main's head upgraded from another release")
+    s.run("upgrade-snapshots.yml", s.to, event="schedule")
+    rc, out = s.go()
+    if rc != 0 or s.state()["dispatches"] != [{"workflow": "upgrade-snapshots.yml", "ref": "main"}] or s.calls():
+        problems.append(f"a successful scheduled run on main's head that does not qualify should start one fresh run and never fall through to the gate: {rc} {s.state()['dispatches']} {out[-300:]}")
+    if [c for c in s.lines("evidence-calls.jsonl") if len(c) == 1]:
+        problems.append(f"needs-snapshots yes must never reach the evidence gate: {s.lines('evidence-calls.jsonl')}")
     for conclusion in ("failure", "cancelled", "timed_out"):
         f = Rig(tmp / f"snapshots-{conclusion}")
         f.touch("needs", "yes Cargo.lock changed")
+        f.run("upgrade-snapshots.yml", f.to, event="schedule")
         f.run("upgrade-snapshots.yml", f.to, conclusion=conclusion, event="workflow_dispatch")
         rc, out = f.go()
-        if rc != 1 or f.state()["dispatches"] or f.calls() or f.open_issues() or f"ended {conclusion}" not in out:
-            problems.append(f"a snapshot run on main's head that ended {conclusion} should end the run 1 with one line, no second dispatch and no halt: {rc} {f.state()['dispatches']} {out[-300:]}")
+        if rc != 1 or f.state()["dispatches"] or f.calls() or f.open_issues() or f"upgrade-snapshots ended {conclusion}" not in out:
+            problems.append(f"a newest snapshot run on main's head that ended {conclusion} should end the run 1 with one line, no second dispatch and no halt: {rc} {f.state()['dispatches']} {out[-300:]}")
     return problems
 
 
@@ -533,34 +583,44 @@ def evidence_pending_or_failed(tmp):
         n.touch("evidence", "no")
         setup(n)
         rc, out = n.go()
-        if rc != want_rc or want not in out or n.calls() or n.lines("auto-input-calls.jsonl") or n.posted() or n.open_issues():
+        if rc != want_rc or want not in out or n.calls() or n.posted() or n.open_issues():
             problems.append(f"{name}: evidence not yes should end {want_rc} with '{want}', no deploy and no halt: {rc} {out[-300:]}")
         if [c for c in n.lines("evidence-calls.jsonl") if len(c) == 1] != [[n.to]]:
             problems.append(f"{name}: the evidence gate should be asked about main's head: {n.lines('evidence-calls.jsonl')}")
     return problems
 
 
+PLAN_SAID = "PLAN stack-unit,edited-migration:crates/fbx-io/migrations/V1__journal.sql\nstack-unit: the task 'The stack's unit' changes on the host\nedited-migration:crates/fbx-io/migrations/V1__journal.sql: crates/fbx-io/migrations/V1__journal.sql is edited, a released migration never changes\n"
+PLAN_NAMES = "stack-unit,edited-migration:crates/fbx-io/migrations/V1__journal.sql"
+
+
 def plan_needed(tmp):
     problems = []
     r = Rig(tmp / "plan")
-    r.touch("auto-said", "PLAN tasks:sshd; migration:V30 edited")
+    r.touch("auto-said", PLAN_SAID)
     r.touch("auto-rc", "3")
     rc, out = r.go()
     issues = r.open_issues()
-    if rc != 1 or r.calls() or r.posted() or len(issues) != 1 or "PLAN tasks:sshd,migration:V30 edited" not in out:
-        problems.append(f"a PLAN answer should print PLAN, stop with exit 1, one issue and no deploy: {rc} {len(issues)} {out[-300:]}")
+    if rc != 1 or r.calls() or r.posted() or len(issues) != 1 or f"PLAN {PLAN_NAMES}" not in out.splitlines() or "changes on the host" in out:
+        problems.append(f"a PLAN answer should print the names line alone, stop with exit 1, one issue and no deploy: {rc} {len(issues)} {out[-300:]}")
     else:
         i = issues[0]
-        if not i["title"].startswith("deploy-halt (plan):") or i["labels"] != ["deploy-halt"] or "stops: tasks:sshd,migration:V30 edited\n" not in i["body"] \
-                or "gh workflow run deploy-pilot.yml --ref main -f accept='tasks:sshd,migration:V30 edited'" not in i["body"]:
-            problems.append(f"the plan halt should name the stops and the one command that clears them: {i}")
-    q = Rig(tmp / "plan-quote")
-    q.touch("auto-said", "PLAN tasks:'sshd'; $(reboot)")
-    q.touch("auto-rc", "3")
-    rc, out = q.go()
-    issues = q.open_issues()
-    if rc != 1 or q.calls() or len(issues) != 1 or not issues[0]["title"].startswith("deploy-halt (input)") or "reboot" in issues[0]["body"] or "sshd" in issues[0]["body"]:
-        problems.append(f"stop names this script cannot quote should open an input halt that quotes none of them: {rc} {issues} {out[-300:]}")
+        if not i["title"].startswith("deploy-halt (plan):") or i["labels"] != ["deploy-halt"] or f"stops: {PLAN_NAMES}\n" not in i["body"] \
+                or f"gh workflow run deploy-pilot.yml --ref main -f accept='{PLAN_NAMES}'" not in i["body"] \
+                or "stack-unit: the task 'The stack's unit' changes on the host" not in i["body"] or "a released migration never changes" not in i["body"]:
+            problems.append(f"the plan halt should quote the names line, each explanation and the one command that clears them: {i}")
+    if [c for c in r.lines("evidence-calls.jsonl") if c[0] == "needs-snapshots"]:
+        problems.append(f"a PLAN answer should stop before needs-snapshots: {r.lines('evidence-calls.jsonl')}")
+    for label, said in (("quote", "PLAN tasks:'sshd',$(reboot)\ntasks:'sshd': x\n$(reboot): y\n"),
+                        ("one-line", "PLAN stack-unit (the unit changes); chrony (chrony changes)\n"),
+                        ("unexplained", "PLAN stack-unit,chrony\nstack-unit: the unit changes\n")):
+        q = Rig(tmp / f"plan-{label}")
+        q.touch("auto-said", said)
+        q.touch("auto-rc", "3")
+        rc, out = q.go()
+        issues = q.open_issues()
+        if rc != 1 or q.calls() or len(issues) != 1 or not issues[0]["title"].startswith("deploy-halt (input)") or "reboot" in issues[0]["body"] or "sshd" in issues[0]["body"] or "chrony" in issues[0]["body"]:
+            problems.append(f"{label}: a PLAN answer outside the names-line contract should open an input halt that quotes none of it: {rc} {issues} {out[-300:]}")
     e = Rig(tmp / "input-error")
     e.touch("auto-said", "the input builder broke at 10.20.30.40 for account 688090942172")
     e.touch("auto-rc", "2")
@@ -570,6 +630,10 @@ def plan_needed(tmp):
         problems.append(f"an input builder error should open one deploy-halt issue and deploy nothing: {rc} {out[-300:]}")
     elif "input builder broke" in issues[0]["body"] + out or "reason: input-error" not in issues[0]["body"]:
         problems.append(f"the input halt and the log should carry the reason code, not the builder's output: {issues[0]['body']} {out[-300:]}")
+    o = Rig(tmp / "order")
+    rc, out = o.go()
+    if rc != 0 or o.order() != ["runs", "auto_input", "evidence needs-snapshots", "evidence gate"]:
+        problems.append(f"a stack deploy should confirm the release, class the change, then ask needs-snapshots and the gate: {rc} {o.order()} {out[-300:]}")
     return problems
 
 
@@ -639,8 +703,8 @@ def stack_failure(tmp):
     if len(deps) != 1 or deps[0][1] != ["in_progress", "failure"]:
         problems.append(f"a failed rollout should record in progress, then failure: {deps}")
     rid = calls[0]["argv"][0] if calls else "?"
-    if "raw:" in out or "PASS U1: ok" not in out or "FAIL W8: these AWS credentials are account" not in out or any(s in out for s in SECRETS):
-        problems.append(f"the Actions log should carry only the rollout's step lines, scrubbed: {out}")
+    if "raw:" in out or "AWS credentials" in out or "the journal" in out or not {"U1 PASS", "W8 FAIL", "W8 STOP exit 1"} <= set(out.splitlines()) or any(s in out for s in SECRETS):
+        problems.append(f"the Actions log should carry only '<step> PASS|FAIL|STOP [exit n]' from the rollout and no free text: {out}")
     log = r.tmp / "logs" / f"{rid}.log"
     if not log.exists() or RAW not in log.read_text() or FAILING not in log.read_text() or oct(log.stat().st_mode & 0o777) != "0o600" or oct(log.parent.stat().st_mode & 0o777) != "0o700":
         problems.append(f"the full log should stay on the runner, mode 600 in a 700 directory: {log}")
@@ -680,6 +744,9 @@ def page_path(tmp):
     pages, stacks = r.calls("page-release.sh"), r.calls("pilot-rollout.sh")
     if rc != 0 or len(pages) != 1 or pages[0]["argv"] != [r.to] or stacks or pages[0]["head"] != r.to or pages[0]["dirty"]:
         problems.append(f"AUTO page should run page-release.sh on main's head from a clean checkout, and no rollout: {rc} {pages} {stacks} {out[-300:]}")
+    calls = r.lines("evidence-calls.jsonl")
+    if calls != [["page", r.to, r.release, r.release]]:
+        problems.append(f"AUTO page should ask only the page evidence, with the exchange and page releases, and never needs-snapshots or the full gate: {calls}")
     deps = deployment_states(r)
     if len(deps) != 2 or deps[-1][1] != ["in_progress", "success"] or not (deps[-1][2][-1] or "").startswith("page auto-"):
         problems.append(f"a page deploy should record its deployment as page: {deps}")
@@ -689,6 +756,24 @@ def page_path(tmp):
     stacks = r.calls("pilot-rollout.sh")
     if rc != 0 or len(stacks) != 1 or stacks[0]["release"] != r.release or stacks[0]["input"]["from"] != r.release:
         problems.append(f"after a page deploy the next stack deploy should start from the last stack release, whose images the host runs: {rc} {stacks} {out[-300:]}")
+    inputs = r.lines("auto-input-calls.jsonl")
+    if len(inputs) != 2 or "--page-live" in inputs[0] or "--page-live" not in inputs[1]:
+        problems.append(f"the stack deploy after a live page release should tell auto_input.py --page-live, and only then: {inputs}")
+    w = Rig(tmp / "page-wait", page=True)
+    w.deployed(w.release)
+    w.touch("auto-said", "AUTO page")
+    w.touch("page-evidence", "no")
+    w.run("ci.yml", w.to, status="in_progress", conclusion=None)
+    rc, out = w.go()
+    if rc != 0 or "WAIT CI running" not in out.splitlines() or w.calls() or w.state()["deployments"]:
+        problems.append(f"page evidence not yet there with CI running should print WAIT and deploy nothing: {rc} {out[-300:]}")
+    full = Rig(tmp / "page-full", page=True)
+    full.deployed(full.release)
+    full.touch("auto-said", "AUTO page")
+    full.touch("page-evidence", "full")
+    rc, out = full.go()
+    if rc != 0 or full.calls("page-release.sh") or len(full.calls("pilot-rollout.sh")) != 1 or "evidence needs-snapshots" not in full.order():
+        problems.append(f"page evidence that needs the full path should deploy as a stack, through needs-snapshots and the gate, without page-release.sh: {rc} {full.order()} {out[-300:]}")
     a = Rig(tmp / "page-absent")
     a.touch("auto-said", "AUTO page")
     rc, out = a.go()
@@ -771,15 +856,18 @@ def unresolved_deployments_block(tmp):
 
 def desktop_conditions_wait(tmp):
     problems = []
-    for n, reason in enumerate(("it is 1100 in Sydney, between 10:30 and 13:30, when Timeshift runs on this box", "a timeshift process is running on this box",
-                                "io pressure avg60 is 25.00 on this box, not under 20", "containers are running on this box: some-other-stack-web-1",
-                                "the rollout's longest path, 9425 s, from 0900 would reach 1030 in Sydney, when Timeshift runs on this box")):
+    for n, (reason, code) in enumerate((("it is 1100 in Sydney, between 10:30 and 13:30, when Timeshift runs on this box", "timeshift-window"),
+                                        ("a timeshift process is running on this box", "timeshift"),
+                                        ("io pressure avg60 is 25.00 on this box, not under 20", "io-pressure"),
+                                        ("containers are running on this box: some-other-stack-web-1", "containers"),
+                                        ("the rollout's longest path, 9425 s, from 0900 would reach 1030 in Sydney, when Timeshift runs on this box", "horizon"),
+                                        ("something the script has not met", "busy"))):
         r = Rig(tmp / f"wait-{n}", page=True)
         r.touch("idle-out", f"WAIT {reason}\n")
         r.touch("idle-rc", "3")
         rc, out = r.go()
-        if rc != 0 or f"WAIT {reason}" not in out.splitlines() or r.calls("pilot-rollout.sh") or r.calls("page-release.sh") or r.state()["deployments"] or r.open_issues():
-            problems.append(f"a box that is not idle ({reason}) should print its WAIT line and exit 0 with no rollout, no deployment and no issue: {rc} {out[-300:]}")
+        if rc != 0 or f"WAIT idle {code}" not in out.splitlines() or reason in out or "some-other-stack" in out or r.calls("pilot-rollout.sh") or r.calls("page-release.sh") or r.state()["deployments"] or r.open_issues():
+            problems.append(f"a box that is not idle ({reason}) should print 'WAIT idle {code}', no free text, and exit 0 with no rollout, no deployment and no issue: {rc} {out[-300:]}")
         if not r.lines("auto-input-calls.jsonl") or len(r.calls("pilot-rollout.sh idle")) != 1:
             problems.append(f"the idle question comes after the input and before anything is recorded: {r.calls()}")
     p = Rig(tmp / "wait-page", page=True)
@@ -814,25 +902,73 @@ def refusals_fail_hard(tmp):
     d = Rig(tmp / "down")
     d.touch("gh-down")
     rc, out = d.go()
-    if rc == 0 or d.calls():
-        problems.append(f"GitHub not answering should fail the run, not deploy or pass: {rc} {out[-200:]}")
+    if rc == 0 or d.calls() or "Server Error" in out:
+        problems.append(f"GitHub not answering should fail the run with no free text from gh, not deploy or pass: {rc} {out[-200:]}")
     return problems
 
 
-def integration_with_the_real_interfaces(tmp):
+def bootstrap_needs_the_host(tmp):
+    problems = []
+    r = Rig(tmp / "bootstrap")
+    rc, out = r.go()
+    runs = r.calls("pilot-rollout.sh runs")
+    if rc != 0 or len(runs) != 1 or runs[0]["argv"][1:] != ["runs", r.release] or runs[0]["profile"] != "fbx-pilot" or runs[0]["agent"] or len(r.calls("pilot-rollout.sh")) != 1:
+        problems.append(f"with no deployment recorded, the pointer file's release should be confirmed by the host first, then deployed: {rc} {runs} {out[-300:]}")
+    rc, out = r.go()
+    if len(r.calls("pilot-rollout.sh runs")) != 1:
+        problems.append(f"once a deployment is recorded the host is not asked again: {r.calls('pilot-rollout.sh runs')}")
+    x = Rig(tmp / "bootstrap-differs")
+    x.touch("needs", "yes Cargo.lock changed")
+    x.touch("runs-out", "DIFFERS live is not the release: fbx-exchange runs sha256:abc at 10.1.2.3\n")
+    x.touch("runs-rc", "3")
+    rc, out = x.go()
+    issues = x.open_issues()
+    if rc != 1 or x.calls() or x.state()["dispatches"] or x.lines("auto-input-calls.jsonl") or x.lines("evidence-calls.jsonl") or len(issues) != 1 \
+            or not issues[0]["title"].startswith("deploy-halt (bootstrap)") or "reason: bootstrap-unconfirmed" not in issues[0]["body"] \
+            or "10.1.2.3" in issues[0]["body"] + out or "sha256:abc" in issues[0]["body"] + out:
+        problems.append(f"a host that does not run the pointer file's release should halt with a fixed reason before any input, evidence or snapshot dispatch: {rc} {issues} {out[-300:]}")
+    u = Rig(tmp / "bootstrap-unreachable")
+    u.touch("runs-out", "FAIL runs: the host's facts.sh exited non-zero\n")
+    u.touch("runs-rc", "1")
+    rc, out = u.go()
+    if rc != 1 or u.calls() or u.state()["dispatches"] or u.lines("auto-input-calls.jsonl") or u.state()["deployments"]:
+        problems.append(f"a host that cannot be asked should fail the run closed, before anything else: {rc} {out[-300:]}")
+    return problems
+
+
+def real_missing():
     needed = [ROOT / "deploy" / "aws" / "rollout" / "auto_input.py", ROOT / "deploy" / "aws" / "pilot-settings.json"]
     missing = [str(p.relative_to(ROOT)) for p in needed if not p.is_file()]
     if "needs-snapshots" not in (HERE / "ci_release_evidence.py").read_text():
         missing.append("the needs-snapshots subcommand of check/ci_release_evidence.py")
+    return missing
+
+
+def evidenced(r):
+    r.deployed(r.release)
+    classes = __import__("tomllib").loads((r.seed / "check" / "ci_classes.toml").read_text())["classes"]
+    r.run("ci.yml", r.to, event="schedule", jobs=sorted(set(classes["full"]) | {"changes", "docs", "ci-gate"}))
+    r.run("upgrade-snapshots.yml", r.to, event="schedule", jobs=["upgrade-snapshots"])
+
+
+def unit_and_chrony(seed):
+    unit = seed / "deploy" / "aws" / "fbx-pilot.service"
+    text = unit.read_text()
+    if text.count("Description=") != 1:
+        raise AssertionError("deploy/aws/fbx-pilot.service holds no single Description line")
+    unit.write_text(text.replace("Description=", "Description=Renamed: ", 1))
+    chrony = seed / "deploy" / "aws" / "chrony.host.conf"
+    chrony.write_text(chrony.read_text() + "\n")
+
+
+def integration_with_the_real_interfaces(tmp):
+    missing = real_missing()
     if missing:
         print(f"integration_with_the_real_interfaces could not run: {', '.join(missing)} not in this tree")
         return [f"could not run: {', '.join(missing)} not in this tree; this case needs the evidence and input slices merged"]
     problems = []
     r = Rig(tmp / "integration", real=True)
-    r.deployed(r.release)
-    classes = __import__("tomllib").loads((r.seed / "check" / "ci_classes.toml").read_text())["classes"]
-    r.run("ci.yml", r.to, event="schedule", jobs=sorted(set(classes["full"]) | {"changes", "docs", "ci-gate"}))
-    r.run("upgrade-snapshots.yml", r.to, event="schedule", jobs=["upgrade-snapshots"])
+    evidenced(r)
     rc, out = r.go()
     calls = r.calls("pilot-rollout.sh")
     if rc != 0 or len(calls) != 1 or calls[0]["argv"][2] != r.to or calls[0]["input"]["from"] != r.release:
@@ -844,6 +980,35 @@ def integration_with_the_real_interfaces(tmp):
     if [d[1] for d in deployment_states(r)][-1:] != [["in_progress", "success"]]:
         problems.append(f"the integration deploy should end recorded as success: {deployment_states(r)}")
     return problems
+
+
+def integration_plan_then_accept(tmp):
+    missing = real_missing()
+    if missing:
+        print(f"integration_plan_then_accept could not run: {', '.join(missing)} not in this tree")
+        return [f"could not run: {', '.join(missing)} not in this tree; this case needs the evidence and input slices merged"]
+    r = Rig(tmp / "integration-plan", real=True, real_change=unit_and_chrony)
+    evidenced(r)
+    rc, out = r.go()
+    issues = r.open_issues()
+    stops = [ln[len("stops: "):] for ln in (issues[0]["body"].splitlines() if issues else []) if ln.startswith("stops: ")]
+    if rc != 1 or r.calls() or len(issues) != 1 or len(stops) != 1 or len(stops[0].split(",")) < 2 or "stack-unit" not in stops[0].split(","):
+        return [f"the real auto_input.py should answer PLAN for a unit and chrony change, and the halt should list at least two bare stop names: {rc} {issues} {out[-600:]}"]
+    names = stops[0]
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": ",".join(names.split(",")[:-1])})
+    problems = []
+    if rc != 1 or r.calls() or len(r.open_issues()) != 1:
+        problems.append(f"a dispatch whose accept lacks one stop name should refuse: {rc} {out[-300:]}")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": names})
+    calls = r.calls("pilot-rollout.sh")
+    if rc != 0 or len(calls) != 1 or calls[0]["argv"][2] != r.to or r.open_issues():
+        return problems + [f"a dispatch with exactly the halt's stop names should deploy and close the halt: {rc} {[c['argv'] for c in calls]} {out[-600:]}"]
+    kept = r.tmp / "logs" / f"{calls[0]['argv'][0]}.input.json"
+    checked = subprocess.run([sys.executable, "-I", str(r.checkout / "deploy" / "aws" / "rollout" / "tasks.py"), str(kept), r.to], capture_output=True, text=True, cwd=r.checkout)
+    if checked.returncode != 0:
+        problems.append(f"the accepted input should pass the real tasks.py: {checked.stdout}{checked.stderr}")
+    return problems
+
 
 
 def expression(text, ctx):
@@ -882,8 +1047,8 @@ def workflow_reads_only_main(tmp):
     if j.get("runs-on") != "fbx-deploy" or j.get("environment") != {"name": "pilot", "deployment": False} \
             or j.get("concurrency") != {"group": "deploy-pilot", "cancel-in-progress": False}:
         problems.append(f"the job should run on fbx-deploy alone, in environment pilot without an automatic deployment, one at a time: {j.get('runs-on')} {j.get('environment')} {j.get('concurrency')}")
-    if j.get("permissions") != {"actions": "write", "contents": "read", "deployments": "write", "issues": "write"}:
-        problems.append(f"the job should hold only actions write, contents read, deployments write and issues write: {j.get('permissions')}")
+    if j.get("permissions") != {"actions": "write", "checks": "read", "contents": "read", "deployments": "write", "issues": "write"}:
+        problems.append(f"the job should hold only actions write, checks read, contents read, deployments write and issues write: {j.get('permissions')}")
     steps = j.get("steps") or []
     if len(steps) != 2 or not PIN.fullmatch(str(steps[0].get("uses"))) or steps[0].get("with", {}).get("ref") != "refs/heads/main" or steps[0].get("with", {}).get("fetch-depth") != 0 \
             or steps[1].get("run") != "deploy/aws/auto-deploy.sh" or steps[1].get("env", {}).get("FBX_DEPLOY_ACCEPT") != "${{ inputs.accept }}":
@@ -927,8 +1092,8 @@ def workflow_reads_only_main(tmp):
 
 
 CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed, plan_needed, stack_success,
-         stack_failure, page_path, unresolved_deployments_block, desktop_conditions_wait, refusals_fail_hard, workflow_reads_only_main,
-         integration_with_the_real_interfaces)
+         stack_failure, page_path, unresolved_deployments_block, desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
+         workflow_reads_only_main, integration_with_the_real_interfaces, integration_plan_then_accept)
 
 
 def main():

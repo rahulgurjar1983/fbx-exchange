@@ -637,11 +637,16 @@ jobs:
       cancel-in-progress: false
     timeout-minutes: 600
     permissions:
+      actions: write
+      checks: read
       contents: read
+      deployments: write
+      issues: write
     steps:
       - uses: actions/checkout@{PIN}
       - run: deploy/aws/auto-deploy.sh
 """
+DEPLOY_GRANTS = "are not exactly {'actions': 'write', 'checks': 'read', 'contents': 'read', 'deployments': 'write', 'issues': 'write'}"
 INFRA = (DEPLOY.replace("name: deploy-pilot", "name: infra-pilot").replace(DEPLOY_ON, 'on:\n  push:\n    branches: [main]\n    paths:\n      - deploy/aws/terraform/**\n  schedule:\n    - cron: "37 4 * * *"\n')
          .replace("permissions: {}\n", "permissions:\n  contents: read\nconcurrency:\n  group: deploy-pilot\n  cancel-in-progress: false\n")
          .replace("    concurrency:\n      group: deploy-pilot\n      cancel-in-progress: false\n", ""))
@@ -653,6 +658,11 @@ DEPLOY_PUSH = "runs for a push only to main"
 DEPLOY_LANE = "not group 'deploy-pilot' with cancel-in-progress: false"
 
 DEPLOY_PLANTS = {
+    "the deploy job without checks: read, which the evidence gate needs for job annotations": (DEPLOY.replace("      checks: read\n", ""), DEPLOY_GRANTS),
+    "the deploy job with checks: write": (DEPLOY.replace("      checks: read\n", "      checks: write\n"), DEPLOY_GRANTS),
+    "the deploy job with contents: write": (DEPLOY.replace("      contents: read\n", "      contents: write\n"), DEPLOY_GRANTS),
+    "the deploy job with pull-requests: write too": (DEPLOY.replace("      issues: write\n", "      issues: write\n      pull-requests: write\n"), DEPLOY_GRANTS),
+    "the deploy job with write-all": (DEPLOY.replace("    permissions:\n      actions: write\n      checks: read\n      contents: read\n      deployments: write\n      issues: write\n", "    permissions: write-all\n"), DEPLOY_GRANTS),
     "the deploy job asking for self-hosted too, which the deploy runner does not carry": (DEPLOY.replace("runs-on: fbx-deploy", "runs-on: [self-hosted, fbx-deploy]"), DEPLOY_ALONE),
     "the deploy job on the fleet": (DEPLOY.replace("runs-on: fbx-deploy", f"runs-on: {FLEET}"), DEPLOY_ALONE),
     "the deploy job on a hosted runner": (DEPLOY.replace("runs-on: fbx-deploy", "runs-on: ubuntu-24.04"), DEPLOY_ALONE),
