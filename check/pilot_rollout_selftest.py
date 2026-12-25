@@ -187,6 +187,13 @@ if [ "${!#}" = https://pilot.fbatchex.com/v1/live ]; then
   printf '%s' "$answer"; [ "$answer" != 000 ] || exit 28; exit 0
 fi
 printf 'curl %s\n' "$*" >> "$FAKE/log"
+out=""; headers=""; prev=""; for a in "$@"; do [ "$prev" != -o ] || out="$a"; [ "$prev" != -D ] || headers="$a"; prev="$a"; done
+if [ -n "$out" ] && [ -d "$FAKE/site" ]; then
+  site="$FAKE/site"; n="$(cat "$FAKE/calls-page" 2>/dev/null || echo 0)"; [ ! -d "$FAKE/site-$n" ] || site="$FAKE/site-$n"
+  url="${!#}"; path="${url#https://pilot.fbatchex.com/}"; path="${path%%\?*}"; cp "$site/${path:-index.html}" "$out"
+  if [ -n "$headers" ]; then if [ -e "$FAKE/no-cache-header-$n" ]; then printf 'HTTP/2 200\r\n\r\n' > "$headers"; else printf 'HTTP/2 200\r\ncache-control: no-cache\r\n\r\n' > "$headers"; fi; fi
+  printf 200; exit 0
+fi
 if [ -e "$FAKE/curl-clock-ms" ]; then echo $(( $(cat "$FAKE/curl-clock-ms") + 500 )) > "$FAKE/curl-clock-ms"; fi
 if [ -e "$FAKE/exchange-down" ] && [ "${!#}" = https://pilot.fbatchex.com/v1/markets ]; then printf '502 0'; exit 0; fi
 if [ -e "$FAKE/records-out-after" ] && [ "${!#}" = https://pilot.fbatchex.com/v1/markets ]; then
@@ -231,6 +238,7 @@ if [[ "$*" == *"bash -s"* ]]; then
   phase=before; [ -e "$FAKE/upgraded" ] && phase=after
   [ ! -e "$FAKE/ssh-fail-$name" ] || { echo "ssh: connect to host failed" >&2; exit 255; }
   n=$(( $(cat "$FAKE/calls-$name" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/calls-$name"
+  if [ -e "$FAKE/hang-$name.$n" ]; then echo x > "$FAKE/hanging"; sleep 30; fi
   f="$FAKE/host/$phase/$name.txt"; [ ! -f "$FAKE/host/$phase/$name.$n.txt" ] || f="$FAKE/host/$phase/$name.$n.txt"
   [ -f "$f" ] || { echo "fake host: no $f" >&2; exit 3; }
   cat "$f"
@@ -305,6 +313,7 @@ class Rig:
         for phase in ("before", "after"):
             (self.fake / "host" / phase).mkdir(parents=True, exist_ok=True)
             (self.fake / "host" / phase / "facts.txt").write_text(canned(phase, COMMIT)["facts"])
+            (self.fake / "host" / phase / "lock.txt").write_text(canned(phase, COMMIT)["lock"])
 
     def bucket(self, name, rows):
         (self.fake / f"bucket-{name}").write_text("".join("\t".join(r) + "\n" for r in rows))
@@ -1074,6 +1083,7 @@ def canned(phase, commit):
                         "BACKUP_TOOLS timeout ionice pg_dump\nBACKUP_PRECHECK ok\nDONE\n",
         "prepull": "".join(f"PULL rc=0 1.3 s {REGISTRY}/{r}@{digest(r, commit)} present=1\n" for r in REPO_VARS) + "DONE\n",
         "disk": "DISK_AVAIL_KB 13000000\nDONE\n",
+        "lock": "LOCK taken rollout\nDONE\n",
         "feedback-count": "FEEDBACK_UNLISTED 2 SMOKE 2\nDONE\n",
     }
 
@@ -2321,7 +2331,7 @@ def roll_host_script_arguments(rig):
     for line in lines:
         parts = line.split(" ", 2)
         name, args = parts[1], (parts[2] if len(parts) > 2 else "").split()
-        want = {"facts": [["r"]], "chain": None, "backup": [["r", "run"]], "prepull": None}.get(name, [[]])
+        want = {"facts": [["r"]], "chain": None, "backup": [["r", "run"]], "prepull": None, "lock": [["take", "rollout-r"], ["drop", "rollout-r"]]}.get(name, [[]])
         if name == "chain":
             ok = len(args) == 1 and args[0].isdigit()
         elif name == "prepull":
@@ -2332,6 +2342,9 @@ def roll_host_script_arguments(rig):
             problems.append(f"{name}.sh got the arguments {args}: the host script's first argument must be its own first input, not its name")
     if not lines:
         problems.append("no host script ran")
+    for mode in ("take", "drop"):
+        if f"hostscript lock {mode} rollout-r" not in lines:
+            problems.append(f"the rollout should {mode} the host lock under its own id (lock.sh {mode} rollout-r), so a page release cannot run while it is open: {sorted(set(lines))[:8]}")
     check("R.21", "each_host_script_gets_its_own_arguments_first", problems)
 
 
@@ -2361,6 +2374,18 @@ if "restart" in st and a[:1] == ["inspect"] and a[3:4] == ["fbx-exchange-1"]:
         if phase == "new":
             bump("new-calls")
     open(os.path.join(root, "last-phase"), "w").write(phase)
+if a[0] == "inspect" and a[1] != "-f":
+    out = []
+    for name in a[1:]:
+        c = st["containers"][name]
+        cfg = c.get("inspect", {})
+        out.append({"Name": "/" + name, "Id": c.get("cid", name), "Image": c.get("id", ""),
+                    "Config": {"Image": c.get("ref", ""), "Labels": c.get("labels", {}), "Env": c.get("env", []), "Entrypoint": cfg.get("entrypoint"),
+                               "Cmd": cfg.get("command"), "User": cfg.get("user", "")},
+                    "HostConfig": {"NetworkMode": cfg.get("network_mode", "fbx_default"), "ReadonlyRootfs": cfg.get("read_only", False), "Tmpfs": cfg.get("tmpfs")},
+                    "Mounts": cfg.get("mounts", [])})
+    print(json.dumps(out))
+    sys.exit(0)
 if a[0] == "inspect":
     fmt, name = a[2], a[3]
     c = st["containers"].get(name)
@@ -2371,17 +2396,46 @@ if a[0] == "inspect":
     if c is None:
         sys.exit(f"Error: No such object: {name}")
     out = fmt
-    for token, value in (("{{range .Config.Env}}{{println .}}{{end}}", "".join(e + "\n" for e in c.get("env", []))),
+    for label, value in c.get("labels", {}).items():
+        out = out.replace('{{ index .Config.Labels "%s" }}' % label, value)
+    for token, value in (("{{.Name}}", "/" + name), ("{{.Id}}", c.get("cid", name)),
+                         ("{{range .Config.Env}}{{println .}}{{end}}", "".join(e + "\n" for e in c.get("env", []))),
                          ("{{.RestartCount}}", str(c.get("restarts", 0))), ("{{.State.StartedAt}}", c.get("started", "2026-12-08T22:42:27.294Z")),
                          ("{{.Config.Image}}", c.get("ref", "")), ("{{.Image}}", c.get("id", "")), ("{{.State.Pid}}", str(c.get("pid", 0))),
                          ("{{.State.Health.Status}}", "healthy"), ("{{.State.Status}}", "running")):
         out = out.replace(token, value)
     print(out)
+elif a[:2] == ["image", "inspect"] and a[2] != "-f":
+    print(json.dumps([{"Id": ref, "Config": st.get("image_cfg", {}).get(ref, {})} for ref in a[2:]]))
 elif a[:2] == ["image", "inspect"]:
     ref = a[-1]
     if ref not in st["images"]:
         sys.exit(f"Error: No such image: {ref}")
-    print(st["images"][ref])
+    print(st.get("revisions", {}).get(ref, "") if "Labels" in a[3] else st["images"][ref])
+elif a[0] == "pull":
+    st["images"][a[-1]] = "sha256:pulled"
+    json.dump(st, open(os.path.join(root, "state.json"), "w"))
+elif a[0] == "compose":
+    env = {}
+    for i, w in enumerate(a[:-1]):
+        if w == "--env-file":
+            env.update(dict(l.split("=", 1) for l in open(a[i + 1]).read().splitlines() if "=" in l))
+    front = env.get("FBX_PAGE_IMAGE") or env["FBX_FRONT_IMAGE"]
+    if "--format" in a:
+        model = json.loads(json.dumps(st["model"]))
+        for name, image in (("front", front), ("net", env["FBX_FRONT_IMAGE"]), ("exchange", env["FBX_EXCHANGE_IMAGE"])):
+            model[name]["image"] = image
+        print(json.dumps({"services": model}))
+    elif a[-5:] == ["up", "-d", "--no-deps", "--no-build", "front"]:
+        fails = st.pop("up_fails", None)
+        if fails != "before":
+            c = st["containers"]["fbx-front-1"]
+            c.update({"ref": front, "id": st["images"][front], "cid": "front-made-again-" + front[-6:]})
+        json.dump(st, open(os.path.join(root, "state.json"), "w"))
+        if fails:
+            sys.exit("Error response from daemon: planted failure")
+    else:
+        sys.exit(f"fake docker: unexpected compose {a}")
 elif a[0] == "logs":
     sys.stdout.write(st["logs"].get(a[-1], ""))
 elif a[0] == "ps":
@@ -2713,6 +2767,9 @@ FAKE_UNIT = r"""#!/usr/bin/env python3
 import json, os, sys
 root = os.environ["FAKE_HOST"]
 st = json.load(open(os.path.join(root, "state.json")))
+if "EnvironmentFiles" in sys.argv:
+    print(st.get("envfiles", ""))
+    sys.exit(0)
 r = st.get("restart")
 if not r:
     print("active")
@@ -5904,6 +5961,451 @@ def a_commit_in_a_temp_clone_starts_no_background_git_clean_up(rig):
     check("R.50", "a_commit_in_a_temp_clone_starts_no_background_git_clean_up", problems)
 
 
+PAGE_HEAD = "9" * 40
+PAGE_INDEX = ('<!doctype html><link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/app.css">'
+              '<script src="/vendor/qrcode.js"></script><script src="/app.js"></script>\n')
+
+
+def page_listings(sha, crates="c" * 40):
+    return {f"{GH_REPO}/contents?ref={sha}": [{"name": n, "sha": h} for n, h in (("crates", crates), ("Cargo.lock", "1" * 40), ("README.md", "2" * 40))],
+            f"{GH_REPO}/contents/deploy?ref={sha}": [{"name": n, "sha": h} for n, h in (("front", "3" * 40), ("compose.yaml", "4" * 40), ("aws", sha))],
+            f"{GH_REPO}/contents/check?ref={sha}": [{"name": n, "sha": h} for n, h in (("page_e2e", "5" * 40), ("pilot_rollout_selftest.py", sha))]}
+
+
+def page_rig(rig, name, change=None):
+    r = RollRig(rig.tmp / name)
+    site = r.root / "deploy" / "front" / "site"
+    (site / "vendor").mkdir(parents=True)
+    shutil.copy(ROOT / "deploy" / "front" / "fingerprint.sh", site.parent / "fingerprint.sh")
+    for f, body in (("index.html", PAGE_INDEX), ("app.css", "body { color: #111 }\n"), ("app.js", "console.log('old')\n"), ("openapi.json", "{}\n"),
+                    ("icon.svg", "<svg/>\n"), ("vendor/qrcode.js", "function qrcode() {}\n")):
+        (site / f).write_text(body)
+    if (AWS / "page-release.sh").is_file():
+        shutil.copy(AWS / "page-release.sh", r.repo / "page-release.sh")
+    r.git("add", "-A")
+    r.git("commit", "-q", "-m", "page old")
+    r.old = r.git("rev-parse", "HEAD").strip()
+    change = change or {"deploy/front/site/app.js": "console.log('new')\n", "deploy/front/site/vendor/qrcode.js": "function qrcode() { return 1 }\n",
+                        "README.md": "the page shows more\n", "check/page_e2e/browser.py": "print('new journey')\n"}
+    for path, body in change.items():
+        (r.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (r.root / path).write_text(body)
+    r.git("add", "-A")
+    r.git("commit", "-q", "-m", "page new")
+    r.new = r.git("rev-parse", "HEAD").strip()
+    r.git("push", "-q", "origin", "main")
+    front = f"{REGISTRY}/fbx-front@{digest('fbx-front', r.old)}"
+    r.image = f"{REGISTRY}/fbx-front@{digest('fbx-front', r.new)}"
+    before = r.fake / "host" / "before"
+    (before / "page.1.txt").write_text(f"PAGE exchange {REGISTRY}/fbx-exchange@{digest('fbx-exchange', r.old)} {r.old}\nPAGE front {front} {r.old}\n"
+                                       f"PAGE base {front}\nPAGE env none\nPAGE unit reads /opt/fbx/page.env\nDONE\n")
+    (before / "page.2.txt").write_text(f"PAGE switched {r.image} {r.new}\nDONE\n")
+    (before / "page.3.txt").write_text(f"PAGE switched {front} {r.old}\nDONE\n")
+    for n, commit in ((2, r.new), (3, r.old)):
+        page_built(r, commit, r.fake / f"site-{n}")
+    (r.fake / "site").mkdir()
+    jobs = [{"name": n, "conclusion": "success"} for n in ("changes", "docs", "page-main", "page-funds", "ci-gate")]
+    r.gh = {f"{GH_REPO}/compare/{r.new}...main": {"status": "identical", "files": []},
+            f"{GH_REPO}/compare/{r.old}...{r.new}": {"status": "ahead", "files": [{"filename": p} for p in sorted(change)]},
+            f"{GH_REPO}/commits/{r.new}/pulls": [{"number": 600, "merge_commit_sha": r.new, "merged_at": "2026-12-24T01:00:00Z", "head": {"sha": PAGE_HEAD}}],
+            f"{GH_REPO}/actions/workflows/ci.yml/runs?head_sha={PAGE_HEAD}&event=pull_request&status=completed&per_page=100":
+                {"workflow_runs": [{"id": 61, "event": "pull_request", "head_sha": PAGE_HEAD, "path": ".github/workflows/ci.yml",
+                                    "conclusion": "success", "created_at": "2026-12-24T00:30:00Z"}]},
+            f"{GH_REPO}/actions/runs/61/jobs?per_page=100": {"jobs": jobs},
+            GH_RUNS: {"total_count": 0, "workflow_runs": []},
+            **page_listings(r.new), **page_listings(PAGE_HEAD)}
+    (r.fake / "gh.json").write_text(json.dumps(r.gh))
+    return r
+
+
+def page_built(r, commit, dest):
+    work = dest.parent / f"built-{commit}"
+    work.mkdir(exist_ok=True)
+    subprocess.run(["bash", "-c", 'git -C "$1" archive "$2" deploy/front/site | tar -x -C "$3" && sh "$4" "$3/deploy/front/site"', "_",
+                    str(r.root), commit, str(work), str(ROOT / "deploy" / "front" / "fingerprint.sh")], check=True)
+    shutil.copytree(work / "deploy" / "front" / "site", dest)
+
+
+def page_go(r, path=None):
+    (r.fake / "log").write_text("")
+    env = {**os.environ, **r.env, "PATH": path or f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config),
+           "AWS_PROFILE": "fbx-pilot"}
+    p = subprocess.run([shutil.which("bash"), str(r.repo / "page-release.sh"), r.new], env=env, capture_output=True, text=True, timeout=120,
+                       check=False, cwd=r.root)
+    return p.returncode, p.stdout, p.stderr
+
+
+def page_lines(r):
+    p = r.config / "pilot-page-releases.jsonl"
+    return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+
+def page_release_ships_a_page_only_change(rig):
+    problems = []
+    r = page_rig(rig, "released")
+    rc, out, err = page_go(r)
+    said = out + err
+    if rc != 0 or "PASS page-release" not in said:
+        problems.append(f"a page-only change with green page jobs should be released: {rc} {said[-500:]}")
+    if f"push-images.sh {r.new} pilot front" not in r.log():
+        problems.append(f"it should build and push the front image alone for {r.new}: {r.log()[-300:]}")
+    locks = r.hostscript_args("lock")
+    if r.hostscript_args("page") != ["facts", f"switch {r.image} {r.new}"]:
+        problems.append(f"it should read the host, then switch the front alone to {r.image} by its digest: {r.hostscript_args('page')}")
+    if len(locks) != 2 or not locks[0].startswith("take page-release-") or locks[1] != "drop " + locks[0].split()[1]:
+        problems.append(f"it should take the host lock under its own name first and drop the same lock at the end: {locks}")
+    ssh = [l for l in r.log().splitlines() if l.startswith("ssh ")]
+    if set(r.ssh_names()) != {"page", "lock"} or len(ssh) != 4 or "pilot-play.sh" in r.log():
+        problems.append(f"it should reach the host only through lock.sh and page.sh, never the play, the exchange, postgres, the journal, backups or snapshots: {r.ssh_names()} {ssh}")
+    fetched = [l.split()[-1] for l in r.log().splitlines() if l.startswith("curl ")]
+    paths = sorted(f.split("?")[0] for f in fetched[1:])
+    if fetched[:1] != ["https://pilot.fbatchex.com/"] or paths != [f"https://pilot.fbatchex.com/{p}" for p in ("app.css", "app.js", "icon.svg", "vendor/qrcode.js")] \
+            or not all(re.search(r"\?v=[0-9a-f]{64}$", f) for f in fetched[1:]):
+        problems.append(f"it should fetch / and every address the built index.html loads, with its ?v= fingerprint: {fetched}")
+    lines = page_lines(r)
+    if len(lines) != 1 or lines[0].get("result") != "released" or lines[0].get("commit") != r.new or lines[0].get("from_page") != r.old:
+        problems.append(f"the operator log should keep one released line naming the commit and the page before it: {lines}")
+    check("G.1", "a_page_only_change_with_green_page_jobs_is_released_to_the_front_alone_and_proved_at_every_address_the_page_loads", problems)
+
+
+def page_release_refuses_a_rust_change(rig):
+    problems = []
+    for path in ("crates/fbx-core/src/lib.rs", "deploy/front/site/openapi.json", "deploy/front/site/docs/index.html", "deploy/front/site/terms/index.html",
+                 "deploy/front/site/llms.txt", "deploy/aws/pilot-release", "deploy/aws/rollout/routes.json", "check/pilot_rollout_smoke.py", "docs/pilot-runbook.md"):
+        r = page_rig(rig, "refused-" + re.sub(r"[^a-z0-9]+", "-", path), {"deploy/front/site/app.js": "console.log('new')\n", path: "changed\n"})
+        rc, out, err = page_go(r)
+        if rc != 3 or "use the full rollout" not in err or path not in err:
+            problems.append(f"a change holding {path} should be refused with exit 3, naming it and the full rollout: {rc} {(out + err)[-300:]}")
+        if "push-images.sh" in r.log() or "switch" in " ".join(r.hostscript_args("page")) or page_lines(r):
+            problems.append(f"with {path} changed nothing should be built, switched or logged: {r.log()[-300:]}")
+    check("G.2", "a_change_outside_the_page_files_a_page_release_may_change_is_refused_with_use_the_full_rollout", problems)
+
+
+def page_release_needs_green_page_jobs(rig):
+    problems = []
+    r = page_rig(rig, "red")
+    r.gh[f"{GH_REPO}/actions/runs/61/jobs?per_page=100"]["jobs"][3]["conclusion"] = "failure"
+    (r.fake / "gh.json").write_text(json.dumps(r.gh))
+    rc, out, err = page_go(r)
+    if rc == 0 or "no page evidence" not in err or "page-funds failure" not in err:
+        problems.append(f"page jobs not green should be refused, naming the job: {rc} {(out + err)[-400:]}")
+    if "push-images.sh" in r.log() or "switch" in " ".join(r.hostscript_args("page")):
+        problems.append(f"nothing should be built or switched: {r.log()[-300:]}")
+    check("G.3", "a_page_change_whose_page_jobs_are_not_green_is_refused", problems)
+
+
+def page_release_rolls_back_a_page_that_differs(rig):
+    problems = []
+    for name, plant, says in (("app", lambda r: (r.fake / "site-2" / "app.js").write_text("console.log('other')\n"), "is not byte-identical"),
+                              ("vendor", lambda r: (r.fake / "site-2" / "vendor" / "qrcode.js").write_text("function other() {}\n"), "vendor/qrcode.js?v="),
+                              ("cache", lambda r: (r.fake / "no-cache-header-2").touch(), "Cache-Control: no-cache")):
+        r = page_rig(rig, "differs-" + name)
+        plant(r)
+        rc, out, err = page_go(r)
+        if rc != 1 or says not in err or "ROLLED BACK" not in err:
+            problems.append(f"{name}: a live address unlike the commit's build should fail the proof, roll back and say so: {rc} {(out + err)[-500:]}")
+        if r.hostscript_args("page") != ["facts", f"switch {r.image} {r.new}", "switch base"]:
+            problems.append(f"{name}: it should put the previous front image back: {r.hostscript_args('page')}")
+        if [l.get("result") for l in page_lines(r)] != ["rolled back"]:
+            problems.append(f"{name}: the operator log should say rolled back: {page_lines(r)}")
+    check("G.4", "a_failed_proof_at_any_address_the_page_loads_puts_the_previous_front_image_back_proves_it_and_says_so", problems)
+
+
+def page_release_needs_every_tool(rig):
+    problems = []
+    r = page_rig(rig, "tools")
+    farm = r.tmp / "farm"
+    farm.mkdir()
+    for tool in ("bash", "env", "git", "grep", "mktemp", "python3", "sed", "sh", "sha256sum", "tar", "cat", "cut", "head", "tail", "tr"):
+        (farm / tool).symlink_to(shutil.which(tool))
+    rc, out, err = page_go(r, path=f"{r.bin}:{farm}")
+    if rc == 0 or "cmp is required" not in err or r.log().strip():
+        problems.append(f"with cmp missing it should stop before acting, naming cmp: {rc} {(out + err)[-300:]} {r.log()[-200:]}")
+    check("G.5", "a_missing_tool_stops_the_page_release_before_it_acts", problems)
+
+
+def page_release_needs_the_job_inputs_of_the_target(rig):
+    problems = []
+    r = page_rig(rig, "moved")
+    r.gh.update(page_listings(PAGE_HEAD, crates="d" * 40))
+    (r.fake / "gh.json").write_text(json.dumps(r.gh))
+    rc, out, err = page_go(r)
+    if rc != 1 or "no page evidence" not in err or "other page job inputs" not in err or "crates" not in err:
+        problems.append(f"page jobs that ran on other crates than the target's should be refused, naming crates: {rc} {(out + err)[-400:]}")
+    if "push-images.sh" in r.log() or "switch" in " ".join(r.hostscript_args("page")):
+        problems.append(f"nothing should be built or switched: {r.log()[-300:]}")
+    check("G.9", "page_jobs_that_tested_other_crates_or_build_files_than_the_target_are_not_page_evidence", problems)
+
+
+def page_release_waits_for_the_host_lock(rig):
+    problems = []
+    for holder in ("rollout 2026-12-24T03:00:00Z", "page-release-20261224030000-77 2026-12-24T03:00:00Z"):
+        r = page_rig(rig, "locked-" + holder.split()[0][:12])
+        (r.fake / "host" / "before" / "lock.txt").write_text(f"LOCK refused: /opt/fbx/release.lock is held by {holder}\n")
+        (r.fake / "host" / "rc-lock").write_text("1\n")
+        rc, out, err = page_go(r)
+        if rc != 1 or "host lock is held" not in err or holder not in err:
+            problems.append(f"with the lock held by {holder} the page release should refuse, naming the holder: {rc} {(out + err)[-300:]}")
+        if r.hostscript_args("page") or "push-images.sh" in r.log() or len(r.hostscript_args("lock")) != 1:
+            problems.append(f"with the lock held by {holder} it should read nothing, build nothing and not drop the other holder's lock: {r.log()[-300:]}")
+    check("G.11", "a_page_release_refuses_while_a_rollout_or_another_page_release_holds_the_host_lock", problems)
+
+
+PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
+
+
+def page_on_host(r, page, listed=True):
+    old = f"FACT running fbx-front-1 {REGISTRY}/fbx-front@{digest('fbx-front', FROM_SHA)} yes\n"
+    ref = f"{REGISTRY}/fbx-front@{digest('fbx-front', page)}"
+    r.host("before", "facts", lambda t: swap(t, old, f"FACT page_image {ref}\nFACT page_commit {page}\nFACT running fbx-front-1 {ref} yes\n"))
+    if listed:
+        page_task_listed(r)
+
+
+def page_task_listed(r):
+    i = json.loads(r.input.read_text())
+    i["expected_changed_tasks"] = [*i["expected_changed_tasks"], PAGE_TASK]
+    r.input.write_text(json.dumps(i))
+    (r.fake / "play-output").write_text(swap(PLAY, "TASK [Anything unchanged]", f"TASK [{PAGE_TASK}] ***\nchanged: [pilot]\nTASK [Anything unchanged]"))
+
+
+def roll_keeps_a_newer_page_release(rig):
+    problems = []
+    for name, held in (("held", True), ("older", False)):
+        r = RollRig(rig.tmp / name)
+        page = r.commit
+        if not held:
+            r.git("checkout", "-q", "-b", "side")
+            (r.root / "side").write_text("x\n")
+            r.git("add", "-A")
+            r.git("commit", "-q", "-m", "a page release main does not hold")
+            page = r.git("rev-parse", "HEAD").strip()
+            r.git("checkout", "-q", "main")
+        page_on_host(r, page)
+        rc, out, err = r.go()
+        if held and (rc != 75 or not r.began("r", "W8") or "holds it" not in out + err):
+            problems.append(f"a rollout of a commit that holds the page release should pass U1 with the front already newer and go on: {rc} {(out + err)[-400:]}")
+        if not held and (rc == 0 or "would put an older page back" not in out + err or r.began("r", "U2")):
+            problems.append(f"a rollout of a commit that does not hold the page release should stop at U1: {rc} {(out + err)[-400:]}")
+    check("G.6", "a_full_rollout_after_a_page_release_keeps_the_newer_page", problems)
+
+
+def roll_input_names_the_page_env_task_exactly_when_the_host_has_a_page_release(rig):
+    problems = []
+    for name, page, listed, says in (("page-unlisted", True, False, "add it to the input's expected_changed_tasks"),
+                                     ("none-listed", False, True, "remove it from the input's expected_changed_tasks")):
+        for step in ("U1", "W8"):
+            r = RollRig(rig.tmp / f"{name}-{step}")
+            if page:
+                page_on_host(r, r.commit, listed=False)
+            if listed:
+                page_task_listed(r)
+            rc, out, err = r.go(step=step)
+            if rc == 0 or says not in out + err or PAGE_TASK not in out + err or "pilot-play.sh" in r.log() or r.hostscript_args("lock") and step == "U1":
+                problems.append(f"{name}: {step} should refuse before anything changes, naming the task and saying to {says.split(' it ')[0]} it: {rc} {(out + err)[-300:]} {r.hostscript_args('lock')}")
+    check("G.14", "u1_and_w8_refuse_an_input_that_does_not_name_the_page_env_task_exactly_when_the_host_has_a_page_release", problems)
+
+
+def roll_u1_refusal_takes_no_lock(rig):
+    problems = []
+    rig.host("before", "facts", lambda t: t.replace(digest("fbx-exchange", FROM_SHA), digest("fbx-exchange", "2" * 40)))
+    rc, out, err = rig.go(step="U1")
+    if rc == 0 or "live is not the release" not in out + err or rig.hostscript_args("lock"):
+        problems.append(f"a U1 refusal should leave the host lock untaken, so the next rollout id is not blocked: {rc} {rig.hostscript_args('lock')} {(out + err)[-200:]}")
+    check("G.16", "a_u1_refusal_takes_no_host_lock", problems)
+
+
+def page_release_interrupted(rig):
+    import signal
+    import time
+    problems = []
+    for call, keeps in ((1, False), (2, True)):
+        r = page_rig(rig, f"interrupted-{call}")
+        (r.fake / f"hang-page.{call}").touch()
+        (r.fake / "log").write_text("")
+        env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
+        proc = subprocess.Popen([shutil.which("bash"), str(r.repo / "page-release.sh"), r.new], env=env, cwd=r.root, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        for _ in range(600):
+            if (r.fake / "hanging").exists():
+                break
+            time.sleep(0.1)
+        os.killpg(proc.pid, signal.SIGINT)
+        out, err = proc.communicate(timeout=60)
+        locks = r.hostscript_args("lock")
+        dropped = any(l.startswith("drop ") for l in locks)
+        if proc.returncode == 0 or dropped == keeps or ("stays held" in err) != keeps:
+            problems.append(f"Ctrl-C {'while the front was changing should keep' if keeps else 'before anything changed should drop'} the host lock and say so: "
+                            f"{proc.returncode} {locks} {err[-300:]}")
+    check("G.17", "ctrl_c_before_the_switch_drops_the_host_lock_and_during_it_keeps_it", problems)
+
+
+def page_release_keeps_the_lock_when_its_rollback_does_not_prove(rig):
+    problems = []
+    r = page_rig(rig, "rollback-fails")
+    (r.fake / "site-2" / "app.js").write_text("console.log('other')\n")
+    (r.fake / "site-3" / "app.js").write_text("console.log('neither')\n")
+    rc, out, err = page_go(r)
+    locks = r.hostscript_args("lock")
+    if rc != 2 or "stays held" not in err or len(locks) != 1 or not locks[0].startswith("take page-release-"):
+        problems.append(f"a rollback that does not prove should exit 2 and keep the host lock: {rc} {locks} {err[-300:]}")
+    check("G.15", "a_page_release_whose_rollback_does_not_prove_keeps_the_host_lock", problems)
+
+
+def host_facts_report_a_page_release(rig):
+    problems = []
+    h = HostRig(rig.tmp / "page-facts")
+    ref = f"{REGISTRY}/fbx-front@{digest('fbx-front', '3' * 40)}"
+    (h.tmp / "opt" / "fbx" / "page.env").write_text(f"FBX_PAGE_IMAGE={ref}\nFBX_PAGE_COMMIT={'3' * 40}\n")
+    h.state["containers"]["fbx-front-1"] = {"ref": ref, "id": "sha256:f3"}
+    h.state["images"][ref] = "sha256:f3"
+    h.save()
+    rc, out, err = h.run("facts", "r")
+    lines = out.splitlines()
+    for want in (f"FACT page_image {ref}", f"FACT page_commit {'3' * 40}", f"FACT running fbx-front-1 {ref} yes"):
+        if want not in lines:
+            problems.append(f"facts.sh should report {want!r}: {rc} {out[-300:]} {err[-200:]}")
+    check("G.7", "facts_reports_the_page_release_and_the_front_it_runs", problems)
+
+
+def page_host(rig, name, plant=None):
+    h = HostRig(rig.tmp / f"page-{name}")
+    opt = h.tmp / "opt" / "fbx"
+    base = f"{REGISTRY}/fbx-front@{digest('fbx-front', COMMIT)}"
+    files = ",".join(f"{opt}/deploy/{f}" for f in ("compose.yaml", "compose.cert.yaml", "compose.pilot.yaml"))
+    caddy = {"type": "bind", "source": f"{opt}/deploy/Caddyfile.pilot", "target": "/etc/caddy/Caddyfile"}
+    postgres, exchange = (f"{REGISTRY}/{r}@{digest(r, COMMIT)}" for r in ("fbx-postgres", "fbx-exchange"))
+    h.state["model"] = {"exchange": {"environment": {"FBX_LISTEN": "127.0.0.1:8080", "FBX_ACCOUNT_OPEN_MAX": None, "FBX_PRICE": "$$5"}, "network_mode": "service:net"},
+                        "net": {"entrypoint": ["sleep", "infinity"], "environment": {}, "user": "65532:65532"},
+                        "front": {"network_mode": "service:net", "volumes": [caddy]},
+                        "postgres": {"image": postgres, "command": ["sh", "-c", "echo $$POSTGRES_PASSWORD"],
+                                     "volumes": [{"type": "volume", "source": "postgres", "target": "/var/lib/postgresql/data"}]},
+                        "install": {"image": exchange}}
+    shown = {"exchange": {"network_mode": "container:fbx-net-1"}, "net": {"entrypoint": ["sleep", "infinity"], "user": "65532:65532"},
+             "front": {"network_mode": "container:fbx-net-1", "user": "65532:65532",
+                       "mounts": [{"Type": "bind", "Source": caddy["source"], "Destination": caddy["target"]}, {"Type": "volume", "Name": "a" * 64, "Destination": "/srv/cache"}]},
+             "postgres": {"command": ["sh", "-c", "echo $POSTGRES_PASSWORD"], "mounts": [{"Type": "volume", "Name": "postgres", "Destination": "/var/lib/postgresql/data"}]},
+             "install": {}}
+    h.state["image_cfg"] = {i: {"User": "65532:65532", "Volumes": {"/srv/cache": {}}} for i in ("sha256:f1", "sha256:pulled")}
+    h.state["containers"]["fbx-postgres-1"]["ref"] = postgres
+    h.state["containers"]["fbx-install-1"]["ref"] = exchange
+    for c, service in (("fbx-exchange-1", "exchange"), ("fbx-net-1", "net"), ("fbx-front-1", "front"), ("fbx-postgres-1", "postgres"), ("fbx-install-1", "install")):
+        h.state["containers"][c]["labels"] = {"com.docker.compose.service": service, "com.docker.compose.project.working_dir": f"{opt}/deploy",
+                                              "com.docker.compose.project.config_files": files}
+        h.state["containers"][c]["inspect"] = shown[service]
+    h.state["containers"]["fbx-exchange-1"]["env"] = [*h.state["containers"]["fbx-exchange-1"]["env"], "FBX_ACCOUNT_OPEN_MAX", "FBX_PRICE=$5"]
+    h.state["revisions"] = {PAGE_NEW: "3" * 40, base: COMMIT}
+    h.state["envfiles"] = f"{opt}/host.env (ignore_errors=no)\n{opt}/page.env (ignore_errors=yes)"
+    if plant:
+        plant(h)
+    h.save()
+    return h, opt, base
+
+
+PAGE_NEW = f"{REGISTRY}/fbx-front@{digest('fbx-front', '3' * 40)}"
+
+
+def host_page_switch_replaces_the_front_alone(rig):
+    problems = []
+    rows = (("switch", None, None),
+            ("drift", lambda h: h.state["containers"]["fbx-exchange-1"].update(ref=f"{REGISTRY}/fbx-exchange@{digest('fbx-exchange', '4' * 40)}"), "the image"),
+            ("net-drift", lambda h: h.state["containers"]["fbx-net-1"]["inspect"].update(entrypoint=["sleep", "60"]), "fbx-net-1 (net): the entrypoint"),
+            ("net-setting", lambda h: h.state["model"]["net"]["environment"].update(TZ="UTC"), "fbx-net-1 (net): the setting TZ"),
+            ("unit", lambda h: h.state.update(envfiles=""), "does not read"),
+            ("up-fails", lambda h: h.state.update(up_fails="before"), "docker compose up of the front failed"),
+            ("up-half", lambda h: h.state.update(up_fails="after"), "docker compose up of the front failed"),
+            ("user-drift", lambda h: h.state["containers"]["fbx-front-1"]["inspect"].update(user="0:0"), "fbx-front-1 (front): the user"),
+            ("orphan", lambda h: h.state["containers"].update({"fbx-old-1": dict(h.state["containers"]["fbx-install-1"], labels={"com.docker.compose.service": "old"})}),
+             "is not a service of the files"),
+            ("missing", lambda h: h.state["model"].update(kratos={}), "the service kratos, but no container of it"))
+    for name, plant, refused in rows:
+        h, opt, base = page_host(rig, name, plant)
+        rc, out, err = h.run("page", "switch", PAGE_NEW, "3" * 40)
+        st = json.loads((h.tmp / "state.json").read_text())
+        ups = [l for l in text(h.tmp / "docker.log").splitlines() if " up " in f" {l} "]
+        others = {c: (st["containers"][c].get("ref"), st["containers"][c].get("cid")) for c in ("fbx-exchange-1", "fbx-net-1")}
+        kept = others == {c: (h.state["containers"][c].get("ref"), h.state["containers"][c].get("cid")) for c in others}
+        page, front = text(opt / "page.env"), st["containers"]["fbx-front-1"]["ref"]
+        if refused is None and (rc != 0 or out.splitlines()[-2:] != [f"PAGE switched {PAGE_NEW} {'3' * 40}", "DONE"] or front != PAGE_NEW
+                                or not kept or len(ups) != 1 or page != f"FBX_PAGE_IMAGE={PAGE_NEW}\nFBX_PAGE_COMMIT={'3' * 40}\n"):
+            problems.append(f"switch should write page.env and make only fbx-front-1 again on {PAGE_NEW}: {rc} {out[-200:]} {err[-300:]} {ups} {page!r}")
+        if refused and not name.startswith("up-") and (rc == 0 or refused not in err or ups or page or not kept):
+            problems.append(f"{name}: switch should refuse before any change, saying {refused!r}: {rc} {err[-300:]} {ups} {page!r}")
+        if name.startswith("up-") and (rc == 0 or refused not in err or page or front != base or not kept):
+            problems.append(f"{name}: a failed Compose up should leave page.env as it was (none) and the old front serving: {rc} {err[-300:]} {page!r} {front}")
+    for name, fails in (("kept", "before"), ("replaced", None)):
+        older = f"{REGISTRY}/fbx-front@{digest('fbx-front', '2' * 40)}"
+        before = f"FBX_PAGE_IMAGE={older}\nFBX_PAGE_COMMIT={'2' * 40}\n"
+        h, opt, base = page_host(rig, f"had-{name}", lambda h: h.state.update(up_fails=fails) if fails else None)
+        (opt / "page.env").write_text(before)
+        inode = (opt / "page.env").stat().st_ino
+        rc, out, err = h.run("page", "switch", PAGE_NEW, "3" * 40)
+        left = sorted(x.name for x in opt.glob("page.env.*"))
+        page = text(opt / "page.env")
+        if fails and (rc == 0 or page != before or left):
+            problems.append(f"a failed Compose up over an earlier page release should leave page.env byte for byte as it was and no temporary file: {rc} {page!r} {left} {err[-200:]}")
+        if not fails and (rc != 0 or page != f"FBX_PAGE_IMAGE={PAGE_NEW}\nFBX_PAGE_COMMIT={'3' * 40}\n" or (opt / "page.env").stat().st_ino == inode or left):
+            problems.append(f"switch should rename a new page.env into place, not write over the old one, and leave no temporary file: {rc} {page!r} {left} {err[-200:]}")
+    h, opt, base = page_host(rig, "half-way", lambda h: h.state["containers"]["fbx-front-1"].update(ref=PAGE_NEW, id="sha256:pulled"))
+    h.state["images"][PAGE_NEW] = "sha256:pulled"
+    h.save()
+    rc, out, err = h.run("page", "switch", "base")
+    st = json.loads((h.tmp / "state.json").read_text())
+    if rc != 0 or st["containers"]["fbx-front-1"]["ref"] != base or (opt / "page.env").exists():
+        problems.append(f"switch base should reconcile a front left on the new image with page.env already put back: {rc} {err[-300:]} {st['containers']['fbx-front-1']['ref']}")
+    check("G.8", "the_host_switch_makes_only_the_front_again_refuses_any_drift_and_puts_page_env_back_when_compose_fails", problems)
+
+
+def roll_holds_its_own_lock_at_every_step_that_changes_the_host(rig):
+    problems = []
+    held = []
+    for step in ("U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8", "U7", "U8", "U9", "U10"):
+        rc, out, err = rig.go(step=step)
+        if rc != 0:
+            problems.append(f"{step} exited {rc}: {(out + err)[-200:]}")
+            break
+        if "take rollout-r" in rig.hostscript_args("lock"):
+            held.append(step)
+        if [a for a in rig.hostscript_args("lock") if a != "take rollout-r"]:
+            problems.append(f"{step} used the host lock under another name or dropped it: {rig.hostscript_args('lock')}")
+    if held != ["U1", "U3", "U4", "U6", "W8", "U9"]:
+        problems.append(f"the rollout should hold the lock rollout-r at U1 and at each later step that changes the host (U3, U4, U6, W8, U9), not {held}")
+    check("G.13", "a_rollout_holds_the_host_lock_under_its_own_id_at_every_step_that_changes_the_host", problems)
+
+
+def w8_without_an_input_holds_the_lock_until_it_passes(rig):
+    problems = []
+    rc, out, err = rig.run("bare", "W8", COMMIT)
+    log = rig.log().splitlines()
+    locks = [l for l in log if l.startswith("hostscript lock ")]
+    play = next((i for i, l in enumerate(log) if l.startswith("pilot-play.sh ")), None)
+    if rc != 0 or locks != ["hostscript lock take rollout-bare", "hostscript lock drop rollout-bare"] or play is None \
+            or not log.index(locks[0]) < play < log.index(locks[1]):
+        problems.append(f"W8 without an input should take the lock rollout-bare before the play and drop it after it passes: {rc} {locks} {err[-200:]}")
+    (rig.fake / "fail-play").touch()
+    rc, out, err = rig.run("bare-fails", "W8", COMMIT)
+    (rig.fake / "fail-play").unlink()
+    locks = [l for l in rig.log().splitlines() if l.startswith("hostscript lock ")]
+    if rc == 0 or locks != ["hostscript lock take rollout-bare-fails"]:
+        problems.append(f"a failed W8 without an input should keep its lock, so no page release runs on a host it left half changed: {rc} {locks}")
+    check("B.18", "w8_without_an_input_holds_the_host_lock_from_before_the_play_until_it_passes", problems)
+
+
+def host_lock_is_shared_by_rollouts_and_page_releases(rig):
+    problems = []
+    h = HostRig(rig.tmp / "lock")
+    steps = (("take", "rollout-a", 0, "LOCK taken rollout-a"), ("take", "rollout-b", 1, "held by rollout-a"), ("take", "page-release-1", 1, "held by rollout-a"),
+             ("take", "rollout-a", 0, "LOCK held rollout-a"), ("drop", "rollout-b", 1, "not rollout-b"), ("drop", "page-release-1", 1, "not page-release-1"),
+             ("drop", "rollout-a", 0, "LOCK dropped rollout-a"), ("take", "page-release-1", 0, "LOCK taken page-release-1"),
+             ("take", "page-release-2", 1, "held by page-release-1"), ("take", "rollout-a", 1, "held by page-release-1"),
+             ("drop", "page-release-1", 0, "LOCK dropped page-release-1"))
+    for mode, owner, want, says in steps:
+        rc, out, err = h.run("lock", mode, owner)
+        if (rc != 0) != bool(want) or says not in out + err or (rc == 0) != out.rstrip().endswith("DONE"):
+            problems.append(f"lock.sh {mode} {owner} should exit {'non-zero' if want else 0} saying {says!r}: {rc} {(out + err)[-200:]}")
+    check("G.12", "one_host_lock_serves_rollouts_and_page_releases_and_refuses_a_second_holder", problems)
+
+
 def run_one(test):
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -6041,7 +6543,7 @@ def main():
               r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound,
               w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound,
               w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record, w8_without_an_input_reads_the_journal_rules_when_the_host_holds_a_database,
-              rollout_needs_ci_evidence)
+              rollout_needs_ci_evidence, w8_without_an_input_holds_the_lock_until_it_passes)
     parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_registry_failures_stop_u1, roll_box_checks_before_w1_and_w8,
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, host_facts_use_the_last_arming,
@@ -6066,7 +6568,13 @@ def main():
                 roll_knows_five_images_and_the_backup_settings, host_settings_name_the_backup_files_and_the_unit,
                 backup_metrics_project_disk_exhaustion,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script,
-                a_commit_in_a_temp_clone_starts_no_background_git_clean_up)
+                a_commit_in_a_temp_clone_starts_no_background_git_clean_up,
+                page_release_ships_a_page_only_change, page_release_refuses_a_rust_change, page_release_needs_green_page_jobs,
+                page_release_rolls_back_a_page_that_differs, page_release_needs_every_tool, roll_keeps_a_newer_page_release,
+                host_facts_report_a_page_release, host_page_switch_replaces_the_front_alone,
+                page_release_needs_the_job_inputs_of_the_target, page_release_waits_for_the_host_lock, host_lock_is_shared_by_rollouts_and_page_releases,
+                roll_holds_its_own_lock_at_every_step_that_changes_the_host, roll_input_names_the_page_env_task_exactly_when_the_host_has_a_page_release,
+                roll_u1_refusal_takes_no_lock, page_release_keeps_the_lock_when_its_rollback_does_not_prove, page_release_interrupted)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor

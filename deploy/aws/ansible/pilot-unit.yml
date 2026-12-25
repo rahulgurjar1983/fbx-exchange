@@ -20,6 +20,12 @@
     - /opt/fbx/deploy/compose.pilot-open-registration.yaml
   notify: Restart the stack
 
+- name: A rollout runs its own front image, so no page release outlives it
+  ansible.builtin.file:
+    path: /opt/fbx/page.env
+    state: absent
+  notify: Restart the stack
+
 - name: The custody listeners' settings
   ansible.builtin.copy:
     dest: /opt/fbx/custody.env
