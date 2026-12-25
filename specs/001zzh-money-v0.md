@@ -468,7 +468,9 @@ rules that apply while the journal is open (V9, V10, V11, one live withdrawal pe
 1. **Withdraw the balance.** Before closing, the owner withdraws his whole balance through the
    normal withdrawal path: journaled, device-compared and to his enrolled inventory addresses (V10,
    V11; 1m:110-149). A remainder the house cannot pay or that is below the withdrawal minimum
-   (V5.5) cannot leave by that path and stays for V17.2's signed acknowledgement. An unattempted
+   (V5.5) cannot leave by that path and stays for V17.2's signed acknowledgement. A balance that
+   cannot be withdrawn because a live attempt on that rail blocks a new withdrawal (V20.1) also
+   stays for V17.2's signed acknowledgement. An unattempted
    withdrawal request and its hold are released by the owner's cancel route,
    `DELETE /v1/withdrawals/{id}` (`crates/fbx-api/src/http.rs:2604-2607`, `:6497`): the writer
    accepts it only while the request is `Requested` with no authorization
@@ -484,7 +486,8 @@ rules that apply while the journal is open (V9, V10, V11, one live withdrawal pe
    balance, holds, suspense, debt) is zero and every withdrawal request is completed, failed or
    cancelled and every attempt is paid or dead under V19; or when each thing that is not so is
    listed, one line each with its amount and identifier, in the owner's signed acknowledgement
-   kept with the closing evidence: a remaining balance; a suspense amount (for example a deposit
+   kept with the closing evidence: a remaining balance (including a balance blocked by a live
+   attempt on its rail, V20.1); a suspense amount (for example a deposit
    below the minimum, `ledgers.rs:6733-6736`); a debt; an open withdrawal request with its hold
    (the owner may instead release an unattempted request with its hold through the cancel route
    in V17.1); and a live attempt, with its journaled unsigned transaction id (Bitcoin) or sender
@@ -619,19 +622,22 @@ rules that apply while the journal is open (V9, V10, V11, one live withdrawal pe
      prepared and broadcast (a never-prepared attempt has no original to wait for). This stall
      is accepted and named; the hold stays.
    - (b) **One higher fee, by both operators.** Both operators approve one higher fee for that
-     one cancel, at most ten times the rail's cap (10 × F on Ethereum, 50,000 sat on Bitcoin;
-     proposed) and never more than the house address holds in the fee coin above the reserve
-     V5.3 sets at the finalized cut: on Ethereum, ETH above `(90,000 + 21,000) × F` wei (the
-     USDT amount is another asset and cannot pay gas); on Bitcoin, sat above the withdrawal's
-     amount plus 5,000 sat. Where the house holds nothing in the fee coin above the reserve
-     (for example the largest Bitcoin withdrawal V16.1 admits from the proposed 30,000 sat
-     house, where V5.3's reserve of amount plus 5,000 sat is the whole 30,000 sat), (b) is
-     unavailable and (a) or (c) applies. The approval requires an evidence file naming the
-     withdrawal and attempt, the cancel, its fee and the house address's fee-coin balance, with
-     two operator signatures over its digest, kept beside the journal and in the backup — the
-     same evidence-and-two-signatures control as the reversal rule (V7.4, D5). The laptop
+     one cancel, within the house address's fee-coin balance above the reserve V5.3 sets at the
+     finalized cut. On Ethereum the approved `maxFeePerGas` is at most 10 × F and the cancel's
+     whole fee, `21,000 × maxFeePerGas` wei (its gas limit of 21,000, V10.2, times that fee), is
+     at most the ETH above `(90,000 + 21,000) × F` wei (the USDT amount is another asset and
+     cannot pay gas); a per-gas fee within 10 × F whose whole fee exceeds that excess is
+     refused. On Bitcoin the approved fee is at most 50,000 sat and at most the sat above the
+     withdrawal's amount plus 5,000 sat. Where the house holds nothing in the fee coin above
+     the reserve (for example the largest Bitcoin withdrawal V16.1 admits from the proposed
+     30,000 sat house, where V5.3's reserve of amount plus 5,000 sat is the whole 30,000 sat),
+     (b) is unavailable and (a) or (c) applies. The approval requires an evidence file naming
+     the withdrawal and attempt, the cancel, its fee and the house address's fee-coin balance,
+     with two operator signatures over its digest, kept beside the journal and in the backup —
+     the same evidence-and-two-signatures control as the reversal rule (V7.4, D5). The laptop
      client refuses a cancel whose fee is above the cap unless it carries this approval and
-     checks it under V10.2's cancel list. This one cancel is the only exception to V12.6.
+     checks it under V10.2's cancel list, including the whole-fee bound. This one cancel is the
+     only exception to V12.6.
    - (c) **Close under V17.2.** The live attempt is listed in the owner's signed acknowledgement
      with its journaled unsigned transaction id (Bitcoin) or sender and nonce (USDT); the owner
      can then close.
@@ -768,13 +774,13 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | V11 | `the_client_refuses_a_destination_not_on_its_list`; `the_client_refuses_change_not_to_its_derived_house`; `the_client_refuses_a_replacement_not_conflicting_with_every_live_attempt`; `the_client_accepts_a_cancels_derived_house_destination_on_both_rails` | 5, 6 |
 | V12 | `no_bump_is_made_without_the_owners_command`; `a_replacement_waits_for_the_original_in_the_verified_run`; `both_attempts_are_watched_until_one_is_final`; `the_hold_stays_until_final_evidence_names_the_winner`; `two_replacements_race_exactly_one_finalizes_and_the_others_are_fenced` | 6, 9, 10 |
 | V12, V19 (recovery cancel) | `a_recovery_cancel_of_an_expired_unprepared_attempt_is_exempt_from_the_original_prepared_rule`; crash before the device is asked, wait past expiry, cancel, the rail resumes | 12 |
-| V12.6, V19.7 (fee cap stall) | Rehearsal with network fees held above the rail's cap on each rail: wait until fees fall and the cancel finalizes, or the original finalizes where it was prepared and broadcast; with a live withdrawal that leaves the house address's fee-coin balance above V5.3's reserve, both operators' evidence file and two signatures approve one higher fee for that one cancel at most ten times the cap and within that balance above the reserve, the laptop accepts it and it finalizes; closing under V17.2 lists the live attempt with its journaled unsigned transaction id or sender and nonce; a cancel above the cap without both operator signatures, or above the ceiling or the house address's fee-coin balance above the reserve, is refused before broadcast; where the reserve equals the whole fee-coin balance (the largest Bitcoin withdrawal at V16.1's proposed funding), the laptop refuses any fee above the cap and (a) or (c) applies | 12, 14 |
+| V12.6, V19.7 (fee cap stall) | Rehearsal with network fees held above the rail's cap on each rail: wait until fees fall and the cancel finalizes, or the original finalizes where it was prepared and broadcast; with a live withdrawal that leaves the house address's fee-coin balance above V5.3's reserve, both operators' evidence file and two signatures approve one higher fee for that one cancel at most ten times the cap and with the whole fee within that balance above the reserve (on Ethereum, `maxFeePerGas` at most 10 × F and `21,000 × maxFeePerGas` at most the ETH above `(90,000 + 21,000) × F`; the boundary: an excess exactly equal to `21,000 × maxFeePerGas` is accepted and one wei less is refused, even when `maxFeePerGas` is within 10 × F), the laptop accepts it and it finalizes; closing under V17.2 lists the live attempt with its journaled unsigned transaction id or sender and nonce; a cancel above the cap without both operator signatures, or above the ceiling or whose whole fee exceeds the house address's fee-coin balance above the reserve, is refused before broadcast; where the reserve equals the whole fee-coin balance (the largest Bitcoin withdrawal at V16.1's proposed funding), the laptop refuses any fee above the cap and (a) or (c) applies | 12, 14 |
 | V13 | `a_planted_shortage_pauses_and_pages`; `a_planted_surplus_pauses_and_pages`; `an_in_flight_payment_is_no_difference` | 8 |
 | V14 | The recovery rehearsal on the money stack: every exposed address, authorization and signed transaction recovered and fenced under V19 before resume; the recovery device signs from seed and passphrase | 12 |
 | V15 | `the_money_limits_are_50000_sat_and_20000000_micro_usdt` | 3 |
 | V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
-| V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path, except a remainder the house cannot pay or that is below the withdrawal minimum which V17.2's acknowledgement covers; an unattempted withdrawal request and its hold are released by the owner's cancel route; closing is allowed when every amount owed (balance, holds, suspense, debt) is zero and every request is completed, failed or cancelled and every attempt paid or dead, or when each remaining item is listed with its amount and identifier in the owner's signed acknowledgement; final reconciliation lists every address the journal used, every watch-only address with its balance on chain, and the same items, and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
-| V17(b) | `a_closing_with_nothing_owed_needs_no_acknowledgement`; `a_closing_with_a_remaining_balance_suspense_or_debt_needs_the_owners_signed_acknowledgement_listing_its_amount_and_identifier`; `a_closing_with_an_open_request_or_live_attempt_needs_the_owners_signed_acknowledgement_listing_its_identifier`; `the_cancel_route_releases_an_unattempted_request_and_its_hold_and_refuses_one_with_an_authorization`; `the_final_reconciliation_lists_the_acknowledged_items` | 14 |
+| V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path, except a remainder the house cannot pay or that is below the withdrawal minimum, or a balance blocked by a live attempt on its rail (V20.1), which V17.2's acknowledgement covers; an unattempted withdrawal request and its hold are released by the owner's cancel route; closing is allowed when every amount owed (balance, holds, suspense, debt) is zero and every request is completed, failed or cancelled and every attempt paid or dead, or when each remaining item is listed with its amount and identifier in the owner's signed acknowledgement; final reconciliation lists every address the journal used, every watch-only address with its balance on chain, and the same items, and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
+| V17(b) | `a_closing_with_nothing_owed_needs_no_acknowledgement`; `a_closing_with_a_remaining_balance_suspense_or_debt_needs_the_owners_signed_acknowledgement_listing_its_amount_and_identifier`; `a_closing_with_a_balance_blocked_by_a_live_attempt_needs_the_owners_signed_acknowledgement_listing_its_amount_and_identifier`; `a_closing_with_an_open_request_or_live_attempt_needs_the_owners_signed_acknowledgement_listing_its_identifier`; `the_cancel_route_releases_an_unattempted_request_and_its_hold_and_refuses_one_with_an_authorization`; `the_final_reconciliation_lists_the_acknowledged_items` | 14 |
 | V18 (slice S1b launch path) | Launch, stop, restart and replay from the resulting journal on the real host image; refusals: a server-side key is configured, a cap is above the limit, a testnet rail is mixed in, an upgrade cannot add a mainnet rail. Files S1b changes: `crates/fbx-journal/src/launch_terms.rs` (new; today `crates/fbx-journal/src/custody.rs:797-831`), `crates/fbx-api/src/launch_terms.rs:110-130`, `crates/fbx-server/src/writer.rs:314-328`, `crates/fbx-server/src/ledgers.rs:1642-1695`, `crates/fbx-operator/src/main.rs:9-16` (launch command; spec 1p section 16 item 1, `001p:370`, unbuilt), `deploy/aws/launch-terms.sh:15-28`, and `check/pilot_prelaunch.py` (1p section 9, `001p:218`, `:356`) | 2, 3 |
 | V19 | Crash rehearsal at each boundary: before the device is asked; after it signed and before the record; after the record and before broadcast; after broadcast and before the first observation; each ends paid once or dead, never unknown; an unresolved attempt blocks resume and new withdrawals; the authorization holds the complete unsigned transaction on both rails, with version, input and output order and lock time fixing the Bitcoin txid, and the fee and each input's value read from the node; a reverted USDT send matching `to`, value and data is dead, not paid; a USDT payment requires V8 receipt evidence; an expired unprepared attempt is fenced by an authorized cancel after the 60 minutes, and the crash rehearsal before the device is asked, past expiry, cancels and the rail resumes; the watch finds it from authorization | 5, 12 |
 | V20 | A second live withdrawal authorization on a busy rail is refused by the daemon and the laptop client; reconciliation detects a rail with more than one live withdrawal or attempt | 6, 8 |
