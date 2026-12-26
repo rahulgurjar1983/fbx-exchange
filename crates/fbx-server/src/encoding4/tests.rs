@@ -2311,6 +2311,7 @@ impl MoneyDriven {
         let mut book = Book::new();
         book.start_custody(terms, true, launch.position)
             .expect("Money v0 custody");
+        book.set_pilot_launch_hash(launch.hash().expect("launch hash"));
         book.launched(UtcMicros::new(T0));
         Self {
             book,
