@@ -59,6 +59,19 @@ CSP_WATCH = """
 })();
 """
 
+FUNDS_MARKS = """
+(() => {
+  window.__fundsMarks = [];
+  const watch = (id, label) => {
+    const node = document.getElementById(id);
+    new MutationObserver(() => window.__fundsMarks.push([label, performance.now(), node.textContent]))
+      .observe(node, { childList: true, characterData: true, subtree: true });
+  };
+  watch("funds-freshness", "freshness");
+  watch("funds-stale", "stale");
+})();
+"""
+
 
 def trading(page):
     b.heading(page, "Trading")
@@ -699,20 +712,35 @@ def last_good(t, pattern):
     return max(done) if done else None
 
 
+def waited_since_good(page):
+    marks = page.evaluate("window.__fundsMarks")
+    stale = [i for i, m in enumerate(marks) if m[0] == "stale" and m[2] == NOT_CURRENT]
+    if not stale:
+        return None
+    fresh = [m[1] for m in marks[:stale[-1]] if m[0] == "freshness" and m[2] == ""]
+    return None if not fresh else (marks[stale[-1]][1] - fresh[-1]) / 1000.0
+
+
 def failed_read(t):
     page = t.page
     region = funds(page)
     freshness = region.get_by_label("Funds freshness")
     expect(freshness).to_have_text("")
     shown = deposits(page).count()
+    page.evaluate(FUNDS_MARKS)
+    b.until(page, "window.__fundsMarks.some((m) => m[0] === 'freshness' && m[2] === '')")
     page.route(DEPOSITS_READ, lambda route: route.abort())
     try:
         expect(freshness).to_have_text(FRESH_FAIL)
-        good = last_good(t, DEPOSITS_READ)
-        if region.get_by_text(NOT_CURRENT, exact=True).count() and time.monotonic() - good < STALE_S:
-            b.fail("funds are called not current before 30 s without a good read")
-        expect(region.get_by_text(NOT_CURRENT, exact=True)).to_be_visible(timeout=(STALE_S + 15) * 1000)
-        waited = time.monotonic() - good
+        not_current = region.get_by_text(NOT_CURRENT, exact=True)
+        if not_current.count():
+            waited = waited_since_good(page)
+            if waited is None or waited < STALE_S - 1:
+                b.fail("funds are called not current before 30 s without a good read")
+        expect(not_current).to_be_visible(timeout=(STALE_S + 15) * 1000)
+        waited = waited_since_good(page)
+        if waited is None:
+            b.fail("funds are called not current with no good read before it")
         if waited < STALE_S - 1:
             b.fail(f"funds were called not current {waited:.1f} s after the last good read, before 30 s")
         expect(deposits(page)).to_have_count(shown)
