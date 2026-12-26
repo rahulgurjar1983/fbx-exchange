@@ -57,12 +57,12 @@ lines = text.splitlines()
 if len(lines) != 1:
     drop()
 fields = lines[0].split(" ")
-if len(fields) != 3 or not all(fields):
+if len(fields) != 4 or not all(fields):
     drop()
-stops, commit, when = fields
-if not re.fullmatch(r"[A-Za-z0-9:,._-]+", stops) or not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[A-Za-z0-9:._+-]+", when):
+stops, commit, when, updated = fields
+if not re.fullmatch(r"[A-Za-z0-9:,._-]+", stops) or not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[A-Za-z0-9:._+-]+", when) or not re.fullmatch(r"[A-Za-z0-9:._+-]+", updated):
     drop()
-print(stops, commit, when)
+print(stops, commit, when, updated)
 PY
 }
 prune_accepted() {
@@ -84,7 +84,8 @@ for name in names:
 PY
 }
 write_accepted() {
-  local n="$1" stops="$2" commit="$3" tmp
+  local n="$1" stops="$2" commit="$3" updated="$4" tmp
+  [ -n "$updated" ] && [[ "$updated" =~ ^[A-Za-z0-9:._+-]+$ ]] || stop "could not read the deploy-halt issue's updated time for deploy-halt #$n"
   if [ ! -d "$logs" ]; then
     mkdir -p "$logs" 2>/dev/null || stop "could not create the deploy state directory for the accepted stops"
     chmod 700 "$logs" 2>/dev/null || stop "could not make the deploy state directory owner-only"
@@ -94,7 +95,7 @@ write_accepted() {
     chmod 700 "$accepted" 2>/dev/null || stop "could not make the accepted-stops directory owner-only"
   fi
   tmp="$(mktemp "$accepted/.tmp.XXXXXX" 2>/dev/null)" || stop "could not write the accepted stops for deploy-halt #$n; nothing is deployed"
-  if ! printf '%s %s %s\n' "$stops" "$commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp" 2>/dev/null; then
+  if ! printf '%s %s %s %s\n' "$stops" "$commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$updated" > "$tmp" 2>/dev/null; then
     rm -f "$tmp"
     stop "could not write the accepted stops for deploy-halt #$n; nothing is deployed"
   fi
@@ -136,13 +137,13 @@ for r in json.load(sys.stdin)["workflow_runs"]:
   stop "CI run $green on $to succeeded, but the $1 says no; its answer is in the run of check/ci_release_evidence.sh on this runner"
 }
 
-issues="$(gh issue list --label deploy-halt --state all --json number,title,state,body --limit 1000 2>/dev/null | python3 -I -c '
+issues="$(gh issue list --label deploy-halt --state all --json number,title,state,body,updatedAt --limit 1000 2>/dev/null | python3 -I -c '
 import json, re, sys
 for i in json.load(sys.stdin):
     rollout = re.search(r"\[rollout ([a-z0-9-]+)\]", i["title"])
     stops = re.search(r"^stops: (.*)$", i.get("body") or "", re.M)
     kind = "plan" if i["title"].startswith("deploy-halt (plan):") else "other"
-    print("\t".join([i["state"].upper(), str(i["number"]), kind, rollout.group(1) if rollout else "-", stops.group(1) if stops else "-"]))' 2>/dev/null)" || stop "could not list the deploy-halt issues"
+    print("\t".join([i["state"].upper(), str(i["number"]), kind, rollout.group(1) if rollout else "-", stops.group(1) if stops else "-", i.get("updatedAt") or ""]))' 2>/dev/null)" || stop "could not list the deploy-halt issues"
 issue_of() { awk -F'\t' -v r="$1" '$4 == r { print $1 " " $2; exit }' <<<"$issues"; }
 open_numbers="$(awk -F'\t' '$1 == "OPEN" { print $2 }' <<<"$issues" | paste -sd' ' -)"
 prune_accepted "$open_numbers"
@@ -219,7 +220,12 @@ if [ -n "$plans" ]; then
       case "$record" in
         missing | invalid) ;;
         *)
-          read -r accepted_stops accepted_commit accepted_time <<<"$record"
+          read -r accepted_stops accepted_commit accepted_time accepted_updated <<<"$record"
+          issue_updated="$(awk -F'\t' -v n="$n" '$2 == n { print $6; exit }' <<<"$issues")"
+          if [ "$accepted_updated" != "$issue_updated" ]; then
+            rm -f "$accepted/$n"
+            continue
+          fi
           accepted_n="$n"
           accept="$accepted_stops"
           accepted_mode=yes
@@ -238,7 +244,8 @@ to="$(git -C "$root" rev-parse refs/remotes/origin/main)"
 if [ -n "$accept" ] && [ "$accepted_mode" = no ] && [ -n "$plans" ]; then
   while IFS= read -r n; do
     [ -n "$n" ] || continue
-    write_accepted "$n" "$accept" "$to"
+    issue_updated="$(awk -F'\t' -v n="$n" '$2 == n { print $6; exit }' <<<"$issues")"
+    write_accepted "$n" "$accept" "$to" "$issue_updated"
   done < <(awk -F'\t' '$1 == "OPEN" && $3 == "plan" { print $2 }' <<<"$issues")
 fi
 bootstrap=no
@@ -382,7 +389,7 @@ To deploy it as it is, a person runs:
 
     gh workflow run deploy-pilot.yml --ref main -f accept='$names'
 
-That one dispatch is enough: the deploy runner remembers this acceptance in $shown_logs/accepted/ for this issue across waits, so later runs without accept go on while main's head still needs these stops; closing this issue or deleting that file revokes it. It passes this issue only while no other deploy-halt issue is open, and closes it when the deploy succeeds."
+That one dispatch is enough: the deploy runner remembers this acceptance in $shown_logs/accepted/ for this issue across waits, so later runs without accept go on while main's head still needs these stops; closing or reopening this issue, or deleting that file, revokes it. It passes this issue only while no other deploy-halt issue is open, and closes it when the deploy succeeds."
       echo "PLAN $names"
       exit 1
     fi
