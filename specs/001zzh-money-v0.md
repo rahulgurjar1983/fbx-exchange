@@ -159,10 +159,12 @@ transfer. The preflight checks the approval (V2.7) and each transfer's go before
    index (spec 3:103-109). See gap G2.
 3. **When an attempt may be authorized.** The daemon asks for `attempt_authorized` only while the
    house address itself holds the amount plus the attempt's maximum fee, read at the finalized cut
-   (V6). A first attempt (kind `send`) is authorized only with a fee at or under 80 percent of the
-   rail's cap: on USDT `maxFeePerGas` at most 0.8 F, on Bitcoin a fee at most 4,000 sat of the
-   5,000 sat cap (1m:380-382), so one replacement or cancel at the cap can meet the relay rules; a
-   replacement (`bump` or `cancel`) may carry up to the cap. For USDT: the
+   (V6). A first attempt (kind `send`) is admitted only with a fee at or under 80 percent of the
+   rail's cap: the daemon asks for no `send` and the laptop client refuses one (V11.3) whose fee
+   is above 0.8 F on USDT (`maxFeePerGas` at most 0.8 F) or above 4,000 sat of the 5,000 sat cap
+   on Bitcoin (1m:380-382), so one replacement or cancel at the cap can meet the relay rules; a
+   replacement (`bump` or `cancel`) may carry up to the cap. The writer cannot check this today:
+   `attempt_authorized` carries no fee (`custody_kinds/pilot.rs:157-173`; gap G6). For USDT: the
    house holds `amount` USDT and the attempt's gas at its maximum fee plus one cancel's
    `21,000 × F`: `(90,000 × 0.8 + 21,000) × F` wei for a send and `(90,000 + 21,000) × F` wei for a
    bump (gas units from 1m:262-266; F is V16's maximum fee per gas). For BTC: the house's spendable
@@ -321,8 +323,9 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    other output (Bitcoin) pays its own derived house address, every input (Bitcoin) spends an
    output paying that house address whose value and script it reads from the node's own view of
    the outpoint, not from the PSBT (V5.2), and the plan's Bitcoin inputs are exactly the
-   withdrawal's authorized outpoint set (V12.2). On Ethereum it also requires the sender to be the
-   house address. One exception:
+   withdrawal's authorized outpoint set (V12.2), and a first attempt (kind `send`) carries a fee
+   at or under 80 percent of the rail's cap (V5.3, V12.1; a replacement may reach the cap). On
+   Ethereum it also requires the sender to be the house address. One exception:
    - **A cancel.** Its destination is the house address the client derives itself (V11.2), not an
      inventory address, on either rail. The client accepts it and checks the plan under V10.2; on
      Bitcoin every output pays that house address and there is no change (V19.4). The writer
@@ -335,8 +338,9 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
 
 ### V12. Replacement: never automatic
 
-1. The daemon never bumps by itself. A first attempt (kind `send`, not a `bump` or `cancel`)
-   carries a fee at or under 80 percent of the rail's cap (V5.3); a replacement may pay up to the
+1. The daemon never bumps by itself. A first attempt (kind `send`, not a `bump` or `cancel`) is
+   admitted only with a fee at or under 80 percent of the rail's cap: the daemon asks for no such
+   send above it and the laptop client refuses one (V5.3, V11.3); a replacement may pay up to the
    cap. A stuck payment keeps its hold. This replaces 1m:361-362's bump and spec
    3:230-233's patience rule.
 2. A withdrawal has one payment nonce on Ethereum or one set of inputs on Bitcoin for its whole
@@ -350,10 +354,10 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    return its hold, custody journals `withdrawal_failed` with a proof that relates
    (`ledgers.rs:6140-6169`, `6305-6338`): for a reverted send, the proof names its failed execution
    (the `attempt_execution_failed` of receipt status 0, which consumed the nonce, kept the hold
-   and booked the gas once, `ledgers.rs:5515-5544`; the failure adds no fee, `:5624-5656`,
-   `:6095-6133`); for a finalized cancel or a conflicting spend by another withdrawal's prepared
-   attempt, the spender is one of our own prepared attempts (`:6145-6169`). A conflicting spend by
-   a transaction the journal does not hold does not relate: the writer sets the withdrawal
+   and booked the gas once, `ledgers.rs:5515-5544`; the failure adds no fee, `:5624-5656`); for a
+   finalized cancel or a conflicting spend by another withdrawal's prepared attempt, the spender
+   is one of our own prepared attempts (`:6145-6169`). A conflicting spend by a transaction the
+   journal does not hold does not relate: the writer sets the withdrawal
    `ambiguous` and keeps its hold (`ledgers.rs:6325-6327`), pages `stranger_spend` (plan
    1zzc:152), and that spend also stops the rail under V13.5. A new payment after a failed
    withdrawal is a new withdrawal request with its own authorization.
@@ -418,12 +422,18 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    reconciliation is clean, and both operators sign `rail_resumed`.
 5. **A spend the journal does not hold.** A spend of a house or deposit output by a transaction
    the journal does not hold — for example the owner using his own wallet while the journal is
-   open, or a restore that lost an attempt — stops that rail: the rail pauses (`rail_paused`,
-   `ledgers.rs:2997-3001`), the agent is paged, the operators do not sign `rail_resumed` (the
-   writer would lift the pause on it, `ledgers.rs:3002-3005`), and no new authorization is asked
-   for by the daemon or accepted by the laptop client (while paused the writer refuses every
-   non-cancel authorization, `ledgers.rs:2713-2715`); the exit is closing under V17.
-   Reconciliation cannot come out clean while the journal lacks the spend.
+   open, or a restore that lost an attempt — stops that rail. The daemon's reconciliation
+   detects it and the rail pauses (`rail_paused`, `ledgers.rs:2997-3001`); the agent is paged;
+   while the rail is paused the writer refuses every non-cancel authorization
+   (`ledgers.rs:2713-2715`) and the laptop client refuses every plan (V11); the exit is closing
+   under V17. The stop is the daemon's pause and the writer's refusal while paused, not a writer
+   state of its own: `rail_resumed` lifts any pause (`ledgers.rs:3002-3005`), and reconciliation
+   cannot come out clean while the journal lacks the spend (V13.4's clean-reconciliation
+   condition is not met), so the operators do not sign `rail_resumed` (V7.4, D5's procedure).
+   The gate test `an_unjournaled_spend_of_a_house_or_deposit_output_stops_its_rail` tests the
+   daemon's detection and pause request, the writer's pause and its refusal of a new
+   authorization, and the laptop client's refusal; it does not test a writer refusal of
+   `rail_resumed`.
 
 ### V14. Recovery
 
@@ -682,9 +692,10 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
      the ETH house, and custody journals `attempt_execution_failed` (`ledgers.rs:5515-5544`),
      which leaves the withdrawal `in_flight` or `ambiguous` with its hold. The withdrawal is then
      failed and returns its hold on the `withdrawal_failed` record whose proof names that failed
-     execution (no fee added, `ledgers.rs:6095-6133`, `:6140-6169`, `:6305-6338`), and no new
-     attempt of the same withdrawal follows (V12's one payment nonce). A finalized empty self-send
-     from the house address at that nonce is dead (`ledgers.rs:4475-4498`, `:4450-4462`).
+     execution (no fee added, `ledgers.rs:5624-5656`, `:6305-6338`; the proof relates,
+     `:6140-6169`), and no new attempt of the same withdrawal follows (V12's one payment nonce).
+     A finalized empty self-send from the house address at that nonce is dead
+     (`ledgers.rs:4475-4498`, `:4450-4462`).
      A status 1 transaction whose evidence is missing, extra or inconsistent is uncertain, not
      paid, and is resolved only by 1m:342-348 and 1zzc (V8.4).
    An attempt that is neither paid nor dead (including no matching final transaction) blocks
@@ -900,17 +911,20 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | V3 | `the_money_preflight_requires_the_owners_approval`; `the_money_preflight_refuses_a_transfer_without_its_own_go` | 2 |
 | V4 | `a_sweep_or_top_up_on_the_money_journal_is_refused_by_the_daemon`; `a_house_receipt_is_house_funded` | 6 |
 | V5 | `a_withdrawal_waits_while_the_house_address_is_short`; `a_bitcoin_input_not_paying_the_house_is_refused_by_the_client`; `the_client_reads_a_btc_inputs_value_and_script_from_the_node_not_the_psbt` | 5, 6 |
+| V5.3, V11.3, V12.1 (send fee headroom) | `the_daemon_asks_for_no_send_above_the_eighty_percent_fee_headroom`; `the_client_refuses_a_usdt_send_at_0_8_f_plus_one_wei`; `the_client_refuses_a_bitcoin_send_at_4_001_sat`; `a_send_at_eighty_percent_of_the_cap_and_a_replacement_at_the_cap_are_accepted` | 5, 6 |
 | V6 | `a_credit_waits_for_six_confirmations`; `a_credit_waits_for_the_finalized_cut`; `a_changed_hash_at_a_credited_height_pauses_the_rail`; `provider_disagreement_pauses_the_rail` | 6, 9 |
 | V7 | `a_reversal_after_a_lost_block_takes_back_the_credit_into_debt`; `a_lost_completion_is_reopened_and_the_hold_returns`; `the_rail_resumes_only_after_a_clean_reconciliation_and_two_keys`; `a_reversal_naming_a_still_canonical_credit_is_refused`; `a_reversal_with_one_signature_is_refused` | 6 |
 | V8 | `a_usdt_transfer_with_a_fee_switched_on_is_not_counted`; `_paused_token_`; `_odd_logs_`; `_balance_change_mismatch_`; `_providers_disagree_` (anvil, then Sepolia) | 7 |
+| V8.5 (deposit discovery) | `deposit_discovery_asks_both_providers_for_usdt_transfer_logs`; `deposit_discovery_logs_that_differ_pause_the_rail_and_credit_nothing` | 7 |
 | V9 | `the_client_refuses_a_host_passphrase`; `the_backend_refuses_a_wallet_with_private_keys` | 5, 11 |
 | V10 | The five Bitcoin tamper cases and the four USDT tamper cases of the spike, each refused before broadcast, on the emulator through the real-device client class; `a_usdt_cancel_with_other_to_value_data_nonce_or_gas_is_refused_before_broadcast`; `a_bitcoin_payment_with_a_fee_not_matching_the_nodes_input_values_is_refused` | 5, 6 |
 | V11 | `the_client_refuses_a_destination_not_on_its_list`; `the_client_refuses_change_not_to_its_derived_house`; `the_client_refuses_a_replacement_not_conflicting_with_every_live_attempt`; `the_client_accepts_a_cancels_derived_house_destination_on_both_rails` | 5, 6 |
 | V12 | `no_bump_is_made_without_the_owners_command`; `a_replacement_waits_for_the_original_in_the_verified_run`; `both_attempts_are_watched_until_one_is_final`; `the_hold_stays_until_final_evidence_names_the_winner`; `two_replacements_race_exactly_one_finalizes_and_the_others_are_fenced` | 6, 9, 10 |
+| V11.3, V12.2 (one payment nonce) | `the_daemon_asks_for_no_second_payment_authorization_after_a_usdt_failed_execution`; `the_client_refuses_a_send_at_a_higher_nonce_after_a_usdt_failed_execution`; `the_daemon_and_client_refuse_a_bitcoin_attempt_spending_other_inputs` | 6, 9 |
 | V12, V19 (recovery cancel) | `a_recovery_cancel_of_an_expired_unprepared_attempt_is_exempt_from_the_original_prepared_rule`; crash before the device is asked, wait past expiry, cancel, the rail resumes | 12 |
 | V12.6, V19.7 (fee cap stall) | Rehearsal with network fees held above the rail's cap on each rail: wait until fees fall and the cancel finalizes, or the original finalizes where it was prepared and broadcast; with a live withdrawal that leaves the house address's fee-coin balance above V5.3's reserve, both operators' evidence file and two signatures approve one higher fee for that one cancel at most ten times the cap and with the whole fee within that balance above the reserve (on Ethereum, `maxFeePerGas` at most 10 × F and `21,000 × maxFeePerGas` at most the ETH above its attempt's reserve: `(90,000 × 0.8 + 21,000) × F` for a send, `(90,000 + 21,000) × F` for a bump; the boundary: an excess exactly equal to `21,000 × maxFeePerGas` is accepted and one wei less is refused, even when `maxFeePerGas` is within 10 × F), the laptop accepts it and it finalizes; closing under V17.2 lists the live attempt with its journaled unsigned transaction id or sender and nonce; a cancel above the cap without both operator signatures, or above the ceiling or whose whole fee exceeds the house address's fee-coin balance above the reserve, is refused before broadcast; where the reserve equals the whole fee-coin balance (the largest Bitcoin withdrawal at V16.1's proposed funding), the laptop refuses any fee above the cap and (a) or (c) applies | 12, 14 |
 | V13 | `a_planted_shortage_pauses_and_pages`; `a_planted_surplus_pauses_and_pages`; `an_in_flight_payment_is_no_difference` | 8 |
-| V13.5 (unjournaled spend) | `an_unjournaled_spend_of_a_house_or_deposit_output_stops_its_rail`; `the_exit_from_an_unjournaled_spend_is_closing_under_v17` | 8, 14 |
+| V13.5 (unjournaled spend) | `an_unjournaled_spend_of_a_house_or_deposit_output_stops_its_rail` (tests the daemon's detection and pause request, the writer's refusal of a new non-cancel authorization while paused, and the laptop client's refusal; not a writer refusal of `rail_resumed`); `the_exit_from_an_unjournaled_spend_is_closing_under_v17` | 8, 14 |
 | V14 | The recovery rehearsal on the money stack: every exposed address, authorization and signed transaction recovered and fenced under V19 before resume; the recovery device signs from seed and passphrase | 12 |
 | V15 | `the_money_limits_are_50000_sat_and_20000000_micro_usdt` | 3 |
 | V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
