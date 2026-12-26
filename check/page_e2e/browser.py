@@ -21,6 +21,7 @@ from playwright.sync_api import expect, sync_playwright
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import waits
 import clients
+import routes
 
 BASE = "http://127.0.0.1:8080"
 MAIL = "http://127.0.0.1:8025"
@@ -810,12 +811,12 @@ def lost_places(run, page, opened):
         body["usdt_available"] = "100000000000"
         route.fulfill(response=answer, json=body)
 
-    page.route("**/v1/balance", richer)
+    routed = routes.hold(page, "**/v1/balance", richer)
     expect(page.get_by_label("USDT available")).to_have_text("100000.000000")
     seen["history"] = False
     place(page, "buy", "100000.00", "0.2000")
     expect(status_line(page)).to_contain_text("outcome unknown")
-    page.unroute("**/v1/balance")
+    routes.release(page, "**/v1/balance", routed)
     release_history()
     if seen["dropped"][-1].get("code") != "funds":
         fail(f"the oversized buy was not rejected for funds: {seen['dropped'][-1]}")
@@ -1094,7 +1095,8 @@ def keys_section(run, page):
         state["confirmed"] = route.request.headers.get("x-csrf-token") == token
         route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json={"done": True})
 
-    page.route(re.compile(r".*/v1/keys$"), listed)
+    keys = re.compile(r".*/v1/keys$")
+    routed = routes.hold(page, keys, listed)
     page.route(re.compile(rf".*/v1/keys/{suspended}/confirm$"), confirm)
     page.get_by_role("button", name="Refresh keys").click()
     row = page.get_by_role("row").filter(has_text=suspended)
@@ -1112,7 +1114,7 @@ def keys_section(run, page):
     if page.evaluate("window.__pwned === 1") or page.get_by_role("row").filter(has_text="../").count():
         fail("a key list carrying markup ran it, or a key id that is not 32 hex digits was shown")
     page.unroute(re.compile(rf".*/v1/keys/{suspended}/confirm$"))
-    page.unroute(re.compile(r".*/v1/keys$"))
+    routes.release(page, keys, routed)
     writes = [r for r in run.requests[start:] if "/v1/keys" in r.url and r.method != "GET"]
     if not writes or any(r.headers.get("x-csrf-token") != token for r in writes):
         fail("a key write was sent without the session's CSRF token")
@@ -1208,7 +1210,8 @@ def a_withdraw_key_is_shown_as_able_to_withdraw(run, page):
                              "ranges": [], "state": "active", "addresses": []})
         route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json=body)
 
-    page.route(re.compile(r".*/v1/keys$"), listed)
+    keys = re.compile(r".*/v1/keys$")
+    routed = routes.hold(page, keys, listed)
     page.get_by_role("button", name="Refresh keys").click()
     expect(cell(upgraded)).to_have_text("read")
     expect(cell(both)).to_have_text("read, trade, withdraw")
@@ -1222,7 +1225,7 @@ def a_withdraw_key_is_shown_as_able_to_withdraw(run, page):
     expect(cell(made["trade"])).to_have_text("read, trade")
     if page.evaluate("window.__pwned === 1"):
         fail("a permission carrying markup ran it")
-    page.unroute(re.compile(r".*/v1/keys$"))
+    routes.release(page, keys, routed)
     passed("a_withdraw_key_is_shown_as_able_to_withdraw: the list names each key's permissions and withdraw; the page shows read, read, trade, read, withdraw and read, trade, withdraw in words with each key's ranges, a key upgraded to withdraw shows withdraw on the next read, and a permission carrying markup appears as text")
     a_pending_withdraw_grant_is_shown_as_pending(page, made)
 
@@ -1258,7 +1261,8 @@ def a_pending_withdraw_grant_is_shown_as_pending(page, made):
     if pending != {id: None for id in made.values()}:
         fail(f"GET /v1/keys lists the page's keys with pending {pending}, not with pending null")
     cell = lambda id: page.get_by_role("row").filter(has_text=id).get_by_label("Permissions")
-    page.route(re.compile(r".*/v1/keys$"), listed)
+    keys = re.compile(r".*/v1/keys$")
+    routed = routes.hold(page, keys, listed)
     page.get_by_role("button", name="Refresh keys").click()
     expect(cell(granting)).to_have_text("read (pending: read, withdraw)")
     expect(cell(narrowing)).to_have_text("read (pending: read)")
@@ -1268,7 +1272,7 @@ def a_pending_withdraw_grant_is_shown_as_pending(page, made):
     page.get_by_role("button", name="Refresh keys").click()
     expect(cell(granting)).to_have_text("read, withdraw")
     expect(cell(narrowing)).to_have_text("read")
-    page.unroute(re.compile(r".*/v1/keys$"))
+    routes.release(page, keys, routed)
     passed("a_pending_withdraw_grant_is_shown_as_pending: the list says pending null for keys with no change on the way; a key whose withdraw grant waits for archival shows read (pending: read, withdraw), a narrowing change shows read (pending: read), and once archived the key shows read, withdraw with no pending words")
 
 
@@ -2351,13 +2355,13 @@ def history_markup(run, page):
                 e["body"]["tif"] = SCRIPT
         route.fulfill(response=answer, json=body)
 
-    page.route(HISTORY, inject)
+    routed = routes.hold(page, HISTORY, inject)
     page.reload()
     heading(page, "Trading")
     expect(history_items(page, SCRIPT).first).to_be_visible()
     if page.evaluate("window.__pwned") is not None:
         fail("a history field ran as HTML")
-    page.unroute(HISTORY)
+    routes.release(page, HISTORY, routed)
     passed("an order history field carrying markup is shown as text and runs nothing")
 
 
@@ -2435,12 +2439,12 @@ def history_download(run, page, opened):
                 e["body"]["side"] = CSV_PLANTED
         route.fulfill(response=answer, json=body)
 
-    page.route(HISTORY, plant)
+    routed = routes.hold(page, HISTORY, plant)
     page.reload()
     heading(page, "Trading")
     expect(history_items(page, CSV_PLANTED).first).to_be_visible()
     _, text = csv_download(page, csv_button(page))
-    page.unroute(HISTORY)
+    routes.release(page, HISTORY, routed)
     accepted = [e for e in entries if e["kind"] == "order_accepted"]
     planted = [r for r in csv_rows(text)[1:] if r[2] == "order_accepted"]
     quoted = '"\'' + CSV_PLANTED.replace('"', '""') + '"'
@@ -2542,7 +2546,7 @@ def history_download_overflow_and_sign_out(page, ctx, email, password, secret, s
             seen["top"] = top + CSV_LIST_SHOWN + 1
         route.fulfill(response=answer, json=body)
 
-    page.route(HISTORY, overflow)
+    routed = routes.hold(page, HISTORY, overflow)
     page.reload()
     heading(page, "Trading")
     button = csv_button(page)
@@ -2557,7 +2561,7 @@ def history_download_overflow_and_sign_out(page, ctx, email, password, secret, s
     expect(button).to_have_accessible_description(
         f"{n} entries in the file, records {seen['real'][0]['position']['seq']} to {seen['top']}, oldest first; "
         f"the History list shows the newest {CSV_LIST_SHOWN}")
-    page.unroute(HISTORY)
+    routes.release(page, HISTORY, routed)
     passed(f"when_the_page_holds_more_entries_than_the_history_list_shows_the_line_beside_download_csv_says_the_file_has_them_all_and_the_list_the_newest_{CSV_LIST_SHOWN}: {n} entries")
 
     other = ctx.new_page()
@@ -2777,7 +2781,7 @@ def receipt_without_an_exact_average_and_with_unread_history(page, opened):
         seen["watermark"], seen["generation"] = body["watermark"], body["generation"]
         route.fulfill(response=answer, json={**body, "entries": body["entries"] + [planted], "next": seen["next"]})
 
-    page.route(HISTORY, plant)
+    routed = routes.hold(page, HISTORY, plant)
     page.reload()
     heading(page, "Trading")
     deadline = time.monotonic() + 30
@@ -2799,7 +2803,7 @@ def receipt_without_an_exact_average_and_with_unread_history(page, opened):
     expect(dialog.get_by_text(RECEIPT_UNREAD, exact=True)).to_be_visible()
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
-    page.unroute(HISTORY)
+    routes.release(page, HISTORY, routed)
     page.reload()
     heading(page, "Trading")
     passed(f"a_receipt_whose_average_is_not_a_whole_tick_shows_the_total_value_and_quantity_instead_and_says_when_the_history_was_not_all_read: "
@@ -2830,7 +2834,7 @@ def receipt_of_a_refused_order(page, opened):
                            "body": {"client_id": 77_001, "side": "buy", "price": 9_400_000, "lots": 1, "tif": "gtc", "reference": None, "reason": "collar"}}
         route.fulfill(response=answer, json={**body, "entries": body["entries"] + [seen["planted"]]})
 
-    page.route(HISTORY, plant)
+    routed = routes.hold(page, HISTORY, plant)
     page.reload()
     heading(page, "Trading")
     opener = entry_button(page, REFUSED_TEXT)
@@ -2845,7 +2849,7 @@ def receipt_of_a_refused_order(page, opened):
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
     expect(opener).to_be_focused()
-    page.unroute(HISTORY)
+    routes.release(page, HISTORY, routed)
     page.reload()
     heading(page, "Trading")
     passed("a_refused_orders_receipt_names_the_refusal_reason_and_has_no_totals: a planted order_rejected record, as no real place writes one (admission refuses first)")
@@ -2866,7 +2870,7 @@ def receipt_says_filled_when_open_orders_still_list_it(page, opened):
                                             "tif": accepted["body"]["tif"], "batch": None, "seq": order, "fee_reserved": "0", "queued": []}]
         route.fulfill(response=answer, json=body)
 
-    page.route("**/v1/orders/open", stale)
+    routed = routes.hold(page, "**/v1/orders/open", stale)
     show(page, "Trade")
     expect(page.get_by_role("list", name="Open orders").get_by_role("listitem").filter(has_text=f"order {order} ")).to_have_count(1)
     entry_button(page, f"Order accepted: order {order},").click()
@@ -2875,7 +2879,7 @@ def receipt_says_filled_when_open_orders_still_list_it(page, opened):
     expect(dialog.get_by_label("Outcome", exact=True)).to_have_text("Filled")
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
-    page.unroute("**/v1/orders/open")
+    routes.release(page, "**/v1/orders/open", routed)
     show(page, "Trade")
     expect(page.get_by_role("list", name="Open orders").get_by_role("listitem").filter(has_text=f"order {order} ")).to_have_count(0)
     passed(f"a_filled_orders_receipt_says_filled_from_its_history_even_when_an_open_orders_read_taken_before_the_fill_still_lists_it: order {order}")
@@ -3256,7 +3260,7 @@ def history_filter_and_search(page, opened):
             ]
         route.fulfill(response=answer, json=body)
 
-    page.route(HISTORY, plant)
+    routed = routes.hold(page, HISTORY, plant)
     page.reload()
     heading(page, "Trading")
     kind, search = history_controls(page)
@@ -3265,7 +3269,7 @@ def history_filter_and_search(page, opened):
         if time.monotonic() > deadline:
             fail("the page sent no history read to plant a deposit and a withdrawal in")
         page.wait_for_timeout(100)
-    page.unroute(HISTORY)
+    routes.release(page, HISTORY, routed)
     loaded = len(history(page, opened)) + 2
     expect(page.locator("#history-count")).to_have_text(f"{loaded} entries, newest first")
     for name, words, term, empty in (("Deposits", "Deposit credited: ", "btc", "usdt"), ("Withdrawals", "Withdrawal requested: ", "Usdt", "btc")):
@@ -3321,7 +3325,7 @@ def history_filter_over_the_cap(page, opened):
             body["entries"] = real + seen["planted"]
         route.fulfill(response=answer, json=body)
 
-    page.route(HISTORY, plant)
+    routed = routes.hold(page, HISTORY, plant)
     page.reload()
     heading(page, "Trading")
     kind, search = history_controls(page)
@@ -3330,7 +3334,7 @@ def history_filter_over_the_cap(page, opened):
         if time.monotonic() > deadline:
             fail("the page sent no history read to plant deposits in")
         page.wait_for_timeout(100)
-    page.unroute(HISTORY)
+    routes.release(page, HISTORY, routed)
     real = history_newest(history(page, opened))
     planted = seen["planted"]
     loaded = len(real) + len(planted)
