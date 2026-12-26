@@ -2,6 +2,7 @@ import base64
 import gzip
 import hashlib
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -223,6 +224,18 @@ def export_cases(tmp):
     git(nolist, "commit", "-qam", "no private list")
     r = run(["bash", tool, git(nolist, "rev-parse", "HEAD"), str(tmp / "k")], nolist)
     claim("E16 a commit with no private path list is refused", r.returncode != 0 and "private-paths.txt" in r.stderr, f"exit {r.returncode} {r.stderr}")
+    failgen = export_repo(tmp, "failgen", gen="import sys\nsys.exit(1)\n")
+    failhead = git(failgen, "rev-parse", "HEAD")
+    new_out = tmp / "failgen-new"
+    old_out = tmp / "failgen-old"
+    old_out.mkdir()
+    r1 = run(["bash", tool, failhead, str(new_out)], failgen)
+    r2 = run(["bash", tool, failhead, str(old_out)], failgen)
+    fresh_left = sorted(p.name for p in new_out.iterdir()) if new_out.is_dir() else []
+    old_left = sorted(p.name for p in old_out.iterdir()) if old_out.is_dir() else []
+    claim("E17 a failed repodocs gen leaves no exported files in a new or an existing empty output directory",
+          r1.returncode != 0 and r2.returncode != 0 and not fresh_left and old_out.is_dir() and not old_left,
+          f"exit {r1.returncode}/{r2.returncode} new {fresh_left[:5]} old {old_left[:5]}")
 
 
 def stamps(root):
@@ -326,13 +339,17 @@ def gate_cases(tmp):
     r = gate(tmp, "tree", {}, bare, off="tree")
     claim("G-tree passes with only the tree rule switched off", r.returncode == 0, f"exit {r.returncode}\n{r.stdout}{r.stderr}")
     occurrence_cases(tmp, clean)
-    env = {"PATH": "/usr/bin:/bin"} if not Path("/usr/bin/gitleaks").exists() else None
-    if env is not None:
-        g = gate_dir(tmp / "g-tool")
-        tree = tmp / "t-tool"
-        write(tree, clean)
-        r = run(["bash", str(g / "gate.sh"), str(tree)], tmp, env=env)
-        claim("G-tool no gitleaks on PATH fails hard", r.returncode != 0 and "gitleaks" in r.stderr, f"exit {r.returncode} {r.stderr}")
+    bin_dir = tmp / "gate-bin"
+    bin_dir.mkdir()
+    for name in ("bash", "dirname", "readlink"):
+        (bin_dir / name).symlink_to(shutil.which(name))
+    (bin_dir / "python3").write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+    (bin_dir / "python3").chmod(0o755)
+    g = gate_dir(tmp / "g-tool")
+    tree = tmp / "t-tool"
+    write(tree, clean)
+    r = run(["bash", str(g / "gate.sh"), str(tree)], tmp, env={"PATH": str(bin_dir)})
+    claim("G-tool no gitleaks on PATH fails hard", r.returncode != 0 and "gitleaks" in r.stderr, f"exit {r.returncode} {r.stderr}")
 
 
 def occurrence_cases(tmp, clean):
