@@ -5,7 +5,7 @@ umask 077
 for tool in awk bash chmod cp cut date dirname env gh git grep head mkdir mktemp mv paste python3 rm sed tail tee tr; do command -v "$tool" >/dev/null || { echo "auto-deploy: $tool is required" >&2; exit 1; }; done
 [ "$#" = 0 ] || { echo "usage: deploy/aws/auto-deploy.sh (no arguments; FBX_DEPLOY_ACCEPT is <sha40>:<names>, the candidate commit and the stops a person accepts)" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"
-root="$(cd "$here/../.." && pwd)"
+root="${FBX_AUTO_DEPLOY_ROOT:-$(cd "$here/../.." && pwd)}"
 config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
 state="${FBX_DEPLOY_STATE:-${FBX_DEPLOY_LOGS:-$HOME/.local/state/fbx-deploy}}"
 logs="$state"
@@ -27,6 +27,16 @@ step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle runs pa
 
 say() { echo "auto-deploy: $*"; }
 stop() { echo "auto-deploy: STOP: $*" >&2; exit 1; }
+self_snapshot="${FBX_AUTO_DEPLOY_SELF:-}"
+trap '[ -z "${work:-}" ] || rm -rf "$work"; [ -z "${self_snapshot:-}" ] || rm -f "$self_snapshot"' EXIT
+if [ -z "${FBX_AUTO_DEPLOY_ROOT:-}" ]; then
+  self_snapshot="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fbx-auto-deploy-self.XXXXXX" 2>/dev/null)" || stop "could not copy the deploy script outside the checkout"
+  case "$self_snapshot/" in "$root"/*) rm -f "$self_snapshot"; stop "the script copy would be inside the checkout ($self_snapshot)" ;; esac
+  cp "$here/${0##*/}" "$self_snapshot" 2>/dev/null || { rm -f "$self_snapshot"; stop "could not copy the deploy script outside the checkout"; }
+  chmod 600 "$self_snapshot" 2>/dev/null || { rm -f "$self_snapshot"; stop "could not secure the deploy script copy"; }
+  FBX_AUTO_DEPLOY_ROOT="$root" FBX_AUTO_DEPLOY_SELF="$self_snapshot" exec bash "$self_snapshot"
+fi
+unset FBX_AUTO_DEPLOY_ROOT FBX_AUTO_DEPLOY_SELF
 api() { gh api "$@" 2>/dev/null || stop "gh api ${*: -1} failed"; }
 read_accepted() {
   python3 -I - "$logs" "$accepted" "$1" <<'PY'
@@ -288,11 +298,21 @@ if [ -n "$accept_raw" ]; then
     requested_commit="${BASH_REMATCH[1]}"
     accept="${BASH_REMATCH[2]}"
   elif [[ "$accept_raw" =~ ^[A-Za-z0-9_.:/=+@(),-]+$ ]]; then
-    stop "accept must name the commit and its stops as <sha40>:<names>; run: gh workflow run deploy-pilot.yml --ref main -f accept='$to:$accept_raw'"
+    safe_names="$(awk -F'\t' -v c="$to" -v s="$accept_raw" '$1 == "OPEN" && $3 == "plan" && $7 == c && $5 == s { print $5; exit }' <<<"$issues")"
+    if [ -n "$safe_names" ]; then
+      stop "accept must name the commit and its stops as <sha40>:<names>; run: gh workflow run deploy-pilot.yml --ref main -f accept='$to:$safe_names'"
+    fi
+    stop "accept must name the commit and its stops as <sha40>:<names>; run: gh workflow run deploy-pilot.yml --ref main -f accept='<sha40>:<names>'"
   else
     stop "accept must name the commit and its stops as <sha40>:<names>; run: gh workflow run deploy-pilot.yml --ref main -f accept='<sha40>:<names>'"
   fi
-  [ "$requested_commit" = "$to" ] || stop "accept is for commit $requested_commit, not main's head $to; run: gh workflow run deploy-pilot.yml --ref main -f accept='$to:$accept'"
+  if [ "$requested_commit" != "$to" ]; then
+    safe_names="$(awk -F'\t' -v c="$to" -v s="$accept" '$1 == "OPEN" && $3 == "plan" && $7 == c && $5 == s { print $5; exit }' <<<"$issues")"
+    if [ -n "$safe_names" ]; then
+      stop "accept is for commit $requested_commit, not main's head $to; run: gh workflow run deploy-pilot.yml --ref main -f accept='$to:$safe_names'"
+    fi
+    stop "accept is for commit $requested_commit, not main's head $to; run: gh workflow run deploy-pilot.yml --ref main -f accept='$to:<names>'"
+  fi
 fi
 
 plan_rows="$(awk -F'\t' '$1 == "OPEN" && $3 == "plan"' <<<"$issues")"
@@ -306,7 +326,7 @@ if [ -n "$stale_rows" ]; then
     esac
     rm -f "$accepted/$n"
     old="$(awk -F'\t' -v num="$n" '$2 == num { print $7; exit }' <<<"$stale_rows")"
-    gh issue close "$n" --comment "superseded by main's head $to; this plan was for $old" >/dev/null 2>&1 || say "could not close deploy-halt #$n as superseded"
+    gh issue close "$n" --comment "superseded by main's head $to; this plan was for $old" >/dev/null 2>&1 || stop "could not close deploy-halt #$n as superseded"
   done < <(awk -F'\t' '{ print $2 }' <<<"$stale_rows")
 fi
 plan_rows="$(awk -F'\t' -v c="$to" '$7 == c' <<<"$plan_rows")"
@@ -351,12 +371,9 @@ if [ -n "$plans" ]; then
   fi
   unmatched="$(awk -F'\t' -v a="$accept" '$5 != a { print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
   [ -z "$unmatched" ] || stop "accept is not exactly the stops of deploy-halt #${unmatched// / #}"
-  if [ -n "$accept" ] && [ "$accepted_mode" = no ]; then
-    while IFS= read -r n; do
-      [ -n "$n" ] || continue
-      write_accepted "$n" "$accept" "$to"
-    done < <(awk -F'\t' '{ print $2 }' <<<"$plan_rows")
-  fi
+fi
+if [ -n "$accept" ] && [ -z "$plans" ]; then
+  stop "accept passes only a plan halt whose stops it names exactly, and no plan halt for main's head $to is open"
 fi
 bootstrap=no
 if [ -z "$last_stack" ]; then
@@ -374,7 +391,6 @@ fi
 from="$last_stack"
 [ -n "$last_any" ] || last_any="$from"
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fbx-auto-deploy.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
 case "$work/" in "$root"/*) stop "the input file would be inside the checkout ($work)" ;; esac
 out="$work/input.json"
 [ "$accepted_mode" = no ] || say "accepted earlier on $accepted_time"
@@ -454,6 +470,7 @@ case "$rc:$first" in
       say "the open deploy-halt issue #${plans// / #} waits for a person to accept its stops (gh workflow run deploy-pilot.yml --ref main -f accept='$to:$names')"
       exit 0
     fi
+    if [ "$accepted_mode" = yes ]; then rm -f "$accepted/$accepted_n"; fi
     [ -z "$accept" ] || stop "the accepted stops do not clear $to; auto_input.py still needs a person"
     valid=yes
     why=""
@@ -502,6 +519,12 @@ A person fixes the input builder or its inputs and closes this issue."
     stop "auto_input.py exited $rc without one AUTO or PLAN line"
     ;;
 esac
+if [ -n "$accept" ] && [ "$accepted_mode" = no ]; then
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    write_accepted "$n" "$accept" "$to"
+  done < <(awk -F'\t' '{ print $2 }' <<<"$plan_rows")
+fi
 echo "AUTO $kind"
 
 if [ "$kind" = page ] && [ ! -f "$root/deploy/aws/page-release.sh" ]; then
@@ -651,7 +674,7 @@ fi
 
 if [ "$rc" = 0 ] && [ "$log_failed" = no ]; then
   status success "$kind $id"
-  for n in $plans; do gh issue close "$n" --comment "Accepted by $run_url: $kind rollout $id deployed $to." >/dev/null 2>&1 || say "could not close deploy-halt #$n"; done
+  for n in $plans; do gh issue close "$n" --comment "Accepted by $run_url: $kind rollout $id deployed $to." >/dev/null 2>&1 || stop "could not close deploy-halt #$n after the $kind rollout deployed $to"; done
   say "PASS: $kind rollout $id deployed $to to the pilot"
   exit 0
 fi
