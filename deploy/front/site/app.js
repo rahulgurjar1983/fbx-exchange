@@ -1375,7 +1375,7 @@
     if (!f || !f.first) return [];
     const seen = new Set();
     const out = [];
-    for (const d of [...f.first.listed, ...f.older]) {
+    for (const d of f.first.listed) {
       if (!d || d.state !== "suspense") continue;
       const key = `${String(d.network)}:${String(d.asset)}:${String(d.txid)}:${String(d.k)}`;
       if (seen.has(key)) continue;
