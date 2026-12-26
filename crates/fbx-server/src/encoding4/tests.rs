@@ -1298,11 +1298,14 @@ async fn restored_and_replayed(records: &[Record], cut: usize, end: usize) -> (C
     let bytes = snapshot(&at, FORMAT).expect("the cut state encodes");
     let (head, mut restored) =
         parts(&decode(&bytes).expect("the snapshot decodes")).expect("the snapshot restores");
-    restored
+    let cut_ledgers = book.ledgers.clone().expect("the cut's ledgers");
+    let restored_ledgers = restored
         .ledgers
         .as_mut()
-        .expect("the restored book holds ledgers")
-        .fill_from(book.ledgers.clone().expect("the cut's ledgers"))
+        .expect("the restored book holds ledgers");
+    restored_ledgers.adopt_terms(cut_ledgers.terms());
+    restored_ledgers
+        .fill_from(cut_ledgers)
         .expect("the snapshot agrees with the journal");
     let used = records[..cut]
         .iter()
