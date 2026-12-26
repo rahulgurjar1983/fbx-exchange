@@ -13,18 +13,11 @@ except ImportError:
     sys.exit("FAIL: PyYAML is required (pip install PyYAML==6.0.3)")
 
 ROOT = Path(__file__).resolve().parent.parent
-FLEET = ["self-hosted", "dl380"]
-LIGHT = ["self-hosted", "fbx-light"]
-AUX = ["self-hosted", "fbx-aux"]
 AUX_LABEL = "fbx-aux"
 AUX_RUNS_ON = ["self-hosted", AUX_LABEL]
 SELF_HOSTED_LABEL = "self-hosted"
 AUX_FILES = ("fuzz-journal.yml", "upgrade-snapshots.yml")
 DEPLOY_GROUP = "deploy-pilot"
-AUX_JOBS = {"selftests", "deploy-records", "deploy-host", "deploy-node", "deploy-cert", "fuzz-smoke"}
-CARGO_CAP = {"heavy": 6, "aux": 2}
-LIGHT_USES = {"actions/checkout", "dtolnay/rust-toolchain", "re-actors/alls-green"}
-HEAVY_RUN = re.compile(r"\b(?:cargo|docker|compose)\b|test_env|docker_smoke|pilot_|page_e2e|kratos|fuzz_journal|minio_lock_race|try_page")
 SLOT_STEP = "check/ci_slot.sh"
 SLOT_KEYS = {"CARGO_HOME", "RUSTUP_HOME", "FBX_CI_TOOLS", "FBX_CI_MINIO_DATA", "FBX_SLOT"}
 SHARED = [
@@ -449,23 +442,6 @@ def changes_problems(jobs, name):
     return found
 
 
-def light_problems(job, where):
-    found = []
-    for key in ("container", "services"):
-        if key in job:
-            found.append(f"{where}: a light job has a {key}, which needs Docker")
-    for step in job.get("steps") or []:
-        if not isinstance(step, dict):
-            continue
-        label = step.get("name") or step.get("run") or step.get("uses")
-        uses = str(step.get("uses", ""))
-        if "uses" in step and (uses.startswith("docker://") or uses.partition("@")[0] not in LIGHT_USES):
-            found.append(f"{where} step {label!r}: a light job uses {uses}; only {sorted(LIGHT_USES)} are allowed there")
-        if "run" in step and HEAVY_RUN.search(str(step["run"])):
-            found.append(f"{where} step {label!r}: a light job runs a heavy step (cargo, Docker, Compose, the test environment or a suite): {str(step['run']).strip()[:120]!r}")
-    return found
-
-
 def decided_problems(jobs, name):
     found = []
     docs = jobs.get(DOCS)
@@ -760,6 +736,8 @@ def workflow_problems(workflow, name, root=ROOT):
     if not isinstance(jobs, dict) or not jobs:
         return [f"{name}: no jobs"]
     labels = runner_label_problems(workflow, jobs, name)
+    if "pull_request_target" in triggers(workflow):
+        labels.append(f"{name}: runs on pull_request_target, which runs fork code with this repository's secrets and writes caches every main run restores; no workflow here may run on pull_request_target")
     if name == HOSTED_FILE:
         return labels + hosted_problems(workflow, jobs, name)
     if name == USAGE_FILE:
@@ -875,7 +853,7 @@ def main():
         f"{HOSTED_FILE} alone runs on {HOSTED_RUNNER!r}, only on {HOSTED_TRIGGERS!r}, with contents: read and no job permissions, its tool home {HOSTED_TOOLS!r}, no slot step, and the cache actions pinned; "
         f"{USAGE_FILE} alone runs {USAGE_USES} ({USAGE_VERSION}), its one step in its one job, on {HOSTED_RUNNER!r}, weekly and by hand, with no top permissions, only {USAGE_GRANTS!r} on the job, no secret and only the inputs {USAGE_WITH!r}; "
         f"only {sorted(DEPLOY_FILES)} name the deploy runner label {DEPLOY_LABEL!r}, only {list(AUX_FILES)} use {AUX_RUNS_ON!r}, each of their jobs on its label alone and in the {DEPLOY_GROUP!r} queue, never for {sorted(DEPLOY_REFUSED_TRIGGERS)}, for a push only to main, with top permissions {{}} or contents: read, the deploy job holding exactly {DEPLOY_JOB_GRANTS['deploy-pilot.yml']!r}, "
-        f"and no other workflow could use a self-hosted label"
+        f"no other workflow could use a self-hosted label, and no workflow runs on pull_request_target"
     )
 
 
