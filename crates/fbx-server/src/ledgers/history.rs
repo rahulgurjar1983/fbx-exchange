@@ -468,6 +468,7 @@ impl Ledgers {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "the match lists every variant")]
     fn book_other(&mut self, r: &Record, event: &CustodyEvent) -> Result<(), WriterError> {
         let at = r.position;
         match event {
