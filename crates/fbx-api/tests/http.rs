@@ -1145,6 +1145,7 @@ async fn a_remembered_legacy_order_answers_a_retry_after_a_replay() {
         writer,
     ))
     .await;
+    let head = journal_head(&s).await;
     s.nonce.store(1_000_000, Ordering::SeqCst);
     let (status, again) = s
         .call(
