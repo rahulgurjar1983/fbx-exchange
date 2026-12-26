@@ -44,10 +44,10 @@ CHANGES = "changes"
 DOCS = "docs"
 ALWAYS = {CHANGES, DOCS, GATE}
 PR_TYPES = ["opened", "synchronize", "reopened", "ready_for_review"]
-DRAFT_ON = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"
+DRAFT_ON = "${{ always() && github.event_name == 'pull_request' && github.event.pull_request.draft }}"
 DRAFT_GUARD = "(github.event_name != 'pull_request' || !github.event.pull_request.draft)"
 GATE_DRAFT_NOTE = "draft: heavy jobs not run; mark ready for the full run"
-GATE_DRAFT_RUN = f'echo "{GATE_DRAFT_NOTE}" >> "$GITHUB_STEP_SUMMARY"'
+GATE_DRAFT_RUN = f'echo "{GATE_DRAFT_NOTE}" >> "$GITHUB_STEP_SUMMARY"\nexit 1'
 ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
 PYTHON_LINK = 'mkdir -p "$RUNNER_TEMP/python-link"\nln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"\necho "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"'
 CHANGES_RUN = 'check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"'
@@ -369,8 +369,8 @@ def gate_problems(jobs, name):
         found.append(f"{where}: needs {sorted(needs_of(gate))}, not every other job {sorted(others)}")
     steps = gate.get("steps")
     if not isinstance(steps, list) or len(steps) != 5:
-        return found + [f"{where}: steps are not exactly a checkout, {SLOT_STEP!r}, the python link, the draft note and {ALLS_GREEN}"]
-    checkout, slot, link, note, verdict = steps
+        return found + [f"{where}: steps are not exactly a checkout, {SLOT_STEP!r}, the python link, {ALLS_GREEN} and the draft refusal"]
+    checkout, slot, link, verdict, note = steps
     if not isinstance(checkout, dict) or str(checkout.get("uses", "")).partition("@")[0] != CHECKOUT or set(checkout) - {"uses", "with"} \
             or checkout.get("with") != {"persist-credentials": False}:
         found.append(f"{where}: its first step is not {CHECKOUT} with persist-credentials false, which the step shell {STEP_SHELL!r} needs: {checkout!r}")
@@ -378,14 +378,14 @@ def gate_problems(jobs, name):
         found.append(f"{where}: its second step is not {SLOT_STEP!r}: {slot!r}")
     if not isinstance(link, dict) or not set(link) <= {"name", "run"} or str(link.get("run", "")).strip() != PYTHON_LINK:
         found.append(f"{where}: its third step is not the python link alls-green needs: {link!r}")
-    if not isinstance(note, dict) or not set(note) <= {"name", "if", "run"} or note.get("if") != DRAFT_ON \
-            or str(note.get("run", "")).strip() != GATE_DRAFT_RUN:
-        found.append(f"{where}: its fourth step is not the draft note {GATE_DRAFT_NOTE!r} shown only on a draft: {note!r}")
     want = gate_with(set(jobs) - ALWAYS)
     if not isinstance(verdict, dict) or not set(verdict) <= {"name", "uses", "with"} or verdict.get("uses") != ALLS_GREEN:
-        found.append(f"{where}: its fifth step is not {ALLS_GREEN} alone: {verdict!r}")
+        found.append(f"{where}: its fourth step is not {ALLS_GREEN} alone: {verdict!r}")
     elif verdict.get("with") != want:
         found.append(f"{where}: alls-green's inputs are {verdict.get('with')!r}, not {want!r}, so a draft cannot report success for the light jobs alone")
+    if not isinstance(note, dict) or not set(note) <= {"name", "if", "run"} or note.get("if") != DRAFT_ON \
+            or str(note.get("run", "")).strip() != GATE_DRAFT_RUN:
+        found.append(f"{where}: its fifth step is not the draft refusal that writes {GATE_DRAFT_NOTE!r} to the summary and exits non-zero only on a draft: {note!r}")
     return found
 
 

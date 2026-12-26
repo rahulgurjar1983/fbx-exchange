@@ -727,10 +727,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/python-link"
           ln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"
           echo "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"
-      - name: a draft run leaves the heavy jobs out
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
-        run: 'echo "draft: heavy jobs not run; mark ready for the full run" >> "$GITHUB_STEP_SUMMARY"'
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35
         with:
           jobs: ${{ toJSON(needs) }}
           allowed-skips: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'check,deploy-cert,deploy-host,deploy-node,deploy-records,docker-smoke,fuzz-smoke,page-funds,page-main,quick,selftests,upgrade-rehearsal' || join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}
+      - name: a draft run leaves the heavy jobs out and does not pass the gate
+        if: ${{ always() && github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: |
+          echo "draft: heavy jobs not run; mark ready for the full run" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
