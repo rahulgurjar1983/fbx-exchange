@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "23 13 * * *"
   workflow_dispatch:
+    inputs:
+      first_run:
+        description: "allow a target with no restored corpus (the very first hosted run only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,28 +30,39 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    outputs:
-      outcome: ${{ steps.minimise.outputs.outcome || steps.run.outputs.outcome }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [record_line, segment_bytes, chain_replay]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
-        timeout-minutes: 5
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
-        timeout-minutes: 5
+        timeout-minutes: 2
         run: |
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        timeout-minutes: 10
-        with:
-          toolchain: ${{ env.FUZZ_NIGHTLY }}
-      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         timeout-minutes: 5
         with:
-          key: ${{ github.job }}
+          toolchain: ${{ env.FUZZ_NIGHTLY }}
+      - name: restore the target's corpus from its cache key prefix
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        timeout-minutes: 1
+        with:
+          path: "${{ runner.temp }}/fbx-fuzz/journal/${{ matrix.target }}/corpus"
+          key: "fuzz-journal-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}"
+          restore-keys: |
+            fuzz-journal-${{ matrix.target }}-
+          save-always: true
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        timeout-minutes: 2
+        with:
+          key: ${{ github.job }}-${{ matrix.target }}
           workspaces: |
             fuzz -> target
       - name: the fuzz home on this hosted runner
@@ -55,28 +71,66 @@ jobs:
       - name: cargo-fuzz, pinned (plan 1zf)
         timeout-minutes: 15
         run: cargo "+$FUZZ_NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
-      - name: 200 minutes per journal target on the corpus in the job's fuzz home, then the outcome (plan 1zf)
+      - name: 240 minutes for ${{ matrix.target }} on its restored corpus, then the outcome (plan 1zf)
         id: run
-        timeout-minutes: 240
+        timeout-minutes: 280
         run: |
-          python3 -I check/fuzz_journal.py run "$RUNNER_TEMP/fuzz-journal-outcome.json"
-          echo "outcome=$(cat "$RUNNER_TEMP/fuzz-journal-outcome.json")" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/fuzz-journal-outcomes/${{ matrix.target }}"
+          python3 -I check/fuzz_journal.py run "${{ matrix.target }}" "$RUNNER_TEMP/fuzz-journal-outcomes/${{ matrix.target }}/outcome.json"
         env:
           FBX_FUZZ_HOME: ${{ runner.temp }}/fbx-fuzz
-      - name: minimise the corpora and the crash inputs, within their budgets (plan 1zf)
+          FBX_FUZZ_FIRST_RUN: ${{ inputs.first_run }}
+      - name: keep the target's outcome for the collect job
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        timeout-minutes: 1
+        with:
+          path: "${{ runner.temp }}/fuzz-journal-outcomes/${{ matrix.target }}"
+          key: "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}"
+          save-always: true
+      - name: minimise ${{ matrix.target }}'s corpus and its crash inputs, within their budgets (plan 1zf)
         id: minimise
-        timeout-minutes: 45
+        timeout-minutes: 27
         run: |
-          python3 -I check/fuzz_journal.py minimise "$RUNNER_TEMP/fuzz-journal-outcome.json"
-          echo "outcome=$(cat "$RUNNER_TEMP/fuzz-journal-outcome.json")" >> "$GITHUB_OUTPUT"
+          python3 -I check/fuzz_journal.py minimise "${{ matrix.target }}" "$RUNNER_TEMP/fuzz-journal-outcomes/${{ matrix.target }}/outcome.json"
         env:
           FBX_FUZZ_HOME: ${{ runner.temp }}/fbx-fuzz
       - name: no crash, hang or limit, and every part finished (plan 1zf)
         timeout-minutes: 2
-        run: python3 -I check/fuzz_journal.py verdict "$RUNNER_TEMP/fuzz-journal-outcome.json"
+        run: python3 -I check/fuzz_journal.py verdict "$RUNNER_TEMP/fuzz-journal-outcomes/${{ matrix.target }}/outcome.json"
+
+  fuzz-journal-collect:
+    needs: fuzz-journal
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      outcome: ${{ steps.collect.outputs.outcome }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: make each outcome directory ready for a target that left none
+        run: mkdir -p "$RUNNER_TEMP/fuzz-journal-outcomes/record_line" "$RUNNER_TEMP/fuzz-journal-outcomes/segment_bytes" "$RUNNER_TEMP/fuzz-journal-outcomes/chain_replay"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: "${{ runner.temp }}/fuzz-journal-outcomes/record_line"
+          key: "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-record_line"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: "${{ runner.temp }}/fuzz-journal-outcomes/segment_bytes"
+          key: "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-segment_bytes"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: "${{ runner.temp }}/fuzz-journal-outcomes/chain_replay"
+          key: "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-chain_replay"
+      - name: combine the targets' outcomes
+        id: collect
+        run: |
+          outcome="$(python3 -I check/fuzz_journal.py collect "$RUNNER_TEMP/fuzz-journal-outcomes")"
+          printf 'outcome=%s\n' "$outcome" >> "$GITHUB_OUTPUT"
 
   fuzz-journal-file:
-    needs: fuzz-journal
+    needs: [fuzz-journal, fuzz-journal-collect]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -91,5 +145,5 @@ jobs:
         run: python3 -I check/fuzz_journal.py file
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          FBX_FUZZ_OUTCOME: ${{ needs.fuzz-journal.outputs.outcome }}
+          FBX_FUZZ_OUTCOME: ${{ needs.fuzz-journal-collect.outputs.outcome }}
           FBX_FUZZ_RUN_RESULT: ${{ needs.fuzz-journal.result }}

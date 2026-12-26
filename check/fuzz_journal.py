@@ -23,7 +23,7 @@ SMOKE_RUNS = {"record_line": 20000, "segment_bytes": 5000, "chain_replay": 500}
 TARGETS = list(SMOKE_RUNS)
 DICTIONARY_TARGETS = ("record_line", "segment_bytes")
 LIMITS = ["-timeout=10", "-rss_limit_mb=2048", "-malloc_limit_mb=512"]
-TIME_BOX = 12000
+TIME_BOX = 14400
 FORKS = 4
 TMIN_RUNS = 20000
 BUILD_SECONDS = 900
@@ -36,7 +36,7 @@ TMIN_FILES = 6
 TMIN_SECONDS = 150
 TMIN_SLACK = 15
 TIDY_SECONDS = 300
-MINIMISE_SECONDS = len(SMOKE_RUNS) * CMIN_SECONDS + TMIN_FILES * TMIN_SECONDS + TIDY_SECONDS
+MINIMISE_SECONDS = CMIN_SECONDS + TMIN_FILES * TMIN_SECONDS + TIDY_SECONDS
 MARGIN_SECONDS = 1200
 KEEP_RUNS = 14
 HOME_CAP_BYTES = 20 * 2**30
@@ -212,82 +212,90 @@ def need_home():
     return home
 
 
-def run(out):
+def first_run():
+    return os.environ.get("FBX_FUZZ_FIRST_RUN", "").strip().lower() in ("1", "true")
+
+
+def run(target, out):
     daily_audit.need_main()
+    if target not in TARGETS:
+        raise Hard(f"target {target!r} is not one of {', '.join(TARGETS)}")
     commit = daily_audit.checked(HEX40, daily_audit.need_env("GITHUB_SHA"), "commit")
     run_id = daily_audit.checked(RUN_ID, daily_audit.need_env("GITHUB_RUN_ID"), "run id")
     attempt = daily_audit.checked(RUN_ID, daily_audit.need_env("GITHUB_RUN_ATTEMPT"), "run attempt")
     stamp = f"{commit}-{run_id}-{attempt}"
     home = need_home()
     need_tools()
-    for target in TARGETS:
-        crashes = home / "journal" / target / "crashes" / stamp
-        if crashes.exists():
-            raise Hard(f"{crashes} exists already: each run keeps its own crashes")
+    Path(out).unlink(missing_ok=True)
+    base = home / "journal" / target
+    corpus = base / "corpus"
+    repair(corpus)
+    if not corpus.is_dir():
+        if not first_run():
+            raise Hard(f"the {target} corpus was not restored from its cache: {corpus} is missing; dispatch with first_run=true when no run has saved one yet")
+        corpus.mkdir(parents=True)
+    crashes = base / "crashes" / stamp
+    if crashes.exists():
+        raise Hard(f"{crashes} exists already: each run keeps its own crashes")
     seeds = home / "journal" / "seeds" / stamp
     shutil.rmtree(seeds, ignore_errors=True)
-    procs = {}
+    p = None
+    log = None
     try:
         build_and_seed(seeds, time.monotonic() + BUILD_SECONDS)
-        for target in TARGETS:
-            base = home / "journal" / target
-            corpus = base / "corpus"
-            crashes = base / "crashes" / stamp
-            repair(corpus)
-            corpus.mkdir(parents=True, exist_ok=True)
-            (crashes / "work").mkdir(parents=True)
-            log = open(crashes / "work" / "fuzz.log", "w")
-            try:
-                p = subprocess.Popen(["cargo", f"+{NIGHTLY}", *fuzz_args("run", target, str(corpus), str(seeds / target), "--", f"-fork={FORKS}", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1", f"-max_total_time={TIME_BOX}", *LIMITS, *dictionary(target, seeds), f"-artifact_prefix={crashes}/")], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-            except OSError as e:
-                raise Hard(f"cargo fuzz run {target} could not start: {e}") from e
-            procs[target] = (p, crashes, log)
+        (crashes / "work").mkdir(parents=True)
+        log = open(crashes / "work" / "fuzz.log", "w")
+        try:
+            p = subprocess.Popen(["cargo", f"+{NIGHTLY}", *fuzz_args("run", target, str(corpus), str(seeds / target), "--", f"-fork={FORKS}", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1", f"-max_total_time={TIME_BOX}", *LIMITS, *dictionary(target, seeds), f"-artifact_prefix={crashes}/")], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            raise Hard(f"cargo fuzz run {target} could not start: {e}") from e
         end = time.monotonic() + TIME_BOX + FUZZ_GRACE
         failed = []
         found = []
-        for target, (p, crashes, log) in procs.items():
-            try:
-                code = p.wait(timeout=left(end))
-            except subprocess.TimeoutExpired:
-                kill_group(p)
-                p.wait()
-                code = None
-                failed.append(f"{target} ran past its {TIME_BOX + FUZZ_GRACE} s budget and was stopped")
-            log.close()
-            mine = sorted(a for a in crashes.iterdir() if a.is_file() and artifact_kind(a))
-            if code not in (0, None) and not mine:
-                failed.append(f"{target} (exit {code})")
-            found += [(target, a) for a in mine]
+        try:
+            code = p.wait(timeout=left(end))
+        except subprocess.TimeoutExpired:
+            kill_group(p)
+            p.wait()
+            code = None
+            failed.append(f"{target} ran past its {TIME_BOX + FUZZ_GRACE} s budget and was stopped")
+        log.close()
+        log = None
+        mine = sorted(a for a in crashes.iterdir() if a.is_file() and artifact_kind(a))
+        if code not in (0, None) and not mine:
+            failed.append(f"{target} (exit {code})")
+        found += [(target, a) for a in mine]
     finally:
-        for p, _, _ in procs.values():
-            if p.poll() is None:
-                kill_group(p)
-                p.wait()
+        if p is not None and p.poll() is None:
+            kill_group(p)
+            p.wait()
+        if log is not None:
+            log.close()
         shutil.rmtree(seeds, ignore_errors=True)
     crashes_found = []
     unreplayed = []
     end = time.monotonic() + REPLAY_FILES * REPLAY_SECONDS
-    for target, artifact in found:
+    for t, artifact in found:
         if len(crashes_found) >= REPLAY_FILES or left(end) < 1:
-            unreplayed.append({"target": target, "kind": artifact_kind(artifact), "input": str(artifact)})
+            unreplayed.append({"target": t, "kind": artifact_kind(artifact), "input": str(artifact)})
             continue
-        replay = cargo_within(fuzz_args("run", target, str(artifact), "--", *LIMITS), min(REPLAY_SECONDS, left(end)), capture=True, env=symbolized())
+        replay = cargo_within(fuzz_args("run", t, str(artifact), "--", *LIMITS), min(REPLAY_SECONDS, left(end)), capture=True, env=symbolized())
         text = (replay.stdout or "") + (replay.stderr or "")
         (artifact.parent / "work" / f"{artifact.name}.replay.log").write_text(text)
         kind, sig = signature(artifact_kind(artifact), text)
         crashes_found.append({
-            "target": target,
+            "target": t,
             "kind": kind,
             "signature": sig,
             "input": str(artifact),
             "minimised": None,
             "reproduced": replay.returncode != 0,
         })
-    for target in TARGETS:
-        n = len([u for u in unreplayed if u["target"] == target])
-        if n:
-            failed.append(f"{target}: {n} crash file(s) not replayed, the replay budget was spent; the outcome names them")
+    n = len([u for u in unreplayed if u["target"] == target])
+    if n:
+        failed.append(f"{target}: {n} crash file(s) not replayed, the replay budget was spent; the outcome names them")
     outcome = {"commit": commit, "toolchain": NIGHTLY, "cargo_fuzz": CARGO_FUZZ, "crashes": crashes_found, "failures": failed, "unreplayed": unreplayed}
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(json.dumps(outcome, sort_keys=True))
     return outcome
 
@@ -336,14 +344,17 @@ def minimise_corpus(corpus, target, deadline):
     return []
 
 
-def minimise(out):
+def minimise(target, out):
     daily_audit.need_main()
+    if target not in TARGETS:
+        raise Hard(f"target {target!r} is not one of {', '.join(TARGETS)}")
     home = need_home()
     need_tools()
     o = load_outcome(Path(out).read_text())
+    if any(c["target"] != target for c in o["crashes"]) or any(u["target"] != target for u in o["unreplayed"]):
+        raise Hard(f"the outcome under {target} names another target")
     failed = list(o["failures"])
-    for target in TARGETS:
-        failed += minimise_corpus(home / "journal" / target / "corpus", target, time.monotonic() + CMIN_SECONDS)
+    failed += minimise_corpus(home / "journal" / target / "corpus", target, time.monotonic() + CMIN_SECONDS)
     seen = set()
     end = time.monotonic() + TMIN_FILES * TMIN_SECONDS
     for c in o["crashes"]:
@@ -359,17 +370,47 @@ def minimise(out):
         if tmin.returncode == 0 and small.is_file():
             c["minimised"] = str(small)
     shutil.rmtree(home / "journal" / "seeds", ignore_errors=True)
-    for target in TARGETS:
-        runs = home / "journal" / target / "crashes"
-        if runs.is_dir():
-            for old in sorted((d for d in runs.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime, reverse=True)[KEEP_RUNS:]:
-                shutil.rmtree(old)
+    runs = home / "journal" / target / "crashes"
+    if runs.is_dir():
+        for old in sorted((d for d in runs.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime, reverse=True)[KEEP_RUNS:]:
+            shutil.rmtree(old)
     o["home_bytes"] = home_bytes(home)
     if o["home_bytes"] > HOME_CAP_BYTES:
         failed.append(f"the fuzz home holds {o['home_bytes']} bytes, over its cap of {HOME_CAP_BYTES}")
     o["failures"] = failed
     Path(out).write_text(json.dumps(o, sort_keys=True))
     return o
+
+
+def collect(directory):
+    directory = Path(directory)
+    present = []
+    missing = []
+    for target in TARGETS:
+        path = directory / target / "outcome.json"
+        if not path.is_file():
+            missing.append(target)
+            continue
+        try:
+            present.append((target, load_outcome(path.read_text())))
+        except (OSError, daily_audit.Hard):
+            missing.append(target)
+    if not present:
+        return ""
+    meta = present[0][1]
+    crashes, failures, unreplayed = [], [], []
+    for target, o in present:
+        if o["commit"] != meta["commit"] or o["toolchain"] != meta["toolchain"] or o["cargo_fuzz"] != meta["cargo_fuzz"]:
+            raise Hard(f"the {target} outcome is for another commit, toolchain or cargo-fuzz")
+        if any(c["target"] != target for c in o["crashes"]) or any(u["target"] != target for u in o["unreplayed"]):
+            raise Hard(f"the outcome under {target} names another target")
+        crashes += o["crashes"]
+        failures += o["failures"]
+        unreplayed += o["unreplayed"]
+    for target in missing:
+        failures.append(f"{target} left no outcome: its job failed before writing one")
+    return json.dumps({"commit": meta["commit"], "toolchain": meta["toolchain"], "cargo_fuzz": meta["cargo_fuzz"],
+                       "crashes": crashes, "failures": failures, "unreplayed": unreplayed}, sort_keys=True)
 
 
 def home_bytes(home):
@@ -508,13 +549,16 @@ def main():
     try:
         if args == ["smoke"]:
             return smoke()
-        if len(args) == 2 and args[0] == "run":
-            o = run(args[1])
+        if len(args) == 3 and args[0] == "run":
+            o = run(args[1], args[2])
             print(f"PASS: fuzzed {o['commit']}: {len(o['crashes'])} crash(es)")
             return 0
-        if len(args) == 2 and args[0] == "minimise":
-            o = minimise(args[1])
+        if len(args) == 3 and args[0] == "minimise":
+            o = minimise(args[1], args[2])
             print(f"PASS: minimised at {o['commit']}: {len([c for c in o['crashes'] if c['minimised']])} crash input(s); {len(o['failures'])} failure line(s)")
+            return 0
+        if len(args) == 2 and args[0] == "collect":
+            print(collect(args[1]))
             return 0
         if len(args) == 2 and args[0] == "verdict":
             return verdict(args[1])
@@ -523,7 +567,7 @@ def main():
     except daily_audit.Hard as e:
         print(f"FAIL: {e}", file=sys.stderr)
         return 1 if args and args[0] in ("file", "verdict") else 2
-    print("usage: fuzz_journal.py smoke | run <outcome> | minimise <outcome> | verdict <outcome> | file", file=sys.stderr)
+    print("usage: fuzz_journal.py smoke | run <target> <outcome> | minimise <target> <outcome> | collect <dir> | verdict <outcome> | file", file=sys.stderr)
     return 2
 
 
