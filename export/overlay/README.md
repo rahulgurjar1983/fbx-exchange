@@ -76,6 +76,7 @@ tests passed.
 | Format, lints and docs | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo doc --workspace --no-deps --locked` | exit 0 |
 | Every Rust test, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --workspace --locked > test.log 2>&1 && python3 check/test_inventory.py test.log` | `PASS`: no test failed, ignored or filtered out, and every binary reported |
 | Every migration is additive for one release, so the previous release starts on the newer schema | `python3 -I check/migrations_additive.py && python3 -I check/migrations_additive_selftest.py` | two lines starting `PASS` |
+| No migration takes a long lock or rewrites a table on a live database, linted by Squawk (pinned by version and SHA-256) | `SQUAWK_BIN=<squawk> SQUAWK_VERSION=2.77.0 python3 -I check/migrations_squawk.py && python3 -I check/migrations_squawk_selftest.py` | two lines starting `PASS` |
 | Lints stop a plain build, and the wildcard lint (`clippy::wildcard_enum_match_arm`) stops a wildcard arm in each file that denies it | `python3 check/lints_deny.py` | last line starts `PASS` |
 | Supply chain | `cargo hack check --workspace --each-feature --locked && cargo audit --deny warnings && cargo deny check` | exit 0 |
 | Timings come from the budget | `python3 check/timing_literals.py && check/timing_literals_selftest.sh` | two `PASS` lines |

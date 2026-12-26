@@ -55,6 +55,8 @@ check/kratos_flows.py
 check/lints_deny.py
 check/migrations_additive.py
 check/migrations_additive_selftest.py
+check/migrations_squawk.py
+check/migrations_squawk_selftest.py
 check/minio-getconfig-race.patch
 check/minio_lock_race.sh
 check/minio_lock_race_selftest.sh

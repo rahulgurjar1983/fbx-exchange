@@ -1,4 +1,5 @@
 host	.github/workflows/ci.yml	160	faf39319df0e807a	the code host: a release download, a source or advisory link
+host	.github/workflows/ci.yml	246	faf39319df0e807a	the code host: a release download, a source or advisory link
 host	Cargo.lock	8	faf39319df0e807a	the crates.io index in a Cargo.lock source line
 host	Cargo.lock	18	faf39319df0e807a	the crates.io index in a Cargo.lock source line
 host	Cargo.lock	29	faf39319df0e807a	the crates.io index in a Cargo.lock source line
