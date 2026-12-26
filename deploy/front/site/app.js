@@ -101,6 +101,10 @@
   };
 
   const FUNDS_ASSET = "BTC";
+  const ASSET_BALANCE = {
+    BTC: ["btc_available", "btc_reserved", "btc_held"],
+    USDT: ["usdt_available", "usdt_reserved", "usdt_held"],
+  };
   const RAIL_NAMES = {
     "BTC/bitcoin": "Bitcoin mainnet",
     "USDT/ethereum": "USDT on Ethereum",
@@ -118,7 +122,8 @@
   const NEW_ADDRESS = "This is a new address. Type its last 4 characters to confirm.";
   const UNKNOWN_SENDER = "it came from a wallet that is not on the owner's list. Contact us.";
   const UNKNOWN_STATUS = `Received, not credited: ${UNKNOWN_SENDER}`;
-  const SUSPENSE_HELD = "The coins are held, not lost; contact us and the operators will credit them or send them back.";
+  const SUSPENSE_HELD = "Held by the exchange, not lost. An operator reviews held deposits.";
+  const DEPOSIT_LIMIT_HELD = "A deposit that would put your total credited today over the exchange's daily cap is held, not lost.";
   const AMBIGUOUS = "Under review: custody reported this withdrawal as failed, but we could not confirm it. The amount stays held until the operators check the chain. It is not lost.";
   let MODE = null;
   const mainnet = () => MODE === "mainnet";
@@ -1293,7 +1298,7 @@
     const views = el("div", { class: "views" }, strip,
       el("div", { class: "col c1" },
         card("c-bal", "desk funds",
-          head("c-bal", ["Balances"], ...(s.market && s.market.faucet === true ? [el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } })] : [])),
+          head("c-bal", ["Balances"], el("span", { id: "faucet-slot" })),
           balances, el("p", { id: "balance-freshness", "aria-label": "Balance freshness" })),
         card("c-how", "desk",
           head("c-how", ["How this market works"]),
@@ -1352,10 +1357,45 @@
         el("p", { class: "phone-only" }, el("button", { type: "button", text: "Sign out", on: { click: signOut } }))));
     trading = el("section", { class: "trading view-trade" }, el("h2", { class: "vh", text: "Trading" }), views);
     app.replaceChildren(trading);
+    renderFaucet();
     chrome(true);
     applyView();
     renderTicket();
     renderLive();
+  }
+
+  function noAssetBalance(b, asset) {
+    const keys = ASSET_BALANCE[asset];
+    if (!keys) return false;
+    if (!b) return true;
+    return keys.every((k) => typeof b[k] === "string" && /^0(?:\.0+)?$/.test(b[k]));
+  }
+
+  function heldDeposits(f) {
+    if (!f || !f.first) return [];
+    const seen = new Set();
+    const out = [];
+    for (const d of f.first.listed) {
+      if (!d || d.state !== "suspense") continue;
+      const key = `${String(d.network)}:${String(d.asset)}:${String(d.txid)}:${String(d.k)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(d);
+    }
+    return out;
+  }
+
+  function renderFaucet() {
+    const slot = document.getElementById("faucet-slot");
+    if (!slot) return;
+    const held = heldDeposits(s.funds);
+    const hide = held.some((d) => noAssetBalance(s.balance, d.asset));
+    const show = Boolean(s.market && s.market.faucet === true) && !hide;
+    if (!show) {
+      slot.replaceChildren();
+      return;
+    }
+    if (!slot.querySelector("button")) slot.replaceChildren(el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } }));
   }
 
   function chrome(on) {
@@ -1667,6 +1707,7 @@
         setText("b-btc_held", typeof b.data.btc_held === "string" ? fixed(b.data.btc_held, 8) : "?");
         mine.balance = b.data;
         mine.heldAt = Date.now();
+        renderFaucet();
         if (started && round === 0) renderPrices();
         else await readMarket();
         if (s !== mine) return;
@@ -1694,6 +1735,7 @@
     if (s !== mine) return;
     mine.balance = null;
     renderPrices();
+    renderFaucet();
     setText("balance-freshness", mine.balanceGood ? `Balances last updated ${mine.balanceGood} UTC; not current.` : "Balances are not current.");
   }
 
@@ -1715,12 +1757,17 @@
         el("section", { "aria-label": "Deposit", id: "deposit-block" },
           el("h4", { text: `Deposit BTC on ${fundsName()}` }),
           el("p", { text: mainnet() ? REAL_DEPOSIT : TESTNET_WARNING }),
+          el("p", { id: "deposit-limits", "aria-label": "Deposit limits" }),
           el("div", { id: "deposit-address" })),
         el("section", { "aria-label": "Withdraw", id: "withdraw-block" },
           el("h4", { text: `Withdraw BTC on ${fundsName()}` }),
           el("p", { text: mainnet() ? REAL_OWNERS : "Testnet coins only. Testnet coins have no value." }),
           el("div", { id: "withdraw" }),
           el("p", { id: "funds-limits", "aria-label": "Withdrawal limits" }))),
+      el("section", { "aria-label": "Held transfers", id: "held-block", hidden: "" },
+        el("h4", { text: "Held deposits" }),
+        el("ul", { id: "held-deposits", "aria-label": "Held by the exchange", class: "list" }),
+        el("p", { id: "held-older-note", hidden: "", text: "Older deposits are not checked here; see History." })),
       el("section", { "aria-label": "Funds history" },
         el("h4", { text: "Funds history" }),
         el("p", { id: "pending-more" }),
@@ -1762,7 +1809,11 @@
       if (s.funds !== f) return;
       setText("funds-stale", "Funds are not current.");
       f.railsStale = true;
-      if (f.rails) renderLimits(f, supportedRail(f.rails));
+      if (f.rails) {
+        const rail = supportedRail(f.rails);
+        renderLimits(f, rail);
+        renderDepositLimits(f, rail);
+      }
     }, FUNDS_STALE_MS);
   }
 
@@ -1889,6 +1940,7 @@
       if (withdrawing) withdrawing.hidden = Boolean(rail && rail.state === "paused");
     }
     renderLimits(f, rail);
+    renderDepositLimits(f, rail);
   }
 
   function realRailLines(rails, rail) {
@@ -1921,6 +1973,13 @@
       ? `You have no BTC day limit, as of ${f.railsAt} UTC.`
       : `Your BTC limit is ${String(day)} a day (UTC), over all BTC routes, as of ${f.railsAt} UTC. Cancelled withdrawals still count toward it.`;
     line.textContent = `At least ${String(rail.minimum)} BTC. ${limit} The exchange's own daily limit can refuse sooner. No exchange fee; the exchange pays the network fee.${f.railsStale ? " (not current)" : ""}`;
+  }
+
+  function renderDepositLimits(f, rail) {
+    const line = document.getElementById("deposit-limits");
+    if (!line || !rail) return;
+    const min = mainnet() ? fixed(String(rail.minimum), 8) : String(rail.minimum);
+    line.textContent = `At least ${min} BTC per deposit. ${DEPOSIT_LIMIT_HELD} As of ${f.railsAt} UTC.${f.railsStale ? " (not current)" : ""}`;
   }
 
   function renderAddress(f) {
@@ -2071,7 +2130,19 @@
     return el("li", {}, el("span", { text: words }), " ", el("span", { text: `Transaction ${String(d.txid)}` }));
   }
 
+  function renderHeld(f) {
+    const block = document.getElementById("held-block");
+    const list = document.getElementById("held-deposits");
+    if (!block || !list) return;
+    const held = heldDeposits(f);
+    block.hidden = held.length === 0;
+    list.replaceChildren(...held.map((d) => depositLine(d, false)));
+    const note = document.getElementById("held-older-note");
+    if (note) note.hidden = f.next === null;
+  }
+
   function renderDeposits(f) {
+    renderHeld(f);
     const list = document.getElementById("deposits");
     if (!list || !f.first) return;
     list.replaceChildren(...f.first.pending.map((d) => depositLine(d, true)),
@@ -2079,6 +2150,7 @@
     setText("pending-more", f.first.more ? "More pending deposits than shown." : "");
     const older = document.getElementById("deposits-older");
     if (older) older.hidden = f.next === null;
+    renderFaucet();
   }
 
   async function showOlder() {
