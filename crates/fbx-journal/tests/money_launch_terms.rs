@@ -316,6 +316,45 @@ fn a_money_launch_without_the_manual_signer_is_refused() {
 }
 
 #[test]
+fn a_rejected_signer_value_is_not_echoed() {
+    parse(&money_terms()).expect("the manual signer control is taken");
+    let secret = "a secret pasted where the signer belongs";
+    let mut file = money_terms();
+    file["money_v0"]["signer"] = json!(secret);
+    let refused = parse(&file)
+        .expect_err("a signer other than manual is refused")
+        .to_string();
+    assert!(
+        refused.contains("signer is not manual"),
+        "the refusal names the signer rule: {refused}"
+    );
+    assert!(
+        !refused.contains(secret),
+        "the rejected signer value is not printed: {refused}"
+    );
+}
+
+#[test]
+fn a_mainnet_custody_without_the_profile_declaration_is_refused() {
+    let parsed = parse(&money_terms()).expect("the Money v0 terms");
+    let direct = Custody::new(parsed.rails().to_vec(), *parsed.operators())
+        .expect("the mainnet rails and keys")
+        .with_limits(*parsed.limits())
+        .expect("the Money v0 limits");
+    assert!(
+        !direct.is_money_v0(),
+        "a directly built mainnet Custody without the profile is not Money v0"
+    );
+    let refused = direct
+        .check_money_v0()
+        .expect_err("the Money v0 profile must be declared");
+    assert!(
+        refused.to_string().contains("Money v0 profile"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn a_money_launch_with_server_key_material_is_refused() {
     parse(&money_terms()).expect("the key-free control is taken");
     for (name, field) in [

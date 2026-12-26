@@ -7827,6 +7827,44 @@ mod tests {
     }
 
     #[test]
+    fn the_restore_scan_refuses_widening_a_narrowed_money_limit() {
+        let mut ledgers = money_ledgers();
+        let limits = *ledgers.terms().limits();
+        let narrowed = limits.with(
+            Asset::Btc,
+            AssetLimits {
+                day: Some(10_000),
+                ..limits.get(Asset::Btc)
+            },
+        );
+        let blank = fbx_journal::OperatorSignature {
+            operator: OperatorKey::from_bytes([0; 32]),
+            signature: [0; 64],
+        };
+        let records = pilot_records();
+        let narrow = CustodyEvent::LimitsChanged {
+            limits: Box::new(narrowed),
+            nonce: 1,
+            operators: [blank, blank],
+        };
+        ledgers
+            .book_history(&records[0], &narrow)
+            .expect("lowering BTC day to 10,000 sat is taken");
+        let widen = CustodyEvent::LimitsChanged {
+            limits: Box::new(limits),
+            nonce: 2,
+            operators: [blank, blank],
+        };
+        let refused = ledgers
+            .book_history(&records[0], &widen)
+            .expect_err("widening the narrowed Money cap in the snapshot scan is refused");
+        assert!(
+            refused.contains("above the limits in force"),
+            "{refused}"
+        );
+    }
+
+    #[test]
     fn seats_and_accounts_enrol_once() {
         let (record, event) = inventory_fixture("pilot_account_enrolled");
         let mut ledgers = pilot_ledgers();

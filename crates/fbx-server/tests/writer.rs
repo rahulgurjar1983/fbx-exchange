@@ -19931,6 +19931,82 @@ fn a_mainnet_launch_outside_the_money_profile_is_refused() {
     );
 }
 
+#[test]
+fn a_mainnet_launch_built_without_the_money_profile_is_refused() {
+    let money = money_launch_terms();
+    let [a, b] = operators();
+    let direct = Custody::new(
+        money.rails().to_vec(),
+        [operator_key(&a), operator_key(&b)],
+    )
+    .expect("the mainnet rails")
+    .with_limits(*money.limits())
+    .expect("the Money v0 limits");
+    assert_eq!(direct.rails(), money.rails());
+    assert_eq!(direct.limits(), money.limits());
+    let refused = fbx_server::pilot_launch_refusal(&direct)
+        .expect_err("a mainnet launch without the declared Money v0 profile is refused");
+    assert!(
+        refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_narrowed_money_limit_cannot_be_widened_again() {
+    let w = world().await;
+    let terms = money_launch_terms();
+    let mut writer = w
+        .start_format_2_with("a", terms.clone())
+        .await
+        .expect("a Money v0 launch");
+    let records = writer.records().await.expect("records");
+    let launch = records[0].hash().expect("hash");
+    let generation = records[0].position.generation();
+    let limits = *terms.limits();
+    let btc = limits.get(Asset::Btc);
+    let narrowed = limits.with(
+        Asset::Btc,
+        AssetLimits {
+            day: Some(10_000),
+            ..btc
+        },
+    );
+    writer
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &narrowed, 1, launch, generation),
+            UtcMicros::new(T0 + 2_000),
+        )
+        .await
+        .expect("lowering BTC day to 10,000 sat is taken");
+    let refused = writer
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &limits, 2, launch, generation),
+            UtcMicros::new(T0 + 4_000),
+        )
+        .await
+        .expect_err("raising the narrowed BTC day back to 50,000 sat is refused");
+    assert!(
+        refused.to_string().contains("above the limits in force"),
+        "{refused}"
+    );
+    let lower = limits.with(
+        Asset::Btc,
+        AssetLimits {
+            day: Some(9_000),
+            ..btc
+        },
+    );
+    writer
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &lower, 3, launch, generation),
+            UtcMicros::new(T0 + 6_000),
+        )
+        .await
+        .expect("a further lowering is still taken");
+    writer.release().await.expect("a clean stop");
+}
+
 #[tokio::test]
 async fn a_money_journal_launch_is_accepted_and_replays() {
     let w = world().await;
