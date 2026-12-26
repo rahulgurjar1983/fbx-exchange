@@ -335,6 +335,11 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
 4. This list is a second check on the writer's owner inventory (1m:110-149), not a replacement.
 5. For a replacement, the client refuses unless it conflicts with every earlier live attempt of
    that withdrawal (V12.2).
+6. **Pause and withdrawal history.** The client takes the rail's pause state, the withdrawal's
+   first authorization and its earlier attempts and outcomes from the daemon's plan or request,
+   the only inputs beyond the device's xpub and the node's own view (V11.2, V11.3) and its own
+   list (V11.1). So these checks are not independent of the daemon. While the rail is paused it
+   refuses every non-cancel plan and still accepts a cancel (V11.3).
 
 ### V12. Replacement: never automatic
 
@@ -364,12 +369,15 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    The writer refuses every authorization once the withdrawal is `failed` (`ledgers.rs:1331-1338`),
    but a USDT failed execution that has no relating `withdrawal_failed` yet leaves it `in_flight`
    or `ambiguous` (`ledgers.rs:5515-5527`) and admits a later `send` at a higher nonce
-   (`ledgers.rs:2753-2757`, `:2773-2782`), so custody enforces the one-payment-nonce rule: the
-   daemon asks for no second payment authorization of that withdrawal and the laptop client
-   refuses one. On Bitcoin the writer requires only that a later attempt overlap every earlier
-   authorization (`ledgers.rs:2749-2752`), not the same set, so custody also enforces the
-   one-set rule: the daemon builds every attempt from the withdrawal's first authorized input set
-   and the laptop client refuses any other (V11.3).
+   (`ledgers.rs:2753-2757`, `:2773-2782`); on Bitcoin the writer requires only that a later
+   attempt overlap every earlier authorization (`ledgers.rs:2749-2752`), not the same set. So
+   until gap G11's writer rule (slice S1f) lands, custody enforces the one-payment-nonce and
+   one-set rules: the daemon asks for no second payment authorization of that withdrawal and
+   builds every Bitcoin attempt from the withdrawal's first authorized input set, and the laptop
+   client refuses a plan at another nonce or over another input set, taking the withdrawal's
+   first authorization and its earlier attempts from the daemon's plan (V11.6, not independent of
+   the daemon). Gap G11 has the writer refuse any authorization of a withdrawal at a nonce or
+   input set other than its first authorization's.
    A replacement is made only on the owner's command. It is a new attempt of the same withdrawal:
    kind `bump` (or `cancel`) at the same nonce on Ethereum, or spending those same authorized
    inputs on Bitcoin. Before it is authorized:
@@ -425,15 +433,16 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    open, or a restore that lost an attempt — stops that rail. The daemon's reconciliation
    detects it and the rail pauses (`rail_paused`, `ledgers.rs:2997-3001`); the agent is paged;
    while the rail is paused the writer refuses every non-cancel authorization
-   (`ledgers.rs:2713-2715`) and the laptop client refuses every plan (V11); the exit is closing
-   under V17. The stop is the daemon's pause and the writer's refusal while paused, not a writer
+   (`ledgers.rs:2713-2715`) and the laptop client refuses every non-cancel plan (V11.6), taking
+   the pause state from the daemon (V11.6, not an independent check); the exit is closing under
+   V17. The stop is the daemon's pause and the writer's refusal while paused, not a writer
    state of its own: `rail_resumed` lifts any pause (`ledgers.rs:3002-3005`), and reconciliation
    cannot come out clean while the journal lacks the spend (V13.4's clean-reconciliation
    condition is not met), so the operators do not sign `rail_resumed` (V7.4, D5's procedure).
    The gate test `an_unjournaled_spend_of_a_house_or_deposit_output_stops_its_rail` tests the
-   daemon's detection and pause request, the writer's pause and its refusal of a new
-   authorization, and the laptop client's refusal; it does not test a writer refusal of
-   `rail_resumed`.
+   daemon's detection and pause request, the writer's pause and its refusal of a new non-cancel
+   authorization, the laptop client's refusal of a non-cancel plan given the daemon's pause state
+   and its acceptance of a cancel; it does not test a writer refusal of `rail_resumed`.
 
 ### V14. Recovery
 
@@ -879,6 +888,15 @@ None is closed by a new record kind here.
   cancel is pause-exempt (`ledgers.rs:2713-2715`, `:4132-4140`, `:4823-4827`), so either write
   advances journal time there. Slice S1c (G6 and per-attempt high-water) closes the exposure
   before launch.
+- **G11. One payment resource at the writer.** V12.2 gives a withdrawal one payment nonce (USDT)
+  or one input set (Bitcoin) for its whole life. Today the writer admits a later `send` at a
+  higher nonce after a USDT failed execution (`ledgers.rs:2753-2757`, `:2773-2782`; the
+  withdrawal is `in_flight` or `ambiguous`, `:5515-5527`) and on Bitcoin lets a later attempt
+  overlap every earlier authorization rather than require the same set (`ledgers.rs:2749-2752`,
+  `resources_overlap` `:1318-1327`). Until slice S1f (new, writer one payment resource) closes
+  this, the daemon and the laptop client enforce the rules from the daemon's plan, which is not
+  independent of the daemon (V11.6). Slice S1f has the writer refuse any authorization of a
+  withdrawal at a nonce or input set other than its first authorization's.
 - **D1 (owner decision).** Approve this amendment, naming the launch hash (V3).
 - **D2 (owner decision).** The caps and the stop (V15); recommended as proposed.
 - **D3 (owner decision).** The funding amounts, the BTC split and F (V16); recommended as proposed.
@@ -924,7 +942,7 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | V12, V19 (recovery cancel) | `a_recovery_cancel_of_an_expired_unprepared_attempt_is_exempt_from_the_original_prepared_rule`; crash before the device is asked, wait past expiry, cancel, the rail resumes | 12 |
 | V12.6, V19.7 (fee cap stall) | Rehearsal with network fees held above the rail's cap on each rail: wait until fees fall and the cancel finalizes, or the original finalizes where it was prepared and broadcast; with a live withdrawal that leaves the house address's fee-coin balance above V5.3's reserve, both operators' evidence file and two signatures approve one higher fee for that one cancel at most ten times the cap and with the whole fee within that balance above the reserve (on Ethereum, `maxFeePerGas` at most 10 × F and `21,000 × maxFeePerGas` at most the ETH above its attempt's reserve: `(90,000 × 0.8 + 21,000) × F` for a send, `(90,000 + 21,000) × F` for a bump; the boundary: an excess exactly equal to `21,000 × maxFeePerGas` is accepted and one wei less is refused, even when `maxFeePerGas` is within 10 × F), the laptop accepts it and it finalizes; closing under V17.2 lists the live attempt with its journaled unsigned transaction id or sender and nonce; a cancel above the cap without both operator signatures, or above the ceiling or whose whole fee exceeds the house address's fee-coin balance above the reserve, is refused before broadcast; where the reserve equals the whole fee-coin balance (the largest Bitcoin withdrawal at V16.1's proposed funding), the laptop refuses any fee above the cap and (a) or (c) applies | 12, 14 |
 | V13 | `a_planted_shortage_pauses_and_pages`; `a_planted_surplus_pauses_and_pages`; `an_in_flight_payment_is_no_difference` | 8 |
-| V13.5 (unjournaled spend) | `an_unjournaled_spend_of_a_house_or_deposit_output_stops_its_rail` (tests the daemon's detection and pause request, the writer's refusal of a new non-cancel authorization while paused, and the laptop client's refusal; not a writer refusal of `rail_resumed`); `the_exit_from_an_unjournaled_spend_is_closing_under_v17` | 8, 14 |
+| V13.5 (unjournaled spend) | `an_unjournaled_spend_of_a_house_or_deposit_output_stops_its_rail` (tests the daemon's detection and pause request, the writer's refusal of a new non-cancel authorization while paused, the laptop client's refusal of a non-cancel plan given the daemon's pause state and its acceptance of a cancel; not a writer refusal of `rail_resumed`); `the_exit_from_an_unjournaled_spend_is_closing_under_v17` | 8, 14 |
 | V14 | The recovery rehearsal on the money stack: every exposed address, authorization and signed transaction recovered and fenced under V19 before resume; the recovery device signs from seed and passphrase | 12 |
 | V15 | `the_money_limits_are_50000_sat_and_20000000_micro_usdt` | 3 |
 | V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
@@ -933,6 +951,7 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | G8 (slice S1d positioned reconciliation view) | The custody service reads the journal's balances and attempts at the cut's position W; a record committed after W does not change the view at W; 24 h of clean reconciliation on the zero-funded journal passes | 8, 13 |
 | G9 (slice S1e closing write fence) | After the closing write fence the writer admits no new record on any rail except the final reconciliation at the fence's position, and its last admitted position is recorded durably; a restore made after the fence and before the final reconciliation reads that position and reconciles at it | 14 |
 | G10 (slice S1c per-attempt high-water time) | The per-attempt high-water time is returned for the attempt by `watch` (it already survives a restart: `state4.rs:1031-1032`, `:757`; `replay.rs:363-365`) and stops moving once the attempt is prepared; a reconciliation record (admitted on a pause) or a pause-exempt cancel advances journal time and expiry on an idle, paused journal | 12, 14 |
+| G11 (slice S1f writer one payment resource) | `the_writer_refuses_a_send_at_a_higher_nonce_after_a_usdt_failed_execution`; `the_writer_refuses_a_bitcoin_attempt_spending_other_inputs` | 6, 9 |
 | V18 (slice S1b launch path) | Launch, stop, restart and replay from the resulting journal on the real host image; refusals: a server-side key is configured, a cap is above the limit, a testnet rail is mixed in, an upgrade cannot add a mainnet rail. Files S1b changes: `crates/fbx-journal/src/launch_terms.rs` (new; today `crates/fbx-journal/src/custody.rs:797-831`), `crates/fbx-api/src/launch_terms.rs:110-130`, `crates/fbx-server/src/writer.rs:314-328`, `crates/fbx-server/src/ledgers.rs:1642-1695`, `crates/fbx-operator/src/main.rs:9-16` (launch command; spec 1p section 16 item 1, `001p:370`, unbuilt), `deploy/aws/launch-terms.sh:15-28`, and `check/pilot_prelaunch.py` (1p section 9, `001p:218`, `:356`) | 2, 3 |
 | V19 | Crash rehearsal at each boundary: before the device is asked; after it signed and before the record; after the record and before broadcast; after broadcast and before the first observation; each ends paid once or dead, never unknown; an unresolved attempt blocks resume and new withdrawals; the authorization holds the complete unsigned transaction on both rails, with version, input and output order and lock time fixing the Bitcoin txid, and the fee and each input's value read from the node; a reverted USDT send matching `to`, value and data is dead, not paid; a USDT payment requires V8 receipt evidence; an expired unprepared attempt is fenced by an authorized cancel after the 60 minutes, and the crash rehearsal before the device is asked, past expiry, cancels and the rail resumes; the watch finds it from authorization | 5, 12 |
 | V20 | A second live withdrawal authorization on a busy rail is refused by the daemon and the laptop client; reconciliation detects a rail with more than one live withdrawal or attempt | 6, 8 |
