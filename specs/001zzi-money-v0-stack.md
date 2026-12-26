@@ -187,7 +187,9 @@ Every deploy rolls forward. A pilot wipe still requires the owner. Money has no 
 step. Neither target automatically opens sign-up. Keep every `/var/backups/fbx-*` directory.
 No release image builds or carries `fbx-recover-at` (`Dockerfile:8-17`, 1zzh V14.6). At V17 close,
 the owner acquires the closure fence first, pauses every rail, stops the writer and confirms it is
-stopped when the writer host is reachable (in a regional loss the loss is the stop, §4), then
+stopped when the writer host is reachable; after a regional loss the loss does not prove the writer
+stopped, so §4's order applies (stop the instance through the cloud provider's API where it
+answers, then sweep the house addresses with the recovery device until the sweep is final), then
 publishes the irreversible closure record outside the primary region and releases nothing until
 publication is confirmed (§4). Then mount the preserved money volume read-only, and have deploy
 refuse that launch hash thereafter. (1zzh V17.3–5.)
@@ -262,9 +264,12 @@ lifecycle's 40-day noncurrent expiry. Use the backup and check timers. Have ever
 differential backup run `pgbackrest check` before declaring success, run `pgbackrest verify` daily
 per 1zp §3.2, and check WAL freshness at each rollout. The pilot wrapper currently runs `info`
 after backup and exposes `check` separately (`deploy/database-backup.sh:12-17`). Keep the separate
-money archive pair versioned and locked for seven years, replicated cross-region with RTC. Seal the
-money storage and identity secrets and repository cipher pass to the owner's offline `age` recipients
-in the backup region and prove
+money archive pair versioned and locked for seven years, replicated cross-region with RTC. The
+replica has a v0 consumer and is not an idle copy: the verifier reads it with its own read-only
+identity (§1, V2.12), a mainnet start requires `FBX_BACKUP_POSITION=verifier` (1o §1;
+`crates/fbx-api/src/http.rs:1794-1808`), and the start checks two distinct locked replicated
+buckets (`crates/fbx-api/src/main.rs:1765-1818`). Seal the money storage and identity secrets and
+repository cipher pass to the owner's offline `age` recipients in the backup region and prove
 unseal after a backup. Device seed and passphrase recovery remains offline under V9.7.
 (`deploy/compose.backup.yaml:1-36`, `deploy/aws/ansible/pilot.yml:106-150`,
 `deploy/aws/terraform/pilot/recovery.tf:1-121`, 1zp §§3.2, 3.4.)
@@ -279,10 +284,14 @@ reachable: the owner acquires the per-launch fence first, then pauses every rail
 writer and confirms it is stopped, then publishes the irreversible closure record directly there,
 with the launch hash, the journal position and both operators' signed reconciliation digest, and
 releases nothing until publication is confirmed. When the primary region and its writer host are
-lost, there is no rail to pause and no writer to stop and confirm: the loss is the stop, so the
-owner acquires the per-launch fence first and then publishes that closure record with the launch
-hash, the journal position at the last verified backup cut and both operators' signed
-reconciliation digest, and releases nothing until publication is confirmed. A guarded start or
+lost, the loss does not prove the writer stopped. The owner acquires the per-launch fence first
+(it serializes closure with guarded starts, but does not stop a running writer) and follows the
+regional-loss closing below: stop the instance through the cloud provider's API and wait for the
+stopped state where the API answers, or go on if it does not answer because the next step does not
+depend on it; sweep the house addresses with the recovery device as the fence on the chains; and
+publish that closure record only after the sweep is final on each chain at V6.1's finality depths,
+with the launch hash, the journal position at the last verified backup cut and both operators'
+signed reconciliation digest, releasing nothing until publication is confirmed. A guarded start or
 restart attempted between the fence and publication is refused (§8) in either case. Prevent
 deletion, expiry or replacement of that record. Read it back before calling the launch closed or
 moving leftovers. Keep the runbook inventory and read-only disk as evidence.
@@ -326,22 +335,47 @@ and audit from genesis with all rails paused.
 
 Keep an encrypted node-volume snapshot in the backup region, copied on 1p §7's weekly node
 snapshot cadence from the clean, fenced volume in §1. Verify each replacement copy can supply
-blocks from the recorded wallet birth height and keep the last proved copy until its replacement
-passes. (1p §§7–8, `001p-pilot-host-and-operations.md:190-194,206-212`.)
+blocks from the recorded wallet birth height (test
+`a_replacement_node_copy_serves_blocks_from_the_wallet_birth_height`) and keep the last proved
+copy until its replacement passes. (1p §§7–8, `001p-pilot-host-and-operations.md:190-194,206-212`.)
 
 **Regional loss (v0).** Money v0 does not resume the exchange after the loss of the primary
 region, and there is no archive cutover to the replica. The stack stays stopped. The launch is
-closed by the owner's closing procedure of `specs/001zzh-money-v0.md` (V17.1–V17.5; V17.4
-closed for good): with the writer host gone there is no rail to pause and no writer to stop and
-confirm, so the loss is the stop and the owner acquires the fence and publishes closure as §4
-states. The owner sweeps the funds himself with the recovery device as V17.5 and V21.3 state
-(V9). Balances are settled from the last verified backup cut plus finalized chain evidence (V13,
-V14.4, V19.4): for Bitcoin the node is the backup-region node snapshot (restored to a separate
-node volume and caught up from peers while keeping every block since the recorded wallet birth
-height, with the watch-only wallet rebuilt from public descriptors), agreed with the independent
-Bitcoin explorer at finality; for Ethereum both independent providers at the finalized cut
-(V6.1, V17.2–3; 1p §§7–8). A copy that cannot supply blocks from the recorded birth height does
-not settle the cut. The loss window of the journal is the one 1zzh states at V17.3 and V17.5:
+closed by the owner's closing procedure of `specs/001zzh-money-v0.md` (V17.1–V17.5; V17.4 closed
+for good; V19.4 for live attempts and finalized chain evidence; V21.3 and V9 for the recovery
+device): the owner never assumes the writer stopped. The per-launch fence at the closure authority
+serializes closure with guarded starts, but it does not stop a running writer (§4). Step one of
+the regional-loss closing is to stop the instance through the cloud provider's API and wait for
+the stopped state where the API answers; if it does not answer, the owner goes on, because step
+two does not depend on it. Step two is the fence, which is on the chains, not in the stack: the
+owner's closing sweep with the recovery device (V17.5, V21.3, V9) spends every house output on
+Bitcoin and uses the house account's next nonce and whole balance on Ethereum. By 1zzh's planning
+rule (every new payment spends every house output unspent at its finalized cut, and an Ethereum
+new payment uses the house account's nonce at that cut, never a pending or locally counted nonce;
+V14.7 in branch `q/s1r7`), any payment a still-running writer signs conflicts with the sweep, so
+at most one is mined. Closure is declared only after the sweep is final on each chain at V6.1's
+finality depths (six Bitcoin confirmations on the node with an agreeing explorer; the finalized
+cut on both Ethereum providers); then the owner publishes the closure record as §4 states, with
+the launch hash, the journal position at the last verified backup cut and both operators' signed
+reconciliation digest, and releases nothing until publication is confirmed. Anything a
+still-running writer got mined before the sweep is then visible on chain: settlement uses
+finalized chain evidence for the house addresses from the last verified backup cut to the sweep,
+not the stale journal alone (V13, V14.4, V19.4). A payment mined from the stale writer before the
+sweep is a real withdrawal to the owner's own allow-listed address (v0 has one owner and every
+withdrawal pays an address he enrolled as his own; V1.7, V17, V11.1, V15), so it changes the
+accounting, not the safety. Balances are settled from the last verified backup cut plus finalized
+chain evidence (V13, V14.4, V19.4): for Bitcoin the node is the backup-region node snapshot
+(restored to a separate node volume and caught up from peers while keeping every block since the
+recorded wallet birth height, with the watch-only wallet rebuilt from public descriptors), agreed
+with the independent Bitcoin explorer at finality; for Ethereum both independent providers at the
+finalized cut (V6.1, V17.2–3; 1p §§7–8). A copy that cannot supply blocks from the recorded birth
+height does not settle the cut. Signing keys live only with the owner: both seeds are in one
+passphrase wallet on the hardware device, the passphrase is typed on the device, the laptop
+client carries plans to it and keeps a returned signature only in memory, and no server holds a
+spending key or seed (V9.1–V9.5, V1.5). The closing step rotates no key and leaves the house
+addresses empty, so a stale writer has nothing to spend. A deposit arriving at a house address
+after closure is named gap `post-closure-house-deposit`; the owner sweeps it again as V17.5 leaves
+leftovers to him. The loss window of the journal is the one 1zzh states at V17.3 and V17.5:
 transfers after the final verified cut are not credited and are leftovers for the owner. This is
 acceptable for v0 because the journal has one owner, his own money, and the caps and stop of 1zzh
 V15–V16. Record this as named gap `regional-loss-no-resume`, to close before any second depositor.
@@ -453,7 +487,7 @@ name existing seams and proposed new files.
 | --- | --- | --- | --- |
 | S4a Private node target and resources | A. Money v0 rules, before S4b/S4d enablement. | `deploy/pilot/terraform/{node,network,outputs}.tf`, `tests/node.tftest.hcl`, new `deploy/aws/terraform/money/` using `terraform/pilot/{main,recovery}.tf` and `terraform/production/` as patterns. `deploy/pilot/ansible/node.yml` and `check/iam_param_reads.py`. | `check/pilot_node.sh` and money Terraform mock tests see zero ingress and no public IP, reject a replaced node or wrong volume, prove only the exact instance/document/own-session access, no cross-bucket rights and no SSM parameter reads. The live role rehearsal opens SSH with the pinned instance and document, opens and terminates its own session, and refuses another instance, document or caller's session, Run Command and direct SSH ingress. The owner opens exactly the approved port forwards. An unapproved port, remote host and default shell are refused. The disk grows in place during replay with archiving intact. |
 | S4b Stack, identity and settings | A. S4a, V18/S1b and S2 for launch. S3 and the custody slices for enabling their services. | `deploy/compose{,.identity,.backup}.yaml` as bases, new `deploy/aws/compose.money.yaml`, `deploy/aws/money-settings.json`, `deploy/aws/fbx-money.service`, `deploy/aws/money-guard.sh`, `deploy/aws/money-imds-guard.sh`, `deploy/aws/ansible/money.yml`, Caddy and Kratos templates patterned on `deploy/aws/{Caddyfile.pilot.j2,kratos.pilot.yml.j2}`. Tests modeled on `check/pilot_compose.py` and `check/pilot_launch_terms_start.py`. | A second enrollment or registration, orphaned invite or key, active legacy service, legacy wallet or readable key backup, wrong mount, mixed rails, wrong backup position and a closed launch are refused. `a_cold_boot_without_the_money_disk_writes_nothing` cuts power on the rehearsal host with live containers, withholds EBS and starts Docker before the stack unit. Inspect the retained containers and unmounted root paths. No Money container ran and no bind directories, PostgreSQL data or recovery markers appeared on root. A wrong disk and a late disk stay stopped until a guarded start on the pinned volume; restarting Docker with a pending marker or closed launch also stays stopped. `the_front_cannot_get_the_host_role_after_reboot` runs §3's per-service probes after reboot and Docker restart. Plant the old bridge-only exception to turn the front refusal red. The approved empty start, restart and replay preserve one account, one launch, one volume and private listeners under simultaneous node and backup load. |
-| S4c B1 backup and restore entry | A. S4a–b. | `deploy/compose.backup.yaml`, `deploy/database-backup.sh`, backup/check/seal units and `money-guard.sh` under `deploy/aws/`, money recovery and closure Terraform using `deploy/aws/terraform/pilot/recovery.tf`, `deploy/recovery/{restore-database.sh,recover.sh,recover.py}`, `docs/pilot-runbook.md`; use `check/recovery/{restore_database_selftest.sh,rehearsal_selftest.py}` and `check/recovery_scripts_selftest.py`. | Failed post-backup check and daily verify surface separately. Stale or broken WAL stops deployment. `a_stopped_populated_bind_is_refused_before_marking` plants data in each bind in turn with no named Docker volume and checks zero markers and writes. The blank volume restores all databases at one cut and passes the retry proof below. `trusted_repository_time_recovers_backup_and_wal_hidden_by_delete_markers` proves the older view on real S3 and refuses an untrusted time. S14 loses the primary region and proves the stack stays stopped: the owner closes under 1zzh V17 as §4 states when the writer host is gone (fence first, then publication, with no pause or stop to record), balances settle from the last verified backup cut plus finalized chain evidence from the backup-region node snapshot and the independent sources, there is no archive cutover, funds are swept with the recovery device under V17.5 and V21.3, and a guarded restart between the fence and publication is refused. On a separate open launch with the primary archive reachable, S14 proves the same-region restore, finalized reconciliation, attempt fencing, two-key resume, device recovery, and the named gap's money steps and closure-authority read. |
+| S4c B1 backup and restore entry | A. S4a–b. | `deploy/compose.backup.yaml`, `deploy/database-backup.sh`, backup/check/seal units and `money-guard.sh` under `deploy/aws/`, money recovery and closure Terraform using `deploy/aws/terraform/pilot/recovery.tf`, `deploy/recovery/{restore-database.sh,recover.sh,recover.py}`, `docs/pilot-runbook.md`; use `check/recovery/{restore_database_selftest.sh,rehearsal_selftest.py}` and `check/recovery_scripts_selftest.py`. | Failed post-backup check and daily verify surface separately. Stale or broken WAL stops deployment. `a_stopped_populated_bind_is_refused_before_marking` plants data in each bind in turn with no named Docker volume and checks zero markers and writes. The blank volume restores all databases at one cut and passes the retry proof below. `trusted_repository_time_recovers_backup_and_wal_hidden_by_delete_markers` proves the older view on real S3 and refuses an untrusted time. `a_replacement_node_copy_serves_blocks_from_the_wallet_birth_height` proves each replacement copy of the backup-region node snapshot serves blocks from the recorded wallet birth height. S14 loses the primary region and proves the stack stays stopped: the owner closes under 1zzh V17.1–V17.5 as §4 states after a regional loss — he acquires the per-launch fence, stops the instance through the cloud provider's API and waits for the stopped state where the API answers (going on if it does not answer), sweeps the house addresses with the recovery device under V17.5, V21.3 and V9 (every house output on Bitcoin; the house account's next nonce and whole balance on Ethereum), and declares closure only after the sweep is final on each chain at V6.1's depths; a still-running writer's payment conflicts with the sweep (V14.7 in branch `q/s1r7`), so at most one is mined. Balances settle from the last verified backup cut plus finalized chain evidence for the house addresses to the sweep, from the backup-region node snapshot and the independent sources; a payment the stale writer mined before the sweep is counted as a withdrawal to the owner's own allow-listed address. There is no archive cutover. `a_writer_left_running_in_a_partition_cannot_spend_after_the_sweep_is_final` proves a stale writer left running in a partition cannot spend after the sweep is final on regtest and a local Ethereum chain, and `the_settlement_counts_a_payment_the_stale_writer_mined_before_the_sweep` proves the settlement counts a payment the stale writer mined before the sweep. A guarded restart between the fence and publication is refused. On a separate open launch with the primary archive reachable, S14 proves the same-region restore, finalized reconciliation, attempt fencing, two-key resume, device recovery, and the named gap's money steps and closure-authority read. |
 | S4d Promote and record the second target | A. S4a–c to enable. Offline classifier and promotion tests can land first. | `.github/workflows/{deploy-pilot,upgrade-snapshots}.yml`, `deploy/aws/auto-deploy.sh`, `deploy/aws/pilot-rollout.sh`, `deploy/aws/rollout/{input,auto_input,compare,pilot_release,release}.py`, `check/ci_jobs.py`, `check/ci_release_evidence{.py,_selftest.py}`, `check/upgrade_rehearsal{.py,_selftest.py}`, `check/{auto_deploy,auto_input,pilot_rollout}_selftest.py`, `docs/pilot-runbook.md`. | Run the driver, classifier and Money replay checks below. The existing pilot cases still pass. |
 | Handoff to S13 and S14 | B for S13 per plan §4, A for S14. S4a–d plus V13 and V14 prerequisites. | `deploy/pilot/terraform/alarms.tf`, existing backup metrics under `deploy/aws/`, `docs/pilot-runbook.md`, 1zzh §5 gate table. | Agent then owner receipts on a planted difference and heartbeat loss. The V14 rehearsal recovers and fences every exposure and signs on the recovery device. Keep the zero-funded 24-hour reconciliation and owner go as gate 13. |
 
@@ -469,11 +503,29 @@ For S4c and S14, add these cases before building the guards.
 - `a_guarded_restart_between_the_fence_and_closure_publication_is_refused`: in the owner's
   closing order with the writer host reachable, acquire the fence, pause every rail, then attempt
   a guarded start or restart of the writer before the writer stop is confirmed and before closure
-  is published. Repeat with the writer host gone (the regional-loss order: acquire the fence,
-  then publish closure, with no pause or stop recorded) and attempt a guarded start between the
-  fence and publication. It is refused and writes nothing. Confirm that nothing is released until
-  the closure record is read back, and a guarded restart after publication is refused too. An
-  interrupted publication releases nothing and holds until the owner reconciles it.
+  is published. Repeat after a regional loss (acquire the fence; stop the instance through the
+  cloud provider's API and wait for the stopped state where the API answers, or go on if it does
+  not answer; sweep the house addresses with the recovery device and wait for the sweep final on
+  each chain; then publish closure) and attempt a guarded start between the fence and publication.
+  It is refused and writes nothing. Confirm that nothing is released until the closure record is
+  read back, and a guarded restart after publication is refused too. An interrupted publication
+  releases nothing and holds until the owner reconciles it.
+- `a_writer_left_running_in_a_partition_cannot_spend_after_the_sweep_is_final`: on regtest and a
+  local Ethereum chain, leave the writer running in a partition while the owner closes by the
+  regional-loss order. The owner's closing sweep with the recovery device spends every house
+  output on Bitcoin and uses the house account's next nonce and whole balance on Ethereum; wait
+  for the sweep to final on each chain at V6.1's depths. Start a payment from the stale writer
+  after the sweep; it is refused or conflicts with the sweep, so at most one is mined. A closure
+  declared before the sweep is final fails.
+- `the_settlement_counts_a_payment_the_stale_writer_mined_before_the_sweep`: the stale writer
+  gets a payment mined before the sweep; the settlement from the last verified backup cut plus
+  finalized chain evidence for the house addresses from that cut to the sweep counts it as a
+  withdrawal to the owner's own allow-listed address and changes the accounting, not the safety.
+  The stale journal alone does not settle the cut.
+- `a_replacement_node_copy_serves_blocks_from_the_wallet_birth_height`: restore each replacement
+  copy of the backup-region node snapshot and prove it supplies blocks from the recorded wallet
+  birth height; a copy pruned above the birth height fails and does not replace the last proved
+  copy.
 - `bind_restore_completes_r4_through_r8_and_retries_on_the_same_disk`: run `recover.sh` with both
   binds and no named Docker volume. Complete R4, interrupt a later step, then retry in a fresh
   process on the same disk and reach R8. Swap the disk or remap either bind before retry and
