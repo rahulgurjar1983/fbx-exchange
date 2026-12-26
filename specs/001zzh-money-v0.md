@@ -967,6 +967,45 @@ None is closed by a new record kind here.
   and `bitcoin_terms` and `ethereum_terms` compare only with the authorized outpoints or nonce
   (`ledgers.rs:4616-4659`, `:4463-4502`). Slice S1g (new, plan inputs at the finalized cut)
   closes this before real funding.
+- **G13. Journal and address reads (custody's old H10).** Custody slices S6b, S6f0, S6f1 and
+  S7a wait for two reads (custody spec 6 on branch q/cs7, section 4, "Exchange prerequisites"),
+  and no exchange slice builds them.
+  - *An explicit classification.* `GET /internal/v1/journal` (`crates/fbx-api/src/internal.rs:147`,
+    `:971-985`) answers `launch`, `limits`, `mainnet`, `markets` and `rails` only (`journal_answer`,
+    `crates/fbx-api/src/internal_protocol.rs:2046-2069`, filled from the writer at
+    `crates/fbx-api/src/http.rs:4149-4162`). So a reader infers the profile from the limits
+    (custody spec 6, D9 to D12, "Listener"). Slice S1h adds two fields. `pilot_rules` is
+    `Custody::is_pilot_rules` (`crates/fbx-journal/src/custody.rs:650-652`), and false on a
+    journal without terms. `profile` names exactly one of five: `"test"` (no pilot rules),
+    `"rehearsal"` (a plan 1zr rehearsal journal, `custody.rs:641-645`), `"mainnet"` (pilot rules
+    on the mainnet rails outside Money v0), `"money_v0"` (V18.1, V18.5) and
+    `"money_v0_rehearsal"` (the rehearsal twin, V18.6). The fields agree with `mainnet`:
+    `profile` is `"mainnet"` or `"money_v0"` exactly when `mainnet` is true, and `pilot_rules`
+    is false exactly when `profile` is `"test"`.
+  - *The address bindings.* The watch answer has no address inventory (`watch_answer`,
+    `internal_protocol.rs:2360-2384`), and no custody route reads the bindings (the custody
+    routes, `internal.rs:132-167`). The writer holds them: each deposit binding by rail and
+    account, with its address and journal position (`bindings`,
+    `crates/fbx-server/src/ledgers.rs:63`, set by `bind`, `:6643-6655`), and each house binding
+    by rail and address, with its position (`houses`, `ledgers.rs:65`, set by
+    `add_house_address`, `:6684-6689`). Neither map loses an entry: the only writes are those
+    two inserts and a restore's copy (`crates/fbx-server/src/ledgers/history.rs:630-632`).
+    Slice S1h adds `GET /internal/v1/bindings` to the custody router. It answers `at`, the head
+    position it read, then `houses` (rail, address, position) and `deposits` (rail, account,
+    address, position), sorted by rail and then by address or account. A binding is in force at
+    a position W exactly when its own position is at or before W, so the custody side can read
+    the answer at W once S1d fixes W (G8). The state keeps no index for a binding, so the answer
+    carries none; the reader compares each address with the fixed derivations (V21.1, G14).
+  - *Additive for an old reader.* The custody decoder of the journal answer refuses no unknown
+    top-level field (`JournalAnswer`, fbx-custody main 3f6189a
+    `crates/fbx-custody-service/src/lib.rs:612-621`), but it refuses an unknown field inside a
+    limit (`AssetLimits`, `:559-561`). So both new fields are top-level, and `limits` keeps its
+    shape. The bindings read is a new route, which an old reader never calls.
+  - *Missing data on the money path.* The custody money daemon refuses a journal answer without
+    `profile` or `pilot_rules`, or with either disagreeing with `mainnet`, and it shows, credits
+    and plans for no address the bindings answer does not hold. Until S1h lands it keeps
+    custody's legacy guard (custody spec 6, "Listener").
+  Slice S1h (new, journal and address reads) closes this before any custody binding.
 - **D1 (owner decision).** Approve this amendment, naming the launch hash (V3).
 - **D2 (owner decision).** The caps and the stop (V15); recommended as proposed.
 - **D3 (owner decision).** The funding amounts, the BTC split and F (V16); recommended as proposed.
@@ -1023,6 +1062,7 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | G10 (slice S1c per-attempt high-water time) | The per-attempt high-water time is returned for the attempt by `watch` (it already survives a restart: `state4.rs:1031-1032`, `:757`; `replay.rs:363-365`) and stops moving once the attempt is prepared; a reconciliation record (admitted on a pause) or a pause-exempt cancel advances journal time and expiry on an idle, paused journal | 12, 14 |
 | G11 (slice S1f writer one payment resource) | `the_writer_refuses_a_bitcoin_attempt_whose_inputs_overlap_the_first_but_are_not_the_same_set` (today's writer admits it: the Bitcoin branch requires only `resources_overlap` with every earlier authorization, `ledgers.rs:2749-2752`, which is any shared outpoint, `:1318-1327`); `the_writer_refuses_a_send_at_a_higher_nonce_after_a_usdt_failed_execution` (today's writer admits it: a `send` needs no live attempt and no overlap with earlier attempts, `ledgers.rs:2753-2757`, and a failed execution kills the attempt while the withdrawal stays `in_flight`, `:5370-5378`, `:5525-5527`, so a higher nonce passes `:2773-2782`); `the_writer_refuses_an_ethereum_send_at_another_nonce_once_no_attempt_is_live` (today's writer admits it: `ledgers.rs:2753-2757`, `:2773-2782`) | 2, 6, 9 |
 | G12 (slice S1g plan inputs at the finalized cut) | A Bitcoin plan spends every house output unspent at its finalized cut, no coin selection; an Ethereum plan uses the house account's nonce at its finalized cut, never a pending or locally counted nonce; the daemon and the laptop client refuse a plan from another cut, and the writer refuses an authorization whose inputs or nonce are not at the finalized cut | 2, 5, 6 |
+| G13 (slice S1h journal and address reads) | `the_journal_answer_names_each_profile_and_pilot_rules` (one journal of each of the five profiles; both fields agree with `mainnet`); `the_journal_answer_adds_only_top_level_fields` (each limit keeps exactly its keys); `the_bindings_read_answers_each_house_and_deposit_binding_with_its_account_and_position`; `a_binding_after_w_is_not_in_force_at_w`; `a_four_key_rehearsal_launch_is_refused`, when it is checked and when it is replayed (the rehearsal twin of `crates/fbx-server/src/ledgers/tests/deposit_day.rs:641`; today's writer already refuses it, `ledgers.rs:1642-1646`, `:1684-1696`, so it is a control that pins custody's fallback premise, and its wrong build lets a rehearsal journal launch without `deposit_day`); `the_money_daemon_refuses_a_journal_answer_without_its_profile` (custody slice S6f0, the refusal of missing data on the money path) | 2, 6 |
 | V18 (slice S1b launch path) | Launch, stop, restart and replay from the resulting journal on the real host image; refusals: a server-side key is configured, a cap is above the limit, a testnet rail is mixed in, an upgrade cannot add a mainnet rail. Files S1b changes: `crates/fbx-journal/src/launch_terms.rs` (new; today `crates/fbx-journal/src/custody.rs:797-831`), `crates/fbx-api/src/launch_terms.rs:110-130`, `crates/fbx-server/src/writer.rs:314-328`, `crates/fbx-server/src/ledgers.rs:1642-1695`, `crates/fbx-operator/src/main.rs:9-16` (launch command; spec 1p section 16 item 1, `001p:370`, unbuilt), `deploy/aws/launch-terms.sh:15-28`, and `check/pilot_prelaunch.py` (1p section 9, `001p:218`, `:356`) | 2, 3 |
 | V19 | Crash rehearsal at each boundary: before the device is asked; after it signed and before the record; after the record and before broadcast; after broadcast and before the first observation; each ends paid once or dead, never unknown; an unresolved attempt blocks resume and new withdrawals; the authorization holds the complete unsigned transaction on both rails, with version, input and output order and lock time fixing the Bitcoin txid, and the fee and each input's value read from the node; a reverted USDT send matching `to`, value and data is dead, not paid; a USDT payment requires V8 receipt evidence; an expired unprepared attempt is fenced by an authorized cancel after the 60 minutes, and the crash rehearsal before the device is asked, past expiry, cancels and the rail resumes; the watch finds it from authorization | 5, 12 |
 | V20 | A second live withdrawal authorization on a busy rail is refused by the daemon and the laptop client; reconciliation detects a rail with more than one live withdrawal or attempt | 6, 8 |
@@ -1057,3 +1097,5 @@ pinned. Two hosted Ethereum providers stay (1m:516).
   (V19; gap G6) are not built; none of S1b's or S1c's refusals was run.
 - The crash rehearsal at V19.6's four boundaries, the post-expiry cancel fence, and the
   replacement race of V12 were not run.
+- The journal answer's classification and the bindings read (G13, slice S1h) are not built.
+  The custody decoder's shape was read at fbx-custody main 3f6189a, not run.
