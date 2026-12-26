@@ -175,6 +175,12 @@ def export_cases(tmp):
     claim("E1 export writes the allowlist and the overlay without SETTINGS.md, nothing else", a.returncode == 0 and files == want, f"exit {a.returncode} {a.stderr} files {files}")
     claim("E2 the same commit gives the same tree hash", a.returncode == 0 and a.stdout.split() == b.stdout.split() and len(a.stdout.split()) == 1 and len(a.stdout.split()[0]) == 40, f"{a.stdout!r} vs {b.stdout!r}")
     claim("E3 modes survive", a.returncode == 0 and os.access(tmp / "a" / "check/run.py", os.X_OK), "check/run.py lost its execute bit")
+    rel = run(["bash", tool, head, "rel-out"], repo)
+    rel_dir = repo / "rel-out"
+    rel_files = sorted(str(p.relative_to(rel_dir)) for p in rel_dir.rglob("*") if p.is_file()) if rel_dir.is_dir() else []
+    claim("E21 a relative output path exports the same tree as an absolute one",
+          rel.returncode == 0 and rel_files == want and rel.stdout.split() == a.stdout.split(),
+          f"exit {rel.returncode} {rel.stderr} files {rel_files[:5]}")
     full = tmp / "full"
     full.mkdir()
     (full / "x").write_text("x")
@@ -278,6 +284,16 @@ def export_cases(tmp):
     claim("E20 a failed export whose newly created output directory was replaced leaves the replacement untouched",
           r.returncode != 0 and kept.is_file() and kept.read_text() == "keep\n",
           f"exit {r.returncode} {r.stderr} left {sorted(p.name for p in new_rep.iterdir()) if new_rep.is_dir() else 'gone'}")
+    race_out = tmp / "race-out"
+    race_readme = race_out / "README.md"
+    body = f"if [ ! -e {shlex.quote(str(race_readme))} ]; then printf 'keep\\n' > {shlex.quote(str(race_readme))}; fi"
+    w = wrapper_bin(tmp, "race-mv", shutil.which("mv"), body)
+    r = run(["bash", tool, head, str(race_out)], repo, env={**os.environ, "PATH": f"{w}:{os.environ['PATH']}"})
+    left = sorted(p.name for p in race_out.iterdir()) if race_out.is_dir() else []
+    got = race_readme.read_text() if race_readme.is_file() else "gone"
+    claim("E22 a file another process creates in the output directory at publication is kept and the export fails",
+          r.returncode != 0 and race_readme.is_file() and got == "keep\n" and left == ["README.md"],
+          f"exit {r.returncode} {r.stderr} left {left} readme {got!r}")
 
 
 def stamps(root):
