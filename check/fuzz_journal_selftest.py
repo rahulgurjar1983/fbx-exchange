@@ -119,6 +119,7 @@ class Box:
             "FAKE_REPORT": str(FIXTURES / "w1-panic.log"),
             "FAKE_MARKER": MARKER,
             "FBX_FUZZ_HOME": str(self.home),
+            "FBX_FUZZ_FIRST_RUN": "1",
             "GITHUB_SHA": SHA,
             "GITHUB_RUN_ID": "777",
             "GITHUB_RUN_ATTEMPT": str(self.attempt),
@@ -133,10 +134,10 @@ class Box:
             self.outcome.unlink()
         return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, env=self.env(**extra), cwd=self.dir)
 
-    def minimise(self, **extra):
+    def minimise(self, target="record_line", **extra):
         env = self.env(**extra)
         self.attempt -= 1
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), "minimise", str(self.outcome)], capture_output=True, text=True, env=env, cwd=self.dir)
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), "minimise", target, str(self.outcome)], capture_output=True, text=True, env=env, cwd=self.dir)
 
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
@@ -296,49 +297,78 @@ def main():
         claim("S4 path", r.returncode != 0, out(r))
 
         box = Box(tmp, "run")
-        r = box.run("run", str(box.outcome), FAKE_CRASH_TARGET="record_line")
+        r = box.run("run", "record_line", str(box.outcome), FAKE_CRASH_TARGET="record_line")
         early = json.loads(box.outcome.read_text()) if box.outcome.exists() else {}
         claim("S11 outcome first", len(early.get("crashes", [])) == 1 and not [c for c in box.calls() if c[1:3] in (["fuzz", "cmin"], ["fuzz", "tmin"])], out(r) + f" outcome {early}")
-        m = box.minimise()
+        m = box.minimise("record_line")
         o = json.loads(box.outcome.read_text()) if box.outcome.exists() else {}
         got = o.get("crashes", [])
         claim("S6 run", r.returncode == 0 and m.returncode == 0 and len(got) == 1 and got[0]["kind"] == "panic" and got[0]["signature"] == w1[1] and got[0]["minimised"] and got[0]["reproduced"], out(r) + out(m))
         calls = box.calls()
         ran = [c for c in calls if c[1:3] == ["fuzz", "run"] and any(a.startswith("-max_total_time=") for a in c)]
-        claim("S6 time box", len(ran) == 3 and all(f"-max_total_time={fuzz_journal.TIME_BOX}" in c and f"-fork={fuzz_journal.FORKS}" in c for c in ran), f"{len(ran)} long runs")
+        claim("S6 time box", len(ran) == 1 and all(f"-max_total_time={fuzz_journal.TIME_BOX}" in c and f"-fork={fuzz_journal.FORKS}" in c for c in ran) and fuzz_journal.TIME_BOX == 14400, f"{len(ran)} long runs, {fuzz_journal.TIME_BOX} s")
         corpus = [c for c in ran if str(box.home / "journal" / c[7] / "corpus") in c]
-        claim("S6 corpus", len(corpus) == 3, "a long run not on the data disk's corpus")
-        claim("S6 cmin", len([c for c in calls if c[1:3] == ["fuzz", "run"] and "-merge=1" in c and c[8].endswith("/corpus.next")]) == 3, "a corpus not minimised")
+        claim("S6 corpus", len(corpus) == 1, "a long run not on the data disk's corpus")
+        claim("S6 cmin", len([c for c in calls if c[1:3] == ["fuzz", "run"] and "-merge=1" in c and c[8].endswith("/corpus.next")]) == 1, "a corpus not minimised")
         claim("S6 no bytes", MARKER not in box.outcome.read_text() if box.outcome.exists() else False, "the outcome carries input bytes")
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
         claim("S6 verdict", v.returncode == 1 and "record_line panic" in v.stdout, out(v))
-        r = box.run("run", str(box.outcome), FAKE_CRASH_TARGET="record_line", FAKE_FAIL_TARGET="segment_bytes")
+        r = box.run("run", "record_line", str(box.outcome), FAKE_FAIL_TARGET="record_line")
         o = json.loads(box.outcome.read_text()) if box.outcome.exists() else {}
         got = o.get("crashes", [])
         failures = o.get("failures", [])
-        claim("S10 outcome", len(got) == 1 and got[0]["signature"] == w1[1] and len(failures) == 1 and "segment_bytes" in failures[0], out(r) + f" outcome {o}")
+        claim("S10 outcome", len(got) == 0 and len(failures) == 1 and "record_line (exit 1)" in failures[0], out(r) + f" outcome {o}")
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
-        claim("S10 verdict", v.returncode == 1 and "record_line panic" in v.stdout and "segment_bytes" in v.stdout, out(v))
-        r = box.run("run", str(box.outcome))
-        m = box.minimise()
+        claim("S10 verdict", v.returncode == 1 and "record_line (exit 1)" in v.stdout, out(v))
+        r = box.run("run", "record_line", str(box.outcome))
+        m = box.minimise("record_line")
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
         claim("S6 clean", r.returncode == 0 and m.returncode == 0 and v.returncode == 0, out(r) + out(m) + out(v))
 
+        outcomes_dir = Path(tmp) / "collected"
+        for target in fuzz_journal.TARGETS:
+            (outcomes_dir / target).mkdir(parents=True)
+        (outcomes_dir / "record_line" / "outcome.json").write_text(outcome(crash("record_line")))
+        (outcomes_dir / "segment_bytes" / "outcome.json").write_text(outcome(failures=["segment_bytes (exit 1)"]))
+        (outcomes_dir / "chain_replay" / "outcome.json").write_text(outcome())
+        col = subprocess.run([sys.executable, "-I", str(SCRIPT), "collect", str(outcomes_dir)], capture_output=True, text=True)
+        try:
+            combined = json.loads(col.stdout) if col.returncode == 0 else {}
+        except ValueError:
+            combined = {}
+        claim("S10 collect", col.returncode == 0 and len(combined.get("crashes", [])) == 1 and combined["crashes"][0]["target"] == "record_line" and combined.get("failures") == ["segment_bytes (exit 1)"], out(col) + f" outcome {combined}")
+        combined_file = Path(tmp) / "combined.json"
+        combined_file.write_text(col.stdout)
+        v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(combined_file)], capture_output=True, text=True)
+        claim("S10 collect verdict", v.returncode == 1 and "record_line panic" in v.stdout and "segment_bytes (exit 1)" in v.stdout, out(v))
+        (outcomes_dir / "chain_replay" / "outcome.json").unlink()
+        col = subprocess.run([sys.executable, "-I", str(SCRIPT), "collect", str(outcomes_dir)], capture_output=True, text=True)
+        try:
+            missing = json.loads(col.stdout) if col.returncode == 0 else {}
+        except ValueError:
+            missing = {}
+        claim("S10 collect missing", col.returncode == 0 and any("chain_replay" in f and "no outcome" in f for f in missing.get("failures", [])), out(col) + f" outcome {missing}")
+        none_dir = Path(tmp) / "collected-none"
+        for target in fuzz_journal.TARGETS:
+            (none_dir / target).mkdir(parents=True)
+        col = subprocess.run([sys.executable, "-I", str(SCRIPT), "collect", str(none_dir)], capture_output=True, text=True)
+        claim("S10 collect none", col.returncode == 0 and col.stdout.strip() == "", out(col))
+
         swap = Box(tmp, "swap")
-        r = swap.run("run", str(swap.outcome))
+        runs = [swap.run("run", t, str(swap.outcome)) for t in fuzz_journal.TARGETS]
         plant_old(swap.home)
-        m = swap.minimise()
+        mini = [swap.minimise(t) for t in fuzz_journal.TARGETS]
         merges = [c for c in swap.calls() if c[1:3] == ["fuzz", "run"] and "-merge=1" in c]
-        claim("S9 swap", r.returncode == 0 and m.returncode == 0 and corpora(swap.home) == {t: ["merged"] for t in fuzz_journal.TARGETS} and not beside(swap.home), out(m) + f" corpora {corpora(swap.home)}, beside {beside(swap.home)}")
+        claim("S9 swap", all(r.returncode == 0 for r in runs) and all(m.returncode == 0 for m in mini) and corpora(swap.home) == {t: ["merged"] for t in fuzz_journal.TARGETS} and not beside(swap.home), out(mini[-1]) + f" corpora {corpora(swap.home)}, beside {beside(swap.home)}")
         claim("S9 beside", len(merges) == 3 and all(c[8] == str(swap.home / "journal" / c[7] / "corpus.next") and c[9] == str(swap.home / "journal" / c[7] / "corpus") for c in merges) and not [c for c in swap.calls() if c[1:3] == ["fuzz", "cmin"]], f"merges {merges[:1]}")
         for what, extra in (("merge exit 1", {"FAKE_MERGE_EXIT": "1"}), ("empty merge", {"FAKE_MERGE_EMPTY": "1"}), ("corpus.next does not replay", {"FAKE_NEXT_REPLAY_EXIT": "1"})):
             kept = Box(tmp, "kept-" + what.replace(" ", "-").replace(".", "-"))
-            r = kept.run("run", str(kept.outcome))
+            runs = [kept.run("run", t, str(kept.outcome)) for t in fuzz_journal.TARGETS]
             plant_old(kept.home)
-            m = kept.minimise(**extra)
+            mini = [kept.minimise(t, **extra) for t in fuzz_journal.TARGETS]
             o = json.loads(kept.outcome.read_text()) if kept.outcome.exists() else {}
             v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(kept.outcome)], capture_output=True, text=True)
-            claim(f"S9 {what}", m.returncode == 0 and corpora(kept.home) == {t: ["old"] for t in fuzz_journal.TARGETS} and not beside(kept.home) and len([f for f in o.get("failures", []) if "corpus" in f]) == 3 and v.returncode == 1, out(m) + f" corpora {corpora(kept.home)}, beside {beside(kept.home)}, failures {o.get('failures')}")
+            claim(f"S9 {what}", all(r.returncode == 0 for r in runs) and all(m.returncode == 0 for m in mini) and corpora(kept.home) == {t: ["old"] for t in fuzz_journal.TARGETS} and not beside(kept.home) and len([f for f in o.get("failures", []) if "corpus" in f]) == 3 and v.returncode == 1, out(mini[-1]) + f" corpora {corpora(kept.home)}, beside {beside(kept.home)}, failures {o.get('failures')}")
         cut = Box(tmp, "cut")
         prev = cut.home / "journal" / "record_line" / "corpus.prev"
         prev.mkdir(parents=True)
@@ -346,8 +376,8 @@ def main():
         nxt = cut.home / "journal" / "segment_bytes" / "corpus.next"
         nxt.mkdir(parents=True)
         (nxt / "half").write_text("half")
-        r = cut.run("run", str(cut.outcome))
-        claim("S9 repair", r.returncode == 0 and corpora(cut.home)["record_line"] == ["kept"] and corpora(cut.home)["segment_bytes"] == [] and not beside(cut.home), out(r) + f" corpora {corpora(cut.home)}, beside {beside(cut.home)}")
+        runs = [cut.run("run", t, str(cut.outcome)) for t in fuzz_journal.TARGETS]
+        claim("S9 repair", all(r.returncode == 0 for r in runs) and corpora(cut.home)["record_line"] == ["kept"] and corpora(cut.home)["segment_bytes"] == [] and not beside(cut.home), out(runs[-1]) + f" corpora {corpora(cut.home)}, beside {beside(cut.home)}")
 
         keep = Box(tmp, "keep")
         old_runs = keep.home / "journal" / "record_line" / "crashes"
@@ -356,34 +386,34 @@ def main():
             (d / "work").mkdir(parents=True)
             (d / "work" / "fuzz.log").write_text("log")
             os.utime(d, (1_700_000_000 + i * 86400, 1_700_000_000 + i * 86400))
-        r = keep.run("run", str(keep.outcome))
+        r = keep.run("run", "record_line", str(keep.outcome))
         seeds = keep.home / "journal" / "seeds"
         claim("S12 seeds after run", r.returncode == 0 and not (seeds.exists() and any(seeds.iterdir())), out(r) + f" seeds {sorted(p.name for p in seeds.glob('*'))}")
         (seeds / "cut-off-run" / "record_line").mkdir(parents=True)
         (seeds / "cut-off-run" / "record_line" / "seed").write_text("seed")
-        m = keep.minimise()
+        m = keep.minimise("record_line")
         kept_runs = sorted(p.name for p in old_runs.iterdir())
         claim("S12 seeds left before", m.returncode == 0 and not (seeds.exists() and any(seeds.iterdir())), out(m) + f" seeds {sorted(p.name for p in seeds.glob('*'))}")
         claim("S12 keep 14", const("KEEP_RUNS") == 14 and len(kept_runs) == 14 and f"{SHA}-777-{keep.attempt - 1}" in kept_runs and f"{'b' * 40}-2-1" not in kept_runs and f"{'b' * 40}-3-1" in kept_runs, f"kept {kept_runs}")
         big = Box(tmp, "big")
-        r = big.run("run", str(big.outcome))
+        r = big.run("run", "record_line", str(big.outcome))
         with open(big.home / "big", "wb") as f:
             f.truncate(21 * 2**30)
-        m = big.minimise()
+        m = big.minimise("record_line")
         o = json.loads(big.outcome.read_text()) if big.outcome.exists() else {}
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(big.outcome)], capture_output=True, text=True)
         claim("S12 cap", const("HOME_CAP_BYTES") == 20 * 2**30 and o.get("home_bytes", 0) > 21 * 2**30 - 1 and any("over its cap of 21474836480" in f for f in o.get("failures", [])) and v.returncode == 1, out(m) + out(v) + f" home_bytes {o.get('home_bytes')}")
 
         many = Box(tmp, "many")
-        r = many.run("run", str(many.outcome), FAKE_CRASH_TARGET="record_line", FAKE_CRASHES="40")
+        r = many.run("run", "record_line", str(many.outcome), FAKE_CRASH_TARGET="record_line", FAKE_CRASHES="40")
         o = json.loads(many.outcome.read_text()) if many.outcome.exists() else {}
         cap = const("REPLAY_FILES")
         claim("S11 replay cap", cap == 30 and len(replays(many.calls())) == cap and len(o.get("crashes", [])) == cap and len(o.get("unreplayed", [])) == 10 and any("not replayed" in f for f in o.get("failures", [])), out(r) + f" {len(replays(many.calls()))} replays, outcome keys {sorted(o)}")
-        m = many.minimise()
+        m = many.minimise("record_line")
         claim("S11 one tmin per signature", m.returncode == 0 and len(tmin_calls(many.calls())) == 1, out(m) + f" {len(tmin_calls(many.calls()))} tmin calls")
         distinct = Box(tmp, "distinct")
-        r = distinct.run("run", str(distinct.outcome), FAKE_CRASH_TARGET="record_line", FAKE_CRASHES="8", FAKE_DISTINCT="1")
-        m = distinct.minimise()
+        r = distinct.run("run", "record_line", str(distinct.outcome), FAKE_CRASH_TARGET="record_line", FAKE_CRASHES="8", FAKE_DISTINCT="1")
+        m = distinct.minimise("record_line")
         o = json.loads(distinct.outcome.read_text()) if distinct.outcome.exists() else {}
         got = o.get("crashes", [])
         t = tmin_calls(distinct.calls())
@@ -402,12 +432,25 @@ def main():
         child = int(pidfile.read_text()) if pidfile.exists() else None
         alive = child is not None and running(child)
         claim("S11 deadline kills the group", killed and took < 10 and child is not None and not alive, f"{res!r} after {took:.1f} s, child {child} alive {alive}")
+        nocorpus = Box(tmp, "nocorpus")
+        r = nocorpus.run("run", "record_line", str(nocorpus.outcome), FBX_FUZZ_FIRST_RUN=None)
+        claim("S6 corpus missing", r.returncode == 2 and not nocorpus.outcome.exists() and "was not restored" in r.stderr, out(r))
+        r = nocorpus.run("run", "record_line", str(nocorpus.outcome), FBX_FUZZ_FIRST_RUN="true")
+        claim("S6 first run true", r.returncode == 0 and nocorpus.outcome.exists() and (nocorpus.home / "journal" / "record_line" / "corpus").is_dir(), out(r))
+        r = nocorpus.run("run", "record_line", str(nocorpus.outcome))
+        claim("S6 restored corpus", r.returncode == 0 and nocorpus.outcome.exists(), out(r))
+        shutil.rmtree(nocorpus.home / "journal" / "record_line" / "corpus")
+        r = nocorpus.run("run", "record_line", str(nocorpus.outcome), FBX_FUZZ_FIRST_RUN=None)
+        claim("S6 lost corpus", r.returncode == 2 and not nocorpus.outcome.exists() and "was not restored" in r.stderr, out(r))
+        falsebox = Box(tmp, "falsebox")
+        r = falsebox.run("run", "record_line", str(falsebox.outcome), FBX_FUZZ_FIRST_RUN="false")
+        claim("S6 first run false", r.returncode == 2 and not falsebox.outcome.exists() and "was not restored" in r.stderr, out(r))
         for what, extra in (("no FBX_FUZZ_HOME", {"FBX_FUZZ_HOME": None}), ("a missing FBX_FUZZ_HOME", {"FBX_FUZZ_HOME": str(box.dir / "absent")}), ("cargo-fuzz 0.13.1", {"FAKE_CARGO_FUZZ": "0.13.1"}), ("no nightly", {"FAKE_NIGHTLY": "nightly-2000-01-01"})):
-            r = box.run("run", str(box.outcome), **extra)
+            r = box.run("run", "record_line", str(box.outcome), **extra)
             claim(f"S6 {what}", r.returncode == 2 and not box.outcome.exists(), out(r))
-        r = box.run("run", str(box.outcome), GITHUB_RUN_ATTEMPT="2")
+        r = box.run("run", "record_line", str(box.outcome), GITHUB_RUN_ATTEMPT="2")
         claim("S6 same attempt", r.returncode == 2 and not box.outcome.exists(), out(r))
-        r = box.run("run", str(box.outcome), GITHUB_REF="refs/heads/feature")
+        r = box.run("run", "record_line", str(box.outcome), GITHUB_REF="refs/heads/feature")
         claim("S7 run", r.returncode != 0 and not box.outcome.exists(), out(r))
         smoke = Box(tmp, "smoke")
         r = smoke.run("smoke", FAKE_CARGO_FUZZ="0.13.1")
@@ -447,13 +490,43 @@ def main():
     ok = all(isinstance(v, int) for v in c.values()) and all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in limits) and len(run_step) == 1 and len(min_step) == 1
     if ok:
         ok = (c["RUN_SECONDS"] == c["BUILD_SECONDS"] + c["TIME_BOX"] + c["FUZZ_GRACE"] + c["REPLAY_FILES"] * c["REPLAY_SECONDS"]
-              and c["MINIMISE_SECONDS"] == len(fuzz_journal.TARGETS) * c["CMIN_SECONDS"] + c["TMIN_FILES"] * c["TMIN_SECONDS"] + c["TIDY_SECONDS"]
+              and c["MINIMISE_SECONDS"] == c["CMIN_SECONDS"] + c["TMIN_FILES"] * c["TMIN_SECONDS"] + c["TIDY_SECONDS"]
+              and c["TIME_BOX"] == 14400
               and run_step[0]["timeout-minutes"] * 60 >= c["RUN_SECONDS"]
               and min_step[0]["timeout-minutes"] * 60 >= c["MINIMISE_SECONDS"]
               and sum(limits) * 60 + c["MARGIN_SECONDS"] <= fj["timeout-minutes"] * 60)
     claim("S11 budget", ok, f"constants {c}, step limits {limits}, job {fj['timeout-minutes']} min")
     claim("S11 hosted cap", fj["timeout-minutes"] <= HOSTED_JOB_MINUTES, f"timeout {fj['timeout-minutes']} min, over the {HOSTED_JOB_MINUTES} min hosted job limit")
-    claim("S11 output", fj.get("outputs", {}).get("outcome") == "${{ steps.minimise.outputs.outcome || steps.run.outputs.outcome }}", f"outputs {fj.get('outputs')}")
+    target_matrix = ((fj.get("strategy") or {}).get("matrix") or {}).get("target")
+    claim("S11 matrix", target_matrix == fuzz_journal.TARGETS and (fj.get("strategy") or {}).get("fail-fast") is False, f"matrix {fj.get('strategy')}")
+    caches = [s for s in steps if str(s.get("uses", "")).startswith("actions/cache@")]
+    corpus_cache = [s for s in caches if "/journal/${{ matrix.target }}/corpus" in str((s.get("with") or {}).get("path", ""))]
+    cfg = (corpus_cache[0].get("with") or {}) if len(corpus_cache) == 1 else {}
+    claim("S11 corpus cache", len(corpus_cache) == 1 and str(cfg.get("key", "")) == "fuzz-journal-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}"
+          and "fuzz-journal-${{ matrix.target }}-" in str(cfg.get("restore-keys", "")) and cfg.get("save-always") is True,
+          f"corpus cache steps {len(corpus_cache)}, inputs {cfg}")
+    triggers = wf.get("on", wf.get(True, {}))
+    inputs = (triggers.get("workflow_dispatch") or {}).get("inputs") or {}
+    first = inputs.get("first_run") or {}
+    fr_env = run_step[0].get("env", {}).get("FBX_FUZZ_FIRST_RUN") if run_step else None
+    claim("S11 first run", first.get("type") == "boolean" and first.get("default") is False and fr_env == "${{ inputs.first_run }}", f"inputs {inputs}, run env {fr_env}")
+    outcome_cache = [s for s in caches if "/fuzz-journal-outcomes/${{ matrix.target }}" in str((s.get("with") or {}).get("path", ""))]
+    ocfg = (outcome_cache[0].get("with") or {}) if len(outcome_cache) == 1 else {}
+    claim("S11 outcome cache", len(outcome_cache) == 1 and str(ocfg.get("key", "")) == "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}" and ocfg.get("save-always") is True,
+          f"outcome cache steps {len(outcome_cache)}, inputs {ocfg}")
+    collect = jobs.get("fuzz-journal-collect") or {}
+    csteps = collect.get("steps") or []
+    ccaches = [s for s in csteps if str(s.get("uses", "")).startswith("actions/cache@")]
+    ckeys = sorted(str((s.get("with") or {}).get("key", "")) for s in ccaches)
+    want_keys = sorted(f"fuzz-journal-outcome-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}-{t}" for t in fuzz_journal.TARGETS)
+    collect_run = [s for s in csteps if "fuzz_journal.py collect " in str(s.get("run", ""))]
+    claim("S11 collect", collect.get("needs") == "fuzz-journal" and collect.get("outputs", {}).get("outcome") == "${{ steps.collect.outputs.outcome }}"
+          and ckeys == want_keys and len(collect_run) == 1, f"collect needs {collect.get('needs')}, outputs {collect.get('outputs')}, keys {ckeys}")
+    file_job = jobs["fuzz-journal-file"]
+    fsteps = [s for s in file_job.get("steps", []) if "fuzz_journal.py file" in str(s.get("run", ""))]
+    fenv = fsteps[0].get("env", {}) if len(fsteps) == 1 else {}
+    claim("S11 file outcome", fenv.get("FBX_FUZZ_OUTCOME") == "${{ needs.fuzz-journal-collect.outputs.outcome }}"
+          and fenv.get("FBX_FUZZ_RUN_RESULT") == "${{ needs.fuzz-journal.result }}", f"file env {fenv}")
     home = [s.get("env", {}).get("FBX_FUZZ_HOME") for s in jobs["fuzz-journal"]["steps"] if "fuzz_journal.py run" in str(s.get("run", ""))]
     claim("S8 home", home == ["${{ runner.temp }}/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
     home = [s.get("env", {}).get("FBX_FUZZ_HOME") for s in steps if "fuzz_journal.py minimise " in str(s.get("run", ""))]
