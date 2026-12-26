@@ -12,14 +12,27 @@ done
 commit="$(git rev-parse --verify --quiet "$1^{commit}")" || die "$1 is not a commit in $(pwd)"
 out="$2"
 if [ -e "$out" ]; then
+  existed=1
   [ -d "$out" ] || die "$out is not a directory"
   [ -z "$(find "$out" -mindepth 1 -maxdepth 1 -print -quit)" ] || die "$out is not empty"
 else
+  existed=0
   mkdir -p "$out"
 fi
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+  local status=$?
+  rm -rf "$work"
+  if [ "$status" -ne 0 ]; then
+    if [ "$existed" = 1 ]; then
+      find "$out" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    else
+      rm -rf "$out"
+    fi
+  fi
+}
+trap cleanup EXIT
 generated=()
 
 git show "$commit:export/public-paths.txt" > "$work/paths" 2>/dev/null || die "$commit has no export/public-paths.txt"
