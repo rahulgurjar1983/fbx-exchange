@@ -1062,6 +1062,172 @@ async fn replaying_a_journal_after_an_order_with_a_book_is_unchanged() {
 }
 
 #[tokio::test]
+async fn a_remembered_client_id_answers_a_retry_with_another_book() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, first) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["reply"], "accepted");
+    let head = journal_head(&s).await;
+    let (status, again) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(1, "buy", 9_900_000, 1), json!("ETH-USDT")),
+        )
+        .await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["reply"], "accepted");
+    assert_eq!(again["order"], first["order"]);
+    assert_eq!(again["watermark"], first["watermark"]);
+    let (status, again) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(1, "buy", 9_900_000, 1), json!(7)),
+        )
+        .await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["reply"], "accepted");
+    assert_eq!(again["order"], first["order"]);
+    assert_eq!(again["watermark"], first["watermark"]);
+    let (status, again) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders?book=ETH-USDT",
+            order(1, "buy", 9_900_000, 1),
+        )
+        .await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["order"], first["order"]);
+    assert_eq!(again["watermark"], first["watermark"]);
+    assert_head(&s, head, "a remembered order retried writes no record").await;
+}
+
+#[tokio::test]
+async fn a_remembered_legacy_order_answers_a_retry_after_a_replay() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, first) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["reply"], "accepted");
+    let parts = stop_serving(s).await;
+    let before = journal_records(&connect(&parts.journal_admin).await).await;
+    let head = before.last().expect("a record").position;
+    let db = JournalDb::connect(&parts.journal_url, "replayed", parts.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start_from_launch(
+        db,
+        parts.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay of the served journal");
+    assert_eq!(writer.head(), head, "a replay writes no record");
+    assert!(
+        writer.engine().remembered(A, 1).is_some(),
+        "the replay remembers the order a legacy binary accepted with another book"
+    );
+    let s = Box::pin(serve_writer(
+        parts,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    s.nonce.store(1_000_000, Ordering::SeqCst);
+    let (status, again) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(1, "buy", 9_900_000, 1), json!("ETH-USDT")),
+        )
+        .await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["reply"], "accepted");
+    assert_eq!(again["order"], first["order"]);
+    assert_eq!(again["watermark"], first["watermark"]);
+    assert_head(
+        &s,
+        head,
+        "a remembered order retried after a replay writes no record",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_book_in_the_query_is_refused_like_the_field() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, placed) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{placed}");
+    let id = placed["order"].as_u64().expect("an order id");
+    let head = journal_head(&s).await;
+    let (status, refused) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders?book=ETH-USDT",
+            order(2, "buy", 9_900_000, 1),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("book")),
+        "{refused}"
+    );
+    let (status, all) = s
+        .call(&key, "DELETE", "/v1/orders?book=ETH-USDT", Value::Null)
+        .await;
+    assert_eq!((status, all["code"].as_str()), (400, Some("book")), "{all}");
+    let (status, modified) = s
+        .call(
+            &key,
+            "PATCH",
+            &format!("/v1/orders/{id}?book=ETH-USDT"),
+            json!({"price": 9_900_000, "lots": 1, "expected": 1}),
+        )
+        .await;
+    assert_eq!(
+        (status, modified["code"].as_str()),
+        (400, Some("book")),
+        "{modified}"
+    );
+    let (status, cancelled) = s
+        .call(
+            &key,
+            "DELETE",
+            &format!("/v1/orders/{id}?book=ETH-USDT"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, cancelled["code"].as_str()),
+        (400, Some("book")),
+        "{cancelled}"
+    );
+    assert_head(&s, head, "a refused query book writes no record").await;
+    let (status, ok) = s
+        .call(&key, "DELETE", "/v1/orders?book=BTC-USDT", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{ok}");
+    assert_eq!(ok["cancelled"], json!([id]));
+}
+
+#[tokio::test]
 async fn history_returns_the_accounts_own_records_in_pages_without_gaps() {
     let s = server().await;
     let a = trader(&s, A).await;
