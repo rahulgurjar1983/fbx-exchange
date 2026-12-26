@@ -198,10 +198,8 @@ fn a_money_launch_with_a_cap_above_the_limit_is_refused() {
             .remove("deposit_day");
     }
     let refused = parse(&four_key).expect_err("a money launch without deposit_day is refused");
-    assert!(
-        refused.to_string().contains("cap is above its limit"),
-        "{refused}"
-    );
+    assert!(refused.to_string().contains("cap is missing"), "{refused}");
+    assert!(refused.to_string().contains("BTC deposit_day"), "{refused}");
 }
 
 #[test]
@@ -293,7 +291,7 @@ fn a_money_launch_without_the_manual_signer_is_refused() {
     };
     let refused = parse(&wrong).expect_err("a server signer is refused");
     assert!(
-        refused.to_string().contains("signer is manual"),
+        refused.to_string().contains("signer is not manual"),
         "{refused}"
     );
     let missing = {

@@ -314,4 +314,53 @@ mod tests {
             );
         }
     }
+
+    fn write_terms(
+        dir: &std::path::Path,
+        name: &str,
+        terms: &serde_json::Value,
+    ) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, terms.to_string()).expect("written");
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("owner-only");
+        path
+    }
+
+    fn money_terms(profile: bool) -> serde_json::Value {
+        let mut terms = serde_json::json!({
+            "limits": {
+                "BTC": {"ceiling": "2100000000000000", "day": "50000", "deposit_day": "50000", "exchange_day": "50000", "net": "50000"},
+                "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+                "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+                "USDT": {"ceiling": "1000000000000000000", "day": "20000000", "deposit_day": "20000000", "exchange_day": "20000000", "net": "20000000"},
+            },
+            "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}},
+            "operators": [
+                "792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964",
+                "e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683",
+            ],
+            "rails": [
+                {"minimum": "10000", "rail": "BTC/bitcoin", "token": null},
+                {"minimum": "0", "rail": "ETH/ethereum", "token": null},
+                {"minimum": "1000000", "rail": "USDT/ethereum", "token": fbx_journal::TETHER_CONTRACT},
+            ],
+        });
+        if profile {
+            terms["money_v0"] = serde_json::json!({"accounts": 1, "signer": "manual"});
+        }
+        terms
+    }
+
+    #[test]
+    fn a_money_v0_terms_file_is_accepted_and_another_mainnet_file_is_refused() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let money = write_terms(dir.path(), "money.json", &money_terms(true));
+        let terms = super::read(super::open(&money).expect("opens")).expect("Money v0 terms");
+        assert!(terms.is_money_v0(), "the file selects Money v0");
+        let other = write_terms(dir.path(), "mainnet.json", &money_terms(false));
+        let refused = super::read(super::open(&other).expect("opens"))
+            .expect_err("mainnet terms outside Money v0 are refused");
+        assert!(refused.contains("launches test journals only"), "{refused}");
+    }
 }

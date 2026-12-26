@@ -7798,6 +7798,33 @@ mod tests {
     }
 
     #[test]
+    fn the_restore_scan_refuses_a_money_limits_change_above_the_cap() {
+        let mut ledgers = money_ledgers();
+        let limits = *ledgers.terms().limits();
+        let over = limits.with(
+            Asset::Btc,
+            AssetLimits {
+                day: Some(50_001),
+                ..limits.get(Asset::Btc)
+            },
+        );
+        let blank = fbx_journal::OperatorSignature {
+            operator: OperatorKey::from_bytes([0; 32]),
+            signature: [0; 64],
+        };
+        let event = CustodyEvent::LimitsChanged {
+            limits: Box::new(over),
+            nonce: 1,
+            operators: [blank, blank],
+        };
+        let records = pilot_records();
+        let refused = ledgers
+            .book_history(&records[0], &event)
+            .expect_err("an over-cap Money limits_changed in the snapshot scan is refused");
+        assert!(refused.contains("cap is above its limit"), "{refused}");
+    }
+
+    #[test]
     fn seats_and_accounts_enrol_once() {
         let (record, event) = inventory_fixture("pilot_account_enrolled");
         let mut ledgers = pilot_ledgers();

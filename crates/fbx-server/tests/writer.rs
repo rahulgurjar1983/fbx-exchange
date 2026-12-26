@@ -20027,6 +20027,79 @@ async fn a_money_journal_restart_replays_to_the_same_state() {
     assert_eq!(replayed.engine(), &engine);
 }
 
+#[tokio::test]
+async fn a_narrowed_legacy_mainnet_journal_restores_as_a_pilot_journal() {
+    let records = mainnet_journal();
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &records[0].body
+    else {
+        panic!("launch")
+    };
+    let launch = records[0].hash().expect("hash");
+    let generation = records[0].position.generation();
+    let fixture = *terms.limits();
+    let days = fixture
+        .deposit_days()
+        .expect("the mainnet journal's limits carry deposit_day");
+    let narrowed = fixture
+        .with(
+            Asset::Btc,
+            AssetLimits {
+                day: Some(50_000),
+                exchange_day: Some(50_000),
+                net: Some(50_000),
+                ..fixture.get(Asset::Btc)
+            },
+        )
+        .with(
+            Asset::Usdt,
+            AssetLimits {
+                day: Some(20_000_000),
+                exchange_day: Some(20_000_000),
+                net: Some(20_000_000),
+                ..fixture.get(Asset::Usdt)
+            },
+        )
+        .with_deposit_day([Some(50_000), days[1], days[2], Some(20_000_000)]);
+    let w = world().await;
+    let mut writer = launched_pilot(&w, &records).await;
+    let now = pilot_now();
+    writer
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &narrowed, 7, launch, generation),
+            now,
+        )
+        .await
+        .expect("the legacy pilot journal narrows below the Money v0 caps");
+    let at = writer
+        .snapshot(UtcMicros::new(now.get() + 1_000_000))
+        .await
+        .expect("a snapshot");
+    writer.release().await.expect("a clean stop");
+    let mut restored = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("the narrowed pilot snapshot restores");
+    assert_eq!(restored.restored_from(), Some(at));
+    let raised = narrowed.with(
+        Asset::Btc,
+        AssetLimits {
+            day: Some(60_000),
+            ..narrowed.get(Asset::Btc)
+        },
+    );
+    restored
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &raised, 8, launch, generation),
+            UtcMicros::new(now.get() + 2_000_000),
+        )
+        .await
+        .expect("a restored pilot journal keeps its pilot cap bounds");
+    restored.release().await.expect("a clean stop");
+}
+
 /// The pin of the writer's journal: its launch hash, its generation now and its two keys.
 async fn tool_pin(writer: &mut Writer) -> fbx_operator::Pin {
     let mut operators = operators().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
