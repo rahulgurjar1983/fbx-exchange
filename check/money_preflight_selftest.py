@@ -150,6 +150,24 @@ def restoring_after_narrowing(doc):
     doc["limits_changes"].append({"seq": 13, "limits": copy.deepcopy(LAUNCH_LIMITS)})
 
 
+ABOVE_V15_LAUNCH_LIMITS = {
+    "BTC": {"deposit_day": 5000000, "day": 5000000, "exchange_day": 5000000, "net": 5000000},
+    "USDT": {"deposit_day": 2000000000, "day": 2000000000, "exchange_day": 2000000000, "net": 2000000000},
+}
+
+
+def raised_then_narrowed_above_v15(doc):
+    raised = {
+        "BTC": {"deposit_day": 80000, "day": 80000, "exchange_day": 80000, "net": 80000},
+        "USDT": {"deposit_day": 30000000, "day": 30000000, "exchange_day": 30000000, "net": 30000000},
+    }
+    above = {
+        "BTC": {"deposit_day": 79000, "day": 79000, "exchange_day": 79000, "net": 79000},
+        "USDT": {"deposit_day": 29000000, "day": 29000000, "exchange_day": 29000000, "net": 29000000},
+    }
+    doc["limits_changes"] = [{"seq": 12, "limits": raised}, {"seq": 13, "limits": above}]
+
+
 def set_path(path, value):
     def apply(doc):
         cur = doc
@@ -190,6 +208,8 @@ CASES = [
         ("no narrowing limits_changed", "journal.json", change(limits_changes=[]), {"V2.5"}),
         ("more than one narrowing", "journal.json", edit(two_narrowings), {"V2.5"}),
         ("the narrowing restored by a later change", "journal.json", edit(restoring_after_narrowing), {"V2.5"}),
+        ("launch caps above the V15 caps", "journal.json", change(launch_limits=copy.deepcopy(ABOVE_V15_LAUNCH_LIMITS)), {"V2.5"}),
+        ("caps raised then narrowed above the V15 caps", "journal.json", edit(raised_then_narrowed_above_v15), {"V2.5"}),
     ]),
     ("the_money_preflight_refuses_funding_priced_over_the_stop", [
         ("a higher BTC reference price", "prices-a.json", change(btc_reference="100000.00"), {"V2.6"}),
@@ -201,6 +221,7 @@ CASES = [
         ("one source missing", "prices-b.json", remove(), {"V2.6"}),
         ("a price in the future", "prices-b.json", change(time="2026-12-26T12:00:01Z"), {"V2.6"}),
         ("a price that is not a decimal", "prices-a.json", change(eth="not-a-decimal"), {"V2.6"}),
+        ("both price inputs name the same source", "prices-b.json", change(source="source-a"), {"V2.6"}),
     ]),
     ("the_money_preflight_refuses_a_stale_or_behind_verified_run", [
         ("the verified run missing", "verifier.json", remove(), {"V2.12"}),
@@ -213,20 +234,28 @@ CASES = [
         ("the recovery rehearsal not passed", "rehearsals.json", edit(set_path(["recovery", "passed"], False)), {"V2.11"}),
         ("the dress rehearsal record missing", "rehearsals.json", edit(lambda d: d.pop("dress")), {"V2.11"}),
         ("the recovery rehearsal record missing", "rehearsals.json", edit(lambda d: d.pop("recovery")), {"V2.11"}),
+        ("the dress rehearsal dated in the future", "rehearsals.json",
+         edit(set_path(["dress", "time"], "2026-12-26T12:00:01Z")), {"V2.11"}),
+        ("the recovery rehearsal dated in the future", "rehearsals.json",
+         edit(set_path(["recovery", "time"], "2026-12-26T12:00:01Z")), {"V2.11"}),
     ]),
     ("the_money_preflight_refuses_without_the_owners_go_for_that_transfer", [
         ("the go record missing", "go.json", remove(), {"V2.10"}),
         ("the go recorded as not given", "go.json", change(go=False), {"V2.10"}),
         ("a go for another transfer", "go.json", change(transfer_id="funding-2"), {"V2.10"}),
+        ("a go dated in the future", "go.json", change(time="2026-12-26T12:00:01Z"), {"V2.10"}),
     ]),
     ("the_money_preflight_requires_the_owners_approval", [
         ("the approval missing", "approval.json", remove(), {"V2.7"}),
         ("the approval not given", "approval.json", change(approved=False), {"V2.7"}),
         ("an approval naming another launch hash", "approval.json", change(launch_hash="cd" * 32), {"V2.7"}),
+        ("an approval dated in the future", "approval.json", change(time="2026-12-26T12:00:01Z"), {"V2.7"}),
     ]),
     ("the_money_preflight_refuses_when_f_passes_the_gas_budget", [
         ("F at 46 gwei", "stack.json", change(max_fee_per_gas_wei=46_000_000_000), {"V16.3"}),
         ("F one wei above the budget", "stack.json", change(max_fee_per_gas_wei=MAX_F + 1), {"V16.3"}),
+        ("the planned ETH house one wei short of 111,000 x F", "funding.json",
+         change(eth_house_wei=2_219_999_999_999_999), {"V16.3"}),
     ]),
     ("the_money_preflight_refuses_while_issues_518_or_521_are_open", [
         ("issue 518 open", "decisions.json", edit(set_path(["issue_518", "closed_by"], None)), {"V2.8"}),
