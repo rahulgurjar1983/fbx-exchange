@@ -59,6 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
         run: |
@@ -87,6 +88,12 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: ${{ github.job }}
+      - name: no blocking deploy stop may merge in this pull request
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: check/ci_deploy_class.sh "$BASE" "$HEAD"
       - name: the README is current and the model covers the repo (fbx-common spec 2)
         run: python3 check/repodocs.py check
       - name: the CI jobs, the change classes and the release evidence rule (plan 1zh part 3)
@@ -94,6 +101,7 @@ jobs:
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
           check/ci_changes_selftest.sh
+          check/ci_deploy_class_selftest.sh
           python3 -I check/ci_release_evidence_selftest.py
           python3 -I check/stack_release_selftest.py
           python3 -I check/auto_deploy_selftest.py

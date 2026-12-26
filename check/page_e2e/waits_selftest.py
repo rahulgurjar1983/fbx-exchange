@@ -65,6 +65,10 @@ loading = "\n".join(waits.describe(
 ))
 check("a request whose headers came but whose body did not is listed as unfinished", "POST /v1/keys sent 39.0 s ago: 200 headers after 0.5 s, body not finished" in loading)
 check("no request recorded is said plainly", "no request recorded" in "\n".join(waits.describe([], now=1.0, status="", holds={}, console=[])))
+fresh = "Funds last updated 12:00:00 UTC; retrying."
+check("a_stale_line_shown_29_seconds_after_the_shown_time_fails", waits.since_updated(fresh, 12 * 3600 + 29) < 30)
+check("one_shown_30_seconds_after_passes", waits.since_updated(fresh, 12 * 3600 + 30) >= 30)
+check("a_midnight_wrap_is_handled", waits.since_updated("Funds last updated 23:59:50 UTC; retrying.", 10) == 20)
 if fails:
     sys.exit(f"{fails} failed")
 print("PASS: a timed-out wait names the last requests (unanswered, failed or answered, with times), the status line, the fetch hook's state and the last console lines")
