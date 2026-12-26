@@ -3,6 +3,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import yaml
+
 HERE = Path(__file__).resolve().parent
 CHECK = HERE / "ci_jobs.py"
 ROOT = HERE.parent
@@ -984,6 +986,23 @@ def main():
         if own.returncode != 0:
             fails += 1
             print(f"FAIL the repo's {USAGE_REAL.name} is missing or refused: {own.stdout}{own.stderr}")
+        else:
+            passes += 1
+        workflow = yaml.safe_load(REAL_WORKFLOW)
+        check = workflow["jobs"]["check"]
+        crates = sorted(p.name for p in (ROOT / "crates").iterdir() if p.is_dir())
+        matrix = ((check.get("strategy") or {}).get("matrix") or {}).get("crate")
+        if check.get("timeout-minutes", 0) > 240 or not isinstance(matrix, list) or sorted(matrix) != sorted([*crates, "workspace"]):
+            fails += 1
+            print(f"FAIL the check job is not split by crate under 240 minutes: timeout {check.get('timeout-minutes')}, matrix {matrix}")
+        else:
+            passes += 1
+        over = sorted(f"{job}={env['CARGO_BUILD_JOBS']}" for job, spec in workflow["jobs"].items()
+                      for env in [spec.get("env") or {}] if env.get("CARGO_BUILD_JOBS") not in (None, 4, "4")
+                      and spec.get("runs-on") == "ubuntu-24.04")
+        if over:
+            fails += 1
+            print(f"FAIL a hosted job sets CARGO_BUILD_JOBS away from 4 on a 4-core runner: {over}")
         else:
             passes += 1
         real = subprocess.run([sys.executable, "-I", str(CHECK), "--root", str(ROOT)], capture_output=True, text=True)
