@@ -630,6 +630,10 @@ code {
   margin: 0;
 }
 
+#faucet-slot {
+  display: contents;
+}
+
 .export {
   display: flex;
   flex-wrap: wrap;

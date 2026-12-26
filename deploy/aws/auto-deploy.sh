@@ -3,13 +3,11 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk bash chmod cp cut date dirname env gh git grep head mkdir mktemp paste python3 rm sed tail tee tr; do command -v "$tool" >/dev/null || { echo "auto-deploy: $tool is required" >&2; exit 1; }; done
-[ "$#" = 0 ] || { echo "usage: deploy/aws/auto-deploy.sh (no arguments; FBX_DEPLOY_ACCEPT names the stops a person accepts, comma-separated)" >&2; exit 2; }
+[ "$#" = 0 ] || { echo "usage: deploy/aws/auto-deploy.sh (no arguments)" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
 logs="${FBX_DEPLOY_LOGS:-$HOME/.local/state/fbx-deploy}"
-accept="${FBX_DEPLOY_ACCEPT:-}"
-[[ "$accept" != *$'\n'* ]] || { echo "auto-deploy: FBX_DEPLOY_ACCEPT holds a line break" >&2; exit 2; }
 if [ -n "${GITHUB_RUN_ID:-}" ]; then run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/$GITHUB_RUN_ID"; else run_url="no GitHub Actions run"; fi
 shown_logs="${logs/#$HOME/\~}"
 repo="repos/{owner}/{repo}"
@@ -33,6 +31,22 @@ halt() {
   rm -f "$file"
   say "opened a deploy-halt issue: $1"
 }
+deploy_plan() {
+  local sha12="$1" title="$2" body="$3" number file
+  number="$(gh issue list --label deploy-plan --state open --json number,title --limit 1000 2>/dev/null | python3 -I -c '
+import json, sys
+for i in json.load(sys.stdin):
+    if sys.argv[1] in i["title"]:
+        print(i["number"])
+        break' "$sha12" 2>/dev/null)" || stop "could not list the deploy-plan issues"
+  if [ -n "$number" ]; then say "deploy-plan issue #$number already names $sha12"; return 0; fi
+  file="$(mktemp)"
+  printf '%s\n' "$body" > "$file"
+  gh label create deploy-plan --force --color FBCA04 --description "The head cannot deploy; a pull request removes the cause" >/dev/null 2>&1 || { rm -f "$file"; stop "could not create the deploy-plan label"; }
+  gh issue create --label deploy-plan --title "$title" --body-file "$file" >/dev/null 2>&1 || { rm -f "$file"; stop "could not open the deploy-plan issue '$title'"; }
+  rm -f "$file"
+  say "opened a deploy-plan issue: $title"
+}
 ci_wait_or_fail() {
   local ci going green
   ci="$(api "$repo/actions/workflows/ci.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
@@ -51,11 +65,11 @@ for r in json.load(sys.stdin)["workflow_runs"]:
 issues="$(gh issue list --label deploy-halt --state all --json number,title,state,body --limit 1000 2>/dev/null | python3 -I -c '
 import json, re, sys
 for i in json.load(sys.stdin):
+    if i["title"].startswith("deploy-halt (plan):"):
+        continue
     rollout = re.search(r"\[rollout ([a-z0-9-]+)\]", i["title"])
-    stops = re.search(r"^stops: (.*)$", i.get("body") or "", re.M)
-    kind = "plan" if i["title"].startswith("deploy-halt (plan):") else "other"
-    print("\t".join([i["state"].upper(), str(i["number"]), kind, rollout.group(1) if rollout else "-", stops.group(1) if stops else "-"]))' 2>/dev/null)" || stop "could not list the deploy-halt issues"
-issue_of() { awk -F'\t' -v r="$1" '$4 == r { print $1 " " $2; exit }' <<<"$issues"; }
+    print("\t".join([i["state"].upper(), str(i["number"]), rollout.group(1) if rollout else "-"]))' 2>/dev/null)" || stop "could not list the deploy-halt issues"
+issue_of() { awk -F'\t' -v r="$1" '$3 == r { print $1 " " $2; exit }' <<<"$issues"; }
 
 page=1
 newest=yes
@@ -113,18 +127,10 @@ What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh
   page=$((page + 1))
 done
 
-others="$(awk -F'\t' '$1 == "OPEN" && $3 == "other" { print $2 }' <<<"$issues" | paste -sd' ' -)"
-plan_rows="$(awk -F'\t' '$1 == "OPEN" && $3 == "plan"' <<<"$issues")"
-plans="$(awk -F'\t' '{ print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
+others="$(awk -F'\t' '$1 == "OPEN" { print $2 }' <<<"$issues" | paste -sd' ' -)"
 if [ -n "$others" ]; then
-  [ -z "$accept" ] || stop "accept passes only a plan halt whose stops it names exactly, and deploy-halt #${others// / #} is open"
   say "the open deploy-halt issue #${others// / #} stops every automatic deploy until a person closes it"
   exit 0
-fi
-if [ -n "$plans" ]; then
-  if [ -z "$accept" ]; then say "the open deploy-halt issue #${plans// / #} waits for a person to accept its stops (gh workflow run deploy-pilot.yml -f accept=<names>)"; exit 0; fi
-  unmatched="$(awk -F'\t' -v a="$accept" '$5 != a { print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
-  [ -z "$unmatched" ] || stop "accept is not exactly the stops of deploy-halt #${unmatched// / #}"
 fi
 
 git -C "$root" fetch -q origin main 2>/dev/null || stop "git fetch origin main failed"
@@ -204,18 +210,23 @@ trap 'rm -rf "$work"' EXIT
 case "$work/" in "$root"/*) stop "the input file would be inside the checkout ($work)" ;; esac
 out="$work/input.json"
 args=("$from" "$to" "$out")
-[ -z "$accept" ] || args+=(--accept "$accept")
 [ "$live_kind" != page ] || args+=(--page-live)
 set +e
 said="$(cd "$root" && python3 -I deploy/aws/rollout/auto_input.py "${args[@]}" 2>/dev/null)"
 rc=$?
 set -e
 first="$(head -n 1 <<<"$said")"
+notes=""
 case "$rc:$first" in
-  "0:AUTO page") kind=page ;;
-  "0:AUTO stack") kind=stack ;;
+  "0:AUTO page")
+    kind=page
+    notes="$(tail -n +2 <<<"$said")"
+    ;;
+  "0:AUTO stack")
+    kind=stack
+    notes="$(tail -n +2 <<<"$said")"
+    ;;
   "3:PLAN "*)
-    [ -z "$accept" ] || stop "the accepted stops do not clear $to; auto_input.py still needs a person"
     names="${first#PLAN }"
     valid=yes
     why=""
@@ -227,44 +238,40 @@ case "$rc:$first" in
       [[ "$name" =~ $name_rule ]] || valid=no
       line="${explained[$count]:-}"
       [[ "$line" == "$name: "* ]] && [[ "$line" =~ ^[[:print:]]+$ ]] || valid=no
-      why="$why
-    ${line:0:300}"
+      why="${why:+$why$'\n'}$line"
       count=$((count + 1))
     done
     if [ "$valid" = yes ]; then
-      halt "deploy-halt (plan): ${to:0:12} needs a person to accept its stops" "stops: $names
-commit: $to (the pilot runs $from)
-reason: plan (a class that needs a person)
-run: $run_url
-
-Why each stop (from deploy/aws/rollout/auto_input.py):
-$why
-
-To deploy it as it is, a person runs:
-
-    gh workflow run deploy-pilot.yml --ref main -f accept='$names'
-
-That run passes this issue only while no other deploy-halt issue is open, and closes it when the deploy succeeds."
       echo "PLAN $names"
-      exit 1
+      deploy_plan "${to:0:12}" "deploy-plan: ${to:0:12} cannot deploy" "$why
+
+The only way on is a pull request that removes the cause."
+      exit 0
     fi
-    halt "deploy-halt (input): auto_input.py answered PLAN outside its names-line contract, on ${to:0:12}" "reason: input-error (auto_input.py exited 3 without a PLAN line of bare names matching $name_rule and one '<name>: <why>' line per name)
+    deploy_plan "${to:0:12}" "deploy-plan: ${to:0:12} input error" "reason: input-error (auto_input.py exited 3 without a PLAN line of bare names matching $name_rule and one '<name>: <why>' line per name)
 commit: $to
 run: $run_url
 
-A person reads the input builder's answer on the deploy runner and closes this issue."
+The only way on is a pull request that removes the cause."
     stop "auto_input.py answered PLAN outside its names-line contract"
     ;;
   *)
-    halt "deploy-halt (input): auto_input.py exited $rc on ${to:0:12}" "reason: input-error (deploy/aws/rollout/auto_input.py $from $to exited $rc without one AUTO or PLAN line)
+    deploy_plan "${to:0:12}" "deploy-plan: ${to:0:12} input error" "reason: input-error (deploy/aws/rollout/auto_input.py $from $to exited $rc without one AUTO or PLAN line)
 commit: $to
 run: $run_url
 
-A person fixes the input builder or its inputs and closes this issue."
+The only way on is a pull request that removes the cause."
     stop "auto_input.py exited $rc without one AUTO or PLAN line"
     ;;
 esac
 echo "AUTO $kind"
+if [ -n "$notes" ]; then
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    [[ "$line" == "NOTE "* ]] && [[ "$line" =~ ^[[:print:]]+$ ]] || stop "auto_input.py printed an answer outside its AUTO and NOTE lines"
+    echo "$line"
+  done <<<"$notes"
+fi
 
 if [ "$kind" = page ] && [ ! -f "$root/deploy/aws/page-release.sh" ]; then
   say "AUTO page, but deploy/aws/page-release.sh is not in this checkout; $to goes through the stack path"
@@ -295,13 +302,19 @@ stack_evidence() {
       runs="$(api "$repo/actions/workflows/upgrade-snapshots.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
 import json, sys
 for r in json.load(sys.stdin)["workflow_runs"]:
-    print(r["status"], r.get("conclusion") or "none", r.get("event") or "none", r["id"])' 2>/dev/null)" || stop "the upgrade-snapshots runs answer has no workflow_runs list"
+    print(r["status"], r.get("conclusion") or "none", r.get("event") or "none", r["id"], r.get("updated_at") or "none")' 2>/dev/null)" || stop "the upgrade-snapshots runs answer has no workflow_runs list"
       if grep -qE '^(queued|in_progress|waiting|requested|pending) ' <<<"$runs"; then echo "WAIT upgrade-snapshots running"; exit 0; fi
       newest="$(grep -E '^completed ' <<<"$runs" | head -n 1)" || true
       if [ -n "$newest" ]; then
-        read -r _ conclusion event run_id <<<"$newest"
+        read -r _ conclusion event run_id ended <<<"$newest"
         [ "$conclusion" = success ] || stop "upgrade-snapshots ended $conclusion on $to (run $run_id); it is not started again for this commit"
-        [ "$event" != workflow_dispatch ] || stop "upgrade-snapshots run $run_id, started for $to, succeeded but needs-snapshots still says it does not cover the pilot's release $from; it is not started again"
+        if [ "$event" = workflow_dispatch ]; then
+          [ "$ended" != none ] || stop "upgrade-snapshots run $run_id, started for $to, succeeded with no end time; its age cannot be judged, so it is not started again"
+          ended_at="$(date -u -d "$ended" +%s 2>/dev/null)" || stop "upgrade-snapshots run $run_id on $to has an unreadable end time; it is not started again"
+          fresh="$(cd "$root" && python3 -I -B -c 'import sys; sys.path.insert(0, "check"); from ci_release_evidence import FRESH_S; print(FRESH_S)' 2>/dev/null)" || stop "could not read the snapshot freshness limit from check/ci_release_evidence.py"
+          [[ "$fresh" =~ ^[0-9]+$ ]] || stop "check/ci_release_evidence.py gave no snapshot freshness limit"
+          [ $(( $(date -u +%s) - ended_at )) -gt "$fresh" ] || stop "upgrade-snapshots run $run_id, started for $to, succeeded but needs-snapshots still says it does not cover the pilot's release $from; it is not started again"
+        fi
       fi
       gh workflow run upgrade-snapshots.yml --ref main >/dev/null 2>&1 || stop "could not start upgrade-snapshots on main"
       echo "WAIT upgrade-snapshots started"
@@ -357,10 +370,20 @@ cp "$out" "$logs/$id.input.json"
 record() {
   python3 -I -c '
 import json, sys
-to, rid, url, frm = sys.argv[1:]
+to, rid, url, frm, notes = sys.argv[1:]
+desc = f"rollout {rid}"
+lines = [line for line in notes.splitlines() if line.strip()]
+if lines:
+    full = "; ".join(lines)
+    if len(desc) + 1 + len(full) <= 140:
+        desc = desc + " " + full
+    else:
+        heads = "; ".join(" ".join(line.split(" ", 2)[:2]) for line in lines)
+        desc = desc + " " + heads
+desc = desc[:140]
 print(json.dumps({"ref": to, "environment": "pilot", "auto_merge": False, "required_contexts": [], "task": "deploy",
-                  "transient_environment": False, "description": f"rollout {rid}", "payload": {"rollout": rid, "from": frm, "run": url}}))' \
-    "$to" "$id" "$run_url" "$from" > "$work/deployment.json"
+                  "transient_environment": False, "description": desc, "payload": {"rollout": rid, "from": frm, "run": url}}))' \
+    "$to" "$id" "$run_url" "$from" "$notes" > "$work/deployment.json"
   dep="$(api -X POST "$repo/deployments" --input "$work/deployment.json" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])' 2>/dev/null)" || stop "GitHub did not record a deployment for $to"
   status in_progress "running $id"
   say "deployment $dep for $to is in progress as rollout $id; the full log stays on the deploy runner at $shown_logs/$id.log"
@@ -409,7 +432,6 @@ fi
 
 if [ "$rc" = 0 ] && [ "$log_failed" = no ]; then
   status success "$kind $id"
-  for n in $plans; do gh issue close "$n" --comment "Accepted by $run_url: $kind rollout $id deployed $to." >/dev/null 2>&1 || say "could not close deploy-halt #$n"; done
   say "PASS: $kind rollout $id deployed $to to the pilot"
   exit 0
 fi
@@ -434,5 +456,5 @@ reason: $reason (exit $rc)
 run: $run_url
 log on the deploy runner: $shown_logs/$id.log (input $shown_logs/$id.input.json, rollout record ~/.config/fbx/pilot-rollout-$id.jsonl)
 
-Nothing was rolled back; the host is as the step left it. Every automatic deploy waits until a person closes this issue; accept does not pass it."
+Nothing was rolled back; the host is as the step left it. Every automatic deploy waits until a person closes this issue."
 stop "$kind rollout $id exited $rc at $failed_step ($reason)"

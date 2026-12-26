@@ -945,7 +945,8 @@ Every push to `main` runs CI in full. When CI or `upgrade-snapshots` ends green 
 labelled `fbx-deploy`. Runs go one at a time. Merges that land during a deploy collapse into the
 newest commit, so not every commit between them is deployed. The script:
 
-- stops quietly while an open issue carries the label `deploy-halt`;
+- stops quietly while an open issue carries the label `deploy-halt` (issues titled
+  `deploy-halt (plan):` from before this rule are ignored, never closed or edited by the runner);
 - reads the newest `pilot` deployment first. If it ended `failure` or `error`, or still shows in
   progress, the run needs a closed `deploy-halt` issue whose title names `[rollout <id>]`. With none, it
   opens one and stops;
@@ -954,10 +955,11 @@ newest commit, so not every commit between them is deployed. The script:
   or `page`. The pointer file `deploy/aws/pilot-release` counts only before the first deployment,
   and only once `pilot-rollout.sh <id> runs <commit>` confirms the host runs it. Otherwise the run
   opens a `deploy-halt (bootstrap)` issue and classes, rehearses and deploys nothing;
-- classes the change first with `deploy/aws/rollout/auto_input.py`, passing `--page-live` when a page
+- classifies the change first with `deploy/aws/rollout/auto_input.py`, passing `--page-live` when a page
   release is live on top of the last stack deployment, so the stack input lists the task that removes
-  it. `auto_input.py` answers `AUTO page`, `AUTO stack`, or `PLAN <name>,<name>` with one
-  `<name>: <why>` line per name below;
+  it. With no BLOCKING stop `auto_input.py` answers `AUTO page` or `AUTO stack` and one `NOTE <name>:
+  <why>` line per REVIEWED stop; any BLOCKING stop answers `PLAN <name>,<name>` with one `<name>:
+  <why>` line per name below and stops;
 - for a page-only change, asks only the page evidence (`ci_release_evidence.sh page`). If that says
   the full path is needed, the change deploys as a stack. If `page-release.sh` itself exits 3, the
   page deployment is marked `inactive` and the change goes through the stack path below from its
@@ -967,9 +969,10 @@ newest commit, so not every commit between them is deployed. The script:
   of the deployment history, and passes `--page-live` only when it names a page release;
 - for a stack change, deploys only when `needs-snapshots` answers `no`. On `yes`: a snapshot run on
   the head that is queued or running prints `WAIT`. If the newest finished run failed or was
-  cancelled, the run ends 1. A successful run that this deploy started but that still does not cover
-  the release also ends the run 1. Otherwise one new run starts and the run prints `WAIT`. Then
-  the stack needs the CI evidence gate;
+  cancelled, the run ends 1. A successful run that this deploy started, still within the 36-hour
+  freshness limit, but that still does not cover the release also ends the run 1. Otherwise one new
+  run starts and the run prints `WAIT`; that includes a successful dispatch that is now older than
+  the freshness limit. Then the stack needs the CI evidence gate;
 - pending CI prints `WAIT`; failed CI ends the run 1 with no halt, so a later green commit may deploy;
 - asks `pilot-rollout.sh <id> idle`, which runs only the box checks. A busy box prints
   `WAIT idle <code>` (`timeshift-window`, `timeshift`, `io-pressure`, `containers`, `horizon` or
@@ -980,7 +983,8 @@ newest commit, so not every commit between them is deployed. The script:
 
 The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, `<step> SKIP`,
 `<step> STOP exit <n>` from the rollout, for the step ids listed in `auto-deploy.sh` (every step
-`pilot-rollout.sh` dispatches, and `page-release`), and the script's own fixed lines (`WAIT`, `AUTO`, `PLAN`).
+`pilot-rollout.sh` dispatches, and `page-release`), and the script's own fixed lines (`WAIT`, `AUTO`, `PLAN`,
+`NOTE`).
 The full log stays on the deploy runner in `~/.local/state/fbx-deploy/<id>.log`, mode 600 in a
 directory of mode 700.
 
@@ -989,11 +993,29 @@ Any failure, an F1 to F3 breach among them, records the deployment as failed. It
 and the log path, and no output of any tool. Nothing retries or rolls back. The issue blocks every
 later deploy until a person closes it.
 
-When the input builder names a dangerous class, the `deploy-halt (plan)` issue lists the stop names
-on a `stops:` line, quotes each name's explanation and gives the one command that clears them:
-`gh workflow run deploy-pilot.yml --ref main -f accept=<names>`. That dispatch is the person's act.
-It passes the plan issue only when `accept` equals its stops exactly and no other `deploy-halt` issue
-is open; otherwise it refuses. It closes the plan issue when the deploy succeeds.
+There is no acceptance step after merge. `auto_input.py` splits every stop by name alone:
+REVIEWED stops are `stack-unit`, `sshd`, `chrony`, `resolver` and any `host-commands:*`; the deploy
+goes on with no person and prints a `NOTE <name>: <why>` line for each, in the run log and in the
+description of the deployment record. Every other stop is BLOCKING (record-format and any
+`record-format:*`, launch-terms, wipe, sign-up, unclassifiable-*, removed-setting:*,
+unplaced-setting:*, edited-migration:*, non-additive-migration:*, unclassed-task:*,
+protected-line:*, pilot-settings:*, first-backup, and any future name). A BLOCKING stop answers
+`PLAN <names>` with its why lines and stops; the runner opens one issue per head labelled
+`deploy-plan`, titled `deploy-plan: <sha12> cannot deploy`, with the why lines and that the only
+way on is a pull request that removes the cause. An open `deploy-plan` issue never stops a run:
+every run classifies main's head afresh, and the runner closes no issue. A classifier error before
+launch (any exit other than 0 or 3, or a `PLAN` outside the names contract) opens the same per-head
+issue titled `deploy-plan: <sha12> input error`.
+
+Pull request CI runs the same classifier on merge-base..head in both page states in the `docs` job:
+a BLOCKING stop fails the job and prints its `PLAN` and why lines; `AUTO` and `NOTE` lines go to
+the step summary. A blocked head is fixed by a pull request. An intended wipe, sign-up opening or
+other BLOCKING change still goes by the hand rollout with a declared input and the owner's yes, as
+today. Legacy `deploy-halt (plan):` issues are ignored and never closed, edited or relabelled by the
+runner; failure halts (`deploy-halt`, non-plan) are unchanged and block until a person closes them.
+
+Two recorded gaps: a pull request that restores a BLOCKING change already on main fails the CI
+step on its own diff; a first page-only release with no stack record strands the baseline.
 
 After a person recovers the host by hand, record what it runs, then close the issue:
 
