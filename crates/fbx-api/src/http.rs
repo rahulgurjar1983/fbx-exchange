@@ -1299,6 +1299,11 @@ impl governor::clock::Clock for MonoClock {
 
 type KeyManagement = crate::sign_in::Keyed<AccountId>;
 
+struct Auth {
+    need: Scope,
+    validate_book: bool,
+}
+
 struct AppState {
     #[cfg(feature = "test-util")]
     answer_wait_for_test: Mutex<Option<Duration>>,
@@ -5390,8 +5395,18 @@ impl AppState {
         peer: SocketAddr,
         need: Scope,
     ) -> Result<AccountId, ApiError> {
-        self.auth_with(method, uri, headers, body, peer, need, false)
-            .await
+        self.authorize(
+            method,
+            uri,
+            headers,
+            body,
+            peer,
+            Auth {
+                need,
+                validate_book: false,
+            },
+        )
+        .await
     }
 
     async fn auth_order(
@@ -5403,19 +5418,28 @@ impl AppState {
         peer: SocketAddr,
         need: Scope,
     ) -> Result<AccountId, ApiError> {
-        self.auth_with(method, uri, headers, body, peer, need, true)
-            .await
+        self.authorize(
+            method,
+            uri,
+            headers,
+            body,
+            peer,
+            Auth {
+                need,
+                validate_book: true,
+            },
+        )
+        .await
     }
 
-    async fn auth_with(
+    async fn authorize(
         self: &Arc<Self>,
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
         body: &[u8],
         peer: SocketAddr,
-        need: Scope,
-        validate_book: bool,
+        auth: Auth,
     ) -> Result<AccountId, ApiError> {
         if let Some(sessions) = &self.config.sessions
             && !headers.contains_key("fbx-key")
@@ -5425,17 +5449,18 @@ impl AppState {
             if !signing::target_ok(target) {
                 return Err(SignError::Target.into());
             }
-            let check = if validate_book {
+            let check = if auth.validate_book {
                 check_book_request(uri, body)
             } else {
                 Ok(())
             };
             return self
-                .signed_in(sessions, headers, peer, need, check)
+                .signed_in(sessions, headers, peer, auth.need, check)
                 .await
                 .map(|(account, _)| account);
         }
-        self.signed(method, uri, headers, body, peer, need).await
+        self.signed(method, uri, headers, body, peer, auth.need)
+            .await
     }
 
     async fn signed_in(
@@ -5579,9 +5604,7 @@ impl AppState {
         if let Some((account, true)) = found {
             return Ok(account);
         }
-        if let Err(e) = check {
-            return Err(e);
-        }
+        check?;
         opening.store(true, std::sync::atomic::Ordering::SeqCst);
         let first = self
             .opening
