@@ -131,6 +131,15 @@ def git(repo, *args):
     return r.stdout.strip()
 
 
+def wrapper_bin(tmp, name, binary, body):
+    d = tmp / f"wrap-{name}"
+    d.mkdir()
+    tool = d / Path(binary).name
+    tool.write_text(f"#!/bin/sh\n{body}\nexec {shlex.quote(binary)} \"$@\"\n")
+    tool.chmod(0o755)
+    return d
+
+
 def write(root, files):
     for rel, text in files.items():
         p = root / rel
@@ -236,6 +245,39 @@ def export_cases(tmp):
     claim("E17 a failed repodocs gen leaves no exported files in a new or an existing empty output directory",
           r1.returncode != 0 and r2.returncode != 0 and not fresh_left and old_out.is_dir() and not old_left,
           f"exit {r1.returncode}/{r2.returncode} new {fresh_left[:5]} old {old_left[:5]}")
+    real_python = shutil.which("python3")
+    foreign_out = tmp / "foreign-out"
+    foreign_out.mkdir()
+    foreign = foreign_out / "keep.txt"
+    w = wrapper_bin(tmp, "foreign-python", real_python, f"printf 'keep\\n' > {shlex.quote(str(foreign))}")
+    r = run(["bash", tool, failhead, str(foreign_out)], failgen, env={**os.environ, "PATH": f"{w}:{os.environ['PATH']}"})
+    left = sorted(p.name for p in foreign_out.iterdir()) if foreign_out.is_dir() else []
+    claim("E18 a failed export keeps a file another process wrote into the output directory",
+          r.returncode != 0 and foreign.is_file() and foreign.read_text() == "keep\n" and left == ["keep.txt"],
+          f"exit {r.returncode} {r.stderr} left {left}")
+    rep_out = tmp / "rep-out"
+    rep_out.mkdir()
+    rep_old = tmp / "rep-out-old"
+    body = (f"mv {shlex.quote(str(rep_out))} {shlex.quote(str(rep_old))}\n"
+            f"mkdir {shlex.quote(str(rep_out))}\n"
+            f"printf 'keep\\n' > {shlex.quote(str(rep_out / 'keep.txt'))}")
+    w = wrapper_bin(tmp, "replace-python", real_python, body)
+    r = run(["bash", tool, failhead, str(rep_out)], failgen, env={**os.environ, "PATH": f"{w}:{os.environ['PATH']}"})
+    kept = rep_out / "keep.txt"
+    claim("E19 a failed export whose existing output directory was replaced leaves the replacement untouched",
+          r.returncode != 0 and kept.is_file() and kept.read_text() == "keep\n",
+          f"exit {r.returncode} {r.stderr} left {sorted(p.name for p in rep_out.iterdir()) if rep_out.is_dir() else 'gone'}")
+    new_rep = tmp / "new-rep-out"
+    new_old = tmp / "new-rep-out-old"
+    body = (f"mv {shlex.quote(str(new_rep))} {shlex.quote(str(new_old))}\n"
+            f"mkdir {shlex.quote(str(new_rep))}\n"
+            f"printf 'keep\\n' > {shlex.quote(str(new_rep / 'keep.txt'))}")
+    w = wrapper_bin(tmp, "replace-new-python", real_python, body)
+    r = run(["bash", tool, failhead, str(new_rep)], failgen, env={**os.environ, "PATH": f"{w}:{os.environ['PATH']}"})
+    kept = new_rep / "keep.txt"
+    claim("E20 a failed export whose newly created output directory was replaced leaves the replacement untouched",
+          r.returncode != 0 and kept.is_file() and kept.read_text() == "keep\n",
+          f"exit {r.returncode} {r.stderr} left {sorted(p.name for p in new_rep.iterdir()) if new_rep.is_dir() else 'gone'}")
 
 
 def stamps(root):
@@ -249,9 +291,9 @@ def determinism_cases(tmp):
     tool = HERE / "export.sh"
     off = tmp / "export-off.sh"
     source = tool.read_text()
-    if source.count('normalise "$out"\n') != 1:
-        sys.exit("FAIL export.sh has no single normalise \"$out\" line to switch off")
-    off.write_text(source.replace('normalise "$out"\n', ":\n"))
+    if source.count('normalise "$stage"\n') != 1:
+        sys.exit("FAIL export.sh has no single normalise \"$stage\" line to switch off")
+    off.write_text(source.replace('normalise "$stage"\n', ":\n"))
     for name, script in (("on", tool), ("off", off)):
         out = tmp / f"stamps-{name}"
         os.umask(0o002)
