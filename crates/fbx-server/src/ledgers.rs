@@ -11510,7 +11510,12 @@ mod tests {
         let refused = ledgers
             .inventory_transition(bad_event, bad_record.position, bad_record.time)
             .expect_err("a change not paying the rail's house is refused");
-        assert!(refused.to_string().contains("house"), "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains("change does not pay the rail's house"),
+            "{refused}"
+        );
         let usdt = money_body(
             38,
             &[(
@@ -11545,7 +11550,12 @@ mod tests {
         let refused = ledgers
             .inventory_transition(wrong_event, wrong_record.position, wrong_record.time)
             .expect_err("a sender unlike the operation's sender is refused");
-        assert!(refused.to_string().contains("sender"), "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains("sender is not the operation's sender"),
+            "{refused}"
+        );
     }
 
     #[test]

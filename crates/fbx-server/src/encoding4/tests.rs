@@ -2436,6 +2436,27 @@ async fn a_snapshot_and_restore_of_a_money_authorization_equals_replay() {
         .await
         .expect("the Money v0 journal replays");
     let full = state(full_chain.head(), &full_book).expect("its state");
+    let Value::Array(authorizations) = field(field(&full, "pilot"), "authorizations") else {
+        panic!("the full replay's authorizations")
+    };
+    assert_eq!(
+        authorizations.len(),
+        1,
+        "the full replay holds the new body's authorization"
+    );
+    let Value::Array(entry) = &authorizations[0] else {
+        panic!("an authorization entry")
+    };
+    let Value::Array(keys) = &entry[0] else {
+        panic!("an authorization key")
+    };
+    assert_eq!(keys.get(1), Some(&Value::Int(1)), "attempt 1");
+    let Value::Array(authorization) = &entry[1] else {
+        panic!("an authorization body")
+    };
+    assert_eq!(authorization.len(), 9);
+    assert_eq!(field(&entry[1], "kind"), &Value::Text("send".to_owned()));
+    assert_eq!(field(&entry[1], "fence"), &Value::Int(1));
     let before = records.len().saturating_sub(1);
     let (chain, book) = restored_and_replayed(&records, before, records.len()).await;
     assert_eq!(
@@ -2444,8 +2465,14 @@ async fn a_snapshot_and_restore_of_a_money_authorization_equals_replay() {
         "a snapshot before the authorization replays the new body to the replay's state"
     );
     let (chain, book) = restored_and_replayed(&records, records.len(), records.len()).await;
+    let restored = state(chain.head(), &book).expect("the restored state");
     assert_eq!(
-        state(chain.head(), &book).expect("the restored state"),
+        field(field(&restored, "pilot"), "authorizations"),
+        field(field(&full, "pilot"), "authorizations"),
+        "the restored state holds the new body's authorization"
+    );
+    assert_eq!(
+        restored,
         full,
         "a snapshot holding the new body restores to the replay's state"
     );

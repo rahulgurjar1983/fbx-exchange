@@ -47,13 +47,24 @@ fn script(address: &str) -> String {
 
 fn transaction(input_values: &[u64], outputs: &[(u64, &str)]) -> bitcoin::Transaction {
     let txid = TXID.parse::<bitcoin::Txid>().expect("a txid");
+    let inputs: Vec<(bitcoin::Txid, u32)> = input_values.iter().map(|_| (txid, 0)).collect();
+    transaction_with(&inputs, outputs)
+}
+
+fn transaction_with(
+    inputs: &[(bitcoin::Txid, u32)],
+    outputs: &[(u64, &str)],
+) -> bitcoin::Transaction {
     bitcoin::Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: input_values
+        input: inputs
             .iter()
-            .map(|_| bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint { txid, vout: 0 },
+            .map(|(txid, vout)| bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: *txid,
+                    vout: *vout,
+                },
                 script_sig: bitcoin::ScriptBuf::new(),
                 sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
                 witness: bitcoin::Witness::from_slice(&[vec![1u8; 72], vec![2u8; 33]]),
@@ -381,6 +392,284 @@ fn a_money_v0_cancel_authorization_takes_only_the_v10_and_v12_shapes() {
     let refused = parse(wrong_chain, &template(38)).expect_err("another chain id");
     assert!(
         refused.to_string().contains("chain id is not 1"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_money_v0_transaction_id_encodes_compact_counts() {
+    let count = 253_usize;
+    let inputs: Vec<(bitcoin::Txid, u32)> = (1..=count)
+        .map(|i| {
+            (
+                format!("{i:064x}")
+                    .parse::<bitcoin::Txid>()
+                    .expect("a txid"),
+                0,
+            )
+        })
+        .collect();
+    let mut outputs: Vec<(u64, &str)> = vec![(505, BTC_WALLET)];
+    outputs.extend(std::iter::repeat_n((0, BTC_HOUSE), count - 1));
+    let tx = transaction_with(&inputs, &outputs);
+    let values: Vec<String> = std::iter::repeat_n("2".to_owned(), count).collect();
+    let value_refs: Vec<&str> = values.iter().map(String::as_str).collect();
+    let terms = bitcoin_terms(&tx, &value_refs, "1");
+    let mut body = template(28)["body"].clone();
+    body["amount"] = json!("505");
+    body["destination"] = json!(BTC_WALLET);
+    body["inputs_or_nonce"] = json!(inputs
+        .iter()
+        .map(|(txid, vout)| json!({"txid": txid.to_string(), "vout": vout}))
+        .collect::<Vec<_>>());
+    body["kind"] = json!("send");
+    body["terms"] = terms;
+    let record = parse(body, &template(28)).expect("253 inputs and outputs parse");
+    let raw = bitcoin::consensus::serialize(&tx);
+    let parsed = fbx_journal::bitcoin_transaction(&raw).expect("the transaction parses");
+    assert_eq!(
+        bitcoin_txid_from_terms(&record),
+        parsed.txid,
+        "the record's terms fix the txid with compact counts"
+    );
+}
+
+#[test]
+fn a_money_v0_bitcoin_terms_refuse_counts_and_lists() {
+    let tx = transaction(&[30_000], &[(20_000, BTC_WALLET), (8_590, BTC_HOUSE)]);
+    let body = bitcoin_body(&tx, bitcoin_terms(&tx, &["30000"], "1410"));
+    let mut empty_inputs = body.clone();
+    empty_inputs["terms"]["bitcoin"]["inputs"] = json!([]);
+    empty_inputs["terms"]["bitcoin"]["input_values"] = json!([]);
+    let refused = parse(empty_inputs, &template(28)).expect_err("no inputs");
+    assert!(
+        refused.to_string().contains("inputs are 1 to 1,000"),
+        "{refused}"
+    );
+    let mut many_inputs = body.clone();
+    let input = json!({"sequence": 4_294_967_293_u64, "txid": TXID, "vout": 0});
+    many_inputs["terms"]["bitcoin"]["inputs"] = json!(vec![input; 1_001]);
+    many_inputs["terms"]["bitcoin"]["input_values"] = json!(vec!["2"; 1_001]);
+    let refused = parse(many_inputs, &template(28)).expect_err("1,001 inputs");
+    assert!(
+        refused.to_string().contains("inputs are 1 to 1,000"),
+        "{refused}"
+    );
+    let mut empty_outputs = body.clone();
+    empty_outputs["terms"]["bitcoin"]["outputs"] = json!([]);
+    let refused = parse(empty_outputs, &template(28)).expect_err("no outputs");
+    assert!(
+        refused.to_string().contains("outputs are 1 to 1,000"),
+        "{refused}"
+    );
+    let mut many_outputs = body.clone();
+    let output = json!({"amount": "1", "script": script(BTC_HOUSE)});
+    many_outputs["terms"]["bitcoin"]["outputs"] = json!(vec![output; 1_001]);
+    let refused = parse(many_outputs, &template(28)).expect_err("1,001 outputs");
+    assert!(
+        refused.to_string().contains("outputs are 1 to 1,000"),
+        "{refused}"
+    );
+    let mut short_values = body.clone();
+    short_values["terms"]["bitcoin"]["input_values"] = json!([]);
+    let refused = parse(short_values, &template(28)).expect_err("no input values");
+    assert!(
+        refused
+            .to_string()
+            .contains("input values are not one per input"),
+        "{refused}"
+    );
+    let mut long_values = body.clone();
+    long_values["terms"]["bitcoin"]["input_values"] = json!(["30000", "1"]);
+    let refused = parse(long_values, &template(28)).expect_err("too many input values");
+    assert!(
+        refused
+            .to_string()
+            .contains("input values are not one per input"),
+        "{refused}"
+    );
+    let mut duplicate = body;
+    duplicate["terms"]["bitcoin"]["inputs"] = json!([
+        {"sequence": 4_294_967_293_u64, "txid": TXID, "vout": 0},
+        {"sequence": 4_294_967_293_u64, "txid": TXID, "vout": 0},
+    ]);
+    duplicate["terms"]["bitcoin"]["input_values"] = json!(["15000", "15000"]);
+    let refused = parse(duplicate, &template(28)).expect_err("duplicate inputs");
+    assert!(
+        refused.to_string().contains("inputs are distinct"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_money_v0_bitcoin_terms_refuse_scripts_and_values() {
+    let tx = transaction(&[30_000], &[(20_000, BTC_WALLET), (8_590, BTC_HOUSE)]);
+    let body = bitcoin_body(&tx, bitcoin_terms(&tx, &["30000"], "1410"));
+    let mut long_script = body.clone();
+    long_script["terms"]["bitcoin"]["outputs"][1]["script"] = json!("00".repeat(101));
+    let refused = parse(long_script, &template(28)).expect_err("a script above 200 hex");
+    assert!(
+        refused
+            .to_string()
+            .contains("hex value above its bound"),
+        "{refused}"
+    );
+    let mut odd_script = body.clone();
+    odd_script["terms"]["bitcoin"]["outputs"][1]["script"] = json!("0");
+    let refused = parse(odd_script, &template(28)).expect_err("an odd script");
+    assert!(
+        refused
+            .to_string()
+            .contains("lowercase hex of even length"),
+        "{refused}"
+    );
+    let mut upper_script = body.clone();
+    upper_script["terms"]["bitcoin"]["outputs"][1]["script"] = json!("AA");
+    let refused = parse(upper_script, &template(28)).expect_err("an upper-case script");
+    assert!(
+        refused
+            .to_string()
+            .contains("lowercase hex of even length"),
+        "{refused}"
+    );
+    let mut above_input = body.clone();
+    above_input["terms"]["bitcoin"]["input_values"] = json!(["2100000000000001"]);
+    let refused = parse(above_input, &template(28)).expect_err("an input value above the supply");
+    assert!(
+        refused.to_string().contains("input value is above the supply"),
+        "{refused}"
+    );
+    let mut above_output = body.clone();
+    above_output["terms"]["bitcoin"]["outputs"][1]["amount"] = json!("2100000000000001");
+    let refused = parse(above_output, &template(28)).expect_err("an output above the supply");
+    assert!(
+        refused
+            .to_string()
+            .contains("output amount is above the supply"),
+        "{refused}"
+    );
+    let mut above_sum = body;
+    above_sum["terms"]["bitcoin"]["outputs"][0]["amount"] = json!("1050000000000001");
+    above_sum["terms"]["bitcoin"]["outputs"][1]["amount"] = json!("1050000000000001");
+    let refused = parse(above_sum, &template(28)).expect_err("outputs above the supply");
+    assert!(
+        refused.to_string().contains("outputs are above the supply"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_money_v0_usdt_terms_refuse_data_and_gas_bounds() {
+    let data = usdt_transfer(USDT_WALLET, 10_000_000);
+    let body = usdt_body(
+        usdt_terms(0, TETHER, "0", &data, "90000"),
+        "send",
+        USDT_WALLET,
+        "10000000",
+        0,
+    );
+    let mut long_data = body.clone();
+    long_data["terms"]["ethereum"]["data"] = json!("00".repeat(65_537));
+    let refused = parse(long_data, &template(38)).expect_err("data above 131,072 hex");
+    assert!(
+        refused
+            .to_string()
+            .contains("hex value above its bound"),
+        "{refused}"
+    );
+    let mut odd_data = body.clone();
+    odd_data["terms"]["ethereum"]["data"] = json!("0");
+    let refused = parse(odd_data, &template(38)).expect_err("odd data");
+    assert!(
+        refused
+            .to_string()
+            .contains("lowercase hex of even length"),
+        "{refused}"
+    );
+    let mut upper_data = body.clone();
+    upper_data["terms"]["ethereum"]["data"] = json!("AA");
+    let refused = parse(upper_data, &template(38)).expect_err("upper-case data");
+    assert!(
+        refused
+            .to_string()
+            .contains("lowercase hex of even length"),
+        "{refused}"
+    );
+    let mut low_gas = body.clone();
+    low_gas["terms"]["ethereum"]["gas_limit"] = json!("20999");
+    let refused = parse(low_gas, &template(38)).expect_err("gas below 21,000");
+    assert!(
+        refused.to_string().contains("gas limit is below 21,000"),
+        "{refused}"
+    );
+    let mut above_fee = body;
+    above_fee["terms"]["ethereum"]["max_fee_per_gas"] =
+        json!("85070591730234615865843651857942052865");
+    let refused = parse(above_fee, &template(38)).expect_err("a fee above 2^126");
+    assert!(
+        refused.to_string().contains("amount above 2^126"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_money_v0_authorization_terms_refuse_unknown_fields() {
+    let tx = transaction(&[30_000], &[(20_000, BTC_WALLET), (8_590, BTC_HOUSE)]);
+    let bitcoin = bitcoin_body(&tx, bitcoin_terms(&tx, &["30000"], "1410"));
+    for bad in [
+        {
+            let mut body = bitcoin.clone();
+            body["terms"]["bitcoin"]["extra"] = json!("x");
+            body
+        },
+        {
+            let mut body = bitcoin.clone();
+            body["terms"]["bitcoin"]["inputs"][0]["extra"] = json!(1);
+            body
+        },
+        {
+            let mut body = bitcoin.clone();
+            body["terms"]["bitcoin"]["outputs"][0]["extra"] = json!(1);
+            body
+        },
+        {
+            let mut body = bitcoin;
+            body["terms"] = json!({"usdt": {}});
+            body
+        },
+    ] {
+        let refused = parse(bad, &template(28)).expect_err("an unknown terms field");
+        assert!(
+            refused.to_string().contains("invalid authorization terms"),
+            "{refused}"
+        );
+    }
+    let data = usdt_transfer(USDT_WALLET, 10_000_000);
+    let mut usdt = usdt_body(
+        usdt_terms(0, TETHER, "0", &data, "90000"),
+        "send",
+        USDT_WALLET,
+        "10000000",
+        0,
+    );
+    usdt["terms"]["ethereum"]["extra"] = json!("x");
+    let refused = parse(usdt, &template(38)).expect_err("an unknown Ethereum terms field");
+    assert!(
+        refused.to_string().contains("invalid authorization terms"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_money_v0_bitcoin_fee_must_equal_the_difference_and_may_be_zero() {
+    let tx = transaction(&[20_000], &[(20_000, BTC_WALLET)]);
+    let body = bitcoin_body(&tx, bitcoin_terms(&tx, &["20000"], "0"));
+    parse(body.clone(), &template(28)).expect("a zero fee matching the difference parses");
+    let mut not_zero = body;
+    not_zero["terms"]["bitcoin"]["fee"] = json!("1");
+    let refused = parse(not_zero, &template(28)).expect_err("a fee above the difference");
+    assert!(
+        refused.to_string().contains("fee is not the input values"),
         "{refused}"
     );
 }
