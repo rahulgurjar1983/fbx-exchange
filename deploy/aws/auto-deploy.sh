@@ -80,18 +80,36 @@ lines = text.splitlines()
 if len(lines) != 1:
     drop()
 fields = lines[0].split(" ")
-if len(fields) != 3 or not all(fields):
+if len(fields) not in (3, 4) or not all(fields):
     drop()
-stops, commit, when = fields
+if len(fields) == 4 and not re.fullmatch(r"[A-Za-z0-9:._+-]+", fields[3]):
+    drop()
+stops, commit, when = fields[:3]
 if not all(re.fullmatch(r"[A-Za-z0-9_.:/=+@()-]+", part) for part in stops.split(",")) or not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[A-Za-z0-9:._+-]+", when):
     drop()
 print(stops, commit, when)
 PY
 }
 prune_accepted() {
-  python3 -I - "$accepted" "$1" <<'PY'
-import os, re, sys
-d, open_nums = sys.argv[1], set(sys.argv[2].split())
+  python3 -I - "$logs" "$accepted" "$1" <<'PY'
+import os, re, stat, sys
+logs, d, open_nums = sys.argv[1], sys.argv[2], set(sys.argv[3].split())
+def inspect(path, role):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        sys.exit(f"auto-deploy: STOP: {role} {path} could not be inspected")
+    if not stat.S_ISDIR(st.st_mode):
+        sys.exit(f"auto-deploy: STOP: {role} {path} is not a directory")
+    if st.st_uid != os.geteuid():
+        sys.exit(f"auto-deploy: STOP: {role} {path} is not owned by the user running the deploy")
+    if st.st_mode & 0o022:
+        sys.exit(f"auto-deploy: STOP: {role} {path} is writable by group or others")
+    return True
+if not inspect(logs, "the deploy state directory") or not inspect(d, "the accepted-stops directory"):
+    sys.exit(0)
 try:
     names = os.listdir(d)
 except OSError:
@@ -158,28 +176,34 @@ for r in json.load(sys.stdin)["workflow_runs"]:
 issues=""
 page=1
 while :; do
-  rows="$(api "$repo/issues?labels=deploy-halt&state=all&per_page=100&page=$page" | python3 -I -c '
+  got="$(api "$repo/issues?labels=deploy-halt&state=all&per_page=100&page=$page" | python3 -I -c '
 import json, re, sys
-for i in json.load(sys.stdin):
+items = json.load(sys.stdin)
+print("count", len(items), sep="\t")
+for i in items:
     if "pull_request" in i:
         continue
     rollout = re.search(r"\[rollout ([a-z0-9-]+)\]", i["title"])
     stops = re.search(r"^stops: (.*)$", i.get("body") or "", re.M)
     kind = "plan" if i["title"].startswith("deploy-halt (plan):") else "other"
     print("\t".join([i["state"].upper(), str(i["number"]), kind, rollout.group(1) if rollout else "-", stops.group(1) if stops else "-", i.get("state_reason") or "-"]))' 2>/dev/null)" || stop "could not list the deploy-halt issues"
-  [ -n "$rows" ] || break
-  if [ -n "$issues" ]; then
-    issues="$issues
+  raw_count="$(awk -F'\t' 'NR == 1 { print $2 }' <<<"$got")"
+  [ "$raw_count" -gt 0 ] || break
+  rows="$(awk -F'\t' 'NR > 1' <<<"$got")"
+  if [ -n "$rows" ]; then
+    if [ -n "$issues" ]; then
+      issues="$issues
 $rows"
-  else
-    issues="$rows"
+    else
+      issues="$rows"
+    fi
   fi
-  if [ "$(awk 'END { print NR }' <<<"$rows")" -lt 100 ] || [ "$page" -ge 10 ]; then break; fi
+  if [ "$raw_count" -lt 100 ]; then break; fi
   page=$((page + 1))
 done
 issue_of() { awk -F'\t' -v r="$1" '$4 == r { print $1 " " $2; exit }' <<<"$issues"; }
 open_numbers="$(awk -F'\t' '$1 == "OPEN" { print $2 }' <<<"$issues" | paste -sd' ' -)"
-prune_accepted "$open_numbers"
+prune_accepted "$logs" "$accepted" "$open_numbers"
 
 page=1
 newest=yes
