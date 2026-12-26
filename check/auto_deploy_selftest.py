@@ -329,6 +329,7 @@ class Rig:
         self.seed = tmp / "seed"
         if real:
             subprocess.run(["git", "clone", "-q", "--bare", "--no-local", str(ROOT), str(self.origin)], check=True, env={**os.environ, **IDENT})
+            self.g(self.origin, "config", "receive.autogc", "false")
             subprocess.run(["git", "clone", "-q", str(self.origin), str(self.seed)], check=True, env={**os.environ, **IDENT})
             self.g(self.seed, "checkout", "-q", "-B", "main")
             aws = self.seed / "deploy" / "aws"
@@ -341,6 +342,7 @@ class Rig:
                 real_change(self.seed)
         else:
             subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
+            self.g(self.origin, "config", "receive.autogc", "false")
             subprocess.run(["git", "init", "-q", "-b", "main", str(self.seed)], check=True)
             self.g(self.seed, "remote", "add", "origin", str(self.origin))
             self.put("README.md", "first\n")
