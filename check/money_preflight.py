@@ -18,21 +18,20 @@ CAP_NAMES = ("deposit_day", "day", "exchange_day", "net")
 ASSETS = ("BTC", "USDT")
 RECONCILIATION_ASSETS = ("BTC", "USDT", "ETH")
 V15_CAPS = {"BTC": 50_000, "USDT": 20_000_000}
-V16_ALLOCATIONS = {
-    "btc_house_sat": 30_000,
-    "btc_deposit_sat": 30_000,
-    "usdt_house_micros": 20_000_000,
-    "usdt_deposit_micros": 20_000_000,
-    "eth_house_wei": 5_000_000_000_000_000,
+FUNDING_SLOTS = {
+    "btc_house": ("BTC/bitcoin", "BTC"),
+    "btc_deposit": ("BTC/bitcoin", "BTC"),
+    "usdt_house": ("USDT/ethereum", "USDT"),
+    "usdt_deposit": ("USDT/ethereum", "USDT"),
+    "eth_house": ("ETH/ethereum", "ETH"),
 }
-FUNDING_KEYS = (
-    "btc_deposit_sat",
-    "btc_house_sat",
-    "eth_house_wei",
-    "transfer_id",
-    "usdt_deposit_micros",
-    "usdt_house_micros",
-)
+V16_ALLOCATIONS = {
+    "btc_house": 30_000,
+    "btc_deposit": 30_000,
+    "usdt_house": 20_000_000,
+    "usdt_deposit": 20_000_000,
+    "eth_house": 5_000_000_000_000_000,
+}
 TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX128 = re.compile(r"^[0-9a-f]{32}$")
@@ -141,7 +140,7 @@ def load_position(value, where):
 
 
 def funding_terms_hash(funding):
-    obj = {key: funding[key] for key in FUNDING_KEYS}
+    obj = {"transfer_id": funding["transfer_id"], "transfers": funding["transfers"]}
     text = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -201,13 +200,65 @@ def load_stack(path):
     }
 
 
+def load_chain_segments(value, where, generation, last_seq):
+    if not isinstance(value, list):
+        raise InputError(f"{where} is not a list")
+    if not value:
+        raise InputError(f"{where} is empty")
+    segments = []
+    expected_first = 1
+    seen = set()
+    for index, item in enumerate(value):
+        item_where = f"{where}[{index}]"
+        require_object(item, ("generation", "first_seq", "last_seq"), item_where)
+        gen = expect_generation(item["generation"], f"{item_where}.generation")
+        first = expect_int(item["first_seq"], f"{item_where}.first_seq", minimum=1)
+        last = expect_int(item["last_seq"], f"{item_where}.last_seq", minimum=1)
+        if gen in seen:
+            raise InputError(f"{item_where}.generation repeats a preceding segment's")
+        seen.add(gen)
+        if first != expected_first:
+            raise InputError(f"{item_where} starts at {first}, not {expected_first}")
+        if last < first:
+            raise InputError(f"{item_where} ends at {last}, before its start {first}")
+        expected_first = last + 1
+        segments.append({"generation": gen, "first_seq": first, "last_seq": last})
+    if segments[-1]["generation"] != generation:
+        raise InputError(f"{where}'s last segment is not the active generation")
+    if segments[-1]["last_seq"] != last_seq:
+        raise InputError(f"{where}'s last segment ends at {segments[-1]['last_seq']}, not {last_seq}")
+    return segments
+
+
+def load_reconciliations(value, where):
+    if not isinstance(value, list):
+        raise InputError(f"{where} is not a list")
+    records = []
+    for index, item in enumerate(value):
+        item_where = f"{where}[{index}]"
+        require_object(item, ("time", "clean", "asset", "holdings", "cut", "record"), item_where)
+        asset = item["asset"]
+        if not isinstance(asset, str) or asset not in RECONCILIATION_ASSETS:
+            raise InputError(f"{item_where}.asset is not one of {list(RECONCILIATION_ASSETS)}")
+        records.append({
+            "time": parse_time(item["time"], f"{item_where}.time"),
+            "clean": expect_bool(item["clean"], f"{item_where}.clean"),
+            "asset": asset,
+            "holdings": expect_int(item["holdings"], f"{item_where}.holdings"),
+            "cut": load_position(item["cut"], f"{item_where}.cut"),
+            "record": load_position(item["record"], f"{item_where}.record"),
+        })
+    return records
+
+
 def load_journal(path):
     where = "journal input"
     data = load_json(path, where)
-    require_object(data, ("generation", "launch_hash", "last_seq", "enrolled_accounts", "launch_limits", "limits_changes", "reconciliations"), where)
+    require_object(data, ("generation", "launch_hash", "last_seq", "chain_segments", "enrolled_accounts", "launch_limits", "limits_changes", "reconciliations", "current_reconciliations"), where)
     generation = expect_generation(data["generation"], f"{where}.generation")
     launch_hash = expect_hash(data["launch_hash"], f"{where}.launch_hash")
     last_seq = expect_int(data["last_seq"], f"{where}.last_seq", minimum=1)
+    chain_segments = load_chain_segments(data["chain_segments"], f"{where}.chain_segments", generation, last_seq)
     accounts = data["enrolled_accounts"]
     if not isinstance(accounts, list):
         raise InputError(f"{where}.enrolled_accounts is not a list")
@@ -226,46 +277,45 @@ def load_journal(path):
             raise InputError(f"{item_where}.seq is not after the preceding limits_changed")
         previous_seq = seq
         changes.append({"seq": seq, "limits": load_limits(item["limits"], f"{item_where}.limits")})
-    reconciliations_raw = data["reconciliations"]
-    if not isinstance(reconciliations_raw, list):
-        raise InputError(f"{where}.reconciliations is not a list")
-    reconciliations = []
-    for index, item in enumerate(reconciliations_raw):
-        item_where = f"{where}.reconciliations[{index}]"
-        require_object(item, ("time", "clean", "asset", "holdings", "cut"), item_where)
-        asset = item["asset"]
-        if not isinstance(asset, str) or asset not in RECONCILIATION_ASSETS:
-            raise InputError(f"{item_where}.asset is not one of {list(RECONCILIATION_ASSETS)}")
-        reconciliations.append({
-            "time": parse_time(item["time"], f"{item_where}.time"),
-            "clean": expect_bool(item["clean"], f"{item_where}.clean"),
-            "asset": asset,
-            "holdings": expect_int(item["holdings"], f"{item_where}.holdings"),
-            "cut": load_position(item["cut"], f"{item_where}.cut"),
-        })
+    reconciliations = load_reconciliations(data["reconciliations"], f"{where}.reconciliations")
+    current_reconciliations = load_reconciliations(data["current_reconciliations"], f"{where}.current_reconciliations")
     return {
         "generation": generation,
         "launch_hash": launch_hash,
         "last_seq": last_seq,
+        "chain_segments": chain_segments,
         "enrolled_accounts": checked_accounts,
         "launch_limits": launch_limits,
         "limits_changes": changes,
         "reconciliations": reconciliations,
+        "current_reconciliations": current_reconciliations,
     }
 
 
 def load_funding(path):
     where = "funding input"
     data = load_json(path, where)
-    keys = ("transfer_id", "btc_house_sat", "btc_deposit_sat", "usdt_house_micros", "usdt_deposit_micros", "eth_house_wei")
-    require_object(data, keys, where)
+    require_object(data, ("transfer_id", "transfers"), where)
+    raw = require_object(data["transfers"], tuple(FUNDING_SLOTS), f"{where}.transfers")
+    transfers = {}
+    for slot, (rail, asset) in FUNDING_SLOTS.items():
+        item_where = f"{where}.transfers.{slot}"
+        item = require_object(raw[slot], ("rail", "asset", "destination", "amount"), item_where)
+        got_rail = expect_str(item["rail"], f"{item_where}.rail")
+        if got_rail != rail:
+            raise InputError(f"{item_where}.rail is {got_rail!r}, not {rail!r}")
+        got_asset = expect_str(item["asset"], f"{item_where}.asset")
+        if got_asset != asset:
+            raise InputError(f"{item_where}.asset is {got_asset!r}, not {asset!r}")
+        transfers[slot] = {
+            "rail": got_rail,
+            "asset": got_asset,
+            "destination": expect_str(item["destination"], f"{item_where}.destination"),
+            "amount": expect_int(item["amount"], f"{item_where}.amount"),
+        }
     return {
         "transfer_id": expect_str(data["transfer_id"], f"{where}.transfer_id"),
-        "btc_house_sat": expect_int(data["btc_house_sat"], f"{where}.btc_house_sat"),
-        "btc_deposit_sat": expect_int(data["btc_deposit_sat"], f"{where}.btc_deposit_sat"),
-        "usdt_house_micros": expect_int(data["usdt_house_micros"], f"{where}.usdt_house_micros"),
-        "usdt_deposit_micros": expect_int(data["usdt_deposit_micros"], f"{where}.usdt_deposit_micros"),
-        "eth_house_wei": expect_int(data["eth_house_wei"], f"{where}.eth_house_wei"),
+        "transfers": transfers,
     }
 
 
@@ -474,9 +524,11 @@ def check_v26(docs, errors):
     if err:
         return err
     funding = docs["funding"]
-    for key, ceiling in V16_ALLOCATIONS.items():
-        if funding[key] > ceiling:
-            return f"the planned funding {key} {funding[key]} passes V16's {ceiling}"
+    transfers = funding["transfers"]
+    for slot, ceiling in V16_ALLOCATIONS.items():
+        amount = transfers[slot]["amount"]
+        if amount > ceiling:
+            return f"the planned funding {slot} {amount} passes V16's {ceiling}"
     price_err = price_failure(docs, errors)
     if price_err:
         return f"the planned funding cannot be priced: {price_err}"
@@ -484,9 +536,9 @@ def check_v26(docs, errors):
     b = docs["prices_b"]
     btc_price = max(a["btc_reference"], a["btc_hour_high"], b["btc_reference"], b["btc_hour_high"])
     eth_price = max(a["eth"], b["eth"])
-    btc_sats = funding["btc_house_sat"] + funding["btc_deposit_sat"]
-    usdt_micros = funding["usdt_house_micros"] + funding["usdt_deposit_micros"]
-    eth_wei = funding["eth_house_wei"]
+    btc_sats = transfers["btc_house"]["amount"] + transfers["btc_deposit"]["amount"]
+    usdt_micros = transfers["usdt_house"]["amount"] + transfers["usdt_deposit"]["amount"]
+    eth_wei = transfers["eth_house"]["amount"]
     total = Decimal(btc_sats) * btc_price * (Decimal(10) ** 10) + Decimal(usdt_micros) * (Decimal(10) ** 12) + Decimal(eth_wei) * eth_price
     if total > STOP_USD * SCALE:
         return f"the planned funding is priced at US${total / SCALE} over US$100"
@@ -521,46 +573,76 @@ def check_v28(docs, errors):
     return "not closed by a merged change or a recorded owner decision: " + ", ".join(bad) if bad else None
 
 
+def on_active_chain(segments, position):
+    return any(
+        segment["generation"] == position["gen"]
+        and segment["first_seq"] <= position["seq"] <= segment["last_seq"]
+        for segment in segments
+    )
+
+
+def check_reconciliation_records(docs, journal, name, label, zero_funded, current):
+    records = journal[name]
+    last_seq = journal["last_seq"]
+    segments = journal["chain_segments"]
+    for item in records:
+        if not item["clean"]:
+            return f"a {label} reconciliation record is not clean"
+        if item["time"] > docs["now"]:
+            return f"a {label} reconciliation record is in the future"
+        if zero_funded and item["holdings"] != 0:
+            return f"a {label} reconciliation for {item['asset']} shows holdings {item['holdings']}, not a zero-funded journal"
+        cut = item["cut"]
+        record = item["record"]
+        if not on_active_chain(segments, cut):
+            return f"a {label} reconciliation for {item['asset']} has a cut outside the active chain"
+        if not on_active_chain(segments, record):
+            return f"a {label} reconciliation for {item['asset']} has a record outside the active chain"
+        if record["seq"] > last_seq:
+            return f"a {label} reconciliation for {item['asset']} is recorded beyond the journal head ({record['seq']} > {last_seq})"
+        if cut["seq"] >= record["seq"]:
+            return f"a {label} reconciliation for {item['asset']} has a cut not before its record ({cut['seq']} >= {record['seq']})"
+    record_seqs = [item["record"]["seq"] for item in records]
+    if len(record_seqs) != len(set(record_seqs)):
+        return f"two {label} reconciliation records share a position"
+    by_asset = {}
+    for item in records:
+        by_asset.setdefault(item["asset"], []).append(item)
+    for asset in RECONCILIATION_ASSETS:
+        items = sorted(by_asset.get(asset, []), key=lambda item: item["time"])
+        if not items:
+            return f"no {label} reconciliation records exist for {asset}"
+        previous = None
+        for item in items:
+            if previous is not None:
+                if item["cut"]["seq"] <= previous["cut"]["seq"]:
+                    return f"the {label} reconciliation cuts for {asset} do not advance"
+                if item["record"]["seq"] <= previous["record"]["seq"]:
+                    return f"the {label} reconciliation record positions for {asset} do not advance"
+                if not current:
+                    gap = item["time"] - previous["time"]
+                    if gap > RECONCILIATION_MAX_GAP:
+                        return f"the {label} reconciliation records for {asset} have a gap of {gap} between consecutive records"
+            previous = item
+        if current:
+            if docs["now"] - items[-1]["time"] > RECONCILIATION_MAX_GAP:
+                return f"the latest {label} reconciliation for {asset} is older than 1 hour 5 minutes"
+        else:
+            span = items[-1]["time"] - items[0]["time"]
+            if span < RECONCILIATION_MIN_SPAN:
+                return f"the {label} reconciliation records for {asset} span {span}, under 24 hours"
+    return None
+
+
 def check_v29(docs, errors):
     err = input_error(errors, "journal")
     if err:
         return err
     journal = docs["journal"]
-    records = journal["reconciliations"]
-    if any(not item["clean"] for item in records):
-        return "a reconciliation record is not clean"
-    if any(item["time"] > docs["now"] for item in records):
-        return "a reconciliation record is in the future"
-    by_asset = {}
-    for item in records:
-        asset = item["asset"]
-        if item["holdings"] != 0:
-            return f"a reconciliation for {asset} shows holdings {item['holdings']}, not a zero-funded journal"
-        cut = item["cut"]
-        if cut["gen"] != journal["generation"]:
-            return f"a reconciliation for {asset} is at a cut in another generation"
-        if cut["seq"] > journal["last_seq"]:
-            return f"a reconciliation for {asset} is at a cut beyond the journal head ({cut['seq']} > {journal['last_seq']})"
-        by_asset.setdefault(asset, []).append(item)
-    for asset in RECONCILIATION_ASSETS:
-        items = sorted(by_asset.get(asset, []), key=lambda item: item["time"])
-        if not items:
-            return f"no clean reconciliation records exist for {asset}"
-        span = items[-1]["time"] - items[0]["time"]
-        if span < RECONCILIATION_MIN_SPAN:
-            return f"the clean reconciliation records for {asset} span {span}, under 24 hours"
-        if docs["now"] - items[-1]["time"] > RECONCILIATION_MAX_GAP:
-            return f"the latest clean reconciliation for {asset} is older than 1 hour 5 minutes"
-        previous = None
-        for item in items:
-            if previous is not None:
-                gap = item["time"] - previous["time"]
-                if gap > RECONCILIATION_MAX_GAP:
-                    return f"the clean reconciliation records for {asset} have a gap of {gap} between consecutive records"
-                if item["cut"]["seq"] < previous["cut"]["seq"]:
-                    return f"the clean reconciliation cuts for {asset} go backwards"
-            previous = item
-    return None
+    reason = check_reconciliation_records(docs, journal, "reconciliations", "historical", True, False)
+    if reason:
+        return reason
+    return check_reconciliation_records(docs, journal, "current_reconciliations", "current", False, True)
 
 
 def check_v210(docs, errors):
@@ -620,7 +702,7 @@ def check_v163(docs, errors):
     total = GAS_UNITS * fee
     if total > ETH_HOUSE_OK_WEI:
         return f"111,000 x F = {total} wei passes 0.005 ETH ({ETH_HOUSE_OK_WEI} wei)"
-    house = docs["funding"]["eth_house_wei"]
+    house = docs["funding"]["transfers"]["eth_house"]["amount"]
     if total > house:
         return f"111,000 x F = {total} wei passes the planned ETH house funding ({house} wei)"
     return None
