@@ -3445,9 +3445,7 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         }
         Command::Remembered { place, reply } => {
             let _ = reply.send(
-                service
-                    .writer()
-                    .remembered_order(*place)
+                Box::pin(service.writer().remembered_order(place))
                     .await
                     .map_err(|e| e.to_string()),
             );

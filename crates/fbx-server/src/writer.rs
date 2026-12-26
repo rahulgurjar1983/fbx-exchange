@@ -778,7 +778,7 @@ impl Writer {
             ));
         }
         if let Request::Place(place) = request {
-            self.hydrate_order(place).await?;
+            Box::pin(self.hydrate_order(place)).await?;
             let at = Seq::new(self.chain.head().position.seq().saturating_add(1));
             let refused = self.book.admit(
                 &place,
