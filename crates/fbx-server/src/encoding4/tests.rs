@@ -2472,8 +2472,7 @@ async fn a_snapshot_and_restore_of_a_money_authorization_equals_replay() {
         "the restored state holds the new body's authorization"
     );
     assert_eq!(
-        restored,
-        full,
+        restored, full,
         "a snapshot holding the new body restores to the replay's state"
     );
 }

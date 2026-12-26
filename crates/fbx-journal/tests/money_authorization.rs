@@ -432,10 +432,12 @@ fn a_money_v0_transaction_id_encodes_compact_counts() {
     let mut body = template(28)["body"].clone();
     body["amount"] = json!("505");
     body["destination"] = json!(BTC_WALLET);
-    body["inputs_or_nonce"] = json!(inputs
-        .iter()
-        .map(|(txid, vout)| json!({"txid": txid.to_string(), "vout": vout}))
-        .collect::<Vec<_>>());
+    body["inputs_or_nonce"] = json!(
+        inputs
+            .iter()
+            .map(|(txid, vout)| json!({"txid": txid.to_string(), "vout": vout}))
+            .collect::<Vec<_>>()
+    );
     body["kind"] = json!("send");
     body["terms"] = terms;
     let record = parse(body, &template(28)).expect("253 inputs and outputs parse");
@@ -523,43 +525,37 @@ fn a_money_v0_bitcoin_terms_refuse_scripts_and_values() {
     long_script["terms"]["bitcoin"]["outputs"][1]["script"] = json!("00".repeat(101));
     let refused = parse(long_script, &template(28)).expect_err("a script above 200 hex");
     assert!(
-        refused
-            .to_string()
-            .contains("hex value above its bound"),
+        refused.to_string().contains("hex value above its bound"),
         "{refused}"
     );
     let mut odd_script = body.clone();
     odd_script["terms"]["bitcoin"]["outputs"][1]["script"] = json!("0");
     let refused = parse(odd_script, &template(28)).expect_err("an odd script");
     assert!(
-        refused
-            .to_string()
-            .contains("lowercase hex of even length"),
+        refused.to_string().contains("lowercase hex of even length"),
         "{refused}"
     );
     let mut upper_script = body.clone();
     upper_script["terms"]["bitcoin"]["outputs"][1]["script"] = json!("AA");
     let refused = parse(upper_script, &template(28)).expect_err("an upper-case script");
     assert!(
-        refused
-            .to_string()
-            .contains("lowercase hex of even length"),
+        refused.to_string().contains("lowercase hex of even length"),
         "{refused}"
     );
     let mut above_input = body.clone();
     above_input["terms"]["bitcoin"]["input_values"] = json!(["2100000000000001"]);
     let refused = parse(above_input, &template(28)).expect_err("an input value above the supply");
     assert!(
-        refused.to_string().contains("input value is above the supply"),
+        refused
+            .to_string()
+            .contains("input value is above the supply"),
         "{refused}"
     );
     let mut above_output = body.clone();
     above_output["terms"]["bitcoin"]["outputs"][1]["amount"] = json!("2100000000000001");
     let refused = parse(above_output, &template(28)).expect_err("an output above the supply");
     assert!(
-        refused
-            .to_string()
-            .contains("output amount is above the supply"),
+        refused.to_string().contains("output amount is above the supply"),
         "{refused}"
     );
     let mut above_sum = body;
@@ -586,27 +582,21 @@ fn a_money_v0_usdt_terms_refuse_data_and_gas_bounds() {
     long_data["terms"]["ethereum"]["data"] = json!("00".repeat(65_537));
     let refused = parse(long_data, &template(38)).expect_err("data above 131,072 hex");
     assert!(
-        refused
-            .to_string()
-            .contains("hex value above its bound"),
+        refused.to_string().contains("hex value above its bound"),
         "{refused}"
     );
     let mut odd_data = body.clone();
     odd_data["terms"]["ethereum"]["data"] = json!("0");
     let refused = parse(odd_data, &template(38)).expect_err("odd data");
     assert!(
-        refused
-            .to_string()
-            .contains("lowercase hex of even length"),
+        refused.to_string().contains("lowercase hex of even length"),
         "{refused}"
     );
     let mut upper_data = body.clone();
     upper_data["terms"]["ethereum"]["data"] = json!("AA");
     let refused = parse(upper_data, &template(38)).expect_err("upper-case data");
     assert!(
-        refused
-            .to_string()
-            .contains("lowercase hex of even length"),
+        refused.to_string().contains("lowercase hex of even length"),
         "{refused}"
     );
     let mut low_gas = body.clone();
