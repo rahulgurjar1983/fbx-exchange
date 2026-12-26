@@ -568,6 +568,16 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
    `record.rs:740-748`). See the gate table's slice S1b launch path.
 4. **Only this profile.** A `format_upgrade` naming a mainnet rail stays refused
    (`record.rs:740-748`).
+5. **Profile encoding (slice S1b).** A launch terms file selects Money v0 with the top-level key
+   `money_v0`: `{"accounts": 1, "signer": "manual"}`, and no other key. `signer` must be
+   `manual`; no field carries server-side key material, and an unknown field is refused.
+   `accounts` must be `1`. The key lives in the launch terms file only: the frozen `launch`
+   record gains no key, and replay derives Money v0 from a mainnet launch whose rails are the
+   three `MAINNET_RAILS` and whose four caps for BTC and USDT are at or under 50,000 sat and
+   20,000,000 micro-USDT. The two values are named constants in
+   `crates/fbx-journal/src/launch_terms.rs`. The writer and replay refuse a second
+   `pilot_account_enrolled` in a Money v0 journal, and a later `limits_changed` stays at or
+   under the same two caps. Existing launches without the profile replay unchanged.
 
 ### V19. Signing recovery: the journaled unsigned transaction and fences
 
