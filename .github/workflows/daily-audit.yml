@@ -19,26 +19,33 @@ defaults:
 env:
   CARGO_AUDIT_VERSION: 0.22.2
   CARGO_DENY_VERSION: 0.20.2
+  FBX_CI_TOOLS: /home/runner/.cache/fbx-ci
+  CARGO_HOME: /home/runner/.cargo
 
 jobs:
   daily-audit:
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, fbx-aux]
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     outputs:
       outcome: ${{ steps.scan.outputs.outcome }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
-      - name: cargo-audit and cargo-deny from their pinned, SHA-256 checked release archives in the slot's tool home, no download on a cache hit (issue #374)
+      - name: restore the pinned cargo tool downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /home/runner/.cache/fbx-ci/downloads
+          key: fbx-ci-cargo-tools-${{ hashFiles('check/ci_cargo_tools.pins', 'check/ci_cargo_tools.sh', 'check/ci_download.sh') }}
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ github.job }}
+      - name: cargo-audit and cargo-deny from their pinned, SHA-256 checked release archives in the hosted tool home, no download on a cache hit (issue #374)
         run: check/ci_cargo_tools.sh check/ci_cargo_tools.pins "cargo-audit@$CARGO_AUDIT_VERSION" "cargo-deny@$CARGO_DENY_VERSION"
       - name: fetch today's advisory databases, then cargo audit and cargo deny on them (plan 1ze)
         id: scan
@@ -47,14 +54,11 @@ jobs:
           echo "outcome=$(cat "$RUNNER_TEMP/daily-audit-outcome.json")" >> "$GITHUB_OUTPUT"
       - name: no advisory and no failed fetch (plan 1ze)
         run: python3 -I check/daily_audit.py verdict "$RUNNER_TEMP/daily-audit-outcome.json"
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   daily-audit-file:
     needs: daily-audit
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-    runs-on: [self-hosted, fbx-aux]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read

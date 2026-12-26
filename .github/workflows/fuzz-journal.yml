@@ -23,7 +23,7 @@ env:
 jobs:
   fuzz-journal:
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, fbx-aux]
+    runs-on: ubuntu-24.04
     timeout-minutes: 390
     outputs:
       outcome: ${{ steps.minimise.outputs.outcome || steps.run.outputs.outcome }}
@@ -32,16 +32,26 @@ jobs:
         timeout-minutes: 5
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        timeout-minutes: 1
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
         timeout-minutes: 5
-        run: check/ci_cleanup.sh
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         timeout-minutes: 10
         with:
           toolchain: ${{ env.FUZZ_NIGHTLY }}
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        timeout-minutes: 5
+        with:
+          key: ${{ github.job }}
+          workspaces: |
+            fuzz -> target
+      - name: the fuzz home on this hosted runner
+        timeout-minutes: 1
+        run: mkdir -p "$RUNNER_TEMP/fbx-fuzz"
       - name: cargo-fuzz, pinned (plan 1zf)
         timeout-minutes: 15
         run: cargo "+$FUZZ_NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
@@ -52,7 +62,7 @@ jobs:
           python3 -I check/fuzz_journal.py run "$RUNNER_TEMP/fuzz-journal-outcome.json"
           echo "outcome=$(cat "$RUNNER_TEMP/fuzz-journal-outcome.json")" >> "$GITHUB_OUTPUT"
         env:
-          FBX_FUZZ_HOME: /srv/data/fbx-fuzz
+          FBX_FUZZ_HOME: ${{ runner.temp }}/fbx-fuzz
       - name: minimise the corpora and the crash inputs, within their budgets (plan 1zf)
         id: minimise
         timeout-minutes: 45
@@ -60,19 +70,15 @@ jobs:
           python3 -I check/fuzz_journal.py minimise "$RUNNER_TEMP/fuzz-journal-outcome.json"
           echo "outcome=$(cat "$RUNNER_TEMP/fuzz-journal-outcome.json")" >> "$GITHUB_OUTPUT"
         env:
-          FBX_FUZZ_HOME: /srv/data/fbx-fuzz
+          FBX_FUZZ_HOME: ${{ runner.temp }}/fbx-fuzz
       - name: no crash, hang or limit, and every part finished (plan 1zf)
         timeout-minutes: 2
         run: python3 -I check/fuzz_journal.py verdict "$RUNNER_TEMP/fuzz-journal-outcome.json"
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        timeout-minutes: 5
-        run: check/ci_cleanup.sh
 
   fuzz-journal-file:
     needs: fuzz-journal
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-    runs-on: [self-hosted, fbx-aux]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
