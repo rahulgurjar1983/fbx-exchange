@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 import os
+import select
 import shutil
 import stat
 import subprocess
@@ -241,7 +242,7 @@ if [[ "$*" == *"bash -s"* ]]; then
   phase=before; [ -e "$FAKE/upgraded" ] && phase=after
   [ ! -e "$FAKE/ssh-fail-$name" ] || { echo "ssh: connect to host failed" >&2; exit 255; }
   n=$(( $(cat "$FAKE/calls-$name" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/calls-$name"
-  if [ -e "$FAKE/hang-$name.$n" ]; then echo x > "$FAKE/hanging"; sleep 30; fi
+  if [ -e "$FAKE/hang-$name.$n" ]; then printf x > "$FAKE/hang-ack.$n"; read -r _ < "$FAKE/hang-hold.$n"; fi
   f="$FAKE/host/$phase/$name.txt"; [ ! -f "$FAKE/host/$phase/$name.$n.txt" ] || f="$FAKE/host/$phase/$name.$n.txt"
   [ -f "$f" ] || { echo "fake host: no $f" >&2; exit 3; }
   cat "$f"
@@ -6397,19 +6398,30 @@ def roll_u1_refusal_takes_no_lock(rig):
 
 def page_release_interrupted(rig):
     import signal
-    import time
     problems = []
     for call, keeps in ((1, False), (2, True)):
         r = page_rig(rig, f"interrupted-{call}")
         (r.fake / f"hang-page.{call}").touch()
+        os.mkfifo(r.fake / f"hang-ack.{call}")
+        os.mkfifo(r.fake / f"hang-hold.{call}")
         (r.fake / "log").write_text("")
         env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
         proc = subprocess.Popen([shutil.which("bash"), str(r.repo / "page-release.sh"), r.new], env=env, cwd=r.root, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, start_new_session=True)
-        for _ in range(600):
-            if (r.fake / "hanging").exists():
-                break
-            time.sleep(0.1)
+        fd = os.open(r.fake / f"hang-ack.{call}", os.O_RDONLY | os.O_NONBLOCK)
+        ready = select.poll()
+        ready.register(fd, select.POLLIN)
+        try:
+            reached = bool(ready.poll(60_000))
+            if reached:
+                os.read(fd, 1)
+        finally:
+            os.close(fd)
+        if not reached:
+            os.killpg(proc.pid, signal.SIGKILL)
+            out, err = proc.communicate(timeout=60)
+            problems.append(f"the fake host did not reach its hang within 60 s: {proc.returncode} {(out + err)[-300:]}")
+            continue
         os.killpg(proc.pid, signal.SIGINT)
         out, err = proc.communicate(timeout=60)
         locks = r.hostscript_args("lock")
