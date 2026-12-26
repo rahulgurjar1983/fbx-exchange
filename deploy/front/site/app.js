@@ -2138,7 +2138,7 @@
     block.hidden = held.length === 0;
     list.replaceChildren(...held.map((d) => depositLine(d, false)));
     const note = document.getElementById("held-older-note");
-    if (note) note.hidden = f.next === null;
+    if (note) note.hidden = f.next === null && f.older.length === 0;
   }
 
   function renderDeposits(f) {
