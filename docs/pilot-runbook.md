@@ -289,10 +289,12 @@ it never overlaps a rollout. A push to main that touches the module or `pilot-tf
 `deploy/aws/tf-auto.sh plan`, then `apply`. The plan is judged by `deploy/aws/pilot-plan-class.py`.
 Only a plan judged `safe` is applied, from its saved file, and the next plan must then be empty. Any
 other change stops the run and opens a `deploy-halt` issue. That issue states how far the run got:
-`refused before apply`, `apply outcome uncertain` when the apply command failed, `apply ran and the
-verifying plan failed`, or `apply ran and the verifying plan still shows changes`. It never says
-Terraform did not apply after an apply ran; an uncertain apply or an apply whose verifying plan
-failed or still shows changes needs a person to check AWS. The `infra-drift` issue states the same
+`refused before apply` (including a failure of `pilot-tf.sh` before Terraform begins), `apply outcome
+uncertain` when the apply command failed, `apply ran and the verifying plan failed`, or `apply ran and
+the verifying plan still shows changes`. It never says Terraform did not apply after an apply ran; an
+uncertain apply or an apply whose verifying plan failed or still shows changes needs a person to check
+AWS. A later plan or a refused apply leaves an apply phase in place, and a runner with no recorded
+phase says `unknown` rather than claiming no apply ran. The `infra-drift` issue states the same
 phase reached by the last apply. That issue holds every automatic deploy
 until it is closed. To clear it, run the steps above by hand from the same commit, then close the
 issue. Each day the same plan runs, and never applies. A plan that is not empty opens or updates the
@@ -991,8 +993,10 @@ directory of mode 700.
 
 An F1 to F3 records-snapshot breach (exit 46) that `pilot-rollout.sh <id> all` closes through U12
 and releases the host lock is recorded as a successful `stack <id>` deployment: the new release is
-live. It also opens a `deploy-halt (health finding)` issue that states the release is live and the
-finding needs a person, and the next run starts from that release once a person closes it. Any
+live. It also opens a `deploy-halt (health finding)` issue that states the release is live, names the
+breached F1/F2/F3 step and says the finding needs a person; the halt is opened before the success
+status is posted, and the next run starts from that release once a person closes it. A log write
+failure does not turn that outcome or a verified page rollback into a failure report. Any
 other failure, or a page release whose verified rollback exits 4, records the deployment as failed
 and opens a `deploy-halt` issue. That issue carries the rollout id, the failing step, a reason code,
 the run link and the log path, and no output of any tool. For exit 4 its reason is `page-rolled-back`

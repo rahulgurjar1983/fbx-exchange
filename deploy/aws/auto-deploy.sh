@@ -416,23 +416,25 @@ fi
 failed_step="$(grep -oE '^FAIL [A-Za-z0-9-]{1,20}:' "$log" | tail -n 1 | sed -E 's/^FAIL //; s/:$//')" || true
 [ -n "$failed_step" ] || failed_step="$(grep -oE '^(STOP|CLOSED) [A-Za-z0-9-]{1,20}:' "$log" | tail -n 1 | sed -E 's/^[A-Z]+ //; s/:$//')" || true
 [ -n "$failed_step" ] || failed_step="unknown"
-if [ "$kind" = stack ] && [ "$rc" = 46 ] && [ "$log_failed" = no ] && grep -q '^CLOSED all:' "$log"; then
-  status success "stack $id"
+breach_steps="$(sed -nE 's/^CLOSED all: .*breach at(( F[123])+) \(exit 46\).*/\1/p' "$log" | tail -n 1 | sed -E 's/^ //; s/ /,/g')" || true
+[ -n "$breach_steps" ] || breach_steps="$failed_step"
+if [ "$kind" = stack ] && [ "$rc" = 46 ] && grep -q '^CLOSED all:' "$log"; then
   halt "deploy-halt (health finding): stack rollout $id is live; the finding needs a person [rollout $id]" "rollout: $id ($kind)
 commit: $to (from $from)
-failing step: $failed_step
+failing step: $breach_steps
 reason: snapshot-breach (exit 46)
 run: $run_url
 log on the deploy runner: $shown_logs/$id.log (input $shown_logs/$id.input.json, rollout record ~/.config/fbx/pilot-rollout-$id.jsonl)
 
 The new release is live: rollout $id completed through its last step (U12) and released the host lock, so the pilot runs $to. This finding needs a person. Nothing was rolled back. Every automatic deploy waits until a person closes this issue; accept does not pass it."
+  status success "stack $id"
   stop "stack rollout $id is live with a health finding (snapshot-breach, exit 46); a person decides"
 fi
 case "$log_failed:$kind:$rc" in
+  *:page:4) reason="page-rolled-back" ;;
   yes:*) reason="log-write-failed" ;;
   *:*:130 | *:*:143) reason=interrupted ;;
   *:stack:46) reason="snapshot-breach" ;;
-  *:page:4) reason="page-rolled-back" ;;
   *:page:2) reason="page-lock-held" ;;
   *:page:*) reason="page-failed" ;;
   *) reason="rollout-failed" ;;
