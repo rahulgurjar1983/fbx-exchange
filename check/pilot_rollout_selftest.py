@@ -148,8 +148,8 @@ def full_jobs():
 def evidence(green=True, sha=COMMIT, snapshots=True):
     runs = [{"id": 7, "event": "schedule", "head_branch": "main", "head_sha": sha, "path": ".github/workflows/ci.yml",
              "status": "completed", "conclusion": "success", "created_at": "2026-12-03T23:17:00Z"}] if green else []
-    snapshot_runs = [{"id": 8, "event": "schedule", "head_branch": "main", "head_sha": sha, "path": ".github/workflows/upgrade-snapshots.yml",
-                      "status": "completed", "conclusion": "success", "created_at": "2026-12-04T09:41:00Z",
+    snapshot_runs = [{"id": 8, "event": "workflow_dispatch", "head_branch": "main", "head_sha": sha, "path": ".github/workflows/upgrade-snapshots.yml",
+                      "status": "completed", "conclusion": "success", "created_at": "2026-12-04T10:00:00Z",
                       "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}] if snapshots else []
     return {f"{GH_REPO}/compare/{sha}...main": {"status": "identical", "files": []},
             GH_RUNS: {"total_count": len(runs), "workflow_runs": runs},
