@@ -2,6 +2,7 @@
 
 use fbx_journal::{JournalError, Record};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 const TETHER: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
 const BTC_WALLET: &str = "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme";
@@ -157,7 +158,6 @@ fn bitcoin_txid_from_terms(record: &Record) -> String {
             .expect("u32")
             .to_le_bytes(),
     );
-    use sha2::{Digest as _, Sha256};
     let mut id = Sha256::digest(Sha256::digest(&raw)).to_vec();
     id.reverse();
     hex(&id)
