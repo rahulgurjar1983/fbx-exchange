@@ -2138,7 +2138,7 @@ pub fn limits_usage_answer(
     })
 }
 
-const fn asset_name(asset: Asset) -> &'static str {
+pub(crate) const fn asset_name(asset: Asset) -> &'static str {
     match asset {
         Asset::Btc => "BTC",
         Asset::Eth => "ETH",

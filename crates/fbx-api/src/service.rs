@@ -379,6 +379,8 @@ pub struct Service<C, F> {
     last_stamp: UtcMicros,
     last_stamp_health: ClockHealth,
     clears: VecDeque<(Position, (Price, UtcMicros))>,
+    #[cfg(feature = "test-util")]
+    asset_scales_for_test: Option<Vec<(String, u32)>>,
 }
 
 impl<C: Clock + 'static, F: Feed> Service<C, F> {
@@ -461,6 +463,8 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 synced: false,
             },
             clears: VecDeque::new(),
+            #[cfg(feature = "test-util")]
+            asset_scales_for_test: None,
         }
     }
 
@@ -1922,6 +1926,21 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     #[must_use]
     pub const fn writer(&self) -> &Writer {
         &self.writer
+    }
+
+    /// Each asset with its scale as the journal's launch terms list them, or, in a test, the
+    /// terms the test set in their place.
+    pub(crate) fn asset_scales(&self) -> Vec<(String, u32)> {
+        #[cfg(feature = "test-util")]
+        if let Some(scales) = &self.asset_scales_for_test {
+            return scales.clone();
+        }
+        self.writer.asset_scales()
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn set_asset_scales_for_test(&mut self, scales: Vec<(String, u32)>) {
+        self.asset_scales_for_test = Some(scales);
     }
 
     /// Gives the writer's lease back on a clean stop, so the next writer starts at once (spec 1s

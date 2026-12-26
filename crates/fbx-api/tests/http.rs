@@ -740,6 +740,11 @@ fn order(client_id: u64, side: &str, price: u64, lots: u64) -> Value {
     json!({"client_id": client_id, "side": side, "price": price, "lots": lots, "tif": "gtc"})
 }
 
+fn with_book(mut body: Value, book: Value) -> Value {
+    body["book"] = book;
+    body
+}
+
 #[tokio::test]
 async fn a_signed_place_answers_with_the_watermark_of_its_record_once_archived() {
     let s = server().await;
@@ -837,6 +842,389 @@ async fn modify_cancel_and_cancel_all_answer_as_the_engine_does() {
     assert_eq!(status, 200, "{all}");
     assert_eq!(all["cancelled"].as_array().map(Vec::len), Some(1));
     assert_eq!(all["queued"], json!([]));
+}
+
+#[tokio::test]
+async fn an_order_with_the_btc_usdt_book_is_accepted_exactly_as_one_without() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, named) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(1, "buy", 9_900_000, 1), json!("BTC-USDT")),
+        )
+        .await;
+    assert_eq!(status, 200, "{named}");
+    assert_eq!(named["reply"], "accepted");
+    let (status, plain) = s
+        .call(&key, "POST", "/v1/orders", order(2, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{plain}");
+    assert_eq!(plain["reply"], "accepted");
+    let first = journal_line(&s, named["watermark"]["seq"].as_i64().expect("a sequence")).await;
+    let second = journal_line(&s, plain["watermark"]["seq"].as_i64().expect("a sequence")).await;
+    let mut first_body = first["body"].clone();
+    let mut second_body = second["body"].clone();
+    assert_eq!(first_body["book"], "BTC-USDT");
+    first_body["client_id"] = json!(0);
+    second_body["client_id"] = json!(0);
+    assert_eq!(first_body, second_body, "the request book is not journaled");
+    let id = named["order"].as_u64().expect("an order id");
+    let (status, modified) = s
+        .call(
+            &key,
+            "PATCH",
+            &format!("/v1/orders/{id}"),
+            json!({"book": "BTC-USDT", "price": 9_900_000, "lots": 1, "expected": 1}),
+        )
+        .await;
+    assert_eq!(status, 200, "{modified}");
+    let (status, cancelled) = s
+        .call(
+            &key,
+            "DELETE",
+            &format!("/v1/orders/{id}"),
+            json!({"book": "BTC-USDT"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{cancelled}");
+    let (status, all) = s
+        .call(&key, "DELETE", "/v1/orders", json!({"book": "BTC-USDT"}))
+        .await;
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(all["cancelled"], json!([plain["order"]]));
+    let (status, wrong_id) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(3, "buy", 9_900_000, 1), json!("BTC/USDT")),
+        )
+        .await;
+    assert_eq!(
+        (status, wrong_id["code"].as_str()),
+        (400, Some("book")),
+        "{wrong_id}"
+    );
+}
+
+#[tokio::test]
+async fn an_order_for_another_book_is_refused_and_writes_no_record() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, placed) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{placed}");
+    let id = placed["order"].as_u64().expect("an order id");
+    let head = journal_head(&s).await;
+    let (status, refused) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(2, "buy", 9_900_000, 1), json!("ETH-USDT")),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("book")),
+        "{refused}"
+    );
+    let words = refused["message"].as_str().expect("a message");
+    assert!(
+        !words.contains("ETH"),
+        "the refusal names no other book: {words}"
+    );
+    let (status, all) = s
+        .call(&key, "DELETE", "/v1/orders", json!({"book": "ETH-USDT"}))
+        .await;
+    assert_eq!((status, all["code"].as_str()), (400, Some("book")), "{all}");
+    let (status, modified) = s
+        .call(
+            &key,
+            "PATCH",
+            &format!("/v1/orders/{id}"),
+            json!({"book": "ETH-USDT", "price": 9_900_000, "lots": 1, "expected": 1}),
+        )
+        .await;
+    assert_eq!(
+        (status, modified["code"].as_str()),
+        (400, Some("book")),
+        "{modified}"
+    );
+    let (status, cancelled) = s
+        .call(
+            &key,
+            "DELETE",
+            &format!("/v1/orders/{id}"),
+            json!({"book": "ETH-USDT"}),
+        )
+        .await;
+    assert_eq!(
+        (status, cancelled["code"].as_str()),
+        (400, Some("book")),
+        "{cancelled}"
+    );
+    assert_head(&s, head, "a refused book writes no record").await;
+    let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        open["orders"][0]["id"], id,
+        "the refused routes touched no order"
+    );
+}
+
+#[tokio::test]
+async fn an_order_with_a_book_of_the_wrong_type_is_refused() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let head = journal_head(&s).await;
+    for book in [
+        json!(7),
+        Value::Null,
+        json!(["BTC-USDT"]),
+        json!({"id": "BTC-USDT"}),
+    ] {
+        let (status, refused) = s
+            .call(
+                &key,
+                "POST",
+                "/v1/orders",
+                with_book(order(1, "buy", 9_900_000, 1), book),
+            )
+            .await;
+        assert_eq!(
+            (status, refused["code"].as_str()),
+            (400, Some("book")),
+            "{refused}"
+        );
+    }
+    let (status, all) = s
+        .call(&key, "DELETE", "/v1/orders", json!({"book": 7}))
+        .await;
+    assert_eq!((status, all["code"].as_str()), (400, Some("book")), "{all}");
+    assert_head(&s, head, "a book of the wrong type writes no record").await;
+}
+
+#[tokio::test]
+async fn replaying_a_journal_after_an_order_with_a_book_is_unchanged() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, named) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(1, "buy", 9_900_000, 1), json!("BTC-USDT")),
+        )
+        .await;
+    assert_eq!(status, 200, "{named}");
+    let (status, refused) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(2, "buy", 9_900_000, 1), json!("ETH-USDT")),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("book")),
+        "{refused}"
+    );
+    let parts = stop_serving(s).await;
+    let before = journal_records(&connect(&parts.journal_admin).await).await;
+    let head = before.last().expect("a record").position;
+    let db = JournalDb::connect(&parts.journal_url, "replayed", parts.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start_from_launch(
+        db,
+        parts.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay of the served journal");
+    assert_eq!(writer.head(), head, "a replay writes no record");
+    let after = journal_records(&connect(&parts.journal_admin).await).await;
+    assert_eq!(after, before, "the replayed journal is unchanged");
+    assert!(
+        after
+            .iter()
+            .any(|r| matches!(&r.body, Body::OrderAccepted { client_id: 1, .. }))
+    );
+    assert_eq!(before.len(), after.len());
+}
+
+#[tokio::test]
+async fn a_remembered_client_id_answers_a_retry_with_another_book() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, first) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["reply"], "accepted");
+    let head = journal_head(&s).await;
+    let (status, again) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(1, "buy", 9_900_000, 1), json!("ETH-USDT")),
+        )
+        .await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["reply"], "accepted");
+    assert_eq!(again["order"], first["order"]);
+    assert_eq!(again["watermark"], first["watermark"]);
+    let (status, again) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(1, "buy", 9_900_000, 1), json!(7)),
+        )
+        .await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["reply"], "accepted");
+    assert_eq!(again["order"], first["order"]);
+    assert_eq!(again["watermark"], first["watermark"]);
+    let (status, again) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders?book=ETH-USDT",
+            order(1, "buy", 9_900_000, 1),
+        )
+        .await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["order"], first["order"]);
+    assert_eq!(again["watermark"], first["watermark"]);
+    assert_head(&s, head, "a remembered order retried writes no record").await;
+}
+
+#[tokio::test]
+async fn a_remembered_legacy_order_answers_a_retry_after_a_replay() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, first) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["reply"], "accepted");
+    let parts = stop_serving(s).await;
+    let before = journal_records(&connect(&parts.journal_admin).await).await;
+    let head = before.last().expect("a record").position;
+    let db = JournalDb::connect(&parts.journal_url, "replayed", parts.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start_from_launch(
+        db,
+        parts.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay of the served journal");
+    assert_eq!(writer.head(), head, "a replay writes no record");
+    assert!(
+        writer.engine().remembered(A, 1).is_some(),
+        "the replay remembers the order a legacy binary accepted with another book"
+    );
+    let s = Box::pin(serve_writer(
+        parts,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    s.nonce.store(1_000_000, Ordering::SeqCst);
+    let (status, again) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(1, "buy", 9_900_000, 1), json!("ETH-USDT")),
+        )
+        .await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["reply"], "accepted");
+    assert_eq!(again["order"], first["order"]);
+    assert_eq!(again["watermark"], first["watermark"]);
+    assert_head(
+        &s,
+        head,
+        "a remembered order retried after a replay writes no record",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_book_in_the_query_is_refused_like_the_field() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, placed) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{placed}");
+    let id = placed["order"].as_u64().expect("an order id");
+    let head = journal_head(&s).await;
+    let (status, refused) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders?book=ETH-USDT",
+            order(2, "buy", 9_900_000, 1),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("book")),
+        "{refused}"
+    );
+    let (status, all) = s
+        .call(&key, "DELETE", "/v1/orders?book=ETH-USDT", Value::Null)
+        .await;
+    assert_eq!((status, all["code"].as_str()), (400, Some("book")), "{all}");
+    let (status, modified) = s
+        .call(
+            &key,
+            "PATCH",
+            &format!("/v1/orders/{id}?book=ETH-USDT"),
+            json!({"price": 9_900_000, "lots": 1, "expected": 1}),
+        )
+        .await;
+    assert_eq!(
+        (status, modified["code"].as_str()),
+        (400, Some("book")),
+        "{modified}"
+    );
+    let (status, cancelled) = s
+        .call(
+            &key,
+            "DELETE",
+            &format!("/v1/orders/{id}?book=ETH-USDT"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, cancelled["code"].as_str()),
+        (400, Some("book")),
+        "{cancelled}"
+    );
+    assert_head(&s, head, "a refused query book writes no record").await;
+    let (status, ok) = s
+        .call(&key, "DELETE", "/v1/orders?book=BTC-USDT", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{ok}");
+    assert_eq!(ok["cancelled"], json!([id]));
 }
 
 #[tokio::test]
@@ -22673,4 +23061,357 @@ async fn an_account_at_its_open_max_is_answered_too_many_open_and_markets_shows_
         "{answer}"
     );
     assert_head(&s, head, "a refused order writes nothing").await;
+}
+
+fn asset_scales(list: &[(&str, u32)]) -> Vec<(String, u32)> {
+    list.iter()
+        .map(|(asset, scale)| ((*asset).to_owned(), *scale))
+        .collect()
+}
+
+async fn markets_until(s: &Server, ready: impl Fn(&(u16, Value)) -> bool) -> (u16, Value) {
+    until("the markets answer the loop publishes next", || async {
+        let answer = s.call_unsigned("GET", "/v1/markets").await;
+        ready(&answer).then_some(answer)
+    })
+    .await
+}
+
+async fn withdrawn_server() -> (Server, Key) {
+    let s = funded_withdrawal_server().await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let (status, answer) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!(status, 201, "{answer}");
+    let read = s.key(A, Scope::Read, &[]).await;
+    (s, read)
+}
+
+fn old_balance_field<'a>(balance: &'a Value, name: &str) -> &'a Value {
+    balance
+        .get(name)
+        .unwrap_or_else(|| panic!("the old field {name}: {balance}"))
+}
+
+async fn printed_amounts(s: &Server, read: &Key) -> Value {
+    let (status, balance) = s.call(read, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    let (status, withdrawals) = s.call(read, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{withdrawals}");
+    let (status, deposits) = s.call(read, "GET", "/v1/deposits", Value::Null).await;
+    assert_eq!(status, 200, "{deposits}");
+    let (status, rails) = s.call(read, "GET", "/v1/rails", Value::Null).await;
+    assert_eq!(status, 200, "{rails}");
+    let (status, markets) = s.call_unsigned("GET", "/v1/markets").await;
+    assert_eq!(status, 200, "{markets}");
+    let pick = |v: &Value, keys: &[&str]| -> Value {
+        Value::Array(
+            v.as_array()
+                .expect("a list")
+                .iter()
+                .map(|row| {
+                    Value::Object(
+                        keys.iter()
+                            .map(|k| ((*k).to_owned(), row[*k].clone()))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        )
+    };
+    json!({
+        "btc_held": balance["btc_held"],
+        "usdt_held": balance["usdt_held"],
+        "withdrawals": pick(&withdrawals["withdrawals"], &["asset", "amount", "fee"]),
+        "deposits": pick(&deposits["deposits"], &["asset", "amount"]),
+        "pending": deposits["pending"],
+        "rails": pick(&rails["rails"], &["asset", "network", "minimum", "account_day_limit", "exchange_day_limit", "account_day_left", "exchange_day_left"]),
+        "market_rails": pick(&markets["rails"], &["asset", "network", "minimum"]),
+        "limits": markets["limits"],
+    })
+}
+
+#[tokio::test]
+async fn markets_list_holds_the_one_book_and_agrees_with_the_old_fields() {
+    let s = server().await;
+    let v = markets_of(&s).await;
+    let markets = v["markets"].as_array().expect("a markets list");
+    assert_eq!(markets.len(), 1, "one book today: {v}");
+    let market = &markets[0];
+    assert_eq!(market["id"], "BTC-USDT", "{v}");
+    assert_eq!(market["id"], v["book_listed"]["book"], "{v}");
+    assert_eq!(market["base"], "BTC", "{v}");
+    assert_eq!(market["quote"], "USDT", "{v}");
+    assert_eq!(market["tick"], v["tick"], "{v}");
+    assert_eq!(market["lot"], v["lot"], "{v}");
+    assert_eq!(market["status"], "open", "{v}");
+    assert_eq!(
+        v["assets"],
+        json!([
+            {"asset": "BTC", "scale": 8},
+            {"asset": "USDT", "scale": 6}
+        ])
+    );
+
+    let p = parts().await;
+    let writer = format_2_writer(&p).await;
+    let healthy = Arc::new(SystemClock::with_health(HEALTHY));
+    let v = markets_of(&Box::pin(serve_writer(p, healthy, config(), writer)).await).await;
+    let markets = v["markets"].as_array().expect("a markets list");
+    assert_eq!(markets.len(), 1, "still one book under format 2: {v}");
+    assert_eq!(markets[0]["id"], "BTC-USDT", "{v}");
+    assert_eq!(
+        v["assets"],
+        json!([
+            {"asset": "BTC", "scale": 8},
+            {"asset": "ETH", "scale": 18},
+            {"asset": "TRX", "scale": 6},
+            {"asset": "USDT", "scale": 6}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn balances_list_agrees_with_the_old_fields_for_every_asset() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    let list = balance["balances"].as_array().expect("a balances list");
+    assert_eq!(
+        list.iter()
+            .map(|row| row["asset"].as_str().expect("an asset"))
+            .collect::<Vec<_>>(),
+        ["BTC", "USDT"],
+        "one entry for each asset in the launch's list: {balance}"
+    );
+    for row in list {
+        let asset = row["asset"].as_str().expect("an asset");
+        let old = match asset {
+            "BTC" => "btc",
+            "USDT" => "usdt",
+            other => panic!("unexpected asset {other}: {balance}"),
+        };
+        for (field, suffix) in [
+            ("available", "available"),
+            ("reserved", "reserved"),
+            ("held", "held"),
+        ] {
+            let name = format!("{old}_{suffix}");
+            assert_eq!(
+                row[field],
+                *old_balance_field(&balance, &name),
+                "{asset} {field}: {balance}"
+            );
+        }
+        assert_eq!(
+            row.as_object().expect("an object").len(),
+            4,
+            "{asset}: {balance}"
+        );
+    }
+
+    let (s, read) = withdrawn_server().await;
+    let (status, balance) = s.call(&read, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    let list = balance["balances"].as_array().expect("a balances list");
+    assert_eq!(
+        list.iter()
+            .map(|row| row["asset"].as_str().expect("an asset"))
+            .collect::<Vec<_>>(),
+        ["BTC", "ETH", "TRX", "USDT"],
+        "one entry for each asset in the launch's list: {balance}"
+    );
+    for row in list {
+        let asset = row["asset"].as_str().expect("an asset");
+        match asset {
+            "BTC" | "USDT" => {
+                let old = if asset == "BTC" { "btc" } else { "usdt" };
+                for (field, suffix) in [
+                    ("available", "available"),
+                    ("reserved", "reserved"),
+                    ("held", "held"),
+                ] {
+                    let name = format!("{old}_{suffix}");
+                    assert_eq!(
+                        row[field],
+                        *old_balance_field(&balance, &name),
+                        "{asset} {field}: {balance}"
+                    );
+                }
+            }
+            _ => assert_eq!(
+                row,
+                &json!({"asset": asset, "available": "0", "reserved": "0", "held": "0"}),
+                "{asset}: {balance}"
+            ),
+        }
+        assert_eq!(
+            row.as_object().expect("an object").len(),
+            4,
+            "{asset}: {balance}"
+        );
+    }
+    assert_eq!(balance["btc_held"], "0.001", "{balance}");
+}
+
+#[tokio::test]
+async fn amounts_follow_the_scales_of_each_launch_asset() {
+    let (s, read) = withdrawn_server().await;
+    assert_eq!(
+        printed_amounts(&s, &read).await,
+        json!({
+            "btc_held": "0.001",
+            "usdt_held": "0",
+            "withdrawals": [{"asset": "BTC", "amount": "0.001", "fee": "0"}],
+            "deposits": [{"asset": "BTC", "amount": "1"}],
+            "pending": [],
+            "rails": [
+                {"asset": "BTC", "network": "bitcoin-regtest", "minimum": "0.0001", "account_day_limit": "0.05", "exchange_day_limit": null, "account_day_left": "0.049", "exchange_day_left": null},
+                {"asset": "USDT", "network": "ethereum-anvil", "minimum": "1", "account_day_limit": "5000", "exchange_day_limit": null, "account_day_left": "5000", "exchange_day_left": null},
+                {"asset": "USDT", "network": "tron-nile", "minimum": "1", "account_day_limit": "5000", "exchange_day_limit": null, "account_day_left": "5000", "exchange_day_left": null},
+            ],
+            "market_rails": [
+                {"asset": "BTC", "network": "bitcoin-regtest", "minimum": "0.0001"},
+                {"asset": "USDT", "network": "ethereum-anvil", "minimum": "1"},
+                {"asset": "USDT", "network": "tron-nile", "minimum": "1"},
+            ],
+            "limits": {
+                "amount": {"max": "1", "min": "0.0001"},
+                "cost": {"max": "1000000", "min": null},
+                "leverage": {"max": null, "min": null},
+                "price": {"max": "100000000", "min": "0.01"},
+            },
+        }),
+        "the amounts at the launch's scales: BTC 8 and USDT 6"
+    );
+    let (status, markets) = s.call_unsigned("GET", "/v1/markets").await;
+    assert_eq!(status, 200, "{markets}");
+    assert_eq!(
+        markets["assets"],
+        json!([
+            {"asset": "BTC", "scale": 8},
+            {"asset": "ETH", "scale": 18},
+            {"asset": "TRX", "scale": 6},
+            {"asset": "USDT", "scale": 6}
+        ])
+    );
+
+    s.app
+        .set_asset_scales_for_test(asset_scales(&[
+            ("BTC", 5),
+            ("ETH", 18),
+            ("TRX", 6),
+            ("USDT", 3),
+        ]))
+        .await
+        .expect("the loop takes the terms");
+    markets_until(&s, |(status, v)| {
+        *status == 200 && v["assets"][0] == json!({"asset": "BTC", "scale": 5})
+    })
+    .await;
+    assert_eq!(
+        printed_amounts(&s, &read).await,
+        json!({
+            "btc_held": "1",
+            "usdt_held": "0",
+            "withdrawals": [{"asset": "BTC", "amount": "1", "fee": "0"}],
+            "deposits": [{"asset": "BTC", "amount": "1000"}],
+            "pending": [],
+            "rails": [
+                {"asset": "BTC", "network": "bitcoin-regtest", "minimum": "0.1", "account_day_limit": "50", "exchange_day_limit": null, "account_day_left": "49", "exchange_day_left": null},
+                {"asset": "USDT", "network": "ethereum-anvil", "minimum": "1000", "account_day_limit": "5000000", "exchange_day_limit": null, "account_day_left": "5000000", "exchange_day_left": null},
+                {"asset": "USDT", "network": "tron-nile", "minimum": "1000", "account_day_limit": "5000000", "exchange_day_limit": null, "account_day_left": "5000000", "exchange_day_left": null},
+            ],
+            "market_rails": [
+                {"asset": "BTC", "network": "bitcoin-regtest", "minimum": "0.1"},
+                {"asset": "USDT", "network": "ethereum-anvil", "minimum": "1000"},
+                {"asset": "USDT", "network": "tron-nile", "minimum": "1000"},
+            ],
+            "limits": {
+                "amount": {"max": "1000", "min": "0.1"},
+                "cost": {"max": "1000000000", "min": null},
+                "leverage": {"max": null, "min": null},
+                "price": {"max": "100000000000", "min": "10"},
+            },
+        }),
+        "BTC at scale 5 and USDT at scale 3, as the launch terms say"
+    );
+}
+
+#[tokio::test]
+async fn an_asset_the_launch_terms_give_no_scale_is_refused_not_printed_at_scale_zero() {
+    let (s, read) = withdrawn_server().await;
+    s.app
+        .set_asset_scales_for_test(asset_scales(&[("ETH", 18), ("TRX", 6), ("USDT", 6)]))
+        .await
+        .expect("the loop takes the terms");
+    let (status, markets) = markets_until(&s, |(status, _)| *status == 503).await;
+    assert_eq!(status, 503, "{markets}");
+    assert_eq!(
+        markets["code"], "unavailable",
+        "an asset the terms give no scale is a typed internal fault, never scale 0: {markets}"
+    );
+    assert!(
+        markets["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("BTC")),
+        "the refusal names the asset with no scale: {markets}"
+    );
+    for target in [
+        "/v1/balance",
+        "/v1/withdrawals",
+        "/v1/deposits",
+        "/v1/rails",
+    ] {
+        let (status, v) = s.call(&read, "GET", target, Value::Null).await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (503, Some("unavailable")),
+            "{target} prints a BTC amount, so it fails instead of printing at scale 0: {v}"
+        );
+        assert!(
+            v["message"].as_str().is_some_and(|m| m.contains("BTC")),
+            "{target}: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn replaying_an_existing_journal_keeps_its_records_and_launch_scales() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let parts = stop_serving(s).await;
+    let before = journal_records(&connect(&parts.journal_admin).await).await;
+    let head = before.last().expect("a record").position;
+    let db = JournalDb::connect(&parts.journal_url, "replayed", parts.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start_from_launch(
+        db,
+        parts.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay of the served journal");
+    assert_eq!(writer.head(), head, "a replay writes no record");
+    let after = journal_records(&connect(&parts.journal_admin).await).await;
+    assert_eq!(after, before, "the replayed journal is unchanged");
+    assert_eq!(
+        writer.asset_scales(),
+        vec![("BTC".to_owned(), 8), ("USDT".to_owned(), 6)],
+        "a replayed format-1 launch lists its assets with their scales"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|r| matches!(&r.body, Body::OrderAccepted { client_id: 1, .. }))
+    );
 }
