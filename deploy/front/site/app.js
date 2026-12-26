@@ -88,10 +88,12 @@
     unavailable: "the exchange is not answering; try again shortly",
     recovering: "The exchange is being restored. Trading and transfers are closed for now.",
   };
-  const RESTARTING = "the exchange is restarting; you stay signed in";
+  const STAY = "; you stay signed in";
+  const RESTARTING = `the exchange is restarting${STAY}`;
+  const RESTARTING_SESSION_UNKNOWN = "the exchange is restarting";
   const OUTAGE_WORDS = {
     serving: "a part of the exchange is not answering",
-    starting: "the exchange is starting; you stay signed in",
+    starting: `the exchange is starting${STAY}`,
     standby: RESTARTING,
     resuming: "the exchange is catching up",
     paused: "trading paused: records unavailable",
@@ -101,6 +103,10 @@
   };
 
   const FUNDS_ASSET = "BTC";
+  const ASSET_BALANCE = {
+    BTC: ["btc_available", "btc_reserved", "btc_held"],
+    USDT: ["usdt_available", "usdt_reserved", "usdt_held"],
+  };
   const RAIL_NAMES = {
     "BTC/bitcoin": "Bitcoin mainnet",
     "USDT/ethereum": "USDT on Ethereum",
@@ -118,7 +124,8 @@
   const NEW_ADDRESS = "This is a new address. Type its last 4 characters to confirm.";
   const UNKNOWN_SENDER = "it came from a wallet that is not on the owner's list. Contact us.";
   const UNKNOWN_STATUS = `Received, not credited: ${UNKNOWN_SENDER}`;
-  const SUSPENSE_HELD = "The coins are held, not lost; contact us and the operators will credit them or send them back.";
+  const SUSPENSE_HELD = "Held by the exchange, not lost. An operator reviews held deposits.";
+  const DEPOSIT_LIMIT_HELD = "A deposit that would put your total credited today over the exchange's daily cap is held, not lost.";
   const AMBIGUOUS = "Under review: custody reported this withdrawal as failed, but we could not confirm it. The amount stays held until the operators check the chain. It is not lost.";
   let MODE = null;
   const mainnet = () => MODE === "mainnet";
@@ -242,6 +249,7 @@
       heldAt: 0,
       freshTimer: null,
       warned: false,
+      statusOrder: null,
       cursor: null,
       entries: new Map(),
       revision: 0,
@@ -289,14 +297,16 @@
     return node;
   }
 
-  function say(text) {
+  function say(text, owner) {
     statusLine.textContent = text;
     actions.replaceChildren();
+    s.statusOrder = owner === undefined || owner === null ? null : String(owner);
   }
 
   function sayWith(text, label, fn) {
     statusLine.textContent = text;
     actions.replaceChildren(el("button", { type: "button", text: label, on: { click: fn } }));
+    s.statusOrder = null;
   }
 
   function amount(text, places) {
@@ -625,14 +635,16 @@
   function showOutage(mine) {
     if (s !== mine || !mine.outage) return;
     const words = mine.outage.seen === null ? RESTARTING : OUTAGE_WORDS[mine.outage.seen];
-    connection.textContent = `temporarily unavailable: ${words}; retrying by itself`;
+    const shown = mine.outage.known ? words : words.replace(STAY, "");
+    connection.textContent = `temporarily unavailable: ${shown}; retrying by itself`;
     renderLive();
   }
 
-  function outage(r, status, resume) {
+  function outage(r, status, resume, known) {
     const mine = s;
     if (mine.leaving) return;
-    const o = mine.outage || (mine.outage = { seen: null, until: 0, timer: null, polling: false, resume: null });
+    const o = mine.outage || (mine.outage = { seen: null, until: 0, timer: null, polling: false, resume: null, known: known !== false });
+    if (known === false) o.known = false;
     o.until = Math.max(o.until, performance.now() + waitAfter(r, mine));
     if (resume) o.resume = resume;
     if (status !== undefined) {
@@ -826,9 +838,9 @@
     try {
       w = await kratos("GET", "/sessions/whoami");
     } catch (e) {
-      return restarting(null);
+      return restarting(null, boot, false);
     }
-    if (w.status >= 500) return restarting(w);
+    if (w.status >= 500) return restarting(w, boot, false);
     if (w.status === 200 && w.data && w.data.authenticator_assurance_level === "aal2") {
       await enterTrading();
       return;
@@ -843,10 +855,10 @@
     }
   }
 
-  function restarting(r, again = boot) {
+  function restarting(r, again = boot, known = true) {
     stop();
-    screen("Temporarily unavailable", el("p", { text: RESTARTING }));
-    outage(r, undefined, again);
+    screen("Temporarily unavailable", el("p", { text: known ? RESTARTING : RESTARTING_SESSION_UNKNOWN }));
+    outage(r, undefined, again, known);
   }
 
   function showSignUp() {
@@ -1293,7 +1305,7 @@
     const views = el("div", { class: "views" }, strip,
       el("div", { class: "col c1" },
         card("c-bal", "desk funds",
-          head("c-bal", ["Balances"], ...(s.market && s.market.faucet === true ? [el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } })] : [])),
+          head("c-bal", ["Balances"], el("span", { id: "faucet-slot" })),
           balances, el("p", { id: "balance-freshness", "aria-label": "Balance freshness" })),
         card("c-how", "desk",
           head("c-how", ["How this market works"]),
@@ -1352,10 +1364,45 @@
         el("p", { class: "phone-only" }, el("button", { type: "button", text: "Sign out", on: { click: signOut } }))));
     trading = el("section", { class: "trading view-trade" }, el("h2", { class: "vh", text: "Trading" }), views);
     app.replaceChildren(trading);
+    renderFaucet();
     chrome(true);
     applyView();
     renderTicket();
     renderLive();
+  }
+
+  function noAssetBalance(b, asset) {
+    const keys = ASSET_BALANCE[asset];
+    if (!keys) return false;
+    if (!b) return true;
+    return keys.every((k) => typeof b[k] === "string" && /^0(?:\.0+)?$/.test(b[k]));
+  }
+
+  function heldDeposits(f) {
+    if (!f || !f.first) return [];
+    const seen = new Set();
+    const out = [];
+    for (const d of f.first.listed) {
+      if (!d || d.state !== "suspense") continue;
+      const key = `${String(d.network)}:${String(d.asset)}:${String(d.txid)}:${String(d.k)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(d);
+    }
+    return out;
+  }
+
+  function renderFaucet() {
+    const slot = document.getElementById("faucet-slot");
+    if (!slot) return;
+    const held = heldDeposits(s.funds);
+    const hide = held.some((d) => noAssetBalance(s.balance, d.asset));
+    const show = Boolean(s.market && s.market.faucet === true) && !hide;
+    if (!show) {
+      slot.replaceChildren();
+      return;
+    }
+    if (!slot.querySelector("button")) slot.replaceChildren(el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } }));
   }
 
   function chrome(on) {
@@ -1667,6 +1714,7 @@
         setText("b-btc_held", typeof b.data.btc_held === "string" ? fixed(b.data.btc_held, 8) : "?");
         mine.balance = b.data;
         mine.heldAt = Date.now();
+        renderFaucet();
         if (started && round === 0) renderPrices();
         else await readMarket();
         if (s !== mine) return;
@@ -1694,6 +1742,7 @@
     if (s !== mine) return;
     mine.balance = null;
     renderPrices();
+    renderFaucet();
     setText("balance-freshness", mine.balanceGood ? `Balances last updated ${mine.balanceGood} UTC; not current.` : "Balances are not current.");
   }
 
@@ -1715,12 +1764,17 @@
         el("section", { "aria-label": "Deposit", id: "deposit-block" },
           el("h4", { text: `Deposit BTC on ${fundsName()}` }),
           el("p", { text: mainnet() ? REAL_DEPOSIT : TESTNET_WARNING }),
+          el("p", { id: "deposit-limits", "aria-label": "Deposit limits" }),
           el("div", { id: "deposit-address" })),
         el("section", { "aria-label": "Withdraw", id: "withdraw-block" },
           el("h4", { text: `Withdraw BTC on ${fundsName()}` }),
           el("p", { text: mainnet() ? REAL_OWNERS : "Testnet coins only. Testnet coins have no value." }),
           el("div", { id: "withdraw" }),
           el("p", { id: "funds-limits", "aria-label": "Withdrawal limits" }))),
+      el("section", { "aria-label": "Held transfers", id: "held-block", hidden: "" },
+        el("h4", { text: "Held deposits" }),
+        el("ul", { id: "held-deposits", "aria-label": "Held by the exchange", class: "list" }),
+        el("p", { id: "held-older-note", hidden: "", text: "Older deposits are not checked here; see History." })),
       el("section", { "aria-label": "Funds history" },
         el("h4", { text: "Funds history" }),
         el("p", { id: "pending-more" }),
@@ -1762,7 +1816,11 @@
       if (s.funds !== f) return;
       setText("funds-stale", "Funds are not current.");
       f.railsStale = true;
-      if (f.rails) renderLimits(f, supportedRail(f.rails));
+      if (f.rails) {
+        const rail = supportedRail(f.rails);
+        renderLimits(f, rail);
+        renderDepositLimits(f, rail);
+      }
     }, FUNDS_STALE_MS);
   }
 
@@ -1889,6 +1947,7 @@
       if (withdrawing) withdrawing.hidden = Boolean(rail && rail.state === "paused");
     }
     renderLimits(f, rail);
+    renderDepositLimits(f, rail);
   }
 
   function realRailLines(rails, rail) {
@@ -1921,6 +1980,13 @@
       ? `You have no BTC day limit, as of ${f.railsAt} UTC.`
       : `Your BTC limit is ${String(day)} a day (UTC), over all BTC routes, as of ${f.railsAt} UTC. Cancelled withdrawals still count toward it.`;
     line.textContent = `At least ${String(rail.minimum)} BTC. ${limit} The exchange's own daily limit can refuse sooner. No exchange fee; the exchange pays the network fee.${f.railsStale ? " (not current)" : ""}`;
+  }
+
+  function renderDepositLimits(f, rail) {
+    const line = document.getElementById("deposit-limits");
+    if (!line || !rail) return;
+    const min = mainnet() ? fixed(String(rail.minimum), 8) : String(rail.minimum);
+    line.textContent = `At least ${min} BTC per deposit. ${DEPOSIT_LIMIT_HELD} As of ${f.railsAt} UTC.${f.railsStale ? " (not current)" : ""}`;
   }
 
   function renderAddress(f) {
@@ -2071,7 +2137,19 @@
     return el("li", {}, el("span", { text: words }), " ", el("span", { text: `Transaction ${String(d.txid)}` }));
   }
 
+  function renderHeld(f) {
+    const block = document.getElementById("held-block");
+    const list = document.getElementById("held-deposits");
+    if (!block || !list) return;
+    const held = heldDeposits(f);
+    block.hidden = held.length === 0;
+    list.replaceChildren(...held.map((d) => depositLine(d, false)));
+    const note = document.getElementById("held-older-note");
+    if (note) note.hidden = f.next === null && f.older.length === 0;
+  }
+
   function renderDeposits(f) {
+    renderHeld(f);
     const list = document.getElementById("deposits");
     if (!list || !f.first) return;
     list.replaceChildren(...f.first.pending.map((d) => depositLine(d, true)),
@@ -2079,6 +2157,7 @@
     setText("pending-more", f.first.more ? "More pending deposits than shown." : "");
     const older = document.getElementById("deposits-older");
     if (older) older.hidden = f.next === null;
+    renderFaucet();
   }
 
   async function showOlder() {
@@ -2784,7 +2863,8 @@
       heading.tabIndex = -1;
       heading.focus();
     }
-    if (!statusLine.textContent.includes(`order ${order} `)) say(`order ${order} is no longer open`);
+    if (s.statusOrder === String(order)) return;
+    say(`order ${order} is no longer open`);
   }
 
   function scrollerOf(node) {
@@ -3497,13 +3577,13 @@
   async function cancel(order) {
     const r = await guarded("DELETE", `/v1/orders/${order}`);
     if (unknownOutcome(r)) {
-      say("outcome unknown: reading your orders; the cancel is not sent again");
+      say(`order ${order} cancel: outcome unknown; reading your orders; the cancel is not sent again`, order);
       if (r !== null) outage(r);
       return refresh();
     }
-    if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order");
-    else if (r.status === 200) say(`order ${order} cancelled`);
-    else if (r.status === 409) say(`not cancelled: ${refusals.order(r.data && r.data.code)}`);
+    if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order", order);
+    else if (r.status === 200) say(`order ${order} cancelled`, order);
+    else if (r.status === 409) say(`not cancelled: ${refusals.order(r.data && r.data.code)}`, order);
     else return afterWriteError(r);
     await refresh();
   }

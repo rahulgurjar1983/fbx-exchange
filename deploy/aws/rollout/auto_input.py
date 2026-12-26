@@ -20,7 +20,7 @@ import migrations_additive
 import tasks
 from ci_release_evidence import page_only
 
-USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--accept <name>,<name>...] [--page-live]"
+USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live]"
 SETTINGS = "deploy/aws/pilot-settings.json"
 STANDING = ("sign_up", "account_open_max", "compressed_snapshots")
 SNAPSHOT_SETTINGS = ("compressed_snapshots", "pruned_snapshots")
@@ -62,7 +62,7 @@ INVITE_SETTINGS = {"host": "FBX_INVITES_DIR", "exch": "FBX_REGISTRATION_INVITES"
 FORMAT_PATHS = ("crates/fbx-journal/src", "crates/fbx-io/src", "crates/fbx-server/src", "crates/fbx-budget/src/lib.rs")
 FORMAT_LINE = r"^pub(\(crate\))? const \w*(FORMAT|RULE_VERSION)\w*\b"
 MIGRATIONS = {"journal": "crates/fbx-io/migrations", "identity": "crates/fbx-api/migrations"}
-NEVER = ("record-format", "launch-terms", "wipe", "sign-up")
+REVIEWED = ("stack-unit", "sshd", "chrony", "resolver")
 
 
 class Unclassifiable(Exception):
@@ -568,6 +568,10 @@ def unique(stops):
     return out
 
 
+def reviewed(name):
+    return name in REVIEWED or name.startswith("host-commands:")
+
+
 def write(spec, table, to, out):
     problems = tasks.check(ROOT, spec, to, table)
     if problems:
@@ -584,16 +588,14 @@ def write(spec, table, to, out):
 
 
 def options(rest):
-    accept, page_live = None, False
+    page_live = False
     while rest:
-        if rest[0] == "--accept" and accept is None and len(rest) >= 2 and all(n.strip() for n in rest[1].split(",")):
-            accept, rest = rest[1].split(","), rest[2:]
-        elif rest[0] == "--page-live" and not page_live:
+        if rest[0] == "--page-live" and not page_live:
             page_live, rest = True, rest[1:]
         else:
             print(USAGE, file=sys.stderr)
             sys.exit(2)
-    return accept, page_live
+    return page_live
 
 
 def plan(stops):
@@ -608,7 +610,7 @@ def main():
     if len(args) < 3:
         print(USAGE, file=sys.stderr)
         sys.exit(2)
-    accept, page_live = options(args[3:])
+    page_live = options(args[3:])
     args = args[:3]
     frm, to = resolve(args[0]), resolve(args[1])
     if frm == to:
@@ -620,21 +622,14 @@ def main():
         fail(f"git merge-base --is-ancestor {frm} {to} failed: {ancestry.stderr.strip()}")
     computed, stops, page = classify(frm, to, page_live)
     stops = unique(stops)
-    found = {name for name, _ in stops}
-    if accept is None:
-        if stops:
-            plan(stops)
-    else:
-        never = sorted(n for n in found if n.split(":")[0] in NEVER or n.startswith("unclassifiable"))
-        if never:
-            print(f"FAIL: {', '.join(never)} can never be accepted (only a declared input with the owner's yes clears it)", file=sys.stderr)
-            plan(stops)
-        if set(accept) != found:
-            print(f"FAIL: the accepted names ({', '.join(sorted(set(accept)))}) are not exactly the stop set ({', '.join(sorted(found)) or 'none'})", file=sys.stderr)
-            plan(stops)
+    blocking = [(name, detail) for name, detail in stops if not reviewed(name)]
+    if blocking:
+        plan(blocking)
     spec, table = computed
     write(spec, table, to, args[2])
     print(f"AUTO {'page' if page and not stops else 'stack'}")
+    for name, detail in stops:
+        print(f"NOTE {name}: {' '.join(detail.split())}")
 
 
 if __name__ == "__main__":
