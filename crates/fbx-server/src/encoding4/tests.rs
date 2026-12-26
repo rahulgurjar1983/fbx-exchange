@@ -2333,34 +2333,30 @@ fn money_journal_with_authorization() -> Vec<Record> {
     let keys = operator_keys();
     let launch = d.records[0].hash().expect("launch hash");
     let generation = d.records[0].position.generation();
-    d.step(T0 + 1_000, |b, tx| b.request(tx, Request::OpenAccount(A), None))
-        .expect("an account");
-    let enrol = money_signed_kind(
-        &keys,
-        launch,
-        generation,
-        |operators| PilotKind::PilotAccountEnrolled {
+    d.step(T0 + 1_000, |b, tx| {
+        b.request(tx, Request::OpenAccount(A), None)
+    })
+    .expect("an account");
+    let enrol = money_signed_kind(&keys, launch, generation, |operators| {
+        PilotKind::PilotAccountEnrolled {
             account: format!("{:032x}", A.get()),
             nonce: "01".repeat(16),
             operators,
             seat: "retail-1".to_owned(),
-        },
-    );
+        }
+    });
     d.step(T0 + 2_000, |b, tx| b.pilot_inventory(tx, enrol))
         .expect("enrolment");
-    let wallet = money_signed_kind(
-        &keys,
-        launch,
-        generation,
-        |operators| PilotKind::OwnerWalletAdded {
+    let wallet = money_signed_kind(&keys, launch, generation, |operators| {
+        PilotKind::OwnerWalletAdded {
             active_at: MONEY_WALLET_ACTIVE.to_owned(),
             address: MONEY_BTC_WALLET.to_owned(),
             evidence: MONEY_EVIDENCE.to_owned(),
             nonce: "02".repeat(16),
             operators,
             rail: "BTC/bitcoin".to_owned(),
-        },
-    );
+        }
+    });
     d.step(T0 + 3_000, |b, tx| b.pilot_inventory(tx, wallet))
         .expect("owner wallet");
     let deposit = money_deposit_address(

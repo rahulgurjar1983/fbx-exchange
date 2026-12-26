@@ -64,7 +64,9 @@ fn transaction(input_values: &[u64], outputs: &[(u64, &str)]) -> bitcoin::Transa
                 value: bitcoin::Amount::from_sat(*amount),
                 script_pubkey: bitcoin::ScriptBuf::from_bytes(
                     (0..script(address).len() / 2)
-                        .map(|i| u8::from_str_radix(&script(address)[i * 2..i * 2 + 2], 16).expect("hex"))
+                        .map(|i| {
+                            u8::from_str_radix(&script(address)[i * 2..i * 2 + 2], 16).expect("hex")
+                        })
                         .collect(),
                 ),
             })
@@ -92,7 +94,7 @@ fn bitcoin_terms(tx: &bitcoin::Transaction, values: &[&str], fee: &str) -> Value
     })
 }
 
-fn bitcoin_body(tx: &bitcoin::Transaction, terms: Value) -> Value {
+fn bitcoin_body(_tx: &bitcoin::Transaction, terms: Value) -> Value {
     let mut body = template(28)["body"].clone();
     body["destination"] = json!(BTC_WALLET);
     body["amount"] = json!("20000");
@@ -106,7 +108,11 @@ fn bitcoin_txid_from_terms(record: &Record) -> String {
     let line: Value = serde_json::from_str(&record.to_line().expect("line")).expect("JSON");
     let terms = &line["body"]["terms"]["bitcoin"];
     let mut raw = Vec::new();
-    raw.extend_from_slice(&u32::try_from(terms["version"].as_u64().expect("version")).expect("u32").to_le_bytes());
+    raw.extend_from_slice(
+        &u32::try_from(terms["version"].as_u64().expect("version"))
+            .expect("u32")
+            .to_le_bytes(),
+    );
     let inputs = terms["inputs"].as_array().expect("inputs");
     raw.push(u8::try_from(inputs.len()).expect("compact count"));
     for input in inputs {
@@ -225,7 +231,9 @@ fn a_money_v0_btc_authorization_fixes_its_txid_and_refuses_a_wrong_fee_or_terms(
     let refused = parse(wrong_input, &template(28))
         .expect_err("terms inputs unlike inputs_or_nonce are refused");
     assert!(
-        refused.to_string().contains("inputs differ from its inputs_or_nonce"),
+        refused
+            .to_string()
+            .contains("inputs differ from its inputs_or_nonce"),
         "{refused}"
     );
     let mut wrong_amount = body.clone();
@@ -233,7 +241,9 @@ fn a_money_v0_btc_authorization_fixes_its_txid_and_refuses_a_wrong_fee_or_terms(
     let refused = parse(wrong_amount, &template(28))
         .expect_err("an amount unlike the transaction's output is refused");
     assert!(
-        refused.to_string().contains("does not pay its destination its amount"),
+        refused
+            .to_string()
+            .contains("does not pay its destination its amount"),
         "{refused}"
     );
     let mut wrong_destination = body.clone();
@@ -241,7 +251,9 @@ fn a_money_v0_btc_authorization_fixes_its_txid_and_refuses_a_wrong_fee_or_terms(
     let refused = parse(wrong_destination, &template(28))
         .expect_err("a destination unlike the transaction's output is refused");
     assert!(
-        refused.to_string().contains("does not pay its destination its amount"),
+        refused
+            .to_string()
+            .contains("does not pay its destination its amount"),
         "{refused}"
     );
 }
@@ -269,10 +281,7 @@ fn a_money_v0_usdt_authorization_checks_the_pinned_contract_and_transfer_data() 
     let mut wrong_to = body.clone();
     wrong_to["terms"]["ethereum"]["to"] = json!(USDT_WALLET);
     let refused = parse(wrong_to, &template(38)).expect_err("another to is refused");
-    assert!(
-        refused.to_string().contains("pinned contract"),
-        "{refused}"
-    );
+    assert!(refused.to_string().contains("pinned contract"), "{refused}");
     let mut wrong_data = body.clone();
     wrong_data["terms"]["ethereum"]["data"] = json!(usdt_transfer(USDT_WALLET, 10_000_001));
     let refused = parse(wrong_data, &template(38)).expect_err("other data is refused");
@@ -284,14 +293,18 @@ fn a_money_v0_usdt_authorization_checks_the_pinned_contract_and_transfer_data() 
     wrong_nonce["terms"]["ethereum"]["nonce"] = json!(1);
     let refused = parse(wrong_nonce, &template(38)).expect_err("a nonce unlike the body's");
     assert!(
-        refused.to_string().contains("nonce differs from inputs_or_nonce"),
+        refused
+            .to_string()
+            .contains("nonce differs from inputs_or_nonce"),
         "{refused}"
     );
     let mut wrong_priority = body;
     wrong_priority["terms"]["ethereum"]["max_priority_fee_per_gas"] = json!("20000000001");
     let refused = parse(wrong_priority, &template(38)).expect_err("a priority fee above max");
     assert!(
-        refused.to_string().contains("priority fee is above its max fee"),
+        refused
+            .to_string()
+            .contains("priority fee is above its max fee"),
         "{refused}"
     );
 }
@@ -311,13 +324,18 @@ fn a_money_v0_cancel_authorization_takes_only_the_v10_and_v12_shapes() {
     let refused = parse(other_output, &template(28))
         .expect_err("a cancel output not paying the house is refused");
     assert!(
-        refused.to_string().contains("every output pays its destination"),
+        refused
+            .to_string()
+            .contains("every output pays its destination"),
         "{refused}"
     );
     let mut wrong_version = body.clone();
     wrong_version["terms"]["bitcoin"]["version"] = json!(1);
     let refused = parse(wrong_version, &template(28)).expect_err("version 1 is refused");
-    assert!(refused.to_string().contains("version is not 2"), "{refused}");
+    assert!(
+        refused.to_string().contains("version is not 2"),
+        "{refused}"
+    );
     let mut wrong_sequence = body.clone();
     wrong_sequence["terms"]["bitcoin"]["inputs"][0]["sequence"] = json!(4_294_967_295_u64);
     let refused = parse(wrong_sequence, &template(28)).expect_err("another sequence");
@@ -329,7 +347,9 @@ fn a_money_v0_cancel_authorization_takes_only_the_v10_and_v12_shapes() {
     wrong_lock["terms"]["bitcoin"]["lock_time"] = json!(500_000_000);
     let refused = parse(wrong_lock, &template(28)).expect_err("a time lock");
     assert!(
-        refused.to_string().contains("lock time is 500,000,000 or above"),
+        refused
+            .to_string()
+            .contains("lock time is 500,000,000 or above"),
         "{refused}"
     );
     let cancel = usdt_body(
@@ -343,31 +363,19 @@ fn a_money_v0_cancel_authorization_takes_only_the_v10_and_v12_shapes() {
     let mut wrong_gas = cancel.clone();
     wrong_gas["terms"]["ethereum"]["gas_limit"] = json!("21001");
     let refused = parse(wrong_gas, &template(38)).expect_err("gas limit 21,001 is refused");
-    assert!(
-        refused.to_string().contains("empty self-send"),
-        "{refused}"
-    );
+    assert!(refused.to_string().contains("empty self-send"), "{refused}");
     let mut wrong_value = cancel.clone();
     wrong_value["terms"]["ethereum"]["value"] = json!("1");
     let refused = parse(wrong_value, &template(38)).expect_err("a cancel value is refused");
-    assert!(
-        refused.to_string().contains("empty self-send"),
-        "{refused}"
-    );
+    assert!(refused.to_string().contains("empty self-send"), "{refused}");
     let mut wrong_data = cancel.clone();
     wrong_data["terms"]["ethereum"]["data"] = json!("00");
     let refused = parse(wrong_data, &template(38)).expect_err("cancel data is refused");
-    assert!(
-        refused.to_string().contains("empty self-send"),
-        "{refused}"
-    );
+    assert!(refused.to_string().contains("empty self-send"), "{refused}");
     let mut wrong_to = cancel.clone();
     wrong_to["terms"]["ethereum"]["to"] = json!(USDT_WALLET);
     let refused = parse(wrong_to, &template(38)).expect_err("a cancel to another address");
-    assert!(
-        refused.to_string().contains("empty self-send"),
-        "{refused}"
-    );
+    assert!(refused.to_string().contains("empty self-send"), "{refused}");
     let mut wrong_chain = cancel;
     wrong_chain["terms"]["ethereum"]["chain_id"] = json!("5");
     let refused = parse(wrong_chain, &template(38)).expect_err("another chain id");
