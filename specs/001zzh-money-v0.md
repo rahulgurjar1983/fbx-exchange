@@ -31,7 +31,8 @@ Line numbers are there. No cargo, test or tool was run for this plan.
 ## 1. What this plan replaces, by rule
 
 The rules below (V1 to V21) replace or narrow these rules, for the money journal only. Test
-journals and plan 1zr's rehearsal journals keep them.
+journals and plan 1zr's rehearsal journals keep them. A rehearsal twin (V18.6) follows the money
+journal's rules on a rehearsal rail set.
 
 | Existing rule (file:line) | What it says today | Replaced or narrowed by |
 | --- | --- | --- |
@@ -111,7 +112,9 @@ It refuses, and makes no transfer, when any of these holds:
    reference price and the last hour's high on two public sources; ETH at the higher of two; USDT
    at 1; a price older than 5 minutes or a missing source is no price), is over US$100 or cannot
    be priced.
-7. The use gate (V3) has no recorded approval naming this journal's launch hash.
+7. The use gate (V3) has no recorded approval naming this journal's launch hash, or the
+   journal's answer does not name the profile `"money_v0"` (G13; a rehearsal twin never does,
+   V18.6).
 8. Issues #518 and #521 are not closed by a merged change or a recorded owner decision (plan gate
    10; see V12).
 9. Gate 13's 24 hours of clean reconciliation on the zero-funded journal are not in the journal.
@@ -698,6 +701,51 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
    `record.rs:740-748`). See the gate table's slice S1b launch path.
 4. **Only this profile.** A `format_upgrade` naming a mainnet rail stays refused
    (`record.rs:740-748`).
+5. **Profile encoding.** Slice S1b part 1 encodes the profile in the launch terms file (branch
+   q/s1b1, V18.5 there). The twin below uses that encoding.
+6. **The rehearsal twin (slice S1b part 3; decision D10).** Section 5's row "All" needs a dress
+   rehearsal on testnet4 and Sepolia, V17's row a closing rehearsal there, and V19.6 a crash
+   rehearsal. But V18.1 admits no test rail in the Money v0 profile, and the writer refuses every
+   other pilot-rules launch (`crates/fbx-server/src/writer.rs:314-328`; on branch q/s1b1,
+   `pilot_launch_refusal` takes a declared Money v0 profile and nothing else). So no journal
+   exists to rehearse on. The rehearsal twin is that journal, and those three rehearsals run on
+   it.
+   - **The same rules.** It keeps every Money v0 rule: one account, the manual signer, the four
+     caps for BTC and USDT at or under 50,000 sat and 20,000,000 micro-USDT (V15.1), and the same
+     refusals: a second `pilot_account_enrolled`, a `limits_changed` above the limits in force,
+     an authorization without S1c's complete terms, and S1f's one payment resource. Only the
+     chain differs: S1c's terms take the rehearsal chain's id and the rail's own token in place
+     of chain id 1 and Tether's pinned contract.
+   - **One rehearsal set, never a mainnet rail.** Its rails are exactly one of the two sets of
+     `REHEARSAL_RAILS` (`crates/fbx-journal/src/custody.rs:16-27`): `BTC/bitcoin-testnet4`,
+     `ETH/ethereum-sepolia` and `USDT/ethereum-sepolia` for the rehearsals above, or
+     `BTC/bitcoin-regtest`, `ETH/ethereum-anvil` and `USDT/ethereum-anvil` in CI. `Custody::new`
+     refuses a mainnet rail mixed with a test rail (`custody.rs:529-536`), and pilot rules take
+     one rehearsal set exactly (`with_pilot_rules`, `custody.rs:605-611`).
+   - **The terms file.** A terms file declares the twin with the top-level key
+     `money_v0_rehearsal`, holding the same object as `money_v0`: `{"accounts": 1, "signer":
+     "manual"}`, and no other key. A file with both keys is refused, and so is
+     `money_v0_rehearsal` on rails that are not one rehearsal set. `money_v0` keeps its meaning.
+     A terms file with a rehearsal set and neither key keeps today's path. A declared key, not
+     the rails alone, decides the profile, so the reviewed input states which journal it
+     launches and the launch check compares a declared profile.
+   - **What replay derives it from.** The frozen `launch` record gains no key. Replay derives the
+     twin from a launch whose `pilot_rules` is true (`crates/fbx-journal/src/record.rs:569`,
+     `:702-707`), whose rails are one rehearsal set, and whose four caps for BTC and USDT are at
+     or under the two Money v0 caps, as V18.5 on branch q/s1b1 derives Money v0 from a mainnet
+     launch. No plan 1zr rehearsal journal can be taken for a twin: it launches at plan 1zs's
+     exact caps (`check_pilot_caps`, `crates/fbx-server/src/ledgers.rs:1642-1682`, held exact by
+     `check_pilot_launch`, `:1684-1696`), whose BTC `deposit_day` of 180,000 sat is above
+     50,000; and today's writer launches no pilot-rules journal at all (`writer.rs:323-328`,
+     `:567-569`).
+   - **The hot custody service refuses it.** The journal answer names it `"money_v0_rehearsal"`
+     (G13), and the hot service refuses a manual launch (custody slice S6a0,
+     `the_hot_service_refuses_a_manual_launch`). Before G13 lands, the twin's limits carry
+     `deposit_day`, so custody's legacy guard already refuses it (custody spec 6, "Listener").
+   - **Never evidence of a money launch.** A twin is not a mainnet journal and never holds real
+     money. The preflight funds only a journal whose answer names `"money_v0"` (V2.7), and V3's
+     approval names that journal's launch hash, never a twin's. A twin's rehearsal counts only
+     as V2.11's rehearsal.
 
 ### V19. Signing recovery: the journaled unsigned transaction and fences
 
@@ -1066,6 +1114,9 @@ None is closed by a new record kind here.
 - **D9 (owner decision).** "After closing I move the leftovers myself with Trezor Suite" (V17.5),
   with what V21.3 names he needs: the device, the passphrase, a compatible wallet program, access
   to both chains and fees.
+- **D10 (decided in round 8; overseer to confirm).** The rehearsal twin (V18.6): the dress,
+  closing and crash rehearsals run on a journal with Money v0's rules on one rehearsal rail set,
+  declared by its own terms key. Without it no journal exists to rehearse on.
 
 ## 5. Gates: each rule and its proof
 
@@ -1077,7 +1128,7 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | --- | --- | --- |
 | V1 | `a_money_journal_with_a_test_rail_is_refused`; `a_money_journal_launch_with_certification_profile_is_refused` (exists as a refusal: `record.rs:669-674`); `an_order_by_the_one_account_never_fills` | 2, 3 |
 | V2 | `the_money_preflight_refuses_the_faucet`, `_an_invite`, `_the_bot`, `_a_second_enrolment`, `_unnarrowed_caps`, `_funding_priced_over_the_stop`, `_an_unpriced_funding`, `_a_stale_or_behind_verified_run`, `_without_both_rehearsals_passed`, `_without_the_owners_go_for_that_transfer`, `_without_the_writer_one_payment_resource_rule` | 2 |
-| V3 | `the_money_preflight_requires_the_owners_approval`; `the_money_preflight_refuses_a_transfer_without_its_own_go` | 2 |
+| V3 | `the_money_preflight_requires_the_owners_approval`; `the_money_preflight_refuses_a_transfer_without_its_own_go`; `the_money_preflight_refuses_a_journal_that_is_not_money_v0` (a rehearsal twin with an approval naming its launch hash is refused) | 2 |
 | V4 | `a_sweep_or_top_up_on_the_money_journal_is_refused_by_the_daemon`; `a_house_receipt_is_house_funded` | 6 |
 | V5 | `a_withdrawal_waits_while_the_house_address_is_short`; `a_bitcoin_input_not_paying_the_house_is_refused_by_the_client`; `the_client_reads_a_btc_inputs_value_and_script_from_the_node_not_the_psbt` | 5, 6 |
 | V5.3, V11.3, V12.1 (send fee headroom) | `the_daemon_asks_for_no_send_above_the_eighty_percent_fee_headroom`; `the_client_refuses_a_usdt_send_at_0_8_f_plus_one_wei`; `the_client_refuses_a_bitcoin_send_at_4_001_sat`; `a_send_at_eighty_percent_of_the_cap_and_a_replacement_at_the_cap_are_accepted` | 5, 6 |
@@ -1107,11 +1158,12 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | G13 (slice S1h journal and address reads) | `the_journal_answer_names_each_profile_and_pilot_rules` (one journal of each of the five profiles; both fields agree with `mainnet`); `the_journal_answer_adds_only_top_level_fields` (each limit keeps exactly its keys); `the_bindings_read_answers_each_house_and_deposit_binding_with_its_account_and_position`; `a_binding_after_w_is_not_in_force_at_w`; `a_four_key_rehearsal_launch_is_refused`, when it is checked and when it is replayed (the rehearsal twin of `crates/fbx-server/src/ledgers/tests/deposit_day.rs:641`; today's writer already refuses it, `ledgers.rs:1642-1646`, `:1684-1696`, so it is a control that pins custody's fallback premise, and its wrong build lets a rehearsal journal launch without `deposit_day`); `the_money_daemon_refuses_a_journal_answer_without_its_profile` (custody slice S6f0, the refusal of missing data on the money path) | 2, 6 |
 | G14 (slice S1i operator binding check) | `the_operator_tool_signs_a_binding_derived_at_its_fixed_path` (the BTC house and deposit, the Ethereum house on both Ethereum rails and the USDT deposit, on mainnet and on a rehearsal set); `the_operator_tool_refuses_a_binding_not_derived_at_its_fixed_path` (another index, another account, another coin type, an address from another xpub); `the_operator_tool_refuses_an_eth_deposit_binding`; `the_operator_tool_refuses_a_private_or_wrong_depth_extended_key`; `the_operator_tool_refuses_to_sign_a_binding_without_imported_xpubs`; `the_operator_tool_shows_the_path_and_derived_address_before_signing` | 5, 11 |
 | V18 (slice S1b launch path) | Launch, stop, restart and replay from the resulting journal on the real host image; refusals: a server-side key is configured, a cap is above the limit, a testnet rail is mixed in, an upgrade cannot add a mainnet rail. Files S1b changes: `crates/fbx-journal/src/launch_terms.rs` (new; today `crates/fbx-journal/src/custody.rs:797-831`), `crates/fbx-api/src/launch_terms.rs:110-130`, `crates/fbx-server/src/writer.rs:314-328`, `crates/fbx-server/src/ledgers.rs:1642-1695`, `crates/fbx-operator/src/main.rs:9-16` (launch command; spec 1p section 16 item 1, `001p:370`, unbuilt), `deploy/aws/launch-terms.sh:15-28`, and `check/pilot_prelaunch.py` (1p section 9, `001p:218`, `:356`) | 2, 3 |
+| V18.6 (slice S1b part 3 rehearsal twin) | `a_money_rehearsal_launch_is_taken_on_each_rehearsal_set`; `a_money_rehearsal_launch_with_a_mainnet_rail_is_refused`; `a_money_rehearsal_launch_mixing_the_two_rehearsal_sets_is_refused`; `a_money_rehearsal_cap_one_unit_above_the_money_limit_is_refused` (per cap and asset; at the limit it is taken); `terms_with_both_money_keys_are_refused`; `a_money_rehearsal_journal_refuses_a_second_enrolment_and_a_raised_limit`; `replay_derives_the_money_rehearsal_profile_from_the_launch_record`, also after a snapshot and restore; `a_plan_1zr_rehearsal_journal_at_the_exact_caps_replays_unchanged` (control: it is never taken for a twin); `the_journal_answer_names_a_money_rehearsal_journal` (with G13); `the_hot_service_refuses_a_manual_launch` on a twin (custody slice S6a0) | 11, 12 |
 | V19 | Crash rehearsal at each boundary: before the device is asked; after it signed and before the record; after the record and before broadcast; after broadcast and before the first observation; each ends paid once or dead, never unknown; an unresolved attempt blocks resume and new withdrawals; the authorization holds the complete unsigned transaction on both rails, with version, input and output order and lock time fixing the Bitcoin txid, and the fee and each input's value read from the node; a reverted USDT send matching `to`, value and data is dead, not paid; a USDT payment requires V8 receipt evidence; an expired unprepared attempt is fenced by an authorized cancel after the 60 minutes, and the crash rehearsal before the device is asked, past expiry, cancels and the rail resumes; the watch finds it from authorization | 5, 12 |
 | V20 | A second live withdrawal authorization on a busy rail is refused by the daemon and the laptop client; reconciliation detects a rail with more than one live withdrawal or attempt | 6, 8 |
 | V21 | Before funding (this gate has not yet been passed), on a second computer Trezor Suite with the device and passphrase shows each journal address (BTC house and deposit; Ethereum house and deposit) and the Ethereum account index in use (0 and 1), compared character by character with the journal's; in the dress rehearsal on the real device and supported Suite configuration Suite completes a dust send of BTC from the BTC house address and from the BTC deposit address, of USDT from the Ethereum house address and from the Ethereum deposit address, and of a separate ETH send from the Ethereum house address and from the Ethereum deposit address, selecting the particular Bitcoin output with coin control | 11, 14 |
 | V2, V9, V12 | Duplicate withdrawal across a crash and across two daemons: `a_duplicate_withdrawal_after_a_crash_answers_the_first_id_once`; `two_daemons_cannot_duplicate_a_withdrawal` | 9, 13 |
-| All | Dress rehearsal on both rails (testnet4, Sepolia), exact release, real device; then 24 h of clean reconciliation zero-funded and the owner's go | 11, 13 |
+| All | Dress rehearsal on both rails (testnet4, Sepolia) on a rehearsal twin (V18.6), exact release, real device; then 24 h of clean reconciliation zero-funded and the owner's go | 11, 13 |
 
 This replaces, for the money journal, 1m's Done-when items 16 (sweeps and top-ups), 19 (the hot
 wallet restore), 30 (closing with unswept USDT) and 33 (the profile table and "the original
@@ -1156,3 +1208,5 @@ to review for no gain.
   The custody decoder's shape was read at fbx-custody main 3f6189a, not run.
 - The operator binding check (G14, slice S1i) is not built, and no derivation was run against a
   device's xpub.
+- The rehearsal twin (V18.6, slice S1b part 3) is not built. Its derivation rule was checked
+  against q/s1b1 e45b85cb's Money v0 inference by reading, not by running it.
