@@ -119,7 +119,7 @@ if host page switch "${back[@]}" && proves "$page_commit"; then
   record "rolled back"
   changing=no
   echo "ROLLED BACK page-release: $commit's page failed its proof; the pilot serves $page_commit's page again ($front_ref), proved byte for byte" >&2
-  exit 1
+  exit 4
 fi
 record "rollback failed"
 locked=no

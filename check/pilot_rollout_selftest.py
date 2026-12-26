@@ -6282,7 +6282,7 @@ def page_release_rolls_back_a_page_that_differs(rig):
         r = page_rig(rig, "differs-" + name)
         plant(r)
         rc, out, err = page_go(r)
-        if rc != 1 or says not in err or "ROLLED BACK" not in err:
+        if rc != 4 or says not in err or "ROLLED BACK" not in err:
             problems.append(f"{name}: a live address unlike the commit's build should fail the proof, roll back and say so: {rc} {(out + err)[-500:]}")
         if r.hostscript_args("page") != ["facts", f"switch {r.image} {r.new}", "switch base"]:
             problems.append(f"{name}: it should put the previous front image back: {r.hostscript_args('page')}")

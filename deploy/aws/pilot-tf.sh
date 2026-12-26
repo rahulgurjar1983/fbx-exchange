@@ -29,11 +29,12 @@ recovery_plan() {
   [ "$(basename "$1")" = R2-plan.tfplan ] && [ "$(dirname "$d")" = "$config" ] && [[ "$(basename "$d")" =~ ^recovery-[a-z0-9][a-z0-9-]{0,39}$ ]] \
     && [ ! -L "$1" ] && [ ! -L "$d" ] && [ -f "$1" ] && [ "$(cd "$d" && pwd -P)" = "$(cd "$config" && pwd -P)/$(basename "$d")" ]
 }
+mark_apply() { [ -z "${FBX_TF_APPLY_MARKER:-}" ] || printf 'started\n' > "$FBX_TF_APPLY_MARKER"; }
 case "${1:-}" in
   plan) exec terraform -chdir="$module" plan -input=false -var-file="$vars" "${@:2}" -out="$saved" ;;
   apply)
-    [ "$#" = 1 ] && exec terraform -chdir="$module" apply -input=false "$saved"
-    [ "$#" = 2 ] && recovery_plan "$2" && exec terraform -chdir="$module" apply -input=false "$2"
+    [ "$#" = 1 ] && mark_apply && exec terraform -chdir="$module" apply -input=false "$saved"
+    [ "$#" = 2 ] && recovery_plan "$2" && mark_apply && exec terraform -chdir="$module" apply -input=false "$2"
     echo "pilot-tf.sh apply takes no arguments (it reads $saved), or a recovery's own plan copy $config/recovery-<id>/R2-plan.tfplan" >&2
     exit 1
     ;;
