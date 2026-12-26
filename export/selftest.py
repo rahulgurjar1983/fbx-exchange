@@ -40,6 +40,10 @@ def public_paths(extra=()):
     return "".join(f"{p}\n" for p in sorted({*CLEAN, "check/repodocs.py", *extra}))
 
 
+def private_paths(paths):
+    return "".join(f"{p}\n" for p in sorted(set(paths) - set(public_paths().splitlines())))
+
+
 CONFIG = {
     "public-paths.txt": public_paths(),
     "private-patterns.txt": f"person\t{PERSON}\nperson\tqq" + "vorn\n" + f"account\t{ACCOUNT}\naccount\t{ACCOUNT2}\n" + HOMES,
@@ -141,9 +145,10 @@ def export_repo(tmp, name, extra=None, gen=GEN):
     repo.mkdir()
     git(repo, "init", "-q")
     files = {**CLEAN, "check/repodocs.py": gen, "deploy/private.sh": "true\n", "export/public-paths.txt": public_paths(),
-             "export/overlay/.gitkeep": "", "export/overlay/SETTINGS.md": "# operator only\n"}
-    files.update({f"export/overlay/{k}": v for k, v in OVERLAY.items()})
-    write(repo, {**files, **(extra or {})})
+             "export/private-paths.txt": "", "export/overlay/.gitkeep": "", "export/overlay/SETTINGS.md": "# operator only\n",
+             **{f"export/overlay/{k}": v for k, v in OVERLAY.items()}, **(extra or {})}
+    files["export/private-paths.txt"] = private_paths(files)
+    write(repo, files)
     (repo / "check/run.py").chmod(0o755)
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "c")
@@ -201,6 +206,23 @@ def export_cases(tmp):
     git(ovl, "commit", "-qm", "overlay link")
     r = run(["bash", tool, git(ovl, "rev-parse", "HEAD"), str(tmp / "h")], ovl)
     claim("E11 a symlink in the overlay is refused", r.returncode != 0 and "link.md" in r.stderr, f"exit {r.returncode} {r.stderr}")
+    closed = export_repo(tmp, "closed")
+    write(closed, {"sts/unclassed.txt": "x\n"})
+    git(closed, "add", "-A")
+    git(closed, "commit", "-qm", "unclassed")
+    r = run(["bash", tool, git(closed, "rev-parse", "HEAD"), str(tmp / "i")], closed)
+    claim("E14 a tracked path in neither path list is refused", r.returncode != 0 and "sts/unclassed.txt" in r.stderr, f"exit {r.returncode} {r.stderr}")
+    both = export_repo(tmp, "both")
+    lines = (both / "export/private-paths.txt").read_text().splitlines() + ["Cargo.toml"]
+    (both / "export/private-paths.txt").write_text("".join(f"{p}\n" for p in sorted(lines)))
+    git(both, "commit", "-qam", "both lists")
+    r = run(["bash", tool, git(both, "rev-parse", "HEAD"), str(tmp / "j")], both)
+    claim("E15 a path in both path lists is refused", r.returncode != 0 and "Cargo.toml" in r.stderr and "both" in r.stderr, f"exit {r.returncode} {r.stderr}")
+    nolist = export_repo(tmp, "nolist")
+    (nolist / "export/private-paths.txt").unlink()
+    git(nolist, "commit", "-qam", "no private list")
+    r = run(["bash", tool, git(nolist, "rev-parse", "HEAD"), str(tmp / "k")], nolist)
+    claim("E16 a commit with no private path list is refused", r.returncode != 0 and "private-paths.txt" in r.stderr, f"exit {r.returncode} {r.stderr}")
 
 
 def stamps(root):
