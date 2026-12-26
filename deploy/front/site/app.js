@@ -88,10 +88,12 @@
     unavailable: "the exchange is not answering; try again shortly",
     recovering: "The exchange is being restored. Trading and transfers are closed for now.",
   };
-  const RESTARTING = "the exchange is restarting; you stay signed in";
+  const STAY = "; you stay signed in";
+  const RESTARTING = `the exchange is restarting${STAY}`;
+  const RESTARTING_SESSION_UNKNOWN = "the exchange is restarting";
   const OUTAGE_WORDS = {
     serving: "a part of the exchange is not answering",
-    starting: "the exchange is starting; you stay signed in",
+    starting: `the exchange is starting${STAY}`,
     standby: RESTARTING,
     resuming: "the exchange is catching up",
     paused: "trading paused: records unavailable",
@@ -242,6 +244,7 @@
       heldAt: 0,
       freshTimer: null,
       warned: false,
+      statusOrder: null,
       cursor: null,
       entries: new Map(),
       revision: 0,
@@ -289,14 +292,16 @@
     return node;
   }
 
-  function say(text) {
+  function say(text, owner) {
     statusLine.textContent = text;
     actions.replaceChildren();
+    s.statusOrder = owner === undefined || owner === null ? null : String(owner);
   }
 
   function sayWith(text, label, fn) {
     statusLine.textContent = text;
     actions.replaceChildren(el("button", { type: "button", text: label, on: { click: fn } }));
+    s.statusOrder = null;
   }
 
   function amount(text, places) {
@@ -625,14 +630,16 @@
   function showOutage(mine) {
     if (s !== mine || !mine.outage) return;
     const words = mine.outage.seen === null ? RESTARTING : OUTAGE_WORDS[mine.outage.seen];
-    connection.textContent = `temporarily unavailable: ${words}; retrying by itself`;
+    const shown = mine.outage.known ? words : words.replace(STAY, "");
+    connection.textContent = `temporarily unavailable: ${shown}; retrying by itself`;
     renderLive();
   }
 
-  function outage(r, status, resume) {
+  function outage(r, status, resume, known) {
     const mine = s;
     if (mine.leaving) return;
-    const o = mine.outage || (mine.outage = { seen: null, until: 0, timer: null, polling: false, resume: null });
+    const o = mine.outage || (mine.outage = { seen: null, until: 0, timer: null, polling: false, resume: null, known: known !== false });
+    if (known === false) o.known = false;
     o.until = Math.max(o.until, performance.now() + waitAfter(r, mine));
     if (resume) o.resume = resume;
     if (status !== undefined) {
@@ -826,9 +833,9 @@
     try {
       w = await kratos("GET", "/sessions/whoami");
     } catch (e) {
-      return restarting(null);
+      return restarting(null, boot, false);
     }
-    if (w.status >= 500) return restarting(w);
+    if (w.status >= 500) return restarting(w, boot, false);
     if (w.status === 200 && w.data && w.data.authenticator_assurance_level === "aal2") {
       await enterTrading();
       return;
@@ -843,10 +850,10 @@
     }
   }
 
-  function restarting(r, again = boot) {
+  function restarting(r, again = boot, known = true) {
     stop();
-    screen("Temporarily unavailable", el("p", { text: RESTARTING }));
-    outage(r, undefined, again);
+    screen("Temporarily unavailable", el("p", { text: known ? RESTARTING : RESTARTING_SESSION_UNKNOWN }));
+    outage(r, undefined, again, known);
   }
 
   function showSignUp() {
@@ -2784,7 +2791,8 @@
       heading.tabIndex = -1;
       heading.focus();
     }
-    if (!statusLine.textContent.includes(`order ${order} `)) say(`order ${order} is no longer open`);
+    if (s.statusOrder === String(order)) return;
+    say(`order ${order} is no longer open`);
   }
 
   function scrollerOf(node) {
@@ -3497,13 +3505,13 @@
   async function cancel(order) {
     const r = await guarded("DELETE", `/v1/orders/${order}`);
     if (unknownOutcome(r)) {
-      say("outcome unknown: reading your orders; the cancel is not sent again");
+      say(`order ${order} cancel: outcome unknown; reading your orders; the cancel is not sent again`, order);
       if (r !== null) outage(r);
       return refresh();
     }
-    if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order");
-    else if (r.status === 200) say(`order ${order} cancelled`);
-    else if (r.status === 409) say(`not cancelled: ${refusals.order(r.data && r.data.code)}`);
+    if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order", order);
+    else if (r.status === 200) say(`order ${order} cancelled`, order);
+    else if (r.status === 409) say(`not cancelled: ${refusals.order(r.data && r.data.code)}`, order);
     else return afterWriteError(r);
     await refresh();
   }
