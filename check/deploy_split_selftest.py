@@ -1,6 +1,8 @@
 import sys
 from pathlib import Path
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import deploy_split as parts
 
@@ -13,8 +15,14 @@ def drop_cleanup(workflow):
     start = workflow.index("\n  deploy-host:")
     end = workflow.index("\n  deploy-node:")
     job = workflow[start:end]
-    cut = job.index("      - name: remove what this run started")
-    return workflow[:start] + job[:cut] + workflow[end:]
+    marker = "      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)"
+    if marker not in job:
+        return workflow
+    cut = job.index(marker)
+    next_step = job.find("\n      - ", cut + len(marker))
+    if next_step < 0:
+        return workflow[:start] + job[:cut] + workflow[end:]
+    return workflow[:start] + job[:cut] + job[next_step + 1:] + workflow[end:]
 
 
 def plant(script, workflow, classes, name):
@@ -30,7 +38,7 @@ def plant(script, workflow, classes, name):
         "a part job ci-gate does not wait for": (script, workflow.replace("deploy-records, deploy-host,", "deploy-records,"), classes),
         "a part job decided by another name": (script, workflow.replace("'deploy-host') }}", "'deploy-records') }}"), classes),
         "a part job with another time limit": (script, workflow.replace("timeout-minutes: 75", "timeout-minutes: 60", 1), classes),
-        "a part job without the cleanup step": (script, drop_cleanup(workflow), classes),
+        "a part job without a shared setup step": (script, drop_cleanup(workflow), classes),
         "a part step that ends in || true": (script, workflow.replace("        run: check/pilot_deploy.sh host\n", "        run: check/pilot_deploy.sh host || true\n"), classes),
         "a part step that only echoes the command": (script, workflow.replace("        run: check/pilot_deploy.sh host\n", "        run: echo check/pilot_deploy.sh host\n"), classes),
         "a part step with an if": (script, workflow.replace("        run: check/pilot_deploy.sh host\n", "        run: check/pilot_deploy.sh host\n        if: false\n"), classes),
@@ -54,7 +62,7 @@ NAMES = [
     "a part job ci-gate does not wait for",
     "a part job decided by another name",
     "a part job with another time limit",
-    "a part job without the cleanup step",
+    "a part job without a shared setup step",
     "a part step that ends in || true",
     "a part step that only echoes the command",
     "a part step with an if",
@@ -73,6 +81,15 @@ def main():
     if real:
         fails += 1
         print(f"FAIL the real script, workflow and class table are refused: {real}")
+    ci = yaml.safe_load(workflow)
+    jobs = ci.get("jobs", {})
+    for job_id in ("deploy-records", "deploy-host"):
+        job = jobs.get(job_id) or {}
+        runs = [str(step.get("run", "")).strip() for step in job.get("steps", [])]
+        fleet = [run for run in runs if "check/ci_slot.sh" in run or "check/ci_cleanup.sh" in run]
+        if job.get("runs-on") != "ubuntu-24.04" or fleet:
+            fails += 1
+            print(f"FAIL the real {job_id} job still runs on the fleet: runs-on {job.get('runs-on')!r}, fleet steps {fleet}")
     for name in NAMES:
         got = parts.problems(*plant(script, workflow, classes, name))
         if not got:

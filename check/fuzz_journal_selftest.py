@@ -453,9 +453,9 @@ def main():
     claim("S11 budget", ok, f"constants {c}, step limits {limits}, job {fj['timeout-minutes']} min")
     claim("S11 output", fj.get("outputs", {}).get("outcome") == "${{ steps.minimise.outputs.outcome || steps.run.outputs.outcome }}", f"outputs {fj.get('outputs')}")
     home = [s.get("env", {}).get("FBX_FUZZ_HOME") for s in jobs["fuzz-journal"]["steps"] if "fuzz_journal.py run" in str(s.get("run", ""))]
-    claim("S8 home", home == ["/srv/data/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
+    claim("S8 home", home == ["${{ runner.temp }}/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
     home = [s.get("env", {}).get("FBX_FUZZ_HOME") for s in steps if "fuzz_journal.py minimise " in str(s.get("run", ""))]
-    claim("S8 home minimise", home == ["/srv/data/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
+    claim("S8 home minimise", home == ["${{ runner.temp }}/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
 
     if fails:
         for f in fails:
