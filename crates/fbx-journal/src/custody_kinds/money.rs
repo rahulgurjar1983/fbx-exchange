@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::{AMOUNT_BOUND, InputsOrNonce};
-use crate::custody::{TETHER_CONTRACT, canonical_address};
+use crate::custody::TETHER_CONTRACT;
 use crate::error::JournalError;
 use crate::kinds::decimal;
-use crate::transaction::bitcoin_script_address_on;
+use crate::transaction::bitcoin_script_address;
 
 const MAX_TERMS_INPUTS: usize = 1_000;
 const MAX_TERMS_OUTPUTS: usize = 1_000;
@@ -112,6 +112,12 @@ fn eth_address(address: &str) -> bool {
             .skip(2)
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && !address.bytes().skip(2).all(|b| b == b'0')
+}
+
+fn usdt_mainnet_address(address: &str) -> bool {
+    crate::custody::MAINNET_RAILS
+        .iter()
+        .any(|rail| rail.starts_with("USDT/") && crate::custody::canonical_address(rail, address))
 }
 
 #[expect(
@@ -241,7 +247,7 @@ fn check_bitcoin(
         ));
     }
     let pays_destination = |script: &[u8]| {
-        bitcoin_script_address_on(script, "bitcoin").as_deref() == Some(destination)
+        bitcoin_script_address(script).as_deref() == Some(destination)
     };
     if kind == "cancel" {
         if !scripts.iter().all(|script| pays_destination(script)) {
@@ -296,13 +302,13 @@ fn check_ethereum(
     if terms.nonce > crate::record::MAX_JSON_INT {
         return Err(JournalError::new("nonce too large", terms.nonce));
     }
-    if !canonical_address("USDT/ethereum", &terms.sender) {
+    if !usdt_mainnet_address(&terms.sender) {
         return Err(JournalError::new(
             "an Ethereum authorization's sender is not a mainnet canonical address",
             terms.sender.as_str(),
         ));
     }
-    if !canonical_address("USDT/ethereum", destination) {
+    if !usdt_mainnet_address(destination) {
         return Err(JournalError::new(
             "an Ethereum authorization's destination is not a mainnet canonical address",
             destination,

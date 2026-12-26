@@ -2880,7 +2880,7 @@ impl Ledgers {
                 }
             }
             fbx_journal::AttemptTerms::Ethereum(ethereum) => {
-                if w.rail != "USDT/ethereum" {
+                if w.asset != Asset::Usdt || !ethereum_network(network(&w.rail)) {
                     return Err(WriterError::refused(
                         "a USDT authorization's terms belong to USDT/ethereum",
                     ));
