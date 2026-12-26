@@ -144,9 +144,9 @@ def export_repo(tmp, name, extra=None, gen=GEN):
     repo = tmp / name
     repo.mkdir()
     git(repo, "init", "-q")
-    files = {**CLEAN, "check/repodocs.py": gen, "deploy/private.sh": "true\n", "export/public-paths.txt": public_paths(),
-             "export/private-paths.txt": "", "export/overlay/.gitkeep": "", "export/overlay/SETTINGS.md": "# operator only\n",
-             **{f"export/overlay/{k}": v for k, v in OVERLAY.items()}, **(extra or {})}
+    files = {**CLEAN, "check/repodocs.py": gen, "deploy/private.sh": "true\n", "deploy/private@.service": "true\n",
+             "export/public-paths.txt": public_paths(), "export/private-paths.txt": "", "export/overlay/.gitkeep": "",
+             "export/overlay/SETTINGS.md": "# operator only\n", **{f"export/overlay/{k}": v for k, v in OVERLAY.items()}, **(extra or {})}
     files["export/private-paths.txt"] = private_paths(files)
     write(repo, files)
     (repo / "check/run.py").chmod(0o755)
