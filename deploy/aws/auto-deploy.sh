@@ -60,7 +60,7 @@ fields = lines[0].split(" ")
 if len(fields) != 4 or not all(fields):
     drop()
 stops, commit, when, updated = fields
-if not re.fullmatch(r"[A-Za-z0-9:,._-]+", stops) or not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[A-Za-z0-9:._+-]+", when) or not re.fullmatch(r"[A-Za-z0-9:._+-]+", updated):
+if not all(re.fullmatch(r"[A-Za-z0-9_.:/=+@()-]+", part) for part in stops.split(",")) or not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[A-Za-z0-9:._+-]+", when) or not re.fullmatch(r"[A-Za-z0-9:._+-]+", updated):
     drop()
 print(stops, commit, when, updated)
 PY
@@ -86,14 +86,10 @@ PY
 write_accepted() {
   local n="$1" stops="$2" commit="$3" updated="$4" tmp
   [ -n "$updated" ] && [[ "$updated" =~ ^[A-Za-z0-9:._+-]+$ ]] || stop "could not read the deploy-halt issue's updated time for deploy-halt #$n"
-  if [ ! -d "$logs" ]; then
-    mkdir -p "$logs" 2>/dev/null || stop "could not create the deploy state directory for the accepted stops"
-    chmod 700 "$logs" 2>/dev/null || stop "could not make the deploy state directory owner-only"
-  fi
-  if [ ! -d "$accepted" ]; then
-    mkdir -p "$accepted" 2>/dev/null || stop "could not create the accepted-stops directory for deploy-halt #$n"
-    chmod 700 "$accepted" 2>/dev/null || stop "could not make the accepted-stops directory owner-only"
-  fi
+  mkdir -p "$logs" 2>/dev/null || stop "could not create the deploy state directory for the accepted stops"
+  chmod 700 "$logs" 2>/dev/null || stop "could not make the deploy state directory owner-only"
+  mkdir -p "$accepted" 2>/dev/null || stop "could not create the accepted-stops directory for deploy-halt #$n"
+  chmod 700 "$accepted" 2>/dev/null || stop "could not make the accepted-stops directory owner-only"
   tmp="$(mktemp "$accepted/.tmp.XXXXXX" 2>/dev/null)" || stop "could not write the accepted stops for deploy-halt #$n; nothing is deployed"
   if ! printf '%s %s %s %s\n' "$stops" "$commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$updated" > "$tmp" 2>/dev/null; then
     rm -f "$tmp"
