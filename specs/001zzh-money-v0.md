@@ -713,6 +713,48 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
    more to move than it is worth may be left by the owner's choice and is listed in the final
    reconciliation (V17.3). V21.2's gate stays the proof and is not yet passed.
 
+## 2a. Preflight inputs (slice S2)
+
+`check/money_preflight.py` judges one launch or one house funding only from the files named on its
+command line; it reads no environment, makes no network call and makes no transfer:
+
+```
+python3 -I check/money_preflight.py --now <time> --config <stack.json> --journal <journal.json> \
+  --funding <funding.json> --prices-a <a.json> --prices-b <b.json> --approval <approval.json> \
+  --go <go.json> --rehearsals <rehearsals.json> --decisions <decisions.json> --verifier <verifier.json>
+```
+
+Every input is one small JSON object with exactly these keys. A missing, unreadable or malformed
+input refuses. Times are RFC 3339 UTC strings ending `Z`; amounts are JSON integers in base units
+(sat, micro-USDT, wei); prices are decimal strings compared with `Decimal`, never floats. `now` is
+the single time every age and future check compares against.
+
+- `stack.json` (S1b, the launch check): `faucet` (bool), `certification_liquidity` (bool),
+  `certification_key_command` (string; empty is none), `invite_file_bytes` (int at least 0),
+  `quoting_bot` (`configured`, `running`, `holds_key`, each bool), `max_fee_per_gas_wei` (int at
+  least 0, V16.3's F).
+- `journal.json` (the funding slice, S3): `launch_hash` (64 lowercase hex), `last_seq` (int),
+  `enrolled_accounts` (list of strings), `launch_limits` and each `limits_changes[].limits` (`BTC`
+  and `USDT`, each `deposit_day`, `day`, `exchange_day`, `net` as ints), `limits_changes` (list of
+  `{seq, limits}` in record order), and `reconciliations` (list of `{time, clean}`). A
+  `limits_changed` narrows when both assets' caps are at or under the previous limits and at least
+  one is lower.
+- `funding.json` (the funding slice, S3): `transfer_id` (string), `btc_house_sat`,
+  `btc_deposit_sat`, `usdt_house_micros`, `usdt_deposit_micros`, `eth_house_wei` (ints). The
+  preflight prices the totals (V16.1) at BTC = the highest of both sources' `btc_reference` and
+  `btc_hour_high`, ETH = the higher of both sources' `eth`, USDT = 1; a source older than 5 minutes,
+  in the future or missing is no price.
+- `prices-a.json` and `prices-b.json` (the funding slice's price reader, S3): `source` (string),
+  `time`, `btc_reference`, `btc_hour_high`, `eth` (decimal strings).
+- `approval.json` (S1b, kept with the launch hash, V3): `launch_hash`, `approved` (bool), `time`.
+- `go.json` (the funding slice, S3, one per transfer, V3): `transfer_id`, `go` (bool), `time`.
+- `rehearsals.json` (the rehearsal tooling, plan gates 11 and 12): `dress` and `recovery`, each
+  `{passed (bool), time}`.
+- `decisions.json` (the owner's gate-10 record, made before launch; no network call): `issue_518`
+  and `issue_521`, each `{closed_by (merged_change, owner_decision or null), reference (string)}`.
+- `verifier.json` (the verifier status command of specs 1n and 1zzd): `seq` (int) and
+  `verified_at`; missing, older than 5 minutes, in the future or below `last_seq` refuses.
+
 ## 3. Deferred, and what brings each back (plan section 5)
 
 | Deferred | Brought back by |
