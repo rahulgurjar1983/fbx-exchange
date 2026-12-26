@@ -1447,9 +1447,7 @@ async fn a_money_v0_launch_without_a_data_dir_refuses_before_the_lease() {
     )
     .await;
     assert!(
-        !l.x.settings
-            .iter()
-            .any(|(name, _)| name == "FBX_DATA_DIR"),
+        !l.x.settings.iter().any(|(name, _)| name == "FBX_DATA_DIR"),
         "the start names no data directory"
     );
     let stderr = refused_at_start(&mut l.x).await;

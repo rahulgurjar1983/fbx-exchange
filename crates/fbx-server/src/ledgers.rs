@@ -7860,10 +7860,7 @@ mod tests {
         let refused = ledgers
             .book_history(&records[0], &widen)
             .expect_err("widening the narrowed Money cap in the snapshot scan is refused");
-        assert!(
-            refused.contains("above the limits in force"),
-            "{refused}"
-        );
+        assert!(refused.contains("above the limits in force"), "{refused}");
     }
 
     #[test]

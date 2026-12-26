@@ -19935,13 +19935,10 @@ fn a_mainnet_launch_outside_the_money_profile_is_refused() {
 fn a_mainnet_launch_built_without_the_money_profile_is_refused() {
     let money = money_launch_terms();
     let [a, b] = operators();
-    let direct = Custody::new(
-        money.rails().to_vec(),
-        [operator_key(&a), operator_key(&b)],
-    )
-    .expect("the mainnet rails")
-    .with_limits(*money.limits())
-    .expect("the Money v0 limits");
+    let direct = Custody::new(money.rails().to_vec(), [operator_key(&a), operator_key(&b)])
+        .expect("the mainnet rails")
+        .with_limits(*money.limits())
+        .expect("the Money v0 limits");
     assert_eq!(direct.rails(), money.rails());
     assert_eq!(direct.limits(), money.limits());
     let refused = fbx_server::pilot_launch_refusal(&direct)
