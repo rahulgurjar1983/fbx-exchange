@@ -43,17 +43,29 @@ GATE = "ci-gate"
 CHANGES = "changes"
 DOCS = "docs"
 ALWAYS = {CHANGES, DOCS, GATE}
-DECIDED_IF = "${{{{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), '{}') }}}}"
+PR_TYPES = ["opened", "synchronize", "reopened", "ready_for_review"]
+DRAFT_ON = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"
+DRAFT_GUARD = "(github.event_name != 'pull_request' || !github.event.pull_request.draft)"
+GATE_DRAFT_NOTE = "draft: heavy jobs not run; mark ready for the full run"
+GATE_DRAFT_RUN = f'echo "{GATE_DRAFT_NOTE}" >> "$GITHUB_STEP_SUMMARY"'
 ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
-GATE_WITH = {
-    "jobs": "${{ toJSON(needs) }}",
-    "allowed-skips": "${{ join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}",
-}
 PYTHON_LINK = 'mkdir -p "$RUNNER_TEMP/python-link"\nln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"\necho "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"'
 CHANGES_RUN = 'check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"'
 CHANGES_ENV = {"BASE": "${{ github.event.pull_request.base.sha }}", "HEAD": "${{ github.event.pull_request.head.sha }}"}
 CHANGES_OUTPUTS = {"skip": "${{ steps.decide.outputs.skip }}"}
 CHECKOUT = "actions/checkout"
+
+
+def decided_if(job_id, heavy):
+    skip = "!contains(fromJSON(needs.changes.outputs.skip || '[]'), '" + job_id + "')"
+    return "${{ " + (DRAFT_GUARD + " && " if heavy else "") + skip + " }}"
+
+
+def gate_with(heavy):
+    names = ",".join(sorted(heavy))
+    allowed = ("${{ github.event_name == 'pull_request' && github.event.pull_request.draft && '"
+               + names + "' || join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}")
+    return {"jobs": "${{ toJSON(needs) }}", "allowed-skips": allowed}
 CLASS_TABLE = Path("check") / "ci_classes.toml"
 FULL_PATHS = [
     ".github/workflows/ci.yml", ".github/workflows/new.yml", "check/ci_changes.sh", "check/ci_classes.py", "check/ci_classes.toml",
@@ -356,9 +368,9 @@ def gate_problems(jobs, name):
     if needs_of(gate) != others:
         found.append(f"{where}: needs {sorted(needs_of(gate))}, not every other job {sorted(others)}")
     steps = gate.get("steps")
-    if not isinstance(steps, list) or len(steps) != 4:
-        return found + [f"{where}: steps are not exactly a checkout, {SLOT_STEP!r}, the python link and {ALLS_GREEN}"]
-    checkout, slot, link, verdict = steps
+    if not isinstance(steps, list) or len(steps) != 5:
+        return found + [f"{where}: steps are not exactly a checkout, {SLOT_STEP!r}, the python link, the draft note and {ALLS_GREEN}"]
+    checkout, slot, link, note, verdict = steps
     if not isinstance(checkout, dict) or str(checkout.get("uses", "")).partition("@")[0] != CHECKOUT or set(checkout) - {"uses", "with"} \
             or checkout.get("with") != {"persist-credentials": False}:
         found.append(f"{where}: its first step is not {CHECKOUT} with persist-credentials false, which the step shell {STEP_SHELL!r} needs: {checkout!r}")
@@ -366,10 +378,14 @@ def gate_problems(jobs, name):
         found.append(f"{where}: its second step is not {SLOT_STEP!r}: {slot!r}")
     if not isinstance(link, dict) or not set(link) <= {"name", "run"} or str(link.get("run", "")).strip() != PYTHON_LINK:
         found.append(f"{where}: its third step is not the python link alls-green needs: {link!r}")
+    if not isinstance(note, dict) or not set(note) <= {"name", "if", "run"} or note.get("if") != DRAFT_ON \
+            or str(note.get("run", "")).strip() != GATE_DRAFT_RUN:
+        found.append(f"{where}: its fourth step is not the draft note {GATE_DRAFT_NOTE!r} shown only on a draft: {note!r}")
+    want = gate_with(set(jobs) - ALWAYS)
     if not isinstance(verdict, dict) or not set(verdict) <= {"name", "uses", "with"} or verdict.get("uses") != ALLS_GREEN:
-        found.append(f"{where}: its fourth step is not {ALLS_GREEN} alone: {verdict!r}")
-    elif verdict.get("with") != GATE_WITH:
-        found.append(f"{where}: alls-green's inputs are {verdict.get('with')!r}, not {GATE_WITH!r}")
+        found.append(f"{where}: its fifth step is not {ALLS_GREEN} alone: {verdict!r}")
+    elif verdict.get("with") != want:
+        found.append(f"{where}: alls-green's inputs are {verdict.get('with')!r}, not {want!r}, so a draft cannot report success for the light jobs alone")
     return found
 
 
@@ -430,8 +446,11 @@ def decided_problems(jobs, name):
             if job_id != GATE and condition is not None:
                 found.append(f"{where}: has if {condition!r}; {sorted(ALWAYS - {GATE})} run on every event")
             continue
-        if condition != DECIDED_IF.format(job_id):
-            found.append(f"{where}: if is {condition!r}, not {DECIDED_IF.format(job_id)!r}, so it could be skipped other than by the class decision")
+        heavy = job_id not in ALWAYS
+        want = decided_if(job_id, heavy)
+        if condition != want:
+            by = "the class decision and the draft condition" if heavy else "the class decision"
+            found.append(f"{where}: if is {condition!r}, not {want!r}, so it could be skipped other than by {by}")
         if CHANGES not in needs_of(job):
             found.append(f"{where}: does not need {CHANGES!r}, whose answer decides it")
     return found
@@ -465,6 +484,13 @@ def class_table_problems(jobs, root):
         if missing:
             found.append(f"{CLASS_TABLE}: {path} is class {got!r} by the entry {entry!r}, which leaves out {missing}, jobs that build, test or start the crates")
     return found
+
+
+def trigger_problems(workflow, name):
+    pr = triggers(workflow).get("pull_request")
+    if pr != {"types": PR_TYPES}:
+        return [f"{name}: pull_request trigger is {pr!r}, not types {PR_TYPES!r}, so marking a draft ready may not start a run"]
+    return []
 
 
 def pull_request_problems(jobs, name, root):
@@ -737,6 +763,8 @@ def workflow_problems(workflow, name, root=ROOT):
             if isinstance(job, dict) and "permissions" in job and not (job_id in held and job_id not in ALWAYS and job["permissions"] == HELD_GRANTS):
                 found.append(f"{name} job {job_id}: the gated workflow also runs on pull requests, so only a job of the scheduled class, which no pull request "
                              f"starts, may ask for permissions, and only for {HELD_GRANTS!r}")
+    if "pull_request" in on:
+        found += trigger_problems(workflow, name)
     if "pull_request" in on or "pull_request_target" in on:
         found += pull_request_problems(jobs, name, root)
     gated = "pull_request" in on or "pull_request_target" in on

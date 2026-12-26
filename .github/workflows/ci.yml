@@ -2,6 +2,7 @@ name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   schedule:
@@ -91,7 +92,7 @@ jobs:
 
   quick:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'quick') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'quick') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 20
     env:
@@ -168,7 +169,7 @@ jobs:
 
   check:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'check') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'check') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 45
     env:
@@ -262,7 +263,7 @@ jobs:
 
   selftests:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'selftests') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'selftests') }}
     runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 45
     env:
@@ -349,7 +350,7 @@ jobs:
 
   docker-smoke:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'docker-smoke') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'docker-smoke') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 40
     env:
@@ -376,7 +377,7 @@ jobs:
 
   page-main:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-main') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-main') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 40
     env:
@@ -417,7 +418,7 @@ jobs:
 
   page-funds:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-funds') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-funds') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 70
     env:
@@ -438,7 +439,7 @@ jobs:
 
   deploy-records:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-records') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-records') }}
     runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 75
     env:
@@ -487,7 +488,7 @@ jobs:
 
   deploy-host:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-host') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-host') }}
     runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 75
     env:
@@ -536,7 +537,7 @@ jobs:
 
   deploy-node:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-node') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-node') }}
     runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 20
     env:
@@ -584,7 +585,7 @@ jobs:
 
   deploy-cert:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-cert') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-cert') }}
     runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 40
     env:
@@ -640,7 +641,7 @@ jobs:
 
   fuzz-smoke:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'fuzz-smoke') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'fuzz-smoke') }}
     runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 30
     env:
@@ -676,7 +677,7 @@ jobs:
 
   upgrade-rehearsal:
     needs: changes
-    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'upgrade-rehearsal') }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'upgrade-rehearsal') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 60
     permissions:
@@ -726,7 +727,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/python-link"
           ln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"
           echo "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"
+      - name: a draft run leaves the heavy jobs out
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: 'echo "draft: heavy jobs not run; mark ready for the full run" >> "$GITHUB_STEP_SUMMARY"'
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35
         with:
           jobs: ${{ toJSON(needs) }}
-          allowed-skips: ${{ join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}
+          allowed-skips: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'check,deploy-cert,deploy-host,deploy-node,deploy-records,docker-smoke,fuzz-smoke,page-funds,page-main,quick,selftests,upgrade-rehearsal' || join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}

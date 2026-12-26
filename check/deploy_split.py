@@ -19,6 +19,11 @@ BRANCH = re.compile(r"^  ([a-z*]+)\) (.*) ;;$")
 HEADER_OK = re.compile(r"^(set -|shopt -s |[a-z_]+=|  AWS_CONFIG_FILE=|for tool in |  command -v |done$)")
 HEADER_SUBSTITUTION = {"root"}
 GATE = "ci-gate"
+DRAFT_GUARD = "(github.event_name != 'pull_request' || !github.event.pull_request.draft)"
+
+
+def decided_if(job_id):
+    return "${{ " + DRAFT_GUARD + " && !contains(fromJSON(needs.changes.outputs.skip || '[]'), '" + job_id + "') }}"
 
 
 def ends_part(lines, number):
@@ -117,7 +122,7 @@ def workflow_problems(parts, workflow_text, classes):
     for job_id in ids:
         if job_id not in needs:
             found.append(f"{WORKFLOW}: {GATE} does not wait for {job_id}")
-        want = "${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), '" + job_id + "') }}"
+        want = decided_if(job_id)
         if jobs[job_id].get("if") != want:
             found.append(f"{WORKFLOW}: job {job_id} is not decided by its own name in the change classes")
     if len(ids) >= 2:
