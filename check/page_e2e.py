@@ -294,8 +294,12 @@ def mainnet_page():
             r = compose(project, env, "up", "-d", "--quiet-pull", "--build", "install", check=False, timeout=2400, files=MAINNET_FILES)
             if r.returncode != 0:
                 fail(f"the mainnet stack's install did not start: {r.stderr[-2000:]}")
-            r = compose(project, env, "wait", "install", check=False, timeout=600, files=MAINNET_FILES)
-            if r.returncode != 0:
+            r = compose(project, env, "ps", "-a", "-q", "install", check=False, timeout=60, files=MAINNET_FILES)
+            ids = r.stdout.split()
+            if r.returncode != 0 or len(ids) != 1:
+                fail(f"the mainnet stack's install is not one container: ps exited {r.returncode} naming {ids}: {r.stderr.strip()[-1000:]}")
+            r = subprocess.run(["docker", "wait", ids[0]], env=env, capture_output=True, text=True, timeout=600)
+            if r.returncode != 0 or r.stdout.strip() != "0":
                 own = compose(project, env, "logs", "--no-color", "--tail", "80", "install", check=False, files=MAINNET_FILES).stdout
                 states = compose(project, env, "ps", "-a", "--format", "{{.Service}} {{.State}} {{.Status}}", check=False,
                                  files=MAINNET_FILES).stdout
