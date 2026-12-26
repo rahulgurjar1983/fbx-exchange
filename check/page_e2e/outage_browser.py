@@ -225,7 +225,8 @@ def keeps_session(t):
     b.heading(page, "Trading")
     page.reload()
     b.heading(page, "Temporarily unavailable")
-    expect(page.get_by_text("the exchange is restarting; you stay signed in", exact=True)).to_be_visible()
+    expect(page.get_by_text("the exchange is restarting", exact=True)).to_be_visible()
+    expect(connection(page)).not_to_contain_text("you stay signed in")
     reloaded = time.monotonic()
     whoami = [e for e in stand.since(reloaded - 1) if e[2] == "/auth/sessions/whoami"]
     armed = time.monotonic()
@@ -659,6 +660,26 @@ def second_factor_restart(t):
     ctx.close()
 
 
+def unknown_session_restart(run):
+    ctx, page = run.context()
+    ctx.add_init_script(WATCH_SIGN_IN)
+    stand = Stand(page)
+    stand.rules = [(anything, typed("stopped", "unknown", 2, "stopped"))]
+    page.goto("/")
+    b.heading(page, "Temporarily unavailable")
+    expect(page.get_by_text("the exchange is restarting", exact=True)).to_be_visible()
+    expect(connection(page)).not_to_contain_text("you stay signed in")
+    expect(page.locator("body")).not_to_contain_text("you stay signed in")
+    never_signed_in(page)
+    armed = time.monotonic()
+    wait_for(page, "two /v1/status polls after a failed start-up session read",
+             lambda: len(entries(stand, "GET", STATUS, armed)) >= 2)
+    never_signed_in(page)
+    stand.clear()
+    b.heading(page, "Sign in")
+    ctx.close()
+
+
 def backs_off(t):
     page, stand = t.page, t.stand
     b.settled(page)
@@ -844,6 +865,8 @@ def checks(browser, repeat=1):
     case = password_change_elsewhere(t, True)
     b.passed(f"a_csrf_refresh_answered_401_ends_the_session_and_sends_the_pending_order_no_more ({case})")
     ctx.close()
+    unknown_session_restart(run)
+    b.passed("a_visitor_who_never_signed_in_is_not_told_they_stay_signed_in: a failed whoami at start-up shows the exchange is restarting with no claim that the visitor stays signed in, no Sign in screen during the outage, and Sign in once the status serves again")
     if CONTRAST.problems or not CONTRAST.count:
         b.fail(f"V4c outage_states_meet_wcag_aa_as_rendered: {CONTRAST.problems[:12] or 'nothing was measured'}")
     b.passed(f"V4c outage_states_meet_wcag_aa_as_rendered: {CONTRAST.count} readings in light and dark; lowest {CONTRAST.summary()}")
