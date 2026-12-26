@@ -27,7 +27,7 @@ IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid", "GIT_COMMITTER
          "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0", "GIT_CONFIG_KEY_1": "maintenance.auto", "GIT_CONFIG_VALUE_1": "false"}
 
 FAKE_GH = """#!{python} -I
-import json, os, re, subprocess, sys
+import json, os, re, subprocess, sys, time
 from urllib.parse import parse_qs, urlsplit
 path = os.path.join(os.environ["FAKE"], "gh.json")
 st = json.load(open(path))
@@ -96,7 +96,7 @@ elif args[:2] == ["workflow", "run"]:
     if pos != ["upgrade-snapshots.yml"]:
         die(f"could not find any workflows named {{pos}}")
     st["dispatches"].append({{"workflow": pos[0], "ref": o.get("ref")}})
-    st["runs"].append({{"id": 7000 + len(st["runs"]), "workflow": pos[0], "head_sha": st["main"], "status": "queued", "conclusion": None, "event": "workflow_dispatch"}})
+    st["runs"].append({{"id": 7000 + len(st["runs"]), "workflow": pos[0], "head_sha": st["main"], "status": "queued", "conclusion": None, "event": "workflow_dispatch", "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}})
     save()
 elif args[:1] == ["api"]:
     pos, o = flags(args[1:], {{"-X": "method", "--method": "method", "--input": "input"}}, 1)
@@ -241,29 +241,31 @@ sys.exit(int((fake / f"{name}-rc").read_text()) if (fake / f"{name}-rc").exists(
 
 FAKE_EVIDENCE = """import json, os, re, sys
 from pathlib import Path
-fake = Path(os.environ["FAKE"])
-args = sys.argv[1:]
-with open(fake / "evidence-calls.jsonl", "a") as f:
-    f.write(json.dumps(args) + "\\n")
-with open(fake / "order", "a") as f:
-    f.write("evidence " + (args[0] if args and args[0] in ("needs-snapshots", "page") else "gate") + "\\n")
-sha = re.compile(r"[0-9a-f]{40}")
-if len(args) == 4 and args[0] == "page" and all(sha.fullmatch(a) for a in args[1:]):
-    p = fake / "page-evidence"
-    said = p.read_text().strip() if p.exists() else "yes"
-    print(said + ": the stand-in's page answer")
-    sys.exit({"yes": 0, "no": 1, "full": 3}[said])
-if len(args) == 3 and args[0] == "needs-snapshots" and all(sha.fullmatch(a) for a in args[1:]):
-    p = fake / "needs"
-    print(p.read_text().strip() if p.exists() else "no no journal or snapshot format path changed")
-    sys.exit(0)
-if len(args) == 1 and sha.fullmatch(args[0]):
-    p = fake / "evidence"
-    yes = (p.read_text().strip() if p.exists() else "yes") == "yes"
-    print(("yes: " if yes else "no: ") + "the stand-in's answer")
-    sys.exit(0 if yes else 1)
-print("usage: ci_release_evidence.sh <40-hex commit sha> | needs-snapshots <from> <to>", file=sys.stderr)
-sys.exit(2)
+FRESH_S = 36 * 3600
+if __name__ == "__main__":
+    fake = Path(os.environ["FAKE"])
+    args = sys.argv[1:]
+    with open(fake / "evidence-calls.jsonl", "a") as f:
+        f.write(json.dumps(args) + "\\n")
+    with open(fake / "order", "a") as f:
+        f.write("evidence " + (args[0] if args and args[0] in ("needs-snapshots", "page") else "gate") + "\\n")
+    sha = re.compile(r"[0-9a-f]{40}")
+    if len(args) == 4 and args[0] == "page" and all(sha.fullmatch(a) for a in args[1:]):
+        p = fake / "page-evidence"
+        said = p.read_text().strip() if p.exists() else "yes"
+        print(said + ": the stand-in's page answer")
+        sys.exit({"yes": 0, "no": 1, "full": 3}[said])
+    if len(args) == 3 and args[0] == "needs-snapshots" and all(sha.fullmatch(a) for a in args[1:]):
+        p = fake / "needs"
+        print(p.read_text().strip() if p.exists() else "no no journal or snapshot format path changed")
+        sys.exit(0)
+    if len(args) == 1 and sha.fullmatch(args[0]):
+        p = fake / "evidence"
+        yes = (p.read_text().strip() if p.exists() else "yes") == "yes"
+        print(("yes: " if yes else "no: ") + "the stand-in's answer")
+        sys.exit(0 if yes else 1)
+    print("usage: ci_release_evidence.sh <40-hex commit sha> | needs-snapshots <from> <to>", file=sys.stderr)
+    sys.exit(2)
 """
 
 FAKE_AUTO_INPUT = """import json, os, re, sys
@@ -570,6 +572,24 @@ def snapshots_needed(tmp):
         problems.append(f"a successful run on main's head that this deploy did not start and that does not qualify should start one fresh run and never fall through to the gate: {rc} {s.state()['dispatches']} {out[-300:]}")
     if [c for c in s.lines("evidence-calls.jsonl") if len(c) == 1]:
         problems.append(f"needs-snapshots yes must never reach the evidence gate: {s.lines('evidence-calls.jsonl')}")
+    d = Rig(tmp / "snapshots-stale-dispatch")
+    d.touch("needs", "yes the newest snapshot run on main's head ended more than 36 h ago")
+    d.run("upgrade-snapshots.yml", d.to, event="workflow_dispatch")
+    st = d.state()
+    st["runs"][-1]["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 40 * 3600))
+    d.save(st)
+    rc, out = d.go()
+    if rc != 0 or d.state()["dispatches"] != [{"workflow": "upgrade-snapshots.yml", "ref": "main"}] or "WAIT upgrade-snapshots started" not in out.splitlines() or d.calls():
+        problems.append(f"a successful snapshot dispatch on main's head older than the freshness limit should start a fresh run and print WAIT: {rc} {d.state()['dispatches']} {out[-300:]}")
+    u = Rig(tmp / "snapshots-undated-dispatch")
+    u.touch("needs", "yes the run has no end time")
+    u.run("upgrade-snapshots.yml", u.to, event="workflow_dispatch")
+    st = u.state()
+    st["runs"][-1].pop("updated_at", None)
+    u.save(st)
+    rc, out = u.go()
+    if rc != 1 or u.state()["dispatches"] or u.calls() or u.open_issues():
+        problems.append(f"a successful snapshot dispatch on main's head with no end time should end the run 1 and never start another: {rc} {u.state()['dispatches']} {out[-300:]}")
     for conclusion in ("failure", "cancelled", "timed_out"):
         f = Rig(tmp / f"snapshots-{conclusion}")
         f.touch("needs", "yes Cargo.lock changed")
