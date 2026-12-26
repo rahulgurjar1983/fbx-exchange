@@ -675,7 +675,13 @@ fn start_launches_mainnet(
     start: &launch_terms::Start,
 ) -> bool {
     launch.map_or_else(
-        || matches!(start, launch_terms::Start::Launch(terms) if terms.is_mainnet()),
+        || {
+            matches!(
+                start,
+                launch_terms::Start::Launch(terms)
+                    if terms.is_pilot_rules() && !terms.is_rehearsal()
+            )
+        },
         fbx_io::launches_mainnet,
     )
 }
