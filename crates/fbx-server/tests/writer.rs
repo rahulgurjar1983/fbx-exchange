@@ -20002,20 +20002,22 @@ async fn a_narrowed_money_limit_cannot_be_widened_again() {
     let generation = records[0].position.generation();
     let limits = *terms.limits();
     let btc = limits.get(Asset::Btc);
-    let narrowed = limits.with(
-        Asset::Btc,
-        AssetLimits {
-            day: Some(10_000),
-            ..btc
-        },
-    );
+    let btc_day = |day: u128| {
+        limits.with(
+            Asset::Btc,
+            AssetLimits {
+                day: Some(day),
+                ..btc
+            },
+        )
+    };
     writer
         .change_limits(
-            mainnet_limits_signed_by(&operators(), &narrowed, 1, launch, generation),
+            mainnet_limits_signed_by(&operators(), &btc_day(20_000), 1, launch, generation),
             UtcMicros::new(T0 + 2_000),
         )
         .await
-        .expect("lowering BTC day to 10,000 sat is taken");
+        .expect("lowering BTC day to 20,000 sat is taken");
     let refused = writer
         .change_limits(
             mainnet_limits_signed_by(&operators(), &limits, 2, launch, generation),
@@ -20027,20 +20029,45 @@ async fn a_narrowed_money_limit_cannot_be_widened_again() {
         refused.to_string().contains("above the limits in force"),
         "{refused}"
     );
-    let lower = limits.with(
-        Asset::Btc,
+    let before = writer.records().await.expect("records");
+    let usdt_day = limits.with(
+        Asset::Usdt,
         AssetLimits {
-            day: Some(9_000),
-            ..btc
+            day: Some(999_999),
+            ..limits.get(Asset::Usdt)
         },
+    );
+    for (what, below) in [
+        ("BTC day 9,999 sat", btc_day(9_999)),
+        (
+            "USDT day 999,999 micro-USDT",
+            usdt_day.with(Asset::Btc, btc_day(20_000).get(Asset::Btc)),
+        ),
+    ] {
+        let refused = writer
+            .change_limits(
+                mainnet_limits_signed_by(&operators(), &below, 3, launch, generation),
+                UtcMicros::new(T0 + 5_000),
+            )
+            .await
+            .expect_err("a withdrawal cap below its rail's minimum is refused");
+        assert!(
+            refused.to_string().contains("below its rail's minimum"),
+            "{what}: {refused}"
+        );
+    }
+    assert_eq!(
+        writer.records().await.expect("records"),
+        before,
+        "the refused changes write nothing"
     );
     writer
         .change_limits(
-            mainnet_limits_signed_by(&operators(), &lower, 3, launch, generation),
+            mainnet_limits_signed_by(&operators(), &btc_day(10_000), 3, launch, generation),
             UtcMicros::new(T0 + 6_000),
         )
         .await
-        .expect("a further lowering is still taken");
+        .expect("a further lowering to the rail's minimum is still taken");
     writer.release().await.expect("a clean stop");
 }
 
@@ -20048,12 +20075,17 @@ async fn a_narrowed_money_limit_cannot_be_widened_again() {
 async fn a_money_journal_launch_is_accepted_and_replays() {
     let w = world().await;
     let terms = money_launch_terms();
-    let writer = w
+    let mut writer = w
         .start_format_2_with("a", terms.clone())
         .await
         .expect("a Money v0 launch");
     assert!(writer.mainnet());
-    assert!(!writer.faucet_payable());
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    let refused = writer
+        .handle(Request::Faucet(A, 0), UtcMicros::new(T0 + 1_000), REF)
+        .await
+        .expect_err("the faucet pays nothing on a Money v0 journal");
+    assert_eq!(refused.reason(), Some(Reason::Mainnet), "{refused}");
     let records = writer.records().await.expect("records");
     let launch = &records[0];
     assert!(
@@ -20138,6 +20170,76 @@ async fn a_money_journal_restart_replays_to_the_same_state() {
     .expect("the Money v0 journal replays from its launch");
     assert_eq!(replayed.records().await.expect("records"), records);
     assert_eq!(replayed.engine(), &engine);
+}
+
+#[tokio::test]
+async fn a_narrowed_money_journal_restores_with_its_caps_lowered() {
+    let w = world().await;
+    let terms = money_launch_terms();
+    let mut writer = w
+        .start_format_2_with("a", terms.clone())
+        .await
+        .expect("a Money v0 launch");
+    let records = writer.records().await.expect("records");
+    let launch = records[0].hash().expect("hash");
+    let generation = records[0].position.generation();
+    let limits = *terms.limits();
+    let narrowed = limits.with(
+        Asset::Btc,
+        AssetLimits {
+            day: Some(20_000),
+            ..limits.get(Asset::Btc)
+        },
+    );
+    writer
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &narrowed, 1, launch, generation),
+            UtcMicros::new(T0 + 2_000),
+        )
+        .await
+        .expect("lowering BTC day to 20,000 sat is taken");
+    let at = writer.snapshot(SNAP).await.expect("a Money v0 snapshot");
+    writer.release().await.expect("a clean stop");
+    let mut restored = w
+        .start_format_2_with("b", terms.clone())
+        .await
+        .expect("the narrowed Money v0 snapshot restores");
+    assert_eq!(restored.restored_from(), Some(at));
+    let refused = restored
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &limits, 2, launch, generation),
+            UtcMicros::new(T0 + 3_000_000),
+        )
+        .await
+        .expect_err("a restored Money v0 journal keeps its narrowed cap");
+    assert!(
+        refused.to_string().contains("above the limits in force"),
+        "{refused}"
+    );
+    restored.release().await.expect("a clean stop");
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        generation,
+        UtcMicros::new(T0 + 200_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the Money v0 journal replays from its launch");
+    let refused = replayed
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &limits, 2, launch, generation),
+            UtcMicros::new(T0 + 300_000_000),
+        )
+        .await
+        .expect_err("a replayed Money v0 journal keeps its narrowed cap");
+    assert!(
+        refused.to_string().contains("above the limits in force"),
+        "{refused}"
+    );
 }
 
 #[tokio::test]

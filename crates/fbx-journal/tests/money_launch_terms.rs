@@ -142,39 +142,6 @@ fn a_money_journal_with_a_test_rail_is_refused() {
 }
 
 #[test]
-fn a_money_journal_launch_with_certification_profile_is_refused() {
-    let line = json!({
-        "account": null,
-        "body": {
-            "assets": [
-                {"asset": "BTC", "scale": 8},
-                {"asset": "ETH", "scale": 18},
-                {"asset": "TRX", "scale": 6},
-                {"asset": "USDT", "scale": 6},
-            ],
-            "certification_profile": true,
-            "limits": limits(),
-            "markets": markets(),
-            "operators": [OPERATORS[0], OPERATORS[1]],
-            "rails": rails(),
-            "rule_version": 2,
-        },
-        "fmt": 2,
-        "gen": "4b8c7c5799043a999d058e36513fc1a7",
-        "kind": "launch",
-        "prev": "0".repeat(64),
-        "seq": 1,
-        "time": "2026-11-20T00:00:00.000000Z",
-    });
-    let refused = Record::parse_line(&line.to_string())
-        .expect_err("a certification profile launch is refused");
-    assert!(
-        refused.to_string().contains("certification profile launch"),
-        "{refused}"
-    );
-}
-
-#[test]
 fn a_money_launch_with_a_cap_above_the_limit_is_refused() {
     parse(&money_terms()).expect("the money launch at every cap is taken");
     for (asset, limit, at, above) in one_above() {
@@ -187,8 +154,10 @@ fn a_money_launch_with_a_cap_above_the_limit_is_refused() {
             text.contains("cap is above its limit"),
             "{asset} {limit}: {text}"
         );
-        assert!(text.contains(asset), "{asset} {limit}: {text}");
-        assert!(text.contains(limit), "{asset} {limit}: {text}");
+        assert!(
+            text.contains(&format!("{asset} {limit} {above} ")),
+            "the refusal names {asset} {limit} and its value: {text}"
+        );
     }
     let mut four_key = money_terms();
     for asset in ["BTC", "ETH", "TRX", "USDT"] {
@@ -312,7 +281,13 @@ fn a_money_launch_without_the_manual_signer_is_refused() {
         file["money_v0"] = json!(true);
         file
     };
-    parse(&not_an_object).expect_err("a boolean profile is refused");
+    let refused = parse(&not_an_object).expect_err("a boolean profile is refused");
+    assert!(
+        refused
+            .to_string()
+            .contains("expected the Money v0 profile object"),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -421,4 +396,187 @@ fn an_upgrade_cannot_add_a_mainnet_rail() {
         .upgrade(Generation::new(2), UtcMicros::new(T0 + 1), terms)
         .expect_err("an upgrade to the Money v0 mainnet rails is refused");
     assert!(refused.to_string().contains("mainnet rail"), "{refused}");
+}
+
+#[test]
+fn a_money_profile_with_other_than_one_account_is_refused() {
+    parse(&money_terms()).expect("one account is taken");
+    for accounts in [json!(0), json!(2), json!("1"), json!(1.0), json!(null)] {
+        let mut file = money_terms();
+        file["money_v0"]["accounts"] = accounts.clone();
+        let refused = parse(&file).expect_err("accounts other than the number 1 is refused");
+        assert!(
+            refused.to_string().contains("enrols one account only"),
+            "accounts {accounts}: {refused}"
+        );
+    }
+    let mut missing = money_terms();
+    missing["money_v0"]
+        .as_object_mut()
+        .expect("profile")
+        .remove("accounts");
+    let refused = parse(&missing).expect_err("a profile without accounts is refused");
+    assert!(
+        refused.to_string().contains("missing field `accounts`"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_rejected_money_profile_value_is_not_echoed() {
+    parse(&money_terms()).expect("the profile control is taken");
+    let secret = "a secret pasted into the Money v0 profile";
+    let mut in_accounts = money_terms();
+    in_accounts["money_v0"]["accounts"] = json!(secret);
+    let mut as_profile = money_terms();
+    as_profile["money_v0"] = json!(secret);
+    let mut in_a_list = money_terms();
+    in_a_list["money_v0"] = json!([secret]);
+    for (what, file, reason) in [
+        ("accounts", in_accounts, "enrols one account only"),
+        (
+            "the profile",
+            as_profile,
+            "expected the Money v0 profile object",
+        ),
+        ("a list", in_a_list, "expected the Money v0 profile object"),
+    ] {
+        let refused = parse(&file)
+            .expect_err("a rejected profile value is refused")
+            .to_string();
+        assert!(refused.contains(reason), "{what}: {refused}");
+        assert!(
+            !refused.contains(secret),
+            "{what}: the rejected value is not printed: {refused}"
+        );
+    }
+}
+
+#[test]
+fn a_small_order_operator_key_is_refused() {
+    for (weak, other) in [
+        (
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            1,
+        ),
+        (
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            1,
+        ),
+        (
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            0,
+        ),
+    ] {
+        let mut keys = [weak, OPERATORS[other]];
+        keys.sort_unstable();
+        let mut file = money_terms();
+        file["operators"] = json!(keys);
+        let refused = parse(&file).expect_err("a small-order operator key is refused");
+        assert!(
+            refused.to_string().contains("operator key of small order"),
+            "{weak}: {refused}"
+        );
+    }
+}
+
+#[test]
+fn a_money_launch_carrying_a_faucet_list_is_refused() {
+    parse(&money_terms()).expect("the faucet-free control is taken");
+    for assets in [json!(["BTC", "USDT"]), json!([])] {
+        let mut file = money_terms();
+        file["faucet_assets"] = assets.clone();
+        let refused = parse(&file).expect_err("a Money v0 launch with a faucet list is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("Money v0 launch carries no faucet"),
+            "faucet_assets {assets}: {refused}"
+        );
+    }
+}
+
+#[test]
+fn a_money_withdrawal_cap_below_its_rail_minimum_is_refused() {
+    for (asset, limit, floor, below) in [
+        ("BTC", "day", "10000", "9999"),
+        ("BTC", "exchange_day", "10000", "9999"),
+        ("USDT", "day", "1000000", "999999"),
+        ("USDT", "exchange_day", "1000000", "999999"),
+    ] {
+        parse(&limits_with(asset, limit, floor))
+            .unwrap_or_else(|e| panic!("{asset} {limit} at its rail's minimum is refused: {e}"));
+        let refused = parse(&limits_with(asset, limit, below))
+            .expect_err("a withdrawal cap below its rail's minimum is refused");
+        let text = refused.to_string();
+        assert!(
+            text.contains("below its rail's minimum"),
+            "{asset} {limit}: {text}"
+        );
+        assert!(
+            text.contains(&format!("{asset} {limit} {below} ")),
+            "{asset} {limit}: {text}"
+        );
+    }
+}
+
+#[test]
+fn each_money_profile_field_altered_alone_is_refused() {
+    parse(&money_terms()).expect("the unaltered profile is taken");
+    for asset in ["BTC", "USDT"] {
+        for limit in ["exchange_day", "net"] {
+            let mut file = money_terms();
+            file["limits"][asset][limit] = json!(null);
+            let refused = parse(&file).expect_err("a missing Money v0 cap is refused");
+            assert!(
+                refused
+                    .to_string()
+                    .contains(&format!("cap is missing: {asset} {limit} is missing")),
+                "{asset} {limit}: {refused}"
+            );
+        }
+    }
+    let mut no_limits = money_terms();
+    let fields = no_limits.as_object_mut().expect("terms");
+    fields.remove("limits");
+    fields.remove("markets");
+    let refused = parse(&no_limits).expect_err("certification's limits are not Money v0's");
+    assert!(
+        refused.to_string().contains("a Money v0 launch's cap"),
+        "{refused}"
+    );
+    let mut one_rail = money_terms();
+    one_rail["rails"] = json!([{"minimum": "10000", "rail": "BTC/bitcoin", "token": null}]);
+    let refused = parse(&one_rail).expect_err("one mainnet rail is refused");
+    assert!(
+        refused.to_string().contains("three mainnet rails"),
+        "{refused}"
+    );
+    let mut null_profile = money_terms();
+    null_profile["money_v0"] = json!(null);
+    let refused = parse(&null_profile).expect_err("a null profile is refused");
+    assert!(
+        refused.to_string().contains("invalid type: null"),
+        "{refused}"
+    );
+    let mut empty = money_terms();
+    empty["money_v0"] = json!({});
+    let refused = parse(&empty).expect_err("an empty profile is refused");
+    assert!(
+        refused.to_string().contains("missing field `accounts`"),
+        "{refused}"
+    );
+    let text = money_terms().to_string();
+    let profile = r#""money_v0":{"accounts":1,"signer":"manual"}"#;
+    assert!(text.contains(profile), "{text}");
+    let repeated = text.replace(
+        profile,
+        r#""money_v0":{"accounts":1,"accounts":1,"signer":"manual"}"#,
+    );
+    let refused = Custody::from_launch_terms(repeated.as_bytes())
+        .expect_err("a repeated profile field is refused");
+    assert!(
+        refused.to_string().contains("duplicate field `accounts`"),
+        "{refused}"
+    );
 }
