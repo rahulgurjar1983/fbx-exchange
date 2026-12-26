@@ -14,6 +14,7 @@ CACHE_PIN = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
 RUST_CACHE_PIN = "d1527c8f67ef9af357290475d4af4b0fab8f12e0"
 UPLOAD_PIN = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 DOWNLOAD_PIN = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
+AUX_FILES = "['fuzz-journal.yml', 'upgrade-snapshots.yml']"
 ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
 USAGE_SHA = "7dcaa0fec3cfc5cac39959067ebc71fe778e9e37"
 USAGE_USES = f"gary-quinn/actions-usage@{USAGE_SHA}"
@@ -153,6 +154,14 @@ PLANTS = {
     "a job container on a fixed host port": GOOD.replace("    steps:\n", "    container:\n      image: alpine@sha256:" + "a" * 64 + "\n      ports:\n        - 8080:80\n    steps:\n"),
     "a job container publishing a fixed port in options": GOOD.replace("    steps:\n", CONTAINER_OPTIONS.format("--publish 8080:80")),
     "no jobs": "on: push\n",
+    "the cache restore action at the cache action's sha, which no workflow here needs": GOOD
+    + f"      - uses: actions/cache/restore@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n",
+    "the cache save action at the cache action's sha, which no workflow here needs": GOOD
+    + f"      - uses: actions/cache/save@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n",
+    "the artifact download action, which no workflow here needs": GOOD
+    + f"      - uses: actions/download-artifact@{DOWNLOAD_PIN}\n        with:\n          name: x\n          path: /home/runner/work/_temp/corpus\n",
+    "the artifact upload action, which no workflow here needs": GOOD
+    + f"      - uses: actions/upload-artifact@{UPLOAD_PIN}\n        with:\n          name: x\n          path: /home/runner/work/_temp/corpus\n",
 }
 
 GOOD_VARIANTS = {
@@ -160,12 +169,6 @@ GOOD_VARIANTS = {
     "the allow-listed cache actions at their shas": GOOD
     + f"      - uses: actions/cache@{CACHE_PIN}\n        with:\n          path: /home/runner/.cache/fbx-ci/downloads\n          key: x\n"
     + f"      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}\n        with:\n          key: x\n          save-if: ${{{{ github.ref == 'refs/heads/main' }}}}\n",
-    "the split cache restore and save actions at the cache action's sha": GOOD
-    + f"      - uses: actions/cache/restore@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n"
-    + f"      - uses: actions/cache/save@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n",
-    "the allow-listed artifact upload and download actions at their shas": GOOD
-    + f"      - uses: actions/download-artifact@{DOWNLOAD_PIN}\n        with:\n          name: x\n          path: /home/runner/work/_temp/corpus\n"
-    + f"      - uses: actions/upload-artifact@{UPLOAD_PIN}\n        with:\n          name: x\n          path: /home/runner/work/_temp/corpus\n",
     "the hosted rustup home named at the top": GOOD.replace(HOSTED_ENV, HOSTED_ENV + "  RUSTUP_HOME: /home/runner/.rustup\n"),
     "a step reading the tool home from its variable": GOOD + '      - run: ls "$FBX_CI_TOOLS"\n',
     "a MinIO asked for port 0": GOOD + '      - run: minio server "$d" --address 127.0.0.1:0\n',
@@ -244,8 +247,12 @@ SCHEDULED_READS_DEPLOYMENTS = SCHEDULED.replace("    timeout-minutes: 30\n", "  
 SCHEDULED_PLANTS["a scheduled job asking for deployments: write"] = SCHEDULED_READS_DEPLOYMENTS.replace("deployments: read", "deployments: write")
 SCHEDULED_READS_ACTIONS = SCHEDULED.replace("    timeout-minutes: 30\n", "    timeout-minutes: 30\n    permissions:\n      actions: read\n      contents: read\n")
 SCHEDULED_PLANTS["a scheduled job asking for actions: write"] = SCHEDULED_READS_ACTIONS.replace("actions: read", "actions: write")
+SCHEDULED_PLANTS["a scheduled job asking for actions: read, which no workflow here needs"] = SCHEDULED_READS_ACTIONS
 SCHEDULED_PLANTS["a scheduled filing job asking for actions: read as well"] = SCHEDULED.replace("      contents: read\n      issues: write\n", "      actions: read\n      contents: read\n      issues: write\n")
 FUZZ_FILING = SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py file\n")
+FUZZ_AUX = (FUZZ_FILING.replace(HOSTED_ENV, "env:\n  FUZZ_NIGHTLY: nightly-2026-08-04\n")
+            .replace(f"runs-on: {HOSTED}", f"runs-on: {AUX}")
+            .replace(f"      - uses: actions/checkout@{PIN}\n      - run: true\n", f"      - uses: actions/checkout@{PIN}\n      - run: check/ci_slot.sh\n      - run: true\n"))
 
 GATE_JOBS = "${{ toJSON(needs) }}"
 GATE_SKIPS = "${{ join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}"
@@ -622,6 +629,7 @@ DEPLOY_NAME = "deploy-pilot"
 DEPLOY_REAL = ROOT / ".github" / "workflows" / f"{DEPLOY_NAME}.yml"
 INFRA_REAL = ROOT / ".github" / "workflows" / "infra-pilot.yml"
 SNAPSHOT_REAL = ROOT / ".github" / "workflows" / "upgrade-snapshots.yml"
+FUZZ_REAL = ROOT / ".github" / "workflows" / "fuzz-journal.yml"
 DEPLOY_ON = 'on:\n  schedule:\n    - cron: "*/15 * * * *"\n  workflow_dispatch:\n'
 DEPLOY = f"""name: deploy-pilot
 {DEPLOY_ON}permissions: {{}}
@@ -717,6 +725,7 @@ RULE_TESTS = (
     "an_action_not_pinned_by_sha_is_refused",
     "an_action_outside_the_allow_list_is_refused",
     "a_hosted_job_over_six_hours_is_refused",
+    "the_journal_fuzz_keeps_the_aux_lane_and_its_slot_as_on_main",
 )
 
 
@@ -789,12 +798,6 @@ def main():
         if reads.returncode != 0:
             fails += 1
             print(f"FAIL a scheduled job reading contents and deployments is refused: {reads.stdout}{reads.stderr}")
-        else:
-            passes += 1
-        reads = run(SCHEDULED_READS_ACTIONS, tmp, "scheduled-actions")
-        if reads.returncode != 0:
-            fails += 1
-            print(f"FAIL a scheduled job reading contents and the repository's workflow artifacts is refused: {reads.stdout}{reads.stderr}")
         else:
             passes += 1
         fuzz = run(FUZZ_FILING, tmp, "fuzz-filing")
@@ -953,12 +956,12 @@ def main():
             passes += 1
 
         kept = []
-        for name, path in (("deploy-pilot", DEPLOY_REAL), ("infra-pilot", INFRA_REAL), ("upgrade-snapshots", SNAPSHOT_REAL)):
+        for name, path in (("deploy-pilot", DEPLOY_REAL), ("infra-pilot", INFRA_REAL), ("upgrade-snapshots", SNAPSHOT_REAL), ("fuzz-journal", FUZZ_REAL)):
             r = run(path.read_text(), tmp, name)
             kept.append(r.returncode == 0)
         copy = SNAPSHOT_REAL.read_text()
         r = run(copy, tmp, "upgrade-snapshots-copy")
-        why = "only ['upgrade-snapshots.yml'] may name the self-hosted runner label 'fbx-aux'"
+        why = f"only {AUX_FILES} may name the self-hosted runner label 'fbx-aux'"
         if r.returncode == 0 or why not in r.stdout or not all(kept):
             fails += 1
             print(f"FAIL {RULE_TESTS[1]} did not keep deploy and snapshot on their labels and refuse a copy: kept {kept}, exit {r.returncode}: {r.stdout}{r.stderr}")
@@ -993,6 +996,21 @@ def main():
         if r.returncode == 0 or why not in r.stdout or len(lines) != 1:
             fails += 1
             print(f"FAIL {RULE_TESTS[4]} is not refused for its timeout alone: exit {r.returncode}: {r.stdout}{r.stderr}")
+        else:
+            passes += 1
+
+        aux = run(FUZZ_AUX, tmp, "fuzz-journal")
+        hosted = run(FUZZ_FILING, tmp, "fuzz-journal")
+        unslotted = run(FUZZ_AUX.replace("      - run: check/ci_slot.sh\n", ""), tmp, "fuzz-journal")
+        elsewhere = run(FUZZ_AUX, tmp, "daily-audit")
+        lane = f"runs on {HOSTED!r}, not ['self-hosted', 'fbx-aux']"
+        named = f"only {AUX_FILES} may name the self-hosted runner label 'fbx-aux'"
+        if aux.returncode != 0 or hosted.returncode == 0 or lane not in hosted.stdout \
+                or unslotted.returncode == 0 or "check/ci_slot.sh" not in unslotted.stdout \
+                or elsewhere.returncode == 0 or named not in elsewhere.stdout:
+            fails += 1
+            print(f"FAIL {RULE_TESTS[5]}: aux exit {aux.returncode}: {aux.stdout}{aux.stderr}; hosted exit {hosted.returncode}: {hosted.stdout}; "
+                  f"no slot exit {unslotted.returncode}: {unslotted.stdout}; daily-audit on aux exit {elsewhere.returncode}: {elsewhere.stdout}")
         else:
             passes += 1
 
