@@ -49,15 +49,16 @@ jobs:
         timeout-minutes: 5
         with:
           toolchain: ${{ env.FUZZ_NIGHTLY }}
-      - name: restore the target's corpus from its cache key prefix
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - name: restore the target's corpus, a regular run's before a first run's
+        id: corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 1
         with:
           path: "${{ runner.temp }}/fbx-fuzz/journal/${{ matrix.target }}/corpus"
-          key: "fuzz-journal-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}"
+          key: "fuzz-journal-${{ matrix.target }}-run-${{ github.run_id }}-${{ github.run_attempt }}"
           restore-keys: |
-            fuzz-journal-${{ matrix.target }}-
-          save-always: true
+            fuzz-journal-${{ matrix.target }}-run-
+            fuzz-journal-${{ matrix.target }}-first-
       - name: cargo cache keyed on Cargo.lock, the toolchain and the target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         timeout-minutes: 2
@@ -80,13 +81,13 @@ jobs:
         env:
           FBX_FUZZ_HOME: ${{ runner.temp }}/fbx-fuzz
           FBX_FUZZ_FIRST_RUN: ${{ inputs.first_run }}
-      - name: keep the target's outcome for the collect job
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - name: keep the target's outcome for the collect job, also when the run failed
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 1
         with:
           path: "${{ runner.temp }}/fuzz-journal-outcomes/${{ matrix.target }}"
           key: "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}"
-          save-always: true
       - name: minimise ${{ matrix.target }}'s corpus and its crash inputs, within their budgets (plan 1zf)
         id: minimise
         timeout-minutes: 27
@@ -94,6 +95,13 @@ jobs:
           python3 -I check/fuzz_journal.py minimise "${{ matrix.target }}" "$RUNNER_TEMP/fuzz-journal-outcomes/${{ matrix.target }}/outcome.json"
         env:
           FBX_FUZZ_HOME: ${{ runner.temp }}/fbx-fuzz
+      - name: save the target's corpus, under the first- prefix only when no corpus was restored, so a first run never displaces a regular one
+        if: ${{ !cancelled() && (steps.corpus.outputs.cache-matched-key != '' || inputs.first_run) }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        timeout-minutes: 1
+        with:
+          path: "${{ runner.temp }}/fbx-fuzz/journal/${{ matrix.target }}/corpus"
+          key: "fuzz-journal-${{ matrix.target }}-${{ steps.corpus.outputs.cache-matched-key != '' && 'run' || 'first' }}-${{ github.run_id }}-${{ github.run_attempt }}"
       - name: no crash, hang or limit, and every part finished (plan 1zf)
         timeout-minutes: 2
         run: python3 -I check/fuzz_journal.py verdict "$RUNNER_TEMP/fuzz-journal-outcomes/${{ matrix.target }}/outcome.json"
@@ -111,15 +119,15 @@ jobs:
           persist-credentials: false
       - name: make each outcome directory ready for a target that left none
         run: mkdir -p "$RUNNER_TEMP/fuzz-journal-outcomes/record_line" "$RUNNER_TEMP/fuzz-journal-outcomes/segment_bytes" "$RUNNER_TEMP/fuzz-journal-outcomes/chain_replay"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: "${{ runner.temp }}/fuzz-journal-outcomes/record_line"
           key: "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-record_line"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: "${{ runner.temp }}/fuzz-journal-outcomes/segment_bytes"
           key: "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-segment_bytes"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: "${{ runner.temp }}/fuzz-journal-outcomes/chain_replay"
           key: "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-chain_replay"

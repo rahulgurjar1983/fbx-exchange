@@ -74,6 +74,7 @@ HOSTED_HOMES = {"FBX_CI_TOOLS": "/home/runner/.cache/fbx-ci", "CARGO_HOME": "/ho
 HOSTED_TRIGGERS = {"push": {"branches": ["gha/**"]}}
 HOSTED_TOOLS = "/home/runner/.cache/fbx-ci"
 HOSTED_CACHES = {"actions/cache", "swatinem/rust-cache"}
+CI_CACHES = HOSTED_CACHES | {"actions/cache/restore", "actions/cache/save"}
 DOWNLOADERS = {"taiki-e/install-action"}
 USAGE_FILE = "actions-usage.yml"
 USAGE_ACTION = "gary-quinn/actions-usage"
@@ -84,6 +85,8 @@ ALLOWED_USES = frozenset({
     "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
     "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
     "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+    "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+    "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
     "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35",
     "gary-quinn/actions-usage@7dcaa0fec3cfc5cac39959067ebc71fe778e9e37",
@@ -800,7 +803,7 @@ def workflow_problems(workflow, name, root=ROOT):
             found += hosted_job_problems(job, where)
         found += image_and_port_problems(job, where)
         found += env_problems(job, where)
-        found += step_problems(job.get("steps"), where, HOSTED_CACHES)
+        found += step_problems(job.get("steps"), where, CI_CACHES)
         found += knob_problems(job, where)
         found += shell_problems(job, job.get("steps"), where)
     return found
