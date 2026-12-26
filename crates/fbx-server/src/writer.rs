@@ -1731,48 +1731,58 @@ impl Writer {
     /// # Errors
     ///
     /// Fails on a journal read error when the original fields are not held in memory.
-    pub async fn remembered_order(&self, place: Place) -> Result<Option<bool>, WriterError> {
+    pub fn remembered_order(
+        &self,
+        place: Place,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<bool>, WriterError>> + Send + '_>,
+    > {
         if self
             .book
             .engine
             .remembered(place.account, place.client_id)
             .is_none()
         {
-            return Ok(None);
+            return Box::pin(std::future::ready(Ok(None)));
         }
-        if let Some(original) = self.book.orders.get(&(place.account, place.client_id)) {
-            return Ok(Some(same_order(original, &place)));
-        }
-        let Some(position) = self
-            .book
-            .placed
-            .get(&(place.account, place.client_id))
-            .copied()
-        else {
-            return Ok(Some(false));
+        let Some(placed) = self.book.placed.get(&(place.account, place.client_id)) else {
+            return Box::pin(std::future::ready(Ok(Some(false))));
         };
-        let original = self
-            .db
-            .record_at(position.seq())
-            .await?
-            .and_then(|record| order_place(place.account, &record.body));
-        Ok(Some(
-            original.is_some_and(|original| same_order(&original, &place)),
-        ))
+        if let Some(original) = placed.order {
+            let same = same_order(&original, &place);
+            return Box::pin(std::future::ready(Ok(Some(same))));
+        }
+        let position = placed.position;
+        let db = &self.db;
+        Box::pin(async move {
+            let original = db
+                .record_at(position.seq())
+                .await?
+                .and_then(|record| order_place(place.account, &record.body));
+            Ok(Some(
+                original.is_some_and(|original| same_order(&original, &place)),
+            ))
+        })
     }
 
     async fn hydrate_order(&mut self, place: Place) -> Result<(), WriterError> {
         let key = (place.account, place.client_id);
-        if self.book.orders.contains_key(&key) {
-            return Ok(());
-        }
-        let Some(position) = self.book.placed.get(&key).copied() else {
+        let Some(position) = self.book.placed.get(&key).map(|placed| placed.position) else {
             return Ok(());
         };
+        if self
+            .book
+            .placed
+            .get(&key)
+            .is_some_and(|placed| placed.order.is_some())
+        {
+            return Ok(());
+        }
         if let Some(record) = self.db.record_at(position.seq()).await?
             && let Some(original) = order_place(place.account, &record.body)
+            && let Some(placed) = self.book.placed.get_mut(&key)
         {
-            self.book.orders.insert(key, original);
+            placed.order = Some(original);
         }
         Ok(())
     }

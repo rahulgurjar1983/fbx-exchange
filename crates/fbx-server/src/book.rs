@@ -248,6 +248,13 @@ pub enum Resume {
 /// of its last record, with that record's generation.
 pub(crate) type Sums = BTreeMap<u64, (Generation, i128)>;
 
+/// Where a client order id was first answered and the order fields it first named.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Placed {
+    pub(crate) position: Position,
+    pub(crate) order: Option<Place>,
+}
+
 /// The engine and what the writer keeps beside it. Every change goes through here and writes
 /// its records into a [`Tx`]; the live writer and the replay share this code, so a replay
 /// writes again exactly what the journal holds or refuses it.
@@ -263,10 +270,9 @@ pub(crate) struct Book {
     pub(crate) sealed: Option<Position>,
     /// The sealed batch's frozen reference; after an outcome, the last one.
     pub(crate) reference: Option<Price>,
-    /// Where each client order id was first answered, by account then client id.
-    pub(crate) placed: BTreeMap<(AccountId, u64), Position>,
-    /// The order fields each client order id first named, by account then client id.
-    pub(crate) orders: BTreeMap<(AccountId, u64), Place>,
+    /// Where each client order id was first answered and its order fields, by account then
+    /// client id.
+    pub(crate) placed: BTreeMap<(AccountId, u64), Placed>,
     /// The record sequence of each accepted place, by account then sequence, so the place
     /// budget counts only what was placed and never scans a history of refusals (plan 1zz R).
     pub(crate) accepted: BTreeSet<(AccountId, u64)>,
@@ -449,7 +455,6 @@ impl Book {
             sealed: None,
             reference: None,
             placed: BTreeMap::new(),
-            orders: BTreeMap::new(),
             accepted: BTreeSet::new(),
             last_clear: None,
             last_scheduled: None,
@@ -1261,7 +1266,7 @@ impl Book {
     /// The answer and record of a client order id already used.
     pub(crate) fn cached(&self, account: AccountId, client_id: u64) -> Option<(Answer, Position)> {
         let answer = self.engine.remembered(account, client_id)?.clone();
-        let position = *self.placed.get(&(account, client_id))?;
+        let position = self.placed.get(&(account, client_id))?.position;
         Some((answer, position))
     }
 
@@ -2774,9 +2779,10 @@ impl Book {
             .is_some()
         {
             return if self
-                .orders
+                .placed
                 .get(&(place.account, place.client_id))
-                .is_some_and(|original| same_order(original, place))
+                .and_then(|original| original.order)
+                .is_some_and(|original| same_order(&original, place))
             {
                 Ok(None)
             } else {
@@ -3031,9 +3037,10 @@ impl Book {
     ) -> Result<Answer, WriterError> {
         if let Some(first) = self.engine.remembered(place.account, place.client_id) {
             return if self
-                .orders
+                .placed
                 .get(&(place.account, place.client_id))
-                .is_some_and(|original| same_order(original, &place))
+                .and_then(|original| original.order)
+                .is_some_and(|original| same_order(&original, &place))
             {
                 Ok(first.clone())
             } else {
@@ -3082,11 +3089,13 @@ impl Book {
             .remembered(place.account, place.client_id)
             .is_some()
         {
-            self.orders
-                .entry((place.account, place.client_id))
-                .or_insert(place);
-            self.placed
-                .insert((place.account, place.client_id), position);
+            self.placed.insert(
+                (place.account, place.client_id),
+                Placed {
+                    position,
+                    order: Some(place),
+                },
+            );
             if accepted {
                 let seq = position.seq();
                 self.accepted.insert((place.account, seq));
