@@ -87,6 +87,7 @@ jobs:
       - name: cargo cache keyed on Cargo.lock, the toolchain and the job
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ github.job }}
       - name: no blocking deploy stop may merge in this pull request
         if: github.event_name == 'pull_request'
@@ -144,6 +145,7 @@ jobs:
       - name: cargo cache keyed on Cargo.lock, the toolchain and the job
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
@@ -239,6 +241,7 @@ jobs:
       - name: cargo cache keyed on Cargo.lock, the toolchain and the job
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ github.job }}-${{ matrix.crate }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
@@ -360,6 +363,7 @@ jobs:
       - name: cargo cache keyed on Cargo.lock, the toolchain and the job
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
@@ -544,6 +548,7 @@ jobs:
       - name: cargo cache keyed on Cargo.lock, the toolchain and the job
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
@@ -603,6 +608,7 @@ jobs:
       - name: cargo cache keyed on Cargo.lock, the toolchain and the job
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
@@ -661,6 +667,7 @@ jobs:
       - name: cargo cache keyed on Cargo.lock, the toolchain and the job
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
@@ -719,6 +726,7 @@ jobs:
       - name: cargo cache keyed on Cargo.lock, the toolchain and the job
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
@@ -778,6 +786,7 @@ jobs:
       - name: cargo cache keyed on Cargo.lock, the toolchain and the job
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ github.job }}
           workspaces: |
             . -> target

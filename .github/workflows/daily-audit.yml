@@ -44,6 +44,7 @@ jobs:
       - name: cargo cache keyed on Cargo.lock, the toolchain and the job
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ github.job }}
       - name: cargo-audit and cargo-deny from their pinned, SHA-256 checked release archives in the hosted tool home, no download on a cache hit (issue #374)
         run: check/ci_cargo_tools.sh check/ci_cargo_tools.pins "cargo-audit@$CARGO_AUDIT_VERSION" "cargo-deny@$CARGO_DENY_VERSION"

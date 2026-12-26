@@ -41,6 +41,7 @@ JOB_GRANTS = {("contents", "read"), ("issues", "write"), ("deployments", "read")
 HELD_GRANTS = {"contents": "read", "deployments": "read"}
 FILING_RUNS = ("python3 -I check/daily_audit.py file", "python3 -I check/fuzz_journal.py file")
 SHA = re.compile(r"[0-9a-f]{40}")
+SAVE_ON_MAIN = "${{ github.ref == 'refs/heads/main' }}"
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 STEP_SHELL = "bash --noprofile --norc check/ci_step_shell.sh {0}"
 GATE = "ci-gate"
@@ -117,7 +118,7 @@ CRATE_PATHS = [
 ]
 
 
-def step_problems(steps, where, caches=HOSTED_CACHES):
+def step_problems(steps, where, caches=HOSTED_CACHES, save_on_main=False):
     found = []
     for step in steps or []:
         uses = step.get("uses") if isinstance(step, dict) else None
@@ -144,6 +145,9 @@ def step_problems(steps, where, caches=HOSTED_CACHES):
             found.append(f"{where}: {action} is pinned to {ref!r}, not a full commit SHA")
         elif uses not in ALLOWED_USES:
             found.append(f"{where}: {uses} is not in the action allow-list")
+        given = step.get("with") if isinstance(step.get("with"), dict) else {}
+        if save_on_main and name == "swatinem/rust-cache" and given.get("save-if") != SAVE_ON_MAIN:
+            found.append(f"{where}: {action} saves with save-if {given.get('save-if')!r}, not {SAVE_ON_MAIN!r}; pull requests restore main's cargo cache and write none, so the 10 GB cache is not evicted")
     return found
 
 
@@ -807,7 +811,7 @@ def workflow_problems(workflow, name, root=ROOT):
             found += hosted_job_problems(job, where)
         found += image_and_port_problems(job, where)
         found += env_problems(job, where)
-        found += step_problems(job.get("steps"), where, CI_CACHES)
+        found += step_problems(job.get("steps"), where, CI_CACHES, save_on_main=True)
         found += knob_problems(job, where)
         found += shell_problems(job, job.get("steps"), where)
     return found
