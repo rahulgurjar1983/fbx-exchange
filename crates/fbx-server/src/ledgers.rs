@@ -1681,8 +1681,9 @@ fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
     Ok(())
 }
 
-/// Holds a pilot-rules journal, mainnet or rehearsal, to a launch at the pilot's exact caps
-/// (plan 1zr section 3, plan 1zs slice 15 part 2b row 9).
+/// Holds a pilot-rules journal, mainnet or rehearsal, to its launch caps (plan 1zr section 3,
+/// plan 1zs slice 15 part 2b row 9): the Money v0 profile to its caps, every other to plan 1zs's
+/// exact launch values.
 pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
     if terms.is_pilot_rules() {
         if !launch {
@@ -1690,7 +1691,11 @@ pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), Wr
                 "a mainnet journal cannot upgrade from format 1",
             ));
         }
-        check_pilot_caps(terms.limits(), true)?;
+        if terms.is_money_v0() {
+            terms.check_money_v0().map_err(WriterError::refused)?;
+        } else {
+            check_pilot_caps(terms.limits(), true)?;
+        }
     }
     Ok(())
 }
@@ -2187,6 +2192,11 @@ impl Ledgers {
         let account = u128::from_str_radix(account, 16)
             .map(AccountId::new)
             .map_err(WriterError::refused)?;
+        if self.terms.is_money_v0() && !self.key_state.enrolled.is_empty() {
+            return Err(WriterError::refused(
+                fbx_journal::MoneyV0Refusal::Accounts.reason(),
+            ));
+        }
         if self.key_state.seats.contains_key(seat) || self.key_state.enrolled.contains_key(&account)
         {
             return Err(WriterError::refused("seat or account already enrolled"));
@@ -3391,7 +3401,11 @@ impl Ledgers {
             .check(self.terms.rails())
             .map_err(WriterError::refused)?;
         if self.is_pilot_rules() {
-            check_pilot_caps(limits, false)?;
+            if self.terms.is_money_v0() {
+                fbx_journal::check_money_v0_limits(limits).map_err(WriterError::refused)?;
+            } else {
+                check_pilot_caps(limits, false)?;
+            }
         }
         if **limits == self.limits {
             return Err(WriterError::refused(

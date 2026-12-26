@@ -782,54 +782,6 @@ impl Custody {
         }
     }
 
-    /// The terms a launch-terms file states (spec 1z section 2): `operators` and `rails` as a
-    /// launch carries them, `limits` and `markets` both or neither, certification's when
-    /// neither is given, and `faucet_assets` if the faucet pays only some assets
-    /// ([`Custody::with_faucet_assets`]). Every field of a rail and a limit must be present, `null` where the
-    /// launch writes `null`; unknown and repeated fields, a `null` in place of `limits` or
-    /// `markets`, and anything after the JSON value are refused. Arrays are taken in their
-    /// canonical order or refused, never sorted, and the terms are checked as a launch's are
-    /// ([`Custody::new`], [`Custody::with_limits`]).
-    ///
-    /// # Errors
-    ///
-    /// Fails, naming the cause, on a file outside that grammar or terms a launch cannot carry.
-    pub fn from_launch_terms(bytes: &[u8]) -> Result<Self, JournalError> {
-        let file: TermsFile = serde_json::from_slice(bytes)
-            .map_err(|e| JournalError::new("launch terms outside their grammar", e))?;
-        let (limits, markets) = match (file.limits, file.markets) {
-            (Some(limits), Some(markets)) => (limits.into_wire(), markets.into_wire()),
-            (None, None) => (
-                Limits::certification().to_wire(),
-                MarketLimits::certification().to_wire(),
-            ),
-            (Some(_), None) | (None, Some(_)) => {
-                return Err(JournalError::new(
-                    "launch terms give limits and markets both or neither",
-                    "limits, markets",
-                ));
-            }
-        };
-        let rails = file
-            .rails
-            .into_iter()
-            .map(|r| RailWire {
-                minimum: r.minimum,
-                rail: r.rail,
-                token: r.token,
-            })
-            .collect();
-        let terms = Self::from_wire(
-            rails,
-            &file.operators,
-            &limits,
-            &markets,
-            file.faucet_assets.as_deref(),
-        )?;
-        terms.check_deposit_day_form()?;
-        Ok(terms)
-    }
-
     /// The `limits` and `markets` fields these terms launch with, in the launch record's wire
     /// form (record format 2, section 2).
     ///
@@ -845,94 +797,7 @@ impl Custody {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TermsFile {
-    operators: Vec<String>,
-    rails: Vec<RailFile>,
-    #[serde(default, deserialize_with = "present")]
-    limits: Option<LimitsFile>,
-    #[serde(default, deserialize_with = "present")]
-    markets: Option<MarketsFile>,
-    #[serde(default, deserialize_with = "present")]
-    faucet_assets: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RailFile {
-    minimum: String,
-    rail: String,
-    #[serde(deserialize_with = "nullable")]
-    token: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LimitFile {
-    ceiling: String,
-    #[serde(deserialize_with = "nullable")]
-    day: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    deposit_day: Option<DepositDay>,
-    #[serde(deserialize_with = "nullable")]
-    exchange_day: Option<String>,
-    #[serde(deserialize_with = "nullable")]
-    net: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LimitsFile {
-    #[serde(rename = "BTC")]
-    btc: LimitFile,
-    #[serde(rename = "ETH")]
-    eth: LimitFile,
-    #[serde(rename = "TRX")]
-    trx: LimitFile,
-    #[serde(rename = "USDT")]
-    usdt: LimitFile,
-}
-
-impl LimitsFile {
-    fn into_wire(self) -> BTreeMap<String, LimitWire> {
-        [
-            ("BTC", self.btc),
-            ("ETH", self.eth),
-            ("TRX", self.trx),
-            ("USDT", self.usdt),
-        ]
-        .into_iter()
-        .map(|(id, l)| {
-            (
-                id.to_owned(),
-                LimitWire {
-                    ceiling: l.ceiling,
-                    day: l.day,
-                    deposit_day: l.deposit_day,
-                    exchange_day: l.exchange_day,
-                    net: l.net,
-                },
-            )
-        })
-        .collect()
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MarketsFile {
-    #[serde(rename = "BTC-USDT")]
-    book: MarketWire,
-}
-
-impl MarketsFile {
-    fn into_wire(self) -> BTreeMap<String, MarketWire> {
-        BTreeMap::from([(crate::kinds::BOOK.to_owned(), self.book)])
-    }
-}
-
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -940,30 +805,23 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-fn nullable<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer)
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct DepositDay(Option<String>);
+pub(crate) struct DepositDay(pub(crate) Option<String>);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LimitWire {
-    ceiling: String,
-    day: Option<String>,
+    pub(crate) ceiling: String,
+    pub(crate) day: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
-    deposit_day: Option<DepositDay>,
-    exchange_day: Option<String>,
-    net: Option<String>,
+    pub(crate) deposit_day: Option<DepositDay>,
+    pub(crate) exchange_day: Option<String>,
+    pub(crate) net: Option<String>,
 }
 
 pub(crate) type TermsWire = (
@@ -977,19 +835,19 @@ pub(crate) type TermsWire = (
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MarketWire {
-    max_lots: u64,
-    max_open: u32,
-    max_price: u64,
-    max_value: String,
-    min_price: u64,
+    pub(crate) max_lots: u64,
+    pub(crate) max_open: u32,
+    pub(crate) max_price: u64,
+    pub(crate) max_value: String,
+    pub(crate) min_price: u64,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RailWire {
-    minimum: String,
-    rail: String,
-    token: Option<String>,
+    pub(crate) minimum: String,
+    pub(crate) rail: String,
+    pub(crate) token: Option<String>,
 }
 
 /// Whether an address has the canonical grammar of a mainnet rail.
