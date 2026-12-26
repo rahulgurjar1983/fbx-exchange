@@ -568,6 +568,42 @@ def the_older_pages_line_shows_when_history_has_more_pages(t):
         ctx.close()
 
 
+def a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet(t):
+    real = t.page.request.get("/v1/markets")
+    if real.status != 200:
+        b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
+    markets = {**real.json(), "faucet": True}
+    ctx, page = t.run.context()
+    logged(ctx)
+    try:
+        page.route(MARKETS_READ, lambda route: route.fulfill(status=200, headers=NO_STORE, json=markets))
+        page.goto("/")
+        b.heading(page, "Sign in")
+        make_account(page)
+        account = b.session(page)["account"]
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
+        hold = {"asset": "BTC", "network": cd.NETWORK, "txid": "e8" * 32, "k": 0,
+                "amount": "0.00050001", "state": "suspense", "reason": "over_limit",
+                "block": {"hash": "e8" * 32, "height": 319}}
+        def deposits_list(route):
+            older = "before=" in route.request.url
+            route.fulfill(status=200, headers=NO_STORE, json={
+                "account": account, "pending": [], "pending_more": False,
+                "next": None if older else "older-page",
+                "deposits": [hold] if older else []})
+        page.route(DEPOSITS_READ, deposits_list)
+        page.reload()
+        trading(page)
+        expect(page.locator("#deposits-older")).to_be_visible()
+        page.locator("#deposits-older").click()
+        expect(deposit(page, "e8" * 32)).to_have_count(1)
+        expect(deposit(page, "e8" * 32)).to_contain_text(NEXT_STEP)
+        expect(held_row(page, "e8" * 32)).to_have_count(0)
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
+    finally:
+        ctx.close()
+
+
 def a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance(t):
     real = t.page.request.get("/v1/markets")
     if real.status != 200:
@@ -3029,6 +3065,7 @@ CHECKS = [
     ("two_holds_with_the_same_txid_on_different_networks_are_two_rows", two_holds_with_the_same_txid_on_different_networks_are_two_rows),
     ("a_credited_hold_is_no_longer_listed_and_the_faucet_returns", a_credited_hold_is_no_longer_listed_and_the_faucet_returns),
     ("the_older_pages_line_shows_when_history_has_more_pages", the_older_pages_line_shows_when_history_has_more_pages),
+    ("a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet", a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet),
     ("held_btc_shows_at_8_decimals_and_nonzero_after_a_request", held),
     ("a_failed_funds_read_shows_last_updated_then_not_current_after_30_s", failed_read),
     ("a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current", limit_change),
