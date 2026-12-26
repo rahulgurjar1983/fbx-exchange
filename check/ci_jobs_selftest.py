@@ -1,7 +1,11 @@
+import json
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import yaml
 
 HERE = Path(__file__).resolve().parent
 CHECK = HERE / "ci_jobs.py"
@@ -202,11 +206,21 @@ FUZZ_FILING = SCHEDULED.replace("      - run: python3 -I check/daily_audit.py fi
 
 ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
 GATE_JOBS = "${{ toJSON(needs) }}"
-GATE_SKIPS = "${{ join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}"
+GATE_SKIP_LIST = "${{ join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}"
+GATE_DRAFT_SKIPS = "check,deploy-records"
+GATE_SKIPS = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft && '" + GATE_DRAFT_SKIPS + "' || join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}"
+MISSING_DECISION_SKIPS = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft && '" + GATE_DRAFT_SKIPS + "' || join(fromJSON(needs.changes.outputs.skip || '[\"check\",\"deploy-records\"]'), ',') }}"
+DRAFT_ON = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"
+DRAFT_NOTE = "draft: heavy jobs not run; mark ready for the full run"
+PR_TYPES = ["opened", "synchronize", "reopened", "ready_for_review"]
+PR_TYPES_YAML = "    types: [opened, synchronize, reopened, ready_for_review]\n"
 
 
-def decided_if(job):
-    return "${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), '" + job + "') }}"
+def decided_if(job, heavy=False):
+    skip = "!contains(fromJSON(needs.changes.outputs.skip || '[]'), '" + job + "')"
+    if heavy:
+        return "${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && " + skip + " }}"
+    return "${{ " + skip + " }}"
 
 
 DECIDE = 'check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"'
@@ -215,7 +229,7 @@ GATE_NEEDS = "needs: [changes, docs, check, deploy-records]"
 GATED = f"""
 on:
   pull_request:
-  push:
+{PR_TYPES_YAML}  push:
     branches: [main]
   schedule:
     - cron: "17 23 * * *"
@@ -255,7 +269,7 @@ jobs:
       - run: python3 check/repodocs.py check
   deploy-records:
     needs: changes
-    if: {decided_if("deploy-records")}
+    if: {decided_if('deploy-records', True)}
     runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 50
     env:
@@ -279,13 +293,16 @@ jobs:
           mkdir -p "$RUNNER_TEMP/python-link"
           ln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"
           echo "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"
+      - name: a draft run leaves the heavy jobs out
+        if: ${{{{ github.event_name == 'pull_request' && github.event.pull_request.draft }}}}
+        run: 'echo "draft: heavy jobs not run; mark ready for the full run" >> "$GITHUB_STEP_SUMMARY"'
       - uses: {ALLS_GREEN}
         with:
           jobs: {GATE_JOBS}
           allowed-skips: {GATE_SKIPS}
   check:
     needs: changes
-    if: {decided_if("check")}
+    if: {decided_if('check', True)}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 45
     env:
@@ -296,9 +313,10 @@ jobs:
       - run: true
 """
 
-CHECK_IF = f"    needs: changes\n    if: {decided_if('check')}\n"
-RECORDS_IF = f"    if: {decided_if('deploy-records')}\n"
+CHECK_IF = f"    needs: changes\n    if: {decided_if('check', True)}\n"
+RECORDS_IF = f"    if: {decided_if('deploy-records', True)}\n"
 LINK = "      - name: python for alls-green\n        run: |\n          mkdir -p \"$RUNNER_TEMP/python-link\"\n          ln -sf /usr/bin/python3 \"$RUNNER_TEMP/python-link/python\"\n          echo \"$RUNNER_TEMP/python-link\" >> \"$GITHUB_PATH\"\n"
+DRAFT_STEP = "      - name: a draft run leaves the heavy jobs out\n        if: " + DRAFT_ON + "\n        run: 'echo \"" + DRAFT_NOTE + "\" >> \"$GITHUB_STEP_SUMMARY\"'\n"
 DECIDE_STEP = "      - name: decide\n        id: decide\n        env:\n          BASE: ${{ github.event.pull_request.base.sha }}\n          HEAD: ${{ github.event.pull_request.head.sha }}\n        run: " + DECIDE + "\n"
 
 GATED_PLANTS = {
@@ -310,8 +328,16 @@ GATED_PLANTS = {
     "ci-gate with if: !cancelled()": GATED.replace("if: always()", "if: ${{ !cancelled() }}"),
     "ci-gate with a static allowed-skips": GATED.replace(GATE_SKIPS, "deploy-records"),
     "ci-gate allowing check to be skipped on every event": GATED.replace(GATE_SKIPS, "${{ join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }},check"),
-    "ci-gate allowing every job to be skipped when the decision is missing": GATED.replace(GATE_SKIPS, "${{ join(fromJSON(needs.changes.outputs.skip || '[\"check\",\"deploy-records\"]'), ',') }}"),
+    "ci-gate allowing every job to be skipped when the decision is missing": GATED.replace(GATE_SKIPS, MISSING_DECISION_SKIPS),
     "ci-gate allowing failures": GATED.replace(f"          allowed-skips: {GATE_SKIPS}\n", f"          allowed-skips: {GATE_SKIPS}\n          allowed-failures: check\n"),
+    "ci-gate on a draft allows every job to be skipped": GATED.replace(GATE_SKIPS, GATE_SKIP_LIST),
+    "ci-gate on a draft allows only some of the heavy jobs to be skipped": GATED.replace(GATE_SKIPS, GATE_SKIPS.replace(GATE_DRAFT_SKIPS, "deploy-records")),
+    "ci-gate on a draft forgets the note that the heavy jobs did not run": GATED.replace(DRAFT_STEP, ""),
+    "the draft note with other words": GATED.replace(DRAFT_NOTE, "draft: heavy jobs ran"),
+    "the draft note without its draft condition": GATED.replace("        if: " + DRAFT_ON + "\n", ""),
+    "the draft note running on a ready pull request": GATED.replace("        if: " + DRAFT_ON + "\n", "        if: always()\n"),
+    "a pull request trigger with no ready_for_review type": GATED.replace(PR_TYPES_YAML, "    types: [opened, synchronize, reopened]\n"),
+    "a pull request trigger with no types": GATED.replace(PR_TYPES_YAML, ""),
     "ci-gate on alls-green by tag": GATED.replace(ALLS_GREEN, "re-actors/alls-green@v1.3.0"),
     "ci-gate on alls-green at another commit": GATED.replace(ALLS_GREEN, "re-actors/alls-green@" + "a" * 40),
     "ci-gate on another action": GATED.replace(ALLS_GREEN, "someone/all-green@b5b5b37504aa4183270bd3d855c52a67f212be35"),
@@ -326,9 +352,9 @@ GATED_PLANTS = {
     "check with a push-only if": GATED.replace(CHECK_IF, "    needs: changes\n    if: github.event_name == 'push'\n"),
     "check with no if": GATED.replace(CHECK_IF, "    needs: changes\n"),
     "check with if: always(), so a failed decision still runs it and a skip is not the decision's": GATED.replace(CHECK_IF, "    needs: changes\n    if: always()\n"),
-    "check skipped by another job's decision": GATED.replace(CHECK_IF, f"    needs: changes\n    if: {decided_if('deploy-records')}\n"),
+    "check skipped by another job's decision": GATED.replace(CHECK_IF, f"    needs: changes\n    if: {decided_if('deploy-records', True)}\n"),
     "check skipped on a missing decision": GATED.replace(CHECK_IF, "    needs: changes\n    if: ${{ contains(needs.changes.outputs.skip, 'run-check') }}\n"),
-    "check without needs changes": GATED.replace(CHECK_IF, f"    if: {decided_if('check')}\n"),
+    "check without needs changes": GATED.replace(CHECK_IF, f"    if: {decided_if('check', True)}\n"),
     "deploy-records with if: always()": GATED.replace(RECORDS_IF, "    if: always()\n"),
     "deploy-records with no if": GATED.replace(RECORDS_IF, ""),
     "deploy-records without needs changes": GATED.replace("    needs: changes\n" + RECORDS_IF, RECORDS_IF),
@@ -359,8 +385,8 @@ GATED_PLANTS = {
 
 DOCS_STEPS = "      - run: python3 check/repodocs.py check\n"
 LANE_PLANTS = {
-    "deploy-records on the heavy fleet, where it holds a heavy runner for an offline suite": GATED.replace("    if: " + decided_if("deploy-records") + "\n    runs-on: " + AUX, "    if: " + decided_if("deploy-records") + "\n    runs-on: " + FLEET),
-    "check on the aux lane, beside other jobs it would starve or be starved by": GATED.replace("    if: " + decided_if("check") + "\n    runs-on: " + FLEET, "    if: " + decided_if("check") + "\n    runs-on: " + AUX),
+    "deploy-records on the heavy fleet, where it holds a heavy runner for an offline suite": GATED.replace("    if: " + decided_if("deploy-records", True) + "\n    runs-on: " + AUX, "    if: " + decided_if("deploy-records", True) + "\n    runs-on: " + FLEET),
+    "check on the aux lane, beside other jobs it would starve or be starved by": GATED.replace("    if: " + decided_if("check", True) + "\n    runs-on: " + FLEET, "    if: " + decided_if("check", True) + "\n    runs-on: " + AUX),
     "an aux job with no cargo cap": GATED.replace("    timeout-minutes: 50\n    env:\n      CARGO_BUILD_JOBS: \"2\"\n", "    timeout-minutes: 50\n"),
     "an aux job with a cargo cap above 2": GATED.replace('CARGO_BUILD_JOBS: "2"', 'CARGO_BUILD_JOBS: "8"'),
     "a heavy job with no cargo cap": GATED.replace("    timeout-minutes: 45\n    env:\n      CARGO_BUILD_JOBS: \"6\"\n", "    timeout-minutes: 45\n"),
@@ -375,10 +401,10 @@ LIGHT_PLANTS = {
     "ci-gate on the heavy fleet": GATED.replace("    if: always()\n    runs-on: " + LIGHT, "    if: always()\n    runs-on: " + FLEET),
     "a light job also labelled for the heavy fleet": GATED.replace("  docs:\n    runs-on: " + LIGHT, "  docs:\n    runs-on: [self-hosted, fbx-light, dl380]"),
     "a light job on the light label alone, which the heavy runners could match": GATED.replace("  docs:\n    runs-on: " + LIGHT, "  docs:\n    runs-on: [fbx-light]"),
-    "check on the light lane": GATED.replace("    if: " + decided_if("check") + "\n    runs-on: " + FLEET,
-                                             "    if: " + decided_if("check") + "\n    runs-on: " + LIGHT),
-    "deploy-records on the light lane": GATED.replace("    if: " + decided_if("deploy-records") + "\n    runs-on: " + AUX,
-                                                      "    if: " + decided_if("deploy-records") + "\n    runs-on: " + LIGHT),
+    "check on the light lane": GATED.replace("    if: " + decided_if("check", True) + "\n    runs-on: " + FLEET,
+                                             "    if: " + decided_if("check", True) + "\n    runs-on: " + LIGHT),
+    "deploy-records on the light lane": GATED.replace("    if: " + decided_if("deploy-records", True) + "\n    runs-on: " + AUX,
+                                                       "    if: " + decided_if("deploy-records", True) + "\n    runs-on: " + LIGHT),
     "a light job that runs cargo": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: cargo test --workspace --locked\n"),
     "a light job that runs cargo through its toolchain name": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: cargo +1.96.0 clippy --workspace\n"),
     "a light job that runs docker": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: docker build -t x .\n"),
@@ -739,6 +765,144 @@ def run(text, tmp, name):
     return subprocess.run([sys.executable, "-I", str(CHECK), str(path)], capture_output=True, text=True)
 
 
+def labels_of(job):
+    runs = job.get("runs-on")
+    return [str(label) for label in runs] if isinstance(runs, list) else [str(runs)]
+
+
+def heavy_jobs(workflow):
+    return [job_id for job_id, job in workflow["jobs"].items() if set(labels_of(job)) & {"dl380", "fbx-aux"}]
+
+
+def light_jobs(workflow):
+    return [job_id for job_id, job in workflow["jobs"].items() if labels_of(job) == ["self-hosted", "fbx-light"]]
+
+
+def run_condition(text, event_name, draft, skip="[]"):
+    expr = text.strip()
+    if expr == "always()":
+        return True
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    expr = expr.replace("&&", " and ").replace("||", " or ")
+    expr = re.sub(r"(?<![!<>=])!(?!=)", " not ", expr)
+    expr = expr.replace("github.event_name", "_event")
+    expr = expr.replace("github.event.pull_request.draft", "_draft")
+    expr = expr.replace("needs.changes.outputs.skip", "_skip")
+    expr = expr.replace("fromJSON(", "_fromJSON(").replace("contains(", "_contains(")
+    expr = expr.replace("join(", "_join(").replace("toJSON(", "_toJSON(")
+    scope = {
+        "__builtins__": {},
+        "_event": event_name,
+        "_draft": draft,
+        "_skip": skip,
+        "_fromJSON": json.loads,
+        "_toJSON": json.dumps,
+        "_contains": lambda haystack, needle: needle in haystack,
+        "_join": lambda items, sep: sep.join(items),
+    }
+    return eval(expr, scope)
+
+
+def job_runs(job, event_name, draft, skip="[]"):
+    condition = job.get("if")
+    return True if condition is None else bool(run_condition(str(condition), event_name, draft, skip))
+
+
+def outcome_draft_pull_request_skips_every_heavy_job(tmp):
+    workflow = yaml.safe_load(REAL_WORKFLOW)
+    problems = []
+    for job_id in heavy_jobs(workflow):
+        if job_runs(workflow["jobs"][job_id], "pull_request", True):
+            problems.append(f"heavy job {job_id} runs on labels {labels_of(workflow['jobs'][job_id])}")
+    for job_id in light_jobs(workflow):
+        if not job_runs(workflow["jobs"][job_id], "pull_request", True):
+            problems.append(f"light job {job_id} is skipped on a draft")
+    return problems
+
+
+def outcome_ready_pull_request_runs_every_job(tmp):
+    workflow = yaml.safe_load(REAL_WORKFLOW)
+    return [f"job {job_id} is skipped on a ready pull request"
+            for job_id, job in workflow["jobs"].items() if not job_runs(job, "pull_request", False)]
+
+
+def outcome_marking_ready_starts_a_run(tmp):
+    workflow = yaml.safe_load(REAL_WORKFLOW)
+    on = workflow.get("on", workflow.get(True)) or {}
+    trigger = on.get("pull_request")
+    types = trigger.get("types") if isinstance(trigger, dict) else None
+    if types != PR_TYPES:
+        return [f"pull_request types are {types!r}, not {PR_TYPES!r}"]
+    return []
+
+
+def outcome_push_to_main_runs_every_job(tmp):
+    workflow = yaml.safe_load(REAL_WORKFLOW)
+    return [f"job {job_id} is skipped on a push to main"
+            for job_id, job in workflow["jobs"].items() if not job_runs(job, "push", None)]
+
+
+def outcome_gate_on_a_draft_says_the_heavy_jobs_did_not_run(tmp):
+    workflow = yaml.safe_load(REAL_WORKFLOW)
+    gate = (workflow.get("jobs") or {}).get("ci-gate") or {}
+    steps = gate.get("steps") or []
+    problems = []
+    verdict = next((step for step in steps if isinstance(step, dict)
+                    and str(step.get("uses", "")).partition("@")[0] == "re-actors/alls-green"), None)
+    if verdict is None:
+        problems.append("ci-gate has no alls-green step")
+    else:
+        allowed = (verdict.get("with") or {}).get("allowed-skips")
+        if not isinstance(allowed, str):
+            problems.append(f"ci-gate allowed-skips is {allowed!r}")
+        else:
+            heavy = sorted(heavy_jobs(workflow))
+            draft_skips = sorted(name for name in str(run_condition(allowed, "pull_request", True)).split(",") if name)
+            if draft_skips != heavy:
+                problems.append(f"on a draft allowed-skips is {draft_skips}, not every heavy job {heavy}")
+            ready_skips = str(run_condition(allowed, "pull_request", False))
+            if ready_skips:
+                problems.append(f"on a ready pull request allowed-skips is {ready_skips!r}, not empty")
+    note = next((step for step in steps if isinstance(step, dict) and DRAFT_NOTE in str(step.get("run", ""))), None)
+    if note is None:
+        problems.append(f"ci-gate has no step saying {DRAFT_NOTE!r}")
+    else:
+        condition = note.get("if")
+        if condition is None or not run_condition(str(condition), "pull_request", True):
+            problems.append(f"the draft note does not run on a draft: {condition!r}")
+        elif run_condition(str(condition), "pull_request", False) or run_condition(str(condition), "push", None):
+            problems.append(f"the draft note also runs outside a draft: {condition!r}")
+        if "$GITHUB_STEP_SUMMARY" not in str(note.get("run", "")):
+            problems.append("the draft note is not written to the step summary")
+    return problems
+
+
+def outcome_layout_check_refuses_a_heavy_job_without_the_draft_condition(tmp):
+    workflow = yaml.safe_load(REAL_WORKFLOW)
+    for job_id in heavy_jobs(workflow):
+        old = decided_if(job_id, True)
+        if old in REAL_WORKFLOW:
+            planted = REAL_WORKFLOW.replace(old, decided_if(job_id, False), 1)
+            r = run_tree(planted, None, "yml", tmp, REAL_TABLE)
+            if r.returncode == 0:
+                return [f"a heavy job {job_id} without the draft condition is accepted"]
+            if "draft" not in r.stdout:
+                return [f"the refusal does not name the draft condition: {r.stdout[:200]}"]
+            return []
+    return ["no heavy job carries the draft condition to remove"]
+
+
+OUTCOMES = [
+    ("a_draft_pull_request_skips_every_heavy_job", outcome_draft_pull_request_skips_every_heavy_job),
+    ("a_ready_pull_request_runs_every_job", outcome_ready_pull_request_runs_every_job),
+    ("marking_ready_starts_a_run", outcome_marking_ready_starts_a_run),
+    ("a_push_to_main_runs_every_job", outcome_push_to_main_runs_every_job),
+    ("the_gate_on_a_draft_says_the_heavy_jobs_did_not_run", outcome_gate_on_a_draft_says_the_heavy_jobs_did_not_run),
+    ("the_layout_check_refuses_a_heavy_job_without_the_draft_condition", outcome_layout_check_refuses_a_heavy_job_without_the_draft_condition),
+]
+
+
 def main():
     fails = 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -923,13 +1087,19 @@ def main():
         if real.returncode != 0:
             fails += 1
             print(f"FAIL the repo's own tree is refused: {real.stdout}{real.stderr}")
+        for name, outcome in OUTCOMES:
+            problems = outcome(tmp)
+            if problems:
+                fails += len(problems)
+                print(f"FAIL {name}: {'; '.join(problems)}")
     if fails:
         sys.exit(f"{fails} failed")
     total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LANE_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + len(CRATE_PLANTS) + 2
     print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, the repo's own workflow and class table with every crate job in the crate class, a dispatch-only DL380 workflow and two scheduled DL380 workflows, one per filing command; "
           f"it passes a hosted workflow on push to gha/** and refuses {len(HOSTED_PLANTS)} hosted and {len(FLEET_HOSTED_PLANTS)} fleet plants each for its own reason; "
           f"it passes the weekly usage report on {USAGE_USES} and refuses {len(USAGE_PLANTS)} usage plants and {len(USAGE_ELSEWHERE_PLANTS)} uses of it elsewhere each for its own reason, and passes the repo's {USAGE_REAL.name} and the repo's own tree; "
-          f"it passes a deploy workflow on the deploy runner alone and the repo's {DEPLOY_REAL.name}, and refuses {len(DEPLOY_PLANTS)} deploy plants and {len(DEPLOY_ELSEWHERE_PLANTS)} other workflows that name or could match the deploy runner, each for its own reason")
+          f"it passes a deploy workflow on the deploy runner alone and the repo's {DEPLOY_REAL.name}, and refuses {len(DEPLOY_PLANTS)} deploy plants and {len(DEPLOY_ELSEWHERE_PLANTS)} other workflows that name or could match the deploy runner, each for its own reason; "
+          f"and it checks by outcome {', '.join(name for name, _ in OUTCOMES)}")
 
 
 if __name__ == "__main__":
