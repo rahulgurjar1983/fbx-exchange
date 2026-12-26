@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       accept:
-        description: The commit and stops to accept as <sha40>:<names>, exactly as the deploy-halt issue names them
+        description: The commit and stops to accept as <sha40>:<names>, exactly as the deploy-plan notice names them
         type: string
         required: false
         default: ""

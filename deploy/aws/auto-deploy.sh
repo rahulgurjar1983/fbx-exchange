@@ -14,10 +14,11 @@ accept_raw="${FBX_DEPLOY_ACCEPT:-}"
 accept=""
 requested_commit=""
 accepted_mode=no
-accepted_stops=""
-accepted_commit=""
 accepted_time=""
-accepted_n=""
+open_halts=""
+notices=""
+to_notices=""
+run_id="${GITHUB_RUN_ID:-local}"
 [[ "$accept_raw" != *$'\n'* ]] || { echo "auto-deploy: FBX_DEPLOY_ACCEPT holds a line break" >&2; exit 2; }
 if [ -n "${GITHUB_RUN_ID:-}" ]; then run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/$GITHUB_RUN_ID"; else run_url="no GitHub Actions run"; fi
 shown_logs="${logs/#$HOME/\~}"
@@ -27,6 +28,7 @@ step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle runs pa
 
 say() { echo "auto-deploy: $*"; }
 stop() { echo "auto-deploy: STOP: $*" >&2; exit 1; }
+hashes() { sed 's/^/#/; s/ / #/g' <<<"$1"; }
 self_snapshot="${FBX_AUTO_DEPLOY_SELF:-}"
 trap '[ -z "${work:-}" ] || rm -rf "$work"; [ -z "${self_snapshot:-}" ] || rm -f "$self_snapshot"' EXIT
 if [ -z "${FBX_AUTO_DEPLOY_ROOT:-}" ]; then
@@ -41,8 +43,8 @@ api() { gh api "$@" 2>/dev/null || stop "gh api ${*: -1} failed"; }
 read_accepted() {
   python3 -I - "$logs" "$accepted" "$1" <<'PY'
 import os, re, stat, sys
-logs, accepted, n = sys.argv[1], sys.argv[2], sys.argv[3]
-p = os.path.join(accepted, n)
+logs, accepted, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+p = os.path.join(accepted, sha)
 def unsafe(msg):
     print("unsafe " + msg)
     sys.exit(0)
@@ -68,8 +70,8 @@ except FileNotFoundError:
     print("missing")
     sys.exit(0)
 except OSError:
-    unsafe(f"the accepted plan halt file {p} could not be inspected")
-if inspect(logs, "the deploy state directory", True) is None or inspect(accepted, "the accepted-stops directory", True) is None or inspect(p, "the accepted plan halt file", False) is None:
+    unsafe(f"the acceptance file {p} could not be inspected")
+if inspect(logs, "the deploy state directory", True) is None or inspect(accepted, "the acceptance directory", True) is None or inspect(p, "the acceptance file", False) is None:
     print("missing")
     sys.exit(0)
 def drop():
@@ -92,20 +94,18 @@ lines = text.splitlines()
 if len(lines) != 1:
     drop()
 fields = lines[0].split(" ")
-if len(fields) not in (3, 4) or not all(fields):
+if len(fields) != 3 or not all(fields):
     drop()
-if len(fields) == 4 and not re.fullmatch(r"[A-Za-z0-9:._+-]+", fields[3]):
+names, runid, when = fields
+if not all(re.fullmatch(r"[A-Za-z0-9_.:/=+@()-]+", part) for part in names.split(",")) or not re.fullmatch(r"[A-Za-z0-9_.:+-]+", runid) or not re.fullmatch(r"[A-Za-z0-9:._+-]+", when):
     drop()
-stops, commit, when = fields[:3]
-if not all(re.fullmatch(r"[A-Za-z0-9_.:/=+@()-]+", part) for part in stops.split(",")) or not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[A-Za-z0-9:._+-]+", when):
-    drop()
-print(stops, commit, when)
+print(names, runid, when)
 PY
 }
 prune_accepted() {
   python3 -I - "$1" "$2" "$3" <<'PY'
-import os, re, stat, sys
-logs, d, open_nums = sys.argv[1], sys.argv[2], set(sys.argv[3].split())
+import os, stat, sys
+logs, d, keep = sys.argv[1], sys.argv[2], sys.argv[3]
 def inspect(path, role):
     try:
         st = os.lstat(path)
@@ -120,40 +120,41 @@ def inspect(path, role):
     if st.st_mode & 0o022:
         sys.exit(f"auto-deploy: STOP: {role} {path} is writable by group or others")
     return True
-if not inspect(logs, "the deploy state directory") or not inspect(d, "the accepted-stops directory"):
+if not inspect(logs, "the deploy state directory") or not inspect(d, "the acceptance directory"):
     sys.exit(0)
 try:
     names = os.listdir(d)
 except OSError:
     names = []
 for name in names:
-    if re.fullmatch(r"[0-9]+", name) and name not in open_nums:
-        try:
-            os.unlink(os.path.join(d, name))
-        except FileNotFoundError:
-            pass
-        except OSError:
-            sys.exit("auto-deploy: STOP: could not remove a stale accepted file from the deploy state directory")
+    if name == keep:
+        continue
+    try:
+        os.unlink(os.path.join(d, name))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        sys.exit("auto-deploy: STOP: could not remove a stale acceptance file from the deploy state directory")
 PY
 }
 write_accepted() {
-  local n="$1" stops="$2" commit="$3" tmp
-  mkdir -p "$logs" 2>/dev/null || stop "could not create the deploy state directory for the accepted stops"
+  local sha="$1" names="$2" rid="$3" tmp
+  mkdir -p "$logs" 2>/dev/null || stop "could not create the deploy state directory for the acceptance"
   chmod 700 "$logs" 2>/dev/null || stop "could not make the deploy state directory owner-only"
-  mkdir -p "$accepted" 2>/dev/null || stop "could not create the accepted-stops directory for deploy-halt #$n"
-  chmod 700 "$accepted" 2>/dev/null || stop "could not make the accepted-stops directory owner-only"
-  tmp="$(mktemp "$accepted/.tmp.XXXXXX" 2>/dev/null)" || stop "could not write the accepted stops for deploy-halt #$n; nothing is deployed"
-  if ! printf '%s %s %s\n' "$stops" "$commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp" 2>/dev/null; then
+  mkdir -p "$accepted" 2>/dev/null || stop "could not create the acceptance directory"
+  chmod 700 "$accepted" 2>/dev/null || stop "could not make the acceptance directory owner-only"
+  tmp="$(mktemp "$accepted/.tmp.XXXXXX" 2>/dev/null)" || stop "could not write the acceptance for $sha; nothing is deployed"
+  if ! printf '%s %s %s\n' "$names" "$rid" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp" 2>/dev/null; then
     rm -f "$tmp"
-    stop "could not write the accepted stops for deploy-halt #$n; nothing is deployed"
+    stop "could not write the acceptance for $sha; nothing is deployed"
   fi
   if ! chmod 600 "$tmp" 2>/dev/null; then
     rm -f "$tmp"
-    stop "could not secure the accepted stops for deploy-halt #$n; nothing is deployed"
+    stop "could not secure the acceptance for $sha; nothing is deployed"
   fi
-  if ! mv -fT "$tmp" "$accepted/$n" 2>/dev/null; then
+  if ! mv -fT "$tmp" "$accepted/$sha" 2>/dev/null; then
     rm -f "$tmp"
-    stop "could not store the accepted stops for deploy-halt #$n; nothing is deployed"
+    stop "could not store the acceptance for $sha; nothing is deployed"
   fi
 }
 steps_only() {
@@ -170,6 +171,87 @@ halt() {
   rm -f "$file"
   say "opened a deploy-halt issue: $1"
 }
+plan_notice() {
+  local names="$1" why="$2" file
+  file="$(mktemp)"
+  printf 'stops: %s\ncommit: %s (the pilot runs %s)\nreason: plan (a class that needs a person)\nrun: %s\n\nWhy each stop (from deploy/aws/rollout/auto_input.py):\n%s\n\nTo deploy it as it is, a person runs:\n\n    gh workflow run deploy-pilot.yml --ref main -f accept='\''%s:%s'\''\n\nThat one dispatch names this commit and is enough: the deploy runner remembers this acceptance in %s/accepted/%s across waits, so later runs without accept go on while main'\''s head is still %s and needs these stops; deleting that file revokes it. This notice blocks nothing; an open deploy-halt issue blocks every deploy until a person closes it. When main'\''s head moves past %s, the acceptance is removed, this notice is closed as superseded by the new head, and a new notice opens for the new head if it still needs one, even when the stops are the same. Comments and other edits do not affect the acceptance.\n' "$names" "$to" "$from" "$run_url" "$why" "$to" "$names" "$shown_logs" "$to" "$to" "$to" > "$file"
+  gh label create deploy-plan --force --color 0E8A16 --description "Main's head needs a person to accept its stops" >/dev/null 2>&1 || true
+  gh issue create --label deploy-plan --title "deploy-plan (plan): ${to:0:12} needs a person to accept its stops" --body-file "$file" >/dev/null 2>&1 || { rm -f "$file"; stop "could not open the deploy-plan notice for ${to:0:12}"; }
+  rm -f "$file"
+  say "opened a deploy-plan notice for ${to:0:12}"
+}
+fetch_open_halts() {
+  local rc raw count nums
+  open_halts=""
+  rc=0
+  raw="$(api "$repo/issues?labels=deploy-halt&state=open&per_page=100" | python3 -I -c '
+import json, sys
+items = json.load(sys.stdin)
+if not isinstance(items, list):
+    sys.exit(2)
+nums = [str(i["number"]) for i in items if "pull_request" not in i]
+print(len(items))
+print(" ".join(nums))' 2>/dev/null)" || rc=$?
+  [ "$rc" = 0 ] || return 1
+  count="$(head -n 1 <<<"$raw")"
+  nums="$(sed -n 2p <<<"$raw")"
+  [[ "$count" =~ ^[0-9]+$ ]] || return 1
+  [ "$count" -lt 100 ] || return 2
+  open_halts="$nums"
+  return 0
+}
+fetch_notices() {
+  local rc raw
+  notices=""
+  rc=0
+  raw="$(api "$repo/issues?labels=deploy-plan&state=open&per_page=100" | python3 -I -c '
+import json, re, sys
+items = json.load(sys.stdin)
+if not isinstance(items, list):
+    sys.exit(2)
+if len(items) >= 100:
+    sys.exit(3)
+for i in items:
+    if "pull_request" in i:
+        continue
+    labels = [(x.get("name") if isinstance(x, dict) else x) for x in (i.get("labels") or [])]
+    if "deploy-plan" not in labels:
+        continue
+    body = i.get("body") or ""
+    m = re.search(r"^commit: ([0-9a-f]{40})\b", body, re.M)
+    s = re.search(r"^stops: (.*)$", body, re.M)
+    halt = 1 if "deploy-halt" in labels else 0
+    print("\t".join([str(i["number"]), str(halt), m.group(1) if m else "-", s.group(1).strip() if s else "-"]))' 2>/dev/null)" || rc=$?
+  [ "$rc" = 0 ] || return 1
+  notices="$raw"
+  return 0
+}
+closed_halt_of() {
+  local rollout="$1" page=1 rc got count found
+  while :; do
+    rc=0
+    got="$(api "$repo/issues?labels=deploy-halt&state=closed&per_page=100&page=$page" | python3 -I -c '
+import json, re, sys
+rollout = sys.argv[1]
+items = json.load(sys.stdin)
+if not isinstance(items, list):
+    sys.exit(2)
+print(len(items))
+for i in items:
+    if "pull_request" in i:
+        continue
+    m = re.search(r"\[rollout ([a-z0-9-]+)\]", i["title"])
+    if m and m.group(1) == rollout:
+        print(i["number"])' "$rollout" 2>/dev/null)" || rc=$?
+    [ "$rc" = 0 ] || stop "could not look up the closed deploy-halt issues"
+    count="$(head -n 1 <<<"$got")"
+    [[ "$count" =~ ^[0-9]+$ ]] || stop "could not read the closed deploy-halt listing"
+    found="$(sed -n 2p <<<"$got")"
+    if [ -n "$found" ]; then printf '%s\n' "$found"; return 0; fi
+    [ "$count" -ge 100 ] || return 0
+    page=$((page + 1))
+  done
+}
 ci_wait_or_fail() {
   local ci going green
   ci="$(api "$repo/actions/workflows/ci.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
@@ -185,38 +267,17 @@ for r in json.load(sys.stdin)["workflow_runs"]:
   stop "CI run $green on $to succeeded, but the $1 says no; its answer is in the run of check/ci_release_evidence.sh on this runner"
 }
 
-issues=""
-page=1
-while :; do
-  got="$(api "$repo/issues?labels=deploy-halt&state=all&per_page=100&page=$page" | python3 -I -c '
-import json, re, sys
-items = json.load(sys.stdin)
-print("count", len(items), sep="\t")
-for i in items:
-    if "pull_request" in i:
-        continue
-    rollout = re.search(r"\[rollout ([a-z0-9-]+)\]", i["title"])
-    stops = re.search(r"^stops: (.*)$", i.get("body") or "", re.M)
-    commit = re.search(r"^commit: ([0-9a-f]{40})\b", i.get("body") or "", re.M)
-    kind = "plan" if i["title"].startswith("deploy-halt (plan):") else "other"
-    print("\t".join([i["state"].upper(), str(i["number"]), kind, rollout.group(1) if rollout else "-", stops.group(1) if stops else "-", i.get("state_reason") or "-", commit.group(1) if commit else "-"]))' 2>/dev/null)" || stop "could not list the deploy-halt issues"
-  raw_count="$(awk -F'\t' 'NR == 1 { print $2 }' <<<"$got")"
-  [ "$raw_count" -gt 0 ] || break
-  rows="$(awk -F'\t' 'NR > 1' <<<"$got")"
-  if [ -n "$rows" ]; then
-    if [ -n "$issues" ]; then
-      issues="$issues
-$rows"
-    else
-      issues="$rows"
-    fi
-  fi
-  if [ "$raw_count" -lt 100 ]; then break; fi
-  page=$((page + 1))
-done
-issue_of() { awk -F'\t' -v r="$1" '$4 == r { print $1 " " $2; exit }' <<<"$issues"; }
-open_numbers="$(awk -F'\t' '$1 == "OPEN" { print $2 }' <<<"$issues" | paste -sd' ' -)"
-prune_accepted "$logs" "$accepted" "$open_numbers"
+rc=0
+fetch_open_halts || rc=$?
+case "$rc" in
+  0) ;;
+  2) stop "the open deploy-halt listing returned 100 results; refusing to continue" ;;
+  *) stop "could not list the deploy-halt issues" ;;
+esac
+if [ -n "$open_halts" ]; then
+  say "the open deploy-halt issue $(hashes "$open_halts") stops every automatic deploy until a person closes it"
+  exit 0
+fi
 
 page=1
 newest=yes
@@ -246,21 +307,20 @@ for x in s:
       latest="$(head -n 1 <<<"$states")"
       case "$latest" in
         failure | error | queued | pending | in_progress | none)
-          read -r held number <<<"$(issue_of "$rollout")" || true
-          case "${held:-}" in
-            OPEN) say "deploy-halt #$number for rollout $rollout ($latest) is open; every automatic deploy waits until a person closes it"; exit 0 ;;
-            CLOSED) say "the newest deployment, rollout $rollout, ended $latest, and a person closed deploy-halt #$number; going on"; resolved=yes ;;
-            *)
-              halt "deploy-halt (host unknown): the newest deployment ended $latest with no halt issue [rollout $rollout]" "rollout: $rollout
+          number="$(closed_halt_of "$rollout")"
+          if [ -n "$number" ]; then
+            say "the newest deployment, rollout $rollout, ended $latest, and a person closed deploy-halt #$number; going on"
+            resolved=yes
+          else
+            halt "deploy-halt (host unknown): the newest deployment ended $latest with no halt issue [rollout $rollout]" "rollout: $rollout
 deployment: $dep for $sha
 reason: host-unknown (the newest pilot deployment's latest status is $latest, and no deploy-halt issue names this rollout)
 run: $run_url
 log on the deploy runner: $shown_logs/$rollout.log
 
 What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh <new id> probe\`), records the deployment's real end (docs/pilot-runbook.md, automatic deploys), and closes this issue."
-              stop "the newest deployment, rollout $rollout, ended $latest with no halt issue; the host is unknown"
-              ;;
-          esac
+            stop "the newest deployment, rollout $rollout, ended $latest with no halt issue; the host is unknown"
+          fi
           ;;
       esac
     fi
@@ -274,13 +334,6 @@ What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh
   page=$((page + 1))
 done
 
-others="$(awk -F'\t' '$1 == "OPEN" && $3 == "other" { print $2 }' <<<"$issues" | paste -sd' ' -)"
-if [ -n "$others" ]; then
-  [ -z "$accept_raw" ] || stop "accept passes only a plan halt whose stops it names exactly, and deploy-halt #${others// / #} is open"
-  say "the open deploy-halt issue #${others// / #} stops every automatic deploy until a person closes it"
-  exit 0
-fi
-
 git -C "$root" fetch -q origin main 2>/dev/null || stop "git fetch origin main failed"
 to="$(git -C "$root" rev-parse refs/remotes/origin/main)"
 [[ "$to" =~ ^[0-9a-f]{40}$ ]] || stop "main's head is not a full commit id: $to"
@@ -293,88 +346,66 @@ git -C "$root" checkout -q --detach "$to" 2>/dev/null || stop "could not check o
 pin_check
 [ -z "$(git -C "$root" status --porcelain)" ] || stop "the checkout has changes; the rollout runs a clean checkout"
 
+prune_accepted "$logs" "$accepted" "$to"
+
+rc=0
+fetch_notices || rc=$?
+[ "$rc" = 0 ] || stop "could not list the deploy-plan notices"
+while IFS=$'\t' read -r n is_halt old stops; do
+  [ -n "$n" ] || continue
+  [ "$is_halt" = 0 ] || continue
+  if [ "$old" = "$to" ]; then
+    to_notices="$to_notices $n"
+  else
+    if [ "$old" = "-" ]; then old_why="it named no commit"; else old_why="it was for $old"; fi
+    gh issue close "$n" --comment "superseded by main's head $to; $old_why" >/dev/null 2>&1 || say "could not close deploy-plan #$n as superseded"
+  fi
+done <<<"$notices"
+
 if [ -n "$accept_raw" ]; then
   if [[ "$accept_raw" =~ ^([0-9a-f]{40}):(.+)$ ]]; then
     requested_commit="${BASH_REMATCH[1]}"
     accept="${BASH_REMATCH[2]}"
   elif [[ "$accept_raw" =~ ^[A-Za-z0-9_.:/=+@(),-]+$ ]]; then
-    safe_names="$(awk -F'\t' -v c="$to" -v s="$accept_raw" '$1 == "OPEN" && $3 == "plan" && $7 == c && $5 == s { print $5; exit }' <<<"$issues")"
-    if [ -n "$safe_names" ]; then
-      stop "accept must name the commit and its stops as <sha40>:<names>; run: gh workflow run deploy-pilot.yml --ref main -f accept='$to:$safe_names'"
+    suggested=""
+    while IFS=$'\t' read -r n is_halt old stops; do
+      [ -n "$n" ] || continue
+      [ "$is_halt" = 0 ] || continue
+      if [ "$old" = "$to" ] && [ "$stops" = "$accept_raw" ]; then suggested="$stops"; break; fi
+    done <<<"$notices"
+    if [ -n "$suggested" ]; then
+      stop "accept must name the commit and its stops as <sha40>:<names>; run: gh workflow run deploy-pilot.yml --ref main -f accept='$to:$suggested'"
     fi
     stop "accept must name the commit and its stops as <sha40>:<names>; run: gh workflow run deploy-pilot.yml --ref main -f accept='<sha40>:<names>'"
   else
     stop "accept must name the commit and its stops as <sha40>:<names>; run: gh workflow run deploy-pilot.yml --ref main -f accept='<sha40>:<names>'"
   fi
   if [ "$requested_commit" != "$to" ]; then
-    safe_names="$(awk -F'\t' -v c="$to" -v s="$accept" '$1 == "OPEN" && $3 == "plan" && $7 == c && $5 == s { print $5; exit }' <<<"$issues")"
-    if [ -n "$safe_names" ]; then
-      stop "accept is for commit $requested_commit, not main's head $to; run: gh workflow run deploy-pilot.yml --ref main -f accept='$to:$safe_names'"
+    suggested=""
+    while IFS=$'\t' read -r n is_halt old stops; do
+      [ -n "$n" ] || continue
+      [ "$is_halt" = 0 ] || continue
+      if [ "$old" = "$to" ] && [ "$stops" = "$accept" ]; then suggested="$stops"; break; fi
+    done <<<"$notices"
+    if [ -n "$suggested" ]; then
+      stop "accept is for commit $requested_commit, not main's head $to; run: gh workflow run deploy-pilot.yml --ref main -f accept='$to:$suggested'"
     fi
     stop "accept is for commit $requested_commit, not main's head $to; run: gh workflow run deploy-pilot.yml --ref main -f accept='$to:<names>'"
   fi
 fi
 
-plan_rows="$(awk -F'\t' '$1 == "OPEN" && $3 == "plan"' <<<"$issues")"
-stale_rows="$(awk -F'\t' -v c="$to" '$7 != c' <<<"$plan_rows")"
-if [ -n "$stale_rows" ]; then
-  while IFS= read -r n; do
-    [ -n "$n" ] || continue
-    record="$(read_accepted "$n")"
-    case "$record" in
-      unsafe\ *) stop "${record#unsafe }" ;;
-    esac
-    rm -f "$accepted/$n"
-    old="$(awk -F'\t' -v num="$n" '$2 == num { print $7; exit }' <<<"$stale_rows")"
-    gh issue close "$n" --comment "superseded by main's head $to; this plan was for $old" >/dev/null 2>&1 || stop "could not close deploy-halt #$n as superseded"
-  done < <(awk -F'\t' '{ print $2 }' <<<"$stale_rows")
+if [ -z "$accept" ]; then
+  record="$(read_accepted "$to")"
+  case "$record" in
+    unsafe\ *) stop "${record#unsafe }" ;;
+    missing | invalid) ;;
+    *)
+      read -r accept _ accepted_time <<<"$record"
+      accepted_mode=yes
+      ;;
+  esac
 fi
-plan_rows="$(awk -F'\t' -v c="$to" '$7 == c' <<<"$plan_rows")"
-plans="$(awk -F'\t' '{ print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
-reopened="$(awk -F'\t' '$6 == "reopened" { print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
-if [ -n "$plans" ]; then
-  if [ -n "$reopened" ]; then
-    while IFS= read -r n; do
-      [ -n "$n" ] || continue
-      record="$(read_accepted "$n")"
-      case "$record" in
-        unsafe\ *) stop "${record#unsafe }" ;;
-      esac
-      rm -f "$accepted/$n"
-    done < <(awk -F'\t' '$6 == "reopened" { print $2 }' <<<"$plan_rows")
-    if [ -n "$accept" ]; then
-      stop "deploy-halt #${reopened// / #} is reopened and is never accepted; close it and let the pipeline open a fresh one"
-    fi
-    say "the open deploy-halt issue #${reopened// / #} was reopened and is never accepted; close it and let the pipeline open a fresh one"
-    exit 0
-  fi
-  if [ -z "$accept" ]; then
-    while IFS= read -r n; do
-      [ -n "$n" ] || continue
-      record="$(read_accepted "$n")"
-      case "$record" in
-        missing | invalid) ;;
-        unsafe\ *) stop "${record#unsafe }" ;;
-        *)
-          read -r accepted_stops accepted_commit accepted_time <<<"$record"
-          if [ "$accepted_commit" = "$to" ]; then
-            accepted_n="$n"
-            accept="$accepted_stops"
-            accepted_mode=yes
-            break
-          fi
-          rm -f "$accepted/$n"
-          ;;
-      esac
-    done < <(awk -F'\t' '{ print $2 }' <<<"$plan_rows")
-    if [ "$accepted_mode" = no ]; then say "the open deploy-halt issue #${plans// / #} waits for a person to accept its stops (gh workflow run deploy-pilot.yml --ref main -f accept='$to:<names>')"; exit 0; fi
-  fi
-  unmatched="$(awk -F'\t' -v a="$accept" '$5 != a { print $2 }' <<<"$plan_rows" | paste -sd' ' -)"
-  [ -z "$unmatched" ] || stop "accept is not exactly the stops of deploy-halt #${unmatched// / #}"
-fi
-if [ -n "$accept" ] && [ -z "$plans" ]; then
-  stop "accept passes only a plan halt whose stops it names exactly, and no plan halt for main's head $to is open"
-fi
+
 bootstrap=no
 if [ -z "$last_stack" ]; then
   if [ "$any" = yes ]; then
@@ -465,13 +496,6 @@ case "$rc:$first" in
   "0:AUTO stack") kind=stack ;;
   "3:PLAN "*)
     names="${first#PLAN }"
-    if [ "$accepted_mode" = yes ] && [ "$names" != "$accept" ]; then
-      rm -f "$accepted/$accepted_n"
-      say "the open deploy-halt issue #${plans// / #} waits for a person to accept its stops (gh workflow run deploy-pilot.yml --ref main -f accept='$to:$names')"
-      exit 0
-    fi
-    if [ "$accepted_mode" = yes ]; then rm -f "$accepted/$accepted_n"; fi
-    [ -z "$accept" ] || stop "the accepted stops do not clear $to; auto_input.py still needs a person"
     valid=yes
     why=""
     count=0
@@ -487,19 +511,18 @@ case "$rc:$first" in
       count=$((count + 1))
     done
     if [ "$valid" = yes ]; then
-      halt "deploy-halt (plan): ${to:0:12} needs a person to accept its stops" "stops: $names
-commit: $to (the pilot runs $from)
-reason: plan (a class that needs a person)
-run: $run_url
-
-Why each stop (from deploy/aws/rollout/auto_input.py):
-$why
-
-To deploy it as it is, a person runs:
-
-    gh workflow run deploy-pilot.yml --ref main -f accept='$to:$names'
-
-That one dispatch names this commit and is enough: the deploy runner remembers this acceptance in $shown_logs/accepted/ for this issue across waits, so later runs without accept go on while main's head is still $to and needs these stops; closing this issue or deleting that file revokes it. When main's head moves past $to, the acceptance is removed, this issue is closed as superseded by the new head, and a new plan issue opens for the new head if it still needs one, even when the stops are the same. A reopened issue is never accepted: close it and let the pipeline open a fresh one, and a dispatch with accept on it is refused. Comments and other edits do not affect the acceptance. It passes this issue only while no other deploy-halt issue is open, and closes it when the deploy succeeds."
+      if [ "$accepted_mode" = yes ] && [ "$names" != "$accept" ]; then
+        rm -f "$accepted/$to"
+        [ -n "$to_notices" ] || plan_notice "$names" "$why"
+        say "the open deploy-plan notice for ${to:0:12} waits for a person to accept its stops (gh workflow run deploy-pilot.yml --ref main -f accept='$to:$names')"
+        exit 0
+      fi
+      if [ "$accepted_mode" = yes ]; then rm -f "$accepted/$to"; fi
+      if [ -n "$accept" ]; then
+        [ -n "$to_notices" ] || plan_notice "$names" "$why"
+        stop "the accepted stops do not clear $to; auto_input.py still needs a person"
+      fi
+      [ -n "$to_notices" ] || plan_notice "$names" "$why"
       echo "PLAN $names"
       exit 1
     fi
@@ -520,10 +543,7 @@ A person fixes the input builder or its inputs and closes this issue."
     ;;
 esac
 if [ -n "$accept" ] && [ "$accepted_mode" = no ]; then
-  while IFS= read -r n; do
-    [ -n "$n" ] || continue
-    write_accepted "$n" "$accept" "$to"
-  done < <(awk -F'\t' '{ print $2 }' <<<"$plan_rows")
+  write_accepted "$to" "$accept" "$run_id"
 fi
 echo "AUTO $kind"
 
@@ -562,9 +582,9 @@ for r in json.load(sys.stdin)["workflow_runs"]:
       if grep -qE '^(queued|in_progress|waiting|requested|pending) ' <<<"$runs"; then echo "WAIT upgrade-snapshots running"; exit 0; fi
       newest="$(grep -E '^completed ' <<<"$runs" | head -n 1)" || true
       if [ -n "$newest" ]; then
-        read -r _ conclusion event run_id <<<"$newest"
-        [ "$conclusion" = success ] || stop "upgrade-snapshots ended $conclusion on $to (run $run_id); it is not started again for this commit"
-        [ "$event" != workflow_dispatch ] || stop "upgrade-snapshots run $run_id, started for $to, succeeded but needs-snapshots still says it does not cover the pilot's release $from; it is not started again"
+        read -r _ conclusion event snap_run <<<"$newest"
+        [ "$conclusion" = success ] || stop "upgrade-snapshots ended $conclusion on $to (run $snap_run); it is not started again for this commit"
+        [ "$event" != workflow_dispatch ] || stop "upgrade-snapshots run $snap_run, started for $to, succeeded but needs-snapshots still says it does not cover the pilot's release $from; it is not started again"
       fi
       gh workflow run upgrade-snapshots.yml --ref main >/dev/null 2>&1 || stop "could not start upgrade-snapshots on main"
       echo "WAIT upgrade-snapshots started"
@@ -608,9 +628,6 @@ case "$rc:$(head -n 1 <<<"$idle")" in
   *) stop "pilot-rollout.sh $id idle exited $rc without an IDLE or WAIT line" ;;
 esac
 
-git -C "$root" fetch -q origin main 2>/dev/null || stop "git fetch origin main failed"
-now="$(git -C "$root" rev-parse refs/remotes/origin/main)"
-if [ "$now" != "$to" ]; then say "main moved from $to to $now while this run prepared; nothing was deployed, and the next run deploys the newer head"; exit 0; fi
 pin_check
 [ -z "$(git -C "$root" status --porcelain)" ] || stop "the checkout has changes; the rollout runs a clean checkout"
 
@@ -640,6 +657,29 @@ if url.startswith("http"):
 print(json.dumps(s))' "$1" "$2" "$run_url" > "$work/status.json"
   api -X POST "$repo/deployments/$dep/statuses" --input "$work/status.json" >/dev/null
 }
+stop_before_launch() {
+  if [ -n "${dep:-}" ]; then
+    status inactive "stopped before launch $id" >/dev/null 2>&1 || say "could not mark deployment ${dep} inactive"
+  fi
+  stop "$1"
+}
+last_look() {
+  local now rc
+  git -C "$root" fetch -q origin main 2>/dev/null || stop_before_launch "git fetch origin main failed"
+  now="$(git -C "$root" rev-parse refs/remotes/origin/main 2>/dev/null)" || stop_before_launch "could not read main's head"
+  [ "$now" = "$to" ] || stop_before_launch "main moved from $to to $now while this run prepared; nothing is deployed"
+  if [ -n "$accept" ]; then
+    [ -f "$accepted/$to" ] || stop_before_launch "the acceptance $shown_logs/accepted/$to is gone; nothing is deployed"
+  fi
+  rc=0
+  fetch_open_halts || rc=$?
+  case "$rc" in
+    0) ;;
+    2) stop_before_launch "the open deploy-halt listing returned 100 results; refusing to launch" ;;
+    *) stop_before_launch "could not list the deploy-halt issues" ;;
+  esac
+  [ -z "$open_halts" ] || stop_before_launch "the deploy-halt issue $(hashes "$open_halts") is open; nothing is deployed"
+}
 record
 trap 'say "interrupted; the failure is recorded when the step ends"' INT TERM
 
@@ -657,6 +697,7 @@ export FBX_PILOT_RELEASE="$from"
 rc=0
 if [ "$kind" = page ]; then
   say "AUTO page: deploy/aws/page-release.sh $to"
+  last_look
   logged bash deploy/aws/page-release.sh "$to"
   if [ "$rc" = 3 ] && [ "$log_failed" = no ]; then
     status inactive "declined $id: page-release.sh asks for the full rollout"
@@ -669,12 +710,15 @@ if [ "$kind" = page ]; then
 fi
 if [ "$kind" = stack ]; then
   say "AUTO stack: deploy/aws/pilot-rollout.sh $id all $to <input> --wait"
+  last_look
   logged bash deploy/aws/pilot-rollout.sh "$id" all "$to" "$out" --wait
 fi
 
 if [ "$rc" = 0 ] && [ "$log_failed" = no ]; then
   status success "$kind $id"
-  for n in $plans; do gh issue close "$n" --comment "Accepted by $run_url: $kind rollout $id deployed $to." >/dev/null 2>&1 || stop "could not close deploy-halt #$n after the $kind rollout deployed $to"; done
+  for n in $to_notices; do
+    gh issue close "$n" --comment "Deployed by $run_url: $kind rollout $id deployed $to." >/dev/null 2>&1 || say "could not close deploy-plan #$n after the $kind rollout deployed $to"
+  done
   say "PASS: $kind rollout $id deployed $to to the pilot"
   exit 0
 fi
