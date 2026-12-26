@@ -1,3 +1,4 @@
+import re
 import sys
 from pathlib import Path
 
@@ -31,9 +32,10 @@ def other_time_limit(workflow):
     start = workflow.index("\n  deploy-host:")
     end = workflow.index("\n  deploy-node:")
     job = workflow[start:end]
-    if "timeout-minutes: 180" not in job:
+    limit = re.search(r"\n    timeout-minutes: (\d+)\n", job)
+    if limit is None:
         return workflow
-    return workflow[:start] + job.replace("timeout-minutes: 180", "timeout-minutes: 160", 1) + workflow[end:]
+    return workflow[:start] + job.replace(limit.group(0), f"\n    timeout-minutes: {int(limit.group(1)) + 1}\n", 1) + workflow[end:]
 
 
 def plant(script, workflow, classes, name):
