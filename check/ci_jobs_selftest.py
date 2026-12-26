@@ -106,6 +106,7 @@ PLANTS = {
     "a job with no time limit": GOOD.replace("    timeout-minutes: 60\n", ""),
     "a job with a time limit of zero": GOOD.replace("timeout-minutes: 60", "timeout-minutes: 0"),
     "a job with a time limit from an expression": GOOD.replace("timeout-minutes: 60", "timeout-minutes: ${{ 60 }}"),
+    "a hosted job over six hours": GOOD.replace("timeout-minutes: 60", "timeout-minutes: 361"),
     "a job that may fail": GOOD.replace("    timeout-minutes: 60\n", "    timeout-minutes: 60\n    continue-on-error: true\n"),
     "a step that may fail": GOOD + "      - run: true\n        continue-on-error: true\n",
     "FBX_CI_DOCKER_SETTLE_S in the workflow env": top_env("FBX_CI_DOCKER_SETTLE_S: '3000'"),
@@ -148,6 +149,7 @@ PLANTS = {
 }
 
 GOOD_VARIANTS = {
+    "a hosted job at the six hour limit": GOOD.replace("timeout-minutes: 60", "timeout-minutes: 360"),
     "the allow-listed cache actions at their shas": GOOD
     + f"      - uses: actions/cache@{CACHE_PIN}\n        with:\n          path: /home/runner/.cache/fbx-ci/downloads\n          key: x\n"
     + f"      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}\n        with:\n          key: x\n",
@@ -698,6 +700,7 @@ RULE_TESTS = (
     "the_deploy_and_snapshot_workflows_keep_their_labels",
     "an_action_not_pinned_by_sha_is_refused",
     "an_action_outside_the_allow_list_is_refused",
+    "a_hosted_job_over_six_hours_is_refused",
 )
 
 
@@ -958,6 +961,16 @@ def main():
         if r.returncode == 0 or why not in r.stdout or r2.returncode == 0 or why not in r2.stdout:
             fails += 1
             print(f"FAIL {RULE_TESTS[3]} is not refused for an action outside the allow-list: exit {r.returncode}: {r.stdout}{r.stderr}; exit {r2.returncode}: {r2.stdout}{r2.stderr}")
+        else:
+            passes += 1
+
+        long = GOOD.replace("timeout-minutes: 60", "timeout-minutes: 361")
+        r = run(long, tmp, "ci")
+        lines = [line for line in r.stdout.splitlines() if line.startswith("FAIL ")]
+        why = "timeout-minutes is 361, over the 360 min hosted job limit"
+        if r.returncode == 0 or why not in r.stdout or len(lines) != 1:
+            fails += 1
+            print(f"FAIL {RULE_TESTS[4]} is not refused for its timeout alone: exit {r.returncode}: {r.stdout}{r.stderr}")
         else:
             passes += 1
 
