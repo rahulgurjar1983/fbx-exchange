@@ -11290,12 +11290,7 @@ mod tests {
         let address = parsed
             .require_network(bitcoin::Network::Bitcoin)
             .expect("a mainnet address");
-        address
-            .script_pubkey()
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        hex(address.script_pubkey().as_bytes())
     }
 
     fn usdt_transfer(destination: &str, amount: u128) -> String {
@@ -11387,7 +11382,7 @@ mod tests {
         input_values: &[&str],
         outputs: Vec<(&str, String)>,
         fee: &str,
-        inputs_or_nonce: serde_json::Value,
+        inputs_or_nonce: &serde_json::Value,
     ) -> serde_json::Value {
         let inputs: Vec<serde_json::Value> = inputs_or_nonce
             .as_array()
@@ -11452,6 +11447,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the complete terms and the changed change output are checked in one journey"
+    )]
     fn a_money_v0_authorization_terms_are_checked_by_the_writer() {
         let point = serde_json::json!([{"txid": "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3", "vout": 0}]);
         let terms = btc_terms(
@@ -11461,7 +11460,7 @@ mod tests {
                 ("8590", btc_script(BTC_HOUSE)),
             ],
             "1410",
-            point,
+            &point,
         );
         let body = money_body(28, &[("terms", terms)]);
         let record = parse_money_authorization(28, body.clone()).expect("the terms parse");
@@ -11576,7 +11575,7 @@ mod tests {
                         ("8590", btc_script(BTC_HOUSE)),
                     ],
                     "1410",
-                    point.clone(),
+                    &point,
                 ),
             )],
         );
@@ -11601,7 +11600,7 @@ mod tests {
                         &["30000"],
                         vec![("29500", btc_script(BTC_HOUSE))],
                         "500",
-                        point,
+                        &point,
                     ),
                 ),
             ],
@@ -11621,7 +11620,7 @@ mod tests {
             &["30000"],
             vec![("29500", btc_script(BTC_HOUSE))],
             "500",
-            other,
+            &other,
         );
         let disjoint_record =
             parse_money_authorization(28, disjoint).expect("the disjoint cancel shape parses");
@@ -11642,7 +11641,7 @@ mod tests {
                             ("8590", btc_script(BTC_HOUSE)),
                         ],
                         "1410",
-                        serde_json::json!([{"txid": "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3", "vout": 0}]),
+                        &serde_json::json!([{"txid": "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3", "vout": 0}]),
                     ),
                 )],
             ),

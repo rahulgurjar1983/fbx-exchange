@@ -2194,7 +2194,7 @@ fn money_terms() -> Custody {
 }
 
 fn money_signature_hex(bytes: &[u8; 64]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex(bytes)
 }
 
 fn money_operators(message: &[u8], keys: &[SigningKey; 2]) -> Vec<fbx_journal::PilotSignature> {
@@ -2267,12 +2267,7 @@ fn money_btc_script(address: &str) -> String {
     let address = parsed
         .require_network(bitcoin::Network::Bitcoin)
         .expect("a mainnet address");
-    address
-        .script_pubkey()
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(address.script_pubkey().as_bytes())
 }
 
 fn money_authorization_event(body: serde_json::Value) -> CustodyEvent {
