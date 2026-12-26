@@ -136,11 +136,9 @@ fn a_money_journal_with_a_test_rail_is_refused() {
         file["rails"][2]["token"] = json!("0x1111111111111111111111111111111111111111");
         file
     };
-    let refused = parse(&wrong_token).expect_err("a Money v0 USDT rail with another token is refused");
-    assert!(
-        refused.to_string().contains("pinned contract"),
-        "{refused}"
-    );
+    let refused =
+        parse(&wrong_token).expect_err("a Money v0 USDT rail with another token is refused");
+    assert!(refused.to_string().contains("pinned contract"), "{refused}");
 }
 
 #[test]
@@ -185,7 +183,10 @@ fn a_money_launch_with_a_cap_above_the_limit_is_refused() {
         let refused = parse(&limits_with(asset, limit, above))
             .expect_err("one unit above the limit is refused");
         let text = refused.to_string();
-        assert!(text.contains("cap is above its limit"), "{asset} {limit}: {text}");
+        assert!(
+            text.contains("cap is above its limit"),
+            "{asset} {limit}: {text}"
+        );
         assert!(text.contains(asset), "{asset} {limit}: {text}");
         assert!(text.contains(limit), "{asset} {limit}: {text}");
     }
@@ -251,9 +252,7 @@ fn a_money_launch_with_one_operator_key_is_refused() {
     };
     let refused = parse(&not_a_point).expect_err("a non-canonical operator key is refused");
     assert!(
-        refused
-            .to_string()
-            .contains("no canonical Ed25519 point"),
+        refused.to_string().contains("no canonical Ed25519 point"),
         "{refused}"
     );
 }
@@ -330,7 +329,9 @@ fn a_money_launch_with_server_key_material_is_refused() {
         file[field] = json!("a secret");
         let refused = parse(&file).expect_err(name);
         assert!(
-            refused.to_string().contains(&format!("unknown field `{name}`")),
+            refused
+                .to_string()
+                .contains(&format!("unknown field `{name}`")),
             "{name}: {refused}"
         );
     }
@@ -350,8 +351,5 @@ fn an_upgrade_cannot_add_a_mainnet_rail() {
     let refused = chain
         .upgrade(Generation::new(2), UtcMicros::new(T0 + 1), terms)
         .expect_err("an upgrade to the Money v0 mainnet rails is refused");
-    assert!(
-        refused.to_string().contains("mainnet rail"),
-        "{refused}"
-    );
+    assert!(refused.to_string().contains("mainnet rail"), "{refused}");
 }

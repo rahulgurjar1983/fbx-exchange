@@ -7758,8 +7758,8 @@ mod tests {
                 {"minimum": "1000000", "rail": "USDT/ethereum", "token": "0xdac17f958d2ee523a2206206994597c13d831ec7"},
             ],
         });
-        let terms = Custody::from_launch_terms(file.to_string().as_bytes())
-            .expect("Money v0 launch terms");
+        let terms =
+            Custody::from_launch_terms(file.to_string().as_bytes()).expect("Money v0 launch terms");
         let records = pilot_records();
         let mut ledgers =
             Ledgers::start(terms, &Engine::new(EngineConfig::spec1())).expect("ledgers");

@@ -19924,8 +19924,7 @@ fn a_mainnet_launch_outside_the_money_profile_is_refused() {
     else {
         panic!("launch")
     };
-    let refused =
-        fbx_server::pilot_launch_refusal(terms).expect_err("the plan 1zs mainnet launch");
+    let refused = fbx_server::pilot_launch_refusal(terms).expect_err("the plan 1zs mainnet launch");
     assert!(
         refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
         "{refused}"
