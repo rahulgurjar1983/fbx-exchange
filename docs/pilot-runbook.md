@@ -288,7 +288,12 @@ Expected: `apply` ends `Apply complete!`; a second plan exits 0.
 it never overlaps a rollout. A push to main that touches the module or `pilot-tf.sh` runs
 `deploy/aws/tf-auto.sh plan`, then `apply`. The plan is judged by `deploy/aws/pilot-plan-class.py`.
 Only a plan judged `safe` is applied, from its saved file, and the next plan must then be empty. Any
-other change stops the run and opens a `deploy-halt` issue. That issue holds every automatic deploy
+other change stops the run and opens a `deploy-halt` issue. That issue states how far the run got:
+`refused before apply`, `apply outcome uncertain` when the apply command failed, `apply ran and the
+verifying plan failed`, or `apply ran and the verifying plan still shows changes`. It never says
+Terraform did not apply after an apply ran; an uncertain apply or an apply whose verifying plan
+failed or still shows changes needs a person to check AWS. The `infra-drift` issue states the same
+phase reached by the last apply. That issue holds every automatic deploy
 until it is closed. To clear it, run the steps above by hand from the same commit, then close the
 issue. Each day the same plan runs, and never applies. A plan that is not empty opens or updates the
 one `infra-drift` issue; an empty plan closes it. The log and the issues show only counts, resource
@@ -984,10 +989,15 @@ The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, 
 The full log stays on the deploy runner in `~/.local/state/fbx-deploy/<id>.log`, mode 600 in a
 directory of mode 700.
 
-Any failure, an F1 to F3 breach among them, records the deployment as failed. It also opens a
-`deploy-halt` issue. That issue carries the rollout id, the failing step, a reason code, the run link
-and the log path, and no output of any tool. Nothing retries or rolls back. The issue blocks every
-later deploy until a person closes it.
+An F1 to F3 records-snapshot breach (exit 46) that `pilot-rollout.sh <id> all` closes through U12
+and releases the host lock is recorded as a successful `stack <id>` deployment: the new release is
+live. It also opens a `deploy-halt (health finding)` issue that states the release is live and the
+finding needs a person, and the next run starts from that release once a person closes it. Any
+other failure, or a page release whose verified rollback exits 4, records the deployment as failed
+and opens a `deploy-halt` issue. That issue carries the rollout id, the failing step, a reason code,
+the run link and the log path, and no output of any tool. For exit 4 its reason is `page-rolled-back`
+and it says the previous page was put back and verified. Nothing retries or rolls back. The issue
+blocks every later deploy until a person closes it.
 
 When the input builder names a dangerous class, the `deploy-halt (plan)` issue lists the stop names
 on a `stops:` line, quotes each name's explanation and gives the one command that clears them:
@@ -1072,8 +1082,9 @@ files and settings give, with the image's own user where the files name none, an
 is missing or left over. If Compose fails, it puts `page.env` back as it was. It proves that `/` and
 every address the built `index.html` loads answer 200 with `Cache-Control: no-cache`, byte for byte
 what the image build makes, and that every route in `deploy/aws/rollout/routes.json` answers. If a
-proof fails, it puts the previous front image back, proves that too and exits 1 with `ROLLED BACK`.
-Exit 2 means the rollback did not prove, and the owner decides. Each run adds one line to
+proof fails, it puts the previous front image back, proves that too and exits 4 with `ROLLED BACK`;
+the automatic deploy then opens a halt saying the previous page was put back and verified. Exit 2
+means the rollback did not prove, and the owner decides. Each run adds one line to
 `~/.config/fbx/pilot-page-releases.jsonl`. At U1 a full rollout refuses a commit that does not hold
 the page release, and its play removes `page.env`, so the rollout's own front image takes over. The
 first page release needs a full rollout of a commit that holds this command, so that the host's unit

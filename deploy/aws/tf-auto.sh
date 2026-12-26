@@ -15,12 +15,25 @@ umask 077
 mkdir -p "$private"
 chmod 700 "$private"
 verdict_file="$private/verdict"
+phase_file="$private/phase"
 run_url="${GITHUB_SERVER_URL:-}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}"
 digest() { sha256sum "$1" | cut -d' ' -f1; }
 verdict_of() { tail -n 1 "$1"; }
+phase() { printf '%s\n' "$1" > "$phase_file"; }
+reached() {
+  case "$(cat "$phase_file" 2>/dev/null || true)" in
+    refused-before-apply) echo "phase: refused before apply (no apply ran)" ;;
+    apply-uncertain) echo "phase: apply outcome uncertain (the apply ran and did not finish cleanly)" ;;
+    applied-plan-failed) echo "phase: apply ran and the verifying plan failed" ;;
+    applied-plan-changes) echo "phase: apply ran and the verifying plan still shows changes" ;;
+    applied) echo "phase: apply ran and the verifying plan is empty" ;;
+    *) echo "phase: refused before apply (no phase recorded)" ;;
+  esac
+}
 
 plan() {
   local rc=0 crc=0 verdict
+  [ "$command" != plan ] || phase refused-before-apply
   rm -f "$verdict_file" "$private/plan.json" "$summary"
   bash "$here/pilot-tf.sh" plan -detailed-exitcode > "$private/plan.log" 2>&1 || rc=$?
   case "$rc" in 0 | 2) ;; *) echo "refused: terraform plan failed (exit $rc); its output is in $private/plan.log on the runner, not in this log" >&2; return 2 ;; esac
@@ -44,6 +57,7 @@ open_issue() {
 
 apply() {
   local halted recorded word rc=0
+  phase refused-before-apply
   halted="$(open_issue deploy-halt)" || { echo "refused: GitHub did not say whether a deploy-halt issue is open" >&2; return 2; }
   [ -z "$halted" ] || { echo "refused: deploy-halt issue #$halted is open; it stops every automatic apply until it is closed" >&2; return 1; }
   [ -s "$verdict_file" ] && [ -f "$saved" ] || { echo "refused: no judged saved plan; run deploy/aws/tf-auto.sh plan first" >&2; return 2; }
@@ -55,30 +69,40 @@ apply() {
     *) echo "refused: the plan was judged '$word', not safe; a person applies it" >&2; return 1 ;;
   esac
   [ "$(digest "$saved")" = "$recorded" ] || { echo "refused: the saved plan changed after it was judged; plan again" >&2; return 2; }
-  bash "$here/pilot-tf.sh" apply > "$private/apply.log" 2>&1 || { echo "refused: terraform apply of the saved plan failed; see $private/apply.log on the runner" >&2; return 2; }
+  phase apply-uncertain
+  bash "$here/pilot-tf.sh" apply > "$private/apply.log" 2>&1 || { echo "refused: terraform apply of the saved plan ran and its outcome is uncertain; see $private/apply.log on the runner" >&2; return 2; }
+  phase applied-plan-failed
   plan > /dev/null || rc=$?
   rm -f "$verdict_file"
   if [ "$rc" = 0 ] && [ "$(verdict_of "$summary")" = none ]; then
+    phase applied
     echo "applied the saved plan; the plan after it is empty"
     return 0
   fi
+  if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then phase applied-plan-changes; fi
   [ ! -f "$summary" ] || cat "$summary"
-  echo "refused: the plan after the apply is not empty (exit $rc); a person looks" >&2
+  if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then
+    echo "refused: the saved plan was applied, and the verifying plan still shows changes (exit $rc); a person looks" >&2
+  else
+    echo "refused: the saved plan was applied, and the verifying plan failed (exit $rc); a person looks" >&2
+  fi
   return 2
 }
 
 fence="$(printf '\140\140\140')"
 body() {
+  local how
+  how="$(reached)"
   if [ -s "$summary" ]; then
-    printf '%s\n\n%s\n%s\n%s\n\nRun: %s\n' "$1" "$fence" "$(cat "$summary")" "$fence" "$run_url"
+    printf '%s\n\n%s\n%s\n%s\n\n%s\n\nRun: %s\n' "$1" "$fence" "$(cat "$summary")" "$fence" "$how" "$run_url"
   else
-    printf '%s\n\nThe plan or apply failed before a summary existed; the run says where it stopped.\n\nRun: %s\n' "$1" "$run_url"
+    printf '%s\n\nNo plan summary is available; the phase line says how far the run got, and the run says where it stopped.\n%s\n\nRun: %s\n' "$1" "$how" "$run_url"
   fi
 }
 
 halt() {
   local number text="$private/halt.md"
-  body "The pilot's Terraform did not apply itself; a person decides. Close this issue to let automatic deploys run again." > "$text"
+  body "The pilot's Terraform needs a person; the phase line says how far the run got. Close this issue to let automatic deploys run again." > "$text"
   number="$(open_issue deploy-halt)"
   if [ -n "$number" ]; then
     gh issue comment "$number" --body-file "$text" > /dev/null
