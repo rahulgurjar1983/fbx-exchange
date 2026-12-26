@@ -12,6 +12,8 @@ PIN = "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09"
 RUST_TOOLCHAIN_PIN = "683b588c487a69d01f6c6ddf40f036ff682cc2c8"
 CACHE_PIN = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
 RUST_CACHE_PIN = "d1527c8f67ef9af357290475d4af4b0fab8f12e0"
+UPLOAD_PIN = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+DOWNLOAD_PIN = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
 ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
 USAGE_SHA = "7dcaa0fec3cfc5cac39959067ebc71fe778e9e37"
 USAGE_USES = f"gary-quinn/actions-usage@{USAGE_SHA}"
@@ -159,6 +161,9 @@ GOOD_VARIANTS = {
     "the split cache restore and save actions at the cache action's sha": GOOD
     + f"      - uses: actions/cache/restore@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n"
     + f"      - uses: actions/cache/save@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n",
+    "the allow-listed artifact upload and download actions at their shas": GOOD
+    + f"      - uses: actions/download-artifact@{DOWNLOAD_PIN}\n        with:\n          name: x\n          path: /home/runner/work/_temp/corpus\n"
+    + f"      - uses: actions/upload-artifact@{UPLOAD_PIN}\n        with:\n          name: x\n          path: /home/runner/work/_temp/corpus\n",
     "the hosted rustup home named at the top": GOOD.replace(HOSTED_ENV, HOSTED_ENV + "  RUSTUP_HOME: /home/runner/.rustup\n"),
     "a step reading the tool home from its variable": GOOD + '      - run: ls "$FBX_CI_TOOLS"\n',
     "a MinIO asked for port 0": GOOD + '      - run: minio server "$d" --address 127.0.0.1:0\n',
@@ -235,6 +240,9 @@ SCHEDULED_PLANTS = {
 
 SCHEDULED_READS_DEPLOYMENTS = SCHEDULED.replace("    timeout-minutes: 30\n", "    timeout-minutes: 30\n    permissions:\n      contents: read\n      deployments: read\n")
 SCHEDULED_PLANTS["a scheduled job asking for deployments: write"] = SCHEDULED_READS_DEPLOYMENTS.replace("deployments: read", "deployments: write")
+SCHEDULED_READS_ACTIONS = SCHEDULED.replace("    timeout-minutes: 30\n", "    timeout-minutes: 30\n    permissions:\n      actions: read\n      contents: read\n")
+SCHEDULED_PLANTS["a scheduled job asking for actions: write"] = SCHEDULED_READS_ACTIONS.replace("actions: read", "actions: write")
+SCHEDULED_PLANTS["a scheduled filing job asking for actions: read as well"] = SCHEDULED.replace("      contents: read\n      issues: write\n", "      actions: read\n      contents: read\n      issues: write\n")
 FUZZ_FILING = SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py file\n")
 
 GATE_JOBS = "${{ toJSON(needs) }}"
@@ -779,6 +787,12 @@ def main():
         if reads.returncode != 0:
             fails += 1
             print(f"FAIL a scheduled job reading contents and deployments is refused: {reads.stdout}{reads.stderr}")
+        else:
+            passes += 1
+        reads = run(SCHEDULED_READS_ACTIONS, tmp, "scheduled-actions")
+        if reads.returncode != 0:
+            fails += 1
+            print(f"FAIL a scheduled job reading contents and the repository's workflow artifacts is refused: {reads.stdout}{reads.stderr}")
         else:
             passes += 1
         fuzz = run(FUZZ_FILING, tmp, "fuzz-filing")
