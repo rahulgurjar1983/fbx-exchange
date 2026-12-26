@@ -79,8 +79,10 @@ elif args[:2] == ["issue", "create"]:
         die("HTTP 502: Server Error")
     if "title" not in o or "body" not in o:
         die("must provide `--title` and `--body` (or `--fill`) when not running interactively")
+    if "label" in o and o["label"] not in st.get("labels", {{}}):
+        die(f"could not add label: '{{o['label']}}' does not exist")
     n = len(st["issues"]) + 1
-    st["issues"].append({{"number": n, "title": o["title"], "body": open(o["body"]).read(), "labels": [o["label"]] if "label" in o else [], "state": "open", "state_reason": None, "comments": [], "updatedAt": "2026-12-25T00:00:00Z"}})
+    st["issues"].append({{"number": n, "title": o["title"], "body": open(o["body"]).read(), "labels": [o["label"]] if "label" in o else [], "state": "open", "comments": [], "updatedAt": "2026-12-25T00:00:00Z"}})
     save()
     print(f"https://github.com/owner/repo/issues/{{n}}")
 elif args[:2] == ["issue", "close"]:
@@ -91,10 +93,29 @@ elif args[:2] == ["issue", "close"]:
     if not found:
         die("could not resolve to an issue")
     found[0]["state"] = "closed"
-    found[0]["state_reason"] = "not_planned" if o.get("reason") in ("not planned", "not_planned") else "completed"
     if "comment" in o:
         found[0]["comments"].append(o["comment"])
     save()
+elif args[:2] == ["label", "create"]:
+    pos, i = [], 2
+    while i < len(args):
+        a = args[i]
+        if a == "--force":
+            i += 1
+        elif a in ("--color", "--description", "-c", "-d"):
+            if i + 1 >= len(args):
+                die(f"flag needs an argument: {{a}}")
+            i += 2
+        elif a.startswith("-"):
+            die(f"unknown flag: {{a}}")
+        else:
+            pos.append(a)
+            i += 1
+    if len(pos) != 1:
+        die("label create needs one name")
+    st.setdefault("labels", {{}})[pos[0]] = True
+    save()
+    print(f"https://github.com/owner/repo/labels/{{pos[0]}}")
 elif args[:2] == ["workflow", "run"]:
     pos, o = flags(args[2:], {{"--ref": "ref", "-r": "ref"}}, 1)
     if pos != ["upgrade-snapshots.yml"]:
@@ -112,14 +133,19 @@ elif args[:1] == ["api"]:
     q = {{k: v[0] for k, v in parse_qs(u.query).items()}}
     parts = u.path.split("/")
     body = json.load(open(o["input"])) if "input" in o else None
-    if method == "GET" and parts == ["issues"] and set(q) == {{"labels", "state", "per_page", "page"}} and q["per_page"] == "100":
-        n = int(q["page"])
+    if method == "GET" and parts == ["issues"] and set(q) <= {{"labels", "state", "per_page", "page"}} and "labels" in q and q.get("per_page") == "100" and q.get("state", "open") in ("open", "closed", "all"):
+        n = int(q.get("page", "1"))
+        if q["labels"] == "deploy-halt" and q.get("state", "open") == "open":
+            st["open_halt_lists"] = st.get("open_halt_lists", 0) + 1
+            trigger = os.path.join(os.environ["FAKE"], "halt-on-open-list")
+            if os.path.exists(trigger) and str(st["open_halt_lists"]) == open(trigger).read().strip():
+                num = len(st["issues"]) + 1
+                st["issues"].append({{"number": num, "title": "deploy-halt (failed): opened during the run", "body": "", "labels": ["deploy-halt"], "state": "open", "comments": [], "updatedAt": "2026-12-25T00:00:00Z"}})
         all_rows = st.get("pulls", []) + st["issues"]
-        rows = [i for i in all_rows if q["labels"] in i["labels"] and q["state"] in ("all", i["state"])]
+        rows = [i for i in all_rows if q["labels"] in i["labels"] and q.get("state", "open") in ("all", i["state"])]
         out = []
         for i in rows[(n - 1) * 100 : n * 100]:
             row = {{"number": i["number"], "title": i["title"], "body": i["body"], "state": i["state"],
-                    "state_reason": i.get("state_reason"),
                     "labels": [{{"name": x}} for x in i["labels"]]}}
             if "pull_request" in i:
                 row["pull_request"] = i["pull_request"]
@@ -192,6 +218,12 @@ def git(*a):
     return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True).stdout.strip()
 seen = {"tool": tool, "argv": args, "cwd": os.getcwd(), "head": git("rev-parse", "HEAD"), "dirty": git("status", "--porcelain"),
         "release": os.environ.get("FBX_PILOT_RELEASE"), "profile": os.environ.get("AWS_PROFILE"), "agent": "SSH_AUTH_SOCK" in os.environ}
+if (fake / "halt-on-launch").exists() and ((tool == "page-release.sh" and len(args) == 1) or (tool == "pilot-rollout.sh" and len(args) >= 2 and args[1] == "all")):
+    gpath = fake / "gh.json"
+    gstate = json.loads(gpath.read_text())
+    gnum = len(gstate["issues"]) + 1
+    gstate["issues"].append({"number": gnum, "title": "deploy-halt (failed): a person opened this during the rollout", "body": "", "labels": ["deploy-halt"], "state": "open", "comments": [], "updatedAt": "2026-12-25T00:00:00Z"})
+    gpath.write_text(json.dumps(gstate))
 if tool == "pilot-rollout.sh" and len(args) == 3 and args[1] == "runs":
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]) or not re.fullmatch(r"[0-9a-f]{40}", args[2]):
         sys.exit("usage: deploy/aws/pilot-rollout.sh <rollout id> runs <commit>")
@@ -292,6 +324,12 @@ FAKE_AUTO_INPUT = """import json, os, re, subprocess, sys
 from pathlib import Path
 fake = Path(os.environ["FAKE"])
 args = sys.argv[1:]
+if (fake / "delete-journal").exists() and len(args) >= 2:
+    target = os.path.join(os.environ.get("FBX_DEPLOY_STATE") or os.environ["FBX_DEPLOY_LOGS"], "accepted", args[1])
+    try:
+        os.unlink(target)
+    except FileNotFoundError:
+        pass
 with open(fake / "auto-input-calls.jsonl", "a") as f:
     f.write(json.dumps(args) + "\\n")
 with open(fake / "auto-input-heads.jsonl", "a") as f:
@@ -377,7 +415,8 @@ class Rig:
         self.to = self.commit("a change to deploy")
         self.checkout = tmp / "checkout"
         subprocess.run(["git", "clone", "-q", "--branch", "main", str(self.origin), str(self.checkout)], check=True, env={**os.environ, **IDENT})
-        self.save({"issues": [], "pulls": [], "deployments": [], "runs": [], "jobs": {}, "dispatches": [], "calls": [], "main": self.to})
+        self.save({"issues": [], "pulls": [], "deployments": [], "runs": [], "jobs": {}, "dispatches": [], "calls": [], "main": self.to,
+                   "labels": {"deploy-halt": True}, "open_halt_lists": 0})
 
     def g(self, where, *args):
         return subprocess.run(["git", "-C", str(where), *args], capture_output=True, text=True, check=True, env={**os.environ, **IDENT}).stdout.strip()
@@ -427,15 +466,17 @@ class Rig:
             st["deployments"].append(d)
         self.save(st)
 
-    def issue(self, title, state="open", body=""):
+    def issue(self, title, state="open", body="", label="deploy-halt"):
         st = self.state()
-        st["issues"].append({"number": len(st["issues"]) + 1, "title": title, "body": body, "labels": ["deploy-halt"], "state": state, "state_reason": None, "comments": [], "updatedAt": ISSUE_UPDATED})
+        item = {"number": len(st["issues"]) + 1, "title": title, "body": body, "labels": [label], "state": state, "comments": [], "updatedAt": ISSUE_UPDATED}
+        st["issues"].append(item)
         self.save(st)
+        return item
 
     def pull_requests(self, count, start=1001):
         st = self.state()
-        st["pulls"] = [{"number": start + k, "title": "deploy-halt (plan): a pull request is not an issue", "body": "", "labels": ["deploy-halt"],
-                        "state": "open", "state_reason": None, "pull_request": {"url": f"https://api.github.com/repos/owner/repo/pulls/{start + k}"}}
+        st["pulls"] = [{"number": start + k, "title": "deploy-halt (failed): a pull request is not an issue", "body": "", "labels": ["deploy-halt"],
+                        "state": "open", "pull_request": {"url": f"https://api.github.com/repos/owner/repo/pulls/{start + k}"}}
                        for k in range(count)]
         self.save(st)
 
@@ -501,32 +542,46 @@ def plan_body(commit):
     return f"stops: {SIMPLE_STOPS}\ncommit: {commit}\nreason: plan\n"
 
 
+PLAN_TITLE = "deploy-plan (plan):"
+PLAN_SAID_SIMPLE = f"PLAN {SIMPLE_STOPS}\ntasks:sshd: the task changes on the host\nmigration:V30: a released migration changed\n"
+
+
+def journal_path(rig, sha=None):
+    return rig.tmp / "logs" / "accepted" / (sha or rig.to)
+
+
+def accepted_files(rig):
+    d = rig.tmp / "logs" / "accepted"
+    return sorted(p.name for p in d.iterdir()) if d.exists() else []
+
+
+def write_journal(rig, sha=None, names=SIMPLE_STOPS, run_id="4242", when="2026-12-26T00:00:00Z"):
+    d = rig.tmp / "logs" / "accepted"
+    d.mkdir(parents=True, exist_ok=True)
+    (rig.tmp / "logs").chmod(0o700)
+    d.chmod(0o700)
+    f = d / (sha or rig.to)
+    f.write_text(f"{names} {run_id} {when}\n")
+    f.chmod(0o600)
+    return f
+
+
+def closed_calls(rig, number):
+    return [c for c in rig.state()["calls"] if c[:3] == ["issue", "close", str(number)]]
+
+
+def open_halt_list_calls(rig):
+    return [c for c in rig.state()["calls"] if c[:1] == ["api"] and "labels=deploy-halt" in c[1] and "state=open" in c[1]]
+
+
 def halt_in_force(tmp):
     problems = []
     r = Rig(tmp / "halt")
     r.issue("deploy-halt (failed): stack rollout exited 1 at W8 [rollout auto-x]")
     r.deployed(r.release, rollout="auto-x")
     rc, out = r.go()
-    if rc != 0 or "deploy-halt issue #1" not in out or r.calls() or r.posted() or r.lines("evidence-calls.jsonl") or r.lines("auto-input-calls.jsonl"):
+    if rc != 0 or "deploy-halt issue #1" not in out or r.calls() or r.posted() or r.lines("evidence-calls.jsonl") or r.lines("auto-input-calls.jsonl") or len(r.state()["deployments"]) != 1:
         problems.append(f"an open deploy-halt issue should stop the run quietly before any evidence, input or deploy: {rc} {out[-300:]}")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
-    rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:tasks:sshd,migration:V30"})
-    if rc != 1 or "accept passes only a plan halt" not in out or r.calls() or r.posted():
-        problems.append(f"accept with a failed-rollout halt also open should refuse with exit 1: {rc} {out[-300:]}")
-    p = Rig(tmp / "halt-plan")
-    p.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(p.to))
-    rc, out = p.go()
-    if rc != 0 or "accept" not in out or p.calls() or p.posted():
-        problems.append(f"a plan halt with no accept should stop the run quietly: {rc} {out[-300:]}")
-    rc, out = p.go({"FBX_DEPLOY_ACCEPT": f"{p.to}:tasks:sshd"})
-    if rc != 1 or "is not exactly the stops" not in out or p.calls():
-        problems.append(f"accept that is not exactly the plan halt's stops should refuse: {rc} {out[-300:]}")
-    rc, out = p.go({"FBX_DEPLOY_ACCEPT": f"{p.to}:tasks:sshd,migration:V30"})
-    inputs = p.lines("auto-input-calls.jsonl")
-    if rc != 0 or len(p.calls("pilot-rollout.sh")) != 1 or not inputs or inputs[-1][3:] != ["--accept", "tasks:sshd,migration:V30"]:
-        problems.append(f"accept equal to the plan halt's stops should pass it to auto_input.py and deploy: {rc} {inputs} {out[-300:]}")
-    if p.open_issues() or not p.state()["issues"][0]["comments"]:
-        problems.append(f"a successful accepted deploy should close the plan halt with a comment: {p.state()['issues']}")
     closed = Rig(tmp / "halt-closed")
     closed.issue("deploy-halt (failed): an old one [rollout auto-old]", state="closed")
     rc, out = closed.go()
@@ -535,177 +590,273 @@ def halt_in_force(tmp):
     return problems
 
 
-def accepted_across_waits(tmp):
+def an_open_halt_blocks_even_with_a_valid_acceptance(tmp):
     problems = []
-    r = Rig(tmp / "accepted-wait")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
+    r = Rig(tmp / "open-halt-accept")
+    r.deployed(r.release)
+    r.issue("deploy-halt (failed): stack rollout exited 1 at W8 [rollout auto-x]")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
+    if rc != 0 or "deploy-halt issue #1" not in out or r.calls() or r.posted() or r.lines("evidence-calls.jsonl") or r.lines("auto-input-calls.jsonl") \
+            or len(r.state()["deployments"]) != 1 or accepted_files(r) or r.state()["issues"][0]["state"] != "open":
+        problems.append(f"an open deploy-halt issue should block a dispatch with a valid acceptance and journal nothing: {rc} {out[-300:]} {accepted_files(r)}")
+    return problems
+
+
+def a_halt_opened_between_classification_and_launch_stops_the_page_launch(tmp):
+    problems = []
+    r = Rig(tmp / "halt-page-mid", page=True)
+    r.deployed(r.release)
+    r.touch("auto-said", "AUTO page")
+    r.touch("halt-on-open-list", "2")
+    rc, out = r.go()
+    deps = deployment_states(r)
+    if rc != 1 or "deploy-halt" not in out or r.calls("page-release.sh") or r.calls("pilot-rollout.sh") \
+            or len(deps) != 2 or deps[-1][1] != ["in_progress", "inactive"] or not r.open_issues():
+        problems.append(f"a halt opened between classification and the page launch should stop the run before page-release.sh and mark the page deployment inactive: {rc} {out[-300:]} {deps} {r.calls()}")
+    return problems
+
+
+def a_halt_opened_between_classification_and_launch_stops_the_stack_launch(tmp):
+    problems = []
+    r = Rig(tmp / "halt-stack-mid")
+    r.deployed(r.release)
+    r.touch("halt-on-open-list", "2")
+    rc, out = r.go()
+    deps = deployment_states(r)
+    if rc != 1 or "deploy-halt" not in out or r.calls("pilot-rollout.sh") \
+            or len(deps) != 2 or deps[-1][1] != ["in_progress", "inactive"] or not r.open_issues():
+        problems.append(f"a halt opened between classification and the stack launch should stop the run before the rollout and mark the stack deployment inactive: {rc} {out[-300:]} {deps} {r.calls()}")
+    f = Rig(tmp / "halt-fallback-mid", page=True)
+    f.deployed(f.release)
+    f.touch("auto-said", "AUTO page")
+    f.touch("page-release-rc", "3")
+    f.touch("halt-on-open-list", "3")
+    rc, out = f.go()
+    pages, stacks = f.calls("page-release.sh"), f.calls("pilot-rollout.sh")
+    deps = deployment_states(f)
+    if rc != 1 or "deploy-halt" not in out or len(pages) != 1 or stacks \
+            or len(deps) != 3 or deps[-2][1] != ["in_progress", "inactive"] or deps[-1][1] != ["in_progress", "inactive"]:
+        problems.append(f"a halt opened before the stack launch after page-release.sh exited 3 should stop that launch and mark its deployment inactive: {rc} {out[-300:]} {pages} {stacks} {deps}")
+    return problems
+
+
+def the_runner_never_closes_a_halt(tmp):
+    problems = []
+    a = Rig(tmp / "never-close-success")
+    a.deployed(a.release)
+    a.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=plan_body(a.to), label="deploy-plan")
+    close_me = a.issue("deploy-halt (failed): a closed old halt [rollout auto-old]", state="closed")
+    a.touch("halt-on-launch")
+    rc, out = a.go({"FBX_DEPLOY_ACCEPT": f"{a.to}:{SIMPLE_STOPS}"})
+    issues = a.state()["issues"]
+    notice = next((i for i in issues if "deploy-plan" in i["labels"]), {})
+    opened = [i for i in issues if i["number"] > close_me["number"]]
+    if rc != 0 or "PASS: " not in out or notice.get("state") != "closed" or close_me["state"] != "closed" or close_me["comments"] \
+            or closed_calls(a, close_me["number"]) or len(opened) != 1 or opened[0]["state"] != "open" or opened[0]["comments"] or closed_calls(a, opened[0]["number"]):
+        problems.append(f"after success the runner should close only the deploy-plan notice and never close a deploy-halt issue: {rc} {out[-300:]} {issues} {a.state()['calls']}")
+    d = Rig(tmp / "never-close-close-fail")
+    d.deployed(d.release)
+    d.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=plan_body(d.to), label="deploy-plan")
+    d.touch("gh-fail-issue-close")
+    rc, out = d.go({"FBX_DEPLOY_ACCEPT": f"{d.to}:{SIMPLE_STOPS}"})
+    deps = deployment_states(d)
+    if rc != 0 or "PASS: " not in out or "could not close deploy-plan #1" not in out or deps[-1][1] != ["in_progress", "success"] \
+            or len(d.calls("pilot-rollout.sh")) != 1 or d.open_issues()[0]["title"] != f"{PLAN_TITLE} abc needs a person to accept its stops":
+        problems.append(f"a failed close of a deploy-plan notice should be logged and never stop a successful deploy: {rc} {out[-300:]} {deps}")
+    b = Rig(tmp / "never-close-advance")
+    b.deployed(b.release)
+    old = b.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=plan_body(b.g(b.checkout, "rev-parse", "HEAD~1")), label="deploy-plan")
+    halt = b.issue("deploy-halt (plan): a halt whose body looks like a plan", state="closed", body=plan_body(b.g(b.checkout, "rev-parse", "HEAD~1")))
+    b.advance()
+    rc, out = b.go()
+    st = {i["number"]: i for i in b.state()["issues"]}
+    if rc != 0 or st[old["number"]]["state"] != "closed" or not any("superseded" in c for c in st[old["number"]]["comments"]) \
+            or st[halt["number"]]["state"] != "closed" or st[halt["number"]]["comments"] or closed_calls(b, halt["number"]):
+        problems.append(f"when main advances the runner should close the stale deploy-plan notice and never close a deploy-halt issue: {rc} {out[-300:]} {st}")
+    c = Rig(tmp / "never-close-plan-body")
+    c.deployed(c.release)
+    c.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(c.to))
+    rc, out = c.go({"FBX_DEPLOY_ACCEPT": f"{c.to}:{SIMPLE_STOPS}"})
+    issue = c.state()["issues"][0]
+    if rc != 0 or "deploy-halt issue #1" not in out or issue["state"] != "open" or issue["comments"] or c.calls() \
+            or len(c.state()["deployments"]) != 1 or closed_calls(c, 1):
+        problems.append(f"an open deploy-halt issue whose body looks like a plan should still block and never be closed: {rc} {out[-300:]} {issue} {c.state()['calls']}")
+    return problems
+
+
+def an_acceptance_survives_a_wait_without_any_issue_change(tmp):
+    problems = []
+    r = Rig(tmp / "accept-wait")
+    r.touch("auto-said", PLAN_SAID_SIMPLE)
+    r.touch("auto-rc", "3")
+    rc, out = r.go()
+    issues = r.open_issues()
+    if rc != 1 or len(issues) != 1 or issues[0]["labels"] != ["deploy-plan"] or "PLAN " + SIMPLE_STOPS not in out.splitlines():
+        return [f"set-up: a PLAN answer should open one deploy-plan notice and stop: {rc} {out[-300:]} {issues}"]
+    notice = dict(issues[0])
     r.touch("idle-out", "WAIT a timeshift process is running on this box\n")
     r.touch("idle-rc", "3")
+    (r.fake / "auto-said").unlink()
+    (r.fake / "auto-rc").unlink()
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-    accepted = r.tmp / "logs" / "accepted"
-    path = accepted / "1"
-    if rc != 0 or "WAIT idle timeshift" not in out.splitlines() or not path.exists():
-        return [f"an accepting run that has to wait should record its acceptance for deploy-halt #1 and exit 0: {rc} {out[-300:]} {path.exists()}"]
-    if oct(accepted.stat().st_mode & 0o777) != "0o700" or oct(path.stat().st_mode & 0o777) != "0o600" or oct((r.tmp / "logs").stat().st_mode & 0o777) != "0o700" or path.stat().st_uid != os.geteuid():
-        problems.append(f"the accepted file should be owned by the user and mode 600 in a 700 directory under a 700 state directory: {oct(path.stat().st_mode & 0o777)} {oct(accepted.stat().st_mode & 0o777)} {oct((r.tmp / 'logs').stat().st_mode & 0o777)} {path.stat().st_uid}")
+    path = journal_path(r)
+    if rc != 0 or out.splitlines()[-1:] != ["WAIT idle timeshift"] or not path.exists():
+        return [f"an accepting run that has to wait should record its acceptance for main's head and exit 0: {rc} {out[-300:]} {path.exists()}"]
+    if oct((r.tmp / "logs").stat().st_mode & 0o777) != "0o700" or oct(path.parent.stat().st_mode & 0o777) != "0o700" \
+            or oct(path.stat().st_mode & 0o777) != "0o600" or path.stat().st_uid != os.geteuid():
+        problems.append(f"the journal file should be owned by the user and mode 600 in a 700 directory under a 700 state directory: {oct(path.stat().st_mode & 0o777)} {oct(path.parent.stat().st_mode & 0o777)} {oct((r.tmp / 'logs').stat().st_mode & 0o777)} {path.stat().st_uid}")
     lines = path.read_text().splitlines()
     parts = lines[0].split(" ") if len(lines) == 1 else []
-    if len(lines) != 1 or len(parts) != 3 or parts[:2] != [SIMPLE_STOPS, r.to] or not parts[2]:
-        problems.append(f"the accepted file should hold one line of the stops, main's head and the time: {path.read_text()!r}")
+    if len(lines) != 1 or len(parts) != 3 or parts[0] != SIMPLE_STOPS or parts[1] != "4242" or not parts[2]:
+        problems.append(f"the journal should hold one line of the names, the run id and the time: {path.read_text()!r}")
+    after = r.state()["issues"][0]
+    if after["state"] != notice["state"] or after["comments"] != notice["comments"] or after["updatedAt"] != notice["updatedAt"] or len(r.state()["issues"]) != 1:
+        problems.append(f"accepting and waiting should not change any issue: {notice} {after}")
     (r.fake / "idle-out").unlink()
     (r.fake / "idle-rc").unlink()
     rc, out = r.go()
     if rc != 0 or "accepted earlier on" not in out or len(r.calls("pilot-rollout.sh")) != 1 or r.open_issues():
-        problems.append(f"a later run without accept should deploy using the recorded acceptance: {rc} {out[-400:]} {len(r.calls('pilot-rollout.sh'))} {[i['title'] for i in r.open_issues()]}")
+        problems.append(f"a later run without accept should feed the recorded names to the builder and deploy: {rc} {out[-400:]} {len(r.calls('pilot-rollout.sh'))} {[i['title'] for i in r.open_issues()]}")
     inputs = r.lines("auto-input-calls.jsonl")
     if not inputs or inputs[-1][3:] != ["--accept", SIMPLE_STOPS]:
-        problems.append(f"the accepted run should pass the recorded stops to auto_input.py: {inputs}")
-    p = Rig(tmp / "accepted-missing")
-    p.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(p.to))
-    rc, out = p.go()
-    if rc != 0 or "waits for a person to accept" not in out or p.calls() or p.posted() or (p.tmp / "logs" / "accepted" / "1").exists():
-        problems.append(f"a plan halt with no accepted file and no accept should stop quietly without deploying: {rc} {out[-300:]}")
+        problems.append(f"the accepted run should pass the recorded names to auto_input.py: {inputs}")
     return problems
 
 
-def accepted_stale_and_malformed(tmp):
+def a_deleted_journal_withdraws_the_acceptance_before_launch(tmp):
     problems = []
-    r = Rig(tmp / "accepted-stale")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
-    r.touch("idle-out", "WAIT a timeshift process is running on this box\n")
-    r.touch("idle-rc", "3")
-    rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-    path = r.tmp / "logs" / "accepted" / "1"
-    if rc != 0 or not path.exists():
-        return [f"set-up: accepting run that waits should write accepted/1: {rc} {out[-300:]}"]
-    r.advance()
-    r.touch("auto-said", "PLAN other-stop\nother-stop: changed\n")
-    r.touch("auto-rc", "3")
-    calls0, deps0 = len(r.calls()), len(r.state()["deployments"])
+    r = Rig(tmp / "accept-deleted")
+    r.deployed(r.release)
+    path = write_journal(r)
+    r.touch("delete-journal")
     rc, out = r.go()
-    issues = r.state()["issues"]
-    old = issues[0] if issues else {}
-    opened = r.open_issues()
-    if rc != 1 or path.exists() or len(r.calls()) != calls0 or len(r.state()["deployments"]) != deps0 \
-            or old.get("state") != "closed" or not any("superseded" in c for c in old.get("comments", [])) \
-            or len(opened) != 1 or opened[0]["number"] == 1 or "stops: other-stop\n" not in opened[0]["body"] \
-            or f"commit: {r.to}" not in opened[0]["body"] or f"-f accept='{r.to}:other-stop'" not in opened[0]["body"] \
-            or "PLAN other-stop" not in out.splitlines():
-        problems.append(f"when main's head moves to other stops the accepted file should be removed, the old plan closed as superseded and a new plan opened for the new head without deploying: {rc} {out[-300:]} {path.exists()} {old} {opened}")
-    m = Rig(tmp / "accepted-malformed")
-    m.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(m.to))
-    d = m.tmp / "logs" / "accepted"
-    d.mkdir(parents=True)
-    (m.tmp / "logs").chmod(0o700)
-    d.chmod(0o700)
-    f = d / "1"
-    f.write_text(f"bad*stop {m.to} 2026-12-26T00:00:00Z\n")
-    f.chmod(0o600)
+    deps = deployment_states(r)
+    if rc != 1 or "acceptance" not in out or path.exists() or r.calls("pilot-rollout.sh") or r.calls("page-release.sh") \
+            or len(deps) != 2 or deps[-1][1] != ["in_progress", "inactive"]:
+        problems.append(f"a journal file deleted after classification should stop the run before the launch and mark the deployment inactive: {rc} {out[-300:]} {path.exists()} {deps} {r.calls()}")
+    return problems
+
+
+def one_hundred_open_halts_stop_the_run(tmp):
+    problems = []
+    r = Rig(tmp / "hundred-halts")
+    st = r.state()
+    for k in range(100):
+        st["issues"].append({"number": k + 1, "title": f"deploy-halt (failed): halt {k}", "body": "", "labels": ["deploy-halt"], "state": "open", "comments": [], "updatedAt": ISSUE_UPDATED})
+    r.save(st)
+    rc, out = r.go()
+    calls = open_halt_list_calls(r)
+    if rc != 1 or "100" not in out or r.calls() or r.posted() or r.lines("evidence-calls.jsonl") or r.lines("auto-input-calls.jsonl") \
+            or r.state()["deployments"] or len(calls) != 1 or "&page=" in calls[0][1]:
+        problems.append(f"a listing of 100 open deploy-halt issues should stop the run from one unpaginated request without deploying: {rc} {out[-300:]} {calls}")
+    return problems
+
+
+def a_plan_notice_is_opened_once_per_sha_and_closed_when_main_moves(tmp):
+    problems = []
+    r = Rig(tmp / "plan-notice-once")
+    r.touch("auto-said", PLAN_SAID_SIMPLE)
+    r.touch("auto-rc", "3")
+    rc, out = r.go()
+    issues = r.open_issues()
+    if rc != 1 or "PLAN " + SIMPLE_STOPS not in out.splitlines() or len(issues) != 1 or issues[0]["labels"] != ["deploy-plan"]:
+        return [f"a PLAN answer should open one deploy-plan notice and stop: {rc} {out[-300:]} {issues}"]
+    i = issues[0]
+    if not i["title"].startswith(PLAN_TITLE) or f"stops: {SIMPLE_STOPS}\n" not in i["body"] or f"commit: {r.to}" not in i["body"] \
+            or f"gh workflow run deploy-pilot.yml --ref main -f accept='{r.to}:{SIMPLE_STOPS}'" not in i["body"] \
+            or "tasks:sshd: the task changes on the host" not in i["body"] or "a released migration changed" not in i["body"] \
+            or "reopened" in i["body"]:
+        problems.append(f"the deploy-plan notice should quote the names line, each explanation and the one command that clears them: {i}")
+    rc, out = r.go()
+    if rc != 1 or len(r.open_issues()) != 1 or len([c for c in r.state()["calls"] if c[:2] == ["issue", "create"]]) != 1:
+        problems.append(f"a second PLAN run for the same head should open no second notice: {rc} {[i['title'] for i in r.open_issues()]} {r.state()['calls']}")
+    old = r.to
+    r.advance()
+    rc, out = r.go()
+    st = r.state()
+    old_issue = st["issues"][0]
+    opened = [x for x in st["issues"] if x["state"] == "open"]
+    if rc != 1 or old_issue["state"] != "closed" or not any("superseded" in c and r.to in c for c in old_issue["comments"]) \
+            or len(opened) != 1 or opened[0]["number"] == 1 or f"commit: {r.to}" not in opened[0]["body"] \
+            or f"stops: {SIMPLE_STOPS}\n" not in opened[0]["body"] or opened[0]["labels"] != ["deploy-plan"] \
+            or r.to[:12] not in opened[0]["title"] or f"-f accept='{r.to}:{SIMPLE_STOPS}'" not in opened[0]["body"]:
+        problems.append(f"when main moves the old deploy-plan notice should be closed as superseded and a fresh one opened for the new head: {rc} {out[-300:]} {st['issues']}")
+    f = Rig(tmp / "plan-notice-close-fail")
+    f.touch("auto-said", PLAN_SAID_SIMPLE)
+    f.touch("auto-rc", "3")
+    f.go()
+    f.advance()
+    f.touch("gh-fail-issue-close")
+    rc, out = f.go()
+    if rc != 1 or "could not close deploy-plan #1" not in out or len(f.open_issues()) != 2:
+        problems.append(f"a failed close of a stale deploy-plan notice should be logged and still open the new notice: {rc} {out[-300:]} {[i['title'] for i in f.open_issues()]}")
+    a = Rig(tmp / "plan-notice-does-not-block")
+    a.deployed(a.release)
+    a.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=plan_body(a.to), label="deploy-plan")
+    rc, out = a.go()
+    if rc != 0 or len(a.calls("pilot-rollout.sh")) != 1 or a.open_issues() or not any(c[:3] == ["issue", "close", "1"] for c in a.state()["calls"]):
+        problems.append(f"an open deploy-plan notice should not block a safe change and should close after it deploys: {rc} {out[-300:]} {a.state()['calls']}")
+    return problems
+
+
+def a_closed_halt_for_a_failed_rollout_is_still_found(tmp):
+    problems = []
+    rid = "auto-20261225-010203-abcdef12"
+    r = Rig(tmp / "closed-halt-rollout")
+    r.deployed(r.release)
+    r.deployed(r.to, states=("in_progress", "failure"), rollout=rid)
+    r.issue(f"deploy-halt (failed): stack rollout exited 1 at W8 [rollout {rid}]", state="closed")
+    rc, out = r.go()
+    calls = [c for c in r.state()["calls"] if c[:1] == ["api"]]
+    opened = [c for c in calls if "labels=deploy-halt&state=open" in c[1]]
+    closed = [c for c in calls if "labels=deploy-halt&state=closed" in c[1] and "&page=" in c[1]]
+    deps = deployment_states(r)
+    if rc != 0 or "closed deploy-halt #1" not in out or len(r.calls("pilot-rollout.sh")) != 1 or not opened or any("&page=" in c[1] for c in opened) \
+            or not closed or not deps or deps[-1][1] != ["in_progress", "success"] or r.state()["issues"][0]["state"] != "closed":
+        problems.append(f"failure recovery should still look up a closed deploy-halt issue for a failed rollout id: {rc} {out[-300:]} {opened} {closed} {deps}")
+    return problems
+
+
+def journal_files_pruned_and_malformed(tmp):
+    problems = []
+    r = Rig(tmp / "journal-pruned")
+    r.deployed(r.release)
+    victim = write_journal(r, sha="a" * 40, names="other-stop", when="2026-12-26T00:00:00Z")
+    rc, out = r.go()
+    if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or victim.exists() or accepted_files(r) != []:
+        problems.append(f"a journal file for another commit should be removed at the start of a run: {rc} {out[-300:]} {victim.exists()} {accepted_files(r)}")
+    m = Rig(tmp / "journal-malformed")
+    m.touch("auto-said", PLAN_SAID_SIMPLE)
+    m.touch("auto-rc", "3")
+    f = write_journal(m, names="bad*stop")
     rc, out = m.go()
-    if rc != 0 or "waits for a person to accept" not in out or f.exists() or m.calls() or m.posted() or m.state()["deployments"]:
-        problems.append(f"a malformed accepted file should be removed and the run should wait without deploying: {rc} {out[-300:]} {f.exists()}")
+    inputs = m.lines("auto-input-calls.jsonl")
+    if rc != 1 or f.exists() or not inputs or "--accept" in inputs[-1][3:] or m.calls() or m.posted() or m.state()["deployments"] \
+            or len(m.open_issues()) != 1 or m.open_issues()[0]["labels"] != ["deploy-plan"]:
+        problems.append(f"a malformed journal file should be removed and the builder asked without an acceptance, then a PLAN stop opens a notice without deploying: {rc} {out[-300:]} {f.exists()} {inputs}")
     if os.geteuid() != 0:
-        u = Rig(tmp / "accepted-unreadable")
-        u.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(u.to))
-        d = u.tmp / "logs" / "accepted"
-        d.mkdir(parents=True)
-        (u.tmp / "logs").chmod(0o700)
-        d.chmod(0o700)
-        f = d / "1"
-        f.write_text(f"{SIMPLE_STOPS} {u.to} 2026-12-26T00:00:00Z\n")
+        u = Rig(tmp / "journal-unreadable")
+        u.touch("auto-said", PLAN_SAID_SIMPLE)
+        u.touch("auto-rc", "3")
+        f = write_journal(u)
         f.chmod(0o000)
         rc, out = u.go()
-        if rc != 0 or "waits for a person to accept" not in out or f.exists() or u.calls() or u.posted() or u.state()["deployments"]:
-            problems.append(f"an unreadable accepted file should be removed and the run should wait without deploying: {rc} {out[-300:]} {f.exists()}")
-    return problems
-
-
-def accepted_revoked_by_close(tmp):
-    problems = []
-    r = Rig(tmp / "accepted-closed")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
-    r.touch("idle-out", "WAIT a timeshift process is running on this box\n")
-    r.touch("idle-rc", "3")
-    rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-    path = r.tmp / "logs" / "accepted" / "1"
-    if rc != 0 or not path.exists():
-        return [f"set-up: accepting run should write accepted/1: {rc} {out[-300:]}"]
-    st = r.state()
-    st["issues"][0]["state"] = "closed"
-    st["issues"][0]["state_reason"] = "completed"
-    r.save(st)
-    (r.fake / "idle-out").unlink()
-    (r.fake / "idle-rc").unlink()
-    r.touch("evidence", "no")
-    st = r.state()
-    st["runs"].append({"id": 8100, "workflow": "ci.yml", "head_sha": r.to, "status": "completed", "conclusion": "failure", "event": "push",
-                       "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
-    r.save(st)
-    rc, out = r.go()
-    if path.exists() or r.state()["deployments"] or r.open_issues():
-        problems.append(f"closing the plan issue by hand should remove its accepted file and deploy nothing: {rc} {out[-300:]} {path.exists()} {r.state()['deployments']} {r.open_issues()}")
-    st = r.state()
-    st["issues"][0]["state"] = "open"
-    st["issues"][0]["state_reason"] = "reopened"
-    r.save(st)
-    calls0 = len(r.calls())
-    rc, out = r.go()
-    if rc != 0 or "reopened" not in out or "close it and let the pipeline open a fresh one" not in out or path.exists() or len(r.calls()) != calls0 or r.state()["deployments"]:
-        problems.append(f"a reopened plan issue should never be accepted without the file: {rc} {out[-300:]} {path.exists()}")
-    return problems
-
-
-def accepted_revoked_before_reopen_observed(tmp):
-    problems = []
-    r = Rig(tmp / "accepted-reopen")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
-    r.touch("idle-out", "WAIT a timeshift process is running on this box\n")
-    r.touch("idle-rc", "3")
-    rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-    path = r.tmp / "logs" / "accepted" / "1"
-    if rc != 0 or not path.exists():
-        return [f"set-up: accepting run that waits should write accepted/1: {rc} {out[-300:]}"]
-    st = r.state()
-    st["issues"][0]["state"] = "open"
-    st["issues"][0]["state_reason"] = "reopened"
-    r.save(st)
-    (r.fake / "idle-out").unlink()
-    (r.fake / "idle-rc").unlink()
-    calls0, deps0 = len(r.calls()), len(r.state()["deployments"])
-    rc, out = r.go()
-    if rc != 0 or "reopened" not in out or "close it and let the pipeline open a fresh one" not in out or path.exists() or len(r.calls()) != calls0 or len(r.state()["deployments"]) != deps0:
-        problems.append(f"closing and reopening the plan issue before the next run should revoke its acceptance and deploy nothing: {rc} {out[-300:]} {path.exists()} {r.calls()[calls0:]}")
-    a = Rig(tmp / "accepted-reopen-accept")
-    a.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(a.to))
-    a.touch("idle-out", "WAIT a timeshift process is running on this box\n")
-    a.touch("idle-rc", "3")
-    rc, out = a.go({"FBX_DEPLOY_ACCEPT": f"{a.to}:{SIMPLE_STOPS}"})
-    apath = a.tmp / "logs" / "accepted" / "1"
-    if rc != 0 or not apath.exists():
-        return problems + [f"set-up: accepting run that waits should write accepted/1: {rc} {out[-300:]}"]
-    st = a.state()
-    st["issues"][0]["state"] = "open"
-    st["issues"][0]["state_reason"] = "reopened"
-    a.save(st)
-    (a.fake / "idle-out").unlink()
-    (a.fake / "idle-rc").unlink()
-    calls0, deps0 = len(a.calls()), len(a.state()["deployments"])
-    rc, out = a.go({"FBX_DEPLOY_ACCEPT": f"{a.to}:{SIMPLE_STOPS}"})
-    if rc != 1 or "reopened" not in out or "close it and let the pipeline open a fresh one" not in out or apath.exists() or len(a.calls()) != calls0 or len(a.state()["deployments"]) != deps0:
-        problems.append(f"a dispatch with accept on a reopened plan issue should be refused with the instruction and deploy nothing: {rc} {out[-300:]} {apath.exists()} {a.calls()[calls0:]}")
+        inputs = u.lines("auto-input-calls.jsonl")
+        if rc != 1 or f.exists() or not inputs or "--accept" in inputs[-1][3:] or u.calls() or u.posted() or u.state()["deployments"] or len(u.open_issues()) != 1:
+            problems.append(f"an unreadable journal file should be removed and the builder asked without an acceptance: {rc} {out[-300:]} {f.exists()} {inputs}")
     return problems
 
 
 def accepted_comment_does_not_revoke(tmp):
     problems = []
     r = Rig(tmp / "accepted-comment")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
+    r.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=plan_body(r.to), label="deploy-plan")
     r.touch("evidence", "no")
     r.run("ci.yml", r.to, status="in_progress", conclusion=None)
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-    path = r.tmp / "logs" / "accepted" / "1"
+    path = journal_path(r)
     if rc != 0 or "WAIT CI run 8000 on" not in out or not path.exists():
-        return [f"set-up: accepting run that waits for CI should write accepted/1: {rc} {out[-300:]} {path.exists()}"]
+        return [f"set-up: accepting run that waits for CI should write the journal file: {rc} {out[-300:]} {path.exists()}"]
     st = r.state()
     st["issues"][0]["comments"].append("a comment while CI is pending")
     st["issues"][0]["updatedAt"] = "2026-12-25T02:30:00Z"
@@ -722,13 +873,12 @@ def accepted_modes_at_read(tmp):
     problems = []
     def setup(name):
         r = Rig(tmp / name)
-        r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
         r.touch("idle-out", "WAIT a timeshift process is running on this box\n")
         r.touch("idle-rc", "3")
         rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-        path = r.tmp / "logs" / "accepted" / "1"
+        path = journal_path(r)
         if rc != 0 or not path.exists():
-            return r, path, f"set-up: accepting run that waits should write accepted/1: {rc} {out[-300:]} {path.exists()}"
+            return r, path, f"set-up: accepting run that waits should write the journal file: {rc} {out[-300:]} {path.exists()}"
         (r.fake / "idle-out").unlink()
         (r.fake / "idle-rc").unlink()
         return r, path, None
@@ -736,10 +886,10 @@ def accepted_modes_at_read(tmp):
     if err:
         return [err]
     if path.stat().st_uid != os.geteuid() or oct(path.stat().st_mode & 0o777) != "0o600":
-        problems.append(f"the accepted file should be owned by the user and mode 600: {path.stat().st_uid} {oct(path.stat().st_mode & 0o777)}")
+        problems.append(f"the journal file should be owned by the user and mode 600: {path.stat().st_uid} {oct(path.stat().st_mode & 0o777)}")
     rc, out = r.go()
     if rc != 0 or "accepted earlier on" not in out or len(r.calls("pilot-rollout.sh")) != 1:
-        problems.append(f"an accepted file owned by the user with mode 600 in 700 directories should be accepted and deploy: {rc} {out[-300:]}")
+        problems.append(f"a journal file owned by the user with mode 600 in 700 directories should be accepted and deploy: {rc} {out[-300:]}")
     for name, mark, what in (("state-dir", "state", "state directory"), ("accepted-dir", "accepted", "accepted-stops directory"), ("file", "file", "accepted file")):
         b, bp, err = setup(f"accepted-read-{name}")
         if err:
@@ -753,7 +903,7 @@ def accepted_modes_at_read(tmp):
             bp.chmod(0o660)
         calls0, deps0 = len(b.calls()), len(b.state()["deployments"])
         rc, out = b.go()
-        if rc != 1 or "writable by group or others" not in out or len(b.calls()) != calls0 or len(b.state()["deployments"]) != deps0 or len(b.open_issues()) != 1 or "accepted earlier on" in out:
+        if rc != 1 or "writable by group or others" not in out or len(b.calls()) != calls0 or len(b.state()["deployments"]) != deps0 or b.open_issues() or "accepted earlier on" in out:
             problems.append(f"a group-writable {what} at read time should stop the run 1 with a clear reason and deploy nothing: {rc} {out[-300:]} {b.calls()[calls0:]}")
         mode = ((b.tmp / "logs") if mark == "state" else (b.tmp / "logs" / "accepted") if mark == "accepted" else bp).stat().st_mode & 0o777
         want = 0o660 if mark == "file" else 0o775
@@ -776,14 +926,12 @@ def accepted_stops_with_path(tmp):
     problems = []
     stops = "stack-unit,edited-migration:crates/fbx-io/migrations/V1__journal.sql"
     r = Rig(tmp / "accepted-path")
-    body = f"stops: {stops}\ncommit: {r.to}\nreason: plan\n"
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=body)
     r.touch("idle-out", "WAIT a timeshift process is running on this box\n")
     r.touch("idle-rc", "3")
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{stops}"})
-    path = r.tmp / "logs" / "accepted" / "1"
+    path = journal_path(r)
     if rc != 0 or "WAIT idle timeshift" not in out.splitlines() or not path.exists():
-        return [f"set-up: accepting run with a stop path that waits should write accepted/1: {rc} {out[-300:]} {path.exists()}"]
+        return [f"set-up: accepting run with a stop path that waits should write the journal file: {rc} {out[-300:]} {path.exists()}"]
     (r.fake / "idle-out").unlink()
     (r.fake / "idle-rc").unlink()
     rc, out = r.go()
@@ -796,7 +944,6 @@ def accepted_stops_with_path(tmp):
 def accepted_existing_directories(tmp):
     problems = []
     r = Rig(tmp / "accepted-modes")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
     state = r.tmp / "logs"
     accepted = state / "accepted"
     accepted.mkdir(parents=True)
@@ -805,9 +952,9 @@ def accepted_existing_directories(tmp):
     r.touch("idle-out", "WAIT a timeshift process is running on this box\n")
     r.touch("idle-rc", "3")
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-    path = accepted / "1"
+    path = accepted / r.to
     if rc != 0 or "WAIT idle timeshift" not in out.splitlines() or not path.exists():
-        return [f"set-up: accepting run with existing directories should write accepted/1: {rc} {out[-300:]} {path.exists()}"]
+        return [f"set-up: accepting run with existing directories should write the journal file: {rc} {out[-300:]} {path.exists()}"]
     if oct(state.stat().st_mode & 0o777) != "0o700" or oct(accepted.stat().st_mode & 0o777) != "0o700" or oct(path.stat().st_mode & 0o777) != "0o600":
         problems.append(f"existing state and accepted directories should be secured to 700 and the file to 600: {oct(state.stat().st_mode & 0o777)} {oct(accepted.stat().st_mode & 0o777)} {oct(path.stat().st_mode & 0o777)}")
     return problems
@@ -817,13 +964,12 @@ def accepted_failed_deploy_keeps(tmp):
     problems = []
     r = Rig(tmp / "accepted-failed")
     r.deployed(r.release)
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
     r.touch("pilot-rollout-rc", "1")
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-    path = r.tmp / "logs" / "accepted" / "1"
+    path = journal_path(r)
     issues = r.open_issues()
-    if rc != 1 or not path.exists() or len(issues) != 2 or not any(i["title"].startswith("deploy-halt (failed)") for i in issues):
-        return [f"a failed accepted deploy should keep accepted/1 and open its failure halt: {rc} {path.exists()} {[i['title'] for i in issues]} {out[-400:]}"]
+    if rc != 1 or not path.exists() or len(issues) != 1 or not any(i["title"].startswith("deploy-halt (failed)") for i in issues):
+        return [f"a failed accepted deploy should keep the journal file and open its failure halt: {rc} {path.exists()} {[i['title'] for i in issues]} {out[-400:]}"]
     st = r.state()
     for i in st["issues"]:
         if i["title"].startswith("deploy-halt (failed)"):
@@ -832,7 +978,7 @@ def accepted_failed_deploy_keeps(tmp):
     (r.fake / "pilot-rollout-rc").unlink()
     calls0 = len(r.calls("pilot-rollout.sh"))
     rc, out = r.go()
-    if rc != 0 or "accepted earlier on" not in out or len(r.calls("pilot-rollout.sh")) != calls0 + 1 or any(i["title"].startswith("deploy-halt (plan)") for i in r.open_issues()):
+    if rc != 0 or "accepted earlier on" not in out or len(r.calls("pilot-rollout.sh")) != calls0 + 1 or r.open_issues():
         problems.append(f"after the failure halt is closed the next run should deploy the same head and stops without accept: {rc} {out[-400:]} {len(r.calls('pilot-rollout.sh'))} {[i['title'] for i in r.open_issues()]}")
     return problems
 
@@ -840,35 +986,17 @@ def accepted_failed_deploy_keeps(tmp):
 def accepted_write_failure(tmp):
     problems = []
     r = Rig(tmp / "accepted-crash")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
     state = r.tmp / "logs"
     accepted = state / "accepted"
     accepted.mkdir(parents=True)
     state.chmod(0o700)
     accepted.chmod(0o700)
-    (accepted / "1").mkdir()
+    (accepted / r.to).mkdir()
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
     leftovers = sorted(p.name for p in accepted.iterdir())
-    inside = sorted(p.name for p in (accepted / "1").iterdir())
-    if rc != 1 or "could not store the accepted stops for deploy-halt #1" not in out or r.calls() or r.posted() or r.state()["deployments"] or len(r.open_issues()) != 1 or leftovers != ["1"] or inside:
-        problems.append(f"a failed rename of the accepted file should stop the run 1 with a clear reason and deploy nothing: {rc} {out[-300:]} {r.calls()} {leftovers} {inside}")
-    return problems
-
-
-def accepted_old_journal_resumes(tmp):
-    problems = []
-    r = Rig(tmp / "accepted-four-fields")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
-    d = r.tmp / "logs" / "accepted"
-    d.mkdir(parents=True)
-    (r.tmp / "logs").chmod(0o700)
-    d.chmod(0o700)
-    f = d / "1"
-    f.write_text(f"{SIMPLE_STOPS} {r.to} 2026-12-26T00:00:00Z 2026-12-25T00:00:00Z\n")
-    f.chmod(0o600)
-    rc, out = r.go()
-    if rc != 0 or "accepted earlier on" not in out or len(r.calls("pilot-rollout.sh")) != 1 or r.open_issues() or not f.exists():
-        problems.append(f"an existing four-field accepted file should resume and deploy without a second acceptance: {rc} {out[-300:]} {len(r.calls('pilot-rollout.sh'))} {f.exists()}")
+    inside = sorted(p.name for p in (accepted / r.to).iterdir())
+    if rc != 1 or "could not store the acceptance for" not in out or r.calls() or r.posted() or r.state()["deployments"] or r.open_issues() or leftovers != [r.to] or inside:
+        problems.append(f"a failed rename of the journal file should stop the run 1 with a clear reason and deploy nothing: {rc} {out[-300:]} {r.calls()} {leftovers} {inside}")
     return problems
 
 
@@ -876,7 +1004,6 @@ def accepted_prune_checks_the_directory(tmp):
     problems = []
     for name, state_mode, want in (("perm", 0o775, "writable by group or others"), ("symlink", 0o700, "is not a directory")):
         r = Rig(tmp / f"accepted-prune-{name}")
-        r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
         state = r.tmp / "logs"
         state.mkdir(parents=True)
         state.chmod(state_mode)
@@ -889,31 +1016,21 @@ def accepted_prune_checks_the_directory(tmp):
         (state / "accepted").symlink_to(target)
         deps0 = len(r.state()["deployments"])
         rc, out = r.go()
-        if rc != 1 or want not in out or not victim.exists() or r.calls() or len(r.state()["deployments"]) != deps0 or len(r.open_issues()) != 1:
+        if rc != 1 or want not in out or not victim.exists() or r.calls() or len(r.state()["deployments"]) != deps0 or r.open_issues():
             problems.append(f"a {name} accepted directory ({oct(state_mode)}) should stop the run 1 before pruning anything, naming '{want}': {rc} {out[-300:]} victim={victim.exists()} {r.calls()}")
-    return problems
-
-
-def issue_discovery_pages(tmp):
-    problems = []
-    r = Rig(tmp / "issue-pages")
-    r.deployed(r.release)
-    r.pull_requests(100)
-    r.issue("deploy-halt (failed): an operator halt [rollout auto-x]")
-    deps0 = len(r.state()["deployments"])
-    rc, out = r.go()
-    if rc != 0 or "deploy-halt issue #1" not in out or r.calls() or r.posted() or len(r.state()["deployments"]) != deps0 or r.lines("evidence-calls.jsonl"):
-        problems.append(f"100 newer deploy-halt pull requests on page 1 should not hide an open deploy-halt issue on page 2: {rc} {out[-300:]} {r.calls()[:1]}")
-    c = Rig(tmp / "issue-pages-cap")
-    c.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(c.to))
-    st = c.state()
-    st["issues"][0]["state_reason"] = "reopened"
-    c.save(st)
-    c.pull_requests(1000)
-    deps0 = len(c.state()["deployments"])
-    rc, out = c.go({"FBX_DEPLOY_ACCEPT": f"{c.to}:{SIMPLE_STOPS}"})
-    if rc != 1 or "reopened" not in out or "close it and let the pipeline open a fresh one" not in out or c.calls() or len(c.state()["deployments"]) != deps0 or len(c.open_issues()) != 1:
-        problems.append(f"a reopened plan issue on page 11 after 1000 pull requests should be refused on an accept retry and deploy nothing: {rc} {out[-300:]} {c.calls()}")
+    p = Rig(tmp / "accepted-prune-old")
+    p.deployed(p.release)
+    d = p.tmp / "logs" / "accepted"
+    d.mkdir(parents=True)
+    (p.tmp / "logs").chmod(0o700)
+    d.chmod(0o700)
+    old_sha, victim = d / ("a" * 40), d / "42"
+    for f in (old_sha, victim):
+        f.write_text("recovery state\n")
+        f.chmod(0o600)
+    rc, out = p.go()
+    if rc != 0 or old_sha.exists() or victim.exists() or len(p.calls("pilot-rollout.sh")) != 1:
+        problems.append(f"a safe accepted directory should lose the stale files and deploy: {rc} {out[-300:]} {old_sha.exists()} {victim.exists()}")
     return problems
 
 
@@ -1043,13 +1160,12 @@ def plan_needed(tmp):
         problems.append(f"a PLAN answer should print the names line alone, stop with exit 1, one issue and no deploy: {rc} {len(issues)} {out[-300:]}")
     else:
         i = issues[0]
-        if not i["title"].startswith("deploy-halt (plan):") or i["labels"] != ["deploy-halt"] or f"stops: {PLAN_NAMES}\n" not in i["body"] \
+        if not i["title"].startswith(PLAN_TITLE) or i["labels"] != ["deploy-plan"] or f"stops: {PLAN_NAMES}\n" not in i["body"] \
                 or f"commit: {r.to}" not in i["body"] \
                 or f"gh workflow run deploy-pilot.yml --ref main -f accept='{r.to}:{PLAN_NAMES}'" not in i["body"] \
                 or "stack-unit: the task 'The stack's unit' changes on the host" not in i["body"] or "a released migration never changes" not in i["body"] \
-                or "A reopened issue is never accepted" not in i["body"] or "close it and let the pipeline open a fresh one" not in i["body"] \
-                or "Comments and other edits do not affect the acceptance" not in i["body"]:
-            problems.append(f"the plan halt should quote the names line, each explanation and the one command that clears them, and say a reopened issue needs a fresh one: {i}")
+                or "reopened" in i["body"] or not r.state().get("labels", {}).get("deploy-plan"):
+            problems.append(f"the deploy-plan notice should quote the names line, each explanation and the one command that clears them, and the label should be created: {i}")
     if [c for c in r.lines("evidence-calls.jsonl") if c[0] == "needs-snapshots"]:
         problems.append(f"a PLAN answer should stop before needs-snapshots: {r.lines('evidence-calls.jsonl')}")
     for label, said in (("quote", "PLAN tasks:'sshd',$(reboot)\ntasks:'sshd': x\n$(reboot): y\n"),
@@ -1614,29 +1730,24 @@ def workflow_reads_only_main(tmp):
 def acceptance_is_bound_to_one_commit(tmp):
     problems = []
     r = Rig(tmp / "accept-stale")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
-    r.touch("idle-out", "WAIT a timeshift process is running on this box\n")
-    r.touch("idle-rc", "3")
-    rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-    path = r.tmp / "logs" / "accepted" / "1"
-    if rc != 0 or not path.exists():
-        return [f"set-up: accepting run that waits should write accepted/1: {rc} {out[-300:]} {path.exists()}"]
+    r.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=plan_body(r.to), label="deploy-plan")
     a = r.to
-    r.touch("auto-said", f"PLAN {SIMPLE_STOPS}\ntasks:sshd: the task changes on the host\nmigration:V30: a released migration changed\n")
-    r.touch("auto-rc", "3")
+    path = write_journal(r)
     b = r.advance()
-    calls0, deps0 = len(r.calls()), len(r.state()["deployments"])
+    r.touch("auto-said", PLAN_SAID_SIMPLE)
+    r.touch("auto-rc", "3")
     rc, out = r.go()
     issues = r.state()["issues"]
     old = issues[0] if issues else {}
     opened = r.open_issues()
-    if rc != 1 or path.exists() or len(r.calls()) != calls0 or len(r.state()["deployments"]) != deps0:
-        problems.append(f"an acceptance for {a[:12]} must not deploy or survive when main's head moves to {b[:12]}: {rc} {path.exists()} {r.calls()[calls0:]} {out[-400:]}")
+    if rc != 1 or path.exists() or r.calls() or r.state()["deployments"]:
+        problems.append(f"an acceptance for {a[:12]} must not deploy or survive when main's head moves to {b[:12]}: {rc} {path.exists()} {r.calls()} {out[-400:]}")
     if old.get("state") != "closed" or not any("superseded" in c and b in c for c in old.get("comments", [])):
-        problems.append(f"main moving to {b[:12]} should close the old plan issue as superseded by the new head: {old}")
+        problems.append(f"main moving to {b[:12]} should close the old deploy-plan notice as superseded by the new head: {old}")
     if len(opened) != 1 or opened[0]["number"] == 1 or f"commit: {b}" not in opened[0]["body"] or b[:12] not in opened[0]["title"] \
-            or f"stops: {SIMPLE_STOPS}\n" not in opened[0]["body"] or f"-f accept='{b}:{SIMPLE_STOPS}'" not in opened[0]["body"]:
-        problems.append(f"the new head {b[:12]} should open a fresh plan issue even with the same stops, naming its commit and dispatch line: {opened} {out[-400:]}")
+            or f"stops: {SIMPLE_STOPS}\n" not in opened[0]["body"] or f"-f accept='{b}:{SIMPLE_STOPS}'" not in opened[0]["body"] \
+            or opened[0]["labels"] != ["deploy-plan"]:
+        problems.append(f"the new head {b[:12]} should open a fresh deploy-plan notice even with the same stops, naming its commit and dispatch line: {opened} {out[-400:]}")
     heads = r.lines("auto-input-heads.jsonl")
     if not heads or heads[-1] != b:
         problems.append(f"the classifier should run from the checkout at the new head {b[:12]}: {heads}")
@@ -1646,21 +1757,26 @@ def acceptance_is_bound_to_one_commit(tmp):
 def accept_names_one_commit(tmp):
     problems = []
     r = Rig(tmp / "accept-form")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
+    r.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=plan_body(r.to), label="deploy-plan")
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": SIMPLE_STOPS})
     line = f"gh workflow run deploy-pilot.yml --ref main -f accept='{r.to}:{SIMPLE_STOPS}'"
-    if rc != 1 or line not in out or r.calls() or r.posted() or r.state()["deployments"] or (r.tmp / "logs" / "accepted" / "1").exists():
+    if rc != 1 or line not in out or r.calls() or r.posted() or r.state()["deployments"] or journal_path(r).exists():
         problems.append(f"the old names-only accept form should be refused and print the exact new line: {rc} {line!r} {out[-400:]}")
     other = r.g(r.checkout, "rev-parse", "HEAD~1")
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{other}:{SIMPLE_STOPS}"})
-    if rc != 1 or "not main's head" not in out or r.calls() or r.posted() or r.state()["deployments"] or (r.tmp / "logs" / "accepted" / "1").exists():
+    if rc != 1 or "not main's head" not in out or r.calls() or r.posted() or r.state()["deployments"] or journal_path(r).exists():
         problems.append(f"a dispatch whose commit is not main's head should be refused: {rc} {out[-400:]}")
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
     heads = r.lines("auto-input-heads.jsonl")
     inputs = r.lines("auto-input-calls.jsonl")
     if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or r.open_issues() or not inputs or inputs[-1][3:] != ["--accept", SIMPLE_STOPS] \
-            or not heads or heads[-1] != r.to:
-        problems.append(f"a dispatch as <sha40>:<names> for main's head should deploy from the pinned checkout: {rc} {out[-400:]} {inputs} {heads}")
+            or not heads or heads[-1] != r.to or not journal_path(r).exists():
+        problems.append(f"a dispatch as <sha40>:<names> for main's head should deploy from the pinned checkout with a journal file: {rc} {out[-400:]} {inputs} {heads}")
+    z = Rig(tmp / "accept-no-notice")
+    rc, out = z.go({"FBX_DEPLOY_ACCEPT": f"{z.to}:{SIMPLE_STOPS}"})
+    if rc != 0 or len(z.calls("pilot-rollout.sh")) != 1 or z.open_issues() or not journal_path(z).exists() \
+            or any(c[:2] == ["issue", "close"] for c in z.state()["calls"]):
+        problems.append(f"a valid accept should deploy without a plan notice and close no issue as part of accepting: {rc} {out[-400:]} {z.state()['calls']}")
     return problems
 
 
@@ -1677,77 +1793,25 @@ def one_revision_per_run(tmp):
     return problems
 
 
-def accept_requires_current_plan_issue(tmp):
-    problems = []
-    r = Rig(tmp / "accept-no-current-plan")
-    old = r.g(r.checkout, "rev-parse", "HEAD~1")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(old))
-    rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-    issues = r.state()["issues"]
-    stale = issues[0] if issues else {}
-    accepted = r.tmp / "logs" / "accepted"
-    files = sorted(p.name for p in accepted.iterdir()) if accepted.exists() else []
-    if rc != 1 or "no plan halt for main's head" not in out or "accept passes only a plan halt" not in out \
-            or r.calls() or r.calls("pilot-rollout.sh runs") or r.state()["deployments"] or r.lines("auto-input-calls.jsonl") or files \
-            or stale.get("state") != "closed" or not any("superseded" in c and r.to in c for c in stale.get("comments", [])) \
-            or r.open_issues():
-        problems.append(f"an accept with only a stale plan issue open should stop without classifying or deploying, closing the stale issue as superseded: {rc} {out[-400:]} {issues} {files}")
-    z = Rig(tmp / "accept-no-plan-at-all")
-    rc, out = z.go({"FBX_DEPLOY_ACCEPT": f"{z.to}:{SIMPLE_STOPS}"})
-    if rc != 1 or "no plan halt for main's head" not in out or z.calls() or z.calls("pilot-rollout.sh runs") \
-            or z.state()["deployments"] or z.lines("auto-input-calls.jsonl"):
-        problems.append(f"an accept when no plan issue is open should be refused before the classifier runs: {rc} {out[-400:]}")
-    return problems
-
-
-def supersede_close_failure_stops(tmp):
-    problems = []
-    r = Rig(tmp / "supersede-close-fail")
-    old = r.g(r.checkout, "rev-parse", "HEAD~1")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(old))
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
-    r.touch("gh-fail-issue-close")
-    rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-    accepted = r.tmp / "logs" / "accepted"
-    files = sorted(p.name for p in accepted.iterdir()) if accepted.exists() else []
-    if rc != 1 or "could not close deploy-halt #1 as superseded" not in out or r.calls() or r.calls("pilot-rollout.sh runs") \
-            or r.state()["deployments"] or r.lines("auto-input-calls.jsonl") or files or len(r.open_issues()) != 2:
-        problems.append(f"a failed close of a stale plan issue should stop the run before any classification or deploy: {rc} {out[-400:]} {files} {[i['title'] for i in r.open_issues()]}")
-    (r.fake / "gh-fail-issue-close").unlink()
-    rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:{SIMPLE_STOPS}"})
-    if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or r.open_issues() or not all(i["state"] == "closed" for i in r.state()["issues"]):
-        problems.append(f"once GitHub closes issues again the next run should supersede the old plan and deploy: {rc} {out[-400:]} {[i['state'] for i in r.state()['issues']]}")
-    s = Rig(tmp / "success-close-fail")
-    s.deployed(s.release)
-    s.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(s.to))
-    s.touch("gh-fail-issue-close")
-    rc, out = s.go({"FBX_DEPLOY_ACCEPT": f"{s.to}:{SIMPLE_STOPS}"})
-    states = [d[1] for d in deployment_states(s)]
-    if rc != 1 or len(s.calls("pilot-rollout.sh")) != 1 or "could not close deploy-halt #1" not in out or "PASS: " in out \
-            or len(s.open_issues()) != 1 or states[-1:] != [["in_progress", "success"]]:
-        problems.append(f"a failed close of the accepted plan after a successful rollout should fail the run with the deployment still recorded successful: {rc} {out[-400:]} {states}")
-    return problems
-
-
 def accept_does_not_echo_untrusted_input(tmp):
     problems = []
     token = "ghp_S3cr3tToken0123456789abcdefABCDEF"
     r = Rig(tmp / "accept-echo-old")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(r.to))
+    r.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=plan_body(r.to), label="deploy-plan")
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": token})
     if rc != 1 or token in out or "accept must name the commit and its stops as <sha40>:<names>" not in out \
-            or r.calls() or r.state()["deployments"] or (r.tmp / "logs" / "accepted" / "1").exists():
+            or r.calls() or r.state()["deployments"] or journal_path(r).exists():
         problems.append(f"an old names-only accept holding a token must be refused without echoing it: {rc} {out[-400:]}")
     c = Rig(tmp / "accept-echo-colon")
-    c.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(c.to))
+    c.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=plan_body(c.to), label="deploy-plan")
     rc, out = c.go({"FBX_DEPLOY_ACCEPT": token + ":with-colon"})
-    if rc != 1 or token in out or c.calls() or c.state()["deployments"]:
+    if rc != 1 or token in out or c.calls() or c.state()["deployments"] or journal_path(c).exists():
         problems.append(f"an old names-only accept holding a token and a colon must be refused without echoing it: {rc} {out[-400:]}")
     w = Rig(tmp / "accept-echo-wrong")
-    w.issue("deploy-halt (plan): abc needs a person to accept its stops", body=plan_body(w.to))
+    w.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=plan_body(w.to), label="deploy-plan")
     other = w.g(w.checkout, "rev-parse", "HEAD~1")
     rc, out = w.go({"FBX_DEPLOY_ACCEPT": f"{other}:{token}"})
-    if rc != 1 or token in out or "not main's head" not in out or w.calls() or w.state()["deployments"] or (w.tmp / "logs" / "accepted" / "1").exists():
+    if rc != 1 or token in out or "not main's head" not in out or w.calls() or w.state()["deployments"] or journal_path(w).exists():
         problems.append(f"a dispatch for another commit must not echo a token in its accept value: {rc} {out[-400:]}")
     return problems
 
@@ -1764,44 +1828,49 @@ def running_script_is_not_replaced(tmp):
     return problems
 
 
-def absolute_stop_accept_not_journaled(tmp):
+def a_never_acceptable_stop_is_not_journaled(tmp):
     problems = []
     r = Rig(tmp / "accept-absolute")
     r.deployed(r.release)
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=f"stops: wipe\ncommit: {r.to}\nreason: plan\n")
+    r.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=f"stops: wipe\ncommit: {r.to}\nreason: plan\n", label="deploy-plan")
     rc, out = r.go({"FBX_DEPLOY_ACCEPT": f"{r.to}:wipe"})
-    path = r.tmp / "logs" / "accepted" / "1"
+    path = journal_path(r)
     inputs = r.lines("auto-input-calls.jsonl")
     if rc != 1 or path.exists() or "the accepted stops do not clear" not in out or r.calls("pilot-rollout.sh") \
-            or len(r.state()["deployments"]) != 1 or not inputs or inputs[-1][3:] != ["--accept", "wipe"]:
-        problems.append(f"an accept for an absolute stop should be refused by the classifier before any accepted file is written: {rc} {out[-400:]} {path.exists()} {inputs}")
+            or len(r.state()["deployments"]) != 1 or not inputs or inputs[-1][3:] != ["--accept", "wipe"] \
+            or len(r.open_issues()) != 1 or r.open_issues()[0]["labels"] != ["deploy-plan"]:
+        problems.append(f"an accept for an absolute stop should be refused by the classifier before any journal file is written: {rc} {out[-400:]} {path.exists()} {inputs}")
     p = Rig(tmp / "accept-absolute-replay")
     p.deployed(p.release)
-    p.issue("deploy-halt (plan): abc needs a person to accept its stops", body=f"stops: wipe\ncommit: {p.to}\nreason: plan\n")
-    d = p.tmp / "logs" / "accepted"
-    d.mkdir(parents=True)
-    (p.tmp / "logs").chmod(0o700)
-    d.chmod(0o700)
-    f = d / "1"
-    f.write_text(f"wipe {p.to} 2026-12-26T00:00:00Z\n")
-    f.chmod(0o600)
+    p.issue(f"{PLAN_TITLE} abc needs a person to accept its stops", body=f"stops: wipe\ncommit: {p.to}\nreason: plan\n", label="deploy-plan")
+    f = write_journal(p, names="wipe")
     rc, out = p.go()
-    if rc != 1 or f.exists() or "the accepted stops do not clear" not in out or p.calls("pilot-rollout.sh") or len(p.state()["deployments"]) != 1:
-        problems.append(f"a recorded acceptance the classifier refuses should be removed so later runs do not stop again: {rc} {out[-400:]} {f.exists()}")
+    if rc != 1 or f.exists() or "the accepted stops do not clear" not in out or p.calls("pilot-rollout.sh") or len(p.state()["deployments"]) != 1 \
+            or len(p.open_issues()) != 1:
+        problems.append(f"a recorded acceptance the classifier refuses should be removed without deploying: {rc} {out[-400:]} {f.exists()}")
+    p.touch("auto-said", "PLAN wipe\nwipe: an absolute stop\n")
+    p.touch("auto-rc", "3")
     rc, out = p.go()
-    if rc != 0 or "waits for a person to accept" not in out or p.calls("pilot-rollout.sh") or len(p.state()["deployments"]) != 1:
-        problems.append(f"after the refused acceptance file is removed the next run should wait quietly: {rc} {out[-400:]}")
+    inputs = p.lines("auto-input-calls.jsonl")
+    if rc != 1 or "PLAN wipe" not in out.splitlines() or f.exists() or p.calls("pilot-rollout.sh") or len(p.state()["deployments"]) != 1 \
+            or len(p.open_issues()) != 1 or not inputs or "--accept" in inputs[-1][3:]:
+        problems.append(f"after the refused journal file is removed the next run should stop on the PLAN answer without an acceptance or deploy: {rc} {out[-400:]} {inputs}")
     return problems
 
 
-CASES = (halt_in_force, accepted_across_waits, accepted_stale_and_malformed, accepted_revoked_by_close,
-         accepted_revoked_before_reopen_observed, accepted_comment_does_not_revoke, accepted_modes_at_read,
-         accepted_stops_with_path, accepted_existing_directories,
-         accepted_failed_deploy_keeps, accepted_write_failure, accepted_old_journal_resumes,
-         accepted_prune_checks_the_directory, issue_discovery_pages,
+CASES = (halt_in_force, an_open_halt_blocks_even_with_a_valid_acceptance,
+         a_halt_opened_between_classification_and_launch_stops_the_page_launch,
+         a_halt_opened_between_classification_and_launch_stops_the_stack_launch,
+         the_runner_never_closes_a_halt, an_acceptance_survives_a_wait_without_any_issue_change,
+         a_deleted_journal_withdraws_the_acceptance_before_launch, one_hundred_open_halts_stop_the_run,
+         a_plan_notice_is_opened_once_per_sha_and_closed_when_main_moves,
+         a_closed_halt_for_a_failed_rollout_is_still_found,
+         journal_files_pruned_and_malformed, accepted_comment_does_not_revoke, accepted_modes_at_read,
+         accepted_stops_with_path, accepted_existing_directories, accepted_failed_deploy_keeps,
+         accepted_write_failure, accepted_prune_checks_the_directory,
          acceptance_is_bound_to_one_commit, accept_names_one_commit, one_revision_per_run,
-         accept_requires_current_plan_issue, supersede_close_failure_stops, accept_does_not_echo_untrusted_input,
-         running_script_is_not_replaced, absolute_stop_accept_not_journaled,
+         accept_does_not_echo_untrusted_input, running_script_is_not_replaced,
+         a_never_acceptable_stop_is_not_journaled,
          nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed, plan_needed, stack_success,
          stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block, page_state_after_a_resolved_failure,
          desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
@@ -1827,12 +1896,15 @@ def main():
                 print(f"FAIL {case.__name__}: {p}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue, and passes a plan halt only with accept equal to its stops and no other halt open; "
-          f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; finds the stack release across pages and never falls back once deployments exist; "
+    print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue, blocks with a dispatch acceptance too, and never closes, edits or relabels a halt; "
+          f"opens a deploy-plan notice once per head, never reads a notice to decide anything, closes stale or deployed notices and logs close failures without stopping; "
+          f"halts on a newest deployment left failed, errored or in progress with no closed halt issue for its rollout, and goes on once a person closed it; finds the stack release across pages and never falls back once deployments exist; "
           f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, and ends 1 with no halt on failed evidence or a failed snapshot run, never starting one twice; "
-          f"opens a plan halt with the command that clears it; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
+          f"journals an accepted dispatch by main's head as names, run id and time in the accepted directory, feeds a later run's names to the builder and requires AUTO again, prunes other heads and refuses never-acceptable stops; "
+          f"re-checks main's head, a needed journal file and the open-halt listing before each launch, marking an already recorded deployment inactive; "
+          f"deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"keeps the full log on the runner and only scrubbed step lines in the Actions log; a failure, a breach or a log that could not be written opens a halt with the rollout id, the step, a reason code, the run link and the log path and nothing more; "
-          f"deploy-pilot.yml runs only for main; it binds an acceptance to one commit, closes a stale plan issue as superseded and opens a fresh one for the new head, refuses names-only and other-commit accepts, refuses an accept with no current plan halt and never echoes untrusted accept input, stops when a supersede or accepted-plan close fails, runs from a script copy outside the checkout, does not journal an acceptance the classifier refuses, pins the checkout before classification and stops if it moves, remembers an accepted plan halt on the deploy runner across waits and comments until the issue is closed or the file is removed, resumes an older four-field acceptance, refuses a reopened issue, checks the acceptance path ownership and modes before pruning or reading, reads every issue page past pull requests, and deploys a docs-only merge with the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
+          f"deploy-pilot.yml runs only for main; it binds an acceptance to one commit, refuses names-only and other-commit accepts and never echoes untrusted accept input, runs from a script copy outside the checkout, pins the checkout before classification and stops if it moves, checks the acceptance path ownership and modes before pruning or reading, and deploys a docs-only merge with the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
 
 
 if __name__ == "__main__":
