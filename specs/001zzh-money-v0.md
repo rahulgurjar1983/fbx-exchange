@@ -1006,6 +1006,48 @@ None is closed by a new record kind here.
     and plans for no address the bindings answer does not hold. Until S1h lands it keeps
     custody's legacy guard (custody spec 6, "Listener").
   Slice S1h (new, journal and address reads) closes this before any custody binding.
+- **G14. Operator binding check (custody's old H11).** V9.3, V9.4 and V21.1 fix the paths:
+  Bitcoin `m/84'/0'/0'/0/0` for the house and `m/84'/0'/0'/0/1` for the deposit; Ethereum
+  `m/44'/60'/0'/0/0` for the house and `m/44'/60'/0'/0/1` for the deposit. Custody spec 6 D1 to
+  D3 and D13 require both operators to check a binding's fixed path before it is signed. Today
+  nothing checks it. The writer checks only an index's form: an Ethereum house address has index
+  0 and a Bitcoin one none (`ledgers.rs:2302-2313`), and an Ethereum deposit address takes the
+  network's next index from 1 (`ledgers.rs:2571-2585`). `fbx-operator` sets those indexes
+  (`crates/fbx-operator/src/lib.rs:392-434`) and signs any address it is given (`draft`,
+  `:319-390`; `sign`, `:594-617`). The signed bindings are two:
+  - `house_address`: the tool drafts and signs it, and submits it to
+    `POST /operator/v1/pilot/house_address` (`crates/fbx-api/src/internal.rs:189`, `:1271-1276`,
+    through `pilot_record`, `:1219-1241`; the tool's route, `lib.rs:960-967`).
+  - `deposit_address`: the tool drafts and signs it for the seat's account and keeps the signed
+    file (`lib.rs:960-967`); the custody client delivers it by `POST /internal/v1/address` with
+    `index`, `nonce` and `operators` (`internal.rs:258-269`, `signed_address` `:288-333`).
+  Slice S1i (new, operator binding check) has `fbx-operator sign` refuse a `house_address` or
+  `deposit_address` unless its address is the one derived at its fixed path from a ceremony xpub
+  the operator imported himself:
+  - **Bitcoin.** The account xpub at `m/84'/0'/0'` (depth 3) gives the receive key `0/0` for the
+    house and `0/1` for the deposit, as a P2WPKH address (V19.1, V21.1). On a rehearsal rail the
+    coin type is `1'`: `m/84'/1'/0'` (V21.1).
+  - **Ethereum.** The xpub at `m/44'/60'/0'/0` (depth 4) gives key `0` for the house and `1` for
+    the deposit. The address is the last 20 bytes of the Keccak-256 of the uncompressed key, as
+    the journal crate already computes a signer's (`crates/fbx-journal/src/transaction.rs:397-418`).
+    The same path serves Sepolia and anvil (custody spec 6, D1 to D3).
+  - **Index and rail.** The binding's `index` is the fixed one: 0 for a house address and 1 for a
+    deposit address on Ethereum, null on Bitcoin. Only `BTC/bitcoin` and `USDT/ethereum` take a
+    deposit binding; the tool refuses one on `ETH/ethereum`, the gas rail (custody spec 6, D1 to
+    D3 table; V4.5). Addresses compare in the rail's canonical form
+    (`canonical_address_with_tokens`, as the writer calls it at `ledgers.rs:1707-1715`).
+  - **Where the xpub comes from.** At the ceremony each operator takes the two xpubs from the
+    device himself, with the passphrase typed on the device (V9.2), into his own packet (custody
+    spec 6, D13). He passes that file to `sign` with `--xpubs F`. The tool never takes an xpub
+    from the journal, the daemon or the other operator.
+  - **Public material only.** The file holds two extended public keys and nothing else. The tool
+    refuses a private key (`xprv`, `tprv`), any version other than `xpub` for a mainnet rail and
+    `tpub` for a rehearsal rail, and a key at another depth. No seed, private key or passphrase
+    reaches the tool.
+  - **What the operator sees.** `show` and the confirmation before signing state the path, the
+    index and the derived address (`describe`, `lib.rs:651-746`), so each operator compares them
+    with the device (custody spec 6, D13).
+  Build or buy for the derivation: section 6.
 - **D1 (owner decision).** Approve this amendment, naming the launch hash (V3).
 - **D2 (owner decision).** The caps and the stop (V15); recommended as proposed.
 - **D3 (owner decision).** The funding amounts, the BTC split and F (V16); recommended as proposed.
@@ -1063,6 +1105,7 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | G11 (slice S1f writer one payment resource) | `the_writer_refuses_a_bitcoin_attempt_whose_inputs_overlap_the_first_but_are_not_the_same_set` (today's writer admits it: the Bitcoin branch requires only `resources_overlap` with every earlier authorization, `ledgers.rs:2749-2752`, which is any shared outpoint, `:1318-1327`); `the_writer_refuses_a_send_at_a_higher_nonce_after_a_usdt_failed_execution` (today's writer admits it: a `send` needs no live attempt and no overlap with earlier attempts, `ledgers.rs:2753-2757`, and a failed execution kills the attempt while the withdrawal stays `in_flight`, `:5370-5378`, `:5525-5527`, so a higher nonce passes `:2773-2782`); `the_writer_refuses_an_ethereum_send_at_another_nonce_once_no_attempt_is_live` (today's writer admits it: `ledgers.rs:2753-2757`, `:2773-2782`) | 2, 6, 9 |
 | G12 (slice S1g plan inputs at the finalized cut) | A Bitcoin plan spends every house output unspent at its finalized cut, no coin selection; an Ethereum plan uses the house account's nonce at its finalized cut, never a pending or locally counted nonce; the daemon and the laptop client refuse a plan from another cut, and the writer refuses an authorization whose inputs or nonce are not at the finalized cut | 2, 5, 6 |
 | G13 (slice S1h journal and address reads) | `the_journal_answer_names_each_profile_and_pilot_rules` (one journal of each of the five profiles; both fields agree with `mainnet`); `the_journal_answer_adds_only_top_level_fields` (each limit keeps exactly its keys); `the_bindings_read_answers_each_house_and_deposit_binding_with_its_account_and_position`; `a_binding_after_w_is_not_in_force_at_w`; `a_four_key_rehearsal_launch_is_refused`, when it is checked and when it is replayed (the rehearsal twin of `crates/fbx-server/src/ledgers/tests/deposit_day.rs:641`; today's writer already refuses it, `ledgers.rs:1642-1646`, `:1684-1696`, so it is a control that pins custody's fallback premise, and its wrong build lets a rehearsal journal launch without `deposit_day`); `the_money_daemon_refuses_a_journal_answer_without_its_profile` (custody slice S6f0, the refusal of missing data on the money path) | 2, 6 |
+| G14 (slice S1i operator binding check) | `the_operator_tool_signs_a_binding_derived_at_its_fixed_path` (the BTC house and deposit, the Ethereum house on both Ethereum rails and the USDT deposit, on mainnet and on a rehearsal set); `the_operator_tool_refuses_a_binding_not_derived_at_its_fixed_path` (another index, another account, another coin type, an address from another xpub); `the_operator_tool_refuses_an_eth_deposit_binding`; `the_operator_tool_refuses_a_private_or_wrong_depth_extended_key`; `the_operator_tool_refuses_to_sign_a_binding_without_imported_xpubs`; `the_operator_tool_shows_the_path_and_derived_address_before_signing` | 5, 11 |
 | V18 (slice S1b launch path) | Launch, stop, restart and replay from the resulting journal on the real host image; refusals: a server-side key is configured, a cap is above the limit, a testnet rail is mixed in, an upgrade cannot add a mainnet rail. Files S1b changes: `crates/fbx-journal/src/launch_terms.rs` (new; today `crates/fbx-journal/src/custody.rs:797-831`), `crates/fbx-api/src/launch_terms.rs:110-130`, `crates/fbx-server/src/writer.rs:314-328`, `crates/fbx-server/src/ledgers.rs:1642-1695`, `crates/fbx-operator/src/main.rs:9-16` (launch command; spec 1p section 16 item 1, `001p:370`, unbuilt), `deploy/aws/launch-terms.sh:15-28`, and `check/pilot_prelaunch.py` (1p section 9, `001p:218`, `:356`) | 2, 3 |
 | V19 | Crash rehearsal at each boundary: before the device is asked; after it signed and before the record; after the record and before broadcast; after broadcast and before the first observation; each ends paid once or dead, never unknown; an unresolved attempt blocks resume and new withdrawals; the authorization holds the complete unsigned transaction on both rails, with version, input and output order and lock time fixing the Bitcoin txid, and the fee and each input's value read from the node; a reverted USDT send matching `to`, value and data is dead, not paid; a USDT payment requires V8 receipt evidence; an expired unprepared attempt is fenced by an authorized cancel after the 60 minutes, and the crash rehearsal before the device is asked, past expiry, cancels and the rail resumes; the watch finds it from authorization | 5, 12 |
 | V20 | A second live withdrawal authorization on a busy rail is refused by the daemon and the laptop client; reconciliation detects a rail with more than one live withdrawal or attempt | 6, 8 |
@@ -1079,6 +1122,18 @@ rehearsal"). The other Done-when items stand.
 No new tool is chosen here. The device path (HWI 3.2.0, trezorlib 0.20.2, Bitcoin Core's
 watch-only descriptor wallet) is the one plan 1zs's search chose (`001zs:2594`) and the spike
 pinned. Two hosted Ethereum providers stay (1m:516).
+
+**Public child derivation (slice S1i).** The workspace already holds a BIP32 implementation:
+`bitcoin` 0.32 (`Cargo.lock:657-669`, version 0.32.102, with `secp256k1` 0.29 at
+`Cargo.lock:2701-2703`), a dependency of `fbx-journal`, `fbx-api` and `fbx-server`
+(`crates/fbx-journal/Cargo.toml:13`, `crates/fbx-api/Cargo.toml:57`,
+`crates/fbx-server/Cargo.toml:26`). Its `bip32::Xpub` parses an extended public key and derives
+public children (`Xpub::derive_pub`, bitcoin 0.32.102 `src/bip32.rs:737`). Ethereum's BIP44 path
+is the same secp256k1 derivation, and Keccak-256 comes from `sha3` 0.12, already a dependency
+(`crates/fbx-journal/Cargo.toml:21`). So S1i adds `bitcoin` and `sha3` to `fbx-operator` at the
+versions the lock file holds, and no new package. No crate uses `bip32` today (a search of
+`crates/` for `bip32` and `Xpub` finds nothing). A second implementation would add a package
+to review for no gain.
 
 ## 7. Not verified
 
@@ -1099,3 +1154,5 @@ pinned. Two hosted Ethereum providers stay (1m:516).
   replacement race of V12 were not run.
 - The journal answer's classification and the bindings read (G13, slice S1h) are not built.
   The custody decoder's shape was read at fbx-custody main 3f6189a, not run.
+- The operator binding check (G14, slice S1i) is not built, and no derivation was run against a
+  device's xpub.
