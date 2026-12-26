@@ -210,7 +210,7 @@ GATE_SKIP_LIST = "${{ join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}
 GATE_DRAFT_SKIPS = "check,deploy-records"
 GATE_SKIPS = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft && '" + GATE_DRAFT_SKIPS + "' || join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}"
 MISSING_DECISION_SKIPS = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft && '" + GATE_DRAFT_SKIPS + "' || join(fromJSON(needs.changes.outputs.skip || '[\"check\",\"deploy-records\"]'), ',') }}"
-DRAFT_ON = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"
+DRAFT_ON = "${{ always() && github.event_name == 'pull_request' && github.event.pull_request.draft }}"
 DRAFT_NOTE = "draft: heavy jobs not run; mark ready for the full run"
 PR_TYPES = ["opened", "synchronize", "reopened", "ready_for_review"]
 PR_TYPES_YAML = "    types: [opened, synchronize, reopened, ready_for_review]\n"
@@ -293,13 +293,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/python-link"
           ln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"
           echo "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"
-      - name: a draft run leaves the heavy jobs out
-        if: ${{{{ github.event_name == 'pull_request' && github.event.pull_request.draft }}}}
-        run: 'echo "draft: heavy jobs not run; mark ready for the full run" >> "$GITHUB_STEP_SUMMARY"'
       - uses: {ALLS_GREEN}
         with:
           jobs: {GATE_JOBS}
           allowed-skips: {GATE_SKIPS}
+      - name: a draft run leaves the heavy jobs out and does not pass the gate
+        if: {DRAFT_ON}
+        run: |
+          echo "{DRAFT_NOTE}" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
   check:
     needs: changes
     if: {decided_if('check', True)}
@@ -316,7 +318,7 @@ jobs:
 CHECK_IF = f"    needs: changes\n    if: {decided_if('check', True)}\n"
 RECORDS_IF = f"    if: {decided_if('deploy-records', True)}\n"
 LINK = "      - name: python for alls-green\n        run: |\n          mkdir -p \"$RUNNER_TEMP/python-link\"\n          ln -sf /usr/bin/python3 \"$RUNNER_TEMP/python-link/python\"\n          echo \"$RUNNER_TEMP/python-link\" >> \"$GITHUB_PATH\"\n"
-DRAFT_STEP = "      - name: a draft run leaves the heavy jobs out\n        if: " + DRAFT_ON + "\n        run: 'echo \"" + DRAFT_NOTE + "\" >> \"$GITHUB_STEP_SUMMARY\"'\n"
+DRAFT_STEP = "      - name: a draft run leaves the heavy jobs out and does not pass the gate\n        if: " + DRAFT_ON + "\n        run: |\n          echo \"" + DRAFT_NOTE + "\" >> \"$GITHUB_STEP_SUMMARY\"\n          exit 1\n"
 DECIDE_STEP = "      - name: decide\n        id: decide\n        env:\n          BASE: ${{ github.event.pull_request.base.sha }}\n          HEAD: ${{ github.event.pull_request.head.sha }}\n        run: " + DECIDE + "\n"
 
 GATED_PLANTS = {
@@ -333,6 +335,7 @@ GATED_PLANTS = {
     "ci-gate on a draft allows every job to be skipped": GATED.replace(GATE_SKIPS, GATE_SKIP_LIST),
     "ci-gate on a draft allows only some of the heavy jobs to be skipped": GATED.replace(GATE_SKIPS, GATE_SKIPS.replace(GATE_DRAFT_SKIPS, "deploy-records")),
     "ci-gate on a draft forgets the note that the heavy jobs did not run": GATED.replace(DRAFT_STEP, ""),
+    "the draft note without a failing exit, so a draft reports the gate green": GATED.replace(DRAFT_STEP, DRAFT_STEP.replace("          exit 1\n", "")),
     "the draft note with other words": GATED.replace(DRAFT_NOTE, "draft: heavy jobs ran"),
     "the draft note without its draft condition": GATED.replace("        if: " + DRAFT_ON + "\n", ""),
     "the draft note running on a ready pull request": GATED.replace("        if: " + DRAFT_ON + "\n", "        if: always()\n"),
@@ -784,7 +787,7 @@ def run_condition(text, event_name, draft, skip="[]"):
         return True
     if expr.startswith("${{") and expr.endswith("}}"):
         expr = expr[3:-2].strip()
-    expr = expr.replace("&&", " and ").replace("||", " or ")
+    expr = expr.replace("always()", "True").replace("&&", " and ").replace("||", " or ")
     expr = re.sub(r"(?<![!<>=])!(?!=)", " not ", expr)
     expr = expr.replace("github.event_name", "_event")
     expr = expr.replace("github.event.pull_request.draft", "_draft")
@@ -873,8 +876,11 @@ def outcome_gate_on_a_draft_says_the_heavy_jobs_did_not_run(tmp):
             problems.append(f"the draft note does not run on a draft: {condition!r}")
         elif run_condition(str(condition), "pull_request", False) or run_condition(str(condition), "push", None):
             problems.append(f"the draft note also runs outside a draft: {condition!r}")
-        if "$GITHUB_STEP_SUMMARY" not in str(note.get("run", "")):
+        text = str(note.get("run", ""))
+        if "$GITHUB_STEP_SUMMARY" not in text:
             problems.append("the draft note is not written to the step summary")
+        if not re.search(r"^\s*exit\s+[1-9][0-9]*\s*$", text, re.M):
+            problems.append("the draft note does not fail the gate, so a draft's green result could stand as merge evidence before the ready run finishes")
     return problems
 
 
