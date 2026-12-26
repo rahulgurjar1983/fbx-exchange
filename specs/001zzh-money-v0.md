@@ -760,24 +760,42 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
      open item. The device does not sign it: while the journal is open the device signs only
      journaled unsigned transactions (V19.3).
    - **Format.** One JSON file with `kind` `"closing_acknowledgement"`, `launch_hash`,
-     `generation`, `items` and `operators`. Each item has `item` (`balance`, `suspense`, `debt`,
+     `generation`, `position`, `cuts`, `items` and `operators`. `position` is the final position
+     W. `cuts` holds one entry per rail with its finalized height and block hash, the cuts the
+     durable closing evidence binds to W (custody spec 6, "Reconciliation, funding stop and
+     closing"). Each item has `item` (`balance`, `suspense`, `debt`,
      `request` or `attempt`), `asset`, `amount` (a decimal string in base units) and `id`. The
      `id` is the account for a balance or a debt; the transfer identity and occurrence for
      suspense; the withdrawal id for a request; and for an attempt the withdrawal id, the attempt
      number and the journaled unsigned transaction id (Bitcoin) or sender and nonce (USDT). An
      attempt's `amount` is its authorized amount (`custody_kinds/pilot.rs:157-173`). Items are
      sorted by `item`, `asset` and `id`, with no repeat. Each signature covers the SHA-256 of a
-     fixed domain string, the launch hash, the generation and the file's canonical bytes without
-     `operators`.
+     fixed domain string, the launch hash, the generation, W, the cuts and the file's canonical
+     bytes without `operators`. So a signed file names the one position and the cuts its items
+     were read at.
    - **Where it is kept.** Beside the journal, in the backup and with the closing evidence of
      V17.3, as V7.4's evidence files are.
-   - **Who checks it.** The custody closing code checks it before it fixes the final position W
-     (custody spec 6, "Reconciliation, funding stop and closing"; row S10e). Both signatures must
-     verify against the journal's two operator keys for this launch hash and generation, and the
-     items must equal, one for one, with the same amount and identifier, the open items of V17.2
-     at the cut, which V17.3's final reconciliation lists again. A missing, extra or changed
-     item, or a single signature, refuses closing. `fbx-operator` verifies both signatures
-     before it reports the file complete, as it does for a record (`verify`, `lib.rs:625-644`).
+   - **When it is made and checked.** At W, not before it. Custody spec 6's order is: the write
+     fence, then the drain of admitted work, and only then W is fixed and the cuts are bound to
+     it; both operators then sign the final inventory digest (custody spec 6, "Reconciliation,
+     funding stop and closing"). Work admitted before the fence can still change the open items
+     during the drain: a request admitted just before the fence is open at W, and a listed live
+     attempt can complete. So the owner drafts the acknowledgement from the open items at W and
+     the bound cuts, after W is fixed. The custody closing code checks it after W is fixed and
+     before either operator signs the final inventory digest (row S10e).
+   - **Who checks it.** The custody closing code. Both signatures must verify against the
+     journal's two operator keys for this launch hash and generation; `position` must be W and
+     `cuts` the cuts the closing evidence binds to W; and the items must equal, one for one, with
+     the same amount and identifier, the open items of V17.2 at W and those cuts, which V17.3's
+     final reconciliation lists again. A missing, extra or changed item, another position or cut,
+     or a single signature, refuses closing. `fbx-operator` verifies both signatures before it
+     reports the file complete, as it does for a record (`verify`, `lib.rs:625-644`).
+   - **A mismatch.** The fences cannot be undone, so the check is never repeated before W. A
+     mismatch is repaired by a new acknowledgement at the same W and cuts, signed by both
+     operators. Custody spec 6 admits it after W as closing evidence: only closing evidence and
+     rail pauses are permitted after W, and a closing that cannot verify its inventory waits
+     until the owner's signed acknowledgement lists each open item. Closing waits meanwhile,
+     with obligation writes and sends blocked.
    - **The slices.** Slice S1j (new, closing acknowledgement) adds `fbx-operator acknowledge`,
      which drafts the file from the items given, shows each line in plain words and signs it;
      today the tool has no such command (`crates/fbx-operator/src/main.rs:9-16`). The closing
@@ -1252,7 +1270,8 @@ None is closed by a new record kind here.
   daemon reads. Slices s1b2a and s2a1 read this answer.
 - **D13 (decided in round 8; overseer to confirm).** The closing acknowledgement (V17.6): the
   owner writes it, both operator keys sign it through `fbx-operator`, it is kept with the
-  closing evidence, and the custody closing code checks it before fixing W. Slice S1j builds the
+  closing evidence, it names W and the cuts, and the custody closing code checks it at W, before
+  either operator signs the final inventory digest. Slice S1j builds the
   signing command; custody row S10e builds the check and five of V17(b)'s proofs.
 
 ## 5. Gates: each rule and its proof
@@ -1287,7 +1306,7 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `the_money_preflight_refuses_a_bitcoin_fee_cap_above_5000_sat`; `the_money_preflight_refuses_a_custody_settings_file_without_either_fee_cap`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
 | V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path, except a remainder the house cannot pay or that is below the withdrawal minimum, or a balance blocked by a live attempt on its rail (V20.1), which V17.2's acknowledgement covers; an unattempted withdrawal request and its hold are released by the owner's cancel route; closing is allowed when every amount owed to the customer in V13's sense (balance, holds, suspense, debt) is zero and every request is completed, failed or cancelled and every attempt paid or dead, or when each remaining item is listed with its amount and identifier in the owner's signed acknowledgement; the exchange's own accounts (the fee account and the house) are not claims of a customer, need not be zero at closing, and their balances at the cut are listed in the final reconciliation and belong to the owner; while the node or the independent source for either chain is unavailable, closing waits: every rail paused, nothing new authorized, the journal open until the evidence can be produced; final reconciliation lists every address the journal used, every watch-only address with its balance on chain, the exchange's own account balances and the same items, and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
 | V17(b) | `a_closing_with_nothing_owed_needs_no_acknowledgement`; `a_closing_with_a_remaining_balance_suspense_or_debt_needs_the_owners_signed_acknowledgement_listing_its_amount_and_identifier`; `a_closing_with_a_balance_blocked_by_a_live_attempt_needs_the_owners_signed_acknowledgement_listing_its_amount_and_identifier`; `a_closing_with_an_open_request_or_live_attempt_needs_the_owners_signed_acknowledgement_listing_its_identifier`; `the_cancel_route_releases_an_unattempted_request_and_its_hold_and_refuses_one_with_an_authorization`; `the_final_reconciliation_lists_the_acknowledged_items`. Built by: the cancel-route proof, queue slice s1v7; the other five, custody row S10e (V17.6) | 14 |
-| V17.6 (slice S1j closing acknowledgement) | `the_operator_tool_signs_a_closing_acknowledgement_for_one_launch_and_generation`; `the_operator_tool_refuses_an_acknowledgement_item_without_its_amount_or_identifier`; `the_operator_tool_refuses_unsorted_or_repeated_acknowledgement_items`; `a_closing_acknowledgement_with_one_signature_or_for_another_launch_is_refused` (custody row S10e) | 14 |
+| V17.6 (slice S1j closing acknowledgement) | `the_operator_tool_signs_a_closing_acknowledgement_for_one_launch_generation_position_and_cuts` (a file whose W or a cut is changed after signing fails `verify`); `the_operator_tool_refuses_an_acknowledgement_item_without_its_amount_or_identifier`; `the_operator_tool_refuses_unsorted_or_repeated_acknowledgement_items`; `the_operator_tool_refuses_an_acknowledgement_without_its_position_or_cuts`. Custody row S10e: `a_closing_acknowledgement_with_one_signature_or_for_another_launch_is_refused`; `a_closing_acknowledgement_for_another_position_or_cut_is_refused`; `the_acknowledgement_is_checked_after_w_and_before_the_inventory_is_signed` (a request admitted just before the fence and a listed attempt that completes during the drain: an acknowledgement whose items omit that request or keep that attempt is refused at W, neither operator is asked to sign the inventory, and a new acknowledgement at the same W and cuts is taken) | 14 |
 | G8 (slice S1d positioned reconciliation view) | The custody service reads the journal's balances and attempts at the cut's position W; a record committed after W does not change the view at W; 24 h of clean reconciliation on the zero-funded journal passes | 8, 13 |
 | G9 (slice S1e closing write fence) | After the closing write fence the writer admits no new record on any rail except the final reconciliation at the fence's position, and its last admitted position is recorded durably; a restore made after the fence and before the final reconciliation reads that position and reconciles at it | 14 |
 | G10 (slice S1c per-attempt high-water time) | The per-attempt high-water time is returned for the attempt by `watch` (it already survives a restart: `state4.rs:1031-1032`, `:757`; `replay.rs:363-365`) and stops moving once the attempt is prepared; a reconciliation record (admitted on a pause) or a pause-exempt cancel advances journal time and expiry on an idle, paused journal | 12, 14 |
@@ -1348,5 +1367,7 @@ to review for no gain.
 - The operator binding check (G14, slice S1i) is not built, and no derivation was run against a
   device's xpub.
 - The closing acknowledgement (V17.6, slice S1j) is not built, and neither is custody's check.
+  Its order (fence, drain, W, acknowledgement check, inventory signatures) was read from custody
+  spec 6 on q/cs7 a269155, not run.
 - The rehearsal twin (V18.6, slice S1b part 3) is not built. Its derivation rule was checked
   against q/s1b1 e45b85cb's Money v0 inference by reading, not by running it.
