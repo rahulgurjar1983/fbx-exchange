@@ -161,6 +161,8 @@ jobs:
       - run: python3 -I check/daily_audit.py file
 """
 
+DISPATCH_ONLY = SCHEDULED.replace('  schedule:\n    - cron: "17 3 * * *"\n', "")
+
 SCHEDULED_PLANTS = {
     "a scheduled workflow that also runs on push": SCHEDULED.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n"),
     "a scheduled workflow on the m93p label": SCHEDULED.replace(AUX, "[self-hosted, fbx-heavy]"),
@@ -186,7 +188,9 @@ SCHEDULED_PLANTS = {
     "the writer job checks out an action by tag": SCHEDULED.replace("    steps:\n      - uses: actions/checkout@" + PIN + "\n      - run: python3", "    steps:\n      - uses: actions/checkout@v6\n      - run: python3"),
     "the writer job in a container": SCHEDULED.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    container: alpine@sha256:" + "a" * 64 + "\n"),
     "the writer job with a service": SCHEDULED.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    services:\n      db:\n        image: postgres@sha256:" + "b" * 64 + "\n"),
-    "a dispatch-only workflow on the DL380s": SCHEDULED.replace('  schedule:\n    - cron: "17 3 * * *"\n', ""),
+    "a dispatch-only workflow with no concurrency group": DISPATCH_ONLY.replace("concurrency:\n  group: daily-audit\n  cancel-in-progress: false\n", ""),
+    "a dispatch-only workflow with write at the top": DISPATCH_ONLY.replace("permissions:\n  contents: read\nconcurrency", "permissions:\n  contents: read\n  issues: write\nconcurrency"),
+    "a dispatch-only workflow on the heavy fleet": DISPATCH_ONLY.replace(AUX, FLEET, 1),
     "the writer job runs the fuzz smoke": SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py smoke\n"),
     "the writer job runs the fuzz run": SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py run out.json\n"),
 }
@@ -767,6 +771,10 @@ def main():
         if scheduled.returncode != 0:
             fails += 1
             print(f"FAIL a scheduled workflow on the DL380s is refused: {scheduled.stdout}{scheduled.stderr}")
+        dispatch_only = run(DISPATCH_ONLY, tmp, "dispatch-only")
+        if dispatch_only.returncode != 0:
+            fails += 1
+            print(f"FAIL a dispatch-only workflow on the DL380s is refused: {dispatch_only.stdout}{dispatch_only.stderr}")
         for i, (what, text) in enumerate(SCHEDULED_PLANTS.items()):
             r = run(text, tmp, f"scheduled{i}")
             if r.returncode == 0:
@@ -918,7 +926,7 @@ def main():
     if fails:
         sys.exit(f"{fails} failed")
     total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LANE_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + len(CRATE_PLANTS) + 2
-    print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, the repo's own workflow and class table with every crate job in the crate class, and two scheduled DL380 workflows, one per filing command; "
+    print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, the repo's own workflow and class table with every crate job in the crate class, a dispatch-only DL380 workflow and two scheduled DL380 workflows, one per filing command; "
           f"it passes a hosted workflow on push to gha/** and refuses {len(HOSTED_PLANTS)} hosted and {len(FLEET_HOSTED_PLANTS)} fleet plants each for its own reason; "
           f"it passes the weekly usage report on {USAGE_USES} and refuses {len(USAGE_PLANTS)} usage plants and {len(USAGE_ELSEWHERE_PLANTS)} uses of it elsewhere each for its own reason, and passes the repo's {USAGE_REAL.name} and the repo's own tree; "
           f"it passes a deploy workflow on the deploy runner alone and the repo's {DEPLOY_REAL.name}, and refuses {len(DEPLOY_PLANTS)} deploy plants and {len(DEPLOY_ELSEWHERE_PLANTS)} other workflows that name or could match the deploy runner, each for its own reason")

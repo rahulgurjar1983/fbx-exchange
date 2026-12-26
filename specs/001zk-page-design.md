@@ -251,7 +251,8 @@ The trading layouts below (phone and laptop) are replaced by `specs/001zk-page-d
 - **Boot:** while `/sessions/whoami` has not answered, a card with the heading area held and the
   line "Connecting…"; `#app` keeps `aria-busy`.
 - **Outage:** the states plan 1zg slice 3 (#250) defines (`#connection` "temporarily unavailable",
-  "you stay signed in"), restyled, words unchanged.
+  "you stay signed in"), restyled; before `/sessions/whoami` answers a failure at start-up the
+  session is not yet known, so the restart words drop "you stay signed in".
 
 ### Trading on a phone, top to bottom
 
@@ -349,7 +350,7 @@ the action, the region is inside the viewport and its rectangle is within 64 px 
 | --- | --- | --- | --- |
 | Place order | "Order outcome" (holds 1zg's `#pending-order` and the Retry button) | under the Buy/Sell button | "outcome unknown: reading your orders and history", then Retry; 1zg's "not confirmed yet" lines |
 | Price or size not valid | the field's own error, linked by `aria-describedby` | under the field | — |
-| Cancel one order | the card's state line, and "Open orders outcome" | in the card; under the Open orders heading | "outcome unknown: reading your orders; the cancel is not sent again" |
+| Cancel one order | the card's state line, and "Open orders outcome" | in the card; under the Open orders heading | "order <id> cancel: outcome unknown; reading your orders; the cancel is not sent again" |
 | Cancel all | "Open orders outcome" | beside Cancel all | "…cancel all is not sent again" |
 | Claim faucet | "Faucet outcome" | beside the button | "outcome unknown: reading your balance" |
 | Create, confirm, revoke key | "API keys outcome" (the new key stays in `#new-key`) | under the key form | "outcome unknown: revoke any key you do not recognise and create it again" |
@@ -361,6 +362,11 @@ the action, the region is inside the viewport and its rectangle is within 64 px 
 "wait for your last request's answer" and "too many requests; wait a moment" go to the region of
 the control that was pressed. Sentence case is drawn by CSS (`::first-letter`), so the text in the
 page, which the checks read, does not change.
+
+A single order's cancel owns its status line: `order <id> cancelled`, `cancel queued: …`,
+`not cancelled: …` and the unknown-outcome line all carry the order, and a redraw that drops the
+order never replaces that line with `order <id> is no longer open` (`orderGone` in app.js). A
+status set by anything else is replaced as before.
 
 ## 9. Order and key cards
 
@@ -391,6 +397,7 @@ From `grep -n "get_by_\|status_line\|open_rows\|select_option" check/page_e2e/*.
 | browser.py:441; funds_browser.py | "Claim faucet" | design |
 | browser.py:1040, 1046, 1161; invite_browser.py:41 | one `role=alert` per form | design |
 | `funds`, funds_browser.py:55 and its texts | region "Funds" and its lists | design |
+| funds deposit limits and held-deposit lines, funds_browser.py (`the_deposit_limits_show_before_any_deposit`, `a_held_deposit_shows_amount_reason_and_next_step_and_no_faucet`, `a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance`, `two_holds_with_the_same_txid_on_different_networks_are_two_rows`, `a_credited_hold_is_no_longer_listed_and_the_faucet_returns`, `the_older_pages_line_shows_when_history_has_more_pages`, `a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet`) | the deposit limits line beside the deposit address, showing the rail's minimum deposit and saying a deposit that would put the day's credited total over the exchange's daily cap is held (no cap number invented, no promise to credit or return); the list "Held by the exchange" (heading "Held deposits") built only from the first history page the screen loads (older pages loaded with Show older add no held rows), keyed by network, asset, transaction id and output or event index together, with each held deposit's amount, reason and the next step "Held by the exchange, not lost. An operator reviews held deposits."; the line "Older deposits are not checked here; see History." under the list when the loaded history has more pages (`next` is not null) or older pages have been loaded, with no background scan of older pages; no "Claim faucet" with a held deposit on a rail whose balance is zero, even when another asset has a balance | design |
 | browser.py:448; 1zg outage_browser.py:258 | "seq N", "order N" in the order's row | design |
 | `status_line`, browser.py:378-379, with every `status_line(page)` call (browser.py:501-1141; funds_browser.py:160, 2177-2237; outage_browser.py on #250) and browser.py:881 | one `role=status` | check, slice 3: `outcome(page, name)` |
 | `keys_section`, browser.py:656-780 | Scope, ranges, Create key visible | check, slice 5: open "API keys (advanced)" first |

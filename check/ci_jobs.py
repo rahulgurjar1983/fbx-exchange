@@ -309,13 +309,14 @@ def writer_problems(job, where):
 
 def scheduled_problems(workflow, on, name):
     found = []
-    entries = on.get("schedule")
-    if not isinstance(entries, list) or not entries:
-        found.append(f"{name}: a scheduled workflow on {FLEET!r} needs a schedule")
-    else:
-        for entry in entries:
-            if not isinstance(entry, dict) or set(entry) != {"cron"} or not isinstance(entry["cron"], str):
-                found.append(f"{name}: schedule entry {entry!r} is not a cron line alone, which GitHub runs in UTC")
+    if "schedule" in on:
+        entries = on.get("schedule")
+        if not isinstance(entries, list) or not entries:
+            found.append(f"{name}: a scheduled workflow on {FLEET!r} needs a schedule")
+        else:
+            for entry in entries:
+                if not isinstance(entry, dict) or set(entry) != {"cron"} or not isinstance(entry["cron"], str):
+                    found.append(f"{name}: schedule entry {entry!r} is not a cron line alone, which GitHub runs in UTC")
     if workflow.get("permissions") != {"contents": "read"}:
         found.append(f"{name}: top permissions are {workflow.get('permissions')!r}, not contents: read")
     concurrency = workflow.get("concurrency")
@@ -826,7 +827,7 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, but {sorted(ALWAYS)} of a pull request workflow on {LIGHT!r} with no heavy step, its {sorted(AUX_JOBS)} and every scheduled job on {AUX!r}, each gated job's cargo capped at {CARGO_CAP}, with a time limit and may not fail softly, a scheduled one with a schedule, a queue and least permissions, "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, but {sorted(ALWAYS)} of a pull request workflow on {LIGHT!r} with no heavy step, its {sorted(AUX_JOBS)} and every scheduled or dispatch-only job on {AUX!r}, each gated job's cargo capped at {CARGO_CAP}, with a time limit and may not fail softly, a scheduled one with a schedule, a dispatch-only one without, each with a queue and least permissions, "
         f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job, {len(FULL_PATHS)} paths full and {len(CRATE_PATHS)} class A crate paths running {CRATE_JOBS}, "
         f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned; "
