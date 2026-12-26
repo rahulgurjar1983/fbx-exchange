@@ -990,10 +990,33 @@ and the log path, and no output of any tool. Nothing retries or rolls back. The 
 later deploy until a person closes it.
 
 When the input builder names a dangerous class, the `deploy-halt (plan)` issue lists the stop names
-on a `stops:` line, quotes each name's explanation and gives the one command that clears them:
-`gh workflow run deploy-pilot.yml --ref main -f accept=<names>`. That dispatch is the person's act.
-It passes the plan issue only when `accept` equals its stops exactly and no other `deploy-halt` issue
-is open; otherwise it refuses. It closes the plan issue when the deploy succeeds.
+on a `stops:` line, the candidate commit on a `commit:` line, quotes each name's explanation and
+gives the one command that clears them:
+`gh workflow run deploy-pilot.yml --ref main -f accept='<sha40>:<names>'`, where `<sha40>` is that
+issue's commit and `<names>` its stops. That dispatch is the person's act. An acceptance is for
+exactly one candidate commit: a dispatch with the old names-only form or with a commit other than
+main's head is refused, naming the exact line to run. It passes the plan issue only when the commit
+is main's head, `accept` equals its stops exactly and no other `deploy-halt` issue is open;
+otherwise it refuses. The accepting dispatch records the acceptance on the deploy runner in
+`~/.local/state/fbx-deploy/accepted/<issue number>`, mode 600 in a directory of mode 700, holding the
+stops, the commit and the time. One dispatch is enough when that run has to wait (CI, the snapshot run
+or the no-start window): later runs without `accept` find the open plan issue, use the recorded stops
+while main's head is still that commit and needs the same stops (printing `accepted earlier on
+<time>`), and go on as an accepting dispatch would. When main's head is no longer that commit, the
+file is removed, the old plan issue is closed as superseded by the new head, and a new plan issue is
+opened for the new head if it still needs one, even when the stop names are identical; nothing
+deploys from the old acceptance. Closing the plan issue revokes the acceptance at the start of the
+next run; so does deleting the file on the deploy runner:
+`rm -f ~/.local/state/fbx-deploy/accepted/<issue number>`. A reopened issue is never accepted:
+GitHub marks it with state reason `reopened`, the next run removes its accepted file, and a dispatch
+with `accept` on it is refused; close it and let the pipeline open a fresh one. Comments and other
+edits never affect the acceptance. Before trusting an accepted file the run checks that the state
+directory, the accepted directory and the file are owned by the user running the script and are not
+writable by group or others; otherwise it stops and deploys nothing. An unreadable or malformed file
+is removed and not accepted. A failed deploy keeps the file and opens its own failure halt; once a
+person closes that halt, the same commit and stops deploy without a second acceptance. It closes the
+plan issue when the deploy succeeds. The run resolves main's head once, checks it out before any
+classification or evidence check, and stops if the checkout later differs from that candidate.
 
 After a person recovers the host by hand, record what it runs, then close the issue:
 
