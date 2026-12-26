@@ -128,7 +128,7 @@ fn removing_a_gas_asset_credit_takes_no_usdt() {
             disposition(Kind::Credited(a, Asset::Eth)),
             BLOCK,
             launch,
-            0,
+            UtcMicros::new(0),
         )
         .expect("an ETH credit of 7 wei");
     let before = book.engine.funds(a);
@@ -154,7 +154,7 @@ fn removing_a_credited_out_gas_entry_takes_no_usdt() {
             disposition(Kind::Suspense(SuspenseReason::OverLimit, Asset::Eth)),
             BLOCK,
             launch,
-            0,
+            UtcMicros::new(0),
         )
         .expect("an ETH suspense entry of 7 wei");
     entry

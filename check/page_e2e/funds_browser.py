@@ -48,6 +48,10 @@ def limits_line(day):
 DEPOSIT_LIMITS = re.compile(r"^At least 0\.0001 BTC per deposit\. A deposit that would put your total credited today over "
                             r"the exchange's daily cap is held, not lost\. "
                             r"As of \d\d:\d\d:\d\d UTC\.$")
+DEPOSIT_LIMITS_CAPPED = re.compile(r"^At least 0\.0001 BTC per deposit\. Your BTC deposit limit is 0\.0005 a day \(UTC\), "
+                                   r"and 0\.0004 is left today\. A deposit that would put your total credited today over "
+                                   r"the exchange's daily cap is held, not lost\. "
+                                   r"As of \d\d:\d\d:\d\d UTC\.$")
 OLDER_PAGES_LINE = "Older deposits are not checked here; see History."
 NEXT_STEP = "Held by the exchange, not lost. An operator reviews held deposits."
 
@@ -433,6 +437,30 @@ def deposit_limits_before_any_deposit(t):
     expect(page.get_by_role("region", name="Deposit", exact=True).get_by_label("Deposit limits")).to_be_visible()
 
 
+def the_deposit_limits_show_the_cap_and_what_is_left_today(t):
+    page = t.page
+    served = page.request.get("/v1/rails").json()
+    if not any(r.get("asset") == "BTC" and r.get("network") == cd.NETWORK for r in served.get("rails", [])):
+        b.fail(f"/v1/rails has no BTC rail on {cd.NETWORK}: {served}")
+    def capped(route):
+        rails = []
+        for rail in served.get("rails", []):
+            rail = dict(rail)
+            if rail.get("asset") == "BTC" and rail.get("network") == cd.NETWORK:
+                rail["account_deposit_day_limit"] = "0.0005"
+                rail["account_deposit_day_left"] = "0.0004"
+                rail["day"] = "2026-12-26"
+            rails.append(rail)
+        route.fulfill(status=200, headers=NO_STORE, json={"rails": rails})
+    page.route(RAILS_READ, capped)
+    try:
+        page.reload()
+        trading(page)
+        expect(funds(page).get_by_label("Deposit limits")).to_have_text(DEPOSIT_LIMITS_CAPPED)
+    finally:
+        page.unroute(RAILS_READ)
+
+
 def held_deposit_shows_amount_reason_and_next_step_and_no_faucet(t):
     real = t.page.request.get("/v1/markets")
     if real.status != 200:
@@ -523,16 +551,16 @@ def a_credited_hold_is_no_longer_listed_and_the_faucet_returns(t):
         expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
         hold = {"asset": "BTC", "network": cd.NETWORK, "txid": "e6" * 32, "k": 0,
                 "amount": "0.00050001", "state": "suspense", "reason": "over_limit",
-                "block": {"hash": "e6" * 32, "height": 317}}
-        credited = {**hold, "state": "credited", "reason": None}
+                "block": {"hash": "e6" * 32, "height": 317},
+                "time": "2026-11-21T01:02:00.000000Z"}
         state = {"credited": False}
         def deposits_list(route):
             if "before=" in route.request.url:
                 route.fulfill(status=503, headers=NO_STORE, json={"code": "unavailable", "message": "unavailable"})
                 return
             route.fulfill(status=200, headers=NO_STORE, json={
-                "account": account, "pending": [], "pending_more": False, "next": "older-page",
-                "deposits": [credited if state["credited"] else hold]})
+                "account": account, "pending": [], "pending_more": False, "next": None,
+                "deposits": [], "held": [] if state["credited"] else [hold]})
         page.route(DEPOSITS_READ, deposits_list)
         page.reload()
         trading(page)
@@ -545,7 +573,7 @@ def a_credited_hold_is_no_longer_listed_and_the_faucet_returns(t):
         ctx.close()
 
 
-def the_older_pages_line_shows_when_history_has_more_pages(t):
+def the_older_pages_line_shows_only_while_the_server_reports_more_held_deposits(t):
     ctx, page = t.run.context()
     logged(ctx)
     try:
@@ -555,30 +583,34 @@ def the_older_pages_line_shows_when_history_has_more_pages(t):
         account = b.session(page)["account"]
         hold = {"asset": "BTC", "network": cd.NETWORK, "txid": "e7" * 32, "k": 0,
                 "amount": "0.00050001", "state": "suspense", "reason": "over_limit",
-                "block": {"hash": "e7" * 32, "height": 318}}
+                "block": {"hash": "e7" * 32, "height": 318},
+                "time": "2026-11-21T01:02:00.000000Z"}
         old = {"asset": "BTC", "network": cd.NETWORK, "txid": "e9" * 32, "k": 0,
                "amount": "0.00005", "state": "credited", "reason": None,
-               "block": {"hash": "e9" * 32, "height": 100}}
+               "block": {"hash": "e9" * 32, "height": 100},
+               "time": "2026-11-20T01:02:00.000000Z"}
+        state = {"more": True}
         def deposits_list(route):
             older = "before=" in route.request.url
-            route.fulfill(status=200, headers=NO_STORE, json={
-                "account": account, "pending": [], "pending_more": False,
-                "next": None if older else "older-page",
-                "deposits": [old] if older else [hold]})
+            body = {"account": account, "pending": [], "pending_more": False,
+                    "next": None if older else "older-page",
+                    "deposits": [old], "held": [hold]}
+            if state["more"] and not older:
+                body["held_more"] = True
+            route.fulfill(status=200, headers=NO_STORE, json=body)
         page.route(DEPOSITS_READ, deposits_list)
         page.reload()
         trading(page)
         expect(held_row(page, "e7" * 32)).to_have_count(1)
         expect(page.get_by_text(OLDER_PAGES_LINE, exact=True)).to_be_visible()
-        page.locator("#deposits-older").click()
-        expect(deposit(page, "e9" * 32)).to_have_count(1)
-        expect(page.locator("#deposits-older")).to_be_hidden()
-        expect(page.get_by_text(OLDER_PAGES_LINE, exact=True)).to_be_visible()
+        state["more"] = False
+        expect(page.get_by_text(OLDER_PAGES_LINE, exact=True)).to_be_hidden(timeout=30_000)
+        expect(held_row(page, "e7" * 32)).to_have_count(1)
     finally:
         ctx.close()
 
 
-def a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet(t):
+def an_older_held_deposit_shows_and_hides_the_faucet_after_a_reload(t):
     real = t.page.request.get("/v1/markets")
     if real.status != 200:
         b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
@@ -594,22 +626,27 @@ def a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet(t):
         expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
         hold = {"asset": "BTC", "network": cd.NETWORK, "txid": "e8" * 32, "k": 0,
                 "amount": "0.00050001", "state": "suspense", "reason": "over_limit",
-                "block": {"hash": "e8" * 32, "height": 319}}
+                "block": {"hash": "e8" * 32, "height": 319},
+                "time": "2026-11-21T01:02:00.000000Z"}
+        newer = {"asset": "BTC", "network": cd.NETWORK, "txid": "ea" * 32, "k": 0,
+                 "amount": "0.00005", "state": "credited", "reason": None,
+                 "block": {"hash": "ea" * 32, "height": 400},
+                 "time": "2026-11-22T01:02:00.000000Z"}
         def deposits_list(route):
             older = "before=" in route.request.url
             route.fulfill(status=200, headers=NO_STORE, json={
                 "account": account, "pending": [], "pending_more": False,
                 "next": None if older else "older-page",
-                "deposits": [hold] if older else []})
+                "deposits": [] if older else [newer],
+                "held": [hold]})
         page.route(DEPOSITS_READ, deposits_list)
         page.reload()
         trading(page)
-        expect(page.locator("#deposits-older")).to_be_visible()
-        page.locator("#deposits-older").click()
-        expect(deposit(page, "e8" * 32)).to_have_count(1)
-        expect(deposit(page, "e8" * 32)).to_contain_text(NEXT_STEP)
-        expect(held_row(page, "e8" * 32)).to_have_count(0)
-        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
+        expect(held_row(page, "e8" * 32)).to_have_count(1)
+        expect(held_row(page, "e8" * 32)).to_contain_text(NEXT_STEP)
+        expect(deposit(page, "e8" * 32)).to_have_count(0)
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(0)
+        expect(page.get_by_text(OLDER_PAGES_LINE, exact=True)).to_be_hidden()
     finally:
         ctx.close()
 
@@ -3059,6 +3096,7 @@ CHECKS = [
     ("certification_mode_says_test_money_and_no_real_money_words", certification_words),
     ("deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost", deposit_block),
     ("the_deposit_limits_show_before_any_deposit", deposit_limits_before_any_deposit),
+    ("the_deposit_limits_show_the_cap_and_what_is_left_today", the_deposit_limits_show_the_cap_and_what_is_left_today),
     ("other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address", other_rails),
     ("the_vendored_qr_file_has_the_pinned_sha256", vendored_qr),
     ("the_faucet_is_absent_when_no_house_can_pay_it", faucet_absent),
@@ -3076,8 +3114,8 @@ CHECKS = [
     ("a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance", a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance),
     ("two_holds_with_the_same_txid_on_different_networks_are_two_rows", two_holds_with_the_same_txid_on_different_networks_are_two_rows),
     ("a_credited_hold_is_no_longer_listed_and_the_faucet_returns", a_credited_hold_is_no_longer_listed_and_the_faucet_returns),
-    ("the_older_pages_line_shows_when_history_has_more_pages", the_older_pages_line_shows_when_history_has_more_pages),
-    ("a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet", a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet),
+    ("the_older_pages_line_shows_only_while_the_server_reports_more_held_deposits", the_older_pages_line_shows_only_while_the_server_reports_more_held_deposits),
+    ("an_older_held_deposit_shows_and_hides_the_faucet_after_a_reload", an_older_held_deposit_shows_and_hides_the_faucet_after_a_reload),
     ("held_btc_shows_at_8_decimals_and_nonzero_after_a_request", held),
     ("a_failed_funds_read_shows_last_updated_then_not_current_after_30_s", failed_read),
     ("a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current", limit_change),

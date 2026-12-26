@@ -10464,7 +10464,7 @@ mod tests {
                 new,
                 block,
                 record_at(at).position,
-                utc_day(record_at(at).time),
+                record_at(at).time,
             )
             .expect("booked");
     }
@@ -10619,7 +10619,7 @@ mod tests {
                     new,
                     block,
                     record.position,
-                    utc_day(record.time),
+                    record.time,
                 )
                 .expect("record {index} books");
         }
