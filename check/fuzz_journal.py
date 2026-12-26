@@ -6,7 +6,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -37,10 +36,9 @@ TMIN_FILES = 6
 TMIN_SECONDS = 150
 TMIN_SLACK = 15
 TIDY_SECONDS = 300
-MINIMISE_SECONDS = CMIN_SECONDS + TMIN_FILES * TMIN_SECONDS + TIDY_SECONDS
+MINIMISE_SECONDS = len(SMOKE_RUNS) * CMIN_SECONDS + TMIN_FILES * TMIN_SECONDS + TIDY_SECONDS
 MARGIN_SECONDS = 1200
 KEEP_RUNS = 14
-RECIPIENTS = FUZZ / "crash-recipients.txt"
 HOME_CAP_BYTES = 20 * 2**30
 PREFIX = "fuzz journal: "
 RUN_KEY = "fuzz-run-failed"
@@ -59,12 +57,6 @@ OURS = tuple(f"{p}{c}::" for c in ("fbx_journal", "fbx_journal_fuzz", "record_li
 SANITIZER = re.compile(r"ERROR: (?:AddressSanitizer|LeakSanitizer): ([a-z][a-z -]*[a-z])")
 SANITIZER_KINDS = {"out of memory": "oom", "allocation-size-too-big": "oom", "requested allocation size exceeds maximum supported size": "oom"}
 RUST_FRAME = re.compile(r"^\s*\d+: (\S+)$")
-CORPUS_ARTIFACT = "fuzz-journal-corpus-{}"
-CRASH_ARTIFACT = "fuzz-journal-crashes-{}"
-SEALED = "crashes.tar.age"
-KEEP_DAYS = 90
-SEAL_SECONDS = 60
-AGE_HEADER = b"age-encryption.org/v1\n"
 
 
 class Hard(daily_audit.Hard):
@@ -220,162 +212,82 @@ def need_home():
     return home
 
 
-def first_run():
-    return os.environ.get("FBX_FUZZ_FIRST_RUN", "").strip().lower() in ("1", "true")
-
-
-def run_stamp():
+def run(out):
+    daily_audit.need_main()
     commit = daily_audit.checked(HEX40, daily_audit.need_env("GITHUB_SHA"), "commit")
     run_id = daily_audit.checked(RUN_ID, daily_audit.need_env("GITHUB_RUN_ID"), "run id")
     attempt = daily_audit.checked(RUN_ID, daily_audit.need_env("GITHUB_RUN_ATTEMPT"), "run attempt")
-    return commit, f"{commit}-{run_id}-{attempt}"
-
-
-def need_target(target):
-    if target not in TARGETS:
-        raise Hard(f"target {target!r} is not one of {', '.join(TARGETS)}")
-
-
-def newest_corpus(artifacts, target):
-    name = CORPUS_ARTIFACT.format(target)
-    kept = []
-    for a in artifacts:
-        if not isinstance(a, dict) or a.get("name") != name or a.get("expired") is not False or not isinstance(a.get("created_at"), str):
-            continue
-        made = a.get("workflow_run")
-        if (isinstance(made, dict) and made.get("head_branch") == "main" and made.get("repository_id") is not None
-                and made.get("head_repository_id") == made.get("repository_id") and RUN_ID.fullmatch(str(made.get("id")))):
-            kept.append(a)
-    return max(kept, key=lambda a: a["created_at"], default=None)
-
-
-def corpus_source(target):
-    daily_audit.need_main()
-    need_target(target)
-    gh = daily_audit.GitHub()
-    page, _ = gh.call("GET", f"{gh.api}/repos/{gh.repo}/actions/artifacts?name={CORPUS_ARTIFACT.format(target)}&per_page=100")
-    if not isinstance(page, dict) or not isinstance(page.get("artifacts"), list):
-        raise Hard("the artifacts answer has no artifacts list")
-    found = newest_corpus(page["artifacts"], target)
-    if found is None:
-        print(f"no unexpired {CORPUS_ARTIFACT.format(target)} artifact from a run on main", file=sys.stderr)
-        return ""
-    print(f"{CORPUS_ARTIFACT.format(target)} from run {found['workflow_run']['id']}, made {found['created_at']}", file=sys.stderr)
-    return str(found["workflow_run"]["id"])
-
-
-def recipients():
-    try:
-        keys = [k for k in RECIPIENTS.read_text().split() if k.startswith("age1")]
-    except OSError as e:
-        raise Hard(f"the crash recipients file {RECIPIENTS} is unreadable: {e}") from e
-    if not keys:
-        raise Hard(f"the crash recipients file {RECIPIENTS} holds no age1 recipient")
-    return keys
-
-
-def seal(target, archive):
-    daily_audit.need_main()
-    need_target(target)
-    _, stamp = run_stamp()
-    home = need_home()
-    archive = Path(archive)
-    archive.unlink(missing_ok=True)
-    kept = home / "journal" / target / "crashes" / stamp
-    if not kept.is_dir() or not any(a.is_file() and artifact_kind(a) for a in kept.iterdir()):
-        return False
-    if shutil.which("age") is None:
-        raise Hard("age is required to seal the crash inputs: it is not on PATH")
-    keys = recipients()
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="fuzz-seal-") as tmp:
-        plain = Path(tmp) / "crashes.tar"
-        with tarfile.open(plain, "w") as t:
-            t.add(kept, arcname=str(kept.relative_to(home)))
-        r = bounded(["age", "-R", str(RECIPIENTS), "-o", str(archive), str(plain)], SEAL_SECONDS, capture=True)
-    head = archive.read_bytes()[:4096] if archive.is_file() else b""
-    if r.returncode != 0 or not head.startswith(AGE_HEADER) or head.count(b"\n-> X25519 ") != len(keys):
-        archive.unlink(missing_ok=True)
-        raise Hard(f"age could not seal the crash inputs to the {len(keys)} recipient(s) in {RECIPIENTS.relative_to(ROOT)} (exit {r.returncode})")
-    return True
-
-
-def run(target, out):
-    daily_audit.need_main()
-    need_target(target)
-    commit, stamp = run_stamp()
+    stamp = f"{commit}-{run_id}-{attempt}"
     home = need_home()
     need_tools()
-    Path(out).unlink(missing_ok=True)
-    base = home / "journal" / target
-    corpus = base / "corpus"
-    repair(corpus)
-    if not corpus.is_dir():
-        if not first_run():
-            raise Hard(f"the {target} corpus was not restored from its cache: {corpus} is missing; dispatch with first_run=true when no run has saved one yet")
-        corpus.mkdir(parents=True)
-    crashes = base / "crashes" / stamp
-    if crashes.exists():
-        raise Hard(f"{crashes} exists already: each run keeps its own crashes")
+    for target in TARGETS:
+        crashes = home / "journal" / target / "crashes" / stamp
+        if crashes.exists():
+            raise Hard(f"{crashes} exists already: each run keeps its own crashes")
     seeds = home / "journal" / "seeds" / stamp
     shutil.rmtree(seeds, ignore_errors=True)
-    p = None
-    log = None
+    procs = {}
     try:
         build_and_seed(seeds, time.monotonic() + BUILD_SECONDS)
-        (crashes / "work").mkdir(parents=True)
-        log = open(crashes / "work" / "fuzz.log", "w")
-        try:
-            p = subprocess.Popen(["cargo", f"+{NIGHTLY}", *fuzz_args("run", target, str(corpus), str(seeds / target), "--", f"-fork={FORKS}", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1", f"-max_total_time={TIME_BOX}", *LIMITS, *dictionary(target, seeds), f"-artifact_prefix={crashes}/")], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        except OSError as e:
-            raise Hard(f"cargo fuzz run {target} could not start: {e}") from e
+        for target in TARGETS:
+            base = home / "journal" / target
+            corpus = base / "corpus"
+            crashes = base / "crashes" / stamp
+            repair(corpus)
+            corpus.mkdir(parents=True, exist_ok=True)
+            (crashes / "work").mkdir(parents=True)
+            log = open(crashes / "work" / "fuzz.log", "w")
+            try:
+                p = subprocess.Popen(["cargo", f"+{NIGHTLY}", *fuzz_args("run", target, str(corpus), str(seeds / target), "--", f"-fork={FORKS}", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1", f"-max_total_time={TIME_BOX}", *LIMITS, *dictionary(target, seeds), f"-artifact_prefix={crashes}/")], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as e:
+                raise Hard(f"cargo fuzz run {target} could not start: {e}") from e
+            procs[target] = (p, crashes, log)
         end = time.monotonic() + TIME_BOX + FUZZ_GRACE
         failed = []
         found = []
-        try:
-            code = p.wait(timeout=left(end))
-        except subprocess.TimeoutExpired:
-            kill_group(p)
-            p.wait()
-            code = None
-            failed.append(f"{target} ran past its {TIME_BOX + FUZZ_GRACE} s budget and was stopped")
-        log.close()
-        log = None
-        mine = sorted(a for a in crashes.iterdir() if a.is_file() and artifact_kind(a))
-        if code not in (0, None) and not mine:
-            failed.append(f"{target} (exit {code})")
-        found += [(target, a) for a in mine]
-    finally:
-        if p is not None and p.poll() is None:
-            kill_group(p)
-            p.wait()
-        if log is not None:
+        for target, (p, crashes, log) in procs.items():
+            try:
+                code = p.wait(timeout=left(end))
+            except subprocess.TimeoutExpired:
+                kill_group(p)
+                p.wait()
+                code = None
+                failed.append(f"{target} ran past its {TIME_BOX + FUZZ_GRACE} s budget and was stopped")
             log.close()
+            mine = sorted(a for a in crashes.iterdir() if a.is_file() and artifact_kind(a))
+            if code not in (0, None) and not mine:
+                failed.append(f"{target} (exit {code})")
+            found += [(target, a) for a in mine]
+    finally:
+        for p, _, _ in procs.values():
+            if p.poll() is None:
+                kill_group(p)
+                p.wait()
         shutil.rmtree(seeds, ignore_errors=True)
     crashes_found = []
     unreplayed = []
     end = time.monotonic() + REPLAY_FILES * REPLAY_SECONDS
-    for t, artifact in found:
+    for target, artifact in found:
         if len(crashes_found) >= REPLAY_FILES or left(end) < 1:
-            unreplayed.append({"target": t, "kind": artifact_kind(artifact), "input": str(artifact)})
+            unreplayed.append({"target": target, "kind": artifact_kind(artifact), "input": str(artifact)})
             continue
-        replay = cargo_within(fuzz_args("run", t, str(artifact), "--", *LIMITS), min(REPLAY_SECONDS, left(end)), capture=True, env=symbolized())
+        replay = cargo_within(fuzz_args("run", target, str(artifact), "--", *LIMITS), min(REPLAY_SECONDS, left(end)), capture=True, env=symbolized())
         text = (replay.stdout or "") + (replay.stderr or "")
         (artifact.parent / "work" / f"{artifact.name}.replay.log").write_text(text)
         kind, sig = signature(artifact_kind(artifact), text)
         crashes_found.append({
-            "target": t,
+            "target": target,
             "kind": kind,
             "signature": sig,
             "input": str(artifact),
             "minimised": None,
             "reproduced": replay.returncode != 0,
         })
-    n = len([u for u in unreplayed if u["target"] == target])
-    if n:
-        failed.append(f"{target}: {n} crash file(s) not replayed, the replay budget was spent; the outcome names them")
+    for target in TARGETS:
+        n = len([u for u in unreplayed if u["target"] == target])
+        if n:
+            failed.append(f"{target}: {n} crash file(s) not replayed, the replay budget was spent; the outcome names them")
     outcome = {"commit": commit, "toolchain": NIGHTLY, "cargo_fuzz": CARGO_FUZZ, "crashes": crashes_found, "failures": failed, "unreplayed": unreplayed}
-    Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(json.dumps(outcome, sort_keys=True))
     return outcome
 
@@ -424,17 +336,14 @@ def minimise_corpus(corpus, target, deadline):
     return []
 
 
-def minimise(target, out):
+def minimise(out):
     daily_audit.need_main()
-    if target not in TARGETS:
-        raise Hard(f"target {target!r} is not one of {', '.join(TARGETS)}")
     home = need_home()
     need_tools()
     o = load_outcome(Path(out).read_text())
-    if any(c["target"] != target for c in o["crashes"]) or any(u["target"] != target for u in o["unreplayed"]):
-        raise Hard(f"the outcome under {target} names another target")
     failed = list(o["failures"])
-    failed += minimise_corpus(home / "journal" / target / "corpus", target, time.monotonic() + CMIN_SECONDS)
+    for target in TARGETS:
+        failed += minimise_corpus(home / "journal" / target / "corpus", target, time.monotonic() + CMIN_SECONDS)
     seen = set()
     end = time.monotonic() + TMIN_FILES * TMIN_SECONDS
     for c in o["crashes"]:
@@ -450,47 +359,17 @@ def minimise(target, out):
         if tmin.returncode == 0 and small.is_file():
             c["minimised"] = str(small)
     shutil.rmtree(home / "journal" / "seeds", ignore_errors=True)
-    runs = home / "journal" / target / "crashes"
-    if runs.is_dir():
-        for old in sorted((d for d in runs.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime, reverse=True)[KEEP_RUNS:]:
-            shutil.rmtree(old)
+    for target in TARGETS:
+        runs = home / "journal" / target / "crashes"
+        if runs.is_dir():
+            for old in sorted((d for d in runs.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime, reverse=True)[KEEP_RUNS:]:
+                shutil.rmtree(old)
     o["home_bytes"] = home_bytes(home)
     if o["home_bytes"] > HOME_CAP_BYTES:
         failed.append(f"the fuzz home holds {o['home_bytes']} bytes, over its cap of {HOME_CAP_BYTES}")
     o["failures"] = failed
     Path(out).write_text(json.dumps(o, sort_keys=True))
     return o
-
-
-def collect(directory):
-    directory = Path(directory)
-    present = []
-    missing = []
-    for target in TARGETS:
-        path = directory / target / "outcome.json"
-        if not path.is_file():
-            missing.append(target)
-            continue
-        try:
-            present.append((target, load_outcome(path.read_text())))
-        except (OSError, daily_audit.Hard):
-            missing.append(target)
-    if not present:
-        return ""
-    meta = present[0][1]
-    crashes, failures, unreplayed = [], [], []
-    for target, o in present:
-        if o["commit"] != meta["commit"] or o["toolchain"] != meta["toolchain"] or o["cargo_fuzz"] != meta["cargo_fuzz"]:
-            raise Hard(f"the {target} outcome is for another commit, toolchain or cargo-fuzz")
-        if any(c["target"] != target for c in o["crashes"]) or any(u["target"] != target for u in o["unreplayed"]):
-            raise Hard(f"the outcome under {target} names another target")
-        crashes += o["crashes"]
-        failures += o["failures"]
-        unreplayed += o["unreplayed"]
-    for target in missing:
-        failures.append(f"{target} left no outcome: its job failed before writing one")
-    return json.dumps({"commit": meta["commit"], "toolchain": meta["toolchain"], "cargo_fuzz": meta["cargo_fuzz"],
-                       "crashes": crashes, "failures": failures, "unreplayed": unreplayed}, sort_keys=True)
 
 
 def home_bytes(home):
@@ -560,17 +439,8 @@ def key(c):
     return f"{c['target']} {c['kind']} {c['signature']}"
 
 
-def stored(path, target):
-    kept = re.search(rf"/(journal/{target}/crashes/[0-9a-f]{{40}}-[0-9]{{1,20}}-[0-9]{{1,20}}/(?:work/minimized-)?[A-Za-z0-9_.-]+)$", path)
-    if kept is None:
-        raise Hard(f"{path!r} is not a crash input kept under journal/{target}/crashes/<commit>-<run>-<attempt>")
-    return kept.group(1)
-
-
-def body(o, c, run_url, repo, run_id):
-    name = CRASH_ARTIFACT.format(c["target"])
-    given = stored(c["input"], c["target"])
-    small = stored(c["minimised"], c["target"]) if c["minimised"] else None
+def body(o, c, run_url):
+    stored = c["minimised"] or c["input"]
     lines = [
         f"The journal fuzzer found a {c['kind']} in `{c['target']}` on the default branch.",
         "",
@@ -579,17 +449,15 @@ def body(o, c, run_url, repo, run_id):
         f"- Target: {c['target']}",
         f"- Kind: {c['kind']}",
         f"- Stack signature: {c['signature']}",
-        f"- Input: `{given}`",
+        f"- Input on the runner: {c['input']}",
     ]
-    if small:
-        lines.append(f"- Minimised input: `{small}`")
+    if c["minimised"]:
+        lines.append(f"- Minimised input on the runner: {c['minimised']}")
     if not c["reproduced"]:
         lines.append("- Not reproduced: a replay of the stored input did not fail; this still counts as a failure (ruling 8)")
     lines += [
         f"- Run: {run_url}",
-        f"- Sealed inputs and logs: artifact `{name}` of that run, file `{SEALED}`, encrypted with age to the keys in `{RECIPIENTS.relative_to(ROOT)}`, kept {KEEP_DAYS} days",
-        f"- Reproduce: `gh run download {run_id} -R {repo} -n {name}`, `age -d -i <identity> {SEALED} | tar -x`, `git checkout {o['commit']}`, then "
-        f"`cargo +{o['toolchain']} fuzz run --fuzz-dir fuzz {c['target']} {small or given}`",
+        f"- Reproduce: `git checkout {o['commit']}`, copy the input from the runner, then `cargo +{o['toolchain']} fuzz run --fuzz-dir fuzz {c['target']} {stored}`",
     ]
     return "\n".join(lines)
 
@@ -597,8 +465,7 @@ def body(o, c, run_url, repo, run_id):
 def file():
     daily_audit.need_main()
     gh = daily_audit.GitHub()
-    run_id = daily_audit.checked(RUN_ID, daily_audit.need_env("GITHUB_RUN_ID"), "run id")
-    run_url = f"{daily_audit.need_env('GITHUB_SERVER_URL').rstrip('/')}/{gh.repo}/actions/runs/{run_id}"
+    run_url = f"{daily_audit.need_env('GITHUB_SERVER_URL').rstrip('/')}/{gh.repo}/actions/runs/{daily_audit.need_env('GITHUB_RUN_ID')}"
     text = os.environ.get("FBX_FUZZ_OUTCOME", "")
     reports = []
     if not text.strip():
@@ -625,7 +492,7 @@ def file():
         for c in o["crashes"]:
             if key(c) not in seen:
                 seen.add(key(c))
-                reports.append((key(c), body(o, c, run_url, gh.repo, run_id)))
+                reports.append((key(c), body(o, c, run_url)))
     if not reports:
         print("PASS: nothing to file")
         return 0
@@ -641,22 +508,13 @@ def main():
     try:
         if args == ["smoke"]:
             return smoke()
-        if len(args) == 3 and args[0] == "run":
-            o = run(args[1], args[2])
+        if len(args) == 2 and args[0] == "run":
+            o = run(args[1])
             print(f"PASS: fuzzed {o['commit']}: {len(o['crashes'])} crash(es)")
             return 0
-        if len(args) == 3 and args[0] == "minimise":
-            o = minimise(args[1], args[2])
+        if len(args) == 2 and args[0] == "minimise":
+            o = minimise(args[1])
             print(f"PASS: minimised at {o['commit']}: {len([c for c in o['crashes'] if c['minimised']])} crash input(s); {len(o['failures'])} failure line(s)")
-            return 0
-        if len(args) == 2 and args[0] == "corpus-source":
-            print(corpus_source(args[1]))
-            return 0
-        if len(args) == 3 and args[0] == "seal":
-            print("true" if seal(args[1], args[2]) else "false")
-            return 0
-        if len(args) == 2 and args[0] == "collect":
-            print(collect(args[1]))
             return 0
         if len(args) == 2 and args[0] == "verdict":
             return verdict(args[1])
@@ -665,7 +523,7 @@ def main():
     except daily_audit.Hard as e:
         print(f"FAIL: {e}", file=sys.stderr)
         return 1 if args and args[0] in ("file", "verdict") else 2
-    print("usage: fuzz_journal.py smoke | run <target> <outcome> | minimise <target> <outcome> | seal <target> <archive> | corpus-source <target> | collect <dir> | verdict <outcome> | file", file=sys.stderr)
+    print("usage: fuzz_journal.py smoke | run <outcome> | minimise <outcome> | verdict <outcome> | file", file=sys.stderr)
     return 2
 
 

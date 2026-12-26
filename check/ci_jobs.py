@@ -19,7 +19,7 @@ AUX = ["self-hosted", "fbx-aux"]
 AUX_LABEL = "fbx-aux"
 AUX_RUNS_ON = ["self-hosted", AUX_LABEL]
 SELF_HOSTED_LABEL = "self-hosted"
-SNAPSHOT_FILE = "upgrade-snapshots.yml"
+AUX_FILES = ("fuzz-journal.yml", "upgrade-snapshots.yml")
 DEPLOY_GROUP = "deploy-pilot"
 AUX_JOBS = {"selftests", "deploy-records", "deploy-host", "deploy-node", "deploy-cert", "fuzz-smoke"}
 CARGO_CAP = {"heavy": 6, "aux": 2}
@@ -37,7 +37,7 @@ PROTOCOL = re.compile(r"/(?:tcp|udp|sctp)$")
 PUBLISH_FLAGS = {"-p", "--publish"}
 HOST_NETWORK = {"--network=host", "--net=host"}
 SCHEDULED_TRIGGERS = {"schedule", "workflow_dispatch"}
-JOB_GRANTS = {("contents", "read"), ("issues", "write"), ("deployments", "read"), ("actions", "read")}
+JOB_GRANTS = {("contents", "read"), ("issues", "write"), ("deployments", "read")}
 HELD_GRANTS = {"contents": "read", "deployments": "read"}
 FILING_RUNS = ("python3 -I check/daily_audit.py file", "python3 -I check/fuzz_journal.py file")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -75,7 +75,6 @@ HOSTED_HOMES = {"FBX_CI_TOOLS": "/home/runner/.cache/fbx-ci", "CARGO_HOME": "/ho
 HOSTED_TRIGGERS = {"push": {"branches": ["gha/**"]}}
 HOSTED_TOOLS = "/home/runner/.cache/fbx-ci"
 HOSTED_CACHES = {"actions/cache", "swatinem/rust-cache"}
-CI_CACHES = HOSTED_CACHES | {"actions/cache/restore", "actions/cache/save"}
 DOWNLOADERS = {"taiki-e/install-action"}
 USAGE_FILE = "actions-usage.yml"
 USAGE_ACTION = "gary-quinn/actions-usage"
@@ -86,11 +85,7 @@ ALLOWED_USES = frozenset({
     "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
     "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
     "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
-    "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
-    "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
-    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
     "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35",
     "gary-quinn/actions-usage@7dcaa0fec3cfc5cac39959067ebc71fe778e9e37",
 })
@@ -387,11 +382,9 @@ def scheduled_problems(workflow, on, name):
         where = f"{name} job {job_id}"
         grants = job.get("permissions") if isinstance(job, dict) else None
         if grants is not None and (not isinstance(grants, dict) or not set(grants.items()) <= JOB_GRANTS):
-            found.append(f"{where}: permissions {grants!r} ask for more than contents: read, deployments: read, actions: read and issues: write")
+            found.append(f"{where}: permissions {grants!r} ask for more than contents: read, deployments: read and issues: write")
         if isinstance(grants, dict) and grants.get("issues") == "write":
             writers.append(job_id)
-            if "actions" in grants:
-                found.append(f"{where}: the job that files issues asks for actions: read; a job that reads workflow artifacts may not file issues")
             found += writer_problems(job, where)
     if len(writers) > 1:
         found.append(f"{name}: jobs {writers} all have issues: write; at most one job may file issues")
@@ -696,19 +689,19 @@ def runner_label_problems(workflow, jobs, name):
             if DEPLOY_LABEL in text:
                 found.append(f"{name}: names {text.strip()[:120]!r}; only {sorted(DEPLOY_FILES)} may name the deploy runner label {DEPLOY_LABEL!r}")
                 break
-    if name != SNAPSHOT_FILE:
+    if name not in AUX_FILES:
         for text in texts(workflow):
             if AUX_LABEL in text:
-                found.append(f"{name}: names {text.strip()[:120]!r}; only {[SNAPSHOT_FILE]} may name the self-hosted runner label {AUX_LABEL!r}")
+                found.append(f"{name}: names {text.strip()[:120]!r}; only {list(AUX_FILES)} may name the self-hosted runner label {AUX_LABEL!r}")
                 break
         for text in texts(workflow):
             if SELF_HOSTED_LABEL in text:
-                found.append(f"{name}: names {text.strip()[:120]!r}; only {[SNAPSHOT_FILE]} may use the self-hosted runner label {AUX_LABEL!r}")
+                found.append(f"{name}: names {text.strip()[:120]!r}; only {list(AUX_FILES)} may use the self-hosted runner label {AUX_LABEL!r}")
                 break
     for job_id, job in jobs.items():
         if not isinstance(job, dict) or name in DEPLOY_FILES:
             continue
-        want = AUX_RUNS_ON if name == SNAPSHOT_FILE else HOSTED_RUNNER
+        want = AUX_RUNS_ON if name in AUX_FILES else HOSTED_RUNNER
         if "runs-on" not in job:
             uses = str(job.get("uses", ""))
             if uses and not uses.startswith("./"):
@@ -780,7 +773,7 @@ def workflow_problems(workflow, name, root=ROOT):
     if "working-directory" in top:
         found.append(f"{name}: defaults.run.working-directory moves {STEP_SHELL!r} off the checkout")
     found += knob_problems(workflow, name)
-    if name == SNAPSHOT_FILE:
+    if name in AUX_FILES:
         found += env_problems(workflow, name)
     else:
         found += workflow_env_problems(workflow, name)
@@ -803,7 +796,7 @@ def workflow_problems(workflow, name, root=ROOT):
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
         found += soft_problems(job, where)
-        if name == SNAPSHOT_FILE:
+        if name in AUX_FILES:
             grants = job.get("permissions")
             if not (scheduled and isinstance(grants, dict) and grants.get("issues") == "write"):
                 found += slot_problems(job, where)
@@ -811,7 +804,7 @@ def workflow_problems(workflow, name, root=ROOT):
             found += hosted_job_problems(job, where)
         found += image_and_port_problems(job, where)
         found += env_problems(job, where)
-        found += step_problems(job.get("steps"), where, CI_CACHES, save_on_main=True)
+        found += step_problems(job.get("steps"), where, HOSTED_CACHES, save_on_main=True)
         found += knob_problems(job, where)
         found += shell_problems(job, job.get("steps"), where)
     return found
@@ -875,13 +868,13 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on {HOSTED_RUNNER!r} unless its workflow is {SNAPSHOT_FILE!r} ({AUX_RUNS_ON!r}) or one of {sorted(DEPLOY_FILES)} ({DEPLOY_LABEL!r} alone); every action is pinned by a 40-hex commit SHA and in the allow-list; each job has a time limit, no hosted job over {HOSTED_JOB_MINUTES} minutes and may not fail softly, each scheduled workflow has a schedule, a queue and least permissions, "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {HOSTED_RUNNER!r} unless its workflow is one of {list(AUX_FILES)} ({AUX_RUNS_ON!r}, as on main until the journal fuzz has a durable store for its corpus and crash inputs) or one of {sorted(DEPLOY_FILES)} ({DEPLOY_LABEL!r} alone); every action is pinned by a 40-hex commit SHA and in the allow-list; each job has a time limit, no hosted job over {HOSTED_JOB_MINUTES} minutes and may not fail softly, each scheduled workflow has a schedule, a queue and least permissions, "
         f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job, {len(FULL_PATHS)} paths full and {len(CRATE_PATHS)} class A crate paths running {CRATE_JOBS}, "
-        f"every job that runs tool or cargo steps names the hosted tool homes, no hosted job runs {SLOT_STEP!r}, only {SNAPSHOT_FILE!r} runs {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
+        f"every job that runs tool or cargo steps names the hosted tool homes, no hosted job runs {SLOT_STEP!r}, only {list(AUX_FILES)} run {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an action outside the allow-list, and every step, service and job image is pinned; "
         f"{HOSTED_FILE} alone runs on {HOSTED_RUNNER!r}, only on {HOSTED_TRIGGERS!r}, with contents: read and no job permissions, its tool home {HOSTED_TOOLS!r}, no slot step, and the cache actions pinned; "
         f"{USAGE_FILE} alone runs {USAGE_USES} ({USAGE_VERSION}), its one step in its one job, on {HOSTED_RUNNER!r}, weekly and by hand, with no top permissions, only {USAGE_GRANTS!r} on the job, no secret and only the inputs {USAGE_WITH!r}; "
-        f"only {sorted(DEPLOY_FILES)} name the deploy runner label {DEPLOY_LABEL!r}, only {SNAPSHOT_FILE!r} uses {AUX_RUNS_ON!r}, each of their jobs on its label alone and in the {DEPLOY_GROUP!r} queue, never for {sorted(DEPLOY_REFUSED_TRIGGERS)}, for a push only to main, with top permissions {{}} or contents: read, the deploy job holding exactly {DEPLOY_JOB_GRANTS['deploy-pilot.yml']!r}, "
+        f"only {sorted(DEPLOY_FILES)} name the deploy runner label {DEPLOY_LABEL!r}, only {list(AUX_FILES)} use {AUX_RUNS_ON!r}, each of their jobs on its label alone and in the {DEPLOY_GROUP!r} queue, never for {sorted(DEPLOY_REFUSED_TRIGGERS)}, for a push only to main, with top permissions {{}} or contents: read, the deploy job holding exactly {DEPLOY_JOB_GRANTS['deploy-pilot.yml']!r}, "
         f"and no other workflow could use a self-hosted label"
     )
 

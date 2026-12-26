@@ -13,9 +13,8 @@ Three fuzz targets drive the journal's real parsers, `Record::parse_line`
 (`crates/fbx-journal/src/record.rs`) and `Segment::parse` (`crates/fbx-journal/src/segment.rs`),
 and the replay walk that reads segments (`walk`, `crates/fbx-journal/src/walk.rs`). A short,
 seeded run of each target on every push keeps them building and working. A long run of each on
-the GitHub-hosted `ubuntu-24.04` runner, one target per matrix job, every day, looks for
-inputs a person would not think of. A crash files one GitHub issue per target and stack
-signature.
+the DL380 runner, every day, looks for inputs a person would not think of. A crash files one
+GitHub issue per target and stack signature.
 
 ## 2. Tool (searched 2026-11-27)
 
@@ -52,8 +51,7 @@ reason: W6 (a seal's reference 0 read as none) was not found in five minutes wit
 
 Limits on every run: `-timeout=10` (seconds per input: a hang), `-rss_limit_mb=2048` and
 `-malloc_limit_mb=512` (unbounded allocation), AddressSanitizer on (cargo-fuzz's default;
-the crate forbids `unsafe`, its dependencies do not). One target runs per job, so the 4
-forks take the 4 cores of the hosted runner and at most 4 × 2,048 MB = 8,192 MB of its 16 GB.
+the crate forbids `unsafe`, its dependencies do not).
 
 ## 5. Layout
 
@@ -91,44 +89,26 @@ forks take the 4 cores of the hosted runner and at most 4 × 2,048 MB = 8,192 MB
 corpus to a new temporary directory, replays every file under `fuzz/regressions/<target>/`, then
 runs each target from an empty corpus plus the seeds with `-seed=1` and a fixed `-runs`
 (record_line 20,000, segment_bytes 5,000, chain_replay 500) and the limits above. A crash, a
-timeout or a limit fails it. It is a new job `fuzz-smoke` in `ci.yml`, on `ubuntu-24.04`: the
-build alone takes 1 min 53 s with three jobs on this 4-core box (`cargo +nightly-2026-08-04
-fuzz build --fuzz-dir fuzz` after a clean target), so inside the `check` job it would add more
-than the three minutes allowed; as its own job it runs beside `check` on another hosted runner. No job may use the
-m93p label `fbx-heavy` (`check/ci_jobs.py`, plan 1ze rule J2).
+timeout or a limit fails it. It is a new job `fuzz-smoke` in `ci.yml`, on `[self-hosted, dl380]`
+like every job since plan 1f moved CI to the DL380 (PR #215): the build alone takes 1 min 53 s with three jobs on this 4-core box (`cargo +nightly-2026-08-04 fuzz
+build --fuzz-dir fuzz` after a clean target), so inside the `check` job it would add more than
+the three minutes allowed; as its own job it runs beside `check` on another `dl380` runner
+(`gh api repos/rahulgurjar1983/fbx-exchange/actions/runners`). No job may use the m93p label
+`fbx-heavy` (`check/ci_jobs.py`, plan 1ze rule J2).
 
 ### Scheduled run
 
-`.github/workflows/fuzz-journal.yml`, cron `23 5 * * *` (UTC), also `workflow_dispatch` (with
-the boolean input `first_run`, default false), concurrency group `fuzz-journal` (queued, not
-cancelled), top permissions `contents: read`.
+`.github/workflows/fuzz-journal.yml`, cron `23 5 * * *` (UTC), also `workflow_dispatch`,
+concurrency group `fuzz-journal` (queued, not cancelled), top permissions `contents: read`.
 
-- **`fuzz-journal`** (`ubuntu-24.04`, 360 minutes; section "Time budget"; permissions
-  `actions: read` and `contents: read`): a matrix over
-  `[record_line, segment_bytes, chain_replay]`, one target per job, fail-fast false. The pinned
-  nightly and cargo-fuzz 0.13.2 by `cargo install --locked`; `FBX_FUZZ_HOME` is
-  `$RUNNER_TEMP/fbx-fuzz` (`mkdir` brings the home into being).
-  The target's corpus is kept between runs as the workflow artifact
-  `fuzz-journal-corpus-<target>`, kept 90 days, the repository's maximum. It is not kept in the
-  Actions cache. That cache holds 10 GB per repository and evicts by last access, and a corpus
-  read once a day is its least recently used entry on any busy day (review of round 2, finding 3).
-  The step `corpus_source`, `python3 -I check/fuzz_journal.py corpus-source <target>`, asks the
-  artifacts API for that name and picks the newest unexpired artifact made by a run on `main` of
-  this repository (not a fork's `main`, not another branch). It prints that run's id, or nothing.
-  `actions/download-artifact` then restores it into the corpus directory, only when a run id was
-  printed. After `minimise`, `actions/upload-artifact` keeps the corpus again, under the same
-  name, `if-no-files-found: error`. It does so only when the step `run` succeeded and either a
-  corpus was restored or the run was dispatched with `first_run: true`. So a run that never
-  fuzzed, or one whose restore failed, never displaces a kept corpus. A first run never does
-  either: a kept corpus is restored before `first_run` is read, so `first_run` only lets a target
-  with no kept corpus start from the seeds.
-  The step `run`, `python3 -I check/fuzz_journal.py run <target> <outcome>`:
-  1. requires `FBX_FUZZ_HOME`, an existing writable directory, else exit 2, and the target's
-     corpus `$FBX_FUZZ_HOME/journal/<target>/corpus` to exist; when it does not the run exits 2
-     unless the workflow was dispatched with `first_run: true` (`FBX_FUZZ_FIRST_RUN`, the very
-     first run only): a run never falls back to a temporary corpus;
+- **`fuzz-journal`** (`[self-hosted, dl380]`, 390 minutes; section "Time budget"). Tool homes
+  and `ci_cleanup.sh` as plan 1ze, the pinned nightly, cargo-fuzz 0.13.2 by `cargo install
+  --locked`. Then two steps, so the outcome exists before anything is minimised (review round 1,
+  finding 3). The step `run`, `python3 -I check/fuzz_journal.py run <outcome>`:
+  1. requires `FBX_FUZZ_HOME` (set to `/srv/data/fbx-fuzz`), an existing writable directory,
+     else exit 2: a run never falls back to a temporary corpus;
   2. builds, writes the seeds;
-  3. runs its one target with `-fork=4 -max_total_time=14400` (4 hours) on its corpus
+  3. runs the three targets at once, each `-fork=4 -max_total_time=14400` (4 hours) on its corpus
      `$FBX_FUZZ_HOME/journal/<target>/corpus` plus the seeds, crashes into
      `$FBX_FUZZ_HOME/journal/<target>/crashes/<commit>-<run id>-<attempt>/`, a new directory per
      run (an existing one is exit 2), the run's own files under its `work/`;
@@ -148,52 +128,24 @@ cancelled), top permissions `contents: read`.
      always written, with every crash found, even when another part failed (review round 1,
      finding 2).
 
-  The step `minimise`, `python3 -I check/fuzz_journal.py minimise <target> <outcome>`, then
-  minimises that target's corpus (section "Corpus minimisation"), minimises crash inputs
+  The step `minimise`, `python3 -I check/fuzz_journal.py minimise <outcome>`, then minimises each
+  corpus (section "Corpus minimisation"), minimises crash inputs
   with `cargo fuzz tmin` (never a timeout, since each try of a hang costs the full 10 s): one
   input per signature, at most 6 inputs and 150 s each; the rest stay stored unminimised, named
   by their input path with `minimised` empty. It writes the outcome again with the minimised
-  paths and any new failure lines. `fuzz_journal.py verdict` then fails the job on any crash
-  and on any failure line, and prints each.
-
-  The step `seal`, unless cancelled, runs `python3 -I check/fuzz_journal.py seal <target>
-  <archive>`. When this run's crash directory holds a crash, timeout, oom, leak or slow-unit
-  file, it puts that whole directory (inputs, minimised inputs, `fuzz.log`, replay logs) in a tar
-  file named by its path under `$FBX_FUZZ_HOME`, encrypts it with `age -R
-  fuzz/crash-recipients.txt` into `crashes.tar.age`, and checks age's header and one recipient
-  stanza per key; it prints `true`. With no such file it prints `false` and writes nothing. No
-  age, an unreadable recipients file or an age failure is exit 2 with no archive left. age comes
-  from the Ubuntu snapshot package pinned in `check/pilot_cert_apt_pins.json`, SHA-256 checked.
-  `actions/upload-artifact` keeps `crashes.tar.age` as the artifact
-  `fuzz-journal-crashes-<target>` for 90 days. The repository is public, so any signed-in user
-  can download an artifact; a crash input may be a way to break replay, so it leaves the runner
-  only sealed. The operator holds the identity for the public key in
-  `fuzz/crash-recipients.txt`, off the repository (review of round 2, finding 2).
-
-  The step `run` writes the target's outcome to
-  `$RUNNER_TEMP/fuzz-journal-outcomes/<target>/outcome.json`, `minimise` rewrites it with the
-  minimised paths, and an `actions/cache/save` step after `minimise`, unless cancelled, saves it
-  under `fuzz-journal-outcome-<run id>-<attempt>-<target>`, so a job that failed after writing
-  still has its outcome for filing. This cache entry is read minutes later in the same run, so
-  eviction by last access does not reach it.
-- **`fuzz-journal-collect`** (`needs: fuzz-journal`, 10 minutes, unless cancelled): restores the
-  three targets' outcome caches with `actions/cache/restore` and runs `check/fuzz_journal.py collect <dir>`, which combines
-  their outcomes into one, adding a failure line for a target that left none; its `outcome`
-  output is that JSON, or empty when no target left an outcome.
-- **`fuzz-journal-file`** (`issues: write`, 10 minutes, `needs: [fuzz-journal, fuzz-journal-collect]`,
-  unless cancelled): `python3 -I check/fuzz_journal.py file` with `FBX_FUZZ_OUTCOME` from the
-  collect job's output and `FBX_FUZZ_RUN_RESULT` from the matrix job's result. Title
-  `fuzz journal: <target> <kind> <signature>`, one issue per title through plan 1ze's
-  `GitHub.report` (open: comment; closed: reopen and comment; else open). The body names the
-  commit, toolchain, cargo-fuzz version, target, kind, signature, the stored input's path inside
-  the sealed archive (`journal/<target>/crashes/<commit>-<run id>-<attempt>/...`, refused
-  otherwise), the artifact `fuzz-journal-crashes-<target>` of the run and its 90 days, and the
-  reproduce commands: `gh run download <run id> -R <repo> -n fuzz-journal-crashes-<target>`,
-  `age -d -i <identity> crashes.tar.age | tar -x`, `git checkout <commit>`, then
+  paths and any new failure lines. The job's `outcome` output is the `minimise` step's, else the
+  `run` step's, so a minimisation cut off still files every crash.
+  `fuzz_journal.py verdict` then fails the job on any crash and on any failure line, and prints
+  each.
+- **`fuzz-journal-file`** (`issues: write`, 10 minutes, `needs: fuzz-journal`, unless cancelled):
+  `python3 -I check/fuzz_journal.py file`. Title `fuzz journal: <target> <kind> <signature>`, one
+  issue per title through plan 1ze's `GitHub.report` (open: comment; closed: reopen and comment;
+  else open). The body names the commit, toolchain, cargo-fuzz version, target, kind, signature,
+  the stored input's path on the runner, and the reproduce command
   `cargo +nightly-2026-08-04 fuzz run --fuzz-dir fuzz <target> <path>`. A scan job that left no
   outcome files `fuzz journal: fuzz-run-failed`; so does an outcome with failure lines, which the
   body lists, and its crashes still file their own issues in the same run, so an open
-  `fuzz-run-failed` issue never hides a new crash signature. All jobs run only on
+  `fuzz-run-failed` issue never hides a new crash signature. Both jobs run only on
   `refs/heads/main`.
 
 `check/ci_jobs.py` allows the writer job's one run line to be either filing command.
@@ -206,8 +158,8 @@ merges into a temporary directory inside the fuzz dir, then renames the corpus i
 directory and the merged copy onto the corpus. With the corpus on `/dev/shm` (tmpfs) and the fuzz
 dir on `/` (ext4), cmin exits 1 with `Invalid cross-device link (os error 18)` at its first rename
 and leaves the corpus as it was (324 files before and after); with both on `/` it minimises (324
-to 167 files). So on the runner, with the corpus in the fuzz home under the runner temp and the
-checkout elsewhere, cmin would never minimise; it would lose the corpus only if its second rename failed after the first,
+to 167 files). So on the runner, with the corpus on `/srv/data` and the checkout elsewhere, cmin
+would never minimise; it would lose the corpus only if its second rename failed after the first,
 since the temporary directory then holding the old corpus is removed on exit (review round 1,
 finding 1, which the reviewer had not confirmed).
 
@@ -224,16 +176,16 @@ no `corpus` but a `corpus.prev` renames it back, and a leftover `corpus.next` is
 
 ### What the fuzz home keeps
 
-`$FBX_FUZZ_HOME` on the hosted runner is `$RUNNER_TEMP/fbx-fuzz`; `addr2line` comes from the
-runner image and `run` requires it. The target's corpus is the part kept between runs, as the
-artifact above; a crash run directory and its logs leave the runner only in the sealed artifact.
-The home holds only what the next run or an issue needs (review round 1, finding 4):
+`$FBX_FUZZ_HOME` (on server 1, `/srv/data/fbx-fuzz`, owner rahul, mode 750; `addr2line`
+installed there since 2026-11-27) holds only what the next run or an issue needs (review round 1,
+finding 4):
 
 - `journal/seeds/<stamp>/` is removed by `run` once the fuzz runs end, however `run` ends after
   the build; `minimise` removes any seeds directory a cut-off run left.
 - `journal/<target>/crashes/`: `minimise` keeps the newest 14 run directories per target, by
   modification time (`KEEP_RUNS`, two weeks of daily runs), and removes the rest with their logs.
-  The minimised input to keep for good is committed under `fuzz/regressions/`.
+  An issue's stored path is good for those 14 runs; the minimised input to keep for good is
+  committed under `fuzz/regressions/`.
 - Size: `minimise` adds up the size of every file under `$FBX_FUZZ_HOME` (not following links)
   into the outcome's `home_bytes`; above 20 GiB (`HOME_CAP_BYTES`) it writes the failure line
   "the fuzz home holds N bytes, over its cap of 21474836480", so the job fails and files
@@ -249,23 +201,20 @@ constants live in `check/fuzz_journal.py`; check S11 reads them and the workflow
 | Phase | Budget | Constant |
 |---|---|---|
 | build and seeds | 900 s (the build took 1 min 53 s on the 4-core box, section 6) | `BUILD_SECONDS` |
-| fuzzing, one target per job | 14,400 s, then 300 s grace before the kill | `TIME_BOX`, `FUZZ_GRACE` |
+| fuzzing, three targets at once | 14,400 s, then 300 s grace before the kill | `TIME_BOX`, `FUZZ_GRACE` |
 | replays for signatures | 30 files × 30 s | `REPLAY_FILES`, `REPLAY_SECONDS` |
-| `run` step in all | 16,500 s; its `timeout-minutes` 276 | `RUN_SECONDS` |
-| corpus minimisation | one target × 400 s | `CMIN_SECONDS` |
+| `run` step in all | 16,500 s; its `timeout-minutes` 280 | `RUN_SECONDS` |
+| corpus minimisation | 3 targets × 400 s | `CMIN_SECONDS` |
 | crash input minimisation | 6 inputs × 150 s | `TMIN_FILES`, `TMIN_SECONDS` |
 | tidying | 300 s | `TIDY_SECONDS` |
-| `minimise` step in all | 1,600 s; its `timeout-minutes` 27 | `MINIMISE_SECONDS` |
-| every other step | its own `timeout-minutes`, 34 minutes together (disk clean-up 4: it took 148 s on a hosted runner, run 51964145143) | read from the workflow |
+| `minimise` step in all | 2,400 s; its `timeout-minutes` 45 | `MINIMISE_SECONDS` |
+| every other step | its own `timeout-minutes`, 43 minutes together | read from the workflow |
 | margin | 1,200 s | `MARGIN_SECONDS` |
 
 S11 holds when every step of `fuzz-journal` has `timeout-minutes`, the `run` and `minimise` steps'
 limits cover `RUN_SECONDS` and `MINIMISE_SECONDS`, and the steps' limits plus the margin fit the
-job's: 34 + 276 + 27 = 337 minutes, plus 20, is 357 of 360. A GitHub-hosted job may run up to six
-hours ("Each job in a workflow can run for up to 5 days of execution time" for self-hosted; the
-hosted limit is 6 hours, docs.github.com/en/actions/reference/limits), so 360 minutes covers one
-target's 240 minutes of fuzzing plus its build, replays and minimisation under the 4-core, 16 GB
-runner: 4 forks × 2,048 MB = 8,192 MB is half its memory and four cores hold four forks.
+job's: 43 + 280 + 45 = 368 minutes, plus 20, is 388 of 390. A self-hosted job may run up to five
+days ("Each job in a workflow can run for up to 5 days of execution time", docs.github.com/en/actions/reference/limits, read 2026-11-27), so 390 minutes is allowed on the DL380.
 
 ## 7. Checks
 
@@ -283,19 +232,17 @@ runner: 4 forks × 2,048 MB = 8,192 MB is half its memory and four cores hold fo
 | S1 | Two reports of the same stack from different inputs give one signature; W1's and W5's differ | Signature from the input's hash |
 | S2 | A rebuilt binary (other addresses, other symbol hashes, other line numbers) keeps the signature | Raw frames hashed |
 | S3 | Kinds: W2's report is `oom`, W3's `timeout`, W1's and W5's `panic` | One kind for all |
-| S4 | The issue body carries commit, toolchain, target, kind, signature, the input's path inside the sealed archive, the artifact name, file, recipients file and 90 days, and the download, decrypt and reproduce commands, and no runner path, no line of the report and no input byte; an input path outside `journal/<target>/crashes/<stamp>/` is refused before any GitHub call | Report pasted; a runner path nobody can reach |
+| S4 | The issue body carries commit, toolchain, target, kind, signature, path and reproduce command, and no line of the report and no input byte | Report pasted |
 | S5 | Filing twice comments, never a second issue; closed is reopened | Always open |
-| S6 | `run` on a stand-in `cargo` for one target: one four-hour `-fork=4` run on the corpus under `FBX_FUZZ_HOME`, one corpus merge into `corpus.next`, one crash with W1's signature, minimised, no input byte in the outcome, `verdict` exit 1; a clean run `verdict` exit 0. A missing restored corpus exits 2 unless `FBX_FUZZ_FIRST_RUN` is set; `FBX_FUZZ_HOME` unset or missing, cargo-fuzz 0.13.1 or no nightly: exit 2, nothing written; filing with no outcome opens `fuzz journal: fuzz-run-failed`; an input path with `..` is refused | Fall back to a temp dir |
+| S6 | `run` on a stand-in `cargo`: three four-hour `-fork=4` runs on the corpus under `FBX_FUZZ_HOME`, three corpus merges into `corpus.next`, one crash with W1's signature, minimised, no input byte in the outcome, `verdict` exit 1; a clean run `verdict` exit 0. `FBX_FUZZ_HOME` unset or missing, cargo-fuzz 0.13.1 or no nightly: exit 2, nothing written; filing with no outcome opens `fuzz journal: fuzz-run-failed`; an input path with `..` is refused | Fall back to a temp dir |
 | S7 | `run` and `file` on another `GITHUB_REF`: exit non-zero, no GitHub call | No branch check |
-| S10 | Collecting a `record_line` outcome with a crash and a `segment_bytes` outcome with a failure line gives one outcome holding both, `verdict` exit 1 naming both; filing with `fuzz-run-failed` already open comments on it and still opens the crash's own issue; a target that left no outcome adds a failure line naming it | Failures raised before the outcome is written |
-| S11 | The budget sum above, from the code's constants and the workflow file, the matrix over the three targets, the corpus kept as an artifact (S14), the outcome saved by `actions/cache/save` after `minimise` unless cancelled and restored by the collect job with `actions/cache/restore`, no step on `actions/cache` itself, and the `first_run` input; `run` writes the outcome with no `cmin` or `tmin` call; 40 crash files give 30 replays and 10 named unreplayed with a failure line; 8 signatures give 6 `tmin` calls, each `-max_total_time` at most 150, the rest with `minimised` empty; a deadline kills the call's whole process group | Minimisation inside `run`, no caps |
+| S10 | A run with a crash in `record_line` while `segment_bytes` exits non-zero with no crash file: the outcome holds the crash and a failure line, `verdict` exit 1 naming both; filing with `fuzz-run-failed` already open comments on it and still opens the crash's own issue | Failures raised before the outcome is written |
+| S11 | The budget sum above, from the code's constants and the workflow file; `run` writes the outcome with no `cmin` or `tmin` call; 40 crash files give 30 replays and 10 named unreplayed with a failure line; 8 signatures give 6 `tmin` calls, each `-max_total_time` at most 150, the rest with `minimised` empty; a deadline kills the call's whole process group | Minimisation inside `run`, no caps |
 | S12 | Stand-in `cargo`: after `run` no seeds directory is left; `minimise` removes a seeds directory left by an earlier run, keeps the newest 14 of 17 crash run directories (this run's among them), and with a 21 GiB sparse file in the home writes `home_bytes` above the cap and the failure line, `verdict` exit 1 | Seeds and logs never removed; no cap |
 | S13 | `ci.yml`'s `fuzz-smoke` installs cargo-audit and cargo-deny at the `check` job's pins and runs `cargo audit --deny warnings --file fuzz/Cargo.lock`, `cargo deny --manifest-path fuzz/Cargo.toml check` and F9 | Fuzz dependencies outside audit and deny |
 | S9 | Stand-in `cargo`: `minimise` merges each target into `corpus.next` beside its corpus and makes no `cmin` call; the merged files replace the corpus and nothing is left beside it; a merge that exits 1, a merge that writes nothing, or a `corpus.next` that does not replay keeps the corpus file for file, with a failure line and `verdict` exit 1; a swap cut off after its first rename is repaired by the next `run` | `cargo fuzz cmin` on the stored corpus |
 | F9 | `python3 -I check/fuzz_journal_selftest.py real`, in the `fuzz-smoke` job: the real cargo-fuzz on a `record_line` corpus on `/dev/shm` while the checkout is on another filesystem (else exit 1): the corpus is minimised in place, fewer files, still on `/dev/shm`, nothing left beside it, no failure line | `cargo fuzz cmin` (exit 1, cross-device link) |
-| S8 | The workflow and `ci.yml` pin the same nightly and cargo-fuzz; only the file job has `issues: write`; all jobs main only; one matrix leg per target with the `first_run` input | Drifted pins |
-| S14 | `corpus-source` against the stand-in GitHub prints the run of the newest unexpired `fuzz-journal-corpus-<target>` made on this repository's `main`, passing over an expired one, another branch's, a fork's and another target's; nothing when none is left; exit 2 on another `GITHUB_REF`, an unknown target or no answer. The workflow restores with `actions/download-artifact` from that run only when it printed one, before `run`, and keeps the corpus with `actions/upload-artifact` (90 days, error on no files) after `minimise`, only when `run` succeeded and a corpus was restored or `first_run` is set; no corpus step uses `actions/cache`; the job reads with `actions: read` | Corpus in the evicting cache; a failed run or a first run displaces a kept corpus |
-| S15 | Stand-in `age`: `seal` after a crash run hands age a tar of the run's crash directory (input, minimised input, `fuzz.log`) with `-R fuzz/crash-recipients.txt`, leaves only the archive, with age's header and no input byte, and prints `true`; a clean run prints `false` and calls no age; an age that exits 1 or no age on `PATH` is exit 2 with no archive; `fuzz/crash-recipients.txt` passes `deploy/aws/age-recipients.py`. The workflow installs the pinned age package with a SHA-256 check before `seal`, runs `seal` unless cancelled, and uploads `crashes.tar.age` as `fuzz-journal-crashes-<target>` for 90 days only when it printed `true` | Crash inputs lost with the runner, or published in plain |
+| S8 | The workflow and `ci.yml` pin the same nightly and cargo-fuzz; only the file job has `issues: write`; both jobs main only | Drifted pins |
 | J5 | `ci_jobs.py`: the writer job may run either filing command, and nothing else | Any command |
 
 Wrong-build outputs (time to find from the seed corpus, `-seed=1`, five-minute cap) are in
@@ -321,7 +268,7 @@ find its planted fault is not a check: the target is fixed, not the fault.
   Python process per input is too slow inside libFuzzer; it becomes a nightly pass over the
   minimised corpus, its own plan.
 - `fbx-verifier`'s own reader, fbx-api requests (2b), and clearing (2c): their own plans.
-- Seeding the hosted cache with the very first run (dispatch with `first_run: true`), and the first scheduled run.
+- Registering `/srv/data/fbx-fuzz` on the runner, and the first scheduled run.
 - The missed-run check of ruling 7 (plan 1ze, section 7).
 - The daily audit's scan over `fuzz/Cargo.lock` (review round 1, finding 5): the per-push
   `fuzz-smoke` job covers it until then.
