@@ -62,14 +62,27 @@ CSP_WATCH = """
 FUNDS_MARKS = """
 (() => {
   window.__fundsMarks = [];
-  const watch = (id, label) => {
-    const node = document.getElementById(id);
-    new MutationObserver(() => window.__fundsMarks.push([label, performance.now(), node.textContent]))
-      .observe(node, { childList: true, characterData: true, subtree: true });
+  const last = {};
+  const look = () => {
+    for (const [id, label] of [["funds-freshness", "freshness"], ["funds-stale", "stale"]]) {
+      const node = document.getElementById(id);
+      const text = node ? node.textContent : null;
+      if (last[label] !== text) {
+        last[label] = text;
+        window.__fundsMarks.push([label, performance.now(), text]);
+      }
+    }
   };
-  watch("funds-freshness", "freshness");
-  watch("funds-stale", "stale");
+  look();
+  new MutationObserver(look).observe(document.documentElement, { childList: true, characterData: true, subtree: true });
 })();
+"""
+GOOD_AFTER_FAIL = """
+(() => {
+  const marks = window.__fundsMarks;
+  const failed = marks.findIndex((m) => m[0] === 'freshness' && typeof m[2] === 'string' && m[2].startsWith('Funds last updated '));
+  return failed >= 0 && marks.slice(failed + 1).some((m) => m[0] === 'freshness' && m[2] === '');
+})()
 """
 
 
@@ -714,11 +727,14 @@ def last_good(t, pattern):
 
 def waited_since_good(page):
     marks = page.evaluate("window.__fundsMarks")
-    stale = [i for i, m in enumerate(marks) if m[0] == "stale" and m[2] == NOT_CURRENT]
-    if not stale:
+    failed = next((i for i, m in enumerate(marks) if m[0] == "freshness" and isinstance(m[2], str) and FRESH_FAIL.match(m[2])), None)
+    if failed is None:
         return None
-    fresh = [m[1] for m in marks[:stale[-1]] if m[0] == "freshness" and m[2] == ""]
-    return None if not fresh else (marks[stale[-1]][1] - fresh[-1]) / 1000.0
+    good = next((i for i in range(failed + 1, len(marks)) if marks[i][0] == "freshness" and marks[i][2] == ""), None)
+    if good is None:
+        return None
+    stale = next((m for m in marks[good + 1:] if m[0] == "stale" and m[2] == NOT_CURRENT), None)
+    return None if stale is None else (stale[1] - marks[good][1]) / 1000.0
 
 
 def failed_read(t):
@@ -727,17 +743,24 @@ def failed_read(t):
     freshness = region.get_by_label("Funds freshness")
     expect(freshness).to_have_text("")
     shown = deposits(page).count()
+    gate = {"through": 0}
+
+    def deposits_read(route):
+        if gate["through"]:
+            gate["through"] -= 1
+            route.continue_()
+        else:
+            route.abort()
+
     page.evaluate(FUNDS_MARKS)
-    b.until(page, "window.__fundsMarks.some((m) => m[0] === 'freshness' && m[2] === '')")
-    page.route(DEPOSITS_READ, lambda route: route.abort())
+    page.route(DEPOSITS_READ, deposits_read)
     try:
         expect(freshness).to_have_text(FRESH_FAIL)
+        gate["through"] = 1
+        b.until(page, GOOD_AFTER_FAIL)
         not_current = region.get_by_text(NOT_CURRENT, exact=True)
-        if not_current.count():
-            waited = waited_since_good(page)
-            if waited is None or waited < STALE_S - 1:
-                b.fail("funds are called not current before 30 s without a good read")
         expect(not_current).to_be_visible(timeout=(STALE_S + 15) * 1000)
+        expect(freshness).to_have_text(FRESH_FAIL)
         waited = waited_since_good(page)
         if waited is None:
             b.fail("funds are called not current with no good read before it")
