@@ -38,6 +38,7 @@ const TICK: Duration = fbx_budget::TICK;
 const REQUESTS_PER_TURN: usize = fbx_budget::REQUESTS_PER_TURN;
 const PAGE_MAX: u64 = fbx_budget::HISTORY_PAGE_MAX;
 const PENDING_PAGE: usize = 100;
+const HELD_PAGE: usize = 100;
 const BUCKETS_BEFORE_SWEEP: usize = fbx_budget::ADDRESS_BUCKETS_BEFORE_SWEEP;
 const BUCKETS_MAX: usize = fbx_budget::ADDRESS_BUCKETS_MAX;
 /// The query behind an account's history page: its records in a range of positions.
@@ -4766,12 +4767,17 @@ fn rails_answer(writer: &Writer, account: AccountId, now: Option<fbx_journal::Ut
             let (asset, scale) = rail_asset_scale(rail.asset())?;
             let limits = writer.asset_limits(asset)?;
             let left = day.and_then(|d| writer.day_left(account, asset, d));
+            let deposit = writer
+                .deposit_day_left(account, asset, day)
+                .unwrap_or((None, None));
             Some(json!({
                 "asset": rail.asset(),
                 "network": rail.network(),
                 "minimum": decimal(rail.minimum, scale),
                 "account_day_limit": limits.day.map(|d| decimal(d, scale)),
                 "exchange_day_limit": limits.exchange_day.map(|d| decimal(d, scale)),
+                "account_deposit_day_limit": deposit.0.map(|d| decimal(d, scale)),
+                "account_deposit_day_left": deposit.1.map(|d| decimal(d, scale)),
                 "state": rail_state_name(writer, &rail.id, asset),
                 "finality": finality(rail.network()),
                 "day": now.map(day_text),
@@ -4874,6 +4880,41 @@ fn read_answer(
     }
 }
 
+fn deposit_json(entry: &fbx_server::DepositView) -> Value {
+    let (asset, scale) = match entry.asset {
+        Asset::Btc => ("BTC", 8),
+        Asset::Usdt => ("USDT", 6),
+        Asset::Eth => ("ETH", 18),
+        Asset::Trx => ("TRX", 6),
+    };
+    let (state, reason) = match entry.state {
+        fbx_server::DepositState::Credited => ("credited", None),
+        fbx_server::DepositState::Removed => ("removed", None),
+        fbx_server::DepositState::Suspense(reason) => (
+            "suspense",
+            Some(match reason {
+                fbx_journal::SuspenseReason::BelowMinimum => "below_minimum",
+                fbx_journal::SuspenseReason::UnassignedAddress => "unassigned_address",
+                fbx_journal::SuspenseReason::WrongAsset => "wrong_asset",
+                fbx_journal::SuspenseReason::OverLimit => "over_limit",
+                fbx_journal::SuspenseReason::UnknownOrigin => "unknown_origin",
+                fbx_journal::SuspenseReason::RailStopped => "rail_stopped",
+            }),
+        ),
+    };
+    json!({
+        "asset": asset,
+        "network": entry.identity.network,
+        "txid": hex_bytes(&entry.identity.txid),
+        "k": entry.identity.k,
+        "amount": decimal(entry.amount, scale),
+        "state": state,
+        "reason": reason,
+        "block": {"hash": hex_bytes(&entry.block.hash), "height": entry.block.height},
+        "time": crate::internal_protocol::time_text(entry.time),
+    })
+}
+
 fn deposit_list(
     writer: &Writer,
     account: AccountId,
@@ -4882,6 +4923,17 @@ fn deposit_list(
     pending: &[crate::service::PendingRow],
 ) -> Value {
     let mut entries = writer.deposits(account);
+    let held: Vec<Value> = entries
+        .iter()
+        .filter(|entry| matches!(entry.state, fbx_server::DepositState::Suspense(_)))
+        .take(HELD_PAGE)
+        .map(deposit_json)
+        .collect();
+    let held_more = entries
+        .iter()
+        .filter(|entry| matches!(entry.state, fbx_server::DepositState::Suspense(_)))
+        .count()
+        > HELD_PAGE;
     entries.retain(|entry| {
         before.is_none_or(|(height, key)| {
             entry.block.height < *height || (entry.block.height == *height && entry.key > *key)
@@ -4897,22 +4949,7 @@ fn deposit_list(
     } else {
         None
     };
-    let deposits: Vec<_> = entries.iter().map(|entry| {
-                let (asset, scale) = match entry.asset { Asset::Btc => ("BTC", 8), Asset::Usdt => ("USDT", 6), Asset::Eth => ("ETH", 18), Asset::Trx => ("TRX", 6) };
-                let (state, reason) = match entry.state {
-                    fbx_server::DepositState::Credited => ("credited", None),
-                    fbx_server::DepositState::Removed => ("removed", None),
-                    fbx_server::DepositState::Suspense(reason) => ("suspense", Some(match reason {
-                        fbx_journal::SuspenseReason::BelowMinimum => "below_minimum",
-                        fbx_journal::SuspenseReason::UnassignedAddress => "unassigned_address",
-                        fbx_journal::SuspenseReason::WrongAsset => "wrong_asset",
-                        fbx_journal::SuspenseReason::OverLimit => "over_limit",
-                        fbx_journal::SuspenseReason::UnknownOrigin => "unknown_origin",
-                        fbx_journal::SuspenseReason::RailStopped => "rail_stopped",
-                    })),
-                };
-                json!({"asset": asset, "network": entry.identity.network, "txid": hex_bytes(&entry.identity.txid), "k": entry.identity.k, "amount": decimal(entry.amount, scale), "state": state, "reason": reason, "block": {"hash": hex_bytes(&entry.block.hash), "height": entry.block.height}})
-            }).collect();
+    let deposits: Vec<_> = entries.iter().map(deposit_json).collect();
     if before.is_none() {
         let pending_more = pending.len() > PENDING_PAGE;
         let pending: Vec<_> = pending
@@ -4936,9 +4973,12 @@ fn deposit_list(
                 })
             })
             .collect();
-        let mut body = json!({"pending": pending, "deposits": deposits, "next": next, "account": format!("{:032x}", account.get())});
+        let mut body = json!({"pending": pending, "deposits": deposits, "held": held, "next": next, "account": format!("{:032x}", account.get())});
         if pending_more {
             body["pending_more"] = json!(true);
+        }
+        if held_more {
+            body["held_more"] = json!(true);
         }
         body
     } else {

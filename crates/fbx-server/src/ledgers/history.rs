@@ -192,7 +192,7 @@ impl Ledgers {
                 inventory_origin: None,
             };
             return self
-                .dispose(rail, identity.clone(), new, block, at, utc_day(r.time))
+                .dispose(rail, identity.clone(), new, block, at, r.time)
                 .map_err(text);
         }
         if let Some((id, occurrence, f)) = landing(event) {
@@ -369,9 +369,7 @@ impl Ledgers {
                 };
                 match self.classify(&rail, &identity, block, Some(origin), r.time)? {
                     Classified::Repeat(_) => Ok(()),
-                    Classified::New(new) => {
-                        self.dispose(&rail, identity, new, block, at, utc_day(r.time))
-                    }
+                    Classified::New(new) => self.dispose(&rail, identity, new, block, at, r.time),
                 }
             }
             PilotEvent::Prepared { .. } => {

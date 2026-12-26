@@ -678,7 +678,7 @@
       "get": {
         "operationId": "getRails",
         "summary": "The deposit and withdrawal rails and their limits",
-        "description": "Not offered to pilot testers. Lists the rails an account could deposit to and withdraw from, with each rail's minimum, state and the day's remaining limits. Do not build on it.",
+        "description": "Not offered to pilot testers. Lists the rails an account could deposit to and withdraw from, with each rail's minimum, state and the day's remaining limits. Each rail also carries `account_deposit_day_limit` and `account_deposit_day_left`, the account's daily deposit cap and what is left of it today, as exact decimal strings, or null when the rail has no deposit cap. Do not build on it.",
         "tags": [
           "Funds (not offered)"
         ],
@@ -787,7 +787,7 @@
       "get": {
         "operationId": "listDeposits",
         "summary": "List the account's deposits",
-        "description": "Not offered to pilot testers. Newest first, in pages: pass the previous page's `next` as `before`.",
+        "description": "Not offered to pilot testers. Newest first, in pages: pass the previous page's `next` as `before`. The first page also carries `held`, every live deposit held in suspense for the account up to 100 (newest first), each with `asset`, `network`, `txid`, `k`, `amount`, `state`, `reason`, `block` and `time`; `held_more` is true when more exist.",
         "tags": [
           "Funds (not offered)"
         ],
@@ -2297,7 +2297,8 @@
           "rails": {
             "type": "array",
             "items": {
-              "type": "object"
+              "type": "object",
+              "description": "A rail with `asset`, `network`, `minimum`, `account_day_limit`, `exchange_day_limit`, `account_deposit_day_limit`, `account_deposit_day_left`, `state`, `finality`, `day`, `account_day_left` and `exchange_day_left`. The deposit cap and its remainder are exact decimal strings, or null when the rail has no deposit cap."
             }
           },
           "watermark": {
@@ -2345,8 +2346,20 @@
           "deposits": {
             "type": "array",
             "items": {
-              "type": "object"
+              "type": "object",
+              "description": "Each row has `asset`, `network`, `txid`, `k`, `amount`, `state`, `reason`, `block` and `time`, an RFC 3339 UTC time."
             }
+          },
+          "held": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "First page only: a live deposit held in suspense for the account, with `asset`, `network`, `txid`, `k`, `amount`, `state` (suspense), `reason`, `block` and `time`, an RFC 3339 UTC time. At most 100, newest first."
+            }
+          },
+          "held_more": {
+            "type": "boolean",
+            "description": "First page only, present true when more held deposits exist than the 100 listed in `held`."
           },
           "next": {
             "type": [

@@ -701,6 +701,8 @@ pub struct DepositView {
     pub state: DepositState,
     /// The block it was journaled in.
     pub block: Block,
+    /// When its latest disposition was journaled.
+    pub time: UtcMicros,
 }
 
 /// A completion or paid-twice record of an attempt.
@@ -1496,6 +1498,7 @@ struct Disposition {
     occurrence: u64,
     block: Block,
     position: Position,
+    time: UtcMicros,
     live: bool,
     credited_to: Option<AccountId>,
     origin: Option<Vec<Option<String>>>,
@@ -3464,6 +3467,21 @@ impl Ledgers {
         self.limits
             .deposit_days()
             .and_then(|days| days[asset_slot(asset)])
+    }
+
+    /// The asset's `deposit_day` in force and what `account` has left of it on UTC `day`: the
+    /// remainder is `None` when the asset has no cap or `day` is `None`.
+    pub(crate) fn deposit_day_left(
+        &self,
+        account: AccountId,
+        asset: Asset,
+        day: Option<u64>,
+    ) -> (Option<u128>, Option<u128>) {
+        let Some(cap) = self.deposit_day(asset) else {
+            return (None, None);
+        };
+        let left = day.map(|day| cap.saturating_sub(self.deposit_day_sum(account, asset, day).1));
+        (Some(cap), left)
     }
 
     /// The UTC day a credit counts toward and the sum already there: the later of `day` and the
@@ -6482,6 +6500,7 @@ impl Ledgers {
                     amount: units(identity)?,
                     state,
                     block: d.block,
+                    time: d.time,
                 })
             })
             .collect();
@@ -6897,8 +6916,9 @@ impl Ledgers {
         new: NewDisposition,
         block: Block,
         position: Position,
-        day: u64,
+        time: UtcMicros,
     ) -> Result<(), WriterError> {
+        let day = utc_day(time);
         let NewDisposition {
             kind,
             occurrence,
@@ -6943,6 +6963,7 @@ impl Ledgers {
                 occurrence,
                 block,
                 position,
+                time,
                 live: true,
                 credited_to: None,
                 origin,

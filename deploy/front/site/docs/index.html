@@ -262,6 +262,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 </table>
 </div>
 <p>The funds routes are in the software but are not offered to pilot testers. The <code>/auth/</code> routes (sign-up, verification, sign-in, second factor, password change) are a proxy to the identity service; they are out of scope here, because an agent uses a key made on the page.</p>
+<p>The rails answer carries <code>account_deposit_day_limit</code> and <code>account_deposit_day_left</code> on each rail: the account&#x27;s daily deposit cap and what is left of it today, as exact decimal strings, or null when the rail has no deposit cap. The first page of <code>GET /v1/deposits</code> also carries <code>held</code>, every live deposit held in suspense for the account (up to 100, newest first), each with <code>network</code>, <code>asset</code>, <code>amount</code>, <code>txid</code>, <code>k</code>, <code>reason</code> and <code>time</code>; <code>held_more</code> is true when more exist.</p>
 
 <h2 id="refusals">Refusal codes</h2>
 <p>The <code>code</code> of every refusal, with its HTTP status and what it means.</p>

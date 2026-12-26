@@ -959,7 +959,7 @@ impl Book {
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?;
         ledgers
-            .dispose(rail, identity, new, block, position, utc_day(tx.time))
+            .dispose(rail, identity, new, block, position, tx.time)
             .map_err(WriterError::after_change)?;
         match kind {
             Kind::Suspense(_, asset) => {

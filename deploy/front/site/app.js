@@ -1372,10 +1372,10 @@
   }
 
   function heldDeposits(f) {
-    if (!f || !f.first) return [];
+    if (!f || !f.first || !Array.isArray(f.first.held)) return [];
     const seen = new Set();
     const out = [];
-    for (const d of f.first.listed) {
+    for (const d of f.first.held) {
       if (!d || d.state !== "suspense") continue;
       const key = `${String(d.network)}:${String(d.asset)}:${String(d.txid)}:${String(d.k)}`;
       if (seen.has(key)) continue;
@@ -1979,7 +1979,18 @@
     const line = document.getElementById("deposit-limits");
     if (!line || !rail) return;
     const min = mainnet() ? fixed(String(rail.minimum), 8) : String(rail.minimum);
-    line.textContent = `At least ${min} BTC per deposit. ${DEPOSIT_LIMIT_HELD} As of ${f.railsAt} UTC.${f.railsStale ? " (not current)" : ""}`;
+    const cap = rail.account_deposit_day_limit;
+    const left = rail.account_deposit_day_left;
+    const amount = (v) => (mainnet() ? fixed(String(v), 8) : String(v));
+    let limit = DEPOSIT_LIMIT_HELD;
+    if (cap !== null && cap !== undefined) {
+      limit = `Your BTC deposit limit is ${amount(cap)} a day (UTC)`;
+      if (left !== null && left !== undefined && typeof rail.day === "string") {
+        limit += `, and ${amount(left)} is left today`;
+      }
+      limit += `. ${DEPOSIT_LIMIT_HELD}`;
+    }
+    line.textContent = `At least ${min} BTC per deposit. ${limit} As of ${f.railsAt} UTC.${f.railsStale ? " (not current)" : ""}`;
   }
 
   function renderAddress(f) {
@@ -2056,12 +2067,14 @@
   function acceptDeposits(f, data) {
     const pending = Array.isArray(data.pending) ? data.pending : [];
     const listed = Array.isArray(data.deposits) ? data.deposits : [];
+    const held = Array.isArray(data.held) ? data.held : [];
+    const heldMore = data.held_more === true;
     const next = typeof data.next === "string" ? data.next : null;
     const more = data.pending_more === true;
-    const key = JSON.stringify([pending, listed, next, more]);
+    const key = JSON.stringify([pending, listed, held, heldMore, next, more]);
     if (key === f.firstKey) return;
     f.firstKey = key;
-    f.first = { pending, listed, more };
+    f.first = { pending, listed, held, heldMore, more };
     f.older = [];
     f.next = next;
     renderDeposits(f);
@@ -2138,7 +2151,7 @@
     block.hidden = held.length === 0;
     list.replaceChildren(...held.map((d) => depositLine(d, false)));
     const note = document.getElementById("held-older-note");
-    if (note) note.hidden = f.next === null && f.older.length === 0;
+    if (note) note.hidden = !(f.first && f.first.heldMore);
   }
 
   function renderDeposits(f) {
