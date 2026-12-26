@@ -993,7 +993,23 @@ When the input builder names a dangerous class, the `deploy-halt (plan)` issue l
 on a `stops:` line, quotes each name's explanation and gives the one command that clears them:
 `gh workflow run deploy-pilot.yml --ref main -f accept=<names>`. That dispatch is the person's act.
 It passes the plan issue only when `accept` equals its stops exactly and no other `deploy-halt` issue
-is open; otherwise it refuses. It closes the plan issue when the deploy succeeds.
+is open; otherwise it refuses. The accepting dispatch records the acceptance on the deploy runner in
+`~/.local/state/fbx-deploy/accepted/<issue number>`, mode 600 in a directory of mode 700, holding the
+stops, main's head commit and the time. One dispatch is enough when that run has to wait (CI, the
+snapshot run or the no-start window): later runs without `accept` find the open plan issue, use the
+recorded stops while they still equal the stops main's head needs now (printing `accepted earlier on
+<time>`), and go on as an accepting dispatch would. If main's head needs other stops, the file is
+removed and the run waits for a person again. Closing the plan issue revokes the acceptance at the
+start of the next run; so does deleting the file on the deploy runner:
+`rm -f ~/.local/state/fbx-deploy/accepted/<issue number>`. A reopened issue is never accepted:
+GitHub marks it with state reason `reopened`, the next run removes its accepted file, and a dispatch
+with `accept` on it is refused; close it and let the pipeline open a fresh one. Comments and other
+edits never affect the acceptance. Before trusting an accepted file the run checks that the state
+directory, the accepted directory and the file are owned by the user running the script and are not
+writable by group or others; otherwise it stops and deploys nothing. An unreadable or malformed file
+is removed and not accepted. A failed deploy keeps the file and opens its own failure halt; once a
+person closes that halt, the same head and stops deploy without a second acceptance. It closes the
+plan issue when the deploy succeeds.
 
 After a person recovers the host by hand, record what it runs, then close the issue:
 
