@@ -372,8 +372,15 @@ record() {
 import json, sys
 to, rid, url, frm, notes = sys.argv[1:]
 desc = f"rollout {rid}"
-if notes.strip():
-    desc = desc + " " + "; ".join(notes.splitlines())
+lines = [line for line in notes.splitlines() if line.strip()]
+if lines:
+    full = "; ".join(lines)
+    if len(desc) + 1 + len(full) <= 140:
+        desc = desc + " " + full
+    else:
+        heads = "; ".join(" ".join(line.split(" ", 2)[:2]) for line in lines)
+        desc = desc + " " + heads
+desc = desc[:140]
 print(json.dumps({"ref": to, "environment": "pilot", "auto_merge": False, "required_contexts": [], "task": "deploy",
                   "transient_environment": False, "description": desc, "payload": {"rollout": rid, "from": frm, "run": url}}))' \
     "$to" "$id" "$run_url" "$from" "$notes" > "$work/deployment.json"
