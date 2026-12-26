@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       accept:
-        description: The stops to accept, comma-separated, exactly as the deploy-halt issue names them
+        description: The commit and stops to accept as <sha40>:<names>, exactly as the deploy-halt issue names them
         type: string
         required: false
         default: ""
