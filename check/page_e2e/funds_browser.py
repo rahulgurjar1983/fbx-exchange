@@ -203,6 +203,7 @@ def other_rails(t):
 
 def pending_address(t):
     ctx = t.browser.new_context(base_url=b.BASE, storage_state=t.ctx.storage_state())
+    logged(ctx, into=t.ctx)
     seen = b.Run(t.browser, None)
     b.WATCHED[:] = [t.run]
     steps = []
@@ -855,16 +856,18 @@ def tab(page):
     return labels[id(page)]
 
 
-def logged(ctx):
-    log = SENT.setdefault(id(ctx), [])
+def logged(ctx, into=None):
+    account = into or ctx
+    log = SENT.setdefault(id(account), [])
     marks = {}
     watched = set()
 
     def who(r):
         try:
-            return tab(r.frame.page)
+            label = tab(r.frame.page)
         except Exception:
-            return "worker"
+            label = "worker"
+        return label if into is None else f"same account, other context, {label}"
 
     def watch(page):
         if id(page) in watched:
@@ -876,7 +879,7 @@ def logged(ctx):
                 to = args[0] if args else kwargs.get("url")
                 app = page.url == b.BASE + "/" if _name == "reload" else to in ("/", b.BASE + "/")
                 if app:
-                    room(ctx, page, PAGE_LOAD, f"page {_name}", but=page)
+                    room(account, page, PAGE_LOAD, f"page {_name}", but=page)
                     STARTS[id(page)] = len(log)
                 return _real(*args, **kwargs)
             setattr(page, name, nav)
@@ -2335,6 +2338,7 @@ def sign_out_held(t):
 
 def no_locks(t):
     ctx = t.browser.new_context(base_url=b.BASE, storage_state=t.ctx.storage_state())
+    logged(ctx, into=t.ctx)
     try:
         ctx.add_init_script(NO_LOCKS_SCRIPT)
         page = ctx.new_page()
