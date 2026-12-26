@@ -726,7 +726,11 @@ RULE_TESTS = (
     "an_action_outside_the_allow_list_is_refused",
     "a_hosted_job_over_six_hours_is_refused",
     "the_journal_fuzz_keeps_the_aux_lane_and_its_slot_as_on_main",
+    "pull_request_target_is_refused_in_every_workflow",
 )
+
+TARGET_REFUSED = "no workflow here may run on pull_request_target"
+TARGET = "  pull_request_target:\n"
 
 
 def run_tree(workflow, composite, yaml_suffix, tmp, paths=None):
@@ -1011,6 +1015,23 @@ def main():
             fails += 1
             print(f"FAIL {RULE_TESTS[5]}: aux exit {aux.returncode}: {aux.stdout}{aux.stderr}; hosted exit {hosted.returncode}: {hosted.stdout}; "
                   f"no slot exit {unslotted.returncode}: {unslotted.stdout}; daily-audit on aux exit {elsewhere.returncode}: {elsewhere.stdout}")
+        else:
+            passes += 1
+
+        targeted = {
+            "a push workflow": run(GOOD.replace("on: push\n", "on: [push, pull_request_target]\n"), tmp, "ci"),
+            "the daily audit": run(SCHEDULED.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n" + TARGET, 1), tmp, "daily-audit"),
+            "the journal fuzz on its aux lane": run(FUZZ_AUX.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n" + TARGET, 1), tmp, "fuzz-journal"),
+            "the builders' hosted suite": run(HOSTED_WORKFLOW.replace(HOSTED_ON, HOSTED_ON + TARGET), tmp, HOSTED_NAME),
+            "the usage report": run(USAGE.replace(USAGE_ON, USAGE_ON + TARGET), tmp, USAGE_NAME),
+            "the deploy workflow": run(DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + TARGET), tmp, DEPLOY_NAME),
+        }
+        gated_target = run_tree(GATED.replace("  pull_request:\n", "  pull_request:\n" + TARGET, 1), None, "yml", tmp, TABLE)
+        gated_lines = [line for line in gated_target.stdout.splitlines() if line.startswith("FAIL ")]
+        taken = [f"{what}: exit {r.returncode}: {r.stdout}{r.stderr}" for what, r in targeted.items() if r.returncode == 0 or TARGET_REFUSED not in r.stdout]
+        if taken or gated_target.returncode == 0 or len(gated_lines) != 1 or TARGET_REFUSED not in gated_lines[0]:
+            fails += 1
+            print(f"FAIL {RULE_TESTS[6]}: {taken}; the gated pull request workflow with pull_request_target added: exit {gated_target.returncode}: {gated_target.stdout}{gated_target.stderr}")
         else:
             passes += 1
 
