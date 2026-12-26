@@ -377,7 +377,7 @@ def main():
         r = corpus_source(gh, api="http://127.0.0.1:9")
         claim("S14 no answer", r.returncode == 2 and not r.stdout.strip() and "GitHub could not be asked GET" in r.stderr, out(r))
         checked = subprocess.run([sys.executable, "-I", str(ROOT / "deploy" / "aws" / "age-recipients.py"), str(RECIPIENTS)], capture_output=True, text=True)
-        claim("S12 recipients", checked.returncode == 0, out(checked))
+        claim("S15 recipients", checked.returncode == 0, out(checked))
 
         box = Box(tmp, "run")
         r = box.run("run", "record_line", str(box.outcome), FAKE_CRASH_TARGET="record_line")
@@ -404,16 +404,16 @@ def main():
         stamp = f"journal/record_line/crashes/{SHA}-777-1"
         ages = [c for c in box.calls() if c[0] == "age"]
         head = box.sealed.read_bytes() if box.sealed.is_file() else b""
-        claim("S12 seal", sealed.returncode == 0 and sealed.stdout.strip() == "true" and head.startswith(b"age-encryption.org/v1\n") and MARKER.encode() not in head
+        claim("S15 seal", sealed.returncode == 0 and sealed.stdout.strip() == "true" and head.startswith(b"age-encryption.org/v1\n") and MARKER.encode() not in head
               and len(ages) == 1 and ages[0][1:3] == ["-R", str(RECIPIENTS)] and f"{stamp}/crash-{'a' * 40}" in members and f"{stamp}/work/fuzz.log" in members
               and f"{stamp}/work/minimized-crash-{'a' * 40}" in members
               and not [p for p in box.sealed.parent.iterdir() if p != box.sealed], out(sealed) + f" members {members}, age calls {ages}")
         failing = box.seal("record_line", FAKE_AGE_EXIT="1")
-        claim("S12 age fails", failing.returncode == 2 and not box.sealed.exists() and not failing.stdout.strip() and "age could not seal" in failing.stderr, out(failing))
+        claim("S15 age fails", failing.returncode == 2 and not box.sealed.exists() and not failing.stdout.strip() and "age could not seal" in failing.stderr, out(failing))
         (box.bin / "age").rename(box.dir / "age-aside")
         missing = box.seal("record_line")
         (box.dir / "age-aside").rename(box.bin / "age")
-        claim("S12 no age", missing.returncode == 2 and not box.sealed.exists() and "age is required" in missing.stderr, out(missing))
+        claim("S15 no age", missing.returncode == 2 and not box.sealed.exists() and "age is required" in missing.stderr, out(missing))
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
         claim("S6 verdict", v.returncode == 1 and "record_line panic" in v.stdout, out(v))
         r = box.run("run", "record_line", str(box.outcome), FAKE_FAIL_TARGET="record_line")
@@ -429,7 +429,7 @@ def main():
         claim("S6 clean", r.returncode == 0 and m.returncode == 0 and v.returncode == 0, out(r) + out(m) + out(v))
         before = len([c for c in box.calls() if c[0] == "age"])
         sealed = box.seal("record_line")
-        claim("S12 nothing to seal", sealed.returncode == 0 and sealed.stdout.strip() == "false" and not box.sealed.exists()
+        claim("S15 nothing to seal", sealed.returncode == 0 and sealed.stdout.strip() == "false" and not box.sealed.exists()
               and len([c for c in box.calls() if c[0] == "age"]) == before, out(sealed))
 
         outcomes_dir = Path(tmp) / "collected"
@@ -615,7 +615,7 @@ def main():
     verdict_step = [s for s in steps if "fuzz_journal.py verdict " in str(s.get("run", ""))]
     source = [s for s in steps if s.get("id") == "corpus_source"]
     src = source[0] if len(source) == 1 else {}
-    claim("S11 corpus source", src.get("run", "").splitlines() == ['run_id="$(python3 -I check/fuzz_journal.py corpus-source "${{ matrix.target }}")"', "printf 'run-id=%s\\n' \"$run_id\" >> \"$GITHUB_OUTPUT\""]
+    claim("S14 corpus source", src.get("run", "").splitlines() == ['run_id="$(python3 -I check/fuzz_journal.py corpus-source "${{ matrix.target }}")"', "printf 'run-id=%s\\n' \"$run_id\" >> \"$GITHUB_OUTPUT\""]
           and (src.get("env") or {}).get("GITHUB_TOKEN") == "${{ github.token }}", f"corpus source step {src}")
     downloads = [s for s in steps if s.get("uses") == DOWNLOAD]
     dcfg = (downloads[0].get("with") or {}) if len(downloads) == 1 else {}
@@ -638,7 +638,7 @@ def main():
     crash_up = [s for s in uploads if (s.get("with") or {}).get("path") == SEALED_PATH]
     kcfg = (crash_up[0].get("with") or {}) if len(crash_up) == 1 else {}
     age_step = [s for s in steps if "check/pilot_cert_apt_pins.json" in str(s.get("run", "")) and "sha256sum -c" in str(s.get("run", ""))]
-    claim("S11 sealed crashes", len(seal_step) == 1 and len(crash_up) == 1 and len(age_step) == 1 and len(min_step) == 1
+    claim("S15 sealed crashes", len(seal_step) == 1 and len(crash_up) == 1 and len(age_step) == 1 and len(min_step) == 1
           and sl.get("if") == "${{ !cancelled() }}" and f'check/fuzz_journal.py seal "${{{{ matrix.target }}}}" "$RUNNER_TEMP/fuzz-journal-sealed/${{{{ matrix.target }}}}/crashes.tar.age"' in str(sl.get("run", ""))
           and "sealed=" in str(sl.get("run", "")) and (sl.get("env") or {}).get("FBX_FUZZ_HOME") == "${{ runner.temp }}/fbx-fuzz"
           and kcfg == {"name": "fuzz-journal-crashes-${{ matrix.target }}", "path": SEALED_PATH, "retention-days": 90, "if-no-files-found": "error"}
