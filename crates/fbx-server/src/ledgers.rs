@@ -1219,6 +1219,17 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+fn bytes_of_hex(text: &str) -> Result<Vec<u8>, WriterError> {
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let chunk =
+                std::str::from_utf8(pair).map_err(|_error| WriterError::refused("invalid hex"))?;
+            u8::from_str_radix(chunk, 16).map_err(|_error| WriterError::refused("invalid hex"))
+        })
+        .collect()
+}
+
 /// Why the writer refuses a plan 1zr record before the slice that books it.
 pub(crate) const ZR_LATER: &str = "a plan 1zr record waits for that plan's later slices";
 
@@ -2711,6 +2722,7 @@ impl Ledgers {
         id: u64,
         attempt: u64,
         authorization: Authorization,
+        terms: Option<&fbx_journal::AttemptTerms>,
         time: UtcMicros,
     ) -> Result<(), WriterError> {
         use fbx_journal::InputsOrNonce;
@@ -2722,6 +2734,19 @@ impl Ledgers {
             fence,
             ..
         } = &authorization;
+        match (self.terms.is_money_v0(), terms) {
+            (true, None) => {
+                return Err(WriterError::refused(
+                    "a Money v0 authorization holds the complete terms",
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(WriterError::refused(
+                    "complete authorization terms belong only to a Money v0 journal",
+                ));
+            }
+            _ => {}
+        }
         let w = self.withdrawal(id)?;
         let newest = w.authorized.keys().next_back().copied().unwrap_or(0);
         if newest.checked_add(1) != Some(attempt) {
@@ -2768,6 +2793,9 @@ impl Ledgers {
         {
             return Err(WriterError::refused("authorization destination or amount"));
         }
+        if let Some(terms) = terms {
+            self.check_complete_terms(w, kind, destination, terms)?;
+        }
         if !w.authorized.is_empty() {
             let conflicts = if bitcoin {
                 w.authorized
@@ -2808,6 +2836,64 @@ impl Ledgers {
             .authorized
             .insert(attempt, authorization);
         self.auth_times.insert((id, attempt), (time, time));
+        Ok(())
+    }
+
+    /// Checks a Money v0 authorization's complete terms against the journal (plan 1zzh V19.1):
+    /// a Bitcoin change output pays the rail's house address, and a USDT sender is the
+    /// operation's sender on the pinned contract.
+    fn check_complete_terms(
+        &self,
+        w: &Withdrawal,
+        kind: &str,
+        destination: &str,
+        terms: &fbx_journal::AttemptTerms,
+    ) -> Result<(), WriterError> {
+        match terms {
+            fbx_journal::AttemptTerms::Bitcoin(bitcoin) => {
+                if !bitcoin_rail(&w.rail) {
+                    return Err(WriterError::refused(
+                        "a Bitcoin authorization's terms belong to a Bitcoin rail",
+                    ));
+                }
+                if kind != "cancel" {
+                    for output in &bitcoin.outputs {
+                        let script = bytes_of_hex(&output.script)?;
+                        let address =
+                            fbx_journal::bitcoin_script_address_on(&script, network(&w.rail));
+                        if address.as_deref() == Some(destination) {
+                            continue;
+                        }
+                        let house = address.is_some_and(|address| {
+                            self.houses
+                                .contains_key(&(w.rail.clone(), address.to_owned()))
+                        });
+                        if !house {
+                            return Err(WriterError::refused(
+                                "a Bitcoin authorization's change does not pay the rail's house",
+                            ));
+                        }
+                    }
+                }
+            }
+            fbx_journal::AttemptTerms::Ethereum(ethereum) => {
+                if w.rail != "USDT/ethereum" {
+                    return Err(WriterError::refused(
+                        "a USDT authorization's terms belong to USDT/ethereum",
+                    ));
+                }
+                if self.rail(&w.rail)?.token.as_deref() != Some(fbx_journal::TETHER_CONTRACT) {
+                    return Err(WriterError::refused(
+                        "a USDT authorization's rail is not the pinned contract's",
+                    ));
+                }
+                if Some(ethereum.sender.as_str()) != self.sender(w) {
+                    return Err(WriterError::refused(
+                        "a USDT authorization's sender is not the operation's sender",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2969,8 +3055,37 @@ impl Ledgers {
                     fence: *fence,
                     position: at,
                 },
+                None,
                 time,
             ),
+            PilotEvent::Authorized { base, terms } => {
+                let PilotKind::AttemptAuthorized {
+                    id,
+                    attempt,
+                    kind,
+                    destination,
+                    amount,
+                    inputs_or_nonce,
+                    fence,
+                } = base.as_ref()
+                else {
+                    return Err(WriterError::refused("not an attempt_authorized"));
+                };
+                self.authorize(
+                    *id,
+                    *attempt,
+                    Authorization {
+                        kind: kind.clone(),
+                        destination: destination.clone(),
+                        amount: amount.clone(),
+                        input: inputs_or_nonce.clone(),
+                        fence: *fence,
+                        position: at,
+                    },
+                    Some(terms),
+                    time,
+                )
+            }
             PilotEvent::Kind(PilotKind::AttemptResolved {
                 id,
                 attempt,
@@ -4692,7 +4807,8 @@ impl Ledgers {
                 fbx_journal::PilotEvent::Kind(_)
                 | fbx_journal::PilotEvent::Deposit { .. }
                 | fbx_journal::PilotEvent::HouseAddress { .. }
-                | fbx_journal::PilotEvent::Zr(_) => {
+                | fbx_journal::PilotEvent::Zr(_)
+                | fbx_journal::PilotEvent::Authorized { .. } => {
                     return Err(WriterError::unexpected("not a withdrawal_prepared"));
                 }
             },

@@ -6,6 +6,8 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::money::{AttemptTerms, check_terms};
+
 /// A typed mainnet pilot value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -297,6 +299,13 @@ pub enum PilotEvent {
         /// The two operator signatures.
         operators: [OperatorSignature; 2],
     },
+    /// A Money v0 authorization carrying its complete unsigned transaction terms.
+    Authorized {
+        /// The old body's fields.
+        base: Box<PilotKind>,
+        /// The complete terms.
+        terms: AttemptTerms,
+    },
 }
 
 const KINDS: &[&str] = &[
@@ -317,6 +326,9 @@ const KINDS: &[&str] = &[
 
 impl PilotEvent {
     pub(super) fn parse(kind: &str, value: &Value) -> Option<Result<Self, JournalError>> {
+        if kind == "attempt_authorized" && value.get("terms").is_some() {
+            return Some(Self::authorized(value));
+        }
         if super::zr::ZrEvent::applies(kind, value) {
             return Some(super::zr::ZrEvent::parse(kind, value).map(|e| Self::Zr(Box::new(e))));
         }
@@ -330,6 +342,45 @@ impl PilotEvent {
             _ => false,
         };
         amended.then(|| Self::amendment(kind, value))
+    }
+
+    fn authorized(value: &Value) -> Result<Self, JournalError> {
+        let raw = value
+            .as_object()
+            .ok_or_else(|| JournalError::new("not a pilot body", "attempt_authorized"))?;
+        let given = raw
+            .get("terms")
+            .cloned()
+            .ok_or_else(|| JournalError::new("missing complete terms", "attempt_authorized"))?;
+        let terms: AttemptTerms = serde_json::from_value(given)
+            .map_err(|e| JournalError::new("invalid authorization terms", e))?;
+        let mut bare = raw.clone();
+        bare.remove("terms");
+        let Self::Kind(base) = Self::new_kind("attempt_authorized", &Value::Object(bare))? else {
+            return Err(JournalError::new(
+                "not an attempt_authorized",
+                "attempt_authorized",
+            ));
+        };
+        if let PilotKind::AttemptAuthorized {
+            amount,
+            destination,
+            inputs_or_nonce,
+            kind,
+            ..
+        } = &base
+        {
+            check_terms(kind, amount, destination, inputs_or_nonce, &terms)?;
+        } else {
+            return Err(JournalError::new(
+                "not an attempt_authorized",
+                "attempt_authorized",
+            ));
+        }
+        Ok(Self::Authorized {
+            base: Box::new(base),
+            terms,
+        })
     }
 
     fn new_kind(kind: &str, value: &Value) -> Result<Self, JournalError> {
@@ -530,7 +581,8 @@ impl PilotEvent {
             | Self::Deposit { .. }
             | Self::Prepared { .. }
             | Self::Zr(_)
-            | Self::HouseAddress { .. } => return None,
+            | Self::HouseAddress { .. }
+            | Self::Authorized { .. } => return None,
         };
         let read = || {
             let stop = stop
@@ -635,6 +687,7 @@ impl PilotEvent {
             Self::Deposit { base, .. }
             | Self::Prepared { base, .. }
             | Self::HouseAddress { base, .. } => base.kind(),
+            Self::Authorized { .. } => "attempt_authorized",
         }
     }
 
@@ -654,6 +707,7 @@ impl PilotEvent {
             Self::Deposit { base, .. }
             | Self::Prepared { base, .. }
             | Self::HouseAddress { base, .. } => base.rails(),
+            Self::Authorized { .. } => Vec::new(),
         }
     }
 
@@ -681,6 +735,12 @@ impl PilotEvent {
                 let mut body = base.to_value()?;
                 body["nonce"] = json!(format!("{nonce:032x}"));
                 body["operators"] = json!(operators.iter().map(|s| json!({"operator": s.operator.to_string(), "signature": hex(&s.signature)})).collect::<Vec<_>>());
+                Ok(body)
+            }
+            Self::Authorized { base, terms } => {
+                let mut body = Self::Kind((**base).clone()).value()?;
+                body["terms"] = serde_json::to_value(terms)
+                    .map_err(|e| JournalError::new("cannot encode authorization terms", e))?;
                 Ok(body)
             }
         }
@@ -726,6 +786,13 @@ impl PilotEvent {
                 base.check_amounts()?;
                 base.check_identity()?;
                 Self::amendment(self.kind(), &self.value()?)?;
+                Ok(())
+            }
+            Self::Authorized { .. } => {
+                if !super::zr::user_or_house(account) {
+                    return Err(JournalError::new("wrong pilot record account", self.kind()));
+                }
+                Self::authorized(&self.value()?)?;
                 Ok(())
             }
         }
