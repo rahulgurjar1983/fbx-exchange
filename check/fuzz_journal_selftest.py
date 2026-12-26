@@ -499,24 +499,39 @@ def main():
     claim("S11 hosted cap", fj["timeout-minutes"] <= HOSTED_JOB_MINUTES, f"timeout {fj['timeout-minutes']} min, over the {HOSTED_JOB_MINUTES} min hosted job limit")
     target_matrix = ((fj.get("strategy") or {}).get("matrix") or {}).get("target")
     claim("S11 matrix", target_matrix == fuzz_journal.TARGETS and (fj.get("strategy") or {}).get("fail-fast") is False, f"matrix {fj.get('strategy')}")
-    caches = [s for s in steps if str(s.get("uses", "")).startswith("actions/cache@")]
-    corpus_cache = [s for s in caches if "/journal/${{ matrix.target }}/corpus" in str((s.get("with") or {}).get("path", ""))]
-    cfg = (corpus_cache[0].get("with") or {}) if len(corpus_cache) == 1 else {}
-    claim("S11 corpus cache", len(corpus_cache) == 1 and str(cfg.get("key", "")) == "fuzz-journal-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}"
-          and "fuzz-journal-${{ matrix.target }}-" in str(cfg.get("restore-keys", "")) and cfg.get("save-always") is True,
-          f"corpus cache steps {len(corpus_cache)}, inputs {cfg}")
+    combined = [f"{j} {s.get('uses')}" for j, job in jobs.items() for s in job.get("steps") or [] if str(s.get("uses", "")).startswith("actions/cache@")]
+    claim("S11 no post-step save", not combined, f"steps {combined} save only in a post step that runs on success, so a failed leg would keep nothing")
+    restores = [s for s in steps if str(s.get("uses", "")).startswith("actions/cache/restore@")]
+    saves = [s for s in steps if str(s.get("uses", "")).startswith("actions/cache/save@")]
+    corpus_path = "${{ runner.temp }}/fbx-fuzz/journal/${{ matrix.target }}/corpus"
+    corpus_restore = [s for s in restores if (s.get("with") or {}).get("path") == corpus_path]
+    cfg = (corpus_restore[0].get("with") or {}) if len(corpus_restore) == 1 else {}
+    claim("S11 corpus restore", len(corpus_restore) == 1 and corpus_restore[0].get("id") == "corpus"
+          and cfg.get("key") == "fuzz-journal-${{ matrix.target }}-run-${{ github.run_id }}-${{ github.run_attempt }}"
+          and str(cfg.get("restore-keys", "")).splitlines() == ["fuzz-journal-${{ matrix.target }}-run-", "fuzz-journal-${{ matrix.target }}-first-"],
+          f"corpus restore steps {len(corpus_restore)}, inputs {cfg}")
+    corpus_save = [s for s in saves if (s.get("with") or {}).get("path") == corpus_path]
+    scfg = (corpus_save[0].get("with") or {}) if len(corpus_save) == 1 else {}
+    at = {id(s): i for i, s in enumerate(steps)}
+    verdict_step = [s for s in steps if "fuzz_journal.py verdict " in str(s.get("run", ""))]
+    claim("S11 corpus save", len(corpus_save) == 1 and len(min_step) == 1 and len(verdict_step) == 1
+          and scfg.get("key") == "fuzz-journal-${{ matrix.target }}-${{ steps.corpus.outputs.cache-matched-key != '' && 'run' || 'first' }}-${{ github.run_id }}-${{ github.run_attempt }}"
+          and corpus_save[0].get("if") == "${{ !cancelled() && (steps.corpus.outputs.cache-matched-key != '' || inputs.first_run) }}"
+          and at[id(min_step[0])] < at[id(corpus_save[0])] < at[id(verdict_step[0])],
+          f"corpus save steps {len(corpus_save)}, inputs {scfg}, if {corpus_save[0].get('if') if corpus_save else None}")
     triggers = wf.get("on", wf.get(True, {}))
     inputs = (triggers.get("workflow_dispatch") or {}).get("inputs") or {}
     first = inputs.get("first_run") or {}
     fr_env = run_step[0].get("env", {}).get("FBX_FUZZ_FIRST_RUN") if run_step else None
     claim("S11 first run", first.get("type") == "boolean" and first.get("default") is False and fr_env == "${{ inputs.first_run }}", f"inputs {inputs}, run env {fr_env}")
-    outcome_cache = [s for s in caches if "/fuzz-journal-outcomes/${{ matrix.target }}" in str((s.get("with") or {}).get("path", ""))]
+    outcome_cache = [s for s in saves if "/fuzz-journal-outcomes/${{ matrix.target }}" in str((s.get("with") or {}).get("path", ""))]
     ocfg = (outcome_cache[0].get("with") or {}) if len(outcome_cache) == 1 else {}
-    claim("S11 outcome cache", len(outcome_cache) == 1 and str(ocfg.get("key", "")) == "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}" and ocfg.get("save-always") is True,
+    claim("S11 outcome cache", len(outcome_cache) == 1 and str(ocfg.get("key", "")) == "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}"
+          and outcome_cache[0].get("if") == "${{ !cancelled() }}" and len(run_step) == 1 and at[id(run_step[0])] < at[id(outcome_cache[0])],
           f"outcome cache steps {len(outcome_cache)}, inputs {ocfg}")
     collect = jobs.get("fuzz-journal-collect") or {}
     csteps = collect.get("steps") or []
-    ccaches = [s for s in csteps if str(s.get("uses", "")).startswith("actions/cache@")]
+    ccaches = [s for s in csteps if str(s.get("uses", "")).startswith("actions/cache/restore@")]
     ckeys = sorted(str((s.get("with") or {}).get("key", "")) for s in ccaches)
     want_keys = sorted(f"fuzz-journal-outcome-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}-{t}" for t in fuzz_journal.TARGETS)
     collect_run = [s for s in csteps if "fuzz_journal.py collect " in str(s.get("run", ""))]

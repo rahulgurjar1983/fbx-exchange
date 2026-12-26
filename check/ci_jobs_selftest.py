@@ -82,6 +82,7 @@ PLANTS = {
     "setup-python in other case": GOOD + f"      - uses: actions/Setup-Python@{PIN}\n",
     "actions/cache at the checkout commit": GOOD + f"      - uses: actions/cache@{PIN}\n",
     "actions/cache/restore": GOOD + f"      - uses: actions/cache/restore@{PIN}\n",
+    "actions/cache/save at the checkout commit": GOOD + f"      - uses: actions/cache/save@{PIN}\n",
     "Swatinem/rust-cache at the checkout commit": GOOD + f"      - uses: Swatinem/rust-cache@{PIN}\n",
     "rust-cache in other case": GOOD + f"      - uses: swatinem/rust-cache@{PIN}\n",
     "another cache action": GOOD + f"      - uses: mozilla-actions/sccache-action@{PIN}\n",
@@ -155,6 +156,9 @@ GOOD_VARIANTS = {
     "the allow-listed cache actions at their shas": GOOD
     + f"      - uses: actions/cache@{CACHE_PIN}\n        with:\n          path: /home/runner/.cache/fbx-ci/downloads\n          key: x\n"
     + f"      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}\n        with:\n          key: x\n",
+    "the split cache restore and save actions at the cache action's sha": GOOD
+    + f"      - uses: actions/cache/restore@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n"
+    + f"      - uses: actions/cache/save@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n",
     "the hosted rustup home named at the top": GOOD.replace(HOSTED_ENV, HOSTED_ENV + "  RUSTUP_HOME: /home/runner/.rustup\n"),
     "a step reading the tool home from its variable": GOOD + '      - run: ls "$FBX_CI_TOOLS"\n',
     "a MinIO asked for port 0": GOOD + '      - run: minio server "$d" --address 127.0.0.1:0\n',
