@@ -16,7 +16,7 @@ pub struct WriterError {
 /// refusal's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// The account used the `client_id` before with another rail, `to` or amount.
+    /// The account used the `client_id` before with other terms of a withdrawal or an order.
     ClientId,
     /// Withdrawals of the asset are paused: a shortage is unreconciled.
     Paused,

@@ -170,6 +170,23 @@ def request_fields(http, handler):
     return read - refused, must - refused
 
 
+def query_fields(http, handler):
+    text = free_calls(http)(handler)
+    read = set(re.findall(r'query_named\(&?\w+, "(\w+)"\)', text))
+    read |= set(re.findall(r'query_number\(&?\w+, "(\w+)"\)', text))
+    read |= set(re.findall(r'(?<![\w.])(?:q|query)\s*\.get\("(\w+)"\)', text))
+    must = set()
+    for name in read:
+        for pattern in (
+            rf'query_named\(&?\w+, "{name}"\)',
+            rf'query_number\(&?\w+, "{name}"\)',
+            rf'(?<![\w.])(?:q|query)\s*\.get\("{name}"\)',
+        ):
+            if re.search(pattern + r'(?:(?!;).){0,250}?ok_or', text, re.S):
+                must.add(name)
+    return read, must
+
+
 def schema_fields(desc, schema):
     schema = desc["components"]["schemas"][schema["$ref"].rsplit("/", 1)[1]] if "$ref" in schema else schema
     if "oneOf" in schema:
@@ -199,6 +216,16 @@ def problems_of_fields(t, desc, router):
                 problems.append(f"{where}: the code reads {sorted(read)} and openapi.json describes {sorted(got)}")
             elif need != must:
                 problems.append(f"{where}: the code demands {sorted(must)} and openapi.json requires {sorted(need)}")
+            if method != "get":
+                qread, qmust = query_fields(http, handler)
+                qgot = {p["name"] for p in op.get("parameters", []) if p["in"] == "query"}
+                qneed = {p["name"] for p in op.get("parameters", []) if p["in"] == "query" and p.get("required")}
+                if qgot != qread:
+                    problems.append(
+                        f"{where}: the code reads query {sorted(qread)} and openapi.json describes {sorted(qgot)}")
+                elif qneed != qmust:
+                    problems.append(
+                        f"{where}: the code demands query {sorted(qmust)} and openapi.json requires {sorted(qneed)}")
     return problems
 
 

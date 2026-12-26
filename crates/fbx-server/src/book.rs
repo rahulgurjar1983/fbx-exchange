@@ -265,6 +265,8 @@ pub(crate) struct Book {
     pub(crate) reference: Option<Price>,
     /// Where each client order id was first answered, by account then client id.
     pub(crate) placed: BTreeMap<(AccountId, u64), Position>,
+    /// The order fields each client order id first named, by account then client id.
+    pub(crate) orders: BTreeMap<(AccountId, u64), Place>,
     /// The record sequence of each accepted place, by account then sequence, so the place
     /// budget counts only what was placed and never scans a history of refusals (plan 1zz R).
     pub(crate) accepted: BTreeSet<(AccountId, u64)>,
@@ -297,6 +299,40 @@ pub(crate) struct Confirmed {
     pub(crate) last: Option<Position>,
     /// The oldest outcome of a format-2 generation after it, if any.
     pub(crate) unconfirmed: Option<Position>,
+}
+
+pub(crate) fn same_order(a: &Place, b: &Place) -> bool {
+    a.side == b.side && a.price == b.price && a.lots == b.lots && a.tif == b.tif
+}
+
+pub(crate) fn order_place(account: AccountId, body: &Body) -> Option<Place> {
+    let (Body::OrderAccepted {
+        client_id,
+        side,
+        price,
+        lots,
+        tif,
+        ..
+    }
+    | Body::OrderRejected {
+        client_id,
+        side,
+        price,
+        lots,
+        tif,
+        ..
+    }) = body
+    else {
+        return None;
+    };
+    Some(Place {
+        account,
+        client_id: *client_id,
+        side: *side,
+        price: *price,
+        lots: *lots,
+        tif: *tif,
+    })
 }
 
 fn claimed_deposit(
@@ -413,6 +449,7 @@ impl Book {
             sealed: None,
             reference: None,
             placed: BTreeMap::new(),
+            orders: BTreeMap::new(),
             accepted: BTreeSet::new(),
             last_clear: None,
             last_scheduled: None,
@@ -2736,7 +2773,18 @@ impl Book {
             .remembered(place.account, place.client_id)
             .is_some()
         {
-            return Ok(None);
+            return if self
+                .orders
+                .get(&(place.account, place.client_id))
+                .is_some_and(|original| same_order(original, place))
+            {
+                Ok(None)
+            } else {
+                Err(WriterError::refused_as(
+                    Reason::ClientId,
+                    "a client_id the account used with another side, price, size or tif",
+                ))
+            };
         }
         if let Some(ledgers) = self.ledgers.as_ref().filter(|l| l.is_pilot_rules()) {
             ledgers.order_accepted_check(place.account)?;
@@ -2982,7 +3030,18 @@ impl Book {
         reference: Option<Price>,
     ) -> Result<Answer, WriterError> {
         if let Some(first) = self.engine.remembered(place.account, place.client_id) {
-            return Ok(first.clone());
+            return if self
+                .orders
+                .get(&(place.account, place.client_id))
+                .is_some_and(|original| same_order(original, &place))
+            {
+                Ok(first.clone())
+            } else {
+                Err(WriterError::refused_as(
+                    Reason::ClientId,
+                    "a client_id the account used with another side, price, size or tif",
+                ))
+            };
         }
         if let Some(ledgers) = self.ledgers.as_ref().filter(|l| l.is_pilot_rules()) {
             ledgers.order_accepted_check(place.account)?;
@@ -3023,6 +3082,9 @@ impl Book {
             .remembered(place.account, place.client_id)
             .is_some()
         {
+            self.orders
+                .entry((place.account, place.client_id))
+                .or_insert(place);
             self.placed
                 .insert((place.account, place.client_id), position);
             if accepted {

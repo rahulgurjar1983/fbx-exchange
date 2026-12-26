@@ -730,6 +730,7 @@ impl BookWire {
                 .into_iter()
                 .map(|(a, c, p)| ((account_id(a), c), p.position()))
                 .collect(),
+            orders: BTreeMap::new(),
             accepted,
             last_clear: self
                 .last_clear

@@ -241,6 +241,20 @@
             "session": []
           }
         ],
+        "parameters": [
+          {
+            "name": "book",
+            "in": "query",
+            "required": false,
+            "description": "The book to trade on. Omit it for BTC-USDT, the only book offered; any other value is refused `book`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "BTC-USDT"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -296,6 +310,20 @@
           },
           {
             "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "book",
+            "in": "query",
+            "required": false,
+            "description": "The book to cancel on. Omit it for BTC-USDT, the only book offered; any other value is refused `book`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "BTC-USDT"
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -375,6 +403,18 @@
               "minimum": 0,
               "maximum": 9007199254740991
             }
+          },
+          {
+            "name": "book",
+            "in": "query",
+            "required": false,
+            "description": "The book the order is on. Omit it for BTC-USDT, the only book offered; any other value is refused `book`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "BTC-USDT"
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -447,6 +487,18 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 9007199254740991
+            }
+          },
+          {
+            "name": "book",
+            "in": "query",
+            "required": false,
+            "description": "The book the order is on. Omit it for BTC-USDT, the only book offered; any other value is refused `book`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "BTC-USDT"
+              ]
             }
           }
         ],

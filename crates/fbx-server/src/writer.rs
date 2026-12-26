@@ -19,7 +19,9 @@ use fbx_journal::{
     SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SegmentKey, SkipReason, UtcMicros,
 };
 
-use crate::book::{Admission, Book, Confirmed, Final, Resume, Settled, Tx};
+use crate::book::{
+    Admission, Book, Confirmed, Final, Resume, Settled, Tx, order_place, same_order,
+};
 use crate::error::{Reason, WriterError};
 use crate::ledgers::{
     ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, LimitsUsage, RailState, Watch,
@@ -776,6 +778,7 @@ impl Writer {
             ));
         }
         if let Request::Place(place) = request {
+            self.hydrate_order(place).await?;
             let at = Seq::new(self.chain.head().position.seq().saturating_add(1));
             let refused = self.book.admit(
                 &place,
@@ -1718,6 +1721,60 @@ impl Writer {
     #[must_use]
     pub const fn engine(&self) -> &Engine {
         &self.book.engine
+    }
+
+    /// Whether `place` repeats a remembered client order id with the same order fields.
+    ///
+    /// `None` when the client id is not remembered, `Some(true)` when every order field
+    /// matches, and `Some(false)` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a journal read error when the original fields are not held in memory.
+    pub async fn remembered_order(&self, place: Place) -> Result<Option<bool>, WriterError> {
+        if self
+            .book
+            .engine
+            .remembered(place.account, place.client_id)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        if let Some(original) = self.book.orders.get(&(place.account, place.client_id)) {
+            return Ok(Some(same_order(original, &place)));
+        }
+        let Some(position) = self
+            .book
+            .placed
+            .get(&(place.account, place.client_id))
+            .copied()
+        else {
+            return Ok(Some(false));
+        };
+        let original = self
+            .db
+            .record_at(position.seq())
+            .await?
+            .and_then(|record| order_place(place.account, &record.body));
+        Ok(Some(
+            original.is_some_and(|original| same_order(&original, &place)),
+        ))
+    }
+
+    async fn hydrate_order(&mut self, place: Place) -> Result<(), WriterError> {
+        let key = (place.account, place.client_id);
+        if self.book.orders.contains_key(&key) {
+            return Ok(());
+        }
+        let Some(position) = self.book.placed.get(&key).copied() else {
+            return Ok(());
+        };
+        if let Some(record) = self.db.record_at(position.seq()).await?
+            && let Some(original) = order_place(place.account, &record.body)
+        {
+            self.book.orders.insert(key, original);
+        }
+        Ok(())
     }
 
     /// The open batch's rule version and the market limits in force and next (record format

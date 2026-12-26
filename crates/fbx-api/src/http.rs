@@ -1687,9 +1687,8 @@ enum Command {
         reply: oneshot::Sender<Position>,
     },
     Remembered {
-        account: AccountId,
-        client_id: u64,
-        reply: oneshot::Sender<bool>,
+        place: Place,
+        reply: oneshot::Sender<Result<Option<bool>, String>>,
     },
     ConfigureBackup {
         bucket: String,
@@ -3444,17 +3443,13 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         Command::JournalHead { reply } => {
             let _ = reply.send(service.writer().head());
         }
-        Command::Remembered {
-            account,
-            client_id,
-            reply,
-        } => {
+        Command::Remembered { place, reply } => {
             let _ = reply.send(
                 service
                     .writer()
-                    .engine()
-                    .remembered(account, client_id)
-                    .is_some(),
+                    .remembered_order(*place)
+                    .await
+                    .map_err(|e| e.to_string()),
             );
         }
         Command::ConfigurePrimary { reply } => {
@@ -5349,22 +5344,21 @@ impl AppState {
         open_then(&self.commands, account, request).await
     }
 
-    async fn remembered_order(&self, account: AccountId, client_id: u64) -> Result<bool, Fail> {
+    async fn remembered_order(&self, place: Place) -> Result<Option<bool>, ApiError> {
         let (reply, rx) = oneshot::channel();
         let asked = async {
             self.commands
-                .send(Command::Remembered {
-                    account,
-                    client_id,
-                    reply,
-                })
+                .send(Command::Remembered { place, reply })
                 .await
-                .map_err(|_e| Fail::Stopped)?;
-            rx.await.map_err(|_e| Fail::Stopped)
+                .map_err(|_e| ApiError::stopped())?;
+            rx.await
+                .map_err(|_e| ApiError::stopped())?
+                .map_err(|_e| ApiError::unavailable("the journal is unavailable"))
         };
-        tokio::time::timeout(ANSWER_WAIT, asked)
-            .await
-            .unwrap_or(Err(Fail::Pending))
+        match tokio::time::timeout(ANSWER_WAIT, asked).await {
+            Ok(done) => done,
+            Err(_elapsed) => Err(ApiError::from(Fail::Pending)),
+        }
     }
 
     fn take_token(&self, account: AccountId) -> bool {
@@ -5398,12 +5392,48 @@ impl AppState {
         peer: SocketAddr,
         need: Scope,
     ) -> Result<AccountId, ApiError> {
+        self.auth_with(method, uri, headers, body, peer, need, false)
+            .await
+    }
+
+    async fn auth_order(
+        self: &Arc<Self>,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        peer: SocketAddr,
+        need: Scope,
+    ) -> Result<AccountId, ApiError> {
+        self.auth_with(method, uri, headers, body, peer, need, true)
+            .await
+    }
+
+    async fn auth_with(
+        self: &Arc<Self>,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        peer: SocketAddr,
+        need: Scope,
+        validate_book: bool,
+    ) -> Result<AccountId, ApiError> {
         if let Some(sessions) = &self.config.sessions
             && !headers.contains_key("fbx-key")
             && headers.contains_key(header::COOKIE)
         {
+            let target = uri.path_and_query().map_or("", |p| p.as_str());
+            if !signing::target_ok(target) {
+                return Err(SignError::Target.into());
+            }
+            let check = if validate_book {
+                check_book_request(uri, body)
+            } else {
+                Ok(())
+            };
             return self
-                .signed_in(sessions, headers, peer, need)
+                .signed_in(sessions, headers, peer, need, check)
                 .await
                 .map(|(account, _)| account);
         }
@@ -5416,6 +5446,7 @@ impl AppState {
         headers: &HeaderMap,
         peer: SocketAddr,
         need: Scope,
+        check: Result<(), ApiError>,
     ) -> Result<(AccountId, String), ApiError> {
         let ip = self.client(headers, canonical(peer.ip()))?;
         if !self.take_peer(ip) {
@@ -5435,7 +5466,7 @@ impl AppState {
                 csrf_ok(sessions, headers, &session, now_millis())?;
             }
             let account = self
-                .account_of(&identity, &opening, sessions.open_wait)
+                .account_of(&identity, &opening, sessions.open_wait, check)
                 .await?;
             Ok::<_, ApiError>((account, session))
         };
@@ -5535,6 +5566,7 @@ impl AppState {
         identity: &str,
         opening: &std::sync::atomic::AtomicBool,
         wait: Duration,
+        check: Result<(), ApiError>,
     ) -> Result<AccountId, ApiError> {
         let in_flight = self
             .opening
@@ -5548,6 +5580,9 @@ impl AppState {
         let found = self.bounded(STORE, self.keys.account_of(identity)).await?;
         if let Some((account, true)) = found {
             return Ok(account);
+        }
+        if let Err(e) = check {
+            return Err(e);
         }
         opening.store(true, std::sync::atomic::Ordering::SeqCst);
         let first = self
@@ -6090,7 +6125,10 @@ async fn session(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMap)
             "the session route takes a signed-in session, not a key",
         ));
     }
-    match st.signed_in(&sessions, &headers, peer, Scope::Read).await {
+    match st
+        .signed_in(&sessions, &headers, peer, Scope::Read, Ok(()))
+        .await
+    {
         Ok((account, session)) => match opened_at(&st, account).await {
             Ok(opened) => {
                 let body = json!({
@@ -6367,7 +6405,18 @@ fn word<'a>(v: &'a Value, name: &str) -> Result<&'a str, ApiError> {
         .ok_or_else(|| bad_body(&format!("{name} is missing")))
 }
 
-fn book(v: &Value, uri: &Uri) -> Result<(), ApiError> {
+fn query_named<'a>(uri: &'a Uri, name: &str) -> Option<&'a str> {
+    uri.query().unwrap_or("").split('&').find_map(|pair| {
+        pair.split_once('=')
+            .and_then(|(key, value)| (key == name).then_some(value))
+    })
+}
+
+fn book_error() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "book", "book is not BTC-USDT")
+}
+
+fn book_field(v: &Value) -> Result<(), ApiError> {
     if let Some(field) = v.get("book") {
         let Some(name) = field.as_str() else {
             return Err(ApiError::new(
@@ -6377,25 +6426,56 @@ fn book(v: &Value, uri: &Uri) -> Result<(), ApiError> {
             ));
         };
         if name != fbx_journal::BOOK {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "book",
-                "book is not BTC-USDT",
-            ));
+            return Err(book_error());
         }
     }
-    let named = uri.query().unwrap_or("").split('&').any(|pair| {
-        pair.split_once('=')
-            .is_some_and(|(key, value)| key == "book" && value != fbx_journal::BOOK)
-    });
-    if named {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "book",
-            "book is not BTC-USDT",
-        ));
+    Ok(())
+}
+
+fn book_query(uri: &Uri) -> Result<(), ApiError> {
+    if query_named(uri, "book").is_some_and(|value| value != fbx_journal::BOOK) {
+        return Err(book_error());
     }
     Ok(())
+}
+
+fn book(v: &Value, uri: &Uri) -> Result<(), ApiError> {
+    book_field(v)?;
+    book_query(uri)
+}
+
+fn check_book_request(uri: &Uri, body: &[u8]) -> Result<(), ApiError> {
+    book_query(uri)?;
+    if body.is_empty() {
+        return Ok(());
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(body)
+        && v.is_object()
+    {
+        book_field(&v)?;
+    }
+    Ok(())
+}
+
+fn place_request(account: AccountId, v: &Value) -> Result<Place, ApiError> {
+    let side = match word(v, "side")? {
+        "buy" => Side::Buy,
+        "sell" => Side::Sell,
+        _ => return Err(bad_body("side is buy or sell")),
+    };
+    let tif = match word(v, "tif")? {
+        "gtc" => TimeInForce::GoodTillCancelled,
+        "ioc" => TimeInForce::ImmediateOrCancel,
+        _ => return Err(bad_body("tif is gtc or ioc")),
+    };
+    Ok(Place {
+        account,
+        client_id: number(v, "client_id")?,
+        side,
+        price: Price::new(number(v, "price")?),
+        lots: Lots::new(number(v, "lots")?),
+        tif,
+    })
 }
 
 fn order_id(raw: &str) -> Result<OrderId, ApiError> {
@@ -6716,7 +6796,7 @@ async fn place(
     body: Bytes,
 ) -> Response {
     let account = match st
-        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .auth_order(&method, &uri, &headers, &body, peer, Scope::Trade)
         .await
     {
         Ok(a) => a,
@@ -6726,38 +6806,20 @@ async fn place(
         Ok(v) => v,
         Err(e) => return st.error(e),
     };
-    if let Err(e) = book(&v, &uri) {
-        let remembered = match number(&v, "client_id") {
-            Ok(client_id) => match st.remembered_order(account, client_id).await {
-                Ok(seen) => seen,
-                Err(f) => return st.error(f.into()),
-            },
-            Err(_) => false,
+    if let Some(refusal) = book(&v, &uri).err() {
+        let Ok(place) = place_request(account, &v) else {
+            return st.error(refusal);
         };
-        if !remembered {
-            return st.error(e);
-        }
+        return match st.remembered_order(place).await {
+            Ok(Some(true)) => write(&st, Ok(Request::Place(place))).await,
+            Ok(Some(false)) => {
+                st.error(ApiError::from(Refusal::Typed(fbx_server::Reason::ClientId)))
+            }
+            Ok(None) => st.error(refusal),
+            Err(e) => st.error(e),
+        };
     }
-    let request = (|| {
-        let side = match word(&v, "side")? {
-            "buy" => Side::Buy,
-            "sell" => Side::Sell,
-            _ => return Err(bad_body("side is buy or sell")),
-        };
-        let tif = match word(&v, "tif")? {
-            "gtc" => TimeInForce::GoodTillCancelled,
-            "ioc" => TimeInForce::ImmediateOrCancel,
-            _ => return Err(bad_body("tif is gtc or ioc")),
-        };
-        Ok(Request::Place(Place {
-            account,
-            client_id: number(&v, "client_id")?,
-            side,
-            price: Price::new(number(&v, "price")?),
-            lots: Lots::new(number(&v, "lots")?),
-            tif,
-        }))
-    })();
+    let request = place_request(account, &v).map(Request::Place);
     write(&st, request).await
 }
 
@@ -6771,7 +6833,7 @@ async fn modify(
     body: Bytes,
 ) -> Response {
     let account = match st
-        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .auth_order(&method, &uri, &headers, &body, peer, Scope::Trade)
         .await
     {
         Ok(a) => a,
@@ -6805,7 +6867,7 @@ async fn cancel(
     body: Bytes,
 ) -> Response {
     let account = match st
-        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .auth_order(&method, &uri, &headers, &body, peer, Scope::Trade)
         .await
     {
         Ok(a) => a,
@@ -6834,7 +6896,7 @@ async fn cancel_all(
     body: Bytes,
 ) -> Response {
     match st
-        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .auth_order(&method, &uri, &headers, &body, peer, Scope::Trade)
         .await
     {
         Ok(account) => {
@@ -6890,7 +6952,7 @@ impl AppState {
                 "keys are managed by a signed-in session, not a key",
             ));
         }
-        self.signed_in(&sessions, headers, peer, need)
+        self.signed_in(&sessions, headers, peer, need, Ok(()))
             .await
             .map(|(account, _)| account)
     }
