@@ -73,7 +73,7 @@ graph LR
     style 11 fill:#eeeeee,stroke:#a6a6a6,color:#444444
     12["<div style='font-weight: bold'>GitHub</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Hosts the repo, its pull<br />requests and CI</div>"]
     style 12 fill:#eeeeee,stroke:#a6a6a6,color:#444444
-    13["<div style='font-weight: bold'>fbx-exchange</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>One market per shard, cleared<br />in sealed batches on a fixed<br />clock, with write-once<br />records</div>"]
+    13["<div style='font-weight: bold'>fbx-exchange</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Books clear in sealed batches<br />over one shared venue ledger<br />for balances and custody</div>"]
     style 13 fill:#ffffff,stroke:#444444,color:#444444
     2["<div style='font-weight: bold'>Market maker</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Quotes both sides through<br />fbx-ccxt or its own client</div>"]
     style 2 fill:#ffffff,stroke:#444444,color:#444444
