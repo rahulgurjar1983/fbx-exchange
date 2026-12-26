@@ -295,13 +295,19 @@ stack_evidence() {
       runs="$(api "$repo/actions/workflows/upgrade-snapshots.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
 import json, sys
 for r in json.load(sys.stdin)["workflow_runs"]:
-    print(r["status"], r.get("conclusion") or "none", r.get("event") or "none", r["id"])' 2>/dev/null)" || stop "the upgrade-snapshots runs answer has no workflow_runs list"
+    print(r["status"], r.get("conclusion") or "none", r.get("event") or "none", r["id"], r.get("updated_at") or "none")' 2>/dev/null)" || stop "the upgrade-snapshots runs answer has no workflow_runs list"
       if grep -qE '^(queued|in_progress|waiting|requested|pending) ' <<<"$runs"; then echo "WAIT upgrade-snapshots running"; exit 0; fi
       newest="$(grep -E '^completed ' <<<"$runs" | head -n 1)" || true
       if [ -n "$newest" ]; then
-        read -r _ conclusion event run_id <<<"$newest"
+        read -r _ conclusion event run_id ended <<<"$newest"
         [ "$conclusion" = success ] || stop "upgrade-snapshots ended $conclusion on $to (run $run_id); it is not started again for this commit"
-        [ "$event" != workflow_dispatch ] || stop "upgrade-snapshots run $run_id, started for $to, succeeded but needs-snapshots still says it does not cover the pilot's release $from; it is not started again"
+        if [ "$event" = workflow_dispatch ]; then
+          [ "$ended" != none ] || stop "upgrade-snapshots run $run_id, started for $to, succeeded with no end time; its age cannot be judged, so it is not started again"
+          ended_at="$(date -u -d "$ended" +%s 2>/dev/null)" || stop "upgrade-snapshots run $run_id on $to has an unreadable end time; it is not started again"
+          fresh="$(cd "$root" && python3 -I -B -c 'import sys; sys.path.insert(0, "check"); from ci_release_evidence import FRESH_S; print(FRESH_S)' 2>/dev/null)" || stop "could not read the snapshot freshness limit from check/ci_release_evidence.py"
+          [[ "$fresh" =~ ^[0-9]+$ ]] || stop "check/ci_release_evidence.py gave no snapshot freshness limit"
+          [ $(( $(date -u +%s) - ended_at )) -gt "$fresh" ] || stop "upgrade-snapshots run $run_id, started for $to, succeeded but needs-snapshots still says it does not cover the pilot's release $from; it is not started again"
+        fi
       fi
       gh workflow run upgrade-snapshots.yml --ref main >/dev/null 2>&1 || stop "could not start upgrade-snapshots on main"
       echo "WAIT upgrade-snapshots started"
