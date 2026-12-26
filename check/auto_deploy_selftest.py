@@ -625,6 +625,47 @@ def accepted_revoked_before_reopen_observed(tmp):
     return problems
 
 
+def accepted_stops_with_path(tmp):
+    problems = []
+    stops = "stack-unit,edited-migration:crates/fbx-io/migrations/V1__journal.sql"
+    body = f"stops: {stops}\ncommit: x\nreason: plan\n"
+    r = Rig(tmp / "accepted-path")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=body)
+    r.touch("idle-out", "WAIT a timeshift process is running on this box\n")
+    r.touch("idle-rc", "3")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": stops})
+    path = r.tmp / "logs" / "accepted" / "1"
+    if rc != 0 or "WAIT idle timeshift" not in out.splitlines() or not path.exists():
+        return [f"set-up: accepting run with a stop path that waits should write accepted/1: {rc} {out[-300:]} {path.exists()}"]
+    (r.fake / "idle-out").unlink()
+    (r.fake / "idle-rc").unlink()
+    rc, out = r.go()
+    inputs = r.lines("auto-input-calls.jsonl")
+    if rc != 0 or "accepted earlier on" not in out or len(r.calls("pilot-rollout.sh")) != 1 or r.open_issues() or not inputs or inputs[-1][3:] != ["--accept", stops]:
+        problems.append(f"a recorded stop name containing '/' should survive a wait and deploy: {rc} {out[-400:]} {len(r.calls('pilot-rollout.sh'))} {inputs}")
+    return problems
+
+
+def accepted_existing_directories(tmp):
+    problems = []
+    r = Rig(tmp / "accepted-modes")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    state = r.tmp / "logs"
+    accepted = state / "accepted"
+    accepted.mkdir(parents=True)
+    state.chmod(0o755)
+    accepted.chmod(0o755)
+    r.touch("idle-out", "WAIT a timeshift process is running on this box\n")
+    r.touch("idle-rc", "3")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": SIMPLE_STOPS})
+    path = accepted / "1"
+    if rc != 0 or "WAIT idle timeshift" not in out.splitlines() or not path.exists():
+        return [f"set-up: accepting run with existing directories should write accepted/1: {rc} {out[-300:]} {path.exists()}"]
+    if oct(state.stat().st_mode & 0o777) != "0o700" or oct(accepted.stat().st_mode & 0o777) != "0o700" or oct(path.stat().st_mode & 0o777) != "0o600":
+        problems.append(f"existing state and accepted directories should be secured to 700 and the file to 600: {oct(state.stat().st_mode & 0o777)} {oct(accepted.stat().st_mode & 0o777)} {oct(path.stat().st_mode & 0o777)}")
+    return problems
+
+
 def accepted_failed_deploy_keeps(tmp):
     problems = []
     r = Rig(tmp / "accepted-failed")
@@ -655,15 +696,12 @@ def accepted_write_failure(tmp):
     r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
     state = r.tmp / "logs"
     state.mkdir(mode=0o700)
+    state.chmod(0o700)
     accepted = state / "accepted"
-    accepted.mkdir(mode=0o700)
-    accepted.chmod(0o500)
-    try:
-        rc, out = r.go({"FBX_DEPLOY_ACCEPT": SIMPLE_STOPS})
-    finally:
-        accepted.chmod(0o700)
-    if rc != 1 or "could not write the accepted stops" not in out or (accepted / "1").exists() or r.calls() or r.posted() or r.state()["deployments"] or not r.open_issues():
-        problems.append(f"a failed write of the accepted file should stop the run 1 with a clear reason and deploy nothing: {rc} {out[-300:]} {(accepted / '1').exists()} {r.calls()}")
+    accepted.write_text("not a directory\n")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": SIMPLE_STOPS})
+    if rc != 1 or "could not create the accepted-stops directory" not in out or r.calls() or r.posted() or r.state()["deployments"] or not r.open_issues():
+        problems.append(f"a failed write of the accepted file should stop the run 1 with a clear reason and deploy nothing: {rc} {out[-300:]} {r.calls()}")
     return problems
 
 
@@ -1358,7 +1396,8 @@ def workflow_reads_only_main(tmp):
 
 
 CASES = (halt_in_force, accepted_across_waits, accepted_stale_and_malformed, accepted_revoked_by_close,
-         accepted_revoked_before_reopen_observed, accepted_failed_deploy_keeps, accepted_write_failure,
+         accepted_revoked_before_reopen_observed, accepted_stops_with_path, accepted_existing_directories,
+         accepted_failed_deploy_keeps, accepted_write_failure,
          nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed, plan_needed, stack_success,
          stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block, page_state_after_a_resolved_failure,
          desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
