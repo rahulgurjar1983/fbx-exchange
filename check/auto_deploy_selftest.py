@@ -91,6 +91,8 @@ elif args[:2] == ["issue", "create"]:
     save()
     print(f"https://github.com/owner/repo/issues/{{n}}")
 elif args[:2] == ["label", "create"]:
+    if os.path.exists(os.path.join(os.environ["FAKE"], "gh-fail-label-create")):
+        die("HTTP 502: Server Error")
     pos, o = flags(args[2:], {{"--color": "color", "--description": "description"}}, 1, {{"--force"}})
     if len(pos) != 1:
         die("fake gh: label create takes one name")
@@ -605,13 +607,17 @@ def a_reviewed_stop_deploys_with_no_dispatch_and_no_issue(tmp):
     calls = r.calls("pilot-rollout.sh")
     issues = r.state()["issues"]
     deps = deployment_states(r)
+    rid = calls[0]["argv"][0] if calls else "?"
     desc = r.state()["deployments"][0].get("description") if r.state()["deployments"] else ""
+    payload = r.state()["deployments"][0].get("payload", {}) if r.state()["deployments"] else {}
+    want_stops = [{"name": "stack-unit", "why": "the task 'The stack's unit' changes on the host"},
+                  {"name": "host-commands:the-stack-s-settings", "why": "the task 'The stack's settings' changes in the play, which runs as root on the host"}]
     if rc != 0 or len(calls) != 1 or r.state()["dispatches"] or issues or "AUTO stack" not in out.splitlines() \
             or not any(ln.startswith("NOTE stack-unit: ") for ln in out.splitlines()) \
             or not any(ln.startswith("NOTE host-commands:the-stack-s-settings: ") for ln in out.splitlines()) \
-            or "NOTE stack-unit:" not in (desc or "") or "NOTE host-commands:the-stack-s-settings:" not in (desc or "") \
-            or len(deps) != 1 or deps[0][1] != ["in_progress", "success"]:
-        problems.append(f"a reviewed stop should deploy once with its NOTE lines in the run log and deployment description, with no dispatch and no issue: {rc} {out[-300:]} {desc} {deps} {issues}")
+            or not (desc or "").startswith(f"stack rollout {rid}") or "(2 reviewed stops)" not in (desc or "") or "NOTE" in (desc or "") \
+            or payload.get("reviewed_stops") != want_stops or len(deps) != 1 or deps[0][1] != ["in_progress", "success"]:
+        problems.append(f"a reviewed stop should deploy once with its NOTE lines in the run log, the payload and a kind/id/count description, with no dispatch and no issue: {rc} {out[-300:]} {desc} {payload} {deps} {issues}")
     return problems
 
 
@@ -624,9 +630,13 @@ def a_reviewed_stop_description_fits_the_deployment_api(tmp):
     calls = r.calls("pilot-rollout.sh")
     deps = r.state()["deployments"]
     desc = deps[0].get("description") if deps else None
+    payload = deps[0].get("payload", {}) if deps else {}
+    rid = calls[0]["argv"][0] if calls else "?"
+    want = [{"name": "stack-unit", "why": "x" * 100}, {"name": "chrony", "why": "y" * 100}]
     if rc != 0 or len(calls) != 1 or len(deps) != 1 or not isinstance(desc, str) or len(desc) > 140 \
-            or "NOTE stack-unit:" not in desc or "NOTE chrony:" not in desc:
-        problems.append(f"a reviewed stop whose NOTE lines exceed 140 characters should still record a deployment with a description within the API limit naming each stop: {rc} {desc!r} {out[-300:]}")
+            or not desc.startswith(f"stack rollout {rid}") or "(2 reviewed stops)" not in desc or "NOTE" in desc \
+            or payload.get("reviewed_stops") != want:
+        problems.append(f"a reviewed stop whose NOTE lines exceed 140 characters should still record a deployment with a description within the API limit naming the kind, rollout and count, and the full notes in the payload: {rc} {desc!r} {payload} {out[-300:]}")
     q = Rig(tmp / "desc-cap-long")
     long_name = "host-commands:" + "a" * 70
     q.touch("auto-said", "AUTO stack\nNOTE stack-unit: the unit changes\nNOTE " + long_name + ": the task changes\n")
@@ -635,8 +645,112 @@ def a_reviewed_stop_description_fits_the_deployment_api(tmp):
     calls = q.calls("pilot-rollout.sh")
     deps = q.state()["deployments"]
     desc = deps[0].get("description") if deps else None
-    if rc != 0 or len(calls) != 1 or len(deps) != 1 or not isinstance(desc, str) or len(desc) > 140 or "NOTE stack-unit:" not in desc:
-        problems.append(f"a reviewed stop with a very long stop name should still fit the deployment description within 140 characters: {rc} {desc!r} {out[-300:]}")
+    payload = deps[0].get("payload", {}) if deps else {}
+    rid = calls[0]["argv"][0] if calls else "?"
+    want = [{"name": "stack-unit", "why": "the unit changes"}, {"name": long_name, "why": "the task changes"}]
+    if rc != 0 or len(calls) != 1 or len(deps) != 1 or not isinstance(desc, str) or len(desc) > 140 \
+            or not desc.startswith(f"stack rollout {rid}") or "(2 reviewed stops)" not in desc or "NOTE" in desc or long_name in desc \
+            or payload.get("reviewed_stops") != want:
+        problems.append(f"a reviewed stop with a very long stop name should fit the deployment description within 140 characters and keep the full name and why in the payload: {rc} {desc!r} {payload} {out[-300:]}")
+    return problems
+
+
+def every_reviewed_stop_note_survives_in_the_deployment_payload(tmp):
+    problems = []
+    r = Rig(tmp / "payload-stops")
+    stops = [
+        ("host-commands:install-the-pilot-caddy-service-and-reload-it-on-the-host",
+         "deploy/aws/ansible/pilot-site.yml, which the task 'Install the pilot Caddy service and reload it' runs on the host, changed"),
+        ("host-commands:set-up-the-backup-and-sealing-units-with-their-timers",
+         "deploy/aws/ansible/pilot-backup.yml, which the task 'Set up the backup and sealing units with their timers' runs on the host, changed"),
+        ("host-commands:write-the-pilot-compose-override-and-restart-every-service",
+         "deploy/aws/ansible/pilot-compose.yml, which the task 'Write the pilot compose override and restart every service' runs on the host, changed"),
+    ]
+    r.touch("auto-said", "AUTO stack\n" + "".join(f"NOTE {name}: {why}\n" for name, why in stops))
+    r.touch("auto-rc", "0")
+    rc, out = r.go()
+    calls = r.calls("pilot-rollout.sh")
+    issues = r.state()["issues"]
+    deps = r.state()["deployments"]
+    desc = deps[0].get("description") if deps else ""
+    payload = deps[0].get("payload", {}) if deps else {}
+    rid = calls[0]["argv"][0] if calls else "?"
+    want = [{"name": name, "why": why} for name, why in stops]
+    creates = [c for c in r.posted() if len(c) > 3 and c[3].endswith("/deployments")]
+    statuses = [c for c in r.posted() if len(c) > 3 and "/statuses" in c[3]]
+    if rc != 0 or len(calls) != 1 or calls[0]["argv"][1] != "all" or issues \
+            or len(deps) != 1 or [s["state"] for s in deps[0]["statuses"]] != ["in_progress", "success"] \
+            or not isinstance(desc, str) or len(desc) > 140 or not desc.startswith(f"stack rollout {rid}") \
+            or "(3 reviewed stops)" not in desc or "NOTE" in desc \
+            or any(name in desc or why in desc for name, why in stops) \
+            or payload.get("reviewed_stops") != want \
+            or len(creates) != 1 or len(statuses) != 2:
+        problems.append(f"every reviewed stop note should survive untruncated under payload.reviewed_stops in the one deployment-create call, with only kind, rollout and the count in the description: {rc} {desc!r} {payload} {len(creates)} {len(statuses)} {out[-300:]}")
+    return problems
+
+
+def a_plan_after_an_input_error_on_the_same_head_opens_its_own_issue(tmp):
+    problems = []
+    r = Rig(tmp / "plan-kinds")
+    r.touch("auto-said", "the input builder broke at 10.20.30.40 for account 688090942172")
+    r.touch("auto-rc", "2")
+    rc, out = r.go()
+    err_title = f"deploy-plan: {r.to[:12]} input error"
+    plan_title = f"deploy-plan: {r.to[:12]} cannot deploy"
+    issues = r.state()["issues"]
+    if rc != 1 or len(issues) != 1 or issues[0]["title"] != err_title or issues[0]["labels"] != ["deploy-plan"] or r.calls():
+        return [f"the input error should open its own deploy-plan issue first: {rc} {issues} {out[-300:]}"]
+    r.touch("auto-said", PLAN_SAID)
+    r.touch("auto-rc", "3")
+    rc, out = r.go()
+    issues = r.state()["issues"]
+    if rc != 0 or [i["title"] for i in issues] != [err_title, plan_title] or r.calls() \
+            or any(i["labels"] != ["deploy-plan"] or i["state"] != "open" for i in issues):
+        problems.append(f"a PLAN on the same head after an input error should open its own cannot-deploy issue: {rc} {[i['title'] for i in issues]} {out[-300:]}")
+    rc, out = r.go()
+    if rc != 0 or len(r.state()["issues"]) != 2 or r.calls():
+        problems.append(f"a second PLAN on the same head should open no third issue: {rc} {len(r.state()['issues'])} {out[-300:]}")
+    q = Rig(tmp / "plan-kinds-reverse")
+    q.touch("auto-said", PLAN_SAID)
+    q.touch("auto-rc", "3")
+    rc, out = q.go()
+    issues = q.state()["issues"]
+    if rc != 0 or len(issues) != 1 or issues[0]["title"] != f"deploy-plan: {q.to[:12]} cannot deploy" or q.calls():
+        return problems + [f"the first PLAN should open its issue: {rc} {issues} {out[-300:]}"]
+    q.touch("auto-said", "the input builder broke")
+    q.touch("auto-rc", "2")
+    rc, out = q.go()
+    titles = [i["title"] for i in q.state()["issues"]]
+    if rc != 1 or titles != [f"deploy-plan: {q.to[:12]} cannot deploy", f"deploy-plan: {q.to[:12]} input error"] or q.calls():
+        problems.append(f"an input error on the same head after a PLAN should open its own issue: {rc} {titles} {out[-300:]}")
+    rc, out = q.go()
+    if rc != 1 or len(q.state()["issues"]) != 2 or q.calls():
+        problems.append(f"a second input error on the same head should open no third issue: {rc} {len(q.state()['issues'])} {out[-300:]}")
+    return problems
+
+
+def a_plan_issue_that_cannot_be_opened_fails_the_run_and_launches_nothing(tmp):
+    problems = []
+    for name, marker, want in (("issue", "gh-fail-issue-create", "could not open the deploy-plan issue"),
+                               ("label", "gh-fail-label-create", "could not create the deploy-plan label")):
+        r = Rig(tmp / f"plan-open-{name}")
+        r.touch("auto-said", PLAN_SAID)
+        r.touch("auto-rc", "3")
+        r.touch(marker)
+        rc, out = r.go()
+        stop_lines = [ln for ln in out.splitlines() if "STOP:" in ln]
+        if rc == 0 or len(stop_lines) != 1 or want not in stop_lines[0] or r.state()["issues"] or r.calls() \
+                or r.state()["deployments"] or r.state()["dispatches"] or r.lines("evidence-calls.jsonl"):
+            problems.append(f"{name}: a plan issue that cannot be opened should end non-zero with one line naming the failing call, open no issue and launch nothing: {rc} {out[-300:]} {r.state()['issues']}")
+    e = Rig(tmp / "plan-open-input-error")
+    e.touch("auto-said", "the input builder broke")
+    e.touch("auto-rc", "2")
+    e.touch("gh-fail-issue-create")
+    rc, out = e.go()
+    stop_lines = [ln for ln in out.splitlines() if "STOP:" in ln]
+    if rc == 0 or len(stop_lines) != 1 or "could not open the deploy-plan issue" not in stop_lines[0] \
+            or e.state()["issues"] or e.calls() or e.state()["deployments"]:
+        problems.append(f"input error: a plan issue that cannot be opened should end non-zero with one line naming the failing call, open no issue and launch nothing: {rc} {out[-300:]}")
     return problems
 
 
@@ -1238,12 +1352,19 @@ def integration_reviewed_stop_deploys_with_notes(tmp):
     problems = []
     if "AUTO stack" not in out.splitlines():
         problems.append(f"the run should print AUTO stack: {out[-300:]}")
-    desc = r.state()["deployments"][-1].get("description", "") if r.state()["deployments"] else ""
+    dep = r.state()["deployments"][-1] if r.state()["deployments"] else {}
+    desc = dep.get("description", "")
+    payload = dep.get("payload", {})
+    rid = calls[0]["argv"][0]
+    stops = {s.get("name"): s.get("why") for s in payload.get("reviewed_stops") or []}
+    if not isinstance(desc, str) or len(desc) > 140 or not desc.startswith(f"stack rollout {rid}") or "(2 reviewed stops)" not in desc or "NOTE" in desc:
+        problems.append(f"the deployment description should hold the kind, rollout id and reviewed-stop count within 140 characters: {desc!r}")
     for name in ("stack-unit", "chrony"):
-        if not any(ln.startswith(f"NOTE {name}: ") for ln in out.splitlines()):
+        note = next((ln for ln in out.splitlines() if ln.startswith(f"NOTE {name}: ")), None)
+        if note is None:
             problems.append(f"the run log should carry the NOTE line for {name}: {out[-300:]}")
-        if f"NOTE {name}:" not in desc:
-            problems.append(f"the deployment description should carry the NOTE line for {name}: {desc}")
+        elif stops.get(name) != note[len(f"NOTE {name}: "):]:
+            problems.append(f"the deployment payload reviewed_stops should carry the full why for {name}: {stops.get(name)!r} {note!r}")
     kept = r.tmp / "logs" / f"{calls[0]['argv'][0]}.input.json"
     checked = subprocess.run([sys.executable, "-I", str(r.checkout / "deploy" / "aws" / "rollout" / "tasks.py"), str(kept), r.to], capture_output=True, text=True, cwd=r.checkout)
     if checked.returncode != 0:
@@ -1348,7 +1469,10 @@ def the_workflow_has_no_accept_input(tmp):
 
 CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed,
          a_reviewed_stop_deploys_with_no_dispatch_and_no_issue, a_reviewed_stop_description_fits_the_deployment_api,
+         every_reviewed_stop_note_survives_in_the_deployment_payload,
          a_blocking_stop_opens_one_plan_issue_per_head,
+         a_plan_after_an_input_error_on_the_same_head_opens_its_own_issue,
+         a_plan_issue_that_cannot_be_opened_fails_the_run_and_launches_nothing,
          a_plan_issue_does_not_stop_a_later_head, an_old_plan_halt_issue_does_not_stop_a_run, the_runner_closes_no_issue,
          a_classifier_error_opens_a_plan_issue_not_a_halt, a_failed_rollout_still_opens_a_halt_that_blocks,
          stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
@@ -1379,7 +1503,7 @@ def main():
     print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue and ignores legacy plan halts; "
           f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; finds the stack release across pages and never falls back once deployments exist; "
           f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, and ends 1 with no halt on failed evidence or a failed snapshot run, never starting one twice; "
-          f"deploys a reviewed stop with NOTE lines and no issue and a fitted deployment description, opens one per-head deploy-plan issue for a blocking stop or classifier error, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
+          f"deploys a reviewed stop with NOTE lines in the run log and payload and no issue and a kind/id/count deployment description, opens one deploy-plan issue per head and kind for a blocking stop or classifier error, fails the run without launching when a plan issue cannot be opened, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"keeps the full log on the runner and only scrubbed step lines in the Actions log; a failure, a breach or a log that could not be written opens a halt with the rollout id, the step, a reason code, the run link and the log path and nothing more; "
           f"deploy-pilot.yml runs only for main with no accept input; and it deploys a reviewed real unit and chrony change with notes through the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
 
