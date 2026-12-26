@@ -14,6 +14,7 @@ STOP_USD = Decimal(100)
 SCALE = Decimal(10) ** 18
 CAP_NAMES = ("deposit_day", "day", "exchange_day", "net")
 ASSETS = ("BTC", "USDT")
+V15_CAPS = {"BTC": 50_000, "USDT": 20_000_000}
 TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 FLAGS = {
@@ -322,6 +323,10 @@ def caps_equal(current, previous):
     return all(current[asset][cap] == previous[asset][cap] for asset in ASSETS for cap in CAP_NAMES)
 
 
+def within_v15_caps(limits):
+    return all(limits[asset][cap] <= V15_CAPS[asset] for asset in ASSETS for cap in CAP_NAMES)
+
+
 def check_v21(docs, errors):
     err = input_error(errors, "stack")
     if err:
@@ -386,6 +391,11 @@ def check_v25(docs, errors):
         return f"{narrowing_count} narrowing limits_changed records exist, not one"
     if not last_narrowing:
         return "the narrowing limits_changed is not in force"
+    if not within_v15_caps(journal["launch_limits"]):
+        return "the launch limits are over V15's caps"
+    in_force = journal["limits_changes"][-1]["limits"]
+    if not within_v15_caps(in_force):
+        return "the limits in force are over V15's caps"
     return None
 
 
@@ -399,6 +409,8 @@ def price_failure(docs, errors):
             return f"price source {label} is dated in the future"
         if docs["now"] - when > PRICE_MAX_AGE:
             return f"price source {label} is older than 5 minutes"
+    if docs["prices_a"]["source"] == docs["prices_b"]["source"]:
+        return f"both price sources name {docs['prices_a']['source']!r}"
     return None
 
 
@@ -432,6 +444,8 @@ def check_v27(docs, errors):
         return "the owner's approval is not given"
     if approval["launch_hash"] != docs["journal"]["launch_hash"]:
         return "the approval names another launch hash"
+    if approval["time"] > docs["now"]:
+        return "the approval is dated in the future"
     return None
 
 
@@ -475,6 +489,8 @@ def check_v210(docs, errors):
         return "the owner's go is not recorded"
     if go["transfer_id"] != docs["funding"]["transfer_id"]:
         return "the go names another transfer"
+    if go["time"] > docs["now"]:
+        return "the go is dated in the future"
     return None
 
 
@@ -484,7 +500,10 @@ def check_v211(docs, errors):
         return err
     rehearsals = docs["rehearsals"]
     bad = [name for name in ("dress", "recovery") if not rehearsals[name]["passed"]]
-    return "not passed: " + ", ".join(bad) if bad else None
+    if bad:
+        return "not passed: " + ", ".join(bad)
+    future = [name for name in ("dress", "recovery") if rehearsals[name]["time"] > docs["now"]]
+    return "dated in the future: " + ", ".join(future) if future else None
 
 
 def check_v212(docs, errors):
@@ -502,13 +521,16 @@ def check_v212(docs, errors):
 
 
 def check_v163(docs, errors):
-    err = input_error(errors, "stack")
+    err = input_error(errors, "stack", "funding")
     if err:
         return err
     fee = docs["stack"]["max_fee_per_gas_wei"]
     total = GAS_UNITS * fee
     if total > ETH_HOUSE_OK_WEI:
         return f"111,000 x F = {total} wei passes 0.005 ETH ({ETH_HOUSE_OK_WEI} wei)"
+    house = docs["funding"]["eth_house_wei"]
+    if total > house:
+        return f"111,000 x F = {total} wei passes the planned ETH house funding ({house} wei)"
     return None
 
 
