@@ -625,7 +625,16 @@ def main_flow(run):
         fail(f"the second factor screen shows no TOTP secret as text: {secret!r}")
     if page.locator("a[href^='otpauth:'], img").count():
         fail("the second factor screen carries an otpauth link or an img element")
-    expect(page.get_by_role("img", name="Authenticator key as a QR image")).to_be_visible()
+    qr = page.get_by_role("img", name="Authenticator key as a QR image")
+    try:
+        expect(qr).to_be_visible()
+    except Exception as e:
+        vendor = []
+        for r in run.requests:
+            if "/vendor/qrcode.js" in r.url:
+                record = run.timeline.get(id(r)) or {}
+                vendor.append({"url": r.url, "status": record.get("status"), "error": record.get("error"), "finished": record.get("finished") is not None})
+        fail(f"the Authenticator QR image is missing on the second factor screen: {type(e).__name__}: {e}; typeof qrcode is {page.evaluate('typeof qrcode')!r}; vendor requests {vendor}; console {run.console[-5:]}; CSP {run.csp}")
     step = step_after(0)
     page.get_by_label("Code").fill(totp(secret, step))
     page.get_by_role("button", name="Enrol").click()
