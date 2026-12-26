@@ -579,7 +579,8 @@ async fn a_start_after_a_recorded_breach_is_refused() {
     assert!(message.contains(&key(3).to_string()), "{message}");
     assert!(message.contains("recorded"), "{message}");
     assert!(
-        message.contains("docs/pilot-runbook.md") && message.contains("A recorded archive breach"),
+        message.contains("the pilot runbook (kept in the private operations repository)")
+            && message.contains("A recorded archive breach"),
         "the refusal names the runbook section the operator follows: {message}"
     );
 }

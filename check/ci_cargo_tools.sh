@@ -6,8 +6,8 @@ shopt -s inherit_errexit
 for t in tar sha256sum mktemp awk cp; do
   command -v "$t" >/dev/null || { echo "$t is required" >&2; exit 1; }
 done
-: "${FBX_CI_TOOLS:?FBX_CI_TOOLS is required: check/ci_slot.sh sets the tool home of the slot}"
-cargo_home="${CARGO_HOME:?CARGO_HOME is required: check/ci_slot.sh sets the Cargo home of the slot}"
+: "${FBX_CI_TOOLS:?FBX_CI_TOOLS is required: the runner slot setup sets the tool home of the slot}"
+cargo_home="${CARGO_HOME:?CARGO_HOME is required: the runner slot setup sets the Cargo home of the slot}"
 here="$(cd "$(dirname "$0")" && pwd)"
 pins="$1"
 shift

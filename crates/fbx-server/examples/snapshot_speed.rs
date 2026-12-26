@@ -1,10 +1,10 @@
-//! The hourly snapshot at the sizes it is held to (plan 1zz S1b, "Format 2 finding 2026-12-12"),
+//! The hourly snapshot at the sizes it is held to (plan 1zz S1b),
 //! each snapshotted as the writer does: encoded and checked, its digest taken, then compressed
 //! with zstd; then decompressed under `SNAPSHOT_BYTES_MAX` and decoded back, as a start would.
 //!
-//! - Encoding 3, the encoding of a journal launched without custody terms, as the pilot's is:
-//!   the published encoding-3 state with 2,090,000 more batch entries (the pilot's object of
-//!   77.5 MB on 2026-12-11) and 1,000 filled orders naming the newest batch. Encode plus compress
+//! - Encoding 3, the encoding of a journal launched without custody terms: the published
+//!   encoding-3 state with 2,090,000 more batch entries and 1,000 filled orders naming the
+//!   newest batch. Encode plus compress
 //!   must take less than the server loop's step, `fbx_budget::WEDGED`.
 //! - Encoding 4, the encoding of a journal launched with custody terms: the published encoding-4
 //!   state with [`FORMAT_2_LIMIT`] more batch entries, the supported limit of a format-2 journal
@@ -16,8 +16,8 @@
 //!   state pruned, a snapshot after the switch, inside half of `WEDGED`.
 //!
 //! Each run's peak memory, the process's high-water mark from a reset before the run, must be at
-//! most half of the pilot host's 2 GiB (a t3.small), leaving the other half to everything else
-//! the host runs. Exits 1 if any bound is broken or the peak cannot be read.
+//! most half of a 2 GiB host's memory, leaving the other half to everything else the host
+//! runs. Exits 1 if any bound is broken or the peak cannot be read.
 //!
 //! `cargo run --release --locked -p fbx-server --example snapshot_speed` runs every check, encoding
 //! 4 first, then the switch and the pruned book, before encoding 3's larger state has grown the
@@ -156,7 +156,7 @@ fn run(check: &Check) -> Result<bool, String> {
     if peak > PEAK_MEMORY_BYTES {
         println!(
             "FAIL encoding {}: the peak memory {peak} bytes is over {PEAK_MEMORY_BYTES} bytes, \
-             half the pilot host's",
+             half a 2 GiB host's",
             check.form.name()
         );
         good = false;

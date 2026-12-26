@@ -9,7 +9,7 @@ sys.path.insert(0, str(HERE))
 import custody_driver as cd
 import kratos_flows as k
 import page_e2e
-import pilot_identity_local as pil
+import identity_local as pil
 
 DEST = "tb1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkgkkf5"
 ADDRESS_READS = 20

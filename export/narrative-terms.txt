@@ -1,0 +1,38 @@
+vulnerab
+exploit
+bypass
+incident
+weakness
+unfixed
+not yet fixed
+known (issue|bug|hole)
+attack
+CVE-\d
+backdoor
+compromis
+\bflaw
+\bleak
+abuse
+security hole
+zero.day
+unpatched
+loophole
+\bsteal
+(was|went) down
+post.?mortem
+root cause
+hotfix
+lost (funds|money|coins)
+double.spend
+exfiltrat
+privilege escalation
+(outage|breach).{0,40}(20\d\d-\d\d-\d\d|\b1[0-2]-[0-3]\d\b)
+pilot.{0,80}\b\d+(\.\d+)? ?(MB|GB|MiB|GiB)\b
+\b\d+(\.\d+)? ?(MB|GB|MiB|GiB|KiB|records?|entries|batches|orders) (a|per) day
+\b\d+(\.\d+)? ?(MB|GB|MiB|GiB) on 20\d\d-\d\d-\d\d
+reach(es)? (this|the|its) (limit|cap|ceiling)
+days until
+in about \d+ days
+t3\.(nano|micro|small|medium|large|xlarge)
+pilot's .{0,40}20\d\d-\d\d-\d\d
+20\d\d-\d\d-\d\d.{0,40}pilot's

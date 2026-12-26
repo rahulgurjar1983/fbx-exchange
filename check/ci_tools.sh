@@ -11,7 +11,7 @@ for t in curl sha256sum tar git du find; do
 done
 
 here="$(cd "$(dirname "$0")" && pwd)"
-tools="${FBX_CI_TOOLS:?FBX_CI_TOOLS is required: check/ci_slot.sh sets the tool home of the slot}"
+tools="${FBX_CI_TOOLS:?FBX_CI_TOOLS is required: the runner slot setup sets the tool home of the slot}"
 run="${RUNNER_TEMP:-$(mktemp -d)}/fbx-ci"
 rm -rf "$run"
 mkdir -p "$tools/downloads" "$run"

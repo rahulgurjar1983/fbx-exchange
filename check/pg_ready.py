@@ -63,7 +63,7 @@ def main():
         try:
             docker("rm", "-f", name, check=False)
         except subprocess.TimeoutExpired:
-            print(f"{name} was not removed in 120 s; it is labelled fbx.test-env.root, so check/ci_cleanup.sh removes it", file=sys.stderr)
+            print(f"{name} was not removed in 120 s; it is labelled fbx.test-env.root, so the runner's clean-up removes it", file=sys.stderr)
 
 
 if __name__ == "__main__":

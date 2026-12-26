@@ -407,11 +407,11 @@ def main():
         claim("D12 pins", ci_versions.get("cargo-audit") == env.get("CARGO_AUDIT_VERSION") and ci_versions.get("cargo-deny") == env.get("CARGO_DENY_VERSION") and daily == [["cargo-audit@$CARGO_AUDIT_VERSION", "cargo-deny@$CARGO_DENY_VERSION"]] and used == [], f"ci.yml {ci_versions}, daily audit {env}, its cargo tools {daily}, install-action steps {used}")
         jobs = wf.get("jobs", {})
         writers = sorted(j for j, spec in jobs.items() if (spec.get("permissions") or {}).get("issues") == "write")
-        claim("D12 writers", writers == ["daily-audit-file"] and wf.get("permissions") == {"contents": "read"}, f"issues: write on {writers}, top permissions {wf.get('permissions')}")
-        filing = jobs.get("daily-audit-file", {})
-        claim("D12 filing runs", filing.get("needs") == "daily-audit" and "!cancelled()" in str(filing.get("if")), f"needs {filing.get('needs')}, if {filing.get('if')}")
+        filing = sorted(j for j in jobs if j.endswith("-file"))
+        claim("D12 writers", writers == filing and wf.get("permissions") == {"contents": "read"}, f"issues: write on {writers}, filing jobs {filing}, top permissions {wf.get('permissions')}")
+        claim("D12 filing runs", all(jobs[j].get("needs") == "daily-audit" and "!cancelled()" in str(jobs[j].get("if")) for j in filing), f"filing jobs {[(j, jobs[j].get('needs'), jobs[j].get('if')) for j in filing]}")
         main_only = {j: "github.ref == 'refs/heads/main'" in str(spec.get("if")) for j, spec in jobs.items()}
-        claim("D12 main only", main_only == {"daily-audit": True, "daily-audit-file": True}, f"jobs gated on main {main_only}")
+        claim("D12 main only", "daily-audit" in main_only and all(main_only.values()), f"jobs gated on main {main_only}")
         triggers = wf.get("on", wf.get(True, {}))
         claim("D12 triggers", sorted(triggers) == ["schedule", "workflow_dispatch"], f"triggers {triggers}")
 

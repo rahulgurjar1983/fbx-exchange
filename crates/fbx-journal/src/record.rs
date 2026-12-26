@@ -856,9 +856,9 @@ impl Body {
 /// section 1). Every record of a generation carries its first record's format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RecordFormat {
-    /// Record format 1 (`specs/001a-record-format-1.md`).
+    /// Record format 1 (spec 1a, kept in the private operations repository).
     One,
-    /// Record format 2 (`specs/001c-record-format-2.md`): custody.
+    /// Record format 2 (spec 1c, kept in the private operations repository): custody.
     Two,
 }
 

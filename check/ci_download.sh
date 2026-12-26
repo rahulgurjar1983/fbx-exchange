@@ -5,7 +5,7 @@ set -euo pipefail
 for t in curl sha256sum mktemp; do
   command -v "$t" >/dev/null || { echo "$t is required" >&2; exit 1; }
 done
-tools="${FBX_CI_TOOLS:?FBX_CI_TOOLS is required: check/ci_slot.sh sets the tool home of the slot}"
+tools="${FBX_CI_TOOLS:?FBX_CI_TOOLS is required: the runner slot setup sets the tool home of the slot}"
 url="$1" sha="$2" out="$tools/downloads/$3"
 mkdir -p "$tools/downloads"
 if [ -f "$out" ]; then

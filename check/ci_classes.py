@@ -7,6 +7,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TABLE = HERE / "ci_classes.toml"
+PRIVATE = "ci_classes.private.toml"
 FULL = "full"
 MAIN = "main"
 SCHEDULED = "scheduled"
@@ -23,11 +24,26 @@ def literal(entry):
         and ".." not in parts and "" not in parts and entry == entry.strip()
 
 
-def load(path=TABLE):
+def read(path):
     try:
-        data = tomllib.loads(Path(path).read_text())
+        return tomllib.loads(Path(path).read_text())
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         raise TableError(f"{path}: unreadable: {e}") from e
+
+
+def load(path=TABLE):
+    data = read(path)
+    extension = Path(path).with_name(PRIVATE)
+    if extension.exists() and set(data) != {"classes", "paths"}:
+        raise TableError(f"{path}: has tables {sorted(data)}, not only classes and paths")
+    if extension.exists():
+        more = read(extension)
+        if more.get("extends") != Path(path).name or not isinstance(more.get("classes", {}), dict) or not isinstance(more.get("paths", {}), dict) \
+                or set(more) - {"extends", "classes", "paths"}:
+            raise TableError(f"{extension}: needs extends = \"{Path(path).name}\" and only [classes] and [paths] tables")
+        if isinstance(data.get("classes"), dict) and isinstance(data.get("paths"), dict):
+            data = {"classes": {**data["classes"], **more.get("classes", {})}, "paths": {**data["paths"], **more.get("paths", {})}}
+        path = f"{path} extended by {extension.name}"
     found = structure_problems(data)
     if found:
         raise TableError(f"{path}: " + "; ".join(found))

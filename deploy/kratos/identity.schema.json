@@ -1,5 +1,4 @@
 {
-  "$id": "https://fbatchex.com/schemas/identity.schema.json",
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "FBX identity",
   "type": "object",

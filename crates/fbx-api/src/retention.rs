@@ -110,7 +110,7 @@ impl std::fmt::Display for ExpiryRefused {
             Self::Missing => f.write_str(
                 "FBX_ARCHIVE_EXPIRY_DAYS must be set outside production: the days after which the \
                  records bucket's lifecycle expires an object (certification: test_expiry_days in \
-                 deploy/aws/terraform/pilot/stack.tf; a MinIO stack: 2); without it the archive \
+                 the pilot Terraform, kept in the private operations repository; a MinIO stack: 2); without it the archive \
                  walk takes an expired segment for a breach and stops trading (plan 1j section 4.2)",
             ),
         }

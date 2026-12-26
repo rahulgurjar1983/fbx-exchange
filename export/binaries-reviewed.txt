@@ -1,0 +1,1 @@
+fuzz/regressions/chain_replay/w6-zero-reference-dropped	9ffef7bcf839de213d2bf68312f1203eb52ca540de1fc662468ec40653792184	a libFuzzer input for the chain_replay target (regression w6, a fixed bug): raw bytes the target replays; it decodes to no text

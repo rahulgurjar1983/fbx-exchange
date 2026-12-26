@@ -1,0 +1,84 @@
+name: fuzz-journal
+
+on:
+  schedule:
+    - cron: "23 13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-journal
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc check/ci_step_shell.sh {0}
+
+env:
+  FUZZ_NIGHTLY: nightly-2026-08-04
+  CARGO_FUZZ_VERSION: 0.13.2
+  CARGO_TERM_COLOR: never
+
+jobs:
+  fuzz-journal:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    outputs:
+      outcome: ${{ steps.minimise.outputs.outcome || steps.run.outputs.outcome }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - name: the fuzz home at the path the run expects, owned by the runner user
+        timeout-minutes: 1
+        run: |
+          sudo mkdir -p /srv/data/fbx-fuzz
+          sudo chown "$(id -u):$(id -g)" /srv/data/fbx-fuzz
+          df -h /srv/data/fbx-fuzz | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: restore the corpus the last run on main saved
+        timeout-minutes: 10
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /srv/data/fbx-fuzz
+          key: fuzz-journal-home-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-journal-home-
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        timeout-minutes: 10
+        with:
+          toolchain: ${{ env.FUZZ_NIGHTLY }}
+      - name: cargo-fuzz, pinned
+        timeout-minutes: 12
+        run: cargo "+$FUZZ_NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - name: the time box per journal target on the corpus kept in the fuzz home, then the outcome
+        id: run
+        timeout-minutes: 235
+        run: |
+          python3 -I check/fuzz_journal.py run "$RUNNER_TEMP/fuzz-journal-outcome.json"
+          echo "outcome=$(cat "$RUNNER_TEMP/fuzz-journal-outcome.json")" >> "$GITHUB_OUTPUT"
+        env:
+          FBX_FUZZ_HOME: /srv/data/fbx-fuzz
+          FBX_FUZZ_TIME_BOX: "12000"
+      - name: minimise the corpora and the crash inputs, within their budgets
+        id: minimise
+        timeout-minutes: 40
+        run: |
+          python3 -I check/fuzz_journal.py minimise "$RUNNER_TEMP/fuzz-journal-outcome.json"
+          echo "outcome=$(cat "$RUNNER_TEMP/fuzz-journal-outcome.json")" >> "$GITHUB_OUTPUT"
+          { echo '```json'; cat "$RUNNER_TEMP/fuzz-journal-outcome.json"; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          FBX_FUZZ_HOME: /srv/data/fbx-fuzz
+      - name: save the corpus for the next run on main, even when this run found a crash
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /srv/data/fbx-fuzz
+          key: fuzz-journal-home-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: no crash, hang or limit, and every part finished
+        timeout-minutes: 2
+        run: python3 -I check/fuzz_journal.py verdict "$RUNNER_TEMP/fuzz-journal-outcome.json"

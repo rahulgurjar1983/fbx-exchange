@@ -691,7 +691,7 @@ impl Writer {
         })? {
             self.startup_audit = StartupAudit::BreachLatched;
             eprintln!(
-                "The exchange will refuse rail resumes while the archive breach marker at {} is present. Follow the recovery steps in docs/pilot-runbook.md.",
+                "The exchange will refuse rail resumes while the archive breach marker at {} is present. Follow the recovery steps in the pilot runbook (kept in the private operations repository).",
                 path.display()
             );
         }

@@ -134,15 +134,16 @@ if sys.argv[1:2] != ["api"] or len(sys.argv) != 3 or sys.argv[2] not in answers:
     sys.exit(f"gh: Not Found (HTTP 404) {sys.argv[1:]}")
 print(json.dumps(answers[sys.argv[2]]))
 """
-EVIDENCE_FILES = ("ci_release_evidence.sh", "ci_release_evidence.py", "ci_classes.py", "ci_classes.toml")
+EVIDENCE_FILES = ("ci_release_evidence.sh", "ci_release_evidence.py", "ci_classes.py", "ci_classes.toml", "ci_classes.private.toml")
 GH_REPO = "repos/{owner}/{repo}"
 GH_RUNS = f"{GH_REPO}/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100"
 GH_SNAPSHOT_RUNS = f"{GH_REPO}/actions/workflows/upgrade-snapshots.yml/runs?branch=main&status=completed&per_page=100"
 
 
 def full_jobs():
-    import tomllib
-    return ["changes", "docs", "ci-gate", *tomllib.loads((ROOT / "check" / "ci_classes.toml").read_text())["classes"]["full"]]
+    sys.path.insert(0, str(ROOT / "check"))
+    import ci_classes
+    return ["changes", "docs", "ci-gate", *ci_classes.load(ROOT / "check" / "ci_classes.toml")[0]["full"]]
 
 
 def evidence(green=True, sha=COMMIT, snapshots=True):

@@ -385,7 +385,7 @@ def coverage():
     fails += [f"the model names Compose service {s}, which no Compose file has" for s in sorted(set(services) - found_services)]
     jobs = named(model, "ci")
     found_jobs = set()
-    for f in yaml_files([".github/workflows/*.yml", ".github/workflows/*.yaml"]):
+    for f in sorted(p for pat in (".github/workflows/*.yml", ".github/workflows/*.yaml") for p in ROOT.glob(pat)):
         for j in sorted(mapping(f, load_yaml(f), "jobs")):
             found_jobs.add(j)
             if j not in jobs:

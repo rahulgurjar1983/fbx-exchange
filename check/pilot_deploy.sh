@@ -609,6 +609,8 @@ else:
         problems.append("the stanza task must run whenever the stack runs and fail the play if pgBackRest refuses")
 if "database-backup.sh stanza" not in runbook:
     problems.append("the runbook does not say the play creates the stanza so a new host archives WAL from its first start")
+if "A test journal that ran with `FBX_BACKUP_POSITION=primary` is never recovered from backup: a region loss ends it (spec 1c, 'The recovery cut')." not in " ".join(runbook.split()):
+    problems.append("the runbook's Operating the pilot section does not say a primary test journal ends at a region loss")
 if problems:
     for p in problems:
         print(f"FAIL: {p}")

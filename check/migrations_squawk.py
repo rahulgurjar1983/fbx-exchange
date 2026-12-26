@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,24 +22,24 @@ A = "crates/fbx-api/migrations"
 I = "crates/fbx-io/migrations"
 BASELINE = {
     f"{A}/V5__production_keys.sql": {
-        "adding-not-nullable-field": "already applied on every database; api_key is a small table",
-        "ban-drop-column": "already applied on every database; the file replaces the column it drops",
-        "constraint-missing-not-valid": "already applied on every database; already applied; CHECK on the small api_key table",
-        "disallowed-unique-constraint": "already applied on every database; unique on the small api_key table",
+        "adding-not-nullable-field": (1, "already applied on every database; api_key is a small table"),
+        "ban-drop-column": (1, "already applied on every database; the file replaces the column it drops"),
+        "constraint-missing-not-valid": (2, "already applied on every database; CHECK constraints on the small api_key table"),
+        "disallowed-unique-constraint": (1, "already applied on every database; unique on the small api_key table"),
     },
-    f"{A}/V6__key_origin.sql": {"constraint-missing-not-valid": "already applied; CHECK on the small api_key table"},
-    f"{A}/V7__production_key_request.sql": {"constraint-missing-not-valid": "already applied; CHECK on a small key-request table"},
-    f"{A}/V8__pending_key_changes.sql": {"constraint-missing-not-valid": "already applied; CHECK on a small pending-change table"},
-    f"{A}/V9__pending_change_position.sql": {"constraint-missing-not-valid": "already applied; CHECK on a small pending-change table"},
-    f"{I}/V4__journal_account_index.sql": {"require-concurrent-index-creation": "already applied on every database; edited never"},
-    f"{I}/V5__journal_recovery_index.sql": {"require-concurrent-index-creation": "already applied on every database; edited never"},
+    f"{A}/V6__key_origin.sql": {"constraint-missing-not-valid": (1, "already applied; CHECK on the small api_key table")},
+    f"{A}/V7__production_key_request.sql": {"constraint-missing-not-valid": (1, "already applied; CHECK on a small key-request table")},
+    f"{A}/V8__pending_key_changes.sql": {"constraint-missing-not-valid": (1, "already applied; CHECK on a small pending-change table")},
+    f"{A}/V9__pending_change_position.sql": {"constraint-missing-not-valid": (1, "already applied; CHECK on a small pending-change table")},
+    f"{I}/V4__journal_account_index.sql": {"require-concurrent-index-creation": (1, "already applied on every database; edited never")},
+    f"{I}/V5__journal_recovery_index.sql": {"require-concurrent-index-creation": (1, "already applied on every database; edited never")},
     f"{I}/V6__record_format_1.sql": {
-        "adding-field-with-default": "already applied on every database; edited never",
-        "require-concurrent-index-creation": "already applied on every database; edited never",
+        "adding-field-with-default": (1, "already applied on every database; edited never"),
+        "require-concurrent-index-creation": (1, "already applied on every database; edited never"),
     },
-    f"{I}/V12__restore_reads.sql": {"require-concurrent-index-creation": "already applied; index on the restore table"},
-    f"{I}/V16__segment_last_index.sql": {"require-concurrent-index-creation": "already applied; index on the segment table, one row per segment"},
-    f"{I}/V19__archive_walk.sql": {"adding-field-with-default": "already applied; default on the segment table, one row per segment"},
+    f"{I}/V12__restore_reads.sql": {"require-concurrent-index-creation": (1, "already applied; index on the restore table")},
+    f"{I}/V16__segment_last_index.sql": {"require-concurrent-index-creation": (1, "already applied; index on the segment table, one row per segment")},
+    f"{I}/V19__archive_walk.sql": {"adding-field-with-default": (1, "already applied; default on the segment table, one row per segment")},
 }
 
 
@@ -56,7 +57,7 @@ def lint(root, binary):
         found = json.loads(run.stdout or "[]")
     except json.JSONDecodeError as e:
         raise RuntimeError(f"squawk printed no JSON: {e}: {run.stderr.strip()}")
-    return files, {(f["file"], f["rule_name"]) for f in found}
+    return files, Counter((f["file"], f["rule_name"]) for f in found)
 
 
 def check(root, binary):
@@ -65,14 +66,19 @@ def check(root, binary):
     except RuntimeError as e:
         return [str(e)], 0
     problems = []
-    allowed = {(f, r) for f, rules in BASELINE.items() for r in rules}
-    for f, r in sorted(found - allowed):
-        problems.append(f"{f} trips {r}: fix the migration, or if it is safe on this database add it to BASELINE with a reason")
-    for f, r in sorted(allowed - found):
+    allowed = {(f, r): n for f, rules in BASELINE.items() for r, (n, _) in rules.items()}
+    for (f, r), got in sorted(found.items()):
+        want = allowed.get((f, r), 0)
+        if got > want:
+            problems.append(f"{f} trips {r} {got} times, BASELINE allows {want}: fix the migration, or if it is safe on this database add it to BASELINE with a reason")
+    for (f, r), want in sorted(allowed.items()):
+        got = found.get((f, r), 0)
+        if got >= want:
+            continue
         if f not in files:
             problems.append(f"baseline entry {f} {r} no longer applies: the file is gone")
         else:
-            problems.append(f"baseline entry {f} {r} no longer trips: remove it from BASELINE")
+            problems.append(f"baseline entry {f} {r} trips {got} times, BASELINE expects {want}: lower or remove it")
     return problems, len(files)
 
 
@@ -95,7 +101,7 @@ def main():
         print(f"FAIL: {p}")
     if problems:
         return 1
-    print(f"PASS migrations_squawk: squawk {want} (PostgreSQL {PG_VERSION}) linted {linted} migrations in both directories; every finding is in the {sum(len(v) for v in BASELINE.values())}-entry baseline and every baseline entry still trips; {len(EXCLUDED)} rules excluded by name")
+    print(f"PASS migrations_squawk: squawk {want} (PostgreSQL {PG_VERSION}) linted {linted} migrations in both directories; every finding is in the {sum(n for rules in BASELINE.values() for n, _ in rules.values())}-entry baseline and every baseline entry still trips; {len(EXCLUDED)} rules excluded by name")
     return 0
 
 

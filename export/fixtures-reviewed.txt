@@ -1,0 +1,71 @@
+ip	check/fixtures/trusted-chronyc	2	1cf319ad8aff9d38	the Amazon Time Sync link-local address, published by AWS, in clock fixtures
+gitleaks	check/journal_lines_selftest.py	322	8056bb4822c29ecb	the deterministic first contract a Hardhat/Anvil dev account deploys (the Sepolia test token), flagged as generic-api-key
+key	check/journal_lines_selftest.py	722	5f28f2f3d5af6954	a vector operator Ed25519 secret (public key e785...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+key	check/journal_lines_selftest.py	722	cb426bde37900422	a vector operator Ed25519 secret (public key 792b...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+gitleaks	check/journal_lines_selftest.py	1677	5881fe77cbc735ec	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	check/minio_lock_race.sh	60	c729e7b38a7e960a	false positive: a curl health probe with no credential
+gitleaks	check/page_e2e.py	31	4b8fbeb169eea0d1	the deterministic first contract a Hardhat/Anvil dev account deploys (the Sepolia test token), flagged as generic-api-key
+gitleaks	check/page_e2e/waits_selftest.py	48	25382e657e41d056	a made-up logout token in a timing selftest
+gitleaks	check/snapshot_encoding_4_ambiguous_state.json	42	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_house_state.json	42	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_kill_switches_recovered_state.json	42	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_kill_switches_rehearsal_state.json	42	cfaf50900bc3ca48	the house journey test token contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_kill_switches_state.json	42	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_mainnet_early_state.json	42	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_mainnet_early_zr_state.json	42	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_mainnet_edge_state.json	122	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_mainnet_state.json	42	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_nonce_control_state.json	42	cfaf50900bc3ca48	the house journey test token contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_pilot_eth_state.json	122	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_rehearsal_house_state.json	42	cfaf50900bc3ca48	the house journey test token contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_rehearsal_state.json	42	cfaf50900bc3ca48	the house journey test token contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_4_state.json	411	8056bb4822c29ecb	the deterministic first contract a Hardhat/Anvil dev account deploys (the Sepolia test token), flagged as generic-api-key
+gitleaks	check/snapshot_encoding_5_ambiguous_state.json	42	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	check/snapshot_encoding_5_open_state.json	418	8056bb4822c29ecb	the deterministic first contract a Hardhat/Anvil dev account deploys (the Sepolia test token), flagged as generic-api-key
+gitleaks	check/snapshot_encoding_5_rotation_state.json	314	8056bb4822c29ecb	the deterministic first contract a Hardhat/Anvil dev account deploys (the Sepolia test token), flagged as generic-api-key
+gitleaks	check/snapshot_encoding_5_sealed_state.json	390	8056bb4822c29ecb	the deterministic first contract a Hardhat/Anvil dev account deploys (the Sepolia test token), flagged as generic-api-key
+gitleaks	check/snapshot_encoding_5_switch_state.json	78	8056bb4822c29ecb	the deterministic first contract a Hardhat/Anvil dev account deploys (the Sepolia test token), flagged as generic-api-key
+gitleaks	check/test_env_parallel.sh	30	8e73e74c21a3c11d	false positive: a curl health probe with no credential
+ip	crates/fbx-api/tests/binary.rs	36	1cf319ad8aff9d38	the Amazon Time Sync link-local address, published by AWS, in clock fixtures
+ip	crates/fbx-api/tests/binary.rs	4277	fc0692677768147a	the RFC 1918 range 10.0.0.0/8 as a CIDR in IP-allowlist tests, not a host
+ip	crates/fbx-api/tests/binary.rs	4496	fc0692677768147a	the RFC 1918 range 10.0.0.0/8 as a CIDR in IP-allowlist tests, not a host
+ip	crates/fbx-api/tests/binary.rs	4498	fc0692677768147a	the RFC 1918 range 10.0.0.0/8 as a CIDR in IP-allowlist tests, not a host
+ip	crates/fbx-api/tests/chrony.rs	10	1cf319ad8aff9d38	the Amazon Time Sync link-local address, published by AWS, in clock fixtures
+gitleaks	crates/fbx-api/tests/fixtures/watch_without_resolutions_usdt.json	1	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	crates/fbx-api/tests/fixtures/watch_without_resolutions_usdt.json	1	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	crates/fbx-api/tests/fixtures/watch_without_resolutions_usdt.json	1	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+key	crates/fbx-api/tests/house_journey/mod.rs	284	dded838a00a008de	Hardhat/Anvil default account #2 secret, published in Hardhat's docs; derives 0x3C44...93BC
+gitleaks	crates/fbx-api/tests/house_routes/mod.rs	980	00c1edc2668f033e	Hardhat/Anvil default account #0 secret, published in Hardhat's docs; derives 0xf39F...2266
+key	crates/fbx-api/tests/house_routes/mod.rs	980	464dfce84394849b	Hardhat/Anvil default account #0 secret, published in Hardhat's docs; derives 0xf39F...2266
+key	crates/fbx-api/tests/house_routes/mod.rs	1320	464dfce84394849b	Hardhat/Anvil default account #0 secret, published in Hardhat's docs; derives 0xf39F...2266
+ip	crates/fbx-api/tests/http.rs	966	fc0692677768147a	the RFC 1918 range 10.0.0.0/8 as a CIDR in IP-allowlist tests, not a host
+ip	crates/fbx-api/tests/http.rs	1250	fc0692677768147a	the RFC 1918 range 10.0.0.0/8 as a CIDR in IP-allowlist tests, not a host
+ip	crates/fbx-api/tests/http.rs	2023	fc0692677768147a	the RFC 1918 range 10.0.0.0/8 as a CIDR in IP-allowlist tests, not a host
+gitleaks	crates/fbx-api/tests/http.rs	17239	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+ip	crates/fbx-api/tests/recover_at.rs	29	1cf319ad8aff9d38	the Amazon Time Sync link-local address, published by AWS, in clock fixtures
+gitleaks	crates/fbx-io/tests/support/append_cases.rs	255	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	crates/fbx-io/tests/support/append_cases.rs	256	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+gitleaks	crates/fbx-journal/tests/format2.rs	1196	2d493cedf363a3dc	Tether's public mainnet USDT contract address, flagged as generic-api-key
+ip	crates/fbx-journal/tests/format2_lines.rs	1301	b5bb35ff09ab41c7	a placeholder IPv4-mapped range in a canonical-form test
+ip	crates/fbx-journal/tests/format2_lines.rs	1302	8f22724f6e4dcd53	the same placeholder in its non-canonical hex form, which the test refuses
+ip	crates/fbx-journal/tests/format2_lines.rs	1303	b5bb35ff09ab41c7	a placeholder IPv4-mapped range in a canonical-form test
+ip	crates/fbx-journal/tests/format2_lines.rs	1304	8f22724f6e4dcd53	the same placeholder in its non-canonical hex form, which the test refuses
+gitleaks	crates/fbx-journal/tests/pilot_eth_lines.rs	211	4b8fbeb169eea0d1	the deterministic first contract a Hardhat/Anvil dev account deploys (the Sepolia test token), flagged as generic-api-key
+key	crates/fbx-journal/tests/record_lines_faucet.json	3	5f28f2f3d5af6954	a vector operator Ed25519 secret (public key e785...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+key	crates/fbx-journal/tests/record_lines_faucet.json	4	cb426bde37900422	a vector operator Ed25519 secret (public key 792b...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+key	crates/fbx-journal/tests/record_lines_format2.json	3	5f28f2f3d5af6954	a vector operator Ed25519 secret (public key e785...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+key	crates/fbx-journal/tests/record_lines_format2.json	4	cb426bde37900422	a vector operator Ed25519 secret (public key 792b...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+key	crates/fbx-journal/tests/record_lines_kill_switches.json	3	5f28f2f3d5af6954	a vector operator Ed25519 secret (public key e785...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+key	crates/fbx-journal/tests/record_lines_kill_switches.json	4	cb426bde37900422	a vector operator Ed25519 secret (public key 792b...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+key	crates/fbx-journal/tests/record_lines_mainnet.json	3	5f28f2f3d5af6954	a vector operator Ed25519 secret (public key e785...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+key	crates/fbx-journal/tests/record_lines_mainnet.json	4	cb426bde37900422	a vector operator Ed25519 secret (public key 792b...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+key	crates/fbx-journal/tests/record_lines_pilot_eth.json	3	5f28f2f3d5af6954	a vector operator Ed25519 secret (public key e785...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+key	crates/fbx-journal/tests/record_lines_pilot_eth.json	4	cb426bde37900422	a vector operator Ed25519 secret (public key 792b...); matches neither production operator key nor any ssh key on the operator box (checked 2026-12-24)
+key	crates/fbx-journal/tests/transaction_parsers.rs	156	6fdaba07148b6e6c	half the secp256k1 group order, a published curve constant, in a signature-malleability test
+key	crates/fbx-operator/tests/operator.rs	69	634bf85f78ee2c5a	a PEM header literal in a test that builds an OpenSSH key from a fixed in-code seed at run time; no key is stored
+key	crates/fbx-server/src/ledgers/tests/sweeps.rs	15	dded838a00a008de	Hardhat/Anvil default account #2 secret, published in Hardhat's docs; derives 0x3C44...93BC
+gitleaks	deploy/front/site/docs/index.html	113	5161575caff1389f	the API docs' fake key, sequential bytes; the page says the requests use a fake key
+gitleaks	deploy/front/site/docs/index.html	136	5161575caff1389f	the API docs' fake key, sequential bytes; the page says the requests use a fake key
+gitleaks	deploy/front/site/docs/index.html	164	5161575caff1389f	the API docs' fake key, sequential bytes; the page says the requests use a fake key
+gitleaks	deploy/front/site/docs/index.html	203	5161575caff1389f	the API docs' fake key, sequential bytes; the page says the requests use a fake key
+name-digest	check/journal_lines_selftest.py	820	205d715ba6ea4c73	the seven SHA-256 digests in OWNER_WALLET_DIGESTS: digests of the former owner-wallet labels, which contain the owner first name; kept so the vector addresses keep their bytes; accepted by the overseer on 2026-12-25 because the repository is published under the owner organisation, whose handle is his name
