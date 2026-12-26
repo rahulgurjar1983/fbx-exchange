@@ -413,6 +413,12 @@ class Rig:
     def touch(self, name, text=""):
         (self.fake / name).write_text(text)
 
+    def broken_tee(self):
+        real = shutil.which("tee")
+        p = self.bin / "tee"
+        p.write_text(f"#!/bin/sh\n{real} \"$@\"\nexit 1\n")
+        p.chmod(0o755)
+
     def env(self, extra=None, path=None):
         env = {k: v for k, v in os.environ.items() if k not in ("AWS_PROFILE", "GH_TOKEN", "GITHUB_TOKEN", "FBX_DEPLOY_ACCEPT", "FBX_PILOT_RELEASE")}
         env.update(IDENT)
@@ -768,8 +774,9 @@ def stack_failure(tmp):
     if rc != 1 or len(deps) != 1 or deps[0][0] != was or deps[0][1] != ["in_progress", "success"] or (deps[0][2][-1] or "") != f"stack {rid}" \
             or len(issues) != 1 or not issues[0]["title"].startswith("deploy-halt (health finding)") \
             or f"[rollout {rid}]" not in issues[0]["title"] or "reason: snapshot-breach (exit 46)" not in issues[0]["body"] \
+            or "failing step: F2\n" not in issues[0]["body"] or "failing step: all" in issues[0]["body"] \
             or "The new release is live" not in issues[0]["body"] or "This finding needs a person" not in issues[0]["body"]:
-        problems.append(f"a rollout that completed through U12 with a records snapshot breach (exit 46) should record the new release as running and open one halt that says the release is live and the finding needs a person: {rc} {deps} {issues} {out[-300:]}")
+        problems.append(f"a rollout that completed through U12 with a records snapshot breach (exit 46) should record the new release as running and open one halt that says the release is live, the breach step and the finding needs a person: {rc} {deps} {issues} {out[-300:]}")
     else:
         st = b.state()
         st["issues"][0]["state"] = "closed"
@@ -781,6 +788,52 @@ def stack_failure(tmp):
         calls = b.calls("pilot-rollout.sh")
         if rc != 0 or len(calls) != 2 or calls[1]["release"] != was or calls[1]["argv"][2] != nxt or calls[1]["input"]["from"] != was:
             problems.append(f"after a person closed the health-finding halt the next run should deploy from the release that is really running: {rc} {calls[-1:]} {out[-300:]}")
+    h = Rig(tmp / "breach-no-halt")
+    h.touch("pilot-rollout-out", "PASS U12: the record is in /home/runner/.config/fbx/rollout-x.txt\n"
+                                 "CLOSED all: rollout x is closed with a records snapshot breach at F2 (exit 46); the record and the pilot-release pull request say so; not a pass\n")
+    h.touch("pilot-rollout-rc", "46")
+    h.touch("gh-fail-issue-create")
+    rc, out = h.go()
+    deps = deployment_states(h)
+    if rc != 1 or len(deps) != 1 or deps[0][1] != ["in_progress"] or h.state()["issues"]:
+        problems.append(f"when the health-finding halt cannot be opened the new release must not be recorded as successful: {rc} {deps} {h.state()['issues']} {out[-300:]}")
+    s = Rig(tmp / "breach-status-lost")
+    s.touch("pilot-rollout-out", "PASS U12: the record is in /home/runner/.config/fbx/rollout-x.txt\n"
+                                 "CLOSED all: rollout x is closed with a records snapshot breach at F2 (exit 46); the record and the pilot-release pull request say so; not a pass\n")
+    s.touch("pilot-rollout-rc", "46")
+    s.touch("gh-fail-success")
+    rc, out = s.go()
+    dispositions = [st["state"] for d in s.state()["deployments"] for st in d["statuses"]]
+    issues = s.open_issues()
+    if rc != 1 or len(issues) != 1 or not issues[0]["title"].startswith("deploy-halt (health finding)") or "success" in dispositions:
+        problems.append(f"a health-finding halt should exist before the success status is posted: {rc} {dispositions} {issues} {out[-300:]}")
+    q = Rig(tmp / "breach-log-failed")
+    q.touch("pilot-rollout-out", "PASS U12: the record is in /home/runner/.config/fbx/rollout-x.txt\n"
+                                 "CLOSED all: rollout x is closed with a records snapshot breach at F2 (exit 46); the record and the pilot-release pull request say so; not a pass\n")
+    q.touch("pilot-rollout-rc", "46")
+    q.broken_tee()
+    rc, out = q.go()
+    rid = q.calls("pilot-rollout.sh")[0]["argv"][0] if q.calls("pilot-rollout.sh") else "?"
+    was = q.to
+    deps = deployment_states(q)
+    issues = q.open_issues()
+    if rc != 1 or len(deps) != 1 or deps[0][1] != ["in_progress", "success"] or (deps[0][2][-1] or "") != f"stack {rid}" \
+            or len(issues) != 1 or not issues[0]["title"].startswith("deploy-halt (health finding)") \
+            or "reason: snapshot-breach (exit 46)" not in issues[0]["body"] or "failing step: F2\n" not in issues[0]["body"] \
+            or "The new release is live" not in issues[0]["body"]:
+        problems.append(f"an exit-46 rollout closed through U12 with a log write failure should still record the release live and open the health-finding halt: {rc} {deps} {issues} {out[-300:]}")
+    else:
+        st = q.state()
+        st["issues"][0]["state"] = "closed"
+        q.save(st)
+        (q.bin / "tee").unlink()
+        nxt = q.advance()
+        (q.fake / "pilot-rollout-rc").unlink(missing_ok=True)
+        (q.fake / "pilot-rollout-out").unlink(missing_ok=True)
+        rc, out = q.go()
+        calls = q.calls("pilot-rollout.sh")
+        if rc != 0 or len(calls) != 2 or calls[1]["input"]["from"] != was or calls[1]["argv"][2] != nxt:
+            problems.append(f"after a log write failure the next run should start from the live release once the halt is closed: {rc} {calls[-1:]} {out[-300:]}")
     i = Rig(tmp / "breach-incomplete")
     i.touch("pilot-rollout-out", "PASS F1: ok\nSTOP F2: exit 46; the journal shows where; run the same command again to resume\n")
     i.touch("pilot-rollout-rc", "46")
@@ -892,6 +945,19 @@ def page_path(tmp):
             or "Nothing was rolled back" in issues[0]["body"] \
             or [d[1] for d in deployment_states(f)] != [["in_progress", "failure"]]:
         problems.append(f"page-release.sh exit 4 should record a failure and open a halt that says the previous page was put back and verified, not that nothing was rolled back: {rc} {[i['title'] for i in issues]} {out[-300:]}")
+    l = Rig(tmp / "page-4-log-failed", page=True)
+    l.touch("auto-said", "AUTO page")
+    l.touch("page-release-out", "ROLLED BACK page-release: the new page failed its proof; the pilot serves the previous page again, proved byte for byte\n")
+    l.touch("page-release-rc", "4")
+    l.broken_tee()
+    rc, out = l.go()
+    issues = l.open_issues()
+    if rc != 1 or len(issues) != 1 \
+            or "deploy-halt (failed, previous page put back and verified)" not in issues[0]["title"] \
+            or "reason: page-rolled-back (exit 4)" not in issues[0]["body"] \
+            or "The previous page was put back and verified" not in issues[0]["body"] \
+            or "Nothing was rolled back" in issues[0]["body"]:
+        problems.append(f"a verified page rollback whose log write failed should still say the previous page was put back and verified: {rc} {[i['title'] for i in issues]} {out[-300:]}")
     return problems
 
 

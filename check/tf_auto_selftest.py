@@ -60,6 +60,9 @@ def flags(allowed):
     return names, files
 if cmd == "init":
     flags({"-input", "-reconfigure", "-backend-config"})
+    if os.environ.get("FAKE_INIT_FAIL"):
+        print("Error: Failed to install provider", file=sys.stderr)
+        sys.exit(1)
     sys.exit(0)
 if cmd == "plan":
     names, files = flags({"-input", "-var-file", "-detailed-exitcode", "-out", "-var"})
@@ -503,6 +506,79 @@ def main():
         check(r.returncode != 0 and len(s.applies()) == 1 and r2.returncode == 0 and len(halts) == 1
               and "apply outcome uncertain" in halts[0]["body"] and "did not apply" not in halts[0]["body"],
               "an_apply_that_did_not_finish_cleanly_says_its_outcome_is_uncertain", f"apply exit {r.returncode}, halt exit {r2.returncode}: {halts} {r.stdout}{r.stderr}{r2.stderr}")
+
+        s = Sandbox(tmp, "phase-missing")
+        s.queue(IAM)
+        r = s.run("drift", str(s.dir / "drift-missing.txt"))
+        drifts = [i for i in s.gh()["issues"] if "infra-drift" in i["labels"]]
+        r2 = s.run("halt", str(summary))
+        halts = [i for i in s.gh()["issues"] if "deploy-halt" in i["labels"]]
+        check(r.returncode == 0 and len(drifts) == 1 and "phase: unknown" in drifts[0]["body"]
+              and "refused before apply" not in drifts[0]["body"] and "no apply ran" not in drifts[0]["body"]
+              and r2.returncode == 0 and len(halts) == 1 and "phase: unknown" in halts[0]["body"]
+              and "refused before apply" not in halts[0]["body"],
+              "a_missing_phase_file_is_reported_as_unknown_not_refused_before_apply",
+              f"drift exit {r.returncode}, halt exit {r2.returncode}: {drifts} {halts} {r.stdout}{r.stderr}{r2.stderr}")
+
+        s = Sandbox(tmp, "phase-later-plan")
+        s.queue(SAFE, SAFE)
+        s.run("plan", str(summary))
+        r = s.run("apply", str(summary))
+        s.queue(REPLACE)
+        rp = s.run("plan", str(summary))
+        r2 = s.run("halt", str(summary))
+        halts = [i for i in s.gh()["issues"] if "deploy-halt" in i["labels"]]
+        check(r.returncode != 0 and rp.returncode == 3 and r2.returncode == 0 and len(halts) == 1
+              and "apply ran and the verifying plan still shows changes" in halts[0]["body"]
+              and "refused before apply" not in halts[0]["body"],
+              "a_later_plan_does_not_erase_the_apply_phase_from_the_halt_issue",
+              f"apply exit {r.returncode}, plan exit {rp.returncode}, halt exit {r2.returncode}: {halts} {r.stdout}{r.stderr}{r2.stderr}")
+
+        s = Sandbox(tmp, "phase-later-refusal")
+        s.queue(SAFE, SAFE)
+        s.run("plan", str(summary))
+        r = s.run("apply", str(summary))
+        s.queue(SAFE)
+        s.run("plan", str(summary))
+        (s.config / "pilot.plan").write_text(json.dumps(IAM))
+        rr = s.run("apply", str(summary))
+        r2 = s.run("halt", str(summary))
+        halts = [i for i in s.gh()["issues"] if "deploy-halt" in i["labels"]]
+        check(r.returncode != 0 and rr.returncode != 0 and len(s.applies()) == 1 and r2.returncode == 0 and len(halts) == 1
+              and "apply ran and the verifying plan still shows changes" in halts[0]["body"]
+              and "refused before apply" not in halts[0]["body"],
+              "a_refused_apply_does_not_erase_the_apply_phase_from_the_halt_issue",
+              f"apply exits {r.returncode} {rr.returncode}, halt exit {r2.returncode}: {halts} {rr.stdout}{rr.stderr}{r2.stderr}")
+
+        def wrong_aws(s):
+            (s.bin / "aws").write_text("#!/usr/bin/env bash\necho 111122223333\n")
+            (s.bin / "aws").chmod(0o755)
+        for name, break_plan in (("missing-terraform", lambda s: (s.bin / "terraform").unlink()),
+                                 ("wrong-credentials", wrong_aws),
+                                 ("missing-tfvars", lambda s: (s.config / "pilot.tfvars").unlink())):
+            s = Sandbox(tmp, f"preflight-{name}")
+            s.queue(SAFE, EMPTY)
+            s.run("plan", str(summary))
+            break_plan(s)
+            r = s.run("apply", str(summary))
+            r2 = s.run("halt", str(summary))
+            halts = [i for i in s.gh()["issues"] if "deploy-halt" in i["labels"]]
+            check(r.returncode != 0 and not s.applies() and "did not run" in (r.stdout + r.stderr)
+                  and r2.returncode == 0 and len(halts) == 1 and "refused before apply" in halts[0]["body"]
+                  and "apply outcome uncertain" not in halts[0]["body"] and "the apply ran" not in halts[0]["body"],
+                  f"an_apply_that_fails_before_terraform_{name}_says_refused_before_apply",
+                  f"apply exit {r.returncode}, applies {s.applies()}, halt exit {r2.returncode}: {halts} {r.stdout}{r.stderr}{r2.stderr}")
+        s = Sandbox(tmp, "preflight-init")
+        s.queue(SAFE, EMPTY)
+        s.run("plan", str(summary))
+        r = s.run("apply", str(summary), env={"FAKE_INIT_FAIL": "1"})
+        r2 = s.run("halt", str(summary))
+        halts = [i for i in s.gh()["issues"] if "deploy-halt" in i["labels"]]
+        check(r.returncode != 0 and not s.applies() and "did not run" in (r.stdout + r.stderr)
+              and r2.returncode == 0 and len(halts) == 1 and "refused before apply" in halts[0]["body"]
+              and "apply outcome uncertain" not in halts[0]["body"] and "the apply ran" not in halts[0]["body"],
+              "an_apply_that_fails_at_terraform_init_says_refused_before_apply",
+              f"apply exit {r.returncode}, applies {s.applies()}, halt exit {r2.returncode}: {halts} {r.stdout}{r.stderr}{r2.stderr}")
 
         s = Sandbox(tmp, "halted")
         s.queue(SAFE, EMPTY)
