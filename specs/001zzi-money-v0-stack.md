@@ -142,12 +142,15 @@ target's next preflight checks its live facts against that resolution. An issue 
    the pilot receipt. The snapshot job checks out `C` and validates the base against Money's last
    successful stack. For Money, run `check/upgrade_rehearsal.py` with a populated format-2 fixture
    made through V18 from synthetic inputs, with nonempty Money launch terms, the three mainnet
-   rails, two test operator public keys, one enrolled account and journal activity. The base
-   release writes a snapshot and a nonempty tail. The candidate starts from that snapshot and
-   replays the tail, and independently replays from genesis. Compare the launch hash, decoded
-   terms and resulting journal head and state with the base in both paths. Use isolated storage
-   with no live chain, hardware signer, broadcast or funds. The current certification setup
-   clears `FBX_LAUNCH_TERMS` (`check/upgrade_rehearsal.py:1397-1403`). Keep it for the pilot lane.
+   rails, two test operator public keys, one enrolled account and journal activity. The fixture
+   carries live custody state across the snapshot boundary: at least one authorized-not-yet-prepared
+   attempt and one prepared attempt per chain, a reserved Bitcoin outpoint and a reserved Ethereum
+   nonce. The base release writes a snapshot and a nonempty tail. The candidate starts from that
+   snapshot and replays the tail, and independently replays from genesis. Compare the launch hash,
+   decoded terms, those custody fences and resulting journal head and state with the base in both
+   paths. Use isolated storage with no live chain, hardware signer, broadcast or funds. The
+   current certification setup clears `FBX_LAUNCH_TERMS` (`check/upgrade_rehearsal.py:1397-1403`).
+   Keep it for the pilot lane.
    Bind the completed Money job evidence to the target, both SHAs, snapshot input digests,
    consumed fixture digest, launch hash, snapshot actually loaded and both replay outcomes.
    Require those results for the pinned Money fixture even when the exact tuple has a green run.
@@ -183,8 +186,10 @@ target's next preflight checks its live facts against that resolution. An issue 
 Every deploy rolls forward. A pilot wipe still requires the owner. Money has no wipe or rollback
 step. Neither target automatically opens sign-up. Keep every `/var/backups/fbx-*` directory.
 No release image builds or carries `fbx-recover-at` (`Dockerfile:8-17`, 1zzh V14.6). At V17 close,
-stop the money services, commit the closure outside the primary region (§4), mount the preserved
-money volume read-only, and have deploy refuse that launch hash thereafter. (1zzh V17.3–5.)
+the owner acquires the closure fence first, pauses every rail, stops the writer and confirms it is
+stopped, then publishes the irreversible closure record outside the primary region and releases
+nothing until publication is confirmed (§4). Then mount the preserved money volume read-only, and
+have deploy refuse that launch hash thereafter. (1zzh V17.3–5.)
 
 ## 3. Access and credentials
 
@@ -267,11 +272,14 @@ V17.4 has no permanent closed state in the journal (`001zzh-money-v0.md:514-518`
 a launch, register its hash in an owner-controlled closure authority in the backup region, separate
 from the database, journal archive and their restore views. Use versioned, locked S3 records and
 the archive's conditional-create pattern (`specs/001zp-attempt11.md:3-8`). Give the host guard read
-access only to its launch records and separately scope its fence operations. After the V17
-reconciliation and pause, the owner publishes the irreversible closure record directly there, with
-the launch hash, the journal position and both operators' signed reconciliation digest. Prevent
-deletion, expiry or replacement of that record. Read it back before calling the launch closed or
-moving leftovers. Keep the runbook inventory and read-only disk as evidence.
+access only to its launch records and separately scope its fence operations. After the V17 final
+reconciliation, the owner publishes closure in this exact order: the owner acquires the per-launch
+fence first, then pauses every rail, then stops the writer and confirms it is stopped, then
+publishes the irreversible closure record directly there, with the launch hash, the journal
+position and both operators' signed reconciliation digest, and releases nothing until publication
+is confirmed. A guarded start or restart attempted between the fence and publication is refused
+(§8). Prevent deletion, expiry or replacement of that record. Read it back before calling the
+launch closed or moving leftovers. Keep the runbook inventory and read-only disk as evidence.
 
 Before any start or deploy, before recovery marks or restores storage, and again before R9 and each
 two-key rail resume, require a direct current read for that exact launch. Require its open
@@ -313,31 +321,44 @@ and audit from genesis with all rails paused.
 Keep an encrypted node-volume snapshot in the backup region, copied on 1p §7's weekly node
 snapshot cadence from the clean, fenced volume in §1. Verify each replacement copy can supply
 blocks from the recorded wallet birth height and keep the last proved copy until its replacement
-passes. For region loss, restore it to a separate node volume, catch up from Bitcoin peers while
-preserving all blocks since birth, and rebuild the wallet from public descriptors only. Compare
-the cut to the independent chain evidence. If no copy has the required history, sync Bitcoin Core
-from peers on recovery storage sized to retain that history through rescans. Rehearse with the
-primary region unavailable throughout, using the regional copies and independent chain sources.
-Reject a planted history gap even if PostgreSQL restores. (1p
-§§7–8, `001p-pilot-host-and-operations.md:190-194,206-212`, 1zzh V14.2–4.)
+passes. (1p §§7–8, `001p-pilot-host-and-operations.md:190-194,206-212`.)
 
-Audit the rebuilt watch-only ranges and Ethereum indices 0 and 1, and reconcile at one journal position
-and finalized cut per V13. Account for every exposed address, authorization and signed transaction,
-including V19's outpoints and nonce fences. Restart the laptop under V14.2 and prove it holds no
-signature. Recover or fence every unresolved attempt before two-key resume, prove the recovery
-device can sign from seed and passphrase, and record the restored heads, archive lag and elapsed
-time. Require the full audit, reconciliation, attempt fences and two-key resume on the regional
-restore as well. (1zzh V14 and its gate table, 1zp §§3.5, 3.8–9, 14.)
+**Regional loss (v0).** Money v0 does not resume the exchange after the loss of the primary
+region, and there is no archive cutover to the replica. The stack stays stopped. The launch is
+closed by the owner's closing procedure of `specs/001zzh-money-v0.md` (V17.1–V17.5; V17.4
+closed for good), and the owner sweeps the funds himself with the recovery device as V17.5 and
+V21.3 state (V9). Balances are settled from the last verified backup cut plus finalized chain
+evidence (V13, V14.4, V19.4); the loss window of the journal is the one 1zzh states at V17.3 and
+V17.5: transfers after the final verified cut are not credited and are leftovers for the owner.
+This is acceptable for v0 because the journal has one owner, his own money, and the caps and
+stop of 1zzh V15–V16. Record this as named gap `regional-loss-no-resume`, to close before any
+second depositor. Same-region restore (host or disk loss with the primary archive reachable)
+stays as specified.
+
+For a same-region restore the existing `deploy/recovery/recover.py` R6 and R9 paths are enough as
+they stand: R6 rechecks the volume, accepts only level or behind (exit 4, database ahead of the
+archive, stops), catches up from the reachable primary archive and requires level
+(`deploy/recovery/recover.py:283-298`); `deploy/recovery/recover.py` stops at R8 and hands off to
+R9 at lines 428-429, whose runbook step starts the stack, requires fresh archive-acknowledged
+pauses and readiness with the primary archive reachable (`docs/pilot-runbook.md:1851-1891`). No
+gap.
+
+For a same-region restore, audit the rebuilt watch-only ranges and Ethereum indices 0 and 1, and
+reconcile at one journal position and finalized cut per V13. Account for every exposed address,
+authorization and signed transaction, including V19's outpoints and nonce fences. Restart the
+laptop under V14.2 and prove it holds no signature. Recover or fence every unresolved attempt
+before two-key resume, prove the recovery device can sign from seed and passphrase, and record
+the restored heads, archive lag and elapsed time. (1zzh V14 and its gate table, 1zp §§3.5,
+3.8–9, 14.)
 
 **Objectives for the rehearsal.** With healthy WAL and archive, budget about 60 seconds of
 identity/session RPO and zero acknowledged journal records lost for host or disk loss after archive
-catch-up. On region loss the journal cut is the verified replica head, with a 15-minute replication
-objective while RTC is healthy. A money authorization, exposed address or broadcast must already
-be inside that verified run (1m:413-416, 1zzh V14 and V19). Measure 60 minutes from host loss to
-restored, bounded-checked service with rails paused, or 4 hours for region loss (1zp §3.9). Record
-money RTO separately through full audit, chain reconciliation, fences and two-key resume. It has
-no proven upper bound. Missing WAL, unhealthy replication, lost Bitcoin history or missing chain
-evidence keeps the rails paused. Report the measured cut and elapsed time at gate 12.
+catch-up. A money authorization, exposed address or broadcast must already be inside that
+verified run (1m:413-416, 1zzh V14 and V19). Measure 60 minutes from host loss to restored,
+bounded-checked service with rails paused (1zp §3.9). Record money RTO separately through full
+audit, chain reconciliation, fences and two-key resume. It has no proven upper bound. Missing WAL,
+lost Bitcoin history or missing chain evidence keeps the rails paused. Report the measured cut
+and elapsed time at gate 12.
 
 ## 5. Settings that differ
 
@@ -417,7 +438,7 @@ name existing seams and proposed new files.
 | --- | --- | --- | --- |
 | S4a Private node target and resources | A. Money v0 rules, before S4b/S4d enablement. | `deploy/pilot/terraform/{node,network,outputs}.tf`, `tests/node.tftest.hcl`, new `deploy/aws/terraform/money/` using `terraform/pilot/{main,recovery}.tf` and `terraform/production/` as patterns. `deploy/pilot/ansible/node.yml` and `check/iam_param_reads.py`. | `check/pilot_node.sh` and money Terraform mock tests see zero ingress and no public IP, reject a replaced node or wrong volume, prove only the exact instance/document/own-session access, no cross-bucket rights and no SSM parameter reads. The live role rehearsal opens SSH with the pinned instance and document, opens and terminates its own session, and refuses another instance, document or caller's session, Run Command and direct SSH ingress. The owner opens exactly the approved port forwards. An unapproved port, remote host and default shell are refused. The disk grows in place during replay with archiving intact. |
 | S4b Stack, identity and settings | A. S4a, V18/S1b and S2 for launch. S3 and the custody slices for enabling their services. | `deploy/compose{,.identity,.backup}.yaml` as bases, new `deploy/aws/compose.money.yaml`, `deploy/aws/money-settings.json`, `deploy/aws/fbx-money.service`, `deploy/aws/money-guard.sh`, `deploy/aws/money-imds-guard.sh`, `deploy/aws/ansible/money.yml`, Caddy and Kratos templates patterned on `deploy/aws/{Caddyfile.pilot.j2,kratos.pilot.yml.j2}`. Tests modeled on `check/pilot_compose.py` and `check/pilot_launch_terms_start.py`. | A second enrollment or registration, orphaned invite or key, active legacy service, legacy wallet or readable key backup, wrong mount, mixed rails, wrong backup position and a closed launch are refused. `a_cold_boot_without_the_money_disk_writes_nothing` cuts power on the rehearsal host with live containers, withholds EBS and starts Docker before the stack unit. Inspect the retained containers and unmounted root paths. No Money container ran and no bind directories, PostgreSQL data or recovery markers appeared on root. A wrong disk and a late disk stay stopped until a guarded start on the pinned volume; restarting Docker with a pending marker or closed launch also stays stopped. `the_front_cannot_get_the_host_role_after_reboot` runs §3's per-service probes after reboot and Docker restart. Plant the old bridge-only exception to turn the front refusal red. The approved empty start, restart and replay preserve one account, one launch, one volume and private listeners under simultaneous node and backup load. |
-| S4c B1 backup and restore entry | A. S4a–b. | `deploy/compose.backup.yaml`, `deploy/database-backup.sh`, backup/check/seal units and `money-guard.sh` under `deploy/aws/`, money recovery and closure Terraform using `deploy/aws/terraform/pilot/recovery.tf`, `deploy/recovery/{restore-database.sh,recover.sh,recover.py}`, `docs/pilot-runbook.md`; use `check/recovery/{restore_database_selftest.sh,rehearsal_selftest.py}` and `check/recovery_scripts_selftest.py`. | Failed post-backup check and daily verify surface separately. Stale or broken WAL stops deployment. `a_stopped_populated_bind_is_refused_before_marking` plants data in each bind in turn with no named Docker volume and checks zero markers and writes. The blank volume restores all databases at one cut and passes the retry proof below. `trusted_repository_time_recovers_backup_and_wal_hidden_by_delete_markers` proves the older view on real S3 and refuses an untrusted time. S14 loses the primary region and proves closure refusal and, on a separate open launch, full history recovery, finalized reconciliation, attempt fencing, two-key resume, device recovery and both elapsed times in §4. |
+| S4c B1 backup and restore entry | A. S4a–b. | `deploy/compose.backup.yaml`, `deploy/database-backup.sh`, backup/check/seal units and `money-guard.sh` under `deploy/aws/`, money recovery and closure Terraform using `deploy/aws/terraform/pilot/recovery.tf`, `deploy/recovery/{restore-database.sh,recover.sh,recover.py}`, `docs/pilot-runbook.md`; use `check/recovery/{restore_database_selftest.sh,rehearsal_selftest.py}` and `check/recovery_scripts_selftest.py`. | Failed post-backup check and daily verify surface separately. Stale or broken WAL stops deployment. `a_stopped_populated_bind_is_refused_before_marking` plants data in each bind in turn with no named Docker volume and checks zero markers and writes. The blank volume restores all databases at one cut and passes the retry proof below. `trusted_repository_time_recovers_backup_and_wal_hidden_by_delete_markers` proves the older view on real S3 and refuses an untrusted time. S14 loses the primary region and proves the stack stays stopped: the owner closes under 1zzh V17 in the §4 fence order, balances settle from the last verified backup cut plus finalized chain evidence, there is no archive cutover, funds are swept with the recovery device under V17.5 and V21.3, and a guarded restart between the fence and publication is refused. On a separate open launch with the primary archive reachable, S14 proves the same-region restore, finalized reconciliation, attempt fencing, two-key resume and device recovery in §4. |
 | S4d Promote and record the second target | A. S4a–c to enable. Offline classifier and promotion tests can land first. | `.github/workflows/{deploy-pilot,upgrade-snapshots}.yml`, `deploy/aws/auto-deploy.sh`, `deploy/aws/pilot-rollout.sh`, `deploy/aws/rollout/{input,auto_input,compare,pilot_release,release}.py`, `check/ci_jobs.py`, `check/ci_release_evidence{.py,_selftest.py}`, `check/upgrade_rehearsal{.py,_selftest.py}`, `check/{auto_deploy,auto_input,pilot_rollout}_selftest.py`, `docs/pilot-runbook.md`. | Run the driver, classifier and Money replay checks below. The existing pilot cases still pass. |
 | Handoff to S13 and S14 | B for S13 per plan §4, A for S14. S4a–d plus V13 and V14 prerequisites. | `deploy/pilot/terraform/alarms.tf`, existing backup metrics under `deploy/aws/`, `docs/pilot-runbook.md`, 1zzh §5 gate table. | Agent then owner receipts on a planted difference and heartbeat loss. The V14 rehearsal recovers and fences every exposure and signs on the recovery device. Keep the zero-funded 24-hour reconciliation and owner go as gate 13. |
 
@@ -429,7 +450,13 @@ For S4c and S14, add these cases before building the guards.
   closure record stops R4 before the marker or database writes. Repeat with the authority
   unreachable and with a close between restore and the two-key resume. The latter refuses
   resume even with valid approvals and clean replay and chain checks. A separate open launch
-  with a current record completes the regional restore and the full V14 proof.
+  with a current record completes the same-region restore and the full V14 proof.
+- `a_guarded_restart_between_the_fence_and_closure_publication_is_refused`: in the owner's
+  closing order, acquire the fence, pause every rail, then attempt a guarded start or restart of
+  the writer before the writer stop is confirmed and before closure is published. It is refused
+  and writes nothing. Confirm that nothing is released until the closure record is read back, and
+  a guarded restart after publication is refused too. An interrupted publication releases nothing
+  and holds until the owner reconciles it.
 - `bind_restore_completes_r4_through_r8_and_retries_on_the_same_disk`: run `recover.sh` with both
   binds and no named Docker volume. Complete R4, interrupt a later step, then retry in a fresh
   process on the same disk and reach R8. Swap the disk or remap either bind before retry and
@@ -459,6 +486,13 @@ rig with host writes recorded. Cover these cases.
   binaries. Plant a candidate that breaks Money launch-terms replay while the certification
   case stays green. The Money proof fails. The unplanted candidate preserves the fixture
   through replay and supplies the evidence the gate accepts.
+- `money_replay_keeps_live_custody_fences_across_the_snapshot_boundary`: give the gate a populated
+  Money fixture that carries live custody state across the snapshot boundary: at least one
+  authorized-not-yet-prepared attempt and one prepared attempt per chain, a reserved Bitcoin
+  outpoint and a reserved Ethereum nonce. The gate compares those fences before and after replay
+  from the snapshot and from genesis. Plant a candidate that drops a reserved outpoint or nonce
+  when decoding a snapshot; the gate fails and leaves zero Money writes. The unplanted candidate
+  preserves every fence and supplies the evidence the gate accepts.
 - Wrong SHA or digest, W8R or U7 exit 45 with outer success, wait, failure, breach or unknown state
   yields zero Money writes. Check job permissions and exact target/SHA acceptance.
   `python3 -I check/auto_input_selftest.py` validates closed Money inputs for bootstrap and
