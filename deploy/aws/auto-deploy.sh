@@ -91,7 +91,7 @@ print(stops, commit, when)
 PY
 }
 prune_accepted() {
-  python3 -I - "$logs" "$accepted" "$1" <<'PY'
+  python3 -I - "$1" "$2" "$3" <<'PY'
 import os, re, stat, sys
 logs, d, open_nums = sys.argv[1], sys.argv[2], set(sys.argv[3].split())
 def inspect(path, role):
