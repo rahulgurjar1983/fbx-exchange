@@ -145,7 +145,7 @@ def driven(t, what, path, fields):
 
 
 def queue_address(page, asset, network):
-    answer = page.request.get(f"/v1/deposit-address?asset={asset}&network={network}")
+    answer = harness_read(page, f"/v1/deposit-address?asset={asset}&network={network}", f"{asset} on {network} deposit address request")
     if answer.status != 200:
         b.fail(f"the {asset} on {network} deposit address request answered {answer.status}: {answer.text()[:200]}")
 
@@ -502,9 +502,7 @@ def two_holds_with_the_same_txid_on_different_networks_are_two_rows(t):
         account = b.session(page)["account"]
         txid = "e5" * 32
         for network in ("bitcoin-regtest", "bitcoin-testnet4"):
-            got = page.request.get(f"/v1/deposit-address?asset=BTC&network={network}")
-            if got.status != 200:
-                b.fail(f"the {network} deposit address request answered {got.status}: {got.text()[:200]}")
+            queue_address(page, "BTC", network)
         driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": REGTEST_RAIL, "address": REGTEST_ADDRESS})
         regtest_identity = {"amount": "50001", "k": 0, "network": "bitcoin-regtest", "to": REGTEST_ADDRESS,
                             "token": None, "txid": txid}
