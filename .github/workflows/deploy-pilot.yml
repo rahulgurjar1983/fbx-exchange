@@ -8,12 +8,6 @@ on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
-    inputs:
-      accept:
-        description: The stops to accept, comma-separated, exactly as the deploy-halt issue names them
-        type: string
-        required: false
-        default: ""
 
 permissions: {}
 
@@ -51,5 +45,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          FBX_DEPLOY_ACCEPT: ${{ inputs.accept }}
         run: deploy/aws/auto-deploy.sh
