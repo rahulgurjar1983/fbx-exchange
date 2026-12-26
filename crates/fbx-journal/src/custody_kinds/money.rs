@@ -246,9 +246,8 @@ fn check_bitcoin(
             terms.fee.as_str(),
         ));
     }
-    let pays_destination = |script: &[u8]| {
-        bitcoin_script_address(script).as_deref() == Some(destination)
-    };
+    let pays_destination =
+        |script: &[u8]| bitcoin_script_address(script).as_deref() == Some(destination);
     if kind == "cancel" {
         if !scripts.iter().all(|script| pays_destination(script)) {
             return Err(JournalError::new(
