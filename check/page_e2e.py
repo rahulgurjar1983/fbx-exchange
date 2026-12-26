@@ -296,8 +296,12 @@ def mainnet_page():
                 fail(f"the mainnet stack's install did not start: {r.stderr[-2000:]}")
             r = compose(project, env, "wait", "install", check=False, timeout=600, files=MAINNET_FILES)
             if r.returncode != 0:
+                own = compose(project, env, "logs", "--no-color", "--tail", "80", "install", check=False, files=MAINNET_FILES).stdout
+                states = compose(project, env, "ps", "-a", "--format", "{{.Service}} {{.State}} {{.Status}}", check=False,
+                                 files=MAINNET_FILES).stdout
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=MAINNET_FILES).stdout
-                fail(f"the mainnet stack's install failed: {r.stdout.strip()[-300:]} {logs[-3000:]}")
+                fail(f"the mainnet stack's install failed: wait exited {r.returncode}: {r.stdout.strip()[-300:]} {r.stderr.strip()[-1000:]}\n"
+                     f"services:\n{states[-2000:]}\ninstall's log:\n{own[-4000:]}\nall logs:\n{logs[-3000:]}")
             sql = (funds / "journal.sql").read_text()
             r = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "journal", check=False, timeout=120,
                         files=MAINNET_FILES, stdin=sql)
