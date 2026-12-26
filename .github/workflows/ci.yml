@@ -328,6 +328,7 @@ jobs:
           check/storage_setup_selftest.sh
           check/databases_setup_selftest.sh
           python3 -I check/daily_audit_selftest.py
+          python3 -I check/money_preflight_selftest.py
           python3 -I check/fuzz_journal_selftest.py
           python3 check/test_inventory_selftest.py
           check/ci_minio_stop_selftest.sh
