@@ -37,7 +37,7 @@ PROTOCOL = re.compile(r"/(?:tcp|udp|sctp)$")
 PUBLISH_FLAGS = {"-p", "--publish"}
 HOST_NETWORK = {"--network=host", "--net=host"}
 SCHEDULED_TRIGGERS = {"schedule", "workflow_dispatch"}
-JOB_GRANTS = {("contents", "read"), ("issues", "write"), ("deployments", "read")}
+JOB_GRANTS = {("contents", "read"), ("issues", "write"), ("deployments", "read"), ("actions", "read")}
 HELD_GRANTS = {"contents": "read", "deployments": "read"}
 FILING_RUNS = ("python3 -I check/daily_audit.py file", "python3 -I check/fuzz_journal.py file")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -88,6 +88,8 @@ ALLOWED_USES = frozenset({
     "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
     "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
     "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35",
     "gary-quinn/actions-usage@7dcaa0fec3cfc5cac39959067ebc71fe778e9e37",
 })
@@ -381,9 +383,11 @@ def scheduled_problems(workflow, on, name):
         where = f"{name} job {job_id}"
         grants = job.get("permissions") if isinstance(job, dict) else None
         if grants is not None and (not isinstance(grants, dict) or not set(grants.items()) <= JOB_GRANTS):
-            found.append(f"{where}: permissions {grants!r} ask for more than contents: read, deployments: read and issues: write")
+            found.append(f"{where}: permissions {grants!r} ask for more than contents: read, deployments: read, actions: read and issues: write")
         if isinstance(grants, dict) and grants.get("issues") == "write":
             writers.append(job_id)
+            if "actions" in grants:
+                found.append(f"{where}: the job that files issues asks for actions: read; a job that reads workflow artifacts may not file issues")
             found += writer_problems(job, where)
     if len(writers) > 1:
         found.append(f"{name}: jobs {writers} all have issues: write; at most one job may file issues")
