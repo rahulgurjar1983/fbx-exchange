@@ -568,7 +568,18 @@ impl Book {
                 PilotKind::AttemptAuthorized { id, .. } => {
                     Some(self.custody()?.withdrawal_account(*id)?)
                 }
-                _ => {
+                PilotKind::PilotAccountEnrolled { .. }
+                | PilotKind::OwnerWalletAdded { .. }
+                | PilotKind::OwnerWalletRemoved { .. }
+                | PilotKind::OwnerWalletConfirmed { .. }
+                | PilotKind::AttemptResolved { .. }
+                | PilotKind::RailPaused { .. }
+                | PilotKind::RailResumed { .. }
+                | PilotKind::RailClosing { .. }
+                | PilotKind::FundingStop { .. }
+                | PilotKind::MarketHalt { .. }
+                | PilotKind::DepositsStop { .. }
+                | PilotKind::WithdrawalsStop { .. } => {
                     return Err(WriterError::refused("not an attempt_authorized"));
                 }
             },

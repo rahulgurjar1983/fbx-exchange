@@ -2717,6 +2717,10 @@ impl Ledgers {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the authorization checks are one ordered journey"
+    )]
     fn authorize(
         &mut self,
         id: u64,
@@ -2866,7 +2870,7 @@ impl Ledgers {
                         }
                         let house = address.is_some_and(|address| {
                             self.houses
-                                .contains_key(&(w.rail.clone(), address.to_owned()))
+                                .contains_key(&(w.rail.clone(), address.clone()))
                         });
                         if !house {
                             return Err(WriterError::refused(
