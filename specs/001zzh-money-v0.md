@@ -15,6 +15,14 @@ taken; the owner still decides D1, D2, D3, D6, D7, D8 and D9.
 Facts about code are read at fbx-exchange `origin/main` 57fe97f3 and fbx-custody `main` fd0ad79.
 Line numbers are there. No cargo, test or tool was run for this plan.
 
+Round 8 (2026-12-27) schedules the exchange work custody spec 6 (branch q/cs7) needs and this
+plan omitted: the journal and address reads (G13, slice S1h), the operator binding check (G14,
+slice S1i) and the rehearsal twin (V18.6, slice S1b part 3). It records the multi-nonce cancel
+exception (V12.8), where the fee caps live (V15.4), the closing acknowledgement (V17.6, slice
+S1j) and how slice S1c is cut. Its decisions are D10 to D13. Its custody facts are read at
+fbx-custody main 3f6189a and q/cs7; its exchange facts at main 57fe97f3 and, where it says so,
+q/s1b1 e45b85cb.
+
 **Summary for the owner.**
 - **What.** One journal holds real BTC and USDT for one account, yours. No one else can deposit,
   trade or be invited. The testers' pilot stays a test journal.
@@ -1103,6 +1111,9 @@ None is closed by a new record kind here.
   cancel is pause-exempt (`ledgers.rs:2713-2715`, `:4132-4140`, `:4823-4827`), so either write
   advances journal time there. Slice S1c (G6 and per-attempt high-water) closes the exposure
   before launch.
+- **How slice S1c is cut.** In three: the record body (queue slice s1c1, G6); the watch times and
+  the reconciliation answer's time (s1c2, G10); then watch carrying the complete terms and the
+  check at preparation (s1c3).
 - **G11. One payment resource at the writer.** V12.2 gives a withdrawal one payment nonce (USDT)
   or one input set (Bitcoin) for its whole life. Today the writer admits a later `send` at a
   higher nonce after a USDT failed execution (`ledgers.rs:2753-2757`, `:2773-2782`; the
