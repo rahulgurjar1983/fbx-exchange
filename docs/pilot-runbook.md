@@ -998,7 +998,8 @@ U3, C1, W1, U4, U5, U6 and C2. W8 runs the play. When `all` stops at one of them
 host lock (`lock.sh drop rollout-<id>`) and prints `DECLINED <step>: <reason>` after the FAIL and
 STOP lines. `LOCK none` also counts, for a stop before U1 took the lock. If another owner holds the
 lock, or the host does not answer, it prints `NOT DECLINED <step>: ...` and the stop is a failure.
-A stop at or after W8 keeps the lock, as before. When the rollout's last step line is that
+A stop at or after W8 keeps the lock, as before, and so does a stop at U5, U6 or C2 once W8
+has begun in that rollout's record, as when a resume follows a failed W8. When the rollout's last step line is that
 `DECLINED` line, right after the `STOP` of the same step, `auto-deploy.sh` records the deployment
 `inactive`. The description is `declined <id> at <step>: <code>`, where the code is `io-pressure`,
 `timeshift-window`, `timeshift`, `containers`, `stale-before-record` or `refused`; no tool text

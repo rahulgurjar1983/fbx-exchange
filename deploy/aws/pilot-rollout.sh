@@ -1331,7 +1331,7 @@ all() {
     esac
     rc=0
     said=""
-    case "$before_play" in *" $s "*) said="$rolldir/all-$s.txt" ;; esac
+    if ! began W8; then case "$before_play" in *" $s "*) said="$rolldir/all-$s.txt" ;; esac; fi
     case "$s" in
       W1) caught "$said" w1_with_retry || rc=$? ;;
       F1 | F2 | F3) bash "$0" "$id" "$s" "$commit" "$input" ${wait_flag:+"$wait_flag"} || rc=$? ;;
