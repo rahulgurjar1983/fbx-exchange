@@ -45,6 +45,25 @@ def main():
         print(f"FAIL M.2 the_test_host_carries_its_checkout_root: the test host was not started with {' '.join(want)}: {runs}", file=sys.stderr)
         sys.exit(1)
     print(f"PASS M.2 the_test_host_carries_its_checkout_root: the test host is started with --label fbx.test-host.root={play.ROOT}, the label check/ci_cleanup.sh removes for its own checkout")
+    if not hasattr(play.Host, "apt_repo"):
+        print("FAIL M.3 the_test_host_clears_the_apt_lists: the test host has no apt_repo step, so the image's fresh empty apt lists make the play skip the pinned local repo", file=sys.stderr)
+        sys.exit(1)
+    scripts, copied = [], []
+    host = play.Host.__new__(play.Host)
+    host.name = "fbx-test-apt-selftest"
+    host.sh = lambda script, **kw: scripts.append(script)
+    docker = play.docker
+    play.docker = lambda *args, **kw: (copied.append(list(args)) or subprocess.CompletedProcess(["docker", *args], 0, "running\n", ""))
+    try:
+        host.apt_repo(play.ROOT / "check")
+    finally:
+        play.docker = docker
+    joined = "\n".join(scripts)
+    if "rm -rf /var/lib/apt/lists" not in joined or "rm -f /etc/apt/sources.list.d/ubuntu.sources" not in joined \
+            or "file:/var/lib/fbx-test/apt-repo ./" not in joined or not any(a[:2] == ["cp", "-L"] and ":/var/lib/fbx-test/apt-repo" in a[-1] for a in copied):
+        print(f"FAIL M.3 the_test_host_clears_the_apt_lists: the test host's pinned repo steps were {scripts}, copied {copied}, not a local repo with the image's apt lists gone", file=sys.stderr)
+        sys.exit(1)
+    print("PASS M.3 the_test_host_clears_the_apt_lists: the test host removes the image's apt lists when it installs the pinned local apt repo, so the play updates from it")
 
 
 if __name__ == "__main__":
