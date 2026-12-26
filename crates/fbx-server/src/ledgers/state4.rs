@@ -1970,6 +1970,7 @@ fn disposition_of(v: &Value, mainnet: bool) -> Result<Disposition, String> {
         occurrence: u64_of(get(v, "occurrence"))?,
         block: block_of(get(v, "block"))?,
         position: UNPLACED,
+        time: UtcMicros::new(0),
         live: *get(v, "live") == Value::Bool(true),
         credited_to: (*credited_to != Value::Null)
             .then(|| account_of(credited_to))

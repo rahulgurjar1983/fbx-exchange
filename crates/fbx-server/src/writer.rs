@@ -2672,6 +2672,22 @@ impl Writer {
             .map(|l| l.day_left(account, asset, day))
     }
 
+    /// The asset's deposit-day cap in force and what `account` has left of it on UTC `day`:
+    /// `None` on a journal with no custody terms, and the remainder is `None` when the asset has
+    /// no deposit cap or `day` is `None`.
+    #[must_use]
+    pub fn deposit_day_left(
+        &self,
+        account: AccountId,
+        asset: Asset,
+        day: Option<u64>,
+    ) -> Option<(Option<u128>, Option<u128>)> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map(|l| l.deposit_day_left(account, asset, day))
+    }
+
     /// The asset's business limits in force (record format 2, section 2): the launch's, or the
     /// latest `limits_changed`. `None` on a journal with no custody terms.
     #[must_use]

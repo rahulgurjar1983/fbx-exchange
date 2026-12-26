@@ -6746,6 +6746,62 @@ async fn rails_route_needs_an_aal2_session_or_a_read_key() {
     assert_eq!(status, 200, "a read key: {v}");
 }
 
+#[tokio::test]
+async fn rails_route_answers_null_for_an_uncapped_rail() {
+    let p = parts().await;
+    let writer = custody_writer_with_extra_rails(&p, true).await;
+    let s = served_rails(writer, p).await;
+    let (status, v) = rails_of(&s, 1).await;
+    assert_eq!(status, 200, "{v}");
+    let rails = v["rails"].as_array().expect("rails");
+    assert_eq!(rails.len(), 3, "{v}");
+    for rail in rails {
+        assert_eq!(
+            (
+                rail.get("account_deposit_day_limit"),
+                rail.get("account_deposit_day_left")
+            ),
+            (Some(&Value::Null), Some(&Value::Null)),
+            "a rail with no deposit cap answers null, not zero: {rail}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rails_route_shows_the_deposit_day_cap_and_what_is_left_today() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 18).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let key = s.key(PILOT_A001, Scope::Read, &[]).await;
+    let (status, v) = ticking(&clock, s.signed(&key, 1, "GET", "/v1/rails", &Value::Null)).await;
+    assert_eq!(status, 200, "{v}");
+    let rails = v["rails"].as_array().expect("rails");
+    let btc = rails
+        .iter()
+        .find(|r| r["asset"] == "BTC" && r["network"] == "bitcoin")
+        .unwrap_or_else(|| panic!("the BTC rail: {v}"));
+    assert_eq!(
+        (
+            btc["account_deposit_day_limit"].clone(),
+            btc["account_deposit_day_left"].clone()
+        ),
+        (json!("0.0018"), json!("0.0015")),
+        "180,000 sat a day less the 30,000 credited today: {btc}"
+    );
+    let usdt = rails
+        .iter()
+        .find(|r| r["asset"] == "USDT" && r["network"] == "ethereum")
+        .unwrap_or_else(|| panic!("the USDT rail: {v}"));
+    assert_eq!(
+        (
+            usdt["account_deposit_day_limit"].clone(),
+            usdt["account_deposit_day_left"].clone()
+        ),
+        (json!("100"), json!("100")),
+        "100 USDT a day with nothing credited today: {usdt}"
+    );
+}
+
 async fn custody_address_writer(p: &Parts) -> Writer {
     custody_writer_with_extra_rails(p, false).await
 }
@@ -12229,6 +12285,249 @@ async fn deposits_history_names_the_account_on_the_first_and_older_pages() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn held_deposits_list_a_hold_older_than_a_history_page() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 48).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let key = s.key(PILOT_A001, Scope::Read, &[]).await;
+    let (status, page) = ticking(
+        &clock,
+        s.signed(&key, 1, "GET", "/v1/deposits?limit=1", &Value::Null),
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["deposits"].as_array().map(Vec::len),
+        Some(1),
+        "a history page of one: {page}"
+    );
+    assert_eq!(
+        page["held"],
+        json!([
+            {
+                "asset": "USDT",
+                "network": "ethereum",
+                "txid": "0b23c50f83492814693d0c9892b70a93462b450d0551a97ae189bf72ff9debd2",
+                "k": 4,
+                "amount": "1",
+                "state": "suspense",
+                "reason": "rail_stopped",
+                "block": {"hash": "e816bb820f0a4a4aa218e8fdf685b35b9c1cd893d6c6093bd9766171907a5e2c", "height": 26_403_765},
+                "time": "2026-11-21T02:15:00.000000Z"
+            },
+            {
+                "asset": "USDT",
+                "network": "ethereum",
+                "txid": "8dd5934f72dc936dcdbb2135e43c9738c12803096c43f20d3dac8b0863a07dbc",
+                "k": 2,
+                "amount": "10",
+                "state": "suspense",
+                "reason": "over_limit",
+                "block": {"hash": "edef741c1124ce777b68e2117b99eddfaa3e09899534b532d52df811d46011d9", "height": 26_403_702},
+                "time": "2026-11-21T01:02:00.000000Z"
+            },
+            {
+                "asset": "USDT",
+                "network": "ethereum",
+                "txid": "b120de0473d75cce8998091c1a6366a7fb0de5e0b97826d280a8f18dc9ebbce9",
+                "k": 3,
+                "amount": "5",
+                "state": "suspense",
+                "reason": "unknown_origin",
+                "block": {"hash": "367c70f60936ab99edafddd6f6cc8b0a31b8a4f291a0b3dce2e91379bc5b8594", "height": 26_403_700},
+                "time": "2026-11-21T01:02:00.000000Z"
+            }
+        ]),
+        "every held deposit, oldest included, with its time: {page}"
+    );
+    assert_ne!(
+        page["deposits"][0]["txid"],
+        json!("b120de0473d75cce8998091c1a6366a7fb0de5e0b97826d280a8f18dc9ebbce9"),
+        "the oldest hold is not on the history page: {page}"
+    );
+    assert!(
+        page.get("held_more").is_none(),
+        "three holds are complete: {page}"
+    );
+}
+
+#[tokio::test]
+async fn held_deposits_never_list_another_accounts_hold() {
+    let p = parts().await;
+    let mut writer = custody_writer_with_extra_rails(&p, false).await;
+    let rail = "BTC/bitcoin-regtest";
+    writer
+        .handle(Request::OpenAccount(B), now_micros(), None)
+        .await
+        .expect("account B");
+    for (account, address) in [
+        (A, "bcrt1qdepositaddressforaccountaaaaaaaaaa"),
+        (B, "bcrt1qdepositaddressforaccountbbbbbbbbbb"),
+    ] {
+        writer.request_address(account, rail).expect("ask");
+        writer
+            .address(account, rail, address.to_owned(), now_micros())
+            .await
+            .expect("address");
+    }
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let (holder, token) = leased_holder(&s).await;
+    let identity = transfer_identity("bcrt1qdepositaddressforaccountbbbbbbbbbb", 5_000, 77, None);
+    let (status, answer) = credit_at(&s, holder, token, rail, &identity, &block_at(300)).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        (answer["kind"].as_str(), answer["reason"].as_str()),
+        (Some("suspense"), Some("below_minimum")),
+        "{answer}"
+    );
+    let key_a = s.key(A, Scope::Read, &[]).await;
+    let (status, page_a) = pending_page(&s, &key_a, "").await;
+    assert_eq!(status, 200, "{page_a}");
+    assert_eq!(
+        page_a["held"],
+        json!([]),
+        "another account's hold is never listed: {page_a}"
+    );
+    let key_b = s.key(B, Scope::Read, &[]).await;
+    let (status, page_b) = pending_page(&s, &key_b, "").await;
+    assert_eq!(status, 200, "{page_b}");
+    let held = page_b["held"].as_array().expect("held");
+    assert_eq!(held.len(), 1, "{page_b}");
+    assert_eq!(held[0]["asset"], "BTC", "{page_b}");
+    assert_eq!(held[0]["network"], "bitcoin-regtest", "{page_b}");
+    assert_eq!(held[0]["txid"], json!("4d".repeat(32)), "{page_b}");
+    assert_eq!(held[0]["k"], 0, "{page_b}");
+    assert_eq!(held[0]["amount"], "0.00005", "{page_b}");
+    assert_eq!(held[0]["state"], "suspense", "{page_b}");
+    assert_eq!(held[0]["reason"], "below_minimum", "{page_b}");
+    assert_eq!(held[0]["block"]["height"], 300, "{page_b}");
+    assert!(
+        held[0]
+            .get("time")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.ends_with('Z') && t.contains('T')),
+        "the hold carries its time: {page_b}"
+    );
+}
+
+#[tokio::test]
+async fn held_deposits_cap_at_the_stated_maximum_and_flag_more() {
+    let p = parts().await;
+    let mut writer = custody_writer_with_extra_rails(&p, false).await;
+    let rail = "BTC/bitcoin-regtest";
+    let address = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    let now = now_micros();
+    writer.request_address(A, rail).expect("ask");
+    writer
+        .address(A, rail, address.to_owned(), now)
+        .await
+        .expect("address");
+    for n in 1..=101u8 {
+        writer
+            .credit(
+                rail,
+                writer_identity(5_000, n, address, None),
+                Block {
+                    hash: [n; 32],
+                    height: 100 + u64::from(n),
+                },
+                now,
+            )
+            .await
+            .expect("a below-minimum hold");
+    }
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    let held = page["held"].as_array().expect("held");
+    assert_eq!(held.len(), 100, "the held list is bounded by 100: {page}");
+    assert_eq!(page["held_more"], json!(true), "more holds exist: {page}");
+    assert_eq!(
+        held[0]["txid"],
+        json!(format!("{:02x}", 101u8).repeat(32)),
+        "newest first: {page}"
+    );
+    assert_eq!(
+        held[99]["txid"],
+        json!(format!("{:02x}", 2u8).repeat(32)),
+        "the oldest holds are past the maximum: {page}"
+    );
+}
+
+#[tokio::test]
+async fn deposit_cap_and_held_deposits_answer_the_same_after_a_snapshot_restore() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 48).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let key = s.key(PILOT_A001, Scope::Read, &[]).await;
+    let (status, rails) =
+        ticking(&clock, s.signed(&key, 1, "GET", "/v1/rails", &Value::Null)).await;
+    assert_eq!(status, 200, "{rails}");
+    let (status, deposits) = ticking(
+        &clock,
+        s.signed(&key, 2, "GET", "/v1/deposits?limit=1", &Value::Null),
+    )
+    .await;
+    assert_eq!(status, 200, "{deposits}");
+    assert_eq!(
+        deposits["held"].as_array().map(Vec::len),
+        Some(3),
+        "{deposits}"
+    );
+    let now = clock.now_utc();
+    let parts = stop_serving(s).await;
+    let writer = pilot_writer_after_serving(&parts, now).await;
+    let writer = Box::pin(pilot_snapshot_restore(&parts, writer, now)).await;
+    let (s, clock) = pilot_server_at(parts, writer, now).await;
+    let key = s.key(PILOT_A001, Scope::Read, &[]).await;
+    let (status, restored_rails) =
+        ticking(&clock, s.signed(&key, 1, "GET", "/v1/rails", &Value::Null)).await;
+    assert_eq!(status, 200, "{restored_rails}");
+    let (status, restored_deposits) = ticking(
+        &clock,
+        s.signed(&key, 2, "GET", "/v1/deposits?limit=1", &Value::Null),
+    )
+    .await;
+    assert_eq!(status, 200, "{restored_deposits}");
+    let payload = |mut answer: Value| {
+        if let Some(map) = answer.as_object_mut() {
+            map.remove("watermark");
+            map.remove("generation");
+        }
+        answer
+    };
+    assert_eq!(
+        payload(restored_rails),
+        payload(rails),
+        "the restored writer answers the deposit cap as replay does"
+    );
+    assert_eq!(
+        payload(restored_deposits),
+        payload(deposits),
+        "the restored writer lists the held deposits with their times as replay does"
+    );
 }
 
 #[tokio::test]

@@ -17095,6 +17095,7 @@ fn deposit(
         amount: u128::try_from(identity.amount.clone()).expect("an amount"),
         state,
         block: block(height),
+        time: UtcMicros::new(T0 + 2_000),
     }
 }
 
