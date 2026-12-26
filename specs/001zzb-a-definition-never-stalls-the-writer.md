@@ -282,6 +282,24 @@ amendments; the code review checks them. The build starts once PR #414 has merge
 - The archiver keeps `pace` as a `u32` (a segment has fewer than 2^32 records), which keeps the
   writer's futures under clippy's `large_futures` bound.
 
+## Issue 526: the pace grows back under half the bound (2026-12-26)
+
+- Fault: section 6 item 4 grows the pace only on a success under B/3, and its no-stall argument
+  assumes a definition's fixed cost F is under B/3. Under load F (row fetch, blocking-pool start,
+  the definition statement) can pass B/3, and a late definition whose `done` was cut by time spent
+  outside the parse (T4's first try fetches the whole 12,000-row range inside its deadline) leaves
+  the pace small. No later success is under B/3, so the pace never rises again. T4 failed on
+  server 2 at load 17-18 with 3,900 records acknowledged in 60 s (65 a second, under production's
+  150).
+- Change: a success under B/2 raises the pace to `floor(pace x (B/2) / took)`, one more at least;
+  under B/3 it still doubles. With cost `F + c n`, `n' / n x took` bounds the cost of `n' >= n`
+  records, so the first rise costs at most B/2 and the second at most `2 took < B`: no late under a
+  steady cost. Growth stops at B/2, the size a late definition halves to.
+- Test: `a_pace_cut_to_one_record_grows_again_while_each_definition_takes_over_a_third_of_the_bound`
+  (fbx-io): a late rebuild at one record, then a fixed B/3 + `TICK` per rebuild. Before: 20
+  records, 20 definitions. After: fewer than 10.
+- Not claimed: a host whose fixed cost per definition is B/2 or more still keeps a small pace.
+
 ## 11. Open questions
 
 - Q1: Is about 1000 records per attempt (likely missed seals of the fixture's old launch time)

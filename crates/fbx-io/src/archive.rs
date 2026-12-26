@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use fbx_journal::{Checkpoint, Position, Segment, SegmentKey, UtcMicros};
 use tokio::time::Instant;
 
@@ -443,7 +445,7 @@ impl Archiver {
 /// whose own rebuild missed its deadline sets it to half the records it had parsed, one at least,
 /// and ends the step, so the next step tries that many while the cancelled rebuild winds down; a
 /// definition that waited for an earlier rebuild keeps the
-/// range; a definition that commits in under a third of the statement bound doubles it.
+/// range; a definition that commits in under half the statement bound raises it (`grown`).
 async fn define(
     db: &mut JournalDb,
     (first, last): (u64, u64),
@@ -475,13 +477,7 @@ async fn define(
         match Box::pin(db.define_built(first, next.last)).await {
             Ok(built) => {
                 *retry = None;
-                if asked.elapsed()
-                    < fbx_budget::STATEMENT_BOUND
-                        .checked_div(3)
-                        .unwrap_or_default()
-                {
-                    *pace = pace.saturating_mul(2);
-                }
+                *pace = grown(*pace, asked.elapsed());
                 return Ok(built);
             }
             Err(e) if e.is_waited() => return Err(e),
@@ -526,6 +522,32 @@ async fn define(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The pace after a definition of `pace` records committed in `took` (plan 1zzb section 6, issue
+/// 526).
+///
+/// Under a third of the statement bound it doubles. Under half it rises to the records predicted
+/// to commit in half the bound, one more at least: a definition costs a fixed part plus a part per
+/// record, so one of `n` records more than `pace` takes at most `took` times `n / pace`, which
+/// keeps either rise under the bound. From half the bound up it stays, so a late definition, which
+/// halves the records it parsed, is followed by growth back to half the bound and no further.
+fn grown(pace: u32, took: Duration) -> u32 {
+    let bound = fbx_budget::STATEMENT_BOUND;
+    if took < bound.checked_div(3).unwrap_or_default() {
+        return pace.saturating_mul(2);
+    }
+    let half = bound.checked_div(2).unwrap_or_default();
+    if took >= half {
+        return pace;
+    }
+    let fits = u128::from(pace)
+        .saturating_mul(half.as_nanos())
+        .checked_div(took.as_nanos())
+        .unwrap_or(0);
+    u32::try_from(fits)
+        .unwrap_or(u32::MAX)
+        .max(pace.saturating_add(1))
 }
 
 /// The range from `first` half as long as the one ending at `last`, one record at least.
