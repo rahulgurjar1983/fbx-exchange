@@ -87,6 +87,8 @@ PLANTS = {
     "actions/cache/save at the checkout commit": GOOD + f"      - uses: actions/cache/save@{PIN}\n",
     "Swatinem/rust-cache at the checkout commit": GOOD + f"      - uses: Swatinem/rust-cache@{PIN}\n",
     "rust-cache in other case": GOOD + f"      - uses: swatinem/rust-cache@{PIN}\n",
+    "a rust-cache step that saves on every ref": GOOD + f"      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}\n        with:\n          key: x\n",
+    "a rust-cache step that saves on pull requests too": GOOD + f"      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}\n        with:\n          key: x\n          save-if: true\n",
     "another cache action": GOOD + f"      - uses: mozilla-actions/sccache-action@{PIN}\n",
     "taiki-e/install-action, which downloads the cargo tools on every run": GOOD + f"      - uses: taiki-e/install-action@{PIN}\n",
     "taiki-e/install-action in other case": GOOD + f"      - uses: Taiki-E/Install-Action@{PIN}\n",
@@ -157,7 +159,7 @@ GOOD_VARIANTS = {
     "a hosted job at the six hour limit": GOOD.replace("timeout-minutes: 60", "timeout-minutes: 360"),
     "the allow-listed cache actions at their shas": GOOD
     + f"      - uses: actions/cache@{CACHE_PIN}\n        with:\n          path: /home/runner/.cache/fbx-ci/downloads\n          key: x\n"
-    + f"      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}\n        with:\n          key: x\n",
+    + f"      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}\n        with:\n          key: x\n          save-if: ${{{{ github.ref == 'refs/heads/main' }}}}\n",
     "the split cache restore and save actions at the cache action's sha": GOOD
     + f"      - uses: actions/cache/restore@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n"
     + f"      - uses: actions/cache/save@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n",
