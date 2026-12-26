@@ -168,12 +168,12 @@ fn usdt_transfer(destination: &str, amount: u128) -> String {
     format!("a9059cbb{destination:0>64}{amount:064x}")
 }
 
-fn usdt_terms(nonce: u64, to: &str, value: &str, data: &str) -> Value {
+fn usdt_terms(nonce: u64, to: &str, value: &str, data: &str, gas_limit: &str) -> Value {
     json!({
         "ethereum": {
             "chain_id": "1",
             "data": data,
-            "gas_limit": "90000",
+            "gas_limit": gas_limit,
             "max_fee_per_gas": "20000000000",
             "max_priority_fee_per_gas": "1000000000",
             "nonce": nonce,
@@ -262,7 +262,7 @@ fn a_money_v0_btc_authorization_fixes_its_txid_and_refuses_a_wrong_fee_or_terms(
 fn a_money_v0_usdt_authorization_checks_the_pinned_contract_and_transfer_data() {
     let data = usdt_transfer(USDT_WALLET, 10_000_000);
     let body = usdt_body(
-        usdt_terms(0, TETHER, "0", &data),
+        usdt_terms(0, TETHER, "0", &data, "90000"),
         "send",
         USDT_WALLET,
         "10000000",
@@ -353,7 +353,7 @@ fn a_money_v0_cancel_authorization_takes_only_the_v10_and_v12_shapes() {
         "{refused}"
     );
     let cancel = usdt_body(
-        usdt_terms(7, USDT_HOUSE, "0", ""),
+        usdt_terms(7, USDT_HOUSE, "0", "", "21000"),
         "cancel",
         USDT_HOUSE,
         "0",
