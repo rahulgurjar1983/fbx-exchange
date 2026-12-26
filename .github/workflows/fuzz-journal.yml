@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       first_run:
-        description: "allow a target with no restored corpus (the very first hosted run only)"
+        description: "allow a target with no kept corpus artifact (the very first hosted run only)"
         type: boolean
         default: false
 
@@ -30,6 +30,9 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -40,54 +43,62 @@ jobs:
         with:
           persist-credentials: false
       - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
-        timeout-minutes: 2
+        timeout-minutes: 4
         run: |
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        timeout-minutes: 5
+        timeout-minutes: 3
         with:
           toolchain: ${{ env.FUZZ_NIGHTLY }}
-      - name: restore the target's corpus, a regular run's before a first run's
-        id: corpus
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - name: the newest corpus of the target that a run on main kept, as a workflow artifact (plan 1zf)
+        id: corpus_source
         timeout-minutes: 1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          run_id="$(python3 -I check/fuzz_journal.py corpus-source "${{ matrix.target }}")"
+          printf 'run-id=%s\n' "$run_id" >> "$GITHUB_OUTPUT"
+      - name: restore that corpus from its run
+        if: ${{ steps.corpus_source.outputs.run-id != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        timeout-minutes: 2
         with:
-          path: "${{ runner.temp }}/fbx-fuzz/journal/${{ matrix.target }}/corpus"
-          key: "fuzz-journal-${{ matrix.target }}-run-${{ github.run_id }}-${{ github.run_attempt }}"
-          restore-keys: |
-            fuzz-journal-${{ matrix.target }}-run-
-            fuzz-journal-${{ matrix.target }}-first-
+          name: fuzz-journal-corpus-${{ matrix.target }}
+          path: ${{ runner.temp }}/fbx-fuzz/journal/${{ matrix.target }}/corpus
+          run-id: ${{ steps.corpus_source.outputs.run-id }}
+          github-token: ${{ github.token }}
       - name: cargo cache keyed on Cargo.lock, the toolchain and the target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         timeout-minutes: 2
         with:
           key: ${{ github.job }}-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             fuzz -> target
-      - name: the fuzz home on this hosted runner
-        timeout-minutes: 1
-        run: mkdir -p "$RUNNER_TEMP/fbx-fuzz"
       - name: cargo-fuzz, pinned (plan 1zf)
-        timeout-minutes: 15
+        timeout-minutes: 10
         run: cargo "+$FUZZ_NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - name: age from its pinned Ubuntu snapshot package, SHA-256 checked, to seal crash inputs (plan 1zf)
+        timeout-minutes: 1
+        run: |
+          url="$(jq -er '.snapshot_url + "/" + (.packages[] | select(.name == "age") | .path)' check/pilot_cert_apt_pins.json)"
+          sum="$(jq -er '.packages[] | select(.name == "age") | .sha256' check/pilot_cert_apt_pins.json)"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/age.deb" "$url"
+          printf '%s  %s\n' "$sum" "$RUNNER_TEMP/age.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/age.deb" "$RUNNER_TEMP/age-pkg"
+          "$RUNNER_TEMP/age-pkg/usr/bin/age" --version
+          printf '%s\n' "$RUNNER_TEMP/age-pkg/usr/bin" >> "$GITHUB_PATH"
       - name: 240 minutes for ${{ matrix.target }} on its restored corpus, then the outcome (plan 1zf)
         id: run
-        timeout-minutes: 280
+        timeout-minutes: 276
         run: |
-          mkdir -p "$RUNNER_TEMP/fuzz-journal-outcomes/${{ matrix.target }}"
+          mkdir -p "$RUNNER_TEMP/fbx-fuzz" "$RUNNER_TEMP/fuzz-journal-outcomes/${{ matrix.target }}"
           python3 -I check/fuzz_journal.py run "${{ matrix.target }}" "$RUNNER_TEMP/fuzz-journal-outcomes/${{ matrix.target }}/outcome.json"
         env:
           FBX_FUZZ_HOME: ${{ runner.temp }}/fbx-fuzz
           FBX_FUZZ_FIRST_RUN: ${{ inputs.first_run }}
-      - name: keep the target's outcome for the collect job, also when the run failed
-        if: ${{ !cancelled() }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        timeout-minutes: 1
-        with:
-          path: "${{ runner.temp }}/fuzz-journal-outcomes/${{ matrix.target }}"
-          key: "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}"
       - name: minimise ${{ matrix.target }}'s corpus and its crash inputs, within their budgets (plan 1zf)
         id: minimise
         timeout-minutes: 27
@@ -95,13 +106,40 @@ jobs:
           python3 -I check/fuzz_journal.py minimise "${{ matrix.target }}" "$RUNNER_TEMP/fuzz-journal-outcomes/${{ matrix.target }}/outcome.json"
         env:
           FBX_FUZZ_HOME: ${{ runner.temp }}/fbx-fuzz
-      - name: save the target's corpus, under the first- prefix only when no corpus was restored, so a first run never displaces a regular one
-        if: ${{ !cancelled() && (steps.corpus.outputs.cache-matched-key != '' || inputs.first_run) }}
+      - name: seal this run's crash inputs and logs to the keys in fuzz/crash-recipients.txt, also when a step failed (plan 1zf)
+        id: seal
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: |
+          sealed="$(python3 -I check/fuzz_journal.py seal "${{ matrix.target }}" "$RUNNER_TEMP/fuzz-journal-sealed/${{ matrix.target }}/crashes.tar.age")"
+          printf 'sealed=%s\n' "$sealed" >> "$GITHUB_OUTPUT"
+        env:
+          FBX_FUZZ_HOME: ${{ runner.temp }}/fbx-fuzz
+      - name: keep the sealed crash inputs for 90 days, the place the issue names
+        if: ${{ !cancelled() && steps.seal.outputs.sealed == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        timeout-minutes: 2
+        with:
+          name: fuzz-journal-crashes-${{ matrix.target }}
+          path: ${{ runner.temp }}/fuzz-journal-sealed/${{ matrix.target }}/crashes.tar.age
+          retention-days: 90
+          if-no-files-found: error
+      - name: keep the target's outcome for the collect job, also when a step failed
+        if: ${{ !cancelled() }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 1
         with:
-          path: "${{ runner.temp }}/fbx-fuzz/journal/${{ matrix.target }}/corpus"
-          key: "fuzz-journal-${{ matrix.target }}-${{ steps.corpus.outputs.cache-matched-key != '' && 'run' || 'first' }}-${{ github.run_id }}-${{ github.run_attempt }}"
+          path: "${{ runner.temp }}/fuzz-journal-outcomes/${{ matrix.target }}"
+          key: "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}"
+      - name: keep the target's corpus for 90 days, only after a run that fuzzed it, so a run that never started never displaces a kept corpus
+        if: ${{ !cancelled() && steps.run.outcome == 'success' && (steps.corpus_source.outputs.run-id != '' || inputs.first_run) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        timeout-minutes: 2
+        with:
+          name: fuzz-journal-corpus-${{ matrix.target }}
+          path: ${{ runner.temp }}/fbx-fuzz/journal/${{ matrix.target }}/corpus
+          retention-days: 90
+          if-no-files-found: error
       - name: no crash, hang or limit, and every part finished (plan 1zf)
         timeout-minutes: 2
         run: python3 -I check/fuzz_journal.py verdict "$RUNNER_TEMP/fuzz-journal-outcomes/${{ matrix.target }}/outcome.json"

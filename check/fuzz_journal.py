@@ -6,6 +6,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -39,6 +40,7 @@ TIDY_SECONDS = 300
 MINIMISE_SECONDS = CMIN_SECONDS + TMIN_FILES * TMIN_SECONDS + TIDY_SECONDS
 MARGIN_SECONDS = 1200
 KEEP_RUNS = 14
+RECIPIENTS = FUZZ / "crash-recipients.txt"
 HOME_CAP_BYTES = 20 * 2**30
 PREFIX = "fuzz journal: "
 RUN_KEY = "fuzz-run-failed"
@@ -57,6 +59,12 @@ OURS = tuple(f"{p}{c}::" for c in ("fbx_journal", "fbx_journal_fuzz", "record_li
 SANITIZER = re.compile(r"ERROR: (?:AddressSanitizer|LeakSanitizer): ([a-z][a-z -]*[a-z])")
 SANITIZER_KINDS = {"out of memory": "oom", "allocation-size-too-big": "oom", "requested allocation size exceeds maximum supported size": "oom"}
 RUST_FRAME = re.compile(r"^\s*\d+: (\S+)$")
+CORPUS_ARTIFACT = "fuzz-journal-corpus-{}"
+CRASH_ARTIFACT = "fuzz-journal-crashes-{}"
+SEALED = "crashes.tar.age"
+KEEP_DAYS = 90
+SEAL_SECONDS = 60
+AGE_HEADER = b"age-encryption.org/v1\n"
 
 
 class Hard(daily_audit.Hard):
@@ -216,14 +224,86 @@ def first_run():
     return os.environ.get("FBX_FUZZ_FIRST_RUN", "").strip().lower() in ("1", "true")
 
 
-def run(target, out):
-    daily_audit.need_main()
-    if target not in TARGETS:
-        raise Hard(f"target {target!r} is not one of {', '.join(TARGETS)}")
+def run_stamp():
     commit = daily_audit.checked(HEX40, daily_audit.need_env("GITHUB_SHA"), "commit")
     run_id = daily_audit.checked(RUN_ID, daily_audit.need_env("GITHUB_RUN_ID"), "run id")
     attempt = daily_audit.checked(RUN_ID, daily_audit.need_env("GITHUB_RUN_ATTEMPT"), "run attempt")
-    stamp = f"{commit}-{run_id}-{attempt}"
+    return commit, f"{commit}-{run_id}-{attempt}"
+
+
+def need_target(target):
+    if target not in TARGETS:
+        raise Hard(f"target {target!r} is not one of {', '.join(TARGETS)}")
+
+
+def newest_corpus(artifacts, target):
+    name = CORPUS_ARTIFACT.format(target)
+    kept = []
+    for a in artifacts:
+        if not isinstance(a, dict) or a.get("name") != name or a.get("expired") is not False or not isinstance(a.get("created_at"), str):
+            continue
+        made = a.get("workflow_run")
+        if (isinstance(made, dict) and made.get("head_branch") == "main" and made.get("repository_id") is not None
+                and made.get("head_repository_id") == made.get("repository_id") and RUN_ID.fullmatch(str(made.get("id")))):
+            kept.append(a)
+    return max(kept, key=lambda a: a["created_at"], default=None)
+
+
+def corpus_source(target):
+    daily_audit.need_main()
+    need_target(target)
+    gh = daily_audit.GitHub()
+    page, _ = gh.call("GET", f"{gh.api}/repos/{gh.repo}/actions/artifacts?name={CORPUS_ARTIFACT.format(target)}&per_page=100")
+    if not isinstance(page, dict) or not isinstance(page.get("artifacts"), list):
+        raise Hard("the artifacts answer has no artifacts list")
+    found = newest_corpus(page["artifacts"], target)
+    if found is None:
+        print(f"no unexpired {CORPUS_ARTIFACT.format(target)} artifact from a run on main", file=sys.stderr)
+        return ""
+    print(f"{CORPUS_ARTIFACT.format(target)} from run {found['workflow_run']['id']}, made {found['created_at']}", file=sys.stderr)
+    return str(found["workflow_run"]["id"])
+
+
+def recipients():
+    try:
+        keys = [k for k in RECIPIENTS.read_text().split() if k.startswith("age1")]
+    except OSError as e:
+        raise Hard(f"the crash recipients file {RECIPIENTS} is unreadable: {e}") from e
+    if not keys:
+        raise Hard(f"the crash recipients file {RECIPIENTS} holds no age1 recipient")
+    return keys
+
+
+def seal(target, archive):
+    daily_audit.need_main()
+    need_target(target)
+    _, stamp = run_stamp()
+    home = need_home()
+    archive = Path(archive)
+    archive.unlink(missing_ok=True)
+    kept = home / "journal" / target / "crashes" / stamp
+    if not kept.is_dir() or not any(a.is_file() and artifact_kind(a) for a in kept.iterdir()):
+        return False
+    if shutil.which("age") is None:
+        raise Hard("age is required to seal the crash inputs: it is not on PATH")
+    keys = recipients()
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="fuzz-seal-") as tmp:
+        plain = Path(tmp) / "crashes.tar"
+        with tarfile.open(plain, "w") as t:
+            t.add(kept, arcname=str(kept.relative_to(home)))
+        r = bounded(["age", "-R", str(RECIPIENTS), "-o", str(archive), str(plain)], SEAL_SECONDS, capture=True)
+    head = archive.read_bytes()[:4096] if archive.is_file() else b""
+    if r.returncode != 0 or not head.startswith(AGE_HEADER) or head.count(b"\n-> X25519 ") != len(keys):
+        archive.unlink(missing_ok=True)
+        raise Hard(f"age could not seal the crash inputs to the {len(keys)} recipient(s) in {RECIPIENTS.relative_to(ROOT)} (exit {r.returncode})")
+    return True
+
+
+def run(target, out):
+    daily_audit.need_main()
+    need_target(target)
+    commit, stamp = run_stamp()
     home = need_home()
     need_tools()
     Path(out).unlink(missing_ok=True)
@@ -480,8 +560,17 @@ def key(c):
     return f"{c['target']} {c['kind']} {c['signature']}"
 
 
-def body(o, c, run_url):
-    stored = c["minimised"] or c["input"]
+def stored(path, target):
+    kept = re.search(rf"/(journal/{target}/crashes/[0-9a-f]{{40}}-[0-9]{{1,20}}-[0-9]{{1,20}}/(?:work/minimized-)?[A-Za-z0-9_.-]+)$", path)
+    if kept is None:
+        raise Hard(f"{path!r} is not a crash input kept under journal/{target}/crashes/<commit>-<run>-<attempt>")
+    return kept.group(1)
+
+
+def body(o, c, run_url, repo, run_id):
+    name = CRASH_ARTIFACT.format(c["target"])
+    given = stored(c["input"], c["target"])
+    small = stored(c["minimised"], c["target"]) if c["minimised"] else None
     lines = [
         f"The journal fuzzer found a {c['kind']} in `{c['target']}` on the default branch.",
         "",
@@ -490,15 +579,17 @@ def body(o, c, run_url):
         f"- Target: {c['target']}",
         f"- Kind: {c['kind']}",
         f"- Stack signature: {c['signature']}",
-        f"- Input on the runner: {c['input']}",
+        f"- Input: `{given}`",
     ]
-    if c["minimised"]:
-        lines.append(f"- Minimised input on the runner: {c['minimised']}")
+    if small:
+        lines.append(f"- Minimised input: `{small}`")
     if not c["reproduced"]:
         lines.append("- Not reproduced: a replay of the stored input did not fail; this still counts as a failure (ruling 8)")
     lines += [
         f"- Run: {run_url}",
-        f"- Reproduce: `git checkout {o['commit']}`, copy the input from the runner, then `cargo +{o['toolchain']} fuzz run --fuzz-dir fuzz {c['target']} {stored}`",
+        f"- Sealed inputs and logs: artifact `{name}` of that run, file `{SEALED}`, encrypted with age to the keys in `{RECIPIENTS.relative_to(ROOT)}`, kept {KEEP_DAYS} days",
+        f"- Reproduce: `gh run download {run_id} -R {repo} -n {name}`, `age -d -i <identity> {SEALED} | tar -x`, `git checkout {o['commit']}`, then "
+        f"`cargo +{o['toolchain']} fuzz run --fuzz-dir fuzz {c['target']} {small or given}`",
     ]
     return "\n".join(lines)
 
@@ -506,7 +597,8 @@ def body(o, c, run_url):
 def file():
     daily_audit.need_main()
     gh = daily_audit.GitHub()
-    run_url = f"{daily_audit.need_env('GITHUB_SERVER_URL').rstrip('/')}/{gh.repo}/actions/runs/{daily_audit.need_env('GITHUB_RUN_ID')}"
+    run_id = daily_audit.checked(RUN_ID, daily_audit.need_env("GITHUB_RUN_ID"), "run id")
+    run_url = f"{daily_audit.need_env('GITHUB_SERVER_URL').rstrip('/')}/{gh.repo}/actions/runs/{run_id}"
     text = os.environ.get("FBX_FUZZ_OUTCOME", "")
     reports = []
     if not text.strip():
@@ -533,7 +625,7 @@ def file():
         for c in o["crashes"]:
             if key(c) not in seen:
                 seen.add(key(c))
-                reports.append((key(c), body(o, c, run_url)))
+                reports.append((key(c), body(o, c, run_url, gh.repo, run_id)))
     if not reports:
         print("PASS: nothing to file")
         return 0
@@ -557,6 +649,12 @@ def main():
             o = minimise(args[1], args[2])
             print(f"PASS: minimised at {o['commit']}: {len([c for c in o['crashes'] if c['minimised']])} crash input(s); {len(o['failures'])} failure line(s)")
             return 0
+        if len(args) == 2 and args[0] == "corpus-source":
+            print(corpus_source(args[1]))
+            return 0
+        if len(args) == 3 and args[0] == "seal":
+            print("true" if seal(args[1], args[2]) else "false")
+            return 0
         if len(args) == 2 and args[0] == "collect":
             print(collect(args[1]))
             return 0
@@ -567,7 +665,7 @@ def main():
     except daily_audit.Hard as e:
         print(f"FAIL: {e}", file=sys.stderr)
         return 1 if args and args[0] in ("file", "verdict") else 2
-    print("usage: fuzz_journal.py smoke | run <target> <outcome> | minimise <target> <outcome> | collect <dir> | verdict <outcome> | file", file=sys.stderr)
+    print("usage: fuzz_journal.py smoke | run <target> <outcome> | minimise <target> <outcome> | seal <target> <archive> | corpus-source <target> | collect <dir> | verdict <outcome> | file", file=sys.stderr)
     return 2
 
 
