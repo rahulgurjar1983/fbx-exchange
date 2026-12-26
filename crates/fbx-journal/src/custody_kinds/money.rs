@@ -274,10 +274,6 @@ fn check_bitcoin(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "every Ethereum term is checked in order"
-)]
 fn check_ethereum(
     kind: &str,
     amount_text: &str,

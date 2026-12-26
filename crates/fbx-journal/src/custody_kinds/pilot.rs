@@ -354,9 +354,10 @@ impl PilotEvent {
             .ok_or_else(|| JournalError::new("missing complete terms", "attempt_authorized"))?;
         let terms: AttemptTerms = serde_json::from_value(given)
             .map_err(|e| JournalError::new("invalid authorization terms", e))?;
-        let mut bare = raw.clone();
-        bare.remove("terms");
-        let Self::Kind(base) = Self::new_kind("attempt_authorized", &Value::Object(bare))? else {
+        let mut without_terms = raw.clone();
+        without_terms.remove("terms");
+        let Self::Kind(base) = Self::new_kind("attempt_authorized", &Value::Object(without_terms))?
+        else {
             return Err(JournalError::new(
                 "not an attempt_authorized",
                 "attempt_authorized",
@@ -702,12 +703,11 @@ impl PilotEvent {
                 | PilotKind::RailClosing { rail, .. }
                 | PilotKind::FundingStop { rail, .. },
             ) => vec![rail],
-            Self::Kind(_) => Vec::new(),
+            Self::Kind(_) | Self::Authorized { .. } => Vec::new(),
             Self::Zr(event) => event.rails(),
             Self::Deposit { base, .. }
             | Self::Prepared { base, .. }
             | Self::HouseAddress { base, .. } => base.rails(),
-            Self::Authorized { .. } => Vec::new(),
         }
     }
 
