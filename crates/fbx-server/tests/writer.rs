@@ -19936,7 +19936,7 @@ fn a_mainnet_launch_outside_the_money_profile_is_refused() {
 async fn a_money_journal_launch_is_accepted_and_replays() {
     let w = world().await;
     let terms = money_launch_terms();
-    let mut writer = w
+    let writer = w
         .start_format_2_with("a", terms.clone())
         .await
         .expect("a Money v0 launch");
