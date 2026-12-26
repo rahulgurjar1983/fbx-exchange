@@ -738,18 +738,22 @@ the single time every age and future check compares against.
   and `USDT`, each `deposit_day`, `day`, `exchange_day`, `net` as ints), `limits_changes` (list of
   `{seq, limits}` in record order), and `reconciliations` (list of `{time, clean}`). A
   `limits_changed` narrows when both assets' caps are at or under the previous limits and at least
-  one is lower.
+  one is lower. The launch limits and the limits in force are at or under V15.1's caps (proposed
+  50,000 sat and 20,000,000 micro-USDT).
 - `funding.json` (the funding slice, S3): `transfer_id` (string), `btc_house_sat`,
   `btc_deposit_sat`, `usdt_house_micros`, `usdt_deposit_micros`, `eth_house_wei` (ints). The
   preflight prices the totals (V16.1) at BTC = the highest of both sources' `btc_reference` and
   `btc_hour_high`, ETH = the higher of both sources' `eth`, USDT = 1; a source older than 5 minutes,
-  in the future or missing is no price.
-- `prices-a.json` and `prices-b.json` (the funding slice's price reader, S3): `source` (string),
-  `time`, `btc_reference`, `btc_hour_high`, `eth` (decimal strings).
-- `approval.json` (S1b, kept with the launch hash, V3): `launch_hash`, `approved` (bool), `time`.
-- `go.json` (the funding slice, S3, one per transfer, V3): `transfer_id`, `go` (bool), `time`.
+  in the future, missing or named by both inputs is no price. V16.3's 111,000 × F is at or under
+  both 0.005 ETH and the planned `eth_house_wei`.
+- `prices-a.json` and `prices-b.json` (the funding slice's price reader, S3): `source` (string; the
+  two must differ), `time`, `btc_reference`, `btc_hour_high`, `eth` (decimal strings).
+- `approval.json` (S1b, kept with the launch hash, V3): `launch_hash`, `approved` (bool), `time`;
+  approved must be true, name the journal's launch hash, and not be dated after `now`.
+- `go.json` (the funding slice, S3, one per transfer, V3): `transfer_id`, `go` (bool), `time`; go
+  must be true, name the funding's `transfer_id`, and not be dated after `now`.
 - `rehearsals.json` (the rehearsal tooling, plan gates 11 and 12): `dress` and `recovery`, each
-  `{passed (bool), time}`.
+  `{passed (bool), time}`; each passed and not dated after `now`.
 - `decisions.json` (the owner's gate-10 record, made before launch; no network call): `issue_518`
   and `issue_521`, each `{closed_by (merged_change, owner_decision or null), reference (string)}`.
 - `verifier.json` (the verifier status command of specs 1n and 1zzd): `seq` (int) and
