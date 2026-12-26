@@ -98,7 +98,8 @@ journal's rules on a rehearsal rail set.
 ### V2. The launch preflight refuses
 
 The preflight (plan slice S2) runs before the first funding and before each later house funding.
-It refuses, and makes no transfer, when any of these holds:
+It reads the fee caps from the custody settings file the money stack renders for the daemon
+(V15.4, V16.3). It refuses, and makes no transfer, when any of these holds:
 
 1. The faucet, certification liquidity or the certification key command is configured. (The
    server's own start already refuses them on a mainnet journal, 1m:61-64; the preflight checks
@@ -173,9 +174,9 @@ transfer. The preflight checks the approval (V2.7) and each transfer's go before
    replacement or cancel at the cap can meet the relay rules; a replacement (`bump` or `cancel`)
    may carry up to the cap. The daemon and the laptop client enforce this headroom (the daemon
    asks for no `send` and the laptop client refuses one, V11.3); they share the daemon's inputs
-   (V11.6), so this is not an independent check. The writer enforces only the cap F, not the
-   headroom; today `attempt_authorized` carries no fee (`custody_kinds/pilot.rs:157-173`; gap
-   G6). For USDT: the house holds `amount` USDT and the attempt's gas at its maximum fee plus one
+   (V11.6), so this is not an independent check. The writer enforces neither the cap nor the
+   headroom: custody alone enforces both caps (V15.4). Today `attempt_authorized` carries no fee
+   (`custody_kinds/pilot.rs:157-173`; gap G6). For USDT: the house holds `amount` USDT and the attempt's gas at its maximum fee plus one
    cancel's `21,000 × F`: `90,000 × floor(0.8 × F) + 21,000 × F` wei for a send and
    `(90,000 + 21,000) × F` wei for a bump (gas units from 1m:262-266; F is V16's maximum fee per
    gas). For BTC: the house's spendable outputs cover `amount` plus the attempt's maximum fee,
@@ -359,8 +360,8 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
 
 1. The daemon never bumps by itself. A first attempt (kind `send`, not a `bump` or `cancel`) is
    admitted only with a fee at or under `floor(0.8 × F)` of the rail's cap: the daemon asks for
-   no such send above it and the laptop client refuses one (V5.3, V11.3); the writer enforces only
-   the cap F; a replacement may pay up to the cap. A stuck payment keeps its hold. This replaces
+   no such send above it and the laptop client refuses one (V5.3, V11.3); custody alone enforces
+   the cap, not the writer (V15.4); a replacement may pay up to the cap. A stuck payment keeps its hold. This replaces
    1m:361-362's bump and spec 3:230-233's patience rule.
 2. A withdrawal has one payment nonce on Ethereum or one set of inputs on Bitcoin for its whole
    life: every attempt of it is at that nonce or spends those inputs, and a bump or cancel keeps
@@ -593,10 +594,29 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
 | Writer | `net`, `day`, `exchange_day`, `deposit_day`, narrowed once by a two-key `limits_changed` | Credits (`net`, `deposit_day`) and withdrawals (`day`, `exchange_day`): 50,000 sat, 20 USDT | `day` resets each UTC day; `net` frees after a withdrawal (1zs 3.3, `001zs:682-683`) |
 | Writer | Two-key owner inventory with a 24-hour delay (1m:110-149) | Destinations: his addresses only | A wrong address entered at set-up |
 | Daemon and laptop client | Whole-transaction comparison (V10) and the second allowlist (V11) | The exact bytes | Both read one plan; V11.2 derives the house address from the device to narrow this |
-| Daemon and laptop client | The send-fee headroom: a first `send` at or under `floor(0.8 × F)` of the rail's cap (V5.3, V11.3, V12.1) | First sends' fees: 4,000 sat of 5,000 sat on Bitcoin; `maxFeePerGas` at `floor(0.8 × F)` wei on USDT | They share the daemon's inputs (V11.6); the writer enforces only the cap F, so the headroom is not independently checked |
+| Daemon and laptop client | The send-fee headroom: a first `send` at or under `floor(0.8 × F)` of the rail's cap (V5.3, V11.3, V12.1) | First sends' fees: 4,000 sat of 5,000 sat on Bitcoin; `maxFeePerGas` at `floor(0.8 × F)` wei on USDT | They share the daemon's inputs (V11.6); the writer checks neither the cap nor the headroom (V15.4), so neither is independently checked |
+| Custody settings | The fee caps: F on USDT and 5,000 sat on Bitcoin, read from the custody settings file (V15.4) | Each attempt's fee, except V19.7's one approved cancel | The writer holds neither cap; the Chain row bounds a fee error by the house's funding |
 | Device | He reads address, amount and fee | Each send | Relies on him noticing; no fee warning even at 100 times (spike A5 case 4) |
 | Chain | Funded only to V16's amounts | Everything | The funding itself must be priced right (V2.6) |
 | Monitor | Funding stop on priced holdings (1m:205-211) | Addresses shown | Cannot undo a broadcast; arrivals at a shown address still land |
+
+4. **Where the fee caps live (decision D12).** Custody alone enforces both fee caps; the writer
+   holds neither. No exchange crate holds F or a Bitcoin fee cap: the only `max_fee_per_gas` is a
+   parsed transaction's field (`crates/fbx-journal/src/transaction.rs:50`), compared only with a
+   receipt's gas price (`ledgers.rs:978`) (checked at main 57fe97f3 and q/s1b1 e45b85cb).
+   - **Bitcoin.** The cap is the custody setting `FBX_BITCOIN_FEE_CAP`, a required whole number
+     of satoshis (fbx-custody main 3f6189a `crates/fbx-custody-manual/src/main.rs:159-161`,
+     `:390`). Money v0 sets it to 5,000 (V5.3).
+   - **USDT.** F is a custody setting that the custody USDT path adds (custody slice S8a). No
+     custody setting holds F at fbx-custody main 3f6189a.
+   - **Who reads them.** The custody daemon reads both from the custody settings file the money
+     stack renders for it. The preflight reads the same file (V2, V16.3). The launch terms do not
+     carry them.
+   - **Why not the writer.** A terms-file key is not in the frozen `launch` record (V18.5 on
+     branch q/s1b1), so replay could not check a cap the live writer checked. And on Bitcoin the
+     fee an authorization states is computed from input values the daemon reads (V19.1), so a
+     writer check would not be independent of the daemon there. A fee error stays bounded by the
+     house's funding (V16, the Chain row above) and by the owner reading the fee on the device.
 
 ### V16. Funding (proposed; owner decision)
 
@@ -627,8 +647,10 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    with one cancel at F is 111,000 × F; the larger is 111,000 × F. At 20 gwei that is
    2,220,000,000,000,000 wei
    (`python3 -c "print(111000*20*10**9)"`), under 0.005 ETH; 0.005 ETH covers F up to about
-   45 gwei (`python3 -c "print(5*10**15/111000/10**9)"`). The preflight refuses a launch whose F
-   passes this.
+   45 gwei (`python3 -c "print(5*10**15/111000/10**9)"`). The preflight reads F and
+   `FBX_BITCOIN_FEE_CAP` from the custody settings file (V15.4). It refuses a launch whose F
+   passes this, whose Bitcoin cap is above 5,000 sat (V5.3), or whose settings file lacks
+   either.
 4. Each house funding is admitted by the preflight against these totals with a durable reservation
    per transfer, reconciled with the chain on every start, as 1m:233-260 states for the profile,
    read with these amounts. An arrival is always recorded (1m:249-251).
@@ -1176,6 +1198,11 @@ None is closed by a new record kind here.
 - **D11 (decided by the overseer in round 8).** Custody's multi-nonce cancel exception is
   adopted as custody spec 6 states it (V12.8, V11.5, V19.4). Round 8 found that S1f makes it
   unreachable on a Money v0 journal and its twin, so S1f carries no exception for it.
+- **D12 (decided in round 8; overseer to confirm).** The fee caps (V15.4): custody alone
+  enforces F and the 5,000 sat Bitcoin cap, read from the custody settings file; the preflight
+  reads the same file. Option (a), the writer checking both as launch terms, is refused: a
+  terms-file key does not reach replay (V18.5), and the Bitcoin fee rests on input values the
+  daemon reads. Slices s1b2a and s2a1 read this answer.
 
 ## 5. Gates: each rule and its proof
 
@@ -1206,7 +1233,7 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | V13.5 (unjournaled spend) | `an_unjournaled_spend_of_a_house_or_deposit_output_stops_its_rail` (tests the daemon's detection and pause request, the writer's refusal of a new non-cancel authorization while paused, the laptop client's refusal of a non-cancel plan given the daemon's pause state and its acceptance of a cancel; not a writer refusal of `rail_resumed`); `the_exit_from_an_unjournaled_spend_is_closing_under_v17` | 8, 14 |
 | V14 | The recovery rehearsal on the money stack: every exposed address, authorization and signed transaction recovered and fenced under V19 before resume; the recovery device signs from seed and passphrase; a Bitcoin plan spends every house output unspent at its finalized cut and an Ethereum plan uses the house account's nonce at its finalized cut, so an attempt lost by a restore is harmless (V14.7) | 12 |
 | V15 | `the_money_limits_are_50000_sat_and_20000000_micro_usdt` | 3 |
-| V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
+| V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `the_money_preflight_refuses_a_bitcoin_fee_cap_above_5000_sat`; `the_money_preflight_refuses_a_custody_settings_file_without_either_fee_cap`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
 | V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path, except a remainder the house cannot pay or that is below the withdrawal minimum, or a balance blocked by a live attempt on its rail (V20.1), which V17.2's acknowledgement covers; an unattempted withdrawal request and its hold are released by the owner's cancel route; closing is allowed when every amount owed to the customer in V13's sense (balance, holds, suspense, debt) is zero and every request is completed, failed or cancelled and every attempt paid or dead, or when each remaining item is listed with its amount and identifier in the owner's signed acknowledgement; the exchange's own accounts (the fee account and the house) are not claims of a customer, need not be zero at closing, and their balances at the cut are listed in the final reconciliation and belong to the owner; while the node or the independent source for either chain is unavailable, closing waits: every rail paused, nothing new authorized, the journal open until the evidence can be produced; final reconciliation lists every address the journal used, every watch-only address with its balance on chain, the exchange's own account balances and the same items, and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
 | V17(b) | `a_closing_with_nothing_owed_needs_no_acknowledgement`; `a_closing_with_a_remaining_balance_suspense_or_debt_needs_the_owners_signed_acknowledgement_listing_its_amount_and_identifier`; `a_closing_with_a_balance_blocked_by_a_live_attempt_needs_the_owners_signed_acknowledgement_listing_its_amount_and_identifier`; `a_closing_with_an_open_request_or_live_attempt_needs_the_owners_signed_acknowledgement_listing_its_identifier`; `the_cancel_route_releases_an_unattempted_request_and_its_hold_and_refuses_one_with_an_authorization`; `the_final_reconciliation_lists_the_acknowledged_items` | 14 |
 | G8 (slice S1d positioned reconciliation view) | The custody service reads the journal's balances and attempts at the cut's position W; a record committed after W does not change the view at W; 24 h of clean reconciliation on the zero-funded journal passes | 8, 13 |
