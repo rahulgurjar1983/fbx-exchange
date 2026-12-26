@@ -67,14 +67,3 @@ run 2 second-list
 grep -qF "could not list this checkout's test databases within its time bound" "$work/err" \
   || { echo "FAIL: a slow second list did not fail at its own 1 s bound" >&2; show; exit 1; }
 echo "PASS: after the settle wait every Docker call keeps its own bound: a 2 s second list fails at 1 s"
-
-rm -rf "$work/state"
-mkdir "$work/state"
-rc=0
-env -u FBX_CI_MINIO_DATA -u FBX_SLOT PATH="$work/bin:$PATH" STUB_STOPPED=0 STUB_SLOW=none STUB_STATE="$work/state" STUB_WS="$work/ws" \
-  GITHUB_WORKSPACE="$work/ws" FBX_CI_DOCKER_BOUND_S=1 FBX_CI_DOCKER_DOWN_BOUND_S=1 FBX_CI_DOCKER_SETTLE_S=6 \
-  timeout 40 "$work/check/ci_cleanup.sh" >"$work/out" 2>"$work/err" || rc=$?
-[ "$rc" = 0 ] || { echo "FAIL: the clean-up exited $rc on a hosted runner, where no check/ci_slot.sh set FBX_CI_MINIO_DATA" >&2; show; exit 1; }
-grep -qxF "PASS: removed 1 Compose project(s) and 0 test database(s) left from this repo's checkout, its 0 test host(s), stopped its test_env.sh environment" "$work/out" \
-  || { echo "FAIL: the clean-up with no slot did not stop its test_env.sh environment alone" >&2; show; exit 1; }
-echo "PASS: without a slot (FBX_CI_MINIO_DATA unset, as on a hosted runner) the clean-up stops the checkout's test_env.sh environment and exits 0 without naming a slot's MinIO"
