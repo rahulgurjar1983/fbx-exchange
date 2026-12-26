@@ -718,13 +718,13 @@ def failed_read(t):
     page.route(DEPOSITS_READ, lambda route: route.abort())
     try:
         expect(freshness).to_have_text(FRESH_FAIL)
-        good = last_good(t, DEPOSITS_READ)
-        if region.get_by_text(NOT_CURRENT, exact=True).count() and time.monotonic() - good < STALE_S:
+        shown_at = freshness.inner_text()
+        if region.get_by_text(NOT_CURRENT, exact=True).count() and waits.since_updated(shown_at, time.time()) < STALE_S:
             b.fail("funds are called not current before 30 s without a good read")
         expect(region.get_by_text(NOT_CURRENT, exact=True)).to_be_visible(timeout=(STALE_S + 15) * 1000)
-        waited = time.monotonic() - good
-        if waited < STALE_S - 1:
-            b.fail(f"funds were called not current {waited:.1f} s after the last good read, before 30 s")
+        waited = waits.since_updated(shown_at, time.time())
+        if waited < STALE_S:
+            b.fail(f"funds were called not current {waited:.1f} s after the page's last good update {shown_at!r}, before 30 s")
         expect(deposits(page)).to_have_count(shown)
     finally:
         page.unroute(DEPOSITS_READ)
