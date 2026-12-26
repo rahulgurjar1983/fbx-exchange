@@ -159,13 +159,17 @@ transfer. The preflight checks the approval (V2.7) and each transfer's go before
    index (spec 3:103-109). See gap G2.
 3. **When an attempt may be authorized.** The daemon asks for `attempt_authorized` only while the
    house address itself holds the amount plus the attempt's maximum fee, read at the finalized cut
-   (V6). For USDT: the house holds `amount` USDT and `(90,000 + 21,000) × F` wei, the withdrawal's
-   gas and one cancel's (gas units from 1m:262-266; F is V16's maximum fee per gas). For BTC: the
-   house's spendable outputs cover `amount` plus 5,000 sat, the fee cap 1m:380-382 states. A
-   cancel needs only its own fee (1m:286-290). The reserve is per authorization: on Ethereum the
-   withdrawal's gas and one cancel's, and nothing for closing; after closing, gas for the owner's
-   own transfers is his own matter (he may send ETH to an address from any wallet). V20 limits a
-   rail to one live withdrawal.
+   (V6). A send is authorized only with a fee at or under 80 percent of the rail's cap: on USDT
+   `maxFeePerGas` at most 0.8 F, on Bitcoin a fee at most 4,000 sat of the 5,000 sat cap
+   (1m:380-382), so one replacement or cancel at the cap can meet the relay rules. For USDT: the
+   house holds `amount` USDT and the attempt's gas at its maximum fee plus one cancel's
+   `21,000 × F`: `(90,000 × 0.8 + 21,000) × F` wei for a send and `(90,000 + 21,000) × F` wei for a
+   bump (gas units from 1m:262-266; F is V16's maximum fee per gas). For BTC: the house's spendable
+   outputs cover `amount` plus the attempt's maximum fee, 4,000 sat for a send and 5,000 sat for a
+   bump (the fee cap 1m:380-382 states). A cancel needs only its own fee (1m:286-290). The reserve
+   is per authorization: on Ethereum the withdrawal's gas and one cancel's, and nothing for
+   closing; after closing, gas for the owner's own transfers is his own matter (he may send ETH to
+   an address from any wallet). V20 limits a rail to one live withdrawal.
 4. The credited deposit is an asset of the journal. It never refills the house. Liquidity is per
    house address, not per rail. This narrows spec 3:83-85. A withdrawal that waits is shown as
    `waiting for liquidity`, and the agent is paged.
@@ -245,6 +249,10 @@ transfer. The preflight checks the approval (V2.7) and each transfer's go before
    logs for it (1m:349-352); the same block hash, receipt and log on both providers.
 4. Otherwise the rail pauses (`usdt_check` or `provider`), nothing is credited, and a payment keeps
    its hold. An uncertain payment is resolved only by 1m:342-348 and 1zzc's rules.
+5. **Deposit discovery asks both providers.** For each scanned Ethereum block the daemon asks both
+   providers for the USDT `Transfer` logs. Logs that differ between them are a disagreement: the
+   rail pauses (`provider`, V6.4), nothing is credited, and a deposit is counted only when both
+   agree.
 
 ### V9. Signing devices and keys
 
@@ -325,9 +333,20 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
 
 ### V12. Replacement: never automatic
 
-1. The daemon never bumps by itself. Each send carries the fee cap of V16. A stuck payment keeps
-   its hold. This replaces 1m:361-362's bump and spec 3:230-233's patience rule.
-2. A replacement is made only on the owner's command. It is a new attempt of the same withdrawal:
+1. The daemon never bumps by itself. Each send carries a fee at or under 80 percent of the rail's
+   cap (V5.3). A stuck payment keeps its hold. This replaces 1m:361-362's bump and spec
+   3:230-233's patience rule.
+2. A withdrawal has one payment nonce on Ethereum or one set of inputs on Bitcoin for its whole
+   life: every attempt of it is at that nonce or spends those inputs, and a bump or cancel keeps
+   it. A finalized reverted USDT send, or a finalized conflicting spend (V19.4's other transaction
+   id spending an input, or another transaction at that nonce), makes the withdrawal failed and
+   returns its hold (`ledgers.rs:6305-6338`); a new payment is a new withdrawal request with its
+   own authorization. The writer refuses every authorization once the withdrawal is `failed`
+   (`ledgers.rs:1331-1338`), but a USDT failed execution (receipt status 0) leaves it `in_flight`
+   (`ledgers.rs:5515-5527`) and admits a later `send` at a higher nonce (`ledgers.rs:2753-2757`,
+   `:2773-2782`), so custody enforces the one-payment-nonce rule: the daemon asks for no second
+   payment authorization of that withdrawal and the laptop client refuses one.
+   A replacement is made only on the owner's command. It is a new attempt of the same withdrawal:
    kind `bump` (or `cancel`) at the same nonce on Ethereum, or spending an authorized outpoint on
    Bitcoin. Before it is authorized:
    - the original attempt's `withdrawal_prepared` is inside the verified run (the backup is
@@ -364,7 +383,8 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
 ### V13. Reconciliation at one position and one cut
 
 1. Spec 3's reconciliation stays (spec 3:238-249), with its record (`custody_kinds.rs:522-544`).
-   Each run fixes one journal position W and one finalized height H per rail.
+   Each run fixes one journal position W and one finalized height H per rail. The custody side
+   reads the journal's balances and attempts at W (gap G8; slice S1d closes it).
 2. It names, per asset: the house address balance; the deposit address balance; ETH gas at every
    address; every attempt broadcast but not final at H (in neither side); every attempt final at H
    but not completed at W (`final_unjournaled_out`); every deposit final at H but not disposed at W
@@ -376,6 +396,11 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    on any non-zero difference, `ledgers.rs:7234-7248`; 1m:409, 1m:559). The agent is paged at once,
    the owner after 5 minutes. The rail resumes only once the cause is written down, a later
    reconciliation is clean, and both operators sign `rail_resumed`.
+5. **A spend the journal does not hold.** A spend of a house or deposit output by a transaction
+   the journal does not hold — for example the owner using his own wallet while the journal is
+   open, or a restore that lost an attempt — stops that rail: the rail pauses, the agent is paged,
+   no resume or new authorization follows, and the exit is closing under V17. Reconciliation
+   cannot come out clean while the journal lacks the spend.
 
 ### V14. Recovery
 
@@ -435,18 +460,22 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
 | USDT | 20 USDT | 20 USDT | 40 USDT |
 | ETH (gas) | 0.005 ETH | none | 0.005 ETH |
 
-   The plan states the totals and the USDT split. The BTC split is proposed here: with the 5,000
-   sat fee cap, a 30,000 sat house pays a withdrawal of at most 25,000 sat
-   (`python3 -c "print(30000-5000)"`). A Bitcoin balance above 25,000 sat cannot leave through
-   the normal path; its remainder closes with V17.2's signed acknowledgement. **Owner decision.**
+   The plan states the totals and the USDT split. The BTC split is proposed here: with the 4,000
+   sat send fee cap (V5.3), a 30,000 sat house pays a withdrawal of at most 26,000 sat
+   (`python3 -c "print(30000-4000)"`). A replacement at the 5,000 sat cap needs amount plus 5,000
+   sat, so it fits a withdrawal of at most 25,000 sat; a larger withdrawal can be cancelled at the
+   5,000 sat cap instead, since a cancel needs only its own fee. A Bitcoin balance above 26,000 sat
+   cannot leave through the normal path; its remainder closes with V17.2's signed acknowledgement.
+   **Owner decision.**
 2. At the plan's prices (US$48,000 a bitcoin, US$1,600 an ether) the total is about US$77:
    `python3 -c "print(60000/1e8*48000 + 40 + 0.005*1600)"` gives 76.8. The preflight prices it
    again on the day (V2.6).
-3. F, the maximum fee per gas, is set before launch. **Owner decision; proposed 20 gwei.** The ETH
-   house must cover one USDT withdrawal (90,000 × F) and one cancel (21,000 × F): 111,000 × F in
-   all. At 20 gwei that is 2,220,000,000,000,000 wei (`python3 -c "print(111000*20*10**9)"`),
-   under 0.005 ETH; 0.005 ETH covers F up to about 45 gwei (`python3 -c
-   "print(5*10**15/111000/10**9)"`). The preflight refuses a launch whose F passes this.
+3. F, the maximum fee per gas, is set before launch. **Owner decision; proposed 20 gwei.** A
+   USDT send pays at most 0.8 F (V5.3), so the ETH house must cover one USDT send (90,000 × 0.8 F
+   = 72,000 F) and one cancel (21,000 × F): 93,000 × F in all. At 20 gwei that is
+   1,860,000,000,000,000 wei (`python3 -c "print(93000*20*10**9)"`), under 0.005 ETH; 0.005 ETH
+   covers F up to about 53 gwei (`python3 -c "print(5*10**15/93000/10**9)"`). The preflight
+   refuses a launch whose F passes this.
 4. Each house funding is admitted by the preflight against these totals with a durable reservation
    per transfer, reconciled with the chain on every start, as 1m:233-260 states for the profile,
    read with these amounts. An arrival is always recorded (1m:249-251).
@@ -504,8 +533,9 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
    can be produced; that cut needs the node and the independent source for both chains (V6.1).
    While a source is unavailable, closing waits: every rail is paused, nothing new is authorized,
    and the journal stays open until the evidence can be produced.
-3. **Final reconciliation.** A final reconciliation at one position and one cut (V13) lists every
-   address the journal used (house and deposit per rail) and every address in the watch-only
+3. **Final reconciliation.** A final reconciliation at one position and one cut (V13), taken after
+   the closing write fence (gap G9; slice S1e closes it), lists every address the journal used
+   (house and deposit per rail) and every address in the watch-only
    ranges, with its balance on chain, the balances of the exchange's own accounts (the fee
    account and the house) at the cut, and the items of V17.2 that are not zero, one line each
    with its amount and identifier, and both operators sign that list's digest. The snapshot at
@@ -602,7 +632,8 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
 4. **Before a rail resumes after a restore or a crash.** Each authorized attempt without
    `withdrawal_prepared` is either signed again from the same journaled unsigned transaction and
    journaled as prepared, or fenced. Signing it again is an ordinary preparation, so the writer's
-   60-minute age applies (1zs 2.4; `ledgers.rs:4183-4193`, `:4396-4402`). After that age the
+   60-minute age applies (1zs 2.4; `ledgers.rs:4183-4193`, `:4396-4402`); expiry is proved by the
+   per-attempt high-water time (gap G10; slice S1c closes it). After that age the
    writer still authorizes a cancel (`ledgers.rs:4202-4215` refuses only a non-cancel) from every
    open state (`:1331-1338`), prepares it as a mainnet cancel (`:4132`, `:4154-4158`) and
    broadcasts it on a paused rail (`:4823-4825`). So an expired attempt, including one the device
@@ -619,8 +650,9 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
      receipt evidence (status 1, the expected `Transfer` log, matching balance change; V8.3) and
      `to`, value and data equal to the journaled unsigned transaction's. A receipt with status 0
      is a failed execution and dead: nothing is paid, the nonce is consumed, its gas comes from
-     the ETH house, and a new attempt may follow per 1m:338-340 and V12. A finalized empty
-     self-send from the house address at that nonce is dead (`ledgers.rs:4475-4498`, `:4450-4462`).
+     the ETH house; the withdrawal is failed and returns its hold, and no new attempt of the same
+     withdrawal follows (V12's one payment nonce). A finalized empty self-send from the house
+     address at that nonce is dead (`ledgers.rs:4475-4498`, `:4450-4462`).
      A status 1 transaction whose evidence is missing, extra or inconsistent is uncertain, not
      paid, and is resolved only by 1m:342-348 and 1zzc (V8.4).
    An attempt that is neither paid nor dead (including no matching final transaction) blocks
@@ -647,13 +679,14 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
      one cancel, within the house address's fee-coin balance above the reserve V5.3 sets at the
      finalized cut. On Ethereum the approved `maxFeePerGas` is at most 10 × F and the cancel's
      whole fee, `21,000 × maxFeePerGas` wei (its gas limit of 21,000, V10.2, times that fee), is
-     at most the ETH above `(90,000 + 21,000) × F` wei (the USDT amount is another asset and
+     at most the ETH above `(90,000 × 0.8 + 21,000) × F` wei (the USDT amount is another asset and
      cannot pay gas); a per-gas fee within 10 × F whose whole fee exceeds that excess is
      refused. On Bitcoin the approved fee is at most 50,000 sat and at most the sat above the
-     withdrawal's amount plus 5,000 sat. Where the house holds nothing in the fee coin above
-     the reserve (for example the largest Bitcoin withdrawal V16.1 admits from the proposed
-     30,000 sat house, where V5.3's reserve of amount plus 5,000 sat is the whole 30,000 sat),
-     (b) is unavailable and (a) or (c) applies. The approval requires an evidence file naming
+     withdrawal's amount plus its attempt's reserve fee (4,000 sat for a send, 5,000 sat for a
+     bump, V5.3). Where the house holds nothing in the fee coin above the reserve (for example the
+     largest Bitcoin withdrawal V16.1 admits from the proposed 30,000 sat house, 26,000 sat, where
+     V5.3's reserve of amount plus 4,000 sat is the whole 30,000 sat), (b) is unavailable and (a)
+     or (c) applies. The approval requires an evidence file naming
      the withdrawal and attempt, the cancel, its fee and the house address's fee-coin balance,
      with two operator signatures over its digest, kept beside the journal and in the backup —
      the same evidence-and-two-signatures control as the reversal rule (V7.4, D5). The laptop
@@ -756,6 +789,41 @@ None is closed by a new record kind here.
   open (`ledgers.rs:1764-1812`, `:6621-6625`, `:9721-9781`). The outside control after the final
   snapshot (V17.3, V17.4) is the journal volume made read-only and the launch hash listed as
   closed in the runbook.
+- **G8. Reconciliation view at a journal position.** V13's reconciliation at one journal position
+  W and one finalized cut H needs the journal's balances and attempts as of W. Today `cut` returns
+  W (the head position) and `owed` per asset only (`Cut`, `ledgers.rs:194-203`;
+  `writer.rs:2806-2816`; `internal.rs:626-643`; `service.rs:1294-1302`), and `watch` returns
+  dispositions and withdrawals at the current head with no balances as of a position (`Watch`,
+  `ledgers.rs:633-638`; `watch`, `ledgers.rs:6392-6430`; `internal.rs:939-953`), as `withdrawals`
+  and `rail_state` do at the head (`ledgers.rs:6432-6440`, `:597-609`; `internal.rs:955-969`,
+  `:1007-1021`). `reconcile_check` requires the reconciliation's cut to equal the outstanding
+  pair's W (`ledgers.rs:7050-7079`). No custody read returns the journal's balances (account
+  balances, holds, suspense, house, fees) or its attempts and deposits as of a position (the
+  custody routes: `internal.rs:132-167`). Slice S1d (new, positioned reconciliation view) closes
+  this; gate 13's clean reconciliation (V2.9) needs it.
+- **G9. Closing write fence.** After the fence the writer admits nothing new, and its last
+  admitted position is recorded durably, so a restore between the fence and the final
+  reconciliation knows where the journal ended. Today `rail_closing` is a record
+  (`custody_kinds/pilot.rs:213-221`; `ledgers.rs:3007-3009`) that cannot be set twice, and no
+  record lifts it (`ledgers.rs:3042-3050`); it stops orders, credits and address display only
+  (`ledgers.rs:1764-1812`, `:6621-6625`) and leaves withdrawal requests and preparations open
+  (`ledgers.rs:9752-9781`). No fence refuses every new record or records the last admitted
+  position (commit appends any transaction's records, `writer.rs:3036-3047`). Slice S1e (new,
+  closing write fence) closes this; the final reconciliation (V17.3) and a restore between the
+  fence and it need it.
+- **G10. Per-attempt high-water time.** The newest journal time at which an attempt was known
+  live, kept so expiry can be proved after a restart. Today the writer keeps each authorization's
+  `time` and high-water `time_high` in `auth_times` (`ledgers.rs:72-74`), set at authorization
+  (`ledgers.rs:2787`) and advanced by `inventory_tick` on each record time for an open
+  withdrawal's unprepared send or bump (`ledgers.rs:1967-2000`; `book.rs:704-708`;
+  `writer.rs:3043-3044`); the encoding-4 snapshot carries it (`state4.rs:421-426`, `:742-757`,
+  `:993-1044`), replay rebuilds it from record times (`replay.rs:360-365`) and restore checks it
+  against them (`history.rs:669-689`). Expiry compares it with `last_record_time`
+  (`ledgers.rs:4124-4127`, `:4174-4193`). It is not journaled with the attempt or returned by
+  `watch` (`AuthorizationView`, `ledgers.rs:849-868`), and an idle paused journal writes no record
+  time; the reconciliation record is the write that advances journal time there (a reconciliation
+  is admitted regardless of a pause, `book.rs:1085-1093`, `:1118-1137`; `service.rs:1309-1336`).
+  Slice S1c (G6 and per-attempt high-water) closes this before launch.
 - **D1 (owner decision).** Approve this amendment, naming the launch hash (V3).
 - **D2 (owner decision).** The caps and the stop (V15); recommended as proposed.
 - **D3 (owner decision).** The funding amounts, the BTC split and F (V16); recommended as proposed.
@@ -796,13 +864,17 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | V11 | `the_client_refuses_a_destination_not_on_its_list`; `the_client_refuses_change_not_to_its_derived_house`; `the_client_refuses_a_replacement_not_conflicting_with_every_live_attempt`; `the_client_accepts_a_cancels_derived_house_destination_on_both_rails` | 5, 6 |
 | V12 | `no_bump_is_made_without_the_owners_command`; `a_replacement_waits_for_the_original_in_the_verified_run`; `both_attempts_are_watched_until_one_is_final`; `the_hold_stays_until_final_evidence_names_the_winner`; `two_replacements_race_exactly_one_finalizes_and_the_others_are_fenced` | 6, 9, 10 |
 | V12, V19 (recovery cancel) | `a_recovery_cancel_of_an_expired_unprepared_attempt_is_exempt_from_the_original_prepared_rule`; crash before the device is asked, wait past expiry, cancel, the rail resumes | 12 |
-| V12.6, V19.7 (fee cap stall) | Rehearsal with network fees held above the rail's cap on each rail: wait until fees fall and the cancel finalizes, or the original finalizes where it was prepared and broadcast; with a live withdrawal that leaves the house address's fee-coin balance above V5.3's reserve, both operators' evidence file and two signatures approve one higher fee for that one cancel at most ten times the cap and with the whole fee within that balance above the reserve (on Ethereum, `maxFeePerGas` at most 10 × F and `21,000 × maxFeePerGas` at most the ETH above `(90,000 + 21,000) × F`; the boundary: an excess exactly equal to `21,000 × maxFeePerGas` is accepted and one wei less is refused, even when `maxFeePerGas` is within 10 × F), the laptop accepts it and it finalizes; closing under V17.2 lists the live attempt with its journaled unsigned transaction id or sender and nonce; a cancel above the cap without both operator signatures, or above the ceiling or whose whole fee exceeds the house address's fee-coin balance above the reserve, is refused before broadcast; where the reserve equals the whole fee-coin balance (the largest Bitcoin withdrawal at V16.1's proposed funding), the laptop refuses any fee above the cap and (a) or (c) applies | 12, 14 |
+| V12.6, V19.7 (fee cap stall) | Rehearsal with network fees held above the rail's cap on each rail: wait until fees fall and the cancel finalizes, or the original finalizes where it was prepared and broadcast; with a live withdrawal that leaves the house address's fee-coin balance above V5.3's reserve, both operators' evidence file and two signatures approve one higher fee for that one cancel at most ten times the cap and with the whole fee within that balance above the reserve (on Ethereum, `maxFeePerGas` at most 10 × F and `21,000 × maxFeePerGas` at most the ETH above `(90,000 × 0.8 + 21,000) × F`; the boundary: an excess exactly equal to `21,000 × maxFeePerGas` is accepted and one wei less is refused, even when `maxFeePerGas` is within 10 × F), the laptop accepts it and it finalizes; closing under V17.2 lists the live attempt with its journaled unsigned transaction id or sender and nonce; a cancel above the cap without both operator signatures, or above the ceiling or whose whole fee exceeds the house address's fee-coin balance above the reserve, is refused before broadcast; where the reserve equals the whole fee-coin balance (the largest Bitcoin withdrawal at V16.1's proposed funding), the laptop refuses any fee above the cap and (a) or (c) applies | 12, 14 |
 | V13 | `a_planted_shortage_pauses_and_pages`; `a_planted_surplus_pauses_and_pages`; `an_in_flight_payment_is_no_difference` | 8 |
+| V13.5 (unjournaled spend) | `an_unjournaled_spend_of_a_house_or_deposit_output_stops_its_rail`; `the_exit_from_an_unjournaled_spend_is_closing_under_v17` | 8, 14 |
 | V14 | The recovery rehearsal on the money stack: every exposed address, authorization and signed transaction recovered and fenced under V19 before resume; the recovery device signs from seed and passphrase | 12 |
 | V15 | `the_money_limits_are_50000_sat_and_20000000_micro_usdt` | 3 |
 | V16 | `the_money_preflight_refuses_when_f_passes_the_gas_budget`; `a_house_funding_in_flight_blocks_the_next_after_a_restart` | 2, 13 |
 | V17 | Closing rehearsed on testnet4 and Sepolia: before closing the owner withdraws his whole balance through the normal path, except a remainder the house cannot pay or that is below the withdrawal minimum, or a balance blocked by a live attempt on its rail (V20.1), which V17.2's acknowledgement covers; an unattempted withdrawal request and its hold are released by the owner's cancel route; closing is allowed when every amount owed to the customer in V13's sense (balance, holds, suspense, debt) is zero and every request is completed, failed or cancelled and every attempt paid or dead, or when each remaining item is listed with its amount and identifier in the owner's signed acknowledgement; the exchange's own accounts (the fee account and the house) are not claims of a customer, need not be zero at closing, and their balances at the cut are listed in the final reconciliation and belong to the owner; while the node or the independent source for either chain is unavailable, closing waits: every rail paused, nothing new authorized, the journal open until the evidence can be produced; final reconciliation lists every address the journal used, every watch-only address with its balance on chain, the exchange's own account balances and the same items, and both operators sign its digest; every rail paused; closed volume read-only and launch hash listed closed; after closing the exchange's software sends nothing | 14 |
 | V17(b) | `a_closing_with_nothing_owed_needs_no_acknowledgement`; `a_closing_with_a_remaining_balance_suspense_or_debt_needs_the_owners_signed_acknowledgement_listing_its_amount_and_identifier`; `a_closing_with_a_balance_blocked_by_a_live_attempt_needs_the_owners_signed_acknowledgement_listing_its_amount_and_identifier`; `a_closing_with_an_open_request_or_live_attempt_needs_the_owners_signed_acknowledgement_listing_its_identifier`; `the_cancel_route_releases_an_unattempted_request_and_its_hold_and_refuses_one_with_an_authorization`; `the_final_reconciliation_lists_the_acknowledged_items` | 14 |
+| G8 (slice S1d positioned reconciliation view) | The custody service reads the journal's balances and attempts at the cut's position W; a record committed after W does not change the view at W; 24 h of clean reconciliation on the zero-funded journal passes | 8, 13 |
+| G9 (slice S1e closing write fence) | After the closing write fence the writer admits no new record on any rail and its last admitted position is recorded durably; a restore made after the fence and before the final reconciliation reads that position and reconciles at it | 14 |
+| G10 (slice S1c per-attempt high-water time) | The per-attempt high-water time is kept across a restart and returned for the attempt; it stops moving once the attempt is prepared; a reconciliation record advances journal time and expiry on an idle, paused journal | 12, 14 |
 | V18 (slice S1b launch path) | Launch, stop, restart and replay from the resulting journal on the real host image; refusals: a server-side key is configured, a cap is above the limit, a testnet rail is mixed in, an upgrade cannot add a mainnet rail. Files S1b changes: `crates/fbx-journal/src/launch_terms.rs` (new; today `crates/fbx-journal/src/custody.rs:797-831`), `crates/fbx-api/src/launch_terms.rs:110-130`, `crates/fbx-server/src/writer.rs:314-328`, `crates/fbx-server/src/ledgers.rs:1642-1695`, `crates/fbx-operator/src/main.rs:9-16` (launch command; spec 1p section 16 item 1, `001p:370`, unbuilt), `deploy/aws/launch-terms.sh:15-28`, and `check/pilot_prelaunch.py` (1p section 9, `001p:218`, `:356`) | 2, 3 |
 | V19 | Crash rehearsal at each boundary: before the device is asked; after it signed and before the record; after the record and before broadcast; after broadcast and before the first observation; each ends paid once or dead, never unknown; an unresolved attempt blocks resume and new withdrawals; the authorization holds the complete unsigned transaction on both rails, with version, input and output order and lock time fixing the Bitcoin txid, and the fee and each input's value read from the node; a reverted USDT send matching `to`, value and data is dead, not paid; a USDT payment requires V8 receipt evidence; an expired unprepared attempt is fenced by an authorized cancel after the 60 minutes, and the crash rehearsal before the device is asked, past expiry, cancels and the rail resumes; the watch finds it from authorization | 5, 12 |
 | V20 | A second live withdrawal authorization on a busy rail is refused by the daemon and the laptop client; reconciliation detects a rail with more than one live withdrawal or attempt | 6, 8 |
