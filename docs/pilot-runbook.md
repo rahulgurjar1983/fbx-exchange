@@ -979,10 +979,10 @@ newest commit, so not every commit between them is deployed. The script:
   `busy`). The run then ends with nothing recorded, and the 15-minute schedule tries again. `horizon`
   means the longest path (U5, U6 and W8 bounds, then F3) would reach the 10:30 to 13:30 Sydney window;
 - runs `pilot-rollout.sh <id> all <head> <input> --wait`, or `page-release.sh` for a page-only change;
-- records the deployment as in progress, then success or failure.
+- records the deployment as in progress, then success, failure, or inactive for a decline (below).
 
 The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, `<step> SKIP`,
-`<step> STOP exit <n>` from the rollout, for the step ids listed in `auto-deploy.sh` (every step
+`<step> STOP exit <n>`, `<step> DECLINED` from the rollout, for the step ids listed in `auto-deploy.sh` (every step
 `pilot-rollout.sh` dispatches, and `page-release`), and the script's own fixed lines (`WAIT`, `AUTO`, `PLAN`,
 `NOTE`).
 The full log stays on the deploy runner in `~/.local/state/fbx-deploy/<id>.log`, mode 600 in a
@@ -992,6 +992,21 @@ Any failure, an F1 to F3 breach among them, records the deployment as failed. It
 `deploy-halt` issue. That issue carries the rollout id, the failing step, a reason code, the run link
 and the log path, and no output of any tool. Nothing retries or rolls back. The issue blocks every
 later deploy until a person closes it.
+
+A decline is not a failure. The steps before the play are the ones `all` runs before W8: U1, U2,
+U3, C1, W1, U4, U5, U6 and C2. W8 runs the play. When `all` stops at one of them, it drops its own
+host lock (`lock.sh drop rollout-<id>`) and prints `DECLINED <step>: <reason>` after the FAIL and
+STOP lines. `LOCK none` also counts, for a stop before U1 took the lock. If another owner holds the
+lock, or the host does not answer, it prints `NOT DECLINED <step>: ...` and the stop is a failure.
+A stop at or after W8 keeps the lock, as before. When the rollout's last step line is that
+`DECLINED` line, right after the `STOP` of the same step, `auto-deploy.sh` records the deployment
+`inactive`. The description is `declined <id> at <step>: <code>`, where the code is `io-pressure`,
+`timeshift-window`, `timeshift`, `containers`, `stale-before-record` or `refused`; no tool text
+goes to GitHub. It opens no halt and ends 0, and the next run tries the head again with a new id.
+A declined deployment is never a release, and it does not end the pointer-file bootstrap. After
+three declines in a row of one head, the run opens one `deploy-plan` issue titled
+`deploy-plan: <sha12> declined three times`. Later declines update its body with the count. It
+blocks nothing, and the runs go on trying.
 
 There is no acceptance step after merge. `auto_input.py` splits every stop by name alone:
 REVIEWED stops are `stack-unit`, `sshd`, `chrony`, `resolver` and any `host-commands:*`; the deploy

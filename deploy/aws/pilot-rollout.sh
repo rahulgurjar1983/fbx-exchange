@@ -1286,8 +1286,31 @@ all_stopped() {
   local rc=$?
   if [ "$rc" != 0 ] && began U6 && ! done_ok W8 && ! done_ok W8R; then stop_watcher; fi
 }
+before_play=" U1 U2 U3 C1 W1 U4 U5 U6 C2 "
+caught() {
+  local file="$1"
+  shift
+  if [ -z "$file" ]; then
+    "$@"
+    return
+  fi
+  : > "$file"
+  { { "$@" | tee -a "$file"; } 2>&1 1>&3 3>&- | tee -a "$file" >&2; } 3>&1
+}
+declined() {
+  local s="$1" rc="$2" said="$3" why out="" answer
+  why="$(sed -nE 's/^FAIL [A-Za-z0-9-]+: (.+)$/\1/p' "$said" | tail -n 1)" || why=""
+  [ -n "$why" ] || why="the step exited $rc and printed no FAIL line"
+  out="$(on_host sudo -n bash -s -- drop "rollout-$id" < "$here/rollout/host/lock.sh")" || true
+  answer="$(tail -n 2 <<<"$out" | head -n 1)"
+  if [ "$(tail -n 1 <<<"$out")" = DONE ] && { [ "$answer" = "LOCK dropped rollout-$id" ] || [ "$answer" = "LOCK none" ]; }; then
+    echo "DECLINED $s: $why" >&2
+    return 0
+  fi
+  echo "NOT DECLINED $s: the host lock was not dropped as rollout-$id: another owner holds it or the host did not answer (lock.sh said: ${answer:-nothing}); this stop is not a clean decline" >&2
+}
 all() {
-  local s rc wait_flag="" f closed=""
+  local s rc wait_flag="" f closed="" said
   roll_args "$@"
   ! has superseded closed || refuse "rollout $id was closed as superseded by $(field superseded closed by); nothing more runs in it"
   [ "${3:-}" != --wait ] || wait_flag=--wait
@@ -1307,10 +1330,12 @@ all() {
       *) if done_ok "$s"; then echo "SKIP $s: finished"; continue; fi ;;
     esac
     rc=0
+    said=""
+    case "$before_play" in *" $s "*) said="$rolldir/all-$s.txt" ;; esac
     case "$s" in
-      W1) w1_with_retry || rc=$? ;;
+      W1) caught "$said" w1_with_retry || rc=$? ;;
       F1 | F2 | F3) bash "$0" "$id" "$s" "$commit" "$input" ${wait_flag:+"$wait_flag"} || rc=$? ;;
-      *) bash "$0" "$id" "$s" "$commit" "$input" || rc=$? ;;
+      *) caught "$said" bash "$0" "$id" "$s" "$commit" "$input" || rc=$? ;;
     esac
     if [ "$s" = U7 ] && [ "$rc" = 45 ] && done_ok W8R; then
       echo "U7: not a pass (W8 recovered by hand); going on with the read-only checks and the smoke"
@@ -1322,6 +1347,7 @@ all() {
     fi
     if [ "$rc" != 0 ]; then
       echo "STOP $s: exit $rc; the journal $record shows where; run the same command again to resume" >&2
+      if [ -n "$said" ]; then declined "$s" "$rc" "$said"; fi
       exit "$rc"
     fi
   done

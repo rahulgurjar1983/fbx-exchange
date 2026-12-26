@@ -13,13 +13,14 @@ shown_logs="${logs/#$HOME/\~}"
 repo="repos/{owner}/{repo}"
 name_rule='^[A-Za-z0-9_.:/=+@()-]+$'
 step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F1 F2 F3 U12 page-release "
+before_play=" U1 U2 U3 C1 W1 U4 U5 U6 C2 "
 
 say() { echo "auto-deploy: $*"; }
 stop() { echo "auto-deploy: STOP: $*" >&2; exit 1; }
 api() { gh api "$@" 2>/dev/null || stop "gh api ${*: -1} failed"; }
 steps_only() {
   local line
-  sed -u -n -E 's/^(PASS|FAIL|SKIP) ([A-Za-z0-9-]{1,20}):.*/\2 \1/p; s/^STOP ([A-Za-z0-9-]{1,20}): exit ([0-9]{1,3})([^0-9].*)?$/\1 STOP exit \2/p; s/^STOP ([A-Za-z0-9-]{1,20}):.*/\1 STOP/p; s/^CLOSED ([A-Za-z0-9-]{1,20}):.*\(exit ([0-9]{1,3})\).*/\1 STOP exit \2/p' | while IFS= read -r line; do
+  sed -u -n -E 's/^(PASS|FAIL|SKIP) ([A-Za-z0-9-]{1,20}):.*/\2 \1/p; s/^STOP ([A-Za-z0-9-]{1,20}): exit ([0-9]{1,3})([^0-9].*)?$/\1 STOP exit \2/p; s/^STOP ([A-Za-z0-9-]{1,20}):.*/\1 STOP/p; s/^CLOSED ([A-Za-z0-9-]{1,20}):.*\(exit ([0-9]{1,3})\).*/\1 STOP exit \2/p; s/^DECLINED ([A-Za-z0-9-]{1,20}):.*/\1 DECLINED/p' | while IFS= read -r line; do
     case "$step_ids" in *" ${line%% *} "*) printf '%s\n' "$line" ;; esac
   done
 }
@@ -31,21 +32,61 @@ halt() {
   rm -f "$file"
   say "opened a deploy-halt issue: $1"
 }
-deploy_plan() {
-  local sha12="$1" title="$2" body="$3" number file
-  number="$(gh issue list --label deploy-plan --state open --json number,title --limit 1000 2>/dev/null | python3 -I -c '
+plan_issue() {
+  gh issue list --label deploy-plan --state open --json number,title --limit 1000 2>/dev/null | python3 -I -c '
 import json, sys
 for i in json.load(sys.stdin):
     if i["title"] == sys.argv[1]:
         print(i["number"])
-        break' "$title" 2>/dev/null)" || stop "could not list the deploy-plan issues"
-  if [ -n "$number" ]; then say "deploy-plan issue #$number already names $sha12"; return 0; fi
-  file="$(mktemp)"
-  printf '%s\n' "$body" > "$file"
+        break' "$1" 2>/dev/null
+}
+open_plan_issue() {
+  local title="$1" file="$2"
   gh label create deploy-plan --force --color FBCA04 --description "The head cannot deploy; a pull request removes the cause" >/dev/null 2>&1 || { rm -f "$file"; stop "could not create the deploy-plan label"; }
   gh issue create --label deploy-plan --title "$title" --body-file "$file" >/dev/null 2>&1 || { rm -f "$file"; stop "could not open the deploy-plan issue '$title'"; }
   rm -f "$file"
   say "opened a deploy-plan issue: $title"
+}
+deploy_plan() {
+  local sha12="$1" title="$2" body="$3" number file
+  number="$(plan_issue "$title")" || stop "could not list the deploy-plan issues"
+  if [ -n "$number" ]; then say "deploy-plan issue #$number already names $sha12"; return 0; fi
+  file="$(mktemp)"
+  printf '%s\n' "$body" > "$file"
+  open_plan_issue "$title" "$file"
+}
+decline_notice() {
+  local title="$1" body="$2" number file
+  number="$(plan_issue "$title")" || stop "could not list the deploy-plan issues"
+  file="$(mktemp)"
+  printf '%s\n' "$body" > "$file"
+  if [ -n "$number" ]; then
+    gh issue edit "$number" --body-file "$file" >/dev/null 2>&1 || { rm -f "$file"; stop "could not update the deploy-plan issue #$number"; }
+    rm -f "$file"
+    say "updated deploy-plan issue #$number: $title"
+    return 0
+  fi
+  open_plan_issue "$title" "$file"
+}
+decline_of() {
+  local lines prev last step why code
+  lines="$(grep -E '^(PASS|FAIL|SKIP|STOP|CLOSED|DECLINED) [A-Za-z0-9-]{1,20}:' "$1" | tail -n 2)" || return 1
+  prev="$(head -n 1 <<<"$lines")"
+  last="$(tail -n 1 <<<"$lines")"
+  [[ "$last" =~ ^DECLINED\ ([A-Za-z0-9-]{1,20}):\ (.+)$ ]] || return 1
+  step="${BASH_REMATCH[1]}"
+  why="${BASH_REMATCH[2]}"
+  case "$before_play" in *" $step "*) ;; *) return 1 ;; esac
+  [[ "$prev" =~ ^STOP\ ${step}:\ exit\ ${2}([^0-9]|$) ]] || return 1
+  case "$why" in
+    *"io pressure"*) code=io-pressure ;;
+    *" in Sydney, between "*) code=timeshift-window ;;
+    *"timeshift process"*) code=timeshift ;;
+    *"containers are running"*) code=containers ;;
+    *before_age_max_s* | *backup_rows_behind_max*) code=stale-before-record ;;
+    *) code=refused ;;
+  esac
+  echo "$step $code"
 }
 ci_wait_or_fail() {
   local ci going green
@@ -78,6 +119,8 @@ last_any=""
 last_stack=""
 live_kind=""
 resolved=no
+streak=yes
+streak_rows=()
 while :; do
   listed="$(api "$repo/deployments?environment=pilot&per_page=100&page=$page" | python3 -I -c '
 import json, sys
@@ -85,15 +128,17 @@ for d in json.load(sys.stdin):
     p = d.get("payload") if isinstance(d.get("payload"), dict) else {}
     print(d["id"], d["sha"], p.get("rollout") or "unnamed")' 2>/dev/null)" || stop "the pilot deployments answer is not a list of deployments"
   [ -n "$listed" ] || break
-  any=yes
   while read -r dep sha rollout <&3; do
     states="$(api "$repo/deployments/$dep/statuses?per_page=100" | python3 -I -c '
-import json, sys
+import json, re, sys
 s = json.load(sys.stdin)
 print(s[0]["state"] if s else "none")
+if s and s[0]["state"] == "inactive" and re.match(r"declined [a-z0-9-]+ at [A-Z0-9]+: ", s[0].get("description") or ""):
+    print("declined")
 for x in s:
     if x["state"] == "success":
         print("success " + ((x.get("description") or "").split(" ") + [""])[0])' 2>/dev/null)" || stop "the statuses of deployment $dep are not a list"
+    grep -qx declined <<<"$states" || any=yes
     if [ "$newest" = yes ]; then
       newest=no
       latest="$(head -n 1 <<<"$states")"
@@ -115,6 +160,12 @@ What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh
               ;;
           esac
           ;;
+      esac
+    fi
+    if [ "$streak" = yes ]; then
+      case "$(head -n 1 <<<"$states")" in
+        inactive) if grep -qx declined <<<"$states"; then streak_rows+=("$sha declined"); else streak_rows+=("$sha other"); fi ;;
+        *) streak=no ;;
       esac
     fi
     if [ -z "$last_any" ] && grep -q '^success' <<<"$states"; then
@@ -435,6 +486,27 @@ fi
 if [ "$rc" = 0 ] && [ "$log_failed" = no ]; then
   status success "$kind $id"
   say "PASS: $kind rollout $id deployed $to to the pilot"
+  exit 0
+fi
+if [ "$kind" = stack ] && [ "$log_failed" = no ] && [ "$rc" != 130 ] && [ "$rc" != 143 ] && declined="$(decline_of "$log" "$rc")"; then
+  read -r declined_step declined_code <<<"$declined"
+  status inactive "declined $id at $declined_step: $declined_code"
+  count=1
+  for row in ${streak_rows[@]+"${streak_rows[@]}"}; do
+    [ "${row%% *}" = "$to" ] || break
+    [ "${row#* }" != declined ] || count=$((count + 1))
+  done
+  say "rollout $id declined at $declined_step ($declined_code) before the play and dropped its host lock; no halt, the next run tries again ($count in a row for $to)"
+  if [ "$count" -ge 3 ]; then
+    decline_notice "deploy-plan: ${to:0:12} declined three times" "reason: declined (the rollout stopped before the play and dropped its own host lock, $count runs in a row for this head)
+commit: $to (from $from)
+declines in a row: $count
+last decline: rollout $id at $declined_step ($declined_code)
+run: $run_url
+log on the deploy runner: $shown_logs/$id.log
+
+Nothing waits on this issue: every run tries this head again, and the first run that passes the play deploys it."
+  fi
   exit 0
 fi
 failed_step="$(grep -oE '^FAIL [A-Za-z0-9-]{1,20}:' "$log" | tail -n 1 | sed -E 's/^FAIL //; s/:$//')" || true
