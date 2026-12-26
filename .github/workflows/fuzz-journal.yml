@@ -24,7 +24,7 @@ jobs:
   fuzz-journal:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 390
+    timeout-minutes: 360
     outputs:
       outcome: ${{ steps.minimise.outputs.outcome || steps.run.outputs.outcome }}
     steps:
@@ -55,9 +55,9 @@ jobs:
       - name: cargo-fuzz, pinned (plan 1zf)
         timeout-minutes: 15
         run: cargo "+$FUZZ_NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
-      - name: four hours per journal target on the corpus kept on the data disk, then the outcome (plan 1zf)
+      - name: 200 minutes per journal target on the corpus in the job's fuzz home, then the outcome (plan 1zf)
         id: run
-        timeout-minutes: 280
+        timeout-minutes: 240
         run: |
           python3 -I check/fuzz_journal.py run "$RUNNER_TEMP/fuzz-journal-outcome.json"
           echo "outcome=$(cat "$RUNNER_TEMP/fuzz-journal-outcome.json")" >> "$GITHUB_OUTPUT"

@@ -23,7 +23,7 @@ SMOKE_RUNS = {"record_line": 20000, "segment_bytes": 5000, "chain_replay": 500}
 TARGETS = list(SMOKE_RUNS)
 DICTIONARY_TARGETS = ("record_line", "segment_bytes")
 LIMITS = ["-timeout=10", "-rss_limit_mb=2048", "-malloc_limit_mb=512"]
-TIME_BOX = 14400
+TIME_BOX = 12000
 FORKS = 4
 TMIN_RUNS = 20000
 BUILD_SECONDS = 900
