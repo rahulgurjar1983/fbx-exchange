@@ -46,8 +46,10 @@ def limits_line(day):
 
 
 DEPOSIT_LIMITS = re.compile(r"^At least 0\.0001 BTC per deposit\. A deposit that would put your total credited today over "
-                            r"the exchange's daily cap is held, not lost; the operators will credit it or send it back\. "
+                            r"the exchange's daily cap is held, not lost\. "
                             r"As of \d\d:\d\d:\d\d UTC\.$")
+OLDER_PAGES_LINE = "Older deposits are not checked here; see History."
+NEXT_STEP = "Held by the exchange, not lost. An operator reviews held deposits."
 
 
 CSP_WATCH = """
@@ -454,6 +456,13 @@ def held_deposit_shows_amount_reason_and_next_step_and_no_faucet(t):
         expect(row).to_contain_text("0.00050001 BTC")
         expect(row).to_contain_text("over the deposit limit")
         expect(row).to_contain_text(fb_held())
+        held = held_row(page, "e1" * 32)
+        expect(held).to_have_count(1)
+        expect(held.locator("span").first).to_have_text(
+            f"Needs operator review: 0.00050001 BTC, not credited (over the deposit limit). {NEXT_STEP}")
+        if "will credit" in held.inner_text() or "send it back" in held.inner_text():
+            b.fail("a held deposit still promises a credit or a return")
+        expect(page.get_by_text(OLDER_PAGES_LINE, exact=True)).to_be_hidden()
         expect(page.get_by_label("BTC available")).to_have_text("0.00000000")
         expect(page.get_by_role("button", name="Claim faucet")).to_have_count(0)
         b.show(page, "Trade")
@@ -463,10 +472,39 @@ def held_deposit_shows_amount_reason_and_next_step_and_no_faucet(t):
 
 
 def fb_held():
-    return "The coins are held, not lost; contact us and the operators will credit them or send them back."
+    return NEXT_STEP
 
 
-def an_older_held_deposit_shows_and_hides_the_faucet_after_a_reload(t):
+def two_holds_with_the_same_txid_on_different_networks_are_two_rows(t):
+    real = t.page.request.get("/v1/markets")
+    if real.status != 200:
+        b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
+    markets = {**real.json(), "faucet": True}
+    ctx, page = t.run.context()
+    logged(ctx)
+    try:
+        page.route(MARKETS_READ, lambda route: route.fulfill(status=200, headers=NO_STORE, json=markets))
+        page.goto("/")
+        b.heading(page, "Sign in")
+        make_account(page)
+        account = b.session(page)["account"]
+        txid = "e5" * 32
+        usdt_identity = {"amount": "5000", "k": 0, "network": "ethereum-sepolia", "to": USDT_ADDRESS,
+                         "token": USDT_TOKEN, "txid": txid}
+        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": USDT_RAIL, "address": USDT_ADDRESS})
+        driven(t, "credit", "/internal/v1/credit", {"rail": USDT_RAIL, "identity": usdt_identity, "block": cd.block("e6", 314)})
+        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": BOUND_D})
+        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_D)
+        credit(t, BOUND_D, 50001, "e5", 316)
+        rows = held_rows(page).filter(has_text=f"Transaction {txid}")
+        expect(rows).to_have_count(2)
+        expect(rows.filter(has_text="0.00050001 BTC")).to_have_count(1)
+        expect(rows.filter(has_text="0.005 USDT")).to_have_count(1)
+    finally:
+        ctx.close()
+
+
+def a_credited_hold_is_no_longer_listed_and_the_faucet_returns(t):
     real = t.page.request.get("/v1/markets")
     if real.status != 200:
         b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
@@ -480,26 +518,52 @@ def an_older_held_deposit_shows_and_hides_the_faucet_after_a_reload(t):
         make_account(page)
         account = b.session(page)["account"]
         expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
-        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": BOUND_E})
-        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_E)
-        credit(t, BOUND_E, 50001, "e2", 310)
-        expect(deposit(page, "e2" * 32)).to_contain_text("over the deposit limit")
-        for n in range(10):
-            tag = f"{0xd0 + n:02x}"
-            credit(t, BOUND_E, 5000, tag, 320 + n)
-            identity = {**cd.identity(5000, tag), "to": BOUND_E}
-            driven(t, "removal", "/internal/v1/removed", {"identity": identity, "occurrence": 1})
+        hold = {"asset": "BTC", "network": cd.NETWORK, "txid": "e6" * 32, "k": 0,
+                "amount": "0.00050001", "state": "suspense", "reason": "over_limit",
+                "block": {"hash": "e6" * 32, "height": 317}}
+        credited = {**hold, "state": "credited", "reason": None}
+        state = {"credited": False}
+        def deposits_list(route):
+            if "before=" in route.request.url:
+                route.fulfill(status=503, headers=NO_STORE, json={"code": "unavailable", "message": "unavailable"})
+                return
+            route.fulfill(status=200, headers=NO_STORE, json={
+                "account": account, "pending": [], "pending_more": False, "next": "older-page",
+                "deposits": [credited if state["credited"] else hold]})
+        page.route(DEPOSITS_READ, deposits_list)
         page.reload()
         trading(page)
-        expect(deposits(page)).to_have_count(10)
-        expect(deposit(page, "e2" * 32)).to_have_count(0)
-        row = held_row(page, "e2" * 32)
-        expect(row).to_have_count(1)
-        expect(row).to_contain_text("0.00050001 BTC")
-        expect(row).to_contain_text("over the deposit limit")
-        expect(row).to_contain_text(fb_held())
-        expect(page.get_by_label("BTC available")).to_have_text("0.00000000")
+        expect(held_row(page, "e6" * 32)).to_have_count(1)
         expect(page.get_by_role("button", name="Claim faucet")).to_have_count(0)
+        state["credited"] = True
+        expect(held_row(page, "e6" * 32)).to_have_count(0, timeout=30_000)
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1, timeout=30_000)
+    finally:
+        ctx.close()
+
+
+def the_older_pages_line_shows_when_history_has_more_pages(t):
+    ctx, page = t.run.context()
+    logged(ctx)
+    try:
+        page.goto("/")
+        b.heading(page, "Sign in")
+        make_account(page)
+        account = b.session(page)["account"]
+        hold = {"asset": "BTC", "network": cd.NETWORK, "txid": "e7" * 32, "k": 0,
+                "amount": "0.00050001", "state": "suspense", "reason": "over_limit",
+                "block": {"hash": "e7" * 32, "height": 318}}
+        def deposits_list(route):
+            older = "before=" in route.request.url
+            route.fulfill(status=200, headers=NO_STORE, json={
+                "account": account, "pending": [], "pending_more": False,
+                "next": None if older else "older-page",
+                "deposits": [] if older else [hold]})
+        page.route(DEPOSITS_READ, deposits_list)
+        page.reload()
+        trading(page)
+        expect(held_row(page, "e7" * 32)).to_have_count(1)
+        expect(page.get_by_text(OLDER_PAGES_LINE, exact=True)).to_be_visible()
     finally:
         ctx.close()
 
@@ -637,7 +701,6 @@ DESTS = ["tb1qyysjzgfpyysjzgfpyysjzgfpyysjzgfprc3ews", "tb1qyg3zyg3zyg3zyg3zyg3z
 BOUND_B = "tb1q9y5jj2ff9y5jj2ff9y5jj2ff9y5jj2ffvsygd4"
 BOUND_C = "tb1q9g4z52329g4z52329g4z52329g4z5232a5zdxr"
 BOUND_D = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"
-BOUND_E = "tb1q24242424242424242424242424242424dnlrrg"
 BOUND_F = "tb1qxvenxvenxvenxvenxvenxvenxvenxvenqzqps5"
 USDT_RAIL = "USDT/ethereum-sepolia"
 USDT_TOKEN = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
@@ -2962,8 +3025,10 @@ CHECKS = [
     ("an_over_cap_arrival_stays_visible_when_the_address_read_fails", over_cap_address_fails),
     ("an_over_cap_arrival_is_shown_without_waiting_for_the_address_read", over_cap_address_slow),
     ("a_held_deposit_shows_amount_reason_and_next_step_and_no_faucet", held_deposit_shows_amount_reason_and_next_step_and_no_faucet),
-    ("an_older_held_deposit_shows_and_hides_the_faucet_after_a_reload", an_older_held_deposit_shows_and_hides_the_faucet_after_a_reload),
     ("a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance", a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance),
+    ("two_holds_with_the_same_txid_on_different_networks_are_two_rows", two_holds_with_the_same_txid_on_different_networks_are_two_rows),
+    ("a_credited_hold_is_no_longer_listed_and_the_faucet_returns", a_credited_hold_is_no_longer_listed_and_the_faucet_returns),
+    ("the_older_pages_line_shows_when_history_has_more_pages", the_older_pages_line_shows_when_history_has_more_pages),
     ("held_btc_shows_at_8_decimals_and_nonzero_after_a_request", held),
     ("a_failed_funds_read_shows_last_updated_then_not_current_after_30_s", failed_read),
     ("a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current", limit_change),
