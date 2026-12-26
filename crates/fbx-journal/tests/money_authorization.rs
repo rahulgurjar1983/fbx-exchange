@@ -116,6 +116,20 @@ fn bitcoin_body(_tx: &bitcoin::Transaction, terms: Value) -> Value {
     body
 }
 
+fn compact_count(raw: &mut Vec<u8>, count: usize) {
+    match count {
+        0..=252 => raw.push(u8::try_from(count).expect("compact u8")),
+        253..=0xffff => {
+            raw.push(0xfd);
+            raw.extend_from_slice(&u16::try_from(count).expect("compact u16").to_le_bytes());
+        }
+        _ => {
+            raw.push(0xfe);
+            raw.extend_from_slice(&u32::try_from(count).expect("compact u32").to_le_bytes());
+        }
+    }
+}
+
 fn bitcoin_txid_from_terms(record: &Record) -> String {
     let line: Value = serde_json::from_str(&record.to_line().expect("line")).expect("JSON");
     let terms = &line["body"]["terms"]["bitcoin"];
@@ -126,7 +140,7 @@ fn bitcoin_txid_from_terms(record: &Record) -> String {
             .to_le_bytes(),
     );
     let inputs = terms["inputs"].as_array().expect("inputs");
-    raw.push(u8::try_from(inputs.len()).expect("compact count"));
+    compact_count(&mut raw, inputs.len());
     for input in inputs {
         let txid = input["txid"].as_str().expect("txid");
         let mut bytes: Vec<u8> = (0..32)
@@ -147,7 +161,7 @@ fn bitcoin_txid_from_terms(record: &Record) -> String {
         );
     }
     let outputs = terms["outputs"].as_array().expect("outputs");
-    raw.push(u8::try_from(outputs.len()).expect("compact count"));
+    compact_count(&mut raw, outputs.len());
     for output in outputs {
         raw.extend_from_slice(
             &output["amount"]
@@ -161,7 +175,7 @@ fn bitcoin_txid_from_terms(record: &Record) -> String {
         let bytes: Vec<u8> = (0..script.len() / 2)
             .map(|i| u8::from_str_radix(&script[i * 2..i * 2 + 2], 16).expect("hex"))
             .collect();
-        raw.push(u8::try_from(bytes.len()).expect("compact script"));
+        compact_count(&mut raw, bytes.len());
         raw.extend_from_slice(&bytes);
     }
     raw.extend_from_slice(
