@@ -6496,6 +6496,18 @@ def a_stop_at_or_after_the_play_keeps_the_lock(rig):
     rc, out, err = s.go()
     if rc != 1 or held_by(s) != "rollout-r" or "STOP U9: exit 1;" not in err or [l for l in (out + err).splitlines() if "DECLINED" in l] or "hostscript lock drop" in s.log():
         problems.append(f"a stop at U9, after the play, should keep the lock with no DECLINED line and no drop: {rc} {held_by(s)} {(out + err)[-400:]}")
+    p = lock_rig(rig, "failed-w8-then-resume")
+    (p.fake / "fail-play").touch()
+    rc, out, err = p.go()
+    if rc != 1 or held_by(p) != "rollout-r" or "STOP W8: exit 1; the journal" not in err or [l for l in (out + err).splitlines() if "DECLINED" in l]:
+        problems.append(f"a failed W8 should stop and keep the rollout's lock: {rc} {held_by(p)} {(out + err)[-400:]}")
+    for step, plant in (("C2", lambda: (p.proc / "pressure" / "io").write_text(IO_DECLINE)),
+                        ("U5", lambda: ((p.proc / "pressure" / "io").write_text(IO_LOW), (p.fake / "host" / "rc-snapshots").write_text("1\n")))):
+        plant()
+        rc, out, err = p.go()
+        if rc == 0 or held_by(p) != "rollout-r" or f"STOP {step}: exit" not in err or [l for l in (out + err).splitlines() if "DECLINED" in l] \
+                or "hostscript lock drop" in p.log():
+            problems.append(f"resuming after a failed W8, a stop at {step} comes after the play began and should keep the lock with no DECLINED line and no drop: {rc} {held_by(p)} {(out + err)[-400:]}")
     check("G.20", "a_stop_at_or_after_the_play_keeps_the_lock", problems)
 
 
