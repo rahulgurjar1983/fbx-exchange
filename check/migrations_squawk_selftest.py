@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -63,6 +64,26 @@ def main():
         )
         if run.returncode == 0:
             fails.append("the command exited 0 with a missing binary")
+        base = []
+        for f, rules in m.BASELINE.items():
+            for r, v in rules.items():
+                base.extend([(f, r)] * (v[0] if isinstance(v, tuple) else 1))
+
+        def fake_binary(name, entries):
+            path = Path(tmp) / name
+            body = json.dumps([{"file": f, "rule_name": r} for f, r in entries])
+            path.write_text(f"#!/bin/sh\ncat <<'JSON'\n{body}\nJSON\n", encoding="utf-8")
+            path.chmod(0o755)
+            return str(path)
+
+        rule_file = f"{m.A}/V6__key_origin.sql"
+        rule_name = "constraint-missing-not-valid"
+        problems, _ = m.check(tree(f"{tmp}/exact"), fake_binary("squawk-exact", base))
+        if problems:
+            fails.append(f"the baseline's own findings were not accepted: {problems}")
+        problems, _ = m.check(tree(f"{tmp}/extra"), fake_binary("squawk-extra", base + [(rule_file, rule_name)]))
+        if not any(rule_file in p and rule_name in p and "2" in p for p in problems):
+            fails.append(f"a second finding of a baselined rule was not named with its count: {problems}")
     for f in fails:
         print(f"FAIL: {f}")
     if fails:
