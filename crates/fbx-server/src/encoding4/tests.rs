@@ -2442,16 +2442,15 @@ async fn a_snapshot_and_restore_of_a_money_authorization_equals_replay() {
     let Value::Array(entry) = &authorizations[0] else {
         panic!("an authorization entry")
     };
-    let Value::Array(keys) = &entry[0] else {
-        panic!("an authorization key")
-    };
+    let (keys, authorization) = super::pair(entry);
+    assert_eq!(keys.len(), 2, "an authorization pair's keys");
     assert_eq!(keys.get(1), Some(&Value::Int(1)), "attempt 1");
-    let Value::Array(authorization) = &entry[1] else {
+    let Value::Map(fields) = authorization else {
         panic!("an authorization body")
     };
-    assert_eq!(authorization.len(), 9);
-    assert_eq!(field(&entry[1], "kind"), &Value::Text("send".to_owned()));
-    assert_eq!(field(&entry[1], "fence"), &Value::Int(1));
+    assert_eq!(fields.len(), 9);
+    assert_eq!(field(authorization, "kind"), &Value::Text("send".to_owned()));
+    assert_eq!(field(authorization, "fence"), &Value::Int(1));
     let before = records.len().saturating_sub(1);
     let (chain, book) = restored_and_replayed(&records, before, records.len()).await;
     assert_eq!(
