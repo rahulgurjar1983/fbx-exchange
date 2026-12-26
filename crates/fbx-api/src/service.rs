@@ -1924,6 +1924,12 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         &self.writer
     }
 
+    /// The writer, for a read that must run on the service loop's task.
+    #[must_use]
+    pub const fn writer_mut(&mut self) -> &mut Writer {
+        &mut self.writer
+    }
+
     /// Gives the writer's lease back on a clean stop, so the next writer starts at once (spec 1s
     /// section 1).
     ///
