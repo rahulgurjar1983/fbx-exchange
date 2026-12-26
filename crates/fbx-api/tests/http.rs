@@ -863,16 +863,8 @@ async fn an_order_with_the_btc_usdt_book_is_accepted_exactly_as_one_without() {
         .await;
     assert_eq!(status, 200, "{plain}");
     assert_eq!(plain["reply"], "accepted");
-    let first = journal_line(
-        &s,
-        named["watermark"]["seq"].as_i64().expect("a sequence"),
-    )
-    .await;
-    let second = journal_line(
-        &s,
-        plain["watermark"]["seq"].as_i64().expect("a sequence"),
-    )
-    .await;
+    let first = journal_line(&s, named["watermark"]["seq"].as_i64().expect("a sequence")).await;
+    let second = journal_line(&s, plain["watermark"]["seq"].as_i64().expect("a sequence")).await;
     let mut first_body = first["body"].clone();
     let mut second_body = second["body"].clone();
     assert_eq!(first_body["book"], "BTC-USDT");
@@ -949,11 +941,7 @@ async fn an_order_for_another_book_is_refused_and_writes_no_record() {
     let (status, all) = s
         .call(&key, "DELETE", "/v1/orders", json!({"book": "ETH-USDT"}))
         .await;
-    assert_eq!(
-        (status, all["code"].as_str()),
-        (400, Some("book")),
-        "{all}"
-    );
+    assert_eq!((status, all["code"].as_str()), (400, Some("book")), "{all}");
     let (status, modified) = s
         .call(
             &key,
@@ -983,7 +971,10 @@ async fn an_order_for_another_book_is_refused_and_writes_no_record() {
     assert_head(&s, head, "a refused book writes no record").await;
     let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
     assert_eq!(status, 200);
-    assert_eq!(open["orders"][0]["id"], id, "the refused routes touched no order");
+    assert_eq!(
+        open["orders"][0]["id"], id,
+        "the refused routes touched no order"
+    );
 }
 
 #[tokio::test]
@@ -1014,11 +1005,7 @@ async fn an_order_with_a_book_of_the_wrong_type_is_refused() {
     let (status, all) = s
         .call(&key, "DELETE", "/v1/orders", json!({"book": 7}))
         .await;
-    assert_eq!(
-        (status, all["code"].as_str()),
-        (400, Some("book")),
-        "{all}"
-    );
+    assert_eq!((status, all["code"].as_str()), (400, Some("book")), "{all}");
     assert_head(&s, head, "a book of the wrong type writes no record").await;
 }
 
@@ -1066,10 +1053,11 @@ async fn replaying_a_journal_after_an_order_with_a_book_is_unchanged() {
     assert_eq!(writer.head(), head, "a replay writes no record");
     let after = journal_records(&connect(&parts.journal_admin).await).await;
     assert_eq!(after, before, "the replayed journal is unchanged");
-    assert!(after.iter().any(|r| matches!(
-        &r.body,
-        Body::OrderAccepted { client_id: 1, .. }
-    )));
+    assert!(
+        after
+            .iter()
+            .any(|r| matches!(&r.body, Body::OrderAccepted { client_id: 1, .. }))
+    );
     assert_eq!(before.len(), after.len());
 }
 
