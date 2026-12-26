@@ -35,6 +35,8 @@ RERUN_WINDOW_S = 30 * 24 * 3600
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 NOT_READ = ("README.md", ".gitignore", "docs", "specs", "clippy.toml", "deny.toml")
 TOOLING = (".github", "check", "fuzz", "deploy/aws", "deploy/pilot", "deploy/pilot-cert", "deploy/staging", "deploy/recovery")
+STATIC_PAGE = ("deploy/front/site",)
+PAGE_BUILD = (*STATIC_PAGE, "deploy/front/fingerprint.sh")
 SEPARATE_TARGETS = ("tests", "examples", "benches")
 BUILD_ROOT = re.compile(r"\bcargo build\b[^\n]*?\s-p\s+([A-Za-z0-9_-]+)")
 WORD = re.compile(r"[A-Za-z0-9_.\-/]+")
@@ -249,6 +251,8 @@ class Tree:
                 placed[path] = "not read"
             elif under(path, TOOLING) or path in outside or separate_target(path):
                 placed[path] = "tooling"
+            elif under(path, STATIC_PAGE):
+                placed[path] = "static page"
         chosen = {p for p in entries if p not in placed}
         queue = sorted(chosen - {DEFINITION})
         while queue:
@@ -257,7 +261,7 @@ class Tree:
             tooling = [p for p, k in placed.items() if k == "tooling"]
             for path in queue:
                 files, dirs, names, imported = self.references(path, entries[path][1])
-                found |= {c for c in files if c in placed}
+                found |= {c for c in files if c in placed and not (placed[c] == "static page" and under(path, PAGE_BUILD))}
                 where = home(path)
                 found |= {p for p in tooling if under(p, dirs) or posixpath.basename(p) in imported
                           or (where and posixpath.basename(p) in names and under(p, [where]))}
