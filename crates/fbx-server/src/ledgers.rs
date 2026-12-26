@@ -7724,6 +7724,65 @@ mod tests {
         ledgers
     }
 
+    fn money_ledgers() -> Ledgers {
+        let file = serde_json::json!({
+            "limits": {
+                "BTC": {"ceiling": "2100000000000000", "day": "50000", "deposit_day": "50000", "exchange_day": "50000", "net": "50000"},
+                "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+                "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+                "USDT": {"ceiling": "1000000000000000000", "day": "20000000", "deposit_day": "20000000", "exchange_day": "20000000", "net": "20000000"},
+            },
+            "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}},
+            "money_v0": {"accounts": 1, "signer": "manual"},
+            "operators": [
+                "792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964",
+                "e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683",
+            ],
+            "rails": [
+                {"minimum": "10000", "rail": "BTC/bitcoin", "token": null},
+                {"minimum": "0", "rail": "ETH/ethereum", "token": null},
+                {"minimum": "1000000", "rail": "USDT/ethereum", "token": "0xdac17f958d2ee523a2206206994597c13d831ec7"},
+            ],
+        });
+        let terms = Custody::from_launch_terms(file.to_string().as_bytes())
+            .expect("Money v0 launch terms");
+        let records = pilot_records();
+        let mut ledgers =
+            Ledgers::start(terms, &Engine::new(EngineConfig::spec1())).expect("ledgers");
+        ledgers.set_pilot_launch_hash(records[0].hash().expect("hash"));
+        ledgers
+    }
+
+    #[test]
+    fn a_money_journal_enrols_one_account_only() {
+        let (record, event) = inventory_fixture("pilot_account_enrolled");
+        let mut ledgers = money_ledgers();
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect("the one account enrols");
+        let mut second = event.clone();
+        let CustodyEvent::Pilot(pilot) = &mut second else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::PilotAccountEnrolled {
+            account,
+            seat,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("enrol")
+        };
+        *seat = "retail-2".to_owned();
+        *account = "0000000000000000000000000000a002".to_owned();
+        let refused = ledgers
+            .inventory_transition(&second, record.position, record.time)
+            .expect_err("a second account is refused");
+        assert!(
+            refused.to_string().contains("one account only"),
+            "{refused}"
+        );
+    }
+
     #[test]
     fn seats_and_accounts_enrol_once() {
         let (record, event) = inventory_fixture("pilot_account_enrolled");

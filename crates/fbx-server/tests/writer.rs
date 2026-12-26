@@ -19882,6 +19882,152 @@ async fn a_pilot_rules_launch_waits_only_for_gate_g5() {
     }
 }
 
+const MONEY_TETHER: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+
+fn money_launch_file() -> serde_json::Value {
+    let keys: Vec<String> = operators()
+        .iter()
+        .map(|k| operator_key(k).to_string())
+        .collect();
+    serde_json::json!({
+        "limits": {
+            "BTC": {"ceiling": "2100000000000000", "day": "50000", "deposit_day": "50000", "exchange_day": "50000", "net": "50000"},
+            "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+            "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+            "USDT": {"ceiling": "1000000000000000000", "day": "20000000", "deposit_day": "20000000", "exchange_day": "20000000", "net": "20000000"},
+        },
+        "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}},
+        "money_v0": {"accounts": 1, "signer": "manual"},
+        "operators": keys,
+        "rails": [
+            {"minimum": "10000", "rail": "BTC/bitcoin", "token": null},
+            {"minimum": "0", "rail": "ETH/ethereum", "token": null},
+            {"minimum": "1000000", "rail": "USDT/ethereum", "token": MONEY_TETHER},
+        ],
+    })
+}
+
+fn money_launch_terms() -> Custody {
+    Custody::from_launch_terms(money_launch_file().to_string().as_bytes())
+        .expect("Money v0 launch terms")
+}
+
+#[test]
+fn a_mainnet_launch_outside_the_money_profile_is_refused() {
+    let money = money_launch_terms();
+    fbx_server::pilot_launch_refusal(&money).expect("the Money v0 launch is taken");
+    let records = mainnet_journal();
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &records[0].body
+    else {
+        panic!("launch")
+    };
+    let refused =
+        fbx_server::pilot_launch_refusal(terms).expect_err("the plan 1zs mainnet launch");
+    assert!(
+        refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_money_journal_launch_is_accepted_and_replays() {
+    let w = world().await;
+    let terms = money_launch_terms();
+    let mut writer = w
+        .start_format_2_with("a", terms.clone())
+        .await
+        .expect("a Money v0 launch");
+    assert!(writer.mainnet());
+    assert!(!writer.faucet_payable());
+    let records = writer.records().await.expect("records");
+    let launch = &records[0];
+    assert!(
+        !launch.to_line().expect("line").contains("money_v0"),
+        "the frozen launch record carries no profile key"
+    );
+    let Body::Launch {
+        custody: Some(launched),
+        ..
+    } = &launch.body
+    else {
+        panic!("a format-2 launch")
+    };
+    assert_eq!(launched, &terms);
+    let engine = writer.engine().clone();
+    writer.release().await.expect("a clean stop");
+    let again = w
+        .start_format_2_with("b", terms)
+        .await
+        .expect("the Money v0 journal replays");
+    assert_eq!(again.records().await.expect("records"), records);
+    assert_eq!(again.engine(), &engine);
+    assert!(again.mainnet());
+}
+
+#[tokio::test]
+async fn a_money_journal_restart_replays_to_the_same_state() {
+    let w = world().await;
+    let terms = money_launch_terms();
+    let mut writer = w
+        .start_format_2_with("a", terms.clone())
+        .await
+        .expect("a Money v0 launch");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    let at = writer.snapshot(SNAP).await.expect("a Money v0 snapshot");
+    let records = writer.records().await.expect("records");
+    let engine = writer.engine().clone();
+    let rails = format!("{:?}", writer.custody_rails());
+    writer.release().await.expect("a clean stop");
+    let mut restored = w
+        .start_format_2_with("b", terms.clone())
+        .await
+        .expect("the Money v0 snapshot restores");
+    assert_eq!(restored.restored_from(), Some(at));
+    assert_eq!(restored.records().await.expect("records"), records);
+    assert_eq!(restored.engine(), &engine);
+    assert!(restored.mainnet());
+    assert_eq!(format!("{:?}", restored.custody_rails()), rails);
+    let launch = records[0].hash().expect("hash");
+    let generation = records[0].position.generation();
+    let fixture = *terms.limits();
+    let over = fixture.with(
+        Asset::Btc,
+        AssetLimits {
+            day: Some(50_001),
+            ..fixture.get(Asset::Btc)
+        },
+    );
+    let refused = restored
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &over, 1, launch, generation),
+            UtcMicros::new(T0 + 3_000_000),
+        )
+        .await
+        .expect_err("a limits_changed above the Money v0 cap is refused");
+    assert!(
+        refused.to_string().contains("cap is above its limit"),
+        "{refused}"
+    );
+    restored.release().await.expect("a clean stop");
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G2,
+        UtcMicros::new(T0 + 200_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the Money v0 journal replays from its launch");
+    assert_eq!(replayed.records().await.expect("records"), records);
+    assert_eq!(replayed.engine(), &engine);
+}
+
 /// The pin of the writer's journal: its launch hash, its generation now and its two keys.
 async fn tool_pin(writer: &mut Writer) -> fbx_operator::Pin {
     let mut operators = operators().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
