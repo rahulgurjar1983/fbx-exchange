@@ -554,7 +554,7 @@ impl Ledgers {
                     .check(self.terms.rails())
                     .map_err(WriterError::refused)?;
                 if self.is_pilot_rules() {
-                    super::check_pilot_limits_change(&self.terms, limits)?;
+                    super::check_pilot_limits_change(&self.terms, &self.limits, limits)?;
                 }
                 self.limits = **limits;
                 self.nonces.insert(*nonce);

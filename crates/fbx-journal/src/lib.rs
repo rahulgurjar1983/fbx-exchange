@@ -42,6 +42,7 @@ pub use kinds::{
 };
 pub use launch_terms::{
     MONEY_V0_BTC_LIMIT, MONEY_V0_USDT_LIMIT, MoneyV0Refusal, check_money_v0_limits,
+    check_money_v0_lowering,
 };
 pub use position::{Generation, Position, UtcMicros};
 pub use record::{

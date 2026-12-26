@@ -1704,10 +1704,12 @@ pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), Wr
 /// caps, every other to plan 1zs's pilot bounds.
 pub(super) fn check_pilot_limits_change(
     terms: &Custody,
+    current: &Limits,
     limits: &Limits,
 ) -> Result<(), WriterError> {
     if terms.is_money_v0() {
-        fbx_journal::check_money_v0_limits(limits).map_err(WriterError::refused)
+        fbx_journal::check_money_v0_limits(limits).map_err(WriterError::refused)?;
+        fbx_journal::check_money_v0_lowering(current, limits).map_err(WriterError::refused)
     } else {
         check_pilot_caps(limits, false)
     }
@@ -3407,7 +3409,7 @@ impl Ledgers {
             .check(self.terms.rails())
             .map_err(WriterError::refused)?;
         if self.is_pilot_rules() {
-            check_pilot_limits_change(&self.terms, limits)?;
+            check_pilot_limits_change(&self.terms, &self.limits, limits)?;
         }
         if **limits == self.limits {
             return Err(WriterError::refused(

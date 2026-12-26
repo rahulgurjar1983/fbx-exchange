@@ -496,6 +496,7 @@ pub struct Custody {
     limits: Limits,
     faucet: Option<Vec<Asset>>,
     pilot_rules: bool,
+    money_v0: bool,
 }
 
 impl Custody {
@@ -593,6 +594,7 @@ impl Custody {
             limits: Limits::certification(),
             faucet: None,
             pilot_rules: false,
+            money_v0: false,
         })
     }
 
@@ -772,13 +774,36 @@ impl Custody {
         let terms = Self::new(rails, [a.parse()?, b.parse()?])?.with_limits(
             Limits::from_wire(limits)?.with_markets(MarketLimits::from_wire(markets)?),
         )?;
-        match faucet {
-            None => Ok(terms),
+        let terms = match faucet {
+            None => terms,
             Some(ids) => terms.with_faucet_assets(
                 ids.iter()
                     .map(|id| faucet_asset(id))
                     .collect::<Result<_, _>>()?,
-            ),
+            )?,
+        };
+        if crate::launch_terms::check_money_v0_terms(&terms).is_ok() {
+            Ok(Self {
+                money_v0: true,
+                ..terms
+            })
+        } else {
+            Ok(terms)
+        }
+    }
+
+    /// Whether the Money v0 profile was declared (plan 1zzh V18.5).
+    #[must_use]
+    pub(crate) const fn money_v0_declared(&self) -> bool {
+        self.money_v0
+    }
+
+    /// These terms as Money v0's, with the profile declared.
+    #[must_use]
+    pub(crate) fn declared_money_v0(self) -> Self {
+        Self {
+            money_v0: true,
+            ..self
         }
     }
 

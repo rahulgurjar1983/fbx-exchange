@@ -668,6 +668,30 @@ fn launches_pilot_rules(launch: &fbx_journal::Record) -> bool {
     )
 }
 
+/// Whether a start is mainnet: its existing launch record's, or the launch terms' of the
+/// launch it is about to make.
+fn start_launches_mainnet(
+    launch: Option<&fbx_journal::Record>,
+    start: &launch_terms::Start,
+) -> bool {
+    launch.map_or_else(
+        || matches!(start, launch_terms::Start::Launch(terms) if terms.is_mainnet()),
+        fbx_io::launches_mainnet,
+    )
+}
+
+/// Whether a start runs under pilot rules: its existing launch record's, or the launch terms'
+/// of the launch it is about to make.
+fn start_launches_pilot_rules(
+    launch: Option<&fbx_journal::Record>,
+    start: &launch_terms::Start,
+) -> bool {
+    launch.map_or_else(
+        || matches!(start, launch_terms::Start::Launch(terms) if terms.is_pilot_rules()),
+        launches_pilot_rules,
+    )
+}
+
 fn mark_recovering() -> Result<std::path::PathBuf, String> {
     let dir = setting("FBX_DATA_DIR")?.ok_or_else(|| {
         "FBX_DATA_DIR must name the exchange's data directory: a restore marks it for the restored exchange to read (plan 1zp section 18)".to_owned()
@@ -1917,15 +1941,16 @@ async fn checked_before_the_lease(
     let launched = fbx_io::launch_record(&mut api_journal)
         .await
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
-    if let Err(why) = launch_terms::judge(terms, launched.as_ref()) {
-        return Ok(Err(why));
-    }
+    let start = match launch_terms::judge(terms, launched.as_ref()) {
+        Ok(start) => start,
+        Err(why) => return Ok(Err(why)),
+    };
     check_backup_position(
-        launched.as_ref().is_some_and(fbx_io::launches_mainnet),
+        start_launches_mainnet(launched.as_ref(), &start),
         backup,
     )?;
     check_data_dir(
-        launched.as_ref().is_some_and(launches_pilot_rules),
+        start_launches_pilot_rules(launched.as_ref(), &start),
         s.data_dir_from,
     )?;
     let keys = connect(&s.keys_url, "FBX_KEYS_URL", &mut checking).await?;
@@ -2112,11 +2137,11 @@ async fn leased(
         }
     };
     check_backup_position(
-        launched.as_ref().is_some_and(fbx_io::launches_mainnet),
+        start_launches_mainnet(launched.as_ref(), &start),
         backup,
     )?;
     check_data_dir(
-        launched.as_ref().is_some_and(launches_pilot_rules),
+        start_launches_pilot_rules(launched.as_ref(), &start),
         s.data_dir_from,
     )?;
     Ok(Ok((db, start, deadline)))

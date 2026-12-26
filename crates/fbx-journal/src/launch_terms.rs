@@ -26,6 +26,8 @@ pub enum MoneyV0Refusal {
     Caps,
     /// A limit is missing.
     MissingCaps,
+    /// A later limits change raises a limit above the limits in force.
+    Raise,
     /// The terms do not declare the manual signer.
     Signer,
     /// The terms or journal do not keep one account.
@@ -42,6 +44,7 @@ impl MoneyV0Refusal {
             Self::Rails => "a Money v0 launch's rails are not the three mainnet rails",
             Self::Caps => "a Money v0 launch's cap is above its limit",
             Self::MissingCaps => "a Money v0 launch's cap is missing",
+            Self::Raise => "a Money v0 limits change raises a limit above the limits in force",
             Self::Signer => "a Money v0 launch's signer is not manual",
             Self::Accounts => "a Money v0 launch enrols one account only",
             Self::Outside => {
@@ -51,30 +54,33 @@ impl MoneyV0Refusal {
     }
 }
 
+fn money_v0_caps(limits: &Limits, asset: Asset) -> [(&'static str, Option<u128>); 4] {
+    let days = limits.deposit_days();
+    let entry = limits.get(asset);
+    let deposit_day = match (days, asset) {
+        (Some(days), Asset::Btc) => days[0],
+        (Some(days), Asset::Usdt) => days[3],
+        _ => None,
+    };
+    [
+        ("deposit_day", deposit_day),
+        ("day", entry.day),
+        ("exchange_day", entry.exchange_day),
+        ("net", entry.net),
+    ]
+}
+
 /// Checks the four limits of `BTC` and `USDT` against Money v0's caps (plan 1zzh V15.1).
 ///
 /// # Errors
 ///
 /// Fails naming the asset and limit when one is missing or one unit above its cap.
 pub fn check_money_v0_limits(limits: &Limits) -> Result<(), JournalError> {
-    let days = limits.deposit_days();
     for (asset, cap) in [
         (Asset::Btc, MONEY_V0_BTC_LIMIT),
         (Asset::Usdt, MONEY_V0_USDT_LIMIT),
     ] {
-        let entry = limits.get(asset);
-        let deposit_day = match (days, asset) {
-            (Some(days), Asset::Btc) => days[0],
-            (Some(days), Asset::Usdt) => days[3],
-            _ => None,
-        };
-        let caps = [
-            ("deposit_day", deposit_day),
-            ("day", entry.day),
-            ("exchange_day", entry.exchange_day),
-            ("net", entry.net),
-        ];
-        for (name, value) in caps {
+        for (name, value) in money_v0_caps(limits, asset) {
             match value {
                 Some(value) if value <= cap => {}
                 Some(value) => {
@@ -95,7 +101,41 @@ pub fn check_money_v0_limits(limits: &Limits) -> Result<(), JournalError> {
     Ok(())
 }
 
-fn check_money_v0_terms(terms: &Custody) -> Result<(), JournalError> {
+/// Checks a Money v0 `limits_changed` raises no cap above the limits in force (plan 1zzh V15.1).
+///
+/// # Errors
+///
+/// Fails naming the asset and limit when one is missing or above the limits in force.
+pub fn check_money_v0_lowering(current: &Limits, next: &Limits) -> Result<(), JournalError> {
+    for asset in [Asset::Btc, Asset::Usdt] {
+        for ((name, old), (_, new)) in money_v0_caps(current, asset)
+            .into_iter()
+            .zip(money_v0_caps(next, asset))
+        {
+            match (old, new) {
+                (Some(old), Some(new)) if new <= old => {}
+                (Some(old), Some(new)) => {
+                    return Err(JournalError::new(
+                        MoneyV0Refusal::Raise.reason(),
+                        format!(
+                            "{} {name} {new} is above the limits in force {old}",
+                            asset_id(asset)
+                        ),
+                    ));
+                }
+                _ => {
+                    return Err(JournalError::new(
+                        MoneyV0Refusal::MissingCaps.reason(),
+                        format!("{} {name} is missing", asset_id(asset)),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_money_v0_terms(terms: &Custody) -> Result<(), JournalError> {
     let ids: Vec<&str> = terms.rails().iter().map(|r| r.id.as_str()).collect();
     if ids.as_slice() != MAINNET_RAILS.as_slice() {
         return Err(JournalError::new(
@@ -107,30 +147,48 @@ fn check_money_v0_terms(terms: &Custody) -> Result<(), JournalError> {
 }
 
 impl Custody {
-    /// Whether these terms are the Money v0 launch profile (plan 1zzh V18.1): the three
-    /// mainnet rails and the four capped limits of `BTC` and `USDT`.
+    /// Whether these terms are the Money v0 launch profile (plan 1zzh V18.1): the profile
+    /// declared, the three mainnet rails and the four capped limits of `BTC` and `USDT`.
     #[must_use]
     pub fn is_money_v0(&self) -> bool {
-        check_money_v0_terms(self).is_ok()
+        self.money_v0_declared() && check_money_v0_terms(self).is_ok()
     }
 
     /// Checks these terms against the Money v0 launch profile.
     ///
     /// # Errors
     ///
-    /// Fails with [`MoneyV0Refusal`]'s reason for the first condition that does not hold.
+    /// Fails with [`MoneyV0Refusal`]'s reason for the first condition that does not hold,
+    /// including a profile that was not declared.
     pub fn check_money_v0(&self) -> Result<(), JournalError> {
+        if !self.money_v0_declared() {
+            return Err(JournalError::new(
+                MoneyV0Refusal::Outside.reason(),
+                "the Money v0 profile is not declared",
+            ));
+        }
         check_money_v0_terms(self)
     }
 
-    /// These terms as Money v0's, refusing any that break the profile.
+    /// These terms as Money v0's, declaring `signer` manual and `accounts` one, refusing any
+    /// that break the profile.
     ///
     /// # Errors
     ///
-    /// As [`Custody::check_money_v0`].
-    pub fn with_money_v0(self) -> Result<Self, JournalError> {
-        self.check_money_v0()?;
-        Ok(self)
+    /// As [`Custody::check_money_v0`], and for a signer other than `manual` or accounts other
+    /// than one.
+    pub fn with_money_v0(self, signer: &str, accounts: u64) -> Result<Self, JournalError> {
+        if signer != "manual" {
+            return Err(JournalError::new(MoneyV0Refusal::Signer.reason(), "signer"));
+        }
+        if accounts != 1 {
+            return Err(JournalError::new(
+                MoneyV0Refusal::Accounts.reason(),
+                accounts,
+            ));
+        }
+        check_money_v0_terms(&self)?;
+        Ok(self.declared_money_v0())
     }
 
     /// The terms a launch-terms file states (spec 1z section 2, plan 1zzh V18): `operators` and
@@ -181,19 +239,7 @@ impl Custody {
             file.faucet_assets.as_deref(),
         )?;
         if let Some(profile) = file.money_v0 {
-            if profile.signer != "manual" {
-                return Err(JournalError::new(
-                    MoneyV0Refusal::Signer.reason(),
-                    profile.signer,
-                ));
-            }
-            if profile.accounts != 1 {
-                return Err(JournalError::new(
-                    MoneyV0Refusal::Accounts.reason(),
-                    profile.accounts,
-                ));
-            }
-            let terms = terms.with_money_v0()?;
+            let terms = terms.with_money_v0(&profile.signer, profile.accounts)?;
             terms.check_deposit_day_form()?;
             return Ok(terms);
         }
