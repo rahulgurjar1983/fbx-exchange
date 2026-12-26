@@ -112,11 +112,18 @@ elif args[:1] == ["api"]:
     body = json.load(open(o["input"])) if "input" in o else None
     if method == "GET" and parts == ["issues"] and set(q) == {{"labels", "state", "per_page", "page"}} and q["per_page"] == "100":
         n = int(q["page"])
-        rows = [i for i in st["issues"] if q["labels"] in i["labels"] and q["state"] in ("all", i["state"])]
+        all_rows = st.get("pulls", []) + st["issues"]
+        rows = [i for i in all_rows if q["labels"] in i["labels"] and q["state"] in ("all", i["state"])]
+        out = []
+        for i in rows[(n - 1) * 100 : n * 100]:
+            row = {{"number": i["number"], "title": i["title"], "body": i["body"], "state": i["state"],
+                    "state_reason": i.get("state_reason"),
+                    "labels": [{{"name": x}} for x in i["labels"]]}}
+            if "pull_request" in i:
+                row["pull_request"] = i["pull_request"]
+            out.append(row)
         save()
-        print(json.dumps([{{"number": i["number"], "title": i["title"], "body": i["body"], "state": i["state"],
-                            "state_reason": i.get("state_reason"),
-                            "labels": [{{"name": x}} for x in i["labels"]]}} for i in rows[(n - 1) * 100 : n * 100]]))
+        print(json.dumps(out))
     elif method == "GET" and parts == ["deployments"] and set(q) == {{"environment", "per_page", "page"}} and q["environment"] == "pilot" and q["per_page"] == "100":
         n = int(q["page"])
         save()
@@ -351,7 +358,7 @@ class Rig:
         self.to = self.commit("a change to deploy")
         self.checkout = tmp / "checkout"
         subprocess.run(["git", "clone", "-q", "--branch", "main", str(self.origin), str(self.checkout)], check=True, env={**os.environ, **IDENT})
-        self.save({"issues": [], "deployments": [], "runs": [], "jobs": {}, "dispatches": [], "calls": [], "main": self.to})
+        self.save({"issues": [], "pulls": [], "deployments": [], "runs": [], "jobs": {}, "dispatches": [], "calls": [], "main": self.to})
 
     def g(self, where, *args):
         return subprocess.run(["git", "-C", str(where), *args], capture_output=True, text=True, check=True, env={**os.environ, **IDENT}).stdout.strip()
@@ -404,6 +411,13 @@ class Rig:
     def issue(self, title, state="open", body=""):
         st = self.state()
         st["issues"].append({"number": len(st["issues"]) + 1, "title": title, "body": body, "labels": ["deploy-halt"], "state": state, "state_reason": None, "comments": [], "updatedAt": ISSUE_UPDATED})
+        self.save(st)
+
+    def pull_requests(self, count, start=1001):
+        st = self.state()
+        st["pulls"] = [{"number": start + k, "title": "deploy-halt (plan): a pull request is not an issue", "body": "", "labels": ["deploy-halt"],
+                        "state": "open", "state_reason": None, "pull_request": {"url": f"https://api.github.com/repos/owner/repo/pulls/{start + k}"}}
+                       for k in range(count)]
         self.save(st)
 
     def run(self, workflow, sha, status="completed", conclusion="success", event="push", jobs=None):
@@ -809,6 +823,68 @@ def accepted_write_failure(tmp):
     inside = sorted(p.name for p in (accepted / "1").iterdir())
     if rc != 1 or "could not store the accepted stops for deploy-halt #1" not in out or r.calls() or r.posted() or r.state()["deployments"] or len(r.open_issues()) != 1 or leftovers != ["1"] or inside:
         problems.append(f"a failed rename of the accepted file should stop the run 1 with a clear reason and deploy nothing: {rc} {out[-300:]} {r.calls()} {leftovers} {inside}")
+    return problems
+
+
+def accepted_old_journal_resumes(tmp):
+    problems = []
+    r = Rig(tmp / "accepted-four-fields")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    d = r.tmp / "logs" / "accepted"
+    d.mkdir(parents=True)
+    (r.tmp / "logs").chmod(0o700)
+    d.chmod(0o700)
+    f = d / "1"
+    f.write_text(f"{SIMPLE_STOPS} {r.to} 2026-12-26T00:00:00Z 2026-12-25T00:00:00Z\n")
+    f.chmod(0o600)
+    rc, out = r.go()
+    if rc != 0 or "accepted earlier on" not in out or len(r.calls("pilot-rollout.sh")) != 1 or r.open_issues() or not f.exists():
+        problems.append(f"an existing four-field accepted file should resume and deploy without a second acceptance: {rc} {out[-300:]} {len(r.calls('pilot-rollout.sh'))} {f.exists()}")
+    return problems
+
+
+def accepted_prune_checks_the_directory(tmp):
+    problems = []
+    for name, state_mode, want in (("perm", 0o775, "writable by group or others"), ("symlink", 0o700, "is not a directory")):
+        r = Rig(tmp / f"accepted-prune-{name}")
+        r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+        state = r.tmp / "logs"
+        state.mkdir(parents=True)
+        state.chmod(state_mode)
+        target = r.tmp / "accepted-target"
+        target.mkdir()
+        target.chmod(0o700)
+        victim = target / "42"
+        victim.write_text("recovery state\n")
+        victim.chmod(0o600)
+        (state / "accepted").symlink_to(target)
+        deps0 = len(r.state()["deployments"])
+        rc, out = r.go()
+        if rc != 1 or want not in out or not victim.exists() or r.calls() or len(r.state()["deployments"]) != deps0 or len(r.open_issues()) != 1:
+            problems.append(f"a {name} accepted directory ({oct(state_mode)}) should stop the run 1 before pruning anything, naming '{want}': {rc} {out[-300:]} victim={victim.exists()} {r.calls()}")
+    return problems
+
+
+def issue_discovery_pages(tmp):
+    problems = []
+    r = Rig(tmp / "issue-pages")
+    r.deployed(r.release)
+    r.pull_requests(100)
+    r.issue("deploy-halt (failed): an operator halt [rollout auto-x]")
+    deps0 = len(r.state()["deployments"])
+    rc, out = r.go()
+    if rc != 0 or "deploy-halt issue #1" not in out or r.calls() or r.posted() or len(r.state()["deployments"]) != deps0 or r.lines("evidence-calls.jsonl"):
+        problems.append(f"100 newer deploy-halt pull requests on page 1 should not hide an open deploy-halt issue on page 2: {rc} {out[-300:]} {r.calls()[:1]}")
+    c = Rig(tmp / "issue-pages-cap")
+    c.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    st = c.state()
+    st["issues"][0]["state_reason"] = "reopened"
+    c.save(st)
+    c.pull_requests(1000)
+    deps0 = len(c.state()["deployments"])
+    rc, out = c.go({"FBX_DEPLOY_ACCEPT": SIMPLE_STOPS})
+    if rc != 1 or "reopened" not in out or "close it and let the pipeline open a fresh one" not in out or c.calls() or len(c.state()["deployments"]) != deps0 or len(c.open_issues()) != 1:
+        problems.append(f"a reopened plan issue on page 11 after 1000 pull requests should be refused on an accept retry and deploy nothing: {rc} {out[-300:]} {c.calls()}")
     return problems
 
 
@@ -1507,7 +1583,8 @@ def workflow_reads_only_main(tmp):
 CASES = (halt_in_force, accepted_across_waits, accepted_stale_and_malformed, accepted_revoked_by_close,
          accepted_revoked_before_reopen_observed, accepted_comment_does_not_revoke, accepted_modes_at_read,
          accepted_stops_with_path, accepted_existing_directories,
-         accepted_failed_deploy_keeps, accepted_write_failure,
+         accepted_failed_deploy_keeps, accepted_write_failure, accepted_old_journal_resumes,
+         accepted_prune_checks_the_directory, issue_discovery_pages,
          nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed, plan_needed, stack_success,
          stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block, page_state_after_a_resolved_failure,
          desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
@@ -1538,7 +1615,7 @@ def main():
           f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, and ends 1 with no halt on failed evidence or a failed snapshot run, never starting one twice; "
           f"opens a plan halt with the command that clears it; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"keeps the full log on the runner and only scrubbed step lines in the Actions log; a failure, a breach or a log that could not be written opens a halt with the rollout id, the step, a reason code, the run link and the log path and nothing more; "
-          f"deploy-pilot.yml runs only for main; it remembers an accepted plan halt on the deploy runner across waits and comments until the issue is closed or the file is removed, refuses a reopened issue, checks the acceptance path ownership and modes on read, and deploys a docs-only merge with the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
+          f"deploy-pilot.yml runs only for main; it remembers an accepted plan halt on the deploy runner across waits and comments until the issue is closed or the file is removed, resumes an older four-field acceptance, refuses a reopened issue, checks the acceptance path ownership and modes before pruning or reading, reads every issue page past pull requests, and deploys a docs-only merge with the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
 
 
 if __name__ == "__main__":
