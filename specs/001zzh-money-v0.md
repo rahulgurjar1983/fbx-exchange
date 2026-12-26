@@ -184,14 +184,15 @@ transfer. The preflight checks the approval (V2.7) and each transfer's go before
    asks for no `send` and the laptop client refuses one, V11.3); they share the daemon's inputs
    (V11.6), so this is not an independent check. The writer enforces neither the cap nor the
    headroom: custody alone enforces both caps (V15.4). Today `attempt_authorized` carries no fee
-   (`custody_kinds/pilot.rs:157-173`; gap G6). For USDT: the house holds `amount` USDT and the attempt's gas at its maximum fee plus one
-   cancel's `21,000 × F`: `90,000 × floor(0.8 × F) + 21,000 × F` wei for a send and
-   `(90,000 + 21,000) × F` wei for a bump (gas units from 1m:262-266; F is V16's maximum fee per
-   gas). For BTC: the house's spendable outputs cover `amount` plus the attempt's maximum fee,
-   4,000 sat for a send and 5,000 sat for a bump (the fee cap 1m:380-382 states). A cancel needs
-   only its own fee (1m:286-290). The reserve is per authorization: on Ethereum the withdrawal's
-   gas and one cancel's, and nothing for closing; after closing, gas for the owner's own transfers
-   is his own matter (he may send ETH to an address from any wallet). V20 limits a rail to one live
+   (`custody_kinds/pilot.rs:157-173`; gap G6). For USDT: the house holds `amount` USDT and the
+   attempt's gas at its maximum fee plus one cancel's `21,000 × F`: `90,000 × floor(0.8 × F) +
+   21,000 × F` wei for a send and `(90,000 + 21,000) × F` wei for a bump (gas units from 1m:262-266;
+   F is V16's maximum fee per gas). For BTC: the house's spendable outputs cover `amount` plus the
+   attempt's maximum fee, 4,000 sat for a send and 5,000 sat for a bump (the fee cap 1m:380-382
+   states). A cancel needs only its own fee (1m:286-290). The reserve is per authorization: on
+   Ethereum the withdrawal's gas and one cancel's, and nothing for closing; after closing, gas for
+   the owner's own transfers is his own matter (he may send ETH to an address from any wallet). V20
+   limits a rail to one live
    withdrawal.
 4. The credited deposit is an asset of the journal. It never refills the house. Liquidity is per
    house address, not per rail. This narrows spec 3:83-85. A withdrawal that waits is shown as
@@ -369,17 +370,18 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
 1. The daemon never bumps by itself. A first attempt (kind `send`, not a `bump` or `cancel`) is
    admitted only with a fee at or under `floor(0.8 × F)` of the rail's cap: the daemon asks for
    no such send above it and the laptop client refuses one (V5.3, V11.3); custody alone enforces
-   the cap, not the writer (V15.4); a replacement may pay up to the cap. A stuck payment keeps its hold. This replaces
-   1m:361-362's bump and spec 3:230-233's patience rule.
+   the cap, not the writer (V15.4); a replacement may pay up to the cap. A stuck payment keeps
+   its hold. This replaces 1m:361-362's bump and spec 3:230-233's patience rule.
 2. A withdrawal has one payment nonce on Ethereum or one set of inputs on Bitcoin for its whole
    life: every attempt of it is at that nonce or spends those inputs, and a bump or cancel keeps
-   it. The only exception is V12.8's. The plan is made at a finalized cut: on Bitcoin its first attempt spends every house output
-   unspent at that cut, with no coin selection; on Ethereum it uses the house account's nonce at
-   that cut, never a pending or locally counted nonce (V14.7). A bump or cancel keeps that same
-   set or nonce, so it complies with V14.7 and shares the resource with the first attempt. A
-   transaction of one of the withdrawal's own authorized attempts is not a conflicting
-   spend: a send or bump that pays the destination completes the withdrawal (V12.5); a finalized
-   cancel leaves its send or bump dead (V19.4). A finalized reverted USDT send, or a finalized
+   it. The only exception is V12.8's. The plan is made at a finalized cut: on Bitcoin its first
+   attempt spends every house output unspent at that cut, with no coin selection; on Ethereum it
+   uses the house account's nonce at that cut, never a pending or locally counted nonce (V14.7). A
+   bump or cancel keeps that same set or nonce, so it complies with V14.7 and shares the resource
+   with the first attempt. A transaction of one of the withdrawal's own authorized attempts is not a
+   conflicting spend: a send or bump that pays the destination completes the withdrawal (V12.5); a
+   finalized cancel leaves its send or bump dead (V19.4). A finalized reverted USDT send, or a
+   finalized
    conflicting spend by a transaction the withdrawal's own attempts do not hold (V19.4's other
    transaction id spending an input on Bitcoin, or another transaction at that nonce on
    Ethereum), is dead and does not itself fail the withdrawal. To make the withdrawal failed and
