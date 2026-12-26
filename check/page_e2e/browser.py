@@ -521,13 +521,27 @@ def session(page):
     return answer.json()
 
 
+def page_read(page, path):
+    tries, wait = retry_budget()
+
+    def ask():
+        answer = page.request.get(path)
+        try:
+            body = answer.json()
+        except ValueError:
+            body = answer.text()
+        return answer.status, body, answer.headers
+
+    status, body, _ = clients.until_answered(ask, tries, wait)
+    return status, body
+
+
 def history(page, opened):
     entries, cursor = [], opened
     while True:
-        answer = page.request.get(f"/v1/history?from_gen={cursor['gen']}&from_seq={cursor['seq']}")
-        if answer.status != 200:
-            fail(f"history answered {answer.status}: {answer.text()}")
-        v = answer.json()
+        status, v = page_read(page, f"/v1/history?from_gen={cursor['gen']}&from_seq={cursor['seq']}")
+        if status != 200:
+            fail(f"history answered {status}: {v}")
         entries += v["entries"]
         if v["next"] is None:
             return entries
