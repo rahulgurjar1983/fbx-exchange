@@ -5,7 +5,7 @@ export LC_ALL=C
 die() { echo "FAIL $*" >&2; exit 1; }
 
 [ "$#" -eq 2 ] || die "usage: export/export.sh <commit> <out-dir>"
-for tool in git tar find sort comm uniq grep xargs mktemp rm python3 awk sed; do
+for tool in git tar find sort comm uniq grep xargs mktemp rm python3 awk sed mv rmdir; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed; the export needs it"
 done
 
@@ -20,19 +20,26 @@ else
   mkdir -p "$out"
 fi
 
-work="$(mktemp -d)"
+out_id="$(find "$out" -maxdepth 0 -printf '%D:%i')"
+work=""
+stage=""
 cleanup() {
   local status=$?
-  rm -rf "$work"
-  if [ "$status" -ne 0 ]; then
-    if [ "$existed" = 1 ]; then
-      find "$out" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-    else
-      rm -rf "$out"
+  if [ -n "$work" ]; then
+    rm -rf "$work"
+  fi
+  if [ -d "$out" ] && [ "$(find "$out" -maxdepth 0 -printf '%D:%i' 2>/dev/null || true)" = "$out_id" ]; then
+    if [ -n "$stage" ] && [ -e "$stage" ]; then
+      rm -rf -- "$stage"
+    fi
+    if [ "$status" -ne 0 ] && [ "$existed" = 0 ]; then
+      rmdir -- "$out" 2>/dev/null || true
     fi
   fi
 }
 trap cleanup EXIT
+work="$(mktemp -d)"
+stage="$(mktemp -d "$out/.export.XXXXXX")"
 generated=()
 
 git show "$commit:export/public-paths.txt" > "$work/paths" 2>/dev/null || die "$commit has no export/public-paths.txt"
@@ -68,16 +75,16 @@ if git cat-file -e "$commit:export/overlay" 2>/dev/null; then
   git ls-tree -r --name-only "$commit" export/overlay | sed 's#^export/overlay/##' | { grep -vxE '\.gitkeep|SETTINGS\.md' || true; } | sort > "$work/overlay.list"
 fi
 
-xargs -d '\n' git archive --format=tar "$commit" -- < "$work/paths" | tar -x -C "$out" --no-same-owner
+xargs -d '\n' git archive --format=tar "$commit" -- < "$work/paths" | tar -x -C "$stage" --no-same-owner
 if [ -s "$work/overlay.list" ]; then
   mkdir "$work/overlay"
   git archive --format=tar "$commit:export/overlay" | tar -x -C "$work/overlay" --no-same-owner
-  (cd "$work/overlay" && xargs -d '\n' tar -c --sort=name -- < "$work/overlay.list") | tar -x -C "$out" --no-same-owner
+  (cd "$work/overlay" && xargs -d '\n' tar -c --sort=name -- < "$work/overlay.list") | tar -x -C "$stage" --no-same-owner
 fi
 
-[ -f "$out/check/repodocs.py" ] || die "the exported tree has no check/repodocs.py to generate its README with"
-(cd "$out" && PYTHONDONTWRITEBYTECODE=1 python3 check/repodocs.py gen) >&2 || die "repodocs.py gen failed in the exported tree"
-rm -rf "$out/target"
+[ -f "$stage/check/repodocs.py" ] || die "the exported tree has no check/repodocs.py to generate its README with"
+(cd "$stage" && PYTHONDONTWRITEBYTECODE=1 python3 check/repodocs.py gen) >&2 || die "repodocs.py gen failed in the exported tree"
+rm -rf "$stage/target"
 
 normalise() {
   local when
@@ -87,24 +94,31 @@ normalise() {
   find "$1" -type f ! -perm -u+x -exec chmod 644 {} +
   find "$1" -exec touch -h -d "@$when" {} +
 }
-normalise "$out"
+normalise "$stage"
 
 { cat "$work/paths" "$work/overlay.list"; for g in "${generated[@]}"; do echo "$g"; done; } | sort -u > "$work/expected"
-(cd "$out" && find . -mindepth 1 ! -type f ! -type d -printf '%P\n') | sort > "$work/odd"
+(cd "$stage" && find . -mindepth 1 ! -type f ! -type d -printf '%P\n') | sort > "$work/odd"
 [ ! -s "$work/odd" ] || die "the exported tree holds entries that are neither files nor directories: $(tr '\n' ' ' < "$work/odd")"
-(cd "$out" && find . -type f -printf '%P\n') | sort > "$work/files"
+(cd "$stage" && find . -type f -printf '%P\n') | sort > "$work/files"
 extra="$(comm -13 "$work/expected" "$work/files")"
 [ -z "$extra" ] || die "the exported tree holds files that are not allowlisted, overlay or generated: $extra"
 gone="$(comm -23 "$work/expected" "$work/files")"
 [ -z "$gone" ] || die "the exported tree lacks permitted files: $gone"
 awk -F/ '{p = ""; for (i = 1; i < NF; i++) {p = (i == 1 ? $1 : p "/" $i); print p}}' "$work/expected" | sort -u > "$work/dirs.expected"
-(cd "$out" && find . -mindepth 1 -type d -printf '%P\n') | sort > "$work/dirs"
+(cd "$stage" && find . -mindepth 1 -type d -printf '%P\n') | sort > "$work/dirs"
 strays="$(comm -13 "$work/dirs.expected" "$work/dirs")"
 [ -z "$strays" ] || die "the exported tree holds directories with no permitted file: $strays"
 
 export GIT_INDEX_FILE="$work/index"
 git --git-dir="$work/tree.git" init -q --bare
-git --git-dir="$work/tree.git" --work-tree="$out" add -A -f
+git --git-dir="$work/tree.git" --work-tree="$stage" add -A -f
 hash="$(git --git-dir="$work/tree.git" write-tree)"
+added="$(find "$out" -mindepth 1 -maxdepth 1 ! -name "${stage##*/}" -print -quit)"
+[ -z "$added" ] || die "$out gained entries while the export ran: $added"
+(cd "$stage" && find . -mindepth 1 -maxdepth 1 -exec mv -t "$out" -- {} +)
+rmdir -- "$stage"
+when="$(git show -s --format=%ct "$commit")"
+chmod 755 "$out"
+touch -h -d "@$when" "$out"
 echo "export: git tree hash $hash is the one to compare; file times and modes are fixed to the commit's time and 644 or 755" >&2
 echo "$hash"
