@@ -347,7 +347,8 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
      the evidence file.
 4. This list is a second check on the writer's owner inventory (1m:110-149), not a replacement.
 5. For a replacement, the client refuses unless it conflicts with every earlier live attempt of
-   that withdrawal (V12.2).
+   that withdrawal (V12.2). The one exception is a cancel under V12.8, which conflicts with every
+   live attempt at its own nonce.
 6. **Pause and withdrawal history.** The client takes the rail's pause state, the plan's finalized
    cut, the withdrawal's first authorization and its earlier attempts and outcomes from the
    daemon's plan or request, the only inputs beyond the device's xpub and the node's own view
@@ -363,7 +364,7 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    1m:361-362's bump and spec 3:230-233's patience rule.
 2. A withdrawal has one payment nonce on Ethereum or one set of inputs on Bitcoin for its whole
    life: every attempt of it is at that nonce or spends those inputs, and a bump or cancel keeps
-   it. The plan is made at a finalized cut: on Bitcoin its first attempt spends every house output
+   it. The only exception is V12.8's. The plan is made at a finalized cut: on Bitcoin its first attempt spends every house output
    unspent at that cut, with no coin selection; on Ethereum it uses the house account's nonce at
    that cut, never a pending or locally counted nonce (V14.7). A bump or cancel keeps that same
    set or nonce, so it complies with V14.7 and shares the resource with the first attempt. A
@@ -428,6 +429,56 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
    prove-on run 4, `001zzc:523`).
 7. Issues #518 (paying twice) and #521 (releasing an ambiguous payment), which the plan lists under
    its risks 3 and 4 and gate 10, are decided before funding (V2.8).
+8. **The multi-nonce cancel exception (decision D11).** Custody spec 6 (section 2, "One payment
+   resource and Ethereum reopening") asks for a cancel-only path for a restored or reopened
+   withdrawal with more than one live nonce. The overseer adopts it as custody states it. It is
+   the only case in which a withdrawal may hold attempts at more than one nonce.
+   - **How it arises.** A reopening revives an earlier nonce: a failed execution's or a
+     `not_paid` resolution's reopening revives its attempts and their nonce (`reopened`,
+     `ledgers.rs:5847-5879`). The writer's own test authorizes a send at nonce 8 after a
+     `not_paid` at nonce 7, reopens the resolution and holds both nonces live
+     (`reopened_resolution_revives_its_nonce`, `ledgers.rs:8536-8557`). A restore carries such a
+     journal as it was.
+   - **How far it reaches.** A reopening or a restore only revives what the journal holds. A
+     second nonce exists only if the writer authorized an attempt there. Today's writer does,
+     after a failed execution or a `not_paid` resolution, because a `send` needs no live attempt
+     and no overlap (`ledgers.rs:2753-2757`). S1f refuses it on a Money v0 journal and its twin
+     (G11), from launch and in replay. So on those journals a reopening or a restore can never
+     leave two live nonces, and this case cannot arise there. It can arise only on a journal
+     that holds a second-nonce authorization S1f did not judge. The rule stays so that such a
+     journal has one defined exit.
+   - **The rule.** The rail stays paused. Only owner-commanded house cancels are admitted: one
+     per live nonce, in ascending nonce order, each at the house account's nonce at the
+     finalized cut (V14.7). Each conflicts with every live attempt at its own nonce. The next
+     nonce waits until the current one has final evidence (V6) and is accounted for by a
+     completion, a paid-twice record or a related failure (1zs section 2.4; 1zzc sections 4 and
+     5). No send or bump is admitted, and the rail does not resume early. Every affected nonce
+     stays watched, also after a completion, and an already signed payment that lands is booked
+     through those routes. If a payment completes the withdrawal before the next cancel, the
+     writer refuses any further authorization of it (`may_authorize`, `ledgers.rs:1331-1338`),
+     and the rail stays paused while that nonce lacks final evidence. The hold is released only
+     by a chain-proven outcome.
+   - **Mixed outcomes close under V17.** A finalized cancel at one nonce followed by an already
+     signed payment at a later nonce can leave the cancel's gas unbooked: a failure must name
+     every live paying attempt (`ledgers.rs:6233-6265`), and a failure after completion is
+     refused (`ledgers.rs:6226-6232`). Both the USDT and ETH rails
+     stay paused, and the case closes under V17.2 to V17.4: the acknowledgement lists each
+     unresolved item, and the signed final reconciliation shows the unbooked gas and the ETH
+     house difference.
+   - **Against the other rules.** V12.2's one payment nonce holds for every authorization S1f
+     admits; this rule authorizes no new nonce, it fences nonces the journal already holds. V20's
+     one live withdrawal per rail is untouched: the attempts are one withdrawal's, on a paused
+     rail. Today's writer admits each such cancel: a `cancel` needs overlap with one live attempt
+     of its withdrawal (`ledgers.rs:2758-2762`), amount 0 to a house address (`:2732-2741`), is
+     exempt from the pause (`:2713-2715`) and is prepared under the cancellation terms
+     (`:4475-4498`). The client's rule that a replacement conflicts with every earlier live
+     attempt (V11.5) has this one exception.
+   - **S1f's rule and this case.** S1f compares each authorization with the withdrawal's first
+     authorization. A cancel at the first authorization's nonce is not "another nonce", and S1f
+     admits it. A cancel at a later live nonce is another nonce, and S1f would refuse it; but on
+     a journal S1f governs no later nonce can exist, and every other journal keeps today's
+     rule, which admits the cancel. So S1f carries no exception. Bitcoin has no such case: every
+     later authorization overlaps every earlier one (`ledgers.rs:2749-2752`).
 
 ### V13. Reconciliation at one position and one cut
 
@@ -816,6 +867,9 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
    resume and every new withdrawal on that rail. The writer's recovery preparation records an
    outcome for a possibly broadcast attempt and is never broadcast (`ledgers.rs:4231-4237`,
    `:4302-4316`, `:4762-4764`, `:4809-4812`); it is not a fence for an attempt never signed.
+   A restored or reopened withdrawal with live attempts at more than one nonce is fenced only
+   under V12.8: one owner-commanded house cancel per live nonce, in ascending nonce order, on
+   the paused rail, with mixed outcomes closing under V17.2 to V17.4.
 5. **Watch from authorization.** The chain watch looks for the journaled transaction id (Bitcoin)
    or the house address and nonce (USDT) from the moment of authorization, not from
    `withdrawal_prepared`; the watch view carries every `attempt_authorized`, prepared or not
@@ -1002,7 +1056,9 @@ None is closed by a new record kind here.
   this before any real funding, the daemon and the laptop client enforce the rules from the
   daemon's plan, which is not independent of the daemon (V11.6); the launch preflight refuses to
   fund while S1f is not in force (V2.13). Slice S1f has the writer refuse any authorization of a
-  withdrawal at a nonce or input set other than its first authorization's.
+  withdrawal at a nonce or input set other than its first authorization's. It carries no
+  exception for V12.8's cancels: on a journal it governs no withdrawal can reach a second nonce
+  (V12.8, "S1f's rule and this case").
 - **G12. Plan inputs at the finalized cut.** V14.7 makes a lost attempt harmless by construction:
   Bitcoin spends every house output unspent at the finalized cut the plan is made at, with no
   coin selection, and Ethereum uses the house account's nonce at that cut, never a pending or
@@ -1117,6 +1173,9 @@ None is closed by a new record kind here.
 - **D10 (decided in round 8; overseer to confirm).** The rehearsal twin (V18.6): the dress,
   closing and crash rehearsals run on a journal with Money v0's rules on one rehearsal rail set,
   declared by its own terms key. Without it no journal exists to rehearse on.
+- **D11 (decided by the overseer in round 8).** Custody's multi-nonce cancel exception is
+  adopted as custody spec 6 states it (V12.8, V11.5, V19.4). Round 8 found that S1f makes it
+  unreachable on a Money v0 journal and its twin, so S1f carries no exception for it.
 
 ## 5. Gates: each rule and its proof
 
@@ -1154,6 +1213,7 @@ one README Verify row when it is built, in the existing form (what, command, exp
 | G9 (slice S1e closing write fence) | After the closing write fence the writer admits no new record on any rail except the final reconciliation at the fence's position, and its last admitted position is recorded durably; a restore made after the fence and before the final reconciliation reads that position and reconciles at it | 14 |
 | G10 (slice S1c per-attempt high-water time) | The per-attempt high-water time is returned for the attempt by `watch` (it already survives a restart: `state4.rs:1031-1032`, `:757`; `replay.rs:363-365`) and stops moving once the attempt is prepared; a reconciliation record (admitted on a pause) or a pause-exempt cancel advances journal time and expiry on an idle, paused journal | 12, 14 |
 | G11 (slice S1f writer one payment resource) | `the_writer_refuses_a_bitcoin_attempt_whose_inputs_overlap_the_first_but_are_not_the_same_set` (today's writer admits it: the Bitcoin branch requires only `resources_overlap` with every earlier authorization, `ledgers.rs:2749-2752`, which is any shared outpoint, `:1318-1327`); `the_writer_refuses_a_send_at_a_higher_nonce_after_a_usdt_failed_execution` (today's writer admits it: a `send` needs no live attempt and no overlap with earlier attempts, `ledgers.rs:2753-2757`, and a failed execution kills the attempt while the withdrawal stays `in_flight`, `:5370-5378`, `:5525-5527`, so a higher nonce passes `:2773-2782`); `the_writer_refuses_an_ethereum_send_at_another_nonce_once_no_attempt_is_live` (today's writer admits it: `ledgers.rs:2753-2757`, `:2773-2782`) | 2, 6, 9 |
+| V11.5, V12.8, V19.4 (multi-nonce cancel exception) | On a Money v0 journal (slice S1f): `reopening_a_money_withdrawal_revives_only_its_one_nonce` (after a USDT failed execution and after a `not_paid` resolution, a send at another nonce is refused and a reopening leaves live attempts at the first nonce only); `a_cancel_at_the_first_nonce_is_accepted_on_a_paused_rail` (control). On a journal outside S1f, on the pinned exchange: `reopening_nonce_10_with_nonce_11_live_requires_a_final_outcome_at_each_nonce` (custody slice S9g1), `unbooked_cancel_gas_blocks_resume_after_a_later_payment` (custody slice S9g2) and `manual_closing_lists_the_unbooked_cancel_gas_and_house_difference` (custody slice S10f4) | 6, 9, 12, 14 |
 | G12 (slice S1g plan inputs at the finalized cut) | A Bitcoin plan spends every house output unspent at its finalized cut, no coin selection; an Ethereum plan uses the house account's nonce at its finalized cut, never a pending or locally counted nonce; the daemon and the laptop client refuse a plan from another cut, and the writer refuses an authorization whose inputs or nonce are not at the finalized cut | 2, 5, 6 |
 | G13 (slice S1h journal and address reads) | `the_journal_answer_names_each_profile_and_pilot_rules` (one journal of each of the five profiles; both fields agree with `mainnet`); `the_journal_answer_adds_only_top_level_fields` (each limit keeps exactly its keys); `the_bindings_read_answers_each_house_and_deposit_binding_with_its_account_and_position`; `a_binding_after_w_is_not_in_force_at_w`; `a_four_key_rehearsal_launch_is_refused`, when it is checked and when it is replayed (the rehearsal twin of `crates/fbx-server/src/ledgers/tests/deposit_day.rs:641`; today's writer already refuses it, `ledgers.rs:1642-1646`, `:1684-1696`, so it is a control that pins custody's fallback premise, and its wrong build lets a rehearsal journal launch without `deposit_day`); `the_money_daemon_refuses_a_journal_answer_without_its_profile` (custody slice S6f0, the refusal of missing data on the money path) | 2, 6 |
 | G14 (slice S1i operator binding check) | `the_operator_tool_signs_a_binding_derived_at_its_fixed_path` (the BTC house and deposit, the Ethereum house on both Ethereum rails and the USDT deposit, on mainnet and on a rehearsal set); `the_operator_tool_refuses_a_binding_not_derived_at_its_fixed_path` (another index, another account, another coin type, an address from another xpub); `the_operator_tool_refuses_an_eth_deposit_binding`; `the_operator_tool_refuses_a_private_or_wrong_depth_extended_key`; `the_operator_tool_refuses_to_sign_a_binding_without_imported_xpubs`; `the_operator_tool_shows_the_path_and_derived_address_before_signing` | 5, 11 |
