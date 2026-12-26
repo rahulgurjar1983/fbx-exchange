@@ -25,7 +25,7 @@ COMPARE_FILES_CAP = 300
 SNAPSHOTS = "upgrade-snapshots"
 SHA = re.compile(r"[0-9a-f]{40}")
 ROOT = Path(__file__).resolve().parent.parent
-SNAPSHOT_EVENTS = {"schedule", "workflow_dispatch", "push"}
+SNAPSHOT_EVENTS = {"workflow_dispatch", "push"}
 SNAPSHOT_WORKFLOW = f".github/workflows/{SNAPSHOTS}.yml"
 DEFINITION = "check/ci_release_evidence.py"
 POINTER = "deploy/aws/pilot-release"
@@ -312,7 +312,7 @@ def snapshot_cover(target, host=None, tree=None, now=None, read=None):
     hours = FRESH_S // 3600
     runs = snapshot_runs(now, read)
     if not runs:
-        return False, [f"no completed {SNAPSHOTS} run (schedule, workflow_dispatch or push) on main among the completed runs a rerun could still change"]
+        return False, [f"no completed {SNAPSHOTS} run (workflow_dispatch or push) on main among the completed runs a rerun could still change"]
     for r in runs:
         at = stamp(r.get("updated_at"))
         if at is None:

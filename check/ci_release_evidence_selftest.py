@@ -78,7 +78,7 @@ def jobs(run_id, sha, change=None):
     return {"total_count": len(listed), "jobs": listed}
 
 
-def snapshot_run(run_id, sha, conclusion="success", ended=WALL_FRESH, event="schedule", branch="main", created=None, attempt=1):
+def snapshot_run(run_id, sha, conclusion="success", ended=WALL_FRESH, event="workflow_dispatch", branch="main", created=None, attempt=1):
     run = full_run(run_id, sha, conclusion, created or ended, event, branch)
     run.update({"name": "upgrade-snapshots", "path": WORKFLOW, "updated_at": ended, "run_attempt": attempt})
     return run
@@ -200,6 +200,8 @@ def cases():
         [snapshot_run(67, TARGET, event="pull_request")], {67: snapshot_jobs(67, TARGET)}, {}))
     yield "an upgrade-snapshots run started by a push to main counts", "yes", full_on_target((
         [snapshot_run(67, TARGET, event="push")], {67: snapshot_jobs(67, TARGET)}, {}))
+    yield "an upgrade-snapshots run started by a schedule does not count", "no", full_on_target((
+        [snapshot_run(68, TARGET, event="schedule")], {68: snapshot_jobs(68, TARGET)}, {}))
     broken = full_on_target(None)
     broken[SNAPSHOT_RUNS] = None
     yield "the API fails on the upgrade-snapshots runs", "error", broken
@@ -281,7 +283,7 @@ def snapshot_answers(runs, job_lists, later=(), notes=None):
     return out
 
 
-def green_on(run_id, sha, ended=FRESH, conclusion="success", job="success", event="schedule", created=None, attempt=1, upgrade_from=None):
+def green_on(run_id, sha, ended=FRESH, conclusion="success", job="success", event="workflow_dispatch", created=None, attempt=1, upgrade_from=None):
     notes = [note(upgrade_from or HOST["sha"])] if upgrade_from != [] else []
     return (snapshot_run(run_id, sha, conclusion=conclusion, ended=ended, event=event, created=created, attempt=attempt),
             {run_id: snapshot_jobs(run_id, sha, job)}, {run_id: notes})

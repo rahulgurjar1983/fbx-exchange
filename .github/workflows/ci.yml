@@ -32,10 +32,12 @@ env:
   GO_SHA256: 1fc94b57134d51669c72173ad5d49fd62afb0f1db9bf3f798fd98ee423f8d730
   TERRAFORM_VERSION: 1.9.8
   TERRAFORM_SHA256: 186e0145f5e5f2eb97cbd785bc78f21bae4ef15119349f6ad4fa535b83b10df8
+  FBX_CI_TOOLS: /home/runner/.cache/fbx-ci
+  CARGO_HOME: /home/runner/.cargo
 
 jobs:
   changes:
-    runs-on: [self-hosted, fbx-light]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       skip: ${{ steps.decide.outputs.skip }}
@@ -44,8 +46,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
       - name: which jobs this event and these changed paths need, from check/ci_classes.toml (plan 1zh part 3)
         id: decide
         env:
@@ -54,24 +54,39 @@ jobs:
         run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"
 
   docs:
-    runs-on: [self-hosted, fbx-light]
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
+      - name: restore the pinned tool downloads, Python and the patched MinIO build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
       - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ github.job }}
       - name: the README is current and the model covers the repo (fbx-common spec 2)
         run: python3 check/repodocs.py check
       - name: the CI jobs, the change classes and the release evidence rule (plan 1zh part 3)
@@ -85,33 +100,45 @@ jobs:
           python3 -I check/deploy_split.py
           python3 -I check/deploy_split_selftest.py
           python3 -I check/auto_input_selftest.py
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   quick:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'quick') }}
-    runs-on: [self-hosted, dl380]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
     env:
       CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
+      - name: restore the pinned tool downloads, Python and the patched MinIO build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
       - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
           env_out="$(check/test_env.sh)"
@@ -162,25 +189,23 @@ jobs:
         run: python3 check/timing_literals.py
       - name: every network name in the journal's readers is in the predicate or a listed table (plan 1zs slice 15 part 2b)
         run: python3 check/network_literals.py
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   check:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'check') }}
-    runs-on: [self-hosted, dl380]
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
     env:
       CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
@@ -188,10 +213,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: nightly-2026-08-04
+      - name: restore the pinned tool downloads, Python and the patched MinIO build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
       - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
           env_out="$(check/test_env.sh)"
@@ -256,33 +295,45 @@ jobs:
         run: check/minio_lock_race.sh
       - name: test databases live in memory and leave no volume behind (it stops MinIO, so it runs last)
         run: check/test_db_volume_foreign_selftest.sh
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   selftests:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'selftests') }}
-    runs-on: [self-hosted, fbx-aux]
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
+      - name: restore the pinned tool downloads, Python and the patched MinIO build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
       - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
           env_out="$(check/test_env.sh)"
@@ -343,25 +394,23 @@ jobs:
           python3 -I check/ci_step_shell_selftest.py
           python3 check/pg_ready.py
           python3 -I check/unprepared_age_scan_selftest.py
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   docker-smoke:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'docker-smoke') }}
-    runs-on: [self-hosted, dl380]
-    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - name: the image runs as deployed (Compose, real chrony, live Coinbase)
         run: check/docker_smoke.sh
       - name: Kratos in the local stack (spec 1 part 2, identity items 2 and 7, and the private ports of item 3)
@@ -370,25 +419,31 @@ jobs:
         run: python3 -I check/caddy_errors.py
       - name: the pilot's identity resets and smoke cleanup on a disposable local stack, two runs at once (spec 1x slice 7, plan 1zh)
         run: check/pilot_identity_local_pair.sh
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   page-main:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-main') }}
-    runs-on: [self-hosted, dl380]
-    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: restore the pinned tool downloads, Python and the patched MinIO build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
       - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
         env:
@@ -411,36 +466,31 @@ jobs:
         run: python3 -I check/page_e2e.py main-check
       - name: the key page on the cert front, in a phone-sized browser (spec 1q)
         run: python3 -I check/try_page.py
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   page-funds:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-funds') }}
-    runs-on: [self-hosted, dl380]
-    timeout-minutes: 70
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
     env:
       CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - name: the funds page in a real browser, the funds stack's custody driver and the page on a mainnet-mode stack (plans 1x, 1zb, 1zd, 1zp)
         run: python3 -I check/page_e2e.py funds-check
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   deploy-records:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-records') }}
-    runs-on: [self-hosted, fbx-aux]
-    timeout-minutes: 75
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -448,18 +498,33 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
+      - name: restore the pinned tool downloads, Python and the patched MinIO build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
       - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
           env_out="$(check/test_env.sh)"
@@ -481,15 +546,12 @@ jobs:
           [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
       - name: the pilot's AWS records deployment, offline, Terraform, images, wrappers and fake tools (spec 1n slice 6c, issue #372)
         run: check/pilot_deploy.sh infra
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   deploy-host:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-host') }}
-    runs-on: [self-hosted, fbx-aux]
-    timeout-minutes: 75
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -497,18 +559,33 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
+      - name: restore the pinned tool downloads, Python and the patched MinIO build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
       - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
           env_out="$(check/test_env.sh)"
@@ -530,33 +607,45 @@ jobs:
           [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
       - name: the pilot's AWS records deployment, offline, the host stack, front, play and rollout (spec 1n slice 6c, issue #372)
         run: check/pilot_deploy.sh host
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   deploy-node:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-node') }}
-    runs-on: [self-hosted, fbx-aux]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
+      - name: restore the pinned tool downloads, Python and the patched MinIO build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
       - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
           env_out="$(check/test_env.sh)"
@@ -578,33 +667,45 @@ jobs:
           [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
       - name: the pilot's network and custody node deployment, offline, with a real Bitcoin Core (spec 1p slices 9a and 9b)
         run: check/pilot_node.sh
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   deploy-cert:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-cert') }}
-    runs-on: [self-hosted, fbx-aux]
-    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
+      - name: restore the pinned tool downloads, Python and the patched MinIO build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-ci/downloads
+            /home/runner/.cache/fbx-ci/python
+            /home/runner/.cache/fbx-ci/minio
+          key: fbx-ci-tools-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
       - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ github.job }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
           env_out="$(check/test_env.sh)"
@@ -634,15 +735,12 @@ jobs:
           python3 -I check/staging_testnet4_selftest.py
           python3 -I check/staging_house_selftest.py
           python3 -I check/staging_safety_selftest.py
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   fuzz-smoke:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'fuzz-smoke') }}
-    runs-on: [self-hosted, fbx-aux]
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "2"
       FUZZ_NIGHTLY: nightly-2026-08-04
@@ -651,13 +749,26 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: ${{ env.FUZZ_NIGHTLY }}
+      - name: restore the pinned cargo tool downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /home/runner/.cache/fbx-ci/downloads
+          key: fbx-ci-cargo-tools-${{ hashFiles('check/ci_cargo_tools.pins', 'check/ci_cargo_tools.sh', 'check/ci_download.sh') }}
+      - name: cargo cache keyed on Cargo.lock, the toolchain and the job
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ github.job }}
+          workspaces: |
+            . -> target
+            fuzz -> target
       - name: cargo-fuzz, pinned (plan 1zf)
         run: cargo "+$FUZZ_NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
       - name: cargo-audit and cargo-deny from their pinned, SHA-256 checked release archives in the slot's tool home, no download on a cache hit (issue #374)
@@ -670,15 +781,12 @@ jobs:
         run: python3 -I check/fuzz_journal.py smoke
       - name: the corpus is minimised beside itself on another filesystem, with the real cargo-fuzz (plan 1zf)
         run: python3 -I check/fuzz_journal_selftest.py real
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   upgrade-rehearsal:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'upgrade-rehearsal') }}
-    runs-on: [self-hosted, dl380]
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
     permissions:
       contents: read
       deployments: read
@@ -689,10 +797,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
-        run: check/ci_cleanup.sh
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
       - name: the release the pilot runs, from its last successful stack deployment (deploy/aws/pilot-release only before the first deployment)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -706,21 +815,16 @@ jobs:
         run: python3 -I check/upgrade_rehearsal_selftest.py
       - name: the pilot's release upgraded to this commit on its own volumes, then the same six breaks planted for real (plan 1zv)
         run: python3 -I check/upgrade_rehearsal.py --plants --from "$FBX_UPGRADE_FROM"
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        run: check/ci_cleanup.sh
 
   ci-gate:
     needs: [changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-host, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal]
     if: always()
-    runs-on: [self-hosted, fbx-light]
-    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        run: check/ci_slot.sh
       - name: python for alls-green, which calls python and the runners have only python3
         run: |
           mkdir -p "$RUNNER_TEMP/python-link"

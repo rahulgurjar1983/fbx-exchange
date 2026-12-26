@@ -21,6 +21,7 @@ SCRIPT = HERE / "fuzz_journal.py"
 FIXTURES = HERE / "fixtures" / "fuzz_journal"
 WORKFLOW = ROOT / ".github" / "workflows" / "fuzz-journal.yml"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
+HOSTED_JOB_MINUTES = 360
 SHA = "349184bf" + "0" * 32
 TOKEN = audit.TOKEN
 REPO = audit.REPO
@@ -451,11 +452,12 @@ def main():
               and min_step[0]["timeout-minutes"] * 60 >= c["MINIMISE_SECONDS"]
               and sum(limits) * 60 + c["MARGIN_SECONDS"] <= fj["timeout-minutes"] * 60)
     claim("S11 budget", ok, f"constants {c}, step limits {limits}, job {fj['timeout-minutes']} min")
+    claim("S11 hosted cap", fj["timeout-minutes"] <= HOSTED_JOB_MINUTES, f"timeout {fj['timeout-minutes']} min, over the {HOSTED_JOB_MINUTES} min hosted job limit")
     claim("S11 output", fj.get("outputs", {}).get("outcome") == "${{ steps.minimise.outputs.outcome || steps.run.outputs.outcome }}", f"outputs {fj.get('outputs')}")
     home = [s.get("env", {}).get("FBX_FUZZ_HOME") for s in jobs["fuzz-journal"]["steps"] if "fuzz_journal.py run" in str(s.get("run", ""))]
-    claim("S8 home", home == ["/srv/data/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
+    claim("S8 home", home == ["${{ runner.temp }}/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
     home = [s.get("env", {}).get("FBX_FUZZ_HOME") for s in steps if "fuzz_journal.py minimise " in str(s.get("run", ""))]
-    claim("S8 home minimise", home == ["/srv/data/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
+    claim("S8 home minimise", home == ["${{ runner.temp }}/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
 
     if fails:
         for f in fails:

@@ -16,6 +16,10 @@ ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "dl380"]
 LIGHT = ["self-hosted", "fbx-light"]
 AUX = ["self-hosted", "fbx-aux"]
+AUX_LABEL = "fbx-aux"
+AUX_RUNS_ON = ["self-hosted", AUX_LABEL]
+SELF_HOSTED_LABEL = "self-hosted"
+SNAPSHOT_FILE = "upgrade-snapshots.yml"
 DEPLOY_GROUP = "deploy-pilot"
 AUX_JOBS = {"selftests", "deploy-records", "deploy-host", "deploy-node", "deploy-cert", "fuzz-smoke"}
 CARGO_CAP = {"heavy": 6, "aux": 2}
@@ -65,6 +69,7 @@ FULL_PATHS = [
 CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds", "deploy-cert", "fuzz-smoke"]
 HOSTED_FILE = "hosted-suite.yml"
 HOSTED_RUNNER = "ubuntu-24.04"
+HOSTED_HOMES = {"FBX_CI_TOOLS": "/home/runner/.cache/fbx-ci", "CARGO_HOME": "/home/runner/.cargo", "RUSTUP_HOME": "/home/runner/.rustup"}
 HOSTED_TRIGGERS = {"push": {"branches": ["gha/**"]}}
 HOSTED_TOOLS = "/home/runner/.cache/fbx-ci"
 HOSTED_CACHES = {"actions/cache", "swatinem/rust-cache"}
@@ -74,6 +79,14 @@ USAGE_ACTION = "gary-quinn/actions-usage"
 USAGE_SHA = "7dcaa0fec3cfc5cac39959067ebc71fe778e9e37"
 USAGE_VERSION = "v1.2.4"
 USAGE_USES = f"{USAGE_ACTION}@{USAGE_SHA}"
+ALLOWED_USES = frozenset({
+    "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+    "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+    "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+    "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+    "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35",
+    "gary-quinn/actions-usage@7dcaa0fec3cfc5cac39959067ebc71fe778e9e37",
+})
 USAGE_WITH = {
     "mode": "issue",
     "repos": "${{ github.repository }}",
@@ -98,7 +111,7 @@ CRATE_PATHS = [
 ]
 
 
-def step_problems(steps, where, caches=frozenset()):
+def step_problems(steps, where, caches=HOSTED_CACHES):
     found = []
     for step in steps or []:
         uses = step.get("uses") if isinstance(step, dict) else None
@@ -123,6 +136,8 @@ def step_problems(steps, where, caches=frozenset()):
             found.append(f"{where}: {action} keeps state in a cache this repo does not use")
         if not SHA.fullmatch(ref):
             found.append(f"{where}: {action} is pinned to {ref!r}, not a full commit SHA")
+        elif uses not in ALLOWED_USES:
+            found.append(f"{where}: {uses} is not in the action allow-list")
     return found
 
 
@@ -154,6 +169,40 @@ def env_problems(owner, where):
         if str(key) in SLOT_KEYS:
             found.append(f"{where}: env sets {key}, which only {SLOT_STEP} may set")
         found += shared_problems(value, f"{where} env {key}")
+    return found
+
+
+def workflow_env_problems(workflow, name):
+    env = dict(env_of(workflow))
+    found = []
+    for key, want in HOSTED_HOMES.items():
+        if env.get(key) == want:
+            env.pop(key)
+    found += env_problems({"env": env}, name)
+    return found
+
+
+def tool_home_problems(workflow, jobs, name):
+    env = env_of(workflow)
+    runs = [str(step.get("run", "")) for job in jobs.values() if isinstance(job, dict)
+            for step in (job.get("steps") or []) if isinstance(step, dict)]
+    found = []
+    if any(re.search(r"check/ci_tools\.sh|check/ci_cargo_tools\.sh|check/ci_download\.sh", run) for run in runs):
+        if env.get("FBX_CI_TOOLS") != HOSTED_TOOLS:
+            found.append(f"{name}: env FBX_CI_TOOLS is {env.get('FBX_CI_TOOLS')!r}, not {HOSTED_TOOLS!r}, which the tool steps need on the hosted runner")
+    if any("check/ci_cargo_tools.sh" in run for run in runs):
+        want = HOSTED_HOMES["CARGO_HOME"]
+        if env.get("CARGO_HOME") != want:
+            found.append(f"{name}: env CARGO_HOME is {env.get('CARGO_HOME')!r}, not {want!r}, which check/ci_cargo_tools.sh needs on the hosted runner")
+    return found
+
+
+def hosted_job_problems(job, where):
+    found = []
+    for step in job.get("steps") or []:
+        if isinstance(step, dict) and "run" in step and SLOT_STEP in str(step["run"]):
+            label = step.get("name") or step.get("run")
+            found.append(f"{where} step {label!r}: runs {SLOT_STEP}, which needs the self-hosted fleet runner's slot")
     return found
 
 
@@ -309,13 +358,14 @@ def writer_problems(job, where):
 
 def scheduled_problems(workflow, on, name):
     found = []
-    entries = on.get("schedule")
-    if not isinstance(entries, list) or not entries:
-        found.append(f"{name}: a scheduled workflow on {FLEET!r} needs a schedule")
-    else:
-        for entry in entries:
-            if not isinstance(entry, dict) or set(entry) != {"cron"} or not isinstance(entry["cron"], str):
-                found.append(f"{name}: schedule entry {entry!r} is not a cron line alone, which GitHub runs in UTC")
+    if "schedule" in on:
+        entries = on.get("schedule")
+        if not isinstance(entries, list) or not entries:
+            found.append(f"{name}: a scheduled workflow on {HOSTED_RUNNER!r} needs a schedule")
+        else:
+            for entry in entries:
+                if not isinstance(entry, dict) or set(entry) != {"cron"} or not isinstance(entry["cron"], str):
+                    found.append(f"{name}: schedule entry {entry!r} is not a cron line alone, which GitHub runs in UTC")
     if workflow.get("permissions") != {"contents": "read"}:
         found.append(f"{name}: top permissions are {workflow.get('permissions')!r}, not contents: read")
     concurrency = workflow.get("concurrency")
@@ -355,18 +405,16 @@ def gate_problems(jobs, name):
     if needs_of(gate) != others:
         found.append(f"{where}: needs {sorted(needs_of(gate))}, not every other job {sorted(others)}")
     steps = gate.get("steps")
-    if not isinstance(steps, list) or len(steps) != 4:
-        return found + [f"{where}: steps are not exactly a checkout, {SLOT_STEP!r}, the python link and {ALLS_GREEN}"]
-    checkout, slot, link, verdict = steps
+    if not isinstance(steps, list) or len(steps) != 3:
+        return found + [f"{where}: steps are not exactly a checkout, the python link and {ALLS_GREEN}"]
+    checkout, link, verdict = steps
     if not isinstance(checkout, dict) or str(checkout.get("uses", "")).partition("@")[0] != CHECKOUT or set(checkout) - {"uses", "with"} \
             or checkout.get("with") != {"persist-credentials": False}:
         found.append(f"{where}: its first step is not {CHECKOUT} with persist-credentials false, which the step shell {STEP_SHELL!r} needs: {checkout!r}")
-    if not isinstance(slot, dict) or str(slot.get("run", "")).strip() != SLOT_STEP:
-        found.append(f"{where}: its second step is not {SLOT_STEP!r}: {slot!r}")
     if not isinstance(link, dict) or not set(link) <= {"name", "run"} or str(link.get("run", "")).strip() != PYTHON_LINK:
-        found.append(f"{where}: its third step is not the python link alls-green needs: {link!r}")
+        found.append(f"{where}: its second step is not the python link alls-green needs: {link!r}")
     if not isinstance(verdict, dict) or not set(verdict) <= {"name", "uses", "with"} or verdict.get("uses") != ALLS_GREEN:
-        found.append(f"{where}: its fourth step is not {ALLS_GREEN} alone: {verdict!r}")
+        found.append(f"{where}: its third step is not {ALLS_GREEN} alone: {verdict!r}")
     elif verdict.get("with") != GATE_WITH:
         found.append(f"{where}: alls-green's inputs are {verdict.get('with')!r}, not {GATE_WITH!r}")
     return found
@@ -384,17 +432,15 @@ def changes_problems(jobs, name):
     if job.get("outputs") != CHANGES_OUTPUTS:
         found.append(f"{where}: outputs are {job.get('outputs')!r}, not {CHANGES_OUTPUTS!r}")
     steps = job.get("steps")
-    if not isinstance(steps, list) or len(steps) != 3:
-        return found + [f"{where}: steps are not exactly a full checkout, {SLOT_STEP!r} and {CHANGES_RUN!r}"]
-    checkout, slot, decide = steps
+    if not isinstance(steps, list) or len(steps) != 2:
+        return found + [f"{where}: steps are not exactly a full checkout and {CHANGES_RUN!r}"]
+    checkout, decide = steps
     if not isinstance(checkout, dict) or str(checkout.get("uses", "")).partition("@")[0] != CHECKOUT or set(checkout) - {"uses", "with"} \
             or checkout.get("with") != {"fetch-depth": 0, "persist-credentials": False}:
         found.append(f"{where}: its first step is not {CHECKOUT} with fetch-depth 0 and persist-credentials false: {checkout!r}")
-    if not isinstance(slot, dict) or str(slot.get("run", "")).strip() != SLOT_STEP:
-        found.append(f"{where}: its second step is not {SLOT_STEP!r}: {slot!r}")
     if not isinstance(decide, dict) or set(decide) - {"name", "id", "env", "run"} or decide.get("id") != "decide" \
             or decide.get("env") != CHANGES_ENV or str(decide.get("run", "")).strip() != CHANGES_RUN:
-        found.append(f"{where}: its third step is not id decide running {CHANGES_RUN!r} with {CHANGES_ENV!r}: {decide!r}")
+        found.append(f"{where}: its second step is not id decide running {CHANGES_RUN!r} with {CHANGES_ENV!r}: {decide!r}")
     return found
 
 
@@ -508,6 +554,9 @@ def hosted_problems(workflow, jobs, name):
     tools = env.pop("FBX_CI_TOOLS", HOSTED_TOOLS)
     if tools != HOSTED_TOOLS:
         found.append(f"{name}: env FBX_CI_TOOLS is {tools!r}, not {HOSTED_TOOLS!r}, the hosted runner's tool home")
+    for key, want in HOSTED_HOMES.items():
+        if key != "FBX_CI_TOOLS" and env.get(key) == want:
+            env.pop(key)
     found += env_problems({"env": env}, name)
     on = triggers(workflow)
     if on != HOSTED_TRIGGERS:
@@ -526,6 +575,7 @@ def hosted_problems(workflow, jobs, name):
             found.append(f"{where}: a hosted job may not ask for permissions")
         found += image_and_port_problems(job, where)
         found += env_problems(job, where)
+        found += hosted_job_problems(job, where)
         found += step_problems(job.get("steps"), where, HOSTED_CACHES)
         found += knob_problems(job, where)
         found += shell_problems(job, job.get("steps"), where)
@@ -625,40 +675,34 @@ def usage_problems(workflow, jobs, name):
     return found
 
 
-def could_take_the_deploy_runner(runs_on):
-    if isinstance(runs_on, dict):
-        if "group" in runs_on:
-            return "names a runner group, which could hold it"
-        runs_on = runs_on.get("labels", [])
-    labels = [runs_on] if isinstance(runs_on, str) else runs_on
-    if not isinstance(labels, list):
-        return f"names {runs_on!r}, which is not a label list"
-    if any(not isinstance(label, str) or "${{" in label for label in labels):
-        return "takes its labels from an expression, which could name it"
-    if set(labels) <= {DEPLOY_LABEL}:
-        return f"asks for no label but {DEPLOY_LABEL!r}"
-    return None
-
-
-def deploy_label_problems(workflow, jobs, name):
-    if name in DEPLOY_FILES:
-        return []
+def runner_label_problems(workflow, jobs, name):
     found = []
-    for text in texts(workflow):
-        if DEPLOY_LABEL in text:
-            found.append(f"{name}: names {text.strip()[:120]!r}; only {sorted(DEPLOY_FILES)} may name the deploy runner label {DEPLOY_LABEL!r}")
-            break
+    if name not in DEPLOY_FILES:
+        for text in texts(workflow):
+            if DEPLOY_LABEL in text:
+                found.append(f"{name}: names {text.strip()[:120]!r}; only {sorted(DEPLOY_FILES)} may name the deploy runner label {DEPLOY_LABEL!r}")
+                break
+    if name != SNAPSHOT_FILE:
+        for text in texts(workflow):
+            if AUX_LABEL in text:
+                found.append(f"{name}: names {text.strip()[:120]!r}; only {[SNAPSHOT_FILE]} may name the self-hosted runner label {AUX_LABEL!r}")
+                break
+        for text in texts(workflow):
+            if SELF_HOSTED_LABEL in text:
+                found.append(f"{name}: names {text.strip()[:120]!r}; only {[SNAPSHOT_FILE]} may use the self-hosted runner label {AUX_LABEL!r}")
+                break
     for job_id, job in jobs.items():
-        if not isinstance(job, dict):
+        if not isinstance(job, dict) or name in DEPLOY_FILES:
             continue
+        want = AUX_RUNS_ON if name == SNAPSHOT_FILE else HOSTED_RUNNER
         if "runs-on" not in job:
             uses = str(job.get("uses", ""))
             if uses and not uses.startswith("./"):
                 found.append(f"{name} job {job_id}: calls {uses}, a workflow outside this repo whose jobs could pick the deploy runner")
+            found.append(f"{name} job {job_id}: runs on {job.get('runs-on')!r}, not {want!r}")
             continue
-        why = could_take_the_deploy_runner(job["runs-on"])
-        if why:
-            found.append(f"{name} job {job_id}: could run on the deploy runner, whose only label is {DEPLOY_LABEL!r}: its runs-on {why}")
+        if job["runs-on"] != want:
+            found.append(f"{name} job {job_id}: runs on {job['runs-on']!r}, not {want!r}")
     return found
 
 
@@ -708,13 +752,13 @@ def workflow_problems(workflow, name, root=ROOT):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
         return [f"{name}: no jobs"]
-    labels = deploy_label_problems(workflow, jobs, name)
+    labels = runner_label_problems(workflow, jobs, name)
     if name == HOSTED_FILE:
         return labels + hosted_problems(workflow, jobs, name)
     if name == USAGE_FILE:
         return labels + usage_problems(workflow, jobs, name)
     if name in DEPLOY_FILES:
-        return deploy_problems(workflow, jobs, name)
+        return labels + deploy_problems(workflow, jobs, name)
     found = labels
     top = run_defaults(workflow)
     if top.get("shell") != STEP_SHELL:
@@ -722,7 +766,11 @@ def workflow_problems(workflow, name, root=ROOT):
     if "working-directory" in top:
         found.append(f"{name}: defaults.run.working-directory moves {STEP_SHELL!r} off the checkout")
     found += knob_problems(workflow, name)
-    found += env_problems(workflow, name)
+    if name == SNAPSHOT_FILE:
+        found += env_problems(workflow, name)
+    else:
+        found += workflow_env_problems(workflow, name)
+        found += tool_home_problems(workflow, jobs, name)
     on = triggers(workflow)
     scheduled = bool(on) and set(on) <= SCHEDULED_TRIGGERS
     gated_full = "schedule" in on and "pull_request" in on
@@ -738,31 +786,18 @@ def workflow_problems(workflow, name, root=ROOT):
                              f"starts, may ask for permissions, and only for {HELD_GRANTS!r}")
     if "pull_request" in on or "pull_request_target" in on:
         found += pull_request_problems(jobs, name, root)
-    gated = "pull_request" in on or "pull_request_target" in on
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
         found += soft_problems(job, where)
-        if gated and job_id in ALWAYS:
-            lane = LIGHT
-        elif (gated and job_id in AUX_JOBS) or scheduled:
-            lane = AUX
+        if name == SNAPSHOT_FILE:
+            grants = job.get("permissions")
+            if not (scheduled and isinstance(grants, dict) and grants.get("issues") == "write"):
+                found += slot_problems(job, where)
         else:
-            lane = FLEET
-        if job.get("runs-on") != lane:
-            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {lane!r}")
-        if lane == LIGHT:
-            found += light_problems(job, where)
-        elif gated:
-            cap = CARGO_CAP["aux" if lane == AUX else "heavy"]
-            jobs_set = env_of(job).get("CARGO_BUILD_JOBS")
-            if not (isinstance(jobs_set, str) and jobs_set.isdigit() and 1 <= int(jobs_set) <= cap):
-                found.append(f"{where}: env CARGO_BUILD_JOBS is {jobs_set!r}, not a whole number from 1 to {cap}, so its builds could take the threads the other jobs on its server need")
+            found += hosted_job_problems(job, where)
         found += image_and_port_problems(job, where)
         found += env_problems(job, where)
-        grants = job.get("permissions")
-        if not (scheduled and isinstance(grants, dict) and grants.get("issues") == "write"):
-            found += slot_problems(job, where)
-        found += step_problems(job.get("steps"), where)
+        found += step_problems(job.get("steps"), where, HOSTED_CACHES)
         found += knob_problems(job, where)
         found += shell_problems(job, job.get("steps"), where)
     return found
@@ -826,14 +861,14 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, but {sorted(ALWAYS)} of a pull request workflow on {LIGHT!r} with no heavy step, its {sorted(AUX_JOBS)} and every scheduled job on {AUX!r}, each gated job's cargo capped at {CARGO_CAP}, with a time limit and may not fail softly, a scheduled one with a schedule, a queue and least permissions, "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {HOSTED_RUNNER!r} unless its workflow is {SNAPSHOT_FILE!r} ({AUX_RUNS_ON!r}) or one of {sorted(DEPLOY_FILES)} ({DEPLOY_LABEL!r} alone); every action is pinned by a 40-hex commit SHA and in the allow-list; each job has a time limit and may not fail softly, each scheduled workflow has a schedule, a queue and least permissions, "
         f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job, {len(FULL_PATHS)} paths full and {len(CRATE_PATHS)} class A crate paths running {CRATE_JOBS}, "
-        f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
-        f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned; "
-        f"{HOSTED_FILE} alone runs on {HOSTED_RUNNER!r}, only on {HOSTED_TRIGGERS!r}, with contents: read and no job permissions, its tool home {HOSTED_TOOLS!r}, no slot step, and of the cache actions only {sorted(HOSTED_CACHES)}, pinned like every other action; "
+        f"every job that runs tool or cargo steps names the hosted tool homes, no hosted job runs {SLOT_STEP!r}, only {SNAPSHOT_FILE!r} runs {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
+        f"{len(actions)} local action(s) uses a setup or cache action or an action outside the allow-list, and every step, service and job image is pinned; "
+        f"{HOSTED_FILE} alone runs on {HOSTED_RUNNER!r}, only on {HOSTED_TRIGGERS!r}, with contents: read and no job permissions, its tool home {HOSTED_TOOLS!r}, no slot step, and the cache actions pinned; "
         f"{USAGE_FILE} alone runs {USAGE_USES} ({USAGE_VERSION}), its one step in its one job, on {HOSTED_RUNNER!r}, weekly and by hand, with no top permissions, only {USAGE_GRANTS!r} on the job, no secret and only the inputs {USAGE_WITH!r}; "
-        f"only {sorted(DEPLOY_FILES)} name the deploy runner label {DEPLOY_LABEL!r}, each of their jobs on it alone and in the {DEPLOY_GROUP!r} queue, never for {sorted(DEPLOY_REFUSED_TRIGGERS)}, for a push only to main, with top permissions {{}} or contents: read, the deploy job holding exactly {DEPLOY_JOB_GRANTS['deploy-pilot.yml']!r}, "
-        f"and no other job could run on a runner whose only label it is"
+        f"only {sorted(DEPLOY_FILES)} name the deploy runner label {DEPLOY_LABEL!r}, only {SNAPSHOT_FILE!r} uses {AUX_RUNS_ON!r}, each of their jobs on its label alone and in the {DEPLOY_GROUP!r} queue, never for {sorted(DEPLOY_REFUSED_TRIGGERS)}, for a push only to main, with top permissions {{}} or contents: read, the deploy job holding exactly {DEPLOY_JOB_GRANTS['deploy-pilot.yml']!r}, "
+        f"and no other workflow could use a self-hosted label"
     )
 
 

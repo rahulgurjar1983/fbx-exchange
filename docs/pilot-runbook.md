@@ -967,9 +967,10 @@ newest commit, so not every commit between them is deployed. The script:
   of the deployment history, and passes `--page-live` only when it names a page release;
 - for a stack change, deploys only when `needs-snapshots` answers `no`. On `yes`: a snapshot run on
   the head that is queued or running prints `WAIT`. If the newest finished run failed or was
-  cancelled, the run ends 1. A successful run that this deploy started but that still does not cover
-  the release also ends the run 1. Otherwise one new run starts and the run prints `WAIT`. Then
-  the stack needs the CI evidence gate;
+  cancelled, the run ends 1. A successful run that this deploy started, still within the 36-hour
+  freshness limit, but that still does not cover the release also ends the run 1. Otherwise one new
+  run starts and the run prints `WAIT`; that includes a successful dispatch that is now older than
+  the freshness limit. Then the stack needs the CI evidence gate;
 - pending CI prints `WAIT`; failed CI ends the run 1 with no halt, so a later green commit may deploy;
 - asks `pilot-rollout.sh <id> idle`, which runs only the box checks. A busy box prints
   `WAIT idle <code>` (`timeshift-window`, `timeshift`, `io-pressure`, `containers`, `horizon` or
