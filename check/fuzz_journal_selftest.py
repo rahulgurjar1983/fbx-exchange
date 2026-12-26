@@ -26,6 +26,30 @@ SHA = "349184bf" + "0" * 32
 TOKEN = audit.TOKEN
 REPO = audit.REPO
 MARKER = "SECRET-INPUT-BYTES-0123"
+RUNNER_HOME = "/home/runner/work/_temp/fbx-fuzz"
+RECIPIENTS = ROOT / "fuzz" / "crash-recipients.txt"
+CORPUS_PATH = "${{ runner.temp }}/fbx-fuzz/journal/${{ matrix.target }}/corpus"
+SEALED_PATH = "${{ runner.temp }}/fuzz-journal-sealed/${{ matrix.target }}/crashes.tar.age"
+UPLOAD = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+DOWNLOAD = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
+
+FAKE_AGE = """#!{python} -I
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps(["age", *args]) + "\\n")
+if os.environ.get("FAKE_AGE_EXIT"):
+    sys.exit(int(os.environ["FAKE_AGE_EXIT"]))
+if len(args) != 5 or args[0] != "-R" or args[2] != "-o":
+    print("unexpected age call: " + " ".join(args), file=sys.stderr)
+    sys.exit(99)
+keys = [k for k in Path(args[1]).read_text().split() if k.startswith("age1")]
+data = Path(args[4]).read_bytes()
+if os.environ.get("FAKE_AGE_INPUT"):
+    Path(os.environ["FAKE_AGE_INPUT"]).write_bytes(data)
+Path(args[3]).write_bytes(b"age-encryption.org/v1\\n" + b"".join(b"-> X25519 stand-in\\n" for _ in keys) + b"--- stand-in\\n" + bytes(b ^ 0x5A for b in data))
+"""
 
 FAKE_CARGO = """#!{python} -I
 import json, os, re, sys
@@ -109,6 +133,10 @@ class Box:
         cargo.chmod(0o755)
         (self.bin / "addr2line").write_text("#!/bin/sh\nexit 0\n")
         (self.bin / "addr2line").chmod(0o755)
+        age = self.bin / "age"
+        age.write_text(FAKE_AGE.format(python=sys.executable))
+        age.chmod(0o755)
+        self.sealed = self.dir / "sealed" / "crashes.tar.age"
 
     def env(self, **extra):
         env = {
@@ -139,8 +167,31 @@ class Box:
         self.attempt -= 1
         return subprocess.run([sys.executable, "-I", str(SCRIPT), "minimise", target, str(self.outcome)], capture_output=True, text=True, env=env, cwd=self.dir)
 
+    def seal(self, target="record_line", **extra):
+        env = self.env(**{"GITHUB_RUN_ATTEMPT": str(self.attempt - 1), **extra})
+        self.attempt -= 1
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), "seal", target, str(self.sealed)], capture_output=True, text=True, env=env, cwd=self.dir)
+
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+
+def corpus_source(gh, target="record_line", ref="refs/heads/main", api=None):
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "GITHUB_TOKEN": TOKEN,
+        "GITHUB_REPOSITORY": REPO,
+        "GITHUB_API_URL": api or gh.url,
+        "GITHUB_REF": ref,
+    }
+    return subprocess.run([sys.executable, "-I", str(SCRIPT), "corpus-source", target], capture_output=True, text=True, env=env)
+
+
+def artifact(name, run_id, created, expired=False, branch="main", fork=False):
+    a = json.loads((FIXTURES / "artifacts.json").read_text())["artifacts"][0]
+    a.update({"name": name, "expired": expired, "created_at": created, "id": run_id + 1})
+    a["workflow_run"] = dict(a["workflow_run"], id=run_id, head_branch=branch, head_repository_id=a["workflow_run"]["repository_id"] + (1 if fork else 0))
+    return a
 
 
 def file(gh, outcome_text, result="success", ref="refs/heads/main"):
@@ -161,8 +212,8 @@ def file(gh, outcome_text, result="success", ref="refs/heads/main"):
 
 
 def crash(target="record_line", kind="panic", sig="0123456789ab", minimised=True):
-    path = f"/srv/data/fbx-fuzz/journal/{target}/crashes/{SHA}-777-1/crash-{'a' * 40}"
-    small = f"/srv/data/fbx-fuzz/journal/{target}/crashes/{SHA}-777-1/work/minimized-crash-{'a' * 40}"
+    path = f"{RUNNER_HOME}/journal/{target}/crashes/{SHA}-777-1/crash-{'a' * 40}"
+    small = f"{RUNNER_HOME}/journal/{target}/crashes/{SHA}-777-1/work/minimized-crash-{'a' * 40}"
     return {"target": target, "kind": kind, "signature": sig, "input": path, "minimised": small if minimised else None, "reproduced": True}
 
 
@@ -271,8 +322,13 @@ def main():
         made = gh.by_title("fuzz journal: record_line panic 0123456789ab")
         claim("S5 open", r.returncode == 0 and len(made) == 1 and len(gh.issues) == 1, out(r))
         body = made[0]["body"] if made else ""
-        need = [SHA, fuzz_journal.NIGHTLY, f"cargo-fuzz {fuzz_journal.CARGO_FUZZ}", "record_line", "panic", "0123456789ab", f"/srv/data/fbx-fuzz/journal/record_line/crashes/{SHA}-777-1/work/minimized-crash-", f"cargo +{fuzz_journal.NIGHTLY} fuzz run --fuzz-dir fuzz record_line /srv/data/"]
+        need = [SHA, fuzz_journal.NIGHTLY, f"cargo-fuzz {fuzz_journal.CARGO_FUZZ}", "record_line", "panic", "0123456789ab",
+                f"`journal/record_line/crashes/{SHA}-777-1/crash-{'a' * 40}`", f"`journal/record_line/crashes/{SHA}-777-1/work/minimized-crash-{'a' * 40}`",
+                "`fuzz-journal-crashes-record_line`", "`crashes.tar.age`", "`fuzz/crash-recipients.txt`", "90 days",
+                f"`gh run download 777 -R {REPO} -n fuzz-journal-crashes-record_line`", "`age -d -i ", "crashes.tar.age | tar -x`",
+                f"`cargo +{fuzz_journal.NIGHTLY} fuzz run --fuzz-dir fuzz record_line journal/record_line/crashes/{SHA}-777-1/work/minimized-crash-{'a' * 40}`"]
         claim("S4 facts", all(n in body for n in need), f"missing {[n for n in need if n not in body]}")
+        claim("S4 not on the runner", "on the runner" not in body and RUNNER_HOME not in body, "the body points at the runner, which is gone when the job ends")
         leaked = [line for line in report("w1-panic").splitlines() if len(line.strip()) > 20 and line.strip() in body]
         claim("S4 no report", not leaked and MARKER not in body, f"body carries {leaked[:2]}")
         r = file(gh, outcome(crash()))
@@ -293,8 +349,35 @@ def main():
         before = len(gh.requests)
         r = file(gh, outcome(crash()), ref="refs/heads/feature")
         claim("S7 file", r.returncode != 0 and len(gh.requests) == before, out(r))
-        r = file(gh, outcome(crash() | {"input": "/srv/data/../../etc/passwd"}))
+        r = file(gh, outcome(crash() | {"input": f"{RUNNER_HOME}/../../etc/passwd"}))
         claim("S4 path", r.returncode != 0, out(r))
+        before = len(gh.requests)
+        r = file(gh, outcome(crash() | {"input": f"{RUNNER_HOME}/elsewhere/crash-{'a' * 40}"}))
+        claim("S4 path outside the run's crashes", r.returncode != 0 and len(gh.requests) == before, out(r))
+
+        gh.artifacts = [
+            artifact("fuzz-journal-corpus-record_line", 501, "2026-12-27T13:00:00Z", expired=True),
+            artifact("fuzz-journal-corpus-record_line", 502, "2026-12-27T12:00:00Z", branch="feature"),
+            artifact("fuzz-journal-corpus-record_line", 503, "2026-12-27T11:00:00Z", fork=True),
+            artifact("fuzz-journal-corpus-segment_bytes", 504, "2026-12-27T10:00:00Z"),
+            artifact("fuzz-journal-corpus-record_line", 505, "2026-12-25T09:00:00Z"),
+            artifact("fuzz-journal-corpus-record_line", 506, "2026-12-26T09:00:00Z"),
+        ]
+        r = corpus_source(gh)
+        claim("S14 newest corpus", r.returncode == 0 and r.stdout.strip() == "506", out(r))
+        r = corpus_source(gh, target="chain_replay")
+        claim("S14 no corpus", r.returncode == 0 and r.stdout.strip() == "", out(r))
+        gh.artifacts = gh.artifacts[:4]
+        r = corpus_source(gh)
+        claim("S14 only an expired, a branch's and a fork's corpus", r.returncode == 0 and r.stdout.strip() == "", out(r))
+        r = corpus_source(gh, ref="refs/heads/feature")
+        claim("S14 main only", r.returncode == 2 and not r.stdout.strip() and "not refs/heads/main" in r.stderr, out(r))
+        r = corpus_source(gh, target="nonesuch")
+        claim("S14 unknown target", r.returncode == 2 and not r.stdout.strip() and "'nonesuch' is not one of" in r.stderr, out(r))
+        r = corpus_source(gh, api="http://127.0.0.1:9")
+        claim("S14 no answer", r.returncode == 2 and not r.stdout.strip() and "GitHub could not be asked GET" in r.stderr, out(r))
+        checked = subprocess.run([sys.executable, "-I", str(ROOT / "deploy" / "aws" / "age-recipients.py"), str(RECIPIENTS)], capture_output=True, text=True)
+        claim("S12 recipients", checked.returncode == 0, out(checked))
 
         box = Box(tmp, "run")
         r = box.run("run", "record_line", str(box.outcome), FAKE_CRASH_TARGET="record_line")
@@ -311,6 +394,26 @@ def main():
         claim("S6 corpus", len(corpus) == 1, "a long run not on the data disk's corpus")
         claim("S6 cmin", len([c for c in calls if c[1:3] == ["fuzz", "run"] and "-merge=1" in c and c[8].endswith("/corpus.next")]) == 1, "a corpus not minimised")
         claim("S6 no bytes", MARKER not in box.outcome.read_text() if box.outcome.exists() else False, "the outcome carries input bytes")
+        plain = box.dir / "age-input.tar"
+        sealed = box.seal("record_line", FAKE_AGE_INPUT=str(plain))
+        members = []
+        if plain.is_file():
+            import tarfile
+            with tarfile.open(plain) as t:
+                members = t.getnames()
+        stamp = f"journal/record_line/crashes/{SHA}-777-1"
+        ages = [c for c in box.calls() if c[0] == "age"]
+        head = box.sealed.read_bytes() if box.sealed.is_file() else b""
+        claim("S12 seal", sealed.returncode == 0 and sealed.stdout.strip() == "true" and head.startswith(b"age-encryption.org/v1\n") and MARKER.encode() not in head
+              and len(ages) == 1 and ages[0][1:3] == ["-R", str(RECIPIENTS)] and f"{stamp}/crash-{'a' * 40}" in members and f"{stamp}/work/fuzz.log" in members
+              and f"{stamp}/work/minimized-crash-{'a' * 40}" in members
+              and not [p for p in box.sealed.parent.iterdir() if p != box.sealed], out(sealed) + f" members {members}, age calls {ages}")
+        failing = box.seal("record_line", FAKE_AGE_EXIT="1")
+        claim("S12 age fails", failing.returncode == 2 and not box.sealed.exists() and not failing.stdout.strip() and "age could not seal" in failing.stderr, out(failing))
+        (box.bin / "age").rename(box.dir / "age-aside")
+        missing = box.seal("record_line")
+        (box.dir / "age-aside").rename(box.bin / "age")
+        claim("S12 no age", missing.returncode == 2 and not box.sealed.exists() and "age is required" in missing.stderr, out(missing))
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
         claim("S6 verdict", v.returncode == 1 and "record_line panic" in v.stdout, out(v))
         r = box.run("run", "record_line", str(box.outcome), FAKE_FAIL_TARGET="record_line")
@@ -324,6 +427,10 @@ def main():
         m = box.minimise("record_line")
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
         claim("S6 clean", r.returncode == 0 and m.returncode == 0 and v.returncode == 0, out(r) + out(m) + out(v))
+        before = len([c for c in box.calls() if c[0] == "age"])
+        sealed = box.seal("record_line")
+        claim("S12 nothing to seal", sealed.returncode == 0 and sealed.stdout.strip() == "false" and not box.sealed.exists()
+              and len([c for c in box.calls() if c[0] == "age"]) == before, out(sealed))
 
         outcomes_dir = Path(tmp) / "collected"
         for target in fuzz_journal.TARGETS:
@@ -501,24 +608,43 @@ def main():
     claim("S11 matrix", target_matrix == fuzz_journal.TARGETS and (fj.get("strategy") or {}).get("fail-fast") is False, f"matrix {fj.get('strategy')}")
     combined = [f"{j} {s.get('uses')}" for j, job in jobs.items() for s in job.get("steps") or [] if str(s.get("uses", "")).startswith("actions/cache@")]
     claim("S11 no post-step save", not combined, f"steps {combined} save only in a post step that runs on success, so a failed leg would keep nothing")
-    restores = [s for s in steps if str(s.get("uses", "")).startswith("actions/cache/restore@")]
     saves = [s for s in steps if str(s.get("uses", "")).startswith("actions/cache/save@")]
-    corpus_path = "${{ runner.temp }}/fbx-fuzz/journal/${{ matrix.target }}/corpus"
-    corpus_restore = [s for s in restores if (s.get("with") or {}).get("path") == corpus_path]
-    cfg = (corpus_restore[0].get("with") or {}) if len(corpus_restore) == 1 else {}
-    claim("S11 corpus restore", len(corpus_restore) == 1 and corpus_restore[0].get("id") == "corpus"
-          and cfg.get("key") == "fuzz-journal-${{ matrix.target }}-run-${{ github.run_id }}-${{ github.run_attempt }}"
-          and str(cfg.get("restore-keys", "")).splitlines() == ["fuzz-journal-${{ matrix.target }}-run-", "fuzz-journal-${{ matrix.target }}-first-"],
-          f"corpus restore steps {len(corpus_restore)}, inputs {cfg}")
-    corpus_save = [s for s in saves if (s.get("with") or {}).get("path") == corpus_path]
-    scfg = (corpus_save[0].get("with") or {}) if len(corpus_save) == 1 else {}
+    cached = [s for s in steps if str(s.get("uses", "")).startswith("actions/cache") and "/fbx-fuzz/" in str((s.get("with") or {}).get("path", ""))]
+    claim("S11 no corpus in the cache", not cached, f"steps {[s.get('name') for s in cached]} keep the corpus in the Actions cache, which evicts by last access")
     at = {id(s): i for i, s in enumerate(steps)}
     verdict_step = [s for s in steps if "fuzz_journal.py verdict " in str(s.get("run", ""))]
-    claim("S11 corpus save", len(corpus_save) == 1 and len(min_step) == 1 and len(verdict_step) == 1
-          and scfg.get("key") == "fuzz-journal-${{ matrix.target }}-${{ steps.corpus.outputs.cache-matched-key != '' && 'run' || 'first' }}-${{ github.run_id }}-${{ github.run_attempt }}"
-          and corpus_save[0].get("if") == "${{ !cancelled() && (steps.corpus.outputs.cache-matched-key != '' || inputs.first_run) }}"
-          and at[id(min_step[0])] < at[id(corpus_save[0])] < at[id(verdict_step[0])],
-          f"corpus save steps {len(corpus_save)}, inputs {scfg}, if {corpus_save[0].get('if') if corpus_save else None}")
+    source = [s for s in steps if s.get("id") == "corpus_source"]
+    src = source[0] if len(source) == 1 else {}
+    claim("S11 corpus source", src.get("run", "").splitlines() == ['run_id="$(python3 -I check/fuzz_journal.py corpus-source "${{ matrix.target }}")"', "printf 'run-id=%s\\n' \"$run_id\" >> \"$GITHUB_OUTPUT\""]
+          and (src.get("env") or {}).get("GITHUB_TOKEN") == "${{ github.token }}", f"corpus source step {src}")
+    downloads = [s for s in steps if s.get("uses") == DOWNLOAD]
+    dcfg = (downloads[0].get("with") or {}) if len(downloads) == 1 else {}
+    claim("S11 corpus restore", len(downloads) == 1 and len(run_step) == 1 and len(source) == 1
+          and downloads[0].get("if") == "${{ steps.corpus_source.outputs.run-id != '' }}"
+          and dcfg == {"name": "fuzz-journal-corpus-${{ matrix.target }}", "path": CORPUS_PATH, "run-id": "${{ steps.corpus_source.outputs.run-id }}", "github-token": "${{ github.token }}"}
+          and at[id(source[0])] < at[id(downloads[0])] < at[id(run_step[0])],
+          f"download steps {len(downloads)}, inputs {dcfg}, if {downloads[0].get('if') if downloads else None}")
+    claim("S11 artifact reader", fj.get("permissions") == {"actions": "read", "contents": "read"}, f"permissions {fj.get('permissions')}")
+    uploads = [s for s in steps if s.get("uses") == UPLOAD]
+    corpus_up = [s for s in uploads if (s.get("with") or {}).get("path") == CORPUS_PATH]
+    ucfg = (corpus_up[0].get("with") or {}) if len(corpus_up) == 1 else {}
+    claim("S11 corpus save", len(corpus_up) == 1 and len(min_step) == 1 and len(verdict_step) == 1 and run_step and run_step[0].get("id") == "run"
+          and ucfg == {"name": "fuzz-journal-corpus-${{ matrix.target }}", "path": CORPUS_PATH, "retention-days": 90, "if-no-files-found": "error"}
+          and corpus_up[0].get("if") == "${{ !cancelled() && steps.run.outcome == 'success' && (steps.corpus_source.outputs.run-id != '' || inputs.first_run) }}"
+          and at[id(min_step[0])] < at[id(corpus_up[0])] < at[id(verdict_step[0])],
+          f"corpus uploads {len(corpus_up)}, inputs {ucfg}, if {corpus_up[0].get('if') if corpus_up else None}")
+    seal_step = [s for s in steps if s.get("id") == "seal"]
+    sl = seal_step[0] if len(seal_step) == 1 else {}
+    crash_up = [s for s in uploads if (s.get("with") or {}).get("path") == SEALED_PATH]
+    kcfg = (crash_up[0].get("with") or {}) if len(crash_up) == 1 else {}
+    age_step = [s for s in steps if "check/pilot_cert_apt_pins.json" in str(s.get("run", "")) and "sha256sum -c" in str(s.get("run", ""))]
+    claim("S11 sealed crashes", len(seal_step) == 1 and len(crash_up) == 1 and len(age_step) == 1 and len(min_step) == 1
+          and sl.get("if") == "${{ !cancelled() }}" and f'check/fuzz_journal.py seal "${{{{ matrix.target }}}}" "$RUNNER_TEMP/fuzz-journal-sealed/${{{{ matrix.target }}}}/crashes.tar.age"' in str(sl.get("run", ""))
+          and "sealed=" in str(sl.get("run", "")) and (sl.get("env") or {}).get("FBX_FUZZ_HOME") == "${{ runner.temp }}/fbx-fuzz"
+          and kcfg == {"name": "fuzz-journal-crashes-${{ matrix.target }}", "path": SEALED_PATH, "retention-days": 90, "if-no-files-found": "error"}
+          and crash_up[0].get("if") == "${{ !cancelled() && steps.seal.outputs.sealed == 'true' }}"
+          and at[id(age_step[0])] < at[id(seal_step[0])] and at[id(min_step[0])] < at[id(seal_step[0])] < at[id(crash_up[0])],
+          f"seal steps {len(seal_step)}, crash uploads {len(crash_up)}, age steps {len(age_step)}, seal {sl}, upload {kcfg}")
     triggers = wf.get("on", wf.get(True, {}))
     inputs = (triggers.get("workflow_dispatch") or {}).get("inputs") or {}
     first = inputs.get("first_run") or {}
@@ -527,7 +653,7 @@ def main():
     outcome_cache = [s for s in saves if "/fuzz-journal-outcomes/${{ matrix.target }}" in str((s.get("with") or {}).get("path", ""))]
     ocfg = (outcome_cache[0].get("with") or {}) if len(outcome_cache) == 1 else {}
     claim("S11 outcome cache", len(outcome_cache) == 1 and str(ocfg.get("key", "")) == "fuzz-journal-outcome-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}"
-          and outcome_cache[0].get("if") == "${{ !cancelled() }}" and len(run_step) == 1 and at[id(run_step[0])] < at[id(outcome_cache[0])],
+          and outcome_cache[0].get("if") == "${{ !cancelled() }}" and len(min_step) == 1 and at[id(min_step[0])] < at[id(outcome_cache[0])],
           f"outcome cache steps {len(outcome_cache)}, inputs {ocfg}")
     collect = jobs.get("fuzz-journal-collect") or {}
     csteps = collect.get("steps") or []

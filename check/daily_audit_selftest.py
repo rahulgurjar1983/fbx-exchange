@@ -54,6 +54,7 @@ sys.exit(99)
 class GitHub:
     def __init__(self):
         self.issues = []
+        self.artifacts = []
         self.requests = []
         self.refuse_create = False
         self.lock = threading.Lock()
@@ -104,6 +105,10 @@ class GitHub:
                 u = urlsplit(self.path)
                 q = parse_qs(u.query)
                 state = q.get("state", ["open"])[0]
+                if u.path == f"/repos/{REPO}/actions/artifacts":
+                    with gh.lock:
+                        named = [a for a in gh.artifacts if a["name"] == q.get("name", [None])[0]]
+                    return self.answer(200, {"total_count": len(named), "artifacts": named[: int(q.get("per_page", ["30"])[0])]})
                 if u.path != f"/repos/{REPO}/issues" or state not in ("open", "all"):
                     return self.answer(404, {"message": "Not Found"})
                 per = int(q.get("per_page", ["30"])[0])
