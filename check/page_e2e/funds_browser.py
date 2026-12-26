@@ -489,17 +489,20 @@ def two_holds_with_the_same_txid_on_different_networks_are_two_rows(t):
         make_account(page)
         account = b.session(page)["account"]
         txid = "e5" * 32
-        usdt_identity = {"amount": "5000", "k": 0, "network": "ethereum-sepolia", "to": USDT_ADDRESS,
-                         "token": USDT_TOKEN, "txid": txid}
-        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": USDT_RAIL, "address": USDT_ADDRESS})
-        driven(t, "credit", "/internal/v1/credit", {"rail": USDT_RAIL, "identity": usdt_identity, "block": cd.block("e6", 314)})
+        for network in ("bitcoin-regtest", "bitcoin-testnet4"):
+            got = page.request.get(f"/v1/deposit-address?asset=BTC&network={network}")
+            if got.status != 200:
+                b.fail(f"the {network} deposit address request answered {got.status}: {got.text()[:200]}")
+        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": REGTEST_RAIL, "address": REGTEST_ADDRESS})
+        regtest_identity = {"amount": "50001", "k": 0, "network": "bitcoin-regtest", "to": REGTEST_ADDRESS,
+                            "token": None, "txid": txid}
+        driven(t, "credit", "/internal/v1/credit", {"rail": REGTEST_RAIL, "identity": regtest_identity, "block": cd.block("e6", 314)})
         driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": BOUND_D})
         expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_D)
         credit(t, BOUND_D, 50001, "e5", 316)
         rows = held_rows(page).filter(has_text=f"Transaction {txid}")
         expect(rows).to_have_count(2)
-        expect(rows.filter(has_text="0.00050001 BTC")).to_have_count(1)
-        expect(rows.filter(has_text="0.005 USDT")).to_have_count(1)
+        expect(rows.filter(has_text="0.00050001 BTC")).to_have_count(2)
     finally:
         ctx.close()
 
@@ -553,16 +556,23 @@ def the_older_pages_line_shows_when_history_has_more_pages(t):
         hold = {"asset": "BTC", "network": cd.NETWORK, "txid": "e7" * 32, "k": 0,
                 "amount": "0.00050001", "state": "suspense", "reason": "over_limit",
                 "block": {"hash": "e7" * 32, "height": 318}}
+        old = {"asset": "BTC", "network": cd.NETWORK, "txid": "e9" * 32, "k": 0,
+               "amount": "0.00005", "state": "credited", "reason": None,
+               "block": {"hash": "e9" * 32, "height": 100}}
         def deposits_list(route):
             older = "before=" in route.request.url
             route.fulfill(status=200, headers=NO_STORE, json={
                 "account": account, "pending": [], "pending_more": False,
                 "next": None if older else "older-page",
-                "deposits": [] if older else [hold]})
+                "deposits": [old] if older else [hold]})
         page.route(DEPOSITS_READ, deposits_list)
         page.reload()
         trading(page)
         expect(held_row(page, "e7" * 32)).to_have_count(1)
+        expect(page.get_by_text(OLDER_PAGES_LINE, exact=True)).to_be_visible()
+        page.locator("#deposits-older").click()
+        expect(deposit(page, "e9" * 32)).to_have_count(1)
+        expect(page.locator("#deposits-older")).to_be_hidden()
         expect(page.get_by_text(OLDER_PAGES_LINE, exact=True)).to_be_visible()
     finally:
         ctx.close()
@@ -741,6 +751,8 @@ BOUND_F = "tb1qxvenxvenxvenxvenxvenxvenxvenxvenqzqps5"
 USDT_RAIL = "USDT/ethereum-sepolia"
 USDT_TOKEN = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
 USDT_ADDRESS = "0x1111111111111111111111111111111111111111"
+REGTEST_RAIL = "BTC/bitcoin-regtest"
+REGTEST_ADDRESS = "bcrt1qdepositaddressforaccountaaaaaaaaaa"
 TESTNET_VECTORS = ["tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
                    "tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6hy",
                    "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c",
