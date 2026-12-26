@@ -549,6 +549,12 @@ impl Ledgers {
                 }
             }
             CustodyEvent::LimitsChanged { limits, nonce, .. } => {
+                limits
+                    .check(self.terms.rails())
+                    .map_err(WriterError::refused)?;
+                if self.is_pilot_rules() {
+                    super::check_pilot_limits_change(&self.terms, limits)?;
+                }
                 self.limits = **limits;
                 self.nonces.insert(*nonce);
             }

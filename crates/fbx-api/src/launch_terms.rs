@@ -3,8 +3,8 @@
 //! The file is opened once, without following a link and without waiting on a FIFO, and every
 //! check runs on that open file: a regular file, owned by the process's user, with no group or
 //! other access, at most [`fbx_budget::LAUNCH_TERMS_MAX`] bytes. Its bytes are then read from
-//! the same descriptor, and decoded by [`Custody::from_launch_terms`]. A mainnet rail is
-//! refused: a mainnet journal's launch is the ceremony's (spec 1p).
+//! the same descriptor, and decoded by [`Custody::from_launch_terms`]. A mainnet rail is accepted
+//! only under Money v0 (plan 1zzh V18); a mainnet journal's launch is the ceremony's (spec 1p).
 //!
 //! [`judge`] then says how the writer starts against the journal's record at `seq` 1. The
 //! binary judges twice: before the lease for early errors, and again under the lease, before
@@ -121,7 +121,7 @@ pub fn read(opened: Opened) -> Result<Custody, String> {
         ));
     }
     let terms = Custody::from_launch_terms(&bytes).map_err(|e| format!("{SETTING} {path}: {e}"))?;
-    if terms.is_mainnet() {
+    if terms.is_mainnet() && !terms.is_money_v0() {
         return Err(format!(
             "{SETTING} launches test journals only: {path} names a mainnet rail"
         ));

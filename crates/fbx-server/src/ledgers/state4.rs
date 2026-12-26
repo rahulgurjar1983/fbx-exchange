@@ -795,7 +795,16 @@ impl Ledgers {
 
     /// The limits' `deposit_day` and each account's day of credits, from plan 1zs's group.
     fn restore_deposit_day(&mut self, p: &Value) -> Result<(), String> {
-        let days = deposit_days_of(p)?;
+        let mut days = [None; 4];
+        for e in list(get(p, "deposit_day")) {
+            let (keys, cap) = pair(e);
+            let slot = match asset_of(&keys[0])? {
+                Asset::Btc => 0,
+                Asset::Usdt => 3,
+                Asset::Eth | Asset::Trx => return Err("deposit_day: a gas asset".to_owned()),
+            };
+            days[slot] = Some(unsigned(cap)?);
+        }
         if days.iter().any(Option::is_some) {
             self.limits = self.limits.with_deposit_day(days);
         }
@@ -1649,20 +1658,6 @@ fn limits_of(v: &Value, waiting: MarketLimits) -> Result<Limits, String> {
     Ok(limits)
 }
 
-fn deposit_days_of(p: &Value) -> Result<[Option<u128>; 4], String> {
-    let mut days = [None; 4];
-    for e in list(get(p, "deposit_day")) {
-        let (keys, cap) = pair(e);
-        let slot = match asset_of(&keys[0])? {
-            Asset::Btc => 0,
-            Asset::Usdt => 3,
-            Asset::Eth | Asset::Trx => return Err("deposit_day: a gas asset".to_owned()),
-        };
-        days[slot] = Some(unsigned(cap)?);
-    }
-    Ok(days)
-}
-
 fn attempt_kind(v: &Value) -> Result<AttemptKind, String> {
     match text_str(v) {
         "send" => Ok(AttemptKind::Send),
@@ -2038,14 +2033,8 @@ impl Ledgers {
         let next = market_of(get(v, "markets_next"))?
             .or(markets)
             .unwrap_or_else(MarketLimits::certification);
+        let limits = limits_of(get(v, "limits"), next)?;
         let pilot = matches!(v, Value::Map(m) if m.contains_key("pilot"));
-        let mut limits = limits_of(get(v, "limits"), next)?;
-        if pilot {
-            let days = deposit_days_of(get(v, "pilot"))?;
-            if days.iter().any(Option::is_some) {
-                limits = limits.with_deposit_day(days);
-            }
-        }
         let terms = Custody::new(rails, operators)
             .and_then(|t| t.with_limits(limits))
             .and_then(|t| {

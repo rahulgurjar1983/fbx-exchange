@@ -1700,6 +1700,19 @@ pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), Wr
     Ok(())
 }
 
+/// Holds a pilot-rules journal's `limits_changed` to its caps: the Money v0 profile to its two
+/// caps, every other to plan 1zs's pilot bounds.
+pub(super) fn check_pilot_limits_change(
+    terms: &Custody,
+    limits: &Limits,
+) -> Result<(), WriterError> {
+    if terms.is_money_v0() {
+        fbx_journal::check_money_v0_limits(limits).map_err(WriterError::refused)
+    } else {
+        check_pilot_caps(limits, false)
+    }
+}
+
 impl Ledgers {
     /// Whether every pilot rule holds: a mainnet journal or a rehearsal journal (plan 1zr
     /// section 2).
@@ -3288,18 +3301,11 @@ impl Ledgers {
         !credits.is_empty() && self.covers(&credits)
     }
 
-    /// Takes the faucet list of the generation's first record, which a snapshot does not hold
-    /// (plan 1zb section 16, slice FA).
-    pub(crate) fn list_faucet(&mut self, journal: &Custody) -> Result<(), String> {
-        if let Some(assets) = journal.faucet_assets() {
-            *self.terms = self
-                .terms
-                .as_ref()
-                .clone()
-                .with_faucet_assets(assets.to_vec())
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+    /// Takes the generation's first record's terms, which a snapshot's limits in force and
+    /// faucet list do not carry, keeping the limits in force these ledgers already hold
+    /// (plan 1zb section 16, plan 1zzh V18.5).
+    pub(crate) fn adopt_terms(&mut self, journal: &Custody) {
+        *self.terms = journal.clone();
     }
 
     /// Whether the houses cover every credit.
@@ -3401,11 +3407,7 @@ impl Ledgers {
             .check(self.terms.rails())
             .map_err(WriterError::refused)?;
         if self.is_pilot_rules() {
-            if self.terms.is_money_v0() {
-                fbx_journal::check_money_v0_limits(limits).map_err(WriterError::refused)?;
-            } else {
-                check_pilot_caps(limits, false)?;
-            }
+            check_pilot_limits_change(&self.terms, limits)?;
         }
         if **limits == self.limits {
             return Err(WriterError::refused(

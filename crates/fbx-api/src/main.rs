@@ -74,11 +74,12 @@
 //!   both forms, so it can change at any restart; a release before plan 1zz S1a reads only the
 //!   old key. The start prints `start: from the snapshot at <position>, <n> passed over` (with
 //!   each one passed over and why), or `start: from the launch, ...`, and the setting.
-//! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms (spec 1z): an
-//!   owner-only JSON file of `operators`, `rails` and, both or neither, `limits` and `markets`.
-//!   An empty journal is launched at record format 2 with them; a journal launched with equal
-//!   terms replays; any other journal, a mainnet rail and a file that fails a check are refused
-//!   with exit 2, before the lease and again under it, before anything is written.
+//! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms, or a Money v0
+//!   mainnet journal's (plan 1zzh V18) (spec 1z): an owner-only JSON file of `operators`,
+//!   `rails`, and `money_v0` on a Money v0 launch. An empty journal is launched at record format
+//!   2 with them; a journal launched with equal terms replays; any other journal, a mainnet rail
+//!   outside Money v0, and a file that fails a check are refused with exit 2, before the lease
+//!   and again under it, before anything is written.
 //! - Optional, both or neither: `FBX_KRATOS_PUBLIC_URL` and `FBX_KRATOS_ADMIN_URL`, Kratos's
 //!   public and admin APIs (`http` or `https`). With them the server serves the `/auth/` proxy
 //!   in front of Kratos and takes Kratos sessions on `/v1` (spec 1 part 2, "Identity: Ory

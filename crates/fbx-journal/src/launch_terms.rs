@@ -22,8 +22,10 @@ pub const MONEY_V0_USDT_LIMIT: u128 = 20_000_000;
 pub enum MoneyV0Refusal {
     /// The rails are not exactly the three mainnet rails.
     Rails,
-    /// A limit is missing or above its Money v0 cap.
+    /// A limit is above its Money v0 cap.
     Caps,
+    /// A limit is missing.
+    MissingCaps,
     /// The terms do not declare the manual signer.
     Signer,
     /// The terms or journal do not keep one account.
@@ -39,7 +41,8 @@ impl MoneyV0Refusal {
         match self {
             Self::Rails => "a Money v0 launch's rails are not the three mainnet rails",
             Self::Caps => "a Money v0 launch's cap is above its limit",
-            Self::Signer => "a Money v0 launch's signer is manual",
+            Self::MissingCaps => "a Money v0 launch's cap is missing",
+            Self::Signer => "a Money v0 launch's signer is not manual",
             Self::Accounts => "a Money v0 launch enrols one account only",
             Self::Outside => {
                 "launches test journals only: a mainnet launch needs the Money v0 profile"
@@ -82,7 +85,7 @@ pub fn check_money_v0_limits(limits: &Limits) -> Result<(), JournalError> {
                 }
                 None => {
                     return Err(JournalError::new(
-                        MoneyV0Refusal::Caps.reason(),
+                        MoneyV0Refusal::MissingCaps.reason(),
                         format!("{} {name} is missing", asset_id(asset)),
                     ));
                 }
