@@ -23,6 +23,7 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 PIN = re.compile(r"actions/checkout@[0-9a-f]{40}")
 ROLLOUT_ID = re.compile(r"auto-[0-9]{8}-[0-9]{6}-([0-9a-f]{8})")
 TOOLS = ["awk", "bash", "chmod", "cp", "cut", "date", "dirname", "env", "git", "grep", "head", "mkdir", "mktemp", "mv", "paste", "python3", "rm", "sed", "tail", "tee", "tr"]
+ISSUE_UPDATED = "2026-12-25T00:00:00Z"
 IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid",
          "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0", "GIT_CONFIG_KEY_1": "maintenance.auto", "GIT_CONFIG_VALUE_1": "false"}
 
@@ -67,7 +68,7 @@ if args[:2] == ["issue", "list"]:
     pos, o = flags(args[2:], {{"--label": "label", "-l": "label", "--state": "state", "-s": "state", "--json": "json", "--limit": "limit", "-L": "limit"}}, 0)
     state = o.get("state", "open")
     fields = o.get("json", "").split(",")
-    if state not in ("open", "closed", "all") or not o.get("json") or not set(fields) <= {{"number", "title", "body", "labels", "state"}}:
+    if state not in ("open", "closed", "all") or not o.get("json") or not set(fields) <= {{"number", "title", "body", "labels", "state", "updatedAt"}}:
         die("invalid --state or --json")
     rows = [dict(i, state=i["state"].upper()) for i in st["issues"] if ("label" not in o or o["label"] in i["labels"]) and state in ("all", i["state"])]
     save()
@@ -79,7 +80,7 @@ elif args[:2] == ["issue", "create"]:
     if "title" not in o or "body" not in o:
         die("must provide `--title` and `--body` (or `--fill`) when not running interactively")
     n = len(st["issues"]) + 1
-    st["issues"].append({{"number": n, "title": o["title"], "body": open(o["body"]).read(), "labels": [o["label"]] if "label" in o else [], "state": "open", "comments": []}})
+    st["issues"].append({{"number": n, "title": o["title"], "body": open(o["body"]).read(), "labels": [o["label"]] if "label" in o else [], "state": "open", "comments": [], "updatedAt": "2026-12-25T00:00:00Z"}})
     save()
     print(f"https://github.com/owner/repo/issues/{{n}}")
 elif args[:2] == ["issue", "close"]:
@@ -394,7 +395,7 @@ class Rig:
 
     def issue(self, title, state="open", body=""):
         st = self.state()
-        st["issues"].append({"number": len(st["issues"]) + 1, "title": title, "body": body, "labels": ["deploy-halt"], "state": state, "comments": []})
+        st["issues"].append({"number": len(st["issues"]) + 1, "title": title, "body": body, "labels": ["deploy-halt"], "state": state, "comments": [], "updatedAt": ISSUE_UPDATED})
         self.save(st)
 
     def run(self, workflow, sha, status="completed", conclusion="success", event="push", jobs=None):
@@ -505,8 +506,8 @@ def accepted_across_waits(tmp):
         problems.append(f"the accepted file should be mode 600 in a 700 directory under a 700 state directory: {oct(path.stat().st_mode & 0o777)} {oct(accepted.stat().st_mode & 0o777)} {oct((r.tmp / 'logs').stat().st_mode & 0o777)}")
     lines = path.read_text().splitlines()
     parts = lines[0].split(" ") if len(lines) == 1 else []
-    if len(lines) != 1 or len(parts) != 3 or parts[:2] != [SIMPLE_STOPS, r.to] or not parts[2]:
-        problems.append(f"the accepted file should hold one line of the stops, main's head and the time: {path.read_text()!r}")
+    if len(lines) != 1 or len(parts) != 4 or parts[:2] != [SIMPLE_STOPS, r.to] or not parts[2] or parts[3] != ISSUE_UPDATED:
+        problems.append(f"the accepted file should hold one line of the stops, main's head, the time and the issue's updated time: {path.read_text()!r}")
     (r.fake / "idle-out").unlink()
     (r.fake / "idle-rc").unlink()
     rc, out = r.go()
@@ -547,7 +548,7 @@ def accepted_stale_and_malformed(tmp):
     (m.tmp / "logs").chmod(0o700)
     d.chmod(0o700)
     f = d / "1"
-    f.write_text(f"bad stop 0000000000000000000000000000000000000000 2026-12-26T00:00:00Z\n")
+    f.write_text(f"bad*stop {m.to} 2026-12-26T00:00:00Z {ISSUE_UPDATED}\n")
     f.chmod(0o600)
     rc, out = m.go()
     if rc != 0 or "waits for a person to accept" not in out or f.exists() or m.calls() or m.posted() or m.state()["deployments"]:
@@ -560,7 +561,7 @@ def accepted_stale_and_malformed(tmp):
         (u.tmp / "logs").chmod(0o700)
         d.chmod(0o700)
         f = d / "1"
-        f.write_text(f"{SIMPLE_STOPS} {u.to} 2026-12-26T00:00:00Z\n")
+        f.write_text(f"{SIMPLE_STOPS} {u.to} 2026-12-26T00:00:00Z {ISSUE_UPDATED}\n")
         f.chmod(0o000)
         rc, out = u.go()
         if rc != 0 or "waits for a person to accept" not in out or f.exists() or u.calls() or u.posted() or u.state()["deployments"]:
@@ -598,6 +599,29 @@ def accepted_revoked_by_close(tmp):
     rc, out = r.go()
     if rc != 0 or "waits for a person to accept" not in out or path.exists() or len(r.calls()) != calls0 or r.state()["deployments"]:
         problems.append(f"a reopened plan issue should not be accepted without the file: {rc} {out[-300:]} {path.exists()}")
+    return problems
+
+
+def accepted_revoked_before_reopen_observed(tmp):
+    problems = []
+    r = Rig(tmp / "accepted-reopen")
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    r.touch("idle-out", "WAIT a timeshift process is running on this box\n")
+    r.touch("idle-rc", "3")
+    rc, out = r.go({"FBX_DEPLOY_ACCEPT": SIMPLE_STOPS})
+    path = r.tmp / "logs" / "accepted" / "1"
+    if rc != 0 or not path.exists():
+        return [f"set-up: accepting run that waits should write accepted/1: {rc} {out[-300:]}"]
+    st = r.state()
+    st["issues"][0]["state"] = "open"
+    st["issues"][0]["updatedAt"] = "2026-12-25T02:00:00Z"
+    r.save(st)
+    (r.fake / "idle-out").unlink()
+    (r.fake / "idle-rc").unlink()
+    calls0, deps0 = len(r.calls()), len(r.state()["deployments"])
+    rc, out = r.go()
+    if rc != 0 or "waits for a person to accept" not in out or path.exists() or len(r.calls()) != calls0 or len(r.state()["deployments"]) != deps0:
+        problems.append(f"closing and reopening the plan issue before the next run should revoke its acceptance and deploy nothing: {rc} {out[-300:]} {path.exists()} {r.calls()[calls0:]}")
     return problems
 
 
@@ -1333,7 +1357,8 @@ def workflow_reads_only_main(tmp):
     return problems
 
 
-CASES = (halt_in_force, accepted_across_waits, accepted_stale_and_malformed, accepted_revoked_by_close, accepted_failed_deploy_keeps, accepted_write_failure,
+CASES = (halt_in_force, accepted_across_waits, accepted_stale_and_malformed, accepted_revoked_by_close,
+         accepted_revoked_before_reopen_observed, accepted_failed_deploy_keeps, accepted_write_failure,
          nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed, plan_needed, stack_success,
          stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block, page_state_after_a_resolved_failure,
          desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
@@ -1364,7 +1389,7 @@ def main():
           f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, and ends 1 with no halt on failed evidence or a failed snapshot run, never starting one twice; "
           f"opens a plan halt with the command that clears it; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"keeps the full log on the runner and only scrubbed step lines in the Actions log; a failure, a breach or a log that could not be written opens a halt with the rollout id, the step, a reason code, the run link and the log path and nothing more; "
-          f"deploy-pilot.yml runs only for main; it remembers an accepted plan halt on the deploy runner across waits until the issue is closed or the file is removed; and it deploys a docs-only merge with the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
+          f"deploy-pilot.yml runs only for main; it remembers an accepted plan halt on the deploy runner across waits until the issue is closed, reopened or the file is removed; and it deploys a docs-only merge with the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
 
 
 if __name__ == "__main__":
