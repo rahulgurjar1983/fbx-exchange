@@ -775,6 +775,8 @@ def stack_failure(tmp):
         st["issues"][0]["state"] = "closed"
         b.save(st)
         nxt = b.advance()
+        (b.fake / "pilot-rollout-rc").unlink(missing_ok=True)
+        (b.fake / "pilot-rollout-out").unlink(missing_ok=True)
         rc, out = b.go()
         calls = b.calls("pilot-rollout.sh")
         if rc != 0 or len(calls) != 2 or calls[1]["release"] != was or calls[1]["argv"][2] != nxt or calls[1]["input"]["from"] != was:
