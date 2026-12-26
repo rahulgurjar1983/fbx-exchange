@@ -245,7 +245,7 @@ fn a_money_launch_with_one_operator_key_is_refused() {
     let not_a_point = {
         let mut file = money_terms();
         file["operators"] = json!([
-            "0000000000000000000000000000000000000000000000000000000000000000",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
             OPERATORS[1],
         ]);
         file
