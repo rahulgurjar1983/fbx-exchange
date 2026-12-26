@@ -308,9 +308,10 @@ struct Begin {
 /// The most outcomes one [`Writer::published`] call returns.
 pub const PUBLISHED_PAGE: i64 = 100;
 
-/// Why the writer launches no journal that runs under pilot rules, a mainnet or a rehearsal
-/// journal, until gate G5, the mainnet launch path lifts it (plan 1zr section 9, S6 build plan,
-/// "Launch scope"). A Money v0 launch is taken (plan 1zzh V18).
+/// Why the writer launches no journal that runs under pilot rules until gate G5.
+///
+/// A Money v0 launch is taken (plan 1zzh V18); a mainnet or rehearsal journal waits for gate G5,
+/// the mainnet launch path (plan 1zr section 9, S6 build plan, "Launch scope").
 pub const PILOT_LAUNCH_LATER: &str =
     "a pilot-rules journal cannot launch until gate G5, the mainnet launch path";
 
