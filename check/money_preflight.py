@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import sys
@@ -8,15 +9,33 @@ from pathlib import Path
 PRICE_MAX_AGE = timedelta(minutes=5)
 VERIFIED_RUN_MAX_AGE = timedelta(minutes=5)
 RECONCILIATION_MIN_SPAN = timedelta(hours=24)
+RECONCILIATION_MAX_GAP = timedelta(hours=1, minutes=5)
 GAS_UNITS = 111_000
 ETH_HOUSE_OK_WEI = 5_000_000_000_000_000
 STOP_USD = Decimal(100)
 SCALE = Decimal(10) ** 18
 CAP_NAMES = ("deposit_day", "day", "exchange_day", "net")
 ASSETS = ("BTC", "USDT")
+RECONCILIATION_ASSETS = ("BTC", "USDT", "ETH")
 V15_CAPS = {"BTC": 50_000, "USDT": 20_000_000}
+V16_ALLOCATIONS = {
+    "btc_house_sat": 30_000,
+    "btc_deposit_sat": 30_000,
+    "usdt_house_micros": 20_000_000,
+    "usdt_deposit_micros": 20_000_000,
+    "eth_house_wei": 5_000_000_000_000_000,
+}
+FUNDING_KEYS = (
+    "btc_deposit_sat",
+    "btc_house_sat",
+    "eth_house_wei",
+    "transfer_id",
+    "usdt_deposit_micros",
+    "usdt_house_micros",
+)
 TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+HEX128 = re.compile(r"^[0-9a-f]{32}$")
 FLAGS = {
     "--now": "now",
     "--config": "stack",
@@ -107,6 +126,26 @@ def expect_hash(value, where):
     return value
 
 
+def expect_generation(value, where):
+    if not isinstance(value, str) or not HEX128.match(value):
+        raise InputError(f"{where} is not 32 lowercase hexadecimal digits")
+    return value
+
+
+def load_position(value, where):
+    require_object(value, ("gen", "seq"), where)
+    return {
+        "gen": expect_generation(value["gen"], f"{where}.gen"),
+        "seq": expect_int(value["seq"], f"{where}.seq", minimum=1),
+    }
+
+
+def funding_terms_hash(funding):
+    obj = {key: funding[key] for key in FUNDING_KEYS}
+    text = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def expect_decimal(value, where):
     if not isinstance(value, str) or not value:
         raise InputError(f"{where} is not a decimal string")
@@ -149,7 +188,7 @@ def load_limits(value, where):
 def load_stack(path):
     where = "stack input"
     data = load_json(path, where)
-    require_object(data, ("faucet", "certification_liquidity", "certification_key_command", "invite_file_bytes", "quoting_bot", "max_fee_per_gas_wei"), where)
+    require_object(data, ("faucet", "certification_liquidity", "certification_key_command", "invite_file_bytes", "quoting_bot", "max_fee_per_gas_wei", "release"), where)
     bot = require_object(data["quoting_bot"], ("configured", "running", "holds_key"), f"{where}.quoting_bot")
     return {
         "faucet": expect_bool(data["faucet"], f"{where}.faucet"),
@@ -158,13 +197,15 @@ def load_stack(path):
         "invite_file_bytes": expect_int(data["invite_file_bytes"], f"{where}.invite_file_bytes"),
         "quoting_bot": {key: expect_bool(bot[key], f"{where}.quoting_bot.{key}") for key in ("configured", "running", "holds_key")},
         "max_fee_per_gas_wei": expect_int(data["max_fee_per_gas_wei"], f"{where}.max_fee_per_gas_wei"),
+        "release": expect_str(data["release"], f"{where}.release"),
     }
 
 
 def load_journal(path):
     where = "journal input"
     data = load_json(path, where)
-    require_object(data, ("launch_hash", "last_seq", "enrolled_accounts", "launch_limits", "limits_changes", "reconciliations"), where)
+    require_object(data, ("generation", "launch_hash", "last_seq", "enrolled_accounts", "launch_limits", "limits_changes", "reconciliations"), where)
+    generation = expect_generation(data["generation"], f"{where}.generation")
     launch_hash = expect_hash(data["launch_hash"], f"{where}.launch_hash")
     last_seq = expect_int(data["last_seq"], f"{where}.last_seq", minimum=1)
     accounts = data["enrolled_accounts"]
@@ -191,12 +232,19 @@ def load_journal(path):
     reconciliations = []
     for index, item in enumerate(reconciliations_raw):
         item_where = f"{where}.reconciliations[{index}]"
-        require_object(item, ("time", "clean"), item_where)
+        require_object(item, ("time", "clean", "asset", "holdings", "cut"), item_where)
+        asset = item["asset"]
+        if not isinstance(asset, str) or asset not in RECONCILIATION_ASSETS:
+            raise InputError(f"{item_where}.asset is not one of {list(RECONCILIATION_ASSETS)}")
         reconciliations.append({
             "time": parse_time(item["time"], f"{item_where}.time"),
             "clean": expect_bool(item["clean"], f"{item_where}.clean"),
+            "asset": asset,
+            "holdings": expect_int(item["holdings"], f"{item_where}.holdings"),
+            "cut": load_position(item["cut"], f"{item_where}.cut"),
         })
     return {
+        "generation": generation,
         "launch_hash": launch_hash,
         "last_seq": last_seq,
         "enrolled_accounts": checked_accounts,
@@ -247,9 +295,11 @@ def load_approval(path):
 def load_go(path):
     where = "go input"
     data = load_json(path, where)
-    require_object(data, ("transfer_id", "go", "time"), where)
+    require_object(data, ("transfer_id", "terms_hash", "launch_hash", "go", "time"), where)
     return {
         "transfer_id": expect_str(data["transfer_id"], f"{where}.transfer_id"),
+        "terms_hash": expect_hash(data["terms_hash"], f"{where}.terms_hash"),
+        "launch_hash": expect_hash(data["launch_hash"], f"{where}.launch_hash"),
         "go": expect_bool(data["go"], f"{where}.go"),
         "time": parse_time(data["time"], f"{where}.time"),
     }
@@ -261,9 +311,10 @@ def load_rehearsals(path):
     require_object(data, ("dress", "recovery"), where)
     out = {}
     for name in ("dress", "recovery"):
-        item = require_object(data[name], ("passed", "time"), f"{where}.{name}")
+        item = require_object(data[name], ("passed", "release", "time"), f"{where}.{name}")
         out[name] = {
             "passed": expect_bool(item["passed"], f"{where}.{name}.passed"),
+            "release": expect_str(item["release"], f"{where}.{name}.release"),
             "time": parse_time(item["time"], f"{where}.{name}.time"),
         }
     return out
@@ -289,8 +340,9 @@ def load_decisions(path):
 def load_verifier(path):
     where = "verifier input"
     data = load_json(path, where)
-    require_object(data, ("seq", "verified_at"), where)
+    require_object(data, ("generation", "seq", "verified_at"), where)
     return {
+        "generation": expect_generation(data["generation"], f"{where}.generation"),
         "seq": expect_int(data["seq"], f"{where}.seq", minimum=1),
         "verified_at": parse_time(data["verified_at"], f"{where}.verified_at"),
     }
@@ -375,6 +427,9 @@ def check_v25(docs, errors):
     if err:
         return err
     journal = docs["journal"]
+    for change in journal["limits_changes"]:
+        if change["seq"] > journal["last_seq"]:
+            return f"a limits_changed at seq {change['seq']} is beyond the journal head ({journal['last_seq']})"
     previous = journal["launch_limits"]
     narrowing_count = 0
     last_narrowing = False
@@ -418,6 +473,10 @@ def check_v26(docs, errors):
     err = input_error(errors, "funding")
     if err:
         return err
+    funding = docs["funding"]
+    for key, ceiling in V16_ALLOCATIONS.items():
+        if funding[key] > ceiling:
+            return f"the planned funding {key} {funding[key]} passes V16's {ceiling}"
     price_err = price_failure(docs, errors)
     if price_err:
         return f"the planned funding cannot be priced: {price_err}"
@@ -425,7 +484,6 @@ def check_v26(docs, errors):
     b = docs["prices_b"]
     btc_price = max(a["btc_reference"], a["btc_hour_high"], b["btc_reference"], b["btc_hour_high"])
     eth_price = max(a["eth"], b["eth"])
-    funding = docs["funding"]
     btc_sats = funding["btc_house_sat"] + funding["btc_deposit_sat"]
     usdt_micros = funding["usdt_house_micros"] + funding["usdt_deposit_micros"]
     eth_wei = funding["eth_house_wei"]
@@ -467,21 +525,46 @@ def check_v29(docs, errors):
     err = input_error(errors, "journal")
     if err:
         return err
-    records = docs["journal"]["reconciliations"]
+    journal = docs["journal"]
+    records = journal["reconciliations"]
     if any(not item["clean"] for item in records):
         return "a reconciliation record is not clean"
     if any(item["time"] > docs["now"] for item in records):
         return "a reconciliation record is in the future"
-    if not records:
-        return "the reconciliation records span under 24 hours"
-    span = max(item["time"] for item in records) - min(item["time"] for item in records)
-    if span < RECONCILIATION_MIN_SPAN:
-        return f"the clean reconciliation records span {span}, under 24 hours"
+    by_asset = {}
+    for item in records:
+        asset = item["asset"]
+        if item["holdings"] != 0:
+            return f"a reconciliation for {asset} shows holdings {item['holdings']}, not a zero-funded journal"
+        cut = item["cut"]
+        if cut["gen"] != journal["generation"]:
+            return f"a reconciliation for {asset} is at a cut in another generation"
+        if cut["seq"] > journal["last_seq"]:
+            return f"a reconciliation for {asset} is at a cut beyond the journal head ({cut['seq']} > {journal['last_seq']})"
+        by_asset.setdefault(asset, []).append(item)
+    for asset in RECONCILIATION_ASSETS:
+        items = sorted(by_asset.get(asset, []), key=lambda item: item["time"])
+        if not items:
+            return f"no clean reconciliation records exist for {asset}"
+        span = items[-1]["time"] - items[0]["time"]
+        if span < RECONCILIATION_MIN_SPAN:
+            return f"the clean reconciliation records for {asset} span {span}, under 24 hours"
+        if docs["now"] - items[-1]["time"] > RECONCILIATION_MAX_GAP:
+            return f"the latest clean reconciliation for {asset} is older than 1 hour 5 minutes"
+        previous = None
+        for item in items:
+            if previous is not None:
+                gap = item["time"] - previous["time"]
+                if gap > RECONCILIATION_MAX_GAP:
+                    return f"the clean reconciliation records for {asset} have a gap of {gap} between consecutive records"
+                if item["cut"]["seq"] < previous["cut"]["seq"]:
+                    return f"the clean reconciliation cuts for {asset} go backwards"
+            previous = item
     return None
 
 
 def check_v210(docs, errors):
-    err = input_error(errors, "funding", "go")
+    err = input_error(errors, "funding", "go", "journal")
     if err:
         return err
     go = docs["go"]
@@ -489,19 +572,26 @@ def check_v210(docs, errors):
         return "the owner's go is not recorded"
     if go["transfer_id"] != docs["funding"]["transfer_id"]:
         return "the go names another transfer"
+    if go["launch_hash"] != docs["journal"]["launch_hash"]:
+        return "the go names another launch"
+    if go["terms_hash"] != funding_terms_hash(docs["funding"]):
+        return "the go names other funding terms"
     if go["time"] > docs["now"]:
         return "the go is dated in the future"
     return None
 
 
 def check_v211(docs, errors):
-    err = input_error(errors, "rehearsals")
+    err = input_error(errors, "rehearsals", "stack")
     if err:
         return err
     rehearsals = docs["rehearsals"]
     bad = [name for name in ("dress", "recovery") if not rehearsals[name]["passed"]]
     if bad:
         return "not passed: " + ", ".join(bad)
+    other = [name for name in ("dress", "recovery") if rehearsals[name]["release"] != docs["stack"]["release"]]
+    if other:
+        return "not for this release: " + ", ".join(other)
     future = [name for name in ("dress", "recovery") if rehearsals[name]["time"] > docs["now"]]
     return "dated in the future: " + ", ".join(future) if future else None
 
@@ -511,6 +601,8 @@ def check_v212(docs, errors):
     if err:
         return err
     verifier = docs["verifier"]
+    if verifier["generation"] != docs["journal"]["generation"]:
+        return "the verified run names another generation"
     if verifier["verified_at"] > docs["now"]:
         return "the verified run is dated in the future"
     if docs["now"] - verifier["verified_at"] > VERIFIED_RUN_MAX_AGE:
