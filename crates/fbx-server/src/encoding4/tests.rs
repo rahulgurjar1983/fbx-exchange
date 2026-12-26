@@ -2439,17 +2439,17 @@ async fn a_snapshot_and_restore_of_a_money_authorization_equals_replay() {
         1,
         "the full replay holds the new body's authorization"
     );
-    let Value::Array(entry) = &authorizations[0] else {
-        panic!("an authorization entry")
-    };
-    let (keys, authorization) = super::pair(entry);
+    let (keys, authorization) = super::pair(&authorizations[0]);
     assert_eq!(keys.len(), 2, "an authorization pair's keys");
     assert_eq!(keys.get(1), Some(&Value::Int(1)), "attempt 1");
     let Value::Map(fields) = authorization else {
         panic!("an authorization body")
     };
     assert_eq!(fields.len(), 9);
-    assert_eq!(field(authorization, "kind"), &Value::Text("send".to_owned()));
+    assert_eq!(
+        field(authorization, "kind"),
+        &Value::Text("send".to_owned())
+    );
     assert_eq!(field(authorization, "fence"), &Value::Int(1));
     let before = records.len().saturating_sub(1);
     let (chain, book) = restored_and_replayed(&records, before, records.len()).await;
