@@ -1228,6 +1228,298 @@ async fn a_book_in_the_query_is_refused_like_the_field() {
 }
 
 #[tokio::test]
+async fn a_retry_with_the_same_client_id_and_the_same_order_gets_the_original_answer() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, first) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["reply"], "accepted");
+    let head = journal_head(&s).await;
+    for (target, body) in [
+        ("/v1/orders", order(1, "buy", 9_900_000, 1)),
+        ("/v1/orders?book=ETH-USDT", order(1, "buy", 9_900_000, 1)),
+    ] {
+        let (status, again) = s.call(&key, "POST", target, body).await;
+        assert_eq!(status, 200, "{target}: {again}");
+        assert_eq!(again["reply"], "accepted", "{target}: {again}");
+        assert_eq!(again["order"], first["order"], "{target}: {again}");
+        assert_eq!(again["watermark"], first["watermark"], "{target}: {again}");
+    }
+    assert_head(&s, head, "an exact retry writes no record").await;
+}
+
+#[tokio::test]
+async fn a_reused_client_id_with_a_different_side_price_or_lots_is_refused_and_nothing_is_journaled()
+ {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, first) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{first}");
+    let head = journal_head(&s).await;
+    for (what, target, body) in [
+        ("side", "/v1/orders", order(1, "sell", 9_900_000, 1)),
+        ("price", "/v1/orders", order(1, "buy", 9_800_000, 1)),
+        ("lots", "/v1/orders", order(1, "buy", 9_900_000, 2)),
+        (
+            "another book and side",
+            "/v1/orders?book=ETH-USDT",
+            order(1, "sell", 9_900_000, 1),
+        ),
+    ] {
+        let (status, refused) = s.call(&key, "POST", target, body).await;
+        assert_eq!(
+            (status, refused["code"].as_str()),
+            (409, Some("client_id")),
+            "{what}: {refused}"
+        );
+    }
+    assert_head(&s, head, "a reused client_id writes no record").await;
+}
+
+#[tokio::test]
+async fn an_encoded_book_key_on_a_session_cancel_all_is_refused_and_no_order_is_cancelled() {
+    let sessions: Sessions = Arc::default();
+    let cookie = "ory_kratos_session=enc-all";
+    let (s, csrf) = session_ready(&sessions, cookie, "sess-enc-all", IDENTITY_X).await;
+    let (status, funded) = s
+        .session_call(cookie, &csrf, "POST", "/v1/faucet", &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{funded}");
+    let (status, placed) = s
+        .session_call(
+            cookie,
+            &csrf,
+            "POST",
+            "/v1/orders",
+            &order(1, "buy", 9_900_000, 1),
+        )
+        .await;
+    assert_eq!(status, 200, "{placed}");
+    let id = placed["order"].as_u64().expect("an order id");
+    let (status, refused) = s
+        .session_call(
+            cookie,
+            &csrf,
+            "DELETE",
+            "/v1/orders?%62ook=ETH-USDT",
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("target")),
+        "{refused}"
+    );
+    let (status, open) = s
+        .session_call(cookie, &csrf, "GET", "/v1/orders/open", &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{open}");
+    assert_eq!(
+        open["orders"][0]["id"], id,
+        "the encoded book key cancelled no order: {open}"
+    );
+}
+
+#[tokio::test]
+async fn an_encoded_book_key_on_a_session_create_is_refused_and_no_order_is_placed() {
+    let sessions: Sessions = Arc::default();
+    let cookie = "ory_kratos_session=enc-create";
+    let (s, csrf) = session_ready(&sessions, cookie, "sess-enc-create", IDENTITY_X).await;
+    let (status, funded) = s
+        .session_call(cookie, &csrf, "POST", "/v1/faucet", &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{funded}");
+    let (status, refused) = s
+        .session_call(
+            cookie,
+            &csrf,
+            "POST",
+            "/v1/orders?%62ook=ETH-USDT",
+            &order(1, "buy", 9_900_000, 1),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("target")),
+        "{refused}"
+    );
+    let (status, open) = s
+        .session_call(cookie, &csrf, "GET", "/v1/orders/open", &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{open}");
+    assert_eq!(open["orders"], json!([]), "{open}");
+}
+
+#[tokio::test]
+async fn an_encoded_book_key_on_a_session_cancel_one_is_refused_and_no_order_is_cancelled() {
+    let sessions: Sessions = Arc::default();
+    let cookie = "ory_kratos_session=enc-one";
+    let (s, csrf) = session_ready(&sessions, cookie, "sess-enc-one", IDENTITY_X).await;
+    let (status, funded) = s
+        .session_call(cookie, &csrf, "POST", "/v1/faucet", &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{funded}");
+    let (status, placed) = s
+        .session_call(
+            cookie,
+            &csrf,
+            "POST",
+            "/v1/orders",
+            &order(1, "buy", 9_900_000, 1),
+        )
+        .await;
+    assert_eq!(status, 200, "{placed}");
+    let id = placed["order"].as_u64().expect("an order id");
+    let (status, refused) = s
+        .session_call(
+            cookie,
+            &csrf,
+            "DELETE",
+            &format!("/v1/orders/{id}?%62ook=ETH-USDT"),
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("target")),
+        "{refused}"
+    );
+    let (status, open) = s
+        .session_call(cookie, &csrf, "GET", "/v1/orders/open", &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{open}");
+    assert_eq!(
+        open["orders"][0]["id"], id,
+        "the encoded book key cancelled no order: {open}"
+    );
+}
+
+#[tokio::test]
+async fn an_encoded_book_key_on_a_session_modify_is_refused_and_no_order_is_changed() {
+    let sessions: Sessions = Arc::default();
+    let cookie = "ory_kratos_session=enc-modify";
+    let (s, csrf) = session_ready(&sessions, cookie, "sess-enc-modify", IDENTITY_X).await;
+    let (status, funded) = s
+        .session_call(cookie, &csrf, "POST", "/v1/faucet", &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{funded}");
+    let (status, placed) = s
+        .session_call(
+            cookie,
+            &csrf,
+            "POST",
+            "/v1/orders",
+            &order(1, "buy", 9_900_000, 1),
+        )
+        .await;
+    assert_eq!(status, 200, "{placed}");
+    let id = placed["order"].as_u64().expect("an order id");
+    let (status, refused) = s
+        .session_call(
+            cookie,
+            &csrf,
+            "PATCH",
+            &format!("/v1/orders/{id}?%62ook=ETH-USDT"),
+            &json!({"price": 9_800_000, "lots": 1, "expected": 1}),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("target")),
+        "{refused}"
+    );
+    let (status, open) = s
+        .session_call(cookie, &csrf, "GET", "/v1/orders/open", &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{open}");
+    assert_eq!(open["orders"][0]["id"], id, "{open}");
+    assert_eq!(open["orders"][0]["price"], 9_900_000, "{open}");
+    assert_eq!(open["orders"][0]["lots"], 1, "{open}");
+}
+
+#[tokio::test]
+async fn a_book_key_given_twice_is_refused() {
+    let sessions: Sessions = Arc::default();
+    let cookie = "ory_kratos_session=twice";
+    let (s, csrf) = session_ready(&sessions, cookie, "sess-twice", IDENTITY_X).await;
+    let (status, funded) = s
+        .session_call(cookie, &csrf, "POST", "/v1/faucet", &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{funded}");
+    let (status, placed) = s
+        .session_call(
+            cookie,
+            &csrf,
+            "POST",
+            "/v1/orders",
+            &order(1, "buy", 9_900_000, 1),
+        )
+        .await;
+    assert_eq!(status, 200, "{placed}");
+    let id = placed["order"].as_u64().expect("an order id");
+    let (status, refused) = s
+        .session_call(
+            cookie,
+            &csrf,
+            "DELETE",
+            "/v1/orders?book=BTC-USDT&book=BTC-USDT",
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("target")),
+        "{refused}"
+    );
+    let (status, open) = s
+        .session_call(cookie, &csrf, "GET", "/v1/orders/open", &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{open}");
+    assert_eq!(
+        open["orders"][0]["id"], id,
+        "a repeated book key cancelled no order: {open}"
+    );
+}
+
+#[tokio::test]
+async fn a_first_request_with_a_wrong_book_leaves_the_journal_head_unchanged() {
+    let sessions: Sessions = Arc::default();
+    let cookie = "ory_kratos_session=first-wrong";
+    sessions.lock().expect("sessions").insert(
+        cookie.to_owned(),
+        kratos_session("sess-first-wrong", IDENTITY_X, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    let csrf = csrf_for(&CSRF_KEY, "sess-first-wrong");
+    let _ = s.call_unsigned("GET", "/v1/status").await;
+    let head = journal_head(&s).await;
+    let (status, refused) = s
+        .session_call(
+            cookie,
+            &csrf,
+            "POST",
+            "/v1/orders",
+            &with_book(order(1, "buy", 9_900_000, 1), json!("ETH-USDT")),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("book")),
+        "{refused}"
+    );
+    assert_head(
+        &s,
+        head,
+        "a first request with a wrong book leaves the journal head unchanged",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn history_returns_the_accounts_own_records_in_pages_without_gaps() {
     let s = server().await;
     let a = trader(&s, A).await;
@@ -2835,7 +3127,57 @@ async fn session_server(sessions: &Sessions, previous_until_millis: Option<u64>)
     .await
 }
 
+async fn session_ready(
+    sessions: &Sessions,
+    cookie: &str,
+    session: &str,
+    identity: &str,
+) -> (Server, String) {
+    sessions.lock().expect("sessions").insert(
+        cookie.to_owned(),
+        kratos_session(session, identity, "aal2", true, true),
+    );
+    let s = session_server(sessions, None).await;
+    let (status, v, _) = s
+        .with_cookie(cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let csrf = v["csrf"].as_str().expect("a csrf token").to_owned();
+    (s, csrf)
+}
+
 impl Server {
+    async fn session_call(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        method: &str,
+        target: &str,
+        body: &Value,
+    ) -> (u16, Value) {
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(body).expect("json")
+        };
+        let headers = vec![
+            ("cookie", cookie.to_owned()),
+            ("content-type", "application/json".to_owned()),
+            ("x-csrf-token", csrf.to_owned()),
+            ("origin", ORIGIN.to_owned()),
+        ];
+        let (status, bytes) = self
+            .http
+            .send(self.addr, method, target, &headers, bytes)
+            .await;
+        let v = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("a JSON answer")
+        };
+        (status, v)
+    }
+
     async fn with_cookie(
         &self,
         cookie: &str,
@@ -14477,8 +14819,14 @@ async fn last_requested(s: &Server) -> fbx_journal::Position {
         .position
 }
 
+/// Every record written after `head`, the service's own schedule included.
 async fn assert_head(s: &Server, head: fbx_journal::Position, what: &str) {
-    assert_eq!(requested_after(s, head).await, Vec::new(), "{what}");
+    let after: Vec<_> = journal_records(&connect(&s.parts.journal_admin).await)
+        .await
+        .into_iter()
+        .filter(|r| r.position.seq() > head.seq())
+        .collect();
+    assert_eq!(after, Vec::new(), "{what}");
 }
 
 #[tokio::test]

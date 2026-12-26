@@ -124,6 +124,11 @@ def query_optional(t, d):
             p["required"] = False
 
 
+def a_mutation_route_missing_a_declared_query_key_fails_the_check(t, d):
+    op = d["paths"]["/v1/orders"]["post"]
+    op["parameters"] = [p for p in op.get("parameters", []) if p.get("name") != "book"]
+
+
 def body_dropped(t, d):
     del d["paths"]["/v1/withdrawals/{id}"]["delete"]["requestBody"]
 
@@ -217,6 +222,7 @@ BREAKS = {
     "an optional field made required": optional_made_required,
     "a query parameter renamed in the description": query_renamed,
     "a required query parameter made optional": query_optional,
+    "a mutation route missing a declared query key": a_mutation_route_missing_a_declared_query_key_fails_the_check,
     "a request body the parser reads left out": body_dropped,
     "a code sent with a variable status": variable_status,
     "a code in a json! body that no other path answers": json_code,
