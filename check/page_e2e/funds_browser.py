@@ -144,6 +144,12 @@ def driven(t, what, path, fields):
         b.fail(f"the custody driver's {what} answered {status}: {answer}")
 
 
+def queue_address(page, asset, network):
+    answer = page.request.get(f"/v1/deposit-address?asset={asset}&network={network}")
+    if answer.status != 200:
+        b.fail(f"the {asset} on {network} deposit address request answered {answer.status}: {answer.text()[:200]}")
+
+
 def reads(t, pattern):
     return len([r for r in t.run.requests if r.method == "GET" and pattern.match(r.url)])
 
@@ -274,6 +280,7 @@ def pending_explain(ctx, seen, steps):
 
 def qr_matches(t):
     page = t.page
+    queue_address(page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
     region = funds(page)
     shown = region.get_by_label("Your deposit address", exact=True)
@@ -364,6 +371,7 @@ def suspense(t):
 def over_cap_history(t):
     page = t.page
     txid = "c9" * 32
+    queue_address(page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
     driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "c9"), "block": cd.block("0f", 300)})
     row = deposit(page, txid)
@@ -389,6 +397,7 @@ def over_cap_history(t):
 def over_cap_address_fails(t):
     page = t.page
     txid = "ca" * 32
+    queue_address(page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
     driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "ca"), "block": cd.block("10", 301)})
     expect(deposit(page, txid)).to_contain_text("over the deposit limit")
@@ -408,6 +417,7 @@ def over_cap_address_fails(t):
 def over_cap_address_slow(t):
     page = t.page
     txid = "cb" * 32
+    queue_address(page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
     driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "cb"), "block": cd.block("11", 302)})
     expect(deposit(page, txid)).to_contain_text("over the deposit limit")
@@ -447,6 +457,7 @@ def held_deposit_shows_amount_reason_and_next_step_and_no_faucet(t):
         make_account(page)
         account = b.session(page)["account"]
         expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
+        queue_address(page, "BTC", "bitcoin-testnet4")
         driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": BOUND_D})
         expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_D)
         expect(funds(page).get_by_label("Deposit limits")).to_have_text(DEPOSIT_LIMITS)
@@ -628,14 +639,13 @@ def a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance(t):
         make_account(page)
         account = b.session(page)["account"]
         expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
-        got = page.request.get("/v1/deposit-address?asset=USDT&network=ethereum-sepolia")
-        if got.status != 200:
-            b.fail(f"the ethereum-sepolia deposit address request answered {got.status}: {got.text()[:200]}")
+        queue_address(page, "USDT", "ethereum-sepolia")
         driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": USDT_RAIL, "address": USDT_ADDRESS})
         usdt_identity = {"amount": "2000000", "k": 0, "network": "ethereum-sepolia", "to": USDT_ADDRESS,
                          "token": USDT_TOKEN, "txid": "e4" * 32}
         driven(t, "credit", "/internal/v1/credit", {"rail": USDT_RAIL, "identity": usdt_identity, "block": cd.block("e4", 311)})
         expect(page.get_by_label("USDT available")).to_have_text("2.000000")
+        queue_address(page, "BTC", "bitcoin-testnet4")
         driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": BOUND_F})
         expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_F)
         credit(t, BOUND_F, 50001, "e3", 313)
@@ -1264,6 +1274,7 @@ def other_account(t, bound, sats, tag, height):
     creds = make_account(page)
     account = b.session(page)["account"]
     expect(funds(page).get_by_text(BEING_MADE, exact=True)).to_be_visible()
+    queue_address(page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": bound})
     expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(bound)
     credit(t, bound, sats, tag, height)
@@ -2994,6 +3005,7 @@ def other_address_never_shown(t):
 
 
 def two_accounts_alone(t):
+    queue_address(t.page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
     expect(funds(t.page).get_by_label("Your deposit address", exact=True)).to_have_text(cd.BOUND)
     credit(t, cd.BOUND, 2_000_000, "f0", 200)
