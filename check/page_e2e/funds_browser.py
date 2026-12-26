@@ -497,9 +497,9 @@ def two_holds_with_the_same_txid_on_different_networks_are_two_rows(t):
         regtest_identity = {"amount": "50001", "k": 0, "network": "bitcoin-regtest", "to": REGTEST_ADDRESS,
                             "token": None, "txid": txid}
         driven(t, "credit", "/internal/v1/credit", {"rail": REGTEST_RAIL, "identity": regtest_identity, "block": cd.block("e6", 314)})
-        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": BOUND_D})
-        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_D)
-        credit(t, BOUND_D, 50001, "e5", 316)
+        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": BOUND_G})
+        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_G)
+        credit(t, BOUND_G, 50001, "e5", 316)
         rows = held_rows(page).filter(has_text=f"Transaction {txid}")
         expect(rows).to_have_count(2)
         expect(rows.filter(has_text="0.00050001 BTC")).to_have_count(2)
@@ -628,6 +628,9 @@ def a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance(t):
         make_account(page)
         account = b.session(page)["account"]
         expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
+        got = page.request.get("/v1/deposit-address?asset=USDT&network=ethereum-sepolia")
+        if got.status != 200:
+            b.fail(f"the ethereum-sepolia deposit address request answered {got.status}: {got.text()[:200]}")
         driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": USDT_RAIL, "address": USDT_ADDRESS})
         usdt_identity = {"amount": "2000000", "k": 0, "network": "ethereum-sepolia", "to": USDT_ADDRESS,
                          "token": USDT_TOKEN, "txid": "e4" * 32}
@@ -748,6 +751,7 @@ BOUND_B = "tb1q9y5jj2ff9y5jj2ff9y5jj2ff9y5jj2ffvsygd4"
 BOUND_C = "tb1q9g4z52329g4z52329g4z52329g4z5232a5zdxr"
 BOUND_D = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"
 BOUND_F = "tb1qxvenxvenxvenxvenxvenxvenxvenxvenqzqps5"
+BOUND_G = "tb1qav80hy9y89j27ddl0rdeuwyxkpmph0m3puf0x9"
 USDT_RAIL = "USDT/ethereum-sepolia"
 USDT_TOKEN = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
 USDT_ADDRESS = "0x1111111111111111111111111111111111111111"
