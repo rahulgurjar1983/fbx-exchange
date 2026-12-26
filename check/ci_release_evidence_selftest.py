@@ -59,6 +59,7 @@ def load(name):
 
 
 RECORDED_RUNS, RECORDED_JOBS, RECORDED_COMPARE, HOSTED_JOBS = load("runs"), load("jobs"), load("compare"), load("jobs-hosted")
+HOSTED_FULL_JOBS = load("jobs-hosted-full")
 
 
 def full_run(run_id, sha, conclusion="success", created="2026-12-03T23:17:00Z", event="schedule", branch="main"):
@@ -82,6 +83,11 @@ def hosted_jobs(run_id, sha, change=None):
     listed = [dict(j, run_id=run_id, head_sha=sha, conclusion="success") for j in copy.deepcopy(HOSTED_JOBS["jobs"])]
     if change:
         listed = change(listed)
+    return {"total_count": len(listed), "jobs": listed}
+
+
+def recorded_hosted_full(run_id, sha):
+    listed = [dict(j, run_id=run_id, head_sha=sha) for j in copy.deepcopy(HOSTED_FULL_JOBS["jobs"])]
     return {"total_count": len(listed), "jobs": listed}
 
 
@@ -185,6 +191,11 @@ def cases():
         {(TARGET, TARGET): compare("identical")})
     yield "a green FULL run on hosted runners, whose check job is a matrix of named legs", "yes", answers(
         recorded_with(green), {1: hosted_jobs(1, TARGET)}, {(TARGET, TARGET): compare("identical")})
+    yield "the recorded jobs answer of hosted FULL run 51975655245, every job and check leg green as it ended", "yes", answers(
+        recorded_with(green), {1: recorded_hosted_full(1, TARGET)}, {(TARGET, TARGET): compare("identical")})
+    yield "the recorded hosted FULL run with its upgrade rehearsal skipped", "no", answers(
+        recorded_with(green), {1: (lambda a: dict(a, jobs=[dict(j, conclusion="skipped") if j["name"] == "upgrade-rehearsal" else j for j in a["jobs"]]))(recorded_hosted_full(1, TARGET))},
+        {(TARGET, TARGET): compare("identical")})
     yield "a hosted FULL run with one check leg failed", "no", answers(
         recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [dict(j, conclusion="failure") if j["name"] == "check (fbx-journal)" else j for j in js])},
         {(TARGET, TARGET): compare("identical")})
