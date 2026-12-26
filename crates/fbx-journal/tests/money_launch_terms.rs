@@ -355,6 +355,38 @@ fn a_mainnet_custody_without_the_profile_declaration_is_refused() {
 }
 
 #[test]
+fn a_decoded_mainnet_launch_is_inferred_but_not_declared() {
+    let declared = parse(&money_terms()).expect("the declared Money v0 terms");
+    assert!(declared.is_money_v0(), "the launch-terms file is Money v0");
+    let direct = Custody::new(declared.rails().to_vec(), *declared.operators())
+        .expect("the mainnet rails and keys")
+        .with_limits(*declared.limits())
+        .expect("the Money v0 limits");
+    let (_, launch) = Chain::launch_format_2(Generation::new(1), UtcMicros::new(T0), 2, direct)
+        .expect("a mainnet launch record");
+    let line = launch.to_line().expect("line");
+    let parsed = Record::parse_line(&line).expect("the launch line parses");
+    let fbx_journal::Body::Launch {
+        custody: Some(decoded),
+        ..
+    } = &parsed.body
+    else {
+        panic!("a format-2 launch")
+    };
+    assert!(
+        decoded.is_money_v0(),
+        "replay infers Money v0 from the launch record"
+    );
+    let refused = decoded
+        .check_money_v0()
+        .expect_err("decoding a record does not declare the Money v0 profile");
+    assert!(
+        refused.to_string().contains("Money v0 profile"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn a_money_launch_with_server_key_material_is_refused() {
     parse(&money_terms()).expect("the key-free control is taken");
     for (name, field) in [

@@ -19950,6 +19950,46 @@ fn a_mainnet_launch_built_without_the_money_profile_is_refused() {
 }
 
 #[tokio::test]
+async fn a_decoded_mainnet_launch_cannot_authorize_a_money_launch() {
+    let w = world().await;
+    let money = money_launch_terms();
+    let [a, b] = operators();
+    let direct = Custody::new(money.rails().to_vec(), [operator_key(&a), operator_key(&b)])
+        .expect("the mainnet rails")
+        .with_limits(*money.limits())
+        .expect("the Money v0 limits");
+    let (_, launch) = Chain::launch_format_2(Generation::new(1), UtcMicros::new(T0), 2, direct)
+        .expect("a mainnet launch record");
+    let line = launch.to_line().expect("line");
+    let parsed = Record::parse_line(&line).expect("the launch line parses");
+    let Body::Launch {
+        custody: Some(decoded),
+        ..
+    } = &parsed.body
+    else {
+        panic!("a format-2 launch")
+    };
+    assert!(
+        decoded.is_money_v0(),
+        "replay infers Money v0 from the launch record"
+    );
+    let refused = fbx_server::pilot_launch_refusal(decoded)
+        .expect_err("a decoded record does not authorize a fresh mainnet launch");
+    assert!(
+        refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
+        "{refused}"
+    );
+    let err = w
+        .start_format_2_with("a", decoded.clone())
+        .await
+        .expect_err("the writer refuses the undeclared mainnet launch");
+    assert!(
+        err.is_refused() && err.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
+        "{err}"
+    );
+}
+
+#[tokio::test]
 async fn a_narrowed_money_limit_cannot_be_widened_again() {
     let w = world().await;
     let terms = money_launch_terms();
