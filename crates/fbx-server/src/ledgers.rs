@@ -1699,7 +1699,7 @@ pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), Wr
 }
 
 /// Holds a pilot-rules journal's `limits_changed` to its caps: the Money v0 profile to its two
-/// caps, every other to plan 1zs's pilot bounds.
+/// caps, its rails' minimums and the limits in force, every other to plan 1zs's pilot bounds.
 pub(super) fn check_pilot_limits_change(
     terms: &Custody,
     current: &Limits,
@@ -1707,6 +1707,7 @@ pub(super) fn check_pilot_limits_change(
 ) -> Result<(), WriterError> {
     if terms.is_money_v0() {
         fbx_journal::check_money_v0_limits(limits).map_err(WriterError::refused)?;
+        fbx_journal::check_money_v0_floor(terms.rails(), limits).map_err(WriterError::refused)?;
         fbx_journal::check_money_v0_lowering(current, limits).map_err(WriterError::refused)
     } else {
         check_pilot_caps(limits, false)
