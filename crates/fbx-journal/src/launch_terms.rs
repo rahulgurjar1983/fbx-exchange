@@ -177,39 +177,35 @@ impl Custody {
             &markets,
             file.faucet_assets.as_deref(),
         )?;
-        match file.money_v0 {
-            Some(profile) => {
-                if profile.signer != "manual" {
-                    return Err(JournalError::new(
-                        MoneyV0Refusal::Signer.reason(),
-                        profile.signer,
-                    ));
-                }
-                if profile.accounts != 1 {
-                    return Err(JournalError::new(
-                        MoneyV0Refusal::Accounts.reason(),
-                        profile.accounts,
-                    ));
-                }
-                let terms = terms.with_money_v0()?;
-                terms.check_deposit_day_form()?;
-                Ok(terms)
+        if let Some(profile) = file.money_v0 {
+            if profile.signer != "manual" {
+                return Err(JournalError::new(
+                    MoneyV0Refusal::Signer.reason(),
+                    profile.signer,
+                ));
             }
-            None => {
-                if terms
-                    .rails()
-                    .iter()
-                    .any(|r| MAINNET_RAILS.contains(&r.id.as_str()))
-                {
-                    return Err(JournalError::new(
-                        MoneyV0Refusal::Outside.reason(),
-                        "a mainnet rail",
-                    ));
-                }
-                terms.check_deposit_day_form()?;
-                Ok(terms)
+            if profile.accounts != 1 {
+                return Err(JournalError::new(
+                    MoneyV0Refusal::Accounts.reason(),
+                    profile.accounts,
+                ));
             }
+            let terms = terms.with_money_v0()?;
+            terms.check_deposit_day_form()?;
+            return Ok(terms);
         }
+        if terms
+            .rails()
+            .iter()
+            .any(|r| MAINNET_RAILS.contains(&r.id.as_str()))
+        {
+            return Err(JournalError::new(
+                MoneyV0Refusal::Outside.reason(),
+                "a mainnet rail",
+            ));
+        }
+        terms.check_deposit_day_form()?;
+        Ok(terms)
     }
 }
 
