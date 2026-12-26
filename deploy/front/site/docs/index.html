@@ -44,7 +44,7 @@
 <li><strong>Limit orders only.</strong> Every order has a price, in ticks of 0.01 USDT (100000.00 USDT is <code>10000000</code>), and a size in lots of 0.0001 BTC.</li>
 <li><strong>Price band.</strong> An order priced too far from the reference price is refused. <code>GET /v1/markets</code> gives the <code>reference</code>, the <code>collar_percent</code> and the band <code>accepted</code> (<code>buy_max</code>, <code>sell_min</code>) as USDT decimal strings. Convert them to ticks. With no reference every order is refused.</li>
 <li><strong>Time in force.</strong> <code>gtc</code> rests until it fills or you cancel it. <code>ioc</code> takes part in the next batch only; any unfilled part is then cancelled.</li>
-<li><strong>Book.</strong> Order routes accept an optional <code>book</code> field. The only book is <code>BTC-USDT</code>; any other value is refused <code>book</code>. The examples on this page send no <code>book</code>.</li>
+<li><strong>Book.</strong> Order routes accept an optional <code>book</code> field or query value. The only book is <code>BTC-USDT</code>; any other value is refused <code>book</code>. The examples on this page send no <code>book</code>.</li>
 <li><strong>Fee.</strong> <code>taker_fee_micros</code> (micro-USDT) is charged once to an order that arrives in a batch and fills in that same batch. An order that was already resting pays nothing. A buy reserves the fee with its funds.</li>
 <li><strong>Test money.</strong> <code>POST /v1/faucet</code> gives 10,000 USDT and 0.1 BTC a day, when <code>faucet</code> is true in <code>GET /v1/markets</code>.</li>
 </ul>
@@ -108,7 +108,7 @@ Host: your-exchange-host</pre>
 }</pre>
 
 <h3>2. Place a limit buy</h3>
-<p>A buy of 0.001 BTC (10 lots) at 105000.00 USDT (10500000 ticks), good until cancelled, near the reference. Our own <code>client_id</code> is 7. An optional <code>book</code> field may be sent; it must be <code>BTC-USDT</code> and any other value is refused <code>book</code>.</p>
+<p>A buy of 0.001 BTC (10 lots) at 105000.00 USDT (10500000 ticks), good until cancelled, near the reference. Our own <code>client_id</code> is 7. An optional <code>book</code> field or query value may be sent; it must be <code>BTC-USDT</code> and any other value is refused <code>book</code>.</p>
 <pre class="request" tabindex="0">POST /v1/orders HTTP/1.1
 Host: your-exchange-host
 FBX-Key: 00112233445566778899aabbccddeeff
@@ -282,7 +282,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>archive_audit_pending</code></td><td>409</td><td>The exchange has not finished checking its archive from the beginning, or holds an archive breach marker, so it takes no rail resume yet. Nothing was written.</td></tr>
 <tr><td><code>backup</code></td><td>503</td><td>No verified backup position is known yet. Ask again after Retry-After.</td></tr>
 <tr><td><code>body</code></td><td>400</td><td>The body is not JSON of the shape this route takes, a field is missing or of the wrong kind, or a query value is missing. A modify, cancel or cancel-all that sends an op field is refused too.</td></tr>
-<tr><td><code>book</code></td><td>400</td><td>The book field is not a string, or it names a book other than BTC-USDT, the only book offered. Nothing was done.</td></tr>
+<tr><td><code>book</code></td><td>400</td><td>The book field is of another type or the field or query parameter names a book other than BTC-USDT, the only book offered. No order was placed or changed.</td></tr>
 <tr><td><code>book_full</code></td><td>409</td><td>The book already holds the most open orders the exchange takes. Nothing was written; cancel an order or try again later.</td></tr>
 <tr><td><code>changed_by_fill</code></td><td>409</td><td>The order&#x27;s remaining size is not the size your modify expected, because a fill changed it. Read the open orders and decide again.</td></tr>
 <tr><td><code>client_id</code></td><td>400, 409</td><td>400: client_id is missing or out of range on a withdrawal. 409: this client_id was used before for a different withdrawal.</td></tr>

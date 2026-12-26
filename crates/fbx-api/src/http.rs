@@ -1686,6 +1686,11 @@ enum Command {
     JournalHead {
         reply: oneshot::Sender<Position>,
     },
+    Remembered {
+        account: AccountId,
+        client_id: u64,
+        reply: oneshot::Sender<bool>,
+    },
     ConfigureBackup {
         bucket: String,
         reply: oneshot::Sender<()>,
@@ -3439,6 +3444,19 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         Command::JournalHead { reply } => {
             let _ = reply.send(service.writer().head());
         }
+        Command::Remembered {
+            account,
+            client_id,
+            reply,
+        } => {
+            let _ = reply.send(
+                service
+                    .writer()
+                    .engine()
+                    .remembered(account, client_id)
+                    .is_some(),
+            );
+        }
         Command::ConfigurePrimary { reply } => {
             service.configure_primary();
             let _ = reply.send(());
@@ -4590,6 +4608,7 @@ fn stopped_custody<T>(reply: oneshot::Sender<Result<T, crate::CustodyError>>) {
 }
 
 impl Command {
+    #[expect(clippy::too_many_lines, reason = "one arm for each command")]
     fn reply(self, outcome: Result<Answer, Fail>) {
         let reply = match self {
             #[cfg(feature = "test-util")]
@@ -4645,6 +4664,10 @@ impl Command {
                 return;
             }
             Self::JournalHead { reply } => {
+                drop(reply);
+                return;
+            }
+            Self::Remembered { reply, .. } => {
                 drop(reply);
                 return;
             }
@@ -5324,6 +5347,24 @@ impl AppState {
 
     async fn write_after_open(&self, account: AccountId, request: Request) -> Result<Answer, Fail> {
         open_then(&self.commands, account, request).await
+    }
+
+    async fn remembered_order(&self, account: AccountId, client_id: u64) -> Result<bool, Fail> {
+        let (reply, rx) = oneshot::channel();
+        let asked = async {
+            self.commands
+                .send(Command::Remembered {
+                    account,
+                    client_id,
+                    reply,
+                })
+                .await
+                .map_err(|_e| Fail::Stopped)?;
+            rx.await.map_err(|_e| Fail::Stopped)
+        };
+        tokio::time::timeout(ANSWER_WAIT, asked)
+            .await
+            .unwrap_or(Err(Fail::Pending))
     }
 
     fn take_token(&self, account: AccountId) -> bool {
@@ -6326,18 +6367,28 @@ fn word<'a>(v: &'a Value, name: &str) -> Result<&'a str, ApiError> {
         .ok_or_else(|| bad_body(&format!("{name} is missing")))
 }
 
-fn book(v: &Value) -> Result<(), ApiError> {
-    let Some(field) = v.get("book") else {
-        return Ok(());
-    };
-    let Some(name) = field.as_str() else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "book",
-            "book is not a string",
-        ));
-    };
-    if name != fbx_journal::BOOK {
+fn book(v: &Value, uri: &Uri) -> Result<(), ApiError> {
+    if let Some(field) = v.get("book") {
+        let Some(name) = field.as_str() else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "book",
+                "book is not a string",
+            ));
+        };
+        if name != fbx_journal::BOOK {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "book",
+                "book is not BTC-USDT",
+            ));
+        }
+    }
+    let named = uri.query().unwrap_or("").split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(key, value)| key == "book" && value != fbx_journal::BOOK)
+    });
+    if named {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "book",
@@ -6671,9 +6722,23 @@ async fn place(
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
+    let v = match parse_json(&body) {
+        Ok(v) => v,
+        Err(e) => return st.error(e),
+    };
+    if let Err(e) = book(&v, &uri) {
+        let remembered = match number(&v, "client_id") {
+            Ok(client_id) => match st.remembered_order(account, client_id).await {
+                Ok(seen) => seen,
+                Err(f) => return st.error(f.into()),
+            },
+            Err(_) => false,
+        };
+        if !remembered {
+            return st.error(e);
+        }
+    }
     let request = (|| {
-        let v = parse_json(&body)?;
-        book(&v)?;
         let side = match word(&v, "side")? {
             "buy" => Side::Buy,
             "sell" => Side::Sell,
@@ -6718,7 +6783,7 @@ async fn modify(
     let request = (|| {
         let v = parse_json(&body)?;
         no_op(&v)?;
-        book(&v)?;
+        book(&v, &uri)?;
         Ok(Request::Modify {
             account,
             order: order_id(&id)?,
@@ -6752,7 +6817,7 @@ async fn cancel(
     let request = optional_json(&body)
         .and_then(|v| {
             no_op(&v)?;
-            book(&v)?;
+            book(&v, &uri)?;
             Ok(())
         })
         .and_then(|()| order_id(&id))
@@ -6776,7 +6841,7 @@ async fn cancel_all(
             let request = optional_json(&body)
                 .and_then(|v| {
                     no_op(&v)?;
-                    book(&v)?;
+                    book(&v, &uri)?;
                     Ok(())
                 })
                 .map(|()| Request::CancelAll(account));
