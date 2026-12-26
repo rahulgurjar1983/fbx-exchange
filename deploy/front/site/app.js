@@ -122,8 +122,8 @@
   const NEW_ADDRESS = "This is a new address. Type its last 4 characters to confirm.";
   const UNKNOWN_SENDER = "it came from a wallet that is not on the owner's list. Contact us.";
   const UNKNOWN_STATUS = `Received, not credited: ${UNKNOWN_SENDER}`;
-  const SUSPENSE_HELD = "The coins are held, not lost; contact us and the operators will credit them or send them back.";
-  const DEPOSIT_LIMIT_HELD = "A deposit that would put your total credited today over the exchange's daily cap is held, not lost; the operators will credit it or send it back.";
+  const SUSPENSE_HELD = "Held by the exchange, not lost. An operator reviews held deposits.";
+  const DEPOSIT_LIMIT_HELD = "A deposit that would put your total credited today over the exchange's daily cap is held, not lost.";
   const AMBIGUOUS = "Under review: custody reported this withdrawal as failed, but we could not confirm it. The amount stays held until the operators check the chain. It is not lost.";
   let MODE = null;
   const mainnet = () => MODE === "mainnet";
@@ -142,8 +142,6 @@
   const ADDRESS_WAIT_MS = 120000;
   const COPIED_MS = 2000;
   const FUNDS_PAGE = 10;
-  const HELD_PAGE = 100;
-  const HELD_SCAN_MS = 60000;
   const SVG = "http://www.w3.org/2000/svg";
   const QR_CELL = 4;
   const QR_MARGIN = 4;
@@ -1377,9 +1375,9 @@
     if (!f || !f.first) return [];
     const seen = new Set();
     const out = [];
-    for (const d of [...f.first.listed, ...f.older, ...f.held]) {
+    for (const d of [...f.first.listed, ...f.older]) {
       if (!d || d.state !== "suspense") continue;
-      const key = `${String(d.txid)}:${String(d.k)}`;
+      const key = `${String(d.network)}:${String(d.asset)}:${String(d.txid)}:${String(d.k)}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(d);
@@ -1387,16 +1385,11 @@
     return out;
   }
 
-  function olderHeldUnknown(f) {
-    return Boolean(f && f.firstNext !== null && f.scanKey !== f.listedKey);
-  }
-
   function renderFaucet() {
     const slot = document.getElementById("faucet-slot");
     if (!slot) return;
     const held = heldDeposits(s.funds);
-    const hide = held.some((d) => noAssetBalance(s.balance, d.asset))
-      || (olderHeldUnknown(s.funds) && noAssetBalance(s.balance, FUNDS_ASSET));
+    const hide = held.some((d) => noAssetBalance(s.balance, d.asset));
     const show = Boolean(s.market && s.market.faucet === true) && !hide;
     if (!show) {
       slot.replaceChildren();
@@ -1773,7 +1766,8 @@
           el("p", { id: "funds-limits", "aria-label": "Withdrawal limits" }))),
       el("section", { "aria-label": "Held transfers", id: "held-block", hidden: "" },
         el("h4", { text: "Held deposits" }),
-        el("ul", { id: "held-deposits", "aria-label": "Held by the exchange", class: "list" })),
+        el("ul", { id: "held-deposits", "aria-label": "Held by the exchange", class: "list" }),
+        el("p", { id: "held-older-note", hidden: "", text: "Older deposits are not checked here; see History." })),
       el("section", { "aria-label": "Funds history" },
         el("h4", { text: "Funds history" }),
         el("p", { id: "pending-more" }),
@@ -1789,8 +1783,8 @@
   function startFunds() {
     stopFunds();
     if (s.leaving || (!mainnet() && !certification())) return;
-    const f = { rails: null, railsAt: "", railsStale: false, address: null, shown: null, pendingSince: null, first: null, firstKey: "", listedKey: "", firstNext: null,
-      older: [], next: null, held: [], scanKey: null, scanAt: 0, scanBusy: false, goodAt: "", interval: FUNDS_POLL_MS, polling: false, olderBusy: false, timer: null, staleTimer: null,
+    const f = { rails: null, railsAt: "", railsStale: false, address: null, shown: null, pendingSince: null, first: null, firstKey: "",
+      older: [], next: null, goodAt: "", interval: FUNDS_POLL_MS, polling: false, olderBusy: false, timer: null, staleTimer: null,
       w: null, wFirst: null, wKey: "", wOlder: [], wNext: null, wOlderBusy: false, resolving: false };
     s.funds = f;
     f.w = lockable() ? intentView("") : { view: "nolocks" };
@@ -1915,47 +1909,8 @@
       renderAddress(f);
     }
     syncWithdraw(f);
-    maybeScanHeld(mine, f);
     resolveFromHistory(mine, f);
     return true;
-  }
-
-  function maybeScanHeld(mine, f) {
-    if (!f || typeof f.firstNext !== "string" || f.goodAt === "" || f.scanBusy) return;
-    const key = f.listedKey;
-    if (f.scanKey === key && Date.now() - f.scanAt < HELD_SCAN_MS) return;
-    f.scanBusy = true;
-    scanHeld(mine, f, key, f.firstNext);
-  }
-
-  async function scanHeld(mine, f, key, before) {
-    const held = [];
-    try {
-      while (before !== null) {
-        let r;
-        try {
-          r = await request("GET", `/v1/deposits?limit=${HELD_PAGE}&before=${encodeURIComponent(before)}`);
-        } catch (e) {
-          return;
-        }
-        if (s !== mine || s.funds !== f || !fundsRead(r)) return;
-        if (r.data.account !== mine.account) {
-          sessionEnded();
-          return;
-        }
-        for (const d of Array.isArray(r.data.deposits) ? r.data.deposits : []) {
-          if (d && d.state === "suspense") held.push(d);
-        }
-        before = typeof r.data.next === "string" ? r.data.next : null;
-      }
-    } finally {
-      f.scanBusy = false;
-    }
-    if (s !== mine || s.funds !== f || f.listedKey !== key) return;
-    f.held = held;
-    f.scanKey = key;
-    f.scanAt = Date.now();
-    renderDeposits(f);
   }
 
   function renderRails(f) {
@@ -2105,17 +2060,10 @@
     const more = data.pending_more === true;
     const key = JSON.stringify([pending, listed, next, more]);
     if (key === f.firstKey) return;
-    const listedKey = JSON.stringify([listed, next]);
     f.firstKey = key;
-    f.listedKey = listedKey;
     f.first = { pending, listed, more };
-    f.firstNext = next;
     f.older = [];
     f.next = next;
-    if (next === null) {
-      f.held = [];
-      f.scanKey = listedKey;
-    }
     renderDeposits(f);
   }
 
@@ -2189,6 +2137,8 @@
     const held = heldDeposits(f);
     block.hidden = held.length === 0;
     list.replaceChildren(...held.map((d) => depositLine(d, false)));
+    const note = document.getElementById("held-older-note");
+    if (note) note.hidden = f.next === null;
   }
 
   function renderDeposits(f) {
