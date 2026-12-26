@@ -114,7 +114,9 @@ It refuses, and makes no transfer, when any of these holds:
 7. The use gate (V3) has no recorded approval naming this journal's launch hash.
 8. Issues #518 and #521 are not closed by a merged change or a recorded owner decision (plan gate
    10; see V12).
-9. Gate 13's 24 hours of clean reconciliation on the zero-funded journal are not in the journal.
+9. Gate 13's 24 hours of clean reconciliation on the zero-funded journal are not in the journal,
+   or the journal has no clean current reconciliation for each asset within the last hour and
+   five minutes.
 10. The owner's go for that one transfer is not recorded (V3).
 11. Either rehearsal has not passed: the dress rehearsal on both rails (section 5, row All) or the
     recovery rehearsal (V14; plan gate 12).
@@ -734,36 +736,51 @@ the single time every age and future check compares against.
   `quoting_bot` (`configured`, `running`, `holds_key`, each bool), `max_fee_per_gas_wei` (int at
   least 0, V16.3's F), `release` (non-empty string: the stack's exact release identifier).
 - `journal.json` (the funding slice, S3): `generation` (32 lowercase hex: the active chain's
-  generation), `launch_hash` (64 lowercase hex), `last_seq` (int), `enrolled_accounts` (list of
-  strings), `launch_limits` and each `limits_changes[].limits` (`BTC` and `USDT`, each
-  `deposit_day`, `day`, `exchange_day`, `net` as ints), `limits_changes` (list of `{seq, limits}`
-  in record order), and `reconciliations` (list of `{time, clean, asset, holdings, cut}`). `asset`
-  is `BTC`, `USDT` or `ETH`; `holdings` is an int; `cut` is `{gen (32 lowercase hex), seq (int)}`,
-  the journal position the cut names. A `limits_changed` narrows when both assets' caps are at or
-  under the previous limits and at least one is lower. The launch limits and the limits in force
-  are at or under V15.1's caps (proposed 50,000 sat and 20,000,000 micro-USDT). A `limits_changed`
-  at a `seq` above `last_seq` is not committed and refuses (V2.5). Gate 13 (V2.9) needs, for each
-  of `BTC`, `USDT` and `ETH`, clean records with `holdings` 0 whose cuts name the active
-  generation and are at or under `last_seq` (non-decreasing per asset), covering at least 24 hours
-  with consecutive records, and the latest record, at most 1 hour 5 minutes apart from the
-  previous record or from `now`.
-- `funding.json` (the funding slice, S3): `transfer_id` (string), `btc_house_sat`,
-  `btc_deposit_sat`, `usdt_house_micros`, `usdt_deposit_micros`, `eth_house_wei` (ints). Each
-  amount is at or under V16.1's allocation (BTC house and deposit 30,000 sat each, USDT house and
-  deposit 20,000,000 micro-USDT each, ETH house 5,000,000,000,000,000 wei); over refuses (V2.6;
-  the ETH house ceiling is also V4.6's). The preflight prices the totals (V16.1) at BTC = the
-  highest of both sources' `btc_reference` and `btc_hour_high`, ETH = the higher of both sources'
-  `eth`, USDT = 1; a source older than 5 minutes, in the future, missing or named by both inputs
-  is no price. V16.3's 111,000 × F is at or under both 0.005 ETH and the planned `eth_house_wei`.
+  generation), `launch_hash` (64 lowercase hex), `last_seq` (int), `chain_segments` (list of
+  `{generation, first_seq, last_seq}` in active-chain sequence order, contiguous from 1 to
+  `last_seq`, the last segment the active generation; inherited segments keep their original
+  generation, 001n), `enrolled_accounts` (list of strings), `launch_limits` and each
+  `limits_changes[].limits` (`BTC` and `USDT`, each `deposit_day`, `day`, `exchange_day`, `net`
+  as ints), `limits_changes` (list of `{seq, limits}` in record order), `reconciliations` (list
+  of `{time, clean, asset, holdings, cut, record}`: the Gate 13 zero-funded rehearsal records)
+  and `current_reconciliations` (the same item shape: the journal's current reconciliation).
+  `asset` is `BTC`, `USDT` or `ETH`; `holdings` is an int. `cut` and `record` are `{gen (32
+  lowercase hex), seq (int)}`, the journal positions the cut names and the reconciliation
+  record is committed at. A position is on the active chain when a segment has its generation
+  and `first_seq <= seq <= last_seq`. Every reconciliation record in either list is on the
+  active chain, has a `record` seq at or under `last_seq`, and has its `cut` strictly before its
+  `record`; per asset in time order the cuts and the record positions both strictly advance,
+  and no two records of a list share a position. A `limits_changed` narrows when both assets'
+  caps are at or under the previous limits and at least one is lower. The launch limits and the
+  limits in force are at or under V15.1's caps (proposed 50,000 sat and 20,000,000 micro-USDT). A
+  `limits_changed` at a `seq` above `last_seq` is not committed and refuses (V2.5). Gate 13
+  (V2.9) needs, for each of `BTC`, `USDT` and `ETH`, clean `reconciliations` records with
+  `holdings` 0 covering at least 24 hours with consecutive records at most 1 hour 5 minutes
+  apart; the historical records need not end near `now`. `current_reconciliations` needs, for
+  each of `BTC`, `USDT` and `ETH`, clean records (any `holdings`) whose latest is at most 1 hour
+  5 minutes before `now`; after funding has arrived the historical zero-funded records may be
+  older.
+- `funding.json` (the funding slice, S3): `transfer_id` (string) and `transfers`, an object with
+  exactly `btc_house`, `btc_deposit`, `usdt_house`, `usdt_deposit` and `eth_house`, each
+  `{rail, asset, destination, amount}`: `rail` and `asset` are that slot's V1 rail and asset
+  (`BTC/bitcoin`/`BTC`, `USDT/ethereum`/`USDT`, `ETH/ethereum`/`ETH`), `destination` is a
+  non-empty string, and `amount` is an int. Each slot's amount is at or under V16.1's
+  allocation (BTC house and deposit 30,000 sat each, USDT house and deposit 20,000,000
+  micro-USDT each, ETH house 5,000,000,000,000,000 wei); over refuses (V2.6; the ETH house
+  ceiling is also V4.6's). The preflight prices the totals (V16.1) at BTC = the highest of both
+  sources' `btc_reference` and `btc_hour_high`, ETH = the higher of both sources' `eth`, USDT =
+  1; a source older than 5 minutes, in the future, missing or named by both inputs is no price.
+  V16.3's 111,000 × F is at or under both 0.005 ETH and the planned `eth_house` amount.
 - `prices-a.json` and `prices-b.json` (the funding slice's price reader, S3): `source` (string; the
   two must differ), `time`, `btc_reference`, `btc_hour_high`, `eth` (decimal strings).
 - `approval.json` (S1b, kept with the launch hash, V3): `launch_hash`, `approved` (bool), `time`;
   approved must be true, name the journal's launch hash, and not be dated after `now`.
 - `go.json` (the funding slice, S3, one per transfer, V3): `transfer_id`, `terms_hash` (64
-  lowercase hex: SHA-256 of the UTF-8 bytes of the compact JSON object of the funding's six fields
-  with keys sorted and `,` and `:` separators), `launch_hash` (64 lowercase hex, the journal's),
-  `go` (bool), `time`; go must be true, name the funding's `transfer_id` and `terms_hash` and the
-  journal's `launch_hash`, and not be dated after `now`.
+  lowercase hex: SHA-256 of the UTF-8 bytes of the compact JSON object of the funding's
+  `transfer_id` and `transfers` with keys sorted and `,` and `:` separators, binding every
+  transfer's destination, rail, asset and amount), `launch_hash` (64 lowercase hex, the
+  journal's), `go` (bool), `time`; go must be true, name the funding's `transfer_id` and
+  `terms_hash` and the journal's `launch_hash`, and not be dated after `now`.
 - `rehearsals.json` (the rehearsal tooling, plan gates 11 and 12): `dress` and `recovery`, each
   `{passed (bool), release (non-empty string), time}`; each passed, for the stack's exact
   `release`, and not dated after `now`.
