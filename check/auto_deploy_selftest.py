@@ -135,8 +135,8 @@ elif args[:1] == ["api"]:
         save()
         print(json.dumps(list(reversed(d["statuses"]))))
     elif method == "POST" and parts == ["deployments"] and not q:
-        if not re.fullmatch(r"[0-9a-f]{{40}}", str(body.get("ref"))) or body.get("environment") != "pilot" or body.get("required_contexts") != [] or body.get("auto_merge") is not False:
-            die(f"HTTP 422: the deployment is not for one commit in pilot with no required contexts and no auto merge: {{body}}")
+        if not re.fullmatch(r"[0-9a-f]{{40}}", str(body.get("ref"))) or body.get("environment") != "pilot" or body.get("required_contexts") != [] or body.get("auto_merge") is not False or len(body.get("description") or "") > 140:
+            die(f"HTTP 422: the deployment is not for one commit in pilot with no required contexts and no auto merge and a description of at most 140 characters: {{body}}")
         d = {{"id": 500 + len(st["deployments"]), "sha": body["ref"], "ref": body["ref"], "environment": "pilot", "task": body.get("task", "deploy"),
              "description": body.get("description"), "payload": body.get("payload", {{}}), "statuses": []}}
         st["deployments"].append(d)
@@ -612,6 +612,31 @@ def a_reviewed_stop_deploys_with_no_dispatch_and_no_issue(tmp):
             or "NOTE stack-unit:" not in (desc or "") or "NOTE host-commands:the-stack-s-settings:" not in (desc or "") \
             or len(deps) != 1 or deps[0][1] != ["in_progress", "success"]:
         problems.append(f"a reviewed stop should deploy once with its NOTE lines in the run log and deployment description, with no dispatch and no issue: {rc} {out[-300:]} {desc} {deps} {issues}")
+    return problems
+
+
+def a_reviewed_stop_description_fits_the_deployment_api(tmp):
+    problems = []
+    r = Rig(tmp / "desc-cap")
+    r.touch("auto-said", "AUTO stack\nNOTE stack-unit: " + "x" * 100 + "\nNOTE chrony: " + "y" * 100 + "\n")
+    r.touch("auto-rc", "0")
+    rc, out = r.go()
+    calls = r.calls("pilot-rollout.sh")
+    deps = r.state()["deployments"]
+    desc = deps[0].get("description") if deps else None
+    if rc != 0 or len(calls) != 1 or len(deps) != 1 or not isinstance(desc, str) or len(desc) > 140 \
+            or "NOTE stack-unit:" not in desc or "NOTE chrony:" not in desc:
+        problems.append(f"a reviewed stop whose NOTE lines exceed 140 characters should still record a deployment with a description within the API limit naming each stop: {rc} {desc!r} {out[-300:]}")
+    q = Rig(tmp / "desc-cap-long")
+    long_name = "host-commands:" + "a" * 70
+    q.touch("auto-said", "AUTO stack\nNOTE stack-unit: the unit changes\nNOTE " + long_name + ": the task changes\n")
+    q.touch("auto-rc", "0")
+    rc, out = q.go()
+    calls = q.calls("pilot-rollout.sh")
+    deps = q.state()["deployments"]
+    desc = deps[0].get("description") if deps else None
+    if rc != 0 or len(calls) != 1 or len(deps) != 1 or not isinstance(desc, str) or len(desc) > 140 or "NOTE stack-unit:" not in desc:
+        problems.append(f"a reviewed stop with a very long stop name should still fit the deployment description within 140 characters: {rc} {desc!r} {out[-300:]}")
     return problems
 
 
@@ -1322,7 +1347,8 @@ def the_workflow_has_no_accept_input(tmp):
 
 
 CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed,
-         a_reviewed_stop_deploys_with_no_dispatch_and_no_issue, a_blocking_stop_opens_one_plan_issue_per_head,
+         a_reviewed_stop_deploys_with_no_dispatch_and_no_issue, a_reviewed_stop_description_fits_the_deployment_api,
+         a_blocking_stop_opens_one_plan_issue_per_head,
          a_plan_issue_does_not_stop_a_later_head, an_old_plan_halt_issue_does_not_stop_a_run, the_runner_closes_no_issue,
          a_classifier_error_opens_a_plan_issue_not_a_halt, a_failed_rollout_still_opens_a_halt_that_blocks,
          stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
@@ -1353,7 +1379,7 @@ def main():
     print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue and ignores legacy plan halts; "
           f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; finds the stack release across pages and never falls back once deployments exist; "
           f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, and ends 1 with no halt on failed evidence or a failed snapshot run, never starting one twice; "
-          f"deploys a reviewed stop with NOTE lines and no issue, opens one per-head deploy-plan issue for a blocking stop or classifier error, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
+          f"deploys a reviewed stop with NOTE lines and no issue and a fitted deployment description, opens one per-head deploy-plan issue for a blocking stop or classifier error, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"keeps the full log on the runner and only scrubbed step lines in the Actions log; a failure, a breach or a log that could not be written opens a halt with the rollout id, the step, a reason code, the run link and the log path and nothing more; "
           f"deploy-pilot.yml runs only for main with no accept input; and it deploys a reviewed real unit and chrony change with notes through the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
 
