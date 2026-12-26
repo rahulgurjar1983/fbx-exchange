@@ -2046,6 +2046,42 @@ async fn a_late_rebuild_at_one_record_lets_the_pace_double_again() {
 }
 
 #[tokio::test]
+async fn a_pace_cut_to_one_record_grows_again_while_each_definition_takes_over_a_third_of_the_bound()
+ {
+    let w = world().await;
+    let store = w.store();
+    let (mut db, r, _) = appended(&w, 20).await;
+    let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect("reconcile");
+    db.plant_rebuilds_for_test(vec![
+        RebuildPlant {
+            parse_each: Duration::from_secs(2),
+            ..RebuildPlant::default()
+        },
+        RebuildPlant {
+            fixed: B / 3 + fbx_budget::TICK,
+            ..RebuildPlant::default()
+        },
+    ]);
+    while archiver.acknowledged() != Some(head(&r)) {
+        let _ = archiver.step(&mut db, &store).await;
+    }
+    let mut sizes = Vec::new();
+    let mut first = 1;
+    while let Some((_, last)) = db.segment_row(first).await.expect("the row") {
+        sizes.push(last - first + 1);
+        first = last + 1;
+    }
+    assert!(
+        sizes.len() < r.len() / 2,
+        "after a late rebuild at one record, definitions that each commit in over a third but \
+         under half of the bound grow the pace again, so 20 records take fewer than 10 \
+         definitions: {sizes:?}"
+    );
+}
+
+#[tokio::test]
 async fn the_rebuilt_metadata_is_that_of_the_segment_bytes() {
     let v: serde_json::Value = serde_json::from_str(include_str!(
         "../../fbx-journal/tests/record_lines_format2.json"
