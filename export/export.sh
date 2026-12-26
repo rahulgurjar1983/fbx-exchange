@@ -20,15 +20,22 @@ else
   mkdir -p "$out"
 fi
 
+out="$(cd -- "$out" && pwd -P)" || die "cannot enter output directory $2"
 out_id="$(find "$out" -maxdepth 0 -printf '%D:%i')"
 work=""
 stage=""
+moved=()
 cleanup() {
-  local status=$?
+  local status=$? m
   if [ -n "$work" ]; then
     rm -rf "$work"
   fi
   if [ -d "$out" ] && [ "$(find "$out" -maxdepth 0 -printf '%D:%i' 2>/dev/null || true)" = "$out_id" ]; then
+    if [ "$status" -ne 0 ] && [ "${#moved[@]}" -gt 0 ]; then
+      for m in "${moved[@]}"; do
+        rm -rf -- "$out/$m"
+      done
+    fi
     if [ -n "$stage" ] && [ -e "$stage" ]; then
       rm -rf -- "$stage"
     fi
@@ -115,7 +122,12 @@ git --git-dir="$work/tree.git" --work-tree="$stage" add -A -f
 hash="$(git --git-dir="$work/tree.git" write-tree)"
 added="$(find "$out" -mindepth 1 -maxdepth 1 ! -name "${stage##*/}" -print -quit)"
 [ -z "$added" ] || die "$out gained entries while the export ran: $added"
-(cd "$stage" && find . -mindepth 1 -maxdepth 1 -exec mv -t "$out" -- {} +)
+while IFS= read -r -d '' entry; do
+  name="${entry#./}"
+  [ ! -e "$out/$name" ] && [ ! -L "$out/$name" ] || die "$out gained entries while the export ran: $name"
+  mv -n -T -- "$stage/$name" "$out/$name" || die "cannot move $name into $out"
+  moved+=("$name")
+done < <(cd "$stage" && find . -mindepth 1 -maxdepth 1 -print0)
 rmdir -- "$stage"
 when="$(git show -s --format=%ct "$commit")"
 chmod 755 "$out"
