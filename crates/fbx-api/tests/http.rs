@@ -322,10 +322,12 @@ async fn parts() -> Parts {
 }
 
 /// Parts whose writers hold the 5 s [`LEASE`], for a test that restarts its writer or needs it
-/// to renew often (#317).
+/// to renew often, on a frozen lease clock (#317): no lease lapses however long the host takes,
+/// and [`wait_for_lease`] ends a dropped writer's lease by moving the clock past it.
 async fn short_lease_parts() -> Parts {
     let mut p = parts().await;
     p.lease = LEASE;
+    fbx_test_db::freeze_lease_clock(&p.journal_admin).await;
     p
 }
 
@@ -1266,6 +1268,7 @@ async fn journal_recovered_with_creation(
     p: &Parts,
     create: u8,
 ) -> (Generation, usize, u64, Option<Key>) {
+    fbx_test_db::freeze_lease_clock(&p.journal_admin).await;
     let mut first = if create > 0 {
         format_2_writer(p).await
     } else {
@@ -1310,7 +1313,7 @@ async fn journal_recovered_with_creation(
         (creation, Vec::new())
     };
     drop(first);
-    wait_for_lease().await;
+    wait_for_lease(&p.journal_admin).await;
     if create == 1 {
         let admin = connect(&p.journal_admin).await;
         let tail = i64::try_from(parent.position.seq()).expect("a sequence in range");
@@ -1337,7 +1340,7 @@ async fn journal_recovered_with_creation(
     let recovery_seq = recovery.position.seq();
     db.append(&[recovery]).await.expect("append");
     drop(db);
-    wait_for_lease().await;
+    wait_for_lease(&p.journal_admin).await;
     (g2, in_g1, recovery_seq, creation)
 }
 
@@ -1891,7 +1894,7 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
     }
     let acknowledged = first.head().seq();
     drop(first);
-    wait_for_lease().await;
+    wait_for_lease(&p.journal_admin).await;
     let db = JournalDb::connect(&p.journal_url, "second", LEASE)
         .await
         .expect("the lease is free");
@@ -5017,7 +5020,7 @@ async fn ff_opening_server(sessions: &Sessions, journaled: bool) -> Server {
             .await
             .expect("opened under format 1");
         drop(first);
-        wait_for_lease().await;
+        wait_for_lease(&p.journal_admin).await;
         let db = JournalDb::connect(&p.journal_url, "http", p.lease)
             .await
             .expect("the lease is free");
@@ -5273,7 +5276,7 @@ async fn a_provision_interrupted_by_a_restart_activates_the_same_key_once() {
     ).await.expect("stop writer connections");
     let Server { parts, .. } = s;
     drop(keys);
-    wait_for_lease().await;
+    wait_for_lease(&parts.journal_admin).await;
     parts.cut.mend();
     let s = Box::pin(serve_on(parts, Arc::new(SystemClock::with_health(HEALTHY)))).await;
     wait_for_active(&s, made.id).await;
@@ -5561,7 +5564,7 @@ async fn a_lost_response_makes_no_duplicate() {
         &[&p.s.parts.role],
     ).await.expect("stop writer");
     let Server { parts, .. } = p.s;
-    wait_for_lease().await;
+    wait_for_lease(&parts.journal_admin).await;
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
         p.cookie.clone(),
@@ -6026,7 +6029,7 @@ async fn pending_scope_change_resumed_after_restart_is_journaled_once() {
         &[&p.s.parts.role],
     ).await.expect("stop writer");
     let Server { parts, .. } = p.s;
-    wait_for_lease().await;
+    wait_for_lease(&parts.journal_admin).await;
     parts.cut.mend();
     let writer = format_2_writer(&parts).await;
     parts.cut.cut();
@@ -6202,7 +6205,7 @@ async fn at_a_start_a_key_the_store_revoked_is_revoked_in_the_journal_too() {
     connect(&s.parts.journal_admin).await.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()", &[&s.parts.role]).await.expect("stop writer");
     let Server { parts, .. } = s;
     drop(keys);
-    wait_for_lease().await;
+    wait_for_lease(&parts.journal_admin).await;
     let s = Box::pin(serve_on(parts, Arc::new(SystemClock::with_health(HEALTHY)))).await;
     assert_eq!(revoked_count(&s, made.id).await, 1);
 }
@@ -6371,12 +6374,10 @@ async fn after_a_recovery_a_surviving_creation_stays_creating_until_its_record_i
     assert_eq!(status, 200, "{answer}");
 }
 
-async fn wait_for_lease() {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
-    )]
-    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+/// Ends a dropped writer's 5 s lease by moving the lease clock of the journal `journal_admin`
+/// reaches past it, so the next writer takes it at once (#166, #317).
+async fn wait_for_lease(journal_admin: &str) {
+    fbx_test_db::advance_lease_clock(journal_admin, LEASE + Duration::from_millis(500)).await;
 }
 
 #[tokio::test]
@@ -7142,7 +7143,7 @@ async fn restored_deposit_address_stays_pending_until_verified() {
     writer.snapshot(now_micros()).await.expect("snapshot");
     archive_all(&mut writer).await;
     drop(writer);
-    wait_for_lease().await;
+    wait_for_lease(&p.journal_admin).await;
     let db = JournalDb::connect(&p.journal_url, "restored", p.lease)
         .await
         .expect("lease");
@@ -7199,7 +7200,7 @@ async fn recovered_deposit_address_stays_pending_until_new_generation_is_verifie
         .clone();
     let parent = Checkpoint::new(parent_record.position, parent_record.hash().expect("hash"));
     drop(writer);
-    wait_for_lease().await;
+    wait_for_lease(&p.journal_admin).await;
     let mut db = JournalDb::connect(&p.journal_url, "recovery", p.lease)
         .await
         .expect("lease");
@@ -7216,7 +7217,7 @@ async fn recovered_deposit_address_stays_pending_until_new_generation_is_verifie
     let checkpoint = Checkpoint::new(recovery.position, recovery.hash().expect("hash"));
     db.append(&[recovery]).await.expect("append");
     drop(db);
-    wait_for_lease().await;
+    wait_for_lease(&p.journal_admin).await;
     let db = JournalDb::connect(&p.journal_url, "restored", p.lease)
         .await
         .expect("lease");
@@ -7531,13 +7532,13 @@ async fn address_waiting_for_archive_is_pending_after_recovery() {
         let record = replacement.records().await.expect("records").last().expect("record").clone();
         let parent = Checkpoint::new(record.position, record.hash().expect("hash"));
         drop(replacement);
-        wait_for_lease().await;
+        wait_for_lease(&recovered.journal_admin).await;
         let mut db = JournalDb::connect(&recovered.journal_url, "recovery", recovered.lease).await.expect("lease");
         let generation = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
         let (_, recovery) = Chain::recover(generation, parent, RecordFormat::Two, Vec::new(), now_micros(), None).expect("recovery");
         db.append(&[recovery]).await.expect("append");
         drop(db);
-        wait_for_lease().await;
+        wait_for_lease(&recovered.journal_admin).await;
         recovered.lease = Duration::from_secs(30);
         let db = JournalDb::connect(&recovered.journal_url, "replacement", recovered.lease).await.expect("lease");
         let mut replacement = Writer::start(db, recovered.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS).await.expect("recovered writer");
@@ -15183,7 +15184,7 @@ async fn restore_from_encoding_4_snapshot(p: &Parts, mut writer: Writer) -> Writ
     archive_all(&mut writer).await;
     let head = writer.head();
     drop(writer);
-    wait_for_lease().await;
+    wait_for_lease(&p.journal_admin).await;
     let db = JournalDb::connect(&p.journal_url, "restored", p.lease)
         .await
         .expect("the lease is free");
