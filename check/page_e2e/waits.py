@@ -3,6 +3,20 @@ import re
 SHOWN_REQUESTS = 12
 SHOWN_CONSOLE = 10
 TOKEN = re.compile(r"[A-Za-z0-9_\-+=]{20,}")
+FUNDS_FRESH = re.compile(r"^Funds last updated (\d\d):(\d\d):(\d\d) UTC; retrying\.$")
+DAY_S = 86400
+
+
+def updated_at(text):
+    match = FUNDS_FRESH.match(text.strip())
+    if not match:
+        raise ValueError(f"not a Funds freshness line: {text!r}")
+    hours, minutes, seconds = (int(part) for part in match.groups())
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def since_updated(text, now):
+    return (now - updated_at(text)) % DAY_S
 
 
 def redact(text):
