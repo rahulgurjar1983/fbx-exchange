@@ -307,8 +307,27 @@ def needs_cases(p):
         yield f"{what} after a green run on the parent", "no", host, p.touched(base, *paths), on_base, ["run 70", base]
     yield "a change to a replaying crate's integration test and example after a green run on the parent", "no", host, p.touched(
         base, "crates/fbx-server/tests/writer.rs", "crates/fbx-io/examples/readback_speed.rs"), on_base, ["run 70"]
-    for what, paths in (("a page-only change, which the rehearsal builds into its front image", ["deploy/front/site/app.css"]),
-                        ("a change to a replaying crate", ["crates/fbx-server/src/lib.rs"]),
+    for what, paths in (("a page-only change to the script and style, which no rehearsal check reads", ["deploy/front/site/app.js", "deploy/front/site/app.css"]),
+                        ("a page-only change to the page, its logo and vendored script", ["deploy/front/site/index.html", "deploy/front/site/logo.svg",
+                                                                                          "deploy/front/site/vendor/qrcode.js"]),
+                        ("a page-only change to the docs, terms, llms.txt and OpenAPI pages the front serves", [
+                            "deploy/front/site/docs/index.html", "deploy/front/site/terms/index.html", "deploy/front/site/llms.txt",
+                            "deploy/front/site/openapi.json"])):
+        yield f"{what} after a green run on the parent", "no", host, p.touched(base, *paths), on_base, ["run 70", base]
+    yield "a new static page file after a green run on the parent", "no", host, p.plant(
+        base, {"deploy/front/site/planted.svg": "<svg/>\n"}), on_base, ["run 70", base]
+    yield "a static page file removed after a green run on the parent", "no", host, p.plant(
+        base, {"deploy/front/site/llms.txt": None}), on_base, ["run 70", base]
+    for what, paths in (("a change to the front proxy's Caddyfile", ["deploy/front/Caddyfile"]),
+                        ("a change to the front image's Dockerfile", ["deploy/front/Dockerfile"]),
+                        ("a change to the script the front image build runs on the page", ["deploy/front/fingerprint.sh"]),
+                        ("a page change mixed with a front proxy change", ["deploy/front/site/app.js", "deploy/front/Caddyfile"]),
+                        ("a page change mixed with a replaying crate change", ["deploy/front/site/app.js", "crates/fbx-server/src/lib.rs"])):
+        yield f"{what} after a green run on the parent", "yes", host, p.touched(base, *paths), on_base, ["run 70", paths[-1]]
+    named = p.plant(base, {"check/upgrade_rehearsal.py": p.text(base, "check/upgrade_rehearsal.py") + "LLMS = ROOT / \"deploy/front/site/llms.txt\"\n"})
+    yield "a static page file the judge script names, changed after a green run on the parent that named it", "yes", host, p.touched(
+        named, "deploy/front/site/llms.txt"), covered_by(green_on(86, named)), ["run 86", "deploy/front/site/llms.txt"]
+    for what, paths in (("a change to a replaying crate", ["crates/fbx-server/src/lib.rs"]),
                         ("a change to the journal crate", ["crates/fbx-journal/src/lib.rs"]),
                         ("a Cargo.lock change", ["Cargo.lock"]),
                         ("a toolchain file change", ["rust-toolchain.toml"]),
@@ -371,7 +390,8 @@ def gate_cases(p):
     other = p.touched(base, "crates/fbx-server/src/lib.rs")
     for what, want, target, release, env in (
             ("a docs-only change, no host release given, so the run's release is not compared", "yes", p.touched(base, "README.md"), other, {}),
-            ("a page-only change", "no", p.touched(base, "deploy/front/site/app.css"), RELEASE, {}),
+            ("a page-only change", "yes", p.touched(base, "deploy/front/site/app.css"), RELEASE, {}),
+            ("a front proxy config change", "no", p.touched(base, "deploy/front/Caddyfile"), RELEASE, {}),
             ("a replaying crate change", "no", p.touched(base, "crates/fbx-server/src/lib.rs"), RELEASE, {}),
             ("a docs-only change, FBX_PILOT_RELEASE naming another release, which only needs-snapshots compares", "yes", p.touched(base, "README.md"), other,
              {"FBX_PILOT_RELEASE": base}),
@@ -452,7 +472,7 @@ def main():
     if fails:
         sys.exit(f"{fails} of {total} cases failed")
     print(f"PASS: ci_release_evidence.sh says yes only for a target on main whose latest FULL run on it or an ancestor is green in every FULL job, "
-          f"with only docs and page paths changed since, and whose newest upgrade-snapshots run on a commit with the same snapshot inputs digest is green and ended within 36 h; needs-snapshots says no only then, and only when the host runs the release that run upgraded from or one with the same inputs; yes otherwise, and fails on a broken API answer, a missing commit or bad arguments ({total} cases, recorded API answers, planted commits on this checkout's HEAD)")
+          f"with only docs and page paths changed since, and whose newest upgrade-snapshots run on a commit with the same snapshot inputs digest (static page files under deploy/front/site left out unless a file the run reads names one; the front's Caddyfile, Dockerfile and fingerprint.sh kept) is green and ended within 36 h; needs-snapshots says no only then, and only when the host runs the release that run upgraded from or one with the same inputs; yes otherwise, and fails on a broken API answer, a missing commit or bad arguments ({total} cases, recorded API answers, planted commits on this checkout's HEAD)")
 
 
 if __name__ == "__main__":
