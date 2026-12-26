@@ -14975,7 +14975,6 @@ async fn reconciliation_consumes_its_cut(
     db: &Client,
     holder: &str,
     token: i64,
-    clock: &Arc<ManualClock>,
 ) -> i128 {
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let head = journal_head(s).await;
@@ -15007,12 +15006,7 @@ async fn reconciliation_consumes_its_cut(
         cut_seq(&cut),
         &holdings,
     );
-    the_hour_turns(s, clock).await;
-    let first = ticking(
-        clock,
-        answered_call(s, "/internal/v1/reconcile", request.clone()),
-    )
-    .await;
+    let first = answered_call(s, "/internal/v1/reconcile", request.clone()).await;
     assert_eq!(first["first"], true, "{first}");
     assert_eq!(first["difference"], "7", "{first}");
     assert_eq!(
@@ -15108,37 +15102,24 @@ async fn a_stale_pair_is_refused(s: &Server, db: &Client, holder: &str, token: i
     );
 }
 
-async fn the_hour_turns(s: &Server, clock: &ManualClock) {
-    let admin = connect(&s.parts.journal_admin).await;
-    let snapshots = || async {
-        journal_records(&admin)
-            .await
-            .iter()
-            .filter(|row| matches!(row.body, Body::Snapshot { .. }))
-            .count()
-    };
-    let before = snapshots().await;
-    clock.advance(fbx_budget::TICK * 2);
-    until("the hour's snapshot is journaled", || async move {
-        (snapshots().await > before).then_some((200, Value::Null))
-    })
-    .await;
-}
-
 #[tokio::test]
 async fn reconciliation_consumes_its_cut_and_cannot_be_repeated() {
     let p = parts().await;
     let writer = custody_address_writer(&p).await;
     let hour = micros_of(fbx_budget::SNAPSHOT_EVERY);
-    let boundary = (now_micros().get() / hour + 2) * hour;
+    let boundary = (now_micros().get() / hour + 1) * hour;
     let clock = Arc::new(ManualClock::new(
-        UtcMicros::new(boundary - micros_of(fbx_budget::TICK)),
+        UtcMicros::new(boundary + micros_of(fbx_budget::TICK)),
         HEALTHY,
     ));
     let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
     let (holder, token) = leased_holder(&s).await;
     let db = connect(&s.parts.journal_admin).await;
-    let owed = reconciliation_consumes_its_cut(&s, &db, holder, token, &clock).await;
+    let owed = ticking(
+        &clock,
+        reconciliation_consumes_its_cut(&s, &db, holder, token),
+    )
+    .await;
     ticking(
         &clock,
         a_stale_pair_is_refused(&s, &db, holder, token, owed),
