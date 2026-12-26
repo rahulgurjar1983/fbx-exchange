@@ -28,7 +28,27 @@ migration, and the one-shot database initialization and exchange install. Keep `
 dedicated, encrypted, kept gp3 EBS volume (provisionally 40 GiB, from the pilot's root size,
 `deploy/aws/terraform/pilot/main.tf:788-807`). Keep `exchange-data` at `/var/lib/fbx` on the same
 money disk, including recovery and archive breach markers. Size it before enablement using §7.
-Fail start before Compose if the volume is absent, wrong, or unexpectedly read-only.
+Make the money systemd unit the entry point for boot, restart and rollout; backup, launch and
+recovery one-shots use the same mount guard with their own permitted launch state. Order the unit
+after and bind it to the dedicated mount and Docker with `BindsTo=` and `After=`. At each start,
+use the rendered bind sources, `findmnt` and `lsblk` to verify the exact EBS volume and filesystem
+identity, read-write mount and paths on that filesystem. Check the pinned launch hash, pending or
+recovery markers and the closed-launch inventory before starting any data service. Only the
+owner-authorized bootstrap can initialize empty storage. Only the fenced recovery path may bring
+up a marked restore, with the rails paused (§4). A late volume leaves the unit stopped until a
+guarded start.
+
+Set `restart: "no"` on every money container, including the inherited PostgreSQL,
+exchange, front and namespace holder. Check actual containers as well as rendered Compose.
+Disable old container restart policies before the first data-bearing start and before reusing
+existing containers. Keep Docker live restore disabled on the node. Supervise restart in
+systemd and route it through the guards. Use long bind syntax
+with `create_host_path: false` for both data paths. The deploy account has no direct Docker start,
+restart or run permission. (`deploy/compose.yaml:19-29,146-191`, `deploy/aws/compose.cert.yaml:15-28`.)
+[Docker restart policies](https://docs.docker.com/engine/containers/start-containers-automatically),
+[Compose bind options](https://docs.docker.com/reference/compose-file/services/#volumes),
+[systemd unit dependencies](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html).
+
 Put releases, runtime secrets, deploy locks and logs in money-specific paths and services.
 Reuse native Bitcoin Core and host chrony. Run the
 keyless custody image with host networking as in 1p §4 and plan slice S3's verifier as a host service,
@@ -73,6 +93,20 @@ The money job waits if required upgrade evidence is absent. Leave the infra safe
 allowlist alone. Owner-reviewed infrastructure provisioning precedes target enablement
 (`deploy/aws/pilot-plan-class.py:70-97`, `deploy/aws/tf-auto.sh:45-66`).
 
+Before either job can write to its host, read the newest deployment and its latest status in
+**both** `pilot` and `money` under the workflow lock. Repeat the check just before recording the
+next deployment and taking the host write path. An unreadable answer, unknown status, missing
+status, queued, pending, in progress, failure or error stops both jobs. A recorded page
+decline that proves it made no host change can resolve as inactive. An empty history is allowed
+only before bootstrap. Money stays disabled until its bootstrap preflight passes. Preserve the
+shared issue gate. For an unresolved deployment, open or reuse the host-unknown halt keyed by target,
+deployment ID and rollout ID. Resolving it requires the owner to check the actual host state, record
+the deployment's real end and verified live release, and close that exact halt. The affected
+target's next preflight checks its live facts against that resolution. An issue close alone or
+`accept` cannot resolve an interrupted write. Confirm each target's deployment has a recorded
+`in_progress` status before its first host write, so a dead runner leaves the shared stop in place.
+(`deploy/aws/auto-deploy.sh:60-128,357-379`, runbook “Automatic deploys”.)
+
 1. Pin full commit `C` from main and promote only on a genuine `pilot` stack success for that exact
    SHA. The driver inspects the intact rollout record after `all --wait`: W8, U7 and all required
    follow-ups must have passed. Any W8R, U7 exit 45 or F1–F3 breach makes that rollout ineligible,
@@ -85,41 +119,57 @@ allowlist alone. Owner-reviewed infrastructure provisioning precedes target enab
    in the pilot deployment payload to find the artifact by deployment ID on that main workflow run.
    Fetch by artifact ID and verify the digest and bindings to the deployment record, latest stack
    status and release digests.
-   Missing, ambiguous or expired proof holds promotion until a full pilot proof can be recorded for
-   that SHA or a newer stack release passes. A page-only main head needs the full pilot stack path
-   before promotion. (`deploy/aws/auto-deploy.sh:60-147,269-322,346-438`,
-   `pilot-rollout.sh:122-135,1277-1334`, `rollout/pilot_release.py:41-58`, runbook “Automatic deploys”.)
+   If Money still needs `C` and that receipt is missing or expired, run the full pilot stack path
+   for `C` before the no-op exit. When the pilot already runs the stack at `C`, confirm the live
+   digests, settings and journal continuity against that recorded release, then allow `from=C`
+   only in this proof path. Use a new rollout and deployment ID, run the same classifier, CI,
+   snapshot and idle gates, and run the full stack rollout including W8, U7 and F1–F3. W1
+   verifies and reuses any immutable ECR images already published for `C`. When only the page
+   runs at `C`, classify from the live stack base with page state included, force the
+   full path, and remove the page override through the existing rollout checks. Publish the new
+   receipt only after those checks pass. A valid receipt avoids another pilot write. Ambiguous
+   evidence holds promotion. (`deploy/aws/auto-deploy.sh:60-147,269-322,346-438`,
+   `rollout/auto_input.py:609-624`, `pilot-rollout.sh:122-135,1277-1334`,
+   `rollout/pilot_release.py:41-58`, runbook “Automatic deploys”.)
 2. Recheck that `C` is still main's head and the pilot receipt is for its current successful stack.
    Read money's last successful stack and compare its SHA, launch hash and live digests with host
    facts. A money success for `C` is a no-op. Otherwise classify the entire change from money's
-   current SHA to `C` with the money settings and run same-SHA CI evidence and the upgrade rehearsal
-   from that money base. Refuse unknown state, missing evidence, wrong target, changed main or a
-   non-ancestor base. For the first start, an owner-declared bootstrap binds the node, empty
-   dedicated volume, exact SHA and reviewed V18 inputs. It uses the same pilot receipt and checks.
-3. Before writing to the host, record `in_progress` in `money`, linking the pilot deployment ID,
-   `C`, from-SHA and rollout ID. Take the money host lock. Hold new custody work and verify the
+   current SHA to `C` with the money settings and require same-SHA CI. Upgrade evidence must
+   cover the actual Money base. Extend `upgrade-snapshots.yml` with a Money dispatch that pins the
+   target, from-SHA and `C`. Keep scheduled and existing pilot dispatches in their pilot queue.
+   Use a separate Money concurrency group so a scheduled pilot run cannot replace a queued Money
+   run. The pilot job dispatches the missing Money rehearsal once for that tuple after it has
+   the pilot receipt. The snapshot job checks out `C`, validates the base against Money's last
+   successful stack, runs the same rehearsals, and records the target, both SHAs and snapshot
+   input digests. Key queued-run lookup and deduplication by target and tuple. Use the completed
+   job's evidence to verify the binding. Preserve pilot's existing snapshot evidence rules and
+   exclude Money runs from pilot evidence. A failed or cancelled matching run holds, and a green
+   run from a different pilot base cannot clear the Money gate. Recheck the tuple and live base before any Money write. Refuse unknown
+   state, wrong target, changed main or a non-ancestor base. For the first start, use the same
+   pilot receipt and a bootstrap proof from empty storage. The owner declaration binds the node,
+   dedicated volume, exact SHA and reviewed V18 inputs. (`.github/workflows/upgrade-snapshots.yml:39-57`,
+   `check/ci_release_evidence.py:335-399`.)
+3. Record `in_progress` in `money` as above, linking the pilot deployment ID, `C`, from-SHA and
+   rollout ID. Take the money host lock. Hold new custody work and verify the
    archive covers the exposed addresses and all authorized or prepared attempts. If a signing or
    broadcast step is unresolved, wait for custody to account for it before restart. Reuse W1's
    exact exchange, front and PostgreSQL digests and the release-pinned Kratos image. Pull by digest
    and confirm the running images. The verifier and custody slices supply their separately pinned
    components. Reuse rollout fact collection, backup, migration checks, readiness and snapshot
-   follow-up, with money-specific route and
-   identity proofs. Keep the journal, volume, generation, launch hash, identity and oldest held
+   follow-up, with money-specific route and identity proofs. Keep the journal, volume, generation, launch hash, identity and oldest held
    backup across restart. Use loopback read-only probes and the owner's established identity in
    rehearsal, with no temporary user or invite. Record `success` only when continuity, readiness,
    backup freshness and post-restart archive proofs pass. Record a failure and a `deploy-halt` on
-   any failed step, breach, interrupted write or log loss. Keep the repository-wide halt on
-   purpose. An open money failure blocks subsequent pilot and money mutations, because the two
-   targets share the release workflow and require an owner to resolve unknown host state. An open
-   pilot failure blocks both as well (`auto-deploy.sh:116-128,427-438`). Keep the logs private,
-   publish only fixed proof lines and IDs. The owner inspects and records actual host state before
-   closing a halt.
+   any failed step, breach, interrupted write or log loss when the runner can report it. A fresh
+   runner enforces the shared stop from deployment state even if cancellation prevented issue
+   creation. Keep the logs private and publish only fixed proof lines and IDs.
+   (`auto-deploy.sh:116-128,427-438`.)
 
 | Stop class | Disposition on money |
 | --- | --- |
 | `record-format`, `launch-terms`, `wipe`, `sign-up` (including qualified names), any `unclassifiable*` | Never accepted via `accept`. Carry forward `rollout/auto_input.py:53-65,624-634`. The approved V18 bootstrap is a ceremony. A running money journal cannot change its terms, format or snapshot format switches through this pipeline. |
 | `faucet`, `invite`, `bot`, `server-side-key` (including qualified names) | Never accepted. Inspect committed templates, inputs and rendered settings, files, mounts, units and container environment before mutation and check live state again after restart. Refuse any faucet, certification liquidity/key command, invite file or setting, quoting bot process or credential, or server-side spending, seed, signer or operator key configuration. Internal TLS and storage credentials are separately allowlisted and are never wallet or operator keys. (1zzh V2, V9, V18.) |
-| Any non-plan halt, wrong or unknown target, missing evidence or policy drift | Cannot be accepted. Add optional `workflow_dispatch` string inputs `accept_money` (exact comma-separated stop names) and `money_sha` (full SHA `C`). Require both, on main, with pilot `accept` empty. While that money plan halt is open, the pilot job can only return an existing eligible receipt for `C`. Money reclassifies and passes that one target/SHA halt if no other halt is open. A pilot `accept` and closing a halt cannot waive money's preflight. (`.github/workflows/deploy-pilot.yml:10-18`, `auto-deploy.sh:83-128,419-438`.) |
+| Any non-plan halt, wrong or unknown target, missing evidence or policy drift | Cannot be accepted. Add optional `workflow_dispatch` string inputs `accept_money` (exact comma-separated stop names) and `money_sha` (full SHA `C`). Require both, on main, with pilot `accept` empty. While that money plan halt is open, the pilot job can only return an existing eligible receipt for `C`. Money reclassifies and passes that one target/SHA halt if no other halt is open. If that receipt is gone, the owner can close the stale plan halt to let pilot re-prove `C`; Money still reclassifies and any stop needs fresh acceptance. A pilot `accept` cannot waive money's preflight. (`.github/workflows/deploy-pilot.yml:10-18`, `auto-deploy.sh:83-128,419-438`.) |
 
 Every deploy rolls forward. A pilot wipe still requires the owner. Money has no wipe or rollback
 step. Neither target automatically opens sign-up. Keep every `/var/backups/fbx-*` directory.
@@ -159,13 +209,31 @@ session resumption, default shell or operator tunnel documents, ECR, S3, KMS, pa
 IAM mutation or Terraform. SSH encrypts the deployment stream inside Session Manager. Record
 session events and host rollout facts as evidence. [SSH session policy](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-getting-started-enable-ssh-connections.html), [session owner policy](https://docs.aws.amazon.com/systems-manager/latest/userguide/getting-started-restrict-access-examples.html), [SSM authorization keys](https://docs.aws.amazon.com/service-authorization/latest/reference/list_ssm.html).
 
-Provision distinct, scoped host permissions for pulling the approved ECR repositories, the money
-writer and verifier, and the money database backup. Keep the node's explicit deny on parameter
-reads (`deploy/pilot/terraform/node.tf:65-85`). Use IMDSv2. For bridged exchange and PostgreSQL
-credential access, reuse the guarded hop-limit-2 pattern from 1zze §6a, installing the deny before
-the hop limit changes and restricting access to the two writer services' network. Restrict native
-process access by service identity. Prove front, Kratos, unrelated containers and custody cannot
-obtain AWS credentials, and the verifier identity can read its archive inputs without write access.
+Provision scoped permissions for ECR pulls, the archive writer and the database backup. Keep
+the node's explicit deny on parameter reads (`deploy/pilot/terraform/node.tf:65-85`). Use IMDSv2
+with the IPv6 endpoint disabled. Install the host's default metadata deny before enabling hop
+limit 2, following 1zze §6a. Allow the service identities that need it, including SSM Agent and
+the ECR pull path. Give the verifier a scoped identity to read its S3 inputs and deny it direct IMDS.
+
+Keep the front and exchange's shared namespace for the exchange's loopback API
+(`deploy/aws/compose.cert.yaml:31,45`, `crates/fbx-api/src/main.rs:1829-1849`). A bridge allow
+rule admits both, so add a default-deny IMDS OUTPUT policy **inside** that namespace. Use
+`iptables -m owner --uid-owner` to allow only the fixed exchange UID. Pin Caddy's distinct
+unprivileged UID, separate PID namespace, dropped capabilities and no-new-privileges setting.
+Give Caddy no credential files, credential endpoint, Docker socket or metadata proxy. Apply the
+same deny-by-default rule in the PostgreSQL and install namespaces, with only the required
+pgBackRest and install identities allowed. Use inert namespace holders as in the cert overlay
+so the rules are present before any of these processes start. One-shot backup helpers use the
+same guarded paths. Reload and verify the policy before starting services after a namespace
+replacement or restart. Missing rules or identity drift holds start. (`deploy/front/Dockerfile:11-16`, 1zze §6a.)
+[Debian iptables owner match](https://manpages.debian.org/trixie/iptables/iptables-extensions.8.en.html).
+
+After cold boot and Docker restart, probe from inside each service as its effective UID.
+The exchange and install reach the archive and PostgreSQL completes WAL archive and backup.
+Caddy, the namespace holders, Kratos, custody and an unrelated container cannot fetch a token
+or credentials on any attached network. The verifier is denied IMDS, reads the replica using its
+scoped credentials and is denied writes. Prove front HTTPS still works. Report probe outcomes
+without credential contents.
 
 ## 4. Backup and recovery
 
@@ -188,9 +256,25 @@ unseal after a backup. Device seed and passphrase recovery remains offline under
 
 Rehearse V14 and plan gate 12 on a fresh private money-shaped host and blank volume with the exact
 release and real restore path, disabled broadcast and no funds. Fence old credentials and leases.
-Keep the old volume as evidence. Restore pinned secrets, write the recovery marker before database
-restore, then restore through newest continuous WAL. Catch up from verified records and audit from
-genesis. Keep all rails paused.
+Keep the old volume as evidence. Under the mount and rollout lock, verify the actual mounted EBS
+volume and filesystem against the recovery declaration in §1. Inspect the canonical sources of
+the rendered PostgreSQL and exchange-data binds. Require both directories to exist on that mount
+and be empty, including hidden entries, and the project to be stopped. Refuse symlinks, nested
+mounts and root-filesystem fallback. Verify the pinned repository and stanza. Do these checks
+before any container writes the recovery marker. Use the pinned secrets, mark exchange-data,
+then restore the cluster. The named-volume check in `deploy/recovery/restore-database.sh:9-15`
+is for the pilot path.
+
+For a healthy repository use newest continuous WAL. Plant delete markers over required backup
+and WAL keys in the rehearsal repository. Show that current-view `newest` cannot supply the required cut.
+From independently retained backup evidence and repository version timestamps, pin a trusted UTC
+repository time after the required backup and WAL were present and before the planted markers.
+With an owner recovery identity that can list and read versions, restore with
+`--repo=1 --repo-target-time=<trusted UTC time>` and a separately pinned PostgreSQL recovery
+target within that view. Verify the expected backup and WAL continuity. A missing trusted cut
+holds recovery. Record the database cut and any loss at that cut. Catch up from verified records
+and audit from genesis with all rails paused.
+(`deploy/recovery/restore-database.sh:16-23`, 1zp §§3.4, 3.12.)
 
 Keep an encrypted node-volume snapshot in the backup region, copied on 1p §7's weekly node
 snapshot cadence from the clean, fenced volume in §1. Verify each replacement copy can supply
@@ -199,7 +283,8 @@ passes. For region loss, restore it to a separate node volume, catch up from Bit
 preserving all blocks since birth, and rebuild the wallet from public descriptors only. Compare
 the cut to the independent chain evidence. If no copy has the required history, sync Bitcoin Core
 from peers on recovery storage sized to retain that history through rescans. Rehearse with the
-primary region unavailable and reject a planted history gap even if PostgreSQL restores. (1p
+primary region unavailable throughout, using the regional copies and independent chain sources.
+Reject a planted history gap even if PostgreSQL restores. (1p
 §§7–8, `001p-pilot-host-and-operations.md:190-194,206-212`, 1zzh V14.2–4.)
 
 Audit the rebuilt watch-only ranges and Ethereum indices 0 and 1, and reconcile at one journal position
@@ -207,7 +292,8 @@ and finalized cut per V13. Account for every exposed address, authorization and 
 including V19's outpoints and nonce fences. Restart the laptop under V14.2 and prove it holds no
 signature. Recover or fence every unresolved attempt before two-key resume, prove the recovery
 device can sign from seed and passphrase, and record the restored heads, archive lag and elapsed
-time. Repeat with the primary archive unavailable. (1zzh V14 and its gate table, 1zp §§3.5, 3.8–9, 14.)
+time. Require the full audit, reconciliation, attempt fences and two-key resume on the regional
+restore as well. (1zzh V14 and its gate table, 1zp §§3.5, 3.8–9, 14.)
 
 **Objectives for the rehearsal.** With healthy WAL and archive, budget about 60 seconds of
 identity/session RPO and zero acknowledged journal records lost for host or disk loss after archive
@@ -229,7 +315,8 @@ open-order limit is separate from the single enrolled account in V1.
 
 | Setting | Pilot | Money | Why |
 | --- | --- | --- | --- |
-| Target, paths and mounts | `pilot`, `fbx`, `/opt/fbx`, project volumes on pilot root | `money`, `fbx-money`, separate config/secrets/unit and dedicated EBS paths for PostgreSQL and `/var/lib/fbx` | Keep state, locks and recovery markers isolated. |
+| Target, paths and mounts | `pilot`, `fbx`, `/opt/fbx`, project volumes on pilot root | `money`, `fbx-money`, separate config/secrets/unit and dedicated EBS binds for PostgreSQL and `/var/lib/fbx`. Set `restart: "no"` | Keep state and markers isolated and guard every start (§1). |
+| Instance credentials | Pilot host role, IMDSv2 hop limit 2 | Scoped Money permissions, hop limit 2 with host and per-namespace default denies and fixed service UIDs (§3) | Shared loopback stays usable while Caddy cannot obtain the role. |
 | `FBX_ENVIRONMENT`, faucet, certification liquidity/key command | `certification`, test affordances | `production`, all absent or disabled | V2 and 1m:61-64. `main.rs:700-730` disables faucet and certification key creation in production. `book.rs:751-763,2927-2930` refuses mainnet faucet claims. |
 | `FBX_RETENTION_DAYS`, `FBX_ARCHIVE_EXPIRY_DAYS`, `FBX_LAUNCH_BESIDE` | 1, 2-day test-bucket expiry, beside available for certification wipe (`terraform/pilot/stack.tf:12-13`) | 2557, unset, unset | Keep one production journal and its archive. `crates/fbx-api/src/retention.rs:63-76,129-145` and `main.rs:309-320` refuse the pilot settings. |
 | `FBX_RECORDS_BUCKET` / `FBX_BUCKET`, `FBX_PRIMARY_BUCKET`, `FBX_BACKUP_BUCKET`, archive region/account tuple and position | Test bucket, pilot archive pair configured, `primary` | Money primary and replica only, with their exact region/account tuple, `FBX_BACKUP_POSITION=verifier` | Mainnet refuses `primary` or no verifier source (`crates/fbx-api/src/http.rs:1794-1808`). Production checks distinct locked replicated buckets and no custom endpoint (`main.rs:1765-1825`). |
@@ -288,12 +375,37 @@ enablement. The first backup and long-term journal growth have no measured size 
 
 Write the failing checks in their own commits first, then code. Use wrong builds for Class A,
 adversarial review, production-shaped rehearsal, and owner approval for destructive action or real
-funds. The file references below name existing seams and proposed new files.
+funds. Run the offline checks with the pinned CI tools. Missing PyYAML for the deploy driver or
+Terraform, Ansible or ShellCheck for the node suite is a failed gate. The file references below
+name existing seams and proposed new files.
 
 | Slice | Class and dependencies | Files | Proof |
 | --- | --- | --- | --- |
-| S4a Private node target and resources | A. Money v0 rules, before S4b/S4d enablement. | `deploy/pilot/terraform/{node,network,outputs}.tf`, `tests/node.tftest.hcl`, new `deploy/aws/terraform/money/` using `terraform/pilot/{main,recovery}.tf` and `terraform/production/` as patterns. `deploy/pilot/ansible/node.yml` and `check/iam_param_reads.py`. | `check/pilot_node.sh` and money Terraform mock tests see zero ingress and no public IP, reject a replaced node or wrong volume, prove only the exact instance/document/own-session access, no cross-bucket rights and no SSM parameter reads. The role rehearsal opens a fresh SSH session and denies out-of-scope requests. The disk grows in place during replay with archiving intact. |
-| S4b Stack, identity and settings | A. S4a, V18/S1b and S2 for launch. S3 and the custody slices for enabling their services. | `deploy/compose{,.identity,.backup}.yaml` as bases, new `deploy/aws/compose.money.yaml`, `deploy/aws/money-settings.json`, `deploy/aws/fbx-money.service`, `deploy/aws/ansible/money.yml`, Caddy and Kratos templates patterned on `deploy/aws/{Caddyfile.pilot.j2,kratos.pilot.yml.j2}`. Tests modeled on `check/pilot_compose.py` and `check/pilot_launch_terms_start.py`. | A second enrollment or registration, orphaned invite or key, active legacy service, legacy wallet or readable key backup, missing mount, mixed rails, wrong backup position and a closed launch are refused. The approved empty start, restart and replay preserve one account, one launch, one volume and private listeners under node and backup load. |
-| S4c B1 backup and restore entry | A. S4a–b. | `deploy/compose.backup.yaml`, `deploy/database-backup.sh`, backup/check/seal units under `deploy/aws/`, money recovery Terraform using `deploy/aws/terraform/pilot/recovery.tf`, `deploy/recovery/{restore-database,recover}.sh`, `docs/pilot-runbook.md`; use `check/recovery/rehearsal_selftest.py` and `check/recovery_scripts_selftest.py`. | Failed post-backup check and daily verify surface separately. Stale or broken WAL stops deployment. A blank-volume restore keeps one cluster cut, refuses a foreign repo or volume, catches up to the verified head and remains paused with the closed-volume and backup guards intact. S14 proves the regional node copy, history-gap refusal, full chain audit, device recovery and both elapsed times in §4. |
-| S4d Promote and record the second target | A. S4a–c to enable. Offline classifier and promotion tests can land first. | `.github/workflows/deploy-pilot.yml`, `deploy/aws/auto-deploy.sh`, `deploy/aws/pilot-rollout.sh`, `deploy/aws/rollout/{input,auto_input,compare,pilot_release,release}.py`, `check/ci_jobs.py`, `check/auto_deploy_selftest.py`, `check/auto_input_selftest.py`, `check/pilot_rollout_selftest.py`, `docs/pilot-runbook.md`. | `python3 -I check/auto_deploy_selftest.py` runs the real driver in its temporary git/API rig with host calls recorded. The exact stack receipt produces one money success, including catch-up on a fresh runner after pilot skips. Wrong SHA/digest, page success, W8R/U7 exit 45 with outer success, wait, failure, missing/expired receipt, breach, cancellation or unknown state makes zero money mutations. A money failure holds the next pilot run and a pilot failure holds money. Check job permissions, retries and exact target/SHA dispatch. `python3 -I check/auto_input_selftest.py` produces and validates closed money input for bootstrap and upgrade, and refuses every hard class even with exact acceptance. Cover qualified stops, rendered forbidden settings and the existing pilot cases. |
+| S4a Private node target and resources | A. Money v0 rules, before S4b/S4d enablement. | `deploy/pilot/terraform/{node,network,outputs}.tf`, `tests/node.tftest.hcl`, new `deploy/aws/terraform/money/` using `terraform/pilot/{main,recovery}.tf` and `terraform/production/` as patterns. `deploy/pilot/ansible/node.yml` and `check/iam_param_reads.py`. | `check/pilot_node.sh` and money Terraform mock tests see zero ingress and no public IP, reject a replaced node or wrong volume, prove only the exact instance/document/own-session access, no cross-bucket rights and no SSM parameter reads. The live role rehearsal opens SSH with the pinned instance and document, opens and terminates its own session, and refuses another instance, document or caller's session, Run Command and direct SSH ingress. The owner opens exactly the approved port forwards. An unapproved port, remote host and default shell are refused. The disk grows in place during replay with archiving intact. |
+| S4b Stack, identity and settings | A. S4a, V18/S1b and S2 for launch. S3 and the custody slices for enabling their services. | `deploy/compose{,.identity,.backup}.yaml` as bases, new `deploy/aws/compose.money.yaml`, `deploy/aws/money-settings.json`, `deploy/aws/fbx-money.service`, `deploy/aws/money-guard.sh`, `deploy/aws/money-imds-guard.sh`, `deploy/aws/ansible/money.yml`, Caddy and Kratos templates patterned on `deploy/aws/{Caddyfile.pilot.j2,kratos.pilot.yml.j2}`. Tests modeled on `check/pilot_compose.py` and `check/pilot_launch_terms_start.py`. | A second enrollment or registration, orphaned invite or key, active legacy service, legacy wallet or readable key backup, wrong mount, mixed rails, wrong backup position and a closed launch are refused. `a_cold_boot_without_the_money_disk_writes_nothing` cuts power on the rehearsal host with live containers, withholds EBS and starts Docker before the stack unit. Inspect the retained containers and unmounted root paths. No Money container ran and no bind directories, PostgreSQL data or recovery markers appeared on root. A wrong disk and a late disk stay stopped until a guarded start on the pinned volume; restarting Docker with a pending marker or closed launch also stays stopped. `the_front_cannot_get_the_host_role_after_reboot` runs §3's per-service probes after reboot and Docker restart. Plant the old bridge-only exception to turn the front refusal red. The approved empty start, restart and replay preserve one account, one launch, one volume and private listeners under simultaneous node and backup load. |
+| S4c B1 backup and restore entry | A. S4a–b. | `deploy/compose.backup.yaml`, `deploy/database-backup.sh`, backup/check/seal units under `deploy/aws/`, money recovery Terraform using `deploy/aws/terraform/pilot/recovery.tf`, `deploy/recovery/{restore-database,recover}.sh`, `docs/pilot-runbook.md`; use `check/recovery/{restore_database_selftest.sh,rehearsal_selftest.py}` and `check/recovery_scripts_selftest.py`. | Failed post-backup check and daily verify surface separately. Stale or broken WAL stops deployment. `a_stopped_populated_bind_is_refused_before_marking` plants data in each bind in turn with no named Docker volume and checks zero markers and writes. The blank volume restores all databases at one cut. `trusted_repository_time_recovers_backup_and_wal_hidden_by_delete_markers` proves the older view on real S3 and refuses an untrusted time. S14 loses the primary region and proves full history recovery, finalized reconciliation, attempt fencing, two-key resume, device recovery and both elapsed times in §4. |
+| S4d Promote and record the second target | A. S4a–c to enable. Offline classifier and promotion tests can land first. | `.github/workflows/{deploy-pilot,upgrade-snapshots}.yml`, `deploy/aws/auto-deploy.sh`, `deploy/aws/pilot-rollout.sh`, `deploy/aws/rollout/{input,auto_input,compare,pilot_release,release}.py`, `check/ci_jobs.py`, `check/ci_release_evidence{.py,_selftest.py}`, `check/{auto_deploy,auto_input,pilot_rollout}_selftest.py`, `docs/pilot-runbook.md`. | Run the driver and classifier checks below. The existing pilot cases still pass. |
 | Handoff to S13 and S14 | B for S13 per plan §4, A for S14. S4a–d plus V13 and V14 prerequisites. | `deploy/pilot/terraform/alarms.tf`, existing backup metrics under `deploy/aws/`, `docs/pilot-runbook.md`, 1zzh §5 gate table. | Agent then owner receipts on a planted difference and heartbeat loss. The V14 rehearsal recovers and fences every exposure and signs on the recovery device. Keep the zero-funded 24-hour reconciliation and owner go as gate 13. |
+
+For S4d, `python3 -I check/auto_deploy_selftest.py` runs the real driver in its temporary git/API
+rig with host writes recorded. Cover these cases.
+
+- `cancellation_after_a_money_write_holds_the_fresh_runner`: have the host stand-in write
+  a durable fixture change, then kill the real driver before final status or issue creation.
+  Start with a fresh runner directory and the same API state showing Money `in_progress`.
+  With a newer main head pending, neither target writes and the run records the exact
+  unknown-state halt. Repeat for pilot. A mismatched or merely closed issue still holds.
+  Owner reconciliation allows the next gated run.
+- `a_missing_receipt_reproves_the_same_pilot_stack_sha`: fail receipt upload after pilot success.
+  On retry, run the full same-SHA proof, publish a new receipt and promote exactly once. Repeat
+  with an expired artifact, and with the same SHA initially deployed as page only. The page
+  path never qualifies before the forced stack rollout succeeds.
+- `a_lagging_money_base_needs_its_own_snapshot_proof`: give Money an older release with different
+  snapshot inputs. Green pilot evidence yields zero Money writes. Dispatch and wait for the
+  Money tuple, then promote once it passes. A stale, failed, cancelled or wrong-target run,
+  or a Money base that moves while waiting, leaves the target closed.
+- Wrong SHA or digest, W8R or U7 exit 45 with outer success, wait, failure, breach or unknown state
+  yields zero Money writes. Check job permissions and exact target/SHA acceptance.
+  `python3 -I check/auto_input_selftest.py` validates closed Money inputs for bootstrap and
+  upgrades and refuses every hard class with exact acceptance, including qualified stops and
+  forbidden settings found only in rendered inputs.
