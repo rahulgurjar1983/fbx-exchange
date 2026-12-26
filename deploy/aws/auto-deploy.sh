@@ -36,9 +36,9 @@ deploy_plan() {
   number="$(gh issue list --label deploy-plan --state open --json number,title --limit 1000 2>/dev/null | python3 -I -c '
 import json, sys
 for i in json.load(sys.stdin):
-    if sys.argv[1] in i["title"]:
+    if i["title"] == sys.argv[1]:
         print(i["number"])
-        break' "$sha12" 2>/dev/null)" || stop "could not list the deploy-plan issues"
+        break' "$title" 2>/dev/null)" || stop "could not list the deploy-plan issues"
   if [ -n "$number" ]; then say "deploy-plan issue #$number already names $sha12"; return 0; fi
   file="$(mktemp)"
   printf '%s\n' "$body" > "$file"
@@ -370,20 +370,22 @@ cp "$out" "$logs/$id.input.json"
 record() {
   python3 -I -c '
 import json, sys
-to, rid, url, frm, notes = sys.argv[1:]
-desc = f"rollout {rid}"
-lines = [line for line in notes.splitlines() if line.strip()]
-if lines:
-    full = "; ".join(lines)
-    if len(desc) + 1 + len(full) <= 140:
-        desc = desc + " " + full
-    else:
-        heads = "; ".join(" ".join(line.split(" ", 2)[:2]) for line in lines)
-        desc = desc + " " + heads
-desc = desc[:140]
+to, rid, url, frm, notes, kind = sys.argv[1:]
+stops = []
+for line in notes.splitlines():
+    if not line.strip():
+        continue
+    if line.startswith("NOTE "):
+        name, _, why = line[5:].partition(": ")
+        stops.append({"name": name, "why": why})
+desc = f"{kind} rollout {rid}"
+if stops:
+    suffix = "" if len(stops) == 1 else "s"
+    desc = f"{desc} ({len(stops)} reviewed stop{suffix})"
 print(json.dumps({"ref": to, "environment": "pilot", "auto_merge": False, "required_contexts": [], "task": "deploy",
-                  "transient_environment": False, "description": desc, "payload": {"rollout": rid, "from": frm, "run": url}}))' \
-    "$to" "$id" "$run_url" "$from" "$notes" > "$work/deployment.json"
+                  "transient_environment": False, "description": desc,
+                  "payload": {"rollout": rid, "from": frm, "run": url, "reviewed_stops": stops}}))' \
+    "$to" "$id" "$run_url" "$from" "$notes" "$kind" > "$work/deployment.json"
   dep="$(api -X POST "$repo/deployments" --input "$work/deployment.json" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])' 2>/dev/null)" || stop "GitHub did not record a deployment for $to"
   status in_progress "running $id"
   say "deployment $dep for $to is in progress as rollout $id; the full log stays on the deploy runner at $shown_logs/$id.log"

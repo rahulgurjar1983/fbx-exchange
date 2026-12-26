@@ -996,16 +996,20 @@ later deploy until a person closes it.
 There is no acceptance step after merge. `auto_input.py` splits every stop by name alone:
 REVIEWED stops are `stack-unit`, `sshd`, `chrony`, `resolver` and any `host-commands:*`; the deploy
 goes on with no person and prints a `NOTE <name>: <why>` line for each, in the run log and in the
-description of the deployment record. Every other stop is BLOCKING (record-format and any
+deployment record's payload under `reviewed_stops` (one `{name, why}` per stop, untruncated); the
+deployment description keeps `stack rollout <id>` or `page rollout <id>` and the count of reviewed
+stops. Every other stop is BLOCKING (record-format and any
 `record-format:*`, launch-terms, wipe, sign-up, unclassifiable-*, removed-setting:*,
 unplaced-setting:*, edited-migration:*, non-additive-migration:*, unclassed-task:*,
 protected-line:*, pilot-settings:*, first-backup, and any future name). A BLOCKING stop answers
-`PLAN <names>` with its why lines and stops; the runner opens one issue per head labelled
-`deploy-plan`, titled `deploy-plan: <sha12> cannot deploy`, with the why lines and that the only
-way on is a pull request that removes the cause. An open `deploy-plan` issue never stops a run:
-every run classifies main's head afresh, and the runner closes no issue. A classifier error before
-launch (any exit other than 0 or 3, or a `PLAN` outside the names contract) opens the same per-head
-issue titled `deploy-plan: <sha12> input error`.
+`PLAN <names>` with its why lines and stops; the runner opens one issue per head and kind labelled
+`deploy-plan`, titled `deploy-plan: <sha12> cannot deploy` for a PLAN, with the why lines and that
+the only way on is a pull request that removes the cause. An open `deploy-plan` issue of the same
+kind and head stops a second one; any other open `deploy-plan` issue never stops a run: every run
+classifies main's head afresh, and the runner closes no issue. A classifier error before launch
+(any exit other than 0 or 3, or a `PLAN` outside the names contract) opens its own per-head issue
+titled `deploy-plan: <sha12> input error`. If the `deploy-plan` label or issue cannot be created,
+the run ends non-zero with one line saying which call failed and launches nothing.
 
 Pull request CI runs the same classifier on merge-base..head in both page states in the `docs` job:
 a BLOCKING stop fails the job and prints its `PLAN` and why lines; `AUTO` and `NOTE` lines go to
