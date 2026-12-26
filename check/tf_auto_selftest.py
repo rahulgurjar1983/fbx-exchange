@@ -460,6 +460,50 @@ def main():
         r = s.run("apply", str(summary), env={"FAKE_STALE": "1"})
         check(r.returncode != 0 and len(s.plans_run()) == 1, "a_stale_saved_plan_fails_and_is_not_planned_over", f"exit {r.returncode}, plans {s.plans_run()}")
 
+        s = Sandbox(tmp, "phase-refused")
+        s.queue(REPLACE)
+        s.run("plan", str(summary))
+        r = s.run("halt", str(summary))
+        halts = [i for i in s.gh()["issues"] if "deploy-halt" in i["labels"]]
+        check(r.returncode == 0 and len(halts) == 1 and "refused before apply" in halts[0]["body"] and "did not apply" not in halts[0]["body"],
+              "a_refusal_before_apply_says_refused_before_apply_in_the_halt_issue", f"exit {r.returncode}: {halts} {r.stderr}")
+
+        s = Sandbox(tmp, "phase-verify-failed")
+        s.queue(SAFE, {"_error": True, "_exit": 1})
+        s.run("plan", str(summary))
+        r = s.run("apply", str(summary))
+        r2 = s.run("halt", str(summary))
+        halts = [i for i in s.gh()["issues"] if "deploy-halt" in i["labels"]]
+        check(r.returncode != 0 and len(s.applies()) == 1 and r2.returncode == 0 and len(halts) == 1
+              and "apply ran and the verifying plan failed" in halts[0]["body"] and "did not apply" not in halts[0]["body"],
+              "an_apply_whose_verifying_plan_failed_says_the_apply_ran_and_the_plan_failed", f"apply exit {r.returncode}, halt exit {r2.returncode}: {halts} {r.stdout}{r.stderr}{r2.stderr}")
+
+        s = Sandbox(tmp, "phase-verify-changes")
+        s.queue(SAFE, SAFE)
+        s.run("plan", str(summary))
+        r = s.run("apply", str(summary))
+        r2 = s.run("halt", str(summary))
+        halts = [i for i in s.gh()["issues"] if "deploy-halt" in i["labels"]]
+        check(r.returncode != 0 and len(s.applies()) == 1 and r2.returncode == 0 and len(halts) == 1
+              and "apply ran and the verifying plan still shows changes" in halts[0]["body"] and "did not apply" not in halts[0]["body"],
+              "an_apply_whose_verifying_plan_still_shows_changes_says_so_in_the_halt_issue", f"apply exit {r.returncode}, halt exit {r2.returncode}: {halts} {r.stdout}{r.stderr}{r2.stderr}")
+        driftsummary = s.dir / "drift-summary.txt"
+        s.queue(SAFE)
+        r = s.run("drift", str(driftsummary))
+        drifts = [i for i in s.gh()["issues"] if "infra-drift" in i["labels"]]
+        check(r.returncode == 0 and len(drifts) == 1 and "apply ran and the verifying plan still shows changes" in drifts[0]["body"],
+              "the_drift_issue_states_the_phase_reached_by_the_last_apply", f"exit {r.returncode}: {drifts} {r.stderr}")
+
+        s = Sandbox(tmp, "phase-uncertain")
+        s.queue(SAFE, EMPTY)
+        s.run("plan", str(summary))
+        r = s.run("apply", str(summary), env={"FAKE_STALE": "1"})
+        r2 = s.run("halt", str(summary))
+        halts = [i for i in s.gh()["issues"] if "deploy-halt" in i["labels"]]
+        check(r.returncode != 0 and len(s.applies()) == 1 and r2.returncode == 0 and len(halts) == 1
+              and "apply outcome uncertain" in halts[0]["body"] and "did not apply" not in halts[0]["body"],
+              "an_apply_that_did_not_finish_cleanly_says_its_outcome_is_uncertain", f"apply exit {r.returncode}, halt exit {r2.returncode}: {halts} {r.stdout}{r.stderr}{r2.stderr}")
+
         s = Sandbox(tmp, "halted")
         s.queue(SAFE, EMPTY)
         state = s.gh()

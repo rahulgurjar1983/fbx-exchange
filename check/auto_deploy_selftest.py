@@ -757,11 +757,36 @@ def stack_failure(tmp):
     if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1:
         problems.append(f"after a failure the next run should stop on the open halt, never retry: {rc} {out[-200:]}")
     b = Rig(tmp / "breach")
-    b.touch("pilot-rollout-out", "CLOSED all: rollout x is closed with a records snapshot breach at F2 (exit 46); not a pass\n")
+    b.touch("pilot-rollout-out", "PASS U12: the record is in /home/runner/.config/fbx/rollout-x.txt; FBX_PILOT_RELEASE is set, so the caller records the release as a GitHub deployment\n"
+                                 "CLOSED all: rollout x is closed with a records snapshot breach at F2 (exit 46); the record and the pilot-release pull request say so; not a pass\n")
     b.touch("pilot-rollout-rc", "46")
     rc, out = b.go()
-    if rc != 1 or [d[1] for d in deployment_states(b)] != [["in_progress", "failure"]] or len(b.open_issues()) != 1 or "reason: snapshot-breach (exit 46)" not in b.open_issues()[0]["body"]:
-        problems.append(f"an F1-F3 breach (exit 46) should be a failure with a deploy-halt issue: {rc} {deployment_states(b)} {out[-300:]}")
+    rid = b.calls("pilot-rollout.sh")[0]["argv"][0] if b.calls("pilot-rollout.sh") else "?"
+    was = b.to
+    deps = deployment_states(b)
+    issues = b.open_issues()
+    if rc != 1 or len(deps) != 1 or deps[0][0] != was or deps[0][1] != ["in_progress", "success"] or (deps[0][2][-1] or "") != f"stack {rid}" \
+            or len(issues) != 1 or not issues[0]["title"].startswith("deploy-halt (health finding)") \
+            or f"[rollout {rid}]" not in issues[0]["title"] or "reason: snapshot-breach (exit 46)" not in issues[0]["body"] \
+            or "The new release is live" not in issues[0]["body"] or "This finding needs a person" not in issues[0]["body"]:
+        problems.append(f"a rollout that completed through U12 with a records snapshot breach (exit 46) should record the new release as running and open one halt that says the release is live and the finding needs a person: {rc} {deps} {issues} {out[-300:]}")
+    else:
+        st = b.state()
+        st["issues"][0]["state"] = "closed"
+        b.save(st)
+        nxt = b.advance()
+        rc, out = b.go()
+        calls = b.calls("pilot-rollout.sh")
+        if rc != 0 or len(calls) != 2 or calls[1]["release"] != was or calls[1]["argv"][2] != nxt or calls[1]["input"]["from"] != was:
+            problems.append(f"after a person closed the health-finding halt the next run should deploy from the release that is really running: {rc} {calls[-1:]} {out[-300:]}")
+    i = Rig(tmp / "breach-incomplete")
+    i.touch("pilot-rollout-out", "PASS F1: ok\nSTOP F2: exit 46; the journal shows where; run the same command again to resume\n")
+    i.touch("pilot-rollout-rc", "46")
+    rc, out = i.go()
+    issues = i.open_issues()
+    if rc != 1 or [d[1] for d in deployment_states(i)] != [["in_progress", "failure"]] or len(issues) != 1 \
+            or not issues[0]["title"].startswith("deploy-halt (failed)") or "Nothing was rolled back" not in issues[0]["body"]:
+        problems.append(f"an exit 46 that did not complete the rollout should stay a failed deployment with the old halt text: {rc} {deployment_states(i)} {issues} {out[-300:]}")
     t = Rig(tmp / "log-broken")
     t.touch("pilot-rollout-kill-tee")
     rc, out = t.go()
@@ -849,8 +874,22 @@ def page_path(tmp):
         rc, out = f.go()
         issues = f.open_issues()
         if rc != 1 or f.calls("pilot-rollout.sh") or len(issues) != 1 or mark not in issues[0]["title"] or f"reason: {reason} (exit {code})" not in issues[0]["body"] \
+                or "Nothing was rolled back" not in issues[0]["body"] \
                 or [d[1] for d in deployment_states(f)] != [["in_progress", "failure"]]:
             problems.append(f"page-release.sh exit {code} should record a failure and open a deploy-halt issue marked '{mark}' with reason {reason}, with no rollout: {rc} {[i['title'] for i in issues]} {out[-300:]}")
+    f = Rig(tmp / "page-4", page=True)
+    f.touch("auto-said", "AUTO page")
+    f.touch("page-release-out", "ROLLED BACK page-release: the new page failed its proof; the pilot serves the previous page again, proved byte for byte\n")
+    f.touch("page-release-rc", "4")
+    rc, out = f.go()
+    issues = f.open_issues()
+    if rc != 1 or f.calls("pilot-rollout.sh") or len(issues) != 1 \
+            or "deploy-halt (failed, previous page put back and verified)" not in issues[0]["title"] \
+            or f"reason: page-rolled-back (exit 4)" not in issues[0]["body"] \
+            or "The previous page was put back and verified" not in issues[0]["body"] \
+            or "Nothing was rolled back" in issues[0]["body"] \
+            or [d[1] for d in deployment_states(f)] != [["in_progress", "failure"]]:
+        problems.append(f"page-release.sh exit 4 should record a failure and open a halt that says the previous page was put back and verified, not that nothing was rolled back: {rc} {[i['title'] for i in issues]} {out[-300:]}")
     return problems
 
 
