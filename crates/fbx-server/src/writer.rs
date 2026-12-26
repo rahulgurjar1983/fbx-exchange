@@ -315,9 +315,10 @@ pub const PUBLISHED_PAGE: i64 = 100;
 pub const PILOT_LAUNCH_LATER: &str =
     "a pilot-rules journal cannot launch until gate G5, the mainnet launch path";
 
-/// Refuses terms that would launch a journal under pilot rules, except a Money v0 profile
-/// declared in launch terms. A replay of a journal that already holds its launch does not come
-/// here, and a launch record's inferred profile does not authorize a fresh launch.
+/// Refuses terms that would launch a journal under pilot rules.
+///
+/// A declared Money v0 profile is taken. A replay of a journal that already holds its launch
+/// does not come here, and a launch record's inferred profile does not authorize a fresh launch.
 ///
 /// # Errors
 ///
