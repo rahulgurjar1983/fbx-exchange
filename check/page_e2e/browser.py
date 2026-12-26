@@ -521,6 +521,20 @@ def session(page):
     return answer.json()
 
 
+def rewritable(route):
+    answer = route.fetch()
+    if answer.status == 200:
+        return answer
+    try:
+        body = answer.json()
+    except ValueError:
+        body = None
+    if clients.retryable(answer.status, body):
+        route.fulfill(response=answer)
+        return None
+    return answer
+
+
 def page_read(page, path):
     tries, wait = retry_budget()
 
@@ -789,7 +803,9 @@ def lost_places(run, page, opened):
         fail("a buy over the page's own available balance was sent before Send anyway")
 
     def richer(route):
-        answer = route.fetch()
+        answer = rewritable(route)
+        if answer is None:
+            return
         body = answer.json()
         body["usdt_available"] = "100000000000"
         route.fulfill(response=answer, json=body)
@@ -1064,7 +1080,10 @@ def keys_section(run, page):
         if route.request.method != "GET":
             route.continue_()
             return
-        body = route.fetch().json()
+        answer = rewritable(route)
+        if answer is None:
+            return
+        body = answer.json()
         body["keys"].append({"id": suspended, "scope": SCRIPT, "ranges": [SCRIPT], "addresses": [SCRIPT],
                              "state": "active" if state["confirmed"] else "suspended"})
         body["keys"].append({"id": "../../v1/orders", "scope": "trade", "ranges": [], "addresses": ["198.51.100.7"],
@@ -1177,7 +1196,10 @@ def a_withdraw_key_is_shown_as_able_to_withdraw(run, page):
         if route.request.method != "GET":
             route.continue_()
             return
-        body = route.fetch().json()
+        answer = rewritable(route)
+        if answer is None:
+            return
+        body = answer.json()
         body["keys"].append({"id": upgraded, "scope": "read", "permissions": ["read", "withdraw"] if state["upgraded"] else ["read"],
                              "withdraw": state["upgraded"], "ranges": ["192.0.2.0/24"] if state["upgraded"] else [], "state": "active", "addresses": []})
         body["keys"].append({"id": both, "scope": "trade", "permissions": ["read", "trade", "withdraw"], "withdraw": True,
@@ -1213,7 +1235,10 @@ def a_pending_withdraw_grant_is_shown_as_pending(page, made):
         if route.request.method != "GET":
             route.continue_()
             return
-        body = route.fetch().json()
+        answer = rewritable(route)
+        if answer is None:
+            return
+        body = answer.json()
         if state["archived"]:
             body["keys"].append({"id": granting, "scope": "read", "permissions": ["read", "withdraw"], "withdraw": True, "pending": None,
                                  "ranges": ["192.0.2.0/24"], "state": "active", "addresses": []})
@@ -1748,7 +1773,9 @@ class Switch:
 
 def altered(change):
     def alter(route):
-        answer = route.fetch()
+        answer = rewritable(route)
+        if answer is None:
+            return
         body = answer.json()
         change(body)
         route.fulfill(response=answer, json=body)
@@ -2079,7 +2106,10 @@ def csrf(run, page):
             route.continue_()
             return
         state["rotate"] = False
-        answer = route.fetch()
+        answer = rewritable(route)
+        if answer is None:
+            state["rotate"] = True
+            return
         body = answer.json()
         body["csrf"] = "0" * 64
         route.fulfill(response=answer, json=body)
@@ -2312,7 +2342,9 @@ def text_only(run):
 
 def history_markup(run, page):
     def inject(route):
-        answer = route.fetch()
+        answer = rewritable(route)
+        if answer is None:
+            return
         body = answer.json()
         for e in body["entries"]:
             if e["kind"] == "order_accepted":
@@ -2394,7 +2426,9 @@ def history_download(run, page, opened):
            f"{len(rows)} rows in {name}, fill row {row[4]} USDT x {row[5]} BTC, fee {row[8]} USDT")
 
     def plant(route):
-        answer = route.fetch()
+        answer = rewritable(route)
+        if answer is None:
+            return
         body = answer.json()
         for e in body["entries"]:
             if e["kind"] == "order_accepted":
@@ -2495,7 +2529,9 @@ def history_download_overflow_and_sign_out(page, ctx, email, password, secret, s
     seen = {}
 
     def overflow(route):
-        answer = route.fetch()
+        answer = rewritable(route)
+        if answer is None:
+            return
         body = answer.json()
         real = body["entries"]
         if real and "real" not in seen:
@@ -2723,7 +2759,9 @@ def receipt_without_an_exact_average_and_with_unread_history(page, opened):
             route.fulfill(status=200, headers={"Cache-Control": "no-store"},
                           json={"entries": [], "next": seen["next"], "watermark": seen["watermark"], "generation": seen["generation"]})
             return
-        answer = route.fetch()
+        answer = rewritable(route)
+        if answer is None:
+            return
         body = answer.json()
         for e in body["entries"]:
             if "last" not in seen or e["position"]["seq"] > seen["last"]["seq"]:
@@ -2777,7 +2815,9 @@ def receipt_of_a_refused_order(page, opened):
     seen = {}
 
     def plant(route):
-        answer = route.fetch()
+        answer = rewritable(route)
+        if answer is None:
+            return
         body = answer.json()
         for e in body["entries"]:
             if "last" not in seen or e["position"]["seq"] > seen["last"]["seq"]:
@@ -2818,7 +2858,9 @@ def receipt_says_filled_when_open_orders_still_list_it(page, opened):
     accepted = next(e for e in entries if e["kind"] == "order_accepted" and e["position"]["seq"] == order)
 
     def stale(route):
-        answer = route.fetch()
+        answer = rewritable(route)
+        if answer is None:
+            return
         body = answer.json()
         body["orders"] = body["orders"] + [{"id": order, "side": accepted["body"]["side"], "price": accepted["body"]["price"], "lots": accepted["body"]["lots"],
                                             "tif": accepted["body"]["tif"], "batch": None, "seq": order, "fee_reserved": "0", "queued": []}]
@@ -3199,7 +3241,9 @@ def history_filter_and_search(page, opened):
     seen = {}
 
     def plant(route):
-        answer = route.fetch()
+        answer = rewritable(route)
+        if answer is None:
+            return
         body = answer.json()
         real = body["entries"]
         if real and "real" not in seen:
@@ -3263,7 +3307,9 @@ def history_filter_over_the_cap(page, opened):
     seen = {}
 
     def plant(route):
-        answer = route.fetch()
+        answer = rewritable(route)
+        if answer is None:
+            return
         body = answer.json()
         real = body["entries"]
         if real and "real" not in seen:
