@@ -1951,10 +1951,7 @@ async fn checked_before_the_lease(
         Ok(start) => start,
         Err(why) => return Ok(Err(why)),
     };
-    check_backup_position(
-        start_launches_mainnet(launched.as_ref(), &start),
-        backup,
-    )?;
+    check_backup_position(start_launches_mainnet(launched.as_ref(), &start), backup)?;
     check_data_dir(
         start_launches_pilot_rules(launched.as_ref(), &start),
         s.data_dir_from,
@@ -2142,10 +2139,7 @@ async fn leased(
             return Ok(Err(why));
         }
     };
-    check_backup_position(
-        start_launches_mainnet(launched.as_ref(), &start),
-        backup,
-    )?;
+    check_backup_position(start_launches_mainnet(launched.as_ref(), &start), backup)?;
     check_data_dir(
         start_launches_pilot_rules(launched.as_ref(), &start),
         s.data_dir_from,
