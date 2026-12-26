@@ -106,8 +106,6 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'quick') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    env:
-      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -194,9 +192,11 @@ jobs:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'check') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    env:
-      CARGO_BUILD_JOBS: "6"
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [fbx-api, fbx-budget, fbx-core, fbx-io, fbx-journal, fbx-operator, fbx-server, fbx-test-db, fbx-verifier, workspace]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -211,6 +211,7 @@ jobs:
           toolchain: 1.96.0
           components: rustfmt, clippy
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        if: ${{ matrix.crate == 'workspace' }}
         with:
           toolchain: nightly-2026-08-04
       - name: restore the pinned tool downloads, Python and the patched MinIO build
@@ -230,7 +231,7 @@ jobs:
       - name: cargo cache keyed on Cargo.lock, the toolchain and the job
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          key: ${{ github.job }}
+          key: ${{ github.job }}-${{ matrix.crate }}
       - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
         run: |
           env_out="$(check/test_env.sh)"
@@ -251,49 +252,69 @@ jobs:
           got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW log_line_prefix")"
           [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
       - name: cargo-audit, cargo-deny, cargo-hack and cargo-udeps from their pinned, SHA-256 checked release archives in the slot's tool home, no download on a cache hit (issue #374)
+        if: ${{ matrix.crate == 'workspace' }}
         run: check/ci_cargo_tools.sh check/ci_cargo_tools.pins cargo-audit@0.22.2 cargo-deny@0.20.2 cargo-hack@0.6.46 cargo-udeps@0.1.61
+      - name: clippy ${{ matrix.crate }}
+        if: ${{ matrix.crate != 'workspace' }}
+        run: cargo +1.96.0 clippy -p "${{ matrix.crate }}" --all-targets --locked -- -D warnings
+      - name: clippy ${{ matrix.crate }}, libs and bins without dev-dependencies
+        if: ${{ matrix.crate != 'workspace' }}
+        run: cargo +1.96.0 clippy -p "${{ matrix.crate }}" --lib --bins --locked -- -D warnings
+      - name: test ${{ matrix.crate }}, every binary reported and nothing failed, ignored or filtered out
+        if: ${{ matrix.crate != 'workspace' }}
+        run: |
+          set -o pipefail
+          cargo +1.96.0 test -p "${{ matrix.crate }}" --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: every test drops the database it made (#86)
+        if: ${{ matrix.crate != 'workspace' }}
+        run: check/test_db_leftovers.sh "$FBX_TEST_PG"
       - name: rustfmt
+        if: ${{ matrix.crate == 'workspace' }}
         run: cargo +1.96.0 fmt --all --check
-      - name: clippy
-        run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
-      - name: clippy, libs and bins without dev-dependencies
-        run: cargo +1.96.0 clippy --workspace --lib --bins --locked -- -D warnings
       - name: docs
+        if: ${{ matrix.crate == 'workspace' }}
         run: cargo +1.96.0 doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
       - name: lints stop a plain local build
+        if: ${{ matrix.crate == 'workspace' }}
         run: python3 check/lints_deny.py
-      - name: test, every binary reported and nothing failed, ignored or filtered out
-        run: |
-          set -o pipefail
-          cargo +1.96.0 test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
-          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: every test drops the database it made (#86)
-        run: check/test_db_leftovers.sh "$FBX_TEST_PG"
       - name: seal speed (Done when 9, core alone)
+        if: ${{ matrix.crate == 'workspace' }}
         run: cargo +1.96.0 run --release --locked -p fbx-core --example seal_speed
       - name: the hourly snapshot encodes and compresses inside WEDGED, encoding 3 at the pilot's shape and encoding 4 at its supported limit (plan 1zz S1b)
+        if: ${{ matrix.crate == 'workspace' }}
         run: cargo +1.96.0 run --release --locked -p fbx-server --example snapshot_speed
       - name: a committed segment of the maximum size reads back inside half of SEGMENT_READ_BOUND in a release build (plan 1j section 4.2)
+        if: ${{ matrix.crate == 'workspace' }}
         run: cargo +1.96.0 run --release --locked -p fbx-io --example readback_speed
       - name: cargo-hack
+        if: ${{ matrix.crate == 'workspace' }}
         run: cargo +1.96.0 hack check --workspace --each-feature --locked
       - name: cargo-udeps
+        if: ${{ matrix.crate == 'workspace' }}
         run: cargo +nightly-2026-08-04 udeps --workspace --all-targets --locked
       - name: cargo-audit
+        if: ${{ matrix.crate == 'workspace' }}
         run: cargo audit --deny warnings
       - name: cargo-deny (one version of each crate, licences, sources)
+        if: ${{ matrix.crate == 'workspace' }}
         run: cargo deny check
       - name: timings come from the budget
+        if: ${{ matrix.crate == 'workspace' }}
         run: python3 check/timing_literals.py
       - name: every network name in the journal's readers is in the predicate or a listed table (plan 1zs slice 15 part 2b)
+        if: ${{ matrix.crate == 'workspace' }}
         run: python3 check/network_literals.py
       - name: two checkouts' test environments run side by side
+        if: ${{ matrix.crate == 'workspace' }}
         run: check/test_env_parallel.sh
       - name: the test MinIO keeps a new bucket's Object Lock while buckets are listed (spec 1w, #179)
+        if: ${{ matrix.crate == 'workspace' }}
         run: check/minio_lock_race.sh
       - name: test databases live in memory and leave no volume behind (it stops MinIO, so it runs last)
+        if: ${{ matrix.crate == 'workspace' }}
         run: check/test_db_volume_foreign_selftest.sh
 
   selftests:
@@ -301,8 +322,6 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'selftests') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -400,8 +419,6 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'docker-smoke') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    env:
-      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -425,8 +442,6 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    env:
-      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -472,8 +487,6 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-funds') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    env:
-      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -491,8 +504,6 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-records') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -552,8 +563,6 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-host') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -613,8 +622,6 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-node') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -673,8 +680,6 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-cert') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -742,7 +747,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      CARGO_BUILD_JOBS: "2"
       FUZZ_NIGHTLY: nightly-2026-08-04
       CARGO_FUZZ_VERSION: 0.13.2
     steps:
@@ -790,8 +794,6 @@ jobs:
     permissions:
       contents: read
       deployments: read
-    env:
-      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
