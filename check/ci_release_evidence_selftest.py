@@ -327,6 +327,9 @@ def needs_cases(p):
     named = p.plant(base, {"check/upgrade_rehearsal.py": p.text(base, "check/upgrade_rehearsal.py") + "LLMS = ROOT / \"deploy/front/site/llms.txt\"\n"})
     yield "a static page file the judge script names, changed after a green run on the parent that named it", "yes", host, p.touched(
         named, "deploy/front/site/llms.txt"), covered_by(green_on(86, named)), ["run 86", "deploy/front/site/llms.txt"]
+    copied = p.plant(base, {"deploy/front/Dockerfile": p.text(base, "deploy/front/Dockerfile") + "COPY site/llms.txt /etc/caddy/llms.txt\n"})
+    yield "a static page file the front's Dockerfile copies by name, changed after a green run on the parent that copied it", "yes", host, p.touched(
+        copied, "deploy/front/site/llms.txt"), covered_by(green_on(87, copied)), ["run 87", "deploy/front/site/llms.txt"]
     for what, paths in (("a change to a replaying crate", ["crates/fbx-server/src/lib.rs"]),
                         ("a change to the journal crate", ["crates/fbx-journal/src/lib.rs"]),
                         ("a Cargo.lock change", ["Cargo.lock"]),
