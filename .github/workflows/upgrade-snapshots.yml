@@ -19,7 +19,7 @@ defaults:
 jobs:
   upgrade-snapshots:
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, fbx-aux]
+    runs-on: ubuntu-24.04
     timeout-minutes: 660
     permissions:
       contents: read

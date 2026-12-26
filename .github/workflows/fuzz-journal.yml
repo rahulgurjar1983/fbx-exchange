@@ -23,7 +23,7 @@ env:
 jobs:
   fuzz-journal:
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, fbx-aux]
+    runs-on: ubuntu-24.04
     timeout-minutes: 390
     outputs:
       outcome: ${{ steps.minimise.outputs.outcome || steps.run.outputs.outcome }}
@@ -72,7 +72,7 @@ jobs:
   fuzz-journal-file:
     needs: fuzz-journal
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-    runs-on: [self-hosted, fbx-aux]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
