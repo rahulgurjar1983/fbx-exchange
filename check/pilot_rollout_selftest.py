@@ -1114,6 +1114,7 @@ class RollRig(Rig):
         subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
         bare = tmp / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        subprocess.run(["git", "-C", str(bare), "config", "receive.autogc", "false"], check=True)
         self.git("remote", "add", "origin", str(bare))
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "release")
