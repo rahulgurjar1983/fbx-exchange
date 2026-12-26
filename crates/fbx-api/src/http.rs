@@ -6326,6 +6326,27 @@ fn word<'a>(v: &'a Value, name: &str) -> Result<&'a str, ApiError> {
         .ok_or_else(|| bad_body(&format!("{name} is missing")))
 }
 
+fn book(v: &Value) -> Result<(), ApiError> {
+    let Some(field) = v.get("book") else {
+        return Ok(());
+    };
+    let Some(name) = field.as_str() else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "book",
+            "book is not a string",
+        ));
+    };
+    if name != fbx_journal::BOOK {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "book",
+            "book is not BTC-USDT",
+        ));
+    }
+    Ok(())
+}
+
 fn order_id(raw: &str) -> Result<OrderId, ApiError> {
     let digits = raw.strip_prefix('-').unwrap_or(raw);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -6652,6 +6673,7 @@ async fn place(
     };
     let request = (|| {
         let v = parse_json(&body)?;
+        book(&v)?;
         let side = match word(&v, "side")? {
             "buy" => Side::Buy,
             "sell" => Side::Sell,
@@ -6696,6 +6718,7 @@ async fn modify(
     let request = (|| {
         let v = parse_json(&body)?;
         no_op(&v)?;
+        book(&v)?;
         Ok(Request::Modify {
             account,
             order: order_id(&id)?,
@@ -6727,7 +6750,11 @@ async fn cancel(
         return st.error(SignError::Target.into());
     };
     let request = optional_json(&body)
-        .and_then(|v| no_op(&v))
+        .and_then(|v| {
+            no_op(&v)?;
+            book(&v)?;
+            Ok(())
+        })
         .and_then(|()| order_id(&id))
         .map(|order| Request::Cancel { account, order });
     write(&st, request).await
@@ -6747,7 +6774,11 @@ async fn cancel_all(
     {
         Ok(account) => {
             let request = optional_json(&body)
-                .and_then(|v| no_op(&v))
+                .and_then(|v| {
+                    no_op(&v)?;
+                    book(&v)?;
+                    Ok(())
+                })
                 .map(|()| Request::CancelAll(account));
             write(&st, request).await
         }

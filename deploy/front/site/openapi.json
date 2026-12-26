@@ -228,7 +228,7 @@
       "post": {
         "operationId": "placeOrder",
         "summary": "Place a limit order",
-        "description": "Places one limit order in the open batch. `client_id` is yours: a repeat of the same `client_id` returns the first answer and places nothing new, so a lost answer is safe to ask again. The price must be inside the band `GET /v1/markets` gives (`collar`, `no_reference` when there is no reference price), the funds must cover the reserve (`funds`), and a buy and a sell of the same account may not cross (`self_trade`). An order the exchange would refuse is refused before anything is recorded or remembered, so a repeat of that `client_id` is judged again; an account that already has the most accepted orders in the window gets `too_many_orders`. A rejection is 409 with the reject name as `code`.",
+        "description": "Places one limit order in the open batch. `client_id` is yours: a repeat of the same `client_id` returns the first answer and places nothing new, so a lost answer is safe to ask again. An optional `book` must be `BTC-USDT`, the only book offered, and any other value is refused `book`. The price must be inside the band `GET /v1/markets` gives (`collar`, `no_reference` when there is no reference price), the funds must cover the reserve (`funds`), and a buy and a sell of the same account may not cross (`self_trade`). An order the exchange would refuse is refused before anything is recorded or remembered, so a repeat of that `client_id` is judged again; an account that already has the most accepted orders in the window gets `too_many_orders`. A rejection is 409 with the reject name as `code`.",
         "tags": [
           "Trading"
         ],
@@ -285,7 +285,7 @@
       "delete": {
         "operationId": "cancelAllOrders",
         "summary": "Cancel every open order",
-        "description": "Cancels the account's open orders at once. An order already sealed into a batch that has no outcome yet cannot be cancelled until the outcome: its cancel is queued and applied right after, and is listed under `queued`. Send no body, or `{}`.",
+        "description": "Cancels the account's open orders at once. An order already sealed into a batch that has no outcome yet cannot be cancelled until the outcome: its cancel is queued and applied right after, and is listed under `queued`. Send no body, or `{}`; an optional `book` must be `BTC-USDT` and any other value is refused `book`.",
         "tags": [
           "Trading"
         ],
@@ -304,8 +304,16 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {},
-                "description": "Empty, or no body at all."
+                "properties": {
+                  "book": {
+                    "type": "string",
+                    "enum": [
+                      "BTC-USDT"
+                    ],
+                    "description": "The book to cancel on. Omit it for BTC-USDT, the only book offered; any other value is refused `book`."
+                  }
+                },
+                "description": "Empty, no body at all, or an optional `book` of `BTC-USDT`."
               }
             }
           }
@@ -343,7 +351,7 @@
       "patch": {
         "operationId": "modifyOrder",
         "summary": "Change an order's price or size",
-        "description": "Lowering an order's size keeps its place; changing its price or raising its size replaces it with a new order in the open batch and loses its place. `expected` is the remaining size you think the order has: if a fill changed it, the change is refused `changed_by_fill`. A modify of an order sealed into a batch without an outcome is `queued`. Never resend a modify whose answer was lost: read the open orders first.",
+        "description": "Lowering an order's size keeps its place; changing its price or raising its size replaces it with a new order in the open batch and loses its place. `expected` is the remaining size you think the order has: if a fill changed it, the change is refused `changed_by_fill`. An optional `book` must be `BTC-USDT`, the only book offered, and any other value is refused `book`. A modify of an order sealed into a batch without an outcome is `queued`. Never resend a modify whose answer was lost: read the open orders first.",
         "tags": [
           "Trading"
         ],
@@ -416,7 +424,7 @@
       "delete": {
         "operationId": "cancelOrder",
         "summary": "Cancel one order",
-        "description": "Cancels one open order. If the order is sealed into a batch without an outcome the answer is `queued` and the cancel is applied right after the outcome, unless the outcome filled the order. Send no body, or `{}`.",
+        "description": "Cancels one open order. If the order is sealed into a batch without an outcome the answer is `queued` and the cancel is applied right after the outcome, unless the outcome filled the order. Send no body, or `{}`; an optional `book` must be `BTC-USDT` and any other value is refused `book`.",
         "tags": [
           "Trading"
         ],
@@ -448,8 +456,16 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {},
-                "description": "Empty, or no body at all."
+                "properties": {
+                  "book": {
+                    "type": "string",
+                    "enum": [
+                      "BTC-USDT"
+                    ],
+                    "description": "The book the order is on. Omit it for BTC-USDT, the only book offered; any other value is refused `book`."
+                  }
+                },
+                "description": "Empty, no body at all, or an optional `book` of `BTC-USDT`."
               }
             }
           }
@@ -1625,6 +1641,7 @@
               "archive_audit_pending",
               "backup",
               "body",
+              "book",
               "book_full",
               "changed_by_fill",
               "client_id",
@@ -1940,6 +1957,13 @@
       "OrderRequest": {
         "type": "object",
         "properties": {
+          "book": {
+            "type": "string",
+            "enum": [
+              "BTC-USDT"
+            ],
+            "description": "The book to trade on. Omit it for BTC-USDT, the only book offered; any other value is refused `book`."
+          },
           "client_id": {
             "type": "integer",
             "description": "Your id for this order, 0 to 2^53 - 1. A repeat returns the first answer and places nothing new.",
@@ -1985,6 +2009,13 @@
       "ModifyRequest": {
         "type": "object",
         "properties": {
+          "book": {
+            "type": "string",
+            "enum": [
+              "BTC-USDT"
+            ],
+            "description": "The book the order is on. Omit it for BTC-USDT, the only book offered; any other value is refused `book`."
+          },
           "price": {
             "type": "integer",
             "description": "The new limit price in ticks.",
@@ -2902,6 +2933,12 @@
         400
       ],
       "meaning": "The body is not JSON of the shape this route takes, a field is missing or of the wrong kind, or a query value is missing. A modify, cancel or cancel-all that sends an op field is refused too."
+    },
+    "book": {
+      "status": [
+        400
+      ],
+      "meaning": "The book field is not a string, or it names a book other than BTC-USDT, the only book offered. Nothing was done."
     },
     "book_full": {
       "status": [
