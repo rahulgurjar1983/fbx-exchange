@@ -251,7 +251,8 @@ The trading layouts below (phone and laptop) are replaced by `specs/001zk-page-d
 - **Boot:** while `/sessions/whoami` has not answered, a card with the heading area held and the
   line "Connecting…"; `#app` keeps `aria-busy`.
 - **Outage:** the states plan 1zg slice 3 (#250) defines (`#connection` "temporarily unavailable",
-  "you stay signed in"), restyled, words unchanged.
+  "you stay signed in"), restyled; before `/sessions/whoami` answers a failure at start-up the
+  session is not yet known, so the restart words drop "you stay signed in".
 
 ### Trading on a phone, top to bottom
 
@@ -361,6 +362,11 @@ the action, the region is inside the viewport and its rectangle is within 64 px 
 "wait for your last request's answer" and "too many requests; wait a moment" go to the region of
 the control that was pressed. Sentence case is drawn by CSS (`::first-letter`), so the text in the
 page, which the checks read, does not change.
+
+A single order's cancel owns its status line: `order <id> cancelled`, `cancel queued: …`,
+`not cancelled: …` and the unknown-outcome line all carry the order, and a redraw that drops the
+order never replaces that line with `order <id> is no longer open` (`orderGone` in app.js). A
+status set by anything else is replaced as before.
 
 ## 9. Order and key cards
 
