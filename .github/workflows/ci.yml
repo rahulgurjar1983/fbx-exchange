@@ -124,6 +124,8 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
@@ -216,6 +218,8 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
@@ -342,6 +346,8 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
@@ -422,6 +428,7 @@ jobs:
           check/ci_leftover_stop_selftest.sh
           check/ci_cleanup_selftest.sh
           check/ci_cleanup_settle_selftest.sh
+          check/ci_docker_mirror_selftest.sh
           python3 -I check/ci_step_shell_selftest.py
           python3 check/pg_ready.py
           python3 -I check/unprepared_age_scan_selftest.py
@@ -440,6 +447,8 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
       - name: the image runs as deployed (Compose, real chrony, live Coinbase)
         run: check/docker_smoke.sh
       - name: Kratos in the local stack (spec 1 part 2, identity items 2 and 7, and the private ports of item 3)
@@ -463,6 +472,8 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
       - name: restore the pinned tool downloads, Python and the patched MinIO build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -509,6 +520,8 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
       - name: the funds page in a real browser, the funds stack's custody driver and the page on a mainnet-mode stack (plans 1x, 1zb, 1zd, 1zp)
         run: python3 -I check/page_e2e.py funds-check
 
@@ -527,6 +540,8 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
@@ -587,6 +602,8 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
@@ -646,6 +663,8 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
@@ -705,6 +724,8 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
@@ -822,6 +843,8 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
       - name: the release the pilot runs, from its last successful stack deployment (deploy/aws/pilot-release only before the first deployment)
         env:
           GH_TOKEN: ${{ github.token }}
