@@ -309,16 +309,22 @@
   }
 
   function fixed(text, places) {
+    if (!Number.isSafeInteger(places)) return "?";
     if (typeof text !== "string" || !/^\d+(\.\d+)?$/.test(text)) return String(text);
     const [whole, frac = ""] = text.split(".");
     if (frac.length > places) return text;
     return `${BigInt(whole)}.${(frac + "0".repeat(places)).slice(0, places)}`;
   }
 
-  const scaleOf = (asset) => (asset === "BTC" ? 8 : 6);
+  function scaleIn(market, asset) {
+    const listed = market && Array.isArray(market.assets) ? market.assets.find((a) => a && a.asset === asset) : undefined;
+    return listed && Number.isSafeInteger(listed.scale) && listed.scale >= 0 ? listed.scale : null;
+  }
+
+  const scaleOf = (asset) => scaleIn(s.market, asset);
 
   function point(text, places) {
-    if (typeof text !== "string" || !/^\d+$/.test(text)) return "?";
+    if (!Number.isSafeInteger(places) || typeof text !== "string" || !/^\d+$/.test(text)) return "?";
     const n = BigInt(text);
     const unit = 10n ** BigInt(places);
     return `${n / unit}.${(n % unit).toString().padStart(places, "0")}`;
@@ -3135,6 +3141,7 @@
   window.fbxCsv = { cell: csvCell, text: csvText };
 
   function exactUnits(units, places) {
+    if (!Number.isSafeInteger(places)) return "?";
     const text = point(String(units), places);
     return text === "?" ? String(units) : text;
   }

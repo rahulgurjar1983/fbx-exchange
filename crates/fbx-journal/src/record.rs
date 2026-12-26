@@ -879,6 +879,21 @@ impl RecordFormat {
             _ => None,
         }
     }
+
+    /// Each asset with its scale, as a launch or upgrade of this format lists them in `assets`:
+    /// the one list its replay accepts, so the list every journal of this format holds (record
+    /// format 1, section 3; record format 2, section 2). An amount of an asset counts
+    /// 10^-scale of one unit.
+    #[must_use]
+    pub fn asset_scales(self) -> Vec<(String, u32)> {
+        match self {
+            Self::One => format_1_assets(),
+            Self::Two => format_2_assets(),
+        }
+        .into_iter()
+        .map(|a| (a.asset, a.scale))
+        .collect()
+    }
 }
 
 /// Record format 1's number, which snapshot encoding 3 carries as its `record_format`.

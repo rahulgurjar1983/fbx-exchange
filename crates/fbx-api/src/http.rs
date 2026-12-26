@@ -1661,6 +1661,11 @@ enum Command {
         reply: oneshot::Sender<()>,
     },
     #[cfg(feature = "test-util")]
+    AssetScalesForTest {
+        scales: Vec<(String, u32)>,
+        reply: oneshot::Sender<()>,
+    },
+    #[cfg(feature = "test-util")]
     ReplaceWriterForTest {
         writer: Box<Writer>,
         reply: oneshot::Sender<()>,
@@ -1963,6 +1968,26 @@ impl App {
         self.state
             .commands
             .send(Command::PauseRepliesForTest { paused, reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())
+    }
+
+    /// Puts `scales` in place of the asset scales the journal's launch terms list, as a test's
+    /// terms fixture: every amount the API prints after this is printed at them.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the service task has stopped.
+    #[cfg(feature = "test-util")]
+    pub async fn set_asset_scales_for_test(
+        &self,
+        scales: Vec<(String, u32)>,
+    ) -> Result<(), String> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::AssetScalesForTest { scales, reply })
             .await
             .map_err(|e| e.to_string())?;
         receive.await.map_err(|e| e.to_string())
@@ -2726,6 +2751,7 @@ fn read_command<C: Clock + 'static, F: Feed>(
         reply,
         read_answer(
             service.writer(),
+            &Scales(service.asset_scales()),
             account,
             read,
             &rows,
@@ -2780,26 +2806,27 @@ type Band = (
     Venue,
 );
 
-/// Whether the journal is mainnet, whether its houses cover the faucet's credits, and its BTC
-/// and USDT rails as `/v1/markets` shows them: each with its network, state, minimum and
-/// finality, and on a mainnet journal the owner-wallet delay (plan 1zp section 2). Nothing about
-/// any account.
-type Venue = (bool, bool, Vec<Value>);
+/// Whether the journal is mainnet, whether its houses cover the faucet's credits, its BTC and
+/// USDT rails as `/v1/markets` shows them: each with its network, state, minimum and finality,
+/// and on a mainnet journal the owner-wallet delay (plan 1zp section 2), or why a minimum cannot
+/// be printed; and the asset scales the amounts are printed at. Nothing about any account.
+type Venue = (bool, bool, Result<Vec<Value>, String>, Scales);
 
 fn venue_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Venue {
     let writer = service.writer();
+    let scales = Scales(service.asset_scales());
     let mainnet = writer.mainnet();
     let faucet = !mainnet && writer.faucet_payable();
     let rails = writer
         .custody_rails()
-        .iter()
-        .filter_map(|rail| {
-            let (asset, scale) = rail_asset_scale(rail.asset())?;
+        .into_iter()
+        .filter_map(|rail| rail_asset(rail.asset()).map(|asset| (rail, asset)))
+        .map(|(rail, asset)| -> Result<Value, ApiError> {
             let mut row = json!({
                 "asset": rail.asset(),
                 "network": rail.network(),
                 "state": rail_state_name(writer, &rail.id, asset),
-                "minimum": decimal(rail.minimum, scale),
+                "minimum": scales.amount(rail.asset(), rail.minimum)?,
                 "finality": finality(rail.network()),
             });
             if mainnet && let Value::Object(map) = &mut row {
@@ -2808,18 +2835,29 @@ fn venue_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Venue {
                     json!(fbx_server::OWNER_WALLET_DELAY_MICROS / MICROS_PER_HOUR),
                 );
             }
-            Some(row)
+            Ok(row)
         })
-        .collect();
-    (mainnet, faucet, rails)
+        .collect::<Result<Vec<_>, ApiError>>()
+        .map_err(|e| e.message);
+    (mainnet, faucet, rails, scales)
 }
 
 const MICROS_PER_HOUR: u64 = 3_600_000_000;
 
-const fn rail_asset_scale(asset: &str) -> Option<(Asset, usize)> {
+const fn rail_asset(asset: &str) -> Option<Asset> {
     match asset.as_bytes() {
-        b"BTC" => Some((Asset::Btc, 8)),
-        b"USDT" => Some((Asset::Usdt, 6)),
+        b"BTC" => Some(Asset::Btc),
+        b"USDT" => Some(Asset::Usdt),
+        _ => None,
+    }
+}
+
+const fn asset_named(name: &str) -> Option<Asset> {
+    match name.as_bytes() {
+        b"BTC" => Some(Asset::Btc),
+        b"ETH" => Some(Asset::Eth),
+        b"TRX" => Some(Asset::Trx),
+        b"USDT" => Some(Asset::Usdt),
         _ => None,
     }
 }
@@ -3173,6 +3211,11 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         #[cfg(feature = "test-util")]
         Command::PauseRepliesForTest { paused, reply } => {
             *replies_paused = paused;
+            let _ = reply.send(());
+        }
+        #[cfg(feature = "test-util")]
+        Command::AssetScalesForTest { scales, reply } => {
+            service.set_asset_scales_for_test(scales);
             let _ = reply.send(());
         }
         #[cfg(feature = "test-util")]
@@ -4651,7 +4694,9 @@ impl Command {
             | Self::OperatorPilotRecordAnswer { reply, .. } => return stopped_custody(reply),
             Self::OperatorIdentity { reply } => return stopped_custody(reply),
             #[cfg(feature = "test-util")]
-            Self::PauseRepliesForTest { reply, .. } | Self::ReplaceWriterForTest { reply, .. } => {
+            Self::PauseRepliesForTest { reply, .. }
+            | Self::ReplaceWriterForTest { reply, .. }
+            | Self::AssetScalesForTest { reply, .. } => {
                 drop(reply);
                 return;
             }
@@ -4780,16 +4825,24 @@ fn pending_for_read<C: Clock + 'static, F: Feed>(
 /// The journal's BTC and USDT rails for `account`: limits in force, and, when the clock is
 /// trusted (`now`), what the account and the exchange can still withdraw on that UTC day (plan
 /// 1zp section 2).
-fn rails_answer(writer: &Writer, account: AccountId, now: Option<fbx_journal::UtcMicros>) -> Value {
+fn rails_answer(
+    writer: &Writer,
+    scales: &Scales,
+    account: AccountId,
+    now: Option<fbx_journal::UtcMicros>,
+) -> Result<Value, ApiError> {
     let day = now.map(fbx_server::utc_day);
-    let rails: Vec<_> = writer
+    let rails = writer
         .custody_rails()
-        .iter()
-        .filter_map(|rail| {
-            let (asset, scale) = rail_asset_scale(rail.asset())?;
-            let limits = writer.asset_limits(asset)?;
+        .into_iter()
+        .filter_map(|rail| rail_asset(rail.asset()).map(|asset| (rail, asset)))
+        .map(|(rail, asset)| -> Result<Value, ApiError> {
+            let scale = scales.scale(rail.asset())?;
+            let limits = writer
+                .asset_limits(asset)
+                .ok_or_else(|| ApiError::unavailable("the journal has no limits for this rail"))?;
             let left = day.and_then(|d| writer.day_left(account, asset, d));
-            Some(json!({
+            Ok(json!({
                 "asset": rail.asset(),
                 "network": rail.network(),
                 "minimum": decimal(rail.minimum, scale),
@@ -4802,8 +4855,8 @@ fn rails_answer(writer: &Writer, account: AccountId, now: Option<fbx_journal::Ut
                 "exchange_day_left": left.and_then(|(_, all)| all.map(|a| decimal(a, scale))),
             }))
         })
-        .collect();
-    json!({ "rails": rails })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(json!({ "rails": rails }))
 }
 
 /// The UTC date of `time`, as `YYYY-MM-DD`.
@@ -4816,32 +4869,88 @@ fn day_text(time: fbx_journal::UtcMicros) -> String {
 
 fn read_answer(
     writer: &Writer,
+    scales: &Scales,
     account: AccountId,
     read: &Read,
     pending: &[crate::service::PendingRow],
     confirmations: &std::collections::BTreeMap<(String, u64, u64), u64>,
     now: Option<fbx_journal::UtcMicros>,
 ) -> Answer {
+    match read_body(writer, scales, account, read, pending, confirmations, now) {
+        Ok(body) => Answer {
+            status: StatusCode::OK,
+            body,
+            watermark: writer.head(),
+            deposit: None,
+            unavailable: None,
+        },
+        Err(e) => Answer {
+            status: e.status,
+            body: json!({"code": e.code, "message": e.message}),
+            watermark: writer.head(),
+            deposit: None,
+            unavailable: e.unavailable,
+        },
+    }
+}
+
+fn read_body(
+    writer: &Writer,
+    scales: &Scales,
+    account: AccountId,
+    read: &Read,
+    pending: &[crate::service::PendingRow],
+    confirmations: &std::collections::BTreeMap<(String, u64, u64), u64>,
+    now: Option<fbx_journal::UtcMicros>,
+) -> Result<Value, ApiError> {
     let engine = writer.engine();
     let open = engine.open_orders(account);
-    let body = match read {
+    Ok(match read {
         Read::Balance => {
             let f = engine.funds(account);
             let fee: u128 = open.iter().map(|o| o.fee_reserved).sum();
+            let btc_held = scales.amount("BTC", writer.held(account, Asset::Btc))?;
+            let usdt_held = scales.amount("USDT", writer.held(account, Asset::Usdt))?;
+            let balances = scales
+                .0
+                .iter()
+                .map(|(asset, _)| -> Result<Value, ApiError> {
+                    let (available, reserved) = match asset.as_str() {
+                        "BTC" => (f.btc_available.to_string(), f.btc_reserved.to_string()),
+                        "USDT" => (f.usdt_available.to_string(), f.usdt_reserved.to_string()),
+                        _ => ("0".to_owned(), "0".to_owned()),
+                    };
+                    let held_asset = asset_named(asset).ok_or_else(|| {
+                        ApiError::down(
+                            Unavailable::Unavailable,
+                            format!(
+                                "the journal's launch terms list an asset this exchange does not know: {asset}"
+                            ),
+                        )
+                    })?;
+                    Ok(json!({
+                        "asset": asset,
+                        "available": available,
+                        "reserved": reserved,
+                        "held": scales.amount(asset, writer.held(account, held_asset))?,
+                    }))
+                })
+                .collect::<Result<Vec<_>, ApiError>>()?;
             json!({
                 "usdt_available": f.usdt_available.to_string(),
                 "usdt_reserved": f.usdt_reserved.to_string(),
                 "btc_available": f.btc_available.to_string(),
                 "btc_reserved": f.btc_reserved.to_string(),
-                "btc_held": decimal(writer.held(account, Asset::Btc), 8),
-                "usdt_held": decimal(writer.held(account, Asset::Usdt), 6),
+                "btc_held": btc_held,
+                "usdt_held": usdt_held,
                 "fee_reserved": fee.to_string(),
+                "balances": balances,
             })
         }
         Read::DepositAddress(_) => unreachable!(),
-        Read::Rails => rails_answer(writer, account, now),
+        Read::Rails => rails_answer(writer, scales, account, now)?,
         Read::Deposits(before, limit) => {
-            deposit_list(writer, account, before.as_ref(), *limit, pending)
+            deposit_list(writer, scales, account, before.as_ref(), *limit, pending)?
         }
         Read::Withdrawals(before, limit) => {
             let mut items = writer.account_withdrawals(account);
@@ -4854,24 +4963,27 @@ fn read_answer(
             } else {
                 None
             };
-            let withdrawals: Vec<_> = items.into_iter().map(|item| {
-                let (asset, network) = item.rail.split_once('/').unwrap_or(("", ""));
-                let scale = if asset == "BTC" { 8 } else { 6 };
-                let state = match item.state {
-                    fbx_server::WithdrawalState::Requested => "requested",
-                    fbx_server::WithdrawalState::Sending => "sending",
-                    fbx_server::WithdrawalState::InFlight => "in_flight",
-                    fbx_server::WithdrawalState::Completed => "completed",
-                    fbx_server::WithdrawalState::Cancelled => "cancelled",
-                    fbx_server::WithdrawalState::Failed => "failed",
-                    fbx_server::WithdrawalState::Ambiguous => "ambiguous",
-                };
-                let attempts: Vec<_> = item.attempts.iter().map(|attempt| {
-                    let block = item.outcomes.iter().find(|outcome| outcome.attempt == attempt.attempt && outcome.live && !outcome.paid_twice).map(|outcome| json!({"hash": hex_bytes(&outcome.block.hash), "height": outcome.block.height}));
-                    json!({"attempt": attempt.attempt, "txid": attempt.sent.then(|| hex_bytes(&attempt.txid)), "block": block, "confirmations": confirmations.get(&(item.rail.clone(), item.id, attempt.attempt))})
-                }).collect();
-                json!({"id": item.id, "client_id": item.client_id, "asset": asset, "network": network, "to": item.to, "amount": decimal(item.amount, scale), "fee": decimal(item.fee, scale), "state": state, "attempts": attempts})
-            }).collect();
+            let withdrawals = items
+                .into_iter()
+                .map(|item| -> Result<Value, ApiError> {
+                    let (asset, network) = item.rail.split_once('/').unwrap_or(("", ""));
+                    let scale = scales.scale(asset)?;
+                    let state = match item.state {
+                        fbx_server::WithdrawalState::Requested => "requested",
+                        fbx_server::WithdrawalState::Sending => "sending",
+                        fbx_server::WithdrawalState::InFlight => "in_flight",
+                        fbx_server::WithdrawalState::Completed => "completed",
+                        fbx_server::WithdrawalState::Cancelled => "cancelled",
+                        fbx_server::WithdrawalState::Failed => "failed",
+                        fbx_server::WithdrawalState::Ambiguous => "ambiguous",
+                    };
+                    let attempts: Vec<_> = item.attempts.iter().map(|attempt| {
+                        let block = item.outcomes.iter().find(|outcome| outcome.attempt == attempt.attempt && outcome.live && !outcome.paid_twice).map(|outcome| json!({"hash": hex_bytes(&outcome.block.hash), "height": outcome.block.height}));
+                        json!({"attempt": attempt.attempt, "txid": attempt.sent.then(|| hex_bytes(&attempt.txid)), "block": block, "confirmations": confirmations.get(&(item.rail.clone(), item.id, attempt.attempt))})
+                    }).collect();
+                    Ok(json!({"id": item.id, "client_id": item.client_id, "asset": asset, "network": network, "to": item.to, "amount": decimal(item.amount, scale), "fee": decimal(item.fee, scale), "state": state, "attempts": attempts}))
+                })
+                .collect::<Result<Vec<_>, ApiError>>()?;
             json!({"withdrawals": withdrawals, "next": next, "account": format!("{:032x}", account.get())})
         }
         Read::Open => json!({
@@ -4887,23 +4999,17 @@ fn read_answer(
                 "queued": o.queued.iter().map(|(at, r)| queued_json(at.get(), *r)).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         }),
-    };
-    Answer {
-        status: StatusCode::OK,
-        body,
-        watermark: writer.head(),
-        deposit: None,
-        unavailable: None,
-    }
+    })
 }
 
 fn deposit_list(
     writer: &Writer,
+    scales: &Scales,
     account: AccountId,
     before: Option<&(u64, String)>,
     limit: usize,
     pending: &[crate::service::PendingRow],
-) -> Value {
+) -> Result<Value, ApiError> {
     let mut entries = writer.deposits(account);
     entries.retain(|entry| {
         before.is_none_or(|(height, key)| {
@@ -4920,52 +5026,97 @@ fn deposit_list(
     } else {
         None
     };
-    let deposits: Vec<_> = entries.iter().map(|entry| {
-                let (asset, scale) = match entry.asset { Asset::Btc => ("BTC", 8), Asset::Usdt => ("USDT", 6), Asset::Eth => ("ETH", 18), Asset::Trx => ("TRX", 6) };
-                let (state, reason) = match entry.state {
-                    fbx_server::DepositState::Credited => ("credited", None),
-                    fbx_server::DepositState::Removed => ("removed", None),
-                    fbx_server::DepositState::Suspense(reason) => ("suspense", Some(match reason {
+    let deposits = entries
+        .iter()
+        .map(|entry| -> Result<Value, ApiError> {
+            let asset = crate::internal_protocol::asset_name(entry.asset);
+            let (state, reason) = match entry.state {
+                fbx_server::DepositState::Credited => ("credited", None),
+                fbx_server::DepositState::Removed => ("removed", None),
+                fbx_server::DepositState::Suspense(reason) => (
+                    "suspense",
+                    Some(match reason {
                         fbx_journal::SuspenseReason::BelowMinimum => "below_minimum",
                         fbx_journal::SuspenseReason::UnassignedAddress => "unassigned_address",
                         fbx_journal::SuspenseReason::WrongAsset => "wrong_asset",
                         fbx_journal::SuspenseReason::OverLimit => "over_limit",
                         fbx_journal::SuspenseReason::UnknownOrigin => "unknown_origin",
                         fbx_journal::SuspenseReason::RailStopped => "rail_stopped",
-                    })),
-                };
-                json!({"asset": asset, "network": entry.identity.network, "txid": hex_bytes(&entry.identity.txid), "k": entry.identity.k, "amount": decimal(entry.amount, scale), "state": state, "reason": reason, "block": {"hash": hex_bytes(&entry.block.hash), "height": entry.block.height}})
-            }).collect();
+                    }),
+                ),
+            };
+            Ok(json!({"asset": asset, "network": entry.identity.network, "txid": hex_bytes(&entry.identity.txid), "k": entry.identity.k, "amount": scales.amount(asset, entry.amount)?, "state": state, "reason": reason, "block": {"hash": hex_bytes(&entry.block.hash), "height": entry.block.height}}))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
     if before.is_none() {
         let pending_more = pending.len() > PENDING_PAGE;
-        let pending: Vec<_> = pending
+        let pending = pending
             .iter()
             .take(PENDING_PAGE)
-            .map(|row| {
+            .map(|row| -> Result<Value, ApiError> {
                 let (asset, network) = row.rail.split_once('/').unwrap_or(("", ""));
-                let scale = match asset {
-                    "BTC" => 8,
-                    "ETH" => 18,
-                    "TRX" | "USDT" => 6,
-                    _ => 0,
-                };
-                json!({
+                Ok(json!({
                     "asset": asset,
                     "network": network,
                     "txid": hex_bytes(&row.identity.txid),
                     "k": row.identity.k,
-                    "amount": decimal_big(&row.identity.amount, scale),
+                    "amount": scales.amount_big(asset, &row.identity.amount)?,
                     "confirmations": row.confirmations,
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<Vec<_>, ApiError>>()?;
         let mut body = json!({"pending": pending, "deposits": deposits, "next": next, "account": format!("{:032x}", account.get())});
         if pending_more {
             body["pending_more"] = json!(true);
         }
-        body
+        Ok(body)
     } else {
-        json!({"deposits": deposits, "next": next, "account": format!("{:032x}", account.get())})
+        Ok(
+            json!({"deposits": deposits, "next": next, "account": format!("{:032x}", account.get())}),
+        )
+    }
+}
+
+/// Each asset's scale as the journal's launch terms list it (record format 1, section 3): an
+/// amount of an asset counts 10^-scale of one unit. The API prints every amount of an asset at
+/// these scales and keeps no table of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Scales(Vec<(String, u32)>);
+
+impl Scales {
+    /// The scale of `asset`; an asset the terms give none is a fault that fails the answer,
+    /// never a guess.
+    fn scale(&self, asset: &str) -> Result<usize, ApiError> {
+        self.0
+            .iter()
+            .find(|(name, _)| name == asset)
+            .and_then(|(_, scale)| usize::try_from(*scale).ok())
+            .ok_or_else(|| {
+                ApiError::down(
+                    Unavailable::Unavailable,
+                    format!(
+                        "the journal's launch terms give no scale for {asset}, so its amounts are not printed"
+                    ),
+                )
+            })
+    }
+
+    fn amount(&self, asset: &str, units: u128) -> Result<String, ApiError> {
+        Ok(decimal(units, self.scale(asset)?))
+    }
+
+    fn amount_big(&self, asset: &str, units: &num_bigint::BigUint) -> Result<String, ApiError> {
+        Ok(decimal_big(units, self.scale(asset)?))
+    }
+
+    /// The list as `/v1/markets` serves it, in the launch record's form.
+    fn listed(&self) -> Value {
+        Value::Array(
+            self.0
+                .iter()
+                .map(|(asset, scale)| json!({"asset": asset, "scale": scale}))
+                .collect(),
+        )
     }
 }
 
@@ -4993,20 +5144,47 @@ fn decimal_digits(digits: &str, scale: usize) -> String {
     }
 }
 
+fn scaled(units: u128, factor: u128) -> Result<u128, ApiError> {
+    units
+        .checked_mul(factor)
+        .ok_or_else(|| ApiError::unavailable("an amount does not fit"))
+}
+
 /// Market limits in CCXT's market `limits` keys, with exact decimal strings (record format 2,
 /// section 9): sizes in BTC (a lot is 0.0001 BTC), prices and values in USDT (a tick is 0.01
 /// USDT, a value counts micro-USDT).
-fn ccxt_limits(markets: Option<&MarketLimits>) -> Value {
+fn ccxt_limits(
+    markets: Option<&MarketLimits>,
+    scales: &Scales,
+    listing: &Value,
+) -> Result<Value, ApiError> {
+    let base = listing["base"].as_str().unwrap_or_default();
+    let quote = listing["quote"].as_str().unwrap_or_default();
+    let tick = listing["tick"].as_u64().map_or(0, u128::from);
+    let lot = listing["lot"].as_u64().map_or(0, u128::from);
     let max_lots = markets.map_or(fbx_core::Order::MAX_LOTS.get(), |m| m.max_lots);
-    json!({
-        "amount": {"max": decimal(u128::from(max_lots), 4), "min": "0.0001"},
-        "cost": {"max": markets.map(|m| decimal(m.max_value, 6)), "min": null},
-        "leverage": {"max": null, "min": null},
-        "price": {
-            "max": markets.map(|m| decimal(u128::from(m.max_price), 2)),
-            "min": markets.map(|m| decimal(u128::from(m.min_price), 2)),
+    let cost = markets
+        .map(|m| scales.amount(quote, m.max_value))
+        .transpose()?;
+    let price_max = markets
+        .map(|m| -> Result<String, ApiError> {
+            scales.amount(quote, scaled(u128::from(m.max_price), tick)?)
+        })
+        .transpose()?;
+    let price_min = markets
+        .map(|m| -> Result<String, ApiError> {
+            scales.amount(quote, scaled(u128::from(m.min_price), tick)?)
+        })
+        .transpose()?;
+    Ok(json!({
+        "amount": {
+            "max": scales.amount(base, scaled(u128::from(max_lots), lot)?)?,
+            "min": scales.amount(base, lot)?,
         },
-    })
+        "cost": {"max": cost, "min": null},
+        "leverage": {"max": null, "min": null},
+        "price": {"max": price_max, "min": price_min},
+    }))
 }
 
 /// The open orders one account may hold under `limits` (or the format 1 limit), and under the
@@ -5018,15 +5196,20 @@ fn max_open(limits: Option<&MarketLimits>, cap: Option<AccountOpenMax>) -> usize
     cap.map_or(in_force, |cap| in_force.min(cap.get()))
 }
 
-fn markets_json(markets: &Markets) -> Value {
+fn markets_json(markets: &Markets, scales: &Scales, listing: &Value) -> Result<Value, ApiError> {
     let in_force = markets.in_force.as_ref();
-    json!({
+    let next = markets
+        .next
+        .as_ref()
+        .map(|m| ccxt_limits(Some(m), scales, listing))
+        .transpose()?;
+    Ok(json!({
         "max_lots": in_force.map_or(fbx_core::Order::MAX_LOTS.get(), |m| m.max_lots),
-        "limits": ccxt_limits(in_force),
+        "limits": ccxt_limits(in_force, scales, listing)?,
         "max_open_orders": max_open(in_force, markets.account_open_max),
-        "limits_next": markets.next.as_ref().map(|m| ccxt_limits(Some(m))),
+        "limits_next": next,
         "max_open_orders_next": markets.next.as_ref().map(|m| max_open(Some(m), markets.account_open_max)),
-    })
+    }))
 }
 
 fn queued_json(at: u64, request: QueuedRequest) -> Value {
@@ -5982,9 +6165,26 @@ async fn markets_answer(st: &AppState) -> Response {
         Ok(read) => read,
         Err(e) => return st.error(e),
     };
-    let (reference, collar, (mainnet, faucet, rails)) = st.band.borrow().clone();
-    let mut body = markets_json(&latest);
+    let (reference, collar, (mainnet, faucet, rails, scales)) = st.band.borrow().clone();
     let listing = fbx_journal::format_1_listing();
+    let rails = match rails {
+        Ok(rails) => rails,
+        Err(why) => return st.error(ApiError::down(Unavailable::Unavailable, why)),
+    };
+    let mut body = match markets_json(&latest, &scales, &listing) {
+        Ok(body) => body,
+        Err(e) => return st.error(e),
+    };
+    let tick = "0.01";
+    let lot = "0.0001";
+    let markets = json!([{
+        "id": listing["book"],
+        "base": listing["base"],
+        "quote": listing["quote"],
+        "tick": tick,
+        "lot": lot,
+        "status": "open",
+    }]);
     if let Value::Object(map) = &mut body {
         map.extend([
             (
@@ -5997,6 +6197,7 @@ async fn markets_answer(st: &AppState) -> Response {
                 }),
             ),
             ("market".to_owned(), json!("BTC/USDT")),
+            ("markets".to_owned(), markets),
             (
                 "reference".to_owned(),
                 reference.map_or(Value::Null, |(price, at)| {
@@ -6018,8 +6219,8 @@ async fn markets_answer(st: &AppState) -> Response {
                         })
                     }),
             ),
-            ("tick".to_owned(), json!("0.01")),
-            ("lot".to_owned(), json!("0.0001")),
+            ("tick".to_owned(), json!(tick)),
+            ("lot".to_owned(), json!(lot)),
             ("seal_interval_ms".to_owned(), json!(st.seal_interval_ms)),
             (
                 "taker_fee_micros".to_owned(),
@@ -6036,6 +6237,7 @@ async fn markets_answer(st: &AppState) -> Response {
             ),
             ("faucet".to_owned(), json!(st.config.faucet && faucet)),
             ("rails".to_owned(), Value::Array(rails)),
+            ("assets".to_owned(), scales.listed()),
         ]);
     }
     (StatusCode::OK, Json(body)).into_response()
@@ -6668,10 +6870,14 @@ async fn withdrawal(
             .and_then(Value::as_str)
             .and_then(|a| fbx_journal::withdrawal_address(network, a))
             .ok_or_else(|| withdrawal_error("address"))?;
+        let (_, _, (_, _, _, scales)) = st.band.borrow().clone();
+        let precision = u32::try_from(scales.scale(asset)?)
+            .ok()
+            .ok_or_else(|| ApiError::unavailable("the asset's scale does not fit"))?;
         let amount = v
             .get("amount")
             .and_then(Value::as_str)
-            .and_then(|a| withdrawal_amount(a, if asset == "BTC" { 8 } else { 6 }))
+            .and_then(|a| withdrawal_amount(a, precision))
             .filter(|a| *a >= terms.minimum)
             .ok_or_else(|| withdrawal_error("amount"))?;
         let client_id = v

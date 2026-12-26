@@ -1799,6 +1799,13 @@ impl Writer {
             .hash()?)
     }
 
+    /// Each asset the journal's launch terms list, with its scale (record format 1, section 3),
+    /// for the record format the journal now writes.
+    #[must_use]
+    pub fn asset_scales(&self) -> Vec<(String, u32)> {
+        self.chain.format().asset_scales()
+    }
+
     /// Whether the journal's rails are mainnet rails (spec 1m section 1, "One kind per journal").
     #[must_use]
     pub fn mainnet(&self) -> bool {

@@ -88,7 +88,7 @@
       "get": {
         "operationId": "getMarkets",
         "summary": "The market, its rules and the price band",
-        "description": "The one public read an agent starts from. It gives the market's tick and lot, the batch interval, the taker fee, the order limits in force, the public reference price with its time, the collar and the band of prices an order is accepted at, and the `generation` to sign for. Never cached.",
+        "description": "The one public read an agent starts from. It gives the market's tick and lot, the batch interval, the taker fee, the order limits in force, the public reference price with its time, the collar and the band of prices an order is accepted at, and the `generation` to sign for. It also carries the venue's books as the `markets` list and the journal's launch asset scales as `assets`, beside the old single-market fields. Never cached.",
         "tags": [
           "Market"
         ],
@@ -142,7 +142,7 @@
       "get": {
         "operationId": "getBalance",
         "summary": "The account's balances",
-        "description": "The account's funds. The first five fields are whole-number strings: BTC in satoshis and USDT in micro-USDT. `btc_held` and `usdt_held` are decimal strings in whole units.",
+        "description": "The account's funds. The first five fields are whole-number strings: BTC in satoshis and USDT in micro-USDT. `btc_held` and `usdt_held` are decimal strings in whole units. `balances` repeats the amounts for every asset in the journal's launch asset list, beside the old fixed fields.",
         "tags": [
           "Account"
         ],
@@ -1932,6 +1932,67 @@
             "items": {
               "type": "object"
             }
+          },
+          "markets": {
+            "type": "array",
+            "description": "Every book the venue offers, beside the old single-market fields: one entry today for BTC-USDT.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "The book id, `BTC-USDT`."
+                },
+                "base": {
+                  "type": "string",
+                  "description": "The base asset, `BTC`."
+                },
+                "quote": {
+                  "type": "string",
+                  "description": "The quote asset, `USDT`."
+                },
+                "tick": {
+                  "type": "string",
+                  "description": "The price step in USDT: `0.01`."
+                },
+                "lot": {
+                  "type": "string",
+                  "description": "The size step in BTC: `0.0001`."
+                },
+                "status": {
+                  "type": "string",
+                  "description": "The book's status: `open` today."
+                }
+              },
+              "required": [
+                "id",
+                "base",
+                "quote",
+                "tick",
+                "lot",
+                "status"
+              ]
+            }
+          },
+          "assets": {
+            "type": "array",
+            "description": "Each asset with its scale, as the journal's launch lists them: an amount of an asset is an integer count of 10^-scale of one unit (BTC 8, USDT 6). Every decimal amount the API prints is at these scales.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "asset": {
+                  "type": "string"
+                },
+                "scale": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "asset",
+                "scale"
+              ]
+            }
           }
         },
         "required": [
@@ -1951,7 +2012,9 @@
           "watermark",
           "mode",
           "faucet",
-          "rails"
+          "rails",
+          "markets",
+          "assets"
         ]
       },
       "OrderRequest": {
@@ -2158,6 +2221,33 @@
             "type": "string",
             "description": "Micro-USDT reserved for fees on open buys."
           },
+          "balances": {
+            "type": "array",
+            "description": "One entry per asset in the journal's launch asset list: the asset id, `available` and `reserved` as whole-number strings in base units (as the old fixed fields carry them), and `held` as a decimal string at the asset's scale. The old fixed fields stay.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "asset": {
+                  "type": "string"
+                },
+                "available": {
+                  "type": "string"
+                },
+                "reserved": {
+                  "type": "string"
+                },
+                "held": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "asset",
+                "available",
+                "reserved",
+                "held"
+              ]
+            }
+          },
           "watermark": {
             "$ref": "#/components/schemas/Position"
           },
@@ -2173,6 +2263,7 @@
           "btc_held",
           "usdt_held",
           "fee_reserved",
+          "balances",
           "watermark",
           "generation"
         ]
