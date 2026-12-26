@@ -2869,8 +2869,7 @@ impl Ledgers {
                             continue;
                         }
                         let house = address.is_some_and(|address| {
-                            self.houses
-                                .contains_key(&(w.rail.clone(), address.clone()))
+                            self.houses.contains_key(&(w.rail.clone(), address.clone()))
                         });
                         if !house {
                             return Err(WriterError::refused(
