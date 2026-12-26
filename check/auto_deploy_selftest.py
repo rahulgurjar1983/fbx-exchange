@@ -39,11 +39,15 @@ def die(msg):
     save()
     print(msg, file=sys.stderr)
     sys.exit(1)
-def flags(rest, allowed, most):
+def flags(rest, allowed, most, switches=()):
     pos, opts, i = [], {{}}, 0
     while i < len(rest):
         a = rest[i]
         if a.startswith("-"):
+            if a in switches:
+                opts[a] = True
+                i += 1
+                continue
             if a not in allowed:
                 die(f"unknown flag: {{a}}")
             if i + 1 >= len(rest):
@@ -78,10 +82,24 @@ elif args[:2] == ["issue", "create"]:
         die("HTTP 502: Server Error")
     if "title" not in o or "body" not in o:
         die("must provide `--title` and `--body` (or `--fill`) when not running interactively")
+    labels = [o["label"]] if "label" in o else []
+    for label in labels:
+        if label not in st.setdefault("labels", []):
+            die(f"could not add label: '{{label}}' not found")
     n = len(st["issues"]) + 1
-    st["issues"].append({{"number": n, "title": o["title"], "body": open(o["body"]).read(), "labels": [o["label"]] if "label" in o else [], "state": "open", "comments": []}})
+    st["issues"].append({{"number": n, "title": o["title"], "body": open(o["body"]).read(), "labels": labels, "state": "open", "comments": []}})
     save()
     print(f"https://github.com/owner/repo/issues/{{n}}")
+elif args[:2] == ["label", "create"]:
+    pos, o = flags(args[2:], {{"--color": "color", "--description": "description"}}, 1, {{"--force"}})
+    if len(pos) != 1:
+        die("fake gh: label create takes one name")
+    labels = st.setdefault("labels", [])
+    if pos[0] in labels and not o.get("--force"):
+        die(f"label with name '{{pos[0]}}' already exists; use `--force` to update its color and description")
+    if pos[0] not in labels:
+        labels.append(pos[0])
+    save()
 elif args[:2] == ["issue", "close"]:
     pos, o = flags(args[2:], {{"--comment": "comment", "-c": "comment", "--reason": "reason", "-r": "reason"}}, 1)
     found = [i for i in st["issues"] if pos and str(i["number"]) == pos[0]]
@@ -279,14 +297,12 @@ with open(fake / "order", "a") as f:
 sha = re.compile(r"[0-9a-f]{40}")
 rest, ok = args[3:], len(args) >= 3 and bool(sha.fullmatch(args[0])) and bool(sha.fullmatch(args[1]))
 while ok and rest:
-    if rest[0] == "--accept" and len(rest) >= 2 and rest[1]:
-        rest = rest[2:]
-    elif rest[0] == "--page-live":
+    if rest[0] == "--page-live":
         rest = rest[1:]
     else:
         ok = False
 if not ok:
-    print("usage: auto_input.py <from-commit> <to-commit> <out-file> [--accept <name>,<name>...] [--page-live]", file=sys.stderr)
+    print("usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live]", file=sys.stderr)
     sys.exit(2)
 Path(args[2]).write_text(json.dumps({"from": args[0], "expected_changed_tasks": [], "expected_migrations": {"journal": [], "identity": []},
                                      "expected_new_settings": [], "expected_changed_files": [], "new_routes": []}))
@@ -344,7 +360,7 @@ class Rig:
         self.to = self.commit("a change to deploy")
         self.checkout = tmp / "checkout"
         subprocess.run(["git", "clone", "-q", "--branch", "main", str(self.origin), str(self.checkout)], check=True, env={**os.environ, **IDENT})
-        self.save({"issues": [], "deployments": [], "runs": [], "jobs": {}, "dispatches": [], "calls": [], "main": self.to})
+        self.save({"issues": [], "deployments": [], "runs": [], "jobs": {}, "dispatches": [], "calls": [], "main": self.to, "labels": ["deploy-halt"]})
 
     def g(self, where, *args):
         return subprocess.run(["git", "-C", str(where), *args], capture_output=True, text=True, check=True, env={**os.environ, **IDENT}).stdout.strip()
@@ -394,9 +410,9 @@ class Rig:
             st["deployments"].append(d)
         self.save(st)
 
-    def issue(self, title, state="open", body=""):
+    def issue(self, title, state="open", body="", labels=("deploy-halt",)):
         st = self.state()
-        st["issues"].append({"number": len(st["issues"]) + 1, "title": title, "body": body, "labels": ["deploy-halt"], "state": state, "comments": []})
+        st["issues"].append({"number": len(st["issues"]) + 1, "title": title, "body": body, "labels": list(labels), "state": state, "comments": []})
         self.save(st)
 
     def run(self, workflow, sha, status="completed", conclusion="success", event="push", jobs=None):
@@ -454,7 +470,165 @@ def deployment_states(rig):
     return [(d["sha"], [s["state"] for s in d["statuses"]], [s.get("description") for s in d["statuses"]]) for d in rig.state()["deployments"]]
 
 
+PLAN_SAID = "PLAN record-format,edited-migration:crates/fbx-io/migrations/V1__journal.sql\nrecord-format: a record format or rule version declaration changed: crates/fbx-journal/src/record.rs:pub const RECORD_FORMAT: u64 = 2\nedited-migration:crates/fbx-io/migrations/V1__journal.sql: crates/fbx-io/migrations/V1__journal.sql is edited, a released migration never changes\n"
+PLAN_NAMES = "record-format,edited-migration:crates/fbx-io/migrations/V1__journal.sql"
+PLAN_SENTENCE = "The only way on is a pull request that removes the cause."
 PLAN_BODY = "stops: tasks:sshd,migration:V30\ncommit: x\nreason: plan\n"
+
+
+def a_blocking_stop_opens_one_plan_issue_per_head(tmp):
+    problems = []
+    r = Rig(tmp / "plan")
+    r.touch("auto-said", PLAN_SAID)
+    r.touch("auto-rc", "3")
+    rc, out = r.go()
+    issues = r.open_issues()
+    title = f"deploy-plan: {r.to[:12]} cannot deploy"
+    if rc != 0 or r.calls() or r.posted() or len(issues) != 1 or f"PLAN {PLAN_NAMES}" not in out.splitlines() or "changes on the host" in out:
+        problems.append(f"a PLAN answer should print the names line alone, stop with exit 0 and open one plan issue with no deploy: {rc} {len(issues)} {out[-300:]}")
+    elif issues[0]["title"] != title or issues[0]["labels"] != ["deploy-plan"] or PLAN_SENTENCE not in issues[0]["body"] \
+            or "record-format: a record format or rule version declaration changed" not in issues[0]["body"] \
+            or "a released migration never changes" not in issues[0]["body"]:
+        problems.append(f"the plan issue should be labelled deploy-plan, titled '{title}' and carry each why line and the sentence: {issues[0]}")
+    if "deploy-plan" not in r.state().get("labels", []):
+        problems.append(f"the deploy-plan label should be created: {r.state().get('labels')}")
+    if [c for c in r.lines("evidence-calls.jsonl") if c[0] == "needs-snapshots"]:
+        problems.append(f"a PLAN answer should stop before needs-snapshots: {r.lines('evidence-calls.jsonl')}")
+    rc, out = r.go()
+    if rc != 0 or len(r.state()["issues"]) != 1 or r.calls():
+        problems.append(f"a second run on the same head should open no second plan issue: {rc} {len(r.state()['issues'])} {out[-300:]}")
+    return problems
+
+
+def a_plan_issue_does_not_stop_a_later_head(tmp):
+    problems = []
+    r = Rig(tmp / "plan-later")
+    r.touch("auto-said", PLAN_SAID)
+    r.touch("auto-rc", "3")
+    rc, out = r.go()
+    if rc != 0 or len(r.open_issues()) != 1 or r.calls():
+        return [f"the first head should open one plan issue and deploy nothing: {rc} {len(r.open_issues())} {out[-300:]}"]
+    r.touch("auto-said", "AUTO stack")
+    r.touch("auto-rc", "0")
+    nxt = r.advance()
+    rc, out = r.go()
+    calls = r.calls("pilot-rollout.sh")
+    issues = r.state()["issues"]
+    if rc != 0 or len(calls) != 1 or calls[0]["argv"][2] != nxt or len(issues) != 1 or issues[0]["state"] != "open" \
+            or issues[0]["labels"] != ["deploy-plan"] or issues[0]["comments"]:
+        problems.append(f"an open deploy-plan issue for an older head should never stop a later head, and must stay untouched: {rc} {calls[-1:]} {issues} {out[-300:]}")
+    return problems
+
+
+def an_old_plan_halt_issue_does_not_stop_a_run(tmp):
+    problems = []
+    r = Rig(tmp / "old-plan")
+    r.deployed(r.release)
+    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
+    rc, out = r.go()
+    issues = r.state()["issues"]
+    if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or len(issues) != 1 or issues[0]["state"] != "open" \
+            or issues[0]["labels"] != ["deploy-halt"] or issues[0]["comments"]:
+        problems.append(f"an open legacy plan halt should neither stop a run nor be touched: {rc} {r.calls('pilot-rollout.sh')} {issues} {out[-300:]}")
+    q = Rig(tmp / "old-plan-lookup")
+    q.deployed(q.release)
+    rid = "auto-20261225-010203-abcdef12"
+    q.deployed(q.to, states=("in_progress", "failure"), rollout=rid)
+    q.issue(f"deploy-halt (plan): {q.to[:12]} needs a person [rollout {rid}]", body=PLAN_BODY)
+    rc, out = q.go()
+    issues = q.open_issues()
+    legacy = [i for i in issues if i["title"].startswith("deploy-halt (plan):")]
+    halts = [i for i in issues if i["title"].startswith("deploy-halt (host unknown)")]
+    if rc != 1 or q.calls() or len(legacy) != 1 or len(halts) != 1 or f"[rollout {rid}]" not in halts[0]["title"]:
+        problems.append(f"a legacy plan halt naming a rollout should be ignored by the rollout lookup: {rc} {issues} {out[-300:]}")
+    return problems
+
+
+def the_runner_closes_no_issue(tmp):
+    problems = []
+    r = Rig(tmp / "no-close")
+    r.touch("auto-said", PLAN_SAID)
+    r.touch("auto-rc", "3")
+    r.go()
+    r.touch("auto-said", "AUTO stack")
+    r.touch("auto-rc", "0")
+    r.advance()
+    rc, out = r.go()
+    issues = r.state()["issues"]
+    touched = [c for c in r.state()["calls"] if c[:2] in (["issue", "close"], ["issue", "edit"])]
+    if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or len(issues) != 1 or issues[0]["state"] != "open" \
+            or issues[0]["comments"] or touched:
+        problems.append(f"a successful deploy should leave every issue open and untouched: {rc} {r.calls('pilot-rollout.sh')} {issues} {touched} {out[-300:]}")
+    return problems
+
+
+def a_classifier_error_opens_a_plan_issue_not_a_halt(tmp):
+    problems = []
+    e = Rig(tmp / "input-error")
+    e.touch("auto-said", "the input builder broke at 10.20.30.40 for account 688090942172")
+    e.touch("auto-rc", "2")
+    rc, out = e.go()
+    issues = e.open_issues()
+    title = f"deploy-plan: {e.to[:12]} input error"
+    if rc != 1 or e.calls() or len(issues) != 1 or issues[0]["title"] != title or issues[0]["labels"] != ["deploy-plan"]:
+        problems.append(f"an input builder error should open one deploy-plan issue and deploy nothing: {rc} {out[-300:]}")
+    elif "input builder broke" in issues[0]["body"] + out or "reason: input-error" not in issues[0]["body"] or PLAN_SENTENCE not in issues[0]["body"] \
+            or any(i["title"].startswith("deploy-halt") for i in e.state()["issues"]):
+        problems.append(f"the input plan issue should carry the reason code and not the builder's output, with no deploy-halt: {issues[0]['body']} {out[-300:]}")
+    rc, out = e.go()
+    if rc != 1 or len(e.state()["issues"]) != 1 or e.calls():
+        problems.append(f"a second run on the same head should open no second input plan issue: {rc} {e.state()['issues']} {out[-300:]}")
+    for label, said in (("quote", "PLAN tasks:'sshd',$(reboot)\ntasks:'sshd': x\n$(reboot): y\n"),
+                        ("one-line", "PLAN stack-unit (the unit changes); chrony (chrony changes)\n"),
+                        ("unexplained", "PLAN stack-unit,chrony\nstack-unit: the unit changes\n")):
+        q = Rig(tmp / f"plan-{label}")
+        q.touch("auto-said", said)
+        q.touch("auto-rc", "3")
+        rc, out = q.go()
+        issues = q.open_issues()
+        if rc != 1 or q.calls() or len(issues) != 1 or issues[0]["title"] != f"deploy-plan: {q.to[:12]} input error" or "reboot" in issues[0]["body"] or "sshd" in issues[0]["body"] or "chrony" in issues[0]["body"]:
+            problems.append(f"{label}: a PLAN answer outside the names-line contract should open an input plan issue that quotes none of it: {rc} {issues} {out[-300:]}")
+    o = Rig(tmp / "order")
+    rc, out = o.go()
+    if rc != 0 or o.order() != ["runs", "auto_input", "evidence needs-snapshots", "evidence gate"]:
+        problems.append(f"a stack deploy should confirm the release, class the change, then ask needs-snapshots and the gate: {rc} {o.order()} {out[-300:]}")
+    return problems
+
+
+def a_reviewed_stop_deploys_with_no_dispatch_and_no_issue(tmp):
+    problems = []
+    r = Rig(tmp / "reviewed")
+    r.touch("auto-said", "AUTO stack\nNOTE stack-unit: the task 'The stack's unit' changes on the host\n"
+                         "NOTE host-commands:the-stack-s-settings: the task 'The stack's settings' changes in the play, which runs as root on the host\n")
+    r.touch("auto-rc", "0")
+    rc, out = r.go()
+    calls = r.calls("pilot-rollout.sh")
+    issues = r.state()["issues"]
+    deps = deployment_states(r)
+    desc = r.state()["deployments"][0].get("description") if r.state()["deployments"] else ""
+    if rc != 0 or len(calls) != 1 or r.state()["dispatches"] or issues or "AUTO stack" not in out.splitlines() \
+            or not any(ln.startswith("NOTE stack-unit: ") for ln in out.splitlines()) \
+            or not any(ln.startswith("NOTE host-commands:the-stack-s-settings: ") for ln in out.splitlines()) \
+            or "NOTE stack-unit:" not in (desc or "") or "NOTE host-commands:the-stack-s-settings:" not in (desc or "") \
+            or len(deps) != 1 or deps[0][1] != ["in_progress", "success"]:
+        problems.append(f"a reviewed stop should deploy once with its NOTE lines in the run log and deployment description, with no dispatch and no issue: {rc} {out[-300:]} {desc} {deps} {issues}")
+    return problems
+
+
+def a_failed_rollout_still_opens_a_halt_that_blocks(tmp):
+    problems = []
+    r = Rig(tmp / "failed-halt")
+    r.touch("pilot-rollout-out", "FAIL W8: exit 1; the journal shows where\n")
+    r.touch("pilot-rollout-rc", "1")
+    rc, out = r.go()
+    issues = r.open_issues()
+    if rc != 1 or r.calls() is None or len(r.calls("pilot-rollout.sh")) != 1 or len(issues) != 1 \
+            or not issues[0]["title"].startswith("deploy-halt (failed)") or issues[0]["labels"] != ["deploy-halt"]:
+        problems.append(f"a failed rollout should open one deploy-halt issue: {rc} {issues} {out[-300:]}")
+    rc, out = r.go()
+    if rc != 0 or "deploy-halt #" not in out or len(r.calls("pilot-rollout.sh")) != 1:
+        problems.append(f"an open failed-rollout deploy-halt should stop the next run quietly: {rc} {out[-300:]}")
+    return problems
 
 
 def halt_in_force(tmp):
@@ -465,24 +639,6 @@ def halt_in_force(tmp):
     rc, out = r.go()
     if rc != 0 or "deploy-halt issue #1" not in out or r.calls() or r.posted() or r.lines("evidence-calls.jsonl") or r.lines("auto-input-calls.jsonl"):
         problems.append(f"an open deploy-halt issue should stop the run quietly before any evidence, input or deploy: {rc} {out[-300:]}")
-    r.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
-    rc, out = r.go({"FBX_DEPLOY_ACCEPT": "tasks:sshd,migration:V30"})
-    if rc != 1 or "accept passes only a plan halt" not in out or r.calls() or r.posted():
-        problems.append(f"accept with a failed-rollout halt also open should refuse with exit 1: {rc} {out[-300:]}")
-    p = Rig(tmp / "halt-plan")
-    p.issue("deploy-halt (plan): abc needs a person to accept its stops", body=PLAN_BODY)
-    rc, out = p.go()
-    if rc != 0 or "accept" not in out or p.calls() or p.posted():
-        problems.append(f"a plan halt with no accept should stop the run quietly: {rc} {out[-300:]}")
-    rc, out = p.go({"FBX_DEPLOY_ACCEPT": "tasks:sshd"})
-    if rc != 1 or "is not exactly the stops" not in out or p.calls():
-        problems.append(f"accept that is not exactly the plan halt's stops should refuse: {rc} {out[-300:]}")
-    rc, out = p.go({"FBX_DEPLOY_ACCEPT": "tasks:sshd,migration:V30"})
-    inputs = p.lines("auto-input-calls.jsonl")
-    if rc != 0 or len(p.calls("pilot-rollout.sh")) != 1 or not inputs or inputs[-1][3:] != ["--accept", "tasks:sshd,migration:V30"]:
-        problems.append(f"accept equal to the plan halt's stops should pass it to auto_input.py and deploy: {rc} {inputs} {out[-300:]}")
-    if p.open_issues() or not p.state()["issues"][0]["comments"]:
-        problems.append(f"a successful accepted deploy should close the plan halt with a comment: {p.state()['issues']}")
     closed = Rig(tmp / "halt-closed")
     closed.issue("deploy-halt (failed): an old one [rollout auto-old]", state="closed")
     rc, out = closed.go()
@@ -617,53 +773,6 @@ def evidence_pending_or_failed(tmp):
             problems.append(f"{name}: evidence not yes should end {want_rc} with '{want}', no deploy and no halt: {rc} {out[-300:]}")
         if [c for c in n.lines("evidence-calls.jsonl") if len(c) == 1] != [[n.to]]:
             problems.append(f"{name}: the evidence gate should be asked about main's head: {n.lines('evidence-calls.jsonl')}")
-    return problems
-
-
-PLAN_SAID = "PLAN stack-unit,edited-migration:crates/fbx-io/migrations/V1__journal.sql\nstack-unit: the task 'The stack's unit' changes on the host\nedited-migration:crates/fbx-io/migrations/V1__journal.sql: crates/fbx-io/migrations/V1__journal.sql is edited, a released migration never changes\n"
-PLAN_NAMES = "stack-unit,edited-migration:crates/fbx-io/migrations/V1__journal.sql"
-
-
-def plan_needed(tmp):
-    problems = []
-    r = Rig(tmp / "plan")
-    r.touch("auto-said", PLAN_SAID)
-    r.touch("auto-rc", "3")
-    rc, out = r.go()
-    issues = r.open_issues()
-    if rc != 1 or r.calls() or r.posted() or len(issues) != 1 or f"PLAN {PLAN_NAMES}" not in out.splitlines() or "changes on the host" in out:
-        problems.append(f"a PLAN answer should print the names line alone, stop with exit 1, one issue and no deploy: {rc} {len(issues)} {out[-300:]}")
-    else:
-        i = issues[0]
-        if not i["title"].startswith("deploy-halt (plan):") or i["labels"] != ["deploy-halt"] or f"stops: {PLAN_NAMES}\n" not in i["body"] \
-                or f"gh workflow run deploy-pilot.yml --ref main -f accept='{PLAN_NAMES}'" not in i["body"] \
-                or "stack-unit: the task 'The stack's unit' changes on the host" not in i["body"] or "a released migration never changes" not in i["body"]:
-            problems.append(f"the plan halt should quote the names line, each explanation and the one command that clears them: {i}")
-    if [c for c in r.lines("evidence-calls.jsonl") if c[0] == "needs-snapshots"]:
-        problems.append(f"a PLAN answer should stop before needs-snapshots: {r.lines('evidence-calls.jsonl')}")
-    for label, said in (("quote", "PLAN tasks:'sshd',$(reboot)\ntasks:'sshd': x\n$(reboot): y\n"),
-                        ("one-line", "PLAN stack-unit (the unit changes); chrony (chrony changes)\n"),
-                        ("unexplained", "PLAN stack-unit,chrony\nstack-unit: the unit changes\n")):
-        q = Rig(tmp / f"plan-{label}")
-        q.touch("auto-said", said)
-        q.touch("auto-rc", "3")
-        rc, out = q.go()
-        issues = q.open_issues()
-        if rc != 1 or q.calls() or len(issues) != 1 or not issues[0]["title"].startswith("deploy-halt (input)") or "reboot" in issues[0]["body"] or "sshd" in issues[0]["body"] or "chrony" in issues[0]["body"]:
-            problems.append(f"{label}: a PLAN answer outside the names-line contract should open an input halt that quotes none of it: {rc} {issues} {out[-300:]}")
-    e = Rig(tmp / "input-error")
-    e.touch("auto-said", "the input builder broke at 10.20.30.40 for account 688090942172")
-    e.touch("auto-rc", "2")
-    rc, out = e.go()
-    issues = e.open_issues()
-    if rc != 1 or e.calls() or len(issues) != 1 or not issues[0]["title"].startswith("deploy-halt (input)"):
-        problems.append(f"an input builder error should open one deploy-halt issue and deploy nothing: {rc} {out[-300:]}")
-    elif "input builder broke" in issues[0]["body"] + out or "reason: input-error" not in issues[0]["body"]:
-        problems.append(f"the input halt and the log should carry the reason code, not the builder's output: {issues[0]['body']} {out[-300:]}")
-    o = Rig(tmp / "order")
-    rc, out = o.go()
-    if rc != 0 or o.order() != ["runs", "auto_input", "evidence needs-snapshots", "evidence gate"]:
-        problems.append(f"a stack deploy should confirm the release, class the change, then ask needs-snapshots and the gate: {rc} {o.order()} {out[-300:]}")
     return problems
 
 
@@ -1090,31 +1199,30 @@ def integration_with_the_real_interfaces(tmp):
     return problems
 
 
-def integration_plan_then_accept(tmp):
+def integration_reviewed_stop_deploys_with_notes(tmp):
     missing = real_missing()
     if missing:
-        print(f"integration_plan_then_accept could not run: {', '.join(missing)} not in this tree")
+        print(f"integration_reviewed_stop_deploys_with_notes could not run: {', '.join(missing)} not in this tree")
         return [f"could not run: {', '.join(missing)} not in this tree; this case needs the evidence and input slices merged"]
-    r = Rig(tmp / "integration-plan", real=True, real_change=unit_and_chrony)
+    r = Rig(tmp / "integration-reviewed", real=True, real_change=unit_and_chrony)
     evidenced(r)
     rc, out = r.go()
-    issues = r.open_issues()
-    stops = [ln[len("stops: "):] for ln in (issues[0]["body"].splitlines() if issues else []) if ln.startswith("stops: ")]
-    if rc != 1 or r.calls() or len(issues) != 1 or len(stops) != 1 or len(stops[0].split(",")) < 2 or "stack-unit" not in stops[0].split(","):
-        return [f"the real auto_input.py should answer PLAN for a unit and chrony change, and the halt should list at least two bare stop names: {rc} {issues} {out[-600:]}"]
-    names = stops[0]
-    rc, out = r.go({"FBX_DEPLOY_ACCEPT": ",".join(names.split(",")[:-1])})
-    problems = []
-    if rc != 1 or r.calls() or len(r.open_issues()) != 1:
-        problems.append(f"a dispatch whose accept lacks one stop name should refuse: {rc} {out[-300:]}")
-    rc, out = r.go({"FBX_DEPLOY_ACCEPT": names})
     calls = r.calls("pilot-rollout.sh")
-    if rc != 0 or len(calls) != 1 or calls[0]["argv"][2] != r.to or r.open_issues():
-        return problems + [f"a dispatch with exactly the halt's stop names should deploy and close the halt: {rc} {[c['argv'] for c in calls]} {out[-600:]}"]
+    if rc != 0 or len(calls) != 1 or calls[0]["argv"][2] != r.to or calls[0]["input"]["from"] != r.release or r.open_issues():
+        return [f"the real auto_input.py should answer AUTO stack with notes for a unit and chrony change, deploy and open no issue: {rc} {[c['argv'] for c in calls]} {out[-600:]}"]
+    problems = []
+    if "AUTO stack" not in out.splitlines():
+        problems.append(f"the run should print AUTO stack: {out[-300:]}")
+    desc = r.state()["deployments"][-1].get("description", "") if r.state()["deployments"] else ""
+    for name in ("stack-unit", "chrony"):
+        if not any(ln.startswith(f"NOTE {name}: ") for ln in out.splitlines()):
+            problems.append(f"the run log should carry the NOTE line for {name}: {out[-300:]}")
+        if f"NOTE {name}:" not in desc:
+            problems.append(f"the deployment description should carry the NOTE line for {name}: {desc}")
     kept = r.tmp / "logs" / f"{calls[0]['argv'][0]}.input.json"
     checked = subprocess.run([sys.executable, "-I", str(r.checkout / "deploy" / "aws" / "rollout" / "tasks.py"), str(kept), r.to], capture_output=True, text=True, cwd=r.checkout)
     if checked.returncode != 0:
-        problems.append(f"the accepted input should pass the real tasks.py: {checked.stdout}{checked.stderr}")
+        problems.append(f"the noted input should pass the real tasks.py: {checked.stdout}{checked.stderr}")
     return problems
 
 
@@ -1143,9 +1251,9 @@ def workflow_reads_only_main(tmp):
         problems.append(f"workflow_run should follow ci and upgrade-snapshots completing on main: {run}")
     if on.get("schedule") != [{"cron": "*/15 * * * *"}]:
         problems.append(f"a 15-minute schedule should compare main with the pilot even when an event is lost: {on.get('schedule')}")
-    inputs = (on.get("workflow_dispatch") or {}).get("inputs") or {}
-    if set(inputs) != {"accept"} or inputs["accept"].get("type") != "string" or inputs["accept"].get("default") != "":
-        problems.append(f"a dispatch should take one string input, accept, empty by default: {inputs}")
+    wd = on.get("workflow_dispatch")
+    if wd not in (None, {}) or "inputs" in (wd or {}):
+        problems.append(f"a dispatch should take no inputs: {wd}")
     if w.get("permissions") != {}:
         problems.append(f"top permissions should be empty: {w.get('permissions')}")
     jobs = w.get("jobs") or {}
@@ -1159,8 +1267,8 @@ def workflow_reads_only_main(tmp):
         problems.append(f"the job should hold only actions write, checks read, contents read, deployments write and issues write: {j.get('permissions')}")
     steps = j.get("steps") or []
     if len(steps) != 2 or not PIN.fullmatch(str(steps[0].get("uses"))) or steps[0].get("with", {}).get("ref") != "refs/heads/main" or steps[0].get("with", {}).get("fetch-depth") != 0 \
-            or steps[1].get("run") != "deploy/aws/auto-deploy.sh" or steps[1].get("env", {}).get("FBX_DEPLOY_ACCEPT") != "${{ inputs.accept }}":
-        problems.append(f"the job should check out main with its whole history by a pinned action and run deploy/aws/auto-deploy.sh with accept passed through env: {steps}")
+            or steps[1].get("run") != "deploy/aws/auto-deploy.sh" or "FBX_DEPLOY_ACCEPT" in steps[1].get("env", {}):
+        problems.append(f"the job should check out main with its whole history by a pinned action and run deploy/aws/auto-deploy.sh with no accept input: {steps}")
     for step in steps:
         if "${{" in str(step.get("run", "")):
             problems.append(f"a run line takes an expression, which a dispatch input could inject into: {step}")
@@ -1199,10 +1307,28 @@ def workflow_reads_only_main(tmp):
     return problems
 
 
-CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed, plan_needed, stack_success,
-         stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block, page_state_after_a_resolved_failure,
-         desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
-         workflow_reads_only_main, integration_with_the_real_interfaces, integration_plan_then_accept)
+def the_workflow_has_no_accept_input(tmp):
+    problems = []
+    w = yaml.safe_load(WORKFLOW.read_text())
+    on = w.get("on", w.get(True))
+    wd = on.get("workflow_dispatch")
+    if wd not in (None, {}) or "inputs" in (wd or {}):
+        problems.append(f"deploy-pilot.yml should take no workflow_dispatch inputs: {wd}")
+    for job_id, job in (w.get("jobs") or {}).items():
+        for step in (job.get("steps") or []) if isinstance(job, dict) else []:
+            if isinstance(step, dict) and any("accept" in str(k).lower() for k in (step.get("env") or {})):
+                problems.append(f"deploy-pilot.yml job {job_id} should pass no accept env: {step}")
+    return problems
+
+
+CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed,
+         a_reviewed_stop_deploys_with_no_dispatch_and_no_issue, a_blocking_stop_opens_one_plan_issue_per_head,
+         a_plan_issue_does_not_stop_a_later_head, an_old_plan_halt_issue_does_not_stop_a_run, the_runner_closes_no_issue,
+         a_classifier_error_opens_a_plan_issue_not_a_halt, a_failed_rollout_still_opens_a_halt_that_blocks,
+         stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
+         page_state_after_a_resolved_failure, desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
+         workflow_reads_only_main, the_workflow_has_no_accept_input,
+         integration_with_the_real_interfaces, integration_reviewed_stop_deploys_with_notes)
 
 
 def main():
@@ -1224,12 +1350,12 @@ def main():
                 print(f"FAIL {case.__name__}: {p}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue, and passes a plan halt only with accept equal to its stops and no other halt open; "
+    print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue and ignores legacy plan halts; "
           f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; finds the stack release across pages and never falls back once deployments exist; "
           f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, and ends 1 with no halt on failed evidence or a failed snapshot run, never starting one twice; "
-          f"opens a plan halt with the command that clears it; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
+          f"deploys a reviewed stop with NOTE lines and no issue, opens one per-head deploy-plan issue for a blocking stop or classifier error, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"keeps the full log on the runner and only scrubbed step lines in the Actions log; a failure, a breach or a log that could not be written opens a halt with the rollout id, the step, a reason code, the run link and the log path and nothing more; "
-          f"deploy-pilot.yml runs only for main; and it deploys a docs-only merge with the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
+          f"deploy-pilot.yml runs only for main with no accept input; and it deploys a reviewed real unit and chrony change with notes through the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
 
 
 if __name__ == "__main__":
