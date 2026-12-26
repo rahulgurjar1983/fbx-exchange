@@ -105,14 +105,20 @@ in one commit, as the writer does (`crates/fbx-server/src/writer.rs:570-581`,
 `crates/fbx-server/src/replay.rs:217-255`). Time 100,000 clock samples in commits of 1, 32 and
 256 on fresh copies as a capacity probe. For the gate, copy an M2 format-2 prefix ending at
 a transaction boundary into a scratch database, then time at least 100,000 following rows
-including `segment_confirmed` with the original `JournalDb::append` grouping (group adjacent
-rows by `xmin` from the unmodified M2 journal). M2 measures archive and confirmation latency.
+including `segment_confirmed`, keeping the original grouping (group adjacent rows by `xmin`
+from the unmodified M2 journal). Commit each `segment_confirmed` group alone in its
+transaction through `JournalDb::append_by` with a fresh deadline `CONFIRMED_WITHIN` ahead and
+`COMMIT_MARGIN`, so its `SET transaction_timeout` and the reset after it are in the run, and
+the other groups through `JournalDb::append` as the writer's `commit` does
+(`crates/fbx-server/src/writer.rs:1160-1164`, `:1199-1205`, `:3036-3044`,
+`crates/fbx-io/src/db.rs:789-859`, `:764-787`). M2 measures archive and confirmation latency.
 Time from the first call to the last acknowledgement, count committed rows and report
 rows/s and commit latency. Keep lease renewals in the run. Use
 `crates/fbx-journal/src/chain.rs:48-74`, `:186-209` and `crates/fbx-io/src/db.rs:308-315`,
-`:700-711`, `:764-786`. The old 0.55 ms/record was a tmpfs database slope
+`:700-711`, `:764-787`. The old 0.55 ms/record was a tmpfs database slope
 (spec 1zu §13.3). The test environment disables durability (`check/test_env.sh:98-101`).
-At or below 1,000 times M2's healthy format-2 rows/s per idle book, one journal cannot
+The pass criterion uses that rows/s, which includes the confirmation path's timeout set and
+reset: at or below 1,000 times M2's healthy format-2 rows/s per idle book, one journal cannot
 sustain 1,000 idle books with room for trades. The 4,000 rows/s floor counts seals and outcomes alone.
 
 ### M2. Records and bytes per idle book-day
@@ -141,18 +147,30 @@ On a production-class exchange host run
 for the single-book baseline (`crates/fbx-server/examples/snapshot_speed.rs:106-143`,
 `:198-219`). For a scaling proxy, create format-2 scratch books with 0, 100 and 10,000
 accounts and faucet subsets of size 0, 1 or 2 (`crates/fbx-journal/src/custody.rs:654-680`).
-Enable `set_pruned_snapshots(true)` and take encoding-5 snapshots of each via the writer
-(`crates/fbx-server/src/writer.rs:658-665`, `:1411-1448`).
-For 1, 10, 100 and 1,000 independent book images, sum the raw and compressed lengths and
-time serial decompress and decode with the existing timing path
-(`crates/fbx-server/src/snapshot.rs:105-120`, `:190-213`). Take the marginal change as
-funded accounts and nonzero asset balances increase. For the 500-asset comparison, report the
-observed range and the extrapolation at projected counts of populated account-asset pairs.
+Enable `set_pruned_snapshots(true)` and `set_compressed_snapshots(true)`, as production runs
+with `FBX_COMPRESSED_SNAPSHOTS=true` (`deploy/aws/pilot-settings.json:1`,
+`crates/fbx-api/src/main.rs:818-826`, `:2273-2274`), and take encoding-5 snapshots of each via
+the writer (`crates/fbx-server/src/writer.rs:648-665`, `:1433-1497`). With the default
+`compressed_snapshots` false (`:628`) the writer puts encoding-5 bytes at the raw key only
+(`:1465-1481`), so there is no compressed object to time.
+For 1, 10, 100 and 1,000 independent book images from those compressed objects, sum the raw
+and compressed lengths and time, serially per image from the compressed object bytes,
+decompress, the digest check against the snapshot record, decode, and the journal-backed
+restore (`restore4::restore`, the tail read `tail_from`, `generations_through` and
+`replay_after`) that a start does (`crates/fbx-server/src/snapshot.rs:392-440`, `:197-213`,
+`crates/fbx-server/src/restore4.rs:76-171`). The existing `snapshot_timings_5` path times only
+decompress and decode and omits the digest check (`:200-202`) and journal-backed restore
+(`:392-440`), so extend it or time the restore path. Bucket reads, the snapshot-record read,
+process start and the lease wait are excluded and measured by M4's 60 s start gate. Take the
+marginal change as funded accounts and nonzero asset balances increase. For the 500-asset
+comparison, report the observed range and the extrapolation at projected counts of populated
+account-asset pairs.
 The four fields stay present even when empty (`crates/fbx-server/src/encoding4.rs:562-573`).
 Both fixed-field cost and duplicate venue state distort this proxy.
-Reject a single object at 512 MiB raw or when `decompress_ms + decode_ms` reaches the
-2 s per-object `DECODE_BOUND`. Reject the target footprint if serial restore work alone
-reaches the 60 s start bound (`crates/fbx-budget/src/lib.rs:42-46`, `:119-120`, `:140-153`).
+Reject a single object at 512 MiB raw or when `decompress_ms + digest_ms + decode_ms` reaches
+the 2 s per-object `DECODE_BOUND`. Reject the target footprint if that serial digest, decode
+and journal-backed restore work alone reaches the 60 s start bound
+(`crates/fbx-budget/src/lib.rs:42-46`, `:119-120`, `:140-153`).
 Read the timing fields even on exit 0 (`crates/fbx-server/examples/snapshot_speed.rs:127-173`).
 A miss changes the snapshot partition or book cap.
 
