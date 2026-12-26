@@ -489,7 +489,7 @@ impl Limits {
 ///
 /// They hold its rails, its two operator keys, its limits and, when the terms list them, the
 /// assets the faucet pays (plan 1zb section 16, slice FA).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Custody {
     rails: Vec<Rail>,
     operators: [OperatorKey; 2],
@@ -497,7 +497,24 @@ pub struct Custody {
     faucet: Option<Vec<Asset>>,
     pilot_rules: bool,
     money_v0: bool,
+    money_v0_declared: bool,
 }
+
+/// Terms are equal when their rails, keys, limits, faucet, pilot rules and Money v0 profile
+/// match; whether the profile was declared in a launch-terms file is not part of the terms and
+/// is never written to a launch record.
+impl PartialEq for Custody {
+    fn eq(&self, other: &Self) -> bool {
+        self.rails == other.rails
+            && self.operators == other.operators
+            && self.limits == other.limits
+            && self.faucet == other.faucet
+            && self.pilot_rules == other.pilot_rules
+            && self.money_v0 == other.money_v0
+    }
+}
+
+impl Eq for Custody {}
 
 impl Custody {
     /// Checks the terms against section 2.
@@ -595,6 +612,7 @@ impl Custody {
             faucet: None,
             pilot_rules: false,
             money_v0: false,
+            money_v0_declared: false,
         })
     }
 
@@ -792,10 +810,16 @@ impl Custody {
         }
     }
 
-    /// Whether the Money v0 profile was declared (plan 1zzh V18.5).
+    /// Whether decoding a launch record inferred the Money v0 profile (plan 1zzh V18.5).
     #[must_use]
-    pub(crate) const fn money_v0_declared(&self) -> bool {
+    pub(crate) const fn money_v0_profile(&self) -> bool {
         self.money_v0
+    }
+
+    /// Whether a launch-terms file declared the Money v0 profile (plan 1zzh V18.5).
+    #[must_use]
+    pub(crate) const fn money_v0_declaration(&self) -> bool {
+        self.money_v0_declared
     }
 
     /// These terms as Money v0's, with the profile declared.
@@ -803,6 +827,7 @@ impl Custody {
     pub(crate) fn declared_money_v0(self) -> Self {
         Self {
             money_v0: true,
+            money_v0_declared: true,
             ..self
         }
     }

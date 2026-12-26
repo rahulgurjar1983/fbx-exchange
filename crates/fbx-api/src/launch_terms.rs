@@ -121,7 +121,7 @@ pub fn read(opened: Opened) -> Result<Custody, String> {
         ));
     }
     let terms = Custody::from_launch_terms(&bytes).map_err(|e| format!("{SETTING} {path}: {e}"))?;
-    if terms.is_mainnet() && !terms.is_money_v0() {
+    if terms.is_mainnet() && terms.check_money_v0().is_err() {
         return Err(format!(
             "{SETTING} launches test journals only: {path} names a mainnet rail"
         ));

@@ -1691,9 +1691,7 @@ pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), Wr
                 "a mainnet journal cannot upgrade from format 1",
             ));
         }
-        if terms.is_money_v0() {
-            terms.check_money_v0().map_err(WriterError::refused)?;
-        } else {
+        if !terms.is_money_v0() {
             check_pilot_caps(terms.limits(), true)?;
         }
     }

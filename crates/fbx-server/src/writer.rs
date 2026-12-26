@@ -315,14 +315,16 @@ pub const PUBLISHED_PAGE: i64 = 100;
 pub const PILOT_LAUNCH_LATER: &str =
     "a pilot-rules journal cannot launch until gate G5, the mainnet launch path";
 
-/// Refuses terms that would launch a journal under pilot rules, except the Money v0 profile. A
-/// replay of a journal that already holds its launch does not come here.
+/// Refuses terms that would launch a journal under pilot rules, except a Money v0 profile
+/// declared in launch terms. A replay of a journal that already holds its launch does not come
+/// here, and a launch record's inferred profile does not authorize a fresh launch.
 ///
 /// # Errors
 ///
-/// Refused with [`PILOT_LAUNCH_LATER`] when `terms` run under pilot rules and are not Money v0.
+/// Refused with [`PILOT_LAUNCH_LATER`] when `terms` run under pilot rules and are not a declared
+/// Money v0 profile.
 pub fn pilot_launch_refusal(terms: &Custody) -> Result<(), WriterError> {
-    if terms.is_money_v0() {
+    if terms.check_money_v0().is_ok() {
         return Ok(());
     }
     if terms.is_pilot_rules() {

@@ -147,11 +147,12 @@ pub(crate) fn check_money_v0_terms(terms: &Custody) -> Result<(), JournalError> 
 }
 
 impl Custody {
-    /// Whether these terms are the Money v0 launch profile (plan 1zzh V18.1): the profile
-    /// declared, the three mainnet rails and the four capped limits of `BTC` and `USDT`.
+    /// Whether these terms fit the Money v0 profile (plan 1zzh V18.1): the three mainnet rails
+    /// and the four capped limits of `BTC` and `USDT`, whether inferred from a launch record or
+    /// declared in launch terms.
     #[must_use]
     pub fn is_money_v0(&self) -> bool {
-        self.money_v0_declared() && check_money_v0_terms(self).is_ok()
+        self.money_v0_profile() && check_money_v0_terms(self).is_ok()
     }
 
     /// Checks these terms against the Money v0 launch profile.
@@ -159,9 +160,9 @@ impl Custody {
     /// # Errors
     ///
     /// Fails with [`MoneyV0Refusal`]'s reason for the first condition that does not hold,
-    /// including a profile that was not declared.
+    /// including a profile that was not declared in launch terms.
     pub fn check_money_v0(&self) -> Result<(), JournalError> {
-        if !self.money_v0_declared() {
+        if !self.money_v0_declaration() {
             return Err(JournalError::new(
                 MoneyV0Refusal::Outside.reason(),
                 "the Money v0 profile is not declared",
