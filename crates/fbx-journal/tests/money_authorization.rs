@@ -555,7 +555,9 @@ fn a_money_v0_bitcoin_terms_refuse_scripts_and_values() {
     above_output["terms"]["bitcoin"]["outputs"][1]["amount"] = json!("2100000000000001");
     let refused = parse(above_output, &template(28)).expect_err("an output above the supply");
     assert!(
-        refused.to_string().contains("output amount is above the supply"),
+        refused
+            .to_string()
+            .contains("output amount is above the supply"),
         "{refused}"
     );
     let mut above_sum = body;
