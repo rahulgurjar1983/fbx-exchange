@@ -740,6 +740,11 @@ fn order(client_id: u64, side: &str, price: u64, lots: u64) -> Value {
     json!({"client_id": client_id, "side": side, "price": price, "lots": lots, "tif": "gtc"})
 }
 
+fn with_book(mut body: Value, book: Value) -> Value {
+    body["book"] = book;
+    body
+}
+
 #[tokio::test]
 async fn a_signed_place_answers_with_the_watermark_of_its_record_once_archived() {
     let s = server().await;
@@ -837,6 +842,235 @@ async fn modify_cancel_and_cancel_all_answer_as_the_engine_does() {
     assert_eq!(status, 200, "{all}");
     assert_eq!(all["cancelled"].as_array().map(Vec::len), Some(1));
     assert_eq!(all["queued"], json!([]));
+}
+
+#[tokio::test]
+async fn an_order_with_the_btc_usdt_book_is_accepted_exactly_as_one_without() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, named) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(1, "buy", 9_900_000, 1), json!("BTC-USDT")),
+        )
+        .await;
+    assert_eq!(status, 200, "{named}");
+    assert_eq!(named["reply"], "accepted");
+    let (status, plain) = s
+        .call(&key, "POST", "/v1/orders", order(2, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{plain}");
+    assert_eq!(plain["reply"], "accepted");
+    let first = journal_line(
+        &s,
+        named["watermark"]["seq"].as_i64().expect("a sequence"),
+    )
+    .await;
+    let second = journal_line(
+        &s,
+        plain["watermark"]["seq"].as_i64().expect("a sequence"),
+    )
+    .await;
+    let mut first_body = first["body"].clone();
+    let mut second_body = second["body"].clone();
+    assert_eq!(first_body["book"], "BTC-USDT");
+    first_body["client_id"] = json!(0);
+    second_body["client_id"] = json!(0);
+    assert_eq!(first_body, second_body, "the request book is not journaled");
+    let id = named["order"].as_u64().expect("an order id");
+    let (status, modified) = s
+        .call(
+            &key,
+            "PATCH",
+            &format!("/v1/orders/{id}"),
+            json!({"book": "BTC-USDT", "price": 9_900_000, "lots": 1, "expected": 1}),
+        )
+        .await;
+    assert_eq!(status, 200, "{modified}");
+    let (status, cancelled) = s
+        .call(
+            &key,
+            "DELETE",
+            &format!("/v1/orders/{id}"),
+            json!({"book": "BTC-USDT"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{cancelled}");
+    let (status, all) = s
+        .call(&key, "DELETE", "/v1/orders", json!({"book": "BTC-USDT"}))
+        .await;
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(all["cancelled"], json!([plain["order"]]));
+    let (status, wrong_id) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(3, "buy", 9_900_000, 1), json!("BTC/USDT")),
+        )
+        .await;
+    assert_eq!(
+        (status, wrong_id["code"].as_str()),
+        (400, Some("book")),
+        "{wrong_id}"
+    );
+}
+
+#[tokio::test]
+async fn an_order_for_another_book_is_refused_and_writes_no_record() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, placed) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{placed}");
+    let id = placed["order"].as_u64().expect("an order id");
+    let head = journal_head(&s).await;
+    let (status, refused) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(2, "buy", 9_900_000, 1), json!("ETH-USDT")),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("book")),
+        "{refused}"
+    );
+    let words = refused["message"].as_str().expect("a message");
+    assert!(
+        !words.contains("ETH"),
+        "the refusal names no other book: {words}"
+    );
+    let (status, all) = s
+        .call(&key, "DELETE", "/v1/orders", json!({"book": "ETH-USDT"}))
+        .await;
+    assert_eq!(
+        (status, all["code"].as_str()),
+        (400, Some("book")),
+        "{all}"
+    );
+    let (status, modified) = s
+        .call(
+            &key,
+            "PATCH",
+            &format!("/v1/orders/{id}"),
+            json!({"book": "ETH-USDT", "price": 9_900_000, "lots": 1, "expected": 1}),
+        )
+        .await;
+    assert_eq!(
+        (status, modified["code"].as_str()),
+        (400, Some("book")),
+        "{modified}"
+    );
+    let (status, cancelled) = s
+        .call(
+            &key,
+            "DELETE",
+            &format!("/v1/orders/{id}"),
+            json!({"book": "ETH-USDT"}),
+        )
+        .await;
+    assert_eq!(
+        (status, cancelled["code"].as_str()),
+        (400, Some("book")),
+        "{cancelled}"
+    );
+    assert_head(&s, head, "a refused book writes no record").await;
+    let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(open["orders"][0]["id"], id, "the refused routes touched no order");
+}
+
+#[tokio::test]
+async fn an_order_with_a_book_of_the_wrong_type_is_refused() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let head = journal_head(&s).await;
+    for book in [
+        json!(7),
+        Value::Null,
+        json!(["BTC-USDT"]),
+        json!({"id": "BTC-USDT"}),
+    ] {
+        let (status, refused) = s
+            .call(
+                &key,
+                "POST",
+                "/v1/orders",
+                with_book(order(1, "buy", 9_900_000, 1), book),
+            )
+            .await;
+        assert_eq!(
+            (status, refused["code"].as_str()),
+            (400, Some("book")),
+            "{refused}"
+        );
+    }
+    let (status, all) = s
+        .call(&key, "DELETE", "/v1/orders", json!({"book": 7}))
+        .await;
+    assert_eq!(
+        (status, all["code"].as_str()),
+        (400, Some("book")),
+        "{all}"
+    );
+    assert_head(&s, head, "a book of the wrong type writes no record").await;
+}
+
+#[tokio::test]
+async fn replaying_a_journal_after_an_order_with_a_book_is_unchanged() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, named) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(1, "buy", 9_900_000, 1), json!("BTC-USDT")),
+        )
+        .await;
+    assert_eq!(status, 200, "{named}");
+    let (status, refused) = s
+        .call(
+            &key,
+            "POST",
+            "/v1/orders",
+            with_book(order(2, "buy", 9_900_000, 1), json!("ETH-USDT")),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("book")),
+        "{refused}"
+    );
+    let parts = stop_serving(s).await;
+    let before = journal_records(&connect(&parts.journal_admin).await).await;
+    let head = before.last().expect("a record").position;
+    let db = JournalDb::connect(&parts.journal_url, "replayed", parts.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start_from_launch(
+        db,
+        parts.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay of the served journal");
+    assert_eq!(writer.head(), head, "a replay writes no record");
+    let after = journal_records(&connect(&parts.journal_admin).await).await;
+    assert_eq!(after, before, "the replayed journal is unchanged");
+    assert!(after.iter().any(|r| matches!(
+        &r.body,
+        Body::OrderAccepted { client_id: 1, .. }
+    )));
+    assert_eq!(before.len(), after.len());
 }
 
 #[tokio::test]
