@@ -69,6 +69,7 @@ FULL_PATHS = [
 CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds", "deploy-cert", "fuzz-smoke"]
 HOSTED_FILE = "hosted-suite.yml"
 HOSTED_RUNNER = "ubuntu-24.04"
+HOSTED_JOB_MINUTES = 360
 HOSTED_HOMES = {"FBX_CI_TOOLS": "/home/runner/.cache/fbx-ci", "CARGO_HOME": "/home/runner/.cargo", "RUSTUP_HOME": "/home/runner/.rustup"}
 HOSTED_TRIGGERS = {"push": {"branches": ["gha/**"]}}
 HOSTED_TOOLS = "/home/runner/.cache/fbx-ci"
@@ -521,6 +522,8 @@ def soft_problems(job, where):
     timeout = job.get("timeout-minutes") if isinstance(job, dict) else None
     if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
         found.append(f"{where}: timeout-minutes is {timeout!r}, not a positive number")
+    elif job.get("runs-on") == HOSTED_RUNNER and timeout > HOSTED_JOB_MINUTES:
+        found.append(f"{where}: timeout-minutes is {timeout}, over the {HOSTED_JOB_MINUTES} min hosted job limit")
     if "continue-on-error" in job:
         found.append(f"{where}: continue-on-error lets a failed job count as passed")
     for step in job.get("steps") or []:
@@ -861,7 +864,7 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on {HOSTED_RUNNER!r} unless its workflow is {SNAPSHOT_FILE!r} ({AUX_RUNS_ON!r}) or one of {sorted(DEPLOY_FILES)} ({DEPLOY_LABEL!r} alone); every action is pinned by a 40-hex commit SHA and in the allow-list; each job has a time limit and may not fail softly, each scheduled workflow has a schedule, a queue and least permissions, "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {HOSTED_RUNNER!r} unless its workflow is {SNAPSHOT_FILE!r} ({AUX_RUNS_ON!r}) or one of {sorted(DEPLOY_FILES)} ({DEPLOY_LABEL!r} alone); every action is pinned by a 40-hex commit SHA and in the allow-list; each job has a time limit, no hosted job over {HOSTED_JOB_MINUTES} minutes and may not fail softly, each scheduled workflow has a schedule, a queue and least permissions, "
         f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job, {len(FULL_PATHS)} paths full and {len(CRATE_PATHS)} class A crate paths running {CRATE_JOBS}, "
         f"every job that runs tool or cargo steps names the hosted tool homes, no hosted job runs {SLOT_STEP!r}, only {SNAPSHOT_FILE!r} runs {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an action outside the allow-list, and every step, service and job image is pinned; "
