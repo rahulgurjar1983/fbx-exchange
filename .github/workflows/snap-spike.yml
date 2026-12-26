@@ -1,0 +1,122 @@
+name: snap-spike
+
+on:
+  push:
+    branches: ["gha/snap-spike"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snap-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash --noprofile --norc check/ci_step_shell.sh {0}
+
+env:
+  FBX_CI_TOOLS: /home/runner/.cache/fbx-ci
+  FBX_CI_TARGET: main
+  CARGO_TERM_COLOR: never
+
+jobs:
+  rehearsal:
+    name: ${{ matrix.stage }} sample ${{ matrix.sample }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      deployments: read
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [snapshots, switch, prune]
+        sample: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        timeout-minutes: 5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: runner size, disk, memory, Docker and the Docker Hub pull allowance before the builds
+        timeout-minutes: 5
+        run: |
+          echo "SPIKE $(date -u +%FT%TZ) job start runner=$RUNNER_NAME nproc=$(nproc)"
+          df -h /
+          free -m
+          docker version --format 'docker server {{.Server.Version}} client {{.Client.Version}}'
+          docker compose version
+          docker buildx version
+          docker info --format 'registry mirrors {{.RegistryConfig.Mirrors}} storage {{.Driver}} root {{.DockerRootDir}}'
+          python3 --version
+          token="$(curl -fsS --retry 3 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull' | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["token"])')"
+          heads="$(curl -fsS --retry 3 -I -H "Authorization: Bearer $token" https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest)"
+          echo "SPIKE docker hub before: $(printf '%s\n' "$heads" | grep -i -E '^(ratelimit|docker-ratelimit-source)' | tr -d '\r' | tr '\n' ' ')"
+      - name: the release the pilot runs, from its last successful stack deployment
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          said="$(python3 -I deploy/aws/rollout/pilot_release.py)"
+          from="${said%% *}"
+          echo "upgrade from $said"
+          echo "::notice title=upgrade-from::$from"
+          echo "FBX_UPGRADE_FROM=$from" >> "$GITHUB_ENV"
+      - name: upgrade_rehearsal.py --${{ matrix.stage }} on a hosted runner, with disk and memory sampled every 10 s and printed after each build and stage
+        timeout-minutes: 320
+        env:
+          STAGE: ${{ matrix.stage }}
+        run: |
+          set -o pipefail
+          snap() {
+            echo "SPIKE $(date -u +%FT%TZ) $1"
+            df -h /
+            free -m
+          }
+          samples="$RUNNER_TEMP/samples.tsv"
+          (
+            while :; do
+              printf '%s\t%s\t%s\t%s\n' "$(date -u +%H:%M:%S)" "$(df -BM --output=used / | tail -1 | tr -dc 0-9)" \
+                "$(df -BM --output=avail / | tail -1 | tr -dc 0-9)" "$(free -m | awk '/^Mem:/ { print $3 }')"
+              sleep 10
+            done
+          ) > "$samples" &
+          sampler=$!
+          snap "before the $STAGE stage and its first build"
+          rc=0
+          python3 -I -u check/upgrade_rehearsal.py "--$STAGE" --from "$FBX_UPGRADE_FROM" 2>&1 | while IFS= read -r line; do
+            printf '%s\n' "$line"
+            case "$line" in
+              *"] built "*) snap "after: $line" ;;
+              *"the stack waits"*) snap "before the wait for the hour" ;;
+              *"up and populated"*) snap "the from stack is up" ;;
+            esac
+          done || rc=$?
+          kill "$sampler"
+          snap "after the $STAGE stage, exit $rc"
+          peak_disk="$(sort -t$'\t' -k2 -n "$samples" | tail -1)"
+          peak_mem="$(sort -t$'\t' -k4 -n "$samples" | tail -1)"
+          least_avail="$(sort -t$'\t' -k3 -n "$samples" | head -1)"
+          echo "SPIKE samples $(wc -l < "$samples"); peak disk used MB at: $peak_disk; least disk free MB at: $least_avail; peak memory used MB at: $peak_mem (columns time, disk used, disk free, memory used)"
+          {
+            echo "stage $STAGE exit $rc"
+            echo "peak disk used (time, used MB, free MB, mem MB): $peak_disk"
+            echo "least disk free: $least_avail"
+            echo "peak memory used: $peak_mem"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: disk, memory, the Docker Hub pull allowance and the samples after the run
+        if: always()
+        timeout-minutes: 5
+        run: |
+          echo "SPIKE $(date -u +%FT%TZ) job end"
+          df -h /
+          free -m
+          docker system df
+          token="$(curl -fsS --retry 3 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull' | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["token"])')"
+          heads="$(curl -fsS --retry 3 -I -H "Authorization: Bearer $token" https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest)"
+          echo "SPIKE docker hub after: $(printf '%s\n' "$heads" | grep -i -E '^(ratelimit|docker-ratelimit-source)' | tr -d '\r' | tr '\n' ' ')"
+          samples="$RUNNER_TEMP/samples.tsv"
+          [ -f "$samples" ] || { echo "no samples file" >&2; exit 1; }
+          sed 's/^/SAMPLE /' "$samples"
