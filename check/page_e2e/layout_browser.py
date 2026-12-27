@@ -359,25 +359,40 @@ def outside_price(page):
     b.passed(f"OL1 the_outside_price_and_its_age_show_beside_the_reference: the strip says \"Outside price <price> USDT, <n> seconds ago.\" from /v1/markets outside, beside the reference and inside the viewport at scroll 0 at {', '.join(shown)}")
 
     markets = b.Switch(page, b.MARKETS)
-    for reason, words in (("none", OUTSIDE_NONE), ("stale", OUTSIDE_OLD), ("clock", OUTSIDE_OLD), ("unusable", OUTSIDE_OLD)):
-        def absent(body, reason=reason):
+    errors = []
+    page.on("pageerror", errors.append)
+
+    def null_with(reason):
+        def absent(body):
             body["outside"] = None
             body["outside_reason"] = reason
+        return b.altered(absent)
 
-        markets.act = b.altered(absent)
+    def neither(body):
+        body.pop("outside", None)
+        body.pop("outside_reason", None)
+
+    cases = [(f"null with {reason}", null_with(reason), words) for reason, words in
+             (("none", OUTSIDE_NONE), ("stale", OUTSIDE_OLD), ("clock", OUTSIDE_OLD), ("unusable", OUTSIDE_OLD))]
+    cases += [("both fields absent", b.altered(neither), OUTSIDE_OLD), ("a failed read", lambda route: route.abort(), OUTSIDE_OLD)]
+    for _, act, words in cases:
+        markets.off()
+        expect(line).to_have_text(outside_shown(page))
+        markets.act = act
         expect(line).to_have_text(words)
-    markets.act = lambda route: route.abort()
-    expect(line).to_have_text(OUTSIDE_OLD)
     markets.off()
     expect(line).to_have_text(outside_shown(page))
+    page.remove_listener("pageerror", errors.append)
+    if errors:
+        b.fail(f"OL2 no_fresh_outside_quote_is_said_in_words: the page threw {[str(e)[:200] for e in errors]}")
     b.settled(page)
-    b.passed(f"OL2 no_fresh_outside_quote_is_said_in_words: outside null with the reason none says \"{OUTSIDE_NONE}\"; with stale, clock or unusable, and with /v1/markets failing, \"{OUTSIDE_OLD}\"; a fresh read shows the price again")
+    b.passed(f"OL2 no_fresh_outside_quote_is_said_in_words: from a fresh price each time, outside null with the reason none says \"{OUTSIDE_NONE}\"; with stale, clock or unusable, with both fields absent (an older exchange) and with /v1/markets failing, \"{OUTSIDE_OLD}\"; a fresh read shows the price again, and the page threw nothing")
 
 
-def outside_ages_and_goes_stale(page):
-    tab = page.context.new_page()
-    tab.set_viewport_size(DESKTOP)
+def outside_ages_and_goes_stale(run, page):
+    ctx, tab = run.context(viewport=DESKTOP, storage_state=page.context.storage_state())
     tab.clock.install()
+    tab.clock.pause_at(tab.evaluate("Date.now()") / 1000 + 1)
     served, held = [], []
 
     def first_then_hold(route):
@@ -388,30 +403,32 @@ def outside_ages_and_goes_stale(page):
         body = answer.json()
         read = body["reference"]["time"] if body.get("reference") else None
         if read is None:
-            b.fail(f"OL3 the_outside_price_ages_and_goes_stale_beside_a_clear_reference: /v1/markets serves no reference: {body}")
+            b.fail(f"OL3 the_outside_price_ages_from_its_request_and_goes_stale_beside_a_clear_reference: /v1/markets serves no reference: {body}")
         body["reference"] = {"price": "59000", "time": read}
         body["outside"] = {"price": "60000", "time": read, "age_ms": 3000}
         body["outside_reason"] = None
         served.append(read)
+        tab.clock.run_for(4000)
         route.fulfill(response=answer, json=body)
 
     tab.route("**/v1/markets", first_then_hold)
     tab.goto("/")
     b.heading(tab, "Trading")
     line = tab.locator("#p-outside")
-    expect(tab.get_by_label("Reference", exact=True)).to_have_text(re.compile(r"^Reference price: 59000\.00 USDT, from "))
-    expect(line).to_have_text(re.compile(r"^Outside price 60000\.00 USDT, [3-9] seconds ago\.$"))
-    first = line.inner_text()
+    reference = tab.get_by_label("Reference", exact=True)
+    expect(reference).to_have_text(re.compile(r"^Reference price: 59000\.00 USDT, from "))
+    expect(line).to_have_text("Outside price 60000.00 USDT, 7 seconds ago.")
+    tab.clock.run_for(1001)
+    expect(line).to_have_text("Outside price 60000.00 USDT, 8 seconds ago.")
+    expect(reference).to_have_text(re.compile(r"^Reference price: 59000\.00 USDT, from "))
     tab.clock.run_for(1000)
-    expect(line).not_to_have_text(first)
-    expect(line).to_have_text(re.compile(r"^Outside price 60000\.00 USDT, [4-9] seconds ago\.$"))
-    expect(tab.get_by_label("Reference", exact=True)).to_have_text(re.compile(r"^Reference price: 59000\.00 USDT, from "))
-    tab.clock.run_for(7000)
+    expect(line).to_have_text("Outside price 60000.00 USDT, 9 seconds ago.")
+    tab.clock.run_for(1000)
     expect(line).to_have_text(OUTSIDE_OLD)
     for route in held:
         route.abort()
-    tab.close()
-    b.passed(f"OL3 the_outside_price_ages_and_goes_stale_beside_a_clear_reference: with a reference of 59000.00 and an outside mid of 60000.00 read 3 s before the answer, both show; the age counts up by the page's own clock ({first!r}, then one second later), and with no new read \"{OUTSIDE_OLD}\" once it is 10 s old")
+    run.close(ctx)
+    b.passed(f"OL3 the_outside_price_ages_from_its_request_and_goes_stale_beside_a_clear_reference: in its own context on a paused clock, with a reference of 59000.00 and an outside mid of 60000.00 aged 3 s when answered and the answer arriving 4 s after the request left, both show and the line says 7, 8 and 9 seconds ago one second apart, then \"{OUTSIDE_OLD}\" at 10 s with no new read")
 
 
 def operator_note(page):
@@ -423,6 +440,11 @@ def operator_note(page):
         expect(page.locator("header #money")).to_have_text("TEST MONEY")
         expect(note).to_be_visible()
         expect(note.get_by_text(OPERATOR_NOTE, exact=True)).to_be_visible()
+        if size is not PHONE:
+            top(page)
+            found = misplaced(page, ["#operator-note"])
+            if found:
+                b.fail(f"OL4 the_operator_note_shows_only_in_certification_mode: at {size['width']}x{size['height']} {found}")
         shown.append(f"{view} at {size['width']}x{size['height']}")
     page.set_viewport_size(DESKTOP)
     b.show(page, "Trade")
@@ -430,11 +452,11 @@ def operator_note(page):
     for change in (lambda m: m.pop("mode", None), lambda m: m.update(mode="")):
         markets.act = b.altered(change)
         expect(note).to_have_count(0)
-        expect(page.get_by_text(OPERATOR_NOTE, exact=True)).to_be_hidden()
+        expect(page.get_by_text(OPERATOR_NOTE, exact=True)).to_have_count(0)
         markets.off()
         expect(note.get_by_text(OPERATOR_NOTE, exact=True)).to_be_visible()
     b.settled(page)
-    b.passed(f"OL4 the_operator_note_shows_only_in_certification_mode: with /v1/markets saying certification the note says \"{OPERATOR_NOTE}\" on {', '.join(shown)}; with the mode missing or empty it is gone (the mainnet page check shows it absent on a mainnet stack), and back once certification is read again")
+    b.passed(f"OL4 the_operator_note_shows_only_in_certification_mode: with /v1/markets saying certification the note says \"{OPERATOR_NOTE}\" on {', '.join(shown)}, wholly inside the viewport at scroll 0 at 1280x800 and 820x1180; with the mode missing or empty its text is not in the document (the mainnet page check shows it absent on a mainnet stack), and back once certification is read again")
 
 
 def pending_across_views(run, page, opened):
@@ -1043,8 +1065,8 @@ def checks(run):
     buy_in_three(run, page)
     one_screen(page)
     outside_price(page)
-    outside_ages_and_goes_stale(page)
     operator_note(page)
+    outside_ages_and_goes_stale(run, page)
     pending_across_views(run, page, opened)
     cancel_all_asks(run, page)
     quick_sizes(page)

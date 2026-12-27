@@ -131,7 +131,7 @@ def outside_price_and_no_operator_note(t):
     page = t.page
     b.show(page, "Trade")
     expect(page.get_by_role("region", name="Operator test liquidity", exact=True)).to_have_count(0)
-    expect(page.get_by_text(OPERATOR_NOTE, exact=True)).to_be_hidden()
+    expect(page.get_by_text(OPERATOR_NOTE, exact=True)).to_have_count(0)
     expect(page.locator("#p-outside")).to_have_text(OUTSIDE_LINE)
     b.show(page, "Funds")
 
