@@ -291,6 +291,9 @@ def caddy_checks(run, tmp, front_image):
         problems.append(f"/ answered {status} with {body[:60]!r}, not the page's index.html naming each file as ?v=<its sha256>")
     if pages["/app.js"][0] != 200 or STUB_BODY in pages["/app.js"][2]:
         problems.append("/app.js is not served from /srv/site")
+    for path in SITE_PATHS:
+        if pages[path][0] != 200:
+            problems.append(f"{path} answered {pages[path][0]}, not 200 from /srv/site")
     for path in ("/v1/markets", "/auth/self-service/login/browser"):
         status, _, body = pages[path]
         if status != 200 or body != STUB_BODY:

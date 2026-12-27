@@ -24,6 +24,7 @@ JOB_CHECK = ("page_", "front_fingerprint", "openapi_check", "try_page", "kratos_
 COMPARE_FILES_CAP = 300
 SNAPSHOTS = "upgrade-snapshots"
 SHA = re.compile(r"[0-9a-f]{40}")
+LEG = re.compile(r"(?P<job>[a-z0-9-]+) \([^()]+\)")
 ROOT = Path(__file__).resolve().parent.parent
 SNAPSHOT_EVENTS = {"workflow_dispatch", "push"}
 SNAPSHOT_WORKFLOW = f".github/workflows/{SNAPSHOTS}.yml"
@@ -89,6 +90,11 @@ def job_ends(run, read=None):
     if not isinstance(jobs, list):
         raise ApiError(f"run {run['id']}'s jobs answer has no jobs list")
     return {j.get("name"): j.get("conclusion") for j in jobs}
+
+
+def job_of(name):
+    leg = LEG.fullmatch(str(name))
+    return leg["job"] if leg else name
 
 
 def changed(evidence, target):
@@ -407,7 +413,8 @@ def full_verdict(target):
     if run.get("conclusion") != "success":
         return False, why + [f"it ended {run.get('conclusion')!r}, not success; an older green run does not count"]
     ended = job_ends(run)
-    missing = [name for name in required if name not in ended]
+    present = {job_of(name) for name in ended}
+    missing = [name for name in required if name not in present]
     not_green = sorted(f"{name} {c}" for name, c in ended.items() if c != "success")
     if missing or not_green:
         return False, why + [f"it is not a whole FULL run: missing jobs {missing}, jobs not green {not_green}"]

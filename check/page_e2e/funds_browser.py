@@ -145,7 +145,7 @@ def driven(t, what, path, fields):
 
 
 def queue_address(page, asset, network):
-    answer = page.request.get(f"/v1/deposit-address?asset={asset}&network={network}")
+    answer = harness_read(page, f"/v1/deposit-address?asset={asset}&network={network}", f"{asset} on {network} deposit address request")
     if answer.status != 200:
         b.fail(f"the {asset} on {network} deposit address request answered {answer.status}: {answer.text()[:200]}")
 
@@ -174,7 +174,7 @@ def deposit_block(t):
 
 
 def vendored_qr(t):
-    answer = t.page.request.get("/vendor/qrcode.js")
+    answer = harness_read(t.page, "/vendor/qrcode.js", "vendored QR code script read")
     got = (answer.status, hashlib.sha256(answer.body()).hexdigest(), answer.headers.get("content-security-policy"))
     if got != (200, QR_SHA256, b.CSP):
         b.fail(f"/vendor/qrcode.js answered {got}, not 200 with sha256 {QR_SHA256} under the page's CSP")
@@ -184,7 +184,7 @@ def vendored_qr(t):
 
 def faucet_absent(t):
     page = t.page
-    answer = page.request.get("/v1/markets")
+    answer = harness_read(page, "/v1/markets", "markets read")
     if answer.status != 200 or answer.json().get("faucet") is not False:
         b.fail(f"/v1/markets answered {answer.status} with faucet "
                f"{None if answer.status != 200 else answer.json().get('faucet')!r}: no house pays this journal's faucet")
@@ -203,6 +203,7 @@ def other_rails(t):
 
 def pending_address(t):
     ctx = t.browser.new_context(base_url=b.BASE, storage_state=t.ctx.storage_state())
+    logged(ctx, into=t.ctx)
     seen = b.Run(t.browser, None)
     b.WATCHED[:] = [t.run]
     steps = []
@@ -378,7 +379,7 @@ def over_cap_history(t):
     expect(row).to_contain_text("0.00050001 BTC")
     expect(row).to_contain_text("over the deposit limit")
     expect(row).to_contain_text(fb_held())
-    served = page.request.get("/v1/rails").json()
+    served = harness_read(page, "/v1/rails", "rails read").json()
     def unsupported(route):
         route.fulfill(status=200, headers=NO_STORE,
                       json={"rails": [r for r in served.get("rails", []) if r.get("network") != cd.NETWORK]})
@@ -444,7 +445,7 @@ def deposit_limits_before_any_deposit(t):
 
 
 def held_deposit_shows_amount_reason_and_next_step_and_no_faucet(t):
-    real = t.page.request.get("/v1/markets")
+    real = harness_read(t.page, "/v1/markets", "markets read")
     if real.status != 200:
         b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
     markets = {**real.json(), "faucet": True}
@@ -487,7 +488,7 @@ def fb_held():
 
 
 def two_holds_with_the_same_txid_on_different_networks_are_two_rows(t):
-    real = t.page.request.get("/v1/markets")
+    real = harness_read(t.page, "/v1/markets", "markets read")
     if real.status != 200:
         b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
     markets = {**real.json(), "faucet": True}
@@ -501,9 +502,7 @@ def two_holds_with_the_same_txid_on_different_networks_are_two_rows(t):
         account = b.session(page)["account"]
         txid = "e5" * 32
         for network in ("bitcoin-regtest", "bitcoin-testnet4"):
-            got = page.request.get(f"/v1/deposit-address?asset=BTC&network={network}")
-            if got.status != 200:
-                b.fail(f"the {network} deposit address request answered {got.status}: {got.text()[:200]}")
+            queue_address(page, "BTC", network)
         driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": REGTEST_RAIL, "address": REGTEST_ADDRESS})
         regtest_identity = {"amount": "50001", "k": 0, "network": "bitcoin-regtest", "to": REGTEST_ADDRESS,
                             "token": None, "txid": txid}
@@ -519,7 +518,7 @@ def two_holds_with_the_same_txid_on_different_networks_are_two_rows(t):
 
 
 def a_credited_hold_is_no_longer_listed_and_the_faucet_returns(t):
-    real = t.page.request.get("/v1/markets")
+    real = harness_read(t.page, "/v1/markets", "markets read")
     if real.status != 200:
         b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
     markets = {**real.json(), "faucet": True}
@@ -590,7 +589,7 @@ def the_older_pages_line_shows_when_history_has_more_pages(t):
 
 
 def a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet(t):
-    real = t.page.request.get("/v1/markets")
+    real = harness_read(t.page, "/v1/markets", "markets read")
     if real.status != 200:
         b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
     markets = {**real.json(), "faucet": True}
@@ -626,7 +625,7 @@ def a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet(t):
 
 
 def a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance(t):
-    real = t.page.request.get("/v1/markets")
+    real = harness_read(t.page, "/v1/markets", "markets read")
     if real.status != 200:
         b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
     markets = {**real.json(), "faucet": True}
@@ -690,6 +689,7 @@ def held(t):
     body = {"asset": "BTC", "network": "bitcoin-testnet4", "to": "tb1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkgkkf5",
             "amount": "0.0001", "client_id": 4242}
     for _ in range(RESUMING_TRIES):
+        until_room(t, 1)
         answer = page.request.post("/v1/withdrawals", data=json.dumps(body),
                                    headers={"Content-Type": "application/json", "Origin": b.BASE, "X-CSRF-Token": csrf})
         if answer.status != 503 or answer.json().get("code") != "resuming":
@@ -697,7 +697,7 @@ def held(t):
         page.wait_for_timeout(RESUMING_WAIT_MS)
     if answer.status not in (200, 201):
         b.fail(f"the withdrawal request answered {answer.status}: {answer.text()}")
-    given = page.request.get("/v1/balance").json()["btc_held"]
+    given = harness_read(page, "/v1/balance", "balance read").json()["btc_held"]
     if given != "0.0001":
         b.fail(f"the exchange gives btc_held {given!r}")
     expect(page.get_by_label("BTC held for withdrawals")).to_have_text(btc8(given))
@@ -855,16 +855,18 @@ def tab(page):
     return labels[id(page)]
 
 
-def logged(ctx):
-    log = SENT.setdefault(id(ctx), [])
+def logged(ctx, into=None):
+    account = into or ctx
+    log = SENT.setdefault(id(account), [])
     marks = {}
     watched = set()
 
     def who(r):
         try:
-            return tab(r.frame.page)
+            label = tab(r.frame.page)
         except Exception:
-            return "worker"
+            label = "worker"
+        return label if into is None else f"same account, other context, {label}"
 
     def watch(page):
         if id(page) in watched:
@@ -876,7 +878,7 @@ def logged(ctx):
                 to = args[0] if args else kwargs.get("url")
                 app = page.url == b.BASE + "/" if _name == "reload" else to in ("/", b.BASE + "/")
                 if app:
-                    room(ctx, page, PAGE_LOAD, f"page {_name}", but=page)
+                    room(account, page, PAGE_LOAD, f"page {_name}", but=page)
                     STARTS[id(page)] = len(log)
                 return _real(*args, **kwargs)
             setattr(page, name, nav)
@@ -1119,6 +1121,7 @@ def bound(stored, account):
 
 
 def direct(page, body):
+    room(page.context, page, 2, "direct withdrawal request")
     csrf = b.session(page)["csrf"]
     spent(page.context)
     return page.request.post("/v1/withdrawals", data=json.dumps({"asset": "BTC", "network": cd.NETWORK, **body}),
@@ -1126,6 +1129,7 @@ def direct(page, body):
 
 
 def direct_cancel(page, wid):
+    room(page.context, page, 2, "direct withdrawal cancel")
     csrf = b.session(page)["csrf"]
     spent(page.context)
     return page.request.delete(f"/v1/withdrawals/{wid}", headers={"Origin": b.BASE, "X-CSRF-Token": csrf})
@@ -1462,7 +1466,7 @@ def failed(t):
     page = t.page
     wid, txid = t.w1, "e1" * 32
     expect(wrow(page, wid)).to_contain_text("Requested: waiting to be sent.")
-    held = page.request.get("/v1/balance").json()["btc_held"]
+    held = harness_read(page, "/v1/balance", "balance read").json()["btc_held"]
     driven(t, "prepared", "/internal/v1/prepared", {"id": wid, "attempt": 1, "kind": "send", "tx": "aa", "txid": txid,
                                                      "network_fee": "141", "change": 1, "expiry": None})
     driven(t, "sent", "/internal/v1/sent", {"id": wid, "attempt": 1, "txid": txid})
@@ -1472,7 +1476,7 @@ def failed(t):
     expect(wrow(page, wid)).to_contain_text("Failed. The held amount is back in your available balance.")
     if txid in wrow(page, wid).inner_text() or "e3" * 32 in wrow(page, wid).inner_text():
         b.fail("a failed withdrawal names a transaction")
-    t.held_after_failed = page.request.get("/v1/balance").json()["btc_held"]
+    t.held_after_failed = harness_read(page, "/v1/balance", "balance read").json()["btc_held"]
     if t.held_after_failed == held:
         b.fail(f"the failed withdrawal's hold did not return: btc_held stayed {held}")
     expect(page.get_by_label("BTC held for withdrawals")).to_have_text(btc8(t.held_after_failed))
@@ -1486,7 +1490,7 @@ def reversal(t):
     if state != "in_flight":
         b.fail(f"the API reports the reversed withdrawal as {state}")
     expect(wrow(page, wid)).to_contain_text(f"Sent: transaction {'e1' * 32}")
-    given = page.request.get("/v1/balance").json()["btc_held"]
+    given = harness_read(page, "/v1/balance", "balance read").json()["btc_held"]
     if given == t.held_after_failed:
         b.fail("the failure reversal did not take the hold again")
     expect(page.get_by_label("BTC held for withdrawals")).to_have_text(btc8(given))
@@ -1827,7 +1831,7 @@ def session_switched(t):
         trading(other)
         if b.session(other)["account"] != t.b.account:
             b.fail("the second tab did not sign in as the other account")
-        btc = lambda: {k: v for k, v in other.request.get("/v1/balance").json().items() if k.startswith("btc_")}
+        btc = lambda: {k: v for k, v in harness_read(other, "/v1/balance", "balance read").json().items() if k.startswith("btc_")}
         balance, made = btc(), len(listed(other))
         send(page).click()
         expect(page.get_by_role("heading", name="Sign in", exact=True).or_(check_button(page)).or_(says(page, REQUESTED))).to_be_visible()
@@ -1851,7 +1855,7 @@ def session_switched(t):
 
 
 def btc_of(page):
-    return {k: v for k, v in page.request.get("/v1/balance").json().items() if k.startswith("btc_")}
+    return {k: v for k, v in harness_read(page, "/v1/balance", "balance read").json().items() if k.startswith("btc_")}
 
 
 def session_of(t, cookies):
@@ -2210,7 +2214,7 @@ def insufficient(t):
     pace(t, 3)
     before = len(posts(t))
     confirm(page, DESTS[5], "0.0005")
-    available = int(page.request.get("/v1/balance").json()["btc_available"])
+    available = int(harness_read(page, "/v1/balance", "balance read").json()["btc_available"])
     spend = available - 20000
     outside = direct(page, {"to": DESTS[6], "amount": b.btc(spend), "client_id": 5301})
     if outside.status != 201:
@@ -2335,6 +2339,7 @@ def sign_out_held(t):
 
 def no_locks(t):
     ctx = t.browser.new_context(base_url=b.BASE, storage_state=t.ctx.storage_state())
+    logged(ctx, into=t.ctx)
     try:
         ctx.add_init_script(NO_LOCKS_SCRIPT)
         page = ctx.new_page()
@@ -2629,17 +2634,19 @@ def keys_retries_kept_to_one(t):
         b.show(tab, "Account")
         refresh = tab.get_by_role("button", name="Refresh keys")
         for _ in range(KEYS_CLICKS):
+            b.settled(tab)
+            clicked = len(reads)
             with tab.expect_response(lambda r: r.request.method == "GET" and KEYS_READ.match(r.url)):
-                with tab.expect_response(lambda r: r.request.method == "GET" and r.url.endswith("/v1/balance") and r.status == 200):
-                    pass
                 refresh.click()
-        clicked = len(reads)
+            b.settled(tab)
+            if len(reads) == clicked:
+                b.fail("a Refresh keys click under sustained 429 sent no keys read")
         deadline = time.monotonic() + b.WAIT_MS / 1000
-        while len(reads) < clicked + KEYS_RETRIES:
+        while len(reads) < clicked + 1 + KEYS_RETRIES:
             if time.monotonic() > deadline:
-                b.fail(f"under sustained 429 the keys read was retried {len(reads) - clicked} times in {b.WAIT_MS // 1000} s")
+                b.fail(f"under sustained 429 the keys read was retried {len(reads) - clicked - 1} times in {b.WAIT_MS // 1000} s")
             tab.wait_for_timeout(100)
-        retries = reads[clicked - 1:clicked + KEYS_RETRIES]
+        retries = reads[clicked:clicked + 1 + KEYS_RETRIES]
         gaps = [round(later - earlier, 2) for earlier, later in zip(retries, retries[1:])]
         if min(gaps) < FIRST_BACKOFF_S - 0.1:
             b.fail(f"after {KEYS_CLICKS} Refresh keys clicks under sustained 429 the keys reads came {gaps} s apart: more than one retry "
