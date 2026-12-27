@@ -342,7 +342,7 @@ def outside_shown(page):
 
 
 def outside_price(page):
-    line = page.get_by_label("Outside price", exact=True)
+    line = page.locator("#p-outside")
     shown = []
     for size in (DESKTOP, TABLET):
         page.set_viewport_size(size)
@@ -398,7 +398,7 @@ def outside_ages_and_goes_stale(page):
     tab.route("**/v1/markets", first_then_hold)
     tab.goto("/")
     b.heading(tab, "Trading")
-    line = tab.get_by_label("Outside price", exact=True)
+    line = tab.locator("#p-outside")
     expect(tab.get_by_label("Reference", exact=True)).to_have_text(re.compile(r"^Reference price: 59000\.00 USDT, from "))
     expect(line).to_have_text(re.compile(r"^Outside price 60000\.00 USDT, [3-9] seconds ago\.$"))
     first = line.inner_text()
