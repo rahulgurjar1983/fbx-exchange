@@ -988,8 +988,8 @@ def a_head_that_keeps_declining_backs_off(tmp):
     r = Rig(tmp / "declined-back-off")
     declines(r)
     launched = 0
-    for n, (older, runs) in enumerate(((0, True), (0, True), (0, False), (1740, False), (120, True), (0, False), (3540, False), (120, True),
-                                       (7260, True), (14460, True), (21540, False), (120, True), (21540, False), (120, True))):
+    for n, (older, runs) in enumerate(((0, True), (0, True), (0, False), (900, False), (960, True), (0, False), (1800, False), (1860, True),
+                                       (7260, True), (14460, True), (10800, False), (10860, True), (10800, False), (10860, True))):
         age(r, older)
         rc, out = r.go()
         launched += runs
