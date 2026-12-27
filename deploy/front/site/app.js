@@ -485,7 +485,7 @@
     if (!o || typeof o.price !== "string" || !Number.isSafeInteger(o.age_ms) || o.age_ms < 0 || !s.marketSentAt) return { kind: "stale" };
     const ticks = exact(o.price, 2);
     if (ticks === null || ticks <= 0n) return { kind: "stale" };
-    const age = o.age_ms + Math.max(performance.now() - s.marketSentMono, Date.now() - s.marketSentAt);
+    const age = o.age_ms + (performance.now() - s.marketMono);
     return age < OUTSIDE_FRESH_MS ? { kind: "fresh", ticks, age } : { kind: "stale" };
   }
 
