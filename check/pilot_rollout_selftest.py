@@ -6478,19 +6478,29 @@ def a_stop_before_the_play_never_releases_another_rollouts_lock(rig):
 
 def a_stop_at_or_after_the_play_keeps_the_lock(rig):
     problems = []
-    r = lock_rig(rig, "decline-then-w8")
-    (r.fake / "io-after-backup").write_text(IO_DECLINE)
-    rc, out, err = r.go()
-    if rc != 1 or held_by(r) is not None or DECLINED_C1 not in err.splitlines():
-        problems.append(f"the first run should decline at C1 and drop the lock: {rc} {held_by(r)} {err[-300:]}")
-    (r.proc / "pressure" / "io").write_text(IO_LOW)
-    (r.fake / "io-after-backup").unlink()
-    (r.fake / "fail-play").touch()
-    rc, out, err = r.go()
-    lines = (out + err).splitlines()
-    if rc != 1 or held_by(r) != "rollout-r" or "STOP W8: exit 1; the journal" not in err or [l for l in lines if "DECLINED" in l] \
-            or "hostscript lock drop" in r.log() or not r.began("r", "W8"):
-        problems.append(f"the same rollout run again should take its lock back, and a stop at W8 should keep it with no DECLINED line and no drop: {rc} {held_by(r)} {(out + err)[-400:]}")
+    refusal = "rollout r declined at C1 and dropped its host lock; the host may have changed since its U1; start a new rollout id"
+    for name, change in (("same-host", None),
+                         ("changed-host", lambda x: x.host("before", "facts", lambda t: t.replace(digest("fbx-exchange", FROM_SHA), digest("fbx-exchange", "2" * 40))))):
+        r = lock_rig(rig, f"decline-then-resume-{name}")
+        (r.fake / "io-after-backup").write_text(IO_DECLINE)
+        rc, out, err = r.go()
+        stop = [l for l in err.splitlines() if l.startswith("STOP C1: exit 1;")]
+        if rc != 1 or held_by(r) is not None or DECLINED_C1 not in err.splitlines() or len(stop) != 1 or "run the same command again" in stop[0] \
+                or "start a new rollout id" not in stop[0]:
+            problems.append(f"{name}: the first run should decline at C1, drop the lock and say in its STOP line to start a new rollout id, not to run the same command again: {rc} {held_by(r)} {stop} {err[-300:]}")
+        (r.proc / "pressure" / "io").write_text(IO_LOW)
+        (r.fake / "io-after-backup").unlink()
+        if change:
+            change(r)
+            rc, out, err = r.go(rollout="fresh")
+            if rc == 0 or not any(l.startswith("FAIL U1: live is not the release") for l in err.splitlines()):
+                problems.append(f"{name}: a fresh rollout's U1 should refuse the changed host: {rc} {err[-300:]}")
+        began = [s for s, e, x in r.steps("r") if e == "begin"]
+        for step in ("all", "U4", "C2", "W8"):
+            rc, out, err = r.go(step=step)
+            if rc == 0 or f"FAIL {step}: {refusal}" not in err.splitlines() or held_by(r) is not None or [s for s, e, x in r.steps("r") if e == "begin"] != began \
+                    or r.ssh_names() or r.began("r", "W8"):
+                problems.append(f"{name}: resuming the declined rollout with {step} should refuse with '{refusal}', take no lock, call no host script and play nothing: {rc} {held_by(r)} {r.ssh_names()} {(out + err)[-400:]}")
     s = lock_rig(rig, "after-the-play-u9")
     (s.fake / "smoke-rc").write_text("1\n")
     rc, out, err = s.go()

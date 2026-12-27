@@ -958,6 +958,25 @@ def a_decline_does_not_become_the_pilots_release(tmp):
     return problems
 
 
+def a_decline_keeps_a_person_resolved_failure_resolved(tmp):
+    problems = []
+    r = Rig(tmp / "declined-after-resolved")
+    r.deployed(r.release)
+    r.deployed(r.release, states=("in_progress", "failure"), rollout="auto-failed")
+    r.issue("deploy-halt (failed): stack rollout exited 1 at W8 [rollout auto-failed]", state="closed")
+    r.touch("page-state-out", "PAGE live " + "3" * 40 + "\n")
+    declines(r)
+    for n in (1, 2):
+        rc, out = r.go()
+        asked = r.calls("pilot-rollout.sh page-state")
+        inputs = r.lines("auto-input-calls.jsonl")
+        if rc != 0 or len(asked) != n or len(inputs) != n or "--page-live" not in inputs[-1] or "a person closed deploy-halt #1" not in out \
+                or r.state()["issues"][1:] or len(r.calls("pilot-rollout.sh")) != n:
+            problems.append(f"run {n}: a decline after a failure a person resolved should keep it resolved, so the page state still comes from the host: {rc} {len(asked)} {inputs} {out[-300:]}")
+        time.sleep(1.1)
+    return problems
+
+
 def halt_in_force(tmp):
     problems = []
     r = Rig(tmp / "halt")
@@ -1664,7 +1683,7 @@ CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ances
          a_plan_issue_does_not_stop_a_later_head, an_old_plan_halt_issue_does_not_stop_a_run, the_runner_closes_no_issue,
          a_classifier_error_opens_a_plan_issue_not_a_halt, a_failed_rollout_still_opens_a_halt_that_blocks,
          a_declined_rollout_opens_no_halt_and_the_next_run_retries, three_declines_in_a_row_open_one_notice_and_still_retry,
-         a_failure_after_the_play_still_opens_a_blocking_halt, a_decline_does_not_become_the_pilots_release,
+         a_failure_after_the_play_still_opens_a_blocking_halt, a_decline_does_not_become_the_pilots_release, a_decline_keeps_a_person_resolved_failure_resolved,
          stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
          page_state_after_a_resolved_failure, desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
          workflow_reads_only_main, the_workflow_has_no_accept_input,
