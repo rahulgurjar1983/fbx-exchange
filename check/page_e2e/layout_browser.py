@@ -138,7 +138,7 @@ GAPS = """
 """
 CORE = ["#p-reference .ref-price", "#b-usdt_available", "#b-btc_available", "fieldset.side", "#price", "#size", ".quick",
         "fieldset.seg:not(.side)", "#go", "#order-outcome", "#open-orders li"]
-PHONE_CORE = ["#p-reference .ref-price", "fieldset.side", "#price", "#size", ".quick", "fieldset.seg:not(.side)", "#go", "#order-outcome"]
+PHONE_CORE = ["#p-reference .ref-price", "#p-outside", "fieldset.side", "#price", "#size", ".quick", "fieldset.seg:not(.side)", "#go", "#order-outcome"]
 
 
 def link(page, view):
@@ -328,7 +328,7 @@ def one_screen(page):
     told = page.evaluate("document.documentElement.scrollHeight")
     if found or height > PHONE["height"] or told > PHONE["height"]:
         b.fail(f"OP1 ticket_buy_and_outcome_visible_at_390x844_zero_scroll: {found}; document {height} px tall, {told} px with a message")
-    b.passed(f"OP1 ticket_buy_and_outcome_visible_at_390x844_zero_scroll: the reference price, the ticket, Buy BTC and its outcome line sit between the top bar and the bottom bar at scroll 0, also with a status message showing; the Trade view is {height} px tall, {told} px with the message, on an 844 px screen")
+    b.passed(f"OP1 ticket_buy_and_outcome_visible_at_390x844_zero_scroll: the reference price, the outside price, the ticket, Buy BTC and its outcome line sit between the top bar and the bottom bar at scroll 0, also with a status message showing; the Trade view is {height} px tall, {told} px with the message, on an 844 px screen")
     page.set_viewport_size(DESKTOP)
 
 
@@ -344,7 +344,7 @@ def outside_shown(page):
 def outside_price(page):
     line = page.locator("#p-outside")
     shown = []
-    for size in (DESKTOP, TABLET):
+    for size in (DESKTOP, TABLET, PHONE):
         page.set_viewport_size(size)
         b.show(page, "Trade")
         b.settled(page)

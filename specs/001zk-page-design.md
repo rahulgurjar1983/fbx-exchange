@@ -774,18 +774,18 @@ whether or not a clear is the reference: after a clear at 59,000.00 a minute ago
 60,000.00 read 3 s ago, `reference` is 59000 and `outside` is 60000. No change to the reference
 rule, the collar or any journaled record.
 
-**Outside price.** Beside the reference in the strip, at 640 px and wider (a phone hides it, to
-keep OP1's one screen):
+**Outside price.** Beside the reference in the strip at every width; on a phone OP1 checks it
+stays inside the one screen with the ticket:
 
 | State | Trigger | Shows |
 | --- | --- | --- |
-| fresh | `outside` set and its age, counted on from `age_ms` by the page's monotonic clock, under 10 s | "Outside price 60000.00 USDT, 3 seconds ago." (the age in whole seconds, rendered each second) |
+| fresh | `outside` set and its age under 10 s: `age_ms` plus the time since the markets request left, the larger of the monotonic and wall clocks | "Outside price 60000.00 USDT, 3 seconds ago." (the age in whole seconds, rendered each second) |
 | none | `outside` null with `outside_reason` `none` | "Outside price: none now." |
 | not current | any other reason, a failed markets read, or the age reaching 10 s with no new read | "Outside price not current." |
 
-**Operator note.** A card "Operator test liquidity" under the ticket on Trade (wider screens) and
-on Orders (phones), shown only while `/v1/markets` says `"mode": "certification"`, never in any
-other mode. Its text is one constant, worded for the state before any operator order runs: "No
+**Operator note.** A card "Operator test liquidity" in the first column on Trade (wider screens,
+wholly in view at scroll 0) and on Orders (phones), built only while `/v1/markets` says
+`"mode": "certification"` and removed in any other mode, so its text is never in a mainnet page. Its text is one constant, worded for the state before any operator order runs: "No
 operator test liquidity is running now. The operator may add some in future, clearly labelled as
 the operator's. Liquidity is never guaranteed." It must not say an operator bot is running while
 none is (`codex-astra-ioc-answer.md` section 7). No setting, migration or deploy file controls it.
