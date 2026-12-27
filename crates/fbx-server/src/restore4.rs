@@ -125,9 +125,7 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
     if let Err(why) = same_terms(&terms, ledgers.terms()) {
         return Ok(Err(why));
     }
-    if let Err(why) = ledgers.list_faucet(&terms) {
-        return Ok(Err(why));
-    }
+    ledgers.adopt_terms(&terms);
     let listed = if upgraded {
         RULE_VERSION
     } else {

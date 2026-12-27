@@ -673,3 +673,10 @@ is in the line checker, its self-test and the vectors before any Rust.
    unexplained difference; `net` 50 USDT and 90,000 sat while the stop is US$100.
 4. The operator bot may trade the owner's money as the ordinary `maker` seat: at most 25 USDT and
    45,000 sat funded, a 10 USDT daily loss stop.
+
+## Amended 2026-12-26 by plan 1zzh (Money v0)
+
+For the money journal only: one owner account, no sweeps or gas top-ups, finalized-only crediting
+with a manual reversal, no automatic fee bumping, and its own caps, funding, recovery and
+wind-down. Where the two differ for that journal, plan 1zzh wins (`specs/001zzh-money-v0.md`,
+section 1 lists each rule of this spec it replaces).

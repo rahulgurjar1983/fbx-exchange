@@ -359,11 +359,20 @@ snapshot is encoding 4's and 5's CBOR (RFC 8949).
     its effect to the checker and the writer, so 2 and 3 do not touch each other's switch.
     `the_oracles_staged_mainnet_form_and_a_launchable_pilot_journal_never_coexist`
     (`crates/fbx-api/src/launch_terms.rs`) fails while any of the three is `True` and the launch
-    path takes a mainnet or rehearsal journal's terms.
+    path takes a mainnet or rehearsal journal's terms. **Amended by plan 1zzh (2026-12-26):** a
+    declared Money v0 launch (`specs/001zzh-money-v0.md` V18.5) is the one stated exception. While
+    a flag is `True` the test takes a declared Money v0 terms file as the only launchable
+    pilot-rules form, and fails for every other, including a Money v0 file that breaks its profile
+    and a decoded Money v0 launch record. Plan 1zzh section 3 defers kill switches on that journal.
 13. **Rollout.** No capability marker is needed for slice 0: no release can journal a switch
     record (the database refuses the kinds, and every release refuses a pilot-rules launch), and
     a test journal's snapshot does not change. Slice 1, which adds the kinds to the database,
     adds the marker the rollout's `rules_first` checks on a pilot-rules host's rollback target.
+    **Amended by plan 1zzh (2026-12-26):** every release refuses a pilot-rules launch other than a
+    declared Money v0 one, and none can journal a switch record. A Money v0 journal is the first
+    retained pilot-rules journal: once one exists, slices 1 to 3, like any later in-place change
+    to pilot-rules replay, merge only after a full replay of a copy of every retained Money v0
+    journal passes, or after that journal is closed (1zzh V18.6).
 
 ## 6. Out of scope
 

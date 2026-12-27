@@ -74,11 +74,12 @@
 //!   both forms, so it can change at any restart; a release before plan 1zz S1a reads only the
 //!   old key. The start prints `start: from the snapshot at <position>, <n> passed over` (with
 //!   each one passed over and why), or `start: from the launch, ...`, and the setting.
-//! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms (spec 1z): an
-//!   owner-only JSON file of `operators`, `rails` and, both or neither, `limits` and `markets`.
-//!   An empty journal is launched at record format 2 with them; a journal launched with equal
-//!   terms replays; any other journal, a mainnet rail and a file that fails a check are refused
-//!   with exit 2, before the lease and again under it, before anything is written.
+//! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms, or a Money v0
+//!   mainnet journal's (plan 1zzh V18) (spec 1z): an owner-only JSON file of `operators`,
+//!   `rails`, and `money_v0` on a Money v0 launch. An empty journal is launched at record format
+//!   2 with them; a journal launched with equal terms replays; any other journal, a mainnet rail
+//!   outside Money v0, and a file that fails a check are refused with exit 2, before the lease
+//!   and again under it, before anything is written.
 //! - Optional, both or neither: `FBX_KRATOS_PUBLIC_URL` and `FBX_KRATOS_ADMIN_URL`, Kratos's
 //!   public and admin APIs (`http` or `https`). With them the server serves the `/auth/` proxy
 //!   in front of Kratos and takes Kratos sessions on `/v1` (spec 1 part 2, "Identity: Ory
@@ -664,6 +665,36 @@ fn launches_pilot_rules(launch: &fbx_journal::Record) -> bool {
             custody: Some(ref terms),
             ..
         } if terms.is_pilot_rules()
+    )
+}
+
+/// Whether a start is mainnet: its existing launch record's, or the launch terms' of the
+/// launch it is about to make.
+fn start_launches_mainnet(
+    launch: Option<&fbx_journal::Record>,
+    start: &launch_terms::Start,
+) -> bool {
+    launch.map_or_else(
+        || {
+            matches!(
+                start,
+                launch_terms::Start::Launch(terms)
+                    if terms.is_pilot_rules() && !terms.is_rehearsal()
+            )
+        },
+        fbx_io::launches_mainnet,
+    )
+}
+
+/// Whether a start runs under pilot rules: its existing launch record's, or the launch terms'
+/// of the launch it is about to make.
+fn start_launches_pilot_rules(
+    launch: Option<&fbx_journal::Record>,
+    start: &launch_terms::Start,
+) -> bool {
+    launch.map_or_else(
+        || matches!(start, launch_terms::Start::Launch(terms) if terms.is_pilot_rules()),
+        launches_pilot_rules,
     )
 }
 
@@ -1916,15 +1947,13 @@ async fn checked_before_the_lease(
     let launched = fbx_io::launch_record(&mut api_journal)
         .await
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
-    if let Err(why) = launch_terms::judge(terms, launched.as_ref()) {
-        return Ok(Err(why));
-    }
-    check_backup_position(
-        launched.as_ref().is_some_and(fbx_io::launches_mainnet),
-        backup,
-    )?;
+    let start = match launch_terms::judge(terms, launched.as_ref()) {
+        Ok(start) => start,
+        Err(why) => return Ok(Err(why)),
+    };
+    check_backup_position(start_launches_mainnet(launched.as_ref(), &start), backup)?;
     check_data_dir(
-        launched.as_ref().is_some_and(launches_pilot_rules),
+        start_launches_pilot_rules(launched.as_ref(), &start),
         s.data_dir_from,
     )?;
     let keys = connect(&s.keys_url, "FBX_KEYS_URL", &mut checking).await?;
@@ -2110,12 +2139,9 @@ async fn leased(
             return Ok(Err(why));
         }
     };
-    check_backup_position(
-        launched.as_ref().is_some_and(fbx_io::launches_mainnet),
-        backup,
-    )?;
+    check_backup_position(start_launches_mainnet(launched.as_ref(), &start), backup)?;
     check_data_dir(
-        launched.as_ref().is_some_and(launches_pilot_rules),
+        start_launches_pilot_rules(launched.as_ref(), &start),
         s.data_dir_from,
     )?;
     Ok(Ok((db, start, deadline)))

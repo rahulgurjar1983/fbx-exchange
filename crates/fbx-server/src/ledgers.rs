@@ -1681,8 +1681,9 @@ fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
     Ok(())
 }
 
-/// Holds a pilot-rules journal, mainnet or rehearsal, to a launch at the pilot's exact caps
-/// (plan 1zr section 3, plan 1zs slice 15 part 2b row 9).
+/// Holds a pilot-rules journal, mainnet or rehearsal, to its launch caps (plan 1zr section 3,
+/// plan 1zs slice 15 part 2b row 9): the Money v0 profile to its caps, every other to plan 1zs's
+/// exact launch values.
 pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
     if terms.is_pilot_rules() {
         if !launch {
@@ -1690,9 +1691,27 @@ pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), Wr
                 "a mainnet journal cannot upgrade from format 1",
             ));
         }
-        check_pilot_caps(terms.limits(), true)?;
+        if !terms.is_money_v0() {
+            check_pilot_caps(terms.limits(), true)?;
+        }
     }
     Ok(())
+}
+
+/// Holds a pilot-rules journal's `limits_changed` to its caps: the Money v0 profile to its two
+/// caps, its rails' minimums and the limits in force, every other to plan 1zs's pilot bounds.
+pub(super) fn check_pilot_limits_change(
+    terms: &Custody,
+    current: &Limits,
+    limits: &Limits,
+) -> Result<(), WriterError> {
+    if terms.is_money_v0() {
+        fbx_journal::check_money_v0_limits(limits).map_err(WriterError::refused)?;
+        fbx_journal::check_money_v0_floor(terms.rails(), limits).map_err(WriterError::refused)?;
+        fbx_journal::check_money_v0_lowering(current, limits).map_err(WriterError::refused)
+    } else {
+        check_pilot_caps(limits, false)
+    }
 }
 
 impl Ledgers {
@@ -2187,6 +2206,11 @@ impl Ledgers {
         let account = u128::from_str_radix(account, 16)
             .map(AccountId::new)
             .map_err(WriterError::refused)?;
+        if self.terms.is_money_v0() && !self.key_state.enrolled.is_empty() {
+            return Err(WriterError::refused(
+                fbx_journal::MoneyV0Refusal::Accounts.reason(),
+            ));
+        }
         if self.key_state.seats.contains_key(seat) || self.key_state.enrolled.contains_key(&account)
         {
             return Err(WriterError::refused("seat or account already enrolled"));
@@ -3278,18 +3302,11 @@ impl Ledgers {
         !credits.is_empty() && self.covers(&credits)
     }
 
-    /// Takes the faucet list of the generation's first record, which a snapshot does not hold
-    /// (plan 1zb section 16, slice FA).
-    pub(crate) fn list_faucet(&mut self, journal: &Custody) -> Result<(), String> {
-        if let Some(assets) = journal.faucet_assets() {
-            *self.terms = self
-                .terms
-                .as_ref()
-                .clone()
-                .with_faucet_assets(assets.to_vec())
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+    /// Takes the generation's first record's terms, which a snapshot's limits in force and
+    /// faucet list do not carry, keeping the limits in force these ledgers already hold
+    /// (plan 1zb section 16, plan 1zzh V18.5).
+    pub(crate) fn adopt_terms(&mut self, journal: &Custody) {
+        *self.terms = journal.clone();
     }
 
     /// Whether the houses cover every credit.
@@ -3391,7 +3408,7 @@ impl Ledgers {
             .check(self.terms.rails())
             .map_err(WriterError::refused)?;
         if self.is_pilot_rules() {
-            check_pilot_caps(limits, false)?;
+            check_pilot_limits_change(&self.terms, &self.limits, limits)?;
         }
         if **limits == self.limits {
             return Err(WriterError::refused(
@@ -7722,6 +7739,127 @@ mod tests {
             Ledgers::start(terms.clone(), &Engine::new(EngineConfig::spec1())).expect("ledgers");
         ledgers.set_pilot_launch_hash(records[0].hash().expect("hash"));
         ledgers
+    }
+
+    fn money_ledgers() -> Ledgers {
+        let file = serde_json::json!({
+            "limits": {
+                "BTC": {"ceiling": "2100000000000000", "day": "50000", "deposit_day": "50000", "exchange_day": "50000", "net": "50000"},
+                "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+                "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+                "USDT": {"ceiling": "1000000000000000000", "day": "20000000", "deposit_day": "20000000", "exchange_day": "20000000", "net": "20000000"},
+            },
+            "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}},
+            "money_v0": {"accounts": 1, "signer": "manual"},
+            "operators": [
+                "792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964",
+                "e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683",
+            ],
+            "rails": [
+                {"minimum": "10000", "rail": "BTC/bitcoin", "token": null},
+                {"minimum": "0", "rail": "ETH/ethereum", "token": null},
+                {"minimum": "1000000", "rail": "USDT/ethereum", "token": "0xdac17f958d2ee523a2206206994597c13d831ec7"},
+            ],
+        });
+        let terms =
+            Custody::from_launch_terms(file.to_string().as_bytes()).expect("Money v0 launch terms");
+        let records = pilot_records();
+        let mut ledgers =
+            Ledgers::start(terms, &Engine::new(EngineConfig::spec1())).expect("ledgers");
+        ledgers.set_pilot_launch_hash(records[0].hash().expect("hash"));
+        ledgers
+    }
+
+    #[test]
+    fn a_money_journal_enrols_one_account_only() {
+        let (record, event) = inventory_fixture("pilot_account_enrolled");
+        let mut ledgers = money_ledgers();
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect("the one account enrols");
+        let mut second = event.clone();
+        let CustodyEvent::Pilot(pilot) = &mut second else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::PilotAccountEnrolled {
+            account,
+            seat,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("enrol")
+        };
+        *seat = "retail-2".to_owned();
+        *account = "0000000000000000000000000000a002".to_owned();
+        let refused = ledgers
+            .inventory_transition(&second, record.position, record.time)
+            .expect_err("a second account is refused");
+        assert!(
+            refused.to_string().contains("one account only"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_restore_scan_refuses_a_money_limits_change_above_the_cap() {
+        let mut ledgers = money_ledgers();
+        let limits = *ledgers.terms().limits();
+        let over = limits.with(
+            Asset::Btc,
+            AssetLimits {
+                day: Some(50_001),
+                ..limits.get(Asset::Btc)
+            },
+        );
+        let blank = fbx_journal::OperatorSignature {
+            operator: OperatorKey::from_bytes([0; 32]),
+            signature: [0; 64],
+        };
+        let event = CustodyEvent::LimitsChanged {
+            limits: Box::new(over),
+            nonce: 1,
+            operators: [blank, blank],
+        };
+        let records = pilot_records();
+        let refused = ledgers
+            .book_history(&records[0], &event)
+            .expect_err("an over-cap Money limits_changed in the snapshot scan is refused");
+        assert!(refused.contains("cap is above its limit"), "{refused}");
+    }
+
+    #[test]
+    fn the_restore_scan_refuses_widening_a_narrowed_money_limit() {
+        let mut ledgers = money_ledgers();
+        let limits = *ledgers.terms().limits();
+        let narrowed = limits.with(
+            Asset::Btc,
+            AssetLimits {
+                day: Some(10_000),
+                ..limits.get(Asset::Btc)
+            },
+        );
+        let blank = fbx_journal::OperatorSignature {
+            operator: OperatorKey::from_bytes([0; 32]),
+            signature: [0; 64],
+        };
+        let records = pilot_records();
+        let narrow = CustodyEvent::LimitsChanged {
+            limits: Box::new(narrowed),
+            nonce: 1,
+            operators: [blank, blank],
+        };
+        ledgers
+            .book_history(&records[0], &narrow)
+            .expect("lowering BTC day to 10,000 sat is taken");
+        let widen = CustodyEvent::LimitsChanged {
+            limits: Box::new(limits),
+            nonce: 2,
+            operators: [blank, blank],
+        };
+        let refused = ledgers
+            .book_history(&records[0], &widen)
+            .expect_err("widening the narrowed Money cap in the snapshot scan is refused");
+        assert!(refused.contains("above the limits in force"), "{refused}");
     }
 
     #[test]
