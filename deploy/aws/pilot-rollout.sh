@@ -475,6 +475,7 @@ evidence() {
 run() {
   local fn="$1" rc=0 extra=""
   shift
+  case "$before_play W8 " in *" $step "*) not_declined ;; esac
   case "$step" in
     W1 | W8) extra=",\"commit\":\"$1\"$(evidence "${1:?$step needs the commit}")" || exit 1 ;;
     U* | C* | F* | W8R | superseded) extra=",\"commit\":\"${1:?$step needs the commit}\",\"t\":$(date +%s)" ;;
@@ -1287,6 +1288,11 @@ all_stopped() {
   if [ "$rc" != 0 ] && began U6 && ! done_ok W8 && ! done_ok W8R; then stop_watcher; fi
 }
 before_play=" U1 U2 U3 C1 W1 U4 U5 U6 C2 "
+not_declined() {
+  local at
+  at="$(grep -F '"event":"declined"' "$record" | tail -n 1 | sed -nE 's/.*"step":"([A-Za-z0-9-]+)".*/\1/p')" || at=""
+  [ -z "$at" ] || refuse "rollout $id declined at $at and dropped its host lock; the host may have changed since its U1; start a new rollout id"
+}
 caught() {
   local file="$1"
   shift
@@ -1304,15 +1310,19 @@ declined() {
   out="$(on_host sudo -n bash -s -- drop "rollout-$id" < "$here/rollout/host/lock.sh")" || true
   answer="$(tail -n 2 <<<"$out" | head -n 1)"
   if [ "$(tail -n 1 <<<"$out")" = DONE ] && { [ "$answer" = "LOCK dropped rollout-$id" ] || [ "$answer" = "LOCK none" ]; }; then
+    note "$s" declined
+    echo "STOP $s: exit $rc; the journal $record shows where; rollout $id is declined and dropped its host lock, so it does not resume; start a new rollout id to try again" >&2
     echo "DECLINED $s: $why" >&2
     return 0
   fi
+  echo "STOP $s: exit $rc; the journal $record shows where; run the same command again to resume" >&2
   echo "NOT DECLINED $s: the host lock was not dropped as rollout-$id: another owner holds it or the host did not answer (lock.sh said: ${answer:-nothing}); this stop is not a clean decline" >&2
 }
 all() {
   local s rc wait_flag="" f closed="" said
   roll_args "$@"
   ! has superseded closed || refuse "rollout $id was closed as superseded by $(field superseded closed by); nothing more runs in it"
+  not_declined
   [ "${3:-}" != --wait ] || wait_flag=--wait
   trap all_stopped EXIT
   trap 'exit 130' INT
@@ -1346,8 +1356,7 @@ all() {
       continue
     fi
     if [ "$rc" != 0 ]; then
-      echo "STOP $s: exit $rc; the journal $record shows where; run the same command again to resume" >&2
-      if [ -n "$said" ]; then declined "$s" "$rc" "$said"; fi
+      if [ -n "$said" ]; then declined "$s" "$rc" "$said"; else echo "STOP $s: exit $rc; the journal $record shows where; run the same command again to resume" >&2; fi
       exit "$rc"
     fi
   done

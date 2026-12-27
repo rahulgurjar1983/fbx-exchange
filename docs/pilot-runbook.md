@@ -1004,7 +1004,12 @@ has begun in that rollout's record, as when a resume follows a failed W8. When t
 `inactive`. The description is `declined <id> at <step>: <code>`, where the code is `io-pressure`,
 `timeshift-window`, `timeshift`, `containers`, `stale-before-record` or `refused`; no tool text
 goes to GitHub. It opens no halt and ends 0, and the next run tries the head again with a new id.
-A declined deployment is never a release, and it does not end the pointer-file bootstrap. After
+The rollout's record keeps a `declined` event, and that rollout id never runs again: `all`, and any
+step from U1 to W8 run by itself, refuses it and says to start a new rollout id, because the host
+may have changed since its U1 and it no longer holds the lock. Its STOP line says so too.
+A declined deployment is never a release, for `auto-deploy.sh` and for `pilot_release.py` alike, and
+it does not end the pointer-file bootstrap. It is not the newest deployment either: after a failure a
+person resolved, a decline leaves it resolved, so the next run still reads the page state from the host. After
 three declines in a row of one head, the run opens one `deploy-plan` issue titled
 `deploy-plan: <sha12> declined three times`. Later declines update its body with the count. It
 blocks nothing, and the runs go on trying.

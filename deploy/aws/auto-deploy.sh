@@ -139,7 +139,7 @@ for x in s:
     if x["state"] == "success":
         print("success " + ((x.get("description") or "").split(" ") + [""])[0])' 2>/dev/null)" || stop "the statuses of deployment $dep are not a list"
     grep -qx declined <<<"$states" || any=yes
-    if [ "$newest" = yes ]; then
+    if [ "$newest" = yes ] && ! grep -qx declined <<<"$states"; then
       newest=no
       latest="$(head -n 1 <<<"$states")"
       case "$latest" in
