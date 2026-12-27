@@ -248,8 +248,23 @@ def hosts_carry_the_checkout_label():
     return "hosts_carry_the_checkout_label", problems
 
 
+def terms_mount_normalised():
+    problems = []
+    if not hasattr(play, "bind_mount"):
+        return "P.8 the_terms_mount_compares_without_the_omitted_create_host_path_false", [
+            "pilot_play has no bind_mount normaliser, so a Compose that omits create_host_path false reads as a different mount"]
+    want = [{"type": "bind", "source": "/x/launch-terms.json", "target": "/run/fbx-launch/terms.json", "read_only": True, "bind": {"create_host_path": False}}]
+    same = [{"type": "bind", "source": "/x/launch-terms.json", "target": "/run/fbx-launch/terms.json", "read_only": True, "bind": {}}]
+    creates = [{"type": "bind", "source": "/x/launch-terms.json", "target": "/run/fbx-launch/terms.json", "read_only": True, "bind": {"create_host_path": True}}]
+    if [play.bind_mount(m) for m in same] != [play.bind_mount(m) for m in want]:
+        problems.append(f"an omitted create_host_path false normalised to {[play.bind_mount(m) for m in same]}, not {[play.bind_mount(m) for m in want]}")
+    if [play.bind_mount(m) for m in creates] == [play.bind_mount(m) for m in want]:
+        problems.append("a mount that creates the missing host path was accepted as the pinned one")
+    return "P.8 the_terms_mount_compares_without_the_omitted_create_host_path_false", problems
+
+
 def main():
-    results = [call_log(), recipients(), play_options(), stanza_after_the_restart(), stanza_says_why_it_cannot_run(), cipher_pass_guard(), hosts_carry_the_checkout_label()]
+    results = [call_log(), recipients(), play_options(), stanza_after_the_restart(), stanza_says_why_it_cannot_run(), cipher_pass_guard(), hosts_carry_the_checkout_label(), terms_mount_normalised()]
     failed = [name for name, problems in results if problems]
     for name, problems in results:
         if problems:
@@ -263,6 +278,7 @@ def main():
     print("PASS P.5 the_stanza_task_says_when_the_running_container_has_no_pgbackrest: database-backup.sh refuses a stock container with its own message and creates the stanza once pgbackrest is there")
     print("PASS P.6 a_missing_cipher_pass_is_not_replaced_when_the_backup_repository_exists: pilot.yml refuses to make a new pgbackrest.env when the backup bucket already holds the repository, and only makes one when the bucket is empty")
     print(f"PASS P.7 a_test_host_carries_its_checkout_root_so_a_cancelled_job_s_clean_up_removes_it: both kinds of test host are started with --label fbx.test-host.root={ROOT}, the label check/ci_cleanup.sh removes for its own checkout")
+    print("PASS P.8 the_terms_mount_compares_without_the_omitted_create_host_path_false: a Compose config omitting create_host_path false matches the pinned terms mount, and one that creates the host path is refused")
 
 
 if __name__ == "__main__":

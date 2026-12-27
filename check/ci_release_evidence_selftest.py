@@ -58,7 +58,8 @@ def load(name):
     return json.loads((FIXTURES / f"{name}.json").read_text())
 
 
-RECORDED_RUNS, RECORDED_JOBS, RECORDED_COMPARE = load("runs"), load("jobs"), load("compare")
+RECORDED_RUNS, RECORDED_JOBS, RECORDED_COMPARE, HOSTED_JOBS = load("runs"), load("jobs"), load("compare"), load("jobs-hosted")
+HOSTED_FULL_JOBS = load("jobs-hosted-full")
 
 
 def full_run(run_id, sha, conclusion="success", created="2026-12-03T23:17:00Z", event="schedule", branch="main"):
@@ -78,7 +79,19 @@ def jobs(run_id, sha, change=None):
     return {"total_count": len(listed), "jobs": listed}
 
 
-def snapshot_run(run_id, sha, conclusion="success", ended=WALL_FRESH, event="schedule", branch="main", created=None, attempt=1):
+def hosted_jobs(run_id, sha, change=None):
+    listed = [dict(j, run_id=run_id, head_sha=sha, conclusion="success") for j in copy.deepcopy(HOSTED_JOBS["jobs"])]
+    if change:
+        listed = change(listed)
+    return {"total_count": len(listed), "jobs": listed}
+
+
+def recorded_hosted_full(run_id, sha):
+    listed = [dict(j, run_id=run_id, head_sha=sha) for j in copy.deepcopy(HOSTED_FULL_JOBS["jobs"])]
+    return {"total_count": len(listed), "jobs": listed}
+
+
+def snapshot_run(run_id, sha, conclusion="success", ended=WALL_FRESH, event="workflow_dispatch", branch="main", created=None, attempt=1):
     run = full_run(run_id, sha, conclusion, created or ended, event, branch)
     run.update({"name": "upgrade-snapshots", "path": WORKFLOW, "updated_at": ended, "run_attempt": attempt})
     return run
@@ -176,6 +189,26 @@ def cases():
     yield "a FULL run with no upgrade rehearsal job", "no", answers(
         recorded_with(green), {1: jobs(1, TARGET, lambda js: [j for j in js if j["name"] != "upgrade-rehearsal"])},
         {(TARGET, TARGET): compare("identical")})
+    yield "a green FULL run on hosted runners, whose check job is a matrix of named legs", "yes", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET)}, {(TARGET, TARGET): compare("identical")})
+    yield "the recorded jobs answer of hosted FULL run 51975655245, every job and check leg green as it ended", "yes", answers(
+        recorded_with(green), {1: recorded_hosted_full(1, TARGET)}, {(TARGET, TARGET): compare("identical")})
+    yield "the recorded hosted FULL run with its upgrade rehearsal skipped", "no", answers(
+        recorded_with(green), {1: (lambda a: dict(a, jobs=[dict(j, conclusion="skipped") if j["name"] == "upgrade-rehearsal" else j for j in a["jobs"]]))(recorded_hosted_full(1, TARGET))},
+        {(TARGET, TARGET): compare("identical")})
+    yield "a hosted FULL run with one check leg failed", "no", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [dict(j, conclusion="failure") if j["name"] == "check (fbx-journal)" else j for j in js])},
+        {(TARGET, TARGET): compare("identical")})
+    yield "a hosted FULL run with one check leg skipped", "no", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [dict(j, conclusion="skipped") if j["name"] == "check (workspace)" else j for j in js])},
+        {(TARGET, TARGET): compare("identical")})
+    yield "a hosted FULL run with no check leg", "no", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [j for j in js if not j["name"].startswith("check ")])},
+        {(TARGET, TARGET): compare("identical")})
+    yield "a hosted FULL run whose only check-like jobs are named checks (...) or check-extra", "no", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [dict(j, name="checks " + j["name"][6:]) if j["name"].startswith("check (") else j for j in js]
+                                              + [dict(js[0], id=1, name="check-extra")])},
+        {(TARGET, TARGET): compare("identical")})
     yield "the recorded push run's jobs, which are not the FULL class", "no", answers(
         recorded_with(green), {1: RECORDED_JOBS}, {(TARGET, TARGET): compare("identical")})
     later = full_run(8, ELSEWHERE, created="2026-12-05T23:17:00Z")
@@ -200,6 +233,8 @@ def cases():
         [snapshot_run(67, TARGET, event="pull_request")], {67: snapshot_jobs(67, TARGET)}, {}))
     yield "an upgrade-snapshots run started by a push to main counts", "yes", full_on_target((
         [snapshot_run(67, TARGET, event="push")], {67: snapshot_jobs(67, TARGET)}, {}))
+    yield "an upgrade-snapshots run started by a schedule does not count", "no", full_on_target((
+        [snapshot_run(68, TARGET, event="schedule")], {68: snapshot_jobs(68, TARGET)}, {}))
     broken = full_on_target(None)
     broken[SNAPSHOT_RUNS] = None
     yield "the API fails on the upgrade-snapshots runs", "error", broken
@@ -281,7 +316,7 @@ def snapshot_answers(runs, job_lists, later=(), notes=None):
     return out
 
 
-def green_on(run_id, sha, ended=FRESH, conclusion="success", job="success", event="schedule", created=None, attempt=1, upgrade_from=None):
+def green_on(run_id, sha, ended=FRESH, conclusion="success", job="success", event="workflow_dispatch", created=None, attempt=1, upgrade_from=None):
     notes = [note(upgrade_from or HOST["sha"])] if upgrade_from != [] else []
     return (snapshot_run(run_id, sha, conclusion=conclusion, ended=ended, event=event, created=created, attempt=attempt),
             {run_id: snapshot_jobs(run_id, sha, job)}, {run_id: notes})

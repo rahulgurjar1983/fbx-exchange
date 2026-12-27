@@ -58,7 +58,7 @@ read, the header shows no money label at all.
 | Fee before confirming | today's line | "Fee: 0 BTC. The exchange pays the network fee." on the review step |
 | New address | none | one extra step (section 4) |
 | Unknown sender deposit | "from an unknown sender" | "Received, not credited: it came from a wallet that is not on the owner's list. Contact us." |
-| A deposit held in suspense (`below_minimum`, `over_limit`, `unassigned_address`, `wrong_asset`, `rail_stopped`) | "Needs operator review: A, not credited (R). The coins are held, not lost; contact us and the operators will credit them or send them back." | "Received, not credited (R); the operators review it. The coins are held, not lost; contact us and the operators will credit them or send them back." (`unknown_origin` keeps the row above) |
+| A deposit held in suspense (`below_minimum`, `over_limit`, `unassigned_address`, `wrong_asset`, `rail_stopped`) | "Needs operator review: A, not credited (R). Held by the exchange, not lost. An operator reviews held deposits." | "Received, not credited (R); the operators review it. Held by the exchange, not lost. An operator reviews held deposits." (`unknown_origin` keeps the row above) |
 | Withdrawal state `ambiguous` | raw word | "Under review: custody reported this withdrawal as failed, but we could not confirm it. The amount stays held until the operators check the chain. It is not lost." (plan 1zo, PR #318) |
 
 Funds in mainnet mode, after the owner's review of the first screenshots (2026-12-04):
