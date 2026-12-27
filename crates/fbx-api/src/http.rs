@@ -1279,7 +1279,14 @@ enum Fail {
 pub(crate) type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
 
 /// The service clock's wall time and whether it is in a fault, read when an answer is made.
-type Wall = Arc<dyn Fn() -> (fbx_journal::UtcMicros, bool) + Send + Sync>;
+pub(crate) type Wall = Arc<dyn Fn() -> (fbx_journal::UtcMicros, bool) + Send + Sync>;
+
+/// The band as the service loop last published it, with the service clock's wall reading that
+/// judges its outside quote when `/v1/markets` answers (plan 1zl E2).
+struct BandWatch {
+    rx: watch::Receiver<Band>,
+    wall: Wall,
+}
 
 /// The service clock's monotonic time, as a `governor` clock, so a limiter refills on the clock
 /// the service runs on (spec 1k section 2).
@@ -1314,12 +1321,11 @@ struct AppState {
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
     markets: watch::Receiver<Markets>,
-    band: watch::Receiver<Band>,
+    band: BandWatch,
     gate: watch::Receiver<Gate>,
     beat: watch::Receiver<(Duration, Duration)>,
     resuming: watch::Receiver<bool>,
     mono: Mono,
-    wall: Wall,
     peers: Mutex<Buckets<IpAddr>>,
     keys: Keys,
     journal: Client,
@@ -2176,12 +2182,8 @@ impl App {
             .map_err(|e| format!("key catch-up: {e}"))?;
         let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(config.request_queue);
-        let (wakes, ticks, walls) = (Arc::clone(&clock), Arc::clone(&clock), Arc::clone(&clock));
+        let (wakes, ticks) = (Arc::clone(&clock), Arc::clone(&clock));
         let mono: Mono = Arc::new(move || ticks.monotonic());
-        let wall: Wall = Arc::new(move || {
-            let (now, health) = walls.reading();
-            (now, health.is_fault())
-        });
         let key_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
@@ -2220,7 +2222,6 @@ impl App {
                 beat: watches.beat,
                 resuming: watches.resuming,
                 mono,
-                wall,
                 peers: Mutex::new(Buckets::default()),
                 keys,
                 journal,
@@ -2769,7 +2770,7 @@ struct Watches {
     acknowledged: watch::Receiver<Option<Position>>,
     gate: watch::Receiver<Gate>,
     markets: watch::Receiver<Markets>,
-    band: watch::Receiver<Band>,
+    band: BandWatch,
     beat: watch::Receiver<(Duration, Duration)>,
     resuming: watch::Receiver<bool>,
     ended: watch::Receiver<Option<Ended>>,
@@ -2912,7 +2913,10 @@ impl Outlets {
             acknowledged,
             gate: gate_rx,
             markets: markets_rx,
-            band: band_rx,
+            band: BandWatch {
+                rx: band_rx,
+                wall: service.wall(),
+            },
             beat: beat_rx,
             resuming: resuming_rx,
             ended: ended_rx,
@@ -5988,8 +5992,8 @@ async fn markets_answer(st: &AppState) -> Response {
         Ok(read) => read,
         Err(e) => return st.error(e),
     };
-    let (reference, collar, (mainnet, faucet, rails), quote) = st.band.borrow().clone();
-    let (now, fault) = (st.wall)();
+    let (reference, collar, (mainnet, faucet, rails), quote) = st.band.rx.borrow().clone();
+    let (now, fault) = (st.band.wall)();
     let (outside, outside_reason) = outside_json(quote, now, fault);
     let mut body = markets_json(&latest);
     let listing = fbx_journal::format_1_listing();
