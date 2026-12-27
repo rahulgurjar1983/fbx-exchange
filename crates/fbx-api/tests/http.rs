@@ -21198,6 +21198,53 @@ async fn markets_outside_is_null_with_the_reason_stale_once_the_quote_is_10_seco
     );
 }
 
+#[tokio::test]
+async fn markets_outside_is_null_with_the_reason_clock_while_the_clock_is_in_a_fault() {
+    let (s, clock, feed) = band_server().await;
+    let at = clock.now_utc();
+    feed.set(Some(quote_at(6_000_000, at)));
+    after_a_published_turn(&s).await;
+    assert_eq!(
+        outside_fields(&markets_of(&s).await).1,
+        Some(Value::Null),
+        "fresh first"
+    );
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    let v = markets_of(&s).await;
+    assert_eq!(
+        outside_fields(&v),
+        (Some(Value::Null), Some(json!("clock"))),
+        "an untrusted clock cannot judge the quote fresh: {v}"
+    );
+    clock.set_health(HEALTHY);
+    let v = markets_of(&s).await;
+    assert_eq!(
+        outside_fields(&v),
+        (
+            Some(json!({"price": "60000", "time": time_text(at), "age_ms": 0})),
+            Some(Value::Null),
+        ),
+        "a trusted clock again: {v}"
+    );
+}
+
+#[tokio::test]
+async fn markets_outside_is_null_with_the_reason_unusable_for_a_quote_over_1_second_ahead() {
+    let (s, clock, feed) = band_server().await;
+    let ahead = UtcMicros::new(clock.now_utc().get() + micros_of(fbx_budget::QUOTE_AHEAD) + 1);
+    feed.set(Some(quote_at(6_000_000, ahead)));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        outside_fields(&v),
+        (Some(Value::Null), Some(json!("unusable"))),
+        "{v}"
+    );
+}
+
 fn ticks_of(text: &Value) -> u64 {
     let text = text.as_str().expect("a decimal string");
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
