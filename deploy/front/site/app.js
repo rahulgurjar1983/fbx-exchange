@@ -511,7 +511,7 @@
   function renderOperator() {
     const note = document.getElementById("c-operator");
     const home = document.querySelector(".views .c1");
-    if (certification() && !note && home) home.append(operatorCard());
+    if (certification() && !note && home) home.insertBefore(operatorCard(), home.querySelector(".c-how"));
     if (!certification() && note) note.remove();
   }
 
