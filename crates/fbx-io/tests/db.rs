@@ -4676,38 +4676,55 @@ async fn a_small_and_a_large_append_in_one_session_run_one_plan_that_holds_neith
     }
 }
 
+/// An append's SQLSTATE and message when refused, and the time to its answer.
+type Answer = (Option<(String, String)>, Duration);
+
+async fn append_under(
+    url: &str,
+    append: &str,
+    epoch: i64,
+    lines: &[String],
+    bound: Duration,
+) -> Answer {
+    let session = connect(url).await;
+    session
+        .batch_execute(&format!("SET transaction_timeout = {}", millis(bound)))
+        .await
+        .expect("the bound");
+    let started = Instant::now();
+    let answer = session.execute(append, &[&epoch, &lines]).await;
+    let took = started.elapsed();
+    let refused = answer.err().and_then(|e| {
+        e.as_db_error()
+            .map(|d| (d.code().code().to_owned(), d.message().to_owned()))
+    });
+    (refused, took)
+}
+
+/// V22's and V21's answers to `lines` lines whose first has a wrong seq, each in a session under
+/// `bound`; zero is no bound.
 async fn first_line_refused(
     db: &Db,
     epoch: i64,
     lines: usize,
-) -> (Option<(String, String)>, Option<(String, String)>) {
+    bound: Duration,
+) -> (Answer, Answer) {
     let mut lines = raw_append_lines(&records(u64::try_from(lines).expect("a count")));
     lines[0] = lines[0].replacen(r#""seq":1,"#, r#""seq":2,"#, 1);
-    let bound = format!(
-        "SET transaction_timeout = {}",
-        millis(fbx_budget::WRITER_TRANSACTION_BOUND)
-    );
-    let code = |e: tokio_postgres::Error| {
-        e.as_db_error()
-            .map(|d| (d.code().code().to_owned(), d.message().to_owned()))
-    };
-    let writer_role = connect(&db.writer_url).await;
-    writer_role.batch_execute(&bound).await.expect("the bound");
-    let v22 = writer_role
-        .execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
-        .await
-        .err()
-        .and_then(code);
-    let admin = connect(&db.admin_url).await;
-    admin.batch_execute(&bound).await.expect("the bound");
-    let v21 = admin
-        .execute("SELECT fbx_append_v21($1, $2)", &[&epoch, &lines])
-        .await
-        .err()
-        .and_then(code);
-    (v22, v21)
+    let v22 = "SELECT fbx_append($1, $2)";
+    let v21 = "SELECT fbx_append_v21($1, $2)";
+    (
+        append_under(&db.writer_url, v22, epoch, &lines, bound).await,
+        append_under(&db.admin_url, v21, epoch, &lines, bound).await,
+    )
 }
 
+/// The least ratio of V22's time to V21's that leaves room for a bound between them: the bound is
+/// their geometric mean, so each side has at least this ratio's square root as its margin.
+const V22_OVER_V21_MIN: f64 = 6.0;
+
+/// The large array's bound comes from both functions' times on this server: the product's bound
+/// would make the answer depend on how fast the machine is.
 #[tokio::test]
 async fn an_array_v21_refuses_at_its_first_line_and_too_large_to_check_in_the_bound_times_out() {
     assert_eq!(
@@ -4716,23 +4733,36 @@ async fn an_array_v21_refuses_at_its_first_line_and_too_large_to_check_in_the_bo
     );
     let db = fresh().await;
     let w = writer(&db, "a", MAX_LEASE).await;
-    let (v22, v21) = first_line_refused(&db, w.epoch(), 1_000).await;
-    assert_eq!(
-        v21,
-        Some((
-            "FB003".to_owned(),
-            "chain break at 2: an empty journal starts with a launch".to_owned()
-        ))
-    );
+    let product = fbx_budget::WRITER_TRANSACTION_BOUND;
+    let ((v22, _), (v21, _)) = first_line_refused(&db, w.epoch(), 1_000, product).await;
+    let first_line = Some((
+        "FB003".to_owned(),
+        "chain break at 2: an empty journal starts with a launch".to_owned(),
+    ));
+    assert_eq!(v21, first_line);
     assert_eq!(
         v22, v21,
         "an array above the pilot's largest outcome gets V21's answer"
     );
-    let (v22, v21) = first_line_refused(&db, w.epoch(), 60_000).await;
+    let ((v22, v22_took), (v21, v21_took)) =
+        first_line_refused(&db, w.epoch(), 60_000, Duration::ZERO).await;
+    assert_eq!(
+        (&v22, &v21),
+        (&first_line, &first_line),
+        "without a bound both name the first line's error"
+    );
+    let ratio = v22_took.div_duration_f64(v21_took);
+    assert!(
+        ratio >= V22_OVER_V21_MIN,
+        "V22 checks every line and V21 only the first: V22 took {v22_took:?}, V21 {v21_took:?}"
+    );
+    let bound = v21_took.mul_f64(ratio.sqrt());
+    let ((v22, _), (v21, _)) = first_line_refused(&db, w.epoch(), 60_000, bound).await;
     assert_eq!(
         (v22.map(|(code, _)| code), v21.map(|(code, _)| code)),
         (Some("25P04".to_owned()), Some("FB003".to_owned())),
-        "V22 checks the whole array before V21's loop finds the first line's error"
+        "V22 checks the whole array before V21's loop finds the first line's error: the bound \
+         {bound:?} is between V21's {v21_took:?} and V22's {v22_took:?}"
     );
     let admin = connect(&db.admin_url).await;
     assert!(journal_lines(&admin).await.is_empty());
