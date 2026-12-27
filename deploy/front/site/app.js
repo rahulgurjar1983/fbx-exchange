@@ -1322,7 +1322,7 @@
     const strip = el("div", { class: "strip", "data-views": "trade" },
       el("p", { class: "market", text: String(m.market) }),
       el("p", { id: "p-reference", "aria-label": "Reference" }),
-      el("p", { id: "p-outside", "aria-label": "Outside price" }),
+      el("p", { id: "p-outside" }),
       el("dl", { class: "facts" },
         fact("Buy price accepted now", "f-buy"), fact("Sell price accepted now", "f-sell"),
         fact("Batch", null, `every ${seconds(s.sealMs)}`), fact("Tick · lot", null, `${m.tick} · ${m.lot}`),
