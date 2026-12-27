@@ -2634,17 +2634,19 @@ def keys_retries_kept_to_one(t):
         b.show(tab, "Account")
         refresh = tab.get_by_role("button", name="Refresh keys")
         for _ in range(KEYS_CLICKS):
+            b.settled(tab)
+            clicked = len(reads)
             with tab.expect_response(lambda r: r.request.method == "GET" and KEYS_READ.match(r.url)):
-                with tab.expect_response(lambda r: r.request.method == "GET" and r.url.endswith("/v1/balance") and r.status == 200):
-                    pass
                 refresh.click()
-        clicked = len(reads)
+            b.settled(tab)
+            if len(reads) == clicked:
+                b.fail("a Refresh keys click under sustained 429 sent no keys read")
         deadline = time.monotonic() + b.WAIT_MS / 1000
-        while len(reads) < clicked + KEYS_RETRIES:
+        while len(reads) < clicked + 1 + KEYS_RETRIES:
             if time.monotonic() > deadline:
-                b.fail(f"under sustained 429 the keys read was retried {len(reads) - clicked} times in {b.WAIT_MS // 1000} s")
+                b.fail(f"under sustained 429 the keys read was retried {len(reads) - clicked - 1} times in {b.WAIT_MS // 1000} s")
             tab.wait_for_timeout(100)
-        retries = reads[clicked - 1:clicked + KEYS_RETRIES]
+        retries = reads[clicked:clicked + 1 + KEYS_RETRIES]
         gaps = [round(later - earlier, 2) for earlier, later in zip(retries, retries[1:])]
         if min(gaps) < FIRST_BACKOFF_S - 0.1:
             b.fail(f"after {KEYS_CLICKS} Refresh keys clicks under sustained 429 the keys reads came {gaps} s apart: more than one retry "
