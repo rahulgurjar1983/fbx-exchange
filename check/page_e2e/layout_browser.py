@@ -360,7 +360,11 @@ def outside_price(page):
 
     markets = b.Switch(page, b.MARKETS)
     errors = []
-    page.on("pageerror", errors.append)
+
+    def threw(error):
+        errors.append(error)
+
+    page.on("pageerror", threw)
 
     def null_with(reason):
         def absent(body):
@@ -382,7 +386,7 @@ def outside_price(page):
         expect(line).to_have_text(words)
     markets.off()
     expect(line).to_have_text(outside_shown(page))
-    page.remove_listener("pageerror", errors.append)
+    page.remove_listener("pageerror", threw)
     if errors:
         b.fail(f"OL2 no_fresh_outside_quote_is_said_in_words: the page threw {[str(e)[:200] for e in errors]}")
     b.settled(page)
