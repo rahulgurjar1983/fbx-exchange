@@ -1003,18 +1003,29 @@ decline. These are the U1 refusals that start `live is not the release` or `the 
 an image variable` (`runs_from`), that start `the host does not say` (`readers_first` on
 `compressed_snapshots`, `rules_first` on `journal_rules` and `ambiguous_not_paid`), and that end
 `the owner decides` (`rules_first` on an ambiguous `not_paid`, `page_kept` on a `page.env` with no
-page commit or with an image that is not ECR's for it). U1 prints `NOT DECLINED U1: the host is not
-what the records say`; it took no lock, so there is none to drop. Every other stop before W8 leaves
-the host known and untouched, and declines.
+page commit or with an image that is not ECR's for it). So are the `page_kept` refusals that start
+`the host runs no page release`, `the host runs a page release` or `the pilot's page runs`, and the
+`rules_first` refusals that contain `, but its writer image` or `, but its FBX_EXCHANGE_IMAGE is not
+an fbx-exchange image named by its digest`. U1 prints `NOT DECLINED U1: the host is not what the
+records say`; it took no lock, so there is none to drop. Every other stop before W8 declines: it
+leaves the host untouched, and what it says about the host matches the records or is a check on
+this box, the commit or the input. Some of those U1 refusals no retry can fix, such as a release
+without the readers or a capability marker it needs, or an input whose tasks do not match the diff.
+They are retried under the back-off below with only the non-blocking notice, by design: the fix is a
+new head, and a new head starts with no back-off.
 A stop at or after W8 keeps the lock, as before, and so does a stop at U5, U6 or C2 once W8
 has begun in that rollout's record, as when a resume follows a failed W8. When the rollout's last step line is that
 `DECLINED` line, right after the `STOP` of the same step, `auto-deploy.sh` records the deployment
 `inactive`. The description is `declined <id> at <step>: <code>`, where the code is `io-pressure`,
 `timeshift-window`, `timeshift`, `containers`, `stale-before-record` or `refused`; no tool text
 goes to GitHub. It opens no halt and ends 0, and the next run tries the head again with a new id.
-The rollout's record keeps a `declined` event, and that rollout id never runs again: `all`, and any
-step from U1 to W8 run by itself, refuses it and says to start a new rollout id, because the host
-may have changed since its U1 and it no longer holds the lock. Its STOP line says so too.
+The rollout journals a `declining` event before it asks the host to drop the lock, and a `declined`
+event once the drop is done, so a kill between the two still leaves a record that refuses a resume.
+That rollout id never runs again: `all`, any step from U1 to W8 or U9 run by itself, and every step
+that takes the host lock refuse it and say to start a new rollout id, because the host may have
+changed since its U1 and it may no longer hold the lock. Its STOP line says so too, and so does C2's
+stale-record refusal before W8. After a `NOT DECLINED` stop (only `declining` journaled), a person
+checks the host lock before a new rollout id starts.
 A declined deployment is never a release, for `auto-deploy.sh` and for `pilot_release.py` alike, and
 it does not end the pointer-file bootstrap. It is not the newest deployment either: after a failure a
 person resolved, a decline leaves it resolved, so the next run still reads the page state from the host. After

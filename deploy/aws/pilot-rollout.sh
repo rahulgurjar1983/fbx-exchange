@@ -475,7 +475,7 @@ evidence() {
 run() {
   local fn="$1" rc=0 extra=""
   shift
-  case "$before_play W8 " in *" $step "*) not_declined ;; esac
+  case "$before_play W8 U9 " in *" $step "*) not_declined ;; esac
   case "$step" in
     W1 | W8) extra=",\"commit\":\"$1\"$(evidence "${1:?$step needs the commit}")" || exit 1 ;;
     U* | C* | F* | W8R | superseded) extra=",\"commit\":\"${1:?$step needs the commit}\",\"t\":$(date +%s)" ;;
@@ -713,7 +713,10 @@ host_script() {
   [ "$(tail -n 1 <<<"$out")" = DONE ] || { printf '%s\n' "$out" >&2; refuse "the host's $name.sh did not finish: its last line is not DONE"; }
   printf '%s\n' "$out"
 }
-hold() { host_script lock take "rollout-$id" >/dev/null; }
+hold() {
+  not_declined
+  host_script lock take "rollout-$id" >/dev/null
+}
 stop_watcher() {
   local dir="/var/tmp/fbx-$id"
   on_host "sudo -n sh -c 'test ! -f $dir/watch.sh || bash $dir/watch.sh stop'" >/dev/null \
@@ -995,7 +998,11 @@ u3() {
   pass "$(grep '^BACKUP_DONE ' <<<"$out")"
 }
 c1() { roll_args "$@"; idle_box; pass "the box is idle before W1"; }
-stale() { echo "FAIL $step: $*; run U2 and U3 again (pilot-rollout.sh $id U2 <commit> <input>, then U3), then the same all command" >&2; exit 43; }
+stale() {
+  if began W8; then echo "FAIL $step: $*; run U2 and U3 again (pilot-rollout.sh $id U2 <commit> <input>, then U3), then the same all command" >&2; exit 43; fi
+  echo "FAIL $step: $*; start a new rollout id, whose U2 and U3 take a new before-record and backup (all does not resume a rollout it declined)" >&2
+  exit 43
+}
 c2() {
   local u2 age last head behind
   roll_args "$@"
@@ -1292,6 +1299,8 @@ not_declined() {
   local at
   at="$(grep -F '"event":"declined"' "$record" | tail -n 1 | sed -nE 's/.*"step":"([A-Za-z0-9-]+)".*/\1/p')" || at=""
   [ -z "$at" ] || refuse "rollout $id declined at $at and dropped its host lock; the host may have changed since its U1; start a new rollout id"
+  at="$(grep -F '"event":"declining"' "$record" | tail -n 1 | sed -nE 's/.*"step":"([A-Za-z0-9-]+)".*/\1/p')" || at=""
+  [ -z "$at" ] || refuse "rollout $id began a decline at $at and its host lock may be gone; the host may have changed since its U1; start a new rollout id once a person has checked the host lock"
 }
 caught() {
   local file="$1"
@@ -1306,6 +1315,7 @@ caught() {
 host_differs() {
   case "$1" in
     "live is not the release "* | "the host's host.env names an image variable "* | "the host does not say "* | *"; the owner decides"*) return 0 ;;
+    "the host runs no page release "* | "the host runs a page release "* | "the pilot's page runs "* | *", but its writer image "* | *", but its FBX_EXCHANGE_IMAGE is not an fbx-exchange image named by its digest"*) return 0 ;;
   esac
   return 1
 }
@@ -1318,6 +1328,7 @@ declined() {
     echo "NOT DECLINED $s: the host is not what the records say; this stop halts the deploys until a person checks the host" >&2
     return 0
   fi
+  note "$s" declining
   out="$(on_host sudo -n bash -s -- drop "rollout-$id" < "$here/rollout/host/lock.sh")" || true
   answer="$(tail -n 2 <<<"$out" | head -n 1)"
   if [ "$(tail -n 1 <<<"$out")" = DONE ] && { [ "$answer" = "LOCK dropped rollout-$id" ] || [ "$answer" = "LOCK none" ]; }; then
@@ -1326,7 +1337,7 @@ declined() {
     echo "DECLINED $s: $why" >&2
     return 0
   fi
-  echo "STOP $s: exit $rc; the journal $record shows where; run the same command again to resume" >&2
+  echo "STOP $s: exit $rc; the journal $record shows where; rollout $id began a decline and does not resume; a person checks the host lock, then starts a new rollout id" >&2
   echo "NOT DECLINED $s: the host lock was not dropped as rollout-$id: another owner holds it or the host did not answer (lock.sh said: ${answer:-nothing}); this stop is not a clean decline" >&2
 }
 all() {
