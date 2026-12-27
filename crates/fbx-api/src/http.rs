@@ -4038,7 +4038,7 @@ async fn custody_reconcile_answer<C: Clock + 'static, F: Feed>(
         ));
     }
     let before = service.writer().head();
-    let (position, difference) = service
+    let (position, difference, time) = service
         .custody_reconcile(holder, token, asset, cut, reading)
         .await?;
     let head = service.writer().head();
@@ -4046,7 +4046,7 @@ async fn custody_reconcile_answer<C: Clock + 'static, F: Feed>(
         position,
         before != head,
         head,
-        crate::internal_protocol::DifferenceAnswer { difference },
+        crate::internal_protocol::DifferenceAnswer { difference, time },
     ))
 }
 

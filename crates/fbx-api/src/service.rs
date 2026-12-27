@@ -1302,7 +1302,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     }
 
     /// Checks a custody lease and writes a reconciliation in one service turn, answering its
-    /// recorded difference.
+    /// recorded difference and the record's journal time.
     ///
     /// # Errors
     /// Refuses a stale lease or a failed write.
@@ -1313,7 +1313,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         asset: fbx_journal::Asset,
         cut: Position,
         reading: fbx_server::ChainReading,
-    ) -> Result<(Position, i128), CustodyError> {
+    ) -> Result<(Position, i128, UtcMicros), CustodyError> {
         for height in &reading.heights {
             self.journal_rail(&height.rail)?;
         }
@@ -1332,7 +1332,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             .ok_or_else(|| {
                 CustodyError::Failed("a reconciliation without its difference".to_owned())
             })?;
-        Ok((position, difference))
+        Ok((position, difference, now))
     }
 
     /// Writes an operator's house address in one service turn.

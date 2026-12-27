@@ -11773,6 +11773,204 @@ async fn a_snapshot_of_an_unprepared_authorization_after_a_step_back_is_written_
     );
 }
 
+/// Withdrawal 27's authorizations as the BTC rail's watch answers them: each one's time and
+/// high-water time.
+fn w27_watched_times(writer: &Writer) -> Vec<(Option<UtcMicros>, Option<UtcMicros>)> {
+    writer
+        .watch("BTC/bitcoin")
+        .withdrawals
+        .into_iter()
+        .find(|w| w.id == 27)
+        .and_then(|w| w.authorizations)
+        .expect("withdrawal 27's authorizations")
+        .iter()
+        .map(|a| (a.time, a.time_high))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_watch_high_water_time_advances_on_later_records_and_stops_once_prepared() {
+    let w = world().await;
+    let records = mainnet_journal();
+    let authorized = records[28].time;
+    let at = |minutes: u64| UtcMicros::new(authorized.get() + minutes * 60 * 1_000_000);
+    let mut writer = mainnet_writer(&w, 29).await;
+    writer
+        .clock_sample(at(10), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("an unrelated record 10 minutes after the authorization");
+    assert_eq!(
+        w27_watched_times(&writer),
+        vec![(Some(authorized), Some(at(10)))],
+        "a later record moves the high-water time and not the time"
+    );
+    let Body::Custody(preparation) = records[29].body.clone() else {
+        panic!("the fixture's preparation");
+    };
+    writer
+        .prepared(preparation, at(15))
+        .await
+        .expect("the preparation 15 minutes after the authorization");
+    assert_eq!(
+        w27_watched_times(&writer),
+        vec![(Some(authorized), Some(at(15)))],
+        "the preparation's own record time is ticked before the attempt counts as prepared"
+    );
+    writer
+        .clock_sample(at(20), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a record after the preparation");
+    assert_eq!(
+        w27_watched_times(&writer),
+        vec![(Some(authorized), Some(at(15)))],
+        "a prepared attempt's high-water time stops moving"
+    );
+}
+
+#[tokio::test]
+async fn watch_times_survive_snapshot_restore_and_equal_replay() {
+    let w = world().await;
+    let records = mainnet_journal();
+    let authorized = records[28].time;
+    let at = |minutes: u64| UtcMicros::new(authorized.get() + minutes * 60 * 1_000_000);
+    let generation = records[0].position.generation();
+    let mut writer = mainnet_writer(&w, 29).await;
+    writer
+        .clock_sample(at(10), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a record 10 minutes after the authorization");
+    let covers = writer
+        .snapshot(at(10))
+        .await
+        .expect("a snapshot of an unprepared authorization");
+    writer
+        .clock_sample(at(12), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a record after the snapshot");
+    let written = w27_watched_times(&writer);
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, "restored", LEASE)
+        .await
+        .expect("the lease is free");
+    let restored = Writer::start(
+        db,
+        w.store.clone(),
+        generation,
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a restart restores from the snapshot");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "the start used the snapshot"
+    );
+    let from_snapshot = w27_watched_times(&restored);
+    restored
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        generation,
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    let expected = vec![(Some(authorized), Some(at(12)))];
+    assert_eq!(written, expected, "the writer that wrote the records");
+    assert_eq!(
+        from_snapshot, expected,
+        "the writer restored from the snapshot"
+    );
+    assert_eq!(
+        w27_watched_times(&replayed),
+        expected,
+        "the writer replayed from the launch"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_paused_journal_advances_the_high_water_on_a_reconciliation() {
+    let w = world().await;
+    let records = mainnet_journal();
+    let authorized = records[28].time;
+    let at = |minutes: u64| UtcMicros::new(authorized.get() + minutes * 60 * 1_000_000);
+    let mut writer = mainnet_writer(&w, 29).await;
+    let launch = writer.launch_hash().await.expect("the launch hash");
+    writer
+        .pilot_inventory(
+            flag_event(
+                PilotKind::RailPaused {
+                    cause: "node".to_owned(),
+                    nonce: "000000000000000000000000000000a1".to_owned(),
+                    operators: Vec::new(),
+                    rail: "BTC/bitcoin".to_owned(),
+                },
+                launch,
+                records[0].position.generation(),
+            ),
+            at(1),
+        )
+        .await
+        .expect("the BTC rail paused a minute after the authorization");
+    assert_eq!(
+        w27_watched_times(&writer),
+        vec![(Some(authorized), Some(at(1)))],
+        "the pause is the journal's last record"
+    );
+    let cut = writer.cut(Asset::Btc).expect("a cut");
+    let reading = ChainReading {
+        heights: vec![RailHeight {
+            block: block(870_010),
+            rail: "BTC/bitcoin".to_owned(),
+        }],
+        holdings: u128::try_from(cut.owed).expect("holdings a chain can show"),
+        final_unjournaled_in: Vec::new(),
+        final_unjournaled_out: Vec::new(),
+        foreign: Vec::new(),
+    };
+    writer
+        .reconcile(Asset::Btc, cut.at, reading, at(61))
+        .await
+        .expect("a reconciliation is admitted on the paused rail");
+    assert_eq!(
+        w27_watched_times(&writer),
+        vec![(Some(authorized), Some(at(61)))],
+        "the reconciliation alone moves the high-water time on the idle paused journal"
+    );
+    let Body::Custody(preparation) = records[29].body.clone() else {
+        panic!("the fixture's preparation");
+    };
+    let head = writer.head();
+    let refused = writer
+        .prepared(preparation, at(1))
+        .await
+        .expect_err("the send is 61 minutes old by the reconciliation's record time");
+    assert!(
+        refused.is_refused()
+            && refused
+                .to_string()
+                .contains("a recovery preparation is taken only with its final completion"),
+        "an expired send on a paused rail, not one refused for the pause alone: {refused}"
+    );
+    assert_eq!(writer.head(), head, "the refusal writes nothing");
+    w27_cancel(&mut writer).await;
+    assert!(
+        writer.head().seq() > head.seq(),
+        "the cancel is authorized and prepared on the paused rail"
+    );
+}
+
 /// The landing a mainnet vector's `withdrawal_completed` line names.
 fn landing_of(record: &Record) -> Landing {
     let line: serde_json::Value =

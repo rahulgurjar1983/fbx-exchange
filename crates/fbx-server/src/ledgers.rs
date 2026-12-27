@@ -865,6 +865,12 @@ pub struct AuthorizationView {
     pub position: Position,
     /// Whether it could still be mined (record format 2, section 4, "Authorization").
     pub live: bool,
+    /// The record's journal time; `None` when the writer keeps no time for it.
+    pub time: Option<UtcMicros>,
+    /// Its high-water time: the newest journal record time while it was an open withdrawal's
+    /// unprepared send or bump, its preparation's included (plan 1zs section 2.4); `None` when
+    /// the writer keeps no time for it.
+    pub time_high: Option<UtcMicros>,
 }
 
 /// A journaled attempt, as the custody service needs it to relock and re-broadcast (3a-2).
@@ -1436,6 +1442,8 @@ fn view(id: u64, w: &Withdrawal, mainnet: bool) -> WithdrawalView {
                     fence: a.fence,
                     position: a.position,
                     live: live_authorization(w, *n),
+                    time: None,
+                    time_high: None,
                 })
                 .collect()
         }),
@@ -5402,6 +5410,9 @@ impl Ledgers {
         if let Some(list) = v.authorizations.as_mut() {
             for a in list {
                 a.live = a.live && !self.executed(id, w, a.attempt);
+                let times = self.auth_times.get(&(id, a.attempt)).copied();
+                a.time = times.map(|(time, _)| time);
+                a.time_high = times.map(|(_, high)| high);
             }
         }
         if self.is_pilot_rules() {

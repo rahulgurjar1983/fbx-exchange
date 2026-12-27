@@ -79,7 +79,11 @@ fn fence_answered(position: fbx_journal::Position, first: bool, fence: u64) -> R
     )
 }
 
-fn difference_answered(position: fbx_journal::Position, first: bool, difference: i128) -> Reply {
+fn difference_answered(
+    position: fbx_journal::Position,
+    first: bool,
+    answer: crate::internal_protocol::DifferenceAnswer,
+) -> Reply {
     (
         StatusCode::OK,
         axum::Json(json!({
@@ -88,7 +92,8 @@ fn difference_answered(position: fbx_journal::Position, first: bool, difference:
                 "seq": position.seq(),
             },
             "first": first,
-            "difference": difference.to_string(),
+            "difference": answer.difference.to_string(),
+            "time": crate::internal_protocol::time_text(answer.time),
         })),
     )
 }
@@ -689,7 +694,7 @@ async fn reconcile(
         )
         .await
     {
-        Ok(answer) => difference_answered(answer.position, answer.first, answer.extras.difference),
+        Ok(answer) => difference_answered(answer.position, answer.first, answer.extras),
         Err(error) => failed(&error),
     }
 }
