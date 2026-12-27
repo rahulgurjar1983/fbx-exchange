@@ -1427,6 +1427,10 @@ details.how p,
     font-size: var(--text-xl);
   }
 
+  #p-outside {
+    display: none;
+  }
+
   .tabs {
     position: fixed;
     left: 0;
