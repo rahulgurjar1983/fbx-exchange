@@ -704,6 +704,10 @@ code {
   font-size: var(--text-sm);
 }
 
+#p-outside {
+  line-height: var(--leading-tight);
+}
+
 #operator-note {
   margin: 0;
   color: var(--color-text-muted);
@@ -1421,10 +1425,6 @@ details.how p,
 
   .ref-price {
     font-size: var(--text-xl);
-  }
-
-  #p-outside {
-    display: none;
   }
 
   .tabs {
