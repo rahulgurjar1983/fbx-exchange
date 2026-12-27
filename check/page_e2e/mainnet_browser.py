@@ -47,6 +47,9 @@ LEGACY_1 = "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"
 SIZES = {"desktop": {"width": 1440, "height": 900}, "phone": {"width": 390, "height": 844}}
 CHECKPOINT_EVERY_S = 20
 SEAL_WAIT_MS = 150_000
+OPERATOR_NOTE = ("No operator test liquidity is running now. The operator may add some in future, clearly labelled as the operator's. "
+                 "Liquidity is never guaranteed.")
+OUTSIDE_LINE = re.compile(r"^Outside price( \d+\.\d\d USDT, \d seconds? ago| not current|: none now)\.$")
 
 
 def journal():
@@ -122,6 +125,17 @@ def label_and_no_faucet(t):
     expect(pill).to_have_class("pill-real")
     b.show(page, "Trade")
     expect(page.get_by_role("button", name="Claim faucet")).to_have_count(0)
+
+
+def outside_price_and_no_operator_note(t):
+    page = t.page
+    for view in ("Trade", "Orders"):
+        b.show(page, view)
+        expect(page.get_by_role("region", name="Operator test liquidity", exact=True)).to_have_count(0)
+        expect(page.get_by_text(OPERATOR_NOTE, exact=True)).to_be_hidden()
+    b.show(page, "Trade")
+    expect(page.get_by_label("Outside price", exact=True)).to_have_text(OUTSIDE_LINE)
+    b.show(page, "Funds")
 
 
 def views(page):
@@ -489,6 +503,7 @@ def sign_up_words(page):
 
 CHECKS = [
     ("real_money_label_and_no_faucet_in_mainnet_mode", label_and_no_faucet),
+    ("the_outside_price_shows_and_the_operator_note_does_not_in_mainnet_mode", outside_price_and_no_operator_note),
     ("no_test_money_testnet_or_faucet_words_on_any_view", no_test_wording_on_any_view),
     ("funds_names_each_rail_in_words_and_says_usdt_is_not_open", funds_rails_in_words),
     ("the_deposit_address_shows_with_6_confirmations", deposit_address_and_finality),

@@ -762,6 +762,39 @@ list, candle, ticker figure and `seal.last_outcome` follows rule 13's gate, and 
 that an unconfirmed outcome exists fits rule 13. Router today serves none of these routes
 (`crates/fbx-api/src/http.rs:2374-2393`).
 
+## 17. The outside price and the operator note (plan 1zl E2)
+
+**Data.** `GET /v1/markets` also carries `outside`: `{price, time, age_ms}`, the feed's mid (the
+quote the reference falls back to under spec 1 rule 3), its own time and its age in whole
+milliseconds when the answer is made, or `null`; and `outside_reason`: `null` while `outside` is
+served, else `none` (no quote, or a zero mid), `stale` (10 seconds old or more), `clock` (the clock
+is in a fault) or `unusable` (more than 1 second ahead, or above 2^53 − 1). The answer judges the
+quote when it answers, not when the service loop last published it. It is the feed's quote
+whether or not a clear is the reference: after a clear at 59,000.00 a minute ago and a feed mid of
+60,000.00 read 3 s ago, `reference` is 59000 and `outside` is 60000. No change to the reference
+rule, the collar or any journaled record.
+
+**Outside price.** Beside the reference in the strip, at 640 px and wider (a phone hides it, to
+keep OP1's one screen):
+
+| State | Trigger | Shows |
+| --- | --- | --- |
+| fresh | `outside` set and its age, counted on from `age_ms` by the page's monotonic clock, under 10 s | "Outside price 60000.00 USDT, 3 seconds ago." (the age in whole seconds, rendered each second) |
+| none | `outside` null with `outside_reason` `none` | "Outside price: none now." |
+| not current | any other reason, a failed markets read, or the age reaching 10 s with no new read | "Outside price not current." |
+
+**Operator note.** A card "Operator test liquidity" under the ticket on Trade (wider screens) and
+on Orders (phones), shown only while `/v1/markets` says `"mode": "certification"`, never in any
+other mode. Its text is one constant, worded for the state before any operator order runs: "No
+operator test liquidity is running now. The operator may add some in future, clearly labelled as
+the operator's. Liquidity is never guaranteed." It must not say an operator bot is running while
+none is (`codex-astra-ioc-answer.md` section 7). No setting, migration or deploy file controls it.
+
+**Checks.** Rust: `markets_outside_*` in `crates/fbx-api/tests/http.rs` (fresh, none, stale and
+beside a clear). Browser: OL1-OL4 in `check/page_e2e/layout_browser.py` and
+`the_outside_price_shows_and_the_operator_note_does_not_in_mainnet_mode` in
+`check/page_e2e/mainnet_browser.py`; the docs check requires both fields in live answers.
+
 ## Verify
 
 | What | Command | Expected |
