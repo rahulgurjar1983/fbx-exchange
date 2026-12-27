@@ -998,6 +998,14 @@ U3, C1, W1, U4, U5, U6 and C2. W8 runs the play. When `all` stops at one of them
 host lock (`lock.sh drop rollout-<id>`) and prints `DECLINED <step>: <reason>` after the FAIL and
 STOP lines. `LOCK none` also counts, for a stop before U1 took the lock. If another owner holds the
 lock, or the host does not answer, it prints `NOT DECLINED <step>: ...` and the stop is a failure.
+A U1 stop that says the host is not what the records say is a failure too, a blocking halt, never a
+decline. These are the U1 refusals that start `live is not the release` or `the host's host.env names
+an image variable` (`runs_from`), that start `the host does not say` (`readers_first` on
+`compressed_snapshots`, `rules_first` on `journal_rules` and `ambiguous_not_paid`), and that end
+`the owner decides` (`rules_first` on an ambiguous `not_paid`, `page_kept` on a `page.env` with no
+page commit or with an image that is not ECR's for it). U1 prints `NOT DECLINED U1: the host is not
+what the records say`; it took no lock, so there is none to drop. Every other stop before W8 leaves
+the host known and untouched, and declines.
 A stop at or after W8 keeps the lock, as before, and so does a stop at U5, U6 or C2 once W8
 has begun in that rollout's record, as when a resume follows a failed W8. When the rollout's last step line is that
 `DECLINED` line, right after the `STOP` of the same step, `auto-deploy.sh` records the deployment
@@ -1012,7 +1020,13 @@ it does not end the pointer-file bootstrap. It is not the newest deployment eith
 person resolved, a decline leaves it resolved, so the next run still reads the page state from the host. After
 three declines in a row of one head, the run opens one `deploy-plan` issue titled
 `deploy-plan: <sha12> declined three times`. Later declines update its body with the count. It
-blocks nothing, and the runs go on trying.
+blocks nothing, and the runs go on trying, with a back-off so that a decline that persists does not
+leave a new backup directory on the host every 15 minutes: after one decline of a head the next run
+tries at once; after two or more in a row it prints `WAIT decline back-off: ...`, ends 0 and starts
+nothing until `decline_wait_s` (1800 s) has passed since the newest decline's status was created,
+doubling with each further decline up to `decline_wait_max_s` (21600 s, 6 hours). The bounds are
+named at the top of `auto-deploy.sh`, and the count and time come from the deployment records alone.
+A new head starts with no back-off.
 
 There is no acceptance step after merge. `auto_input.py` splits every stop by name alone:
 REVIEWED stops are `stack-unit`, `sshd`, `chrony`, `resolver` and any `host-commands:*`; the deploy

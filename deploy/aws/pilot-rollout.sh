@@ -1303,10 +1303,21 @@ caught() {
   : > "$file"
   { { "$@" | tee -a "$file"; } 2>&1 1>&3 3>&- | tee -a "$file" >&2; } 3>&1
 }
+host_differs() {
+  case "$1" in
+    "live is not the release "* | "the host's host.env names an image variable "* | "the host does not say "* | *"; the owner decides"*) return 0 ;;
+  esac
+  return 1
+}
 declined() {
   local s="$1" rc="$2" said="$3" why out="" answer
   why="$(sed -nE 's/^FAIL [A-Za-z0-9-]+: (.+)$/\1/p' "$said" | tail -n 1)" || why=""
   [ -n "$why" ] || why="the step exited $rc and printed no FAIL line"
+  if [ "$s" = U1 ] && host_differs "$why"; then
+    echo "STOP $s: exit $rc; the journal $record shows where; run the same command again to resume" >&2
+    echo "NOT DECLINED $s: the host is not what the records say; this stop halts the deploys until a person checks the host" >&2
+    return 0
+  fi
   out="$(on_host sudo -n bash -s -- drop "rollout-$id" < "$here/rollout/host/lock.sh")" || true
   answer="$(tail -n 2 <<<"$out" | head -n 1)"
   if [ "$(tail -n 1 <<<"$out")" = DONE ] && { [ "$answer" = "LOCK dropped rollout-$id" ] || [ "$answer" = "LOCK none" ]; }; then

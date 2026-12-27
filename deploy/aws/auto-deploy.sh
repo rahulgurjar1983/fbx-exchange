@@ -12,6 +12,8 @@ if [ -n "${GITHUB_RUN_ID:-}" ]; then run_url="${GITHUB_SERVER_URL:-https://githu
 shown_logs="${logs/#$HOME/\~}"
 repo="repos/{owner}/{repo}"
 name_rule='^[A-Za-z0-9_.:/=+@()-]+$'
+decline_wait_s=1800
+decline_wait_max_s=21600
 step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F1 F2 F3 U12 page-release "
 before_play=" U1 U2 U3 C1 W1 U4 U5 U6 C2 "
 
@@ -130,11 +132,15 @@ for d in json.load(sys.stdin):
   [ -n "$listed" ] || break
   while read -r dep sha rollout <&3; do
     states="$(api "$repo/deployments/$dep/statuses?per_page=100" | python3 -I -c '
-import json, re, sys
+import calendar, json, re, sys, time
 s = json.load(sys.stdin)
 print(s[0]["state"] if s else "none")
 if s and s[0]["state"] == "inactive" and re.match(r"declined [a-z0-9-]+ at [A-Z0-9]+: ", s[0].get("description") or ""):
     print("declined")
+    try:
+        print("declined-at", calendar.timegm(time.strptime(s[0].get("created_at") or "", "%Y-%m-%dT%H:%M:%SZ")))
+    except ValueError:
+        pass
 for x in s:
     if x["state"] == "success":
         print("success " + ((x.get("description") or "").split(" ") + [""])[0])' 2>/dev/null)" || stop "the statuses of deployment $dep are not a list"
@@ -164,7 +170,15 @@ What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh
     fi
     if [ "$streak" = yes ]; then
       case "$(head -n 1 <<<"$states")" in
-        inactive) if grep -qx declined <<<"$states"; then streak_rows+=("$sha declined"); else streak_rows+=("$sha other"); fi ;;
+        inactive)
+          if grep -qx declined <<<"$states"; then
+            at="$(sed -n 's/^declined-at //p' <<<"$states")"
+            [[ "$at" =~ ^[0-9]+$ ]] || stop "the decline status of deployment $dep has no creation time"
+            streak_rows+=("$sha declined $at")
+          else
+            streak_rows+=("$sha other")
+          fi
+          ;;
         *) streak=no ;;
       esac
     fi
@@ -208,6 +222,24 @@ run: $run_url
 
 A person decides what the pilot runs, records it (docs/pilot-runbook.md, automatic deploys) and closes this issue."
   stop "$from is not an ancestor of $to"
+fi
+declined_in_a_row=0
+last_decline=""
+for row in ${streak_rows[@]+"${streak_rows[@]}"}; do
+  read -r row_sha row_kind row_at <<<"$row"
+  [ "$row_sha" = "$to" ] || break
+  [ "$row_kind" = declined ] || continue
+  declined_in_a_row=$((declined_in_a_row + 1))
+  [ -n "$last_decline" ] || last_decline="$row_at"
+done
+if [ "$declined_in_a_row" -ge 2 ]; then
+  wait_s="$decline_wait_s"
+  for ((n = 2; n < declined_in_a_row && wait_s < decline_wait_max_s; n++)); do wait_s=$((wait_s * 2)); done
+  [ "$wait_s" -le "$decline_wait_max_s" ] || wait_s="$decline_wait_max_s"
+  if [ $(($(date -u +%s) - last_decline)) -lt "$wait_s" ]; then
+    echo "WAIT decline back-off: $to declined $declined_in_a_row times in a row; the next try is $wait_s s after the last decline"
+    exit 0
+  fi
 fi
 
 id="auto-$(date -u +%Y%m%d-%H%M%S)-${to:0:8}"
@@ -491,12 +523,8 @@ fi
 if [ "$kind" = stack ] && [ "$log_failed" = no ] && [ "$rc" != 130 ] && [ "$rc" != 143 ] && declined="$(decline_of "$log" "$rc")"; then
   read -r declined_step declined_code <<<"$declined"
   status inactive "declined $id at $declined_step: $declined_code"
-  count=1
-  for row in ${streak_rows[@]+"${streak_rows[@]}"}; do
-    [ "${row%% *}" = "$to" ] || break
-    [ "${row#* }" != declined ] || count=$((count + 1))
-  done
-  say "rollout $id declined at $declined_step ($declined_code) before the play and dropped its host lock; no halt, the next run tries again ($count in a row for $to)"
+  count=$((declined_in_a_row + 1))
+  say "rollout $id declined at $declined_step ($declined_code) before the play and dropped its host lock; no halt, a later run tries again after the back-off ($count in a row for $to)"
   if [ "$count" -ge 3 ]; then
     decline_notice "deploy-plan: ${to:0:12} declined three times" "reason: declined (the rollout stopped before the play and dropped its own host lock, $count runs in a row for this head)
 commit: $to (from $from)
@@ -505,7 +533,7 @@ last decline: rollout $id at $declined_step ($declined_code)
 run: $run_url
 log on the deploy runner: $shown_logs/$id.log
 
-Nothing waits on this issue: every run tries this head again, and the first run that passes the play deploys it."
+Nothing waits on this issue: runs try this head again, the next one at once, then after a back-off that doubles from $decline_wait_s s to at most $decline_wait_max_s s, and the first run that passes the play deploys it."
   fi
   exit 0
 fi
