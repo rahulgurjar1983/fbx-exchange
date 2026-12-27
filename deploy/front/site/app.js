@@ -243,6 +243,8 @@
       marketGood: false,
       marketAt: 0,
       marketMono: 0,
+      marketSentMono: 0,
+      marketSentAt: 0,
       liveTimer: null,
       outsideTimer: null,
       openCount: 0,
@@ -480,10 +482,10 @@
     if (!m) return { kind: "stale" };
     const o = m.outside;
     if (o === null) return { kind: m.outside_reason === "none" ? "none" : "stale" };
-    if (!o || typeof o.price !== "string" || !Number.isSafeInteger(o.age_ms) || o.age_ms < 0 || !s.marketMono) return { kind: "stale" };
+    if (!o || typeof o.price !== "string" || !Number.isSafeInteger(o.age_ms) || o.age_ms < 0 || !s.marketSentAt) return { kind: "stale" };
     const ticks = exact(o.price, 2);
     if (ticks === null || ticks <= 0n) return { kind: "stale" };
-    const age = o.age_ms + (performance.now() - s.marketMono);
+    const age = o.age_ms + Math.max(performance.now() - s.marketSentMono, Date.now() - s.marketSentAt);
     return age < OUTSIDE_FRESH_MS ? { kind: "fresh", ticks, age } : { kind: "stale" };
   }
 
@@ -508,7 +510,9 @@
 
   function renderOperator() {
     const note = document.getElementById("c-operator");
-    if (note) note.hidden = !certification();
+    const home = document.querySelector(".views .c1");
+    if (certification() && !note && home) home.append(operatorCard());
+    if (!certification() && note) note.remove();
   }
 
   function renderPrices() {
@@ -571,6 +575,8 @@
   async function readMarket() {
     const mine = s;
     let m = null;
+    const sentMono = performance.now();
+    const sentAt = Date.now();
     try {
       m = await request("GET", "/v1/markets");
     } catch (e) {
@@ -583,6 +589,8 @@
       mine.marketGood = true;
       mine.marketAt = Date.now();
       mine.marketMono = performance.now();
+      mine.marketSentMono = sentMono;
+      mine.marketSentAt = sentAt;
     } else {
       mine.marketGood = false;
     }
@@ -1239,6 +1247,8 @@
     stop();
     try {
       if (!(await readSession())) return;
+      const sentMono = performance.now();
+      const sentAt = Date.now();
       const m = await startRead("/v1/markets");
       if (m.status >= 500) return restarting(m, enterTrading);
       if (m.status !== 200) return say(errorText(m));
@@ -1247,6 +1257,8 @@
       s.marketGood = true;
       s.marketAt = Date.now();
       s.marketMono = performance.now();
+      s.marketSentMono = sentMono;
+      s.marketSentAt = sentAt;
       s.sealMs = Number(m.data.seal_interval_ms) || 1000;
       s.interval = Math.max(1000, s.sealMs);
     } catch (e) {
@@ -1307,7 +1319,6 @@
   function operatorCard() {
     const note = card("c-operator", "desk orders", head("c-operator", ["Operator test liquidity"]), el("p", { id: "operator-note", text: OPERATOR_NOTE }));
     note.id = "c-operator";
-    note.hidden = !certification();
     return note;
   }
 
@@ -1363,8 +1374,7 @@
             el("p", { text: "Everyone in a batch gets one price; when resting orders fill, a buyer pays up to their limit, so treat your limit as the price you will pay." }),
             el("p", { text: "Arriving first in a batch earns no better price; speed still matters for getting in before the seal and for reacting to outside prices." })))),
       el("div", { class: "col c2" },
-        card("c-ticket", "trade", el("h3", { id: "h-c-ticket", class: "vh", text: "Place an order" }), ticket),
-        operatorCard()),
+        card("c-ticket", "trade", el("h3", { id: "h-c-ticket", class: "vh", text: "Place an order" }), ticket)),
       el("div", { class: "col c3" },
         card("c-orders", "desk orders",
           head("c-orders", ["Open orders ", el("span", { class: "count", id: "orders-count" })],
