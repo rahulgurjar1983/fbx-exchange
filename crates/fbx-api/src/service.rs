@@ -1302,7 +1302,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     }
 
     /// Checks a custody lease and writes a reconciliation in one service turn, answering its
-    /// recorded difference.
+    /// recorded difference and the record's journal time.
     ///
     /// # Errors
     /// Refuses a stale lease or a failed write.
@@ -1313,7 +1313,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         asset: fbx_journal::Asset,
         cut: Position,
         reading: fbx_server::ChainReading,
-    ) -> Result<(Position, i128), CustodyError> {
+    ) -> Result<(Position, i128, UtcMicros), CustodyError> {
         for height in &reading.heights {
             self.journal_rail(&height.rail)?;
         }
@@ -1332,7 +1332,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             .ok_or_else(|| {
                 CustodyError::Failed("a reconciliation without its difference".to_owned())
             })?;
-        Ok((position, difference))
+        Ok((position, difference, now))
     }
 
     /// Writes an operator's house address in one service turn.
@@ -1845,6 +1845,23 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             .find(|(at, _)| public(&self.writer, *at))
             .map(|(_, clear)| *clear);
         self.reference_from(clear)
+    }
+
+    /// The feed's latest quote as the feed holds it, fresh or not, whether or not a clear is the
+    /// reference (plan 1zl E2); `/v1/markets` judges it by spec 1 rule 3 when it answers.
+    #[must_use]
+    pub fn outside_quote(&self) -> Option<crate::feed::Quote> {
+        self.feed.latest()
+    }
+
+    /// The service clock's wall time with whether it is in a fault, read each time the answer is
+    /// called, so `/v1/markets` judges the outside quote when it answers (plan 1zl E2).
+    pub(crate) fn wall(&self) -> crate::http::Wall {
+        let clock = Arc::clone(&self.clock);
+        Arc::new(move || {
+            let (now, health) = clock.reading();
+            (now, health.is_fault())
+        })
     }
 
     fn reference_from(&self, clear: Option<(Price, UtcMicros)>) -> Option<(Price, UtcMicros)> {

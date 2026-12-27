@@ -257,6 +257,11 @@ is retained, and every change here is reachable only in a pilot-rules journal. B
 - **The inventory finds a retained pilot-rules journal before G5:** the rollout refuses it, and no
   in-place amendment may land until that journal is either discarded with the owner's consent or
   shown by the full replay below to replay under the new release.
+- **A Money v0 journal launches (amended 2026-12-26 by plan 1zzh):** it is the first retained
+  pilot-rules journal, the one launch `PILOT_LAUNCH_LATER` lets through (1zzh V18.5). From then
+  on an in-place change to pilot-rules replay merges only after a full replay of a copy of every
+  retained Money v0 journal under the new release exits 0, or after that journal is closed
+  (1zzh V17, V18.6).
 
 **Journal grammar: no change.** No kind, field or grammar changes, and the vectors do not change:
 their three `attempt_resolved` lines are all `paid`
@@ -491,7 +496,9 @@ refused case; peak memory; and copy and replay times.
 ## 9. Gate G5 conditions (added by this plan)
 
 `PILOT_LAUNCH_LATER` stays in force through every PR below. All of these must hold before it
-lifts:
+lifts. Plan 1zzh (amended 2026-12-26) takes one form out of it, a declared Money v0 launch
+(1zzh V18.5); every other pilot-rules launch stays refused, and once a Money v0 journal exists
+each PR below that changes pilot-rules replay also needs 1zzh V18.6's replay:
 
 1. PRs A to D are merged, and custody's exchange pin holds PR C.
 2. The inventory facts and the marker check are enforced on main and green in

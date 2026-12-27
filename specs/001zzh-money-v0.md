@@ -58,6 +58,8 @@ journals and plan 1zr's rehearsal journals keep them.
 | 1zp section 3.10 (`001zp:293-294`), 1zzd decision 12 (`001zzd:99-100`) | The verifier host runs in the backup region, in its own VPC | Deferred (section 3); the verifier runs on the node host |
 | 1p section 6 steps 5 and 8 and the key-table rows 150-151 (`001p:150-151`, `:177`, `:180`) | A server-held wallet passphrase and seed in SSM, and `createwallet` with private descriptors | V9, V18 |
 | 1p section 16 item 1 (`001p:370`) | The operator command line and launch commands are unbuilt | V18 (slice S1b) |
+| 1zt decisions 12 and 13 (`001zt:356-375`) | The launch guard fails while a kill switch's effect is staged; every release refuses a pilot-rules launch | V18.5 (the one stated exception), V18.6 |
+| 1zzc sections 8 and 9 (`001zzc:252-264`, `:497-501`) | In-place pilot-rules changes only while no pilot-rules journal is retained; `PILOT_LAUNCH_LATER` until gate G5 | V18.6 |
 
 ## 2. The rules
 
@@ -408,7 +410,10 @@ The device signs whatever it is given (spike, tamper tables A5 and B). So:
 1. The launch's limits for BTC and USDT (`deposit_day`, `day`, `exchange_day`, `net`) are at or
    under the caps D2 sets (proposed: **50,000 sat** and **20,000,000 micro-USDT**, 20 USDT;
    inside plan 1zs's maxima, `001zs:662-665`). A later two-key `limits_changed` may lower them;
-   an equal one is refused (`ledgers.rs:3396-3400`). **Proposed; the owner has not confirmed
+   an equal one is refused (`ledgers.rs:3396-3400`). No lowering, and no launch, takes BTC's or
+   USDT's `day` or `exchange_day` below that asset's rail minimum (10,000 sat; 1,000,000
+   micro-USDT): no change may raise a cap again, so one mistaken narrowing would stop every
+   withdrawal for the journal's life. **Proposed; the owner has not confirmed
    (owner decision D2).** Today's writer requires 1zs's exact launch values
    (`ledgers.rs:1642-1682`, `:1686-1695`) and refuses a pilot-rules launch
    (`writer.rs:314-328`); S1b replaces that check for the Money v0 profile (V18.1).
@@ -577,7 +582,18 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
    20,000,000 micro-USDT. The two values are named constants in
    `crates/fbx-journal/src/launch_terms.rs`. The writer and replay refuse a second
    `pilot_account_enrolled` in a Money v0 journal, and a later `limits_changed` stays at or
-   under the same two caps. Existing launches without the profile replay unchanged.
+   under the same two caps. Existing launches without the profile replay unchanged. A Money v0
+   file that lists `faucet_assets` is refused, an operator key of small order is refused for
+   every launch (it would verify a forged signature), and a rejected value under `money_v0` is
+   named by its field, never printed.
+6. **Replay of a retained Money v0 journal.** A Money v0 launch is the one exception to plan 1zt
+   decisions 12 and 13 and plan 1zzc sections 8 and 9, and the first retained pilot-rules
+   journal. Once one exists, any later in-place change to pilot-rules replay, plan 1zt slices 1
+   to 3 included, merges only after a full replay of a copy of every retained Money v0 journal
+   under the change exits 0 (1zzc section 8 condition 2's `full_replay.sh`), or after that
+   journal is closed first (V17). The check is a required pull-request check, `money-replay`,
+   run on the money host against a read-only copy; no journal byte leaves the host. Slice S1b-R
+   builds it.
 
 ### V19. Signing recovery: the journaled unsigned transaction and fences
 

@@ -67,6 +67,10 @@ if [ -n "$hosts" ]; then
 fi
 
 out="$(timeout -k 10 "$down_bound" "$(dirname "$0")/test_env.sh" stop 2>&1)" || refused "stop this checkout's test_env.sh environment" $? "$out"
-"$(dirname "$0")/ci_minio_stop.sh"
+minio=""
+if [ -n "${FBX_CI_MINIO_DATA:-}" ]; then
+  "$(dirname "$0")/ci_minio_stop.sh"
+  minio=" and slot ${FBX_SLOT:-?}'s MinIO"
+fi
 
-echo "PASS: removed $removed Compose project(s) and $count test database(s) left from this repo's checkout, its $host_count test host(s), stopped its test_env.sh environment and slot ${FBX_SLOT:-?}'s MinIO"
+echo "PASS: removed $removed Compose project(s) and $count test database(s) left from this repo's checkout, its $host_count test host(s), stopped its test_env.sh environment$minio"

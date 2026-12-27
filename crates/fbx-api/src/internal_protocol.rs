@@ -1950,11 +1950,13 @@ pub struct FenceAnswer {
     pub fence: u64,
 }
 
-/// A reconciliation's answer: holdings + outs - ins - owed at the cut.
+/// A reconciliation's answer: holdings + outs - ins - owed at the cut, and the record's time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DifferenceAnswer {
     /// The difference the reconciliation recorded, negative for a shortage.
     pub difference: i128,
+    /// The journal time of the reconciliation record.
+    pub time: UtcMicros,
 }
 
 const fn suspense_name(reason: fbx_journal::SuspenseReason) -> &'static str {
@@ -2336,7 +2338,7 @@ fn authorizations_json(authorizations: &[fbx_server::AuthorizationView]) -> Valu
         authorizations
             .iter()
             .map(|authorization| {
-                serde_json::json!({
+                let mut json = serde_json::json!({
                     "attempt": authorization.attempt,
                     "kind": authorization.kind,
                     "destination": authorization.destination,
@@ -2345,7 +2347,14 @@ fn authorizations_json(authorizations: &[fbx_server::AuthorizationView]) -> Valu
                     "fence": authorization.fence,
                     "position": position_json(authorization.position),
                     "live": authorization.live,
-                })
+                });
+                if let Some(time) = authorization.time {
+                    json["time"] = Value::String(time_text(time));
+                }
+                if let Some(time_high) = authorization.time_high {
+                    json["time_high"] = Value::String(time_text(time_high));
+                }
+                json
             })
             .collect(),
     )

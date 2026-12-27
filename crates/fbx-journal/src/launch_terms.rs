@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::custody::{
-    Custody, DepositDay, LimitWire, Limits, MAINNET_RAILS, MarketLimits, MarketWire, RailWire,
-    present,
+    Custody, DepositDay, LimitWire, Limits, MAINNET_RAILS, MarketLimits, MarketWire, Rail,
+    RailWire, present,
 };
 use crate::error::JournalError;
 use crate::kinds::{Asset, asset_id};
@@ -34,6 +34,10 @@ pub enum MoneyV0Refusal {
     Accounts,
     /// A mainnet launch does not carry the Money v0 profile.
     Outside,
+    /// The terms list faucet assets.
+    Faucet,
+    /// A withdrawal cap is below its rail's minimum, so no withdrawal could pass it.
+    Floor,
 }
 
 impl MoneyV0Refusal {
@@ -50,6 +54,8 @@ impl MoneyV0Refusal {
             Self::Outside => {
                 "launches test journals only: a mainnet launch needs the Money v0 profile"
             }
+            Self::Faucet => "a Money v0 launch carries no faucet",
+            Self::Floor => "a Money v0 withdrawal cap is below its rail's minimum",
         }
     }
 }
@@ -135,6 +141,35 @@ pub fn check_money_v0_lowering(current: &Limits, next: &Limits) -> Result<(), Jo
     Ok(())
 }
 
+/// Checks that `day` and `exchange_day` of `BTC` and `USDT` are each at least the asset's rail
+/// minimum, so one withdrawal can always pass them (plan 1zzh V15.1).
+///
+/// # Errors
+///
+/// Fails naming the asset, limit and value when one is below its rail's minimum.
+pub fn check_money_v0_floor(rails: &[Rail], limits: &Limits) -> Result<(), JournalError> {
+    for asset in [Asset::Btc, Asset::Usdt] {
+        let floor = rails
+            .iter()
+            .filter(|r| r.asset() == asset_id(asset))
+            .map(|r| r.minimum)
+            .max()
+            .unwrap_or(0);
+        let entry = limits.get(asset);
+        for (name, value) in [("day", entry.day), ("exchange_day", entry.exchange_day)] {
+            if let Some(value) = value
+                && value < floor
+            {
+                return Err(JournalError::new(
+                    MoneyV0Refusal::Floor.reason(),
+                    format!("{} {name} {value} is below {floor}", asset_id(asset)),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_money_v0_terms(terms: &Custody) -> Result<(), JournalError> {
     let ids: Vec<&str> = terms.rails().iter().map(|r| r.id.as_str()).collect();
     if ids.as_slice() != MAINNET_RAILS.as_slice() {
@@ -143,7 +178,14 @@ pub(crate) fn check_money_v0_terms(terms: &Custody) -> Result<(), JournalError> 
             ids.join(","),
         ));
     }
-    check_money_v0_limits(terms.limits())
+    if terms.faucet_assets().is_some() {
+        return Err(JournalError::new(
+            MoneyV0Refusal::Faucet.reason(),
+            "faucet_assets",
+        ));
+    }
+    check_money_v0_limits(terms.limits())?;
+    check_money_v0_floor(terms.rails(), terms.limits())
 }
 
 impl Custody {
@@ -185,7 +227,7 @@ impl Custody {
         if accounts != 1 {
             return Err(JournalError::new(
                 MoneyV0Refusal::Accounts.reason(),
-                accounts,
+                "accounts",
             ));
         }
         check_money_v0_terms(&self)?;
@@ -201,7 +243,8 @@ impl Custody {
     /// value are refused. Arrays are taken in their canonical order or refused, never sorted,
     /// and the terms are checked as a launch's are ([`Custody::new`], [`Custody::with_limits`]).
     /// A mainnet rail is accepted only under `money_v0`, whose `signer` is `manual` and whose
-    /// `accounts` is 1; no field carries key material.
+    /// `accounts` is 1; no field carries key material, and a rejected value under `money_v0` is
+    /// named by its field, never printed.
     ///
     /// # Errors
     ///
@@ -240,7 +283,10 @@ impl Custody {
             file.faucet_assets.as_deref(),
         )?;
         if let Some(profile) = file.money_v0 {
-            let terms = terms.with_money_v0(&profile.signer, profile.accounts)?;
+            let terms = terms.with_money_v0(
+                profile.signer.as_str().unwrap_or_default(),
+                profile.accounts.as_u64().unwrap_or_default(),
+            )?;
             terms.check_deposit_day_form()?;
             return Ok(terms);
         }
@@ -270,15 +316,50 @@ struct TermsFile {
     markets: Option<MarketsFile>,
     #[serde(default, deserialize_with = "present")]
     faucet_assets: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "money_profile")]
     money_v0: Option<MoneyV0File>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MoneyV0File {
-    accounts: u64,
-    signer: String,
+    accounts: serde_json::Value,
+    signer: serde_json::Value,
+}
+
+fn money_profile<'de, D>(deserializer: D) -> Result<Option<MoneyV0File>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserializer.deserialize_any(ProfileVisitor).map(Some)
+}
+
+struct ProfileVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ProfileVisitor {
+    type Value = MoneyV0File;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the Money v0 profile object")
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<MoneyV0File, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        MoneyV0File::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<MoneyV0File, E>
+    where
+        E: serde::de::Error,
+    {
+        let _ = v;
+        Err(E::invalid_type(
+            serde::de::Unexpected::Other("a string"),
+            &self,
+        ))
+    }
 }
 
 #[derive(Deserialize)]

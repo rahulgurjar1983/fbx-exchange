@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s inherit_errexit
+
+for t in git python3 tar; do
+  command -v "$t" >/dev/null || { echo "$t is required" >&2; exit 1; }
+done
+here="$(cd "$(dirname "$0")" && pwd -P)"
+script="$here/ci_deploy_class.sh"
+[ -f "$script" ] || { echo "FAIL: $script is missing" >&2; exit 1; }
+root="$(cd "$here/.." && pwd -P)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+fails=0
+cases=0
+
+g() { git -C "$repo" -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
+
+repo="$work/repo"
+mkdir -p "$repo"
+git -C "$root" archive HEAD | tar -x -C "$repo"
+cp "$script" "$repo/check/ci_deploy_class.sh"
+chmod +x "$repo/check/ci_deploy_class.sh"
+cp "$root/deploy/aws/rollout/auto_input.py" "$repo/deploy/aws/rollout/auto_input.py"
+g init -q -b main
+g add -A
+g commit -q -m base
+base="$(g rev-parse HEAD)"
+
+sed -i "s/^Description=.*/Description=The fbx pilot's Compose stack, renamed/" "$repo/deploy/aws/fbx-pilot.service"
+g add -A
+g commit -q -m reviewed
+reviewed="$(g rev-parse HEAD)"
+summary="$work/summary-reviewed"
+: > "$summary"
+set +e
+out="$(GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$base" "$reviewed" 2>&1)"
+status=$?
+set -e
+cases=$((cases + 1))
+if [ "$status" != 0 ] || ! grep -qx 'AUTO stack' "$summary" || ! grep -q '^NOTE stack-unit: ' "$summary"; then
+  echo "FAIL: a range with only a reviewed stop should exit 0 with AUTO and NOTE lines in the step summary: exit $status out=$out summary=$(cat "$summary")" >&2
+  fails=$((fails + 1))
+fi
+
+g checkout -q -B blocking "$base"
+sed -i 's/pub const RECORD_FORMAT: u64 = 1;/pub const RECORD_FORMAT: u64 = 2;/' "$repo/crates/fbx-journal/src/record.rs"
+g add -A
+g commit -q -m blocking
+blocking="$(g rev-parse HEAD)"
+summary="$work/summary-blocking"
+: > "$summary"
+set +e
+out="$(GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$base" "$blocking" 2>&1)"
+status=$?
+set -e
+cases=$((cases + 1))
+if [ "$status" = 0 ] || ! printf '%s' "$out" | grep -q '^PLAN record-format' || ! printf '%s' "$out" | grep -q '^record-format: ' || [ -s "$summary" ]; then
+  echo "FAIL: a range with a blocking stop should exit non-zero and print the PLAN and why lines, with no step summary: exit $status out=$out summary=$(cat "$summary")" >&2
+  fails=$((fails + 1))
+fi
+
+if [ "$fails" != 0 ]; then
+  echo "$fails of $cases cases failed" >&2
+  exit 1
+fi
+echo "PASS: ci_deploy_class.sh exits 0 with AUTO and NOTE lines in the step summary for a reviewed stop, and exits non-zero with the PLAN and why lines for a blocking stop ($cases cases)"

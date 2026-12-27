@@ -33,6 +33,7 @@ NOT_CURRENT = "Funds are not current."
 DEPOSITS_READ = re.compile(r".*/v1/deposits(\?.*)?$")
 RAILS_READ = re.compile(r".*/v1/rails$")
 ADDRESS_READ = re.compile(r".*/v1/deposit-address(\?.*)?$")
+MARKETS_READ = re.compile(r".*/v1/markets$")
 ADDRESS_WAIT_MS = 120_000
 STALE_S = 30
 OLDER = 10
@@ -42,6 +43,13 @@ def limits_line(day):
     return re.compile(r"^At least 0\.0001 BTC\. Your BTC limit is " + re.escape(day) + r" a day \(UTC\), over all BTC routes, as of "
                       r"\d\d:\d\d:\d\d UTC\. Cancelled withdrawals still count toward it\. The exchange's own daily limit can refuse "
                       r"sooner\. No exchange fee; the exchange pays the network fee\.$")
+
+
+DEPOSIT_LIMITS = re.compile(r"^At least 0\.0001 BTC per deposit\. A deposit that would put your total credited today over "
+                            r"the exchange's daily cap is held, not lost\. "
+                            r"As of \d\d:\d\d:\d\d UTC\.$")
+OLDER_PAGES_LINE = "Older deposits are not checked here; see History."
+NEXT_STEP = "Held by the exchange, not lost. An operator reviews held deposits."
 
 
 CSP_WATCH = """
@@ -67,6 +75,14 @@ def deposits(page):
 
 def deposit(page, txid):
     return deposits(page).filter(has_text=f"Transaction {txid}")
+
+
+def held_rows(page):
+    return page.get_by_role("list", name="Held by the exchange").get_by_role("listitem")
+
+
+def held_row(page, txid):
+    return held_rows(page).filter(has_text=f"Transaction {txid}")
 
 
 def check(t, name, fn):
@@ -128,6 +144,12 @@ def driven(t, what, path, fields):
         b.fail(f"the custody driver's {what} answered {status}: {answer}")
 
 
+def queue_address(page, asset, network):
+    answer = harness_read(page, f"/v1/deposit-address?asset={asset}&network={network}", f"{asset} on {network} deposit address request")
+    if answer.status != 200:
+        b.fail(f"the {asset} on {network} deposit address request answered {answer.status}: {answer.text()[:200]}")
+
+
 def reads(t, pattern):
     return len([r for r in t.run.requests if r.method == "GET" and pattern.match(r.url)])
 
@@ -152,7 +174,7 @@ def deposit_block(t):
 
 
 def vendored_qr(t):
-    answer = t.page.request.get("/vendor/qrcode.js")
+    answer = harness_read(t.page, "/vendor/qrcode.js", "vendored QR code script read")
     got = (answer.status, hashlib.sha256(answer.body()).hexdigest(), answer.headers.get("content-security-policy"))
     if got != (200, QR_SHA256, b.CSP):
         b.fail(f"/vendor/qrcode.js answered {got}, not 200 with sha256 {QR_SHA256} under the page's CSP")
@@ -162,7 +184,7 @@ def vendored_qr(t):
 
 def faucet_absent(t):
     page = t.page
-    answer = page.request.get("/v1/markets")
+    answer = harness_read(page, "/v1/markets", "markets read")
     if answer.status != 200 or answer.json().get("faucet") is not False:
         b.fail(f"/v1/markets answered {answer.status} with faucet "
                f"{None if answer.status != 200 else answer.json().get('faucet')!r}: no house pays this journal's faucet")
@@ -181,6 +203,7 @@ def other_rails(t):
 
 def pending_address(t):
     ctx = t.browser.new_context(base_url=b.BASE, storage_state=t.ctx.storage_state())
+    logged(ctx, into=t.ctx)
     seen = b.Run(t.browser, None)
     b.WATCHED[:] = [t.run]
     steps = []
@@ -258,6 +281,7 @@ def pending_explain(ctx, seen, steps):
 
 def qr_matches(t):
     page = t.page
+    queue_address(page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
     region = funds(page)
     shown = region.get_by_label("Your deposit address", exact=True)
@@ -348,13 +372,14 @@ def suspense(t):
 def over_cap_history(t):
     page = t.page
     txid = "c9" * 32
+    queue_address(page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
     driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "c9"), "block": cd.block("0f", 300)})
     row = deposit(page, txid)
     expect(row).to_contain_text("0.00050001 BTC")
     expect(row).to_contain_text("over the deposit limit")
     expect(row).to_contain_text(fb_held())
-    served = page.request.get("/v1/rails").json()
+    served = harness_read(page, "/v1/rails", "rails read").json()
     def unsupported(route):
         route.fulfill(status=200, headers=NO_STORE,
                       json={"rails": [r for r in served.get("rails", []) if r.get("network") != cd.NETWORK]})
@@ -373,6 +398,7 @@ def over_cap_history(t):
 def over_cap_address_fails(t):
     page = t.page
     txid = "ca" * 32
+    queue_address(page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
     driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "ca"), "block": cd.block("10", 301)})
     expect(deposit(page, txid)).to_contain_text("over the deposit limit")
@@ -392,6 +418,7 @@ def over_cap_address_fails(t):
 def over_cap_address_slow(t):
     page = t.page
     txid = "cb" * 32
+    queue_address(page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
     driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": cd.identity(50001, "cb"), "block": cd.block("11", 302)})
     expect(deposit(page, txid)).to_contain_text("over the deposit limit")
@@ -409,8 +436,223 @@ def over_cap_address_slow(t):
         page.unroute(ADDRESS_READ)
 
 
+def deposit_limits_before_any_deposit(t):
+    page = t.page
+    region = funds(page)
+    expect(deposits(page)).to_have_count(0)
+    expect(region.get_by_label("Deposit limits")).to_have_text(DEPOSIT_LIMITS)
+    expect(page.get_by_role("region", name="Deposit", exact=True).get_by_label("Deposit limits")).to_be_visible()
+
+
+def held_deposit_shows_amount_reason_and_next_step_and_no_faucet(t):
+    real = harness_read(t.page, "/v1/markets", "markets read")
+    if real.status != 200:
+        b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
+    markets = {**real.json(), "faucet": True}
+    ctx, page = t.run.context()
+    logged(ctx)
+    try:
+        page.route(MARKETS_READ, lambda route: route.fulfill(status=200, headers=NO_STORE, json=markets))
+        page.goto("/")
+        b.heading(page, "Sign in")
+        make_account(page)
+        account = b.session(page)["account"]
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
+        queue_address(page, "BTC", "bitcoin-testnet4")
+        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": BOUND_D})
+        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_D)
+        expect(funds(page).get_by_label("Deposit limits")).to_have_text(DEPOSIT_LIMITS)
+        credit(t, BOUND_D, 50001, "e1", 310)
+        row = deposit(page, "e1" * 32)
+        expect(row).to_have_count(1)
+        expect(row).to_contain_text("0.00050001 BTC")
+        expect(row).to_contain_text("over the deposit limit")
+        expect(row).to_contain_text(fb_held())
+        held = held_row(page, "e1" * 32)
+        expect(held).to_have_count(1)
+        expect(held.locator("span").first).to_have_text(
+            f"Needs operator review: 0.00050001 BTC, not credited (over the deposit limit). {NEXT_STEP}")
+        if "will credit" in held.inner_text() or "send it back" in held.inner_text():
+            b.fail("a held deposit still promises a credit or a return")
+        expect(page.get_by_text(OLDER_PAGES_LINE, exact=True)).to_be_hidden()
+        expect(page.get_by_label("BTC available")).to_have_text("0.00000000")
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(0)
+        b.show(page, "Trade")
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(0)
+    finally:
+        ctx.close()
+
+
 def fb_held():
-    return "The coins are held, not lost; contact us and the operators will credit them or send them back."
+    return NEXT_STEP
+
+
+def two_holds_with_the_same_txid_on_different_networks_are_two_rows(t):
+    real = harness_read(t.page, "/v1/markets", "markets read")
+    if real.status != 200:
+        b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
+    markets = {**real.json(), "faucet": True}
+    ctx, page = t.run.context()
+    logged(ctx)
+    try:
+        page.route(MARKETS_READ, lambda route: route.fulfill(status=200, headers=NO_STORE, json=markets))
+        page.goto("/")
+        b.heading(page, "Sign in")
+        make_account(page)
+        account = b.session(page)["account"]
+        txid = "e5" * 32
+        for network in ("bitcoin-regtest", "bitcoin-testnet4"):
+            queue_address(page, "BTC", network)
+        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": REGTEST_RAIL, "address": REGTEST_ADDRESS})
+        regtest_identity = {"amount": "50001", "k": 0, "network": "bitcoin-regtest", "to": REGTEST_ADDRESS,
+                            "token": None, "txid": txid}
+        driven(t, "credit", "/internal/v1/credit", {"rail": REGTEST_RAIL, "identity": regtest_identity, "block": cd.block("e6", 314)})
+        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": BOUND_G})
+        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_G)
+        credit(t, BOUND_G, 50001, "e5", 316)
+        rows = held_rows(page).filter(has_text=f"Transaction {txid}")
+        expect(rows).to_have_count(2)
+        expect(rows.filter(has_text="0.00050001 BTC")).to_have_count(2)
+    finally:
+        ctx.close()
+
+
+def a_credited_hold_is_no_longer_listed_and_the_faucet_returns(t):
+    real = harness_read(t.page, "/v1/markets", "markets read")
+    if real.status != 200:
+        b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
+    markets = {**real.json(), "faucet": True}
+    ctx, page = t.run.context()
+    logged(ctx)
+    try:
+        page.route(MARKETS_READ, lambda route: route.fulfill(status=200, headers=NO_STORE, json=markets))
+        page.goto("/")
+        b.heading(page, "Sign in")
+        make_account(page)
+        account = b.session(page)["account"]
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
+        hold = {"asset": "BTC", "network": cd.NETWORK, "txid": "e6" * 32, "k": 0,
+                "amount": "0.00050001", "state": "suspense", "reason": "over_limit",
+                "block": {"hash": "e6" * 32, "height": 317}}
+        credited = {**hold, "state": "credited", "reason": None}
+        state = {"credited": False}
+        def deposits_list(route):
+            if "before=" in route.request.url:
+                route.fulfill(status=503, headers=NO_STORE, json={"code": "unavailable", "message": "unavailable"})
+                return
+            route.fulfill(status=200, headers=NO_STORE, json={
+                "account": account, "pending": [], "pending_more": False, "next": "older-page",
+                "deposits": [credited if state["credited"] else hold]})
+        page.route(DEPOSITS_READ, deposits_list)
+        page.reload()
+        trading(page)
+        expect(held_row(page, "e6" * 32)).to_have_count(1)
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(0)
+        state["credited"] = True
+        expect(held_row(page, "e6" * 32)).to_have_count(0, timeout=30_000)
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1, timeout=30_000)
+    finally:
+        ctx.close()
+
+
+def the_older_pages_line_shows_when_history_has_more_pages(t):
+    ctx, page = t.run.context()
+    logged(ctx)
+    try:
+        page.goto("/")
+        b.heading(page, "Sign in")
+        make_account(page)
+        account = b.session(page)["account"]
+        hold = {"asset": "BTC", "network": cd.NETWORK, "txid": "e7" * 32, "k": 0,
+                "amount": "0.00050001", "state": "suspense", "reason": "over_limit",
+                "block": {"hash": "e7" * 32, "height": 318}}
+        old = {"asset": "BTC", "network": cd.NETWORK, "txid": "e9" * 32, "k": 0,
+               "amount": "0.00005", "state": "credited", "reason": None,
+               "block": {"hash": "e9" * 32, "height": 100}}
+        def deposits_list(route):
+            older = "before=" in route.request.url
+            route.fulfill(status=200, headers=NO_STORE, json={
+                "account": account, "pending": [], "pending_more": False,
+                "next": None if older else "older-page",
+                "deposits": [old] if older else [hold]})
+        page.route(DEPOSITS_READ, deposits_list)
+        page.reload()
+        trading(page)
+        expect(held_row(page, "e7" * 32)).to_have_count(1)
+        expect(page.get_by_text(OLDER_PAGES_LINE, exact=True)).to_be_visible()
+        page.locator("#deposits-older").click()
+        expect(deposit(page, "e9" * 32)).to_have_count(1)
+        expect(page.locator("#deposits-older")).to_be_hidden()
+        expect(page.get_by_text(OLDER_PAGES_LINE, exact=True)).to_be_visible()
+    finally:
+        ctx.close()
+
+
+def a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet(t):
+    real = harness_read(t.page, "/v1/markets", "markets read")
+    if real.status != 200:
+        b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
+    markets = {**real.json(), "faucet": True}
+    ctx, page = t.run.context()
+    logged(ctx)
+    try:
+        page.route(MARKETS_READ, lambda route: route.fulfill(status=200, headers=NO_STORE, json=markets))
+        page.goto("/")
+        b.heading(page, "Sign in")
+        make_account(page)
+        account = b.session(page)["account"]
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
+        hold = {"asset": "BTC", "network": cd.NETWORK, "txid": "e8" * 32, "k": 0,
+                "amount": "0.00050001", "state": "suspense", "reason": "over_limit",
+                "block": {"hash": "e8" * 32, "height": 319}}
+        def deposits_list(route):
+            older = "before=" in route.request.url
+            route.fulfill(status=200, headers=NO_STORE, json={
+                "account": account, "pending": [], "pending_more": False,
+                "next": None if older else "older-page",
+                "deposits": [hold] if older else []})
+        page.route(DEPOSITS_READ, deposits_list)
+        page.reload()
+        trading(page)
+        expect(page.locator("#deposits-older")).to_be_visible()
+        page.locator("#deposits-older").click()
+        expect(deposit(page, "e8" * 32)).to_have_count(1)
+        expect(deposit(page, "e8" * 32)).to_contain_text(NEXT_STEP)
+        expect(held_row(page, "e8" * 32)).to_have_count(0)
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
+    finally:
+        ctx.close()
+
+
+def a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance(t):
+    real = harness_read(t.page, "/v1/markets", "markets read")
+    if real.status != 200:
+        b.fail(f"/v1/markets answered {real.status}: {real.text()[:200]}")
+    markets = {**real.json(), "faucet": True}
+    ctx, page = t.run.context()
+    logged(ctx)
+    try:
+        page.route(MARKETS_READ, lambda route: route.fulfill(status=200, headers=NO_STORE, json=markets))
+        page.goto("/")
+        b.heading(page, "Sign in")
+        make_account(page)
+        account = b.session(page)["account"]
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(1)
+        queue_address(page, "USDT", "ethereum-sepolia")
+        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": USDT_RAIL, "address": USDT_ADDRESS})
+        usdt_identity = {"amount": "2000000", "k": 0, "network": "ethereum-sepolia", "to": USDT_ADDRESS,
+                         "token": USDT_TOKEN, "txid": "e4" * 32}
+        driven(t, "credit", "/internal/v1/credit", {"rail": USDT_RAIL, "identity": usdt_identity, "block": cd.block("e4", 311)})
+        expect(page.get_by_label("USDT available")).to_have_text("2.000000")
+        queue_address(page, "BTC", "bitcoin-testnet4")
+        driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": BOUND_F})
+        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_F)
+        credit(t, BOUND_F, 50001, "e3", 313)
+        expect(deposit(page, "e3" * 32)).to_contain_text("over the deposit limit")
+        expect(page.get_by_label("BTC available")).to_have_text("0.00000000")
+        expect(page.get_by_role("button", name="Claim faucet")).to_have_count(0)
+    finally:
+        ctx.close()
 
 
 def history_to_the_end(t):
@@ -447,6 +689,7 @@ def held(t):
     body = {"asset": "BTC", "network": "bitcoin-testnet4", "to": "tb1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkgkkf5",
             "amount": "0.0001", "client_id": 4242}
     for _ in range(RESUMING_TRIES):
+        until_room(t, 1)
         answer = page.request.post("/v1/withdrawals", data=json.dumps(body),
                                    headers={"Content-Type": "application/json", "Origin": b.BASE, "X-CSRF-Token": csrf})
         if answer.status != 503 or answer.json().get("code") != "resuming":
@@ -454,7 +697,7 @@ def held(t):
         page.wait_for_timeout(RESUMING_WAIT_MS)
     if answer.status not in (200, 201):
         b.fail(f"the withdrawal request answered {answer.status}: {answer.text()}")
-    given = page.request.get("/v1/balance").json()["btc_held"]
+    given = harness_read(page, "/v1/balance", "balance read").json()["btc_held"]
     if given != "0.0001":
         b.fail(f"the exchange gives btc_held {given!r}")
     expect(page.get_by_label("BTC held for withdrawals")).to_have_text(btc8(given))
@@ -475,13 +718,13 @@ def failed_read(t):
     page.route(DEPOSITS_READ, lambda route: route.abort())
     try:
         expect(freshness).to_have_text(FRESH_FAIL)
-        good = last_good(t, DEPOSITS_READ)
-        if region.get_by_text(NOT_CURRENT, exact=True).count() and time.monotonic() - good < STALE_S:
+        shown_at = freshness.inner_text()
+        if region.get_by_text(NOT_CURRENT, exact=True).count() and waits.since_updated(shown_at, time.time()) < STALE_S:
             b.fail("funds are called not current before 30 s without a good read")
         expect(region.get_by_text(NOT_CURRENT, exact=True)).to_be_visible(timeout=(STALE_S + 15) * 1000)
-        waited = time.monotonic() - good
-        if waited < STALE_S - 1:
-            b.fail(f"funds were called not current {waited:.1f} s after the last good read, before 30 s")
+        waited = waits.since_updated(shown_at, time.time())
+        if waited < STALE_S:
+            b.fail(f"funds were called not current {waited:.1f} s after the page's last good update {shown_at!r}, before 30 s")
         expect(deposits(page)).to_have_count(shown)
     finally:
         page.unroute(DEPOSITS_READ)
@@ -516,6 +759,14 @@ DESTS = ["tb1qyysjzgfpyysjzgfpyysjzgfpyysjzgfprc3ews", "tb1qyg3zyg3zyg3zyg3zyg3z
          "tb1qyunjwfe8yunjwfe8yunjwfe8yunjwfe8zchard", "tb1q9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pgdq9f85"]
 BOUND_B = "tb1q9y5jj2ff9y5jj2ff9y5jj2ff9y5jj2ffvsygd4"
 BOUND_C = "tb1q9g4z52329g4z52329g4z52329g4z5232a5zdxr"
+BOUND_D = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"
+BOUND_F = "tb1qxvenxvenxvenxvenxvenxvenxvenxvenqzqps5"
+BOUND_G = "tb1qav80hy9y89j27ddl0rdeuwyxkpmph0m3puf0x9"
+USDT_RAIL = "USDT/ethereum-sepolia"
+USDT_TOKEN = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
+USDT_ADDRESS = "0x1111111111111111111111111111111111111111"
+REGTEST_RAIL = "BTC/bitcoin-regtest"
+REGTEST_ADDRESS = "bcrt1qdepositaddressforaccountaaaaaaaaaa"
 TESTNET_VECTORS = ["tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
                    "tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6hy",
                    "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c",
@@ -604,16 +855,18 @@ def tab(page):
     return labels[id(page)]
 
 
-def logged(ctx):
-    log = SENT.setdefault(id(ctx), [])
+def logged(ctx, into=None):
+    account = into or ctx
+    log = SENT.setdefault(id(account), [])
     marks = {}
     watched = set()
 
     def who(r):
         try:
-            return tab(r.frame.page)
+            label = tab(r.frame.page)
         except Exception:
-            return "worker"
+            label = "worker"
+        return label if into is None else f"same account, other context, {label}"
 
     def watch(page):
         if id(page) in watched:
@@ -625,7 +878,7 @@ def logged(ctx):
                 to = args[0] if args else kwargs.get("url")
                 app = page.url == b.BASE + "/" if _name == "reload" else to in ("/", b.BASE + "/")
                 if app:
-                    room(ctx, page, PAGE_LOAD, f"page {_name}", but=page)
+                    room(account, page, PAGE_LOAD, f"page {_name}", but=page)
                     STARTS[id(page)] = len(log)
                 return _real(*args, **kwargs)
             setattr(page, name, nav)
@@ -868,6 +1121,7 @@ def bound(stored, account):
 
 
 def direct(page, body):
+    room(page.context, page, 2, "direct withdrawal request")
     csrf = b.session(page)["csrf"]
     spent(page.context)
     return page.request.post("/v1/withdrawals", data=json.dumps({"asset": "BTC", "network": cd.NETWORK, **body}),
@@ -875,6 +1129,7 @@ def direct(page, body):
 
 
 def direct_cancel(page, wid):
+    room(page.context, page, 2, "direct withdrawal cancel")
     csrf = b.session(page)["csrf"]
     spent(page.context)
     return page.request.delete(f"/v1/withdrawals/{wid}", headers={"Origin": b.BASE, "X-CSRF-Token": csrf})
@@ -1023,6 +1278,7 @@ def other_account(t, bound, sats, tag, height):
     creds = make_account(page)
     account = b.session(page)["account"]
     expect(funds(page).get_by_text(BEING_MADE, exact=True)).to_be_visible()
+    queue_address(page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": bound})
     expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(bound)
     credit(t, bound, sats, tag, height)
@@ -1210,7 +1466,7 @@ def failed(t):
     page = t.page
     wid, txid = t.w1, "e1" * 32
     expect(wrow(page, wid)).to_contain_text("Requested: waiting to be sent.")
-    held = page.request.get("/v1/balance").json()["btc_held"]
+    held = harness_read(page, "/v1/balance", "balance read").json()["btc_held"]
     driven(t, "prepared", "/internal/v1/prepared", {"id": wid, "attempt": 1, "kind": "send", "tx": "aa", "txid": txid,
                                                      "network_fee": "141", "change": 1, "expiry": None})
     driven(t, "sent", "/internal/v1/sent", {"id": wid, "attempt": 1, "txid": txid})
@@ -1220,7 +1476,7 @@ def failed(t):
     expect(wrow(page, wid)).to_contain_text("Failed. The held amount is back in your available balance.")
     if txid in wrow(page, wid).inner_text() or "e3" * 32 in wrow(page, wid).inner_text():
         b.fail("a failed withdrawal names a transaction")
-    t.held_after_failed = page.request.get("/v1/balance").json()["btc_held"]
+    t.held_after_failed = harness_read(page, "/v1/balance", "balance read").json()["btc_held"]
     if t.held_after_failed == held:
         b.fail(f"the failed withdrawal's hold did not return: btc_held stayed {held}")
     expect(page.get_by_label("BTC held for withdrawals")).to_have_text(btc8(t.held_after_failed))
@@ -1234,7 +1490,7 @@ def reversal(t):
     if state != "in_flight":
         b.fail(f"the API reports the reversed withdrawal as {state}")
     expect(wrow(page, wid)).to_contain_text(f"Sent: transaction {'e1' * 32}")
-    given = page.request.get("/v1/balance").json()["btc_held"]
+    given = harness_read(page, "/v1/balance", "balance read").json()["btc_held"]
     if given == t.held_after_failed:
         b.fail("the failure reversal did not take the hold again")
     expect(page.get_by_label("BTC held for withdrawals")).to_have_text(btc8(given))
@@ -1575,7 +1831,7 @@ def session_switched(t):
         trading(other)
         if b.session(other)["account"] != t.b.account:
             b.fail("the second tab did not sign in as the other account")
-        btc = lambda: {k: v for k, v in other.request.get("/v1/balance").json().items() if k.startswith("btc_")}
+        btc = lambda: {k: v for k, v in harness_read(other, "/v1/balance", "balance read").json().items() if k.startswith("btc_")}
         balance, made = btc(), len(listed(other))
         send(page).click()
         expect(page.get_by_role("heading", name="Sign in", exact=True).or_(check_button(page)).or_(says(page, REQUESTED))).to_be_visible()
@@ -1599,7 +1855,7 @@ def session_switched(t):
 
 
 def btc_of(page):
-    return {k: v for k, v in page.request.get("/v1/balance").json().items() if k.startswith("btc_")}
+    return {k: v for k, v in harness_read(page, "/v1/balance", "balance read").json().items() if k.startswith("btc_")}
 
 
 def session_of(t, cookies):
@@ -1958,7 +2214,7 @@ def insufficient(t):
     pace(t, 3)
     before = len(posts(t))
     confirm(page, DESTS[5], "0.0005")
-    available = int(page.request.get("/v1/balance").json()["btc_available"])
+    available = int(harness_read(page, "/v1/balance", "balance read").json()["btc_available"])
     spend = available - 20000
     outside = direct(page, {"to": DESTS[6], "amount": b.btc(spend), "client_id": 5301})
     if outside.status != 201:
@@ -2083,6 +2339,7 @@ def sign_out_held(t):
 
 def no_locks(t):
     ctx = t.browser.new_context(base_url=b.BASE, storage_state=t.ctx.storage_state())
+    logged(ctx, into=t.ctx)
     try:
         ctx.add_init_script(NO_LOCKS_SCRIPT)
         page = ctx.new_page()
@@ -2377,17 +2634,19 @@ def keys_retries_kept_to_one(t):
         b.show(tab, "Account")
         refresh = tab.get_by_role("button", name="Refresh keys")
         for _ in range(KEYS_CLICKS):
+            b.settled(tab)
+            clicked = len(reads)
             with tab.expect_response(lambda r: r.request.method == "GET" and KEYS_READ.match(r.url)):
-                with tab.expect_response(lambda r: r.request.method == "GET" and r.url.endswith("/v1/balance") and r.status == 200):
-                    pass
                 refresh.click()
-        clicked = len(reads)
+            b.settled(tab)
+            if len(reads) == clicked:
+                b.fail("a Refresh keys click under sustained 429 sent no keys read")
         deadline = time.monotonic() + b.WAIT_MS / 1000
-        while len(reads) < clicked + KEYS_RETRIES:
+        while len(reads) < clicked + 1 + KEYS_RETRIES:
             if time.monotonic() > deadline:
-                b.fail(f"under sustained 429 the keys read was retried {len(reads) - clicked} times in {b.WAIT_MS // 1000} s")
+                b.fail(f"under sustained 429 the keys read was retried {len(reads) - clicked - 1} times in {b.WAIT_MS // 1000} s")
             tab.wait_for_timeout(100)
-        retries = reads[clicked - 1:clicked + KEYS_RETRIES]
+        retries = reads[clicked:clicked + 1 + KEYS_RETRIES]
         gaps = [round(later - earlier, 2) for earlier, later in zip(retries, retries[1:])]
         if min(gaps) < FIRST_BACKOFF_S - 0.1:
             b.fail(f"after {KEYS_CLICKS} Refresh keys clicks under sustained 429 the keys reads came {gaps} s apart: more than one retry "
@@ -2753,6 +3012,7 @@ def other_address_never_shown(t):
 
 
 def two_accounts_alone(t):
+    queue_address(t.page, "BTC", "bitcoin-testnet4")
     driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
     expect(funds(t.page).get_by_label("Your deposit address", exact=True)).to_have_text(cd.BOUND)
     credit(t, cd.BOUND, 2_000_000, "f0", 200)
@@ -2821,6 +3081,7 @@ def certification_words(t):
 CHECKS = [
     ("certification_mode_says_test_money_and_no_real_money_words", certification_words),
     ("deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost", deposit_block),
+    ("the_deposit_limits_show_before_any_deposit", deposit_limits_before_any_deposit),
     ("other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address", other_rails),
     ("the_vendored_qr_file_has_the_pinned_sha256", vendored_qr),
     ("the_faucet_is_absent_when_no_house_can_pay_it", faucet_absent),
@@ -2834,6 +3095,12 @@ CHECKS = [
     ("an_over_cap_arrival_stays_visible_after_a_reload_without_a_supported_rail", over_cap_history),
     ("an_over_cap_arrival_stays_visible_when_the_address_read_fails", over_cap_address_fails),
     ("an_over_cap_arrival_is_shown_without_waiting_for_the_address_read", over_cap_address_slow),
+    ("a_held_deposit_shows_amount_reason_and_next_step_and_no_faucet", held_deposit_shows_amount_reason_and_next_step_and_no_faucet),
+    ("a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance", a_held_btc_deposit_hides_the_faucet_with_a_usdt_balance),
+    ("two_holds_with_the_same_txid_on_different_networks_are_two_rows", two_holds_with_the_same_txid_on_different_networks_are_two_rows),
+    ("a_credited_hold_is_no_longer_listed_and_the_faucet_returns", a_credited_hold_is_no_longer_listed_and_the_faucet_returns),
+    ("the_older_pages_line_shows_when_history_has_more_pages", the_older_pages_line_shows_when_history_has_more_pages),
+    ("a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet", a_hold_on_an_older_page_is_not_listed_as_held_or_hiding_the_faucet),
     ("held_btc_shows_at_8_decimals_and_nonzero_after_a_request", held),
     ("a_failed_funds_read_shows_last_updated_then_not_current_after_30_s", failed_read),
     ("a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current", limit_change),

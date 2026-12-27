@@ -91,6 +91,10 @@ def cases():
         statuses(3): [status("success", "stacked auto-3")],
         statuses(2): [status("success", "stack auto-2")]}, []
     yield "no deployment falls back to deploy/aws/pilot-release", f"{OLD} file HEAD", OLD + "\n", {LISTING: []}, []
+    yield "declined deployments only: they are passed over and deploy/aws/pilot-release is read", f"{OLD} file HEAD", OLD + "\n", {
+        LISTING: [deployment(3, NEWER), deployment(2, NEW)],
+        statuses(3): [status("inactive", "declined auto-3 at C1: io-pressure"), status("in_progress", "running auto-3")],
+        statuses(2): [status("inactive", "declined auto-2 at U3: refused"), status("in_progress", "running auto-2")], PAGE2: []}, []
     yield "page and failed deployments only: no fallback to the file once any pilot deployment exists", None, OLD + "\n", {
         LISTING: [deployment(3, NEWER), deployment(2, NEW)], statuses(3): [status("success", "page auto-3")],
         statuses(2): [status("failure", "failed auto-2 (exit 1)")], PAGE2: []}, []
@@ -144,7 +148,7 @@ def main():
     if fails:
         sys.exit(f"{fails} of {total} cases failed")
     print(f"PASS: pilot_release.py names the commit of the newest pilot deployment with a success status whose description starts with the word stack, "
-          f"reading every page, falls back to deploy/aws/pilot-release only when no pilot deployment exists at all, and exits 2 on any unreadable answer, a missing token or bad arguments ({total} cases, a local API stand-in)")
+          f"reading every page and passing over declined deployments (inactive, described as declined at a step), falls back to deploy/aws/pilot-release only when no pilot deployment exists at all, and exits 2 on any unreadable answer, a missing token or bad arguments ({total} cases, a local API stand-in)")
 
 
 if __name__ == "__main__":

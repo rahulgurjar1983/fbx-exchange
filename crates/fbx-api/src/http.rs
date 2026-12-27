@@ -1278,6 +1278,16 @@ enum Fail {
 
 pub(crate) type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
 
+/// The service clock's wall time and whether it is in a fault, read when an answer is made.
+pub(crate) type Wall = Arc<dyn Fn() -> (fbx_journal::UtcMicros, bool) + Send + Sync>;
+
+/// The band as the service loop last published it, with the service clock's wall reading that
+/// judges its outside quote when `/v1/markets` answers (plan 1zl E2).
+struct BandWatch {
+    rx: watch::Receiver<Band>,
+    wall: Wall,
+}
+
 /// The service clock's monotonic time, as a `governor` clock, so a limiter refills on the clock
 /// the service runs on (spec 1k section 2).
 #[derive(Clone)]
@@ -1311,7 +1321,7 @@ struct AppState {
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
     markets: watch::Receiver<Markets>,
-    band: watch::Receiver<Band>,
+    band: BandWatch,
     gate: watch::Receiver<Gate>,
     beat: watch::Receiver<(Duration, Duration)>,
     resuming: watch::Receiver<bool>,
@@ -2760,19 +2770,20 @@ struct Watches {
     acknowledged: watch::Receiver<Option<Position>>,
     gate: watch::Receiver<Gate>,
     markets: watch::Receiver<Markets>,
-    band: watch::Receiver<Band>,
+    band: BandWatch,
     beat: watch::Receiver<(Duration, Duration)>,
     resuming: watch::Receiver<bool>,
     ended: watch::Receiver<Option<Ended>>,
 }
 
 /// The public reference price now with the time it is from (plan 1zj section 4.1), the collar
-/// in force and the venue's rails (plan 1zp), as the service loop last published them (each
-/// turn, so at most a step old).
+/// in force, the venue's rails (plan 1zp) and the feed's latest quote, fresh or not (plan 1zl
+/// E2), as the service loop last published them (each turn, so at most a step old).
 type Band = (
     Option<(fbx_core::Price, fbx_journal::UtcMicros)>,
     fbx_core::Collar,
     Venue,
+    Option<crate::feed::Quote>,
 );
 
 /// Whether the journal is mainnet, whether its houses cover the faucet's credits, and its BTC
@@ -2868,6 +2879,7 @@ fn band_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Band {
         service.public_reference_at(),
         service.writer().engine().config().collar,
         venue_of(service),
+        service.outside_quote(),
     )
 }
 
@@ -2901,7 +2913,10 @@ impl Outlets {
             acknowledged,
             gate: gate_rx,
             markets: markets_rx,
-            band: band_rx,
+            band: BandWatch {
+                rx: band_rx,
+                wall: service.wall(),
+            },
             beat: beat_rx,
             resuming: resuming_rx,
             ended: ended_rx,
@@ -4023,7 +4038,7 @@ async fn custody_reconcile_answer<C: Clock + 'static, F: Feed>(
         ));
     }
     let before = service.writer().head();
-    let (position, difference) = service
+    let (position, difference, time) = service
         .custody_reconcile(holder, token, asset, cut, reading)
         .await?;
     let head = service.writer().head();
@@ -4031,7 +4046,7 @@ async fn custody_reconcile_answer<C: Clock + 'static, F: Feed>(
         position,
         before != head,
         head,
-        crate::internal_protocol::DifferenceAnswer { difference },
+        crate::internal_protocol::DifferenceAnswer { difference, time },
     ))
 }
 
@@ -5933,6 +5948,42 @@ async fn markets(State(st): Shared) -> Response {
     response
 }
 
+/// The outside quote as `/v1/markets` serves it (plan 1zl E2).
+///
+/// While spec 1 rule 3 counts the feed's quote usable at `now`, its mid, its own time and its
+/// age in whole milliseconds at `now`, with a `null` reason; otherwise `null` with the reason:
+/// `clock` while the clock is in a fault, `none` with no quote or a zero mid, `stale` once it is
+/// 10 seconds old, else `unusable` (ahead of the clock by more than 1 second, or above
+/// 2^53 − 1).
+fn outside_json(
+    quote: Option<crate::feed::Quote>,
+    now: fbx_journal::UtcMicros,
+    fault: bool,
+) -> (Value, Value) {
+    let reason = match quote.filter(|q| q.mid.ticks() > 0) {
+        _ if fault => "clock",
+        None => "none",
+        Some(q) if crate::reference::usable(&q, now) => {
+            return (
+                json!({
+                    "price": decimal(u128::from(q.mid.ticks()), 2),
+                    "time": crate::internal_protocol::time_text(q.time),
+                    "age_ms": now.get().saturating_sub(q.time.get()) / 1_000,
+                }),
+                Value::Null,
+            );
+        }
+        Some(q)
+            if Duration::from_micros(now.get().saturating_sub(q.time.get()))
+                >= fbx_budget::QUOTE_AGE =>
+        {
+            "stale"
+        }
+        Some(_) => "unusable",
+    };
+    (Value::Null, json!(reason))
+}
+
 async fn markets_answer(st: &AppState) -> Response {
     if let Err(e) = st.gate() {
         return st.error(e);
@@ -5941,7 +5992,9 @@ async fn markets_answer(st: &AppState) -> Response {
         Ok(read) => read,
         Err(e) => return st.error(e),
     };
-    let (reference, collar, (mainnet, faucet, rails)) = st.band.borrow().clone();
+    let (reference, collar, (mainnet, faucet, rails), quote) = st.band.rx.borrow().clone();
+    let (now, fault) = (st.band.wall)();
+    let (outside, outside_reason) = outside_json(quote, now, fault);
     let mut body = markets_json(&latest);
     let listing = fbx_journal::format_1_listing();
     if let Value::Object(map) = &mut body {
@@ -5962,6 +6015,8 @@ async fn markets_answer(st: &AppState) -> Response {
                     json!({"price": decimal(u128::from(price.ticks()), 2), "time": crate::internal_protocol::time_text(at)})
                 }),
             ),
+            ("outside".to_owned(), outside),
+            ("outside_reason".to_owned(), outside_reason),
             (
                 "collar_percent".to_owned(),
                 json!(decimal(u128::from(collar.basis_points()), 2)),

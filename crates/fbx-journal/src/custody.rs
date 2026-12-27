@@ -74,6 +74,14 @@ impl OperatorKey {
         VerifyingKey::from_bytes(&self.0)
             .is_ok_and(|key| key.to_edwards().compress().to_bytes() == self.0)
     }
+
+    /// Whether the key is a point of small order.
+    ///
+    /// Such a key verifies a signature on almost any message, so no operator may hold one.
+    #[must_use]
+    pub fn is_small_order(&self) -> bool {
+        VerifyingKey::from_bytes(&self.0).is_ok_and(|key| key.is_weak())
+    }
 }
 
 impl fmt::Display for OperatorKey {
@@ -524,11 +532,17 @@ impl Custody {
     /// Fails if a rail id is not one of [`FORMAT_2_RAILS`], the rails are not by id rising and
     /// unique, a minimum is not its asset's, a `USDT` rail has no token or another rail has one,
     /// two rails on one network share a token, or the operator keys are not two, rising and
-    /// differing canonical Ed25519 points.
+    /// differing canonical Ed25519 points of other than small order.
     pub fn new(rails: Vec<Rail>, operators: [OperatorKey; 2]) -> Result<Self, JournalError> {
         if let Some(key) = operators.iter().find(|k| !k.is_point()) {
             return Err(JournalError::new(
                 "an operator key that is no canonical Ed25519 point",
+                key,
+            ));
+        }
+        if let Some(key) = operators.iter().find(|k| k.is_small_order()) {
+            return Err(JournalError::new(
+                "an operator key of small order, which signs for anyone",
                 key,
             ));
         }
