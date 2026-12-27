@@ -1847,6 +1847,23 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.reference_from(clear)
     }
 
+    /// The feed's latest quote as the feed holds it, fresh or not, whether or not a clear is the
+    /// reference (plan 1zl E2); `/v1/markets` judges it by spec 1 rule 3 when it answers.
+    #[must_use]
+    pub fn outside_quote(&self) -> Option<crate::feed::Quote> {
+        self.feed.latest()
+    }
+
+    /// The service clock's wall time with whether it is in a fault, read each time the answer is
+    /// called, so `/v1/markets` judges the outside quote when it answers (plan 1zl E2).
+    pub(crate) fn wall(&self) -> crate::http::Wall {
+        let clock = Arc::clone(&self.clock);
+        Arc::new(move || {
+            let (now, health) = clock.reading();
+            (now, health.is_fault())
+        })
+    }
+
     fn reference_from(&self, clear: Option<(Price, UtcMicros)>) -> Option<(Price, UtcMicros)> {
         let r = self.read();
         let now = if r.fault() {

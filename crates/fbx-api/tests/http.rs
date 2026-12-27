@@ -21098,6 +21098,153 @@ async fn markets_says_no_reference_when_the_exchange_has_none() {
     assert_eq!(v["collar_percent"], "10", "{v}");
 }
 
+fn outside_fields(v: &Value) -> (Option<Value>, Option<Value>) {
+    (v.get("outside").cloned(), v.get("outside_reason").cloned())
+}
+
+fn seconds_before(clock: &ManualClock, seconds: u64) -> UtcMicros {
+    UtcMicros::new(
+        clock
+            .now_utc()
+            .get()
+            .saturating_sub(micros_of(Duration::from_secs(seconds))),
+    )
+}
+
+#[tokio::test]
+async fn markets_outside_states_the_feeds_mid_its_time_and_its_age() {
+    let (s, clock, feed) = band_server().await;
+    let read = seconds_before(&clock, 3);
+    feed.set(Some(quote_at(6_000_000, read)));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        outside_fields(&v),
+        (
+            Some(json!({"price": "60000", "time": time_text(read), "age_ms": 3000})),
+            Some(Value::Null),
+        ),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn markets_outside_is_null_with_the_reason_none_when_the_feed_has_no_quote() {
+    let (s, clock, feed) = band_server().await;
+    feed.set(None);
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        outside_fields(&v),
+        (Some(Value::Null), Some(json!("none"))),
+        "no quote: {v}"
+    );
+    feed.set(Some(quote_at(0, clock.now_utc())));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        outside_fields(&v),
+        (Some(Value::Null), Some(json!("none"))),
+        "a zero mid is no quote: {v}"
+    );
+}
+
+#[tokio::test]
+async fn markets_outside_is_null_with_the_reason_stale_once_the_quote_is_10_seconds_old() {
+    let (s, clock, feed) = band_server().await;
+    let at = clock.now_utc();
+    feed.set(Some(quote_at(6_000_000, at)));
+    after_a_published_turn(&s).await;
+    assert_eq!(
+        outside_fields(&markets_of(&s).await).1,
+        Some(Value::Null),
+        "fresh first"
+    );
+    clock.set_now(UtcMicros::new(
+        at.get() + micros_of(fbx_budget::QUOTE_AGE) - 1_000,
+    ));
+    let v = markets_of(&s).await;
+    assert_eq!(
+        outside_fields(&v),
+        (
+            Some(json!({"price": "60000", "time": time_text(at), "age_ms": 9999})),
+            Some(Value::Null),
+        ),
+        "a wall step wakes no service turn, so the answer judges the quote itself: {v}"
+    );
+    clock.set_now(UtcMicros::new(at.get() + micros_of(fbx_budget::QUOTE_AGE)));
+    let v = markets_of(&s).await;
+    assert_eq!(
+        outside_fields(&v),
+        (Some(Value::Null), Some(json!("stale"))),
+        "10 seconds old is stale, never served as current: {v}"
+    );
+    let old = UtcMicros::new(
+        clock
+            .now_utc()
+            .get()
+            .saturating_sub(micros_of(fbx_budget::QUOTE_AGE)),
+    );
+    feed.set(Some(quote_at(6_000_000, old)));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        (outside_fields(&v), v.get("reference")),
+        (
+            (Some(Value::Null), Some(json!("stale"))),
+            Some(&Value::Null)
+        ),
+        "a quote published already stale: {v}"
+    );
+}
+
+#[tokio::test]
+async fn markets_outside_is_null_with_the_reason_clock_while_the_clock_is_in_a_fault() {
+    let (s, clock, feed) = band_server().await;
+    let at = clock.now_utc();
+    feed.set(Some(quote_at(6_000_000, at)));
+    after_a_published_turn(&s).await;
+    assert_eq!(
+        outside_fields(&markets_of(&s).await).1,
+        Some(Value::Null),
+        "fresh first"
+    );
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    let v = markets_of(&s).await;
+    assert_eq!(
+        outside_fields(&v),
+        (Some(Value::Null), Some(json!("clock"))),
+        "an untrusted clock cannot judge the quote fresh: {v}"
+    );
+    clock.set_health(HEALTHY);
+    let v = markets_of(&s).await;
+    assert_eq!(
+        outside_fields(&v),
+        (
+            Some(json!({"price": "60000", "time": time_text(at), "age_ms": 0})),
+            Some(Value::Null),
+        ),
+        "a trusted clock again: {v}"
+    );
+}
+
+#[tokio::test]
+async fn markets_outside_is_null_with_the_reason_unusable_for_a_quote_over_1_second_ahead() {
+    let (s, clock, feed) = band_server().await;
+    let ahead = UtcMicros::new(clock.now_utc().get() + micros_of(fbx_budget::QUOTE_AHEAD) + 1);
+    feed.set(Some(quote_at(6_000_000, ahead)));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        outside_fields(&v),
+        (Some(Value::Null), Some(json!("unusable"))),
+        "{v}"
+    );
+}
+
 fn ticks_of(text: &Value) -> u64 {
     let text = text.as_str().expect("a decimal string");
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
@@ -21193,7 +21340,9 @@ async fn traders_format_2_writer(p: &Parts) -> Writer {
 /// next seal clears them. Until the outcome is public under spec 1 rule 13 (in the bucket and,
 /// under record format 2, confirmed), `/v1/markets` serves the feed's reference and band; then
 /// the clear's, at its outcome's time.
-async fn a_clear_is_served_only_once_public(format: RecordFormat) {
+async fn a_clear_is_served_only_once_public(
+    format: RecordFormat,
+) -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
     let (s, clock, feed) = band_server_on(format).await;
     let mut keys = Vec::new();
     for account in [A, B] {
@@ -21279,6 +21428,7 @@ async fn a_clear_is_served_only_once_public(format: RecordFormat) {
         ),
         "{public}"
     );
+    (s, clock, feed)
 }
 
 #[tokio::test]
@@ -21289,6 +21439,27 @@ async fn markets_serves_a_clear_only_once_its_outcome_is_confirmed() {
 #[tokio::test]
 async fn markets_serves_a_clear_only_once_the_bucket_has_its_outcome() {
     a_clear_is_served_only_once_public(RecordFormat::One).await;
+}
+
+#[tokio::test]
+async fn markets_outside_is_the_feeds_mid_beside_a_clear_reference() {
+    let (s, clock, feed) = a_clear_is_served_only_once_public(RecordFormat::One).await;
+    let read = seconds_before(&clock, 3);
+    feed.set(Some(quote_at(6_000_000, read)));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        v["reference"]["price"], "101000",
+        "the clear is the reference: {v}"
+    );
+    assert_eq!(
+        outside_fields(&v),
+        (
+            Some(json!({"price": "60000", "time": time_text(read), "age_ms": 3000})),
+            Some(Value::Null),
+        ),
+        "the outside quote is the feed's mid, not the clear: {v}"
+    );
 }
 
 const MINUTE_SEALS: Duration = Duration::from_mins(1);
