@@ -17468,6 +17468,78 @@ fn with_time_high(watch: &Value, id: u64, time_high: &Value) -> Value {
     watch
 }
 
+/// Asserts a watch's high-water time is the time of a journal record from `before` through
+/// `after`, the heads read just before and just after the watch. A scheduled record may land
+/// between the two reads; with none, the two heads are one record and the time must be its time.
+async fn assert_high_water_between(
+    s: &Server,
+    time_high: &Value,
+    (before, after): (Position, Position),
+    what: &str,
+) {
+    let times: Vec<Value> = journal_records(&connect(&s.parts.journal_admin).await)
+        .await
+        .iter()
+        .filter(|r| (before.seq()..=after.seq()).contains(&r.position.seq()))
+        .map(|r| record_json(r)["time"].clone())
+        .collect();
+    assert!(
+        times.contains(time_high),
+        "{what}: the high-water time {time_high} is the time of a record from {} through {}: {times:?}",
+        before.seq(),
+        after.seq()
+    );
+}
+
+/// A scheduled record lands after the authorization at a later clock value; the watch then
+/// answers the authorization's own time unchanged and a high-water time past it, at a record
+/// from the head before the watch through the head after it.
+async fn a_scheduled_record_moves_the_high_water_time(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    at: Position,
+    written: &Value,
+) {
+    let authorized = journal_records(&connect(&s.parts.journal_admin).await)
+        .await
+        .iter()
+        .find(|r| r.position.seq() == at.seq())
+        .expect("the authorization's record")
+        .time;
+    clock.advance(fbx_budget::SAMPLE_EVERY);
+    ticking(
+        clock,
+        until("a scheduled record after the authorization", || async {
+            journal_records(&connect(&s.parts.journal_admin).await)
+                .await
+                .iter()
+                .any(|r| r.position.seq() > at.seq() && scheduled(r) && r.time > authorized)
+                .then_some((200, Value::Null))
+        }),
+    )
+    .await;
+    archived_to_the_head(s, clock).await;
+    let head = journal_head(s).await;
+    let usdt = watched(s, "USDT/ethereum").await;
+    let after = journal_head(s).await;
+    let moved = &watched_withdrawal(&usdt, 37)["authorizations"][0];
+    assert_eq!(
+        moved["time"], written["time"],
+        "a later record leaves the authorization's time at its record's: {usdt}"
+    );
+    assert_ne!(
+        moved["time_high"], moved["time"],
+        "a scheduled record at a later clock value moves the high-water time past the authorization's: {usdt}"
+    );
+    assert_high_water_between(
+        s,
+        &moved["time_high"],
+        (head, after),
+        "an unprepared send's high-water time after a scheduled record",
+    )
+    .await;
+}
+
 async fn watched(s: &Server, rail: &str) -> Value {
     let (status, watch) = custody_get(s, &format!("/internal/v1/watch?rail={rail}")).await;
     assert_eq!(status, 200, "{rail}: {watch}");
@@ -17498,13 +17570,22 @@ async fn watch_shows_both_authorizations(
     );
     let head = journal_head(s).await;
     let usdt = watched(s, "USDT/ethereum").await;
-    let (time, time_high) = (journal_time(s, at).await, journal_time(s, head).await);
+    let after = journal_head(s).await;
+    let time = journal_time(s, at).await;
     let unprepared = watched_withdrawal(&usdt, 37);
     assert_eq!(
         (&unprepared["state"], &unprepared["attempts"]),
         (&json!("requested"), &json!([])),
         "{unprepared}"
     );
+    let time_high = unprepared["authorizations"][0]["time_high"].clone();
+    assert_high_water_between(
+        s,
+        &time_high,
+        (head, after),
+        "an authorization never prepared",
+    )
+    .await;
     assert_eq!(
         unprepared["authorizations"],
         json!([authorization_view(
@@ -17542,14 +17623,24 @@ async fn watch_includes_unprepared_authorizations_and_survives_restore() {
     let writer = pilot_writer_after_serving(&parts, now).await;
     let writer = Box::pin(pilot_snapshot_restore(&parts, writer, now)).await;
     let (s, clock) = pilot_server_at(parts, writer, now).await;
-    let snapshot = journal_time(&s, journal_head(&s).await).await;
+    let head = journal_head(&s).await;
+    let restored = (
+        watched(&s, "BTC/bitcoin").await,
+        watched(&s, "USDT/ethereum").await,
+    );
+    let after = journal_head(&s).await;
+    let time_high = watched_withdrawal(&restored.1, 37)["authorizations"][0]["time_high"].clone();
+    assert_high_water_between(
+        &s,
+        &time_high,
+        (head, after),
+        "the unprepared authorization after a snapshot restore",
+    )
+    .await;
     assert_eq!(
-        (
-            watched(&s, "BTC/bitcoin").await,
-            watched(&s, "USDT/ethereum").await
-        ),
-        (btc, with_time_high(&usdt, 37, &snapshot)),
-        "watch answers the same after a snapshot restore, the unprepared authorization's high-water time at the snapshot record's"
+        restored,
+        (btc, with_time_high(&usdt, 37, &time_high)),
+        "watch answers the same after a snapshot restore, the unprepared authorization's high-water time at the restored journal's newest record"
     );
     assert_eq!(lease_for(&s, SECOND_HOLDER).await, second);
     authorization_repeat_answers(
@@ -17581,17 +17672,21 @@ async fn watch_authorizations_carry_their_time() {
     );
     let head = journal_head(&s).await;
     let usdt = watched(&s, "USDT/ethereum").await;
+    let after = journal_head(&s).await;
     assert_head(&s, head, "a watch writes nothing").await;
     let unprepared = &watched_withdrawal(&usdt, 37)["authorizations"][0];
     assert_eq!(
         unprepared["time"], written["time"],
         "the authorization's time is its attempt_authorized record's time: {usdt}"
     );
-    assert_eq!(
-        unprepared["time_high"],
-        journal_time(&s, head).await,
-        "an unprepared send's high-water time is the journal's newest record time: {usdt}"
-    );
+    assert_high_water_between(
+        &s,
+        &unprepared["time_high"],
+        (head, after),
+        "an unprepared send's high-water time is the journal's newest record time",
+    )
+    .await;
+    a_scheduled_record_moves_the_high_water_time(&s, &clock, at, &written).await;
     let btc = watched(&s, "BTC/bitcoin").await;
     let prepared = &watched_withdrawal(&btc, 27)["authorizations"][0];
     assert_eq!(
