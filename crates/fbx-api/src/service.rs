@@ -1847,6 +1847,13 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.reference_from(clear)
     }
 
+    /// The feed's latest quote as the feed holds it, fresh or not, whether or not a clear is the
+    /// reference (plan 1zl E2); `/v1/markets` judges it by spec 1 rule 3 when it answers.
+    #[must_use]
+    pub fn outside_quote(&self) -> Option<crate::feed::Quote> {
+        self.feed.latest()
+    }
+
     fn reference_from(&self, clear: Option<(Price, UtcMicros)>) -> Option<(Price, UtcMicros)> {
         let r = self.read();
         let now = if r.fault() {

@@ -1875,6 +1875,39 @@
               }
             }
           },
+          "outside": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The outside price: the price feed's mid (the quote the reference falls back to), the feed's own time and its age in whole milliseconds when the answer was made, served only while it is usable (above zero, under 10 seconds old, at most 1 second ahead); it is the feed's quote whether or not a clear is the reference. Null when there is no usable quote; `outside_reason` then says why.",
+            "properties": {
+              "price": {
+                "type": "string",
+                "description": "Decimal USDT per BTC."
+              },
+              "time": {
+                "type": "string"
+              },
+              "age_ms": {
+                "type": "integer"
+              }
+            }
+          },
+          "outside_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "none",
+              "stale",
+              "clock",
+              "unusable",
+              null
+            ],
+            "description": "Why `outside` is null: `none` (the feed has no quote), `stale` (the quote is 10 seconds old or more), `clock` (the exchange's clock is not trusted), `unusable` (the quote is ahead of the clock by more than 1 second, or too large); null while `outside` is served."
+          },
           "collar_percent": {
             "type": "string",
             "description": "How far from the reference an order may be priced, in percent, as a decimal string."
@@ -1928,6 +1961,8 @@
           "limits",
           "book_listed",
           "reference",
+          "outside",
+          "outside_reason",
           "collar_percent",
           "accepted",
           "generation",

@@ -24,6 +24,8 @@
     account: ["M12 4a4 4 0 1 0 0 8a4 4 0 1 0 0-8z", "M4 20c1.5-4 4.5-6 8-6s6.5 2 8 6"],
   };
   const LIVE_WORDS = { live: "Live", stale: "Prices not current", noref: "No reference price", outage: "Unavailable" };
+  const OPERATOR_NOTE = "No operator test liquidity is running now. The operator may add some in future, clearly labelled as the operator's. Liquidity is never guaranteed.";
+  const OUTSIDE_FRESH_MS = 10000;
   const QUICK = [[25n, "25%"], [50n, "50%"], [75n, "75%"], [100n, "Max"]];
   const TIF_WORDS = { gtc: "good till cancelled", ioc: "next batch only" };
   const IOC_HINT = "Takes part in the next batch result only, even if that batch holds or makes no trade; anything unfilled is then cancelled.";
@@ -242,6 +244,7 @@
       marketAt: 0,
       marketMono: 0,
       liveTimer: null,
+      outsideTimer: null,
       openCount: 0,
       orders: [],
       receipt: null,
@@ -472,6 +475,42 @@
     }, Math.min(...due));
   }
 
+  function outsideNow() {
+    const m = s.marketGood && s.market;
+    if (!m) return { kind: "stale" };
+    const o = m.outside;
+    if (o === null) return { kind: m.outside_reason === "none" ? "none" : "stale" };
+    if (!o || typeof o.price !== "string" || !Number.isSafeInteger(o.age_ms) || o.age_ms < 0 || !s.marketMono) return { kind: "stale" };
+    const ticks = exact(o.price, 2);
+    if (ticks === null || ticks <= 0n) return { kind: "stale" };
+    const age = o.age_ms + (performance.now() - s.marketMono);
+    return age < OUTSIDE_FRESH_MS ? { kind: "fresh", ticks, age } : { kind: "stale" };
+  }
+
+  function renderOutside() {
+    const mine = s;
+    const now = outsideNow();
+    if (mine.outsideTimer) clearTimeout(mine.outsideTimer);
+    mine.outsideTimer = null;
+    if (now.kind === "none") {
+      setText("p-outside", "Outside price: none now.");
+    } else if (now.kind === "stale") {
+      setText("p-outside", "Outside price not current.");
+    } else {
+      const whole = Math.floor(now.age / 1000);
+      setText("p-outside", `Outside price ${price(now.ticks)} USDT, ${whole === 1 ? "1 second" : `${whole} seconds`} ago.`);
+      const next = Math.min(1000 - (now.age % 1000), OUTSIDE_FRESH_MS - now.age);
+      mine.outsideTimer = setTimeout(() => {
+        if (s === mine && document.getElementById("p-outside")) renderOutside();
+      }, Math.ceil(next) + 1);
+    }
+  }
+
+  function renderOperator() {
+    const note = document.getElementById("c-operator");
+    if (note) note.hidden = !certification();
+  }
+
   function renderPrices() {
     if (!document.getElementById("p-reference")) return;
     const m = s.market;
@@ -488,6 +527,8 @@
     } else {
       setText("p-reference", `Reference price: none published; the exchange refuses orders while it has none.${pricesOld}`);
     }
+    renderOutside();
+    renderOperator();
     if (!s.marketGood) setText("p-accepted", "");
     else if (!b) setText("p-accepted", "No accepted prices are published.");
     else setText("p-accepted", side === "sell" ? `Lowest sell price accepted at the last published reference: ${price(b.sellMin)} USDT.` : `Highest buy price accepted at the last published reference: ${price(b.buyMax)} USDT.`);
@@ -1263,6 +1304,13 @@
     return el("div", { class: "card-head" }, el("h3", { id: `h-${kind}` }, ...words), ...extra);
   }
 
+  function operatorCard() {
+    const note = card("c-operator", "desk orders", head("c-operator", ["Operator test liquidity"]), el("p", { id: "operator-note", text: OPERATOR_NOTE }));
+    note.id = "c-operator";
+    note.hidden = !certification();
+    return note;
+  }
+
   function renderTrading() {
     const m = s.market;
     const balances = el("dl", { class: "balances", "aria-label": "Balances" });
@@ -1274,6 +1322,7 @@
     const strip = el("div", { class: "strip", "data-views": "trade" },
       el("p", { class: "market", text: String(m.market) }),
       el("p", { id: "p-reference", "aria-label": "Reference" }),
+      el("p", { id: "p-outside", "aria-label": "Outside price" }),
       el("dl", { class: "facts" },
         fact("Buy price accepted now", "f-buy"), fact("Sell price accepted now", "f-sell"),
         fact("Batch", null, `every ${seconds(s.sealMs)}`), fact("Tick · lot", null, `${m.tick} · ${m.lot}`),
@@ -1314,7 +1363,8 @@
             el("p", { text: "Everyone in a batch gets one price; when resting orders fill, a buyer pays up to their limit, so treat your limit as the price you will pay." }),
             el("p", { text: "Arriving first in a batch earns no better price; speed still matters for getting in before the seal and for reacting to outside prices." })))),
       el("div", { class: "col c2" },
-        card("c-ticket", "trade", el("h3", { id: "h-c-ticket", class: "vh", text: "Place an order" }), ticket)),
+        card("c-ticket", "trade", el("h3", { id: "h-c-ticket", class: "vh", text: "Place an order" }), ticket),
+        operatorCard()),
       el("div", { class: "col c3" },
         card("c-orders", "desk orders",
           head("c-orders", ["Open orders ", el("span", { class: "count", id: "orders-count" })],

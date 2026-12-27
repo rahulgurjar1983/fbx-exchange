@@ -698,7 +698,14 @@ code {
   font-weight: var(--weight-bold);
 }
 
-#p-reference {
+#p-reference,
+#p-outside {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+#operator-note {
+  margin: 0;
   color: var(--color-text-muted);
   font-size: var(--text-sm);
 }
@@ -1414,6 +1421,10 @@ details.how p,
 
   .ref-price {
     font-size: var(--text-xl);
+  }
+
+  #p-outside {
+    display: none;
   }
 
   .tabs {
