@@ -979,10 +979,10 @@ newest commit, so not every commit between them is deployed. The script:
   `busy`). The run then ends with nothing recorded, and the 15-minute schedule tries again. `horizon`
   means the longest path (U5, U6 and W8 bounds, then F3) would reach the 10:30 to 13:30 Sydney window;
 - runs `pilot-rollout.sh <id> all <head> <input> --wait`, or `page-release.sh` for a page-only change;
-- records the deployment as in progress, then success or failure.
+- records the deployment as in progress, then success, failure, or inactive for a decline (below).
 
 The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, `<step> SKIP`,
-`<step> STOP exit <n>` from the rollout, for the step ids listed in `auto-deploy.sh` (every step
+`<step> STOP exit <n>`, `<step> DECLINED` from the rollout, for the step ids listed in `auto-deploy.sh` (every step
 `pilot-rollout.sh` dispatches, and `page-release`), and the script's own fixed lines (`WAIT`, `AUTO`, `PLAN`,
 `NOTE`).
 The full log stays on the deploy runner in `~/.local/state/fbx-deploy/<id>.log`, mode 600 in a
@@ -992,6 +992,52 @@ Any failure, an F1 to F3 breach among them, records the deployment as failed. It
 `deploy-halt` issue. That issue carries the rollout id, the failing step, a reason code, the run link
 and the log path, and no output of any tool. Nothing retries or rolls back. The issue blocks every
 later deploy until a person closes it.
+
+A decline is not a failure. The steps before the play are the ones `all` runs before W8: U1, U2,
+U3, C1, W1, U4, U5, U6 and C2. W8 runs the play. When `all` stops at one of them, it drops its own
+host lock (`lock.sh drop rollout-<id>`) and prints `DECLINED <step>: <reason>` after the FAIL and
+STOP lines. `LOCK none` also counts, for a stop before U1 took the lock. If another owner holds the
+lock, or the host does not answer, it prints `NOT DECLINED <step>: ...` and the stop is a failure.
+A U1 stop that says the host is not what the records say is a failure too, a blocking halt, never a
+decline. These are the U1 refusals that start `live is not the release` or `the host's host.env names
+an image variable` (`runs_from`), that start `the host does not say` (`readers_first` on
+`compressed_snapshots`, `rules_first` on `journal_rules` and `ambiguous_not_paid`), and that end
+`the owner decides` (`rules_first` on an ambiguous `not_paid`, `page_kept` on a `page.env` with no
+page commit or with an image that is not ECR's for it). So are the `page_kept` refusals that start
+`the host runs no page release`, `the host runs a page release` or `the pilot's page runs`, and the
+`rules_first` refusals that contain `, but its writer image` or `, but its FBX_EXCHANGE_IMAGE is not
+an fbx-exchange image named by its digest`. U1 prints `NOT DECLINED U1: the host is not what the
+records say`; it took no lock, so there is none to drop. Every other stop before W8 declines: it
+leaves the host untouched, and what it says about the host matches the records or is a check on
+this box, the commit or the input. Some of those U1 refusals no retry can fix, such as a release
+without the readers or a capability marker it needs, or an input whose tasks do not match the diff.
+They are retried under the back-off below with only the non-blocking notice, by design: the fix is a
+new head, and a new head starts with no back-off.
+A stop at or after W8 keeps the lock, as before, and so does a stop at U5, U6 or C2 once W8
+has begun in that rollout's record, as when a resume follows a failed W8. When the rollout's last step line is that
+`DECLINED` line, right after the `STOP` of the same step, `auto-deploy.sh` records the deployment
+`inactive`. The description is `declined <id> at <step>: <code>`, where the code is `io-pressure`,
+`timeshift-window`, `timeshift`, `containers`, `stale-before-record` or `refused`; no tool text
+goes to GitHub. It opens no halt and ends 0, and the next run tries the head again with a new id.
+The rollout journals a `declining` event before it asks the host to drop the lock, and a `declined`
+event once the drop is done, so a kill between the two still leaves a record that refuses a resume.
+That rollout id never runs again: `all`, any step from U1 to W8 or U9 run by itself, and every step
+that takes the host lock refuse it and say to start a new rollout id, because the host may have
+changed since its U1 and it may no longer hold the lock. Its STOP line says so too, and so does C2's
+stale-record refusal before W8. After a `NOT DECLINED` stop (only `declining` journaled), a person
+checks the host lock before a new rollout id starts.
+A declined deployment is never a release, for `auto-deploy.sh` and for `pilot_release.py` alike, and
+it does not end the pointer-file bootstrap. It is not the newest deployment either: after a failure a
+person resolved, a decline leaves it resolved, so the next run still reads the page state from the host. After
+three declines in a row of one head, the run opens one `deploy-plan` issue titled
+`deploy-plan: <sha12> declined three times`. Later declines update its body with the count. It
+blocks nothing, and the runs go on trying, with a back-off so that a decline that persists does not
+leave a new backup directory on the host every 15 minutes: after one decline of a head the next run
+tries at once; after two or more in a row it prints `WAIT decline back-off: ...`, ends 0 and starts
+nothing until `decline_wait_s` (1800 s) has passed since the newest decline's status was created,
+doubling with each further decline up to `decline_wait_max_s` (21600 s, 6 hours). The bounds are
+named at the top of `auto-deploy.sh`, and the count and time come from the deployment records alone.
+A new head starts with no back-off.
 
 There is no acceptance step after merge. `auto_input.py` splits every stop by name alone:
 REVIEWED stops are `stack-unit`, `sshd`, `chrony`, `resolver` and any `host-commands:*`; the deploy

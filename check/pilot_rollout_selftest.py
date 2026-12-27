@@ -243,9 +243,17 @@ if [[ "$*" == *"bash -s"* ]]; then
   [ ! -e "$FAKE/ssh-fail-$name" ] || { echo "ssh: connect to host failed" >&2; exit 255; }
   n=$(( $(cat "$FAKE/calls-$name" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/calls-$name"
   if [ -e "$FAKE/hang-$name.$n" ]; then printf x > "$FAKE/hang-ack.$n"; read -r _ < "$FAKE/hang-hold.$n"; fi
+  if [ -e "$FAKE/stall-$name.$n" ]; then echo x > "$FAKE/hanging"; sleep 30.5; fi
+  if [ "$name" = lock ] && [ -e "$FAKE/real-lock" ]; then
+    read -r -a given <<<"$args"
+    sed "s|/opt/fbx/release.lock|$FAKE/release.lock|" <<<"$body" > "$FAKE/lock-run.sh"
+    bash "$FAKE/lock-run.sh" "${given[@]}"
+    exit $?
+  fi
   f="$FAKE/host/$phase/$name.txt"; [ ! -f "$FAKE/host/$phase/$name.$n.txt" ] || f="$FAKE/host/$phase/$name.$n.txt"
   [ -f "$f" ] || { echo "fake host: no $f" >&2; exit 3; }
   cat "$f"
+  [ ! -e "$FAKE/io-after-$name" ] || cp "$FAKE/io-after-$name" "$FBX_PILOT_PROC/pressure/io"
   exit "$(cat "$FAKE/host/rc-$name" 2>/dev/null || echo 0)"
 fi
 case "$*" in
@@ -6397,6 +6405,214 @@ def roll_u1_refusal_takes_no_lock(rig):
     check("G.16", "a_u1_refusal_takes_no_host_lock", problems)
 
 
+IO_LOW = "some avg10=0.00 avg60=1.00 avg300=0.50 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+IO_DECLINE = "some avg10=0.00 avg60=24.21 avg300=0.50 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+DECLINED_C1 = "DECLINED C1: io pressure avg60 is 24.21 on this box, not under 20"
+
+
+def lock_rig(rig, name):
+    r = RollRig(rig.tmp / name)
+    (r.fake / "real-lock").touch()
+    return r
+
+
+def held_by(r):
+    p = r.fake / "release.lock"
+    return p.read_text().split(" ")[0] if p.exists() else None
+
+
+def a_stop_before_the_play_releases_the_rollouts_own_lock(rig):
+    problems = []
+    r = lock_rig(rig, "decline-c1")
+    (r.fake / "io-after-backup").write_text(IO_DECLINE)
+    rc, out, err = r.go()
+    lines = err.splitlines()
+    fail = next((i for i, l in enumerate(lines) if l.startswith("FAIL C1: io pressure avg60 is 24.21")), None)
+    stop = next((i for i, l in enumerate(lines) if l.startswith("STOP C1: exit 1;")), None)
+    if rc != 1 or held_by(r) is not None or "hostscript lock drop rollout-r" not in r.log() or r.began("r", "W1"):
+        problems.append(f"a stop at C1 should exit 1 as before, run nothing after it and drop the rollout's own host lock: {rc} {held_by(r)} {(out + err)[-300:]}")
+    if fail is None or stop is None or not fail < stop < len(lines) - 1 or lines[-1] != DECLINED_C1 or [l for l in (out + err).splitlines() if l.startswith("DECLINED")] != [DECLINED_C1]:
+        problems.append(f"after the FAIL and STOP lines the rollout should print one line '{DECLINED_C1}' last: {lines[-4:]}")
+    (r.proc / "pressure" / "io").write_text(IO_LOW)
+    (r.fake / "io-after-backup").unlink()
+    rc, out, err = r.go(rollout="r2")
+    if rc != 75 or held_by(r) != "rollout-r2" or not r.began("r2", "W8") or [(s, x) for s, e, x in r.steps("r2") if s == "C1" and e == "end"] != [("C1", 0)]:
+        problems.append(f"the next rollout should take the lock under its own id, pass C1 and go on to F1: {rc} {held_by(r)} {(out + err)[-300:]}")
+    u = lock_rig(rig, "decline-u1")
+    (u.root / "later.txt").write_text("later\n")
+    u.git("add", "-A")
+    u.git("commit", "-qm", "main moves on")
+    u.git("push", "-q", "origin", "HEAD:main")
+    u.git("checkout", "-q", u.commit)
+    rc, out, err = u.go()
+    said = [l for l in err.splitlines() if l.startswith("DECLINED")]
+    if rc != 1 or held_by(u) is not None or len(said) != 1 or not said[0].startswith("DECLINED U1: main has moved past") or err.splitlines()[-1:] != said:
+        problems.append(f"a stop at U1 before it took the lock finds no lock to drop (LOCK none) and is a decline: {rc} {held_by(u)} {said} {err[-300:]}")
+    w = lock_rig(rig, "decline-w1")
+    (w.fake / "push-fail-1").write_text("ERROR: failed to push: unauthorized\n")
+    rc, out, err = w.go()
+    said = [l for l in err.splitlines() if l.startswith("DECLINED")]
+    if rc == 0 or held_by(w) is not None or len(said) != 1 or not said[0].startswith("DECLINED W1: ") or w.began("r", "U4"):
+        problems.append(f"a stop at W1, before the play, should drop the lock U1 took and be a decline: {rc} {held_by(w)} {said} {err[-300:]}")
+    check("G.18", "a_stop_before_the_play_releases_the_rollouts_own_lock", problems)
+
+
+def a_stop_before_the_play_never_releases_another_rollouts_lock(rig):
+    problems = []
+    r = lock_rig(rig, "decline-other-u1")
+    (r.fake / "release.lock").write_text("rollout-other 2026-12-26T20:22:40Z\n")
+    rc, out, err = r.go()
+    said = [l for l in (out + err).splitlines() if l.startswith("NOT DECLINED U1: ")]
+    if rc != 1 or (r.fake / "release.lock").read_text() != "rollout-other 2026-12-26T20:22:40Z\n" or r.began("r", "U2") \
+            or [l for l in (out + err).splitlines() if l.startswith("DECLINED")] or len(said) != 1 or "rollout-r" not in said[0]:
+        problems.append(f"a U1 stop on another rollout's lock should keep that lock, print no DECLINED line, say the lock was not dropped and exit 1: {rc} {said} {(out + err)[-400:]}")
+    for name, change in (("other", lambda x: (x.fake / "release.lock").write_text("page-release-20261226-9 2026-12-26T20:22:40Z\n")),
+                         ("unanswered", lambda x: (x.fake / "ssh-fail-lock").touch())):
+        c = lock_rig(rig, f"decline-{name}-c1")
+        failed = advance(c, "U3")
+        if failed:
+            problems.append(f"{name}: U1 to U3 should pass first: {failed}")
+            continue
+        change(c)
+        kept = (c.fake / "release.lock").read_text()
+        (c.proc / "pressure" / "io").write_text(IO_DECLINE)
+        rc, out, err = c.go()
+        said = [l for l in (out + err).splitlines() if l.startswith("NOT DECLINED C1: ")]
+        if rc != 1 or (c.fake / "release.lock").read_text() != kept or [l for l in (out + err).splitlines() if l.startswith("DECLINED")] or len(said) != 1 or c.began("r", "W1"):
+            problems.append(f"{name}: a C1 stop whose lock drop is refused or unanswered should keep the lock, print no DECLINED line, say so and exit 1: {rc} {said} {(out + err)[-400:]}")
+    check("G.19", "a_stop_before_the_play_never_releases_another_rollouts_lock", problems)
+
+
+def a_stop_at_or_after_the_play_keeps_the_lock(rig):
+    problems = []
+    refusal = "rollout r declined at C1 and dropped its host lock; the host may have changed since its U1; start a new rollout id"
+    for name, change in (("same-host", None),
+                         ("changed-host", lambda x: x.host("before", "facts", lambda t: t.replace(digest("fbx-exchange", FROM_SHA), digest("fbx-exchange", "2" * 40))))):
+        r = lock_rig(rig, f"decline-then-resume-{name}")
+        (r.fake / "io-after-backup").write_text(IO_DECLINE)
+        rc, out, err = r.go()
+        stop = [l for l in err.splitlines() if l.startswith("STOP C1: exit 1;")]
+        if rc != 1 or held_by(r) is not None or DECLINED_C1 not in err.splitlines() or len(stop) != 1 or "run the same command again" in stop[0] \
+                or "start a new rollout id" not in stop[0]:
+            problems.append(f"{name}: the first run should decline at C1, drop the lock and say in its STOP line to start a new rollout id, not to run the same command again: {rc} {held_by(r)} {stop} {err[-300:]}")
+        (r.proc / "pressure" / "io").write_text(IO_LOW)
+        (r.fake / "io-after-backup").unlink()
+        if change:
+            change(r)
+            rc, out, err = r.go(rollout="fresh")
+            if rc == 0 or not any(l.startswith("FAIL U1: live is not the release") for l in err.splitlines()):
+                problems.append(f"{name}: a fresh rollout's U1 should refuse the changed host: {rc} {err[-300:]}")
+        began = [s for s, e, x in r.steps("r") if e == "begin"]
+        for step in ("all", "U4", "C2", "W8", "U9"):
+            rc, out, err = r.go(step=step)
+            if rc == 0 or f"FAIL {step}: {refusal}" not in err.splitlines() or held_by(r) is not None or [s for s, e, x in r.steps("r") if e == "begin"] != began \
+                    or r.ssh_names() or r.began("r", "W8"):
+                problems.append(f"{name}: resuming the declined rollout with {step} should refuse with '{refusal}', take no lock, call no host script and play nothing: {rc} {held_by(r)} {r.ssh_names()} {(out + err)[-400:]}")
+    s = lock_rig(rig, "after-the-play-u9")
+    (s.fake / "smoke-rc").write_text("1\n")
+    rc, out, err = s.go()
+    if rc != 1 or held_by(s) != "rollout-r" or "STOP U9: exit 1;" not in err or [l for l in (out + err).splitlines() if "DECLINED" in l] or "hostscript lock drop" in s.log():
+        problems.append(f"a stop at U9, after the play, should keep the lock with no DECLINED line and no drop: {rc} {held_by(s)} {(out + err)[-400:]}")
+    p = lock_rig(rig, "failed-w8-then-resume")
+    (p.fake / "fail-play").touch()
+    rc, out, err = p.go()
+    if rc != 1 or held_by(p) != "rollout-r" or "STOP W8: exit 1; the journal" not in err or [l for l in (out + err).splitlines() if "DECLINED" in l]:
+        problems.append(f"a failed W8 should stop and keep the rollout's lock: {rc} {held_by(p)} {(out + err)[-400:]}")
+    for step, plant in (("C2", lambda: (p.proc / "pressure" / "io").write_text(IO_DECLINE)),
+                        ("U5", lambda: ((p.proc / "pressure" / "io").write_text(IO_LOW), (p.fake / "host" / "rc-snapshots").write_text("1\n")))):
+        plant()
+        rc, out, err = p.go()
+        if rc == 0 or held_by(p) != "rollout-r" or f"STOP {step}: exit" not in err or [l for l in (out + err).splitlines() if "DECLINED" in l] \
+                or "hostscript lock drop" in p.log():
+            problems.append(f"resuming after a failed W8, a stop at {step} comes after the play began and should keep the lock with no DECLINED line and no drop: {rc} {held_by(p)} {(out + err)[-400:]}")
+    check("G.20", "a_stop_at_or_after_the_play_keeps_the_lock", problems)
+
+
+def older_page_on_host(r):
+    r.git("checkout", "-q", "-b", "side")
+    (r.root / "side").write_text("x\n")
+    r.git("add", "-A")
+    r.git("commit", "-q", "-m", "a page release main does not hold")
+    page = r.git("rev-parse", "HEAD").strip()
+    r.git("checkout", "-q", "main")
+    page_on_host(r, page)
+
+
+def a_u1_stop_on_a_host_unlike_its_records_is_a_halt_not_a_decline(rig):
+    problems = []
+    other = "FACT image FBX_OTHER_IMAGE=" + REGISTRY + "/fbx-other@sha256:" + "0" * 64 + "\n"
+    writer = f"FACT image FBX_EXCHANGE_IMAGE={REGISTRY}/fbx-exchange@{digest('fbx-exchange', 'c' * 40)}\n"
+    for name, states, make, said in (
+            ("live-differs", False, lambda r: r.host("before", "facts", lambda t: t.replace(digest("fbx-exchange", FROM_SHA), digest("fbx-exchange", "2" * 40))), "live is not the release"),
+            ("unknown-image", False, lambda r: r.host("before", "facts", lambda t: other + t), "the host's host.env names an image variable"),
+            ("host-does-not-say", False, lambda r: r.host("before", "facts", lambda t: swap(t, "FACT ambiguous_not_paid 0\n", "")), "the host does not say"),
+            ("owner-decides", True, lambda r: r.host("before", "facts", lambda t: swap(t, "FACT ambiguous_not_paid 0", "FACT ambiguous_not_paid 1")), "the owner decides"),
+            ("page-task-without-page", False, page_task_listed, "the host runs no page release"),
+            ("page-without-task", False, lambda r: page_on_host(r, r.commit, listed=False), "the host runs a page release"),
+            ("older-page", False, older_page_on_host, "the pilot's page runs"),
+            ("writer-unknown", True, lambda r: r.host("before", "facts", lambda t: re.sub(r"(?m)^FACT image FBX_EXCHANGE_IMAGE=.*\n", writer, t)), ", but its writer image "),
+            ("exchange-not-by-digest", True, lambda r: r.host("before", "facts", lambda t: re.sub(r"(?m)^FACT image FBX_EXCHANGE_IMAGE=" + re.escape(REGISTRY), "FACT image FBX_EXCHANGE_IMAGE=" + REGISTRY.upper(), t)),
+             ", but its FBX_EXCHANGE_IMAGE is not an fbx-exchange image named by its digest")):
+        if states:
+            r = states_rig(rig.tmp, f"halt-u1-{name}")
+            (r.fake / "real-lock").touch()
+        else:
+            r = lock_rig(rig, f"halt-u1-{name}")
+        make(r)
+        rc, out, err = r.go()
+        lines = (out + err).splitlines()
+        fail = [l for l in lines if l.startswith("FAIL U1: ")]
+        if rc != 1 or not fail or said not in fail[-1] or [l for l in lines if l.startswith("DECLINED")] or len([l for l in lines if l.startswith("NOT DECLINED U1: ")]) != 1 \
+                or "hostscript lock drop" in r.log() or held_by(r) is not None or r.began("r", "U2") or [e for s, e, x in r.steps("r") if e in ("declined", "declining")]:
+            problems.append(f"{name}: a U1 stop because the host is not what the records say should stay a halt: no DECLINED line, one NOT DECLINED U1 line, no drop and no declined event: {rc} {fail[-1:]} {(out + err)[-400:]}")
+    check("G.21", "a_u1_stop_on_a_host_unlike_its_records_is_a_halt_not_a_decline", problems)
+
+
+def a_kill_during_the_decline_leaves_an_id_that_cannot_resume(rig):
+    import signal
+    import time
+    problems = []
+    r = lock_rig(rig, "decline-killed")
+    (r.fake / "io-after-backup").write_text(IO_DECLINE)
+    (r.fake / "stall-lock.3").touch()
+    env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
+    proc = subprocess.Popen(["bash", str(r.repo / "pilot-rollout.sh"), "r", "all", r.commit, str(r.input)], env=env, cwd=r.root,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + 120
+    while not (r.fake / "hanging").exists() and proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.1)
+    hung = (r.fake / "hanging").exists()
+    os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+    if not hung or held_by(r) != "rollout-r" or [s for s, e, x in r.steps("r") if e == "declining"] != ["C1"]:
+        problems.append(f"a rollout killed while its decline drops the lock should have journaled the decline first: hung {hung} {held_by(r)} {r.steps('r')[-4:]}")
+    (r.proc / "pressure" / "io").write_text(IO_LOW)
+    (r.fake / "io-after-backup").unlink()
+    (r.fake / "stall-lock.3").unlink()
+    began = [s for s, e, x in r.steps("r") if e == "begin"]
+    for step in ("all", "U4", "W8", "U9"):
+        rc, out, err = r.go(step=step)
+        said = [l for l in err.splitlines() if l.startswith(f"FAIL {step}: rollout r began a decline at C1")]
+        if rc == 0 or len(said) != 1 or "start a new rollout id" not in said[0] or [s for s, e, x in r.steps("r") if e == "begin"] != began or r.ssh_names() or r.began("r", "W8"):
+            problems.append(f"resuming a rollout killed during its decline with {step} should refuse, take no lock and play nothing: {rc} {r.ssh_names()} {(out + err)[-400:]}")
+    check("G.22", "a_kill_during_the_decline_leaves_an_id_that_cannot_resume", problems)
+
+
+def a_stale_c2_in_a_declined_all_says_to_start_a_new_rollout_id(rig):
+    problems = []
+    r = lock_rig(rig, "decline-c2-stale")
+    bad = advance(r, "U6")
+    if bad:
+        check("G.23", "a_stale_c2_in_a_declined_all_says_to_start_a_new_rollout_id", [bad])
+        return
+    r.host("before", "snapshots", lambda x: x.replace("HEAD 3030045", "HEAD 3090100").replace("NEWEST_SNAPSHOT seq 3016045", "NEWEST_SNAPSHOT seq 3090000"))
+    rc, out, err = r.go()
+    fail = [l for l in err.splitlines() if l.startswith("FAIL C2: ")]
+    if rc != 43 or not any(l.startswith("DECLINED C2: ") for l in err.splitlines()) or not fail or "start a new rollout id" not in fail[-1] or "the same all command" in fail[-1]:
+        problems.append(f"a stale C2 that declines the rollout should say to start a new rollout id, not to run the same all command: {rc} {fail[-1:]} {err[-300:]}")
+    check("G.23", "a_stale_c2_in_a_declined_all_says_to_start_a_new_rollout_id", problems)
+
+
 def page_release_interrupted(rig):
     import signal
     problems = []
@@ -6768,7 +6984,10 @@ def main():
                 host_facts_report_a_page_release, host_page_switch_replaces_the_front_alone,
                 page_release_needs_the_job_inputs_of_the_target, page_release_waits_for_the_host_lock, host_lock_is_shared_by_rollouts_and_page_releases,
                 roll_holds_its_own_lock_at_every_step_that_changes_the_host, roll_input_names_the_page_env_task_exactly_when_the_host_has_a_page_release,
-                roll_u1_refusal_takes_no_lock, page_release_keeps_the_lock_when_its_rollback_does_not_prove, page_release_interrupted)
+                roll_u1_refusal_takes_no_lock, page_release_keeps_the_lock_when_its_rollback_does_not_prove, page_release_interrupted,
+                a_stop_before_the_play_releases_the_rollouts_own_lock, a_stop_before_the_play_never_releases_another_rollouts_lock,
+                a_stop_at_or_after_the_play_keeps_the_lock, a_u1_stop_on_a_host_unlike_its_records_is_a_halt_not_a_decline,
+                a_kill_during_the_decline_leaves_an_id_that_cannot_resume, a_stale_c2_in_a_declined_all_says_to_start_a_new_rollout_id)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
