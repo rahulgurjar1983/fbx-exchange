@@ -12,6 +12,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 POINTER = "deploy/aws/pilot-release"
 ENVIRONMENT = "pilot"
 STACK = "stack"
+DECLINED = re.compile(r"declined [a-z0-9-]+ at [A-Z0-9]+: ")
 
 
 class ReadError(Exception):
@@ -38,19 +39,26 @@ def kind(status):
     return ((status.get("description") or "") + " ").split(" ")[0]
 
 
+def declined(statuses):
+    return bool(statuses) and statuses[0].get("state") == "inactive" and bool(DECLINED.match(statuses[0].get("description") or ""))
+
+
 def last_stack(read=get):
-    seen, page = 0, 1
+    seen, declines, page = 0, 0, 1
     while True:
         deployments = read(f"deployments?environment={ENVIRONMENT}&per_page=100&page={page}")
         if not isinstance(deployments, list):
             raise ReadError(f"page {page} of the {ENVIRONMENT} deployments answer is not a list")
         if not deployments:
-            return None, None, seen
+            return None, None, seen - declines
         for deployment in deployments:
             seen += 1
             statuses = read(f"deployments/{deployment['id']}/statuses?per_page=100")
             if not isinstance(statuses, list):
                 raise ReadError(f"the statuses of deployment {deployment['id']} are not a list")
+            if declined(statuses):
+                declines += 1
+                continue
             if any(s.get("state") == "success" and kind(s) == STACK for s in statuses):
                 if not SHA.fullmatch(str(deployment.get("sha"))):
                     raise ReadError(f"deployment {deployment['id']} names {deployment.get('sha')!r}, not a 40-hex commit")

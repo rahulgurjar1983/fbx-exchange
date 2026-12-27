@@ -1397,3 +1397,93 @@ async fn an_upgraded_journal_answers_its_upgrade_terms_also_after_a_recovery() {
         "the recovered generation answers its upgrade's terms"
     );
 }
+
+fn money_file(keys: &[SigningKey; 2]) -> Value {
+    json!({
+        "limits": {
+            "BTC": {"ceiling": "2100000000000000", "day": "50000", "deposit_day": "50000", "exchange_day": "50000", "net": "50000"},
+            "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+            "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+            "USDT": {"ceiling": "1000000000000000000", "day": "20000000", "deposit_day": "20000000", "exchange_day": "20000000", "net": "20000000"},
+        },
+        "markets": certification_markets(),
+        "money_v0": {"accounts": 1, "signer": "manual"},
+        "operators": operators_json(keys),
+        "rails": [
+            {"minimum": "10000", "rail": "BTC/bitcoin", "token": null},
+            {"minimum": "0", "rail": "ETH/ethereum", "token": null},
+            {"minimum": "1000000", "rail": "USDT/ethereum", "token": fbx_journal::TETHER_CONTRACT},
+        ],
+    })
+}
+
+async fn refused_at_start(x: &mut Exchange) -> String {
+    let exit = tokio::time::timeout(Duration::from_secs(10), x.child.wait())
+        .await
+        .expect("the binary refuses at start rather than serving")
+        .expect("an exit status");
+    assert!(!exit.success(), "the start is refused");
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    stderr
+}
+
+#[tokio::test]
+async fn a_money_v0_launch_without_a_data_dir_refuses_before_the_lease() {
+    let k = keys([85, 86]);
+    let file = money_file(&k).to_string();
+    let mut l = launched_with(
+        &file,
+        &[
+            ("FBX_BACKUP_POSITION", "verifier"),
+            ("FBX_BACKUP_BUCKET", "backup"),
+        ],
+    )
+    .await;
+    assert!(
+        !l.x.settings.iter().any(|(name, _)| name == "FBX_DATA_DIR"),
+        "the start names no data directory"
+    );
+    let stderr = refused_at_start(&mut l.x).await;
+    assert!(
+        stderr.contains("FBX_DATA_DIR") && stderr.contains("pilot-rules"),
+        "{stderr}"
+    );
+    assert_eq!(lease_epoch(&l.x).await, 0, "no lease is taken");
+    assert!(l.x.records().await.is_empty(), "nothing is written");
+}
+
+#[tokio::test]
+async fn a_money_v0_launch_with_primary_backup_refuses_before_it_writes() {
+    let k = keys([87, 88]);
+    let data = tempfile::tempdir().expect("a directory");
+    let data_dir = data.path().display().to_string();
+    let file = money_file(&k).to_string();
+    let mut l = launched_with(
+        &file,
+        &[
+            ("FBX_BACKUP_POSITION", "primary"),
+            ("FBX_DATA_DIR", data_dir.as_str()),
+        ],
+    )
+    .await;
+    assert!(
+        l.x.settings
+            .iter()
+            .any(|(name, value)| name == "FBX_BACKUP_POSITION" && value == "primary"),
+        "the start names the primary backup position"
+    );
+    let stderr = refused_at_start(&mut l.x).await;
+    assert!(
+        stderr.contains("FBX_BACKUP_POSITION") && stderr.contains("mainnet"),
+        "{stderr}"
+    );
+    assert_eq!(lease_epoch(&l.x).await, 0, "no lease is taken");
+    assert!(l.x.records().await.is_empty(), "no launch is written");
+}

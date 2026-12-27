@@ -74,6 +74,14 @@ impl OperatorKey {
         VerifyingKey::from_bytes(&self.0)
             .is_ok_and(|key| key.to_edwards().compress().to_bytes() == self.0)
     }
+
+    /// Whether the key is a point of small order.
+    ///
+    /// Such a key verifies a signature on almost any message, so no operator may hold one.
+    #[must_use]
+    pub fn is_small_order(&self) -> bool {
+        VerifyingKey::from_bytes(&self.0).is_ok_and(|key| key.is_weak())
+    }
 }
 
 impl fmt::Display for OperatorKey {
@@ -489,14 +497,32 @@ impl Limits {
 ///
 /// They hold its rails, its two operator keys, its limits and, when the terms list them, the
 /// assets the faucet pays (plan 1zb section 16, slice FA).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Custody {
     rails: Vec<Rail>,
     operators: [OperatorKey; 2],
     limits: Limits,
     faucet: Option<Vec<Asset>>,
     pilot_rules: bool,
+    money_v0: bool,
+    money_v0_declared: bool,
 }
+
+/// Terms are equal when their rails, keys, limits, faucet, pilot rules and Money v0 profile
+/// match; whether the profile was declared in a launch-terms file is not part of the terms and
+/// is never written to a launch record.
+impl PartialEq for Custody {
+    fn eq(&self, other: &Self) -> bool {
+        self.rails == other.rails
+            && self.operators == other.operators
+            && self.limits == other.limits
+            && self.faucet == other.faucet
+            && self.pilot_rules == other.pilot_rules
+            && self.money_v0 == other.money_v0
+    }
+}
+
+impl Eq for Custody {}
 
 impl Custody {
     /// Checks the terms against section 2.
@@ -506,11 +532,17 @@ impl Custody {
     /// Fails if a rail id is not one of [`FORMAT_2_RAILS`], the rails are not by id rising and
     /// unique, a minimum is not its asset's, a `USDT` rail has no token or another rail has one,
     /// two rails on one network share a token, or the operator keys are not two, rising and
-    /// differing canonical Ed25519 points.
+    /// differing canonical Ed25519 points of other than small order.
     pub fn new(rails: Vec<Rail>, operators: [OperatorKey; 2]) -> Result<Self, JournalError> {
         if let Some(key) = operators.iter().find(|k| !k.is_point()) {
             return Err(JournalError::new(
                 "an operator key that is no canonical Ed25519 point",
+                key,
+            ));
+        }
+        if let Some(key) = operators.iter().find(|k| k.is_small_order()) {
+            return Err(JournalError::new(
+                "an operator key of small order, which signs for anyone",
                 key,
             ));
         }
@@ -593,6 +625,8 @@ impl Custody {
             limits: Limits::certification(),
             faucet: None,
             pilot_rules: false,
+            money_v0: false,
+            money_v0_declared: false,
         })
     }
 
@@ -772,62 +806,44 @@ impl Custody {
         let terms = Self::new(rails, [a.parse()?, b.parse()?])?.with_limits(
             Limits::from_wire(limits)?.with_markets(MarketLimits::from_wire(markets)?),
         )?;
-        match faucet {
-            None => Ok(terms),
+        let terms = match faucet {
+            None => terms,
             Some(ids) => terms.with_faucet_assets(
                 ids.iter()
                     .map(|id| faucet_asset(id))
                     .collect::<Result<_, _>>()?,
-            ),
+            )?,
+        };
+        if crate::launch_terms::check_money_v0_terms(&terms).is_ok() {
+            Ok(Self {
+                money_v0: true,
+                ..terms
+            })
+        } else {
+            Ok(terms)
         }
     }
 
-    /// The terms a launch-terms file states (spec 1z section 2): `operators` and `rails` as a
-    /// launch carries them, `limits` and `markets` both or neither, certification's when
-    /// neither is given, and `faucet_assets` if the faucet pays only some assets
-    /// ([`Custody::with_faucet_assets`]). Every field of a rail and a limit must be present, `null` where the
-    /// launch writes `null`; unknown and repeated fields, a `null` in place of `limits` or
-    /// `markets`, and anything after the JSON value are refused. Arrays are taken in their
-    /// canonical order or refused, never sorted, and the terms are checked as a launch's are
-    /// ([`Custody::new`], [`Custody::with_limits`]).
-    ///
-    /// # Errors
-    ///
-    /// Fails, naming the cause, on a file outside that grammar or terms a launch cannot carry.
-    pub fn from_launch_terms(bytes: &[u8]) -> Result<Self, JournalError> {
-        let file: TermsFile = serde_json::from_slice(bytes)
-            .map_err(|e| JournalError::new("launch terms outside their grammar", e))?;
-        let (limits, markets) = match (file.limits, file.markets) {
-            (Some(limits), Some(markets)) => (limits.into_wire(), markets.into_wire()),
-            (None, None) => (
-                Limits::certification().to_wire(),
-                MarketLimits::certification().to_wire(),
-            ),
-            (Some(_), None) | (None, Some(_)) => {
-                return Err(JournalError::new(
-                    "launch terms give limits and markets both or neither",
-                    "limits, markets",
-                ));
-            }
-        };
-        let rails = file
-            .rails
-            .into_iter()
-            .map(|r| RailWire {
-                minimum: r.minimum,
-                rail: r.rail,
-                token: r.token,
-            })
-            .collect();
-        let terms = Self::from_wire(
-            rails,
-            &file.operators,
-            &limits,
-            &markets,
-            file.faucet_assets.as_deref(),
-        )?;
-        terms.check_deposit_day_form()?;
-        Ok(terms)
+    /// Whether decoding a launch record inferred the Money v0 profile (plan 1zzh V18.5).
+    #[must_use]
+    pub(crate) const fn money_v0_profile(&self) -> bool {
+        self.money_v0
+    }
+
+    /// Whether a launch-terms file declared the Money v0 profile (plan 1zzh V18.5).
+    #[must_use]
+    pub(crate) const fn money_v0_declaration(&self) -> bool {
+        self.money_v0_declared
+    }
+
+    /// These terms as Money v0's, with the profile declared.
+    #[must_use]
+    pub(crate) fn declared_money_v0(self) -> Self {
+        Self {
+            money_v0: true,
+            money_v0_declared: true,
+            ..self
+        }
     }
 
     /// The `limits` and `markets` fields these terms launch with, in the launch record's wire
@@ -845,94 +861,7 @@ impl Custody {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TermsFile {
-    operators: Vec<String>,
-    rails: Vec<RailFile>,
-    #[serde(default, deserialize_with = "present")]
-    limits: Option<LimitsFile>,
-    #[serde(default, deserialize_with = "present")]
-    markets: Option<MarketsFile>,
-    #[serde(default, deserialize_with = "present")]
-    faucet_assets: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RailFile {
-    minimum: String,
-    rail: String,
-    #[serde(deserialize_with = "nullable")]
-    token: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LimitFile {
-    ceiling: String,
-    #[serde(deserialize_with = "nullable")]
-    day: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    deposit_day: Option<DepositDay>,
-    #[serde(deserialize_with = "nullable")]
-    exchange_day: Option<String>,
-    #[serde(deserialize_with = "nullable")]
-    net: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LimitsFile {
-    #[serde(rename = "BTC")]
-    btc: LimitFile,
-    #[serde(rename = "ETH")]
-    eth: LimitFile,
-    #[serde(rename = "TRX")]
-    trx: LimitFile,
-    #[serde(rename = "USDT")]
-    usdt: LimitFile,
-}
-
-impl LimitsFile {
-    fn into_wire(self) -> BTreeMap<String, LimitWire> {
-        [
-            ("BTC", self.btc),
-            ("ETH", self.eth),
-            ("TRX", self.trx),
-            ("USDT", self.usdt),
-        ]
-        .into_iter()
-        .map(|(id, l)| {
-            (
-                id.to_owned(),
-                LimitWire {
-                    ceiling: l.ceiling,
-                    day: l.day,
-                    deposit_day: l.deposit_day,
-                    exchange_day: l.exchange_day,
-                    net: l.net,
-                },
-            )
-        })
-        .collect()
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MarketsFile {
-    #[serde(rename = "BTC-USDT")]
-    book: MarketWire,
-}
-
-impl MarketsFile {
-    fn into_wire(self) -> BTreeMap<String, MarketWire> {
-        BTreeMap::from([(crate::kinds::BOOK.to_owned(), self.book)])
-    }
-}
-
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -940,30 +869,23 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-fn nullable<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer)
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct DepositDay(Option<String>);
+pub(crate) struct DepositDay(pub(crate) Option<String>);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LimitWire {
-    ceiling: String,
-    day: Option<String>,
+    pub(crate) ceiling: String,
+    pub(crate) day: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
-    deposit_day: Option<DepositDay>,
-    exchange_day: Option<String>,
-    net: Option<String>,
+    pub(crate) deposit_day: Option<DepositDay>,
+    pub(crate) exchange_day: Option<String>,
+    pub(crate) net: Option<String>,
 }
 
 pub(crate) type TermsWire = (
@@ -977,19 +899,19 @@ pub(crate) type TermsWire = (
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MarketWire {
-    max_lots: u64,
-    max_open: u32,
-    max_price: u64,
-    max_value: String,
-    min_price: u64,
+    pub(crate) max_lots: u64,
+    pub(crate) max_open: u32,
+    pub(crate) max_price: u64,
+    pub(crate) max_value: String,
+    pub(crate) min_price: u64,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RailWire {
-    minimum: String,
-    rail: String,
-    token: Option<String>,
+    pub(crate) minimum: String,
+    pub(crate) rail: String,
+    pub(crate) token: Option<String>,
 }
 
 /// Whether an address has the canonical grammar of a mainnet rail.

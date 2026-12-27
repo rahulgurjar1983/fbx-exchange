@@ -58,7 +58,8 @@ def load(name):
     return json.loads((FIXTURES / f"{name}.json").read_text())
 
 
-RECORDED_RUNS, RECORDED_JOBS, RECORDED_COMPARE = load("runs"), load("jobs"), load("compare")
+RECORDED_RUNS, RECORDED_JOBS, RECORDED_COMPARE, HOSTED_JOBS = load("runs"), load("jobs"), load("compare"), load("jobs-hosted")
+HOSTED_FULL_JOBS = load("jobs-hosted-full")
 
 
 def full_run(run_id, sha, conclusion="success", created="2026-12-03T23:17:00Z", event="schedule", branch="main"):
@@ -75,6 +76,18 @@ def jobs(run_id, sha, change=None):
         listed.append(job)
     if change:
         listed = change(listed)
+    return {"total_count": len(listed), "jobs": listed}
+
+
+def hosted_jobs(run_id, sha, change=None):
+    listed = [dict(j, run_id=run_id, head_sha=sha, conclusion="success") for j in copy.deepcopy(HOSTED_JOBS["jobs"])]
+    if change:
+        listed = change(listed)
+    return {"total_count": len(listed), "jobs": listed}
+
+
+def recorded_hosted_full(run_id, sha):
+    listed = [dict(j, run_id=run_id, head_sha=sha) for j in copy.deepcopy(HOSTED_FULL_JOBS["jobs"])]
     return {"total_count": len(listed), "jobs": listed}
 
 
@@ -175,6 +188,26 @@ def cases():
         {(TARGET, TARGET): compare("identical")})
     yield "a FULL run with no upgrade rehearsal job", "no", answers(
         recorded_with(green), {1: jobs(1, TARGET, lambda js: [j for j in js if j["name"] != "upgrade-rehearsal"])},
+        {(TARGET, TARGET): compare("identical")})
+    yield "a green FULL run on hosted runners, whose check job is a matrix of named legs", "yes", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET)}, {(TARGET, TARGET): compare("identical")})
+    yield "the recorded jobs answer of hosted FULL run 51975655245, every job and check leg green as it ended", "yes", answers(
+        recorded_with(green), {1: recorded_hosted_full(1, TARGET)}, {(TARGET, TARGET): compare("identical")})
+    yield "the recorded hosted FULL run with its upgrade rehearsal skipped", "no", answers(
+        recorded_with(green), {1: (lambda a: dict(a, jobs=[dict(j, conclusion="skipped") if j["name"] == "upgrade-rehearsal" else j for j in a["jobs"]]))(recorded_hosted_full(1, TARGET))},
+        {(TARGET, TARGET): compare("identical")})
+    yield "a hosted FULL run with one check leg failed", "no", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [dict(j, conclusion="failure") if j["name"] == "check (fbx-journal)" else j for j in js])},
+        {(TARGET, TARGET): compare("identical")})
+    yield "a hosted FULL run with one check leg skipped", "no", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [dict(j, conclusion="skipped") if j["name"] == "check (workspace)" else j for j in js])},
+        {(TARGET, TARGET): compare("identical")})
+    yield "a hosted FULL run with no check leg", "no", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [j for j in js if not j["name"].startswith("check ")])},
+        {(TARGET, TARGET): compare("identical")})
+    yield "a hosted FULL run whose only check-like jobs are named checks (...) or check-extra", "no", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [dict(j, name="checks " + j["name"][6:]) if j["name"].startswith("check (") else j for j in js]
+                                              + [dict(js[0], id=1, name="check-extra")])},
         {(TARGET, TARGET): compare("identical")})
     yield "the recorded push run's jobs, which are not the FULL class", "no", answers(
         recorded_with(green), {1: RECORDED_JOBS}, {(TARGET, TARGET): compare("identical")})

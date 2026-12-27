@@ -55,7 +55,7 @@ def path_dir(base, missing, wanted):
     for folder in ("/usr/bin", "/bin"):
         for entry in os.scandir(folder):
             target = d / entry.name
-            if entry.name not in missing and not target.exists():
+            if entry.name not in missing and not os.path.lexists(target):
                 target.symlink_to(entry.path)
     for name in wanted:
         target = d / name
