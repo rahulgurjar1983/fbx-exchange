@@ -1,3 +1,4 @@
+import calendar
 import json
 import os
 import re
@@ -161,6 +162,7 @@ elif args[:1] == ["api"]:
             die(f"HTTP 422: {{body}}")
         if os.path.exists(os.path.join(os.environ["FAKE"], "gh-fail-" + body["state"])):
             die("HTTP 502: Server Error")
+        body["created_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         d["statuses"].append(body)
         save()
         print(json.dumps(body))
@@ -250,6 +252,10 @@ else:
 with open(fake / "calls.jsonl", "a") as f:
     f.write(json.dumps(seen) + "\\n")
 name = tool.split(".")[0]
+real = fake / "real-rollout.json"
+if name == "pilot-rollout" and real.exists():
+    j = json.loads(real.read_text())
+    sys.exit(subprocess.run(["bash", j["script"], args[0], "all", j["commit"], j["input"], *args[4:]], env=j["env"], cwd=j["root"], check=False).returncode)
 if name == "pilot-rollout" and (fake / "pilot-rollout-kill-tee").exists():
     log = os.path.join(os.environ["FBX_DEPLOY_LOGS"], args[0] + ".log")
     for d in os.listdir("/proc"):
@@ -791,6 +797,15 @@ def declines(rig, out=DECLINE_OUT, code="1"):
     rig.touch("pilot-rollout-rc", code)
 
 
+def age(rig, seconds):
+    st = rig.state()
+    for d in st["deployments"]:
+        for x in d["statuses"]:
+            if "created_at" in x:
+                x["created_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(calendar.timegm(time.strptime(x["created_at"], "%Y-%m-%dT%H:%M:%SZ")) - seconds))
+    rig.save(st)
+
+
 def goes_on(rig):
     for name in ("pilot-rollout-out", "pilot-rollout-rc"):
         (rig.fake / name).unlink(missing_ok=True)
@@ -841,6 +856,7 @@ def three_declines_in_a_row_open_one_notice_and_still_retry(tmp):
         rc, out = r.go()
         if rc != 0 or r.state()["issues"] or len(r.calls("pilot-rollout.sh")) != n:
             problems.append(f"decline {n} of a head should open no issue: {rc} {r.state()['issues']} {out[-300:]}")
+    age(r, 21660)
     rc, out = r.go()
     issues = r.state()["issues"]
     rid = r.calls("pilot-rollout.sh")[-1]["argv"][0] if r.calls("pilot-rollout.sh") else "?"
@@ -849,12 +865,14 @@ def three_declines_in_a_row_open_one_notice_and_still_retry(tmp):
         problems.append(f"the third decline in a row of one head should open one issue labelled deploy-plan titled '{title}': {rc} {issues} {out[-300:]}")
     elif "declines in a row: 3\n" not in issues[0]["body"] or f"rollout {rid} at C1 (io-pressure)" not in issues[0]["body"] or "24.21" in issues[0]["body"]:
         problems.append(f"the notice should count the declines and name the last rollout, step and reason code, and no rollout text: {issues[0]['body']}")
+    age(r, 21660)
     rc, out = r.go()
     issues = r.state()["issues"]
     if rc != 0 or len(r.calls("pilot-rollout.sh")) != 4 or len(issues) != 1 or issues[0]["state"] != "open" or "declines in a row: 4\n" not in issues[0]["body"] \
             or any(i["title"].startswith("deploy-halt") for i in issues):
         problems.append(f"a fourth decline should still launch the rollout and update the one notice, opening no other issue: {rc} {issues} {out[-300:]}")
     goes_on(r)
+    age(r, 21660)
     rc, out = r.go()
     if rc != 0 or len(r.calls("pilot-rollout.sh")) != 5 or [d[1][-1] for d in deployment_states(r)][-1] != "success" or len(r.open_issues()) != 1:
         problems.append(f"the open notice should never stop a run, and the run that passes deploys: {rc} {deployment_states(r)[-1:]} {out[-300:]}")
@@ -867,6 +885,7 @@ def three_declines_in_a_row_open_one_notice_and_still_retry(tmp):
     if rc != 0 or s.state()["issues"] or len(s.calls("pilot-rollout.sh")) != 3:
         problems.append(f"declines of an older head should not count for a new head: {rc} {s.state()['issues']} {out[-300:]}")
     s.go()
+    age(s, 21660)
     rc, out = s.go()
     titles = [i["title"] for i in s.state()["issues"]]
     if rc != 0 or titles != [f"deploy-plan: {s.to[:12]} declined three times"]:
@@ -880,6 +899,7 @@ def three_declines_in_a_row_open_one_notice_and_still_retry(tmp):
     rc, out = p.go()
     if rc != 0 or p.state()["issues"] or len(p.calls("pilot-rollout.sh")) != 2:
         problems.append(f"a page deployment left inactive because the page asked for the stack path is no decline and does not count: {rc} {p.state()['issues']} {out[-300:]}")
+    age(p, 21660)
     rc, out = p.go()
     titles = [i["title"] for i in p.state()["issues"]]
     if rc != 0 or titles != [f"deploy-plan: {p.to[:12]} declined three times"]:
@@ -955,6 +975,65 @@ def a_decline_does_not_become_the_pilots_release(tmp):
     if rc != 0 or "nothing to deploy" in out or len(calls) != 2 or calls[1]["release"] != r.release or calls[1]["input"]["from"] != r.release \
             or r.lines("auto-input-calls.jsonl")[-1][:2] != [r.release, r.to]:
         problems.append(f"the run after a decline should deploy main's head from the last successful stack deployment, never from the declined one: {rc} {calls[-1:]} {out[-300:]}")
+    return problems
+
+
+def a_head_that_keeps_declining_backs_off(tmp):
+    problems = []
+    text = SCRIPT.read_text()
+    first = re.search(r"^decline_wait_s=([0-9]+)$", text, re.M)
+    most = re.search(r"^decline_wait_max_s=([0-9]+)$", text, re.M)
+    if not first or not most or int(first.group(1)) != 1800 or int(most.group(1)) != 21600:
+        return [f"auto-deploy.sh should name its back-off bounds decline_wait_s=1800 and decline_wait_max_s=21600: {first and first.group(0)} {most and most.group(0)}"]
+    r = Rig(tmp / "declined-back-off")
+    declines(r)
+    launched = 0
+    for n, (older, runs) in enumerate(((0, True), (0, True), (0, False), (1740, False), (120, True), (0, False), (3540, False), (120, True),
+                                       (7260, True), (14460, True), (21540, False), (120, True), (21540, False), (120, True))):
+        age(r, older)
+        rc, out = r.go()
+        launched += runs
+        calls = len(r.calls("pilot-rollout.sh"))
+        waited = [l for l in out.splitlines() if l.startswith("WAIT decline back-off: ")]
+        if rc != 0 or calls != launched or bool(waited) == runs or len(r.state()["deployments"]) != launched or [i for i in r.open_issues() if i["title"].startswith("deploy-halt")]:
+            problems.append(f"run {n + 1}, {older} s after the last: the back-off should {'launch' if runs else 'print one WAIT decline back-off line, end 0 and launch nothing'}: {rc} {calls} of {launched} {out[-300:]}")
+        time.sleep(1.1)
+    r.advance()
+    rc, out = r.go()
+    if rc != 0 or len(r.calls("pilot-rollout.sh")) != launched + 1 or "WAIT decline" in out:
+        problems.append(f"a new head should reset the back-off and launch at once: {rc} {out[-300:]}")
+    return problems
+
+
+def a_real_rollout_declined_at_c1_is_retried_by_the_next_run(tmp):
+    problems = []
+    sys.path.insert(0, str(HERE))
+    import pilot_rollout_selftest as rollout
+    roll = rollout.RollRig(tmp / "joined-rollout")
+    (roll.fake / "real-lock").touch()
+    (roll.fake / "io-after-backup").write_text(rollout.IO_DECLINE)
+    env = {**os.environ, **roll.env, "PATH": f"{roll.bin}:{os.environ['PATH']}", "FAKE": str(roll.fake), "FBX_PILOT_CONFIG": str(roll.config), "AWS_PROFILE": "fbx-pilot"}
+    r = Rig(tmp / "joined")
+    r.touch("real-rollout.json", json.dumps({"script": str(roll.repo / "pilot-rollout.sh"), "root": str(roll.root), "commit": roll.commit, "input": str(roll.input), "env": env}))
+    rc, out = r.go()
+    calls = r.calls("pilot-rollout.sh")
+    rid = calls[0]["argv"][0] if calls else "?"
+    deps = deployment_states(r)
+    if rc != 0 or len(calls) != 1 or r.state()["issues"] or rollout.held_by(roll) is not None or len(deps) != 1 or deps[0][1] != ["in_progress", "inactive"] \
+            or deps[0][2][-1] != f"declined {rid} at C1: io-pressure" or "C1 DECLINED" not in out.splitlines():
+        problems.append(f"the real rollout stopping at C1 on io pressure should end the run 0 with the deployment inactive, the host lock gone and no issue: {rc} {deps} {rollout.held_by(roll)} {r.state()['issues']} {out[-400:]}")
+    (roll.proc / "pressure" / "io").write_text(rollout.IO_LOW)
+    (roll.fake / "io-after-backup").unlink()
+    (roll.fake / "fail-play").touch()
+    time.sleep(1.1)
+    rc, out = r.go()
+    calls = r.calls("pilot-rollout.sh")
+    again = calls[-1]["argv"][0] if len(calls) == 2 else "?"
+    c1 = [x for s, e, x in roll.steps(again) if s == "C1" and e == "end"]
+    issues = r.open_issues()
+    if len(calls) != 2 or again == rid or rollout.held_by(roll) != f"rollout-{again}" or c1 != [0] or not roll.began(again, "W8") \
+            or rc != 1 or len(issues) != 1 or not issues[0]["title"].startswith("deploy-halt (failed): stack rollout exited 1 at W8"):
+        problems.append(f"the next run should start a new rollout that takes the lock, passes C1 and goes on to the play, whose failure halts: {rc} {[c['argv'][:2] for c in calls]} {rollout.held_by(roll)} {c1} {issues} {out[-400:]}")
     return problems
 
 
@@ -1684,6 +1763,7 @@ CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ances
          a_classifier_error_opens_a_plan_issue_not_a_halt, a_failed_rollout_still_opens_a_halt_that_blocks,
          a_declined_rollout_opens_no_halt_and_the_next_run_retries, three_declines_in_a_row_open_one_notice_and_still_retry,
          a_failure_after_the_play_still_opens_a_blocking_halt, a_decline_does_not_become_the_pilots_release, a_decline_keeps_a_person_resolved_failure_resolved,
+         a_head_that_keeps_declining_backs_off, a_real_rollout_declined_at_c1_is_retried_by_the_next_run,
          stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
          page_state_after_a_resolved_failure, desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
          workflow_reads_only_main, the_workflow_has_no_accept_input,

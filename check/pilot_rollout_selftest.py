@@ -6436,10 +6436,14 @@ def a_stop_before_the_play_releases_the_rollouts_own_lock(rig):
     if rc != 75 or held_by(r) != "rollout-r2" or not r.began("r2", "W8") or [(s, x) for s, e, x in r.steps("r2") if s == "C1" and e == "end"] != [("C1", 0)]:
         problems.append(f"the next rollout should take the lock under its own id, pass C1 and go on to F1: {rc} {held_by(r)} {(out + err)[-300:]}")
     u = lock_rig(rig, "decline-u1")
-    u.host("before", "facts", lambda t: t.replace(digest("fbx-exchange", FROM_SHA), digest("fbx-exchange", "2" * 40)))
+    (u.root / "later.txt").write_text("later\n")
+    u.git("add", "-A")
+    u.git("commit", "-qm", "main moves on")
+    u.git("push", "-q", "origin", "HEAD:main")
+    u.git("checkout", "-q", u.commit)
     rc, out, err = u.go()
     said = [l for l in err.splitlines() if l.startswith("DECLINED")]
-    if rc != 1 or held_by(u) is not None or len(said) != 1 or not said[0].startswith("DECLINED U1: live is not the release") or err.splitlines()[-1:] != said:
+    if rc != 1 or held_by(u) is not None or len(said) != 1 or not said[0].startswith("DECLINED U1: main has moved past") or err.splitlines()[-1:] != said:
         problems.append(f"a stop at U1 before it took the lock finds no lock to drop (LOCK none) and is a decline: {rc} {held_by(u)} {said} {err[-300:]}")
     w = lock_rig(rig, "decline-w1")
     (w.fake / "push-fail-1").write_text("ERROR: failed to push: unauthorized\n")
@@ -6519,6 +6523,30 @@ def a_stop_at_or_after_the_play_keeps_the_lock(rig):
                 or "hostscript lock drop" in p.log():
             problems.append(f"resuming after a failed W8, a stop at {step} comes after the play began and should keep the lock with no DECLINED line and no drop: {rc} {held_by(p)} {(out + err)[-400:]}")
     check("G.20", "a_stop_at_or_after_the_play_keeps_the_lock", problems)
+
+
+def a_u1_stop_on_a_host_unlike_its_records_is_a_halt_not_a_decline(rig):
+    problems = []
+    other = "FACT image FBX_OTHER_IMAGE=" + REGISTRY + "/fbx-other@sha256:" + "0" * 64 + "\n"
+    for name, make, said in (
+            ("live-differs", lambda r: r.host("before", "facts", lambda t: t.replace(digest("fbx-exchange", FROM_SHA), digest("fbx-exchange", "2" * 40))), "live is not the release"),
+            ("unknown-image", lambda r: r.host("before", "facts", lambda t: other + t), "the host's host.env names an image variable"),
+            ("host-does-not-say", lambda r: r.host("before", "facts", lambda t: swap(t, "FACT ambiguous_not_paid 0\n", "")), "the host does not say"),
+            ("owner-decides", None, "the owner decides")):
+        if make:
+            r = lock_rig(rig, f"halt-u1-{name}")
+            make(r)
+        else:
+            r = states_rig(rig.tmp, f"halt-u1-{name}")
+            (r.fake / "real-lock").touch()
+            r.host("before", "facts", lambda t: swap(t, "FACT ambiguous_not_paid 0", "FACT ambiguous_not_paid 1"))
+        rc, out, err = r.go()
+        lines = (out + err).splitlines()
+        fail = [l for l in lines if l.startswith("FAIL U1: ")]
+        if rc != 1 or not fail or said not in fail[-1] or [l for l in lines if l.startswith("DECLINED")] or len([l for l in lines if l.startswith("NOT DECLINED U1: ")]) != 1 \
+                or "hostscript lock drop" in r.log() or held_by(r) is not None or r.began("r", "U2") or [e for s, e, x in r.steps("r") if e == "declined"]:
+            problems.append(f"{name}: a U1 stop because the host is not what the records say should stay a halt: no DECLINED line, one NOT DECLINED U1 line, no drop and no declined event: {rc} {fail[-1:]} {(out + err)[-400:]}")
+    check("G.21", "a_u1_stop_on_a_host_unlike_its_records_is_a_halt_not_a_decline", problems)
 
 
 def page_release_interrupted(rig):
@@ -6883,7 +6911,7 @@ def main():
                 roll_holds_its_own_lock_at_every_step_that_changes_the_host, roll_input_names_the_page_env_task_exactly_when_the_host_has_a_page_release,
                 roll_u1_refusal_takes_no_lock, page_release_keeps_the_lock_when_its_rollback_does_not_prove, page_release_interrupted,
                 a_stop_before_the_play_releases_the_rollouts_own_lock, a_stop_before_the_play_never_releases_another_rollouts_lock,
-                a_stop_at_or_after_the_play_keeps_the_lock)
+                a_stop_at_or_after_the_play_keeps_the_lock, a_u1_stop_on_a_host_unlike_its_records_is_a_halt_not_a_decline)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
