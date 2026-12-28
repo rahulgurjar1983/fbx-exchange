@@ -991,9 +991,21 @@ newest commit, so not every commit between them is deployed. The script:
 - asks `pilot-rollout.sh <id> idle`, which runs only the box checks. A busy box prints
   `WAIT idle <code>` (`timeshift-window`, `timeshift`, `io-pressure`, `containers`, `horizon` or
   `busy`). The run then ends with nothing recorded, and the 15-minute schedule tries again. `horizon`
-  means the longest path (U5, U6 and W8 bounds, then F3) would reach the 10:30 to 13:30 Sydney window;
+  means the longest path to the end of the play (U5, U6 and W8 bounds) would reach the 10:30 to 13:30
+  Sydney window;
 - runs `pilot-rollout.sh <id> all <head> <input> --wait`, or `page-release.sh` for a page-only change;
 - records the deployment as in progress, then success, failure, or inactive for a decline (below).
+
+Once per rollout, each run first makes the late reading, before it looks for anything to deploy:
+`pilot-rollout.sh <id> late` for the last stack rollout, from 70 minutes after its restart (U7 began).
+It writes no journal line and changes nothing. It is `ok` only when the exchange is the process F3
+saw (same start time, 0 restarts) and no records snapshot failed. A restart, a snapshot that failed
+(also one that worked again) or an answer it cannot read opens one `deploy-halt (late reading)`
+issue. A release does not wait for a late reading that is not due: once a newer stack rollout has
+begun, the older one is never read. A decline or a page release restarts no exchange and leaves the
+late reading due. `~/.local/state/fbx-deploy/late-checks` names the rollouts already read, and
+`late.log` beside it holds the answers. A rollout run by hand gets it only once it is recorded as a
+deployment.
 
 The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, `<step> SKIP`,
 `<step> STOP exit <n>`, `<step> DECLINED` from the rollout, for the step ids listed in `auto-deploy.sh` (every step
@@ -1002,7 +1014,7 @@ The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, 
 The full log stays on the deploy runner in `~/.local/state/fbx-deploy/<id>.log`, mode 600 in a
 directory of mode 700.
 
-Any failure, an F1 to F3 breach among them, records the deployment as failed. It also opens a
+Any failure, an F3 breach among them, records the deployment as failed. It also opens a
 `deploy-halt` issue. That issue carries the rollout id, the failing step, a reason code, the run link
 and the log path, and no output of any tool. Nothing retries or rolls back. The issue blocks every
 later deploy until a person closes it.
@@ -1232,10 +1244,11 @@ after the box is checked again, which first waits up to `io_calm_wait_s` 300 s, 
 `io_calm_every_s` 10 s, for io pressure avg60 to fall under 20, the build's own load; anything else stops), U4 pre-pull of the four digests, U5 wait for
 the snapshot gap to close under 20,000 rows, U6 warm loop and watcher, C2, W8, U7 after-record and
 comparison, U8 public routes, U9 temporary-identity smoke (API level: the browser journey is covered
-by the page jobs on the same commit), U10 feedback count, F1, F2, F3 (15, 40 and 70 minutes after the
-restart: no restart, no failed snapshot, a snapshot from the new process; they exit 75 when
-not due, and `all <commit> <input> --wait` (or `F1`, `F2`, `F3` with `--wait`) sleeps until each is
-due, polling every `follow_every_s` 30 s, with no time added to the offsets), and U12: Kratos
+by the page jobs on the same commit), U10 feedback count, F3 (no restart, no failed snapshot, and the new
+process's own hourly snapshot in the journal; first asked 2 minutes after the first hour since U7
+began, and it fails when that snapshot is not there 70 minutes after U7 began; it exits 75 while
+there is time left, and `all <commit> <input> --wait` (or `F3` with `--wait`) waits, asking every
+`follow_every_s` 30 s; a restart or a failed snapshot stops it at the reading that shows it), and U12: Kratos
 identities counted again, the record file `~/.config/fbx/rollout-<id>.txt` and a draft
 `pilot-release` pull request, whose number it prints. It never merges. U12 can run again after a
 push without a pull request: it reuses the branch on `origin` and an open pull request.
@@ -1260,8 +1273,8 @@ A destructive migration is not checked here: the nightly `upgrade-rehearsal` job
 (`check/upgrade_rehearsal.py`), which the CI evidence needs, refuses one on the same commit.
 
 It stops at the first failure and says where; the journal `pilot-rollout-<id>.jsonl` holds each
-step's begin and end. Run the same command again to resume: finished steps are skipped. F1 to F3
-exit 75 until they are due; run it again then. Stop conditions of U7 are exit codes: 21 restart count
+step's begin and end. Run the same command again to resume: finished steps are skipped. F3
+exits 75 until the snapshot is in; run it again then. Stop conditions of U7 are exit codes: 21 restart count
 not 0, 22 time to serve over `START_BOUND`, not measured, measured for another process than the
 one running, or the watcher unfinished, 23 chain gap, bad hash or
 bad prev, head not the row count, generation or archive walk changed, 24 an identity or key store
@@ -1275,8 +1288,8 @@ expect, 32 the play recap failed or changed other tasks than the input's, 33 the
 restart (above). A fact a family compares that is missing or empty, before or after, fails that
 family with its code. A host script that exits non-zero or does not end with `DONE` stops its step
 with exit 1. U10 exits 41 when an unread feedback row is not the smoke's; it prints only the count
-and marks nothing read. U12 exits 24 when an identity of U7's after-record is gone, and 1 unless F1,
-F2 and F3 each passed or recorded a snapshot breach (46, below).
+and marks nothing read. U12 exits 24 when an identity of U7's after-record is gone, and 1 unless F3
+passed or recorded a snapshot breach (46, below).
 
 **When W8's restart fails (issue #380, rollout p12-20261211).** The play's handler `Restart the
 stack` fails and systemd retries every 30 s. Before this fix the stack's three identity networks
@@ -1323,7 +1336,7 @@ file to `w8-recovery.txt` and journals `W8R recovered` with `"budget":"breached"
 `"handler"` (`after`, `before` or `failed`) and `"skipped"`, every later task the play skipped.
 `all` then skips
 W8, and U7 compares as always: when every family but the play passes it exits 45, which is not a
-pass; `all` goes on only after a 45 that follows W8R, so U8, U9, U10 and F1 to F3 still run. U12's
+pass; `all` goes on only after a 45 that follows W8R, so U8, U9, U10 and F3 still run. U12's
 record and the `pilot-release` pull request say where the forced restart ran and which task failed
 (the journal's `"handler"` and failed task), the budget was breached, U7
 did not pass and what was done. Any other failing family stops U7 with its own code as before. U7 refuses outright after a failed W8
@@ -1332,18 +1345,18 @@ W8 does not try to foresee this failure before the restart: with every range fix
 Docker's pools, the only way left to fail is a network someone made by hand in 10.231.0.0/16, and
 check 1.8 keeps the stack's own ranges apart.
 
-**When a records snapshot failed and recovered (issue #384, rollout p13-20261211).** F1 to F3
-read every snapshot line the running exchange logged (`host/snapshots.sh`) and judge them with
+**When a records snapshot failed and recovered (issue #384, rollout p13-20261211).** F3
+reads every snapshot line the running exchange logged (`host/snapshots.sh`) and judges them with
 `deploy/aws/rollout/snapshots.py`. No `records snapshot failed` line: pass. A breach, exit 46, only
 when every failed line has the exchange's form, the last snapshot line is `records snapshot works
 again`, the newest snapshot in the journal is stamped after the last failure, and it is from the new
 process. The step journals `<step> breach` with the times, writes the judge's words to
-`snapshots-<minutes>-verdict.txt` and exits 46: not a pass. A failure with no recovery after it, a
+`snapshots-70-verdict.txt` and exits 46: not a pass. A failure with no recovery after it, a
 recovery with no newer snapshot, an old-process snapshot, a line it cannot read or a restart still
-exits 1. A rerun keeps the earlier evidence as `snapshots-<minutes>-<time>.txt`. `all` goes on after
+exits 1. A rerun keeps the earlier evidence as `snapshots-70-<time>.txt`. `all` goes on after
 a journaled breach; U12's record and the `pilot-release` pull request name it, and `all` ends with
-`CLOSED all ... not a pass` and exit 46. Run an F step at least ten minutes past an hour: the hourly
-snapshot's first try is on the hour.
+`CLOSED all ... not a pass` and exit 46. After a refusal run F3 again at least ten minutes past an
+hour: the hourly snapshot's first try is on the hour.
 
 To close p13-20261211 (stopped at F2 with exit 1 while the 07:00 failure had not yet recovered),
 from a clean checkout of the commit that carries this section, with `AWS_PROFILE=fbx-pilot`:
@@ -1412,7 +1425,7 @@ after its last file); before that, the whole take is simply repeated. The earlie
 `signup-after.txt` and `compare.txt` are kept beside the new ones with their time. There is no flag that skips
 a check. The scripts come from the pinned commit, so a bug in a measurement script found during a
 rollout is not fixed in that rollout: the owner closes it by hand with the direct steps (U8 to U12,
-F1 to F3) and writes in the record file why U7 was passed by hand and what was checked instead; the
+F3) and writes in the record file why U7 was passed by hand and what was checked instead; the
 fix ships in the next release.
 
 The smoke's own feedback rows stay unread: `pilot-feedback.sh` marks every new row listed and cannot
