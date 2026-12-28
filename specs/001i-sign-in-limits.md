@@ -70,7 +70,9 @@ and advances.
     a TOTP submission, in `ui.messages` or any node's messages. It adds one failure to its key and
     sets the key's expiry to one minute after it. Nothing else counts: not a 410 expired flow,
     not a 400 without those ids (a CSRF refusal), not 403 `session_verified_address_required`,
-    not a 429 of these limits, not an accepted submission.
+    not a 429 of these limits, not an accepted submission. With open sign-up, over an
+    emailed-code limit (spec 1zu 10.6) a wrong password still counts, and is answered 429
+    `sign_in_code_rate`.
   - A password submission answered 200 with a session and a new `ory_kratos_session` cookie: the
     proxy remembers HMAC-SHA256 of the cookie's value → the session's identity id from that
     answer. Answered 422 `browser_location_change_required` with a new cookie: one admin lookup,

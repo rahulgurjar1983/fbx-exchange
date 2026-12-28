@@ -1578,12 +1578,13 @@ than the pinned one exits 42 before the play. `pilot-rollout.sh <id> probe` prin
 `closed`. The invite list stays mounted and is not read while sign-up is open.
 
 What to watch in the first days (numbers in `crates/fbx-budget`, enforced in
-`crates/fbx-api/src/sign_up.rs`). The day ceilings are 200 sign-ups, 1,000 emailed codes, 500
-faucet claims and 2,000 feedback messages, counted per UTC day in the identity database; read
+`crates/fbx-api/src/sign_up.rs`). The day ceilings are 200 sign-ups, 1,000 emailed codes to strangers,
+100 to signed-in testers who change their address, 500 faucet claims and 2,000 feedback
+messages, counted per UTC day in the identity database; read
 today's with `ssh admin@<ip> "sudo docker exec -u postgres fbx-postgres-1 psql -X -At -d identity -c
 \"SELECT kind, n FROM daily_count WHERE day = (now() AT TIME ZONE 'UTC')::date\""` (the day the code
 counts by, `crates/fbx-api/src/support.rs`; kinds `registrations`, `emails`,
-`faucet`, `feedback`). A full day answers "paused, try again tomorrow" until 00:00 UTC. Check SES
+`tester_emails`, `faucet`, `feedback`). A full day answers "paused, try again tomorrow" until 00:00 UTC. Check SES
 sending statistics (`aws --profile fbx-pilot sesv2 get-account` for the sending quota and
 `aws --profile fbx-pilot cloudwatch get-metric-statistics` for Bounce and Complaint, or the SES
 console's reputation page) each day before widening anything. The per-network and per-address hourly

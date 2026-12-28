@@ -5910,9 +5910,32 @@ async fn live(State(st): Shared) -> Response {
     crate::unavailable::live(st.serving())
 }
 
-async fn backup_position(State(st): Shared) -> Response {
+async fn backup_position(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    headers: HeaderMap,
+) -> Response {
     if let Err(e) = st.leased() {
         return st.error(e);
+    }
+    let client = match st.client(&headers, canonical(peer.ip())) {
+        Ok(client) => client,
+        Err(e) => return st.error(e),
+    };
+    if !st.take_peer(client) {
+        let mut refused = st.error(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate",
+            format!(
+                "over {} requests a second from one address",
+                st.config.peer_requests_per_second
+            ),
+        ));
+        refused.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        return refused;
     }
     let mut wait = fbx_budget::RETRY_AFTER;
     let (status, body) = match st.service_handle().verified_run_position().await {
