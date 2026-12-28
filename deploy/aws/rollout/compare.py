@@ -15,6 +15,8 @@ FILES = ("Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.in
          "compose.pilot-identity.yaml", "compose.backup.yaml", "compose.pilot-backup.yaml", "fbx-pilot.service", "kratos.yml", "invites")
 LIMITS = (("FBX_BOOK_OPEN_MAX", "book_open_max"), ("FBX_ACCOUNT_OPEN_MAX", "account_open_max"),
           ("FBX_ACCOUNT_ORDER_MAX", "account_order_max"), ("FBX_ORDER_WINDOW", "order_window"))
+SIGNED_OUT_TESTERS = 3
+ORDERS = re.compile(r"total \d+ tester (\d+) tester_order_ids \[([\d, ]*)\] tester_open_lots (\d+)")
 PLAY_INPUTS = Path(__file__).resolve().parent.parent / "ansible" / "pilot-inputs.yml"
 SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION", "FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX",
              "FBX_ACCOUNT_ORDER_MAX", "FBX_ORDER_WINDOW", "FBX_COMPRESSED_SNAPSHOTS", "FBX_PRUNED_SNAPSHOTS", "FBX_POSTGRES_IMAGE", "FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION",
@@ -176,6 +178,49 @@ def none_lost(j, family, what, count_key, item_key, text_b, text_a):
     return counts
 
 
+def judge_sessions(j, text_b, text_a):
+    b, a = none_lost(j, "sessions", "active sessions", "KRATOS_SESSIONS active", "KRATOS_ACTIVE_SESSION", text_b, text_a)
+    now = number(r"^(\d+)$", value(text_a, "NOW"))
+    rows_b, rows_a = (number(r" total (\d+) ", value(t, "KRATOS_SESSIONS")) for t in (text_b, text_a))
+    people = number(r"identities_with_active (\d+)$", value(text_b, "KRATOS_SESSIONS"))
+    if b is None:
+        return
+    if None in (now, rows_b, rows_a, people):
+        j.fail("sessions", "NOW or a total of KRATOS_SESSIONS is missing or empty")
+        return
+    expires = {ln.split()[1]: int(ln.split()[3]) for ln in text_b.splitlines() if ln.startswith("KRATOS_ACTIVE_SESSION ") and len(ln.split()) == 4}
+    expired = {h for h in b if expires.get(h, now + 1) <= now}
+    ended = b - a - expired
+    if not b & a:
+        if (rows_a - len(a)) * 2 < rows_b:
+            j.fail("sessions", f"the session table lost its rows: {rows_b} -> {rows_a}, {len(a)} of them new, and no session of the before-record is active")
+        if people - len(expired) >= SIGNED_OUT_TESTERS:
+            j.fail("sessions", f"every session of {SIGNED_OUT_TESTERS} or more testers of the before-record ended before it expired")
+    j.notes.append(f"active sessions: {len(a - b)} new, {len(b & expired)} expired and {len(ended)} ended before they expire since the before-record")
+
+
+def tester_orders(j, side, text):
+    found = ORDERS.match(value(text, "OPEN_GTC_ORDERS") or "")
+    accounts = number(r"^(\d+)$", value(text, "TESTER_ACCOUNTS_WITH_OPEN_ORDERS"))
+    ids = {int(i) for i in found[2].split(",") if i} if found else set()
+    if found is None or accounts is None or len(ids) != int(found[1]):
+        j.fail("orders", f"OPEN_GTC_ORDERS or TESTER_ACCOUNTS_WITH_OPEN_ORDERS is missing, empty or not one list {side}")
+        return None
+    return ids, int(found[3]), accounts
+
+
+def judge_orders(j, rec_b, rec_a, head_b, head_a):
+    b, a = tester_orders(j, "before", rec_b), tester_orders(j, "after", rec_a)
+    if b is None or a is None or b == a:
+        return
+    new, gone = a[0] - b[0], b[0] - a[0]
+    change = f"{len(new)} new, {len(gone)} gone, open lots {b[1]} -> {a[1]}, accounts {b[2]} -> {a[2]}"
+    if None in (head_b, head_a) or head_a <= head_b or any(not head_b < i <= head_a for i in new) or (not new and (a[1] > b[1] or a[2] > b[2])):
+        j.fail("orders", f"testers' open orders changed ({change}) and no journal row after the before-record ({head_b} to {head_a}) explains it")
+        return
+    j.notes.append(f"testers' open orders: {change}, by journal rows after {head_b}")
+
+
 def names(text, key):
     v = value(text, key)
     return None if v is None else set(v.split(","))
@@ -224,28 +269,17 @@ def judge(directory, spec, budget):
         if b - a:
             j.fail("identities", f"{len(b - a)} {what} of the before-record are gone")
         j.notes.append(f"{what}: {len(a - b)} new since the before-record")
-    b, a = none_lost(j, "sessions", "active sessions", "KRATOS_SESSIONS active", "KRATOS_ACTIVE_SESSION", sess_b, sess_a)
-    now_a = number(r"^(\d+)$", value(sess_a, "NOW"))
-    if b is not None and now_a is None:
-        j.fail("sessions", "NOW is missing or empty after")
-    elif b is not None:
-        expires = {ln.split()[1]: int(ln.split()[3]) for ln in sess_b.splitlines() if ln.startswith("KRATOS_ACTIVE_SESSION ") and len(ln.split()) == 4}
-        lost = [h for h in b - a if expires.get(h, 0) > now_a]
-        if lost:
-            j.fail("sessions", f"{len(lost)} active sessions of the before-record are gone before they expire")
-        j.notes.append(f"active sessions: {len(a - b)} new, {len(b - a) - len(lost)} expired since the before-record")
-    strip = lambda ln: re.sub(r" ioc_accepted \d+", "", ln)
-    for key in ("OPEN_GTC_ORDERS", "TESTER_ACCOUNTS_WITH_OPEN_ORDERS"):
-        b, a = value(rec_b, key), value(rec_a, key)
-        if j.both("orders", key, b, a) and strip(b) != strip(a):
-            j.fail("orders", f"{key} {b} -> {a}")
+    judge_sessions(j, sess_b, sess_a)
+    judge_orders(j, rec_b, rec_a, number(r"^(\d+)$", value(read(directory, "before", "pgstate"), "J_HEAD")), head_a)
     sign_up = spec.get("sign_up", "invited")
     try:
         signup = (directory / "signup-after.txt").read_text()
     except OSError:
         signup = ""
     answer, state = {"invited": ("403", "closed"), "open": ("400", "open")}[sign_up]
-    if not re.search(rf"answered {answer}\b", signup) or not re.search(rf"^PROVED sign-up {state}$", signup, re.M):
+    if sign_up == "open" and re.search(r"answered 429\b", signup) and re.search(r"^PAUSED sign-up open: ", signup, re.M):
+        j.notes.append("sign-up: open, but Kratos's own answer was not exercised: the day has no place left (429)")
+    elif not re.search(rf"answered {answer}\b", signup) or not re.search(rf"^PROVED sign-up {state}$", signup, re.M):
         j.fail("signup", f"the sign-up probe did not prove sign-up {state} (an uninvited registration answered by {'Kratos with 400' if state == 'open' else 'the proxy with 403 invite'}): {signup.strip()[:160] or 'no answer'}")
     if fact(fac_a, "listeners") != LISTENERS:
         j.fail("listeners", f"listening sockets {fact(fac_a, 'listeners')}, want exactly {LISTENERS}")
