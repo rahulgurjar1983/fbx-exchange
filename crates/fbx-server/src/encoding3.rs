@@ -18,7 +18,7 @@ use fbx_journal::{
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::book::Book;
+use crate::book::{Book, Placed};
 use crate::error::WriterError;
 use crate::writer::RULE_VERSION;
 
@@ -728,7 +728,15 @@ impl BookWire {
             placed: self
                 .placed
                 .into_iter()
-                .map(|(a, c, p)| ((account_id(a), c), p.position()))
+                .map(|(a, c, p)| {
+                    (
+                        (account_id(a), c),
+                        Placed {
+                            position: p.position(),
+                            order: None,
+                        },
+                    )
+                })
                 .collect(),
             accepted,
             last_clear: self
@@ -765,7 +773,7 @@ impl BookWire {
             placed: book
                 .placed
                 .iter()
-                .map(|((a, c), p)| (account(*a), *c, Pos::of(*p)))
+                .map(|((a, c), p)| (account(*a), *c, Pos::of(p.position)))
                 .collect(),
             last_clear: book.last_clear.map(|(p, t)| (p.ticks(), micros(t))),
             last_scheduled: book.last_scheduled.map(micros),

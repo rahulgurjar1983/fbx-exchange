@@ -1313,6 +1313,11 @@ impl governor::clock::Clock for MonoClock {
 
 type KeyManagement = crate::sign_in::Keyed<AccountId>;
 
+struct Auth {
+    need: Scope,
+    validate_book: bool,
+}
+
 struct AppState {
     #[cfg(feature = "test-util")]
     answer_wait_for_test: Mutex<Option<Duration>>,
@@ -1699,6 +1704,10 @@ enum Command {
     },
     JournalHead {
         reply: oneshot::Sender<Position>,
+    },
+    Remembered {
+        place: Place,
+        reply: oneshot::Sender<Result<Option<bool>, String>>,
     },
     ConfigureBackup {
         bucket: String,
@@ -3458,6 +3467,13 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         Command::JournalHead { reply } => {
             let _ = reply.send(service.writer().head());
         }
+        Command::Remembered { place, reply } => {
+            let _ = reply.send(
+                Box::pin(service.writer_mut().remembered_order(place))
+                    .await
+                    .map_err(|e| e.to_string()),
+            );
+        }
         Command::ConfigurePrimary { reply } => {
             service.configure_primary();
             let _ = reply.send(());
@@ -4609,6 +4625,7 @@ fn stopped_custody<T>(reply: oneshot::Sender<Result<T, crate::CustodyError>>) {
 }
 
 impl Command {
+    #[expect(clippy::too_many_lines, reason = "one arm for each command")]
     fn reply(self, outcome: Result<Answer, Fail>) {
         let reply = match self {
             #[cfg(feature = "test-util")]
@@ -4664,6 +4681,10 @@ impl Command {
                 return;
             }
             Self::JournalHead { reply } => {
+                drop(reply);
+                return;
+            }
+            Self::Remembered { reply, .. } => {
                 drop(reply);
                 return;
             }
@@ -5345,6 +5366,23 @@ impl AppState {
         open_then(&self.commands, account, request).await
     }
 
+    async fn remembered_order(&self, place: Place) -> Result<Option<bool>, ApiError> {
+        let (reply, rx) = oneshot::channel();
+        let asked = async {
+            self.commands
+                .send(Command::Remembered { place, reply })
+                .await
+                .map_err(|_e| ApiError::stopped())?;
+            rx.await
+                .map_err(|_e| ApiError::stopped())?
+                .map_err(|_e| ApiError::unavailable("the journal is unavailable"))
+        };
+        match tokio::time::timeout(ANSWER_WAIT, asked).await {
+            Ok(done) => done,
+            Err(_elapsed) => Err(ApiError::from(Fail::Pending)),
+        }
+    }
+
     fn take_token(&self, account: AccountId) -> bool {
         take(
             &self.rate,
@@ -5376,16 +5414,72 @@ impl AppState {
         peer: SocketAddr,
         need: Scope,
     ) -> Result<AccountId, ApiError> {
+        self.authorize(
+            method,
+            uri,
+            headers,
+            body,
+            peer,
+            Auth {
+                need,
+                validate_book: false,
+            },
+        )
+        .await
+    }
+
+    async fn auth_order(
+        self: &Arc<Self>,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        peer: SocketAddr,
+        need: Scope,
+    ) -> Result<AccountId, ApiError> {
+        self.authorize(
+            method,
+            uri,
+            headers,
+            body,
+            peer,
+            Auth {
+                need,
+                validate_book: true,
+            },
+        )
+        .await
+    }
+
+    async fn authorize(
+        self: &Arc<Self>,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        peer: SocketAddr,
+        auth: Auth,
+    ) -> Result<AccountId, ApiError> {
         if let Some(sessions) = &self.config.sessions
             && !headers.contains_key("fbx-key")
             && headers.contains_key(header::COOKIE)
         {
+            let target = uri.path_and_query().map_or("", |p| p.as_str());
+            if !signing::target_ok(target) {
+                return Err(SignError::Target.into());
+            }
+            let check = if auth.validate_book {
+                check_book_request(uri, body)
+            } else {
+                Ok(())
+            };
             return self
-                .signed_in(sessions, headers, peer, need)
+                .signed_in(sessions, headers, peer, auth.need, check)
                 .await
                 .map(|(account, _)| account);
         }
-        self.signed(method, uri, headers, body, peer, need).await
+        self.signed(method, uri, headers, body, peer, auth.need)
+            .await
     }
 
     async fn signed_in(
@@ -5394,6 +5488,7 @@ impl AppState {
         headers: &HeaderMap,
         peer: SocketAddr,
         need: Scope,
+        check: Result<(), ApiError>,
     ) -> Result<(AccountId, String), ApiError> {
         let ip = self.client(headers, canonical(peer.ip()))?;
         if !self.take_peer(ip) {
@@ -5413,7 +5508,7 @@ impl AppState {
                 csrf_ok(sessions, headers, &session, now_millis())?;
             }
             let account = self
-                .account_of(&identity, &opening, sessions.open_wait)
+                .account_of(&identity, &opening, sessions.open_wait, check)
                 .await?;
             Ok::<_, ApiError>((account, session))
         };
@@ -5513,6 +5608,7 @@ impl AppState {
         identity: &str,
         opening: &std::sync::atomic::AtomicBool,
         wait: Duration,
+        check: Result<(), ApiError>,
     ) -> Result<AccountId, ApiError> {
         let in_flight = self
             .opening
@@ -5527,6 +5623,7 @@ impl AppState {
         if let Some((account, true)) = found {
             return Ok(account);
         }
+        check?;
         opening.store(true, std::sync::atomic::Ordering::SeqCst);
         let first = self
             .opening
@@ -6116,7 +6213,10 @@ async fn session(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMap)
             "the session route takes a signed-in session, not a key",
         ));
     }
-    match st.signed_in(&sessions, &headers, peer, Scope::Read).await {
+    match st
+        .signed_in(&sessions, &headers, peer, Scope::Read, Ok(()))
+        .await
+    {
         Ok((account, session)) => match opened_at(&st, account).await {
             Ok(opened) => {
                 let body = json!({
@@ -6391,6 +6491,79 @@ fn word<'a>(v: &'a Value, name: &str) -> Result<&'a str, ApiError> {
     v.get(name)
         .and_then(Value::as_str)
         .ok_or_else(|| bad_body(&format!("{name} is missing")))
+}
+
+fn query_named<'a>(uri: &'a Uri, name: &str) -> Option<&'a str> {
+    uri.query().unwrap_or("").split('&').find_map(|pair| {
+        pair.split_once('=')
+            .and_then(|(key, value)| (key == name).then_some(value))
+    })
+}
+
+fn book_error() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "book", "book is not BTC-USDT")
+}
+
+fn book_field(v: &Value) -> Result<(), ApiError> {
+    if let Some(field) = v.get("book") {
+        let Some(name) = field.as_str() else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "book",
+                "book is not a string",
+            ));
+        };
+        if name != fbx_journal::BOOK {
+            return Err(book_error());
+        }
+    }
+    Ok(())
+}
+
+fn book_query(uri: &Uri) -> Result<(), ApiError> {
+    if query_named(uri, "book").is_some_and(|value| value != fbx_journal::BOOK) {
+        return Err(book_error());
+    }
+    Ok(())
+}
+
+fn book(v: &Value, uri: &Uri) -> Result<(), ApiError> {
+    book_field(v)?;
+    book_query(uri)
+}
+
+fn check_book_request(uri: &Uri, body: &[u8]) -> Result<(), ApiError> {
+    book_query(uri)?;
+    if body.is_empty() {
+        return Ok(());
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(body)
+        && v.is_object()
+    {
+        book_field(&v)?;
+    }
+    Ok(())
+}
+
+fn place_request(account: AccountId, v: &Value) -> Result<Place, ApiError> {
+    let side = match word(v, "side")? {
+        "buy" => Side::Buy,
+        "sell" => Side::Sell,
+        _ => return Err(bad_body("side is buy or sell")),
+    };
+    let tif = match word(v, "tif")? {
+        "gtc" => TimeInForce::GoodTillCancelled,
+        "ioc" => TimeInForce::ImmediateOrCancel,
+        _ => return Err(bad_body("tif is gtc or ioc")),
+    };
+    Ok(Place {
+        account,
+        client_id: number(v, "client_id")?,
+        side,
+        price: Price::new(number(v, "price")?),
+        lots: Lots::new(number(v, "lots")?),
+        tif,
+    })
 }
 
 fn order_id(raw: &str) -> Result<OrderId, ApiError> {
@@ -6711,33 +6884,30 @@ async fn place(
     body: Bytes,
 ) -> Response {
     let account = match st
-        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .auth_order(&method, &uri, &headers, &body, peer, Scope::Trade)
         .await
     {
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
-    let request = (|| {
-        let v = parse_json(&body)?;
-        let side = match word(&v, "side")? {
-            "buy" => Side::Buy,
-            "sell" => Side::Sell,
-            _ => return Err(bad_body("side is buy or sell")),
+    let v = match parse_json(&body) {
+        Ok(v) => v,
+        Err(e) => return st.error(e),
+    };
+    if let Some(refusal) = book(&v, &uri).err() {
+        let Ok(place) = place_request(account, &v) else {
+            return st.error(refusal);
         };
-        let tif = match word(&v, "tif")? {
-            "gtc" => TimeInForce::GoodTillCancelled,
-            "ioc" => TimeInForce::ImmediateOrCancel,
-            _ => return Err(bad_body("tif is gtc or ioc")),
+        return match st.remembered_order(place).await {
+            Ok(Some(true)) => write(&st, Ok(Request::Place(place))).await,
+            Ok(Some(false)) => {
+                st.error(ApiError::from(Refusal::Typed(fbx_server::Reason::ClientId)))
+            }
+            Ok(None) => st.error(refusal),
+            Err(e) => st.error(e),
         };
-        Ok(Request::Place(Place {
-            account,
-            client_id: number(&v, "client_id")?,
-            side,
-            price: Price::new(number(&v, "price")?),
-            lots: Lots::new(number(&v, "lots")?),
-            tif,
-        }))
-    })();
+    }
+    let request = place_request(account, &v).map(Request::Place);
     write(&st, request).await
 }
 
@@ -6751,7 +6921,7 @@ async fn modify(
     body: Bytes,
 ) -> Response {
     let account = match st
-        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .auth_order(&method, &uri, &headers, &body, peer, Scope::Trade)
         .await
     {
         Ok(a) => a,
@@ -6763,6 +6933,7 @@ async fn modify(
     let request = (|| {
         let v = parse_json(&body)?;
         no_op(&v)?;
+        book(&v, &uri)?;
         Ok(Request::Modify {
             account,
             order: order_id(&id)?,
@@ -6784,7 +6955,7 @@ async fn cancel(
     body: Bytes,
 ) -> Response {
     let account = match st
-        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .auth_order(&method, &uri, &headers, &body, peer, Scope::Trade)
         .await
     {
         Ok(a) => a,
@@ -6794,7 +6965,11 @@ async fn cancel(
         return st.error(SignError::Target.into());
     };
     let request = optional_json(&body)
-        .and_then(|v| no_op(&v))
+        .and_then(|v| {
+            no_op(&v)?;
+            book(&v, &uri)?;
+            Ok(())
+        })
         .and_then(|()| order_id(&id))
         .map(|order| Request::Cancel { account, order });
     write(&st, request).await
@@ -6809,12 +6984,16 @@ async fn cancel_all(
     body: Bytes,
 ) -> Response {
     match st
-        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .auth_order(&method, &uri, &headers, &body, peer, Scope::Trade)
         .await
     {
         Ok(account) => {
             let request = optional_json(&body)
-                .and_then(|v| no_op(&v))
+                .and_then(|v| {
+                    no_op(&v)?;
+                    book(&v, &uri)?;
+                    Ok(())
+                })
                 .map(|()| Request::CancelAll(account));
             write(&st, request).await
         }
@@ -6861,7 +7040,7 @@ impl AppState {
                 "keys are managed by a signed-in session, not a key",
             ));
         }
-        self.signed_in(&sessions, headers, peer, need)
+        self.signed_in(&sessions, headers, peer, need, Ok(()))
             .await
             .map(|(account, _)| account)
     }

@@ -187,9 +187,21 @@ async fn a_full_book_answers_not_enrolled_and_rail_closing_first() {
         reason(&mut closing, place(ENROLLED, 101)),
         Some(Reason::Closing)
     );
+    let repeated = Place {
+        account: ENROLLED,
+        client_id: 1,
+        side: Side::Sell,
+        price: Price::new(10_200_000),
+        lots: Lots::new(1),
+        tif: TimeInForce::GoodTillCancelled,
+    };
     closing
+        .admit(&repeated, full, REFERENCE, Seq::new(100))
+        .expect("a repeated client order id with the same order answers its first answer");
+    let refused = closing
         .admit(&place(ENROLLED, 1), full, REFERENCE, Seq::new(100))
-        .expect("a repeated client order id answers its first answer");
+        .expect_err("a repeated client order id with another order is refused");
+    assert_eq!(refused.reason(), Some(Reason::ClientId), "{refused}");
 }
 
 #[tokio::test]

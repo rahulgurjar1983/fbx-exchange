@@ -9093,10 +9093,14 @@ async fn version_2_checks_size_price_range_and_value_in_order_and_replacements_m
         "the value check comes before the reference"
     );
     assert_eq!(
-        handle(&mut writer, sell(7, 20_000_000, 10_001)).await,
+        handle(&mut writer, sell(7, 10_000_000, 1_000)).await,
         Reply::Accepted { order: thousand },
-        "a repeated client order id gets its first answer"
+        "a repeated client order id with the same order gets its first answer"
     );
+    let refused = try_handle(&mut writer, sell(7, 20_000_000, 10_001))
+        .await
+        .expect_err("a client id reused with another order is refused");
+    assert_eq!(refused.reason(), Some(Reason::ClientId), "{refused}");
     assert_eq!(
         refused_with(
             &mut writer,
@@ -21212,10 +21216,14 @@ async fn an_old_journal_with_remembered_refusals_replays_unchanged() {
     );
     let head = again.head();
     assert_eq!(
-        handle(&mut again, place(A, 90, Side::Sell, 10_000_000, 1)).await,
+        handle(&mut again, place(A, 90, Side::Sell, 10_000_000, 10_000_001),).await,
         Reply::Rejected(Reject::TooLarge),
-        "a resend answers the remembered refusal"
+        "a resend of the same order answers the remembered refusal"
     );
+    let refused = try_handle(&mut again, place(A, 90, Side::Sell, 10_000_000, 1))
+        .await
+        .expect_err("a client_id reused with other order fields is refused");
+    assert_eq!(refused.reason(), Some(Reason::ClientId), "{refused}");
     assert_eq!(again.head(), head, "and writes nothing");
     let rejected = again
         .records()
