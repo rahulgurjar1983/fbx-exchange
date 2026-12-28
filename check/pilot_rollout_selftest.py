@@ -981,7 +981,7 @@ REGISTRY = "688090942172.dkr.ecr.us-east-1.amazonaws.com"
 REPO_VARS = {"fbx-exchange": "FBX_EXCHANGE_IMAGE", "fbx-minio": "FBX_MINIO_IMAGE", "fbx-chrony": "FBX_CHRONY_IMAGE", "fbx-front": "FBX_FRONT_IMAGE", "fbx-postgres": "FBX_POSTGRES_IMAGE"}
 TEST_GEN = "7e57" * 8
 PILOT_GEN = "9170" * 8
-STEPS =["U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8", "U7", "U8", "U9", "U10", "F1", "F2", "F3", "U12"]
+STEPS =["U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8", "U7", "U8", "U9", "U10", "F3", "U12"]
 PLAY = """PLAY [The pilot site] ***
 TASK [The stack's settings] ***
 changed: [pilot]
@@ -1216,13 +1216,15 @@ def roll_runs_every_step_and_resumes(rig):
     problems = []
     rc, out, err = rig.go()
     done = [(s, e) for s, e, x in rig.steps() if e == "end" and x == 0]
-    if rc != 75 or "F1" not in out + err or [s for s, _ in done][-1] != "U10":
-        problems.append(f"the first run should pass U1 to U10 and stop at F1 as not yet due (75): {rc} {done[-3:]} {err[-300:]}")
-    for clock, want in (("5001000", "F2"), ("5003000", "F3"), ("5006000", None)):
+    if rc != 75 or "F3" not in out + err or [s for s, _ in done][-1] != "U10":
+        problems.append(f"the first run should pass U1 to U10 and stop at F3 as not yet due (75): {rc} {done[-3:]} {err[-300:]}")
+    good = canned("after", rig.commit)["snapshots"]
+    for clock, body, want in (("5000300", good, 75), ("5001000", swap(good, "restarts=0", "restarts=1"), 1), ("5001000", good, 0)):
         (rig.fake / "clock").write_text(clock + "\n")
+        rig.host("after", "snapshots", lambda t: body)
         rc, out, err = rig.go()
-        if want and rc != 75 or not want and rc != 0:
-            problems.append(f"with the clock at {clock} the run exited {rc}, not {75 if want else 0}: {err[-300:]}")
+        if rc != want or rig.began("r", "U12") != (want == 0) or ends_of(rig, "F3")[-1:] != [want]:
+            problems.append(f"with the clock at {clock} the run should resume at F3, exit {want} and reach U12 only when F3 passed: {rc} {rig.steps()[-3:]} {err[-300:]}")
     order = [s for s, e, x in rig.steps() if e == "end" and x == 0]
     uniq = []
     for s in order:
