@@ -239,20 +239,21 @@ if tool == "pilot-rollout.sh" and args[1:] == ["idle"]:
     said = fake / "idle-out"
     print(said.read_text() if said.exists() else "IDLE the box is idle and the longest path ends before 10:30 in Sydney", flush=True)
     sys.exit(int((fake / "idle-rc").read_text()) if (fake / "idle-rc").exists() else 0)
-if tool == "pilot-rollout.sh" and args[1:] == ["late"]:
+if tool == "pilot-rollout.sh" and args[1:] in (["late"], ["late", "now"]):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]):
         sys.exit("the rollout id is lower-case letters, digits and dashes, at most 40")
-    seen["tool"] = "pilot-rollout.sh late"
+    seen["tool"] = " ".join(["pilot-rollout.sh", *args[1:]])
+    late = "-".join(args[1:])
     with open(fake / "calls.jsonl", "a") as f:
         f.write(json.dumps(seen) + "\\n")
     real = fake / "real-late.json"
     if real.exists():
         j = json.loads(real.read_text())
         sys.exit(subprocess.run(["bash", j["script"], "r", "late"], env=j["env"], cwd=j["root"], check=False).returncode)
-    print((fake / "late-err").read_text() if (fake / "late-err").exists() else "", end="", file=sys.stderr)
-    said = fake / "late-out"
+    print((fake / f"{late}-err").read_text() if (fake / f"{late}-err").exists() else "", end="", file=sys.stderr)
+    said = fake / f"{late}-out"
     print(said.read_text() if said.exists() else "LATE ok: no restart and no failed snapshot", flush=True)
-    sys.exit(int((fake / "late-rc").read_text()) if (fake / "late-rc").exists() else 0)
+    sys.exit(int((fake / f"{late}-rc").read_text()) if (fake / f"{late}-rc").exists() else 0)
 if tool == "pilot-rollout.sh":
     if len(args) not in (4, 5) or args[1] != "all" or (len(args) == 5 and args[4] != "--wait"):
         sys.exit("usage: deploy/aws/pilot-rollout.sh <rollout id> ... | all <commit> <input file> [--wait]")
@@ -1191,6 +1192,54 @@ def a_restart_after_the_rollout_closed_opens_a_halt_once(tmp):
     return problems
 
 
+def first_miss_ago(record, seconds):
+    lines = record.read_text().splitlines() if record.exists() else ["{}"]
+    record.write_text("\n".join([json.dumps({**json.loads(lines[0]), "time": stamp(seconds)}, separators=(",", ":")), *lines[1:]]) + "\n")
+
+
+def the_older_release_is_read_just_before_a_newer_rollout_begins(tmp):
+    problems = []
+    for name, said, code, issue, line in (("restarted", "LATE restarted: x", "3", "late-restarted", ""), ("waiting", "LATE waiting: x", "75", "", "WAIT late reading: a records snapshot failed"),
+                                          ("unread", "", "1", "", "WAIT late reading unread: exit-1 (miss 1; "), ("ok", "LATE ok: x", "0", "", "auto-deploy: PASS: stack rollout"),
+                                          ("breach", "LATE breach: x", "46", "reason: late-breach", "auto-deploy: PASS: stack rollout")):
+        for path in ("stack", "page-then-stack"):
+            r = Rig(tmp / f"before-{name}-{path}", page=True)
+            r.deployed(r.release, rollout="auto-old")
+            r.touch("late-out", "LATE not due: 600 s to go\n")
+            r.touch("late-rc", "75")
+            r.touch("late-now-out", said + "\n")
+            r.touch("late-now-rc", code)
+            if path != "stack":
+                r.touch("auto-said", "AUTO page")
+                r.touch("page-release-rc", "3")
+            rc, out = r.go()
+            goes_on = code in ("0", "46")
+            issues = r.open_issues()
+            if (rc != 1 if code == "3" else rc != 0) or len(r.calls("pilot-rollout.sh")) != goes_on or len(r.calls("pilot-rollout.sh late now")) != 1 or line not in out \
+                    or len(issues) != bool(issue) or (issue and issue not in issues[0]["body"]):
+                problems.append(f"{name}, {path}: a newer rollout should first read the older release's host, whatever its age, and begin only on a good answer: {rc} {issues} {out[-300:]}")
+    p = Rig(tmp / "before-page", page=True)
+    p.deployed(p.release, rollout="auto-old")
+    p.touch("late-rc", "75")
+    p.touch("late-out", "LATE not due: 600 s to go\n")
+    p.touch("auto-said", "AUTO page")
+    rc, out = p.go()
+    if rc != 0 or p.calls("pilot-rollout.sh late now") or len(p.calls("page-release.sh")) != 1:
+        problems.append(f"a page release restarts no exchange and needs no early reading: {rc} {out[-300:]}")
+    d = Rig(tmp / "before-declined")
+    d.deployed(d.release, rollout="auto-old")
+    d.touch("late-rc", "75")
+    d.touch("late-out", "LATE not due: 600 s to go\n")
+    declines(d)
+    d.go()
+    (d.fake / "late-rc").unlink()
+    (d.fake / "late-out").unlink()
+    d.go()
+    if len(d.calls("pilot-rollout.sh late now")) != 1 or late_asked(d) != ["auto-old"] * 2:
+        problems.append(f"an early reading before a rollout that declined should leave the late reading due: {late_asked(d)}")
+    return problems
+
+
 def an_unread_late_reading_waits_and_halts_on_the_third_in_a_row(tmp):
     problems = []
     for name, said, err, code, word in (("host", "", "FAIL late: the host's snapshots.sh exited non-zero 192.0.2.77", "1", "host-no-answer"),
@@ -1202,18 +1251,34 @@ def an_unread_late_reading_waits_and_halts_on_the_third_in_a_row(tmp):
         r.touch("late-out", said + "\n")
         r.touch("late-err", err + "\n")
         r.touch("late-rc", code)
-        for n in (1, 2):
+        for n in (1, 2, 3):
             rc, out = r.go()
-            if rc != 0 or f"WAIT late reading unread: {word} ({n} of 3)" not in out.splitlines() or r.calls() or r.state()["issues"] or "192.0.2.77" in out:
+            if rc != 0 or f"WAIT late reading unread: {word} (miss {n}; the halt comes at 3 or more over 20 minutes)" not in out.splitlines() or r.calls() or r.state()["issues"] or "192.0.2.77" in out:
                 problems.append(f"{name}: unread answer {n} should print WAIT with its reason, deploy nothing and open nothing: {rc} {r.state()['issues']} {out[-300:]}")
             shutil.rmtree(r.tmp / "logs", ignore_errors=True)
+        record = r.tmp / "config" / "pilot-rollout-auto-x.jsonl"
+        first_miss_ago(record, 1260)
         rc, out = r.go()
         issues = r.open_issues()
-        record = r.tmp / "config" / "pilot-rollout-auto-x.jsonl"
         kept = [(l["step"], l["event"], l["reason"], l["said"]) for l in map(json.loads, record.read_text().splitlines())] if record.exists() else []
         if rc != 1 or r.calls() or len(issues) != 1 or issues[0]["labels"] != ["deploy-halt"] or "reason: late-unread " not in issues[0]["body"] or f"last error: {word}\n" not in issues[0]["body"] \
-                or "192.0.2.77" in issues[0]["body"] + out or kept != [("late", "unread", word, err)] * 3:
-            problems.append(f"{name}: the third unread answer in a row should open one halt that names the last error, with each miss in the rollout's own record: {rc} {issues} {kept} {out[-300:]}")
+                or "192.0.2.77" in issues[0]["body"] + out or kept != [("late", "unread", word, err)] * 4:
+            problems.append(f"{name}: an unread answer after three misses and 20 minutes should open one halt that names the last error, with each miss in the rollout's own record: {rc} {issues} {kept} {out[-300:]}")
+    w = Rig(tmp / "unread-then-waiting")
+    w.deployed(w.release, rollout="auto-x")
+    w.touch("late-rc", "1")
+    for _ in range(3):
+        w.go()
+    first_miss_ago(w.tmp / "config" / "pilot-rollout-auto-x.jsonl", 1260)
+    w.touch("late-out", "LATE waiting: 192.0.2.77\n")
+    w.touch("late-rc", "75")
+    rc, out = w.go()
+    if rc != 0 or "WAIT late reading: a records snapshot failed under 20 minutes ago" not in out.splitlines() or w.calls() or w.state()["issues"] or "192.0.2.77" in out:
+        problems.append(f"a snapshot that has just failed should wait, deploy nothing and open nothing: {rc} {w.state()['issues']} {out[-300:]}")
+    w.touch("late-rc", "1")
+    rc, out = w.go()
+    if rc != 0 or "(miss 1; " not in out or w.state()["issues"]:
+        problems.append(f"a readable answer between misses should start the count again: {rc} {w.state()['issues']} {out[-300:]}")
     q = Rig(tmp / "unread-then-read")
     q.deployed(q.release, rollout="auto-x")
     q.touch("late-rc", "1")
@@ -2081,7 +2146,7 @@ def the_workflow_has_no_accept_input(tmp):
     return problems
 
 
-CASES = (halt_in_force, nothing_to_deploy, a_restart_after_the_rollout_closed_opens_a_halt_once, an_unread_late_reading_waits_and_halts_on_the_third_in_a_row,
+CASES = (halt_in_force, nothing_to_deploy, a_restart_after_the_rollout_closed_opens_a_halt_once, the_older_release_is_read_just_before_a_newer_rollout_begins, an_unread_late_reading_waits_and_halts_on_the_third_in_a_row,
          an_old_snapshot_failure_that_recovered_is_noted_and_deploys_go_on, no_late_check_once_a_newer_rollout_began, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed,
          a_failed_upgrade_check_is_tried_once_more_then_named, a_push_run_from_another_release_is_dispatched_again,
          the_heads_own_check_is_waited_for_when_older_evidence_covers_it, a_red_first_run_and_a_green_second_one_leave_a_note,

@@ -1964,6 +1964,21 @@ def roll_follow_up(rig):
             rc, said, taken = asked(r, {"step": "F3", "extra": extra})
             if rc != 1 or len(taken) != 1:
                 problems.append(f"{name} should stop F3 {' '.join(extra)} with 1 at the first reading, with no second one: {rc} {taken} {said[-200:]}")
+    (r.fake / "exchange-gone").touch()
+    rc, said, taken = asked(r, {"step": "F3", "extra": ("--wait",)})
+    if rc != 1 or "the exchange does not run" not in said or taken:
+        problems.append(f"an exchange that does not run should stop F3 at once: {rc} {taken} {said[-200:]}")
+    for name, bodies, want in (("recovers", [FAILED_LINE], 46), ("never-recovers", [], 1)):
+        b = RollRig(rig.tmp / f"follow-{name}")
+        b.env["FBX_PILOT_FOLLOW_EVERY"] = "300"
+        b.go()
+        began, _ = next_ask(b)
+        snapshot_lines(b, [FAILED_LINE, WORKS_LINE] if bodies else [FAILED_LINE])
+        failing = swap(old_snapshot(b), "SNAPSHOT_LOG_LINES:\n", "SNAPSHOT_LOG_LINES:\n" + FAILED_LINE)
+        answers(b, failing, failing)
+        rc, said, taken = asked(b, {"extra": ("--wait",)})
+        if rc != want or ends_of(b, "F3")[-1:] != [want] or b.began("r", "U12") != bool(bodies) or (len(taken) != 3 if bodies else taken[-1] < began + 4200):
+            problems.append(f"{name}: with --wait F3 should ask on while a failed snapshot has no newer one, close a recovery as a breach and stop at its bound: {rc} {[t - began for t in taken]} {said[-200:]}")
     w = RollRig(rig.tmp / "follow-later")
     w.env["FBX_PILOT_FOLLOW_EVERY"] = "30"
     w.go()
@@ -1999,10 +2014,10 @@ def roll_late_reading(rig):
     problems = []
     r = RollRig(rig.tmp / "late")
 
-    def late(rollout="r"):
+    def late(rollout="r", *mode):
         (r.fake / "log").write_text("")
         env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
-        p = subprocess.run(["bash", str(r.repo / "pilot-rollout.sh"), rollout, "late"], env=env, capture_output=True, text=True, timeout=60, check=False, cwd=r.root)
+        p = subprocess.run(["bash", str(r.repo / "pilot-rollout.sh"), rollout, "late", *mode], env=env, capture_output=True, text=True, timeout=60, check=False, cwd=r.root)
         return p.returncode, p.stdout, p.stderr
 
     through(r, ("5000000", "5001000", "5003000", "5006000"))
@@ -2017,17 +2032,24 @@ def roll_late_reading(rig):
             ("failing", began + 4200, swap(good, section, section + FAILED_LINE), 3, "LATE failed: "),
             ("recovered", began + 4200, swap(good, section, section + FAILED_LINE + WORKS_LINE), 46, "LATE breach: "),
             ("recovered-a-day-later", began + 86400, swap(good, section, section + FAILED_LINE + WORKS_LINE + (FAILED_LINE + WORKS_LINE).replace("T20:", "T21:")).replace("08T21:00:00.0", "08T22:00:00.0"), 46, "LATE breach: "),
-            ("recovered-with-no-later-snapshot", began + 4200, swap(good, section, section + (FAILED_LINE + WORKS_LINE).replace("T20:", "T21:")), 3, "LATE failed: "),
+            ("recovered-with-no-later-snapshot", began + 4200, swap(good, section, section + (FAILED_LINE + WORKS_LINE).replace("T20:", "T21:")).replace("T21:12:06", "T21:20:06"), 3, "LATE failed: "),
+            ("failing-for-19-minutes", began + 4200, swap(good, section, section + FAILED_LINE + WORKS_LINE + FAILED_LINE.replace("T20:", "T21:")).replace("T21:12:06", "T21:19:06"), 75, "LATE waiting: "),
+            ("failing-since-the-hour-before", began + 4200, swap(good, section, section + FAILED_LINE + FAILED_LINE.replace("T20:", "T21:")), 3, "LATE failed: "),
             ("short-answer", began + 4200, swap(good, "DONE\n", ""), 1, None)):
         r.host("after", "snapshots", lambda t, body=body: body)
         (r.fake / "clock").write_text(f"{at}\n")
         rc, out, err = late()
-        if rc != want or (not out.startswith(first) or len(out.splitlines()) != 1 if first else "LATE" in out) or r.ssh_names() != ([] if want == 75 else ["snapshots"]):
+        if rc != want or (not out.startswith(first) or len(out.splitlines()) != 1 if first else "LATE" in out) or r.ssh_names() != ([] if name == "early" else ["snapshots"]):
             problems.append(f"{name}: late should exit {want} with one line '{first}' from one reading of the host: {rc} {r.ssh_names()} {out[-200:]} {err[-200:]}")
     r.host("after", "snapshots", lambda t: good)
     breaches = [l for l in r.record("r") if l["event"] == "breach"]
     if [(l["step"], l["failures"], l["last_failed_at"]) for l in breaches] != [("late", 1, FAILED_AT)] or "BREACH" not in text(r.config / "pilot-rollout-r" / "snapshots-late-verdict.txt"):
         problems.append(f"late should journal a breach of the rollout once and keep the judge's words: {breaches}")
+    (r.fake / "clock").write_text(f"{began + 700}\n")
+    rc, out, err = late("r", "now")
+    if rc != 0 or not out.startswith("LATE ok: ") or r.ssh_names() != ["snapshots"]:
+        problems.append(f"late now should read the host whatever the age: {rc} {r.ssh_names()} {out[-200:]} {err[-200:]}")
+    (r.fake / "clock").write_text(f"{began + 4200}\n")
     for name, want, first in (("ssh-fail-snapshots", 1, None), ("docker-down", 1, None), ("exchange-gone", 3, "LATE gone: ")):
         (r.fake / name).touch()
         rc, out, err = late()
