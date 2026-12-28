@@ -6,7 +6,7 @@
  },
  "hash": "9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d",
  "rule_version": 1,
- "record_format": 1,
+ "journal_format": 1,
  "assets": [
   {
    "asset": "BTC",

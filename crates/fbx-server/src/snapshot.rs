@@ -634,7 +634,7 @@ mod tests {
         assert!(assets.contains("assets"), "{assets}");
         let terms = refused(|v| *field(field(v, "terms"), "lot") = int(1));
         assert!(terms.contains("terms"), "{terms}");
-        let record_format = refused(|v| *field(v, "record_format") = int(2));
+        let record_format = refused(|v| *field(v, "journal_format") = int(2));
         assert!(record_format.contains("record format 2"), "{record_format}");
         let format = refused(|v| *field(v, "format") = int(0));
         assert!(format.contains("format 0"), "{format}");

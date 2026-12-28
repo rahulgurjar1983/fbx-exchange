@@ -404,7 +404,7 @@ pub(crate) struct Object {
     position: Pos,
     hash: Bytes<32>,
     rule_version: u32,
-    record_format: u64,
+    journal_format: u64,
     assets: Vec<AssetScale>,
     terms: Terms,
     book: BookWire,
@@ -578,7 +578,7 @@ impl Object {
             position: Pos::of(head.position),
             hash: Bytes(*head.hash.as_bytes()),
             rule_version: RULE_VERSION,
-            record_format: RECORD_FORMAT,
+            journal_format: RECORD_FORMAT,
             assets: format_1_assets(),
             terms: Terms::format_1(),
             book: BookWire::from_book(book, None)?,
@@ -605,10 +605,10 @@ impl Object {
         if self.rule_version != RULE_VERSION {
             return Err(format!("rule version {}", self.rule_version));
         }
-        if self.record_format != RECORD_FORMAT {
+        if self.journal_format != RECORD_FORMAT {
             return Err(format!(
                 "record format {} is not the journal's {RECORD_FORMAT}",
-                self.record_format
+                self.journal_format
             ));
         }
         if self.assets != format_1_assets() {

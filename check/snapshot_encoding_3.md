@@ -99,7 +99,7 @@ The top level is a map, in this order:
 | `position` | `position`: the record the snapshot covers |
 | `hash` | `hash`: that record's SHA-256 |
 | `rule_version` | uint, exactly 1 |
-| `record_format` | uint, exactly 1 |
+| `journal_format` | uint, exactly 1 |
 | `assets` | array of maps `asset` (text), `scale` (uint), sorted by asset id: exactly `[{"asset":"BTC","scale":8},{"asset":"USDT","scale":6}]` |
 | `terms` | map, below |
 | `book` | map, below |

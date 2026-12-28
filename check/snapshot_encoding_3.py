@@ -351,7 +351,7 @@ def snapshot(v):
             ("position", position),
             ("hash", lambda h: hexbytes(h, 32, "hash")),
             ("rule_version", fixed(1, "rule_version")),
-            ("record_format", fixed(1, "record_format")),
+            ("journal_format", fixed(1, "journal_format")),
             ("assets", assets),
             ("terms", terms),
             ("book", book),

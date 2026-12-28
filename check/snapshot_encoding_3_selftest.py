@@ -26,7 +26,7 @@ def live(s, n):
 
 PLANTS = {
     "format 2": lambda s: s.update(format=2),
-    "record format 2": lambda s: s.update(record_format=2),
+    "record format 2": lambda s: s.update(journal_format=2),
     "rule version 2": lambda s: s.update(rule_version=2),
     "BTC at scale 4": lambda s: s["assets"][0].update(scale=4),
     "a third asset": lambda s: s["assets"].append({"asset": "ETH", "scale": 18}),
