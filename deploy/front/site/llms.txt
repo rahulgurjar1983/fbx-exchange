@@ -47,7 +47,7 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 - Deposits and withdrawals are not available to pilot testers. Balances may be reset at any time.
 - There are no market orders, no streaming feed, and no public order book or trade list. An account sees its own orders and fills only.
-- Trades need other testers. An order may rest with nobody on the other side.
+- The operator runs a bot that quotes both sides on test funds; liquidity is never guaranteed, so an order may rest with nobody on the other side.
 
 ### Feedback
 

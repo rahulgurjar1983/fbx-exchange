@@ -74,7 +74,7 @@ if "order" in order:
 <ul>
 <li><code>order</code> says <code>accepted</code>: it is on the book. That is not a trade yet.</li>
 <li>A <code>fill</code> entry in <code>history</code> is a trade, with its price, lots and fee.</li>
-<li>No <code>fill</code> means nobody was on the other side. Expect this while few people are testing.</li>
+<li>No <code>fill</code> means the order did not trade. The operator runs a bot that quotes both sides on test funds, but liquidity is never guaranteed.</li>
 <li>The cancel answers <code>cancelled</code>, or <code>already_filled</code> if the order traded first.</li>
 <li>A second faucet claim on the same UTC day answers <code>faucet_used</code>. The rest still works.</li>
 </ul>
