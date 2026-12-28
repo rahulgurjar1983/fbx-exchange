@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import browser as b
 
 INVITATION = ("Sign-up is by invitation, and this address cannot sign up. "
-              "Check that you typed the exact address you were invited with.")
+              "Check that you typed the exact address you were invited with. "
+              "To ask for an invitation, use Send feedback on the sign-in page.")
 OUTAGE = "the exchange is not answering; try again shortly"
 QR_NAME = "Authenticator key as a QR image"
 ISSUER = "FBX"
@@ -28,8 +29,10 @@ def registration_answer(r):
 def refused_at_sign_up(page, address):
     page.goto("/")
     b.heading(page, "Sign in")
+    b.sign_up_fact(page, "invited")
     page.get_by_role("button", name="Create an account").click()
     b.heading(page, "Sign up")
+    b.sign_up_line(page, b.SIGN_UP_LINES["invited"])
     page.get_by_label("Email").fill(address)
     page.get_by_label("Password").fill(secrets.token_urlsafe(18))
     with page.expect_response(registration_answer) as answered:
@@ -53,7 +56,7 @@ def uninvited(run, invited):
         refused_at_sign_up(page, address)
     ctx.close()
     b.passed("an_uninvited_address_and_a_typo_of_the_invited_one_are_told_sign_up_is_by_invitation_not_that_the_exchange_is_down: "
-             "the server's 403 invite shows the invitation words, the same for both")
+             "the server's 403 invite shows the invitation words and how to ask, the same for both, and the front and the sign-up screen say it first")
 
 
 def decoded_uri(image):

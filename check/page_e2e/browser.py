@@ -463,8 +463,11 @@ def heading(page, name):
     expect(page.get_by_role("heading", name=name, exact=True)).to_be_visible()
 
 
+SIGN_UP_LINES = {"invited": "Sign-up is by invitation for now. Use the exact address you were invited with.",
+                 "open": "Anyone can sign up with an email address."}
+SIGN_UP_FACTS = {"invited": "By invitation for now. To ask for an invitation, use Send feedback and include your email address.",
+                 "open": "Open to anyone with an email address."}
 DISCLOSURE = [
-    "Sign-up can be limited to invited addresses. If you were invited, use that exact address.",
     "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them.",
     "If you lose your password, this account cannot be recovered yet; use Send feedback on the sign-in page to tell us. Once signed in, you can change your password on this page.",
     "If you lose your authenticator after your account opens, you can only get a new account.",
@@ -473,10 +476,22 @@ DISCLOSURE = [
 ]
 
 
+def sign_up_fact(page, mode):
+    facts = page.get_by_role("list", name="Good to know", exact=True).get_by_role("listitem")
+    expect(facts.filter(has=page.get_by_text("Sign-up", exact=True)).locator("span")).to_have_text(SIGN_UP_FACTS[mode])
+
+
+def sign_up_line(page, words):
+    expect(page.get_by_role("note", name="Before you sign up").locator("p").first).to_have_text(words)
+
+
 def disclosure_before_the_form(page):
     note = page.get_by_role("note", name="Before you sign up")
     expect(note).to_be_visible()
-    expect(note.locator("p").first).to_have_text(DISCLOSURE[0])
+    status, markets = asked("GET", "/v1/markets")
+    if status != 200 or markets.get("sign_up") not in SIGN_UP_LINES:
+        fail(f"/v1/markets answered {status} with sign_up {markets.get('sign_up')!r}, not one of {sorted(SIGN_UP_LINES)}")
+    sign_up_line(page, SIGN_UP_LINES[markets["sign_up"]])
     for line in DISCLOSURE:
         expect(note.get_by_text(line, exact=True)).to_be_visible()
     if note.bounding_box()["y"] >= page.get_by_label("Email").bounding_box()["y"]:

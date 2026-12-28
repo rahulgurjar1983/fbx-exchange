@@ -1060,7 +1060,10 @@ def fits_while_unavailable(page):
 
 FRONT_HEAD = "Everyone in a batch gets one price"
 FRONT_FACTS = {"test": "Test money It has no value, and trying it is free.", "faucet": "After sign-up Claim test funds, then place orders.",
-               "api": "API Read the market and trade from your own code. API documentation"}
+               "api": "API Read the market and trade from your own code. API documentation",
+               **{mode: f"Sign-up {words}" for mode, words in b.SIGN_UP_FACTS.items()}}
+SIGN_UP_UNKNOWN = "Sign-up can be limited to invited addresses. If you were invited, use that exact address."
+GONE = object()
 FRONT_NEVER = ["test money", "test funds", "faucet", "no value", "free"]
 FRONT_TIME = "2026-12-28T08:33:57.550866Z"
 FRONT_POLL_MS = 5000
@@ -1078,9 +1081,10 @@ def front_answer(**changes):
     status, body = b.asked("GET", "/v1/markets")
     if status != 200:
         b.fail(f"/v1/markets answered {status}: {body}")
-    body.update(mode="certification", faucet=True, seal_interval_ms=500, reference={"price": "47967.76", "time": FRONT_TIME},
+    body.update(mode="certification", faucet=True, sign_up="invited", seal_interval_ms=500, reference={"price": "47967.76", "time": FRONT_TIME},
                 outside={"price": "47990.5", "time": FRONT_TIME, "age_ms": 3000}, outside_reason=None)
     body.update(changes)
+    body = {k: v for k, v in body.items() if v is not GONE}
     return lambda route: route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json=body)
 
 
@@ -1196,21 +1200,48 @@ def front_unavailable(run):
         run.close(ctx)
 
 
+def facts_are(page, facts, name):
+    items = page.get_by_role("list", name="Good to know", exact=True).get_by_role("listitem")
+    expect(items).to_have_count(len(facts))
+    got = [" ".join(t.split()) for t in items.all_inner_texts()]
+    if got != [FRONT_FACTS[f] for f in facts]:
+        b.fail(f"with {name} the facts are {got}")
+
+
 def front_facts(run):
-    cases = [("certification", {}, ("test", "faucet", "api"), "TEST MONEY"), ("a closed faucet", {"faucet": False}, ("test", "api"), "TEST MONEY"),
+    cases = [("certification", {}, ("test", "invited", "faucet", "api"), "TEST MONEY"),
+             ("a closed faucet", {"faucet": False}, ("test", "invited", "api"), "TEST MONEY"),
+             ("open sign-up", {"sign_up": "open"}, ("test", "open", "faucet", "api"), "TEST MONEY"),
+             ("no word on sign-up", {"sign_up": GONE}, ("test", "faucet", "api"), "TEST MONEY"),
+             ("an unknown word on sign-up", {"sign_up": "waitlist"}, ("test", "faucet", "api"), "TEST MONEY"),
              ("mainnet", {"mode": "mainnet"}, ("api",), "REAL MONEY"), ("an empty mode", {"mode": ""}, ("api",), "")]
     for name, changes, facts, pill in cases:
         ctx, page = front_page(run, front_answer(**changes))
-        items = page.get_by_role("list", name="Good to know", exact=True).get_by_role("listitem")
-        expect(items).to_have_count(len(facts))
-        got = [" ".join(t.split()) for t in items.all_inner_texts()]
-        if got != [FRONT_FACTS[f] for f in facts]:
-            b.fail(f"with {name} the facts are {got}")
+        facts_are(page, facts, name)
         expect(page.locator("header #money")).to_have_text(pill)
         found = [w for w in FRONT_NEVER if w in page.locator("body").inner_text().lower()]
         if facts == ("api",) and found:
             b.fail(f"with {name} the signed-out page says {found}")
+        page.get_by_role("button", name="Create an account").click()
+        b.heading(page, "Sign up")
+        b.sign_up_line(page, b.SIGN_UP_LINES.get(changes.get("sign_up", "invited"), SIGN_UP_UNKNOWN))
         run.close(ctx)
+
+
+def front_sign_up_closes(run):
+    ctx, page = front_page(run, front_answer(sign_up="open"), paused=True)
+    held = []
+    page.act = held.append
+    page.clock.run_for(FRONT_POLL_MS)
+    facts_are(page, ("test", "open", "faucet", "api"), "open sign-up and the next read held")
+    page.act = front_answer()
+    for route in held:
+        page.act(route)
+    expect(page.get_by_text("By invitation for now.")).to_be_visible()
+    facts_are(page, ("test", "invited", "faucet", "api"), "sign-up closed since")
+    if len(page.reads) != 2:
+        b.fail(f"the page read /v1/markets {len(page.reads)} times, not once at its start and once after {FRONT_POLL_MS} ms")
+    run.close(ctx)
 
 
 def front_first_screen(run):
@@ -1266,6 +1297,7 @@ FRONT = [
     ("FD6 the_form_and_the_price_are_in_the_first_screen_with_no_sideways_scroll", front_first_screen),
     ("FD7 tab_reaches_the_form_first_and_headings_read_in_order", front_order),
     ("FD8 the_front_door_meets_wcag_aa_in_both_themes", front_contrast),
+    ("FD9 sign_up_closed_since_is_said_after_the_next_read_with_no_reload", front_sign_up_closes),
 ]
 
 
