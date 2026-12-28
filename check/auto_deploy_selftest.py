@@ -245,6 +245,11 @@ if tool == "pilot-rollout.sh" and args[1:] == ["late"]:
     seen["tool"] = "pilot-rollout.sh late"
     with open(fake / "calls.jsonl", "a") as f:
         f.write(json.dumps(seen) + "\\n")
+    real = fake / "real-late.json"
+    if real.exists():
+        j = json.loads(real.read_text())
+        sys.exit(subprocess.run(["bash", j["script"], "r", "late"], env=j["env"], cwd=j["root"], check=False).returncode)
+    print((fake / "late-err").read_text() if (fake / "late-err").exists() else "", end="", file=sys.stderr)
     said = fake / "late-out"
     print(said.read_text() if said.exists() else "LATE ok: no restart and no failed snapshot", flush=True)
     sys.exit(int((fake / "late-rc").read_text()) if (fake / "late-rc").exists() else 0)
@@ -1144,8 +1149,7 @@ def late_asked(rig):
 def a_restart_after_the_rollout_closed_opens_a_halt_once(tmp):
     problems = []
     for name, said, code, word in (("restarted", "LATE restarted: 192.0.2.77 said so", "3", "restarted"), ("failed", "LATE failed: 192.0.2.77 said so", "3", "failed"),
-                                   ("breach", "LATE breach: 192.0.2.77 said so", "3", "breach"), ("unread", "", "1", "unread"), ("unread-ok", "LATE ok: x", "1", "unread"),
-                                   ("unnamed-code", "LATE other: x", "3", "unread")):
+                                   ("gone", "LATE gone: 192.0.2.77 said so", "3", "gone")):
         r = Rig(tmp / f"late-{name}")
         r.deployed(r.release, rollout="auto-x")
         r.touch("late-out", said + "\n")
@@ -1184,6 +1188,77 @@ def a_restart_after_the_rollout_closed_opens_a_halt_once(tmp):
         rc, out = q.go()
     if rc != 0 or "nothing to deploy" not in out or q.state()["issues"] or late_asked(q) != ["auto-x"] * 3:
         problems.append(f"a late check that found nothing should be made once: {rc} {late_asked(q)} {out[-300:]}")
+    return problems
+
+
+def an_unread_late_reading_waits_and_halts_on_the_third_in_a_row(tmp):
+    problems = []
+    for name, said, err, code, word in (("host", "", "FAIL late: the host's snapshots.sh exited non-zero 192.0.2.77", "1", "host-no-answer"),
+                                        ("no-record", "", "FAIL late: this box holds no record of rollout auto-x", "1", "no-record"),
+                                        ("early-exit", "LATE ok: x", "Unable to locate credentials 192.0.2.77", "254", "exit-254"),
+                                        ("unnamed-code", "LATE other: x", "", "3", "exit-3")):
+        r = Rig(tmp / f"unread-{name}")
+        r.deployed(r.release, rollout="auto-x")
+        r.touch("late-out", said + "\n")
+        r.touch("late-err", err + "\n")
+        r.touch("late-rc", code)
+        for n in (1, 2):
+            rc, out = r.go()
+            if rc != 0 or f"WAIT late reading unread: {word} ({n} of 3)" not in out.splitlines() or r.calls() or r.state()["issues"] or "192.0.2.77" in out:
+                problems.append(f"{name}: unread answer {n} should print WAIT with its reason, deploy nothing and open nothing: {rc} {r.state()['issues']} {out[-300:]}")
+            shutil.rmtree(r.tmp / "logs", ignore_errors=True)
+        rc, out = r.go()
+        issues = r.open_issues()
+        record = r.tmp / "config" / "pilot-rollout-auto-x.jsonl"
+        kept = [(l["step"], l["event"], l["reason"], l["said"]) for l in map(json.loads, record.read_text().splitlines())] if record.exists() else []
+        if rc != 1 or r.calls() or len(issues) != 1 or issues[0]["labels"] != ["deploy-halt"] or "reason: late-unread " not in issues[0]["body"] or f"last error: {word}\n" not in issues[0]["body"] \
+                or "192.0.2.77" in issues[0]["body"] + out or kept != [("late", "unread", word, err)] * 3:
+            problems.append(f"{name}: the third unread answer in a row should open one halt that names the last error, with each miss in the rollout's own record: {rc} {issues} {kept} {out[-300:]}")
+    q = Rig(tmp / "unread-then-read")
+    q.deployed(q.release, rollout="auto-x")
+    q.touch("late-rc", "1")
+    for _ in range(2):
+        q.go()
+    (q.fake / "late-rc").unlink()
+    rc, out = q.go()
+    if rc != 0 or q.state()["issues"] or len(q.calls("pilot-rollout.sh")) != 1:
+        problems.append(f"an answer that reads ok after two misses should let the same run deploy and open nothing: {rc} {q.state()['issues']} {out[-300:]}")
+    return problems
+
+
+def an_old_snapshot_failure_that_recovered_is_noted_and_deploys_go_on(tmp):
+    problems = []
+    sys.path.insert(0, str(HERE))
+    import pilot_rollout_selftest as rollout
+    roll = rollout.RollRig(tmp / "old-breach-rollout")
+    rollout.through(roll, ("5000000", "5001000", "5003000", "5006000"))
+    rollout.snapshot_lines(roll, [rollout.FAILED_LINE, rollout.WORKS_LINE])
+    (roll.fake / "clock").write_text("5090000\n")
+    env = {**os.environ, **roll.env, "PATH": f"{roll.bin}:{os.environ['PATH']}", "FAKE": str(roll.fake), "FBX_PILOT_CONFIG": str(roll.config), "AWS_PROFILE": "fbx-pilot"}
+    r = Rig(tmp / "old-breach")
+    r.deployed(r.release, rollout="r", ago=86400)
+    r.touch("real-late.json", json.dumps({"script": str(roll.repo / "pilot-rollout.sh"), "root": str(roll.root), "env": env}))
+    r.touch("gh-fail-issue-create")
+    rc, out = r.go()
+    if rc != 1 or r.calls():
+        problems.append(f"a breach whose issue cannot be opened should fail the run, so the next one asks again: {rc} {out[-300:]}")
+    (r.fake / "gh-fail-issue-create").unlink()
+    for n in range(2):
+        rc, out = r.go()
+        issues = r.state()["issues"]
+        if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or len(issues) != 1 or issues[0]["labels"] != ["deploy-plan"] or "rollout: r\n" not in issues[0]["body"]:
+            problems.append(f"run {n + 1}: a snapshot that failed and worked again since a rollout of a day ago should open one issue that is no halt and let the release go on: {rc} {issues} {out[-300:]}")
+        (r.fake / "real-late.json").unlink(missing_ok=True)
+    if len([l for l in roll.record("r") if (l["step"], l["event"]) == ("late", "breach")]) != 1:
+        problems.append(f"the breach should be in the rollout's own record once: {roll.steps()[-4:]}")
+    s = Rig(tmp / "second-breach")
+    s.deployed(s.release, rollout="auto-x")
+    s.issue(r.state()["issues"][0]["title"], body="rollout: older\n", labels=("deploy-plan",)) if r.state()["issues"] else None
+    s.touch("late-out", "LATE breach: x\n")
+    s.touch("late-rc", "46")
+    rc, out = s.go()
+    if rc != 0 or len(s.calls("pilot-rollout.sh")) != 1 or len(s.state()["issues"]) != 1 or "rollout: auto-x\n" not in s.state()["issues"][0]["body"]:
+        problems.append(f"a later rollout's breach should update the open issue, not open a second one: {rc} {s.state()['issues']} {out[-300:]}")
     return problems
 
 
@@ -2006,7 +2081,8 @@ def the_workflow_has_no_accept_input(tmp):
     return problems
 
 
-CASES = (halt_in_force, nothing_to_deploy, a_restart_after_the_rollout_closed_opens_a_halt_once, no_late_check_once_a_newer_rollout_began, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed,
+CASES = (halt_in_force, nothing_to_deploy, a_restart_after_the_rollout_closed_opens_a_halt_once, an_unread_late_reading_waits_and_halts_on_the_third_in_a_row,
+         an_old_snapshot_failure_that_recovered_is_noted_and_deploys_go_on, no_late_check_once_a_newer_rollout_began, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed,
          a_failed_upgrade_check_is_tried_once_more_then_named, a_push_run_from_another_release_is_dispatched_again,
          the_heads_own_check_is_waited_for_when_older_evidence_covers_it, a_red_first_run_and_a_green_second_one_leave_a_note,
          a_dispatch_the_api_does_not_list_yet_is_not_sent_again, a_check_that_has_not_started_in_an_hour_is_named_once,
@@ -2047,7 +2123,7 @@ def main():
     if fails:
         sys.exit(f"{fails} failed")
     print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue and ignores legacy plan halts; "
-          f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; asks once for the late reading of the last stack rollout and halts on a restart, a failed snapshot or an answer it cannot read, never holding a release for one that is not due; finds the stack release across pages and never falls back once deployments exist; "
+          f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; asks once for the late reading of the last stack rollout and halts on a restart, a failed snapshot or the third unread answer in a row, notes one that worked again without a halt, never holding a release for one that is not due; finds the stack release across pages and never falls back once deployments exist; "
           f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, ends 1 with no halt on failed CI evidence, starts one second upgrade check after a red one and names a second red one in a deploy-plan issue, never deploying, notes a red then green one in the payload, names a check not started in an hour and a 6 hour stream of merges, and is not stopped at W8 by a later merge's check; "
           f"deploys a reviewed stop with NOTE lines in the run log and payload and no issue and a kind/id/count deployment description, opens one deploy-plan issue per head and kind for a blocking stop or classifier error, fails the run without launching when a plan issue cannot be opened, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"records a rollout that declined before the play and dropped its own lock as inactive with no halt and retries it, opening or updating one non-blocking deploy-plan notice after three declines in a row of a head, while a failure at or after the play still halts; "

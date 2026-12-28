@@ -262,6 +262,7 @@ case "$*" in
   *"sudo -n tee"*) cat > /dev/null ;;
   *"nohup setsid"*) [ ! -e "$FAKE/fail-watch-start" ] || exit 1; touch "$FAKE/host-watcher" ;;
   *pilot-feedback.sh*) touch "$FAKE/feedback-run"; cat "$FAKE/host/feedback.txt" 2>/dev/null || echo "no new feedback" ;;
+  *"sudo -n docker ps --format "*) [ ! -e "$FAKE/docker-down" ] || exit 1; [ -e "$FAKE/exchange-gone" ] || echo fbx-exchange-1; echo fbx-postgres-1 ;;
   *"sudo -n docker volume ls -q") if [ -e "$FAKE/docker-down" ]; then echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1; fi
     if [ -e "$FAKE/host-volume" ]; then echo fbx_postgres; fi; if [ -e "$FAKE/host-exchange" ]; then echo fbx_exchange-data; fi ;;
   *"sh -s") cat > /dev/null; for f in phase state volume exchange; do if [ -e "$FAKE/host-$f" ] && { [ ! -e "$FAKE/docker-down" ] || [ "$f" = phase ] || [ "$f" = state ]; }; then echo "$f=true"; else echo "$f=false"; fi; done \
@@ -2014,7 +2015,9 @@ def roll_late_reading(rig):
             ("restarted", began + 4200, swap(good, "restarts=0", "restarts=1"), 3, "LATE restarted: "),
             ("made-again", began + 4200, swap(good, STARTED_AFTER, "2026-12-08T22:30:00.000000001Z"), 3, "LATE restarted: "),
             ("failing", began + 4200, swap(good, section, section + FAILED_LINE), 3, "LATE failed: "),
-            ("recovered", began + 4200, swap(good, section, section + FAILED_LINE + WORKS_LINE), 3, "LATE breach: "),
+            ("recovered", began + 4200, swap(good, section, section + FAILED_LINE + WORKS_LINE), 46, "LATE breach: "),
+            ("recovered-a-day-later", began + 86400, swap(good, section, section + FAILED_LINE + WORKS_LINE + (FAILED_LINE + WORKS_LINE).replace("T20:", "T21:")).replace("08T21:00:00.0", "08T22:00:00.0"), 46, "LATE breach: "),
+            ("recovered-with-no-later-snapshot", began + 4200, swap(good, section, section + (FAILED_LINE + WORKS_LINE).replace("T20:", "T21:")), 3, "LATE failed: "),
             ("short-answer", began + 4200, swap(good, "DONE\n", ""), 1, None)):
         r.host("after", "snapshots", lambda t, body=body: body)
         (r.fake / "clock").write_text(f"{at}\n")
@@ -2022,14 +2025,18 @@ def roll_late_reading(rig):
         if rc != want or (not out.startswith(first) or len(out.splitlines()) != 1 if first else "LATE" in out) or r.ssh_names() != ([] if want == 75 else ["snapshots"]):
             problems.append(f"{name}: late should exit {want} with one line '{first}' from one reading of the host: {rc} {r.ssh_names()} {out[-200:]} {err[-200:]}")
     r.host("after", "snapshots", lambda t: good)
-    (r.fake / "ssh-fail-snapshots").touch()
-    rc, out, err = late()
-    if rc != 1 or "LATE" in out:
-        problems.append(f"a host that does not answer should never read as ok: {rc} {out[-200:]} {err[-200:]}")
-    (r.fake / "ssh-fail-snapshots").unlink()
+    breaches = [l for l in r.record("r") if l["event"] == "breach"]
+    if [(l["step"], l["failures"], l["last_failed_at"]) for l in breaches] != [("late", 1, FAILED_AT)] or "BREACH" not in text(r.config / "pilot-rollout-r" / "snapshots-late-verdict.txt"):
+        problems.append(f"late should journal a breach of the rollout once and keep the judge's words: {breaches}")
+    for name, want, first in (("ssh-fail-snapshots", 1, None), ("docker-down", 1, None), ("exchange-gone", 3, "LATE gone: ")):
+        (r.fake / name).touch()
+        rc, out, err = late()
+        if rc != want or (not out.startswith(first) if first else "LATE" in out or "FAIL late: " not in err):
+            problems.append(f"{name}: a host that does not answer is unread, never ok, and an exchange that does not run is gone: {rc} {out[-200:]} {err[-200:]}")
+        (r.fake / name).unlink()
     rc, out, err = late("other")
-    if rc != 1 or "LATE" in out or r.ssh_names() or (r.config / "pilot-rollout-other.jsonl").exists() or text(r.config / "pilot-rollout-r.jsonl") != journal:
-        problems.append(f"a rollout this box holds no record of should not read as ok, and late writes no journal line: {rc} {r.ssh_names()} {out[-200:]} {err[-200:]}")
+    if rc != 1 or "LATE" in out or r.ssh_names() or (r.config / "pilot-rollout-other.jsonl").exists() or [l for l in text(r.config / "pilot-rollout-r.jsonl").removeprefix(journal).splitlines() if '"event":"breach"' not in l]:
+        problems.append(f"a rollout this box holds no record of should not read as ok, and late journals nothing but a breach: {rc} {r.ssh_names()} {out[-200:]} {err[-200:]}")
     check("R.57", "the_late_reading_names_a_restart_or_a_failed_snapshot_after_the_rollout_closed", problems)
 
 
