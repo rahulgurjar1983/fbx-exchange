@@ -252,7 +252,7 @@ if [[ "$*" == *"bash -s"* ]]; then
   fi
   f="$FAKE/host/$phase/$name.txt"; [ ! -f "$FAKE/host/$phase/$name.$n.txt" ] || f="$FAKE/host/$phase/$name.$n.txt"
   [ -f "$f" ] || { echo "fake host: no $f" >&2; exit 3; }
-  cat "$f"
+  if [ "$name $phase" = "snapshots after" ] && [ "$(cat "$FAKE/clock" 2>/dev/null || echo 5000400)" -lt 5000400 ]; then awk '/^NEWEST_SNAPSHOT/ { $NF -= 1 } 1' "$f"; else cat "$f"; fi
   [ ! -e "$FAKE/io-after-$name" ] || cp "$FAKE/io-after-$name" "$FBX_PILOT_PROC/pressure/io"
   exit "$(cat "$FAKE/host/rc-$name" 2>/dev/null || echo 0)"
 fi
@@ -1947,9 +1947,10 @@ def roll_follow_up(rig):
     r.go()
     _, due = next_ask(r)
     (r.fake / "clock").write_text(f"{due - 60}\n")
+    answers(r, old_snapshot(r))
     rc, said, taken = asked(r, {"step": "F3"})
-    if rc != 75 or "not due" not in said or taken:
-        problems.append(f"F3 before 2 minutes past the next hour should exit 75 saying not due and ask the host nothing: {rc} {taken} {said[-200:]}")
+    if rc != 75 or "not due" not in said or len(taken) != 1:
+        problems.append(f"F3 before 2 minutes past the next hour should ask once and exit 75 saying not due: {rc} {taken} {said[-200:]}")
     (r.fake / "clock").write_text(f"{due}\n")
     boom = "2026 records snapshot failed: boom\n"
     long_line = "2026 records snapshot written: " + "x" * 1000000 + "\n"
@@ -2002,7 +2003,7 @@ def roll_follow_up_without_a_new_snapshot(rig):
         problems.append(f"with no snapshot of the new process yet and time left, F3 without --wait should read once and exit 75: {rc} {taken} {said[-200:]}")
     (r.fake / "clock").write_text(f"{due - 60}\n")
     rc, said, taken = asked(r, {"extra": ("--wait",)})
-    if rc != 1 or r.began("r", "U12") or "not from the new process" not in said or not taken or taken[0] < due or not began + 4200 <= taken[-1] <= began + 4230:
+    if rc != 1 or r.began("r", "U12") or "not from the new process" not in said or taken[1] < due or not began + 4200 <= taken[-1] <= began + 4230:
         problems.append(f"with no snapshot of the new process all --wait should ask until 70 minutes after U7 began, then fail F3: {rc} {[t - began for t in taken]} {said[-200:]}")
     rc, said, taken = asked(r, {"step": "F3"})
     if rc != 1 or len(taken) != 1:
@@ -2126,8 +2127,15 @@ def roll_all_waits_for_the_follow_up(rig):
     done = [s for s, e, x in r.steps() if e == "end" and x == 0]
     if rc != 0 or [s for s in ("F3", "U12") if s not in done] or "PASS all" not in said or r.began("r", "F1") or r.began("r", "F2"):
         problems.append(f"all --wait should wait for F3 alone and finish through U12: exit {rc}, {done[-5:]}, {said[-300:]}")
-    if len(taken) != 3 or not due <= taken[0] <= due + 30 or taken[-1] > due + 90:
-        problems.append(f"F3 should first ask 2 minutes after the next hour, then every 30 s, and end at the first snapshot of the new process: {[t - due for t in taken]}")
+    if len(taken) != 3 or taken[0] > due - 300 or not due <= taken[1] <= due + 30 or taken[-1] > due + 60:
+        problems.append(f"F3 should ask once at its start, then 2 minutes after the next hour, then every 30 s, and end at the first snapshot of the new process: {[t - due for t in taken]}")
+    x = RollRig(rig.tmp / "already-in")
+    x.go()
+    _, due = next_ask(x)
+    (x.fake / "clock").write_text(f"{due - 100}\n")
+    rc, said, taken = asked(x, {"extra": ("--wait",)})
+    if rc != 0 or len(taken) != 1 or taken[0] >= due or "PASS all" not in said:
+        problems.append(f"a snapshot the new process wrote before F3 began should end it at its first reading: {rc} {[t - due for t in taken]} {said[-200:]}")
     s = RollRig(rig.tmp / "wait-early")
     s.env["FBX_PILOT_FOLLOW_EVERY"] = "30"
     s.go()
