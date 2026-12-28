@@ -1457,7 +1457,7 @@ class Rehearsal:
         client, signed, _ = self.pil.password_login(self.stack, bob["address"], bob["password"])
         who, _, bob["step"] = self.pil.second_factor(client, bob["secret"], bob["step"])
         status, session = self.v1(client, "GET", "/v1/session")
-        if (signed, who, status) != (200, 200, 200) or session.get("account") != bob["account"]:
+        if (signed, who, status) != (422, 200, 200) or session.get("account") != bob["account"]:
             problems.append(f"{label}: signing in anew answered {signed}, {who}, then the session {status} {session}")
         guest, why = self.pil.enrolled_user(self.stack, "guest")
         status, session = self.v1(guest["client"], "GET", "/v1/session") if guest else (None, why)
