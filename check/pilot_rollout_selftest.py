@@ -5459,6 +5459,19 @@ def roll_open_sign_up_is_a_rollout_input(rig):
     check("R.25", "open_sign_up_is_a_reviewed_input_the_play_the_probe_and_the_comparison_follow", problems)
 
 
+def a_days_new_accounts_leave_room_in_the_book(rig):
+    budget = (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text()
+    day = {name: int(re.search(rf"^pub const {name}: u32 = ([0-9_]+);$", budget, re.M)[1].replace("_", "")) for name in ("OPEN_REGISTRATIONS_PER_DAY", "OPEN_EMAILS_PER_DAY")}
+    each = json.loads((AWS / "pilot-settings.json").read_text())["account_open_max"]
+    book = int(re.search(r"book_open_max \| default\(([0-9]+)\)", (AWS / "ansible" / "pilot-inputs.yml").read_text())[1])
+    problems = []
+    if not day["OPEN_REGISTRATIONS_PER_DAY"] * each < book:
+        problems.append(f"{day['OPEN_REGISTRATIONS_PER_DAY']} new accounts a day with {each} orders each fill the book of {book}")
+    if day["OPEN_EMAILS_PER_DAY"] > 100:
+        problems.append(f"{day['OPEN_EMAILS_PER_DAY']} emailed codes a day are more than the 100 of issue 619")
+    check("R.61", "one_days_new_accounts_with_every_order_they_may_hold_do_not_fill_the_pilots_book", problems)
+
+
 def limit_rig(tmp, name, **keys):
     r = RollRig(tmp / name)
     spec = json.loads(r.input.read_text())
@@ -7074,7 +7087,7 @@ def main():
                 roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
                 host_facts_reports_the_postgres_image_whatever_its_registry,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
-                roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
+                a_days_new_accounts_leave_room_in_the_book, roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
                 roll_compressed_snapshots_need_readers_in_the_running_release,
                 roll_pruned_snapshots_are_a_rollout_input, roll_pruned_snapshots_need_the_switch_readers_everywhere,
                 roll_host_journal_rules_are_read_and_anything_unknown_stops, roll_a_pilot_rules_host_needs_the_marker_everywhere_and_both_full_replays,
