@@ -328,7 +328,7 @@ def judge_rollback(f):
             out[check].append(f"{label}: not asked, an earlier start did not serve")
             continue
         if not stage["serving"]:
-            out[check].append(f"{label}: did not serve; its last lines: {stage['said']}")
+            out[check].append(f"{label}: did not serve, RestartCount {stage['restarts']}; its last lines: {stage['said']}")
             continue
         if not stage["served_s"] < bound:
             out[check].append(f"{label}: served {stage['served_s']:.1f} s after its process started, bound {bound:g} s")
@@ -1823,7 +1823,7 @@ def main():
                 if red:
                     die(f"the rollback stages turned {red} red")
         except NeverServed as e:
-            stopped = {"bound_s": bound, "stages": {"upgraded": {"serving": False, "said": str(e)}}, "access": {}, "log_bad": r.log_bad}
+            stopped = {"bound_s": bound, "stages": {"upgraded": {"serving": False, "said": str(e), "restarts": r.restarts()}}, "access": {}, "log_bad": r.log_bad}
             die(f"the rollback stages turned {report_rollback(judge_rollback(stopped))} red")
         finally:
             if args.record:
