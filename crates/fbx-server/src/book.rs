@@ -564,6 +564,25 @@ impl Book {
             PilotEvent::Kind(PilotKind::AttemptAuthorized { id, .. }) => {
                 Some(self.custody()?.withdrawal_account(*id)?)
             }
+            PilotEvent::Authorized { base, .. } => match base.as_ref() {
+                PilotKind::AttemptAuthorized { id, .. } => {
+                    Some(self.custody()?.withdrawal_account(*id)?)
+                }
+                PilotKind::PilotAccountEnrolled { .. }
+                | PilotKind::OwnerWalletAdded { .. }
+                | PilotKind::OwnerWalletRemoved { .. }
+                | PilotKind::OwnerWalletConfirmed { .. }
+                | PilotKind::AttemptResolved { .. }
+                | PilotKind::RailPaused { .. }
+                | PilotKind::RailResumed { .. }
+                | PilotKind::RailClosing { .. }
+                | PilotKind::FundingStop { .. }
+                | PilotKind::MarketHalt { .. }
+                | PilotKind::DepositsStop { .. }
+                | PilotKind::WithdrawalsStop { .. } => {
+                    return Err(WriterError::refused("not an attempt_authorized"));
+                }
+            },
             PilotEvent::Kind(PilotKind::AttemptResolved { id, .. }) => {
                 self.custody()?
                     .refuse_without_gas(*id, crate::ledgers::ETH_RESOLUTION_GAS_NEEDED)?;
@@ -642,7 +661,8 @@ impl Book {
             | PilotEvent::Deposit { .. }
             | PilotEvent::Prepared { .. }
             | PilotEvent::HouseAddress { .. }
-            | PilotEvent::Zr(_) => None,
+            | PilotEvent::Zr(_)
+            | PilotEvent::Authorized { .. } => None,
         };
         let before = account.map(|account| self.funds([account]));
         let mut next = self
@@ -652,7 +672,8 @@ impl Book {
         let unsigned = match pilot.as_ref() {
             PilotEvent::Kind(
                 PilotKind::FundingStop { .. } | PilotKind::AttemptAuthorized { .. },
-            ) => true,
+            )
+            | PilotEvent::Authorized { .. } => true,
             PilotEvent::Zr(zr) => matches!(zr.kind(), "sweep_requested" | "top_up_requested"),
             PilotEvent::Kind(_)
             | PilotEvent::Deposit { .. }
@@ -1689,7 +1710,8 @@ impl Book {
                 fbx_journal::PilotEvent::Kind(_)
                 | fbx_journal::PilotEvent::Deposit { .. }
                 | fbx_journal::PilotEvent::HouseAddress { .. }
-                | fbx_journal::PilotEvent::Zr(_) => {
+                | fbx_journal::PilotEvent::Zr(_)
+                | fbx_journal::PilotEvent::Authorized { .. } => {
                     return Err(WriterError::refused("not a withdrawal_prepared"));
                 }
             },

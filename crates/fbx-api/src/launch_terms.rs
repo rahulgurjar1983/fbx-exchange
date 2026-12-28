@@ -3,8 +3,8 @@
 //! The file is opened once, without following a link and without waiting on a FIFO, and every
 //! check runs on that open file: a regular file, owned by the process's user, with no group or
 //! other access, at most [`fbx_budget::LAUNCH_TERMS_MAX`] bytes. Its bytes are then read from
-//! the same descriptor, and decoded by [`Custody::from_launch_terms`]. A mainnet rail is
-//! refused: a mainnet journal's launch is the ceremony's (spec 1p).
+//! the same descriptor, and decoded by [`Custody::from_launch_terms`]. A mainnet rail is accepted
+//! only under Money v0 (plan 1zzh V18); a mainnet journal's launch is the ceremony's (spec 1p).
 //!
 //! [`judge`] then says how the writer starts against the journal's record at `seq` 1. The
 //! binary judges twice: before the lease for early errors, and again under the lease, before
@@ -121,7 +121,7 @@ pub fn read(opened: Opened) -> Result<Custody, String> {
         ));
     }
     let terms = Custody::from_launch_terms(&bytes).map_err(|e| format!("{SETTING} {path}: {e}"))?;
-    if terms.is_mainnet() {
+    if terms.is_mainnet() && terms.check_money_v0().is_err() {
         return Err(format!(
             "{SETTING} launches test journals only: {path} names a mainnet rail"
         ));
@@ -311,6 +311,187 @@ mod tests {
             assert!(
                 refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
                 "{what} is refused by the writer for its pilot rules: {refused}"
+            );
+        }
+        money_v0_is_the_one_launchable_pilot_journal(&staged);
+    }
+
+    /// Plan 1zt decision 12 as plan 1zzh amends it.
+    ///
+    /// While a kill switch's effect is staged, a declared Money v0 terms file is the one
+    /// pilot-rules launch taken, and every other form of it is refused.
+    fn money_v0_is_the_one_launchable_pilot_journal(staged: &str) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let declared = super::read(
+            super::open(&write_terms(dir.path(), "money.json", &money_terms(true))).expect("opens"),
+        )
+        .unwrap_or_else(|e| panic!("the one stated exception, a declared Money v0 file: {e}"));
+        declared
+            .check_money_v0()
+            .expect("the exception is the declared profile");
+        fbx_server::pilot_launch_refusal(&declared)
+            .expect("the writer takes the declared Money v0 launch");
+        let with_faucet = {
+            let mut terms = money_terms(true);
+            terms["faucet_assets"] = serde_json::json!(["BTC", "USDT"]);
+            terms
+        };
+        let below_minimum = {
+            let mut terms = money_terms(true);
+            terms["limits"]["BTC"]["day"] = serde_json::json!("9999");
+            terms
+        };
+        for (what, terms) in [
+            ("the Money v0 caps without the profile", money_terms(false)),
+            ("a Money v0 file with a faucet list", with_faucet),
+            (
+                "a Money v0 file with a withdrawal cap below its rail's minimum",
+                below_minimum,
+            ),
+        ] {
+            let path = write_terms(dir.path(), "other.json", &terms);
+            match super::read(super::open(&path).expect("opens")) {
+                Ok(terms) => panic!(
+                    "{what} launches while the oracle checks the mainnet vectors at {staged}: {terms:?}"
+                ),
+                Err(refused) => assert!(
+                    refused.contains("Money v0") || refused.contains("launches test journals only"),
+                    "{what} is refused for the Money v0 profile: {refused}"
+                ),
+            }
+        }
+        let (_, launch) = fbx_journal::Chain::launch_format_2(
+            fbx_journal::Generation::new(1),
+            fbx_journal::UtcMicros::new(1_793_836_800_000_000),
+            2,
+            declared,
+        )
+        .expect("the Money v0 launch record");
+        let record = fbx_journal::Record::parse_line(&launch.to_line().expect("line"))
+            .expect("the launch line parses again");
+        let fbx_journal::Body::Launch {
+            custody: Some(decoded),
+            ..
+        } = &record.body
+        else {
+            panic!("a format-2 launch")
+        };
+        let refused = fbx_server::pilot_launch_refusal(decoded).expect_err(&format!(
+            "a decoded Money v0 launch record launches while the oracle checks the mainnet vectors at {staged}"
+        ));
+        assert!(
+            refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
+            "{refused}"
+        );
+    }
+
+    fn write_terms(
+        dir: &std::path::Path,
+        name: &str,
+        terms: &serde_json::Value,
+    ) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, terms.to_string()).expect("written");
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("owner-only");
+        path
+    }
+
+    fn money_terms(profile: bool) -> serde_json::Value {
+        let mut terms = serde_json::json!({
+            "limits": {
+                "BTC": {"ceiling": "2100000000000000", "day": "50000", "deposit_day": "50000", "exchange_day": "50000", "net": "50000"},
+                "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+                "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+                "USDT": {"ceiling": "1000000000000000000", "day": "20000000", "deposit_day": "20000000", "exchange_day": "20000000", "net": "20000000"},
+            },
+            "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}},
+            "operators": [
+                "792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964",
+                "e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683",
+            ],
+            "rails": [
+                {"minimum": "10000", "rail": "BTC/bitcoin", "token": null},
+                {"minimum": "0", "rail": "ETH/ethereum", "token": null},
+                {"minimum": "1000000", "rail": "USDT/ethereum", "token": fbx_journal::TETHER_CONTRACT},
+            ],
+        });
+        if profile {
+            terms["money_v0"] = serde_json::json!({"accounts": 1, "signer": "manual"});
+        }
+        terms
+    }
+
+    #[test]
+    fn a_money_v0_terms_file_is_accepted_and_another_mainnet_file_is_refused() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let money = write_terms(dir.path(), "money.json", &money_terms(true));
+        let terms = super::read(super::open(&money).expect("opens")).expect("Money v0 terms");
+        assert!(terms.is_money_v0(), "the file selects Money v0");
+        let other = write_terms(dir.path(), "mainnet.json", &money_terms(false));
+        let refused = super::read(super::open(&other).expect("opens"))
+            .expect_err("mainnet terms outside Money v0 are refused");
+        assert!(refused.contains("launches test journals only"), "{refused}");
+    }
+
+    #[test]
+    fn a_money_journal_restarts_only_with_its_own_terms() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let read = |name: &str, terms: &serde_json::Value| {
+            super::read(super::open(&write_terms(dir.path(), name, terms)).expect("opens"))
+                .expect("Money v0 terms")
+        };
+        let terms = read("money.json", &money_terms(true));
+        let (_, launch) = fbx_journal::Chain::launch_format_2(
+            fbx_journal::Generation::new(1),
+            fbx_journal::UtcMicros::new(1_793_836_800_000_000),
+            2,
+            terms.clone(),
+        )
+        .expect("the Money v0 launch record");
+        let journal = fbx_journal::Record::parse_line(&launch.to_line().expect("line"))
+            .expect("the launch as the journal holds it");
+        assert_eq!(
+            super::judge(Some(&terms), Some(&journal)),
+            Ok(super::Start::AsBefore),
+            "the same file replays"
+        );
+        assert_eq!(
+            super::judge(None, Some(&journal)),
+            Ok(super::Start::AsBefore),
+            "no file replays the journal's own launch"
+        );
+        let other_key = {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key();
+            let key = fbx_journal::OperatorKey::from_bytes(key.to_bytes()).to_string();
+            let first = money_terms(true)["operators"][0]
+                .as_str()
+                .expect("a key")
+                .to_owned();
+            let mut keys = [first, key];
+            keys.sort();
+            let mut file = money_terms(true);
+            file["operators"] = serde_json::json!(keys);
+            file
+        };
+        let lowered = |asset: &str, limit: &str, value: &str| {
+            let mut file = money_terms(true);
+            file["limits"][asset][limit] = serde_json::json!(value);
+            file
+        };
+        for (what, changed) in [
+            ("BTC day lowered", lowered("BTC", "day", "40000")),
+            ("USDT net lowered", lowered("USDT", "net", "10000000")),
+            ("another operator key", other_key),
+        ] {
+            let changed = read("changed.json", &changed);
+            assert_eq!(
+                super::judge(Some(&changed), Some(&journal)),
+                Err(format!(
+                    "{} differs from the journal's launch",
+                    super::SETTING
+                )),
+                "{what}"
             );
         }
     }

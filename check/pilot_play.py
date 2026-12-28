@@ -1262,6 +1262,18 @@ def terms_mounts(model):
     return (exchange.get("environment") or {}).get("FBX_LAUNCH_TERMS"), [v for v in exchange.get("volumes") or [] if v.get("target") == TERMS_TARGET]
 
 
+def bind_mount(mount):
+    out = dict(mount)
+    bind = dict(out.get("bind") or {})
+    if bind.get("create_host_path") is not True:
+        bind.pop("create_host_path", None)
+    if bind:
+        out["bind"] = bind
+    else:
+        out.pop("bind", None)
+    return out
+
+
 def unit_follows_host_env(run, image, problems):
     custody = [t for t in play_tasks() if t.get("name") == "The custody overlay in the stack's unit"]
     if len(custody) != 1:
@@ -1323,7 +1335,7 @@ def terms_follow_the_hosts_file(run, image, play_problems):
                 continue
             want = [{"type": "bind", "source": str(secrets_dir / "launch-terms.json"), "target": TERMS_TARGET, "read_only": True,
                      "bind": {"create_host_path": False}}]
-            if setting != TERMS_TARGET or mounted != want:
+            if setting != TERMS_TARGET or [bind_mount(m) for m in mounted] != [bind_mount(m) for m in want]:
                 problems.append(f"with {label} the exchange gets FBX_LAUNCH_TERMS {setting!r} and {mounted}, not {TERMS_TARGET} and {want}")
         stand_in = tmp / "stand-in.yaml"
         stand_in.write_text(yaml.safe_dump({"services": {"exchange": {"image": f"{run}-play", "network_mode": "none",

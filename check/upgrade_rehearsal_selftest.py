@@ -219,9 +219,9 @@ def wiring():
     for event in ("schedule", "workflow_dispatch"):
         chosen, selected, skip, why = ci_classes.decide(event, [], classes, paths)
         need("upgrade-rehearsal" in selected and "upgrade-rehearsal" not in skip, f"a {event} run runs the rehearsal")
-    daily = (ROOT / ".github" / "workflows" / "upgrade-snapshots.yml").read_text()
-    need("run: python3 -I check/upgrade_rehearsal.py --prune" in daily,
-         "the daily upgrade-snapshots workflow runs the S2b rehearsal (plan 1zz S2b row 7, U28-U32)")
+    snapshots = (ROOT / ".github" / "workflows" / "upgrade-snapshots.yml").read_text()
+    need("run: python3 -I check/upgrade_rehearsal.py --prune" in snapshots,
+         "the upgrade-snapshots workflow runs the S2b rehearsal (plan 1zz S2b row 7, U28-U32)")
     text = (ROOT / "deploy" / "aws" / "pilot-release").read_text() if (ROOT / "deploy" / "aws" / "pilot-release").exists() else ""
     need(re.fullmatch(r"[0-9a-f]{40}\n", text) is not None, "deploy/aws/pilot-release holds one commit")
 
@@ -1021,17 +1021,30 @@ def a_counted_start_fails_closed_on_a_reset_or_autovacuum():
         need(why and says in why[0], f"U22 fails on a {name}, naming it: {why}")
 
 
-def scheduled_snapshots_run():
+def snapshots_run():
     wf_path = ROOT / ".github" / "workflows" / "upgrade-snapshots.yml"
-    need(wf_path.is_file(), "the snapshot stages run in their own scheduled workflow, upgrade-snapshots.yml")
+    need(wf_path.is_file(), "the snapshot stages run in their own workflow, upgrade-snapshots.yml")
     if not wf_path.is_file():
         return
     wf = wf_path.read_text()
-    need(re.search(r'^  schedule:\n    - cron: "[0-9]+ [0-9]+ \* \* \*"$', wf, re.M) is not None, "the workflow runs daily on a cron")
+    triggers = wf[wf.index("on:\n"):wf.index("\npermissions:")]
+    need(re.fullmatch(r"on:\n  workflow_dispatch:\s*", triggers) is not None,
+         f"the workflow runs only by hand (workflow_dispatch), not on a nightly schedule: {triggers!r}")
     need("python3 -I check/upgrade_rehearsal.py --snapshots" in wf, "the workflow runs the rehearsal's snapshot stages")
     need("python3 -I check/upgrade_rehearsal.py --switch" in wf, "the workflow runs the rehearsal's switch stages")
-    need("python3 -I check/upgrade_rehearsal_selftest.py" in wf, "the workflow runs this selftest first")
+    need("upgrade_rehearsal_selftest.py" not in wf, "the workflow leaves this selftest to ci.yml's upgrade-rehearsal job, so ci.yml is not a snapshot input")
     need("github.ref == 'refs/heads/main'" in wf, "the workflow runs on main only")
+    ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = ci_text[ci_text.index("\n  upgrade-rehearsal:\n"):]
+    job = job[:job.index("\n  ci-gate:\n")] if "\n  ci-gate:\n" in job else job
+    for where, text, stage in (("upgrade-snapshots.yml", wf, "--snapshots"), ("upgrade-snapshots.yml", wf, "--switch"), ("upgrade-snapshots.yml", wf, "--prune"),
+                               ("ci.yml's upgrade-rehearsal job", job, "--plants")):
+        need(f'python3 -I check/upgrade_rehearsal.py {stage} --from "$FBX_UPGRADE_FROM"' in text,
+             f"{where} upgrades from the release the pilot's last stack deployment names, not deploy/aws/pilot-release ({stage})")
+    for where, text in (("upgrade-snapshots.yml", wf), ("ci.yml's upgrade-rehearsal job", job)):
+        need("python3 -I deploy/aws/rollout/pilot_release.py" in text, f"{where} asks deploy/aws/rollout/pilot_release.py for the release")
+        need('echo "::notice title=upgrade-from::$from"' in text, f"{where} leaves the release it upgrades from as an upgrade-from notice the gate reads")
+        need("deployments: read" in text and "GH_TOKEN: ${{ github.token }}" in text, f"{where} reads the deployments with its own token")
     need("pull_request" not in wf, "no pull request starts it")
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     need("--snapshots" not in ci, "the pull request workflow never runs the snapshot stages")
@@ -1124,11 +1137,11 @@ def main():
     the_older_readers_log_keeps_its_streams_apart()
     a_counted_start_excludes_the_rehearsals_own_reads()
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
-    scheduled_snapshots_run()
+    snapshots_run()
     records_a_real_play()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
-    print(f"PASS: upgrade_rehearsal judges a clean upgrade green and turns exactly the named checks red for each planted break, takes only a tracked full commit that is an ancestor of the candidate, and is wired as a scheduled-only CI job ({total} cases)")
+    print(f"PASS: upgrade_rehearsal judges a clean upgrade green and turns exactly the named checks red for each planted break, takes only a tracked full commit that is an ancestor of the candidate, and is wired as a scheduled-only CI job, the snapshot workflow running only by hand ({total} cases)")
 
 
 if __name__ == "__main__":

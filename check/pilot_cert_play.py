@@ -183,12 +183,14 @@ class Host:
         if up.returncode != 0:
             fail("the test's instance metadata answer did not start")
         self.sh("echo '127.0.0.1 snapshot.ubuntu.com' >> /etc/hosts")
-        repo = stage_packages()
-        self.sh("install -d -m 0755 /var/lib/fbx-test/apt-repo && rm -f /etc/apt/sources.list.d/ubuntu.sources")
-        docker("cp", "-L", f"{repo}/.", f"{self.name}:/var/lib/fbx-test/apt-repo")
-        self.sh("printf 'deb [trusted=yes] file:/var/lib/fbx-test/apt-repo ./\\n' > /etc/apt/sources.list.d/fbx-test.list")
+        self.apt_repo(stage_packages())
         self.sh("printf '[cert_custody]\\nlocalhost ansible_connection=local ansible_python_interpreter=/usr/bin/python3\\n' > /etc/fbx-test/inventory")
         self.sh(f"install -d -m 0755 {RESOLVED_DIR} && cat > {RESOLVED_DIR}/00-image.conf && systemctl restart systemd-resolved", stdin=IMAGE_RESOLVED)
+
+    def apt_repo(self, repo):
+        self.sh("install -d -m 0755 /var/lib/fbx-test/apt-repo && rm -f /etc/apt/sources.list.d/ubuntu.sources && rm -rf /var/lib/apt/lists")
+        docker("cp", "-L", f"{repo}/.", f"{self.name}:/var/lib/fbx-test/apt-repo")
+        self.sh("printf 'deb [trusted=yes] file:/var/lib/fbx-test/apt-repo ./\\n' > /etc/apt/sources.list.d/fbx-test.list")
 
     def invocations(self, *units):
         r = self.sh(" && ".join(f"systemctl show -p InvocationID --value {u}" for u in units), check=False)

@@ -282,6 +282,18 @@ bash deploy/aws/pilot-tf.sh output
 
 Expected: `apply` ends `Apply complete!`; a second plan exits 0.
 
+### Automatic applies and drift
+
+`.github/workflows/infra-pilot.yml` runs on the `fbx-deploy` runner, in the `deploy-pilot` queue, so
+it never overlaps a rollout. A push to main that touches the module or `pilot-tf.sh` runs
+`deploy/aws/tf-auto.sh plan`, then `apply`. The plan is judged by `deploy/aws/pilot-plan-class.py`.
+Only a plan judged `safe` is applied, from its saved file, and the next plan must then be empty. Any
+other change stops the run and opens a `deploy-halt` issue. That issue holds every automatic deploy
+until it is closed. To clear it, run the steps above by hand from the same commit, then close the
+issue. Each day the same plan runs, and never applies. A plan that is not empty opens or updates the
+one `infra-drift` issue; an empty plan closes it. The log and the issues show only counts, resource
+types and names. The full plan JSON stays in `$HOME/.config/fbx/pilot-auto/` on the runner.
+
 ### Activate the cost tag
 
 The budget counts only costs tagged `fbx-part=records`, and AWS shows a new tag key to Billing up to
@@ -921,9 +933,151 @@ the reason and the script's answer in its `begin` line.
 `upgrade-rehearsal`: it builds the release the pilot runs, named by the one commit in
 `deploy/aws/pilot-release`, and the commit under test, starts the first on volumes, stops it with
 the volumes kept, starts the second on them, and compares 15 named checks, then plants six breaks
-and needs each red. A pull request never runs it. After a rollout, change `deploy/aws/pilot-release`
-to the commit now live in a pull request of its own (docs class, no other job runs). To run it by
+and needs each red. A pull request never runs it. Automatic deploys record the live release as GitHub
+deployments, not in this file, so it can name an older release than the pilot runs; to rehearse from
+the live one, change it in a pull request of its own (docs class, no other job runs). To run it by
 hand on an idle box: `python3 -I check/upgrade_rehearsal.py --plants` (not between 10:30 and 13:30 AEDT).
+
+### Automatic deploys: every merge to main deploys itself
+
+Every push to `main` runs CI in full. When CI or `upgrade-snapshots` ends green on `main`, and every
+15 minutes, `.github/workflows/deploy-pilot.yml` runs `deploy/aws/auto-deploy.sh` on the runner
+labelled `fbx-deploy`. Runs go one at a time. Merges that land during a deploy collapse into the
+newest commit, so not every commit between them is deployed. The script:
+
+- stops quietly while an open issue carries the label `deploy-halt` (issues titled
+  `deploy-halt (plan):` from before this rule are ignored, never closed or edited by the runner);
+- reads the newest `pilot` deployment first. If it ended `failure` or `error`, or still shows in
+  progress, the run needs a closed `deploy-halt` issue whose title names `[rollout <id>]`. With none, it
+  opens one and stops;
+- deploys `main`'s head from the last successful stack deployment, read across every page of the
+  deployments. A deployment's kind is the first word of its `success` status description, `stack`
+  or `page`. The pointer file `deploy/aws/pilot-release` counts only before the first deployment,
+  and only once `pilot-rollout.sh <id> runs <commit>` confirms the host runs it. Otherwise the run
+  opens a `deploy-halt (bootstrap)` issue and classes, rehearses and deploys nothing;
+- classifies the change first with `deploy/aws/rollout/auto_input.py`, passing `--page-live` when a page
+  release is live on top of the last stack deployment, so the stack input lists the task that removes
+  it. With no BLOCKING stop `auto_input.py` answers `AUTO page` or `AUTO stack` and one `NOTE <name>:
+  <why>` line per REVIEWED stop; any BLOCKING stop answers `PLAN <name>,<name>` with one `<name>:
+  <why>` line per name below and stops;
+- for a page-only change, asks only the page evidence (`ci_release_evidence.sh page`). If that says
+  the full path is needed, the change deploys as a stack. If `page-release.sh` itself exits 3, the
+  page deployment is marked `inactive` and the change goes through the stack path below from its
+  evidence checks, with its own deployment record, before any stack rollout;
+- after a failure a person resolved (a closed halt for the newest deployment), reads the page state
+  from the host with the read-only `pilot-rollout.sh <id> page-state` (the host's `page.env`) instead
+  of the deployment history, and passes `--page-live` only when it names a page release;
+- for a stack change, deploys only when `needs-snapshots` answers `no`. On `yes`: a snapshot run on
+  the head that is queued or running prints `WAIT`. If the newest finished run failed or was
+  cancelled, the run ends 1. A successful run that this deploy started, still within the 36-hour
+  freshness limit, but that still does not cover the release also ends the run 1. Otherwise one new
+  run starts and the run prints `WAIT`; that includes a successful dispatch that is now older than
+  the freshness limit. Then the stack needs the CI evidence gate;
+- pending CI prints `WAIT`; failed CI ends the run 1 with no halt, so a later green commit may deploy;
+- asks `pilot-rollout.sh <id> idle`, which runs only the box checks. A busy box prints
+  `WAIT idle <code>` (`timeshift-window`, `timeshift`, `io-pressure`, `containers`, `horizon` or
+  `busy`). The run then ends with nothing recorded, and the 15-minute schedule tries again. `horizon`
+  means the longest path (U5, U6 and W8 bounds, then F3) would reach the 10:30 to 13:30 Sydney window;
+- runs `pilot-rollout.sh <id> all <head> <input> --wait`, or `page-release.sh` for a page-only change;
+- records the deployment as in progress, then success, failure, or inactive for a decline (below).
+
+The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, `<step> SKIP`,
+`<step> STOP exit <n>`, `<step> DECLINED` from the rollout, for the step ids listed in `auto-deploy.sh` (every step
+`pilot-rollout.sh` dispatches, and `page-release`), and the script's own fixed lines (`WAIT`, `AUTO`, `PLAN`,
+`NOTE`).
+The full log stays on the deploy runner in `~/.local/state/fbx-deploy/<id>.log`, mode 600 in a
+directory of mode 700.
+
+Any failure, an F1 to F3 breach among them, records the deployment as failed. It also opens a
+`deploy-halt` issue. That issue carries the rollout id, the failing step, a reason code, the run link
+and the log path, and no output of any tool. Nothing retries or rolls back. The issue blocks every
+later deploy until a person closes it.
+
+A decline is not a failure. The steps before the play are the ones `all` runs before W8: U1, U2,
+U3, C1, W1, U4, U5, U6 and C2. W8 runs the play. When `all` stops at one of them, it drops its own
+host lock (`lock.sh drop rollout-<id>`) and prints `DECLINED <step>: <reason>` after the FAIL and
+STOP lines. `LOCK none` also counts, for a stop before U1 took the lock. If another owner holds the
+lock, or the host does not answer, it prints `NOT DECLINED <step>: ...` and the stop is a failure.
+A U1 stop that says the host is not what the records say is a failure too, a blocking halt, never a
+decline. These are the U1 refusals that start `live is not the release` or `the host's host.env names
+an image variable` (`runs_from`), that start `the host does not say` (`readers_first` on
+`compressed_snapshots`, `rules_first` on `journal_rules` and `ambiguous_not_paid`), and that end
+`the owner decides` (`rules_first` on an ambiguous `not_paid`, `page_kept` on a `page.env` with no
+page commit or with an image that is not ECR's for it). So are the `page_kept` refusals that start
+`the host runs no page release`, `the host runs a page release` or `the pilot's page runs`, and the
+`rules_first` refusals that contain `, but its writer image` or `, but its FBX_EXCHANGE_IMAGE is not
+an fbx-exchange image named by its digest`. U1 prints `NOT DECLINED U1: the host is not what the
+records say`; it took no lock, so there is none to drop. Every other stop before W8 declines: it
+leaves the host untouched, and what it says about the host matches the records or is a check on
+this box, the commit or the input. Some of those U1 refusals no retry can fix, such as a release
+without the readers or a capability marker it needs, or an input whose tasks do not match the diff.
+They are retried under the back-off below with only the non-blocking notice, by design: the fix is a
+new head, and a new head starts with no back-off.
+A stop at or after W8 keeps the lock, as before, and so does a stop at U5, U6 or C2 once W8
+has begun in that rollout's record, as when a resume follows a failed W8. When the rollout's last step line is that
+`DECLINED` line, right after the `STOP` of the same step, `auto-deploy.sh` records the deployment
+`inactive`. The description is `declined <id> at <step>: <code>`, where the code is `io-pressure`,
+`timeshift-window`, `timeshift`, `containers`, `stale-before-record` or `refused`; no tool text
+goes to GitHub. It opens no halt and ends 0, and the next run tries the head again with a new id.
+The rollout journals a `declining` event before it asks the host to drop the lock, and a `declined`
+event once the drop is done, so a kill between the two still leaves a record that refuses a resume.
+That rollout id never runs again: `all`, any step from U1 to W8 or U9 run by itself, and every step
+that takes the host lock refuse it and say to start a new rollout id, because the host may have
+changed since its U1 and it may no longer hold the lock. Its STOP line says so too, and so does C2's
+stale-record refusal before W8. After a `NOT DECLINED` stop (only `declining` journaled), a person
+checks the host lock before a new rollout id starts.
+A declined deployment is never a release, for `auto-deploy.sh` and for `pilot_release.py` alike, and
+it does not end the pointer-file bootstrap. It is not the newest deployment either: after a failure a
+person resolved, a decline leaves it resolved, so the next run still reads the page state from the host. After
+three declines in a row of one head, the run opens one `deploy-plan` issue titled
+`deploy-plan: <sha12> declined three times`. Later declines update its body with the count. It
+blocks nothing, and the runs go on trying, with a back-off so that a decline that persists does not
+leave a new backup directory on the host every 15 minutes: after one decline of a head the next run
+tries at once; after two or more in a row it prints `WAIT decline back-off: ...`, ends 0 and starts
+nothing until `decline_wait_s` (1800 s) has passed since the newest decline's status was created,
+doubling with each further decline up to `decline_wait_max_s` (21600 s, 6 hours). The bounds are
+named at the top of `auto-deploy.sh`, and the count and time come from the deployment records alone.
+A new head starts with no back-off.
+
+There is no acceptance step after merge. `auto_input.py` splits every stop by name alone:
+REVIEWED stops are `stack-unit`, `sshd`, `chrony`, `resolver` and any `host-commands:*`; the deploy
+goes on with no person and prints a `NOTE <name>: <why>` line for each, in the run log and in the
+deployment record's payload under `reviewed_stops` (one `{name, why}` per stop, untruncated); the
+deployment description keeps `stack rollout <id>` or `page rollout <id>` and the count of reviewed
+stops. Every other stop is BLOCKING (record-format and any
+`record-format:*`, launch-terms, wipe, sign-up, unclassifiable-*, removed-setting:*,
+unplaced-setting:*, edited-migration:*, non-additive-migration:*, unclassed-task:*,
+protected-line:*, pilot-settings:*, first-backup, and any future name). A BLOCKING stop answers
+`PLAN <names>` with its why lines and stops; the runner opens one issue per head and kind labelled
+`deploy-plan`, titled `deploy-plan: <sha12> cannot deploy` for a PLAN, with the why lines and that
+the only way on is a pull request that removes the cause. An open `deploy-plan` issue of the same
+kind and head stops a second one; any other open `deploy-plan` issue never stops a run: every run
+classifies main's head afresh, and the runner closes no issue. A classifier error before launch
+(any exit other than 0 or 3, or a `PLAN` outside the names contract) opens its own per-head issue
+titled `deploy-plan: <sha12> input error`. If the `deploy-plan` label or issue cannot be created,
+the run ends non-zero with one line saying which call failed and launches nothing.
+
+Pull request CI runs the same classifier on merge-base..head in both page states in the `docs` job:
+a BLOCKING stop fails the job and prints its `PLAN` and why lines; `AUTO` and `NOTE` lines go to
+the step summary. A blocked head is fixed by a pull request. An intended wipe, sign-up opening or
+other BLOCKING change still goes by the hand rollout with a declared input and the owner's yes, as
+today. Legacy `deploy-halt (plan):` issues are ignored and never closed, edited or relabelled by the
+runner; failure halts (`deploy-halt`, non-plan) are unchanged and block until a person closes them.
+
+Two recorded gaps: a pull request that restores a BLOCKING change already on main fails the CI
+step on its own diff; a first page-only release with no stack record strands the baseline.
+
+After a person recovers the host by hand, record what it runs, then close the issue:
+
+```
+gh api -X POST "repos/{owner}/{repo}/deployments/<id>/statuses" -f state=success -f environment=pilot -f description="stack <rollout id>"
+gh api "repos/{owner}/{repo}/deployments?environment=pilot&per_page=5"
+```
+
+The control on the deploy runner is its runner group. The group allows only `deploy-pilot.yml` and
+`infra-pilot.yml` at `refs/heads/main` of this repository. Read it back with
+`gh api orgs/<org>/actions/runner-groups/1`. `check/ci_jobs.py` is a second line: no other
+workflow may name `fbx-deploy` or ask for labels that runner could match.
 
 **An upgrade rollout is one command (plan 1zv).** From the owner's box, with the config directory
 and `AWS_PROFILE=fbx-pilot`, and a clean checkout detached at the commit:
@@ -933,6 +1087,69 @@ set -a; . ~/.config/fbx/env-host-gh.env; set +a
 deploy/aws/pilot-rollout.sh <rollout id> probe
 deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json
 ```
+
+**A page-only change is one command too: the page release.** Use it when a commit on `main` changes
+only the page's own files since what the pilot runs. It needs no input file and no pull request. It
+never restarts the exchange and never touches the database, the journal, backups or snapshots. Run it
+from a clean checkout with `AWS_PROFILE=fbx-pilot` and the GitHub token set, as above:
+
+```
+deploy/aws/page-release.sh <commit>
+```
+
+The files a page release may change are listed in `check/ci_release_evidence.py` (`PAGE_FILES`):
+`index.html`, `app.js`, `app.css`, the icon and logos and `vendor/qrcode.js` under `deploy/front/site`.
+`README.md`, `specs/*.md` and the page's browser checks (`check/page_e2e/*.py`) may change too, as
+the pilot never reads them. Any other path since the commits the pilot's exchange and page run means
+exit 3, "use the full rollout". That includes `openapi.json` (the route check and `openapi_check.py`
+read it), `docs/` and `llms.txt` (`openapi_check.py` checks them against the server),
+`terms/` (it states what the server does) and `deploy/aws/pilot-release`.
+
+It refuses (exit 1) unless the pull request that made the commit, or a FULL run on it, passed
+`page-main` and `page-funds` on the same page job inputs as the commit: `crates`, the Rust build
+files, `deploy/` (not `aws`, `pilot`, `pilot-cert`, `staging` or `recovery`) and the page checks. If
+main moved under the pull request, start a FULL run on the commit and run the command again.
+
+It takes the host lock `/opt/fbx/release.lock` first. A full rollout takes the same lock as
+`rollout-<rollout id>` at U1, holds it again at each step that changes the host (U3, U4, U6, W8,
+U9) and drops it at U12. `W8 <commit>` without an input file takes it before the play and drops it
+when it passes. So a page release refuses while a rollout is open, a second rollout refuses while
+the first is open, and a rollout refuses while a page release runs. A failed step keeps the lock,
+and so does a page release whose rollback did not prove (exit 2). U1 takes the lock only after its
+own checks pass. When a W8 failed and the stack was recovered by hand, the later rollout cannot pass
+U1 while the failed rollout's lock is held: drop that lock first, then run the later rollout, and
+close the failed one as superseded after it. Drop a lock only when no rollout or page release is
+running. Read the owner first, then drop exactly that owner:
+
+```
+ip="$(deploy/aws/pilot-tf.sh output -raw exchange_public_ip)"
+s=(ssh -i ~/.config/fbx/try-host-ssh -o UserKnownHostsFile=~/.config/fbx/pilot-exchange-known_hosts -o StrictHostKeyChecking=yes "admin@$ip")
+"${s[@]}" sudo -n cat /opt/fbx/release.lock
+"${s[@]}" sudo -n bash -s -- drop <owner> < deploy/aws/rollout/host/lock.sh
+```
+
+A `rollback` (R1 wipes the host) leaves `/opt/fbx/release.lock`; drop it as above before the next
+rollout. Never run a bare `W8 <commit>` with the id of an open rollout: it drops that rollout's lock
+when it passes. Ctrl-C on a page release before the switch drops its lock; after the switch began it
+keeps it, as the host is in an unknown state, so drop it by hand once the front is checked.
+
+The first full rollout after a page release must list the task "A rollout runs its own front image,
+so no page release outlives it" in its input's `expected_changed_tasks`, and no other rollout may
+list it. U1 and W8 refuse the input otherwise, before anything changes. A page release also needs
+ECR to keep the front image of the page it put on the host, which `page_kept` checks.
+
+Then it builds and pushes the front image alone, writes `/opt/fbx/page.env` on the host and makes
+only the `front` container again. Before that it checks that every container runs what the Compose
+files and settings give, with the image's own user where the files name none, and that no container
+is missing or left over. If Compose fails, it puts `page.env` back as it was. It proves that `/` and
+every address the built `index.html` loads answer 200 with `Cache-Control: no-cache`, byte for byte
+what the image build makes, and that every route in `deploy/aws/rollout/routes.json` answers. If a
+proof fails, it puts the previous front image back, proves that too and exits 1 with `ROLLED BACK`.
+Exit 2 means the rollback did not prove, and the owner decides. Each run adds one line to
+`~/.config/fbx/pilot-page-releases.jsonl`. At U1 a full rollout refuses a commit that does not hold
+the page release, and its play removes `page.env`, so the rollout's own front image takes over. The
+first page release needs a full rollout of a commit that holds this command, so that the host's unit
+reads `/opt/fbx/page.env`.
 
 **Before upgrading any pilot-rules journal (a mainnet or rehearsal journal) to a release with
 plan 1zs's unprepared age, scan it.** A preparation more than 60 minutes of record time after its

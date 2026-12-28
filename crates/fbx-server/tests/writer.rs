@@ -11773,6 +11773,204 @@ async fn a_snapshot_of_an_unprepared_authorization_after_a_step_back_is_written_
     );
 }
 
+/// Withdrawal 27's authorizations as the BTC rail's watch answers them: each one's time and
+/// high-water time.
+fn w27_watched_times(writer: &Writer) -> Vec<(Option<UtcMicros>, Option<UtcMicros>)> {
+    writer
+        .watch("BTC/bitcoin")
+        .withdrawals
+        .into_iter()
+        .find(|w| w.id == 27)
+        .and_then(|w| w.authorizations)
+        .expect("withdrawal 27's authorizations")
+        .iter()
+        .map(|a| (a.time, a.time_high))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_watch_high_water_time_advances_on_later_records_and_stops_once_prepared() {
+    let w = world().await;
+    let records = mainnet_journal();
+    let authorized = records[28].time;
+    let at = |minutes: u64| UtcMicros::new(authorized.get() + minutes * 60 * 1_000_000);
+    let mut writer = mainnet_writer(&w, 29).await;
+    writer
+        .clock_sample(at(10), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("an unrelated record 10 minutes after the authorization");
+    assert_eq!(
+        w27_watched_times(&writer),
+        vec![(Some(authorized), Some(at(10)))],
+        "a later record moves the high-water time and not the time"
+    );
+    let Body::Custody(preparation) = records[29].body.clone() else {
+        panic!("the fixture's preparation");
+    };
+    writer
+        .prepared(preparation, at(15))
+        .await
+        .expect("the preparation 15 minutes after the authorization");
+    assert_eq!(
+        w27_watched_times(&writer),
+        vec![(Some(authorized), Some(at(15)))],
+        "the preparation's own record time is ticked before the attempt counts as prepared"
+    );
+    writer
+        .clock_sample(at(20), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a record after the preparation");
+    assert_eq!(
+        w27_watched_times(&writer),
+        vec![(Some(authorized), Some(at(15)))],
+        "a prepared attempt's high-water time stops moving"
+    );
+}
+
+#[tokio::test]
+async fn watch_times_survive_snapshot_restore_and_equal_replay() {
+    let w = world().await;
+    let records = mainnet_journal();
+    let authorized = records[28].time;
+    let at = |minutes: u64| UtcMicros::new(authorized.get() + minutes * 60 * 1_000_000);
+    let generation = records[0].position.generation();
+    let mut writer = mainnet_writer(&w, 29).await;
+    writer
+        .clock_sample(at(10), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a record 10 minutes after the authorization");
+    let covers = writer
+        .snapshot(at(10))
+        .await
+        .expect("a snapshot of an unprepared authorization");
+    writer
+        .clock_sample(at(12), 0, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a record after the snapshot");
+    let written = w27_watched_times(&writer);
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, "restored", LEASE)
+        .await
+        .expect("the lease is free");
+    let restored = Writer::start(
+        db,
+        w.store.clone(),
+        generation,
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a restart restores from the snapshot");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "the start used the snapshot"
+    );
+    let from_snapshot = w27_watched_times(&restored);
+    restored
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        generation,
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    let expected = vec![(Some(authorized), Some(at(12)))];
+    assert_eq!(written, expected, "the writer that wrote the records");
+    assert_eq!(
+        from_snapshot, expected,
+        "the writer restored from the snapshot"
+    );
+    assert_eq!(
+        w27_watched_times(&replayed),
+        expected,
+        "the writer replayed from the launch"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_paused_journal_advances_the_high_water_on_a_reconciliation() {
+    let w = world().await;
+    let records = mainnet_journal();
+    let authorized = records[28].time;
+    let at = |minutes: u64| UtcMicros::new(authorized.get() + minutes * 60 * 1_000_000);
+    let mut writer = mainnet_writer(&w, 29).await;
+    let launch = writer.launch_hash().await.expect("the launch hash");
+    writer
+        .pilot_inventory(
+            flag_event(
+                PilotKind::RailPaused {
+                    cause: "node".to_owned(),
+                    nonce: "000000000000000000000000000000a1".to_owned(),
+                    operators: Vec::new(),
+                    rail: "BTC/bitcoin".to_owned(),
+                },
+                launch,
+                records[0].position.generation(),
+            ),
+            at(1),
+        )
+        .await
+        .expect("the BTC rail paused a minute after the authorization");
+    assert_eq!(
+        w27_watched_times(&writer),
+        vec![(Some(authorized), Some(at(1)))],
+        "the pause is the journal's last record"
+    );
+    let cut = writer.cut(Asset::Btc).expect("a cut");
+    let reading = ChainReading {
+        heights: vec![RailHeight {
+            block: block(870_010),
+            rail: "BTC/bitcoin".to_owned(),
+        }],
+        holdings: u128::try_from(cut.owed).expect("holdings a chain can show"),
+        final_unjournaled_in: Vec::new(),
+        final_unjournaled_out: Vec::new(),
+        foreign: Vec::new(),
+    };
+    writer
+        .reconcile(Asset::Btc, cut.at, reading, at(61))
+        .await
+        .expect("a reconciliation is admitted on the paused rail");
+    assert_eq!(
+        w27_watched_times(&writer),
+        vec![(Some(authorized), Some(at(61)))],
+        "the reconciliation alone moves the high-water time on the idle paused journal"
+    );
+    let Body::Custody(preparation) = records[29].body.clone() else {
+        panic!("the fixture's preparation");
+    };
+    let head = writer.head();
+    let refused = writer
+        .prepared(preparation, at(1))
+        .await
+        .expect_err("the send is 61 minutes old by the reconciliation's record time");
+    assert!(
+        refused.is_refused()
+            && refused
+                .to_string()
+                .contains("a recovery preparation is taken only with its final completion"),
+        "an expired send on a paused rail, not one refused for the pause alone: {refused}"
+    );
+    assert_eq!(writer.head(), head, "the refusal writes nothing");
+    w27_cancel(&mut writer).await;
+    assert!(
+        writer.head().seq() > head.seq(),
+        "the cancel is authorized and prepared on the paused rail"
+    );
+}
+
 /// The landing a mainnet vector's `withdrawal_completed` line names.
 fn landing_of(record: &Record) -> Landing {
     let line: serde_json::Value =
@@ -19880,6 +20078,439 @@ async fn a_pilot_rules_launch_waits_only_for_gate_g5() {
             "{what}: {refused}"
         );
     }
+}
+
+const MONEY_TETHER: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+
+fn money_launch_file() -> serde_json::Value {
+    let keys: Vec<String> = operators()
+        .iter()
+        .map(|k| operator_key(k).to_string())
+        .collect();
+    serde_json::json!({
+        "limits": {
+            "BTC": {"ceiling": "2100000000000000", "day": "50000", "deposit_day": "50000", "exchange_day": "50000", "net": "50000"},
+            "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+            "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+            "USDT": {"ceiling": "1000000000000000000", "day": "20000000", "deposit_day": "20000000", "exchange_day": "20000000", "net": "20000000"},
+        },
+        "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}},
+        "money_v0": {"accounts": 1, "signer": "manual"},
+        "operators": keys,
+        "rails": [
+            {"minimum": "10000", "rail": "BTC/bitcoin", "token": null},
+            {"minimum": "0", "rail": "ETH/ethereum", "token": null},
+            {"minimum": "1000000", "rail": "USDT/ethereum", "token": MONEY_TETHER},
+        ],
+    })
+}
+
+fn money_launch_terms() -> Custody {
+    Custody::from_launch_terms(money_launch_file().to_string().as_bytes())
+        .expect("Money v0 launch terms")
+}
+
+#[test]
+fn a_mainnet_launch_outside_the_money_profile_is_refused() {
+    let money = money_launch_terms();
+    fbx_server::pilot_launch_refusal(&money).expect("the Money v0 launch is taken");
+    let records = mainnet_journal();
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &records[0].body
+    else {
+        panic!("launch")
+    };
+    let refused = fbx_server::pilot_launch_refusal(terms).expect_err("the plan 1zs mainnet launch");
+    assert!(
+        refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_mainnet_launch_built_without_the_money_profile_is_refused() {
+    let money = money_launch_terms();
+    let [a, b] = operators();
+    let direct = Custody::new(money.rails().to_vec(), [operator_key(&a), operator_key(&b)])
+        .expect("the mainnet rails")
+        .with_limits(*money.limits())
+        .expect("the Money v0 limits");
+    assert_eq!(direct.rails(), money.rails());
+    assert_eq!(direct.limits(), money.limits());
+    let refused = fbx_server::pilot_launch_refusal(&direct)
+        .expect_err("a mainnet launch without the declared Money v0 profile is refused");
+    assert!(
+        refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_decoded_mainnet_launch_cannot_authorize_a_money_launch() {
+    let w = world().await;
+    let money = money_launch_terms();
+    let [a, b] = operators();
+    let direct = Custody::new(money.rails().to_vec(), [operator_key(&a), operator_key(&b)])
+        .expect("the mainnet rails")
+        .with_limits(*money.limits())
+        .expect("the Money v0 limits");
+    let (_, launch) = Chain::launch_format_2(Generation::new(1), UtcMicros::new(T0), 2, direct)
+        .expect("a mainnet launch record");
+    let line = launch.to_line().expect("line");
+    let parsed = Record::parse_line(&line).expect("the launch line parses");
+    let Body::Launch {
+        custody: Some(decoded),
+        ..
+    } = &parsed.body
+    else {
+        panic!("a format-2 launch")
+    };
+    assert!(
+        decoded.is_money_v0(),
+        "replay infers Money v0 from the launch record"
+    );
+    let refused = fbx_server::pilot_launch_refusal(decoded)
+        .expect_err("a decoded record does not authorize a fresh mainnet launch");
+    assert!(
+        refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
+        "{refused}"
+    );
+    let err = w
+        .start_format_2_with("a", decoded.clone())
+        .await
+        .expect_err("the writer refuses the undeclared mainnet launch");
+    assert!(
+        err.is_refused() && err.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_narrowed_money_limit_cannot_be_widened_again() {
+    let w = world().await;
+    let terms = money_launch_terms();
+    let mut writer = w
+        .start_format_2_with("a", terms.clone())
+        .await
+        .expect("a Money v0 launch");
+    let records = writer.records().await.expect("records");
+    let launch = records[0].hash().expect("hash");
+    let generation = records[0].position.generation();
+    let limits = *terms.limits();
+    let btc = limits.get(Asset::Btc);
+    let btc_day = |day: u128| {
+        limits.with(
+            Asset::Btc,
+            AssetLimits {
+                day: Some(day),
+                ..btc
+            },
+        )
+    };
+    writer
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &btc_day(20_000), 1, launch, generation),
+            UtcMicros::new(T0 + 2_000),
+        )
+        .await
+        .expect("lowering BTC day to 20,000 sat is taken");
+    let refused = writer
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &limits, 2, launch, generation),
+            UtcMicros::new(T0 + 4_000),
+        )
+        .await
+        .expect_err("raising the narrowed BTC day back to 50,000 sat is refused");
+    assert!(
+        refused.to_string().contains("above the limits in force"),
+        "{refused}"
+    );
+    let before = writer.records().await.expect("records");
+    let usdt_day = limits.with(
+        Asset::Usdt,
+        AssetLimits {
+            day: Some(999_999),
+            ..limits.get(Asset::Usdt)
+        },
+    );
+    for (what, below) in [
+        ("BTC day 9,999 sat", btc_day(9_999)),
+        (
+            "USDT day 999,999 micro-USDT",
+            usdt_day.with(Asset::Btc, btc_day(20_000).get(Asset::Btc)),
+        ),
+    ] {
+        let refused = writer
+            .change_limits(
+                mainnet_limits_signed_by(&operators(), &below, 3, launch, generation),
+                UtcMicros::new(T0 + 5_000),
+            )
+            .await
+            .expect_err("a withdrawal cap below its rail's minimum is refused");
+        assert!(
+            refused.to_string().contains("below its rail's minimum"),
+            "{what}: {refused}"
+        );
+    }
+    assert_eq!(
+        writer.records().await.expect("records"),
+        before,
+        "the refused changes write nothing"
+    );
+    writer
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &btc_day(10_000), 3, launch, generation),
+            UtcMicros::new(T0 + 6_000),
+        )
+        .await
+        .expect("a further lowering to the rail's minimum is still taken");
+    writer.release().await.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn a_money_journal_launch_is_accepted_and_replays() {
+    let w = world().await;
+    let terms = money_launch_terms();
+    let mut writer = w
+        .start_format_2_with("a", terms.clone())
+        .await
+        .expect("a Money v0 launch");
+    assert!(writer.mainnet());
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    let refused = writer
+        .handle(Request::Faucet(A, 0), UtcMicros::new(T0 + 1_000), REF)
+        .await
+        .expect_err("the faucet pays nothing on a Money v0 journal");
+    assert_eq!(refused.reason(), Some(Reason::Mainnet), "{refused}");
+    let records = writer.records().await.expect("records");
+    let launch = &records[0];
+    assert!(
+        !launch.to_line().expect("line").contains("money_v0"),
+        "the frozen launch record carries no profile key"
+    );
+    let Body::Launch {
+        custody: Some(launched),
+        ..
+    } = &launch.body
+    else {
+        panic!("a format-2 launch")
+    };
+    assert_eq!(launched, &terms);
+    let engine = writer.engine().clone();
+    writer.release().await.expect("a clean stop");
+    let again = w
+        .start_format_2_with("b", terms)
+        .await
+        .expect("the Money v0 journal replays");
+    assert_eq!(again.records().await.expect("records"), records);
+    assert_eq!(again.engine(), &engine);
+    assert!(again.mainnet());
+}
+
+#[tokio::test]
+async fn a_money_journal_restart_replays_to_the_same_state() {
+    let w = world().await;
+    let terms = money_launch_terms();
+    let mut writer = w
+        .start_format_2_with("a", terms.clone())
+        .await
+        .expect("a Money v0 launch");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    let at = writer.snapshot(SNAP).await.expect("a Money v0 snapshot");
+    let records = writer.records().await.expect("records");
+    let engine = writer.engine().clone();
+    let rails = format!("{:?}", writer.custody_rails());
+    writer.release().await.expect("a clean stop");
+    let mut restored = w
+        .start_format_2_with("b", terms.clone())
+        .await
+        .expect("the Money v0 snapshot restores");
+    assert_eq!(restored.restored_from(), Some(at));
+    assert_eq!(restored.records().await.expect("records"), records);
+    assert_eq!(restored.engine(), &engine);
+    assert!(restored.mainnet());
+    assert_eq!(format!("{:?}", restored.custody_rails()), rails);
+    let launch = records[0].hash().expect("hash");
+    let generation = records[0].position.generation();
+    let fixture = *terms.limits();
+    let over = fixture.with(
+        Asset::Btc,
+        AssetLimits {
+            day: Some(50_001),
+            ..fixture.get(Asset::Btc)
+        },
+    );
+    let refused = restored
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &over, 1, launch, generation),
+            UtcMicros::new(T0 + 3_000_000),
+        )
+        .await
+        .expect_err("a limits_changed above the Money v0 cap is refused");
+    assert!(
+        refused.to_string().contains("cap is above its limit"),
+        "{refused}"
+    );
+    restored.release().await.expect("a clean stop");
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G2,
+        UtcMicros::new(T0 + 200_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the Money v0 journal replays from its launch");
+    assert_eq!(replayed.records().await.expect("records"), records);
+    assert_eq!(replayed.engine(), &engine);
+}
+
+#[tokio::test]
+async fn a_narrowed_money_journal_restores_with_its_caps_lowered() {
+    let w = world().await;
+    let terms = money_launch_terms();
+    let mut writer = w
+        .start_format_2_with("a", terms.clone())
+        .await
+        .expect("a Money v0 launch");
+    let records = writer.records().await.expect("records");
+    let launch = records[0].hash().expect("hash");
+    let generation = records[0].position.generation();
+    let limits = *terms.limits();
+    let narrowed = limits.with(
+        Asset::Btc,
+        AssetLimits {
+            day: Some(20_000),
+            ..limits.get(Asset::Btc)
+        },
+    );
+    writer
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &narrowed, 1, launch, generation),
+            UtcMicros::new(T0 + 2_000),
+        )
+        .await
+        .expect("lowering BTC day to 20,000 sat is taken");
+    let at = writer.snapshot(SNAP).await.expect("a Money v0 snapshot");
+    writer.release().await.expect("a clean stop");
+    let mut restored = w
+        .start_format_2_with("b", terms.clone())
+        .await
+        .expect("the narrowed Money v0 snapshot restores");
+    assert_eq!(restored.restored_from(), Some(at));
+    let refused = restored
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &limits, 2, launch, generation),
+            UtcMicros::new(T0 + 3_000_000),
+        )
+        .await
+        .expect_err("a restored Money v0 journal keeps its narrowed cap");
+    assert!(
+        refused.to_string().contains("above the limits in force"),
+        "{refused}"
+    );
+    restored.release().await.expect("a clean stop");
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        generation,
+        UtcMicros::new(T0 + 200_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the Money v0 journal replays from its launch");
+    let refused = replayed
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &limits, 2, launch, generation),
+            UtcMicros::new(T0 + 300_000_000),
+        )
+        .await
+        .expect_err("a replayed Money v0 journal keeps its narrowed cap");
+    assert!(
+        refused.to_string().contains("above the limits in force"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_narrowed_legacy_mainnet_journal_restores_as_a_pilot_journal() {
+    let records = mainnet_journal();
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &records[0].body
+    else {
+        panic!("launch")
+    };
+    let launch = records[0].hash().expect("hash");
+    let generation = records[0].position.generation();
+    let fixture = *terms.limits();
+    let days = fixture
+        .deposit_days()
+        .expect("the mainnet journal's limits carry deposit_day");
+    let narrowed = fixture
+        .with(
+            Asset::Btc,
+            AssetLimits {
+                day: Some(50_000),
+                exchange_day: Some(50_000),
+                net: Some(50_000),
+                ..fixture.get(Asset::Btc)
+            },
+        )
+        .with(
+            Asset::Usdt,
+            AssetLimits {
+                day: Some(20_000_000),
+                exchange_day: Some(20_000_000),
+                net: Some(20_000_000),
+                ..fixture.get(Asset::Usdt)
+            },
+        )
+        .with_deposit_day([Some(50_000), days[1], days[2], Some(20_000_000)]);
+    let w = world().await;
+    let mut writer = launched_pilot(&w, &records).await;
+    let now = pilot_now();
+    writer
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &narrowed, 7, launch, generation),
+            now,
+        )
+        .await
+        .expect("the legacy pilot journal narrows below the Money v0 caps");
+    let at = writer
+        .snapshot(UtcMicros::new(now.get() + 1_000_000))
+        .await
+        .expect("a snapshot");
+    writer.release().await.expect("a clean stop");
+    let mut restored = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("the narrowed pilot snapshot restores");
+    assert_eq!(restored.restored_from(), Some(at));
+    let raised = narrowed.with(
+        Asset::Btc,
+        AssetLimits {
+            day: Some(60_000),
+            ..narrowed.get(Asset::Btc)
+        },
+    );
+    restored
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &raised, 8, launch, generation),
+            UtcMicros::new(now.get() + 2_000_000),
+        )
+        .await
+        .expect("a restored pilot journal keeps its pilot cap bounds");
+    restored.release().await.expect("a clean stop");
 }
 
 /// The pin of the writer's journal: its launch hash, its generation now and its two keys.

@@ -393,6 +393,10 @@ impl Ledgers {
                     )),
                 }
             }
+            PilotEvent::Authorized { .. } => {
+                let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
+                self.inventory_transition(&event, at, r.time)
+            }
             PilotEvent::Kind(kind) => {
                 let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
                 if !matches!(
@@ -468,6 +472,7 @@ impl Ledgers {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "the match lists every variant")]
     fn book_other(&mut self, r: &Record, event: &CustodyEvent) -> Result<(), WriterError> {
         let at = r.position;
         match event {
@@ -549,6 +554,12 @@ impl Ledgers {
                 }
             }
             CustodyEvent::LimitsChanged { limits, nonce, .. } => {
+                limits
+                    .check(self.terms.rails())
+                    .map_err(WriterError::refused)?;
+                if self.is_pilot_rules() {
+                    super::check_pilot_limits_change(&self.terms, &self.limits, limits)?;
+                }
                 self.limits = **limits;
                 self.nonces.insert(*nonce);
             }

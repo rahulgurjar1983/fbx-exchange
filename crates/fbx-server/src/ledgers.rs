@@ -865,6 +865,12 @@ pub struct AuthorizationView {
     pub position: Position,
     /// Whether it could still be mined (record format 2, section 4, "Authorization").
     pub live: bool,
+    /// The record's journal time; `None` when the writer keeps no time for it.
+    pub time: Option<UtcMicros>,
+    /// Its high-water time: the newest journal record time while it was an open withdrawal's
+    /// unprepared send or bump, its preparation's included (plan 1zs section 2.4); `None` when
+    /// the writer keeps no time for it.
+    pub time_high: Option<UtcMicros>,
 }
 
 /// A journaled attempt, as the custody service needs it to relock and re-broadcast (3a-2).
@@ -1219,6 +1225,17 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+fn bytes_of_hex(text: &str) -> Result<Vec<u8>, WriterError> {
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let chunk =
+                std::str::from_utf8(pair).map_err(|_error| WriterError::refused("invalid hex"))?;
+            u8::from_str_radix(chunk, 16).map_err(|_error| WriterError::refused("invalid hex"))
+        })
+        .collect()
+}
+
 /// Why the writer refuses a plan 1zr record before the slice that books it.
 pub(crate) const ZR_LATER: &str = "a plan 1zr record waits for that plan's later slices";
 
@@ -1436,6 +1453,8 @@ fn view(id: u64, w: &Withdrawal, mainnet: bool) -> WithdrawalView {
                     fence: a.fence,
                     position: a.position,
                     live: live_authorization(w, *n),
+                    time: None,
+                    time_high: None,
                 })
                 .collect()
         }),
@@ -1681,8 +1700,9 @@ fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
     Ok(())
 }
 
-/// Holds a pilot-rules journal, mainnet or rehearsal, to a launch at the pilot's exact caps
-/// (plan 1zr section 3, plan 1zs slice 15 part 2b row 9).
+/// Holds a pilot-rules journal, mainnet or rehearsal, to its launch caps (plan 1zr section 3,
+/// plan 1zs slice 15 part 2b row 9): the Money v0 profile to its caps, every other to plan 1zs's
+/// exact launch values.
 pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
     if terms.is_pilot_rules() {
         if !launch {
@@ -1690,9 +1710,27 @@ pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), Wr
                 "a mainnet journal cannot upgrade from format 1",
             ));
         }
-        check_pilot_caps(terms.limits(), true)?;
+        if !terms.is_money_v0() {
+            check_pilot_caps(terms.limits(), true)?;
+        }
     }
     Ok(())
+}
+
+/// Holds a pilot-rules journal's `limits_changed` to its caps: the Money v0 profile to its two
+/// caps, its rails' minimums and the limits in force, every other to plan 1zs's pilot bounds.
+pub(super) fn check_pilot_limits_change(
+    terms: &Custody,
+    current: &Limits,
+    limits: &Limits,
+) -> Result<(), WriterError> {
+    if terms.is_money_v0() {
+        fbx_journal::check_money_v0_limits(limits).map_err(WriterError::refused)?;
+        fbx_journal::check_money_v0_floor(terms.rails(), limits).map_err(WriterError::refused)?;
+        fbx_journal::check_money_v0_lowering(current, limits).map_err(WriterError::refused)
+    } else {
+        check_pilot_caps(limits, false)
+    }
 }
 
 impl Ledgers {
@@ -2187,6 +2225,11 @@ impl Ledgers {
         let account = u128::from_str_radix(account, 16)
             .map(AccountId::new)
             .map_err(WriterError::refused)?;
+        if self.terms.is_money_v0() && !self.key_state.enrolled.is_empty() {
+            return Err(WriterError::refused(
+                fbx_journal::MoneyV0Refusal::Accounts.reason(),
+            ));
+        }
         if self.key_state.seats.contains_key(seat) || self.key_state.enrolled.contains_key(&account)
         {
             return Err(WriterError::refused("seat or account already enrolled"));
@@ -2683,11 +2726,16 @@ impl Ledgers {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the authorization checks are one ordered journey"
+    )]
     fn authorize(
         &mut self,
         id: u64,
         attempt: u64,
         authorization: Authorization,
+        terms: Option<&fbx_journal::AttemptTerms>,
         time: UtcMicros,
     ) -> Result<(), WriterError> {
         use fbx_journal::InputsOrNonce;
@@ -2699,6 +2747,19 @@ impl Ledgers {
             fence,
             ..
         } = &authorization;
+        match (self.terms.is_money_v0(), terms) {
+            (true, None) => {
+                return Err(WriterError::refused(
+                    "a Money v0 authorization holds the complete terms",
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(WriterError::refused(
+                    "complete authorization terms belong only to a Money v0 journal",
+                ));
+            }
+            _ => {}
+        }
         let w = self.withdrawal(id)?;
         let newest = w.authorized.keys().next_back().copied().unwrap_or(0);
         if newest.checked_add(1) != Some(attempt) {
@@ -2745,6 +2806,9 @@ impl Ledgers {
         {
             return Err(WriterError::refused("authorization destination or amount"));
         }
+        if let Some(terms) = terms {
+            self.check_complete_terms(w, kind, destination, terms)?;
+        }
         if !w.authorized.is_empty() {
             let conflicts = if bitcoin {
                 w.authorized
@@ -2785,6 +2849,63 @@ impl Ledgers {
             .authorized
             .insert(attempt, authorization);
         self.auth_times.insert((id, attempt), (time, time));
+        Ok(())
+    }
+
+    /// Checks a Money v0 authorization's complete terms against the journal (plan 1zzh V19.1):
+    /// a Bitcoin change output pays the rail's house address, and a USDT sender is the
+    /// operation's sender on the pinned contract.
+    fn check_complete_terms(
+        &self,
+        w: &Withdrawal,
+        kind: &str,
+        destination: &str,
+        terms: &fbx_journal::AttemptTerms,
+    ) -> Result<(), WriterError> {
+        match terms {
+            fbx_journal::AttemptTerms::Bitcoin(bitcoin) => {
+                if !bitcoin_rail(&w.rail) {
+                    return Err(WriterError::refused(
+                        "a Bitcoin authorization's terms belong to a Bitcoin rail",
+                    ));
+                }
+                if kind != "cancel" {
+                    for output in &bitcoin.outputs {
+                        let script = bytes_of_hex(&output.script)?;
+                        let address =
+                            fbx_journal::bitcoin_script_address_on(&script, network(&w.rail));
+                        if address.as_deref() == Some(destination) {
+                            continue;
+                        }
+                        let house = address.is_some_and(|address| {
+                            self.houses.contains_key(&(w.rail.clone(), address.clone()))
+                        });
+                        if !house {
+                            return Err(WriterError::refused(
+                                "a Bitcoin authorization's change does not pay the rail's house",
+                            ));
+                        }
+                    }
+                }
+            }
+            fbx_journal::AttemptTerms::Ethereum(ethereum) => {
+                if w.asset != Asset::Usdt || !ethereum_network(network(&w.rail)) {
+                    return Err(WriterError::refused(
+                        "a USDT authorization's terms belong to USDT/ethereum",
+                    ));
+                }
+                if self.rail(&w.rail)?.token.as_deref() != Some(fbx_journal::TETHER_CONTRACT) {
+                    return Err(WriterError::refused(
+                        "a USDT authorization's rail is not the pinned contract's",
+                    ));
+                }
+                if Some(ethereum.sender.as_str()) != self.sender(w) {
+                    return Err(WriterError::refused(
+                        "a USDT authorization's sender is not the operation's sender",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2946,8 +3067,37 @@ impl Ledgers {
                     fence: *fence,
                     position: at,
                 },
+                None,
                 time,
             ),
+            PilotEvent::Authorized { base, terms } => {
+                let PilotKind::AttemptAuthorized {
+                    id,
+                    attempt,
+                    kind,
+                    destination,
+                    amount,
+                    inputs_or_nonce,
+                    fence,
+                } = base.as_ref()
+                else {
+                    return Err(WriterError::refused("not an attempt_authorized"));
+                };
+                self.authorize(
+                    *id,
+                    *attempt,
+                    Authorization {
+                        kind: kind.clone(),
+                        destination: destination.clone(),
+                        amount: amount.clone(),
+                        input: inputs_or_nonce.clone(),
+                        fence: *fence,
+                        position: at,
+                    },
+                    Some(terms),
+                    time,
+                )
+            }
             PilotEvent::Kind(PilotKind::AttemptResolved {
                 id,
                 attempt,
@@ -3278,18 +3428,11 @@ impl Ledgers {
         !credits.is_empty() && self.covers(&credits)
     }
 
-    /// Takes the faucet list of the generation's first record, which a snapshot does not hold
-    /// (plan 1zb section 16, slice FA).
-    pub(crate) fn list_faucet(&mut self, journal: &Custody) -> Result<(), String> {
-        if let Some(assets) = journal.faucet_assets() {
-            *self.terms = self
-                .terms
-                .as_ref()
-                .clone()
-                .with_faucet_assets(assets.to_vec())
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+    /// Takes the generation's first record's terms, which a snapshot's limits in force and
+    /// faucet list do not carry, keeping the limits in force these ledgers already hold
+    /// (plan 1zb section 16, plan 1zzh V18.5).
+    pub(crate) fn adopt_terms(&mut self, journal: &Custody) {
+        *self.terms = journal.clone();
     }
 
     /// Whether the houses cover every credit.
@@ -3391,7 +3534,7 @@ impl Ledgers {
             .check(self.terms.rails())
             .map_err(WriterError::refused)?;
         if self.is_pilot_rules() {
-            check_pilot_caps(limits, false)?;
+            check_pilot_limits_change(&self.terms, &self.limits, limits)?;
         }
         if **limits == self.limits {
             return Err(WriterError::refused(
@@ -4676,7 +4819,8 @@ impl Ledgers {
                 fbx_journal::PilotEvent::Kind(_)
                 | fbx_journal::PilotEvent::Deposit { .. }
                 | fbx_journal::PilotEvent::HouseAddress { .. }
-                | fbx_journal::PilotEvent::Zr(_) => {
+                | fbx_journal::PilotEvent::Zr(_)
+                | fbx_journal::PilotEvent::Authorized { .. } => {
                     return Err(WriterError::unexpected("not a withdrawal_prepared"));
                 }
             },
@@ -5385,6 +5529,9 @@ impl Ledgers {
         if let Some(list) = v.authorizations.as_mut() {
             for a in list {
                 a.live = a.live && !self.executed(id, w, a.attempt);
+                let times = self.auth_times.get(&(id, a.attempt)).copied();
+                a.time = times.map(|(time, _)| time);
+                a.time_high = times.map(|(_, high)| high);
             }
         }
         if self.is_pilot_rules() {
@@ -7722,6 +7869,127 @@ mod tests {
             Ledgers::start(terms.clone(), &Engine::new(EngineConfig::spec1())).expect("ledgers");
         ledgers.set_pilot_launch_hash(records[0].hash().expect("hash"));
         ledgers
+    }
+
+    fn money_ledgers() -> Ledgers {
+        let file = serde_json::json!({
+            "limits": {
+                "BTC": {"ceiling": "2100000000000000", "day": "50000", "deposit_day": "50000", "exchange_day": "50000", "net": "50000"},
+                "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+                "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+                "USDT": {"ceiling": "1000000000000000000", "day": "20000000", "deposit_day": "20000000", "exchange_day": "20000000", "net": "20000000"},
+            },
+            "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}},
+            "money_v0": {"accounts": 1, "signer": "manual"},
+            "operators": [
+                "792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964",
+                "e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683",
+            ],
+            "rails": [
+                {"minimum": "10000", "rail": "BTC/bitcoin", "token": null},
+                {"minimum": "0", "rail": "ETH/ethereum", "token": null},
+                {"minimum": "1000000", "rail": "USDT/ethereum", "token": "0xdac17f958d2ee523a2206206994597c13d831ec7"},
+            ],
+        });
+        let terms =
+            Custody::from_launch_terms(file.to_string().as_bytes()).expect("Money v0 launch terms");
+        let records = pilot_records();
+        let mut ledgers =
+            Ledgers::start(terms, &Engine::new(EngineConfig::spec1())).expect("ledgers");
+        ledgers.set_pilot_launch_hash(records[0].hash().expect("hash"));
+        ledgers
+    }
+
+    #[test]
+    fn a_money_journal_enrols_one_account_only() {
+        let (record, event) = inventory_fixture("pilot_account_enrolled");
+        let mut ledgers = money_ledgers();
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect("the one account enrols");
+        let mut second = event.clone();
+        let CustodyEvent::Pilot(pilot) = &mut second else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::PilotAccountEnrolled {
+            account,
+            seat,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("enrol")
+        };
+        *seat = "retail-2".to_owned();
+        *account = "0000000000000000000000000000a002".to_owned();
+        let refused = ledgers
+            .inventory_transition(&second, record.position, record.time)
+            .expect_err("a second account is refused");
+        assert!(
+            refused.to_string().contains("one account only"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_restore_scan_refuses_a_money_limits_change_above_the_cap() {
+        let mut ledgers = money_ledgers();
+        let limits = *ledgers.terms().limits();
+        let over = limits.with(
+            Asset::Btc,
+            AssetLimits {
+                day: Some(50_001),
+                ..limits.get(Asset::Btc)
+            },
+        );
+        let blank = fbx_journal::OperatorSignature {
+            operator: OperatorKey::from_bytes([0; 32]),
+            signature: [0; 64],
+        };
+        let event = CustodyEvent::LimitsChanged {
+            limits: Box::new(over),
+            nonce: 1,
+            operators: [blank, blank],
+        };
+        let records = pilot_records();
+        let refused = ledgers
+            .book_history(&records[0], &event)
+            .expect_err("an over-cap Money limits_changed in the snapshot scan is refused");
+        assert!(refused.contains("cap is above its limit"), "{refused}");
+    }
+
+    #[test]
+    fn the_restore_scan_refuses_widening_a_narrowed_money_limit() {
+        let mut ledgers = money_ledgers();
+        let limits = *ledgers.terms().limits();
+        let narrowed = limits.with(
+            Asset::Btc,
+            AssetLimits {
+                day: Some(10_000),
+                ..limits.get(Asset::Btc)
+            },
+        );
+        let blank = fbx_journal::OperatorSignature {
+            operator: OperatorKey::from_bytes([0; 32]),
+            signature: [0; 64],
+        };
+        let records = pilot_records();
+        let narrow = CustodyEvent::LimitsChanged {
+            limits: Box::new(narrowed),
+            nonce: 1,
+            operators: [blank, blank],
+        };
+        ledgers
+            .book_history(&records[0], &narrow)
+            .expect("lowering BTC day to 10,000 sat is taken");
+        let widen = CustodyEvent::LimitsChanged {
+            limits: Box::new(limits),
+            nonce: 2,
+            operators: [blank, blank],
+        };
+        let refused = ledgers
+            .book_history(&records[0], &widen)
+            .expect_err("widening the narrowed Money cap in the snapshot scan is refused");
+        assert!(refused.contains("above the limits in force"), "{refused}");
     }
 
     #[test]
@@ -11026,6 +11294,465 @@ mod tests {
         });
         let result = book.unfail(&mut tx, 1, 1);
         assert_not_a_refusal(result, "a failure reversal");
+    }
+
+    const MONEY_USDT_HOUSE: &str = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+
+    fn btc_script(address: &str) -> String {
+        let parsed = address
+            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            .expect("an address");
+        let address = parsed
+            .require_network(bitcoin::Network::Bitcoin)
+            .expect("a mainnet address");
+        hex(address.script_pubkey().as_bytes())
+    }
+
+    fn usdt_transfer(destination: &str, amount: u128) -> String {
+        let destination = destination.strip_prefix("0x").expect("0x");
+        format!("a9059cbb{destination:0>64}{amount:064x}")
+    }
+
+    fn money_body(index: usize, fields: &[(&str, serde_json::Value)]) -> serde_json::Value {
+        let line: serde_json::Value =
+            serde_json::from_str(&record_at(index).to_line().expect("line")).expect("json");
+        let mut body = line["body"].clone();
+        for (key, value) in fields {
+            body[*key] = value.clone();
+        }
+        body
+    }
+
+    fn parse_money_authorization(
+        index: usize,
+        body: serde_json::Value,
+    ) -> Result<Record, fbx_journal::JournalError> {
+        let mut line: serde_json::Value =
+            serde_json::from_str(&record_at(index).to_line().expect("line")).expect("json");
+        line["body"] = body;
+        Record::parse_line(&line.to_string())
+    }
+
+    fn withdrawal_fixture(
+        mut ledgers: Ledgers,
+        rail: &str,
+        asset: Asset,
+        id: u64,
+        to: &str,
+        amount: u128,
+    ) -> Ledgers {
+        ledgers.withdrawals.insert(
+            id,
+            Withdrawal {
+                operation: Operation::Withdrawal,
+                account: AccountId::new(0xa001),
+                client_id: id,
+                rail: rail.to_owned(),
+                asset,
+                to: to.to_owned(),
+                amount,
+                held: amount,
+                state: State::Requested,
+                attempts: BTreeMap::new(),
+                authorized: BTreeMap::new(),
+                broadcasts: Vec::new(),
+                completions: Vec::new(),
+                paid_twice: Vec::new(),
+                failures: Vec::new(),
+                reopenings: BTreeMap::new(),
+                resolutions: Vec::new(),
+                touched: 0,
+            },
+        );
+        let time = record_at(28).time;
+        ledgers.key_state.wallets.insert(
+            (rail.to_owned(), to.to_owned()),
+            InventoryWallet {
+                state: WalletStatus::Active,
+                added: time,
+                active_at: time,
+                recovery: None,
+                events: Vec::new(),
+            },
+        );
+        let at = Position::new(Generation::new(0), 0);
+        ledgers
+            .houses
+            .insert(("BTC/bitcoin".to_owned(), BTC_HOUSE.to_owned()), at);
+        ledgers.houses.insert(
+            ("USDT/ethereum".to_owned(), MONEY_USDT_HOUSE.to_owned()),
+            at,
+        );
+        ledgers
+            .houses
+            .insert(("ETH/ethereum".to_owned(), MONEY_USDT_HOUSE.to_owned()), at);
+        ledgers
+    }
+
+    fn money_withdrawal(rail: &str, asset: Asset, id: u64, to: &str, amount: u128) -> Ledgers {
+        withdrawal_fixture(money_ledgers(), rail, asset, id, to, amount)
+    }
+
+    fn btc_terms(
+        input_values: &[&str],
+        outputs: Vec<(&str, String)>,
+        fee: &str,
+        inputs_or_nonce: &serde_json::Value,
+    ) -> serde_json::Value {
+        let inputs: Vec<serde_json::Value> = inputs_or_nonce
+            .as_array()
+            .expect("outpoints")
+            .iter()
+            .map(|point| {
+                serde_json::json!({
+                    "sequence": 4_294_967_293_u64,
+                    "txid": point["txid"],
+                    "vout": point["vout"],
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "bitcoin": {
+                "fee": fee,
+                "input_values": input_values,
+                "inputs": inputs,
+                "lock_time": 0,
+                "outputs": outputs
+                    .into_iter()
+                    .map(|(amount, script)| serde_json::json!({"amount": amount, "script": script}))
+                    .collect::<Vec<_>>(),
+                "version": 2,
+            }
+        })
+    }
+
+    fn usdt_terms(
+        nonce: u64,
+        to: &str,
+        value: &str,
+        data: &str,
+        gas_limit: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "ethereum": {
+                "chain_id": "1",
+                "data": data,
+                "gas_limit": gas_limit,
+                "max_fee_per_gas": "20000000000",
+                "max_priority_fee_per_gas": "1000000000",
+                "nonce": nonce,
+                "sender": MONEY_USDT_HOUSE,
+                "to": to,
+                "value": value,
+            }
+        })
+    }
+
+    #[test]
+    fn a_money_v0_authorization_without_complete_terms_is_refused() {
+        let mut ledgers = money_withdrawal("BTC/bitcoin", Asset::Btc, 27, BTC_WALLET, 20_000);
+        let record = record_at(28);
+        let Body::Custody(event) = &record.body else {
+            panic!("custody")
+        };
+        let refused = ledgers
+            .inventory_transition(event, record.position, record.time)
+            .expect_err("a Money v0 authorization needs the complete terms");
+        assert!(refused.to_string().contains("complete terms"), "{refused}");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the complete terms and the changed change output are checked in one journey"
+    )]
+    fn a_money_v0_authorization_terms_are_checked_by_the_writer() {
+        let point = serde_json::json!([{"txid": "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3", "vout": 0}]);
+        let terms = btc_terms(
+            &["30000"],
+            vec![
+                ("20000", btc_script(BTC_WALLET)),
+                ("8590", btc_script(BTC_HOUSE)),
+            ],
+            "1410",
+            &point,
+        );
+        let body = money_body(28, &[("terms", terms)]);
+        let record = parse_money_authorization(28, body.clone()).expect("the terms parse");
+        let Body::Custody(event) = &record.body else {
+            panic!("custody")
+        };
+        let mut ledgers = money_withdrawal("BTC/bitcoin", Asset::Btc, 27, BTC_WALLET, 20_000);
+        ledgers
+            .inventory_transition(event, record.position, record.time)
+            .expect("the writer takes the complete terms on Money v0");
+        let mut existing = withdrawal_fixture(
+            pilot_ledgers(),
+            "BTC/bitcoin",
+            Asset::Btc,
+            27,
+            BTC_WALLET,
+            20_000,
+        );
+        let refused = existing
+            .inventory_transition(event, record.position, record.time)
+            .expect_err("the complete terms are refused on an existing journal");
+        assert!(refused.to_string().contains("Money v0"), "{refused}");
+        let old = record_at(28);
+        let Body::Custody(old_event) = &old.body else {
+            panic!("custody")
+        };
+        let mut existing = withdrawal_fixture(
+            pilot_ledgers(),
+            "BTC/bitcoin",
+            Asset::Btc,
+            27,
+            BTC_WALLET,
+            20_000,
+        );
+        existing
+            .inventory_transition(old_event, old.position, old.time)
+            .expect("the old body replays unchanged");
+        let other_script = btc_script("bc1qaszr7lea5eecl0xvr6vlyz926ujlg3raajzva3");
+        let mut bad_body = body.clone();
+        bad_body["terms"]["bitcoin"]["outputs"][1]["script"] = serde_json::json!(other_script);
+        let bad_record = parse_money_authorization(28, bad_body).expect("the change shape parses");
+        let Body::Custody(bad_event) = &bad_record.body else {
+            panic!("custody")
+        };
+        let mut ledgers = money_withdrawal("BTC/bitcoin", Asset::Btc, 27, BTC_WALLET, 20_000);
+        let refused = ledgers
+            .inventory_transition(bad_event, bad_record.position, bad_record.time)
+            .expect_err("a change not paying the rail's house is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("change does not pay the rail's house"),
+            "{refused}"
+        );
+        let usdt = money_body(
+            38,
+            &[(
+                "terms",
+                usdt_terms(
+                    0,
+                    TETHER,
+                    "0",
+                    &usdt_transfer(USDT_WALLET, 10_000_000),
+                    "90000",
+                ),
+            )],
+        );
+        let usdt_record = parse_money_authorization(38, usdt.clone()).expect("USDT terms parse");
+        let Body::Custody(usdt_event) = &usdt_record.body else {
+            panic!("custody")
+        };
+        let mut ledgers =
+            money_withdrawal("USDT/ethereum", Asset::Usdt, 37, USDT_WALLET, 10_000_000);
+        ledgers
+            .inventory_transition(usdt_event, usdt_record.position, usdt_record.time)
+            .expect("the USDT terms are taken");
+        let mut wrong_sender = usdt;
+        wrong_sender["terms"]["ethereum"]["sender"] = serde_json::json!(USDT_WALLET);
+        let wrong_record =
+            parse_money_authorization(38, wrong_sender).expect("the sender shape parses");
+        let Body::Custody(wrong_event) = &wrong_record.body else {
+            panic!("custody")
+        };
+        let mut ledgers =
+            money_withdrawal("USDT/ethereum", Asset::Usdt, 37, USDT_WALLET, 10_000_000);
+        let refused = ledgers
+            .inventory_transition(wrong_event, wrong_record.position, wrong_record.time)
+            .expect_err("a sender unlike the operation's sender is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("sender is not the operation's sender"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the Bitcoin and USDT cancel shapes are checked in one journey"
+    )]
+    fn a_money_v0_cancel_takes_only_the_v10_and_v12_writer_shapes() {
+        let point = serde_json::json!([{"txid": "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3", "vout": 0}]);
+        let send_body = money_body(
+            28,
+            &[(
+                "terms",
+                btc_terms(
+                    &["30000"],
+                    vec![
+                        ("20000", btc_script(BTC_WALLET)),
+                        ("8590", btc_script(BTC_HOUSE)),
+                    ],
+                    "1410",
+                    &point,
+                ),
+            )],
+        );
+        let mut ledgers = money_withdrawal("BTC/bitcoin", Asset::Btc, 27, BTC_WALLET, 20_000);
+        let send = parse_money_authorization(28, send_body).expect("send terms parse");
+        let Body::Custody(send_event) = &send.body else {
+            panic!("custody")
+        };
+        ledgers
+            .inventory_transition(send_event, send.position, send.time)
+            .expect("the send is authorized");
+        let cancel_body = money_body(
+            28,
+            &[
+                ("amount", serde_json::json!("0")),
+                ("attempt", serde_json::json!(2)),
+                ("destination", serde_json::json!(BTC_HOUSE)),
+                ("kind", serde_json::json!("cancel")),
+                (
+                    "terms",
+                    btc_terms(
+                        &["30000"],
+                        vec![("29500", btc_script(BTC_HOUSE))],
+                        "500",
+                        &point,
+                    ),
+                ),
+            ],
+        );
+        let cancel =
+            parse_money_authorization(28, cancel_body.clone()).expect("cancel terms parse");
+        let Body::Custody(cancel_event) = &cancel.body else {
+            panic!("custody")
+        };
+        ledgers
+            .inventory_transition(cancel_event, cancel.position, cancel.time)
+            .expect("a cancel spending the attempt back to the house is accepted");
+        let mut disjoint = cancel_body;
+        let other = serde_json::json!([{"txid": "22".repeat(32), "vout": 0}]);
+        disjoint["inputs_or_nonce"] = other.clone();
+        disjoint["terms"] = btc_terms(
+            &["30000"],
+            vec![("29500", btc_script(BTC_HOUSE))],
+            "500",
+            &other,
+        );
+        let disjoint_record =
+            parse_money_authorization(28, disjoint).expect("the disjoint cancel shape parses");
+        let Body::Custody(disjoint_event) = &disjoint_record.body else {
+            panic!("custody")
+        };
+        let mut ledgers = money_withdrawal("BTC/bitcoin", Asset::Btc, 27, BTC_WALLET, 20_000);
+        let send = parse_money_authorization(
+            28,
+            money_body(
+                28,
+                &[(
+                    "terms",
+                    btc_terms(
+                        &["30000"],
+                        vec![
+                            ("20000", btc_script(BTC_WALLET)),
+                            ("8590", btc_script(BTC_HOUSE)),
+                        ],
+                        "1410",
+                        &serde_json::json!([{"txid": "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3", "vout": 0}]),
+                    ),
+                )],
+            ),
+        )
+        .expect("send terms parse");
+        let Body::Custody(send_event) = &send.body else {
+            panic!("custody")
+        };
+        ledgers
+            .inventory_transition(send_event, send.position, send.time)
+            .expect("the send is authorized");
+        let refused = ledgers
+            .inventory_transition(
+                disjoint_event,
+                disjoint_record.position,
+                disjoint_record.time,
+            )
+            .expect_err("a cancel spending none of the attempt's outpoints is refused");
+        assert!(refused.to_string().contains("conflict"), "{refused}");
+        let usdt_send_body = money_body(
+            38,
+            &[(
+                "terms",
+                usdt_terms(
+                    0,
+                    TETHER,
+                    "0",
+                    &usdt_transfer(USDT_WALLET, 10_000_000),
+                    "90000",
+                ),
+            )],
+        );
+        let mut ledgers =
+            money_withdrawal("USDT/ethereum", Asset::Usdt, 37, USDT_WALLET, 10_000_000);
+        let send = parse_money_authorization(38, usdt_send_body).expect("USDT send terms parse");
+        let Body::Custody(send_event) = &send.body else {
+            panic!("custody")
+        };
+        ledgers
+            .inventory_transition(send_event, send.position, send.time)
+            .expect("the USDT send is authorized");
+        let usdt_cancel_body = money_body(
+            38,
+            &[
+                ("amount", serde_json::json!("0")),
+                ("attempt", serde_json::json!(2)),
+                ("destination", serde_json::json!(MONEY_USDT_HOUSE)),
+                ("kind", serde_json::json!("cancel")),
+                ("terms", usdt_terms(0, MONEY_USDT_HOUSE, "0", "", "21000")),
+            ],
+        );
+        let cancel =
+            parse_money_authorization(38, usdt_cancel_body.clone()).expect("USDT cancel parses");
+        let Body::Custody(cancel_event) = &cancel.body else {
+            panic!("custody")
+        };
+        ledgers
+            .inventory_transition(cancel_event, cancel.position, cancel.time)
+            .expect("an empty self-send at the live nonce is accepted");
+        let mut other_nonce = usdt_cancel_body;
+        other_nonce["inputs_or_nonce"] = serde_json::json!(1);
+        other_nonce["terms"] = usdt_terms(1, MONEY_USDT_HOUSE, "0", "", "21000");
+        let other_record =
+            parse_money_authorization(38, other_nonce).expect("the other-nonce cancel parses");
+        let Body::Custody(other_event) = &other_record.body else {
+            panic!("custody")
+        };
+        let mut ledgers =
+            money_withdrawal("USDT/ethereum", Asset::Usdt, 37, USDT_WALLET, 10_000_000);
+        let send = parse_money_authorization(
+            38,
+            money_body(
+                38,
+                &[(
+                    "terms",
+                    usdt_terms(
+                        0,
+                        TETHER,
+                        "0",
+                        &usdt_transfer(USDT_WALLET, 10_000_000),
+                        "90000",
+                    ),
+                )],
+            ),
+        )
+        .expect("USDT send terms parse");
+        let Body::Custody(send_event) = &send.body else {
+            panic!("custody")
+        };
+        ledgers
+            .inventory_transition(send_event, send.position, send.time)
+            .expect("the USDT send is authorized");
+        let refused = ledgers
+            .inventory_transition(other_event, other_record.position, other_record.time)
+            .expect_err("a cancel at another nonce is refused");
+        assert!(refused.to_string().contains("conflict"), "{refused}");
     }
 
     mod bitcoin_shape;

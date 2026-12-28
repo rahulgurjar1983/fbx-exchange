@@ -3,58 +3,102 @@ import sys
 import tempfile
 from pathlib import Path
 
+import yaml
+
 HERE = Path(__file__).resolve().parent
 CHECK = HERE / "ci_jobs.py"
+ROOT = HERE.parent
 PIN = "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09"
+RUST_TOOLCHAIN_PIN = "683b588c487a69d01f6c6ddf40f036ff682cc2c8"
+CACHE_PIN = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+RUST_CACHE_PIN = "d1527c8f67ef9af357290475d4af4b0fab8f12e0"
+UPLOAD_PIN = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+DOWNLOAD_PIN = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
+AUX_FILES = "['fuzz-journal.yml', 'upgrade-snapshots.yml']"
+ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
+USAGE_SHA = "7dcaa0fec3cfc5cac39959067ebc71fe778e9e37"
+USAGE_USES = f"gary-quinn/actions-usage@{USAGE_SHA}"
 
 SHELL = "bash --noprofile --norc check/ci_step_shell.sh {0}"
+HOSTED = "ubuntu-24.04"
+AUX = "[self-hosted, fbx-aux]"
+FLEET = "[self-hosted, dl380]"
+LIGHT = "[self-hosted, fbx-light]"
+NIGHT = "[self-hosted, dl380-night]"
+DEPLOY_LABEL = "fbx-deploy"
+HOSTED_TOOLS = "/home/runner/.cache/fbx-ci"
+HOSTED_ENV = f"env:\n  FBX_CI_TOOLS: {HOSTED_TOOLS}\n  CARGO_HOME: /home/runner/.cargo\n"
 
 GOOD = f"""
 on: push
+permissions: {{}}
 defaults:
   run:
     shell: {SHELL}
-jobs:
+{HOSTED_ENV}jobs:
   check:
-    runs-on: [self-hosted, dl380]
+    runs-on: {HOSTED}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@{PIN}
-      - run: check/ci_slot.sh
+        with:
+          persist-credentials: false
       - run: true
 """
 
-SLOT = "      - run: check/ci_slot.sh\n"
-NIGHT = "[self-hosted, dl380-night]"
-LIGHT = "[self-hosted, fbx-light]"
-FLEET = "[self-hosted, dl380]"
-AUX = "[self-hosted, fbx-aux]"
+
+def top_env(*lines):
+    return GOOD.replace(HOSTED_ENV, HOSTED_ENV + "".join(f"  {line}\n" for line in lines))
+
+
+def job_env(*lines):
+    return GOOD.replace("    steps:\n", "    env:\n" + "".join(f"      {line}\n" for line in lines) + "    steps:\n")
+
+
+def step_env(*lines):
+    return GOOD + "      - run: true\n        env:\n" + "".join(f"          {line}\n" for line in lines)
+
+
 PORTS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        ports:\n          - {}\n    steps:\n"
 OPTIONS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        options: {}\n    steps:\n"
 CONTAINER_OPTIONS = "    container:\n      image: alpine@sha256:" + "a" * 64 + "\n      options: {}\n    steps:\n"
 
 PLANTS = {
-    "a hosted runner": GOOD.replace("[self-hosted, dl380]", "ubuntu-24.04"),
-    "the fleet without its label": GOOD.replace("[self-hosted, dl380]", "[self-hosted]"),
-    "no runs-on": GOOD.replace("    runs-on: [self-hosted, dl380]\n", ""),
-    "a pull request workflow on the m93p label": GOOD.replace("[self-hosted, dl380]", "[self-hosted, fbx-heavy]"),
+    "a self-hosted fleet label": GOOD.replace(HOSTED, FLEET),
+    "a self-hosted aux label": GOOD.replace(HOSTED, AUX),
+    "a self-hosted label alone": GOOD.replace(HOSTED, "[self-hosted]"),
+    "the latest hosted image": GOOD.replace(HOSTED, "ubuntu-latest"),
+    "no runs-on": GOOD.replace(f"    runs-on: {HOSTED}\n", ""),
+    "the deploy label on a hosted job": GOOD.replace(HOSTED, DEPLOY_LABEL),
+    "the aux label named in a step": GOOD + "      - run: echo fbx-aux\n",
+    "self-hosted named in a step": GOOD + "      - run: echo self-hosted\n",
+    "a job calling a workflow from another repo": GOOD + "  outside:\n    uses: someone/else/.github/workflows/deploy.yml@" + PIN + "\n",
+    "a job on a runner group": GOOD.replace(f"    runs-on: {HOSTED}\n", "    runs-on:\n      group: deployers\n"),
+    "a job whose runs-on is an empty list": GOOD.replace(HOSTED, "[]"),
+    "a job whose runs-on comes from an expression": GOOD.replace(HOSTED, "${{ vars.RUNNER }}"),
+    "a job whose runs-on label list holds an expression": GOOD.replace(HOSTED, "[self-hosted, '${{ vars.RUNNER }}']"),
+    "a hosted job that runs the fleet slot step": GOOD + "      - run: check/ci_slot.sh\n",
+    "a hosted job with a named slot step": GOOD + "      - name: slot\n        run: check/ci_slot.sh\n",
+    "a hosted job with a slot step after another step": GOOD + "      - run: true\n      - run: check/ci_slot.sh\n",
     "setup-python": GOOD + f"      - uses: actions/setup-python@{PIN}\n",
     "setup-go": GOOD + f"      - uses: actions/setup-go@{PIN}\n",
-    "actions/cache": GOOD + f"      - uses: actions/cache@{PIN}\n",
+    "setup-python in other case": GOOD + f"      - uses: actions/Setup-Python@{PIN}\n",
+    "actions/cache at the checkout commit": GOOD + f"      - uses: actions/cache@{PIN}\n",
     "actions/cache/restore": GOOD + f"      - uses: actions/cache/restore@{PIN}\n",
-    "Swatinem/rust-cache": GOOD + f"      - uses: Swatinem/rust-cache@{PIN}\n",
+    "actions/cache/save at the checkout commit": GOOD + f"      - uses: actions/cache/save@{PIN}\n",
+    "Swatinem/rust-cache at the checkout commit": GOOD + f"      - uses: Swatinem/rust-cache@{PIN}\n",
+    "rust-cache in other case": GOOD + f"      - uses: swatinem/rust-cache@{PIN}\n",
+    "a rust-cache step that saves on every ref": GOOD + f"      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}\n        with:\n          key: x\n",
+    "a rust-cache step that saves on pull requests too": GOOD + f"      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}\n        with:\n          key: x\n          save-if: true\n",
+    "another cache action": GOOD + f"      - uses: mozilla-actions/sccache-action@{PIN}\n",
     "taiki-e/install-action, which downloads the cargo tools on every run": GOOD + f"      - uses: taiki-e/install-action@{PIN}\n",
     "taiki-e/install-action in other case": GOOD + f"      - uses: Taiki-E/Install-Action@{PIN}\n",
-    "an action pinned to a tag": GOOD.replace(f"@{PIN}", "@v6"),
-    "a second job on a hosted runner": GOOD + "  smoke:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    steps:\n      - run: true\n",
-    "a job with no time limit": GOOD.replace("    timeout-minutes: 60\n", ""),
-    "a job with a time limit of zero": GOOD.replace("timeout-minutes: 60", "timeout-minutes: 0"),
-    "a job with a time limit from an expression": GOOD.replace("timeout-minutes: 60", "timeout-minutes: ${{ 60 }}"),
-    "a pull request workflow with no ci-gate": GOOD.replace("on: push", "on: pull_request"),
-    "no jobs": "on: pull_request\n",
-    "setup-python in other case": GOOD + f"      - uses: actions/Setup-Python@{PIN}\n",
-    "rust-cache in other case": GOOD + f"      - uses: swatinem/rust-cache@{PIN}\n",
-    "another cache action": GOOD + f"      - uses: mozilla-actions/sccache-action@{PIN}\n",
+    "an action pinned to a tag": GOOD.replace(f"actions/checkout@{PIN}", "actions/checkout@v6"),
+    "an action with no pinned ref": GOOD + "      - uses: someone/action\n",
+    "an action outside the allow-list": GOOD + f"      - uses: someone/action@{PIN}\n",
+    "a checkout at another commit": GOOD.replace(f"actions/checkout@{PIN}", "actions/checkout@" + "a" * 40),
+    "an alls-green at another commit": GOOD + "      - uses: re-actors/alls-green@" + "a" * 40 + "\n",
+    "the usage action in another workflow": GOOD + f"      - uses: {USAGE_USES}\n",
     "a docker image by tag": GOOD + "      - uses: docker://alpine:3.20\n",
     "a service image by tag": GOOD.replace("    steps:\n", "    services:\n      postgres:\n        image: postgres:17.6\n    steps:\n"),
     "a service with no image": GOOD.replace("    steps:\n", "    services:\n      postgres:\n        env: {}\n    steps:\n"),
@@ -66,67 +110,74 @@ PLANTS = {
     "a step with a working directory": GOOD + "      - run: true\n        working-directory: crates\n",
     "a workflow default working directory": GOOD.replace(f"    shell: {SHELL}\n", f"    shell: {SHELL}\n    working-directory: crates\n"),
     "a job-level step shell that differs": GOOD.replace("    steps:\n", "    defaults:\n      run:\n        shell: bash -e {0}\n    steps:\n"),
-    "FBX_CI_DOCKER_SETTLE_S in the workflow env": GOOD.replace("jobs:\n", "env:\n  FBX_CI_DOCKER_SETTLE_S: '3000'\njobs:\n"),
-    "FBX_CI_DOCKER_SETTLE_S in a job env": GOOD.replace("    steps:\n", "    env:\n      FBX_CI_DOCKER_SETTLE_S: '3000'\n    steps:\n"),
-    "FBX_CI_DOCKER_SETTLE_S in a step env": GOOD + "      - run: check/ci_cleanup.sh\n        env:\n          FBX_CI_DOCKER_SETTLE_S: '3000'\n",
     "a job-level working directory": GOOD.replace("    steps:\n", "    defaults:\n      run:\n        working-directory: crates\n    steps:\n"),
-    "a per-push job on the night runner's label": GOOD.replace("[self-hosted, dl380]", NIGHT),
-    "a job with no slot step": GOOD.replace(SLOT, ""),
-    "a job whose slot step is not its first run step": GOOD.replace(SLOT, "      - run: check/ci_cleanup.sh\n" + SLOT),
-    "a job that sets up Rust before its slot": GOOD.replace(SLOT, f"      - uses: dtolnay/rust-toolchain@{PIN}\n" + SLOT),
-    "a second job with no slot step": GOOD + f"  smoke:\n    runs-on: [self-hosted, dl380]\n    steps:\n      - uses: actions/checkout@{PIN}\n      - run: check/docker_smoke.sh\n",
-    "the box-wide Cargo home set in a run step": GOOD + '      - run: echo "CARGO_HOME=$HOME/.cache/fbx-ci/cargo" >> "$GITHUB_ENV"\n',
+    "a job with no time limit": GOOD.replace("    timeout-minutes: 60\n", ""),
+    "a job with a time limit of zero": GOOD.replace("timeout-minutes: 60", "timeout-minutes: 0"),
+    "a job with a time limit from an expression": GOOD.replace("timeout-minutes: 60", "timeout-minutes: ${{ 60 }}"),
+    "a hosted job over six hours": GOOD.replace("timeout-minutes: 60", "timeout-minutes: 361"),
+    "a job that may fail": GOOD.replace("    timeout-minutes: 60\n", "    timeout-minutes: 60\n    continue-on-error: true\n"),
+    "a step that may fail": GOOD + "      - run: true\n        continue-on-error: true\n",
+    "FBX_CI_DOCKER_SETTLE_S in the workflow env": top_env("FBX_CI_DOCKER_SETTLE_S: '3000'"),
+    "FBX_CI_DOCKER_SETTLE_S in a job env": job_env("FBX_CI_DOCKER_SETTLE_S: '3000'"),
+    "FBX_CI_DOCKER_SETTLE_S in a step env": step_env("FBX_CI_DOCKER_SETTLE_S: '3000'"),
+    "RUSTUP_HOME in a job env": job_env("RUSTUP_HOME: /srv/rustup"),
+    "RUSTUP_HOME in a step env": step_env("RUSTUP_HOME: /srv/rustup"),
+    "FBX_CI_TOOLS in a job env": job_env("FBX_CI_TOOLS: /srv/tools"),
+    "CARGO_HOME in a job env": job_env("CARGO_HOME: /srv/cargo"),
+    "FBX_CI_MINIO_DATA in a step env": step_env("FBX_CI_MINIO_DATA: /srv/minio"),
     "the box-wide tool home read in a run step": GOOD + "      - run: ls ~/.cache/fbx-ci/downloads\n",
     "a second slot's tool home read in a run step": GOOD + "      - run: ls ~/.cache/fbx-ci-r2/downloads\n",
-    "an agent slot's Cargo home in a job env": GOOD.replace("    steps:\n", "    env:\n      RUSTC_WRAPPER: /home/rahul/.cache/fbx-ci-a1/cargo/bin/sccache\n    steps:\n"),
-    "RUSTUP_HOME in a job env": GOOD.replace("    steps:\n", "    env:\n      RUSTUP_HOME: /home/rahul/.cache/fbx-ci/rustup\n    steps:\n"),
-    "RUSTUP_HOME in a step env": GOOD + "      - run: cargo test\n        env:\n          RUSTUP_HOME: /srv/rustup\n",
-    "CARGO_HOME in the workflow env": GOOD.replace("jobs:\n", "env:\n  CARGO_HOME: /srv/cargo\njobs:\n"),
-    "FBX_CI_TOOLS in a job env": GOOD.replace("    steps:\n", "    env:\n      FBX_CI_TOOLS: /srv/tools\n    steps:\n"),
-    "FBX_CI_MINIO_DATA in a step env": GOOD + "      - run: check/ci_cleanup.sh\n        env:\n          FBX_CI_MINIO_DATA: /srv/minio\n",
+    "the box-wide Cargo home set in a run step": GOOD + '      - run: echo "CARGO_HOME=$HOME/.cache/fbx-ci/cargo" >> "$GITHUB_ENV"\n',
+    "an agent slot's Cargo home in a job env": job_env("RUSTC_WRAPPER: /home/rahul/.cache/fbx-ci-a1/cargo/bin/sccache"),
+    "FBX_CI_TOOLS in the workflow env at another path": GOOD.replace(f"FBX_CI_TOOLS: {HOSTED_TOOLS}", "FBX_CI_TOOLS: /srv/tools"),
+    "CARGO_HOME in the workflow env at another path": GOOD.replace("CARGO_HOME: /home/runner/.cargo", "CARGO_HOME: /srv/cargo"),
+    "a tool step with no hosted tool home": GOOD.replace(f"  FBX_CI_TOOLS: {HOSTED_TOOLS}\n", "") + "      - run: check/ci_tools.sh\n",
+    "a cargo tool step with no hosted Cargo home": GOOD.replace("  CARGO_HOME: /home/runner/.cargo\n", "") + "      - run: check/ci_cargo_tools.sh check/ci_cargo_tools.pins cargo-audit@0.22.2\n",
+    "a literal /dev/shm path in a run step": GOOD + "      - run: mkdir -p /dev/shm/minio-data\n",
+    "a literal /dev/shm path in a step env": step_env("FBX_MINIO: /dev/shm/minio-data"),
+    "a fixed MinIO port in a run step": GOOD + '      - run: minio server "$d" --address 127.0.0.1:9100\n',
+    "a fixed port on localhost in a run step": GOOD + "      - run: curl -sf http://localhost:9100/minio/health/live\n",
+    "a fixed port in a job env": job_env("FBX_TEST_S3_ENDPOINT: http://127.0.0.1:9100"),
+    "a fixed database port in the workflow env": top_env("FBX_TEST_DATABASE_URL: postgres://postgres:fbxtest@127.0.0.1:55432/postgres"),
     "a service on a fixed host port and address": GOOD.replace("    steps:\n", PORTS.format("127.0.0.1:55432:5432")),
     "a service on a fixed host port": GOOD.replace("    steps:\n", PORTS.format("55432:5432")),
     "a service on a fixed host port as a number pair": GOOD.replace("    steps:\n", PORTS.format("5432:5432")),
-    "a job container on a fixed host port": GOOD.replace("    steps:\n", "    container:\n      image: alpine@sha256:" + "a" * 64 + "\n      ports:\n        - 8080:80\n    steps:\n"),
-    "a fixed MinIO port in a run step": GOOD + '      - run: minio server "$d" --address 127.0.0.1:9100\n',
-    "a fixed port on localhost in a run step": GOOD + "      - run: curl -sf http://localhost:9100/minio/health/live\n",
-    "a fixed port in a job env": GOOD.replace("    steps:\n", "    env:\n      FBX_TEST_S3_ENDPOINT: http://127.0.0.1:9100\n    steps:\n"),
-    "a fixed database port in the workflow env": GOOD.replace("jobs:\n", "env:\n  FBX_TEST_DATABASE_URL: postgres://postgres:fbxtest@127.0.0.1:55432/postgres\njobs:\n"),
-    "a literal /dev/shm path in a run step": GOOD + "      - run: mkdir -p /dev/shm/minio-data\n",
-    "a literal /dev/shm path in a step env": GOOD + "      - run: true\n        env:\n          FBX_MINIO: /dev/shm/minio-data\n",
     "a service on a fixed host port of a bracketed IPv6 address": GOOD.replace("    steps:\n", PORTS.format('"[::1]:55432:5432"')),
-    "a service on a fixed host port of an IPv6 address with a protocol": GOOD.replace("    steps:\n", PORTS.format('"[::1]:55432:5432/tcp"')),
     "a service on a fixed host port written as a base-60 number": GOOD.replace("    steps:\n", PORTS.format("2222:22")),
     "a service on a fixed host port range": GOOD.replace("    steps:\n", PORTS.format('"55432-55433:5432"')),
     "a service port in long syntax with a published port": GOOD.replace("    steps:\n", PORTS.format("{target: 5432, published: 55432}")),
     "a service port that does not parse": GOOD.replace("    steps:\n", PORTS.format("postgres")),
-    "a service port of an IPv6 address without brackets": GOOD.replace("    steps:\n", PORTS.format('"::1:55432:5432"')),
-    "a service publishing a fixed port with --publish in options": GOOD.replace("    steps:\n", OPTIONS.format("--publish 55432:5432")),
-    "a service publishing a fixed port with --publish= in options": GOOD.replace("    steps:\n", OPTIONS.format("--publish=55432:5432")),
-    "a service publishing a fixed port with -p in options": GOOD.replace("    steps:\n", OPTIONS.format("--health-cmd pg_isready -p 127.0.0.1:55432:5432")),
-    "a service publishing a fixed port with -p joined to its value in options": GOOD.replace("    steps:\n", OPTIONS.format("-p55432:5432")),
-    "a service publishing a fixed IPv6 port in options": GOOD.replace("    steps:\n", OPTIONS.format("-p '[::1]:55432:5432'")),
     "a service on the host network": GOOD.replace("    steps:\n", OPTIONS.format("--network host")),
     "a service on the host network written with =": GOOD.replace("    steps:\n", OPTIONS.format("--net=host")),
+    "a service publishing a fixed port with --publish in options": GOOD.replace("    steps:\n", OPTIONS.format("--publish 55432:5432")),
+    "a service publishing a fixed port with -p in options": GOOD.replace("    steps:\n", OPTIONS.format("--health-cmd pg_isready -p 127.0.0.1:55432:5432")),
+    "a job container on a fixed host port": GOOD.replace("    steps:\n", "    container:\n      image: alpine@sha256:" + "a" * 64 + "\n      ports:\n        - 8080:80\n    steps:\n"),
     "a job container publishing a fixed port in options": GOOD.replace("    steps:\n", CONTAINER_OPTIONS.format("--publish 8080:80")),
-    "a slot step that is never run": GOOD.replace(SLOT, SLOT + "        if: false\n"),
-    "a slot step behind an expression that is false": GOOD.replace(SLOT, SLOT + "        if: ${{ false }}\n"),
-    "a slot step whose failure is ignored": GOOD.replace(SLOT, SLOT + "        continue-on-error: true\n"),
-    "a slot step with its own env": GOOD.replace(SLOT, SLOT + "        env:\n          HOME: /tmp\n"),
-    "a slot step with a time limit of zero": GOOD.replace(SLOT, SLOT + "        timeout-minutes: 0\n"),
-    "a slot step with a time limit that is not a number": GOOD.replace(SLOT, SLOT + "        timeout-minutes: ${{ inputs.limit }}\n"),
+    "no jobs": "on: push\n",
+    "the cache restore action at the cache action's sha, which no workflow here needs": GOOD
+    + f"      - uses: actions/cache/restore@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n",
+    "the cache save action at the cache action's sha, which no workflow here needs": GOOD
+    + f"      - uses: actions/cache/save@{CACHE_PIN}\n        with:\n          path: /home/runner/work/_temp/corpus\n          key: x\n",
+    "the artifact download action, which no workflow here needs": GOOD
+    + f"      - uses: actions/download-artifact@{DOWNLOAD_PIN}\n        with:\n          name: x\n          path: /home/runner/work/_temp/corpus\n",
+    "the artifact upload action, which no workflow here needs": GOOD
+    + f"      - uses: actions/upload-artifact@{UPLOAD_PIN}\n        with:\n          name: x\n          path: /home/runner/work/_temp/corpus\n",
 }
 
 GOOD_VARIANTS = {
+    "a hosted job at the six hour limit": GOOD.replace("timeout-minutes: 60", "timeout-minutes: 360"),
+    "the allow-listed cache actions at their shas": GOOD
+    + f"      - uses: actions/cache@{CACHE_PIN}\n        with:\n          path: /home/runner/.cache/fbx-ci/downloads\n          key: x\n"
+    + f"      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}\n        with:\n          key: x\n          save-if: ${{{{ github.ref == 'refs/heads/main' }}}}\n",
+    "the hosted rustup home named at the top": GOOD.replace(HOSTED_ENV, HOSTED_ENV + "  RUSTUP_HOME: /home/runner/.rustup\n"),
+    "a step reading the tool home from its variable": GOOD + '      - run: ls "$FBX_CI_TOOLS"\n',
     "a MinIO asked for port 0": GOOD + '      - run: minio server "$d" --address 127.0.0.1:0\n',
     "a service with a dynamic host port": GOOD.replace("    steps:\n", PORTS.format('"5432"')),
-    "the slot's MinIO data named from its variable": GOOD + '      - run: ls "$FBX_CI_MINIO_DATA"\n',
     "a service with a dynamic host port on an address": GOOD.replace("    steps:\n", PORTS.format('"127.0.0.1::5432"')),
     "a service with a dynamic host port on an IPv6 address": GOOD.replace("    steps:\n", PORTS.format('"[::1]::5432/tcp"')),
     "a service with a container port as a number": GOOD.replace("    steps:\n", PORTS.format("5432")),
     "a service with options that publish nothing": GOOD.replace("    steps:\n", OPTIONS.format("--health-cmd pg_isready --health-retries 30 --shm-size 256m")),
-    "a named slot step": GOOD.replace(SLOT, "      - name: this runner's slot\n        run: check/ci_slot.sh\n"),
-    "a slot step with a positive time limit": GOOD.replace(SLOT, SLOT + "        timeout-minutes: 1\n"),
+    "a docker action pinned by digest": GOOD + "      - uses: docker://alpine@sha256:" + "a" * 64 + "\n",
 }
 
 SCHEDULED = f"""
@@ -142,16 +193,15 @@ concurrency:
 defaults:
   run:
     shell: {SHELL}
-jobs:
+{HOSTED_ENV}jobs:
   scan:
-    runs-on: [self-hosted, fbx-aux]
+    runs-on: {HOSTED}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@{PIN}
-      - run: check/ci_slot.sh
       - run: true
   file:
-    runs-on: [self-hosted, fbx-aux]
+    runs-on: {HOSTED}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -161,13 +211,13 @@ jobs:
       - run: python3 -I check/daily_audit.py file
 """
 
+DISPATCH_ONLY = SCHEDULED.replace('  schedule:\n    - cron: "17 3 * * *"\n', "")
+
 SCHEDULED_PLANTS = {
     "a scheduled workflow that also runs on push": SCHEDULED.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n"),
-    "a scheduled workflow on the m93p label": SCHEDULED.replace(AUX, "[self-hosted, fbx-heavy]"),
-    "a scheduled workflow on a hosted runner": SCHEDULED.replace(AUX, "ubuntu-24.04", 1),
-    "a scheduled job on the night label no runner has yet": SCHEDULED.replace(AUX, NIGHT, 1),
-    "a scheduled filing job on the night label no runner has yet": SCHEDULED.replace(f"  file:\n    runs-on: {AUX}\n", f"  file:\n    runs-on: {NIGHT}\n"),
-    "a scheduled job with no slot step": SCHEDULED.replace(SLOT, ""),
+    "a scheduled workflow on a self-hosted label": SCHEDULED.replace(HOSTED, "[self-hosted, fbx-heavy]", 1),
+    "a scheduled filing job on a self-hosted label": SCHEDULED.replace(f"  file:\n    runs-on: {HOSTED}\n", f"  file:\n    runs-on: {NIGHT}\n"),
+    "a scheduled job that runs the fleet slot step": SCHEDULED + "      - run: check/ci_slot.sh\n",
     "a scheduled workflow with no concurrency group": SCHEDULED.replace("concurrency:\n  group: daily-audit\n  cancel-in-progress: false\n", ""),
     "a scheduled job with no timeout": SCHEDULED.replace("    timeout-minutes: 30\n", ""),
     "a scheduled job with a timeout of zero": SCHEDULED.replace("timeout-minutes: 30", "timeout-minutes: 0"),
@@ -182,20 +232,31 @@ SCHEDULED_PLANTS = {
     "two jobs with issues: write": SCHEDULED.replace("    timeout-minutes: 30\n", "    timeout-minutes: 30\n    permissions:\n      issues: write\n"),
     "the writer job also runs the clean-up": SCHEDULED + "      - run: check/ci_cleanup.sh\n",
     "the writer job runs more than the filing line": SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/daily_audit.py file && cargo test\n"),
-    "the writer job uses another action": SCHEDULED + "      - uses: taiki-e/install-action@" + PIN + "\n",
+    "the writer job uses another action": SCHEDULED + f"      - uses: taiki-e/install-action@{PIN}\n",
     "the writer job checks out an action by tag": SCHEDULED.replace("    steps:\n      - uses: actions/checkout@" + PIN + "\n      - run: python3", "    steps:\n      - uses: actions/checkout@v6\n      - run: python3"),
     "the writer job in a container": SCHEDULED.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    container: alpine@sha256:" + "a" * 64 + "\n"),
     "the writer job with a service": SCHEDULED.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    services:\n      db:\n        image: postgres@sha256:" + "b" * 64 + "\n"),
-    "a dispatch-only workflow on the DL380s": SCHEDULED.replace('  schedule:\n    - cron: "17 3 * * *"\n', ""),
+    "a dispatch-only workflow with no concurrency group": DISPATCH_ONLY.replace("concurrency:\n  group: daily-audit\n  cancel-in-progress: false\n", ""),
+    "a dispatch-only workflow with write at the top": DISPATCH_ONLY.replace("permissions:\n  contents: read\nconcurrency", "permissions:\n  contents: read\n  issues: write\nconcurrency"),
+    "a dispatch-only workflow on a self-hosted label": DISPATCH_ONLY.replace(HOSTED, "[self-hosted, fbx-light]", 1),
     "the writer job runs the fuzz smoke": SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py smoke\n"),
     "the writer job runs the fuzz run": SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py run out.json\n"),
 }
 
+SCHEDULED_READS_DEPLOYMENTS = SCHEDULED.replace("    timeout-minutes: 30\n", "    timeout-minutes: 30\n    permissions:\n      contents: read\n      deployments: read\n")
+SCHEDULED_PLANTS["a scheduled job asking for deployments: write"] = SCHEDULED_READS_DEPLOYMENTS.replace("deployments: read", "deployments: write")
+SCHEDULED_READS_ACTIONS = SCHEDULED.replace("    timeout-minutes: 30\n", "    timeout-minutes: 30\n    permissions:\n      actions: read\n      contents: read\n")
+SCHEDULED_PLANTS["a scheduled job asking for actions: write"] = SCHEDULED_READS_ACTIONS.replace("actions: read", "actions: write")
+SCHEDULED_PLANTS["a scheduled job asking for actions: read, which no workflow here needs"] = SCHEDULED_READS_ACTIONS
+SCHEDULED_PLANTS["a scheduled filing job asking for actions: read as well"] = SCHEDULED.replace("      contents: read\n      issues: write\n", "      actions: read\n      contents: read\n      issues: write\n")
 FUZZ_FILING = SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py file\n")
+FUZZ_AUX = (FUZZ_FILING.replace(HOSTED_ENV, "env:\n  FUZZ_NIGHTLY: nightly-2026-08-04\n")
+            .replace(f"runs-on: {HOSTED}", f"runs-on: {AUX}")
+            .replace(f"      - uses: actions/checkout@{PIN}\n      - run: true\n", f"      - uses: actions/checkout@{PIN}\n      - run: check/ci_slot.sh\n      - run: true\n"))
 
-ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
 GATE_JOBS = "${{ toJSON(needs) }}"
 GATE_SKIPS = "${{ join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}"
+GATE_NEEDS = "needs: [changes, docs, check, deploy-records]"
 
 
 def decided_if(job):
@@ -203,7 +264,10 @@ def decided_if(job):
 
 
 DECIDE = 'check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"'
-GATE_NEEDS = "needs: [changes, docs, check, deploy-records]"
+DECIDE_STEP = "      - name: decide\n        id: decide\n        env:\n          BASE: ${{ github.event.pull_request.base.sha }}\n          HEAD: ${{ github.event.pull_request.head.sha }}\n        run: " + DECIDE + "\n"
+LINK = "      - name: python for alls-green\n        run: |\n          mkdir -p \"$RUNNER_TEMP/python-link\"\n          ln -sf /usr/bin/python3 \"$RUNNER_TEMP/python-link/python\"\n          echo \"$RUNNER_TEMP/python-link\" >> \"$GITHUB_PATH\"\n"
+CHECKOUT_GATE = f"      - uses: actions/checkout@{PIN}\n        with:\n          persist-credentials: false\n"
+CHECKOUT_CHANGES = f"      - uses: actions/checkout@{PIN}\n        with:\n          fetch-depth: 0\n          persist-credentials: false\n"
 
 GATED = f"""
 on:
@@ -221,78 +285,50 @@ concurrency:
 defaults:
   run:
     shell: {SHELL}
-jobs:
+{HOSTED_ENV}jobs:
   changes:
-    runs-on: [self-hosted, fbx-light]
+    runs-on: {HOSTED}
     timeout-minutes: 10
     outputs:
       skip: ${{{{ steps.decide.outputs.skip }}}}
     steps:
-      - uses: actions/checkout@{PIN}
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - run: check/ci_slot.sh
-      - name: decide
-        id: decide
-        env:
-          BASE: ${{{{ github.event.pull_request.base.sha }}}}
-          HEAD: ${{{{ github.event.pull_request.head.sha }}}}
-        run: {DECIDE}
-  docs:
-    runs-on: [self-hosted, fbx-light]
+{CHECKOUT_CHANGES}{DECIDE_STEP}  docs:
+    runs-on: {HOSTED}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@{PIN}
-      - run: check/ci_slot.sh
-      - run: python3 check/repodocs.py check
+{CHECKOUT_GATE}      - run: python3 check/repodocs.py check
   deploy-records:
     needs: changes
     if: {decided_if("deploy-records")}
-    runs-on: [self-hosted, fbx-aux]
+    runs-on: {HOSTED}
     timeout-minutes: 50
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
-      - uses: actions/checkout@{PIN}
-      - run: check/ci_slot.sh
-      - run: check/pilot_deploy.sh
+{CHECKOUT_GATE}      - run: check/pilot_deploy.sh
   ci-gate:
     {GATE_NEEDS}
     if: always()
-    runs-on: [self-hosted, fbx-light]
+    runs-on: {HOSTED}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@{PIN}
-        with:
-          persist-credentials: false
-      - run: check/ci_slot.sh
-      - name: python for alls-green
-        run: |
-          mkdir -p "$RUNNER_TEMP/python-link"
-          ln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"
-          echo "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"
-      - uses: {ALLS_GREEN}
+{CHECKOUT_GATE}{LINK}      - uses: {ALLS_GREEN}
         with:
           jobs: {GATE_JOBS}
           allowed-skips: {GATE_SKIPS}
   check:
     needs: changes
     if: {decided_if("check")}
-    runs-on: [self-hosted, dl380]
+    runs-on: {HOSTED}
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "6"
     steps:
-      - uses: actions/checkout@{PIN}
-      - run: check/ci_slot.sh
-      - run: true
+{CHECKOUT_GATE}      - run: true
 """
 
 CHECK_IF = f"    needs: changes\n    if: {decided_if('check')}\n"
 RECORDS_IF = f"    if: {decided_if('deploy-records')}\n"
-LINK = "      - name: python for alls-green\n        run: |\n          mkdir -p \"$RUNNER_TEMP/python-link\"\n          ln -sf /usr/bin/python3 \"$RUNNER_TEMP/python-link/python\"\n          echo \"$RUNNER_TEMP/python-link\" >> \"$GITHUB_PATH\"\n"
-DECIDE_STEP = "      - name: decide\n        id: decide\n        env:\n          BASE: ${{ github.event.pull_request.base.sha }}\n          HEAD: ${{ github.event.pull_request.head.sha }}\n        run: " + DECIDE + "\n"
 
 GATED_PLANTS = {
     "ci-gate without a job it must wait for": GATED.replace(GATE_NEEDS, "needs: [changes, docs, deploy-records]"),
@@ -310,11 +346,12 @@ GATED_PLANTS = {
     "ci-gate on another action": GATED.replace(ALLS_GREEN, "someone/all-green@b5b5b37504aa4183270bd3d855c52a67f212be35"),
     "ci-gate with jobs from a subset": GATED.replace(GATE_JOBS, "${{ toJSON(needs.check) }}"),
     "ci-gate with an extra step": GATED.replace("      - uses: " + ALLS_GREEN, "      - run: exit 0\n      - uses: " + ALLS_GREEN),
-    "ci-gate without its checkout, so the step shell is missing": GATED.replace("      - uses: actions/checkout@" + PIN + "\n        with:\n          persist-credentials: false\n" + SLOT + LINK, SLOT + LINK),
-    "ci-gate without its slot step": GATED.replace("          persist-credentials: false\n" + SLOT + LINK, "          persist-credentials: false\n" + LINK),
-    "ci-gate with its slot step after the python link": GATED.replace(SLOT + LINK, LINK + SLOT),
-    "ci-gate with a second slot step in place of the python link": GATED.replace(LINK, SLOT),
-    "ci-gate with no gate step": GATED.replace("      - uses: " + ALLS_GREEN + "\n        with:\n          jobs: " + GATE_JOBS + "\n          allowed-skips: " + GATE_SKIPS + "\n", ""),
+    "ci-gate without its checkout, so the step shell is missing": GATED.replace(CHECKOUT_GATE + LINK, LINK),
+    "ci-gate without its python link": GATED.replace(LINK, ""),
+    "ci-gate with its python link before its checkout": GATED.replace(CHECKOUT_GATE + LINK, LINK + CHECKOUT_GATE),
+    "ci-gate with a run step in place of the python link": GATED.replace(LINK, "      - run: true\n"),
+    "ci-gate with an extra slot step": GATED.replace(LINK, LINK + "      - run: check/ci_slot.sh\n"),
+    "ci-gate with no gate step": GATED.replace(f"      - uses: {ALLS_GREEN}\n        with:\n          jobs: {GATE_JOBS}\n          allowed-skips: {GATE_SKIPS}\n", ""),
     "ci-gate whose alls-green step may fail": GATED.replace("      - uses: " + ALLS_GREEN, "      - continue-on-error: true\n        uses: " + ALLS_GREEN),
     "check with a push-only if": GATED.replace(CHECK_IF, "    needs: changes\n    if: github.event_name == 'push'\n"),
     "check with no if": GATED.replace(CHECK_IF, "    needs: changes\n"),
@@ -336,9 +373,9 @@ GATED_PLANTS = {
     "changes running another command": GATED.replace("run: " + DECIDE, 'run: echo \'skip=["check","deploy-records"]\' >> "$GITHUB_OUTPUT"'),
     "changes answering after its decision": GATED.replace("run: " + DECIDE, "run: " + DECIDE + ' || echo \'skip=["check"]\' >> "$GITHUB_OUTPUT"'),
     "changes comparing with the last push": GATED.replace("github.event.pull_request.base.sha", "github.event.before"),
-    "changes without its slot step": GATED.replace("          persist-credentials: false\n" + SLOT + DECIDE_STEP, "          persist-credentials: false\n" + DECIDE_STEP),
-    "changes with its slot step after its decision": GATED.replace(SLOT + DECIDE_STEP, DECIDE_STEP + SLOT),
-    "changes with an extra step": GATED.replace(SLOT + DECIDE_STEP, SLOT + "      - run: exit 0\n" + DECIDE_STEP),
+    "changes with no decision": GATED.replace(DECIDE_STEP, ""),
+    "changes with its checkout after its decision": GATED.replace(CHECKOUT_CHANGES + DECIDE_STEP, DECIDE_STEP + CHECKOUT_CHANGES),
+    "changes with an extra step": GATED.replace(DECIDE_STEP, "      - run: exit 0\n" + DECIDE_STEP),
     "changes with an if": GATED.replace("  changes:\n    runs-on:", "  changes:\n    if: github.event_name == 'pull_request'\n    runs-on:"),
     "changes with its output from another step": GATED.replace("steps.decide.outputs.skip", "steps.other.outputs.skip"),
     "changes with the old deploy output": GATED.replace("      skip: ${{ steps.decide.outputs.skip }}\n", "      deploy: ${{ steps.decide.outputs.deploy }}\n"),
@@ -348,46 +385,14 @@ GATED_PLANTS = {
     "a gated scheduled workflow with no concurrency group": GATED.replace("concurrency:\n  group: ci-${{ github.event_name }}-${{ github.ref }}\n", "concurrency:\n"),
     "a gated scheduled workflow with write at the top": GATED.replace("permissions:\n  contents: read\nconcurrency", "permissions:\n  contents: write\nconcurrency"),
     "a gated scheduled workflow with a schedule entry in a time zone": GATED.replace('    - cron: "17 23 * * *"\n', '    - cron: "17 23 * * *"\n      timezone: Asia/Kolkata\n'),
+    "a gated job on the self-hosted fleet label": GATED.replace(f"    if: {decided_if('check')}\n    runs-on: {HOSTED}", f"    if: {decided_if('check')}\n    runs-on: {FLEET}"),
+    "a gated docs job on the self-hosted aux label": GATED.replace(f"  docs:\n    runs-on: {HOSTED}", f"  docs:\n    runs-on: {AUX}"),
+    "a gated gate job on ubuntu-latest": GATED.replace(f"    if: always()\n    runs-on: {HOSTED}", "    if: always()\n    runs-on: ubuntu-latest"),
+    "a gated deploy job on the deploy label": GATED.replace(f"    if: {decided_if('deploy-records')}\n    runs-on: {HOSTED}", f"    if: {decided_if('deploy-records')}\n    runs-on: {DEPLOY_LABEL}"),
+    "a gated job running the fleet slot step": GATED.replace("      - run: true\n", "      - run: check/ci_slot.sh\n"),
 }
 
 DOCS_STEPS = "      - run: python3 check/repodocs.py check\n"
-LANE_PLANTS = {
-    "deploy-records on the heavy fleet, where it holds a heavy runner for an offline suite": GATED.replace("    if: " + decided_if("deploy-records") + "\n    runs-on: " + AUX, "    if: " + decided_if("deploy-records") + "\n    runs-on: " + FLEET),
-    "check on the aux lane, beside other jobs it would starve or be starved by": GATED.replace("    if: " + decided_if("check") + "\n    runs-on: " + FLEET, "    if: " + decided_if("check") + "\n    runs-on: " + AUX),
-    "an aux job with no cargo cap": GATED.replace("    timeout-minutes: 50\n    env:\n      CARGO_BUILD_JOBS: \"2\"\n", "    timeout-minutes: 50\n"),
-    "an aux job with a cargo cap above 2": GATED.replace('CARGO_BUILD_JOBS: "2"', 'CARGO_BUILD_JOBS: "8"'),
-    "a heavy job with no cargo cap": GATED.replace("    timeout-minutes: 45\n    env:\n      CARGO_BUILD_JOBS: \"6\"\n", "    timeout-minutes: 45\n"),
-    "a heavy job with a cargo cap above 6": GATED.replace('CARGO_BUILD_JOBS: "6"', 'CARGO_BUILD_JOBS: "16"'),
-    "a heavy job with a cargo cap that is not a number": GATED.replace('CARGO_BUILD_JOBS: "6"', 'CARGO_BUILD_JOBS: "${{ inputs.jobs }}"'),
-    "a scheduled workflow on the heavy fleet, where a 4 h fuzz run holds a heavy runner": SCHEDULED.replace(AUX, FLEET, 1),
-}
-
-LIGHT_PLANTS = {
-    "changes on the heavy fleet, where it waits behind heavy jobs": GATED.replace("  changes:\n    runs-on: " + LIGHT, "  changes:\n    runs-on: " + FLEET),
-    "docs on the heavy fleet": GATED.replace("  docs:\n    runs-on: " + LIGHT, "  docs:\n    runs-on: " + FLEET),
-    "ci-gate on the heavy fleet": GATED.replace("    if: always()\n    runs-on: " + LIGHT, "    if: always()\n    runs-on: " + FLEET),
-    "a light job also labelled for the heavy fleet": GATED.replace("  docs:\n    runs-on: " + LIGHT, "  docs:\n    runs-on: [self-hosted, fbx-light, dl380]"),
-    "a light job on the light label alone, which the heavy runners could match": GATED.replace("  docs:\n    runs-on: " + LIGHT, "  docs:\n    runs-on: [fbx-light]"),
-    "check on the light lane": GATED.replace("    if: " + decided_if("check") + "\n    runs-on: " + FLEET,
-                                             "    if: " + decided_if("check") + "\n    runs-on: " + LIGHT),
-    "deploy-records on the light lane": GATED.replace("    if: " + decided_if("deploy-records") + "\n    runs-on: " + AUX,
-                                                      "    if: " + decided_if("deploy-records") + "\n    runs-on: " + LIGHT),
-    "a light job that runs cargo": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: cargo test --workspace --locked\n"),
-    "a light job that runs cargo through its toolchain name": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: cargo +1.96.0 clippy --workspace\n"),
-    "a light job that runs docker": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: docker build -t x .\n"),
-    "a light job that starts the test environment": GATED.replace(DOCS_STEPS, DOCS_STEPS + '      - run: env_out="$(check/test_env.sh)"\n'),
-    "a light job that runs the Docker smoke": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: check/docker_smoke.sh\n"),
-    "a light job that runs an offline deployment suite": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: check/pilot_deploy.sh\n"),
-    "a light job that runs the browser suite": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: python3 -I check/page_e2e.py main-check\n"),
-    "a light job with a service": GATED.replace("  docs:\n    runs-on: " + LIGHT + "\n    timeout-minutes: 15\n",
-        "  docs:\n    runs-on: " + LIGHT + "\n    timeout-minutes: 15\n    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n"),
-    "a light job in a container": GATED.replace("  docs:\n    runs-on: " + LIGHT + "\n    timeout-minutes: 15\n",
-        "  docs:\n    runs-on: " + LIGHT + "\n    timeout-minutes: 15\n    container: alpine@sha256:" + "a" * 64 + "\n"),
-    "a light job installing cargo tools": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - uses: taiki-e/install-action@" + PIN + "\n"),
-    "a light job using a docker action": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - uses: docker://alpine@sha256:" + "a" * 64 + "\n"),
-    "a scheduled workflow on the light lane": SCHEDULED.replace(AUX, LIGHT, 1),
-}
-
 TABLE = """[classes]
 docs = []
 rust = ["check"]
@@ -407,6 +412,17 @@ full = ["check", "deploy-records"]
 "crates/fbx-api/src/retention.rs" = "full"
 "deploy/aws" = "deploy"
 """
+DEPLOYMENTS_READ = "    timeout-minutes: 50\n    permissions:\n      contents: read\n      deployments: read\n"
+TABLE_HELD = TABLE.replace('deploy = ["deploy-records"]', "deploy = []").replace("main = [", 'scheduled = ["deploy-records"]\nmain = [')
+GATED_HELD = GATED.replace("    timeout-minutes: 50\n", DEPLOYMENTS_READ)
+GATED_HELD_PLANTS = {
+    "a gated job outside the scheduled class reading deployments": (GATED_HELD, TABLE),
+    "a scheduled-class gated job asking for deployments: write": (GATED_HELD.replace("deployments: read", "deployments: write"), TABLE_HELD),
+    "a scheduled-class gated job asking for issues: write as well": (GATED_HELD.replace("deployments: read\n", "deployments: read\n      issues: write\n"), TABLE_HELD),
+    "a gated job in the always set reading deployments": (GATED_HELD.replace(DEPLOYMENTS_READ, "    timeout-minutes: 50\n").replace(
+        "    timeout-minutes: 10\n    outputs:", "    timeout-minutes: 10\n    permissions:\n      contents: read\n      deployments: read\n    outputs:"), TABLE_HELD),
+}
+
 TABLE_PLANTS = {
     "an empty class table": "",
     "a class table with no paths": TABLE[:TABLE.index("[paths]")],
@@ -448,7 +464,7 @@ TABLE_PLANTS = {
 }
 
 CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds", "deploy-cert", "fuzz-smoke"]
-REAL_WORKFLOW = (HERE.parent / ".github" / "workflows" / "ci.yml").read_text()
+REAL_WORKFLOW = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
 REAL_TABLE = (HERE / "ci_classes.toml").read_text()
 
 
@@ -466,9 +482,8 @@ CRATE_PLANTS = {f"the crate class without {job}, which a class A crate path need
 CRATE_PLANTS["fbx-api, its custody lease among it, in the Rust class"] = REAL_TABLE + '"crates/fbx-api" = "rust"\n'
 
 HOSTED_NAME = "hosted-suite"
-HOSTED_TOOLS = "/home/runner/.cache/fbx-ci"
 HOSTED_ON = 'on:\n  push:\n    branches: ["gha/**"]\n'
-HOSTED = f"""{HOSTED_ON}permissions:
+HOSTED_WORKFLOW = f"""{HOSTED_ON}permissions:
   contents: read
 concurrency:
   group: hosted-suite-${{{{ github.ref }}}}
@@ -480,60 +495,63 @@ env:
   FBX_CI_TOOLS: {HOSTED_TOOLS}
 jobs:
   hosted-test:
-    runs-on: ubuntu-24.04
+    runs-on: {HOSTED}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@{PIN}
-      - uses: actions/cache@{PIN}
+      - uses: actions/cache@{CACHE_PIN}
+        with:
+          path: /home/runner/.cache/fbx-ci/downloads
+          key: x
       - run: check/ci_tools.sh
-      - uses: Swatinem/rust-cache@{PIN}
+      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}
       - run: cargo +1.96.0 test -p fbx-io --locked
 """
 ONLY_GHA = "may run only on push to branches ['gha/**']"
 HOSTED_RUNNER = "not 'ubuntu-24.04'"
 
 HOSTED_PLANTS = {
-    "a hosted workflow that also runs on pull requests": (HOSTED.replace(HOSTED_ON, HOSTED_ON + "  pull_request:\n"), ONLY_GHA),
-    "a hosted workflow that runs on pull_request_target": (HOSTED.replace(HOSTED_ON, HOSTED_ON + "  pull_request_target:\n"), ONLY_GHA),
-    "a hosted workflow that also runs on a push to main": (HOSTED.replace('["gha/**"]', '["gha/**", main]'), ONLY_GHA),
-    "a hosted workflow that runs on every push": (HOSTED.replace(HOSTED_ON, "on: push\n"), ONLY_GHA),
-    "a hosted workflow that runs on a push to any branch but main": (HOSTED.replace('branches: ["gha/**"]', 'branches-ignore: [main]'), ONLY_GHA),
-    "a hosted workflow that also runs on tags": (HOSTED.replace('    branches: ["gha/**"]\n', '    branches: ["gha/**"]\n    tags: ["v*"]\n'), ONLY_GHA),
-    "a hosted workflow that can be started by hand": (HOSTED.replace(HOSTED_ON, HOSTED_ON + "  workflow_dispatch:\n"), ONLY_GHA),
-    "a hosted workflow that is called by another": (HOSTED.replace(HOSTED_ON, HOSTED_ON + "  workflow_call:\n"), ONLY_GHA),
-    "a hosted workflow with an action pinned to a tag": (HOSTED.replace(f"actions/cache@{PIN}", "actions/cache@v6"), "actions/cache is pinned to 'v6', not a full commit SHA"),
-    "a hosted workflow with a cache action pinned to a branch": (HOSTED.replace(f"Swatinem/rust-cache@{PIN}", "Swatinem/rust-cache@v2"), "Swatinem/rust-cache is pinned to 'v2', not a full commit SHA"),
-    "a hosted workflow with contents: write": (HOSTED.replace("permissions:\n  contents: read\n", "permissions:\n  contents: write\n"), "top permissions are {'contents': 'write'}, not contents: read"),
-    "a hosted workflow with write-all": (HOSTED.replace("permissions:\n  contents: read\n", "permissions: write-all\n"), "top permissions are 'write-all', not contents: read"),
-    "a hosted workflow with no top permissions": (HOSTED.replace("permissions:\n  contents: read\n", ""), "top permissions are None, not contents: read"),
-    "a hosted workflow with a second grant": (HOSTED.replace("permissions:\n  contents: read\n", "permissions:\n  contents: read\n  pull-requests: write\n"), "not contents: read"),
-    "a hosted job asking for permissions": (HOSTED.replace("    timeout-minutes: 90\n", "    timeout-minutes: 90\n    permissions:\n      contents: read\n"), "a hosted job may not ask for permissions"),
-    "a hosted job on the fleet's label, where it would run without its slot": (HOSTED.replace("runs-on: ubuntu-24.04", "runs-on: [self-hosted, dl380]"), HOSTED_RUNNER),
-    "a hosted job on the latest image": (HOSTED.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-latest"), HOSTED_RUNNER),
-    "a hosted job using another cache action": (HOSTED + f"      - uses: mozilla-actions/sccache-action@{PIN}\n", "keeps state in a cache this repo does not use"),
-    "a hosted job using the cache restore action": (HOSTED + f"      - uses: actions/cache/restore@{PIN}\n", "keeps state in a cache this repo does not use"),
-    "a hosted job using a setup action": (HOSTED + f"      - uses: actions/setup-python@{PIN}\n", "is a setup action"),
-    "a hosted workflow naming another tool home": (HOSTED.replace(f"FBX_CI_TOOLS: {HOSTED_TOOLS}", "FBX_CI_TOOLS: /srv/tools"), f"env FBX_CI_TOOLS is '/srv/tools', not {HOSTED_TOOLS!r}"),
-    "a hosted job setting the tool home": (HOSTED.replace("    timeout-minutes: 90\n", f"    timeout-minutes: 90\n    env:\n      FBX_CI_TOOLS: {HOSTED_TOOLS}\n"), "env sets FBX_CI_TOOLS, which only check/ci_slot.sh may set"),
-    "a hosted workflow setting the Cargo home": (HOSTED.replace(f"  FBX_CI_TOOLS: {HOSTED_TOOLS}\n", f"  FBX_CI_TOOLS: {HOSTED_TOOLS}\n  CARGO_HOME: /srv/cargo\n"), "env sets CARGO_HOME, which only check/ci_slot.sh may set"),
-    "a hosted job that may fail": (HOSTED.replace("    timeout-minutes: 90\n", "    timeout-minutes: 90\n    continue-on-error: true\n"), "continue-on-error lets a failed job count as passed"),
-    "a hosted step that may fail": (HOSTED.replace("      - run: check/ci_tools.sh\n", "      - run: check/ci_tools.sh\n        continue-on-error: true\n"), "continue-on-error lets a failed step count as passed"),
-    "a hosted job with no time limit": (HOSTED.replace("    timeout-minutes: 90\n", ""), "timeout-minutes is None, not a positive number"),
-    "a hosted workflow with another step shell": (HOSTED.replace(SHELL, "bash -e {0}"), "defaults.run.shell is 'bash -e {0}'"),
+    "a hosted workflow that also runs on pull requests": (HOSTED_WORKFLOW.replace(HOSTED_ON, HOSTED_ON + "  pull_request:\n"), ONLY_GHA),
+    "a hosted workflow that runs on pull_request_target": (HOSTED_WORKFLOW.replace(HOSTED_ON, HOSTED_ON + "  pull_request_target:\n"), ONLY_GHA),
+    "a hosted workflow that also runs on a push to main": (HOSTED_WORKFLOW.replace('["gha/**"]', '["gha/**", main]'), ONLY_GHA),
+    "a hosted workflow that runs on every push": (HOSTED_WORKFLOW.replace(HOSTED_ON, "on: push\n"), ONLY_GHA),
+    "a hosted workflow that runs on a push to any branch but main": (HOSTED_WORKFLOW.replace('branches: ["gha/**"]', 'branches-ignore: [main]'), ONLY_GHA),
+    "a hosted workflow that also runs on tags": (HOSTED_WORKFLOW.replace('    branches: ["gha/**"]\n', '    branches: ["gha/**"]\n    tags: ["v*"]\n'), ONLY_GHA),
+    "a hosted workflow that can be started by hand": (HOSTED_WORKFLOW.replace(HOSTED_ON, HOSTED_ON + "  workflow_dispatch:\n"), ONLY_GHA),
+    "a hosted workflow that is called by another": (HOSTED_WORKFLOW.replace(HOSTED_ON, HOSTED_ON + "  workflow_call:\n"), ONLY_GHA),
+    "a hosted workflow with an action pinned to a tag": (HOSTED_WORKFLOW.replace(f"actions/cache@{CACHE_PIN}", "actions/cache@v6"), "actions/cache is pinned to 'v6', not a full commit SHA"),
+    "a hosted workflow with a cache action pinned to a branch": (HOSTED_WORKFLOW.replace(f"Swatinem/rust-cache@{RUST_CACHE_PIN}", "Swatinem/rust-cache@v2"), "Swatinem/rust-cache is pinned to 'v2', not a full commit SHA"),
+    "a hosted workflow with the cache action at another commit": (HOSTED_WORKFLOW.replace(f"actions/cache@{CACHE_PIN}", f"actions/cache@{PIN}"), "actions/cache@" + PIN + " is not in the action allow-list"),
+    "a hosted workflow with contents: write": (HOSTED_WORKFLOW.replace("permissions:\n  contents: read\n", "permissions:\n  contents: write\n"), "top permissions are {'contents': 'write'}, not contents: read"),
+    "a hosted workflow with write-all": (HOSTED_WORKFLOW.replace("permissions:\n  contents: read\n", "permissions: write-all\n"), "top permissions are 'write-all', not contents: read"),
+    "a hosted workflow with no top permissions": (HOSTED_WORKFLOW.replace("permissions:\n  contents: read\n", ""), "top permissions are None, not contents: read"),
+    "a hosted workflow with a second grant": (HOSTED_WORKFLOW.replace("permissions:\n  contents: read\n", "permissions:\n  contents: read\n  pull-requests: write\n"), "not contents: read"),
+    "a hosted job asking for permissions": (HOSTED_WORKFLOW.replace("    timeout-minutes: 90\n", "    timeout-minutes: 90\n    permissions:\n      contents: read\n"), "a hosted job may not ask for permissions"),
+    "a hosted job on the fleet's label, where it would run without its slot": (HOSTED_WORKFLOW.replace(f"runs-on: {HOSTED}", f"runs-on: {FLEET}"), HOSTED_RUNNER),
+    "a hosted job on the latest image": (HOSTED_WORKFLOW.replace(f"runs-on: {HOSTED}", "runs-on: ubuntu-latest"), HOSTED_RUNNER),
+    "a hosted job using another cache action": (HOSTED_WORKFLOW + f"      - uses: mozilla-actions/sccache-action@{PIN}\n", "keeps state in a cache this repo does not use"),
+    "a hosted job using the cache restore action": (HOSTED_WORKFLOW + f"      - uses: actions/cache/restore@{PIN}\n", "keeps state in a cache this repo does not use"),
+    "a hosted job using a setup action": (HOSTED_WORKFLOW + f"      - uses: actions/setup-python@{PIN}\n", "is a setup action"),
+    "a hosted job using an action outside the allow-list": (HOSTED_WORKFLOW + f"      - uses: someone/action@{PIN}\n", "is not in the action allow-list"),
+    "a hosted workflow naming another tool home": (HOSTED_WORKFLOW.replace(f"FBX_CI_TOOLS: {HOSTED_TOOLS}", "FBX_CI_TOOLS: /srv/tools"), f"env FBX_CI_TOOLS is '/srv/tools', not {HOSTED_TOOLS!r}"),
+    "a hosted job setting the tool home": (HOSTED_WORKFLOW.replace("    timeout-minutes: 90\n", f"    timeout-minutes: 90\n    env:\n      FBX_CI_TOOLS: {HOSTED_TOOLS}\n"), "env sets FBX_CI_TOOLS, which only check/ci_slot.sh may set"),
+    "a hosted workflow setting the Cargo home": (HOSTED_WORKFLOW.replace(f"  FBX_CI_TOOLS: {HOSTED_TOOLS}\n", f"  FBX_CI_TOOLS: {HOSTED_TOOLS}\n  CARGO_HOME: /srv/cargo\n"), "env sets CARGO_HOME, which only check/ci_slot.sh may set"),
+    "a hosted job that may fail": (HOSTED_WORKFLOW.replace("    timeout-minutes: 90\n", "    timeout-minutes: 90\n    continue-on-error: true\n"), "continue-on-error lets a failed job count as passed"),
+    "a hosted step that may fail": (HOSTED_WORKFLOW.replace("      - run: check/ci_tools.sh\n", "      - run: check/ci_tools.sh\n        continue-on-error: true\n"), "continue-on-error lets a failed step count as passed"),
+    "a hosted job with no time limit": (HOSTED_WORKFLOW.replace("    timeout-minutes: 90\n", ""), "timeout-minutes is None, not a positive number"),
+    "a hosted workflow with another step shell": (HOSTED_WORKFLOW.replace(SHELL, "bash -e {0}"), "defaults.run.shell is 'bash -e {0}'"),
+    "a hosted workflow with a slot step": (HOSTED_WORKFLOW + "      - run: check/ci_slot.sh\n", "runs check/ci_slot.sh"),
 }
 
 FLEET_HOSTED_PLANTS = {
-    "a self-hosted workflow with a job on a hosted runner label": ("ci", GOOD.replace(FLEET, "ubuntu-24.04"), "runs on 'ubuntu-24.04', not ['self-hosted', 'dl380']"),
-    "a self-hosted workflow with a job on the latest hosted image": ("ci", GOOD.replace(FLEET, "ubuntu-latest"), "runs on 'ubuntu-latest', not ['self-hosted', 'dl380']"),
-    "the hosted workflow copied under another name": ("hosted-suite-copy", HOSTED, "runs on 'ubuntu-24.04', not ['self-hosted', 'dl380']"),
-    "the hosted workflow's cache actions in another workflow": ("ci", GOOD + f"      - uses: Swatinem/rust-cache@{PIN}\n", "Swatinem/rust-cache keeps state in a cache this repo does not use"),
-    "the hosted workflow's tool home in another workflow": ("ci", GOOD.replace("jobs:\n", f"env:\n  FBX_CI_TOOLS: {HOSTED_TOOLS}\njobs:\n"), "env sets FBX_CI_TOOLS, which only check/ci_slot.sh may set"),
+    "a hosted workflow with a job on the fleet's label": ("ci", GOOD.replace(HOSTED, FLEET), HOSTED_RUNNER),
+    "a hosted workflow with a job on the latest hosted image": ("ci", GOOD.replace(HOSTED, "ubuntu-latest"), HOSTED_RUNNER),
+    "the hosted workflow's tool home in another workflow at another path": ("ci", GOOD.replace(f"FBX_CI_TOOLS: {HOSTED_TOOLS}", "FBX_CI_TOOLS: /srv/tools"), "env sets FBX_CI_TOOLS, which only check/ci_slot.sh may set"),
+    "a job in another workflow on the aux label": ("ci", GOOD.replace(HOSTED, AUX), "not 'ubuntu-24.04'"),
 }
 
 USAGE_NAME = "actions-usage"
-USAGE_SHA = "7dcaa0fec3cfc5cac39959067ebc71fe778e9e37"
-USAGE_USES = f"gary-quinn/actions-usage@{USAGE_SHA}"
-USAGE_REAL = HERE.parent / ".github" / "workflows" / f"{USAGE_NAME}.yml"
+USAGE_REAL = ROOT / ".github" / "workflows" / f"{USAGE_NAME}.yml"
 USAGE_ON = 'on:\n  schedule:\n    - cron: "41 7 * * 1"\n  workflow_dispatch:\n'
 USAGE_GRANTS = "    permissions:\n      actions: read\n      issues: write\n"
 USAGE_STEP = f"      - name: report\n        uses: {USAGE_USES}\n"
@@ -566,8 +584,8 @@ USAGE_PLANTS = {
     "a checkout before the usage action": (USAGE.replace(USAGE_STEP, f"      - uses: actions/checkout@{PIN}\n" + USAGE_STEP), USAGE_ONLY_STEP),
     "a run step after the usage action": (USAGE + "      - run: env\n", USAGE_ONLY_STEP),
     "the usage action named twice": (USAGE + USAGE_STEP + USAGE_WITH, "runs 2 gary-quinn/actions-usage steps, not one"),
-    "the usage job on the fleet's label": (USAGE.replace("runs-on: ubuntu-24.04", "runs-on: [self-hosted, dl380]"), HOSTED_RUNNER),
-    "the usage job on the aux lane": (USAGE.replace("runs-on: ubuntu-24.04", "runs-on: [self-hosted, fbx-aux]"), HOSTED_RUNNER),
+    "the usage job on the fleet's label": (USAGE.replace("runs-on: ubuntu-24.04", f"runs-on: {FLEET}"), HOSTED_RUNNER),
+    "the usage job on the aux lane": (USAGE.replace("runs-on: ubuntu-24.04", f"runs-on: {AUX}"), HOSTED_RUNNER),
     "the usage job on the latest image": (USAGE.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-latest"), HOSTED_RUNNER),
     "the usage job with contents: write": (USAGE.replace(USAGE_GRANTS, USAGE_GRANTS + "      contents: write\n"), USAGE_EXACT),
     "the usage job with contents: read": (USAGE.replace(USAGE_GRANTS, USAGE_GRANTS + "      contents: read\n"), USAGE_EXACT),
@@ -603,8 +621,88 @@ USAGE_PLANTS = {
 
 USAGE_ELSEWHERE_PLANTS = {
     "the usage action in a fleet workflow": ("ci", GOOD + f"      - uses: {USAGE_USES}\n", USAGE_ELSEWHERE),
-    "the usage action in the hosted suite": (HOSTED_NAME, HOSTED + f"      - uses: {USAGE_USES}\n", USAGE_ELSEWHERE),
+    "the usage action in the hosted suite": (HOSTED_NAME, HOSTED_WORKFLOW + f"      - uses: {USAGE_USES}\n", USAGE_ELSEWHERE),
     "the usage workflow copied under another name": ("actions-usage-copy", USAGE, USAGE_ELSEWHERE),
+}
+
+DEPLOY_NAME = "deploy-pilot"
+DEPLOY_REAL = ROOT / ".github" / "workflows" / f"{DEPLOY_NAME}.yml"
+INFRA_REAL = ROOT / ".github" / "workflows" / "infra-pilot.yml"
+SNAPSHOT_REAL = ROOT / ".github" / "workflows" / "upgrade-snapshots.yml"
+FUZZ_REAL = ROOT / ".github" / "workflows" / "fuzz-journal.yml"
+DEPLOY_ON = 'on:\n  schedule:\n    - cron: "*/15 * * * *"\n  workflow_dispatch:\n'
+DEPLOY = f"""name: deploy-pilot
+{DEPLOY_ON}permissions: {{}}
+defaults:
+  run:
+    shell: {SHELL}
+jobs:
+  deploy:
+    runs-on: fbx-deploy
+    concurrency:
+      group: deploy-pilot
+      cancel-in-progress: false
+    timeout-minutes: 600
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      deployments: write
+      issues: write
+    steps:
+      - uses: actions/checkout@{PIN}
+      - run: deploy/aws/auto-deploy.sh
+"""
+DEPLOY_GRANTS = "are not exactly {'actions': 'write', 'checks': 'read', 'contents': 'read', 'deployments': 'write', 'issues': 'write'}"
+INFRA = (DEPLOY.replace("name: deploy-pilot", "name: infra-pilot").replace(DEPLOY_ON, 'on:\n  push:\n    branches: [main]\n    paths:\n      - deploy/aws/terraform/**\n  schedule:\n    - cron: "37 4 * * *"\n')
+         .replace("permissions: {}\n", "permissions:\n  contents: read\nconcurrency:\n  group: deploy-pilot\n  cancel-in-progress: false\n")
+         .replace("    concurrency:\n      group: deploy-pilot\n      cancel-in-progress: false\n", ""))
+DEPLOY_ONLY = "only ['deploy-pilot.yml', 'infra-pilot.yml'] may name the deploy runner label 'fbx-deploy'"
+DEPLOY_MATCH = "not 'ubuntu-24.04'"
+DEPLOY_ALONE = "not 'fbx-deploy' alone"
+DEPLOY_TRIGGERS = "a workflow holding deploy credentials never runs for a pull request, a merge queue or another workflow's call"
+DEPLOY_PUSH = "runs for a push only to main"
+DEPLOY_LANE = "not group 'deploy-pilot' with cancel-in-progress: false"
+
+DEPLOY_PLANTS = {
+    "the deploy job without checks: read, which the evidence gate needs for job annotations": (DEPLOY.replace("      checks: read\n", ""), DEPLOY_GRANTS),
+    "the deploy job with checks: write": (DEPLOY.replace("      checks: read\n", "      checks: write\n"), DEPLOY_GRANTS),
+    "the deploy job with contents: write": (DEPLOY.replace("      contents: read\n", "      contents: write\n"), DEPLOY_GRANTS),
+    "the deploy job with pull-requests: write too": (DEPLOY.replace("      issues: write\n", "      issues: write\n      pull-requests: write\n"), DEPLOY_GRANTS),
+    "the deploy job with write-all": (DEPLOY.replace("    permissions:\n      actions: write\n      checks: read\n      contents: read\n      deployments: write\n      issues: write\n", "    permissions: write-all\n"), DEPLOY_GRANTS),
+    "the deploy job asking for self-hosted too, which the deploy runner does not carry": (DEPLOY.replace("runs-on: fbx-deploy", "runs-on: [self-hosted, fbx-deploy]"), DEPLOY_ALONE),
+    "the deploy job on the fleet": (DEPLOY.replace("runs-on: fbx-deploy", f"runs-on: {FLEET}"), DEPLOY_ALONE),
+    "the deploy job on a hosted runner": (DEPLOY.replace("runs-on: fbx-deploy", "runs-on: ubuntu-24.04"), DEPLOY_ALONE),
+    "the deploy workflow on pull requests": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  pull_request:\n"), DEPLOY_TRIGGERS),
+    "the deploy workflow on pull_request_target": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  pull_request_target:\n"), DEPLOY_TRIGGERS),
+    "the deploy workflow on every push": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  push:\n"), DEPLOY_PUSH),
+    "the deploy workflow on a push to another branch": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  push:\n    branches: [main, release]\n"), DEPLOY_PUSH),
+    "the deploy workflow on a pushed tag": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  push:\n    branches: [main]\n    tags: [v1]\n"), DEPLOY_PUSH),
+    "the deploy workflow in a merge queue": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  merge_group:\n"), DEPLOY_TRIGGERS),
+    "the deploy job outside the deploy queue": (DEPLOY.replace("      group: deploy-pilot\n", "      group: other\n"), DEPLOY_LANE),
+    "the deploy job that cancels a running deploy": (DEPLOY.replace("      cancel-in-progress: false\n", "      cancel-in-progress: true\n"), DEPLOY_LANE),
+    "the deploy job with no queue": (DEPLOY.replace("    concurrency:\n      group: deploy-pilot\n      cancel-in-progress: false\n", ""), DEPLOY_LANE),
+    "the deploy workflow called by another": (DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + "  workflow_call:\n"), DEPLOY_TRIGGERS),
+    "the deploy workflow granting contents: write at the top": (DEPLOY.replace("permissions: {}\n", "permissions:\n  contents: write\n"), "top permissions are {'contents': 'write'}, not {} or contents: read"),
+    "the deploy workflow with no top permissions": (DEPLOY.replace("permissions: {}\n", ""), "top permissions are None, not {} or contents: read"),
+    "the deploy job with an action pinned to a tag": (DEPLOY.replace(f"actions/checkout@{PIN}", "actions/checkout@v6"), "actions/checkout is pinned to 'v6', not a full commit SHA"),
+    "the deploy job with no time limit": (DEPLOY.replace("    timeout-minutes: 600\n", ""), "timeout-minutes is None, not a positive number"),
+    "the deploy job that may fail": (DEPLOY.replace("    timeout-minutes: 600\n", "    timeout-minutes: 600\n    continue-on-error: true\n"), "continue-on-error lets a failed job count as passed"),
+    "the deploy workflow with another step shell": (DEPLOY.replace(SHELL, "bash -e {0}"), "defaults.run.shell is 'bash -e {0}'"),
+}
+
+DEPLOY_ELSEWHERE_PLANTS = {
+    "a hosted job asking for the deploy runner": ("ci", GOOD.replace(HOSTED, "fbx-deploy"), DEPLOY_ONLY),
+    "a hosted job asking for the fleet and the deploy runner": ("ci", GOOD.replace(HOSTED, "[self-hosted, fbx-deploy]"), DEPLOY_ONLY),
+    "the deploy label in a hosted workflow's env": ("ci", GOOD.replace(f"  FBX_CI_TOOLS: {HOSTED_TOOLS}\n", f"  RUNNER: fbx-deploy\n  FBX_CI_TOOLS: {HOSTED_TOOLS}\n"), DEPLOY_ONLY),
+    "a hosted job whose runs-on is an empty list": ("ci", GOOD.replace(HOSTED, "[]"), DEPLOY_MATCH),
+    "a hosted job whose runs-on comes from an expression": ("ci", GOOD.replace(HOSTED, "${{ vars.RUNNER }}"), DEPLOY_MATCH),
+    "a hosted job whose runs-on label list holds an expression": ("ci", GOOD.replace(HOSTED, "[self-hosted, '${{ vars.RUNNER }}']"), DEPLOY_MATCH),
+    "a hosted job on a runner group": ("ci", GOOD.replace(f"    runs-on: {HOSTED}\n", "    runs-on:\n      group: deployers\n"), DEPLOY_MATCH),
+    "a job calling a workflow from another repo": ("ci", GOOD + "  outside:\n    uses: someone/else/.github/workflows/deploy.yml@" + PIN + "\n", "a workflow outside this repo whose jobs could pick the deploy runner"),
+    "the hosted suite on the deploy runner": (HOSTED_NAME, HOSTED_WORKFLOW.replace(f"runs-on: {HOSTED}", "runs-on: fbx-deploy"), DEPLOY_ONLY),
+    "the usage report on the deploy runner": (USAGE_NAME, USAGE.replace("runs-on: ubuntu-24.04", "runs-on: fbx-deploy"), DEPLOY_ONLY),
+    "the deploy workflow copied under another name": ("deploy-pilot-copy", DEPLOY, DEPLOY_ONLY),
 }
 
 COMPOSITE_GOOD = f"""
@@ -620,6 +718,19 @@ COMPOSITE_PLANTS = {
     "a composite action with a run step": COMPOSITE_GOOD + "    - run: true\n      shell: bash\n",
     "a composite action using the usage action": COMPOSITE_GOOD + f"    - uses: {USAGE_USES}\n",
 }
+
+RULE_TESTS = (
+    "a_job_on_a_self_hosted_label_is_refused",
+    "the_deploy_and_snapshot_workflows_keep_their_labels",
+    "an_action_not_pinned_by_sha_is_refused",
+    "an_action_outside_the_allow_list_is_refused",
+    "a_hosted_job_over_six_hours_is_refused",
+    "the_journal_fuzz_keeps_the_aux_lane_and_its_slot_as_on_main",
+    "pull_request_target_is_refused_in_every_workflow",
+)
+
+TARGET_REFUSED = "no workflow here may run on pull_request_target"
+TARGET = "  pull_request_target:\n"
 
 
 def run_tree(workflow, composite, yaml_suffix, tmp, paths=None):
@@ -646,92 +757,104 @@ def run(text, tmp, name):
 
 def main():
     fails = 0
+    passes = 0
     with tempfile.TemporaryDirectory() as tmp:
         good = run(GOOD, tmp, "good")
         if good.returncode != 0:
             fails += 1
-            print(f"FAIL a fleet workflow is refused: {good.stdout}{good.stderr}")
+            print(f"FAIL a hosted workflow is refused: {good.stdout}{good.stderr}")
+        else:
+            passes += 1
         for i, (what, text) in enumerate(PLANTS.items()):
             r = run(text, tmp, f"plant{i}")
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
-        pinned = "alpine@sha256:" + "a" * 64
-        good_tree = run_tree(
-            GOOD.replace("    steps:\n", f"    container: {pinned}\n    services:\n      postgres:\n        image: postgres:17.6@sha256:{'b' * 64}\n    steps:\n")
-            + f"      - uses: docker://{pinned}\n      - uses: ./.github/actions/tools\n",
-            COMPOSITE_GOOD,
-            "yml",
-            tmp,
-        )
-        if good_tree.returncode != 0:
-            fails += 1
-            print(f"FAIL a fleet tree with pinned images and a clean composite action is refused: {good_tree.stdout}{good_tree.stderr}")
+            else:
+                passes += 1
         for i, (what, text) in enumerate(GOOD_VARIANTS.items()):
             r = run(text, tmp, f"variant{i}")
             if r.returncode != 0:
                 fails += 1
                 print(f"FAIL {what} is refused: {r.stdout}{r.stderr}")
+            else:
+                passes += 1
         scheduled = run(SCHEDULED, tmp, "scheduled")
         if scheduled.returncode != 0:
             fails += 1
-            print(f"FAIL a scheduled workflow on the DL380s is refused: {scheduled.stdout}{scheduled.stderr}")
+            print(f"FAIL a scheduled workflow on a hosted runner is refused: {scheduled.stdout}{scheduled.stderr}")
+        else:
+            passes += 1
+        dispatch_only = run(DISPATCH_ONLY, tmp, "dispatch-only")
+        if dispatch_only.returncode != 0:
+            fails += 1
+            print(f"FAIL a dispatch-only workflow on a hosted runner is refused: {dispatch_only.stdout}{dispatch_only.stderr}")
+        else:
+            passes += 1
         for i, (what, text) in enumerate(SCHEDULED_PLANTS.items()):
             r = run(text, tmp, f"scheduled{i}")
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
+            else:
+                passes += 1
+        reads = run(SCHEDULED_READS_DEPLOYMENTS, tmp, "scheduled-deployments")
+        if reads.returncode != 0:
+            fails += 1
+            print(f"FAIL a scheduled job reading contents and deployments is refused: {reads.stdout}{reads.stderr}")
+        else:
+            passes += 1
         fuzz = run(FUZZ_FILING, tmp, "fuzz-filing")
         if fuzz.returncode != 0:
             fails += 1
             print(f"FAIL a scheduled workflow whose writer job files fuzz crashes is refused: {fuzz.stdout}{fuzz.stderr}")
-        hidden = run_tree(GOOD.replace("[self-hosted, dl380]", "ubuntu-24.04"), None, "yaml", tmp)
-        if hidden.returncode == 0:
-            fails += 1
-            print("FAIL a hosted job in a .yaml workflow is taken")
-        for what, text in COMPOSITE_PLANTS.items():
-            r = run_tree(GOOD, text, "yml", tmp)
-            if r.returncode == 0:
-                fails += 1
-                print(f"FAIL {what} is taken")
+        else:
+            passes += 1
         gated = run_tree(GATED, None, "yml", tmp, TABLE)
         if gated.returncode != 0:
             fails += 1
             print(f"FAIL a gated pull request workflow with its class table is refused: {gated.stdout}{gated.stderr}")
+        else:
+            passes += 1
+        held = run_tree(GATED_HELD, None, "yml", tmp, TABLE_HELD)
+        if held.returncode != 0:
+            fails += 1
+            print(f"FAIL a scheduled-class gated job reading contents and deployments is refused: {held.stdout}{held.stderr}")
+        else:
+            passes += 1
+        for what, (text, table) in GATED_HELD_PLANTS.items():
+            r = run_tree(text, None, "yml", tmp, table)
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
+            else:
+                passes += 1
         for what, text in GATED_PLANTS.items():
             r = run_tree(text, None, "yml", tmp, TABLE)
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
-        for what, text in LANE_PLANTS.items():
-            if text in (GATED, SCHEDULED):
-                fails += 1
-                print(f"FAIL the plant {what!r} changes nothing")
-            r = run_tree(text, None, "yml", tmp, TABLE) if text.startswith(GATED[:20]) else run(text, tmp, "lane")
-            if r.returncode == 0:
-                fails += 1
-                print(f"FAIL {what} is taken")
-        for what, text in LIGHT_PLANTS.items():
-            if text in (GATED, SCHEDULED):
-                fails += 1
-                print(f"FAIL the plant {what!r} changes nothing")
-            r = run_tree(text, None, "yml", tmp, TABLE)
-            if r.returncode == 0:
-                fails += 1
-                print(f"FAIL {what} is taken")
+            else:
+                passes += 1
         for what, table in TABLE_PLANTS.items():
             r = run_tree(GATED, None, "yml", tmp, table)
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
+            else:
+                passes += 1
         r = run_tree(GATED, None, "yml", tmp)
         if r.returncode == 0:
             fails += 1
             print("FAIL a gated workflow with no class table is taken")
+        else:
+            passes += 1
         r = run_tree(REAL_WORKFLOW, None, "yml", tmp, REAL_TABLE)
         if r.returncode != 0:
             fails += 1
             print(f"FAIL the repo's workflow with its class table is refused: {r.stdout}{r.stderr}")
+        else:
+            passes += 1
         for what, table in CRATE_PLANTS.items():
             if table == REAL_TABLE:
                 fails += 1
@@ -741,12 +864,16 @@ def main():
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
-        hosted = run(HOSTED, tmp, HOSTED_NAME)
+            else:
+                passes += 1
+        hosted = run(HOSTED_WORKFLOW, tmp, HOSTED_NAME)
         if hosted.returncode != 0:
             fails += 1
             print(f"FAIL a hosted workflow on push to gha/** is refused: {hosted.stdout}{hosted.stderr}")
+        else:
+            passes += 1
         for what, (text, why) in HOSTED_PLANTS.items():
-            if text == HOSTED:
+            if text == HOSTED_WORKFLOW:
                 fails += 1
                 print(f"FAIL the plant {what!r} changes nothing")
                 continue
@@ -754,15 +881,21 @@ def main():
             if r.returncode == 0 or why not in r.stdout:
                 fails += 1
                 print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+            else:
+                passes += 1
         for what, (name, text, why) in FLEET_HOSTED_PLANTS.items():
             r = run(text, tmp, name)
             if r.returncode == 0 or why not in r.stdout:
                 fails += 1
                 print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+            else:
+                passes += 1
         usage = run(USAGE, tmp, USAGE_NAME)
         if usage.returncode != 0:
             fails += 1
             print(f"FAIL the weekly usage report on a hosted runner is refused: {usage.stdout}{usage.stderr}")
+        else:
+            passes += 1
         for what, (text, why) in USAGE_PLANTS.items():
             if text == USAGE:
                 fails += 1
@@ -772,25 +905,174 @@ def main():
             if r.returncode == 0 or why not in r.stdout:
                 fails += 1
                 print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+            else:
+                passes += 1
         for what, (name, text, why) in USAGE_ELSEWHERE_PLANTS.items():
             r = run(text, tmp, name)
             if r.returncode == 0 or why not in r.stdout:
                 fails += 1
                 print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+            else:
+                passes += 1
+        deploy = run(DEPLOY, tmp, DEPLOY_NAME)
+        if deploy.returncode != 0:
+            fails += 1
+            print(f"FAIL a deploy workflow on the deploy runner alone is refused: {deploy.stdout}{deploy.stderr}")
+        else:
+            passes += 1
+        infra = run(INFRA, tmp, "infra-pilot")
+        if infra.returncode != 0:
+            fails += 1
+            print(f"FAIL an infra workflow on a push to main, contents: read at the top and the deploy queue for the workflow is refused: {infra.stdout}{infra.stderr}")
+        else:
+            passes += 1
+        for what, (text, why) in DEPLOY_PLANTS.items():
+            if text == DEPLOY:
+                fails += 1
+                print(f"FAIL the plant {what!r} changes nothing")
+                continue
+            r = run(text, tmp, DEPLOY_NAME)
+            if r.returncode == 0 or why not in r.stdout:
+                fails += 1
+                print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+            else:
+                passes += 1
+        for what, (name, text, why) in DEPLOY_ELSEWHERE_PLANTS.items():
+            r = run(text, tmp, name)
+            if r.returncode == 0 or why not in r.stdout:
+                fails += 1
+                print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
+            else:
+                passes += 1
+        for what, text in COMPOSITE_PLANTS.items():
+            r = run_tree(GOOD, text, "yml", tmp)
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
+            else:
+                passes += 1
+
+        r = run(GOOD.replace(HOSTED, AUX), tmp, "ci")
+        if r.returncode == 0 or HOSTED_RUNNER not in r.stdout:
+            fails += 1
+            print(f"FAIL {RULE_TESTS[0]} is not refused for a self-hosted label: exit {r.returncode}: {r.stdout}{r.stderr}")
+        else:
+            passes += 1
+
+        kept = []
+        for name, path in (("deploy-pilot", DEPLOY_REAL), ("infra-pilot", INFRA_REAL), ("upgrade-snapshots", SNAPSHOT_REAL), ("fuzz-journal", FUZZ_REAL)):
+            r = run(path.read_text(), tmp, name)
+            kept.append(r.returncode == 0)
+        copy = SNAPSHOT_REAL.read_text()
+        r = run(copy, tmp, "upgrade-snapshots-copy")
+        why = f"only {AUX_FILES} may name the self-hosted runner label 'fbx-aux'"
+        if r.returncode == 0 or why not in r.stdout or not all(kept):
+            fails += 1
+            print(f"FAIL {RULE_TESTS[1]} did not keep deploy and snapshot on their labels and refuse a copy: kept {kept}, exit {r.returncode}: {r.stdout}{r.stderr}")
+        else:
+            passes += 1
+
+        tagged = GOOD.replace(f"actions/checkout@{PIN}", "actions/checkout@v6")
+        r = run(tagged, tmp, "ci")
+        lines = [line for line in r.stdout.splitlines() if line.startswith("FAIL ")]
+        why = "actions/checkout is pinned to 'v6', not a full commit SHA"
+        if r.returncode == 0 or why not in r.stdout or len(lines) != 1:
+            fails += 1
+            print(f"FAIL {RULE_TESTS[2]} is not refused for its pin alone: exit {r.returncode}: {r.stdout}{r.stderr}")
+        else:
+            passes += 1
+
+        extra = GOOD + f"      - uses: someone/action@{PIN}\n"
+        r = run(extra, tmp, "ci")
+        why = "is not in the action allow-list"
+        other = GOOD.replace(f"actions/checkout@{PIN}", "actions/checkout@" + "b" * 40)
+        r2 = run(other, tmp, "ci")
+        if r.returncode == 0 or why not in r.stdout or r2.returncode == 0 or why not in r2.stdout:
+            fails += 1
+            print(f"FAIL {RULE_TESTS[3]} is not refused for an action outside the allow-list: exit {r.returncode}: {r.stdout}{r.stderr}; exit {r2.returncode}: {r2.stdout}{r2.stderr}")
+        else:
+            passes += 1
+
+        long = GOOD.replace("timeout-minutes: 60", "timeout-minutes: 361")
+        r = run(long, tmp, "ci")
+        lines = [line for line in r.stdout.splitlines() if line.startswith("FAIL ")]
+        why = "timeout-minutes is 361, over the 360 min hosted job limit"
+        if r.returncode == 0 or why not in r.stdout or len(lines) != 1:
+            fails += 1
+            print(f"FAIL {RULE_TESTS[4]} is not refused for its timeout alone: exit {r.returncode}: {r.stdout}{r.stderr}")
+        else:
+            passes += 1
+
+        aux = run(FUZZ_AUX, tmp, "fuzz-journal")
+        hosted = run(FUZZ_FILING, tmp, "fuzz-journal")
+        unslotted = run(FUZZ_AUX.replace("      - run: check/ci_slot.sh\n", ""), tmp, "fuzz-journal")
+        elsewhere = run(FUZZ_AUX, tmp, "daily-audit")
+        lane = f"runs on {HOSTED!r}, not ['self-hosted', 'fbx-aux']"
+        named = f"only {AUX_FILES} may name the self-hosted runner label 'fbx-aux'"
+        if aux.returncode != 0 or hosted.returncode == 0 or lane not in hosted.stdout \
+                or unslotted.returncode == 0 or "check/ci_slot.sh" not in unslotted.stdout \
+                or elsewhere.returncode == 0 or named not in elsewhere.stdout:
+            fails += 1
+            print(f"FAIL {RULE_TESTS[5]}: aux exit {aux.returncode}: {aux.stdout}{aux.stderr}; hosted exit {hosted.returncode}: {hosted.stdout}; "
+                  f"no slot exit {unslotted.returncode}: {unslotted.stdout}; daily-audit on aux exit {elsewhere.returncode}: {elsewhere.stdout}")
+        else:
+            passes += 1
+
+        targeted = {
+            "a push workflow": run(GOOD.replace("on: push\n", "on: [push, pull_request_target]\n"), tmp, "ci"),
+            "the daily audit": run(SCHEDULED.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n" + TARGET, 1), tmp, "daily-audit"),
+            "the journal fuzz on its aux lane": run(FUZZ_AUX.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n" + TARGET, 1), tmp, "fuzz-journal"),
+            "the builders' hosted suite": run(HOSTED_WORKFLOW.replace(HOSTED_ON, HOSTED_ON + TARGET), tmp, HOSTED_NAME),
+            "the usage report": run(USAGE.replace(USAGE_ON, USAGE_ON + TARGET), tmp, USAGE_NAME),
+            "the deploy workflow": run(DEPLOY.replace(DEPLOY_ON, DEPLOY_ON + TARGET), tmp, DEPLOY_NAME),
+        }
+        gated_target = run_tree(GATED.replace("  pull_request:\n", "  pull_request:\n" + TARGET, 1), None, "yml", tmp, TABLE)
+        gated_lines = [line for line in gated_target.stdout.splitlines() if line.startswith("FAIL ")]
+        taken = [f"{what}: exit {r.returncode}: {r.stdout}{r.stderr}" for what, r in targeted.items() if r.returncode == 0 or TARGET_REFUSED not in r.stdout]
+        if taken or gated_target.returncode == 0 or len(gated_lines) != 1 or TARGET_REFUSED not in gated_lines[0]:
+            fails += 1
+            print(f"FAIL {RULE_TESTS[6]}: {taken}; the gated pull request workflow with pull_request_target added: exit {gated_target.returncode}: {gated_target.stdout}{gated_target.stderr}")
+        else:
+            passes += 1
+
+        mine = subprocess.run([sys.executable, "-I", str(CHECK), str(DEPLOY_REAL)], capture_output=True, text=True)
+        if mine.returncode != 0:
+            fails += 1
+            print(f"FAIL the repo's {DEPLOY_REAL.name} is missing or refused: {mine.stdout}{mine.stderr}")
+        else:
+            passes += 1
         own = subprocess.run([sys.executable, "-I", str(CHECK), str(USAGE_REAL)], capture_output=True, text=True)
         if own.returncode != 0:
             fails += 1
             print(f"FAIL the repo's {USAGE_REAL.name} is missing or refused: {own.stdout}{own.stderr}")
-        real = subprocess.run([sys.executable, "-I", str(CHECK), "--root", str(HERE.parent)], capture_output=True, text=True)
+        else:
+            passes += 1
+        workflow = yaml.safe_load(REAL_WORKFLOW)
+        check = workflow["jobs"]["check"]
+        crates = sorted(p.name for p in (ROOT / "crates").iterdir() if p.is_dir())
+        matrix = ((check.get("strategy") or {}).get("matrix") or {}).get("crate")
+        if check.get("timeout-minutes", 0) > 240 or not isinstance(matrix, list) or sorted(matrix) != sorted([*crates, "workspace"]):
+            fails += 1
+            print(f"FAIL the check job is not split by crate under 240 minutes: timeout {check.get('timeout-minutes')}, matrix {matrix}")
+        else:
+            passes += 1
+        over = sorted(f"{job}={env['CARGO_BUILD_JOBS']}" for job, spec in workflow["jobs"].items()
+                      for env in [spec.get("env") or {}] if env.get("CARGO_BUILD_JOBS") not in (None, 4, "4")
+                      and spec.get("runs-on") == "ubuntu-24.04")
+        if over:
+            fails += 1
+            print(f"FAIL a hosted job sets CARGO_BUILD_JOBS away from 4 on a 4-core runner: {over}")
+        else:
+            passes += 1
+        real = subprocess.run([sys.executable, "-I", str(CHECK), "--root", str(ROOT)], capture_output=True, text=True)
         if real.returncode != 0:
             fails += 1
             print(f"FAIL the repo's own tree is refused: {real.stdout}{real.stderr}")
+        else:
+            passes += 1
     if fails:
-        sys.exit(f"{fails} failed")
-    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LANE_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + len(CRATE_PLANTS) + 2
-    print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, the repo's own workflow and class table with every crate job in the crate class, and two scheduled DL380 workflows, one per filing command; "
-          f"it passes a hosted workflow on push to gha/** and refuses {len(HOSTED_PLANTS)} hosted and {len(FLEET_HOSTED_PLANTS)} fleet plants each for its own reason; "
-          f"it passes the weekly usage report on {USAGE_USES} and refuses {len(USAGE_PLANTS)} usage plants and {len(USAGE_ELSEWHERE_PLANTS)} uses of it elsewhere each for its own reason, and passes the repo's {USAGE_REAL.name} and the repo's own tree")
+        sys.exit(f"{fails} failed, {passes} passed")
+    print(f"PASS: the CI job check refuses every planted break and holds the hosted layout rule: {passes} checks passed, including {', '.join(RULE_TESTS)}")
 
 
 if __name__ == "__main__":

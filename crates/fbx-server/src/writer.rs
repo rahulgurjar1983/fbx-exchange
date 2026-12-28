@@ -308,19 +308,26 @@ struct Begin {
 /// The most outcomes one [`Writer::published`] call returns.
 pub const PUBLISHED_PAGE: i64 = 100;
 
-/// Why the writer launches no journal that runs under pilot rules, a mainnet or a rehearsal
-/// journal, until gate G5, the mainnet launch path, lifts it (plan 1zr section 9, S6 build plan,
-/// "Launch scope").
+/// Why the writer launches no journal that runs under pilot rules until gate G5.
+///
+/// A Money v0 launch is taken (plan 1zzh V18); a mainnet or rehearsal journal waits for gate G5,
+/// the mainnet launch path (plan 1zr section 9, S6 build plan, "Launch scope").
 pub const PILOT_LAUNCH_LATER: &str =
     "a pilot-rules journal cannot launch until gate G5, the mainnet launch path";
 
-/// Refuses terms that would launch a journal under pilot rules. A replay of a journal that
-/// already holds its launch does not come here.
+/// Refuses terms that would launch a journal under pilot rules.
+///
+/// A declared Money v0 profile is taken. A replay of a journal that already holds its launch
+/// does not come here, and a launch record's inferred profile does not authorize a fresh launch.
 ///
 /// # Errors
 ///
-/// Refused with [`PILOT_LAUNCH_LATER`] when `terms` run under pilot rules.
+/// Refused with [`PILOT_LAUNCH_LATER`] when `terms` run under pilot rules and are not a declared
+/// Money v0 profile.
 pub fn pilot_launch_refusal(terms: &Custody) -> Result<(), WriterError> {
+    if terms.check_money_v0().is_ok() {
+        return Ok(());
+    }
     if terms.is_pilot_rules() {
         return Err(WriterError::refused(PILOT_LAUNCH_LATER));
     }

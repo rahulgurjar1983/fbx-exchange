@@ -1,8 +1,6 @@
 name: upgrade-snapshots
 
 on:
-  schedule:
-    - cron: "41 9 * * *"
   workflow_dispatch:
 
 permissions:
@@ -21,6 +19,9 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 660
+    permissions:
+      contents: read
+      deployments: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         timeout-minutes: 5
@@ -33,18 +34,25 @@ jobs:
       - name: remove what an earlier cancelled run of this repo left (spec 1f)
         timeout-minutes: 5
         run: check/ci_cleanup.sh
-      - name: the rehearsal's judge turns each planted break red after a green control (plan 1zv)
+      - name: the release the pilot runs, from its last successful stack deployment (deploy/aws/pilot-release only before the first deployment)
         timeout-minutes: 5
-        run: python3 -I check/upgrade_rehearsal_selftest.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          said="$(python3 -I deploy/aws/rollout/pilot_release.py)"
+          from="${said%% *}"
+          echo "upgrade from $said"
+          echo "::notice title=upgrade-from::$from"
+          echo "FBX_UPGRADE_FROM=$from" >> "$GITHUB_ENV"
       - name: the snapshot forms across releases, started a lead before the hour, three hourly snapshots and an hour's tail (plan 1zz S1, U17-U22)
         timeout-minutes: 280
-        run: python3 -I check/upgrade_rehearsal.py --snapshots
+        run: python3 -I check/upgrade_rehearsal.py --snapshots --from "$FBX_UPGRADE_FROM"
       - name: the encoding-5 switch fixture, the older reader's refusal, the missing object and a recovery on either side (plan 1zz S2a, U23-U26)
         timeout-minutes: 60
-        run: python3 -I check/upgrade_rehearsal.py --switch
+        run: python3 -I check/upgrade_rehearsal.py --switch --from "$FBX_UPGRADE_FROM"
       - name: the switch made by S2b on a record format 2 journal, its restart and the rollback to S2a, each with its hourly snapshot (plan 1zz S2b row 7, U28-U32)
         timeout-minutes: 280
-        run: python3 -I check/upgrade_rehearsal.py --prune
+        run: python3 -I check/upgrade_rehearsal.py --prune --from "$FBX_UPGRADE_FROM"
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         timeout-minutes: 5
