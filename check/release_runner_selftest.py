@@ -92,6 +92,8 @@ id="auto-$(cat "$FAKE/id")"
 echo '{"step":"U1"}' > "$c/pilot-rollout-$id.jsonl"
 mkdir -p "$c/pilot-rollout-$id/before"
 echo before > "$c/pilot-rollout-$id/before/settings.txt"
+cat "$c/pilot-page-releases.jsonl" 2>/dev/null | sed "s/^/pages: /" >> "$FAKE/deploy"
+echo "page $id" >> "$c/pilot-page-releases.jsonl"
 echo "full log" > "$HOME/.local/state/fbx-deploy/$id.log"
 echo "$id" >> "$HOME/.local/state/fbx-deploy/late-checks"
 echo "auto-deploy: PASS: stack rollout $id"
@@ -197,7 +199,7 @@ def main():
         (r.fake / "id").write_text("20261229b")
         (r.fake / "deploy-rc").write_text("1")
         rc, out, _ = r.go("run")
-        if rc != 1 or "rollouts=pilot-rollout-auto-20261223.jsonl pilot-rollout-auto-20261224.jsonl pilot-rollout-auto-20261229a.jsonl checks=auto-20261229a " not in r.deploys() \
+        if rc != 1 or "rollouts=pilot-rollout-auto-20261223.jsonl pilot-rollout-auto-20261224.jsonl pilot-rollout-auto-20261229a.jsonl checks=auto-20261229a " not in r.deploys() or "pages: page auto-20261229a\n" not in r.deploys() \
                 or not (r.store / "state/config/pilot-rollout-auto-20261229b.jsonl").is_file():
             problems.append(f"the next job should have the last one's records and state, and keep its own though the release failed: {rc} {r.deploys()[-600:]}")
         (r.fake / "deploy-rc").unlink()
