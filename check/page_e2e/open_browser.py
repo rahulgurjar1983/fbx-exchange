@@ -2,6 +2,7 @@ import os
 import re
 import secrets
 import sys
+import urllib.parse
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -30,6 +31,9 @@ MARKUP_REFUSED = "feedback cannot contain < or > or control characters"
 REGISTRATION = "/auth/self-service/registration?flow="
 HINT = "You are not signed in. If you want an answer, include your email address."
 OUTAGE = "the exchange is not answering; try again shortly"
+STEPS = ["Type the code we send to your email.", "Sign in, add the key we show you to your app, and type the 6-digit code the app makes.",
+         "Get test money.", "Place your first order."]
+FOOT = {"API docs": "/docs/index.html", "API description": "/openapi.json", "Summary for AI agents": "/llms.txt", "Terms": "/terms/index.html"}
 
 
 def shoot(page, name):
@@ -56,6 +60,9 @@ def terms_line_and_page(run):
     expect(link).to_be_visible()
     if link.bounding_box()["y"] >= page.get_by_label("Email").bounding_box()["y"]:
         b.fail("the test-money line and its link are shown below the sign-up form, not before it")
+    steps = [" ".join(t.split()) for t in page.get_by_role("note", name="Before you sign up").get_by_role("listitem").all_inner_texts()]
+    if steps != STEPS:
+        b.fail(f"the sign-up screen names the steps {steps}, not {STEPS}")
     shoot(page, "signup")
     link.click()
     b.heading(page, "About this test")
@@ -72,7 +79,44 @@ def terms_line_and_page(run):
     b.passed(f"the_sign_up_screen_shows_the_test_money_line_before_its_form_and_links_a_plain_terms_page: {len(text.split())} words")
 
 
-def enrolled(run, email):
+def plain_links(run):
+    ctx, page = run.context(java_script_enabled=False)
+    page.goto("/")
+    expect(page.get_by_text("This page needs JavaScript.")).to_be_visible()
+    foot = page.get_by_role("contentinfo")
+    for name, path in FOOT.items():
+        href = foot.get_by_role("link", name=name, exact=True).get_attribute("href")
+        if href.partition("?")[0] != path or page.request.get(href).status != 200:
+            b.fail(f"with scripts off the {name} link goes to {href}, not a 200 at {path}")
+    about = page.locator("meta[name=description]").get_attribute("content")
+    shared = [page.locator(f"meta[property='og:{name}']").get_attribute("content") for name in ("title", "description")]
+    if "test money only" not in about.lower() or not shared[0] or shared[1] != about:
+        b.fail(f"the page's description is {about!r} and its Open Graph title and description are {shared}")
+    ctx.close()
+    b.passed("with_scripts_off_the_page_says_so_and_links_the_docs_the_description_the_summary_and_the_terms")
+
+
+def key_on_the_same_phone(ctx, page, email, secret):
+    ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=b.BASE)
+    link = page.get_by_role("link", name="Open in my authenticator app", exact=True)
+    expect(link).to_have_count(0)
+    page.set_viewport_size(SIZES["phone"])
+    expect(link).to_be_visible()
+    want = f"otpauth://totp/FBX:{urllib.parse.quote(email, safe='')}?secret={secret}&issuer=FBX"
+    if link.get_attribute("href") != want:
+        b.fail("the phone's authenticator link does not hold this account's key URI")
+    page.get_by_role("button", name="Copy key", exact=True).click()
+    expect(page.get_by_role("button", name="Copied", exact=True)).to_be_visible()
+    if page.evaluate("navigator.clipboard.readText()") != secret:
+        b.fail("Copy key did not copy the key shown")
+    kept = page.evaluate("JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage), document.cookie])")
+    if secret in kept:
+        b.fail("the authenticator key is in the browser's storage")
+    shoot(page, "second-factor")
+    b.passed("on_a_phone_the_authenticator_key_opens_in_an_app_by_link_or_is_copied_and_the_page_stores_it_nowhere")
+
+
+def enrolled(run, email, phone=False):
     ctx, page = run.context()
     password = secrets.token_urlsafe(18)
     b.sign_up(page, email, password)
@@ -80,9 +124,17 @@ def enrolled(run, email):
     b.sign_in(page, email, password)
     b.heading(page, "Second factor")
     secret = page.get_by_label("Authenticator secret").inner_text().strip()
+    if phone:
+        key_on_the_same_phone(ctx, page, email, secret)
     page.get_by_label("Code").fill(b.totp(secret, b.step_after(0)))
     page.get_by_role("button", name="Enrol").click()
     b.heading(page, "Trading")
+    if phone:
+        page.set_viewport_size(SIZES["phone"])
+        expect(page.get_by_role("button", name="Get test money", exact=True)).to_be_visible()
+        shoot(page, "first-trade")
+        if any(secret in line for line in run.console):
+            b.fail("the authenticator key is in the console")
     return ctx, page
 
 
@@ -166,8 +218,9 @@ def main():
         browser = p.chromium.launch()
         run = b.Run(browser, None)
         terms_line_and_page(run)
+        plain_links(run)
         stranger = f"stranger-{secrets.token_hex(6)}@example.test"
-        ctx, page = enrolled(run, stranger)
+        ctx, page = enrolled(run, stranger, phone=True)
         b.passed("an_address_no_list_holds_signs_up_verifies_by_emailed_code_and_enrols_the_second_factor_with_open_registration_on")
         signed_in_feedback(page, words)
         ctx.close()

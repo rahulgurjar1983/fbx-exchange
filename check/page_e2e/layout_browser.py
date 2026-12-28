@@ -13,6 +13,7 @@ DROP = "**/v1/orders"
 IOC_HINT = "Takes part in the next batch result only, even if that batch holds or makes no trade; anything unfilled is then cancelled."
 OPERATOR_NOTE = ("No operator test liquidity is running now. The operator may add some in future, clearly labelled as the operator's. "
                  "Liquidity is never guaranteed.")
+WAITS = "Waits until someone takes the other side. A buyer who takes it may pay up to their full limit."
 OUTSIDE_NONE = "Outside price: none now."
 OUTSIDE_OLD = "Outside price not current."
 PLACES = """
@@ -177,6 +178,59 @@ def signed_out_routes(run, page):
         b.fail(f"AR1 signed_out_any_hash_shows_sign_in_then_trade: after sign-in the page is at {page.url}, not Trade at /")
     b.passed("AR1 signed_out_any_hash_shows_sign_in_then_trade: signed out, /#account shows Sign in and the hash is cleared; after sign-in the page opens Trade")
     return account
+
+
+def new_user_on_a_phone(page):
+    start = page.get_by_role("region", name="Start with test money", exact=True)
+    get = start.get_by_role("button", name="Get test money", exact=True)
+    expect(page.get_by_label("USDT available")).to_have_text("0.000000")
+    expect(start).to_have_count(0)
+    for size in (NARROW, PHONE):
+        page.set_viewport_size(size)
+        top(page)
+        expect(start.get_by_label("Your balance", exact=True)).to_have_text("Your balance: 0.000000 USDT, 0.00000000 BTC")
+        expect(start.get_by_text(OPERATOR_NOTE, exact=True)).to_be_visible()
+        found = misplaced(page, ["#start-balance", "#start-note", "#start-claim"])
+        if found or b.sideways(page) > 0 or get.bounding_box()["height"] < b.TARGET_PX:
+            b.fail(f"NU1 a_new_user_on_a_phone_sees_the_balance_and_get_test_money_on_the_first_screen: at {size} {found}, {b.sideways(page)} px sideways")
+    b.write(page, get)
+    expect(page.get_by_label("Available to spend", exact=True)).to_contain_text("Available: 10000.000000 USDT.")
+    expect(page.locator("#c-start")).to_have_count(0)
+    page.set_viewport_size(DESKTOP)
+    b.passed("NU1 a_new_user_on_a_phone_sees_the_balance_and_get_test_money_on_the_first_screen: at 320 and 390 px wide the first Trade screen of an empty account shows its balance, the liquidity note and Get test money, one press credits it, and the block then goes")
+
+
+def faucet_refusals(page):
+    faucet = b.Switch(page, "**/v1/faucet")
+    said = {"faucet_rate": "too many faucet claims from your network; try again tomorrow",
+            "faucet_paused": "the faucet has paid its limit for today; try again tomorrow"}
+    for code, message, words in [*((c, m, m) for c, m in said.items()), ("rate", "over 20 requests a second", "too many requests; wait a moment")]:
+        faucet.act = lambda route, code=code, message=message: route.fulfill(
+            status=429, headers={"Cache-Control": "no-store"}, json={"code": code, "message": message})
+        b.write(page, page.get_by_role("button", name="Claim faucet"))
+        expect(b.status_line(page)).to_have_text(words)
+    faucet.off()
+    b.settled(page)
+    b.passed("FR1 a_faucet_refusal_shows_the_exchanges_own_message: a network over its daily claims and a faucet over its daily limit are told so, not to wait a moment")
+
+
+def waiting_said(page):
+    card, line = page.locator("#wait-note"), page.locator("#wait-line")
+    b.settled(page)
+    expect(card).to_have_text("")
+    b.place(page, "buy", "90000.00", "0.0001")
+    expect(b.status_line(page)).to_contain_text("accepted as order")
+    expect(card).to_have_text(WAITS)
+    expect(card).to_be_visible()
+    page.set_viewport_size(PHONE)
+    expect(line).to_have_text(WAITS)
+    expect(line).to_be_visible()
+    page.set_viewport_size(DESKTOP)
+    b.cancel_all(page)
+    expect(card).to_have_text("")
+    expect(line).to_have_text("")
+    b.settled(page)
+    b.passed("WT1 an_accepted_order_that_waits_says_so: while a good-till-cancelled order is open, Trade says it waits for the other side and what a buyer who takes it may pay, at 1280 and 390 px wide, and no longer once it is cancelled")
 
 
 def views_one_step(page):
@@ -1319,8 +1373,10 @@ def checks(run):
     front_door(run)
     ctx, page = run.context(viewport=DESKTOP)
     signed_out_routes(run, page)
-    b.write(page, page.get_by_role("button", name="Claim faucet"))
+    new_user_on_a_phone(page)
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
+    faucet_refusals(page)
+    waiting_said(page)
     opened = b.session(page)["opened"]
     views_one_step(page)
     phone_bar(page)

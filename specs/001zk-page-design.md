@@ -386,7 +386,7 @@ From `grep -n "get_by_\|status_line\|open_rows\|select_option" check/page_e2e/*.
 | Check (file:line) | Pins | Yields |
 | --- | --- | --- |
 | `disclosure_before_the_form`, browser.py:286-301 | five recovery lines visible, exact text, above Email | design |
-| main flow, browser.py:411-416 | secret matches `[A-Z2-7]{16,64}`; no `img` or `otpauth:` link; QR `role=img` | design |
+| main flow, browser.py:411-416 | secret matches `[A-Z2-7]{16,64}`; no `img`; QR `role=img` | design |
 | `headers()`, browser.py:23, 1196-1203 | the CSP byte for byte | design |
 | `settled`, browser.py:382-383; funds_browser.py:787 | `#app[aria-busy]` | design |
 | `heading()` calls | headings "Sign in", "Sign up", "Second factor", "Trading" | design |
@@ -828,6 +828,23 @@ answer no price shows. Reads stop when the screen goes. Nothing is announced to 
 **Layout.** Replaces section 6's one centred card for Sign in. Two columns from 48 rem, form on the
 right; on a phone the form comes after the price and before the facts. **Checks.** FD1-FD9 in `check/page_e2e/layout_browser.py`, and `sign_up_words`
 in `check/page_e2e/mainnet_browser.py` on a mainnet stack.
+
+## 19. A stranger's first visit (2026-12-29)
+
+Sign-up opens to everyone, so the page says what a new person needs, where they need it. Class C.
+
+- **Before the form:** an authenticator app is needed (any app that makes 6-digit codes), and the
+  steps: email code, app, test money, first order.
+- **Second factor on a phone:** the key opens in an app by link or is copied (spec 1h, Open 1).
+- **First Trade screen on a phone (NU1):** an account that holds nothing sees its balance, the
+  liquidity note and "Get test money" above the ticket. The block goes once the account holds
+  funds; the ticket's own line then shows the balance.
+- **An order that waits (WT1):** while a good-till-cancelled order is open, the open orders say
+  that it waits for the other side and that a buyer who takes it may pay up to their full limit.
+- **A faucet refusal (FR1):** a 429 with a `faucet_` code shows the exchange's own message.
+- **Without scripts:** `index.html` has a description, Open Graph tags, a `noscript` line and a
+  footer with the docs, the API description, the agents' summary and the terms. The links name
+  files (`/docs/index.html`), the only form the image build fingerprints.
 
 ## Verify
 
