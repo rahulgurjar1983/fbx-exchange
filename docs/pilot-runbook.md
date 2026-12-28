@@ -1001,23 +1001,32 @@ Before it looks for anything to deploy, a run makes the late reading, once per r
 It changes nothing on the host. It is `ok` only when the exchange is the process F3 saw (same start
 time, 0 restarts) and no records snapshot failed. Otherwise:
 
-- the exchange restarted, was made again or does not run, or a snapshot failed with no newer one
-  after it: one `deploy-halt (late reading)` issue, at once;
+- the exchange restarted, was made again or does not run: one `deploy-halt (late reading)` issue, at
+  once;
+- a snapshot failed and has no newer one: `WAIT late reading: ...` until 20 minutes after the first
+  failure since the last success, then the same halt;
 - a snapshot failed, worked again and a newer one is in the journal (issue #384): a `late breach` in
   the rollout's record and one `deploy-plan` issue, opened or updated. Deploys go on;
-- no readable answer: the run prints `WAIT late reading unread: <reason> (<n> of 3)`, deploys nothing
-  and ends 0; the next run asks again. Each miss is a `late unread` line in the rollout's record,
-  with the error. The third in a row opens the halt, which names the last reason.
+- no readable answer: the run prints `WAIT late reading unread: <reason> (miss <n>; ...)`, deploys
+  nothing and ends 0; the next run asks again. Each miss is a `late unread` line in the rollout's
+  record, with the error. Three or more in a row over at least 20 minutes open the halt.
 
 A restart by hand in that time halts too. To clear it, check that the exchange serves
 (`pilot-rollout.sh <new id> probe`, `/v1/markets` answers 200), write in the issue who restarted it
 and why, and close the issue: the rollout is not read again and the next run deploys.
 
-A release does not wait for a late reading that is not due: once a newer stack rollout has
-begun, the older one is never read. A decline or a page release restarts no exchange and leaves the
-late reading due. `~/.local/state/fbx-deploy/late-checks` names the rollouts already read, and
+Just before a newer stack rollout begins, the same reading is made of the older one whatever its age
+(`late now`), by the same rules, so a restart after its F3 is not lost. A decline or a page release
+restarts no exchange and leaves the late reading due. `~/.local/state/fbx-deploy/late-checks` names the rollouts already read, and
 `late.log` beside it holds the answers. A rollout run by hand gets it only once it is recorded as a
-deployment.
+deployment. A rollout that halted and was finished by hand is not read again, because a halt names
+it: from 70 minutes after U7 began run `AWS_PROFILE=fbx-pilot deploy/aws/pilot-rollout.sh <id> late`
+yourself. Ask again on `LATE waiting` or no answer; open a `deploy-halt` issue on restarted, gone or failed.
+
+The beat of all this is `fbx-deploy-tick.timer`, a user timer on the deploy box that starts a run at
+:07, :22, :37 and :52. GitHub's own schedule fires only every few hours. If the timer stops, only
+merges start runs and a late reading waits. `systemctl --user list-timers fbx-deploy-tick.timer`
+shows its last and next start, `gh run list --workflow deploy-pilot.yml --limit 5` the runs.
 
 The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, `<step> SKIP`,
 `<step> STOP exit <n>`, `<step> DECLINED` from the rollout, for the step ids listed in `auto-deploy.sh` (every step
@@ -1257,10 +1266,11 @@ after the box is checked again, which first waits up to `io_calm_wait_s` 300 s, 
 the snapshot gap to close under 20,000 rows, U6 warm loop and watcher, C2, W8, U7 after-record and
 comparison, U8 public routes, U9 temporary-identity smoke (API level: the browser journey is covered
 by the page jobs on the same commit), U10 feedback count, F3 (no restart, no failed snapshot, and the new
-process's own hourly snapshot in the journal; first asked 2 minutes after the first hour since U7
-began, and it fails when that snapshot is not there 70 minutes after U7 began; it exits 75 while
-there is time left, and `all <commit> <input> --wait` (or `F3` with `--wait`) waits, asking every
-`follow_every_s` 30 s; a restart or a failed snapshot stops it at the reading that shows it), and U12: Kratos
+process's own hourly snapshot in the journal; asked once at its start, then from 2 minutes after the
+first hour since U7 began, and it fails when that snapshot is not there 70 minutes after U7 began; it
+exits 75 while there is time left, and `all <commit> <input> --wait` (or `F3` with `--wait`) asks again
+every `follow_every_s` 30 s, also while a failed snapshot has no newer one; a restart or an exchange
+that does not run stops it at once), and U12: Kratos
 identities counted again, the record file `~/.config/fbx/rollout-<id>.txt` and a draft
 `pilot-release` pull request, whose number it prints. It never merges. U12 can run again after a
 push without a pull request: it reuses the branch on `origin` and an open pull request.

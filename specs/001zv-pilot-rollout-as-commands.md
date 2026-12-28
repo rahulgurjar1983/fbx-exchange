@@ -340,16 +340,17 @@ the pattern (a third outcome that is neither pass nor silent retry) is theirs.
 Class B. F1 (+15 minutes) and F2 (+40) are gone; sections 1, 6 and 9 describe them as they were.
 Each read the same facts as F3: the whole log since the exchange started and its restart count.
 
-1. F3 is first asked 2 minutes after the first hour since U7 began, and passes at the first reading
-   that shows a snapshot from the new process, no failed one and no restart. A failure or a restart
-   stops it at the reading that shows it. The bound stays 70 minutes after U7 began.
+1. F3 asks once at its start, then from 2 minutes after the first hour since U7 began, and passes at
+   the first reading that shows a snapshot from the new process, no failed one and no restart. A
+   restart stops it at once. With `--wait` a failed snapshot has until the bound to be followed by a
+   newer one, a breach (46). The bound stays 70 minutes after U7 began.
 2. The `idle` horizon ends with the play: the closed window starts at 9:03 in Sydney, not 7:53.
 3. `pilot-rollout.sh <id> late` reads the host once more, 70 minutes or more after U7 began, for
    the last stack rollout. `auto-deploy.sh` asks for it and opens one `deploy-halt` for a restart, an
-   exchange that does not run, a failed snapshot with no newer one, or the third run in a row with
-   no readable answer; the first two print `WAIT` and deploy nothing. A snapshot that worked again
+   exchange that does not run, a failed snapshot with no newer one after 20 minutes, or three runs
+   in a row over 20 minutes with no readable answer; before that it prints `WAIT` and deploys
+   nothing. It also reads the older release just before a newer stack rollout begins. A snapshot that worked again
    is a breach in the record and in one issue that stops nothing. It also compares the exchange's
    start time with F3's, so a container made again with a restart count of 0 is seen.
 4. The price: a restart is found later. F1 and F2 saw one by +15 or +40; now F3 sees it at up to
-   +62, and one after F3 passed waits for the late reading. Once a newer rollout began, a restart of
-   the older release after its F3 is not looked for.
+   +62, and one after F3 passed waits for the late reading.
