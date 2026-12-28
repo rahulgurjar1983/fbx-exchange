@@ -83,8 +83,9 @@ are requested with `Accept: application/json` and submitted as JSON, with the fl
    and beside it a QR code of the standard key URI,
    `otpauth://totp/FBX:<email>?secret=<secret>&issuer=FBX` (Kratos's issuer, `kratos.yml`
    `totp.config.issuer`; the email from the flow's identity), drawn as an SVG by the page itself
-   with the vendored, hash-pinned `vendor/qrcode.js` (spec 1zc section 6; no new library). No
-   `otpauth://` link, and Kratos's own `totp_qr` image is not used (a `data:` image the CSP
+   with the vendored, hash-pinned `vendor/qrcode.js` (spec 1zc section 6; no new library). On a
+   phone's width the same URI is also a link, "Open in my authenticator app", and a Copy key
+   button copies the secret (changed 2026-12-29, Open 1). Kratos's own `totp_qr` image is not used (a `data:` image the CSP
    refuses). The secret stays in the page: no request carries it, and nothing stores it (Open 1).
    The user enrols with a first code; the session is then AAL2 and the page goes to Trading.
 4. **Trading** (AAL2 only). On entry the page reads `GET /v1/session` (account, CSRF token,
@@ -311,8 +312,10 @@ specifies them with the API.
 1. **TOTP enrolment shows the secret as text and as a QR code (changed 2026-11-28, issue #213).**
    The first draft showed text only, since a QR code needed a library. Spec 1zc has since vendored
    `qrcode-generator` 2.0.4, pinned by SHA-256, for the deposit address, so the page reuses it and
-   adds no library. An `otpauth://` link is still not offered: it hands the seed to whatever app
-   opens it. The QR code is drawn in the page and no request carries the secret.
+   adds no library. Until 2026-12-29 no `otpauth://` link was offered, since it hands the seed to whatever app
+   opens it. A person who signs up on the phone that holds the app cannot scan that phone's own
+   screen, so at phone width the page now offers the link, opened only by the person's own press.
+   The QR code is drawn in the page and no request, log or storage carries the secret.
 2. **No framework.** Plain JavaScript keeps every dependency in this repository. Alternative: a
    framework with a build step and its supply chain.
 3. **Client order ids live in page memory only.** A reload loses a pending retry, and the page

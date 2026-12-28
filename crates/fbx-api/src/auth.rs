@@ -32,6 +32,17 @@ const SETTINGS_METHODS: [(&str, &[&str]); 3] = [
     ("profile", &["traits"]),
     ("totp", &["totp_code", "totp_unlink"]),
 ];
+const SIGN_UP_FIELDS: [(&str, &[&str]); 2] = [
+    (
+        "/self-service/registration",
+        &["method", "traits", "password", "csrf_token"],
+    ),
+    (
+        "/self-service/verification",
+        &["method", "email", "code", "csrf_token"],
+    ),
+];
+const UNVERIFIED: &str = "session_verified_address_required";
 const SESSION_COOKIE: &str = "ory_kratos_session=";
 const ANSWER_HEADERS: [header::HeaderName; 2] = [header::CONTENT_TYPE, header::SET_COOKIE];
 
@@ -399,6 +410,11 @@ fn json_body(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, Halt> {
     }
 }
 
+fn read_form(form: Option<&[u8]>) -> Value {
+    form.and_then(|b| serde_json::from_slice(b).ok())
+        .unwrap_or(Value::Null)
+}
+
 fn settings_method(form: &Value) -> Result<&'static str, Halt> {
     let bad = |m: &str| halt(StatusCode::BAD_REQUEST, "body", m);
     let fields = form
@@ -420,6 +436,42 @@ fn settings_method(form: &Value) -> Result<&'static str, Halt> {
         }
     }
     Ok(method)
+}
+
+fn sign_up_fields(path: &str, form: &Value) -> Result<(), Halt> {
+    let known = SIGN_UP_FIELDS.iter().any(|(flow, own)| {
+        *flow == path
+            && form
+                .as_object()
+                .is_some_and(|fields| fields.keys().all(|key| own.contains(&key.as_str())))
+    });
+    if known {
+        Ok(())
+    } else {
+        Err(halt(
+            StatusCode::BAD_REQUEST,
+            "body",
+            "a sign-up submission carries only its flow's own fields, in lower case",
+        ))
+    }
+}
+
+/// The same login submission with a password no account has, so Kratos refuses it as it refuses
+/// any wrong password and emails nothing.
+fn with_no_ones_password(form: &[u8]) -> Result<Vec<u8>, Halt> {
+    let mut v: Value = serde_json::from_slice(form).map_err(|_unparsed| unavailable())?;
+    let mut drawn = [0_u8; 32];
+    rand::rng().fill_bytes(&mut drawn);
+    v["password"] = Value::String(crate::signing::hex(&drawn));
+    serde_json::to_vec(&v).map_err(|_unwritable| unavailable())
+}
+
+/// Whether Kratos emailed a code while it answered a login: it did when it says the address must
+/// be verified first, and may have when its answer is lost or a failure of its own.
+fn sign_in_emailed(answer: &Result<Reply, Halt>) -> bool {
+    answer.as_ref().map_or(true, |a| {
+        a.status.is_server_error() || error_id(&a.body).as_deref() == Some(UNVERIFIED)
+    })
 }
 
 fn settings_target(path: &str, query: Option<&str>) -> Result<String, Halt> {
@@ -562,21 +614,64 @@ impl Inner {
             })?;
         let inner = Arc::clone(self);
         let target = target.to_owned();
-        tokio::spawn(async move { inner.forward_login(&ticket, &target, cookie, form).await })
-            .await
-            .map_err(|_stopped| unavailable())?
+        tokio::spawn(async move {
+            inner
+                .forward_login(client, &ticket, &target, cookie, form)
+                .await
+        })
+        .await
+        .map_err(|_stopped| unavailable())?
+    }
+
+    /// Sends a password step to Kratos with its possible code counted first (see
+    /// [`sign_up::State::sign_in`]). Over a limit, only a verified address's own password goes
+    /// through, and every wrong password gets one refusal, so the answer does not tell whether
+    /// the address has an account.
+    async fn password_step(
+        &self,
+        open: &sign_up::State,
+        client: IpAddr,
+        identifier: &str,
+        target: &str,
+        cookie: Option<&HeaderValue>,
+        form: Vec<u8>,
+    ) -> (Result<Reply, Halt>, bool) {
+        let code = open.sign_in(client, identifier).await;
+        let over = code.is_none();
+        let form = if over && !self.verified(identifier).await {
+            match with_no_ones_password(&form) {
+                Ok(form) => form,
+                Err(halted) => return (Err(halted), over),
+            }
+        } else {
+            form
+        };
+        let answer = self.public(Method::POST, target, cookie, Some(form)).await;
+        if let Some(code) = code
+            && !sign_in_emailed(&answer)
+        {
+            tokio::spawn(open.sign_in_sent_nothing(code).settle(false));
+        }
+        (answer, over)
     }
 
     async fn forward_login(
         self: &Arc<Self>,
+        client: IpAddr,
         ticket: &Ticket,
         target: &str,
         cookie: Option<HeaderValue>,
         form: Vec<u8>,
     ) -> Result<Response, Halt> {
-        let answer = self
-            .public(Method::POST, target, cookie.as_ref(), Some(form))
-            .await;
+        let (answer, over) = if let (Some(open), Login::Password(identifier)) =
+            (&self.open, Tables::login(ticket))
+        {
+            self.password_step(open, client, identifier, target, cookie.as_ref(), form)
+                .await
+        } else {
+            let sent = self.public(Method::POST, target, cookie.as_ref(), Some(form));
+            (sent.await, false)
+        };
         let failed = answer.as_ref().map_or(true, |a| {
             sign_in::is_failure(a.status.as_u16(), &a.body, Tables::login(ticket))
         });
@@ -586,6 +681,9 @@ impl Inner {
             self.lock_out(identity.to_owned());
         }
         let answer = answer?;
+        if over && failed {
+            return Err(open_refusal(sign_up::Refusal::SignIn));
+        }
         if let Login::Password(identifier) = Tables::login(ticket)
             && let Some(new) = new_session_cookie(&answer.headers)
         {
@@ -607,7 +705,7 @@ impl Inner {
         Ok(into_response(answer))
     }
 
-    async fn identity_of(&self, identifier: &str) -> Result<String, Halt> {
+    async fn identities(&self, identifier: &str) -> Result<Vec<Value>, Halt> {
         let mut url = reqwest::Url::parse("http://kratos/admin/identities")
             .map_err(|_unparsed| unavailable())?;
         url.query_pairs_mut()
@@ -619,9 +717,36 @@ impl Inner {
         if !answer.status.is_success() {
             return Err(unavailable());
         }
-        let v: Value = serde_json::from_slice(&answer.body).map_err(|_unparsed| unavailable())?;
-        match v.as_array().map(Vec::as_slice) {
-            Some([one]) => one["id"]
+        serde_json::from_slice(&answer.body).map_err(|_unparsed| unavailable())
+    }
+
+    /// Whether `identifier` has an account whose address is verified; no when Kratos cannot say.
+    async fn verified(&self, identifier: &str) -> bool {
+        self.identities(&sign_up::plain(identifier))
+            .await
+            .is_ok_and(|found| {
+                found.iter().any(|identity| {
+                    identity["verifiable_addresses"]
+                        .as_array()
+                        .is_some_and(|all| all.iter().any(|a| a["verified"] == Value::Bool(true)))
+                })
+            })
+    }
+
+    /// Whether Kratos emailed the code a request asked for: it emails none, and says nothing of
+    /// it, when the address has no account. An unread answer counts as emailed.
+    async fn emailed(&self, asked: Option<&str>) -> bool {
+        let Some(address) = asked else {
+            return true;
+        };
+        self.identities(address)
+            .await
+            .map_or(true, |found| !found.is_empty())
+    }
+
+    async fn identity_of(&self, identifier: &str) -> Result<String, Halt> {
+        match self.identities(identifier).await?.as_slice() {
+            [one] => one["id"]
                 .as_str()
                 .filter(|id| is_uuid(id))
                 .map(str::to_owned)
@@ -862,9 +987,7 @@ impl Inner {
         let Some(open) = &self.open else {
             return Ok(None);
         };
-        let parsed: Value = form
-            .and_then(|b| serde_json::from_slice(b).ok())
-            .unwrap_or(Value::Null);
+        let parsed = read_form(form);
         let taken = if path == "/self-service/registration" {
             open.registration(
                 client,
@@ -921,10 +1044,7 @@ impl Inner {
         if method == Method::POST && kind == Route::Flow {
             let client = self.client(headers, peer)?;
             if path == "/self-service/login" {
-                let parsed: Value = form
-                    .as_deref()
-                    .and_then(|b| serde_json::from_slice(b).ok())
-                    .unwrap_or(Value::Null);
+                let parsed = read_form(form.as_deref());
                 let login = sign_in::login_form(&parsed)
                     .map_err(|m| halt(StatusCode::BAD_REQUEST, "body", m))?;
                 return self
@@ -934,12 +1054,10 @@ impl Inner {
             if !self.tables.join(client) {
                 return Err(rate());
             }
+            let parsed = read_form(form.as_deref());
+            sign_up_fields(path, &parsed)?;
             held = self.open_gate(client, path, form.as_deref()).await?;
             if self.invites.is_some() {
-                let parsed: Value = form
-                    .as_deref()
-                    .and_then(|b| serde_json::from_slice(b).ok())
-                    .unwrap_or(Value::Null);
                 if path == "/self-service/registration" {
                     self.check_invite(parsed.get("traits").and_then(|traits| traits.get("email")))
                         .await?;
@@ -957,20 +1075,13 @@ impl Inner {
                 self.session(cookie).await?;
             }
             Route::SettingsSubmit => {
-                let parsed: Value = form
-                    .as_deref()
-                    .and_then(|b| serde_json::from_slice(b).ok())
-                    .unwrap_or(Value::Null);
+                let parsed = read_form(form.as_deref());
                 let named = settings_method(&parsed)?;
                 let session = self.session(cookie).await?;
                 if named == "profile"
                     && let Some(email) = parsed.get("traits").and_then(|traits| traits.get("email"))
                 {
                     self.check_invite(Some(email)).await?;
-                    if let (Some(open), Some(address)) = (&self.open, email.as_str()) {
-                        let client = self.client(headers, peer)?;
-                        held = Some(open.email(client, address).await.map_err(open_refusal)?);
-                    }
                 }
                 if let Err(refused) = self.settings_allowed(&session, named, &parsed).await {
                     if matches!(session, Session::Aal1(_))
@@ -980,14 +1091,34 @@ impl Inner {
                     }
                     return Err(refused);
                 }
+                if named == "profile"
+                    && let (Some(open), Some(address)) =
+                        (&self.open, parsed["traits"]["email"].as_str())
+                {
+                    let client = self.client(headers, peer)?;
+                    let taken = open.tester_email(client, address).await;
+                    held = Some(taken.map_err(open_refusal)?);
+                }
             }
         }
         let answer = self.public(method, &target, cookie, form).await;
         if let Some(held) = held {
-            let used = answer.as_ref().is_ok_and(|a| a.status == StatusCode::OK);
-            tokio::spawn(held.settle(used));
+            self.settle(held, &answer);
         }
         Ok(into_response(answer?))
+    }
+
+    /// Gives back the day's places of a submission Kratos refused or emailed nothing for; a lost
+    /// answer keeps them, since Kratos may have acted.
+    fn settle(self: &Arc<Self>, held: Held, answer: &Result<Reply, Halt>) {
+        let taken = answer.as_ref().map_or(true, |a| {
+            a.status == StatusCode::OK || a.status.is_server_error()
+        });
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let used = taken && inner.emailed(held.asked()).await;
+            held.settle(used).await;
+        });
     }
 }
 

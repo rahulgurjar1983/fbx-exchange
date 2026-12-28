@@ -294,6 +294,22 @@ issue. Each day the same plan runs, and never applies. A plan that is not empty 
 one `infra-drift` issue; an empty plan closes it. The log and the issues show only counts, resource
 types and names. The full plan JSON stays in `$HOME/.config/fbx/pilot-auto/` on the runner.
 
+### The GitHub release role
+
+`deploy/aws/terraform/release` makes what a GitHub-hosted job needs in the pilot account: GitHub's identity
+provider, the role `fbx-pilot-images` and the private bucket for the build cache. It has its own state, so the
+automatic applies above never touch it, and an IAM change is always a person's:
+
+```
+AWS_PROFILE=fbx-pilot deploy/aws/release-tf.sh plan
+AWS_PROFILE=fbx-pilot deploy/aws/release-tf.sh apply
+gh variable set FBX_PILOT_IMAGES --body hosted
+```
+
+The plan adds 10 resources and changes none (9 when the account already holds the provider). From then on
+`pilot-images.yml` builds the images of each merge. To go back, delete the variable: `gh variable delete
+FBX_PILOT_IMAGES`; the deploy runner builds them again.
+
 ### Activate the cost tag
 
 The budget counts only costs tagged `fbx-part=records`, and AWS shows a new tag key to Billing up to
@@ -940,19 +956,20 @@ deployment. Run `python3 -I check/upgrade_rehearsal.py --plants` to rehearse on 
 
 ### Automatic deploys: every merge to main deploys itself
 
-Every push to `main` runs CI in full and, beside it, `upgrade-snapshots`: the rollback check
-(`check/upgrade_rehearsal.py --rollback`, about 15 to 25 minutes on a GitHub-hosted runner) from the
-release the pilot runs at that moment to the merged commit. When CI or `upgrade-snapshots` ends green on `main`, and every
-15 minutes, `.github/workflows/deploy-pilot.yml` runs `deploy/aws/auto-deploy.sh` on the runner
-labelled `fbx-deploy`. Runs go one at a time. Merges that land during a deploy collapse into the
-newest commit, so not every commit between them is deployed. The script:
+Every push to `main` runs the release checks and `upgrade-snapshots`, the rollback check
+(`check/upgrade_rehearsal.py --rollback`) from the pilot's live stack release to the merged commit.
+A merge, a green release CI run, a green `upgrade-snapshots` or `pilot-images` run on `main`, and the
+15-minute schedule each wake `.github/workflows/deploy-pilot.yml`. It runs
+`deploy/aws/auto-deploy.sh` on the runner labelled `fbx-deploy`, one run at a time. A run picks the
+newest eligible commit. The script:
 
 - stops quietly while an open issue carries the label `deploy-halt` (issues titled
   `deploy-halt (plan):` from before this rule are ignored, never closed or edited by the runner);
 - reads the newest `pilot` deployment first. If it ended `failure` or `error`, or still shows in
   progress, the run needs a closed `deploy-halt` issue whose title names `[rollout <id>]`. With none, it
   opens one and stops;
-- deploys `main`'s head from the last successful stack deployment, read across every page of the
+- deploys `main`'s head, or, while its checks still run or when they failed, the newest older commit
+  whose evidence is all green. A merge during a release stops nothing. It goes from the last successful stack deployment, read across every page of the
   deployments. A deployment's kind is the first word of its `success` status description, `stack`
   or `page`. The pointer file `deploy/aws/pilot-release` counts only before the first deployment,
   and only once `pilot-rollout.sh <id> runs <commit>` confirms the host runs it. Otherwise the run
@@ -983,44 +1000,35 @@ newest commit, so not every commit between them is deployed. The script:
   `NOTE upgrade-check` in the deployment's payload. A check not started an hour after it was asked for
   opens one `deploy-plan` issue, and the runs keep waiting. The head's own run alone judges it, so a
   later merge's check never stops a rollout under way. Then the stack needs the CI evidence gate;
-- when it waits, or main moved under it, and nothing was deployed for 6 hours, the first merge since
-  is 6 hours old and an earlier commit than the head has all its evidence green, opens one
-  `deploy-plan` issue that says so; it still deploys only the head;
 - pending CI prints `WAIT`; failed CI ends the run 1 with no halt, so a later green commit may deploy;
-- asks `pilot-rollout.sh <id> idle`, which runs only the box checks. A busy box prints
-  `WAIT idle <code>` (`timeshift-window`, `timeshift`, `io-pressure`, `containers`, `horizon` or
-  `busy`). The run then ends with nothing recorded, and the 15-minute schedule tries again. `horizon`
-  means the longest path to the end of the play (U5, U6 and W8 bounds) would reach the 10:30 to 13:30
-  Sydney window;
-- runs `pilot-rollout.sh <id> all <head> <input> --wait`, or `page-release.sh` for a page-only change;
+- waits while `pilot-images.yml` still builds the commit's images on a GitHub-hosted runner, and takes them as
+  they are when it ended green;
+- without such a build, while a stack change waits, pushes its images to the registry once (`images-ahead-<commit>.log` beside
+  the other logs), so W1 finds them and builds nothing;
+- runs `pilot-rollout.sh <id> all <commit> <input> --wait`, or `page-release.sh` for a page-only change;
 - records the deployment as in progress, then success, failure, or inactive for a decline (below).
 
 Before it looks for anything to deploy, a run makes the late reading, once per rollout:
 `pilot-rollout.sh <id> late` for the last stack rollout, from 70 minutes after its restart (U7 began).
-It changes nothing on the host. It is `ok` only when the exchange is the process F3 saw (same start
-time, 0 restarts) and no records snapshot failed. Otherwise:
+It changes nothing on the host, and no release waits for it. It is `ok` only when the exchange is the
+process U7 saw (same start time, 0 restarts), the new process's own snapshot is in the journal and no
+records snapshot failed. Anything else opens one `deploy-plan` issue, or updates the open one, and
+deploys go on:
 
-- the exchange restarted, was made again or does not run: one `deploy-halt (late reading)` issue, at
-  once;
-- a snapshot failed and has no newer one: `WAIT late reading: ...` until 20 minutes after the first
-  failure since the last success, then the same halt;
-- a snapshot failed, worked again and a newer one is in the journal (issue #384): a `late breach` in
-  the rollout's record and one `deploy-plan` issue, opened or updated. Deploys go on;
-- no readable answer: the run prints `WAIT late reading unread: <reason> (miss <n>; ...)`, deploys
-  nothing and ends 0; the next run asks again. Each miss is a `late unread` line in the rollout's
-  record, with the error. Three or more in a row over at least 20 minutes open the halt.
-
-A restart by hand in that time halts too. To clear it, check that the exchange serves
-(`pilot-rollout.sh <new id> probe`, `/v1/markets` answers 200), write in the issue who restarted it
-and why, and close the issue: the rollout is not read again and the next run deploys.
+- `late-restarted`, `late-gone`, `late-failed`: check the host (`pilot-rollout.sh <new id> probe`,
+  `/v1/markets` answers 200). A snapshot that failed under 20 minutes ago is only read again;
+- `late-breach`: a snapshot failed, worked again and a newer one is in the journal (issue #384). The
+  rollout's record keeps a `late breach`;
+- `late-unread`: three or more runs in a row over at least 20 minutes had no readable answer. Each miss
+  is a `late unread` line in the rollout's record, with the error.
 
 Just before a newer stack rollout begins, the same reading is made of the older one whatever its age
-(`late now`), by the same rules, so a restart after its F3 is not lost. A decline or a page release
+(`late now`), because the restart takes its log away. A decline or a page release
 restarts no exchange and leaves the late reading due. `~/.local/state/fbx-deploy/late-checks` names the rollouts already read, and
 `late.log` beside it holds the answers. A rollout run by hand gets it only once it is recorded as a
-deployment. A rollout that halted and was finished by hand is not read again, because a halt names
+deployment. A rollout that halted and was finished by hand is not read, because a halt names
 it: from 70 minutes after U7 began run `AWS_PROFILE=fbx-pilot deploy/aws/pilot-rollout.sh <id> late`
-yourself. Ask again on `LATE waiting` or no answer; open a `deploy-halt` issue on restarted, gone or failed.
+yourself.
 
 The beat of all this is `fbx-deploy-tick.timer`, a user timer on the deploy box that starts a run at
 :07, :22, :37 and :52. GitHub's own schedule fires only every few hours. If the timer stops, only
@@ -1034,13 +1042,13 @@ The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, 
 The full log stays on the deploy runner in `~/.local/state/fbx-deploy/<id>.log`, mode 600 in a
 directory of mode 700.
 
-Any failure, an F3 breach among them, records the deployment as failed. It also opens a
+Any failure records the deployment as failed. It also opens a
 `deploy-halt` issue. That issue carries the rollout id, the failing step, a reason code, the run link
 and the log path, and no output of any tool. Nothing retries or rolls back. The issue blocks every
 later deploy until a person closes it.
 
 A decline is not a failure. The steps before the play are the ones `all` runs before W8: U1, U2,
-U3, C1, W1, U4, U5, U6 and C2. W8 runs the play. When `all` stops at one of them, it drops its own
+U3, W1, U4, U6 and C2. W8 runs the play. When `all` stops at one of them, it drops its own
 host lock (`lock.sh drop rollout-<id>`) and prints `DECLINED <step>: <reason>` after the FAIL and
 STOP lines. `LOCK none` also counts, for a stop before U1 took the lock. If another owner holds the
 lock, or the host does not answer, it prints `NOT DECLINED <step>: ...` and the stop is a failure.
@@ -1055,15 +1063,15 @@ page commit or with an image that is not ECR's for it). So are the `page_kept` r
 an fbx-exchange image named by its digest`. U1 prints `NOT DECLINED U1: the host is not what the
 records say`; it took no lock, so there is none to drop. Every other stop before W8 declines: it
 leaves the host untouched, and what it says about the host matches the records or is a check on
-this box, the commit or the input. Some of those U1 refusals no retry can fix, such as a release
+the commit or the input. Some of those U1 refusals no retry can fix, such as a release
 without the readers or a capability marker it needs, or an input whose tasks do not match the diff.
 They are retried under the back-off below with only the non-blocking notice, by design: the fix is a
 new head, and a new head starts with no back-off.
-A stop at or after W8 keeps the lock, as before, and so does a stop at U5, U6 or C2 once W8
+A stop at or after W8 keeps the lock, as before, and so does a stop at U6 or C2 once W8
 has begun in that rollout's record, as when a resume follows a failed W8. When the rollout's last step line is that
 `DECLINED` line, right after the `STOP` of the same step, `auto-deploy.sh` records the deployment
-`inactive`. The description is `declined <id> at <step>: <code>`, where the code is `io-pressure`,
-`timeshift-window`, `timeshift`, `containers`, `stale-before-record` or `refused`; no tool text
+`inactive`. The description is `declined <id> at <step>: <code>`, where the code is
+`stale-before-record` or `refused`; no tool text
 goes to GitHub. It opens no halt and ends 0, and the next run tries the head again with a new id.
 The rollout journals a `declining` event before it asks the host to drop the lock, and a `declined`
 event once the drop is done, so a kill between the two still leaves a record that refuses a resume.
@@ -1256,15 +1264,15 @@ the postgres container; `df -Pk` gives a figure; an earlier backup with journal 
 and `TZ=Australia/Sydney` resolves on this box (`PROBE operator-tz`). `nsenter` is used only by the
 watcher after the restart; the probe sees it only if `facts.sh` reports a `serve_seconds` later.
 
-The command runs, in order, U1 preconditions (idle box, clean checkout at the commit, `origin/main`
+The command runs, in order, U1 preconditions (clean checkout at the commit, `origin/main`
 not past it, CI evidence yes, `pilot-release` equal to `from`, `host.env` naming `from`'s images
 and the running exchange, front and net containers on them by image id), U2 before-record, U3 backup,
-C1, W1 (one retry only when the output holds `context deadline exceeded` or `lease does not exist`,
-after the box is checked again, which first waits up to `io_calm_wait_s` 300 s, polling every
-`io_calm_every_s` 10 s, for io pressure avg60 to fall under 20, the build's own load; anything else stops), U4 pre-pull of the four digests, U5 wait for
-the snapshot gap to close under 20,000 rows, U6 warm loop and watcher, C2, W8, U7 after-record and
+W1 (one retry only when the output holds `context deadline exceeded` or `lease does not exist`,
+after a wait of up to `io_calm_wait_s` 300 s, polling every
+`io_calm_every_s` 10 s, for the box's own io pressure avg60 to fall under 20; anything else stops), U4 pre-pull of the five digests, U6 warm loop and watcher, C2, W8, U7 after-record and
 comparison, U8 public routes, U9 temporary-identity smoke (API level: the browser journey is covered
-by the page jobs on the same commit), U10 feedback count, F3 (no restart, no failed snapshot, and the new
+by the page jobs on the same commit), U10 feedback count, F3 (skipped when `FBX_PILOT_RELEASE` is set, as
+`auto-deploy.sh` does: the release closes and is read later; by hand, no restart, no failed snapshot, and the new
 process's own hourly snapshot in the journal; asked once at its start, then from 2 minutes after the
 first hour since U7 began, and it fails when that snapshot is not there 70 minutes after U7 began; it
 exits 75 while there is time left, and `all <commit> <input> --wait` (or `F3` with `--wait`) asks again
@@ -1278,11 +1286,10 @@ U3 needs more than 3 GiB free on the host. The backup starts after the last jour
 newest earlier backup on the host (`/var/backups/fbx-*/journal-rows-from-*.copy`), checks that
 row's hash against the journal, and refuses when there is none (unless the input says
 `first_backup`), when the journal head is not past it, or when the copy's first row is not the next
-one (a gap). All six backup checks must pass. C1 and C2 check the box again just before W1 and W8:
-not 10:30 to 13:30 AEDT, `TZ=Australia/Sydney` resolving, no Timeshift process, io pressure avg60
-under 20, no container running. C2 also stops with exit 43 when the before-record is older than
+one (a gap). All six backup checks must pass. No step looks at the load, the hour or the containers
+of the box the command runs on: those have nothing to do with the exchange. C2 stops with exit 43 when the before-record is older than
 `before_age_max_s` or the journal head is more than `backup_rows_behind_max` rows past the backup's
-last row; then run U2 and U3 again by hand and the same `all` command. U5, U6 and C2 run again on
+last row; then run U2 and U3 again by hand and the same `all` command. C2 also prints how many rows the start will replay. U6 and C2 run again on
 every resume until W8 has ended; U6 stops any earlier watcher before it arms a new one, and a refused
 U6, C2 or W8, or an `all` run that stops before W8 ends, stops the watcher on the host.
 
@@ -1297,7 +1304,7 @@ It stops at the first failure and says where; the journal `pilot-rollout-<id>.js
 step's begin and end. Run the same command again to resume: finished steps are skipped. F3
 exits 75 until the snapshot is in; run it again then. Stop conditions of U7 are exit codes: 21 restart count
 not 0, 22 time to serve over `START_BOUND`, not measured, measured for another process than the
-one running, or the watcher unfinished, 23 chain gap, bad hash or
+one running, 23 chain gap, bad hash or
 bad prev, head not the row count, generation or archive walk changed, 24 an identity or key store
 account of the before-record gone, 25 the session table lost, or every session of three or more
 people ended early, 26 open orders changed in a way no journal row explains (plan 1zv 7.1), 27 an uninvited
@@ -1439,7 +1446,7 @@ watcher's `watch.log` on the host (`facts.sh` reads the last `WATCH armed` line 
 
 When U7 stops on a comparison, read `compare.txt` and the files under `after/`. Running the same
 `all` command again takes `facts.sh` and the read-only sign-up probe again and compares again, so a
-fact that was not ready yet (the watcher still running) or a probe that got no answer can pass; a
+fact that was not ready yet (the watcher had not seen the new exchange) or a probe that got no answer can pass; a
 retaken fact or probe that is bad fails as before. The rest of the after-record (record, settings,
 pgstate, sessions, snapshots, chain), taken right after the restart, is kept, so a later take
 cannot hide a loss; that holds once the first take completed (the `after/taken` marker is written
@@ -1454,17 +1461,14 @@ The smoke's own feedback rows stay unread: `pilot-feedback.sh` marks every new r
 select the smoke's. After the run, the overseer reads the feedback, which marks it read, by hand on the host:
 `sudo /opt/fbx/deploy/pilot-feedback.sh`. It shows the smoke's rows too (tagged `rollout smoke`).
 
-The waits and bounds are named variables. In `deploy/aws/pilot-rollout.sh`: `gap_wait_s` 4500 (the
-hourly snapshot, 3600 s, plus 900 s for it to be written and read) with `gap_every_s` 60 (one read a
-minute); `watch_wait_s` 420 (the watcher's `watch_after_s`, 300 s, plus 120 s for U7's reads) with
+The waits and bounds are named variables. In `deploy/aws/pilot-rollout.sh`: `watch_wait_s` 420 (the watcher's `watch_after_s`, 300 s, plus 120 s for U7's reads; U7 ends the wait as soon as the watcher has timed the new exchange) with
 `watch_every_s` 10; `io_calm_wait_s` 300 with `io_calm_every_s` 10 (W1's retry waits up to 5 minutes
 for the build's own io load to fall); `follow_every_s` 30 (`FBX_PILOT_IO_EVERY` and
 `FBX_PILOT_FOLLOW_EVERY` must be positive whole seconds, else the command refuses before it starts);
 `ready_wait_s` 300 with `ready_every_s` 5 (the front and `/v1/markets` answer
 within 5 minutes of the play; p9's whole outage was 25.7 s); `before_age_max_s` 7200 (the longest
-designed path from U2 to C2: W1 with its retry, 26 minutes in p9, plus the retry's io wait of up to
-`io_calm_wait_s` (5 minutes), plus U5's full 4500 s (75 minutes) plus about 5 minutes, is
-26 + 5 + 75 + 5 = 111 minutes; the next whole hour is 2 hours); `backup_rows_behind_max` 60000 (p9's
+W1 that ran, 40 minutes, with its retry, the retry's io wait of up to `io_calm_wait_s`, 5 minutes, and
+about 5 minutes for the rest is 90 minutes; the next whole hour is 2 hours); `backup_rows_behind_max` 60000 (p9's
 journal grew 6,893 rows in 28.1 minutes, 245 rows a minute, from 3,030,483 at 21:58:51Z to
 3,037,376 at 22:26:56Z: about 29,400 rows in 7200 s, doubled for a busy hour and rounded up);
 `ssh_connect_s` 30, `ssh_alive_s` 15 and `ssh_alive_count` 4 (a dead connection ends after 60 s of
@@ -1577,12 +1581,13 @@ than the pinned one exits 42 before the play. `pilot-rollout.sh <id> probe` prin
 `closed`. The invite list stays mounted and is not read while sign-up is open.
 
 What to watch in the first days (numbers in `crates/fbx-budget`, enforced in
-`crates/fbx-api/src/sign_up.rs`). The day ceilings are 200 sign-ups, 1,000 emailed codes, 500
-faucet claims and 2,000 feedback messages, counted per UTC day in the identity database; read
+`crates/fbx-api/src/sign_up.rs`). The day ceilings are 200 sign-ups, 1,000 emailed codes to strangers,
+100 to signed-in testers who change their address, 500 faucet claims and 2,000 feedback
+messages, counted per UTC day in the identity database; read
 today's with `ssh admin@<ip> "sudo docker exec -u postgres fbx-postgres-1 psql -X -At -d identity -c
 \"SELECT kind, n FROM daily_count WHERE day = (now() AT TIME ZONE 'UTC')::date\""` (the day the code
 counts by, `crates/fbx-api/src/support.rs`; kinds `registrations`, `emails`,
-`faucet`, `feedback`). A full day answers "paused, try again tomorrow" until 00:00 UTC. Check SES
+`tester_emails`, `faucet`, `feedback`). A full day answers "paused, try again tomorrow" until 00:00 UTC. Check SES
 sending statistics (`aws --profile fbx-pilot sesv2 get-account` for the sending quota and
 `aws --profile fbx-pilot cloudwatch get-metric-statistics` for Bounce and Complaint, or the SES
 console's reputation page) each day before widening anything. The per-network and per-address hourly

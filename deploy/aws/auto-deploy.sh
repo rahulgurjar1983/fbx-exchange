@@ -15,11 +15,10 @@ name_rule='^[A-Za-z0-9_.:/=+@()-]+$'
 decline_wait_s=1800
 decline_wait_max_s=21600
 check_start_s=3600
-stall_s=21600
 late_unread_max=3
 late_unread_s=1200
-step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle late unread runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F3 U12 page-release "
-before_play=" U1 U2 U3 C1 W1 U4 U5 U6 C2 "
+step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe late unread runs page-state all U1 U2 U3 C2 U4 U6 U7 U8 U9 U10 F3 U12 page-release "
+before_play=" U1 U2 U3 W1 U4 U6 C2 "
 
 say() { echo "auto-deploy: $*"; }
 stop() { echo "auto-deploy: STOP: $*" >&2; exit 1; }
@@ -85,10 +84,6 @@ decline_of() {
   case "$before_play" in *" $step "*) ;; *) return 1 ;; esac
   [[ "$prev" =~ ^STOP\ ${step}:\ exit\ ${2}([^0-9]|$) ]] || return 1
   case "$why" in
-    *"io pressure"*) code=io-pressure ;;
-    *" in Sydney, between "*) code=timeshift-window ;;
-    *"timeshift process"*) code=timeshift ;;
-    *"containers are running"*) code=containers ;;
     *before_age_max_s* | *backup_rows_behind_max*) code=stale-before-record ;;
     *) code=refused ;;
   esac
@@ -103,33 +98,29 @@ run: $1
 
 Every deploy of this head waits for it. Look for queued hosted runners or a GitHub outage; if GitHub lost the run, start one by hand: gh workflow run upgrade-snapshots.yml --ref main."
 }
-stalled() {
-  local first title number greens sha
-  [ -n "$any_at" ] && [[ "$any_at" < "$(ago "$stall_s")" ]] || return 0
-  first="$(git -C "$root" rev-list --first-parent "$last_any..$to" | tail -n 1)"
-  [ "$(git -C "$root" show -s --format=%ct "$first")" -lt $(($(date -u +%s) - stall_s)) ] || return 0
-  title="deploy-plan: nothing deployed since ${last_any:0:12} for 6 hours"
-  number="$(plan_issue "$title")" || stop "could not list the deploy-plan issues"
-  [ -z "$number" ] || return 0
-  greens="$(api "$repo/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100" | python3 -I -c '
+images_run() {
+  api "$repo/actions/workflows/pilot-images.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
 import json, sys
 for r in json.load(sys.stdin)["workflow_runs"]:
-    if r.get("head_branch") == "main" and r.get("event") in ("push", "workflow_dispatch") and r.get("conclusion") == "success":
-        print(r["head_sha"])' 2>/dev/null)" || stop "the ci runs answer has no workflow_runs list"
-  for sha in $(git -C "$root" rev-list --first-parent "$last_any..$to^"); do
-    grep -qx "$sha" <<<"$greens" || continue
-    [[ "$(cd "$root" && python3 -I check/ci_release_evidence.py needs-snapshots "$from" "$sha" 2>/dev/null)" =~ ^no(\ |$) ]] || continue
-    (cd "$root" && FBX_PILOT_RELEASE="$from" bash check/ci_release_evidence.sh "$sha") >/dev/null 2>&1 || continue
-    deploy_plan "${sha:0:12}" "$title" "reason: merges-outrun-deploys (each merge moves main's head before the one before it is deployed)
-live since $any_at: $last_any
-could have deployed: $sha, all its evidence is green
-main's head now: $to
-
-Nothing is wrong with the pilot. Hold merges until one head deploys."
-    return 0
-  done
+    if r.get("head_branch") == "main" and r.get("event") == "push" and r.get("conclusion") != "skipped":
+        print(r["status"], r.get("conclusion") or "none", r["id"])
+        break' 2>/dev/null || stop "the pilot-images runs answer has no workflow_runs list"
 }
-waiting() { echo "WAIT $1"; stalled; exit 0; }
+images_ahead() {
+  local log="$logs/images-ahead-$to.log"
+  if [ "$kind" != stack ] || [ -e "$log" ]; then return 0; fi
+  case "$(images_run)" in "" | "completed failure "* | "completed cancelled "* | "completed timed_out "*) ;; *) return 0 ;; esac
+  if (cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/push-images.sh "$to" pilot) > "$log" 2>&1; then
+    say "the images of $to are in the registry before its checks end"
+  else
+    say "the images of $to are not all in the registry yet; W1 builds what is missing (log on the deploy runner: $shown_logs/images-ahead-$to.log)"
+  fi
+}
+waiting() {
+  echo "WAIT $1"
+  images_ahead
+  exit 0
+}
 late_note() {
   python3 -I -c 'import json, sys; print(json.dumps(dict(zip(("rollout", "step", "event", "time", "reason", "said"), sys.argv[1:])), separators=(",", ":")))' \
     "$followed" late "$1" "$(ago 0)" "$2" "$3" >> "$record"
@@ -155,11 +146,11 @@ late_unread() {
   late_note unread "$unread" "$last"
   late_misses
   if [ "$misses" -ge "$late_unread_max" ] && [[ ! "$first_miss" > "$(ago "$late_unread_s")" ]]; then return 0; fi
-  echo "WAIT late reading unread: $unread (miss $misses; the halt comes at $late_unread_max or more over $((late_unread_s / 60)) minutes)"
-  exit 0
+  say "the late reading of rollout $followed gave no answer: $unread (miss $misses; an issue comes at $late_unread_max or more over $((late_unread_s / 60)) minutes); nothing waits for it"
+  return 1
 }
 late_reading() {
-  local said rc reason unread=none misses=0 first_miss="" err="$logs/late.err" record="$config/pilot-rollout-$followed.jsonl"
+  local said rc reason title unread=none misses=0 first_miss="" err="$logs/late.err" record="$config/pilot-rollout-$followed.jsonl"
   [ -n "$followed" ] && [ "$followed" != none ] && [ -z "$(issue_of "$followed")" ] || return 0
   : >> "$logs/late-checks"
   ! grep -qxF -- "$followed" "$logs/late-checks" || return 0
@@ -168,12 +159,13 @@ late_reading() {
   rc=$?
   set -e
   { tail -n +1 "$err"; printf '%s %s exit %s: %s\n' "$(ago 0)" "$followed" "$rc" "$said"; } >> "$logs/late.log"
+  title="deploy-plan: the exchange did not stay well after a release"
   case "$#:$rc:$said" in
     "0:75:LATE not due: "*) return 0 ;;
     ?":75:LATE waiting: "*)
       late_read
-      echo "WAIT late reading: a records snapshot failed under 20 minutes ago"
-      exit 0
+      say "the late reading of rollout $followed found a records snapshot that failed under 20 minutes ago; it is read again, and nothing waits for it"
+      return 0
       ;;
     ?":0:LATE ok: "*)
       late_read
@@ -183,27 +175,20 @@ late_reading() {
       ;;
     ?":46:LATE breach: "*)
       late_read
-      decline_notice "deploy-plan: a records snapshot failed and worked again after a rollout" "reason: late-breach (issue #384; recorded as a breach in the rollout's record, not a pass)
-rollout: $followed
-run: $run_url
-log on the deploy runner: $shown_logs/late.log (evidence ~/.config/fbx/pilot-rollout-$followed/snapshots-late-verdict.txt)
-
-Nothing waits on this issue. The next rollout with a breach updates it; close it when the cause is fixed."
-      [ "$#" != 0 ] || echo "$followed" >> "$logs/late-checks"
-      return 0
+      title="deploy-plan: a records snapshot failed and worked again after a rollout"
+      reason=late-breach
       ;;
     ?":3:LATE restarted: "* | ?":3:LATE gone: "* | ?":3:LATE failed: "*) reason="${said#LATE }"; reason="late-${reason%%:*}" ;;
-    *) late_unread "$rc" "$err"; reason=late-unread ;;
+    *) late_unread "$rc" "$err" || return 0; reason=late-unread ;;
   esac
-  halt "deploy-halt (late reading): $reason after the rollout closed [rollout $followed]" "rollout: $followed
-reason: $reason (read 70 minutes or more after the restart, or just before a newer rollout: late-restarted is an exchange process other than the one F3 saw, late-gone no running exchange, late-failed a records snapshot that failed with no newer one after 20 minutes, late-unread $late_unread_max runs or more in a row without a readable answer over 20 minutes)
+  decline_notice "$title" "reason: $reason (read 70 minutes or more after the restart, or just before a newer rollout: late-restarted is an exchange process other than the one U7 saw, late-gone no running exchange, late-failed a records snapshot that failed or never came, late-breach one that failed and worked again (issue #384), late-unread $late_unread_max runs or more in a row without a readable answer over 20 minutes)
+rollout: $followed
 last error: $unread
 run: $run_url
 log on the deploy runner: $shown_logs/late.log (evidence ~/.config/fbx/pilot-rollout-$followed/snapshots-late.txt)
 
-Nothing was rolled back. A person checks the host (\`deploy/aws/pilot-rollout.sh <new id> probe\`). Every automatic deploy waits until a person closes this issue."
-  echo "$followed" >> "$logs/late-checks"
-  stop "the late reading of rollout $followed says $reason"
+Nothing was rolled back and nothing waits on this issue: releases go on. The next rollout with a finding updates it; close it when the cause is fixed."
+  [ "$#" != 0 ] || echo "$followed" >> "$logs/late-checks"
 }
 ci_wait_or_fail() {
   local ci going green
@@ -227,6 +212,24 @@ for i in json.load(sys.stdin):
         continue
     rollout = re.search(r"\[rollout ([a-z0-9-]+)\]", i["title"])
     print("\t".join([i["state"].upper(), str(i["number"]), rollout.group(1) if rollout else "-"]))' 2>/dev/null)" || stop "could not list the deploy-halt issues"
+newest_ready() {
+  local greens sha
+  if [ "$to" = "$last_any" ] || ! git -C "$root" merge-base --is-ancestor "$last_any" "$to" 2>/dev/null; then return 0; fi
+  greens="$(api "$repo/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100" | python3 -I -c '
+import json, sys
+for r in json.load(sys.stdin)["workflow_runs"]:
+    if r.get("head_branch") == "main" and r.get("event") in ("push", "workflow_dispatch") and r.get("conclusion") == "success":
+        print(r["head_sha"])' 2>/dev/null)" || stop "the ci runs answer has no workflow_runs list"
+  ! grep -qx "$to" <<<"$greens" || return 0
+  for sha in $(git -C "$root" rev-list --first-parent "$last_any..$to^"); do
+    grep -qx "$sha" <<<"$greens" || continue
+    [[ "$(cd "$root" && python3 -I check/ci_release_evidence.py needs-snapshots "$from" "$sha" 2>/dev/null)" =~ ^no(\ |$) ]] || continue
+    (cd "$root" && FBX_PILOT_RELEASE="$from" bash check/ci_release_evidence.sh "$sha") >/dev/null 2>&1 || continue
+    say "main's head $to has no green CI run yet; $sha, the newest commit whose evidence is green, goes first"
+    to="$sha"
+    return 0
+  done
+}
 issue_of() { awk -F'\t' -v r="$1" '$3 == r { print $1 " " $2; exit }' <<<"$issues"; }
 
 page=1
@@ -235,7 +238,6 @@ any=no
 last_any=""
 last_stack=""
 stack_at=""
-any_at=""
 live_kind=""
 followed=""
 resolved=no
@@ -309,7 +311,6 @@ What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh
     at="$(sed -n 's/^success-at //p' <<<"$states" | head -n 1)"
     if [ -z "$last_any" ] && grep -q '^success' <<<"$states"; then
       last_any="$sha"
-      any_at="$at"
       if grep -qx 'success stack' <<<"$states"; then live_kind=stack; else live_kind=page; fi
     fi
     if [ -z "$last_stack" ] && grep -qx 'success stack' <<<"$states"; then last_stack="$sha"; stack_at="$at"; fi
@@ -346,6 +347,7 @@ A person records the release the host runs (docs/pilot-runbook.md, automatic dep
 fi
 from="$last_stack"
 [ -n "$last_any" ] || last_any="$from"
+newest_ready
 if [ "$to" = "$last_any" ] || [ "$to" = "$from" ]; then say "nothing to deploy: the pilot runs $to, main's head"; exit 0; fi
 if ! git -C "$root" cat-file -e "$from^{commit}" 2>/dev/null || ! git -C "$root" merge-base --is-ancestor "$from" "$to" 2>/dev/null; then
   halt "deploy-halt (not on main): the pilot's release ${from:0:12} is not an ancestor of main" "reason: not-on-main (the release $from, from the last successful stack deployment, is not an ancestor of main's head $to)
@@ -413,7 +415,7 @@ if [ "$resolved" = yes ]; then
     *) stop "pilot-rollout.sh $id page-state exited $rc without a PAGE line; after a resolved failure the page state comes from the host" ;;
   esac
 fi
-say "the pilot runs $from (last deployed $last_any${live_kind:+, a $live_kind release live}); main's head is $to"
+say "the pilot runs $from (last deployed $last_any${live_kind:+, a $live_kind release live}); this run is for $to"
 
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fbx-auto-deploy.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -576,32 +578,14 @@ for r in json.load(sys.stdin)["workflow_runs"]:
   esac
 }
 [ "$kind" != stack ] || stack_evidence
+if [ "$kind" = stack ]; then
+  building="$(images_run)"
+  case "$building" in
+    "" | "completed "*) ;;
+    *) waiting "the images of $to are still being built by run ${building##* }; its end starts this workflow again" ;;
+  esac
+fi
 
-set +e
-idle="$(cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$id" idle 2>/dev/null)"
-rc=$?
-set -e
-printf '%s\n' "$idle" > "$logs/$id.idle.log"
-case "$rc:$(head -n 1 <<<"$idle")" in
-  "0:IDLE "*) say "the box is idle" ;;
-  "3:WAIT "*)
-    case "$(head -n 1 <<<"$idle")" in
-      *"longest path"*) code=horizon ;;
-      *" in Sydney, between "*) code=timeshift-window ;;
-      *"timeshift process"*) code=timeshift ;;
-      *"io pressure"*) code=io-pressure ;;
-      *"containers are running"*) code=containers ;;
-      *) code=busy ;;
-    esac
-    echo "WAIT idle $code"
-    exit 0
-    ;;
-  *) stop "pilot-rollout.sh $id idle exited $rc without an IDLE or WAIT line" ;;
-esac
-
-git -C "$root" fetch -q origin main 2>/dev/null || stop "git fetch origin main failed"
-now="$(git -C "$root" rev-parse refs/remotes/origin/main)"
-if [ "$now" != "$to" ]; then say "main moved from $to to $now while this run prepared; nothing was deployed, and the next run deploys the newer head"; stalled; exit 0; fi
 git -C "$root" checkout -q --detach "$to" 2>/dev/null || stop "could not check out $to"
 [ -z "$(git -C "$root" status --porcelain)" ] || stop "the checkout has changes; the rollout runs a clean checkout"
 

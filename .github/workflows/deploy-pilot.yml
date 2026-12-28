@@ -2,8 +2,10 @@ name: deploy-pilot
 
 on:
   workflow_run:
-    workflows: [ci, upgrade-snapshots]
+    workflows: [ci, upgrade-snapshots, pilot-images]
     types: [completed]
+    branches: [main]
+  push:
     branches: [main]
   schedule:
     - cron: "*/15 * * * *"
@@ -41,7 +43,7 @@ jobs:
         with:
           ref: refs/heads/main
           fetch-depth: 0
-      - name: deploy main's head to the pilot, or stop with one line saying why
+      - name: deploy the newest green commit of main to the pilot, or stop with one line saying why
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

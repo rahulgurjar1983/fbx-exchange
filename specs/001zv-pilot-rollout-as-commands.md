@@ -242,6 +242,34 @@ and may open or close. To close: a hand rollout with `invited` first, then the s
 `record.sh` follows an order its owner changed: a modify sets the size, a replace ends the order and
 opens one with the row's own number. Before, one such row stopped every later rollout at U2.
 
+## 7a. Fast releases (owner, 2026-12-29)
+
+The owner ordered: no daily backup window, releases first. Measured on rollout `auto-20261228-184156-5639f73e`:
+33 minutes from its start to live, 49 more to close.
+
+- **One ask to Terraform.** Every host call ran `terraform init` and `terraform output` first, about 22 s, to learn one address.
+  U1 to C2 made 23 such calls, W1 five, the play eight, the smoke two. A rollout now asks once and keeps the outputs in
+  `~/.config/fbx/pilot-outputs.json`; `pilot-tf.sh output` reads that file when `FBX_PILOT_OUTPUTS` names it.
+- **No look at the box.** The Timeshift window, the Timeshift process, io pressure, containers and the horizon are
+  gone with C1 and `idle`. They held eleven runs in the window and declined two rollouts for load, one 9 minutes in, and never found a fault of the exchange.
+- **No wait that only watches.** U5 is gone: C2 names the rows the start replays. U7 goes on when the watcher has timed the new
+  exchange, not 300 s later. An automatic release skips F3.
+- **The before-record runs beside.** `record.sh` reads every order row, 75 s on the pilot. In an automatic release U2 runs beside
+  U3, W1 and U4, and must have passed before U6.
+- **After the release.** `late` reads the host 70 minutes or more after the restart: no restart, the new process's own
+  snapshot, no failed one. A finding opens or updates one `deploy-plan` issue. Nothing waits for it.
+- **Main may move.** A commit once chosen is deployed. While main's head still runs its checks, the newest older
+  commit whose evidence is green goes first.
+- **Images ahead.** The push that starts CI starts a run that pushes the images to the registry; W1 then finds them and builds nothing.
+
+- **Images from GitHub.** A home build of a changed engine took 12 to 40 minutes, and the upload is slow. `pilot-images.yml`
+  builds the five images of each merge on a hosted runner and pushes them; a release pulls them. No key is stored: GitHub's
+  identity token gives an hour in the role `fbx-pilot-images`. Bought, not built: GitHub OIDC with an IAM role, and BuildKit's
+  S3 cache. Behind the variable `FBX_PILOT_IMAGES` until the role is applied.
+
+What stays: U1's proof of the running release, the backup, the journal and format rules, the host lock, one release at a time,
+custody listeners off with open sign-up, W8's check that the exchange serves, U7's comparison and the smoke.
+
 ## 8. Issue #380: the stack's networks, and closing a W8 recovered by hand
 
 Class B (deploy tooling), written after rollout p12-20261211 lost the pilot for 2 min 20 s.
