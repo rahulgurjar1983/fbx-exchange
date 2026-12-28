@@ -919,6 +919,7 @@
     forgetView();
     screen("Sign up",
       el("aside", { role: "note", "aria-label": "Before you sign up" },
+        el("p", { text: "Sign-up can be limited to invited addresses. If you were invited, use that exact address." }),
         el("p", { class: "line" }, TEST_MONEY_LINE, el("a", { class: "touch", href: TERMS_PATH, text: TERMS_LINK })),
         el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
         el("p", { text: "If you lose your password, this account cannot be recovered yet; use Send feedback on the sign-in page to tell us. Once signed in, you can change your password on this page." }),
