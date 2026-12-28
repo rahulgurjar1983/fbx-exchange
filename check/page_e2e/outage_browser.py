@@ -843,6 +843,11 @@ CHECKS = [
 
 def checks(browser, repeat=1):
     run = b.Run(browser, None)
+    try:
+        unknown_session_restart(run)
+        print("EVIDENCE visitor check: green", flush=True)
+    except AssertionError as e:
+        print(f"EVIDENCE visitor check: red: {e}", flush=True)
     ctx, page = run.context()
     ctx.add_init_script(WATCH_SIGN_IN)
     page.goto("/")

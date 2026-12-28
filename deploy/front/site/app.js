@@ -887,9 +887,9 @@
     try {
       w = await kratos("GET", "/sessions/whoami");
     } catch (e) {
-      return restarting(null, boot, false);
+      return restarting(null);
     }
-    if (w.status >= 500) return restarting(w, boot, false);
+    if (w.status >= 500) return restarting(w);
     if (w.status === 200 && w.data && w.data.authenticator_assurance_level === "aal2") {
       await enterTrading();
       return;
@@ -3641,7 +3641,7 @@
       if (r !== null) outage(r);
       return refresh();
     }
-    if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order");
+    if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order", order);
     else if (r.status === 200) say(`order ${order} cancelled`, order);
     else if (r.status === 409) say(`not cancelled: ${refusals.order(r.data && r.data.code)}`, order);
     else return afterWriteError(r, order);
