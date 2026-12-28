@@ -68,7 +68,15 @@
     withdrawal: "there is no such withdrawal",
   };
   const ORDER_REFUSED = "the exchange refused the request";
-  const INVITATION = "Sign-up is by invitation, and this address cannot sign up. Check that you typed the exact address you were invited with.";
+  const INVITATION = "Sign-up is by invitation, and this address cannot sign up. Check that you typed the exact address you were invited with. To ask for an invitation, use Send feedback on the sign-in page.";
+  const SIGN_UP = {
+    invited: {
+      line: "Sign-up is by invitation for now. Use the exact address you were invited with.",
+      fact: "By invitation for now. To ask for an invitation, use Send feedback and include your email address.",
+    },
+    open: { line: "Anyone can sign up with an email address.", fact: "Open to anyone with an email address." },
+  };
+  const SIGN_UP_UNKNOWN = "Sign-up can be limited to invited addresses. If you were invited, use that exact address.";
   const TEST_MONEY_LINE = "Test money only, no real funds. ";
   const TERMS_LINK = "What we keep and how to ask for deletion";
   const TERMS_PATH = "/terms/";
@@ -915,11 +923,14 @@
     outage(r, undefined, again, known);
   }
 
+  const signUpWords = () => (s.market && Object.hasOwn(SIGN_UP, s.market.sign_up) ? SIGN_UP[s.market.sign_up] : null);
+
   function showSignUp() {
     forgetView();
+    const words = signUpWords();
     screen("Sign up",
       el("aside", { role: "note", "aria-label": "Before you sign up" },
-        el("p", { text: "Sign-up can be limited to invited addresses. If you were invited, use that exact address." }),
+        el("p", { text: words ? words.line : SIGN_UP_UNKNOWN }),
         el("p", { class: "line" }, TEST_MONEY_LINE, el("a", { class: "touch", href: TERMS_PATH, text: TERMS_LINK })),
         el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
         el("p", { text: "If you lose your password, this account cannot be recovered yet; use Send feedback on the sign-in page to tell us. Once signed in, you can change your password on this page." }),
@@ -1024,12 +1035,14 @@
   function renderFacts() {
     const list = document.getElementById("front-facts");
     const faucetOpen = certification() && Boolean(s.market) && s.market.faucet === true;
-    const shows = `${certification()} ${faucetOpen}`;
+    const signUpFact = certification() && signUpWords() ? signUpWords().fact : "";
+    const shows = `${certification()} ${faucetOpen} ${signUpFact}`;
     if (list.dataset.shows === shows) return;
     list.dataset.shows = shows;
     const item = (title, ...words) => el("li", {}, el("strong", { text: title }), el("span", {}, ...words));
     list.replaceChildren(
       ...(certification() ? [item("Test money", "It has no value, and trying it is free.")] : []),
+      ...(signUpFact ? [item("Sign-up", signUpFact)] : []),
       ...(faucetOpen ? [item("After sign-up", "Claim test funds, then place orders.")] : []),
       item("API", "Read the market and trade from your own code. ", el("a", { class: "docs-link", href: "/docs/", text: "API documentation" })));
   }
@@ -1112,7 +1125,7 @@
         signedIn
           ? el("p", {}, el("input", { type: "checkbox", id: "may-reply", name: "may-reply" }),
             el("label", { for: "may-reply", text: "You may reply to my account email" }))
-          : el("p", { class: "hint", text: "You are not signed in, so we cannot reply." }),
+          : el("p", { class: "hint", text: "You are not signed in. If you want an answer, include your email address." }),
         alertBox(), el("button", { type: "submit", text: "Send" })),
       el("button", { type: "button", text: "Back", on: { click: () => (signedIn ? once(enterTrading) : showSignIn()) } }));
   }

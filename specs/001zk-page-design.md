@@ -817,7 +817,8 @@ scripts the CSP refuses (section 2) and a second style beside the tokens. The pa
 **Words.** "Everyone in a batch gets one price" is spec 1 rule 12; the pace ("twice a second" at
 500 ms) comes from `seal_interval_ms`, and without it the sentence ends "in batches". The facts
 "Test money" and "After sign-up" (only while `faucet` is true) are built only while `mode` is
-`certification`, as the TEST MONEY pill is; in any other mode they are not in the document. The
+`certification`, as the TEST MONEY pill is; in any other mode they are not in the document. "Sign-up"
+is a fact of that kind too: it says what `sign_up` says, and is absent for a value the page does not know. The
 API line always shows. No word claims fairness, safety, profit or real money.
 
 **Data.** A good answer is read again after 5 s; a failed one after `waitAfter`, never sooner than
@@ -825,7 +826,7 @@ API line always shows. No word claims fairness, safety, profit or real money.
 answer no price shows. Reads stop when the screen goes. Nothing is announced to a screen reader.
 
 **Layout.** Replaces section 6's one centred card for Sign in. Two columns from 48 rem, form on the
-right; on a phone the form comes after the price and before the facts. **Checks.** FD1-FD8 in `check/page_e2e/layout_browser.py`, and `sign_up_words`
+right; on a phone the form comes after the price and before the facts. **Checks.** FD1-FD9 in `check/page_e2e/layout_browser.py`, and `sign_up_words`
 in `check/page_e2e/mainnet_browser.py` on a mainnet stack.
 
 ## Verify

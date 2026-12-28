@@ -1948,6 +1948,14 @@
             "items": {
               "type": "object"
             }
+          },
+          "sign_up": {
+            "type": "string",
+            "enum": [
+              "invited",
+              "open"
+            ],
+            "description": "Who may sign up now: `invited` (only addresses the operator listed) or `open` (any email address)."
           }
         },
         "required": [
@@ -1969,7 +1977,8 @@
           "watermark",
           "mode",
           "faucet",
-          "rails"
+          "rails",
+          "sign_up"
         ]
       },
       "OrderRequest": {

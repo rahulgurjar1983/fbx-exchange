@@ -1309,8 +1309,9 @@ running container not on W1's digests or the lease not plus 1, 30 migrations not
 expect, 32 the play recap failed or changed other tasks than the input's, 33 the logs after the
 restart (above). A fact a family compares that is missing or empty, before or after, fails that
 family with its code. A host script that exits non-zero or does not end with `DONE` stops its step
-with exit 1. U10 exits 41 when an unread feedback row is not the smoke's; it prints only the count
-and marks nothing read. U12 exits 24 when an identity of U7's after-record is gone, and 1 unless F3
+with exit 1. U10 passes whoever wrote the unread feedback: it prints how many rows are not the smoke's,
+the record file keeps that count, and nothing is marked read; the overseer reads them with
+`pilot-feedback.sh`. It fails with exit 1 when the host gives no count. U12 exits 24 when an identity of U7's after-record is gone, and 1 unless F3
 passed or recorded a snapshot breach (46, below).
 
 **When W8's restart fails (issue #380, rollout p12-20261211).** The play's handler `Restart the
@@ -1451,7 +1452,7 @@ F3) and writes in the record file why U7 was passed by hand and what was checked
 fix ships in the next release.
 
 The smoke's own feedback rows stay unread: `pilot-feedback.sh` marks every new row listed and cannot
-select the smoke's, so the owner does it. After the run, the owner reads the feedback and marks it read by hand on the host:
+select the smoke's. After the run, the overseer reads the feedback, which marks it read, by hand on the host:
 `sudo /opt/fbx/deploy/pilot-feedback.sh`. It shows the smoke's rows too (tagged `rollout smoke`).
 
 The waits and bounds are named variables. In `deploy/aws/pilot-rollout.sh`: `gap_wait_s` 4500 (the
