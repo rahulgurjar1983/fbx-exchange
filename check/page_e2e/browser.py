@@ -464,6 +464,7 @@ def heading(page, name):
 
 
 DISCLOSURE = [
+    "Sign-up can be limited to invited addresses. If you were invited, use that exact address.",
     "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them.",
     "If you lose your password, this account cannot be recovered yet; use Send feedback on the sign-in page to tell us. Once signed in, you can change your password on this page.",
     "If you lose your authenticator after your account opens, you can only get a new account.",
@@ -475,6 +476,7 @@ DISCLOSURE = [
 def disclosure_before_the_form(page):
     note = page.get_by_role("note", name="Before you sign up")
     expect(note).to_be_visible()
+    expect(note.locator("p").first).to_have_text(DISCLOSURE[0])
     for line in DISCLOSURE:
         expect(note.get_by_text(line, exact=True)).to_be_visible()
     if note.bounding_box()["y"] >= page.get_by_label("Email").bounding_box()["y"]:
