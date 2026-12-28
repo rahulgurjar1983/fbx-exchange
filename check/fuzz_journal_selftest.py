@@ -418,8 +418,8 @@ def main():
     ci = yaml.safe_load(CI.read_text())
     jobs = wf["jobs"]
     pins = (wf["env"]["FUZZ_NIGHTLY"], wf["env"]["CARGO_FUZZ_VERSION"], ci["jobs"]["fuzz-smoke"]["env"]["FUZZ_NIGHTLY"], ci["jobs"]["fuzz-smoke"]["env"]["CARGO_FUZZ_VERSION"])
-    udeps = [s["with"]["toolchain"] for s in ci["jobs"]["check"]["steps"] if "rust-toolchain" in str(s.get("uses", "")) and "nightly" in s["with"]["toolchain"]]
-    claim("S8 pins", pins == (fuzz_journal.NIGHTLY, fuzz_journal.CARGO_FUZZ) * 2 and udeps == [fuzz_journal.NIGHTLY], f"pins {pins}, check job nightly {udeps}")
+    udeps = [s["with"]["toolchain"] for s in ci["jobs"]["lint-deep"]["steps"] if "rust-toolchain" in str(s.get("uses", "")) and "nightly" in s["with"]["toolchain"]]
+    claim("S8 pins", pins == (fuzz_journal.NIGHTLY, fuzz_journal.CARGO_FUZZ) * 2 and udeps == [fuzz_journal.NIGHTLY], f"pins {pins}, lint-deep job nightly {udeps}")
     smoke_steps = ci["jobs"]["fuzz-smoke"]["steps"]
     runs = [str(st.get("run", "")).strip() for st in smoke_steps]
     def tools(job):

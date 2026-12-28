@@ -15,8 +15,8 @@ FIXTURES = HERE / "fixtures" / "ci_release_evidence"
 REPO = "repos/{owner}/{repo}"
 RUNS = f"{REPO}/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100"
 SNAPSHOT_RUNS = f"{REPO}/actions/workflows/upgrade-snapshots.yml/runs?branch=main&status=completed&per_page=100"
-FULL_JOBS = ["changes", "docs", "quick", "check", "selftests", "docker-smoke", "page-main", "page-funds", "deploy-records", "deploy-host",
-             "deploy-node", "deploy-cert", "fuzz-smoke", "upgrade-rehearsal", "ci-gate"]
+FULL_JOBS = ["changes", "docs", "quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "ci-gate"]
+DEEP_JOBS = ["page-main", "page-funds", "deploy-play", "upgrade-rehearsal"]
 TARGET = "f83d0a087d035ce066c5c2ca1f6760834e7acd47"
 EARLIER = "e74ad09fc7f3b059769745fcf8a0b9f57710bf35"
 OLDER = "5a60e44d0cef065c5f290a42ab5a3c994d31c181"
@@ -58,11 +58,15 @@ def load(name):
     return json.loads((FIXTURES / f"{name}.json").read_text())
 
 
-RECORDED_RUNS, RECORDED_JOBS, RECORDED_COMPARE, HOSTED_JOBS = load("runs"), load("jobs"), load("compare"), load("jobs-hosted")
-HOSTED_FULL_JOBS = load("jobs-hosted-full")
+def with_walk(answer):
+    return dict(answer, jobs=[*answer["jobs"], dict(answer["jobs"][0], id=1, name="page-walk", conclusion="success")])
 
 
-def full_run(run_id, sha, conclusion="success", created="2026-12-03T23:17:00Z", event="schedule", branch="main"):
+RECORDED_RUNS, RECORDED_JOBS, RECORDED_COMPARE, HOSTED_JOBS = load("runs"), load("jobs"), load("compare"), with_walk(load("jobs-hosted"))
+HOSTED_FULL_JOBS = with_walk(load("jobs-hosted-full"))
+
+
+def full_run(run_id, sha, conclusion="success", created="2026-12-03T23:17:00Z", event="push", branch="main"):
     run = copy.deepcopy(RECORDED_RUNS["workflow_runs"][0])
     run.update({"id": run_id, "head_sha": sha, "conclusion": conclusion, "created_at": created, "event": event, "head_branch": branch})
     return run
@@ -74,6 +78,7 @@ def jobs(run_id, sha, change=None):
     for i, name in enumerate(FULL_JOBS):
         job = dict(shape, id=900 + i, run_id=run_id, name=name, head_sha=sha, conclusion="success")
         listed.append(job)
+    listed += [dict(shape, id=950 + i, run_id=run_id, name=name, head_sha=sha, conclusion="skipped") for i, name in enumerate(DEEP_JOBS)]
     if change:
         listed = change(listed)
     return {"total_count": len(listed), "jobs": listed}
@@ -165,7 +170,7 @@ def cases():
     yield "the latest FULL run was cancelled", "no", answers(
         recorded_with(full_run(5, TARGET, conclusion="cancelled")), {5: jobs(5, TARGET)}, {(TARGET, TARGET): compare("identical")})
     yield "only pull request runs, no FULL run", "no", answers(recorded_with(), {}, {})
-    yield "a push run on main, every FULL job green, counts as FULL now that a push to main runs everything", "yes", answers(
+    yield "a push run on main, every FULL job green, counts as FULL", "yes", answers(
         recorded_with(full_run(9, TARGET, event="push")), {9: jobs(9, TARGET)}, {(TARGET, TARGET): compare("identical")})
     yield "a push run on main that ran only the main class is not a whole FULL run", "no", answers(
         recorded_with(full_run(9, TARGET, event="push")), {9: jobs(9, TARGET, lambda js: [j for j in js if j["name"] in ("changes", "quick", "ci-gate")])},
@@ -175,26 +180,31 @@ def cases():
     yield "a manual run on main counts as FULL", "yes", answers(
         recorded_with(full_run(7, TARGET, event="workflow_dispatch")), {7: jobs(7, TARGET)}, {(TARGET, TARGET): compare("identical")})
     yield "a FULL run with a skipped job is not a whole FULL run", "no", answers(
-        recorded_with(green), {1: jobs(1, TARGET, lambda js: [dict(j, conclusion="skipped") if j["name"] == "deploy-cert" else j for j in js])},
+        recorded_with(green), {1: jobs(1, TARGET, lambda js: [dict(j, conclusion="skipped") if j["name"] == "docker-smoke" else j for j in js])},
         {(TARGET, TARGET): compare("identical")})
     yield "a FULL run with a cancelled job", "no", answers(
-        recorded_with(green), {1: jobs(1, TARGET, lambda js: [dict(j, conclusion="cancelled") if j["name"] == "page-funds" else j for j in js])},
+        recorded_with(green), {1: jobs(1, TARGET, lambda js: [dict(j, conclusion="cancelled") if j["name"] == "page-walk" else j for j in js])},
         {(TARGET, TARGET): compare("identical")})
     yield "a FULL run of an older workflow missing a job", "no", answers(
         recorded_with(green), {1: jobs(1, TARGET, lambda js: [j for j in js if j["name"] != "selftests"])},
         {(TARGET, TARGET): compare("identical")})
-    yield "a FULL run whose upgrade rehearsal failed", "no", answers(
-        recorded_with(green), {1: jobs(1, TARGET, lambda js: [dict(j, conclusion="failure") if j["name"] == "upgrade-rehearsal" else j for j in js])},
+    yield "a FULL run whose deep job ran and failed", "no", answers(
+        recorded_with(green), {1: jobs(1, TARGET, lambda js: [dict(j, conclusion="failure") if j["name"] == "deploy-play" else j for j in js])},
         {(TARGET, TARGET): compare("identical")})
-    yield "a FULL run with no upgrade rehearsal job", "no", answers(
-        recorded_with(green), {1: jobs(1, TARGET, lambda js: [j for j in js if j["name"] != "upgrade-rehearsal"])},
+    yield "a FULL run with a skipped job no class names", "no", answers(
+        recorded_with(green), {1: jobs(1, TARGET, lambda js: [*js, dict(js[0], id=990, name="deploy-extra", conclusion="skipped")])},
         {(TARGET, TARGET): compare("identical")})
+    yield "a red nightly run on the target after its green push run, which the nightly issue reports", "yes", answers(
+        recorded_with(full_run(11, TARGET, conclusion="failure", created="2026-12-04T15:17:00Z", event="schedule"), green), {1: jobs(1, TARGET)},
+        {(TARGET, TARGET): compare("identical")})
+    yield "only a green nightly run, which is not a release run", "no", answers(
+        recorded_with(full_run(11, TARGET, event="schedule")), {11: jobs(11, TARGET)}, {(TARGET, TARGET): compare("identical")})
     yield "a green FULL run on hosted runners, whose check job is a matrix of named legs", "yes", answers(
         recorded_with(green), {1: hosted_jobs(1, TARGET)}, {(TARGET, TARGET): compare("identical")})
     yield "the recorded jobs answer of hosted FULL run 51975655245, every job and check leg green as it ended", "yes", answers(
         recorded_with(green), {1: recorded_hosted_full(1, TARGET)}, {(TARGET, TARGET): compare("identical")})
-    yield "the recorded hosted FULL run with its upgrade rehearsal skipped", "no", answers(
-        recorded_with(green), {1: (lambda a: dict(a, jobs=[dict(j, conclusion="skipped") if j["name"] == "upgrade-rehearsal" else j for j in a["jobs"]]))(recorded_hosted_full(1, TARGET))},
+    yield "the recorded hosted FULL run with its walk skipped", "no", answers(
+        recorded_with(green), {1: (lambda a: dict(a, jobs=[dict(j, conclusion="skipped") if j["name"] == "page-walk" else j for j in a["jobs"]]))(recorded_hosted_full(1, TARGET))},
         {(TARGET, TARGET): compare("identical")})
     yield "a hosted FULL run with one check leg failed", "no", answers(
         recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [dict(j, conclusion="failure") if j["name"] == "check (fbx-journal)" else j for j in js])},
@@ -565,6 +575,20 @@ def main():
             if got != want or not said:
                 fails += 1
                 print(f"FAIL {what}: {got}, want {want}: {r.stdout.strip()} {r.stderr.strip()}")
+        for what, event, green, want in (("a pull request run with both page jobs green", "pull_request", ("page-main", "page-funds"), "yes"),
+                                         ("a pull request run with the walk alone", "pull_request", ("page-walk",), "no"),
+                                         ("a push run with the walk green", "push", ("page-walk",), "yes"),
+                                         ("a push run with the walk skipped", "push", (), "no")):
+            total += 1
+            kept = ev.ancestor, ev.page_runs, ev.job_inputs, ev.job_ends
+            ev.ancestor, ev.job_inputs = lambda a, b: True, lambda sha: {}
+            ev.page_runs = lambda target: [{"id": 5, "event": event, "head_sha": target, "conclusion": "success"}]
+            ev.job_ends = lambda r: {j: "success" if j in green else "skipped" for j in ("page-walk", "page-main", "page-funds")}
+            got = ev.page_verdict(TARGET, [("exchange", TARGET), ("page", TARGET)])
+            ev.ancestor, ev.page_runs, ev.job_inputs, ev.job_ends = kept
+            if got[0] != want:
+                fails += 1
+                print(f"FAIL page evidence, {what}: {got}, want {want}")
         for args in ([], [TARGET[:12]], ["main"], [TARGET, TARGET], ["needs-snapshots"], ["needs-snapshots", TARGET],
                      ["needs-snapshots", TARGET[:12], TARGET], ["needs-snapshots", TARGET, TARGET, TARGET]):
             total += 1

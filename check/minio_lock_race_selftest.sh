@@ -134,7 +134,7 @@ all_creates_ran() {
 }
 
 term_leaves_nothing() {
-  local before after rc p
+  local before after rc p kids forked=0
   local -a tree left
   before="$(find /dev/shm -maxdepth 1 -name 'fbx-minio-race.*' | sort)"
   : >"$work/hang.log"
@@ -143,6 +143,9 @@ term_leaves_nothing() {
   check=$!
   for _ in $(seq 1 200); do [ "$(creates "$work/hang.log")" -ge 20 ] && break; sleep 0.05; done
   [ "$(creates "$work/hang.log")" -ge 20 ] || { tail -n 3 "$work/hang.out" >&2; echo "FAIL: the race check made no creates against the stand-in" >&2; return 1; }
+  kids="$(cat "/proc/$check/task/$check/children")"
+  for _ in $(seq 1 40); do [ "$(cat "/proc/$check/task/$check/children")" = "$kids" ] || forked=$((forked + 1)); sleep 0.01; done
+  [ "$forked" = 0 ] || { echo "FAIL: the race check's own shell started processes in $forked of 40 samples while it creates buckets, so a TERM can meet bash inside a command substitution, where it exits 2, not 143" >&2; return 1; }
   mapfile -t tree < <(descendants "$check")
   kill -TERM "$check"
   rc=0

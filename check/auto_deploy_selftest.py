@@ -1554,6 +1554,7 @@ def evidence_pending_or_failed(tmp):
             ("running", lambda r: r.run("ci.yml", r.to, status="in_progress", conclusion=None), 0, "WAIT CI run 8000 on"),
             ("failed", lambda r: r.run("ci.yml", r.to, conclusion="failure"), 1, "ended failure"),
             ("green-but-no", lambda r: r.run("ci.yml", r.to), 1, "the evidence gate says no"),
+            ("nightly-running", lambda r: r.run("ci.yml", r.to, status="in_progress", conclusion=None, event="schedule"), 0, "WAIT no CI run on main has started"),
             ("pull-request-only", lambda r: r.run("ci.yml", r.to, conclusion="failure", event="pull_request"), 0, "WAIT no CI run on main has started")):
         n = Rig(tmp / f"evidence-{name}")
         n.touch("evidence", "no")
@@ -1963,7 +1964,7 @@ def real_missing():
 def evidenced(r):
     r.deployed(r.release)
     classes = __import__("tomllib").loads((r.seed / "check" / "ci_classes.toml").read_text())["classes"]
-    r.run("ci.yml", r.to, event="schedule", jobs=sorted(set(classes["full"]) | {"changes", "docs", "ci-gate"}))
+    r.run("ci.yml", r.to, event="push", jobs=sorted(set(classes["full"]) | {"changes", "docs", "ci-gate"}))
     r.run("upgrade-snapshots.yml", r.to, event="workflow_dispatch", jobs=["upgrade-snapshots"])
 
 
