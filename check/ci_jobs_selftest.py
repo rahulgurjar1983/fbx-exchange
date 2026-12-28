@@ -14,7 +14,7 @@ CACHE_PIN = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
 RUST_CACHE_PIN = "d1527c8f67ef9af357290475d4af4b0fab8f12e0"
 UPLOAD_PIN = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 DOWNLOAD_PIN = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
-AUX_FILES = "['fuzz-journal.yml', 'upgrade-snapshots.yml']"
+AUX_FILES = "['fuzz-journal.yml']"
 ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
 USAGE_SHA = "7dcaa0fec3cfc5cac39959067ebc71fe778e9e37"
 USAGE_USES = f"gary-quinn/actions-usage@{USAGE_SHA}"
@@ -721,13 +721,25 @@ COMPOSITE_PLANTS = {
 
 RULE_TESTS = (
     "a_job_on_a_self_hosted_label_is_refused",
-    "the_deploy_and_snapshot_workflows_keep_their_labels",
+    "the_deploy_and_fuzz_workflows_keep_their_labels",
     "an_action_not_pinned_by_sha_is_refused",
     "an_action_outside_the_allow_list_is_refused",
     "a_hosted_job_over_six_hours_is_refused",
     "the_journal_fuzz_keeps_the_aux_lane_and_its_slot_as_on_main",
     "pull_request_target_is_refused_in_every_workflow",
+    "the_upgrade_check_runs_on_a_hosted_runner_on_push",
 )
+
+UPGRADE_CHECK = {
+    "on": {"push": {"branches": ["main"]}, "workflow_dispatch": None},
+    "concurrency": {"group": "upgrade-snapshots-${{ github.sha }}", "cancel-in-progress": False},
+    "jobs": ["upgrade-snapshots"],
+    "name": None,
+    "if": "github.ref == 'refs/heads/main'",
+    "runs-on": "ubuntu-24.04",
+    "timeout-minutes": 40,
+    "permissions": {"contents": "read", "deployments": "read"},
+}
 
 TARGET_REFUSED = "no workflow here may run on pull_request_target"
 TARGET = "  pull_request_target:\n"
@@ -960,15 +972,15 @@ def main():
             passes += 1
 
         kept = []
-        for name, path in (("deploy-pilot", DEPLOY_REAL), ("infra-pilot", INFRA_REAL), ("upgrade-snapshots", SNAPSHOT_REAL), ("fuzz-journal", FUZZ_REAL)):
+        for name, path in (("deploy-pilot", DEPLOY_REAL), ("infra-pilot", INFRA_REAL), ("fuzz-journal", FUZZ_REAL)):
             r = run(path.read_text(), tmp, name)
             kept.append(r.returncode == 0)
-        copy = SNAPSHOT_REAL.read_text()
-        r = run(copy, tmp, "upgrade-snapshots-copy")
+        copy = FUZZ_REAL.read_text()
+        r = run(copy, tmp, "fuzz-journal-copy")
         why = f"only {AUX_FILES} may name the self-hosted runner label 'fbx-aux'"
         if r.returncode == 0 or why not in r.stdout or not all(kept):
             fails += 1
-            print(f"FAIL {RULE_TESTS[1]} did not keep deploy and snapshot on their labels and refuse a copy: kept {kept}, exit {r.returncode}: {r.stdout}{r.stderr}")
+            print(f"FAIL {RULE_TESTS[1]} did not keep deploy and fuzz on their labels and refuse a copy: kept {kept}, exit {r.returncode}: {r.stdout}{r.stderr}")
         else:
             passes += 1
 
@@ -1032,6 +1044,20 @@ def main():
         if taken or gated_target.returncode == 0 or len(gated_lines) != 1 or TARGET_REFUSED not in gated_lines[0]:
             fails += 1
             print(f"FAIL {RULE_TESTS[6]}: {taken}; the gated pull request workflow with pull_request_target added: exit {gated_target.returncode}: {gated_target.stdout}{gated_target.stderr}")
+        else:
+            passes += 1
+
+        text = SNAPSHOT_REAL.read_text()
+        workflow = yaml.safe_load(text)
+        job = workflow["jobs"].get("upgrade-snapshots") or {}
+        shape = {"on": workflow.get(True), "concurrency": workflow.get("concurrency"), "jobs": list(workflow["jobs"]),
+                 **{key: job.get(key) for key in ("name", "if", "runs-on", "timeout-minutes", "permissions")}}
+        hosted = run(text, tmp, "upgrade-snapshots")
+        fleet = run(text.replace(f"runs-on: {HOSTED}", f"runs-on: {AUX}"), tmp, "upgrade-snapshots")
+        if shape != UPGRADE_CHECK or hosted.returncode != 0 or fleet.returncode == 0 or f"only {AUX_FILES} may name" not in fleet.stdout:
+            fails += 1
+            print(f"FAIL {RULE_TESTS[7]}: {({k: v for k, v in shape.items() if v != UPGRADE_CHECK[k]})} differ from the shape the gate counts on; hosted exit {hosted.returncode}: "
+                  f"{hosted.stdout[-300:]}; on the aux label exit {fleet.returncode}: {fleet.stdout[-300:]}")
         else:
             passes += 1
 

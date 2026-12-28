@@ -352,7 +352,7 @@ def needs_cases(p):
                         ("a change to the upgrade-snapshots workflow", [WORKFLOW]),
                         ("a change to the judge script the workflow calls", ["check/upgrade_rehearsal.py"]),
                         ("a change to a module the judge script imports", ["check/kratos_flows.py"]),
-                        ("a change to a shell step the workflow calls", ["check/ci_slot.sh"]),
+                        ("a change to a shell step the workflow calls", ["check/ci_docker_mirror.sh"]),
                         ("a change to a fixture a replaying crate includes", ["check/switch_fixture.json"]),
                         ("a change to the set definition", ["check/ci_release_evidence.py"]),
                         ("a change to the helper that names the release a run upgrades from", ["deploy/aws/rollout/pilot_release.py"])):
@@ -434,6 +434,16 @@ def engine_cases(p):
     yield "a_build_context_in_a_tooling_folder_is_the_engine", [
         ("yes", context, p.touched(context, "check/page_e2e/routes.py"), none, ["another engine: check/page_e2e/routes.py differ"])]
     source, build = "crates/fbx-server/src/lib.rs", p.text(host, "Dockerfile")
+    child, reader = "crates/fbx-server/tests/planted/child.rs", "crates/fbx-io/build.rs"
+    for name, reads, path in (
+            ("a_build_context_that_is_a_variables_default", {"deploy/compose.yaml": compose.replace("snapshot: ./snapshot", "snapshot: ${SNAP:-../check/page_e2e}", 1)}, "check/page_e2e/routes.py"),
+            ("a_build_context_behind_a_second_extends", {"deploy/compose.yaml": compose + "x-one:\n  file: ../check/one.compose.yaml\n", "check/one.compose.yaml": "file: two.compose.yaml\n",
+                                                         "check/two.compose.yaml": "context: ./page_e2e\n"}, "check/page_e2e/routes.py"),
+            ("a_child_module_of_a_tests_file_the_source_includes", {source: p.text(host, source) + '#[path = "../tests/planted/mod.rs"]\nmod planted;\n',
+                                                                    "crates/fbx-server/tests/planted/mod.rs": "mod child;\n", child: "\n"}, child),
+            ("a_tests_folder_a_build_script_reads", {reader: p.text(host, reader) + 'const T: &str = "tests";\n'}, "crates/fbx-io/tests/db.rs")):
+        both = p.plant(host, reads)
+        yield f"{name}_is_the_engine", [("yes", both, p.touched(both, path), none, [f"another engine: {path} differ"])]
     for name, broken, said in (
             ("an_unreadable_lock", {"Cargo.lock": "not a lock [\n"}, "Cargo.lock or a crate's Cargo.toml cannot be read"),
             ("a_crate_the_lock_does_not_place", {"crates/fbx-new/Cargo.toml": "[package]\nname = \"fbx-new\"\n"}, "do not place"),
@@ -474,7 +484,12 @@ def engine_cases(p):
                          ("a_failed_run_with_no_job", cancelled({"total_count": 0, "jobs": []}, conclusion="failure"))):
         yield f"{name}_still_blocks", [over, ("yes", host, page, answer, ["run 77"])]
     red = green_on(77, page, conclusion="failure", job="failure")
-    yield "a_newer_green_run_on_the_same_engine_ends_the_block_of_a_red_one", [("no", host, later, covered_by(red, green_on(78, host, ended=FRESHER)), same[1:])]
+    yield "a_newer_green_run_on_the_same_engine_ends_the_block_of_a_red_one", [
+        ("no", host, later, covered_by(red, green_on(78, p.touched(page, "README.md", "deploy/front/Dockerfile"), ended=FRESHER)), same[1:])]
+    old_red = green_on(77, host, conclusion="failure", job="failure")
+    yield "only_a_green_run_of_this_workflow_ends_the_block_of_a_red_one", [
+        ("yes", host, later, covered_by(red, green_on(78, host, ended=FRESHER)), ["run 77"]), ("yes", host, later, covered_by(old_red), ["run 77"]),
+        ("no", host, later, covered_by(old_red, green_on(78, page, ended=FRESHER)), same[1:])]
     yield "a_stale_green_run_does_not_stop_the_same_engine", [("no", host, page, covered_by(green_on(79, host, ended=STALE)), ["36 h", *same[1:]])]
     other = p.touched(host, "crates/fbx-server/src/lib.rs")
     yield "a_green_run_from_another_release_does_not_stop_the_same_engine", [("no", host, page, covered_by(green_on(80, page, upgrade_from=other)), [other, *same[1:]])]
