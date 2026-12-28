@@ -263,8 +263,60 @@ def terms_mount_normalised():
     return "P.8 the_terms_mount_compares_without_the_omitted_create_host_path_false", problems
 
 
+def reloads_only_changed_containers():
+    problems = []
+    for name in ("fbx-pilot.service", "fbx-try.service"):
+        text = (AWS / name).read_text()
+        reloads = [ln for ln in text.splitlines() if ln.startswith("ExecReload=")]
+        starts = [ln for ln in text.splitlines() if ln.startswith("ExecStart=")]
+        if len(reloads) != 1 or len(starts) != 1:
+            problems.append(f"{name} has {len(reloads)} ExecReload lines and {len(starts)} ExecStart lines, not one each")
+        elif reloads[0] != "ExecReload=" + starts[0][len("ExecStart="):]:
+            problems.append(f"{name}'s ExecReload is not its ExecStart's compose up -d: {reloads[0]}")
+        elif " down" in reloads[0]:
+            problems.append(f"{name}'s ExecReload stops the stack")
+    play = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]
+    handlers = {h["name"]: h for h in play["handlers"]}
+    stack = handlers.get("Restart the stack", {})
+    if stack.get("ansible.builtin.systemd_service") != {"name": "fbx-pilot", "state": "reloaded", "daemon_reload": True}:
+        problems.append(f"pilot.yml's Restart the stack handler is {stack!r}, not a systemd reload of fbx-pilot with daemon_reload")
+    for handler, container in (("Restart the front", "fbx-front-1"), ("Restart Kratos", "fbx-kratos-1")):
+        got = handlers.get(handler, {})
+        command = got.get("ansible.builtin.command")
+        argv = command.get("argv") if isinstance(command, dict) else None
+        if argv != ["docker", "restart", container]:
+            problems.append(f"pilot.yml's {handler!r} handler is {got!r}, not docker restart {container}: its bind-mounted files changed")
+    tasks = {t["name"]: t for t in play["tasks"]}
+    for task, handler in (("The pilot's site file", "Restart the front"), ("Kratos's identity schema and mail templates", "Restart Kratos"),
+                          ("Kratos's pilot configuration", "Restart Kratos")):
+        found = tasks.get(task, {}).get("notify")
+        if found != handler:
+            problems.append(f"pilot.yml's {task!r} notifies {found!r}, not {handler!r}")
+    phase = yaml.safe_load((AWS / "ansible" / "pilot-phase.yml").read_text())
+    smtp = [t for t in phase if t.get("name") == "Kratos's SMTP file"]
+    if len(smtp) != 1 or smtp[0].get("notify") != "Restart Kratos":
+        problems.append("pilot-phase.yml's Kratos's SMTP file does not notify Restart Kratos")
+    unit = yaml.safe_load((AWS / "ansible" / "pilot-unit.yml").read_text())
+    overlay = [t for t in unit if t.get("name") == "The custody overlay in the stack's unit"]
+    if len(overlay) != 1 or "ExecReload=" not in overlay[0].get("ansible.builtin.copy", {}).get("content", "") \
+            or " up -d --no-build --remove-orphans" not in overlay[0].get("ansible.builtin.copy", {}).get("content", ""):
+        problems.append("pilot-unit.yml's custody drop-in has no ExecReload running the compose up")
+    custody = yaml.safe_load((AWS / "ansible" / "pilot-custody-overlay.yml").read_text())
+    handlers2 = {h["name"]: h for h in custody[0]["handlers"]}
+    if handlers2.get("Restart the stack", {}).get("ansible.builtin.systemd_service", {}).get("state") != "reloaded":
+        problems.append("pilot-custody-overlay.yml's Restart the stack handler does not reload fbx-pilot")
+    dropins = [t for t in custody[0]["tasks"] if t.get("name") == "The custody overlay in the stack's unit"]
+    if len(dropins) != 1 or "ExecReload=" not in dropins[0].get("ansible.builtin.copy", {}).get("content", ""):
+        problems.append("pilot-custody-overlay.yml's custody drop-in has no ExecReload")
+    classes = json.loads((AWS / "rollout" / "tasks.json").read_text())["tasks"]
+    for handler in ("Restart the front", "Restart Kratos"):
+        if classes.get(handler, {}).get("class") != "host":
+            problems.append(f"rollout/tasks.json does not class {handler!r} host")
+    return "P.9 a_release_reloads_the_stack_and_restarts_only_the_front_or_kratos_when_their_mounted_files_change", problems
+
+
 def main():
-    results = [call_log(), recipients(), play_options(), stanza_after_the_restart(), stanza_says_why_it_cannot_run(), cipher_pass_guard(), hosts_carry_the_checkout_label(), terms_mount_normalised()]
+    results = [call_log(), recipients(), play_options(), stanza_after_the_restart(), stanza_says_why_it_cannot_run(), cipher_pass_guard(), hosts_carry_the_checkout_label(), terms_mount_normalised(), reloads_only_changed_containers()]
     failed = [name for name, problems in results if problems]
     for name, problems in results:
         if problems:
@@ -279,6 +331,7 @@ def main():
     print("PASS P.6 a_missing_cipher_pass_is_not_replaced_when_the_backup_repository_exists: pilot.yml refuses to make a new pgbackrest.env when the backup bucket already holds the repository, and only makes one when the bucket is empty")
     print(f"PASS P.7 a_test_host_carries_its_checkout_root_so_a_cancelled_job_s_clean_up_removes_it: both kinds of test host are started with --label fbx.test-host.root={ROOT}, the label check/ci_cleanup.sh removes for its own checkout")
     print("PASS P.8 the_terms_mount_compares_without_the_omitted_create_host_path_false: a Compose config omitting create_host_path false matches the pinned terms mount, and one that creates the host path is refused")
+    print("PASS P.9 a_release_reloads_the_stack_and_restarts_only_the_front_or_kratos_when_their_mounted_files_change: the stack unit's ExecReload runs the same compose up -d as ExecStart with no down, the play reloads fbx-pilot, and only the front and Kratos restart for their mounted files")
 
 
 if __name__ == "__main__":

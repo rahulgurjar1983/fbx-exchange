@@ -53,7 +53,12 @@ def same_proxy_rules():
     for opener in ["handle @api {", "handle_errors {"]:
         if block(front, opener, FRONT.name) != block(pilot, opener, PILOT.name):
             fail(f"deploy/front/Caddyfile and deploy/aws/Caddyfile.pilot.j2 differ in '{opener}'")
-    print("PASS: the front and pilot Caddyfiles have the same API proxy and the same error answer")
+    for path, text in ((FRONT, front), (PILOT, pilot)):
+        if not re.search(r"(?m)^\s*@[A-Za-z0-9_]+\s+method GET HEAD\s*$", text):
+            fail(f"{path.name} has no GET and HEAD method matcher for the read retry")
+        if len(re.findall(r"(?m)^\s*lb_try_duration 10s\s*$", text)) != 1:
+            fail(f"{path.name} does not hold reads for up to 10s alone")
+    print("PASS: the front and pilot Caddyfiles have the same API proxy, the same error answer and the same 10 s read retry")
 
 
 def caddy_binary(into):
@@ -146,8 +151,8 @@ def free_port():
 class Caddy:
     def __init__(self, binary, workdir, upstream):
         text = FRONT.read_text()
-        if text.count(UPSTREAM) != 1 or text.count(SITE) != 1:
-            fail(f"deploy/front/Caddyfile no longer names {UPSTREAM} and '{SITE}' once each")
+        if text.count(UPSTREAM) != 2 or text.count(SITE) != 1:
+            fail(f"deploy/front/Caddyfile no longer names {UPSTREAM} twice and '{SITE}' once")
         self.port = free_port()
         config = workdir / f"Caddyfile-{self.port}"
         config.write_text(text.replace(SITE, f"http://127.0.0.1:{self.port} {{").replace(UPSTREAM, upstream))
@@ -210,18 +215,49 @@ def main():
             if down.seen:
                 fail(f"a closed port saw {down.seen}")
             print("PASS: an exchange that refuses the dial gets JSON 502 upstream_lost, outcome unknown, with Retry-After from the budget")
-            timer = threading.Timer(0.5, down.listen)
+            timer = threading.Timer(2.5, down.listen)
             timer.start()
-            status, _, _ = caddy.ask("POST", "/v1/orders")
+            before = time.monotonic()
+            status, _, _ = caddy.ask("GET", "/v1/markets")
+            elapsed = time.monotonic() - before
             timer.join()
-            if down.bodies != [ORDER]:
-                fail(f"a POST retried after a refused dial reached the exchange with the body {down.bodies}, not {[ORDER]}")
-            if status != 200 or down.seen != ["POST /v1/orders HTTP/1.1"]:
-                fail(f"a dial refused for 0.5 s: {status}, the exchange saw {down.seen}, not 200 after one request")
-            print("PASS: Caddy retries a failed dial, which the exchange never saw, and the exchange sees the order once")
+            if status != 200 or down.seen != ["GET /v1/markets HTTP/1.1"] or elapsed < 2.4 or elapsed > 9:
+                fail(f"a GET through a dial refused for 2.5 s got {status} after {elapsed:.2f} s and the exchange saw {down.seen}; want 200 after one request and a hold past 2 s")
+            print("PASS: Caddy holds and retries a read past 2 s while the exchange restarts, and the exchange sees it once")
         finally:
             caddy.stop()
             down.close()
+
+        late = Upstream(answer=True)
+        caddy = Caddy(binary, work, late.address)
+        try:
+            timer = threading.Timer(0.5, late.listen)
+            timer.start()
+            for method, path in [("POST", "/v1/orders"), ("DELETE", "/v1/orders/7")]:
+                before = time.monotonic()
+                answer = caddy.ask(method, path)
+                elapsed = time.monotonic() - before
+                lost(answer, wait, f"{method} {path} while the exchange is restarting")
+                if elapsed > 1 or late.seen:
+                    fail(f"a {method} {path} against a refused dial waited {elapsed:.2f} s or reached the exchange: {late.seen}; a non-idempotent write is never retried")
+            timer.join()
+            print("PASS: Caddy never holds or retries a write that is not idempotent while the exchange is down")
+        finally:
+            caddy.stop()
+            late.close()
+
+        closed = Upstream(answer=True)
+        caddy = Caddy(binary, work, closed.address)
+        try:
+            before = time.monotonic()
+            lost(caddy.ask("GET", "/v1/markets"), wait, "GET /v1/markets to a closed port for 10 s")
+            elapsed = time.monotonic() - before
+            if elapsed < 9.5 or elapsed > 15:
+                fail(f"a GET to a closed port gave up after {elapsed:.2f} s, not at the 10 s bound")
+            print("PASS: Caddy holds a read only up to 10 s, then answers 502 upstream_lost")
+        finally:
+            caddy.stop()
+            closed.close()
 
         dropping = Upstream(answer=False)
         dropping.listen()
