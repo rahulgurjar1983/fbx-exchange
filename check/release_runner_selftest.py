@@ -32,6 +32,10 @@ if args[:2] == ["s3", "cp"]:
     src, dst = paths
     if (fake / "no-writes").exists() and dst.startswith("s3://"):
         sys.exit("upload failed: AccessDenied")
+    blocked = fake / "blocked-upload"
+    if blocked.exists() and dst.endswith(blocked.read_text()):
+        (fake / "blocked-upload-attempted").touch()
+        sys.exit("upload failed: AccessDenied")
     if "--recursive" not in flags:
         s = local(src)
         if not s.is_file():
@@ -218,6 +222,24 @@ def main():
         rc, out, _ = r.go("run", owner)
         if rc == 0 or r.deploys() != before or not (owner / ".config" / "fbx" / "try-host-ssh").exists():
             problems.append(f"run on the owner's box should be refused and delete nothing there: {rc} {out}")
+
+        blocked = r.fake / "blocked-upload"
+        attempted = r.fake / "blocked-upload-attempted"
+        for rollout, suffix in (("20261229c", ".jsonl"), ("20261229d", "")):
+            (r.fake / "id").write_text(rollout)
+            record = f"state/config/pilot-rollout-auto-{rollout}"
+            blocked.write_text(f"/{record}{suffix}")
+            rc, out, _ = r.go("run")
+            if not attempted.is_file() or rc != 1 or "did not all reach the release bucket" not in out:
+                problems.append(f"one refused rollout upload ({'record' if suffix else 'attachments'}) must fail the job: {rc} {out}")
+            if (r.store / f"{record}.jsonl").exists():
+                problems.append("an incomplete rollout must not be offered to the next job")
+            if not (r.store / f"state/logs/auto-{rollout}.log").is_file():
+                problems.append("the run log must survive a refused rollout upload")
+            problems += shown_problems("one refused rollout upload", out)
+            attempted.unlink(missing_ok=True)
+        blocked.unlink()
+
         (r.fake / "no-writes").touch()
         rc, out, _ = r.go("run")
         if rc != 1 or "did not all reach the release bucket" not in out:
@@ -228,7 +250,7 @@ def main():
     if problems:
         sys.exit(1)
     print("PASS release_runner: seed puts exactly the files a hosted release reads in the private bucket; run takes them with the release role on main alone, reaches the host through the tunnel, "
-          "shows no address, key or tester, hands each job's records to the next, keeps them when a release fails, fails when they are lost, and refuses the owner's box")
+          "shows no address, key or tester, hands each job's records to the next, keeps them when a release fails, refuses partial uploads, and refuses the owner's box")
 
 
 if __name__ == "__main__":
