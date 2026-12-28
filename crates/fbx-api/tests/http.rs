@@ -321,6 +321,16 @@ async fn parts() -> Parts {
     }
 }
 
+/// Parts whose writers hold the 5 s [`LEASE`], for a test that restarts its writer or needs it
+/// to renew often, on a frozen lease clock (#317): no lease lapses however long the host takes,
+/// and [`wait_for_lease`] ends a dropped writer's lease by moving the clock past it.
+async fn short_lease_parts() -> Parts {
+    let mut p = parts().await;
+    p.lease = LEASE;
+    fbx_test_db::freeze_lease_clock(&p.journal_admin).await;
+    p
+}
+
 fn now_micros() -> UtcMicros {
     UtcMicros::new(
         u64::try_from(
@@ -1188,6 +1198,39 @@ async fn a_stopped_writer_still_answers_stopped_long_after() {
     );
 }
 
+#[tokio::test]
+async fn a_short_lease_server_starts_however_long_the_host_takes_before_the_app_starts() {
+    let p = short_lease_parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stands in for a loaded host: more real time than the 5 s lease passes between the writer's start and the app's (#317)"
+    )]
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    let (status, body) = s
+        .http
+        .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+        .await;
+    assert_eq!(
+        status,
+        200,
+        "the app serves after a slow start: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
 struct Recovered {
     s: Server,
     a: Key,
@@ -1225,6 +1268,7 @@ async fn journal_recovered_with_creation(
     p: &Parts,
     create: u8,
 ) -> (Generation, usize, u64, Option<Key>) {
+    fbx_test_db::freeze_lease_clock(&p.journal_admin).await;
     let mut first = if create > 0 {
         format_2_writer(p).await
     } else {
@@ -1269,11 +1313,7 @@ async fn journal_recovered_with_creation(
         (creation, Vec::new())
     };
     drop(first);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
-    )]
-    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    wait_for_lease(&p.journal_admin).await;
     if create == 1 {
         let admin = connect(&p.journal_admin).await;
         let tail = i64::try_from(parent.position.seq()).expect("a sequence in range");
@@ -1300,11 +1340,7 @@ async fn journal_recovered_with_creation(
     let recovery_seq = recovery.position.seq();
     db.append(&[recovery]).await.expect("append");
     drop(db);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
-    )]
-    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    wait_for_lease(&p.journal_admin).await;
     (g2, in_g1, recovery_seq, creation)
 }
 
@@ -1842,7 +1878,7 @@ async fn a_target_the_grammar_refuses_is_answered_in_the_api_error_shape() {
 
 #[tokio::test]
 async fn markets_states_the_acknowledged_position_before_the_first_step() {
-    let p = parts().await;
+    let p = short_lease_parts().await;
     let db = JournalDb::connect(&p.journal_url, "first", LEASE)
         .await
         .expect("the lease is free");
@@ -1858,11 +1894,7 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
     }
     let acknowledged = first.head().seq();
     drop(first);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
-    )]
-    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    wait_for_lease(&p.journal_admin).await;
     let db = JournalDb::connect(&p.journal_url, "second", LEASE)
         .await
         .expect("the lease is free");
@@ -2207,8 +2239,7 @@ async fn an_order_id_that_is_a_number_out_of_range_is_refused_as_range() {
 }
 
 async fn lapse_while_reading(target: impl FnOnce(&Server) -> String) -> (u16, Value) {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let mut p = short_lease_parts().await;
     let pg = Cut::new(host_port(&p.journal_url)).await;
     p.api_journal_url = through(&p.journal_url, pg.addr);
     let s = Arc::new(serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await);
@@ -4329,8 +4360,7 @@ async fn recovered_keys() -> RecoveredKeys {
 }
 
 async fn recovered_keys_with_creation(create: u8) -> RecoveredKeys {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let p = short_lease_parts().await;
     let keys = Keys::new(
         connect(&p.identity_admin).await,
         MasterKey::from_bytes([9; 32]),
@@ -4965,8 +4995,7 @@ const FF_OPENING: u128 = 0xff00_0000_0000_0000_0000_0000_0000_ab01;
 /// A format-2 session server whose identity X has an `opening` row holding an `ff` id, which
 /// the format-1 writer journaled before the upgrade when `journaled`.
 async fn ff_opening_server(sessions: &Sessions, journaled: bool) -> Server {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let p = short_lease_parts().await;
     connect(&p.identity_admin)
         .await
         .execute(
@@ -4991,11 +5020,7 @@ async fn ff_opening_server(sessions: &Sessions, journaled: bool) -> Server {
             .await
             .expect("opened under format 1");
         drop(first);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
-        )]
-        tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+        wait_for_lease(&p.journal_admin).await;
         let db = JournalDb::connect(&p.journal_url, "http", p.lease)
             .await
             .expect("the lease is free");
@@ -5230,8 +5255,7 @@ async fn a_production_key_is_active_only_after_its_creation_record_is_archived()
 
 #[tokio::test]
 async fn a_provision_interrupted_by_a_restart_activates_the_same_key_once() {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let p = short_lease_parts().await;
     let s = Box::pin(production_server_on(p)).await;
     until_archived(&s).await;
     let keys = production_keys(&s).await;
@@ -5252,7 +5276,7 @@ async fn a_provision_interrupted_by_a_restart_activates_the_same_key_once() {
     ).await.expect("stop writer connections");
     let Server { parts, .. } = s;
     drop(keys);
-    wait_for_lease().await;
+    wait_for_lease(&parts.journal_admin).await;
     parts.cut.mend();
     let s = Box::pin(serve_on(parts, Arc::new(SystemClock::with_health(HEALTHY)))).await;
     wait_for_active(&s, made.id).await;
@@ -5512,8 +5536,7 @@ async fn production_creation_waits_for_the_bucket() {
 
 #[tokio::test]
 async fn a_lost_response_makes_no_duplicate() {
-    let mut ending = parts().await;
-    ending.lease = LEASE;
+    let ending = short_lease_parts().await;
     let p = Box::pin(production_page_on(
         ending,
         None,
@@ -5541,11 +5564,7 @@ async fn a_lost_response_makes_no_duplicate() {
         &[&p.s.parts.role],
     ).await.expect("stop writer");
     let Server { parts, .. } = p.s;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
-    )]
-    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    wait_for_lease(&parts.journal_admin).await;
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
         p.cookie.clone(),
@@ -5982,8 +6001,7 @@ async fn a_key_upgraded_to_withdraw_is_listed_as_able_to_withdraw() {
 
 #[tokio::test]
 async fn pending_scope_change_resumed_after_restart_is_journaled_once() {
-    let mut ending = parts().await;
-    ending.lease = LEASE;
+    let ending = short_lease_parts().await;
     let p = Box::pin(production_page_on(
         ending,
         None,
@@ -6011,11 +6029,7 @@ async fn pending_scope_change_resumed_after_restart_is_journaled_once() {
         &[&p.s.parts.role],
     ).await.expect("stop writer");
     let Server { parts, .. } = p.s;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
-    )]
-    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    wait_for_lease(&parts.journal_admin).await;
     parts.cut.mend();
     let writer = format_2_writer(&parts).await;
     parts.cut.cut();
@@ -6177,8 +6191,7 @@ async fn revoked_count(s: &Server, id: [u8; 16]) -> i64 {
 
 #[tokio::test]
 async fn at_a_start_a_key_the_store_revoked_is_revoked_in_the_journal_too() {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let p = short_lease_parts().await;
     let (writer, keys, made) = journal_key(&p, [92; 16]).await;
     assert!(keys.revoke(made.id).await.expect("revoke"));
     let s = Box::pin(serve_writer(
@@ -6192,7 +6205,7 @@ async fn at_a_start_a_key_the_store_revoked_is_revoked_in_the_journal_too() {
     connect(&s.parts.journal_admin).await.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()", &[&s.parts.role]).await.expect("stop writer");
     let Server { parts, .. } = s;
     drop(keys);
-    wait_for_lease().await;
+    wait_for_lease(&parts.journal_admin).await;
     let s = Box::pin(serve_on(parts, Arc::new(SystemClock::with_health(HEALTHY)))).await;
     assert_eq!(revoked_count(&s, made.id).await, 1);
 }
@@ -6361,12 +6374,10 @@ async fn after_a_recovery_a_surviving_creation_stays_creating_until_its_record_i
     assert_eq!(status, 200, "{answer}");
 }
 
-async fn wait_for_lease() {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
-    )]
-    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+/// Ends a dropped writer's 5 s lease by moving the lease clock of the journal `journal_admin`
+/// reaches past it, so the next writer takes it at once (#166, #317).
+async fn wait_for_lease(journal_admin: &str) {
+    fbx_test_db::advance_lease_clock(journal_admin, LEASE + Duration::from_millis(500)).await;
 }
 
 #[tokio::test]
@@ -7107,8 +7118,7 @@ async fn address_waiting_for_archive_is_rechecked_after_checkpoint_stales() {
 
 #[tokio::test]
 async fn restored_deposit_address_stays_pending_until_verified() {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let p = short_lease_parts().await;
     let mut writer = custody_address_writer(&p).await;
     writer
         .request_address(A, "BTC/bitcoin-regtest")
@@ -7133,7 +7143,7 @@ async fn restored_deposit_address_stays_pending_until_verified() {
     writer.snapshot(now_micros()).await.expect("snapshot");
     archive_all(&mut writer).await;
     drop(writer);
-    wait_for_lease().await;
+    wait_for_lease(&p.journal_admin).await;
     let db = JournalDb::connect(&p.journal_url, "restored", p.lease)
         .await
         .expect("lease");
@@ -7166,8 +7176,7 @@ async fn restored_deposit_address_stays_pending_until_verified() {
 
 #[tokio::test]
 async fn recovered_deposit_address_stays_pending_until_new_generation_is_verified() {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let p = short_lease_parts().await;
     let mut writer = custody_address_writer(&p).await;
     writer
         .request_address(A, "BTC/bitcoin-regtest")
@@ -7191,7 +7200,7 @@ async fn recovered_deposit_address_stays_pending_until_new_generation_is_verifie
         .clone();
     let parent = Checkpoint::new(parent_record.position, parent_record.hash().expect("hash"));
     drop(writer);
-    wait_for_lease().await;
+    wait_for_lease(&p.journal_admin).await;
     let mut db = JournalDb::connect(&p.journal_url, "recovery", p.lease)
         .await
         .expect("lease");
@@ -7208,7 +7217,7 @@ async fn recovered_deposit_address_stays_pending_until_new_generation_is_verifie
     let checkpoint = Checkpoint::new(recovery.position, recovery.hash().expect("hash"));
     db.append(&[recovery]).await.expect("append");
     drop(db);
-    wait_for_lease().await;
+    wait_for_lease(&p.journal_admin).await;
     let db = JournalDb::connect(&p.journal_url, "restored", p.lease)
         .await
         .expect("lease");
@@ -7511,8 +7520,7 @@ async fn asking_twice_queues_once_without_journaling() {
 #[tokio::test]
 async fn address_waiting_for_archive_is_pending_after_recovery() {
     Box::pin(tokio::time::timeout(Duration::from_mins(1), async {
-        let mut recovered = parts().await;
-        recovered.lease = LEASE;
+        let mut recovered = short_lease_parts().await;
         let mut replacement = custody_address_writer(&recovered).await;
         replacement.request_address(A, "BTC/bitcoin-regtest").expect("ask");
         replacement.address(A, "BTC/bitcoin-regtest", "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(), now_micros()).await.expect("address");
@@ -7524,13 +7532,13 @@ async fn address_waiting_for_archive_is_pending_after_recovery() {
         let record = replacement.records().await.expect("records").last().expect("record").clone();
         let parent = Checkpoint::new(record.position, record.hash().expect("hash"));
         drop(replacement);
-        wait_for_lease().await;
+        wait_for_lease(&recovered.journal_admin).await;
         let mut db = JournalDb::connect(&recovered.journal_url, "recovery", recovered.lease).await.expect("lease");
         let generation = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
         let (_, recovery) = Chain::recover(generation, parent, RecordFormat::Two, Vec::new(), now_micros(), None).expect("recovery");
         db.append(&[recovery]).await.expect("append");
         drop(db);
-        wait_for_lease().await;
+        wait_for_lease(&recovered.journal_admin).await;
         recovered.lease = Duration::from_secs(30);
         let db = JournalDb::connect(&recovered.journal_url, "replacement", recovered.lease).await.expect("lease");
         let mut replacement = Writer::start(db, recovered.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS).await.expect("recovered writer");
@@ -15220,7 +15228,7 @@ async fn restore_from_encoding_4_snapshot(p: &Parts, mut writer: Writer) -> Writ
     archive_all(&mut writer).await;
     let head = writer.head();
     drop(writer);
-    wait_for_lease().await;
+    wait_for_lease(&p.journal_admin).await;
     let db = JournalDb::connect(&p.journal_url, "restored", p.lease)
         .await
         .expect("the lease is free");
@@ -15263,8 +15271,7 @@ async fn repeats_answer_their_first_records_after_restore(s: &Server, cases: &[F
 
 #[tokio::test]
 async fn deposit_first_record_repeats_keep_positions_after_restore() {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let p = short_lease_parts().await;
     let mut writer = custody_address_writer(&p).await;
     let rail = "BTC/bitcoin-regtest";
     let address = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
@@ -15486,8 +15493,7 @@ async fn failed_then_reversed(writer: &mut Writer, id: u64) -> Position {
 
 #[tokio::test]
 async fn withdrawal_first_record_repeats_keep_positions_after_restore() {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let p = short_lease_parts().await;
     let mut writer = custody_address_writer(&p).await;
     let (failure_id, paid_twice_id) = two_withdrawals_for_repeats(&mut writer).await;
     let (prepared_position, sent_position) = prepared_and_sent(&mut writer, failure_id).await;
@@ -15549,8 +15555,7 @@ async fn withdrawal_first_record_repeats_keep_positions_after_restore() {
 
 #[tokio::test]
 async fn cursor_repeat_keeps_its_position_after_restore() {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let p = short_lease_parts().await;
     let mut writer = custody_writer_with_extra_rails(&p, true).await;
     let rail = "BTC/bitcoin-regtest";
     let cursor_position = writer
@@ -15589,8 +15594,7 @@ async fn cursor_repeat_keeps_its_position_after_restore() {
 
 #[tokio::test]
 async fn operator_first_record_repeats_keep_positions_after_restore() {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let p = short_lease_parts().await;
     let mut writer = custody_address_writer(&p).await;
     let rail = "BTC/bitcoin-regtest";
     let house = "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa";
@@ -16016,8 +16020,7 @@ async fn journal_answer_is(s: &Server, launch: &Record, mainnet: bool, rails: &V
 
 #[tokio::test]
 async fn journal_returns_launch_hash_mainnet_and_rails() {
-    let mut p = parts().await;
-    p.lease = LEASE;
+    let p = short_lease_parts().await;
     let writer = custody_writer_with_extra_rails(&p, true).await;
     let launch = writer.records().await.expect("records")[0].clone();
     let rails = launch_rails(&launch);
