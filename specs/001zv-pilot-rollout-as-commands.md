@@ -68,23 +68,21 @@ minutes with cold image layers (measured in the PR body), in parallel with the o
 `ci_release_evidence.py` already requires every job of class `full`, so a candidate without a green
 rehearsal on it (or an ancestor with only docs and page paths changed) is refused by W1 and W8.
 
-## 2a. The rollback rehearsal (U33 to U36)
+## 2a. The rollback rehearsal (U33 to U39)
 
-`check/upgrade_rehearsal.py --rollback`: does each release open what the other wrote, both in the
-settings their own `deploy/aws/pilot-settings.json` names. The old release writes its hourly snapshot,
-the new one is upgraded onto it (U2 to U16), restarts, writes its own and takes a resting order, a
-cancel and a crossing pair; then the old images come back on the migrated schema.
+`check/upgrade_rehearsal.py --rollback`, each release in its own `deploy/aws/pilot-settings.json`: the old release writes
+an hourly snapshot; the new one is upgraded onto it; the old one comes back on its OWN snapshot over the new one's records
+(U37), as after a failed rollout; the new one goes forward and writes a snapshot; the old one comes back on that (U35).
+Between any two starts every kind of order is made: resting, IOC, partly filled, modified, replaced, cancelled, refused. A
+`refused` place, which only an older release journaled, is appended by hand. Each start must keep every user's open orders,
+balance, history, first answer to a repeated `client_id` and reason for a gone order, be inside `START_BOUND` and never
+restart (U33, U35, U37); U34 is the new snapshot's form, U36 the chain and a new order, U38 keys, sign-in and sign-up on
+the old release, U39 every start's log. A replay re-encodes each snapshot record, so a changed encoder never starts. Each
+start prints the record kinds it replays and the ones the pilot can write that it does not.
 
-- **U33:** both starts of the new release are from the old one's snapshot, 0 passed over, in the form the
-  old settings name. A replay re-encodes each snapshot record, so a changed encoder never starts at all.
-- **U34:** the new release's snapshot is in the form its settings name, alone.
-- **U35:** the old release starts from it, 0 passed over, inside `START_BOUND`, never restarted, with
-  every user's orders and balance, those made after it included.
-- **U36:** the chain is whole and loses no row, and the old release takes a new order.
-
-The clock is set only on a GitHub-hosted runner with the exchange and the front stopped, forward, at most
-2 h 10 min in total, and is set back from the uptime however the run ends. Not covered: record format 2,
-the pilot's journal size, the rollout's play, its host and older compose files.
+The clock is set only on a GitHub-hosted runner with the exchange and the front stopped, forward, at most 2 h 10 min in
+total, and set back when the run ends or fails. SIGTERM or SIGKILL leaves it ahead: harmless on a runner thrown away after
+the job. Not covered: record format 2, the pilot's journal size, the rollout's play, its host and older compose files.
 
 ## 3. PR 2: one command
 
