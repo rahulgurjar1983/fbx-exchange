@@ -1064,6 +1064,7 @@ FRONT_FACTS = {"test": "Test money It has no value, and trying it is free.", "fa
 FRONT_NEVER = ["test money", "test funds", "faucet", "no value", "free"]
 FRONT_TIME = "2026-12-28T08:33:57.550866Z"
 FRONT_POLL_MS = 5000
+FORCED, SENT = [], []
 FRONT_LINE = "Reference price from 08:33:57 UTC."
 FRONT_PARTS = ("#front-pitch", "#front-price", "#front-note", "#p-outside", "#front-state span", "#front-facts strong", "#front-facts span", "#front-facts a")
 FRONT_TABS = ["email", "password", "Sign in", "Create an account", "API documentation", "Send feedback", "About this test"]
@@ -1103,6 +1104,12 @@ def front_page(run, act, paused=False, **options):
     page.route("**/v1/markets", answer)
     page.goto("/")
     b.heading(page, "Sign in")
+    if paused:
+        if FORCED:
+            page.clock.run_for(0)
+            page.wait_for_timeout(500)
+        page.evaluate("0")
+        SENT.append(len(page.reads))
     return ctx, page
 
 
@@ -1310,3 +1317,44 @@ def checks(run):
     focus_kept(page)
     reflow(page)
     run.close(ctx)
+
+
+def front_unavailable_on_main(run):
+    for size in (DESKTOP, PHONE):
+        ctx, page = front_page(run, front_down, paused=True, viewport=size)
+        front_says(page, "Reading prices", "—", "Reference price: not read yet.", OUTSIDE_OLD)
+        page.clock.run_for(1)
+        front_says(page, "Unavailable", "—", "Not answering now. This page keeps trying.", OUTSIDE_OLD)
+        run.close(ctx)
+
+
+def stray_tick(run):
+    ctx, page = run.context(viewport=DESKTOP)
+    page.clock.install()
+    page.clock.pause_at(page.evaluate("Date.now()") / 1000 + 1)
+    ctx.add_init_script("window.__fired = []; setTimeout(() => window.__fired.push('due at load'), 0); setTimeout(() => window.__fired.push('due 1 ms later'), 1);")
+    page.goto("/")
+    page.wait_for_timeout(1000)
+    fired = page.evaluate("window.__fired")
+    run.close(ctx)
+    if fired != ["due at load"]:
+        b.fail(f"EV1 on a paused clock with no run_for, a new page fired {fired}")
+    b.passed(f"EV1 on a paused clock with no run_for, a new page fired by itself {fired} and not the timer due 1 ms later")
+
+
+def evidence(run):
+    stray_tick(run)
+    FORCED.append(True)
+    try:
+        front_unavailable_on_main(run)
+    except AssertionError as e:
+        b.passed(f"EV2 main's FD4 is red when the due read goes out first: {str(e)[:260]!r}")
+    else:
+        b.fail("EV2 main's FD4 passed with the due read going out first")
+    for forced, rounds in ((True, 20), (False, 20)):
+        FORCED[:] = [True] if forced else []
+        SENT.clear()
+        for n in range(rounds):
+            for name, check in FRONT:
+                check(run)
+        b.passed(f"EV3 {rounds} rounds of FD1-FD8, read forced out first: {forced}; 0 failures; /v1/markets reads seen before any run_for, per paused page (FD2, FD3, FD4 twice): {SENT}")

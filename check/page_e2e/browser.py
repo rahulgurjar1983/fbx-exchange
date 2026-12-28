@@ -3887,6 +3887,10 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.launch(ignore_default_args=["--disable-back-forward-cache"])
         run = Run(browser, seller)
+        import layout_browser
+        layout_browser.evidence(run)
+        browser.close()
+        return
         if os.environ.get("FBX_PAGE_ONLY") == "password":
             password_change_stale(run, password_change(run))
             origins(run)
