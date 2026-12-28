@@ -1180,7 +1180,7 @@ class Sim:
             self.log = ["fbx-exchange: the writer: wrong fields"]
         elif name == "forgets":
             self.gone = dict.fromkeys(self.gone, "unknown_order")
-        self.restarts, self.fault = "1" if name == "crashed" else "0", name
+        self.restarts, self.fault = {"crashed": "1", "refuses": "4"}.get(name, "0"), name
         self.log += ["ERROR boom"] if name == "logs" else []
 
     def docker(self, verb, *argv, timeout=600, input=None):
@@ -1287,7 +1287,7 @@ def a_whole_rollback_is_rehearsed():
                         ("crashed@4", ["U33", "U39"]), ("logs@5", ["U39"]), ("forgets@3", ["U33", "U35", "U37"]), ("pays@6", ["U35"]), ("edits@3", ["U37"]), ("locks@3", ["U38"])):
         sim = Sim(fault)
         got = sim.rehearse()
-        need(got == want, f"an exchange that {fault} its start: red {got}, want {want}")
+        need(got == want and ("refuses" in fault) == ("RestartCount 4; its last lines: fbx-exchange: the writer" in sim.out.getvalue()), f"an exchange that {fault} its start: red {got}, want {want}")
     for what, want, change in (
             ("a start from the launch", ["U33"], lambda f: f["stages"]["forward"].update(line="start: from the launch, 0 passed over; compressed snapshots off")),
             ("a late start of the new release", ["U33"], lambda f: f["stages"]["next_hour"].update(served_s=61.0)),
@@ -1365,7 +1365,7 @@ def main_wires_the_rollback():
 
     class Rehearsal(SimpleNamespace):
         def __init__(self, *args):
-            super().__init__(log_bad=[], teardown=lambda: ran.append(f"teardown {clock.ahead:.0f}"))
+            super().__init__(log_bad=[], restarts=lambda: "1", teardown=lambda: ran.append(f"teardown {clock.ahead:.0f}"))
 
         def upgrade(self, *args):
             ran.append((self.hosted is clock, self.settings))
