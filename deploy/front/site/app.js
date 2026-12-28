@@ -24,7 +24,7 @@
     account: ["M12 4a4 4 0 1 0 0 8a4 4 0 1 0 0-8z", "M4 20c1.5-4 4.5-6 8-6s6.5 2 8 6"],
   };
   const LIVE_WORDS = { live: "Live", stale: "Prices not current", noref: "No reference price", outage: "Unavailable" };
-  const OPERATOR_NOTE = "No operator test liquidity is running now. The operator may add some in future, clearly labelled as the operator's. Liquidity is never guaranteed.";
+  const OPERATOR_NOTE = "The exchange's operator runs a bot that places test orders on both sides, priced from Coinbase and checked against Kraken. It trades as an ordinary account on test funds, can set the batch price, and may trade with you. It can stop at any time; liquidity is never guaranteed.";
   const WAITS = "Waits until someone takes the other side. A buyer who takes it may pay up to their full limit.";
   const OUTSIDE_FRESH_MS = 10000;
   const QUICK = [[25n, "25%"], [50n, "50%"], [75n, "75%"], [100n, "Max"]];
