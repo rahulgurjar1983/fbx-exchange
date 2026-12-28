@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Python quickstart - FbatchEx</title>
+<meta name="description" content="From sign-up to a first order on the FbatchEx test-money pilot, with Python 3 and nothing to install.">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/docs/docs.css">
+</head>
+<body class="docs">
+<header>
+<a class="docs-home" href="/">FbatchEx</a>
+<span class="pill-test">test money</span>
+<nav class="docs-nav" aria-label="Documentation">
+<a href="/docs/">API documentation</a>
+</nav>
+</header>
+<main class="docs-main">
+<h1>Python quickstart</h1>
+<p>From sign-up to one order, with Python 3 and nothing to install. All money here is test money.</p>
+
+<h2 id="key">1. Make a key on the page</h2>
+<ol>
+<li>Open the <a href="/">exchange page</a> and sign up with an email and a password. Enter the code we email.</li>
+<li>Sign in and add the key shown to an authenticator app. Keep your password and the app: neither can be recovered yet.</li>
+<li>Open Account, find API keys, choose the scope <code>trade</code> and press Create key.</li>
+<li>Copy the key id and the secret at once. The secret is shown once.</li>
+</ol>
+<pre class="code" tabindex="0">export FBX_KEY=your-key-id
+export FBX_SECRET=your-secret</pre>
+
+<h2 id="order">2. Place an order</h2>
+<p>Save this as <code>first_order.py</code> and run <code>python3 first_order.py</code>.</p>
+<pre class="code" id="first-order" tabindex="0">import hashlib, hmac, json, os, time
+from decimal import Decimal
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+BASE = "https://pilot.fbatchex.com"
+KEY, SECRET = os.environ["FBX_KEY"], bytes.fromhex(os.environ["FBX_SECRET"])
+
+def market():
+    return json.load(urlopen(BASE + "/v1/markets", timeout=10))
+
+def call(method, target, data=None):
+    body = b"" if data is None else json.dumps(data).encode()
+    generation, now = market()["generation"], time.time_ns() // 1000
+    fields = [generation, str(now // 1000), str(now), method, target, hashlib.sha256(body).hexdigest()]
+    headers = {"FBX-Key": KEY, "FBX-Generation": generation, "FBX-Timestamp": fields[1], "FBX-Nonce": fields[2],
+               "FBX-Signature": hmac.new(SECRET, "\n".join(fields).encode(), hashlib.sha256).hexdigest(),
+               "Content-Type": "application/json"}
+    try:
+        return json.load(urlopen(Request(BASE + target, body or None, headers, method=method), timeout=10))
+    except HTTPError as refusal:
+        return json.load(refusal)
+
+print("faucet: ", call("POST", "/v1/faucet"))
+start = market()
+if start["reference"] is None:
+    raise SystemExit("no reference price now, so every order is refused; try again later")
+ticks = int(Decimal(start["reference"]["price"]) * 100)
+order = call("POST", "/v1/orders", {"client_id": time.time_ns() // 1000, "side": "buy", "price": ticks, "lots": 10, "tif": "gtc"})
+print("order:  ", order)
+time.sleep(2)
+at = start["watermark"]
+print("history:", call("GET", f"/v1/history?from_gen={at['gen']}&amp;from_seq={at['seq']}")["entries"])
+if "order" in order:
+    print("cancel: ", call("DELETE", f"/v1/orders/{order['order']}"))</pre>
+<p>This buys 10 lots (0.001 BTC) at the reference price, waits about four batches, shows what happened and cancels what is left.</p>
+
+<h2 id="answers">3. Read the answers</h2>
+<ul>
+<li><code>order</code> says <code>accepted</code>: it is on the book. That is not a trade yet.</li>
+<li>A <code>fill</code> entry in <code>history</code> is a trade, with its price, lots and fee.</li>
+<li>No <code>fill</code> means nobody was on the other side. Expect this while few people are testing.</li>
+<li>The cancel answers <code>cancelled</code>, or <code>already_filled</code> if the order traded first.</li>
+<li>A second faucet claim on the same UTC day answers <code>faucet_used</code>. The rest still works.</li>
+</ul>
+<p>Every refusal has a <code>code</code>. The <a href="/docs/#refusals">list of codes</a> says what each one means.</p>
+</main>
+</body>
+</html>

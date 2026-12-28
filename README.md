@@ -10,8 +10,8 @@ BTC/USDT, for market makers and retail traders, in a certification environment w
 
 Built so far: the matching core, the journal and its archive, the writer, the signed REST API and
 the server, the image, a local Compose stack and, in that stack only, the web page's first phase
-(sign up, a second factor, the faucet, orders and history; `specs/001h-web-page.md`). Not built
-yet: the page's API keys and market data, the backup bucket in a second region and its replication watcher, the access log, and the
+(sign up, a second factor, the faucet, orders, history and API keys; `specs/001h-web-page.md`). Not built
+yet: the page's market data, the backup bucket in a second region and its replication watcher, the access log, and the
 alarms that page the operator (spec 1, later milestones).
 
 - `specs/` holds the product specs and the production needs they build toward.
@@ -41,8 +41,8 @@ alarms that page the operator (spec 1, later milestones).
 - **Get a key:** outside production, `fbx-exchange key create --account new --scope trade` prints one
   JSON line with the key's secret, shown once (spec 1b).
 - **Call the API:** sign each request as `crates/fbx-api/src/signing.rs` does; its two published
-  vectors are tested by `cargo test --locked -p fbx-api --test signing`. A maker can use fbx-ccxt
-  instead.
+  vectors are tested by `cargo test --locked -p fbx-api --test signing`. The front serves
+  a Python quickstart at `/docs/quickstart/`. The fbx-ccxt package is planned and has no code yet.
 - **Trust the clock:** the server seals only when chrony's error is at most 1 ms. A laptop on the
   public NTP pool usually is not, so the local stack mostly journals clock skips; real sealing
   needs Amazon Time Sync in the AWS certification environment.
