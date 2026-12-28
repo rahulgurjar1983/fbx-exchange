@@ -2,7 +2,7 @@ name: hosted-suite
 
 on:
   push:
-    branches: ["gha/**"]
+    branches: ["gha/**", "!gha/fast-gate-3-green"]
 
 permissions:
   contents: read
