@@ -408,7 +408,7 @@ ENGINE_MEMBERS = (
     "crates/fbx-io/build.rs", "crates/fbx-io/migrations/V1__journal.sql", "crates/fbx-api/migrations/V1__api_keys.sql", "Cargo.toml", "Cargo.lock", "Dockerfile",
     ".dockerignore", "rust-toolchain.toml", "check/production_binary.sh", "check/switch_fixture.json", "deploy/fbx-chronyc", "deploy/compose.yaml",
     "deploy/snapshot/apt-snapshot", "deploy/postgres/Dockerfile", "deploy/aws/pilot-settings.json", "deploy/aws/compose.pilot.yaml",
-    "deploy/aws/ansible/pilot-phase.yml", "deploy/aws/ansible/pilot-inputs.yml", "deploy/aws/push-images.sh", "deploy/aws/pilot-play.sh")
+    "deploy/aws/ansible/pilot-phase.yml", "deploy/aws/ansible/pilot-inputs.yml", "deploy/aws/push-images.sh", "deploy/aws/pilot-play.sh", "deploy/aws/launch-terms.sh")
 NOT_ENGINE = ("README.md", "deploy/front/site/app.css", "deploy/front/Dockerfile", "check/upgrade_rehearsal.py", "deploy/aws/pilot-rollout.sh", WORKFLOW,
               "crates/fbx-verifier/src/lib.rs", "crates/fbx-server/tests/writer.rs")
 
@@ -425,12 +425,23 @@ def engine_cases(p):
     for crate in ("fbx-io", "fbx-api"):
         path = f"crates/{crate}/migrations/V999__planted.sql"
         yield f"a_new_migration_of_{crate}_is_another_engine", [("yes", host, p.plant(host, {path: "SELECT 1;\n"}), none, [f"another engine: {path} differ"])]
+    for path, text in ((".gitattributes", "crates/fbx-io/migrations/*.sql text eol=crlf\n"), ("check/.gitattributes", "crates/** text eol=crlf\n*.json text eol=crlf\n"),
+                       ("newtool/run.sh", "#!/bin/sh\n"), (".cargo/config.toml", "[build]\nrustflags = [\"-Cdebug-assertions\"]\n"),
+                       ("rust-toolchain", "1.90.0\n"), (".gitmodules", "[submodule \"x\"]\n")):
+        yield f"a_new_{path}_is_another_engine", [("yes", host, p.plant(host, {path: text}), none, [f"another engine: {path} differ"])]
+    compose = p.text(host, "deploy/compose.yaml")
+    context = p.plant(host, {"deploy/compose.yaml": compose.replace("snapshot: ./snapshot", "snapshot: ../check/page_e2e", 1)})
+    yield "a_build_context_in_a_tooling_folder_is_the_engine", [
+        ("yes", context, p.touched(context, "check/page_e2e/routes.py"), none, ["another engine: check/page_e2e/routes.py differ"])]
     source, build = "crates/fbx-server/src/lib.rs", p.text(host, "Dockerfile")
     for name, broken, said in (
             ("an_unreadable_lock", {"Cargo.lock": "not a lock [\n"}, "Cargo.lock or a crate's Cargo.toml cannot be read"),
             ("a_crate_the_lock_does_not_place", {"crates/fbx-new/Cargo.toml": "[package]\nname = \"fbx-new\"\n"}, "do not place"),
             ("a_file_included_by_a_computed_name", {source: p.text(host, source) + "const X: &str = include_str!(concat!(\"a\", \"b\"));\n"}, source),
             ("an_image_that_copies_the_whole_tree", {"Dockerfile": build + "COPY . /all\n"}, "Dockerfile"),
+            ("an_image_that_copies_the_whole_tree_on_a_second_line", {"Dockerfile": build + "COPY \\\n  . /all\n"}, "Dockerfile"),
+            ("an_image_that_copies_in_lower_case", {"Dockerfile": build + "copy . /all\n"}, "Dockerfile"),
+            ("an_image_that_mounts_the_tree", {"Dockerfile": build + "RUN --mount=type=bind,target=/all true\n"}, "Dockerfile"),
             ("an_image_that_builds_two_packages", {"Dockerfile": build.replace(" -p fbx-api ", " -p fbx-api -p fbx-verifier ")}, "Dockerfile")):
         both = p.plant(host, broken)
         yield f"{name}_is_not_the_same_engine", [("yes", both, p.touched(both, "README.md"), none, ["cannot be compared", said])]
@@ -443,6 +454,25 @@ def engine_cases(p):
                               ("a_covering_run_that_names_no_release", page, green_on(77, page, upgrade_from=[])),
                               ("a_covering_run_from_the_future", page, green_on(77, page, ended=FUTURE))):
         yield f"{name}_blocks_even_on_the_same_engine", [allowed, ("yes", host, target, covered_by(red), ["run 77"])]
+    bare = {"name": "upgrade-snapshots", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+    ran = {**bare, "runner_id": 32, "runner_name": "fbx-exchange-dl380-2-x2", "steps": [{"name": "Set up job", "conclusion": "success"}]}
+
+    def cancelled(answer, conclusion="cancelled", attempt=1, sha=page, more=()):
+        return covered_by((snapshot_run(77, sha, conclusion=conclusion, ended=FRESHER, attempt=attempt), {} if answer is None else {77: answer}, {}), *more)
+
+    queued, docs = cancelled({"total_count": 0, "jobs": []}), p.touched(host, "README.md")
+    over = ("no", host, page, queued, same[1:])
+    yield "a_run_cancelled_before_its_job_started_is_passed_over", [over, ("no", host, page, cancelled({"total_count": 1, "jobs": [bare]}), same[1:])]
+    yield "a_run_cancelled_before_its_job_started_does_not_void_an_older_green_one", [
+        ("no", host, docs, cancelled({"total_count": 0, "jobs": []}, sha=docs, more=[green_on(70, host)]), ["run 70", f"upgraded from {host}"])]
+    for name, answer in (("a_run_cancelled_after_its_job_started", cancelled({"total_count": 1, "jobs": [ran]})),
+                         ("a_cancelled_run_whose_job_had_a_runner_and_no_step", cancelled({"total_count": 1, "jobs": [{**ran, "steps": []}]})),
+                         ("a_cancelled_run_whose_jobs_cannot_be_read", cancelled(None)),
+                         ("a_cancelled_run_whose_jobs_do_not_add_up", cancelled({"total_count": 1, "jobs": []})),
+                         ("a_cancelled_run_whose_job_shows_no_steps_field", cancelled({"total_count": 1, "jobs": [{k: v for k, v in bare.items() if k != "steps"}]})),
+                         ("a_rerun_cancelled_before_its_job_started", cancelled({"total_count": 0, "jobs": []}, attempt=2)),
+                         ("a_failed_run_with_no_job", cancelled({"total_count": 0, "jobs": []}, conclusion="failure"))):
+        yield f"{name}_still_blocks", [over, ("yes", host, page, answer, ["run 77"])]
     red = green_on(77, page, conclusion="failure", job="failure")
     yield "a_newer_green_run_on_the_same_engine_ends_the_block_of_a_red_one", [("no", host, later, covered_by(red, green_on(78, host, ended=FRESHER)), same[1:])]
     yield "a_stale_green_run_does_not_stop_the_same_engine", [("no", host, page, covered_by(green_on(79, host, ended=STALE)), ["36 h", *same[1:]])]
