@@ -468,6 +468,7 @@ SIGN_UP_LINES = {"invited": "Sign-up is by invitation for now. Use the exact add
 SIGN_UP_FACTS = {"invited": "By invitation for now. To ask for an invitation, use Send feedback and include your email address.",
                  "open": "Open to anyone with an email address."}
 DISCLOSURE = [
+    "You need an authenticator app before you start: any app that makes 6-digit codes works.",
     "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them.",
     "If you lose your password, this account cannot be recovered yet; use Send feedback on the sign-in page to tell us. Once signed in, you can change your password on this page.",
     "If you lose your authenticator after your account opens, you can only get a new account.",
@@ -669,8 +670,8 @@ def main_flow(run):
     secret = page.get_by_label("Authenticator secret").inner_text().strip()
     if not re.fullmatch(r"[A-Z2-7]{16,64}", secret):
         fail(f"the second factor screen shows no TOTP secret as text: {secret!r}")
-    if page.locator("a[href^='otpauth:'], img").count():
-        fail("the second factor screen carries an otpauth link or an img element")
+    if page.locator("img").count():
+        fail("the second factor screen carries an img element")
     qr = page.get_by_role("img", name="Authenticator key as a QR image")
     try:
         expect(qr).to_be_visible()

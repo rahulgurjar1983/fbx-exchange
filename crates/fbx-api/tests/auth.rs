@@ -1716,7 +1716,10 @@ async fn a_kratos_5xx_reaches_the_client_as_a_typed_503_with_retry_after_and_an_
 }
 
 #[derive(Debug, Default)]
-struct Days(Mutex<std::collections::HashMap<Count, u32>>);
+struct Days(
+    Mutex<std::collections::HashMap<Count, u32>>,
+    tokio::sync::Notify,
+);
 
 impl Days {
     fn used(&self, count: Count) -> u32 {
@@ -1726,6 +1729,19 @@ impl Days {
             .get(&count)
             .copied()
             .unwrap_or(0)
+    }
+
+    async fn come_to(&self, count: Count, n: u32) {
+        while self.used(count) != n {
+            tokio::time::timeout(fbx_budget::KRATOS_BOUND, self.1.notified())
+                .await
+                .expect("the day's places are given back");
+        }
+    }
+
+    fn kinds(&self) -> std::collections::BTreeMap<&'static str, u32> {
+        let days = self.0.lock().expect("the days");
+        days.iter().map(|(count, n)| (count.kind(), *n)).collect()
     }
 }
 
@@ -1754,6 +1770,7 @@ impl Ceilings for Days {
             let mut days = self.0.lock().expect("the days");
             let used = days.entry(count).or_default();
             *used = used.saturating_sub(1);
+            self.1.notify_one();
             Ok(())
         })
     }
@@ -1846,6 +1863,11 @@ impl Opened {
             &json!({"method": "code", "email": address}),
         )
         .await
+    }
+
+    async fn sign_in(&self, from: &str, address: &str, password: &str) -> (StatusCode, Value) {
+        let body = json!({"method": "password", "identifier": address, "password": password});
+        self.submit(from, "login", &body).await
     }
 
     async fn code(&self, from: &str) -> (StatusCode, Value) {
@@ -2264,6 +2286,349 @@ async fn a_profile_email_change_is_an_emailed_code_and_counts_against_the_new_ad
     assert_eq!(
         (status, code(&answer).as_str()),
         (StatusCode::TOO_MANY_REQUESTS, "email_address_rate")
+    );
+}
+
+#[tokio::test]
+async fn strangers_who_use_the_days_codes_do_not_stop_a_signed_in_testers_email_change() {
+    let public = Stub::start(whoami("aal2")).await;
+    let admin = Stub::start(identity(&["password", "totp"])).await;
+    let open = Opened::start(
+        &public,
+        &admin,
+        OpenLimits {
+            emails_per_day: 1,
+            ..OpenLimits::default()
+        },
+    )
+    .await;
+    let stranger = "203.0.113.1";
+    assert_eq!(
+        open.resend(stranger, "a@example.test").await.0,
+        StatusCode::OK
+    );
+    let (status, v) = open.resend(stranger, "b@example.test").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("email_paused"))
+    );
+    let change = async |n: u32| {
+        let body = json!({"method": "profile", "traits": {"email": format!("t{n}@example.test")}, "csrf_token": "t"});
+        let from = format!("198.51.{}.{}", n / 200, n % 200 + 1);
+        let headers = [
+            ("content-type", "application/json"),
+            ("cookie", "ory_kratos_session=abc"),
+            ("x-forwarded-for", from.as_str()),
+        ];
+        let target = "/auth/self-service/settings?flow=s-1";
+        open.front
+            .send(Method::POST, target, &headers, body.to_string().as_bytes())
+            .await
+    };
+    for n in 0..100 {
+        let (status, _, answer) = change(n).await;
+        assert_eq!(status, StatusCode::OK, "change {n}: {}", code(&answer));
+    }
+    let (status, _, answer) = change(100).await;
+    assert_eq!(
+        (status, code(&answer).as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, "email_paused"),
+        "the testers' own ceiling holds"
+    );
+    assert_eq!(
+        open.days.kinds(),
+        [("emails", 1), ("tester_emails", 100)].into()
+    );
+}
+
+#[tokio::test]
+async fn an_email_change_refused_for_want_of_a_second_factor_uses_no_place() {
+    let public = Stub::start(whoami("aal1")).await;
+    let admin = Stub::start(identity(&["password", "totp"])).await;
+    let open = Opened::start(&public, &admin, OpenLimits::default()).await;
+    let body =
+        json!({"method": "profile", "traits": {"email": "t@example.test"}, "csrf_token": "t"});
+    let headers = [
+        ("content-type", "application/json"),
+        ("cookie", "ory_kratos_session=abc"),
+        ("x-forwarded-for", "198.51.100.1"),
+    ];
+    let target = "/auth/self-service/settings?flow=s-1";
+    let (status, _, _) = open
+        .front
+        .send(Method::POST, target, &headers, body.to_string().as_bytes())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(open.days.kinds().values().sum::<u32>(), 0);
+}
+
+#[tokio::test]
+async fn a_code_asked_for_an_address_with_no_account_uses_no_place_and_answers_as_any_other() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(Arc::new(|s| {
+        let found = if s.target.contains("credentials_identifier=known%40") {
+            json!([{"id": IDENTITY}])
+        } else {
+            json!([])
+        };
+        json_answer(StatusCode::OK, &found)
+    }))
+    .await;
+    let open = Opened::start(&public, &admin, OpenLimits::default()).await;
+    let known = open.resend("203.0.113.1", " Known@example.test").await;
+    let unknown = open.resend("203.0.113.2", "nobody@example.test").await;
+    assert_eq!(known.0, StatusCode::OK);
+    assert_eq!(known, unknown, "the answer tells whether an address exists");
+    tokio::time::timeout(fbx_budget::KRATOS_BOUND, open.days.1.notified())
+        .await
+        .expect("the place of a code that was never mailed is given back");
+    assert_eq!(open.days.used(Count::Emails), 1);
+}
+
+type Mailed = Arc<Mutex<Vec<String>>>;
+
+/// Kratos with accounts whose password is `right`: an address starting `new` is not verified and
+/// is emailed a code at each right password, one starting `old` is verified.
+async fn mailing_kratos() -> (Stub, Stub, Mailed) {
+    let mailed = Mailed::default();
+    let log = Arc::clone(&mailed);
+    let public = Stub::start(Arc::new(move |s| {
+        if !s.target.starts_with("/self-service/login") {
+            return json_answer(StatusCode::OK, &json!({"id": "flow-1"}));
+        }
+        let form: Value = serde_json::from_slice(&s.body).expect("a form");
+        let who = form["identifier"].as_str().expect("an identifier");
+        let right = form["password"] == "right";
+        if right && who.starts_with("new") {
+            log.lock().expect("the mails").push(who.to_owned());
+            json_answer(
+                StatusCode::FORBIDDEN,
+                &json!({"error": {"id": "session_verified_address_required"}}),
+            )
+        } else if right && who.starts_with("old") {
+            json_answer(
+                StatusCode::OK,
+                &json!({"session": {"identity": {"id": IDENTITY}}}),
+            )
+        } else {
+            json_answer(
+                StatusCode::BAD_REQUEST,
+                &json!({"ui": {"messages": [{"id": 4_000_006}]}}),
+            )
+        }
+    }))
+    .await;
+    let admin = Stub::start(Arc::new(|s| {
+        let account = |verified: bool| json!([{"id": IDENTITY, "verifiable_addresses": [{"verified": verified}]}]);
+        let found = if s.target.contains("credentials_identifier=new") {
+            account(false)
+        } else if s.target.contains("credentials_identifier=old") {
+            account(true)
+        } else {
+            json!([])
+        };
+        json_answer(StatusCode::OK, &found)
+    }))
+    .await;
+    (public, admin, mailed)
+}
+
+const SIGN_IN_REFUSED: (StatusCode, Option<&str>) =
+    (StatusCode::TOO_MANY_REQUESTS, Some("sign_in_code_rate"));
+
+#[tokio::test]
+async fn a_code_a_sign_in_sends_counts_against_its_address_and_over_the_limit_none_is_sent() {
+    let (public, admin, mailed) = mailing_kratos().await;
+    let open = Opened::start(&public, &admin, OpenLimits::default()).await;
+    for n in 0..fbx_budget::OPEN_EMAILS_PER_ADDRESS {
+        let from = format!("203.0.113.{n}");
+        let (status, _) = open.sign_in(&from, "new@example.test", "right").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "sign-in {n}");
+    }
+    let (status, v) = open
+        .sign_in("203.0.113.100", "NEW@example.test", "right")
+        .await;
+    assert_eq!((status, v["code"].as_str()), SIGN_IN_REFUSED, "{v}");
+    let words = v["message"].as_str().expect("words");
+    assert!(
+        words.contains("wrong email or password") && words.contains("not verified"),
+        "{words}"
+    );
+    let (status, v) = open.resend("203.0.113.101", "new@example.test").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("email_address_rate")),
+        "a sign-in's code and a requested one share the address's limit: {v}"
+    );
+    let sent = usize::try_from(fbx_budget::OPEN_EMAILS_PER_ADDRESS).expect("fits");
+    assert_eq!(mailed.lock().expect("the mails").len(), sent);
+    assert_eq!(
+        open.days.used(Count::Emails),
+        fbx_budget::OPEN_EMAILS_PER_ADDRESS
+    );
+    open.dial.skip(HOUR);
+    let (status, _) = open
+        .sign_in("203.0.113.102", "new@example.test", "right")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "an hour later one is sent");
+}
+
+#[tokio::test]
+async fn the_codes_sign_ins_send_count_against_the_network_across_addresses() {
+    let (public, admin, mailed) = mailing_kratos().await;
+    let limits = OpenLimits {
+        emails_per_unit: 2,
+        ..OpenLimits::default()
+    };
+    let open = Opened::start(&public, &admin, limits).await;
+    let from = "203.0.113.7";
+    for n in 0..2 {
+        let (status, _) = open
+            .sign_in(from, &format!("new{n}@example.test"), "right")
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, v) = open.sign_in(from, "new2@example.test", "right").await;
+    assert_eq!((status, v["code"].as_str()), SIGN_IN_REFUSED, "{v}");
+    assert_eq!(mailed.lock().expect("the mails").len(), 2);
+    let (status, _) = open
+        .sign_in("203.0.113.8", "new2@example.test", "right")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "another network is served");
+}
+
+#[tokio::test]
+async fn a_sign_in_that_sends_no_code_gives_every_place_back_and_one_that_does_keeps_them() {
+    let (public, admin, mailed) = mailing_kratos().await;
+    let limits = OpenLimits {
+        emails_per_address: 1,
+        emails_per_unit: 1,
+        emails_per_day: 1,
+        ..OpenLimits::default()
+    };
+    let open = Opened::start(&public, &admin, limits).await;
+    let from = "203.0.113.7";
+    for (who, password, want) in [
+        ("old@example.test", "right", StatusCode::OK),
+        ("old@example.test", "wrong", StatusCode::BAD_REQUEST),
+        ("nobody@example.test", "wrong", StatusCode::BAD_REQUEST),
+        ("new@example.test", "wrong", StatusCode::BAD_REQUEST),
+        ("new@example.test", "right", StatusCode::FORBIDDEN),
+    ] {
+        open.days.come_to(Count::Emails, 0).await;
+        assert_eq!(open.sign_in(from, who, password).await.0, want, "{who}");
+    }
+    let (status, v) = open
+        .sign_in("203.0.113.8", "new3@example.test", "right")
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        SIGN_IN_REFUSED,
+        "the day's one code is sent: {v}"
+    );
+    assert_eq!(*mailed.lock().expect("the mails"), ["new@example.test"]);
+    assert_eq!(open.days.used(Count::Emails), 1);
+}
+
+#[tokio::test]
+async fn over_the_limit_a_wrong_password_is_answered_alike_for_every_address_and_a_verified_one_still_signs_in()
+ {
+    let (public, admin, mailed) = mailing_kratos().await;
+    let limits = OpenLimits {
+        emails_per_address: 1,
+        ..OpenLimits::default()
+    };
+    let open = Opened::start(&public, &admin, limits).await;
+    let mut answers = Vec::new();
+    for who in [
+        "new@example.test",
+        "old@example.test",
+        "nobody@example.test",
+    ] {
+        assert_eq!(open.resend("203.0.113.1", who).await.0, StatusCode::OK);
+        answers.push(open.sign_in("203.0.113.2", who, "wrong").await);
+    }
+    answers.push(
+        open.sign_in("203.0.113.2", "new@example.test", "right")
+            .await,
+    );
+    for (status, v) in &answers {
+        assert_eq!((*status, v["code"].as_str()), SIGN_IN_REFUSED, "{v}");
+        assert_eq!(v, &answers[0].1, "the answer tells of an account");
+    }
+    let (status, _) = open
+        .sign_in("203.0.113.2", "old@example.test", "right")
+        .await;
+    assert_eq!(status, StatusCode::OK, "a verified address signs in");
+    assert!(mailed.lock().expect("the mails").is_empty());
+}
+
+#[tokio::test]
+async fn a_sign_up_submission_with_a_field_under_another_spelling_reaches_nothing() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let open = Opened::start(&public, &admin, OpenLimits::default()).await;
+    for (flow, body) in [
+        (
+            "verification",
+            json!({"method": "code", "Email": "a@example.test"}),
+        ),
+        (
+            "verification",
+            json!({"method": "code", "email": "a@example.test", "EMAIL": "b@example.test"}),
+        ),
+        (
+            "registration",
+            json!({"method": "password", "password": "p", "Traits": {"email": "a@example.test"}}),
+        ),
+        (
+            "registration",
+            json!({"method": "password", "password": "p", "trait\u{17f}": {"email": "a@example.test"}}),
+        ),
+    ] {
+        let (status, v) = open.submit("203.0.113.1", flow, &body).await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("body")),
+            "{body}: {v}"
+        );
+    }
+    assert_eq!(posts(&public), 0, "{:?}", public.targets());
+}
+
+#[tokio::test]
+async fn a_capital_kratos_folds_to_another_letter_names_the_same_address() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let limits = OpenLimits {
+        emails_per_address: 1,
+        ..OpenLimits::default()
+    };
+    let open = Opened::start(&public, &admin, limits).await;
+    let first = open.resend("203.0.113.1", "i@example.test").await;
+    assert_eq!(first.0, StatusCode::OK);
+    let (status, v) = open.resend("203.0.113.2", "\u{130}@example.test").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("email_address_rate")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_sign_up_whose_answer_kratos_lost_keeps_its_places_in_the_day() {
+    let public = Stub::start(Arc::new(|_| {
+        json_answer(StatusCode::BAD_GATEWAY, &json!({}))
+    }))
+    .await;
+    let admin = Stub::start(identity(&[])).await;
+    let open = Opened::start(&public, &admin, OpenLimits::default()).await;
+    let (status, _) = open.register("203.0.113.1", "me@example.test").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        open.days.kinds(),
+        [("registrations", 1), ("emails", 1)].into(),
+        "Kratos may have made the account and sent the code"
     );
 }
 

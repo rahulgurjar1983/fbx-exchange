@@ -230,6 +230,9 @@ pr "the recovery scripts, which the play installs: their suite and the host suit
 fresh; put deploy/compose.yaml; head="$(commit stack)"
 pr "the stack's compose file: FULL and the deployment suites that read it" "$full_pr deploy-records deploy-host deploy-play deploy-identity deploy-cert"
 
+fresh; put check/github_aws_login_selftest.py; head="$(commit images-login)"
+pr "the hosted image build's login selftest runs in deploy-records" "deploy-records"
+
 fresh; put check/journal_lines.py; head="$(commit journal-reader)"
 pr "the journal reader: the spec checks and its own planted lines" "selftests journal-tools"
 

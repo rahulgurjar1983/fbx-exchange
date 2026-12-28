@@ -22,6 +22,18 @@ runs="$(grep -c '^  run "[a-z0-9_]*"\.\.\. pass$' <<<"$log" || true)"
 [ "$declared" -gt 0 ] && [ "$runs" = "$declared" ] || { echo "FAIL: terraform test passed $runs of $declared declared runs" >&2; exit 1; }
 echo "PASS: terraform test, every one of $runs runs passed offline on mock providers"
 
+release="$aws/terraform/release"
+"${offline[@]}" terraform -chdir="$release" init -backend=false -input=false -lockfile=readonly -no-color >/dev/null
+"${offline[@]}" terraform -chdir="$release" validate -no-color
+log="$("${offline[@]}" terraform -chdir="$release" test -no-color 2>&1)" || { printf '%s\n' "$log"; echo "FAIL: terraform test of the release module" >&2; exit 1; }
+printf '%s\n' "$log"
+declared="$(cat "$release"/tests/*.tftest.hcl | grep -c '^run "' || true)"
+runs="$(grep -c '^  run "[a-z0-9_]*"\.\.\. pass$' <<<"$log" || true)"
+[ "$declared" -gt 0 ] && [ "$runs" = "$declared" ] || { echo "FAIL: terraform test of the release module passed $runs of $declared declared runs" >&2; exit 1; }
+grep -qxF '    key            = "fbx-pilot/release.tfstate"' "$release/versions.tf" || { echo "FAIL: the release module does not keep its own state" >&2; exit 1; }
+grep -qxF '  allowed_account_ids = ["688090942172"]' "$release/versions.tf" || { echo "FAIL: the release module does not allow the pilot account alone" >&2; exit 1; }
+echo "PASS: terraform test of the release module, every one of $runs runs passed offline; its state is its own, in the pilot account alone"
+
 plain="$(mktemp -d)"
 trap 'rm -rf "$plain"' EXIT
 mkdir "$plain/.terraform"
@@ -83,6 +95,8 @@ done
 echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.yml"
 
 bash "$root/check/push_images_selftest.sh"
+python3 -I "$root/check/github_aws_login_selftest.py"
+shellcheck "$aws/github-aws-login.sh" "$aws/pilot-images.sh" "$aws/release-tf.sh"
 python3 -I "$root/check/postgres_ca_selftest.py"
 python3 -I "$root/check/postgres_ca.py"
 python3 -I - "$root" <<'PY'
@@ -252,6 +266,14 @@ done
   || { cat "$fake/out"; echo "FAIL I.1 a_missing_variable_fails_at_once: pilot-tf.sh plan -detailed-exitcode with exchange_ami unset and stdin open exited $rc, not at once with Terraform's 'No value for required variable' (124 or 137: it waited at the prompt, issue #203)" >&2; exit 1; }
 echo "PASS I.1 a_missing_variable_fails_at_once: pilot-tf.sh plan -detailed-exitcode (W2's gate), through the real Terraform with exchange_ami unset and stdin an open pipe, exits $rc inside 60 s with 'No value for required variable'; plan, apply and destroy carry -input=false"
 python3 -I "$root/check/runbook_tfvars.py"
+printf '{"registry":{"value":"r.example"},"verifier_host":{"value":false}}\n' > "$fake/outputs.json"
+: > "$fake/log"
+from_file() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT=688090942172 FBX_PILOT_CONFIG="$fake/config" FBX_PILOT_OUTPUTS="$fake/outputs.json" bash "$copy/pilot-tf.sh" "$@"; }
+[ "$(from_file output -raw registry)" = r.example ] && [ "$(from_file output -raw verifier_host)" = false ] && [ "$(from_file output -json registry)" = '"r.example"' ] \
+  || { echo "FAIL: pilot-tf.sh did not read the outputs from FBX_PILOT_OUTPUTS" >&2; exit 1; }
+if from_file output -raw missing > "$fake/out" 2>&1; then echo "FAIL: pilot-tf.sh gave an output its file does not hold" >&2; exit 1; fi
+if [ -s "$fake/log" ]; then cat "$fake/log"; echo "FAIL: pilot-tf.sh reached Terraform or AWS though FBX_PILOT_OUTPUTS holds the outputs" >&2; exit 1; fi
+echo "PASS: pilot-tf.sh output reads FBX_PILOT_OUTPUTS, when a rollout gives it, without Terraform or AWS, and refuses a name the file does not hold"
 echo "PASS: pilot-tf.sh keeps the state in the pilot account's bucket, plans into its saved plan with the owner's tfvars, applies and shows only that plan, refuses any other plan file, and keeps Terraform's data owner-only in the config directory"
 
 : > "$fake/log"

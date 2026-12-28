@@ -709,6 +709,43 @@ DEPLOY_ELSEWHERE_PLANTS = {
     "the deploy workflow copied under another name": ("deploy-pilot-copy", DEPLOY, DEPLOY_ONLY),
 }
 
+IDENTITY = f"""name: pilot-images
+on:
+  push:
+    branches: [main]
+permissions: {{}}
+defaults:
+  run:
+    shell: {SHELL}
+jobs:
+  images:
+    if: github.ref == 'refs/heads/main' && vars.FBX_PILOT_IMAGES == 'hosted'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@{PIN}
+      - run: deploy/aws/pilot-images.sh "$GITHUB_SHA"
+"""
+IDENTITY_ONLY = "only job images of pilot-images.yml may hold id-token: write"
+IDENTITY_PLANTS = {
+    "the images job under another name": ("pilot-images", IDENTITY.replace("  images:\n", "  other:\n"), IDENTITY_ONLY),
+    "the images workflow under another name": ("pilot-images-copy", IDENTITY, IDENTITY_ONLY),
+    "a second job of the images workflow with an identity token": ("pilot-images", IDENTITY + IDENTITY[IDENTITY.index("  images:\n"):].replace("  images:\n", "  second:\n"), IDENTITY_ONLY),
+    "an identity token for every job of the images workflow": ("pilot-images", IDENTITY.replace("permissions: {}\n", "permissions:\n  id-token: write\n"), IDENTITY_ONLY),
+    "write-all in a hosted workflow": ("ci", GOOD.replace("jobs:\n", "permissions: write-all\njobs:\n", 1), IDENTITY_ONLY),
+    "the images job on pull requests": ("pilot-images", IDENTITY.replace("  push:\n    branches: [main]\n", "  push:\n    branches: [main]\n  pull_request:\n"), "not on a push to main alone"),
+    "the images job on every branch": ("pilot-images", IDENTITY.replace("  push:\n    branches: [main]\n", "  push:\n"), "not on a push to main alone"),
+    "the images job without its switch": ("pilot-images", IDENTITY.replace(" && vars.FBX_PILOT_IMAGES == 'hosted'", ""), "its if is"),
+    "the images job with contents: write": ("pilot-images", IDENTITY.replace("      contents: read\n", "      contents: write\n"), "are not exactly"),
+    "the images job with deployments: write too": ("pilot-images", IDENTITY.replace("      id-token: write\n", "      id-token: write\n      deployments: write\n"), "are not exactly"),
+    "the images job on the home runner": ("pilot-images", IDENTITY.replace("runs-on: ubuntu-24.04", "runs-on: fbx-deploy"), DEPLOY_ONLY),
+    "the deploy job with an identity token": (DEPLOY_NAME, DEPLOY.replace("      issues: write\n", "      issues: write\n      id-token: write\n"), IDENTITY_ONLY),
+    "the infra job with an identity token": ("infra-pilot", INFRA.replace("      issues: write\n", "      issues: write\n      id-token: write\n"), IDENTITY_ONLY),
+}
+
 COMPOSITE_GOOD = f"""
 runs:
   using: composite
@@ -974,7 +1011,13 @@ def main():
                 print(f"FAIL {what} is not refused for {why!r}: exit {r.returncode}: {r.stdout}{r.stderr}")
             else:
                 passes += 1
-        for what, (name, text, why) in DEPLOY_ELSEWHERE_PLANTS.items():
+        images = run(IDENTITY, tmp, "pilot-images")
+        if images.returncode != 0:
+            fails += 1
+            print(f"FAIL the images job, on main behind its switch with contents: read and id-token: write, is refused: {images.stdout}{images.stderr}")
+        else:
+            passes += 1
+        for what, (name, text, why) in [*DEPLOY_ELSEWHERE_PLANTS.items(), *IDENTITY_PLANTS.items()]:
             r = run(text, tmp, name)
             if r.returncode == 0 or why not in r.stdout:
                 fails += 1
