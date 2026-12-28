@@ -2923,8 +2923,7 @@
       heading.tabIndex = -1;
       heading.focus();
     }
-    if (s.statusOrder === String(order)) return;
-    say(`order ${order} is no longer open`);
+    if (!statusLine.textContent.includes(`order ${order} `)) say(`order ${order} is no longer open`);
   }
 
   function scrollerOf(node) {
