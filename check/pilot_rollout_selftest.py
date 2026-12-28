@@ -1962,6 +1962,45 @@ def roll_follow_up(rig):
     check("R.13", "the_follow_ups_wait_until_due_and_fail_on_a_failed_snapshot_a_restart_or_no_new_snapshot", problems)
 
 
+def roll_late_reading(rig):
+    problems = []
+    r = RollRig(rig.tmp / "late")
+
+    def late(rollout="r"):
+        (r.fake / "log").write_text("")
+        env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
+        p = subprocess.run(["bash", str(r.repo / "pilot-rollout.sh"), rollout, "late"], env=env, capture_output=True, text=True, timeout=60, check=False, cwd=r.root)
+        return p.returncode, p.stdout, p.stderr
+
+    through(r, ("5000000", "5001000", "5003000", "5006000"))
+    began = int(next(l for l in r.record("r") if l["step"] == "U7" and l["event"] == "begin")["t"])
+    journal = text(r.config / "pilot-rollout-r.jsonl")
+    good = canned("after", r.commit)["snapshots"]
+    section = "SNAPSHOT_LOG_LINES:\n"
+    for name, at, body, want, first in (
+            ("early", began + 4100, good, 75, "LATE not due: "), ("healthy", began + 4200, good, 0, "LATE ok: "),
+            ("restarted", began + 4200, swap(good, "restarts=0", "restarts=1"), 3, "LATE restarted: "),
+            ("made-again", began + 4200, swap(good, STARTED_AFTER, "2026-12-08T22:30:00.000000001Z"), 3, "LATE restarted: "),
+            ("failing", began + 4200, swap(good, section, section + FAILED_LINE), 3, "LATE failed: "),
+            ("recovered", began + 4200, swap(good, section, section + FAILED_LINE + WORKS_LINE), 3, "LATE breach: "),
+            ("short-answer", began + 4200, swap(good, "DONE\n", ""), 1, None)):
+        r.host("after", "snapshots", lambda t, body=body: body)
+        (r.fake / "clock").write_text(f"{at}\n")
+        rc, out, err = late()
+        if rc != want or (not out.startswith(first) or len(out.splitlines()) != 1 if first else "LATE" in out) or r.ssh_names() != ([] if want == 75 else ["snapshots"]):
+            problems.append(f"{name}: late should exit {want} with one line '{first}' from one reading of the host: {rc} {r.ssh_names()} {out[-200:]} {err[-200:]}")
+    r.host("after", "snapshots", lambda t: good)
+    (r.fake / "ssh-fail-snapshots").touch()
+    rc, out, err = late()
+    if rc != 1 or "LATE" in out:
+        problems.append(f"a host that does not answer should never read as ok: {rc} {out[-200:]} {err[-200:]}")
+    (r.fake / "ssh-fail-snapshots").unlink()
+    rc, out, err = late("other")
+    if rc != 1 or "LATE" in out or r.ssh_names() or (r.config / "pilot-rollout-other.jsonl").exists() or text(r.config / "pilot-rollout-r.jsonl") != journal:
+        problems.append(f"a rollout this box holds no record of should not read as ok, and late writes no journal line: {rc} {r.ssh_names()} {out[-200:]} {err[-200:]}")
+    check("R.57", "the_late_reading_names_a_restart_or_a_failed_snapshot_after_the_rollout_closed", problems)
+
+
 def roll_w1_retry_waits_for_the_box_to_calm(rig):
     problems = []
     sig = "failed to solve: context deadline exceeded\n"
@@ -6955,7 +6994,7 @@ def main():
               rollout_needs_ci_evidence, w8_without_an_input_holds_the_lock_until_it_passes)
     parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_registry_failures_stop_u1, roll_box_checks_before_w1_and_w8,
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
-                roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, host_facts_use_the_last_arming,
+                roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, roll_late_reading, host_facts_use_the_last_arming,
                 roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments, roll_idle_asks_the_box_and_writes_nothing,
                 roll_u1_takes_a_commit_on_main_in_automatic_mode, roll_runs_compares_the_host_with_a_release_and_writes_nothing, roll_page_state_reads_the_host_page_and_writes_nothing, roll_outage_measured, roll_probe,

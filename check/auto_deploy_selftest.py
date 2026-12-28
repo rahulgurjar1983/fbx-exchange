@@ -239,6 +239,15 @@ if tool == "pilot-rollout.sh" and args[1:] == ["idle"]:
     said = fake / "idle-out"
     print(said.read_text() if said.exists() else "IDLE the box is idle and the longest path ends before 10:30 in Sydney", flush=True)
     sys.exit(int((fake / "idle-rc").read_text()) if (fake / "idle-rc").exists() else 0)
+if tool == "pilot-rollout.sh" and args[1:] == ["late"]:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]):
+        sys.exit("the rollout id is lower-case letters, digits and dashes, at most 40")
+    seen["tool"] = "pilot-rollout.sh late"
+    with open(fake / "calls.jsonl", "a") as f:
+        f.write(json.dumps(seen) + "\\n")
+    said = fake / "late-out"
+    print(said.read_text() if said.exists() else "LATE ok: no restart and no failed snapshot", flush=True)
+    sys.exit(int((fake / "late-rc").read_text()) if (fake / "late-rc").exists() else 0)
 if tool == "pilot-rollout.sh":
     if len(args) not in (4, 5) or args[1] != "all" or (len(args) == 5 and args[4] != "--wait"):
         sys.exit("usage: deploy/aws/pilot-rollout.sh <rollout id> ... | all <commit> <input file> [--wait]")
@@ -1128,6 +1137,88 @@ def release_from_every_page(tmp):
     return problems
 
 
+def late_asked(rig):
+    return [c["argv"][0] for c in rig.calls("pilot-rollout.sh late")]
+
+
+def a_restart_after_the_rollout_closed_opens_a_halt_once(tmp):
+    problems = []
+    for name, said, code, word in (("restarted", "LATE restarted: 192.0.2.77 said so", "3", "restarted"), ("failed", "LATE failed: 192.0.2.77 said so", "3", "failed"),
+                                   ("breach", "LATE breach: 192.0.2.77 said so", "3", "breach"), ("unread", "", "1", "unread"), ("unread-ok", "LATE ok: x", "1", "unread"),
+                                   ("unnamed-code", "LATE other: x", "3", "unread")):
+        r = Rig(tmp / f"late-{name}")
+        r.deployed(r.release, rollout="auto-x")
+        r.touch("late-out", said + "\n")
+        r.touch("late-rc", code)
+        r.touch("gh-fail-issue-create")
+        rc, out = r.go()
+        if rc != 1 or r.calls():
+            problems.append(f"{name}: a late finding whose halt cannot be opened should fail the run and deploy nothing: {rc} {out[-300:]}")
+        (r.fake / "gh-fail-issue-create").unlink()
+        rc, out = r.go()
+        issues = r.open_issues()
+        if rc != 1 or r.calls() or len(issues) != 1 or issues[0]["labels"] != ["deploy-halt"] or not issues[0]["title"].endswith("[rollout auto-x]") \
+                or f"reason: late-{word} " not in issues[0]["body"] or "192.0.2.77" in issues[0]["body"] + out:
+            problems.append(f"{name}: the next run should ask again, open one deploy-halt naming the rollout and the reason and no tool text, and deploy nothing: {rc} {issues} {out[-300:]}")
+        rc, out = r.go()
+        if rc != 0 or r.calls() or late_asked(r) != ["auto-x"] * 2:
+            problems.append(f"{name}: the open halt should stop the next run quietly: {rc} {late_asked(r)} {out[-300:]}")
+        st = r.state()
+        for i in st["issues"]:
+            i["state"] = "closed"
+        r.save(st)
+        rc, out = r.go()
+        if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or r.open_issues() or late_asked(r) != ["auto-x"] * 2:
+            problems.append(f"{name}: once a person closed the halt the deploys go on and the rollout is not asked about again: {rc} {late_asked(r)} {out[-300:]}")
+    q = Rig(tmp / "late-ok")
+    q.deployed(q.to, rollout="auto-x")
+    q.touch("late-out", "LATE not due: 600 s to go\n")
+    q.touch("late-rc", "75")
+    for _ in range(2):
+        rc, out = q.go()
+    if rc != 0 or q.state()["issues"] or late_asked(q) != ["auto-x"] * 2:
+        problems.append(f"a late check that is not due should be asked for again by the next run: {rc} {late_asked(q)} {out[-300:]}")
+    (q.fake / "late-out").unlink()
+    (q.fake / "late-rc").unlink()
+    for _ in range(2):
+        rc, out = q.go()
+    if rc != 0 or "nothing to deploy" not in out or q.state()["issues"] or late_asked(q) != ["auto-x"] * 3:
+        problems.append(f"a late check that found nothing should be made once: {rc} {late_asked(q)} {out[-300:]}")
+    return problems
+
+
+def no_late_check_once_a_newer_rollout_began(tmp):
+    problems = []
+    r = Rig(tmp / "late-superseded")
+    r.deployed(r.release, rollout="auto-old")
+    r.touch("late-out", "LATE not due: 600 s to go\n")
+    r.touch("late-rc", "75")
+    rc, out = r.go()
+    calls = r.calls("pilot-rollout.sh")
+    if rc != 0 or len(calls) != 1 or late_asked(r) != ["auto-old"]:
+        problems.append(f"the next release should not wait for a late check that is not due: {rc} {len(calls)} {late_asked(r)} {out[-300:]}")
+    r.go()
+    if not calls or late_asked(r) != ["auto-old", calls[0]["argv"][0]]:
+        problems.append(f"after a newer rollout only that one should be asked about: {late_asked(r)}")
+    for name, kind, states, described, want in (("stack", "stack", ("in_progress", "success"), "stack rollout auto-new", ["auto-new"]),
+                                                ("stack-failed", "stack", ("in_progress", "failure"), "stack rollout auto-new", []),
+                                                ("declined", "stack", ("in_progress", "inactive"), "stack rollout auto-new", ["auto-old"]),
+                                                ("page", "page", ("in_progress", "success"), "page rollout auto-new", ["auto-old"]),
+                                                ("page-failed", "page", ("in_progress", "failure"), "page rollout auto-new", ["auto-old"])):
+        n = Rig(tmp / f"late-newer-{name}")
+        n.deployed(n.release, rollout="auto-old")
+        n.deployed(n.release, kind=kind, states=states, rollout="auto-new")
+        st = n.state()
+        st["deployments"][-1]["description"] = described
+        n.save(st)
+        if states[-1] == "failure":
+            n.issue("deploy-halt (failed): it exited 1 [rollout auto-new]", state="closed")
+        rc, out = n.go()
+        if rc != 0 or late_asked(n) != want:
+            problems.append(f"{name}: with a newer deployment the late check should ask about {want}, the last rollout whose play restarted the exchange: {rc} {late_asked(n)} {out[-300:]}")
+    return problems
+
+
 def not_an_ancestor(tmp):
     problems = []
     r = Rig(tmp / "ancestor")
@@ -1915,7 +2006,7 @@ def the_workflow_has_no_accept_input(tmp):
     return problems
 
 
-CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed,
+CASES = (halt_in_force, nothing_to_deploy, a_restart_after_the_rollout_closed_opens_a_halt_once, no_late_check_once_a_newer_rollout_began, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed,
          a_failed_upgrade_check_is_tried_once_more_then_named, a_push_run_from_another_release_is_dispatched_again,
          the_heads_own_check_is_waited_for_when_older_evidence_covers_it, a_red_first_run_and_a_green_second_one_leave_a_note,
          a_dispatch_the_api_does_not_list_yet_is_not_sent_again, a_check_that_has_not_started_in_an_hour_is_named_once,
@@ -1956,7 +2047,7 @@ def main():
     if fails:
         sys.exit(f"{fails} failed")
     print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue and ignores legacy plan halts; "
-          f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; finds the stack release across pages and never falls back once deployments exist; "
+          f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; asks once for the late reading of the last stack rollout and halts on a restart, a failed snapshot or an answer it cannot read, never holding a release for one that is not due; finds the stack release across pages and never falls back once deployments exist; "
           f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, ends 1 with no halt on failed CI evidence, starts one second upgrade check after a red one and names a second red one in a deploy-plan issue, never deploying, notes a red then green one in the payload, names a check not started in an hour and a 6 hour stream of merges, and is not stopped at W8 by a later merge's check; "
           f"deploys a reviewed stop with NOTE lines in the run log and payload and no issue and a kind/id/count deployment description, opens one deploy-plan issue per head and kind for a blocking stop or classifier error, fails the run without launching when a plan issue cannot be opened, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"records a rollout that declined before the play and dropped its own lock as inactive with no halt and retries it, opening or updating one non-blocking deploy-plan notice after three declines in a row of a head, while a failure at or after the play still halts; "
