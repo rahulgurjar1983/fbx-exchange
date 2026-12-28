@@ -1,6 +1,5 @@
 import argparse
 import contextlib
-import hashlib
 import http.client
 import json
 import os
@@ -12,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -43,23 +42,6 @@ NAMES = {
     "U16": "the exchange log has no error, panic or fatal line",
 }
 CHECK_IDS = list(NAMES)
-SNAPSHOT_NAMES = {
-    "U17": "with FBX_COMPRESSED_SNAPSHOTS unset (S1a) the new exchange started from the old release's snapshot at its old key",
-    "U18": "set to true (S1b) it started from the same snapshot, and its next hourly snapshot is a .z object alone",
-    "U19": "restarted, S1b started from that .z snapshot",
-    "U20": "rolled back to S1a (the setting unset) after the largest tail the hour allows, it started from the newest .z snapshot within START_BOUND and wrote its next hourly snapshot at the old key",
-    "U21": "every restart served within START_BOUND and kept each user's open orders and balance",
-    "U22": "the old release, rolled back below S1a, started from S1a's old-key snapshot, reading fewer journal rows than it covers, and served within START_BOUND with each user's state",
-}
-SNAPSHOT_CHECK_IDS = list(SNAPSHOT_NAMES)
-SWITCH_NAMES = {
-    "U23": "the new reader started from the encoding-5 switch fixture and kept it",
-    "U24": "the older reader refused the journal holding the switch, so the readers go first",
-    "U25": "with the switch's object missing the new reader passed it over and replayed across it",
-    "U26": "a recovery cut before the switch and one after it each started within the bound",
-    "U27": "with the switch's object missing and an encoding-4 snapshot before it, the new reader fell back to that snapshot and replayed across the switch",
-}
-SWITCH_CHECK_IDS = list(SWITCH_NAMES)
 PRUNE_NAMES = {
     "U28": "on a record format 2 journal the from release wrote an encoding-4 hourly snapshot, and this commit with FBX_PRUNED_SNAPSHOTS off (S2a) started from it",
     "U29": "with FBX_PRUNED_SNAPSHOTS=true (S2b) it started from the same snapshot and its next hourly snapshot record is encoding 5, the switch",
@@ -81,19 +63,8 @@ STEP_TOTAL_MAX_S = 7800
 STEP_SNAPSHOT_WAIT_S = 300
 TIME_DAEMONS = ("chrony.service", "chronyd.service", "systemd-timesyncd.service", "ntp.service", "ntpsec.service", "ptp4l.service", "phc2sys.service")
 SETTINGS_FILE = Path("deploy") / "aws" / "pilot-settings.json"
-SWITCH_FIXTURE = HERE / "switch_fixture.json"
-FALLBACK_FIXTURE = HERE / "switch_fallback_fixture.json"
-RETIMED_SAMPLE = HERE / "switch_retimed_sample.json"
-TIME_KEY = re.compile(r"_at$|time|scheduled|until|expir")
-SWITCH_GENERATION = "51" * 16
-PRE_S2A_READER = "431560dc8efe5f6056be168fec22f87339803cff"
-OLDER_REFUSAL = "fbx-exchange: the writer: replay at {}: a snapshot record of encoding 5 inside a record format 2 generation"
-REFUSAL_WAIT_S = 300
-STAGES = ("s1a", "s1b", "s1b_again", "rollback")
 BUCKET_SNAPSHOTS = "/data/fbx-journal/snapshots"
 SNAPSHOT_LEAD_S = 360
-ROLLBACK_LEAD_S = 120
-QUIET_S = 60
 
 
 class Refusal(Exception):
@@ -224,48 +195,6 @@ def start_line(at, compressed):
     return f"start: from the snapshot at {at}, 0 passed over; compressed snapshots {'on' if compressed else 'off'}"
 
 
-def judge_snapshots(f):
-    out = {i: [] for i in SNAPSHOT_CHECK_IDS}
-    st, bound = f["stages"], f["bound_s"]
-    old_seq, new_seq = f["old"].split(":")[1], f["new"].split(":")[1]
-    if st["s1a"]["line"] != start_line(f["old"], False):
-        out["U17"].append(f"the start said {st['s1a']['line']!r}")
-    if old_seq not in f["keys_old"]:
-        out["U17"].append(f"the old release's snapshot {old_seq} is not at its old key: {f['keys_old']}")
-    if st["s1b"]["line"] != start_line(f["old"], True):
-        out["U18"].append(f"the start said {st['s1b']['line']!r}")
-    if f["keys_new"] != [f"{new_seq}.z"]:
-        out["U18"].append(f"the next snapshot {new_seq} is at {f['keys_new']}, not at its .z key alone")
-    if st["s1b_again"]["line"] != start_line(f["new"], True):
-        out["U19"].append(f"the start said {st['s1b_again']['line']!r}")
-    if st["rollback"]["line"] != start_line(f["new"], False):
-        out["U20"].append(f"the start said {st['rollback']['line']!r}")
-    if not st["rollback"]["served_s"] < bound:
-        out["U20"].append(f"served {st['rollback']['served_s']:.1f} s after its process started, bound {bound:g} s")
-    tail = f["tail"]
-    if not tail["rows"] >= tail["seals"]:
-        out["U20"].append(f"its tail of {tail['rows']} records is shorter than the {tail['seals']} seals since the .z snapshot")
-    rolled_seq = f["rolled"].split(":")[1]
-    if f["keys_rolled"] != [rolled_seq]:
-        out["U20"].append(f"the rolled-back S1a's hourly snapshot {rolled_seq} is at {f['keys_rolled']}, not at its old key alone")
-    for name in STAGES:
-        if not st[name]["served_s"] < bound:
-            out["U21"].append(f"{name} served {st[name]['served_s']:.1f} s after its process started, bound {bound:g} s")
-        if not st[name]["state_same"]:
-            out["U21"].append(f"{name} changed a user's open orders or balance")
-    below = st["below"]
-    if not below["served_s"] < bound:
-        out["U22"].append(f"served {below['served_s']:.1f} s after its process started, bound {bound:g} s")
-    if not below["state_same"]:
-        out["U22"].append("it changed a user's open orders or balance")
-    read = below.get("rows_read")
-    if read is None:
-        out["U22"].append(f"the journal rows its start read were not counted: {below.get('rows_why') or 'no count'}")
-    elif not read < int(rolled_seq):
-        out["U22"].append(f"its start read {read} journal rows, not fewer than the {rolled_seq} its old-key snapshot covers: it replayed from the launch")
-    return out
-
-
 def judge_prune(f):
     out = {i: [] for i in PRUNE_CHECK_IDS}
     st, bound = f["stages"], f["bound_s"]
@@ -349,224 +278,6 @@ def report_prune(results):
     return sorted(i for i in PRUNE_CHECK_IDS if results[i])
 
 
-def report_snapshots(results):
-    for i in SNAPSHOT_CHECK_IDS:
-        print(f"{'FAIL' if results[i] else 'PASS'} snapshots {i} {SNAPSHOT_NAMES[i]}{': ' + '; '.join(results[i])[:400] if results[i] else ''}", flush=True)
-    return sorted(i for i in SNAPSHOT_CHECK_IDS if results[i])
-
-
-def switch_fixture():
-    doc = json.loads(SWITCH_FIXTURE.read_text())
-    records = doc["journal"]
-    switch = json.loads(records[2]["line"])["body"]
-    at = f"{switch['covers_gen']}:{switch['covers_seq']}"
-    return records, bytes.fromhex(doc["object"]), at, switch["covers_gen"], switch["covers_seq"]
-
-
-def switch_record():
-    line = json.loads(json.loads(SWITCH_FIXTURE.read_text())["journal"][2]["line"])
-    return f"{line['gen']}:{line['seq']}"
-
-
-def fallback_fixture():
-    doc = json.loads(FALLBACK_FIXTURE.read_text())
-    older = doc["older"]
-    obj = bytes.fromhex(older["object"])
-    if hashlib.sha256(obj).hexdigest() != older["sha256"]:
-        die(f"{FALLBACK_FIXTURE.name}: the older object does not hash to its sha256")
-    generation = json.loads(doc["journal"][0]["line"])["gen"]
-    return doc["journal"], obj, generation, older["covers_seq"], doc["switch"]["covers_seq"]
-
-
-def record_time(record):
-    return datetime.strptime(record["time"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
-
-
-def cbor(data, at=0):
-    head = data[at]
-    major, info = head >> 5, head & 31
-    at += 1
-    if info < 24:
-        n = info
-    elif info in (24, 25, 26, 27):
-        size = 1 << (info - 24)
-        n, at = int.from_bytes(data[at:at + size], "big"), at + size
-    else:
-        die(f"a snapshot object holds CBOR the retiming cannot read (major {major}, info {info})")
-    if major in (0, 1):
-        return (n if major == 0 else -1 - n), at
-    if major in (2, 3):
-        raw = data[at:at + n]
-        return (raw if major == 2 else raw.decode()), at + n
-    if major == 4:
-        items = []
-        for _ in range(n):
-            item, at = cbor(data, at)
-            items.append(item)
-        return items, at
-    if major == 5:
-        pairs = []
-        for _ in range(n):
-            key, at = cbor(data, at)
-            value, at = cbor(data, at)
-            pairs.append((key, value))
-        return pairs, at
-    if major == 6:
-        return cbor(data, at)
-    return {20: False, 21: True, 22: None}.get(info, n), at
-
-
-def unshifted_times(value, path=""):
-    found = []
-    pairs = value if isinstance(value, list) and all(isinstance(x, tuple) for x in value) else value.items() if isinstance(value, dict) else None
-    if pairs is not None:
-        for key, item in pairs:
-            name = f"{path}.{key}"
-            if isinstance(key, str) and TIME_KEY.search(key) and name not in (".time", ".book.launched_at") and item not in (None, [], {}):
-                found.append(name)
-            found += unshifted_times(item, name)
-    elif isinstance(value, list):
-        for item in value:
-            found += unshifted_times(item, path + "[]")
-    return found
-
-
-def retimed(records, objects, now):
-    for item in records:
-        found = unshifted_times(json.loads(item["line"]))
-        if found:
-            die(f"a fixture record holds a time the retiming does not shift: {found}")
-    for k, obj in objects.items():
-        decoded, end = cbor(obj)
-        found = unshifted_times(decoded)
-        if end != len(obj) or found:
-            die(f"the object of {k} holds a time the retiming does not shift: {found or 'trailing bytes'}")
-    first = json.loads(records[0]["line"])
-    last = json.loads(records[-1]["line"])
-    shift = timedelta(seconds=int(now) - 2 - int(record_time(last).timestamp()))
-    old_launch = int(record_time(first).timestamp() * 1_000_000).to_bytes(8, "big")
-    new_launch = int((record_time(first) + shift).timestamp() * 1_000_000).to_bytes(8, "big")
-    out, moved, hashes = [], {}, {}
-    for item in records:
-        record = json.loads(item["line"])
-        if json.dumps(record, sort_keys=True, separators=(",", ":")) != item["line"]:
-            die(f"a fixture line is not canonical JSON: {item['line'][:120]}")
-        record["time"] = (record_time(record) + shift).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        if out:
-            record["prev"] = out[-1]["hash"]
-        if record["kind"] == "snapshot":
-            k = record["body"]["covers_seq"]
-            obj = objects[k]
-            for old, new in ((bytes.fromhex(hashes[k][0]), bytes.fromhex(hashes[k][1])), (b"launched_at\x1b" + old_launch, b"launched_at\x1b" + new_launch)):
-                if obj.count(old) != 1:
-                    die(f"the object of {k} holds {obj.count(old)} copies of a value the retiming replaces, not one")
-                obj = obj.replace(old, new)
-            moved[k] = obj
-            record["body"]["digest"] = hashlib.sha256(obj).hexdigest()
-        line = json.dumps(record, sort_keys=True, separators=(",", ":"))
-        out.append({"line": line, "hash": hashlib.sha256(line.encode()).hexdigest()})
-        hashes[record["seq"]] = (item["hash"], out[-1]["hash"])
-    return out, moved
-
-
-def retimed_sample(now):
-    sample = {"now": now}
-    records, obj, _, _, seq = switch_fixture()
-    fallback, older, _, older_seq, switch_seq = fallback_fixture()
-    switch_object = bytes.fromhex(json.loads(FALLBACK_FIXTURE.read_text())["switch"]["object"])
-    for name, journal, objects in (("switch", records, {seq: obj}), ("fallback", fallback, {older_seq: older, switch_seq: switch_object})):
-        moved_journal, moved = retimed(journal, objects, now)
-        sample[name] = {"journal": moved_journal, "objects": {str(k): v.hex() for k, v in sorted(moved.items())}}
-    return sample
-
-
-def recovery_line(parent, generation):
-    record = json.loads(parent["line"])
-    at = datetime.strptime(record["time"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc) + timedelta(seconds=1)
-    body = {
-        "orphaned": [],
-        "parent_gen": record["gen"],
-        "parent_hash": parent["hash"],
-        "parent_seq": record["seq"],
-    }
-    wired = {
-        "account": None,
-        "body": body,
-        "fmt": record["fmt"],
-        "gen": generation,
-        "kind": "region_loss_recovery",
-        "prev": parent["hash"],
-        "seq": record["seq"] + 1,
-        "time": at.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-    }
-    line = json.dumps(wired, sort_keys=True, separators=(",", ":"))
-    return {"line": line, "hash": hashlib.sha256(line.encode()).hexdigest()}
-
-
-def older_refusal(switch_record):
-    return re.compile(re.escape(OLDER_REFUSAL.format(switch_record)) + r"(; .*)?")
-
-
-def judge_switch(f):
-    out = {i: [] for i in SWITCH_CHECK_IDS}
-    bound = f["bound_s"]
-    at = f["switch_at"]
-    from_switch = start_line(at, False)
-    switch = f["stages"]["switch"]
-    if switch["line"] != from_switch:
-        out["U23"].append(f"the start said {switch['line']!r}")
-    if not switch["served_s"] < bound:
-        out["U23"].append(f"served {switch['served_s']:.1f} s after its process started, bound {bound:g} s")
-    if not switch["serving"]:
-        out["U23"].append("it never served /v1/status")
-    old = f["stages"]["old"]
-    refusal = older_refusal(f["switch_record"])
-    if not any(refusal.fullmatch(line) for line in old["log"].splitlines()):
-        out["U24"].append(f"the older release's log has no line {refusal.pattern!r}: {old['log'][-300:]!r}")
-    if old["served"]:
-        out["U24"].append("the older release started its writer (a start line) on a journal holding the switch")
-    if old["exit_code"] == 0 and old["restarts"] == 0:
-        out["U24"].append(f"the older release never exited within {REFUSAL_WAIT_S} s")
-    missing = f["stages"]["missing"]
-    expected = f"start: from the launch, 1 passed over: {at} (the object is missing); compressed snapshots off"
-    if missing["line"] != expected:
-        out["U25"].append(f"the start said {missing['line']!r}")
-    if not missing["served_s"] < bound:
-        out["U25"].append(f"served {missing['served_s']:.1f} s after its process started, bound {bound:g} s")
-    if not missing["serving"]:
-        out["U25"].append("it never served /v1/status")
-    before = f["stages"]["before_cut"]
-    if before["line"] != "start: from the launch, 0 passed over; compressed snapshots off":
-        out["U26"].append(f"the cut before the switch's start said {before['line']!r}")
-    if not before["served_s"] < bound:
-        out["U26"].append(f"the cut before the switch served {before['served_s']:.1f} s, bound {bound:g} s")
-    if not before["serving"]:
-        out["U26"].append("the cut before the switch never served /v1/status")
-    after = f["stages"]["after_cut"]
-    if after["line"] != from_switch:
-        out["U26"].append(f"the cut after the switch's start said {after['line']!r}")
-    if not after["served_s"] < bound:
-        out["U26"].append(f"the cut after the switch served {after['served_s']:.1f} s, bound {bound:g} s")
-    if not after["serving"]:
-        out["U26"].append("the cut after the switch never served /v1/status")
-    fallback = f["stages"]["fallback"]
-    expected = (f"start: from the snapshot at {f['fallback_older']}, 1 passed over: {f['fallback_switch']} (the object is missing); "
-                "compressed snapshots off")
-    if fallback["line"] != expected:
-        out["U27"].append(f"the start said {fallback['line']!r}, not {expected!r}")
-    if not fallback["served_s"] < bound:
-        out["U27"].append(f"served {fallback['served_s']:.1f} s after its process started, bound {bound:g} s")
-    if not fallback["serving"]:
-        out["U27"].append("it never served /v1/status")
-    return out
-
-
-def report_switch(results):
-    for i in SWITCH_CHECK_IDS:
-        print(f"{'FAIL' if results[i] else 'PASS'} switch {i} {SWITCH_NAMES[i]}{': ' + '; '.join(results[i])[:400] if results[i] else ''}", flush=True)
-    return sorted(i for i in SWITCH_CHECK_IDS if results[i])
-
-
 def report(results, stage):
     for i in CHECK_IDS:
         print(f"{'FAIL' if results[i] else 'PASS'} {stage} {i} {NAMES[i]}{': ' + '; '.join(results[i]) if results[i] else ''}", flush=True)
@@ -614,15 +325,6 @@ def build(tree, context, tag, dockerfile=None):
     say(f"built {tag} in {time.monotonic() - t0:.0f} s")
 
 
-def build_older_reader(tmp, project):
-    tree = tmp / "older"
-    tree.mkdir()
-    export_tree(PRE_S2A_READER, tree)
-    tag = f"fbx-rehearsal-build:older-exchange-{project}"
-    build(tree, tree, tag, tree / "Dockerfile")
-    return {"fbx-exchange": tag}
-
-
 def export_tree(sha, dest):
     git_archive = subprocess.Popen(["git", "-C", str(ROOT), "archive", sha], stdout=subprocess.PIPE)
     r = subprocess.run(["tar", "-x", "-C", str(dest)], stdin=git_archive.stdout, capture_output=True, check=False)
@@ -650,10 +352,6 @@ def snapshot_every_s():
 def hour_wait(now, every, lead):
     remaining = every - now % every
     return remaining - lead if remaining >= lead else remaining + every - lead
-
-
-def rollback_wait(now, snapshot_at, every, lead):
-    return max(0, snapshot_at + every - lead - now)
 
 
 def step_boundary(now, every):
@@ -1135,62 +833,21 @@ class Rehearsal:
     def users_state(self):
         return {name: (u["orders_status"], u["orders"], u["balance_status"], u["balance"]) for name, u in self.measure()["users"].items()}
 
-    def quiet_counters(self, label):
-        r = self.compose("stop", "exchange", "front", timeout=900)
-        if r.returncode != 0:
-            die(f"{label}: stopping the exchange exited {r.returncode}: {r.stderr[-500:]}")
-        deadline = time.monotonic() + QUIET_S
-        sessions = ("SELECT count(*) FROM pg_stat_activity WHERE datname = 'journal' AND pid <> pg_backend_pid() "
-                    "AND backend_type IN ('client backend', 'autovacuum worker')")
-        while int(self.psql("journal", sessions)) > 0:
-            if time.monotonic() > deadline:
-                seen = self.psql("journal", "SELECT string_agg(backend_type || ' ' || coalesce(usename, '') || ' ' || coalesce(application_name, '') || ' '"
-                                 " || left(coalesce(query, ''), 80), '; ') FROM pg_stat_activity WHERE datname = 'journal' AND pid <> pg_backend_pid()")
-                die(f"{label}: journal sessions were still open {QUIET_S} s after the exchange stopped: {seen}")
-            self.sleep(0.5)
-        last = None
-        while True:
-            now = self.journal_counters()
-            if now == last:
-                return now
-            if time.monotonic() > deadline:
-                die(f"{label}: the journal's read counters still moved {QUIET_S} s after the exchange stopped")
-            last = now
-            self.sleep(1)
-
-    def journal_counters(self):
-        line = self.psql("journal", "SELECT t.seq_tup_read + coalesce(t.idx_tup_fetch, 0) || '|' || coalesce(d.stats_reset::text, '') || '|' || "
-                         "coalesce(to_jsonb(t) ->> 'stats_reset', '') || '|' || (t.autovacuum_count + t.autoanalyze_count) "
-                         "FROM pg_stat_user_tables t, pg_stat_database d WHERE t.schemaname = 'public' AND t.relname = 'journal' AND d.datname = 'journal'")
-        rows, db_reset, table_reset, auto = line.split("|")
-        return {"rows": int(rows), "db_reset": db_reset or None, "table_reset": table_reset or None, "autovacuum": int(auto)}
-
-    def wait_for_the_tail(self, snapshot_at):
-        every = snapshot_every_s()
-        wait = rollback_wait(int(self.clock()), snapshot_at, every, ROLLBACK_LEAD_S)
-        self.say(f"the rollback to S1a takes the largest tail the hourly schedule allows: it waits {wait} s, to {ROLLBACK_LEAD_S} s before the next hourly snapshot")
-        self.sleep(wait)
-
     def recreate(self, label, required=True):
         for service in ("exchange", "front"):
             r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", service, timeout=900)
             if r.returncode != 0 and required:
                 die(f"{label}: recreating the {service} exited {r.returncode}: {r.stderr[-500:]}")
 
-    def restage(self, images, compressed, label, count_reads=False, users=True, pruned=False):
-        held = self.users_state() if users else None
+    def restage(self, images, label, pruned):
+        held = self.users_state()
         for name, ref in images.items():
             self.tag(name, ref)
-        if compressed:
-            self.env["FBX_COMPRESSED_SNAPSHOTS"] = "true"
-        else:
-            self.env.pop("FBX_COMPRESSED_SNAPSHOTS", None)
         if pruned:
             self.env["FBX_PRUNED_SNAPSHOTS"] = "true"
         else:
             self.env.pop("FBX_PRUNED_SNAPSHOTS", None)
         self.stack.env = self.env
-        read_before = self.quiet_counters(label) if count_reads else None
         self.recreate(label)
         deadline = time.monotonic() + 900
         while self.markets()[0] != 200:
@@ -1201,49 +858,9 @@ class Rehearsal:
         served = time.time() - self.started_at()
         while self.serving() != 200 and time.monotonic() < deadline:
             time.sleep(0.5)
-        stage = {"line": self.start_said(), "served_s": served}
-        if count_reads:
-            after = self.quiet_counters(label)
-            stage["rows_read"], stage["rows_why"] = None, None
-            if (after["db_reset"], after["table_reset"]) != (read_before["db_reset"], read_before["table_reset"]) or after["rows"] < read_before["rows"]:
-                stage["rows_why"] = f"the statistics were reset between the counts: {read_before} then {after}"
-            elif after["autovacuum"] != read_before["autovacuum"]:
-                stage["rows_why"] = f"autovacuum ran on journal between the counts: {read_before} then {after}"
-            else:
-                stage["rows_read"] = after["rows"] - read_before["rows"]
-            say(f"{label}: the journal table's seq_tup_read + idx_tup_fetch rose {stage['rows_read']} over its start and run until stopped"
-                + (f"; no count: {stage['rows_why']}" if stage["rows_why"] else ""))
-            r = self.compose("up", "-d", "--no-build", "--no-deps", "exchange", "front", timeout=900)
-            if r.returncode != 0:
-                die(f"{label}: starting the exchange again exited {r.returncode}: {r.stderr[-500:]}")
-            while (self.markets()[0] != 200 or self.serving() != 200) and time.monotonic() < deadline + 900:
-                time.sleep(0.5)
-        stage["state_same"] = self.users_state() == held if users else None
+        stage = {"line": self.start_said(), "served_s": served, "state_same": self.users_state() == held}
         say(f"{label}: served {served:.1f} s after its process started; {stage['line']}")
         return stage
-
-    def snapshot_stages(self, from_images, to_images, bound, carried, before, after):
-        old_at, old_seq = self.old_snapshot
-        same = all((after["users"][n]["orders"], after["users"][n]["balance"]) == (b["orders"], b["balance"]) for n, b in before["users"].items())
-        f = {"old": old_at, "bound_s": bound, "keys_old": self.snapshot_keys(old_seq),
-             "stages": {"s1a": {"line": self.start_said(), "served_s": carried["from_start_s"], "state_same": same}}}
-        f["stages"]["s1b"] = self.restage(to_images, True, "S1b")
-        new_at, new_seq = self.wait_snapshot(old_seq)
-        seen = int(self.clock())
-        say(f"S1b wrote its hourly snapshot of {new_at}")
-        f["new"], f["keys_new"] = new_at, self.snapshot_keys(new_seq)
-        f["stages"]["s1b_again"] = self.restage(to_images, True, "S1b restarted")
-        self.wait_for_the_tail(seen)
-        head = int(self.psql("journal", "SELECT max(seq) FROM journal"))
-        seals = int((self.clock() - seen) * 1000 // int(self.env["FBX_SEAL_INTERVAL_MS"]))
-        f["tail"] = {"rows": head - new_seq, "seals": seals}
-        say(f"the rollback's tail: {head - new_seq} records after the .z snapshot, {seals} seals since it was seen")
-        f["stages"]["rollback"] = self.restage(to_images, False, "rolled back to S1a")
-        rolled_at, rolled_seq = self.wait_snapshot(new_seq)
-        say(f"the rolled-back S1a wrote its hourly snapshot of {rolled_at}")
-        f["rolled"], f["keys_rolled"] = rolled_at, self.snapshot_keys(rolled_seq)
-        f["stages"]["below"] = self.restage(from_images, False, "rolled back below S1a", count_reads=True)
-        return report_snapshots(judge_snapshots(f))
 
     def pilot_settings(self, release):
         self.env["FBX_COMPRESSED_SNAPSHOTS"] = "true" if self.settings[release] else "false"
@@ -1351,7 +968,7 @@ class Rehearsal:
         return report_rollback(judge_rollback(f))
 
     def prune_restage(self, images, label, pruned):
-        stage = self.restage(images, False, label, pruned=pruned)
+        stage = self.restage(images, label, pruned)
         stage["pruned"] = self.pruned_said()
         return stage
 
@@ -1371,125 +988,6 @@ class Rehearsal:
         f["rolled"], f["rolled_format"] = rolled_at, self.snapshot_record(rolled_seq)[0]
         say(f"the rolled-back S2a wrote its hourly snapshot of {rolled_at} in encoding {f['rolled_format']}")
         return report_prune(judge_prune(f))
-
-    def switch_load(self, records):
-        self.compose("stop", "exchange", "front", timeout=900)
-        self.psql("journal", "TRUNCATE journal, segment")
-        changed = self.psql("journal", "UPDATE archive_walk SET through = 0, through_generation = NULL, through_hash = NULL, breach_first = NULL, "
-                            "breach_generation = NULL, breach = NULL WHERE id = 1 RETURNING id")
-        if changed != "1":
-            die(f"the archive walk reset changed {changed!r}, not its one row (V19 inserts it)")
-        r = self.mc("rm", "--recursive", "--force", "local/fbx-journal")
-        if r.returncode != 0:
-            die(f"the bucket's earlier objects were not hidden: {r.stderr[-300:]}")
-        listed = self.mc("ls", "local/fbx-journal/")
-        if listed.returncode != 0:
-            die(f"the bucket could not be listed: {listed.stderr[-300:]}")
-        beside = set(re.findall(r"\s([0-9a-f]{32})/$", listed.stdout, re.M))
-        own = json.loads(records[0]["line"]).get("gen")
-        beside |= {own} if own else set()
-        self.env["FBX_LAUNCH_BESIDE"] = ",".join(sorted(beside))
-        self.stack.env = self.env
-        extra = str(HERE / "upgrade_rehearsal.switch.compose.yaml")
-        if extra not in self.pil.FILES:
-            self.pil.FILES += ["-f", extra]
-        deadline = time.monotonic() + 90
-        epoch = None
-        while time.monotonic() < deadline:
-            try:
-                epoch = self.psql("journal", "SELECT fbx_acquire('switch-rehearsal', 120000)")
-                break
-            except SystemExit:
-                time.sleep(2)
-        if epoch is None:
-            die("the switch rehearsal could not take the lease after the exchange stopped")
-        lines = ", ".join("'" + record["line"].replace("'", "''") + "'" for record in records)
-        self.psql("journal", f"SELECT fbx_append({epoch}, ARRAY[{lines}]::text[])")
-        self.psql("journal", f"SELECT fbx_release({epoch})")
-
-    def mc(self, *args):
-        container = f"{self.project}-minio-1"
-        envs = dict(line.split("=", 1) for line in docker("inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", container).stdout.splitlines() if "=" in line)
-        if "MINIO_ROOT_USER" not in envs or "MINIO_ROOT_PASSWORD" not in envs:
-            die(f"the minio container names no root credentials: {sorted(envs)}")
-        host = f"http://{envs['MINIO_ROOT_USER']}:{envs['MINIO_ROOT_PASSWORD']}@127.0.0.1:9000"
-        return docker("exec", "-e", f"MC_HOST_local={host}", container, "mc", *args)
-
-    def switch_object(self, obj, generation, seq, put=True):
-        container = f"{self.project}-minio-1"
-        key = f"snapshots/{generation}/{seq:020}"
-        if put:
-            with tempfile.NamedTemporaryFile(delete=False) as handle:
-                handle.write(obj)
-                local = handle.name
-            os.chmod(local, 0o644)
-            copied = docker("cp", local, f"{container}:/tmp/switch-object")
-            if copied.returncode != 0:
-                die(f"the switch object did not reach the minio container: {copied.stderr[-300:]}")
-            r = self.mc("cp", "/tmp/switch-object", f"local/fbx-journal/{key}")
-        else:
-            r = self.mc("rm", f"local/fbx-journal/{key}")
-        if r.returncode != 0:
-            die(f"the switch object at {key} was not {'put' if put else 'removed'}: {r.stderr[-300:]}")
-
-    def switch_reader(self, images, label):
-        stage = self.restage(images, False, label, users=False)
-        stage["serving"] = self.serving() == 200
-        return stage
-
-    def switch_refusal(self, images, label):
-        for name, ref in images.items():
-            self.tag(name, ref)
-        self.env.pop("FBX_COMPRESSED_SNAPSHOTS", None)
-        self.stack.env = self.env
-        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", timeout=900)
-        if r.returncode != 0:
-            die(f"{label}: recreating the exchange exited {r.returncode}: {r.stderr[-500:]}")
-        deadline = self.monotonic() + REFUSAL_WAIT_S
-        stage = {"log": "", "served": False, "exit_code": 0, "restarts": 0}
-        while True:
-            logs = docker("logs", self.exchange)
-            stage["log"] = logs.stdout + "\n" + logs.stderr
-            state = docker("inspect", "-f", "{{.State.Running}}|{{.State.ExitCode}}|{{.RestartCount}}", self.exchange).stdout.strip().split("|")
-            if len(state) != 3:
-                die(f"{label}: unreadable container state {state!r}")
-            exited = state[0] == "false" and int(state[1]) != 0
-            stage["exit_code"] = int(state[1]) if exited else stage["exit_code"]
-            stage["restarts"] = int(state[2])
-            stage["served"] = any(line.startswith("start: ") for line in stage["log"].splitlines())
-            refused = any(older_refusal(switch_record()).fullmatch(line) for line in stage["log"].splitlines())
-            if self.monotonic() >= deadline:
-                break
-            self.sleep(1)
-        self.compose("stop", "exchange", timeout=900)
-        say(f"{label}: refusal line {'seen' if refused else 'not seen'}, served {stage['served']}, exit {stage['exit_code']}, restarts {stage['restarts']}")
-        return stage
-
-    def switch_stages(self, older_images, to_images, bound):
-        records, obj, at, generation, seq = switch_fixture()
-        records, moved = retimed(records, {seq: obj}, self.clock())
-        obj = moved[seq]
-        f = {"bound_s": bound, "switch_at": at, "switch_record": switch_record(), "stages": {}}
-        self.switch_load(records)
-        self.switch_object(obj, generation, seq)
-        f["stages"]["switch"] = self.switch_reader(to_images, "the switch fixture")
-        f["stages"]["old"] = self.switch_refusal(older_images, "the older reader")
-        self.switch_object(obj, generation, seq, put=False)
-        f["stages"]["missing"] = self.switch_reader(to_images, "the switch object missing")
-        self.switch_load(records[:2] + [recovery_line(records[1], SWITCH_GENERATION)])
-        f["stages"]["before_cut"] = self.switch_reader(to_images, "a recovery cut before the switch")
-        self.switch_load(records[:3] + [recovery_line(records[2], SWITCH_GENERATION)])
-        self.switch_object(obj, generation, seq)
-        f["stages"]["after_cut"] = self.switch_reader(to_images, "a recovery cut after the switch")
-        fallback, older, fallback_gen, older_seq, switch_seq = fallback_fixture()
-        switch_object = bytes.fromhex(json.loads(FALLBACK_FIXTURE.read_text())["switch"]["object"])
-        fallback, moved = retimed(fallback, {older_seq: older, switch_seq: switch_object}, self.clock())
-        older = moved[older_seq]
-        f["fallback_older"], f["fallback_switch"] = f"{fallback_gen}:{older_seq}", f"{fallback_gen}:{switch_seq}"
-        self.switch_load(fallback)
-        self.switch_object(older, fallback_gen, older_seq)
-        f["stages"]["fallback"] = self.switch_reader(to_images, "the switch object missing, an encoding-4 snapshot before it")
-        return report_switch(judge_switch(f))
 
     def tag(self, name, ref):
         r = docker("tag", ref, f"{name}:{self.project}")
@@ -1571,8 +1069,6 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--plants", action="store_true")
     parser.add_argument("--from", dest="from_sha")
-    parser.add_argument("--snapshots", action="store_true")
-    parser.add_argument("--switch", action="store_true")
     parser.add_argument("--prune", action="store_true")
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--record", metavar="DIR")
@@ -1580,13 +1076,9 @@ def main():
     parser.add_argument("--settings-before", metavar="FILE")
     parser.add_argument("--settings-after", metavar="FILE")
     args = parser.parse_args()
-    if args.plants and args.snapshots:
-        die("--plants and --snapshots are separate runs: the plants change the state the snapshot stages compare")
-    if args.switch and (args.plants or args.snapshots):
-        die("--switch is a separate run: it truncates the journal the other stages compare")
-    if args.prune and (args.plants or args.snapshots or args.switch):
+    if args.prune and args.plants:
         die("--prune is a separate run: it launches a record format 2 journal")
-    if args.rollback and (args.plants or args.snapshots or args.switch or args.prune):
+    if args.rollback and (args.plants or args.prune):
         die("--rollback is a separate run: it steps the clock")
     clock = HostedClock() if args.rollback else None
     if args.record and not (args.play_log and args.settings_before and args.settings_after):
@@ -1628,11 +1120,6 @@ def main():
         from_images = {"fbx-exchange": f"{pre}from-exchange-{project}", "fbx-front": f"{pre}from-front-{project}",
                        "fbx-minio": f"{pre}minio-{project}", "fbx-chrony": f"{pre}chrony-{project}"}
         to_images = {"fbx-exchange": f"{pre}to-exchange-{project}", "fbx-front": f"{pre}to-front-{project}"}
-        older_images = {}
-        if args.switch:
-            if git(ROOT, "merge-base", "--is-ancestor", PRE_S2A_READER, head)[0] != 0:
-                die(f"the older reader {PRE_S2A_READER} is not an ancestor of {head} in this clone; fetch the history")
-            older_images = build_older_reader(tmp, project)
         secrets_dir, fixture, invites_dir, keys = tmp / "secrets", tmp / "fixture", tmp / "invites", tmp / "keys"
         for d in (fixture, invites_dir, keys):
             d.mkdir(mode=0o700)
@@ -1653,7 +1140,7 @@ def main():
             env.pop(v, None)
         if args.prune:
             env["FBX_PRUNE_TERMS"] = str(launch_terms(tmp))
-        r = Rehearsal(pil, k, project, env, invites, keys, args.plants, args.snapshots or args.prune)
+        r = Rehearsal(pil, k, project, env, invites, keys, args.plants, args.prune)
         r.funded = not args.prune
         if args.rollback:
             r.hosted, r.settings = clock, {"from": pilot_compressed(from_tree), "to": pilot_compressed(ROOT)}
@@ -1664,14 +1151,6 @@ def main():
                 die(f"the upgrade turned {results} red")
             if args.plants:
                 r.run_plants(after, carried, bound)
-            if args.snapshots:
-                red = r.snapshot_stages(from_images, to_images, bound, carried, before, after)
-                if red:
-                    die(f"the snapshot stages turned {red} red")
-            if args.switch:
-                red = r.switch_stages(older_images, to_images, bound)
-                if red:
-                    die(f"the switch stages turned {red} red")
             if args.prune:
                 red = r.prune_stages(to_images, bound, before, after, carried)
                 if red:
@@ -1689,12 +1168,10 @@ def main():
                 rollout_play_truth.record(args.record, Path(args.play_log).read_text(), Path(args.settings_before).read_text(),
                                           Path(args.settings_after).read_text())
                 say(f"recorded the play's changed tasks and the before and after settings in {args.record}")
-            for ref in [*from_images.values(), *to_images.values(), *older_images.values()]:
+            for ref in [*from_images.values(), *to_images.values()]:
                 docker("rmi", ref)
             r.teardown()
     say(f"RESULT PASS: from {from_sha[:12]} to {to[:12]}, {len(CHECK_IDS)} checks green" + (f", {len(PLANTS)} planted breaks red as declared" if args.plants else "")
-        + (f", {len(SNAPSHOT_CHECK_IDS)} snapshot checks green" if args.snapshots else "")
-        + (f", {len(SWITCH_CHECK_IDS)} switch checks green" if args.switch else "")
         + (f", {len(PRUNE_CHECK_IDS)} prune checks green" if args.prune else "")
         + (f", {len(ROLLBACK_CHECK_IDS)} rollback checks green in {(time.monotonic() - t0) / 60:.1f} min" if args.rollback else ""))
 

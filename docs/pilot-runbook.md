@@ -941,7 +941,9 @@ hand on an idle box: `python3 -I check/upgrade_rehearsal.py --plants` (not betwe
 
 ### Automatic deploys: every merge to main deploys itself
 
-Every push to `main` runs CI in full. When CI or `upgrade-snapshots` ends green on `main`, and every
+Every push to `main` runs CI in full and, beside it, `upgrade-snapshots`: the rollback check
+(`check/upgrade_rehearsal.py --rollback`, about 15 to 25 minutes on a GitHub-hosted runner) from the
+release the pilot runs at that moment to the merged commit. When CI or `upgrade-snapshots` ends green on `main`, and every
 15 minutes, `.github/workflows/deploy-pilot.yml` runs `deploy/aws/auto-deploy.sh` on the runner
 labelled `fbx-deploy`. Runs go one at a time. Merges that land during a deploy collapse into the
 newest commit, so not every commit between them is deployed. The script:
@@ -970,12 +972,15 @@ newest commit, so not every commit between them is deployed. The script:
   of the deployment history, and passes `--page-live` only when it names a page release;
 - for a stack change, deploys only when `needs-snapshots` answers `no`: a fresh green snapshot run
   covers the change, or no run does and the pilot's release holds the same engine (the same exchange
-  image sources, migrations, data services and settings files). On `yes`: a snapshot run on
-  the head that is queued or running prints `WAIT`. If the newest finished run failed or was
-  cancelled, the run ends 1. A successful run that this deploy started, still within the 36-hour
-  freshness limit, but that still does not cover the release also ends the run 1. Otherwise one new
-  run starts and the run prints `WAIT`; that includes a successful dispatch that is now older than
-  the freshness limit. Then the stack needs the CI evidence gate;
+  image sources, migrations, data services and settings files). A snapshot run on the head that is
+  queued or running prints `WAIT` first, whatever the answer. On `yes`, one new run starts and
+  prints `WAIT` when the head has no run, its newest one failed or was cancelled, it upgraded from
+  a release the pilot has left, or it is older than the 36-hour freshness limit. After a second
+  failed or cancelled run on the same head the run prints `PLAN upgrade-check`, opens one
+  `deploy-plan` issue naming both runs and starts no third: a pull request removes the cause, or, for a
+  fault of the runner, a person starts one more with `gh workflow run upgrade-snapshots.yml --ref main`,
+  and a green one lets the head deploy. A green run started since the pilot moved that still does not
+  cover the release ends the run 1. Then the stack needs the CI evidence gate;
 - pending CI prints `WAIT`; failed CI ends the run 1 with no halt, so a later green commit may deploy;
 - asks `pilot-rollout.sh <id> idle`, which runs only the box checks. A busy box prints
   `WAIT idle <code>` (`timeshift-window`, `timeshift`, `io-pressure`, `containers`, `horizon` or

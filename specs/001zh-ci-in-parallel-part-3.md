@@ -97,6 +97,14 @@ and walks the archive. The two releases then hold one reader and one writer, so 
 newest run on that engine, or a file, lock or commit that cannot be read, still needs a run. A run cancelled
 before its job started is no evidence either way.
 
+Since 2026-12-28 `upgrade-snapshots` is the rollback check (plan 1zv section 2a), started by each push to
+`main` on a hosted runner, beside CI. It stays out of `ci.yml` because it judges a pair of releases: when the
+pilot moves, only this check runs again. A commit's snapshot digest holds the workflow file, so no run of the
+old 6-hour workflow covers a commit with the new one, or the reverse; and a green run ends the block of a red
+one on the same engine only when both the candidate and that run's commit hold the same workflow. The head's
+own run is waited for even when older evidence covers it, since a red end after the rollout began would stop it
+at W8 with a halt. A red run gets one second run, then a `deploy-plan` issue; a second red never passes.
+
 Journal and snapshot format paths, listed once as `FORMAT_PATHS` in `check/ci_release_evidence.py`, each a
 file or a directory prefix: `crates/fbx-journal` (record kinds, chain, segments), `crates/fbx-server/src`
 (the writer, snapshot encodings 3 and 4, restore, replay, and the book and ledgers a snapshot holds),

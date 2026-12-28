@@ -119,6 +119,7 @@ newest=yes
 any=no
 last_any=""
 last_stack=""
+stack_at=""
 live_kind=""
 resolved=no
 streak=yes
@@ -143,7 +144,10 @@ if s and s[0]["state"] == "inactive" and re.match(r"declined [a-z0-9-]+ at [A-Z0
         pass
 for x in s:
     if x["state"] == "success":
-        print("success " + ((x.get("description") or "").split(" ") + [""])[0])' 2>/dev/null)" || stop "the statuses of deployment $dep are not a list"
+        kind = ((x.get("description") or "").split(" ") + [""])[0]
+        print("success " + kind)
+        if kind == "stack":
+            print("stack-at " + (x.get("created_at") or ""))' 2>/dev/null)" || stop "the statuses of deployment $dep are not a list"
     grep -qx declined <<<"$states" || any=yes
     if [ "$newest" = yes ] && ! grep -qx declined <<<"$states"; then
       newest=no
@@ -186,7 +190,7 @@ What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh
       last_any="$sha"
       if grep -qx 'success stack' <<<"$states"; then live_kind=stack; else live_kind=page; fi
     fi
-    if [ -z "$last_stack" ] && grep -qx 'success stack' <<<"$states"; then last_stack="$sha"; fi
+    if [ -z "$last_stack" ] && grep -qx 'success stack' <<<"$states"; then last_stack="$sha"; stack_at="$(sed -n 's/^stack-at //p' <<<"$states" | head -n 1)"; fi
     if [ -n "$last_stack" ] && [ -n "$last_any" ]; then break 2; fi
   done 3<<<"$listed"
   page=$((page + 1))
@@ -373,7 +377,26 @@ if [ "$kind" = page ]; then
   esac
 fi
 
+second_red() {
+  local red url
+  url="${run_url%/actions/runs/*}/actions/runs"
+  red="$(awk -v u="$url" '$1 == "completed" && $2 != "success" { print "- " $2 ": " u "/" $4 }' <<<"$runs")"
+  [ "$(wc -l <<<"$red")" -ge 2 ] || return 1
+  echo "PLAN upgrade-check"
+  deploy_plan "${to:0:12}" "deploy-plan: ${to:0:12} failed the upgrade check twice" "reason: upgrade-check (upgrade-snapshots did not end green on this head, nor did its one automatic second run; there is no third)
+commit: $to (from $from)
+runs, newest first:
+$red
+
+The way on is a pull request that removes the cause. If the runs show a fault of the runner or the network, start one more by hand on this head: gh workflow run upgrade-snapshots.yml --ref main. A green one lets the head deploy."
+}
 stack_evidence() {
+  runs="$(api "$repo/actions/workflows/upgrade-snapshots.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
+import json, sys
+for r in json.load(sys.stdin)["workflow_runs"]:
+    if r.get("head_branch") == "main" and r.get("event") in ("push", "workflow_dispatch"):
+        print(r["status"], r.get("conclusion") or "none", r["event"], r["id"], r.get("updated_at") or "none", r.get("created_at") or "none")' 2>/dev/null)" || stop "the upgrade-snapshots runs answer has no workflow_runs list"
+  if grep -qvE '^(completed |$)' <<<"$runs"; then echo "WAIT upgrade-snapshots running"; exit 0; fi
   set +e
   needs="$(cd "$root" && python3 -I check/ci_release_evidence.py needs-snapshots "$from" "$to" 2>/dev/null)"
   rc=$?
@@ -382,16 +405,12 @@ stack_evidence() {
   case "$needs" in
     no | "no "*) say "snapshot evidence: no new run needed" ;;
     yes | "yes "*)
-      runs="$(api "$repo/actions/workflows/upgrade-snapshots.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
-import json, sys
-for r in json.load(sys.stdin)["workflow_runs"]:
-    print(r["status"], r.get("conclusion") or "none", r.get("event") or "none", r["id"], r.get("updated_at") or "none")' 2>/dev/null)" || stop "the upgrade-snapshots runs answer has no workflow_runs list"
-      if grep -qE '^(queued|in_progress|waiting|requested|pending) ' <<<"$runs"; then echo "WAIT upgrade-snapshots running"; exit 0; fi
-      newest="$(grep -E '^completed ' <<<"$runs" | head -n 1)" || true
-      if [ -n "$newest" ]; then
-        read -r _ conclusion event run_id ended <<<"$newest"
-        [ "$conclusion" = success ] || stop "upgrade-snapshots ended $conclusion on $to (run $run_id); it is not started again for this commit"
-        if [ "$event" = workflow_dispatch ]; then
+      if [ -n "$runs" ]; then
+        read -r _ conclusion event run_id ended created <<<"$(head -n 1 <<<"$runs")"
+        if [ "$conclusion" != success ]; then
+          if second_red; then exit 0; fi
+          say "upgrade-snapshots run $run_id ended $conclusion on $to; its one second run starts now"
+        elif [ "$event" = workflow_dispatch ] && [[ ! "$created" < "$stack_at" ]]; then
           [ "$ended" != none ] || stop "upgrade-snapshots run $run_id, started for $to, succeeded with no end time; its age cannot be judged, so it is not started again"
           ended_at="$(date -u -d "$ended" +%s 2>/dev/null)" || stop "upgrade-snapshots run $run_id on $to has an unreadable end time; it is not started again"
           fresh="$(cd "$root" && python3 -I -B -c 'import sys; sys.path.insert(0, "check"); from ci_release_evidence import FRESH_S; print(FRESH_S)' 2>/dev/null)" || stop "could not read the snapshot freshness limit from check/ci_release_evidence.py"

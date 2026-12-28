@@ -1,13 +1,15 @@
 name: upgrade-snapshots
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: upgrade-snapshots
+  group: upgrade-snapshots-${{ github.sha }}
   cancel-in-progress: false
 
 defaults:
@@ -17,8 +19,8 @@ defaults:
 jobs:
   upgrade-snapshots:
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, fbx-aux]
-    timeout-minutes: 660
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     permissions:
       contents: read
       deployments: read
@@ -28,12 +30,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
-        timeout-minutes: 1
-        run: check/ci_slot.sh
-      - name: remove what an earlier cancelled run of this repo left (spec 1f)
+      - name: free disk by removing preinstalled toolchains this job never uses (Android SDK, .NET, Haskell, CodeQL, Boost), the plain rm -rf rust-lang/rust's own CI uses
         timeout-minutes: 5
-        run: check/ci_cleanup.sh
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        timeout-minutes: 5
+        run: check/ci_docker_mirror.sh
       - name: the release the pilot runs, from its last successful stack deployment (deploy/aws/pilot-release only before the first deployment)
         timeout-minutes: 5
         env:
@@ -44,16 +49,5 @@ jobs:
           echo "upgrade from $said"
           echo "::notice title=upgrade-from::$from"
           echo "FBX_UPGRADE_FROM=$from" >> "$GITHUB_ENV"
-      - name: the snapshot forms across releases, started a lead before the hour, three hourly snapshots and an hour's tail (plan 1zz S1, U17-U22)
-        timeout-minutes: 280
-        run: python3 -I check/upgrade_rehearsal.py --snapshots --from "$FBX_UPGRADE_FROM"
-      - name: the encoding-5 switch fixture, the older reader's refusal, the missing object and a recovery on either side (plan 1zz S2a, U23-U26)
-        timeout-minutes: 60
-        run: python3 -I check/upgrade_rehearsal.py --switch --from "$FBX_UPGRADE_FROM"
-      - name: the switch made by S2b on a record format 2 journal, its restart and the rollback to S2a, each with its hourly snapshot (plan 1zz S2b row 7, U28-U32)
-        timeout-minutes: 280
-        run: python3 -I check/upgrade_rehearsal.py --prune --from "$FBX_UPGRADE_FROM"
-      - name: remove what this run started, even when it was cancelled (spec 1f)
-        if: always()
-        timeout-minutes: 5
-        run: check/ci_cleanup.sh
+      - name: the pilot's release and this commit open each other's data, forward and after a rollback, with the hours stepped (plan 1zv section 2a, U33-U36)
+        run: python3 -I check/upgrade_rehearsal.py --rollback --from "$FBX_UPGRADE_FROM"

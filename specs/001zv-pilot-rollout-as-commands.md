@@ -86,6 +86,12 @@ The clock is set only on a GitHub-hosted runner with the exchange and the front 
 2 h 10 min in total, and is set back from the uptime however the run ends. Not covered: record format 2,
 the pilot's journal size, the rollout's play, its host and older compose files.
 
+`upgrade-snapshots.yml` runs it alone on each push to `main`, from the release `pilot_release.py` names, read
+before the first step of the clock. It takes the place of `--snapshots` (U17 to U22) and `--switch` (U23 to
+U27), both deleted: the pilot's journal is record format 1 with compressed snapshots on, and
+`crates/fbx-server/tests/writer.rs` keeps the switch fixtures. `--prune` (U28 to U32) stays for the pull
+request that turns pruning on, which must add it to the workflow.
+
 ## 3. PR 2: one command
 
 `pilot-rollout.sh <id> all <commit> <input>` runs journaled, resumable steps in the order above

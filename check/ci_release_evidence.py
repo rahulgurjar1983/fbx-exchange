@@ -215,7 +215,7 @@ class Tree:
                 text = self.read([oid])[0].decode()
             except UnicodeDecodeError:
                 text = ""
-            said = set(words(path, text))
+            said = {w.lstrip("-") for w in words(path, text)}
             tree_like = path.endswith((".yaml", ".yml")) or posixpath.basename(path).endswith("Dockerfile")
             files = {c for w in said for c in candidates(path, w)}
             dirs = [c for w in said if tree_like and w.startswith(".") for c in candidates(path, w)]
@@ -293,9 +293,11 @@ class Tree:
             raise GitError(f"{sha}: the Dockerfile builds or copies more than this script can place")
         copied = self.references("Dockerfile", entries["Dockerfile"][1])[0] - {"crates"}
         chosen = {p for p in entries if not under(p, NOT_ENGINE) and p not in outside and not separate_target(p)}
-        for path in [p for p in chosen if posixpath.basename(p).startswith("compose.")]:
-            files, dirs, _, _ = self.references(path, entries[path][1])
-            copied |= {c for c in (*files, *dirs) if under(c, TOOLING)}
+        queue = {p for p in chosen if posixpath.basename(p).startswith("compose.")}
+        while queue:
+            named = {c for p in queue for part in self.references(p, entries[p][1])[:2] for c in part if under(c, TOOLING)} - copied
+            copied |= named
+            queue = {c for c in named if c in entries and c.endswith((".yaml", ".yml"))}
         chosen |= {p for p in entries if under(p, copied) or ENGINE_TOOLING.fullmatch(p)}
         queue = chosen
         while queue := {p for p in queue if under(p, ["crates"]) and p.endswith((".rs", ".toml"))}:
@@ -303,7 +305,10 @@ class Tree:
             computed = sorted(p for p in queue if p.endswith(".rs") and RUST_COMPUTED.search(self.text(sha, p) or "include!("))
             if computed:
                 raise GitError(f"{sha}: {listed(computed)} cannot be read or includes a file by a computed name")
-            queue = {f for p in queue for f in self.references(p, entries[p][1])[0] if f in entries} - chosen
+            named = {f for p in queue for f in self.references(p, entries[p][1])[0]}
+            targets = {"/".join(f.split("/")[:3]) for p in queue if p.endswith(".rs") for f in self.references(p, entries[p][1])[0]
+                       if separate_target(f + "/") and (f.endswith(".rs") or f not in entries)}
+            queue = {f for f in entries if f in named or under(f, targets)} - chosen
             chosen |= queue
         odd = sorted(p for p in chosen if entries[p][0] not in ("100644", "100755"))
         if odd:
@@ -454,7 +459,10 @@ def red_on_engine(tree, target, now, read):
             ended = run.get("conclusion")
             if ended == "success":
                 ended = snapshot_job(run, read).get("conclusion")
-            return None if ended == "success" else f"the newest {SNAPSHOTS} run on this engine, run {run['id']} on {run['head_sha']}, ended {ended!r}, not success"
+            if ended != "success":
+                return f"the newest {SNAPSHOTS} run on this engine, run {run['id']} on {run['head_sha']}, ended {ended!r}, not success, with no later green one of {target}'s own {SNAPSHOT_WORKFLOW}"
+            if tree.entries(run["head_sha"]).get(SNAPSHOT_WORKFLOW) == tree.entries(target).get(SNAPSHOT_WORKFLOW):
+                return None
     return None
 
 
