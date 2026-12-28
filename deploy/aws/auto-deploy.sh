@@ -17,6 +17,7 @@ decline_wait_max_s=21600
 check_start_s=3600
 stall_s=21600
 late_unread_max=3
+late_unread_s=1200
 step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle late runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F3 U12 page-release "
 before_play=" U1 U2 U3 C1 W1 U4 U5 U6 C2 "
 
@@ -129,8 +130,21 @@ Nothing is wrong with the pilot. Hold merges until one head deploys."
   done
 }
 waiting() { echo "WAIT $1"; stalled; exit 0; }
+late_note() {
+  python3 -I -c 'import json, sys; print(json.dumps(dict(zip(("rollout", "step", "event", "time", "reason", "said"), sys.argv[1:])), separators=(",", ":")))' \
+    "$followed" late "$1" "$(ago 0)" "$2" "$3" >> "$record"
+}
+late_misses() {
+  local row
+  row="$({ grep -F '"step":"late"' "$record" 2>/dev/null || true; } | awk -F'"' '/"event":"unread"/ { if (!n++) first = $16; next } { n = 0 } END { print n + 0, first }')"
+  read -r misses first_miss <<<"$row"
+}
+late_read() {
+  late_misses
+  [ "$misses" = 0 ] || late_note read "" ""
+}
 late_unread() {
-  local record="$config/pilot-rollout-$followed.jsonl" last
+  local last
   last="$(grep . "$2" | tail -n 1)" || last=""
   case "$last" in
     "FAIL late: the host's "*) unread=host-no-answer ;;
@@ -138,45 +152,51 @@ late_unread() {
     "FAIL late: "*) unread="record-or-evidence-incomplete" ;;
     *) unread="exit-$1" ;;
   esac
-  python3 -I -c 'import json, sys; print(json.dumps(dict(zip(("rollout", "step", "event", "time", "reason", "said"), sys.argv[1:])), separators=(",", ":")))' \
-    "$followed" late unread "$(ago 0)" "$unread" "$last" >> "$record"
-  misses="$(grep -cF '"step":"late","event":"unread"' "$record")"
-  [ "$misses" -lt "$late_unread_max" ] || return 0
-  echo "WAIT late reading unread: $unread ($misses of $late_unread_max)"
+  late_note unread "$unread" "$last"
+  late_misses
+  if [ "$misses" -ge "$late_unread_max" ] && [[ ! "$first_miss" > "$(ago "$late_unread_s")" ]]; then return 0; fi
+  echo "WAIT late reading unread: $unread (miss $misses; the halt comes at $late_unread_max or more over $((late_unread_s / 60)) minutes)"
   exit 0
 }
 late_reading() {
-  local said rc reason unread=none misses=0 err="$logs/late.err"
+  local said rc reason unread=none misses=0 first_miss="" err="$logs/late.err" record="$config/pilot-rollout-$followed.jsonl"
   [ -n "$followed" ] && [ "$followed" != none ] && [ -z "$(issue_of "$followed")" ] || return 0
   : >> "$logs/late-checks"
   ! grep -qxF -- "$followed" "$logs/late-checks" || return 0
   set +e
-  said="$(cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$followed" late 2>"$err")"
+  said="$(cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$followed" late "$@" 2>"$err")"
   rc=$?
   set -e
   { tail -n +1 "$err"; printf '%s %s exit %s: %s\n' "$(ago 0)" "$followed" "$rc" "$said"; } >> "$logs/late.log"
-  case "$rc:$said" in
-    "75:LATE not due: "*) return 0 ;;
-    "0:LATE ok: "*)
-      echo "$followed" >> "$logs/late-checks"
+  case "$#:$rc:$said" in
+    "0:75:LATE not due: "*) return 0 ;;
+    ?":75:LATE waiting: "*)
+      late_read
+      echo "WAIT late reading: a records snapshot failed under 20 minutes ago"
+      exit 0
+      ;;
+    ?":0:LATE ok: "*)
+      late_read
+      [ "$#" != 0 ] || echo "$followed" >> "$logs/late-checks"
       say "the late reading of rollout $followed found no restart and no failed snapshot"
       return 0
       ;;
-    "46:LATE breach: "*)
+    ?":46:LATE breach: "*)
+      late_read
       decline_notice "deploy-plan: a records snapshot failed and worked again after a rollout" "reason: late-breach (issue #384; recorded as a breach in the rollout's record, not a pass)
 rollout: $followed
 run: $run_url
 log on the deploy runner: $shown_logs/late.log (evidence ~/.config/fbx/pilot-rollout-$followed/snapshots-late-verdict.txt)
 
 Nothing waits on this issue. The next rollout with a breach updates it; close it when the cause is fixed."
-      echo "$followed" >> "$logs/late-checks"
+      [ "$#" != 0 ] || echo "$followed" >> "$logs/late-checks"
       return 0
       ;;
-    "3:LATE restarted: "* | "3:LATE gone: "* | "3:LATE failed: "*) reason="${said#LATE }"; reason="late-${reason%%:*}" ;;
+    ?":3:LATE restarted: "* | ?":3:LATE gone: "* | ?":3:LATE failed: "*) reason="${said#LATE }"; reason="late-${reason%%:*}" ;;
     *) late_unread "$rc" "$err"; reason=late-unread ;;
   esac
   halt "deploy-halt (late reading): $reason after the rollout closed [rollout $followed]" "rollout: $followed
-reason: $reason (read once, 70 minutes or more after the restart: late-restarted is an exchange process other than the one F3 saw, late-gone no running exchange, late-failed a records snapshot that failed with no newer one after it, late-unread $late_unread_max runs in a row without a readable answer)
+reason: $reason (read 70 minutes or more after the restart, or just before a newer rollout: late-restarted is an exchange process other than the one F3 saw, late-gone no running exchange, late-failed a records snapshot that failed with no newer one after 20 minutes, late-unread $late_unread_max runs or more in a row without a readable answer over 20 minutes)
 last error: $unread
 run: $run_url
 log on the deploy runner: $shown_logs/late.log (evidence ~/.config/fbx/pilot-rollout-$followed/snapshots-late.txt)
@@ -623,6 +643,7 @@ if url.startswith("http"):
 print(json.dumps(s))' "$1" "$2" "$run_url" > "$work/status.json"
   api -X POST "$repo/deployments/$dep/statuses" --input "$work/status.json" >/dev/null
 }
+if [ "$kind" = stack ]; then late_reading now; fi
 record
 trap 'say "interrupted; the failure is recorded when the step ends"' INT TERM
 
@@ -646,6 +667,7 @@ if [ "$kind" = page ]; then
     say "page-release.sh exited 3: $to goes through the stack path's evidence before any stack rollout"
     stack_evidence
     kind=stack
+    late_reading now
     rc=0
     record
   fi

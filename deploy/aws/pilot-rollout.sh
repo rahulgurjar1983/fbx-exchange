@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | idle | late | runs <commit> | page-state | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F3 <commit> <input file> [--wait]"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | idle | late [now] | runs <commit> | page-state | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -29,6 +29,7 @@ io_calm_every_s=10
 follow_every_s=30
 f3_minutes=70
 f3_after_hour_s=120
+late_wait_s=1200
 timeshift_from=1030
 timeshift_to=1330
 ready_wait_s=300
@@ -1134,6 +1135,11 @@ judge_snapshots() {
   code=0
   verdict="$(python3 -I "$here/rollout/snapshots.py" "$1" "$before_epoch")" || code=$?
 }
+exchange_runs() {
+  local running
+  running="$(on_host "sudo -n docker ps --format '{{.Names}}'")" || refuse "the host's Docker did not list its running containers"
+  grep -qxF fbx-exchange-1 <<<"$running"
+}
 record_breach() {
   local failures first_at last_at works_at newest_at newest_epoch
   printf '%s\n' "$verdict" | grep -v '^FIELDS ' > "${1%.txt}-verdict.txt"
@@ -1141,7 +1147,7 @@ record_breach() {
   note "$step" breach ",\"failures\":$failures,\"first_failed_at\":\"$first_at\",\"last_failed_at\":\"$last_at\",\"works_again_at\":\"$works_at\",\"newest_snapshot_at\":\"$newest_at\",\"newest_epoch\":$newest_epoch"
 }
 f3() {
-  local base now due end head epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left code verdict evidence="$rolldir/snapshots-$f3_minutes.txt"
+  local base now due end head epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left code verdict why evidence="$rolldir/snapshots-$f3_minutes.txt"
   roll_args "$@"
   base="$(field U7 begin t)"
   [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
@@ -1164,6 +1170,7 @@ f3() {
   if [ -f "$evidence" ]; then cp "$evidence" "${evidence%.txt}-$(date -u +%Y%m%dT%H%M%SZ).txt"; fi
   while :; do
     now="$(date +%s)"
+    exchange_runs || refuse "the exchange does not run: the host lists no fbx-exchange-1"
     host_script snapshots > "$evidence"
     judge_snapshots "$evidence"
     [ "$(grep -cxE 'EXCH started=[^ ]+ restarts=0' <<<"$head")" = 1 ] || refuse "the exchange restarted after W8, or the evidence has no single EXCH line before its log lines"
@@ -1173,34 +1180,38 @@ f3() {
       echo "BREACH $step: after the restart a records snapshot failed and recovered, and a newer snapshot from the new process is in the journal; recorded as a breach (exit 46), not a pass" >&2
       return 46
     fi
-    [ "$code" = 0 ] || refuse "the exchange logged a failed records snapshot: $(tr '\n' ' ' <<<"$verdict" | cut -c1-400)"
+    why="the exchange logged a failed records snapshot: $(tr '\n' ' ' <<<"$verdict" | cut -c1-400)"
+    if [ "$code" != 0 ]; then
+      [ "$code:${3:-}" = 75:--wait ] && [ "$now" -lt "$end" ] || refuse "$why"
+    else
+      why="the new process has no snapshot in the journal yet"
+    fi
     epoch="$(sed -nE 's/^NEWEST_SNAPSHOT seq [0-9]+ time .* epoch ([0-9]+)$/\1/p' <<<"$head")"
     [[ "$epoch" =~ ^[0-9]+$ ]] || refuse "the evidence does not name one newest snapshot and its epoch"
-    if [ "$epoch" -gt "$before_epoch" ]; then break; fi
+    if [ "$code" = 0 ] && [ "$epoch" -gt "$before_epoch" ]; then break; fi
     [ "$now" -lt "$end" ] || refuse "the newest snapshot is from epoch $epoch, not from the new process (after epoch $before_epoch), $f3_minutes minutes after the restart"
     if [ "${3:-}" != --wait ]; then
       echo "not due: the new process has no snapshot in the journal yet, and has $((end - now)) s left; run the same command again then"
       return 75
     fi
     left=$((end - now))
-    echo "the new process has no snapshot in the journal yet; asking again for up to $left s"
+    echo "$why; asking again for up to $left s"
     sleep "$((left < every ? left : every))"
   done
   pass "the new process's own snapshot is in the journal $((now - base)) s after the restart: no restart, no failed snapshot"
 }
 late() {
-  local base now head before_epoch code verdict seen running evidence="$rolldir/snapshots-late.txt"
+  local base now head before_epoch code verdict seen evidence="$rolldir/snapshots-late.txt"
   [ -s "$record" ] || refuse "this box holds no record of rollout $id"
   base="$(field U7 begin t)"
   [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
   now="$(date +%s)"
-  if [ "$now" -lt $((base + f3_minutes * 60)) ]; then
+  if [ "${1:-}" != now ] && [ "$now" -lt $((base + f3_minutes * 60)) ]; then
     echo "LATE not due: $f3_minutes minutes after the restart is $((base + f3_minutes * 60 - now)) s away"
     return 75
   fi
   seen="$(python3 -I "$here/rollout/snapshots.py" "$rolldir/snapshots-$f3_minutes.txt" header | grep -xE 'EXCH started=[^ ]+ restarts=0')" || refuse "F3's evidence names no exchange process to compare with"
-  running="$(on_host "sudo -n docker ps --format '{{.Names}}'")" || refuse "the host's Docker did not list its running containers"
-  if ! grep -qxF fbx-exchange-1 <<<"$running"; then
+  if ! exchange_runs; then
     echo "LATE gone: the host runs no fbx-exchange-1"
     return 3
   fi
@@ -1218,6 +1229,12 @@ late() {
       echo "LATE breach: a records snapshot failed and worked again, and a newer one is in the journal"
       return 46
       ;;
+    75)
+      if [ "$(sed -n 's/^STANDING //p' <<<"$verdict")" -lt "$late_wait_s" ]; then
+        echo "LATE waiting: a records snapshot failed under $late_wait_s s ago and has no newer one yet"
+        return 75
+      fi
+      ;;&
     *) echo "LATE failed: $(tr '\n' ' ' <<<"$verdict" | cut -c1-400)"; return 3 ;;
   esac
 }
@@ -1529,7 +1546,7 @@ case "$step" in
   rollback) rollback ;;
   probe) probe_host ;;
   idle) [ "$#" = 0 ] || refuse "idle takes no commit or input"; idle ;;
-  late) [ "$#" = 0 ] || refuse "late takes no commit or input"; late ;;
+  late) [ "$#" = 0 ] || [ "$*" = now ] || refuse "late takes no commit or input, only now"; late "$@" ;;
   runs) [ "$#" = 1 ] && [[ "$1" =~ ^[0-9a-f]{40}$ ]] || refuse "runs takes one full 40-hex commit"; runs_now "$1" ;;
   page-state) [ "$#" = 0 ] || refuse "page-state takes no commit or input"; page_state ;;
   all) extra_args wait "$@"; pin_roll "$@"; all "$@" ;;
