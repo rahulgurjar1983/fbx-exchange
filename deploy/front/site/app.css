@@ -1548,3 +1548,110 @@ p.line {
 #feedback-count {
   margin-bottom: var(--space-2);
 }
+
+.front,
+.front-about,
+.front form,
+.front section:not([class]),
+#front-facts {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2);
+  max-width: none;
+}
+
+.front {
+  gap: var(--space-4);
+  max-width: 30rem;
+  margin: 0 auto;
+  padding-top: var(--space-4);
+}
+
+.front h2,
+.front p,
+.front button,
+.front-market .card-head,
+#front-facts {
+  margin: 0;
+}
+
+.front h2 {
+  font-size: var(--text-xl);
+  text-wrap: balance;
+}
+
+#front-pitch {
+  min-height: 2lh;
+}
+
+.front-market {
+  padding: var(--space-2) 0;
+  border: solid var(--color-border);
+  border-width: var(--border-width) 0;
+}
+
+.front-market h3 {
+  font-size: var(--text-md);
+}
+
+.front .ref-price {
+  line-height: var(--leading-tight);
+}
+
+#front-note,
+#front-facts {
+  font-size: var(--text-sm);
+}
+
+#front-note {
+  color: var(--color-text-muted);
+}
+
+#front-facts {
+  gap: var(--space-3);
+  padding: 0;
+  list-style: none;
+}
+
+#front-facts strong,
+#front-facts .docs-link {
+  display: flex;
+}
+
+.front .linkbutton {
+  padding: 0;
+}
+
+@media (min-width: 48rem) {
+  .front {
+    grid-template-columns: minmax(0, 1fr) var(--width-auth);
+    gap: var(--space-6);
+    max-width: none;
+    padding-top: var(--space-7);
+  }
+
+  .front-about {
+    gap: var(--space-4);
+  }
+
+  .front-about h2 {
+    font-size: var(--text-2xl);
+  }
+
+  #front-pitch {
+    min-height: 0;
+    font-size: var(--text-lg);
+  }
+
+  .front-market {
+    padding: var(--space-4) 0;
+  }
+
+  #front-facts {
+    grid-column: 1 / -1;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    padding-top: var(--space-5);
+    border-top: var(--border-width) solid var(--color-border);
+  }
+}
