@@ -25,6 +25,7 @@
   };
   const LIVE_WORDS = { live: "Live", stale: "Prices not current", noref: "No reference price", outage: "Unavailable" };
   const OPERATOR_NOTE = "No operator test liquidity is running now. The operator may add some in future, clearly labelled as the operator's. Liquidity is never guaranteed.";
+  const WAITS = "Waits until someone takes the other side. A buyer who takes it may pay up to their full limit.";
   const OUTSIDE_FRESH_MS = 10000;
   const QUICK = [[25n, "25%"], [50n, "50%"], [75n, "75%"], [100n, "Max"]];
   const TIF_WORDS = { gtc: "good till cancelled", ioc: "next batch only" };
@@ -78,6 +79,7 @@
   };
   const SIGN_UP_UNKNOWN = "Sign-up can be limited to invited addresses. If you were invited, use that exact address.";
   const TEST_MONEY_LINE = "Test money only, no real funds. ";
+  const APP_NEEDED = "You need an authenticator app before you start: any app that makes 6-digit codes works.";
   const TERMS_LINK = "What we keep and how to ask for deletion";
   const TERMS_PATH = "/terms/";
   const FEEDBACK_MAX = 2000;
@@ -932,6 +934,12 @@
       el("aside", { role: "note", "aria-label": "Before you sign up" },
         el("p", { text: words ? words.line : SIGN_UP_UNKNOWN }),
         el("p", { class: "line" }, TEST_MONEY_LINE, el("a", { class: "touch", href: TERMS_PATH, text: TERMS_LINK })),
+        el("p", { text: APP_NEEDED }),
+        el("ol", { class: "steps" },
+          ...["Type the code we send to your email.",
+            "Sign in, add the key we show you to your app, and type the 6-digit code the app makes.",
+            ...(certification() && s.market && s.market.faucet === true ? ["Get test money."] : []),
+            "Place your first order."].map((text) => el("li", { text }))),
         el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
         el("p", { text: "If you lose your password, this account cannot be recovered yet; use Send feedback on the sign-in page to tell us. Once signed in, you can change your password on this page." }),
         el("p", { text: "If you lose your authenticator after your account opens, you can only get a new account." }),
@@ -1254,9 +1262,13 @@
     const uri = `otpauth://totp/${encodeURIComponent(TOTP_ISSUER)}:${encodeURIComponent(account)}?secret=${encodeURIComponent(secret)}&issuer=${encodeURIComponent(TOTP_ISSUER)}`;
     forgetView();
     screen("Second factor",
+      el("div", { class: "phone-only" },
+        el("p", { text: "Is your authenticator app on this phone? Open the key in the app, or copy the key and paste it there." }),
+        el("p", {}, el("a", { class: "action", href: uri, text: "Open in my authenticator app" }))),
       el("p", { text: "Scan this QR code with your authenticator app, or type the key below into it; then enter the code it shows." }),
       qrCode(uri, "Authenticator key as a QR image", "The QR code could not be drawn; type the key instead."),
-      el("p", {}, el("code", { "aria-label": "Authenticator secret", text: secret })),
+      el("p", {}, el("code", { "aria-label": "Authenticator secret", text: secret }), " ",
+        el("button", { type: "button", text: "Copy key", on: { click: (e) => copyText(e.currentTarget, secret, "Copy key") } })),
       form(() => enrol(id), field("Code", "code", "text", { inputmode: "numeric", autocomplete: "one-time-code", required: "" }),
         alertBox(), el("button", { type: "submit", text: "Enrol" })));
   }
@@ -1448,7 +1460,7 @@
         el("p", { id: "pending-order", "aria-label": "Pending order" }),
         el("p", { id: "p-note", "aria-label": "Order note" }),
         el("p", { id: "p-check", "aria-label": "Pre-check" })),
-      el("p", { class: "orders-line phone-only" }, el("span", { id: "orders-summary", text: "No open orders" }), el("a", { href: "#orders", text: "View" })));
+      el("p", { class: "orders-line phone-only" }, el("span", { class: "orders-words" }, el("span", { id: "orders-summary", text: "No open orders" }), el("span", { class: "hint", id: "wait-line" })), el("a", { href: "#orders", text: "View" })));
     ticket.classList.add("ticket");
     const views = el("div", { class: "views" }, strip,
       el("div", { class: "col c1" },
@@ -1470,6 +1482,7 @@
           el("div", { class: "confirm", id: "cancel-confirm", hidden: "" }, el("span", { id: "cancel-question" }),
             el("button", { type: "button", id: "cancel-yes", class: "danger", on: { click: () => once(confirmCancelAll) } }),
             el("button", { type: "button", id: "cancel-keep", text: "Keep", on: { click: keepOrders } })),
+          el("p", { class: "hint", id: "wait-note" }),
           el("ul", { class: "list orders", id: "open-orders", "aria-label": "Open orders" }),
           el("p", { class: "empty", id: "orders-empty", text: "No open orders." })),
         card("c-recent", "desk",
@@ -1540,12 +1553,31 @@
     return out;
   }
 
+  function renderStart(open) {
+    const old = document.getElementById("c-start");
+    const b = s.balance;
+    if (!open || !b || !Object.keys(ASSET_BALANCE).every((asset) => noAssetBalance(b, asset))) {
+      if (old) old.remove();
+      return;
+    }
+    const strip = document.querySelector(".views .strip");
+    if (old || !strip) return;
+    const start = card("c-start", "trade", el("h3", { id: "h-c-start", text: "Start with test money" }),
+      el("p", { id: "start-balance", "aria-label": "Your balance", text: `Your balance: ${amounts.usdt(b.usdt_available)} USDT, ${amounts.btc(b.btc_available)} BTC` }),
+      el("button", { type: "button", id: "start-claim", class: "action", text: "Get test money", on: { click: () => once(faucet) } }),
+      ...(certification() ? [el("p", { class: "hint", id: "start-note", text: OPERATOR_NOTE })] : []));
+    start.id = "c-start";
+    start.classList.add("phone-only");
+    strip.after(start);
+  }
+
   function renderFaucet() {
     const slot = document.getElementById("faucet-slot");
     if (!slot) return;
     const held = heldDeposits(s.funds);
     const hide = held.some((d) => noAssetBalance(s.balance, d.asset));
     const show = Boolean(s.market && s.market.faucet === true) && !hide;
+    renderStart(show);
     if (!show) {
       slot.replaceChildren();
       return;
@@ -2230,7 +2262,7 @@
       el("summary", { text: `${text.slice(0, 8)}…${text.slice(-8)}` }), el("code", { text }), " ", copied);
   }
 
-  async function copyText(button, text) {
+  async function copyText(button, text, label = "Copy") {
     try {
       await navigator.clipboard.writeText(text);
       button.textContent = "Copied";
@@ -2238,7 +2270,7 @@
       button.textContent = "Copy failed; select it";
     }
     setTimeout(() => {
-      button.textContent = "Copy";
+      button.textContent = label;
     }, COPIED_MS);
   }
 
@@ -3041,6 +3073,7 @@
     if (box && !box.hidden) askWords();
     const empty = document.getElementById("orders-empty");
     if (empty) empty.hidden = n > 0;
+    for (const id of ["wait-note", "wait-line"]) setText(id, orders.some((o) => o.tif === "gtc") ? WAITS : "");
     setText("orders-summary", n ? `${n} open order${n === 1 ? "" : "s"} · ${price(orders[0].price)} × ${size(orders[0].lots)}` : "No open orders");
     followReceipt();
   }
@@ -3757,6 +3790,7 @@
     }
     if (r.status === 200) say("faucet claimed");
     else if (r.status === 409) say(refusals.order(r.data && r.data.code));
+    else if (r.status === 429 && r.data && String(r.data.code).startsWith("faucet_")) say(refusedWords(r));
     else return afterWriteError(r);
     await refresh();
   }
