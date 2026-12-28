@@ -2212,6 +2212,29 @@ def cancel_queued_keeps_status(page):
     passed("a_queued_cancel_keeps_its_line_after_the_list_drops_the_order: the status line still shows cancel queued: it applies after this batch's outcome, unless the outcome fills the order once the refreshed open orders drop the order")
 
 
+def cancel_refused_by_rate_keeps_status(page):
+    settled(page)
+    place(page, "buy", "72000.00", "0.0001")
+    row = open_rows(page, "72000.00")
+    expect(row).to_have_count(1)
+    order = re.search(r"order (\d+)", row.inner_text()).group(1)
+    target = BASE + "/v1/orders/" + order
+
+    def refused(route):
+        answer = route.fetch()
+        if answer.status != 200:
+            fail(f"the real cancel answered {answer.status}")
+        route.fulfill(status=429, headers={"Cache-Control": "no-store"}, json={"code": "rate", "message": "stand-in"})
+
+    page.route(target, refused)
+    write(page, row.get_by_role("button", name="Cancel"))
+    expect(open_rows(page, "72000.00")).to_have_count(0)
+    settled(page)
+    expect(status_line(page)).to_have_text("too many requests; wait a moment")
+    page.unroute(target)
+    passed("a_cancel_refused_429_keeps_its_line_after_the_list_drops_the_order: the status line still shows too many requests; wait a moment once the refreshed open orders drop the order")
+
+
 def failures(run, email, password, secret, step):
     ctx, page = run.context()
     page.goto("/")
@@ -3920,6 +3943,7 @@ def main():
         csrf(run, page)
         cancel_refusal_keeps_status(page)
         cancel_queued_keeps_status(page)
+        cancel_refused_by_rate_keeps_status(page)
         history_markup(run, page)
         amounts(page)
         refusal_words(page)
