@@ -18,6 +18,8 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / "deploy" / "aws" / "rollout"))
+import snapshots as rollout_snapshots
 RELEASE_FILE = Path("deploy") / "aws" / "pilot-release"
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 SOCAT = "alpine/socat@sha256:7f9a06753033f2b7de18edc2353f2c15153413d95a039163c6db270fc7a6c3b0"
@@ -40,7 +42,7 @@ NAMES = {
     "U13": "/v1/status and /v1/live are unchanged and /v1/markets loses no field",
     "U14": "sign-up without an invite is refused as before and open registration is not on",
     "U15": "only 8080 and 8081 listen, no extra listener setting, nothing published on all interfaces",
-    "U16": "the exchange log has no error, panic or fatal line",
+    "U16": "the exchange log has no error, panic, fatal or failed snapshot line",
 }
 CHECK_IDS = list(NAMES)
 PRUNE_NAMES = {
@@ -59,17 +61,18 @@ ROLLBACK_NAMES = {
     "U36": "after the rollback the journal chain has no gap, bad hash or bad prev and loses no row, and the old release accepts a new order",
     "U37": "the old release, rolled back before the new one wrote a snapshot, started from its own snapshot, 0 passed over, over every record the new one wrote",
     "U38": "after each rollback the API keys made before it read, a user signs in anew and a new user signs up, verifies and gets an account",
-    "U39": "no start of either release logged an error, panic or fatal line or restarted while it served",
+    "U39": "no start of either release logged an error, panic, fatal or failed snapshot line or restarted while it served",
 }
 ROLLBACK_CHECK_IDS = list(ROLLBACK_NAMES)
 ORDER_KINDS = ("order_accepted", "order_cancelled", "order_modified", "order_replaced", "order_expired", "request_refused", "cancel_all", "fill")
 PILOT_KINDS = {*ORDER_KINDS, "launch", "book_listed", "clock_sample", "seal", "seal_skipped", "region_loss_recovery", "account_opened", "faucet_credit",
-               "order_rejected", "request_queued", "outcome", "balance", "rotation", "snapshot", "fee_released"}
+               "order_rejected", "outcome", "balance", "rotation", "snapshot", "fee_released"}
+NEW_KINDS = (*ORDER_KINDS, "seal_skipped", "account_opened", "faucet_credit")
 STARTS = {
     "upgraded": ("U33", "old", "to", "the new release, upgraded", ORDER_KINDS),
-    "own": ("U37", "old", "from", "the old release, rolled back to its own snapshot", (*ORDER_KINDS, "seal_skipped")),
-    "forward": ("U33", "old", "to", "the new release, forward again", (*ORDER_KINDS, "seal_skipped")),
-    "next_hour": ("U33", "old", "to", "the new release, an hour later", (*ORDER_KINDS, "seal_skipped")),
+    "own": ("U37", "old", "from", "the old release, rolled back to its own snapshot", NEW_KINDS),
+    "forward": ("U33", "old", "to", "the new release, forward again", NEW_KINDS),
+    "next_hour": ("U33", "old", "to", "the new release, an hour later", NEW_KINDS),
     "back": ("U35", "new", "from", "the old release, rolled back to the new one's snapshot", ORDER_KINDS),
 }
 SETTLE_S = 60
@@ -127,6 +130,14 @@ def versions(text):
     return [int(v) for v in text.split(",") if v]
 
 
+def fits(older, newer):
+    if isinstance(older, dict) and isinstance(newer, dict):
+        return all(key in newer and fits(value, newer[key]) for key, value in older.items())
+    if isinstance(older, list) and isinstance(newer, list):
+        return len(older) == len(newer) and all(map(fits, older, newer))
+    return older == newer
+
+
 def judge(before, after, facts):
     out = {i: [] for i in CHECK_IDS}
     after_vols, before_vols = set(facts["volumes"]), set(facts["volumes_before"])
@@ -169,9 +180,9 @@ def judge(before, after, facts):
         for key in ("session", "account", "whoami"):
             if a[key] != b[key]:
                 out["U9"].append(f"{name} {key} {b[key]} -> {a[key]}")
-        if (a["orders_status"], a["orders"]) != (b["orders_status"], b["orders"]):
+        if a["orders_status"] != b["orders_status"] or not fits(b["orders"], a["orders"]):
             out["U10"].append(f"{name} open orders {b['orders']} -> {a['orders']} ({a['orders_status']})")
-        if (a["balance_status"], a["balance"]) != (b["balance_status"], b["balance"]):
+        if a["balance_status"] != b["balance_status"] or not fits(b["balance"], a["balance"]):
             out["U11"].append(f"{name} balance {b['balance']} -> {a['balance']} ({a['balance_status']})")
     if facts["read_key_status"] != 200 or not facts["read_key_same"]:
         out["U12"].append(f"the read key made before reads {facts['read_key_status']}, same answer {facts['read_key_same']}")
@@ -237,14 +248,15 @@ def judge_prune(f):
     return out
 
 
-def state_changes(held, found):
-    out = []
+def state_changes(held, found, older=None):
+    out, same = [], {"held": fits, "found": lambda a, b: fits(b, a), None: lambda a, b: a == b}[older]
     for name, part in ((name, part) for name in held for part in held[name]):
         a, b = held[name][part], found[name][part]
-        if a != b and isinstance(a, list) and isinstance(b, list):
-            a, b = next((x, y) for x, y in itertools.zip_longest(a, b) if x != y)
-        if a != b:
-            out.append(f"{name}'s {part} {a} -> {b}")
+        if same(a, b):
+            continue
+        if isinstance(a, list) and isinstance(b, list):
+            a, b = next((x, y) for x, y in itertools.zip_longest(a, b) if not same(x, y))
+        out.append(f"{name}'s {part} {a} -> {b}")
     return out
 
 
@@ -519,6 +531,7 @@ class Rehearsal:
         self.old_snapshot = None
         self.hosted, self.settings = None, {}
         self.gone, self.repeats, self.rest, self.up, self.log_bad, self.margins = [], [], None, True, [], {}
+        self.ran, self.rejections = "from", []
         self.clock, self.sleep, self.say = time.time, time.sleep, say
         self.monotonic = time.monotonic
         self.stack = pil.Stack(project, env, invites)
@@ -604,6 +617,20 @@ class Rehearsal:
         except (OSError, ValueError, http.client.HTTPException):
             return None, None
 
+    def join(self, label, claims):
+        u, err = self.pil.enrolled_user(self.stack, label)
+        if err:
+            die(err)
+        _, sess = self.v1(u["client"], "GET", "/v1/session")
+        u["account"] = sess.get("account")
+        if not u["account"]:
+            die(f"{label}'s session opened no account")
+        if claims:
+            st, _ = self.v1(u["client"], "POST", "/v1/faucet")
+            if st != 200:
+                die(f"{label}'s faucet claim answered {st}")
+        self.users[label] = u
+
     def populate(self):
         status, m = None, None
         deadline = time.monotonic() + 180
@@ -617,18 +644,7 @@ class Rehearsal:
         ticks = int(float(m["reference"]["price"]) * 100)
         self.ticks = ticks
         for label in LABELS:
-            u, err = self.pil.enrolled_user(self.stack, label)
-            if err:
-                die(err)
-            _, sess = self.v1(u["client"], "GET", "/v1/session")
-            u["account"] = sess.get("account")
-            if not u["account"]:
-                die(f"{label}'s session opened no account")
-            if label != "dave" and self.funded:
-                st, _ = self.v1(u["client"], "POST", "/v1/faucet")
-                if st != 200:
-                    die(f"{label}'s faucet claim answered {st}")
-            self.users[label] = u
+            self.join(label, label != "dave" and self.funded)
         a, b, c = self.users["alice"], self.users["bob"], self.users["carol"]
         self.order_ids = {}
         if self.funded:
@@ -705,7 +721,7 @@ class Rehearsal:
                         if len(line.split()) > 3 and line.split()[3] == "0A" and line.split()[1].split(":")[0] != "0B00007F"})
         published = docker("ps", "--filter", f"label=com.docker.compose.project={self.project}", "--format", "{{.Ports}}").stdout
         log = docker("logs", self.exchange)
-        bad = [ln for ln in (log.stdout + log.stderr).splitlines() if re.search(r"(?i)\b(error|panic|fatal)\b", ln)]
+        bad = [ln for ln in (log.stdout + log.stderr).splitlines() if re.search(r"(?i)\b(error|panic|fatal)\b", ln) or rollout_snapshots.snapshot_failed(ln)]
         return {"env": envs, "ports": ports, "published": published.strip(), "log_bad": bad}
 
     def volumes(self):
@@ -723,7 +739,7 @@ class Rehearsal:
         st, ob = self.pil.signed_ready(self.stack.base, str(self.read_key), "GET", "/v1/balance")
         st2, tr = self.pil.signed_ready(self.stack.base, str(self.trade_key), "GET", "/v1/orders/open")
         return {**carried, "project": self.project, "volumes": vols, "volumes_declared": self.declared_volumes(), "running_image_id": info[0], "restarts": info[1],
-                "read_key_status": st, "read_key_same": st == 200 and bare(ob) == self.old_key_balance,
+                "read_key_status": st, "read_key_same": st == 200 and fits(self.old_key_balance, bare(ob)),
                 "trade_key_status": st2, "trade_key_orders": len(bare(tr).get("orders", [])) if isinstance(tr, dict) else -1,
                 "probes_new": self.probes(), **self.environment(), "final_chain": self.psql("journal", CHAIN_SQL)}
 
@@ -752,7 +768,7 @@ class Rehearsal:
         if self.hosted:
             self.orders(1)
             stage = self.begin("the old release, before its hour", hour=True, reject=True)
-            if not stage["serving"] or stage["changed"] or self.place("dave", 1, "buy", self.ticks * 2)[:2] != (409, "funds"):
+            if not stage["serving"] or stage["changed"] or any(self.place(*again)[:2] != (409, why) for again, why in self.rejections):
                 die(f"the old release did not carry its own state over its own restart: {stage}")
             self.old_snapshot = stage["wrote"]
             self.orders(2)
@@ -765,7 +781,7 @@ class Rehearsal:
         say("BEFORE chain", before["chain"], "journal versions", before["refinery_journal"], "identity", before["refinery_identity"])
         volumes_before = self.volumes()
         if self.hosted:
-            self.held, crossed = self.users_seen(), self.replayed(STARTS["upgraded"][3], self.old_snapshot[1])
+            self.held, self.held_by, crossed = self.users_seen(), self.ran, self.replayed(STARTS["upgraded"][3], self.old_snapshot[1])
             self.scan("the old release")
         r = self.compose("down", timeout=1800)
         if r.returncode != 0:
@@ -774,6 +790,7 @@ class Rehearsal:
             self.tag(name, ref)
         if self.hosted:
             self.pilot_settings("to")
+            self.ran = "to"
         t_up = time.monotonic()
         t_up_wall = time.time()
         up = subprocess.Popen(["docker", "compose", "-p", self.project, *self.pil.FILES, "up", "-d", "--no-build", "front", "mailpit"],
@@ -802,7 +819,7 @@ class Rehearsal:
         after = self.measure()
         if self.hosted:
             self.upgraded = {"line": self.start_said(), "served_s": first_wall - epoch, "serving": True, "restarts": self.restarts(),
-                             "changed": state_changes(self.held, self.users_seen()) + self.gone_again(), "crossed": crossed}
+                             "changed": state_changes(self.held, self.users_seen(), "held") + self.gone_again(), "crossed": crossed}
         b = self.users["bob"]
         st, ans = (None, {}) if not self.funded else self.v1(b["client"], "POST", "/v1/orders", {"client_id": 5000, "side": "sell", "price": int(self.ticks * 1.25), "lots": 1, "tif": "gtc"})
         if st == 200 and isinstance(ans, dict) and ans.get("order"):
@@ -949,7 +966,7 @@ class Rehearsal:
 
     def begin(self, label, images=None, release=None, hour=False, reject=False):
         if self.up:
-            self.held = self.users_seen()
+            self.held, self.held_by = self.users_seen(), self.ran
         r = self.compose("stop", "exchange", "front", timeout=900)
         if r.returncode != 0:
             die(f"{label}: stopping the exchange and the front exited {r.returncode}: {r.stderr[-500:]}")
@@ -957,12 +974,13 @@ class Rehearsal:
             self.scan(f"before {label}")
         earlier, within = self.newest_snapshot(), STEP_LEAD_S if hour else start_bound_s()
         if reject:
-            self.journal_rejection()
+            self.journal_rejections()
         crossed = self.replayed(label, earlier[1] if earlier else 0)
         for name, ref in (images or {}).items():
             self.tag(name, ref)
         if release:
             self.pilot_settings(release)
+            self.ran = release
         if hour:
             boundary = step_boundary(self.clock(), snapshot_every_s())
             self.hosted.step(boundary - STEP_LEAD_S, self.running("exchange", "front"))
@@ -976,19 +994,22 @@ class Rehearsal:
         if hour:
             stage["wrote"] = self.wait_snapshot(earlier[1] if earlier else 0, STEP_SNAPSHOT_WAIT_S, 1)
             self.near("snapshot", label, self.clock() - boundary + STEP_LEAD_S, STEP_SNAPSHOT_WAIT_S)
-        stage["changed"] = state_changes(self.held, self.users_seen()) + self.gone_again()
+        older = {("from", "to"): "held", ("to", "from"): "found"}.get((self.held_by, self.ran))
+        stage["changed"] = state_changes(self.held, self.users_seen(), older) + self.gone_again()
         return stage
 
-    def journal_rejection(self):
-        head = json.loads(self.psql("journal", "SELECT line FROM journal ORDER BY seq DESC LIMIT 1"))
-        body = {"book": "BTC-USDT", "client_id": 1, "lots": 1, "price": self.ticks, "reason": "funds", "reference": self.ticks, "side": "buy", "tif": "gtc"}
-        line = json.dumps({**head, "account": self.users["dave"]["account"], "body": body, "kind": "order_rejected", "seq": head["seq"] + 1,
-                           "prev": self.psql("journal", "SELECT encode(hash, 'hex') FROM journal ORDER BY seq DESC LIMIT 1")}, sort_keys=True, separators=(",", ":"))
+    def journal_rejections(self):
         epoch = self.psql("journal", "SELECT fbx_acquire('rollback-rehearsal', 120000)")
-        self.psql("journal", f"SELECT fbx_append({epoch}, ARRAY['{line}']::text[])")
+        for k, (who, side, part, reason, again) in enumerate((("dave", "buy", 1, "funds", 2), ("dave", "buy", 1.2, "collar", 1), ("carol", "sell", 0.97, "self_trade", 1.05)), 1):
+            head = json.loads(self.psql("journal", "SELECT line FROM journal ORDER BY seq DESC LIMIT 1"))
+            body = {"book": "BTC-USDT", "client_id": k, "lots": 1, "price": int(self.ticks * part), "reason": reason, "reference": self.ticks, "side": side, "tif": "gtc"}
+            line = json.dumps({**head, "account": self.users[who]["account"], "body": body, "kind": "order_rejected", "seq": head["seq"] + 1,
+                               "prev": self.psql("journal", "SELECT encode(hash, 'hex') FROM journal ORDER BY seq DESC LIMIT 1")}, sort_keys=True, separators=(",", ":"))
+            self.psql("journal", f"SELECT fbx_append({epoch}, ARRAY['{line}']::text[])")
+            self.rejections.append(((who, k, side, int(self.ticks * again)), reason))
+            self.held.pop(who, None)
         self.psql("journal", f"SELECT fbx_release({epoch})")
-        self.repeats.append(("dave", 1, "buy", self.ticks * 2))
-        self.held.pop("dave")
+        self.repeats += [again for again, _ in self.rejections]
 
     def ask(self, who, method, path, body=None):
         status, answer = self.v1(self.users[who]["client"], method, path, body)
@@ -1093,6 +1114,7 @@ class Rehearsal:
 
         self.orders(3)
         self.make_key("newer")
+        self.join("erin", True)
         if start("own", from_images):
             f["access"]["own"] = self.access(STARTS["own"][3])
             self.orders(4)

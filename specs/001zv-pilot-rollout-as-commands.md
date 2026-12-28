@@ -73,12 +73,16 @@ rehearsal on it (or an ancestor with only docs and page paths changed) is refuse
 `check/upgrade_rehearsal.py --rollback`, each release in its own `deploy/aws/pilot-settings.json`: the old release writes
 an hourly snapshot; the new one is upgraded onto it; the old one comes back on its OWN snapshot over the new one's records
 (U37), as after a failed rollout; the new one goes forward and writes a snapshot; the old one comes back on that (U35).
-Between any two starts every kind of order is made: resting, IOC, partly filled, modified, replaced, cancelled, refused. A
-`refused` place, which only an older release journaled, is appended by hand. Each start must keep every user's open orders,
+Between any two starts every kind of order is made: resting, IOC, partly filled, modified, replaced, cancelled, refused, and
+on the new release a user signs up and claims from the faucet before the first rollback. Three rejected places (`funds`,
+`collar`, `self_trade`), which only an older release journaled, are appended by hand. Each start must keep every user's open orders,
 balance, history, first answer to a repeated `client_id` and reason for a gone order, be inside `START_BOUND` and never
 restart (U33, U35, U37); U34 is the new snapshot's form, U36 the chain and a new order, U38 keys, sign-in and sign-up on
 the old release, U39 every start's log. A replay re-encodes each snapshot record, so a changed encoder never starts. Each
-start prints the record kinds it replays and the ones the pilot can write that it does not.
+start prints the record kinds it replays and the ones the pilot can write that it does not. `request_queued` is not one of
+those: the server seals and settles in one step (`Service::seal`), so no request meets a sealed batch. Answers are compared
+by the fields the older of the two releases gives: a field the newer one adds is no change, a missing or changed one is. The
+failed snapshot line is the rollout's own (`deploy/aws/rollout/snapshots.py`).
 
 The clock is set only on a GitHub-hosted runner with the exchange and the front stopped, forward, at most 2 h 10 min in
 total, and set back when the run ends or fails. SIGTERM or SIGKILL leaves it ahead: harmless on a runner thrown away after
