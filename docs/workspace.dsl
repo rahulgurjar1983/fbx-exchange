@@ -8,7 +8,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
     }
     model {
         trader = person "Retail trader" "Trades BTC/USDT through the signed REST API with test assets"
-        maker = person "Market maker" "Quotes both sides through fbx-ccxt or its own client"
+        maker = person "Market maker" "Quotes both sides with its own client"
         operator = person "Operator" "Runs the venue: sets up each shard, watches health and the clock, answers pages"
         auditor = person "Auditor" "Checks the records: the hash chain, the seals and the outcomes, from the bucket alone"
         owner = person "Owner" "Rahul: sets direction, approves specs, reviews each milestone"
@@ -17,7 +17,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
 
         coinbase = softwareSystem "Coinbase" "Public BTC-USDT level-1 order book, the reference price when no batch has cleared lately" "External"
         timesource = softwareSystem "Time source" "Amazon Time Sync over NTP in AWS; the public NTP pool in the local stack" "External"
-        ccxt = softwareSystem "fbx-ccxt" "The Python ccxt package for this exchange, and a sample maker bot" "External"
+        ccxt = softwareSystem "fbx-ccxt" "The Python ccxt package for this exchange: planned, no code yet" "External"
         common = softwareSystem "fbx-common" "Shared crates and tools; this repo copies its repodocs tool from there" "External"
         github = softwareSystem "GitHub" "Hosts the repo, its pull requests and CI" "External"
 
@@ -140,8 +140,8 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         }
 
         trader -> front "Signs up and trades on the web page, or places, modifies and cancels orders with a key; reads history" "HTTP, a session or signed requests; TLS at the edge is not built"
-        maker -> ccxt "Runs its bot on" "Python"
-        ccxt -> front "Sends signed requests" "HTTP; TLS at the edge is not built"
+        maker -> front "Quotes both sides through signed requests" "HTTP; TLS at the edge is not built"
+        ccxt -> front "Will send signed requests once built" "HTTP; TLS at the edge is not built"
         front -> api "Passes requests on" "HTTP on loopback"
         api -> writer "Submits each request in order and drives the seals" "Rust"
         api -> db "Reads keys and history" "SQL"

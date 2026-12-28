@@ -67,7 +67,7 @@ graph LR
 
     1["<div style='font-weight: bold'>Retail trader</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Trades BTC/USDT through the<br />signed REST API with test<br />assets</div>"]
     style 1 fill:#ffffff,stroke:#444444,color:#444444
-    10["<div style='font-weight: bold'>fbx-ccxt</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>The Python ccxt package for<br />this exchange, and a sample<br />maker bot</div>"]
+    10["<div style='font-weight: bold'>fbx-ccxt</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>The Python ccxt package for<br />this exchange: planned, no<br />code yet</div>"]
     style 10 fill:#eeeeee,stroke:#a6a6a6,color:#444444
     11["<div style='font-weight: bold'>fbx-common</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Shared crates and tools; this<br />repo copies its repodocs tool<br />from there</div>"]
     style 11 fill:#eeeeee,stroke:#a6a6a6,color:#444444
@@ -75,7 +75,7 @@ graph LR
     style 12 fill:#eeeeee,stroke:#a6a6a6,color:#444444
     13["<div style='font-weight: bold'>fbx-exchange</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>One market per shard, cleared<br />in sealed batches on a fixed<br />clock, with write-once<br />records</div>"]
     style 13 fill:#ffffff,stroke:#444444,color:#444444
-    2["<div style='font-weight: bold'>Market maker</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Quotes both sides through<br />fbx-ccxt or its own client</div>"]
+    2["<div style='font-weight: bold'>Market maker</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Quotes both sides with its<br />own client</div>"]
     style 2 fill:#ffffff,stroke:#444444,color:#444444
     3["<div style='font-weight: bold'>Operator</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Runs the venue: sets up each<br />shard, watches health and the<br />clock, answers pages</div>"]
     style 3 fill:#ffffff,stroke:#444444,color:#444444
@@ -93,8 +93,8 @@ graph LR
     style 9 fill:#eeeeee,stroke:#a6a6a6,color:#444444
 
     1-. "<div>Signs up and trades on the<br />web page, or places, modifies<br />and cancels orders with a<br />key; reads history</div><div style='font-size: 70%'>[HTTP, a session or signed requests; TLS at the edge is not built]</div>" .->13
-    2-. "<div>Runs its bot on</div><div style='font-size: 70%'>[Python]</div>" .->10
-    10-. "<div>Sends signed requests</div><div style='font-size: 70%'>[HTTP; TLS at the edge is not built]</div>" .->13
+    2-. "<div>Quotes both sides through<br />signed requests</div><div style='font-size: 70%'>[HTTP; TLS at the edge is not built]</div>" .->13
+    10-. "<div>Will send signed requests<br />once built</div><div style='font-size: 70%'>[HTTP; TLS at the edge is not built]</div>" .->13
     13-. "<div>Fetches the level-1 book for<br />the reference</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
     13-. "<div>Synchronises with</div><div style='font-size: 70%'>[NTP]</div>" .->9
     3-. "<div>Runs once per shard</div><div style='font-size: 70%'>[Docker Compose]</div>" .->13
@@ -121,6 +121,8 @@ graph LR
 
     1["<div style='font-weight: bold'>Retail trader</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Trades BTC/USDT through the<br />signed REST API with test<br />assets</div>"]
     style 1 fill:#ffffff,stroke:#444444,color:#444444
+    2["<div style='font-weight: bold'>Market maker</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Quotes both sides with its<br />own client</div>"]
+    style 2 fill:#ffffff,stroke:#444444,color:#444444
     3["<div style='font-weight: bold'>Operator</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Runs the venue: sets up each<br />shard, watches health and the<br />clock, answers pages</div>"]
     style 3 fill:#ffffff,stroke:#444444,color:#444444
     4["<div style='font-weight: bold'>Auditor</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Checks the records: the hash<br />chain, the seals and the<br />outcomes, from the bucket<br />alone</div>"]
@@ -129,7 +131,7 @@ graph LR
     style 8 fill:#eeeeee,stroke:#a6a6a6,color:#444444
     9["<div style='font-weight: bold'>Time source</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Amazon Time Sync over NTP in<br />AWS; the public NTP pool in<br />the local stack</div>"]
     style 9 fill:#eeeeee,stroke:#a6a6a6,color:#444444
-    10["<div style='font-weight: bold'>fbx-ccxt</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>The Python ccxt package for<br />this exchange, and a sample<br />maker bot</div>"]
+    10["<div style='font-weight: bold'>fbx-ccxt</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>The Python ccxt package for<br />this exchange: planned, no<br />code yet</div>"]
     style 10 fill:#eeeeee,stroke:#a6a6a6,color:#444444
     12["<div style='font-weight: bold'>GitHub</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Hosts the repo, its pull<br />requests and CI</div>"]
     style 12 fill:#eeeeee,stroke:#a6a6a6,color:#444444
@@ -164,7 +166,8 @@ graph LR
     end
 
     1-. "<div>Signs up and trades on the<br />web page, or places, modifies<br />and cancels orders with a<br />key; reads history</div><div style='font-size: 70%'>[HTTP, a session or signed requests; TLS at the edge is not built]</div>" .->14
-    10-. "<div>Sends signed requests</div><div style='font-size: 70%'>[HTTP; TLS at the edge is not built]</div>" .->14
+    2-. "<div>Quotes both sides through<br />signed requests</div><div style='font-size: 70%'>[HTTP; TLS at the edge is not built]</div>" .->14
+    10-. "<div>Will send signed requests<br />once built</div><div style='font-size: 70%'>[HTTP; TLS at the edge is not built]</div>" .->14
     14-. "<div>Passes requests on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->15
     15-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->26
     15-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->30
@@ -486,7 +489,7 @@ graph LR
 | Who | Kind | What it is | What is expected of it |
 |---|---|---|---|
 | Retail trader | Person | Trades BTC/USDT through the signed REST API with test assets | Signs every request with its own API key and a fresh nonce; Keeps to 20 requests a second; Reads its fills and history from the API, not from the screen alone |
-| Market maker | Person | Quotes both sides through fbx-ccxt or its own client | Quotes through signed requests, as a trader does; Pulls its quotes with cancel or cancel-all, which work even in a clock fault |
+| Market maker | Person | Quotes both sides with its own client | Quotes through signed requests, as a trader does; Pulls its quotes with cancel or cancel-all, which work even in a clock fault |
 | Operator | Person | Runs the venue: sets up each shard, watches health and the clock, answers pages | Sets up each shard once, with its own secrets; Watches the clock, the records outage and the writer's lease, and answers pages; Never edits the journal or the bucket by hand |
 | Auditor | Person | Checks the records: the hash chain, the seals and the outcomes, from the bucket alone | Checks the chain, seals and outcomes from the bucket alone; Reports any gap or broken link |
 | Owner | Person | Rahul: sets direction, approves specs, reviews each milestone | Approves each spec before it is built; Reviews the work at each milestone; Answers the decisions raised in the Claude Doc |
