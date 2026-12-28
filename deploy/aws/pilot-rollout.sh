@@ -974,7 +974,7 @@ u2() {
   local name
   roll_args "$@"
   mkdir -p "$rolldir/before"
-  for name in pgstate record settings sessions snapshots; do
+  for name in record pgstate settings sessions snapshots; do
     host_script "$name" > "$rolldir/before/$name.txt"
   done
   host_script facts "$id" > "$rolldir/before/facts.txt"
@@ -1118,7 +1118,6 @@ u9() {
     pass "the smoke left out $skipped; every other part passed and the temporary identity is gone"
     return
   fi
-  rm -f "$left"
   pass "the temporary identity registered, verified, signed in at aal2 and was removed; no faucet, no order"
 }
 unread_rows() {

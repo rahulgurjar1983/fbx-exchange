@@ -47,5 +47,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: deploy/aws/auto-deploy.sh
       - name: keep the count of unread feedback in the runner's private record, never in this log
-        if: ${{ !cancelled() }}
         run: deploy/aws/pilot-feedback-watch.sh

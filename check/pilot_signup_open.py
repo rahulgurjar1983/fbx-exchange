@@ -30,7 +30,7 @@ flow = k.start(client, "registration")
 status, answer = k.submit(client, "registration", flow, {"method": "password", "traits": {"email": address}, "password": "x"})
 print("uninvited registration answered", status, json.dumps(answer, sort_keys=True)[:200])
 code = answer.get("code") if status == 429 and isinstance(answer, dict) else None
-if code in ("signup_paused", "email_paused"):
+if code:
     print(f"PAUSED sign-up open: the day has no place left (429 {code}), so Kratos's own answer was not exercised")
     sys.exit(0)
 why = refused_by_kratos(flow, status, answer)

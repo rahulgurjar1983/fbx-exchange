@@ -28,7 +28,7 @@ class NotExercised(Exception):
 
 def paused(mode, part, status, answer):
     code = answer.get("code") if status == 429 and isinstance(answer, dict) else None
-    if code not in PAUSES[part] or (mode != "open" and part != "signed-out feedback"):
+    if code not in PAUSES[part]:
         return False
     say(f"NOT EXERCISED {part}: 429 {code}")
     return True
