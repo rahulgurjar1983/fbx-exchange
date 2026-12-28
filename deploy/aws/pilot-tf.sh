@@ -1,5 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [ "${1:-}" = output ] && [ -n "${FBX_PILOT_OUTPUTS:-}" ]; then
+  exec python3 -I -c '
+import json, sys
+from pathlib import Path
+file, args = sys.argv[1], sys.argv[2:]
+try:
+    held = json.loads(Path(file).read_text())
+except (OSError, ValueError):
+    sys.exit(f"{file} holds no Terraform outputs")
+if args == ["-json"]:
+    print(json.dumps(held))
+    sys.exit(0)
+if len(args) != 2 or args[0] not in ("-raw", "-json"):
+    sys.exit("pilot-tf.sh reads -json, -raw <name> or -json <name> from FBX_PILOT_OUTPUTS")
+if args[1] not in held:
+    sys.exit(f"{file} holds no output {args[1]}")
+value = held[args[1]]["value"]
+print(value if args[0] == "-raw" and isinstance(value, str) else json.dumps(value), end="" if args[0] == "-raw" else "\n")' "$FBX_PILOT_OUTPUTS" "${@:2}"
+fi
 for tool in terraform aws; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 pilot_account=688090942172
 config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"

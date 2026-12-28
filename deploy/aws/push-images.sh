@@ -38,6 +38,19 @@ cleanup() {
 trap cleanup EXIT
 umask 022
 git -C "$root" worktree add --detach "$work/src" "$commit" >/dev/null
+declare -A held
+missing=no
+for service in "${services[@]}"; do
+  if found="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" 2>&1 >/dev/null)"; then
+    held[$service]=yes
+  elif grep -qF ImageNotFoundException <<<"$found"; then
+    held[$service]=no
+    missing=yes
+  else
+    echo "describe-images for $registry/fbx-$service:$commit failed: $found" >&2
+    exit 1
+  fi
+done
 export DOCKER_CONFIG="$work/docker"
 mkdir -p "$DOCKER_CONFIG"
 aws ecr get-login-password --region "$region" | docker login --username AWS --password-stdin "$registry" >/dev/null
@@ -48,7 +61,7 @@ labels="$work/labels.yaml"
     printf '  %s:\n    build:\n      labels:\n        org.opencontainers.image.revision: "%s"\n' "$service" "$commit"
   done
 } > "$labels"
-FBX_TAG="$commit" FBX_ENVIRONMENT=certification FBX_UID=65532 FBX_GID=65532 \
+[ "$missing" = no ] || FBX_TAG="$commit" FBX_ENVIRONMENT=certification FBX_UID=65532 FBX_GID=65532 \
   FBX_DATABASE_BACKUP_BUCKET=unused FBX_DATABASE_BACKUP_REGION=unused FBX_DATABASE_BACKUP_ENDPOINT=unused \
   docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" -f "$work/src/deploy/compose.backup.yaml" -f "$labels" build "${built[@]}"
 site="$work/Caddyfile"
@@ -78,18 +91,15 @@ runs_as_deployed() {
 declare -A deploy
 for service in "${services[@]}"; do
   target="$registry/fbx-$service:$commit"
-  if found="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" 2>&1 >/dev/null)"; then
+  if [ "${held[$service]}" = yes ]; then
     digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
     [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "describe-images gave '$digest' for $target, not sha256 and 64 hex digits" >&2; exit 1; }
     docker pull -q "$registry/fbx-$service@$digest" >/dev/null
     label="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$registry/fbx-$service@$digest")"
     [ "$label" = "$commit" ] || { echo "$target is already in ECR (tags are immutable) but its image's revision label is '$label', not $commit; it is not this commit's build: refused" >&2; exit 1; }
     deploy[$service]="$registry/fbx-$service@$digest"
-  elif grep -qF ImageNotFoundException <<<"$found"; then
-    deploy[$service]="fbx-$service:$commit"
   else
-    echo "describe-images for $target failed: $found" >&2
-    exit 1
+    deploy[$service]="fbx-$service:$commit"
   fi
 done
 for service in "${services[@]}"; do
