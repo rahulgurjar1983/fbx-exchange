@@ -92,7 +92,9 @@ no pruning, and the custody rail is `BTC/bitcoin-regtest`.
   journal, unencrypted test wallets) and the funder. Before it removes anything, `wipe.sh`
   reports each wallet's balance and refuses a non-zero one unless it is given
   `--sweep <address>` (it sends everything there with `sendall` and prints each txid) or
-  `--abandon`.
+  `--abandon`. The node runs with `walletbroadcast=0` (issue 618), so `wipe.sh` hands each sweep to
+  it. A rerun first hands over every unconfirmed payment of each wallet again, and refuses while the
+  node does not take one: Core counts its coins as spent although it never left.
 - **The limit, enforced.** `journal_limit_hours` in `deploy/staging/lib.sh` is the one value.
   `up.sh` prints the deadline (launch plus the limit), refuses a journal past it, and arms a
   transient user timer (`systemd-run --user`) that runs `stop.sh` at the deadline; it fails if
