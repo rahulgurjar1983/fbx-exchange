@@ -1917,49 +1917,79 @@ def roll_smoke_and_feedback(rig):
     check("R.12", "the_smoke_stops_the_run_on_failure_u10_marks_nothing_and_a_testers_row_stops_everything_after_it", problems)
 
 
+def next_ask(r):
+    began = int(next(l for l in r.record("r") if l["step"] == "U7" and l["event"] == "begin")["t"])
+    return began, (began // 3600 + 1) * 3600 + 120
+
+
+def answers(r, *bodies):
+    n = int(text(r.fake / "calls-snapshots"))
+    for i, body in enumerate(bodies, 1):
+        (r.fake / "host" / "after" / f"snapshots.{n + i}.txt").write_text(body)
+
+
+def asked(r, args):
+    before = len(text(r.fake / "snapshots-clock").split())
+    rc, out, err = r.go(**args)
+    return rc, out + err, [int(x) for x in text(r.fake / "snapshots-clock").split()][before:]
+
+
+def old_snapshot(r):
+    return swap(canned("after", r.commit)["snapshots"], "epoch 13", "epoch 12")
+
+
 def roll_follow_up(rig):
     problems = []
     r = RollRig(rig.tmp / "follow")
-    run_to_w8(r)
-    for s in ("W8", "U7", "U8", "U9", "U10"):
-        r.go(step=s)
-    rc, out, err = r.go(step="F1")
-    if rc != 75 or "not due" not in out + err:
-        problems.append(f"F1 before 15 minutes should exit 75 saying not due: {rc} {(out + err)[-200:]}")
-    (r.fake / "clock").write_text("5001000\n")
-    rc, out, err = r.go(step="F1")
-    if rc != 0:
-        problems.append(f"F1 after 15 minutes should pass: {rc} {(out + err)[-200:]}")
-    (r.fake / "clock").write_text("5002500\n")
-    r.host("after", "snapshots", lambda t: t.replace("SNAPSHOT_LOG_LINES:\n", "SNAPSHOT_LOG_LINES:\n2026 records snapshot failed: boom\n"))
-    rc, out, err = r.go(step="F2")
-    if rc == 0:
-        problems.append("a records snapshot failed line was taken at +40 min")
-    r.host("after", "snapshots", lambda t: t.replace("2026 records snapshot failed: boom\n", ""))
+    r.go()
+    _, due = next_ask(r)
+    (r.fake / "clock").write_text(f"{due - 60}\n")
+    rc, said, taken = asked(r, {"step": "F3"})
+    if rc != 75 or "not due" not in said or taken:
+        problems.append(f"F3 before 2 minutes past the next hour should exit 75 saying not due and ask the host nothing: {rc} {taken} {said[-200:]}")
+    (r.fake / "clock").write_text(f"{due}\n")
+    boom = "2026 records snapshot failed: boom\n"
     long_line = "2026 records snapshot written: " + "x" * 1000000 + "\n"
-    r.host("after", "snapshots", lambda t: t.replace("SNAPSHOT_LOG_LINES:\n", "SNAPSHOT_LOG_LINES:\n2026 records snapshot failed: boom\n" + long_line))
-    rc, out, err = r.go(step="F2")
-    if rc == 0:
-        problems.append("a records snapshot failed line followed by a long log line was taken at +40 min")
-    r.host("after", "snapshots", lambda t: t.replace("2026 records snapshot failed: boom\n" + long_line, ""))
-    r.host("after", "snapshots", lambda t: t.replace("restarts=0", "restarts=1"))
-    rc, out, err = r.go(step="F2")
-    if rc == 0:
-        problems.append("an exchange restart after W8 was taken at +40 min")
-    r.host("after", "snapshots", lambda t: t.replace("restarts=1", "restarts=0"))
-    rc, out, err = r.go(step="F2")
-    if rc != 0:
-        problems.append(f"F2 on a healthy host should pass: {rc} {(out + err)[-200:]}")
-    (r.fake / "clock").write_text("5005000\n")
-    r.host("after", "snapshots", lambda t: swap(t, "epoch 13", "epoch 12"))
-    rc, out, err = r.go(step="F3")
-    if rc == 0:
-        problems.append("at +70 min with no snapshot written by the new process F3 should fail")
-    r.host("after", "snapshots", lambda t: swap(t, "epoch 12", "epoch 13"))
-    rc, out, err = r.go(step="F3")
-    if rc != 0:
-        problems.append(f"F3 with a snapshot from the new process's epoch should pass: {rc} {(out + err)[-200:]}")
-    check("R.13", "the_follow_ups_wait_until_due_and_fail_on_a_failed_snapshot_a_restart_or_no_new_snapshot", problems)
+    good = canned("after", r.commit)["snapshots"]
+    for name, body in (("a records snapshot failed line", swap(good, "SNAPSHOT_LOG_LINES:\n", "SNAPSHOT_LOG_LINES:\n" + boom)),
+                       ("a failed line followed by a long log line", swap(good, "SNAPSHOT_LOG_LINES:\n", "SNAPSHOT_LOG_LINES:\n" + boom + long_line)),
+                       ("an exchange restart after W8", swap(good, "restarts=0", "restarts=1")),
+                       ("a failed line before any new snapshot", swap(old_snapshot(r), "SNAPSHOT_LOG_LINES:\n", "SNAPSHOT_LOG_LINES:\n" + boom)),
+                       ("a restart before any new snapshot", swap(old_snapshot(r), "restarts=0", "restarts=1"))):
+        for extra in ((), ("--wait",)):
+            answers(r, body)
+            rc, said, taken = asked(r, {"step": "F3", "extra": extra})
+            if rc != 1 or len(taken) != 1:
+                problems.append(f"{name} should stop F3 {' '.join(extra)} with 1 at the first reading, with no second one: {rc} {taken} {said[-200:]}")
+    w = RollRig(rig.tmp / "follow-later")
+    w.env["FBX_PILOT_FOLLOW_EVERY"] = "30"
+    w.go()
+    answers(w, old_snapshot(w), swap(old_snapshot(w), "restarts=0", "restarts=1"))
+    rc, said, taken = asked(w, {"extra": ("--wait",)})
+    if rc != 1 or len(taken) != 2 or "restarted after W8" not in said or w.began("r", "U12"):
+        problems.append(f"a restart while all --wait waits for the snapshot should stop it at the reading that shows it: {rc} {taken} {said[-200:]}")
+    check("R.13", "a_failure_line_or_a_restart_before_it_still_stops", problems)
+
+
+def roll_follow_up_without_a_new_snapshot(rig):
+    problems = []
+    r = RollRig(rig.tmp / "no-new")
+    r.env["FBX_PILOT_FOLLOW_EVERY"] = "300"
+    r.go()
+    began, due = next_ask(r)
+    r.host("after", "snapshots", lambda t: old_snapshot(r))
+    (r.fake / "clock").write_text(f"{due}\n")
+    rc, said, taken = asked(r, {"step": "F3"})
+    if rc != 75 or len(taken) != 1 or "PASS F3" in said:
+        problems.append(f"with no snapshot of the new process yet and time left, F3 without --wait should read once and exit 75: {rc} {taken} {said[-200:]}")
+    (r.fake / "clock").write_text(f"{due - 60}\n")
+    rc, said, taken = asked(r, {"extra": ("--wait",)})
+    if rc != 1 or r.began("r", "U12") or "not from the new process" not in said or not taken or taken[0] < due or not began + 4200 <= taken[-1] <= began + 4230:
+        problems.append(f"with no snapshot of the new process all --wait should ask until 70 minutes after U7 began, then fail F3: {rc} {[t - began for t in taken]} {said[-200:]}")
+    rc, said, taken = asked(r, {"step": "F3"})
+    if rc != 1 or len(taken) != 1:
+        problems.append(f"after 70 minutes with no snapshot of the new process F3 should fail at once: {rc} {taken} {said[-200:]}")
+    check("R.56", "no_new_snapshot_in_70_minutes_fails", problems)
 
 
 def roll_late_reading(rig):
@@ -2052,43 +2082,39 @@ def roll_w1_retry_waits_for_the_box_to_calm(rig):
     check("R.23", "the_w1_retry_waits_a_bounded_time_for_io_pressure_to_fall_then_refuses", problems)
 
 
-def roll_all_waits_for_the_follow_ups(rig):
+def roll_all_waits_for_the_follow_up(rig):
     problems = []
     r = RollRig(rig.tmp / "wait")
     r.env["FBX_PILOT_FOLLOW_EVERY"] = "30"
     rc, out, err = r.go()
     if rc != 75:
-        problems.append(f"all without --wait should stop at F1 as not due: {rc} {(out + err)[-200:]}")
-    u7 = int(next(l for l in r.record("r") if l["step"] == "U7" and l["event"] == "begin")["t"])
-    rc, out, err = r.go(extra=("--wait",))
+        problems.append(f"all without --wait should stop at F3 as not due: {rc} {(out + err)[-200:]}")
+    _, due = next_ask(r)
+    answers(r, old_snapshot(r), old_snapshot(r))
+    rc, said, taken = asked(r, {"extra": ("--wait",)})
     done = [s for s, e, x in r.steps() if e == "end" and x == 0]
-    clock = int((r.fake / "clock").read_text())
-    if rc != 0 or [s for s in ("F1", "F2", "F3", "U12") if s not in done] or "PASS all" not in out:
-        problems.append(f"all --wait should wait for F1, F2 and F3 and finish through U12: exit {rc}, {done[-5:]}, {(out + err)[-300:]}")
-    taken = [int(x) for x in text(r.fake / "snapshots-clock").split()][-3:]
-    for name, minutes, at in zip(("F1", "F2", "F3"), (15, 40, 70), taken):
-        if at < u7 + minutes * 60:
-            problems.append(f"all --wait must not run {name} before {minutes} minutes after U7 began: it took its snapshots {at - u7} s after")
-    if len(taken) != 3:
-        problems.append(f"F1, F2 and F3 should each take snapshots once: {taken}")
-    if clock < u7 + 70 * 60:
-        problems.append(f"all --wait must not finish before 70 minutes after U7 began: clock {clock - u7} s after it")
-    if clock > u7 + 70 * 60 + 600:
-        problems.append(f"all --wait waited past the F3 offset: clock {clock - u7} s after U7 began")
+    if rc != 0 or [s for s in ("F3", "U12") if s not in done] or "PASS all" not in said or r.began("r", "F1") or r.began("r", "F2"):
+        problems.append(f"all --wait should wait for F3 alone and finish through U12: exit {rc}, {done[-5:]}, {said[-300:]}")
+    if len(taken) != 3 or not due <= taken[0] <= due + 30 or taken[-1] > due + 90:
+        problems.append(f"F3 should first ask 2 minutes after the next hour, then every 30 s, and end at the first snapshot of the new process: {[t - due for t in taken]}")
     s = RollRig(rig.tmp / "wait-early")
     s.env["FBX_PILOT_FOLLOW_EVERY"] = "30"
     s.go()
     (s.fake / "clock").write_text("4000000\n")
     rc, out, err = s.go(extra=("--wait",))
-    if rc != 1 or "F1" in [st for st, e, x in s.steps() if e == "end" and x == 0] or not re.search(r"the clock stands \d+ s before U7 began", out + err):
-        problems.append(f"a clock standing before U7's start by more than the offset must refuse, not wait: exit {rc}, {(out + err)[-200:]}")
+    if rc != 1 or "F3" in [st for st, e, x in s.steps() if e == "end" and x == 0] or not re.search(r"the clock stands \d+ s before U7 began", out + err):
+        problems.append(f"a clock standing before U7's start must refuse, not wait: exit {rc}, {(out + err)[-200:]}")
     t = RollRig(rig.tmp / "args")
-    for step, extra in (("all", ("--now",)), ("all", ("--wait", "x")), ("F1", ("--now",)), ("F2", ("--wait", "x")), ("U3", ("--wait",)), ("C1", ("--wait",))):
+    for step, extra in (("all", ("--now",)), ("all", ("--wait", "x")), ("F3", ("--now",)), ("F3", ("--wait", "x")), ("U3", ("--wait",)), ("C1", ("--wait",))):
         rc, out, err = t.go(step=step, extra=extra)
         if rc != 1 or "only --wait may follow the input file" not in out + err or t.record("r"):
             problems.append(f"{step} {' '.join(extra)} must be refused before the pin line and any step: exit {rc}, "
                             f"{len(t.record('r'))} journal lines, {(out + err)[-200:]}")
-    check("R.24", "all_wait_sleeps_until_each_follow_up_is_due_inside_its_offset_and_without_the_flag_exits_75", problems)
+    for step in ("F1", "F2"):
+        rc, out, err = t.go(step=step)
+        if rc != 1 or "usage: " not in out + err or t.record("r"):
+            problems.append(f"{step} is no step any more: exit {rc}, {len(t.record('r'))} journal lines, {(out + err)[-200:]}")
+    check("R.24", "the_follow_up_ends_at_the_first_snapshot_of_the_new_process", problems)
 
 
 def host_facts_use_the_last_arming(rig):
@@ -2124,7 +2150,7 @@ def host_facts_use_the_last_arming(rig):
 def roll_close_and_release_pr(rig):
     problems = []
     r = RollRig(rig.tmp / "close")
-    for clock in ("5000000", "5001000", "5003000", "5006000"):
+    for clock in ("5000000", "5001000"):
         (r.fake / "clock").write_text(clock + "\n")
         rc, out, err = r.go()
     if rc != 0:
@@ -2156,7 +2182,7 @@ def roll_close_and_release_pr(rig):
     check("R.14", "the_last_step_writes_the_record_and_opens_one_draft_pilot_release_pr_and_never_merges", problems)
 
 
-def through(r, clocks=("5000000", "5001000", "5003000")):
+def through(r, clocks=("5000000",)):
     rc, out, err = 0, "", ""
     for clock in clocks:
         (r.fake / "clock").write_text(clock + "\n")
@@ -2310,7 +2336,7 @@ def roll_release_recorded_by_github_deployments(rig):
             (r.fake / "host" / phase / f"{name}.txt").write_text(content)
     r.env["FBX_PILOT_RELEASE"] = FROM_SHA
     rc, out, err = 0, "", ""
-    for clock in ("5000000", "5001000", "5003000", "5006000"):
+    for clock in ("5000000", "5001000"):
         (r.fake / "clock").write_text(clock + "\n")
         rc, out, err = r.go()
     ends = [l for l in r.record("r") if l["step"] == "U12" and l["event"] == "end"]
@@ -2349,13 +2375,13 @@ def script_number(name):
 
 def roll_idle_asks_the_box_and_writes_nothing(rig):
     problems = []
-    parts = [script_number(n) for n in ("gap_wait_s", "watch_wait_s", "ready_wait_s", "f3_minutes")]
+    parts = [script_number(n) for n in ("gap_wait_s", "watch_wait_s", "ready_wait_s")]
     outage = re.search(r"^pub const RECORDS_OUTAGE: Duration = ms\(([0-9_]+)\);$", (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text(), re.M)
     if None in parts or outage is None:
-        check("R.52", "idle_runs_the_box_checks_alone_and_waits_for_the_timeshift_window_and_the_longest_path", [f"the script holds no gap_wait_s, watch_wait_s, ready_wait_s or f3_minutes, or the budget no RECORDS_OUTAGE: {parts}"])
+        check("R.52", "the_idle_horizon_ends_with_the_play", [f"the script holds no gap_wait_s, watch_wait_s or ready_wait_s, or the budget no RECORDS_OUTAGE: {parts}"])
         return
-    gap, watch, ready, f3 = parts
-    horizon_m = -(-(gap + watch + ready + -(-int(outage.group(1).replace("_", "")) // 1000) + f3 * 60) // 60)
+    gap, watch, ready = parts
+    horizon_m = -(-(gap + watch + ready + -(-int(outage.group(1).replace("_", "")) // 1000)) // 60)
     last = 10 * 60 + 30 - horizon_m
     clear, late = f"{last // 60:02d}{last % 60:02d}", f"{(last + 1) // 60:02d}{(last + 1) % 60:02d}"
 
@@ -2382,7 +2408,7 @@ def roll_idle_asks_the_box_and_writes_nothing(rig):
              ("in-the-window", at("1100"), 3, "10:30 and 13:30"), ("timeshift", timeshift, 3, "timeshift"),
              ("busy-io", lambda r: (at(clear)(r), busy(r)), 3, "io pressure"),
              ("container", lambda r: (at(clear)(r), (r.fake / "docker-ps").write_text("some-other-stack-web-1\n")), 3, "container"),
-             ("horizon", at(late), 3, "longest path"), ("horizon-at-nine", at("0900"), 3, "longest path"))
+             ("horizon", at(late), 3, "longest path"), ("before-the-horizon-at-nine", at("0900"), 0, "IDLE"))
     for name, setup, want_rc, want in cases:
         rc, out, wrote = idle(name, setup)
         first = out.strip().splitlines()[:1]
@@ -2393,7 +2419,7 @@ def roll_idle_asks_the_box_and_writes_nothing(rig):
     rc, out, err = r.go(step="idle")
     if rc == 0 or (r.config / "pilot-rollout-r.jsonl").exists():
         problems.append(f"idle takes no commit or input: {rc} {(out + err)[-200:]}")
-    check("R.52", "idle_runs_the_box_checks_alone_and_waits_for_the_timeshift_window_and_the_longest_path", problems)
+    check("R.52", "the_idle_horizon_ends_with_the_play", problems)
 
 
 def roll_page_state_reads_the_host_page_and_writes_nothing(rig):
@@ -3463,7 +3489,7 @@ def roll_w8_recovered_by_hand_is_closed(rig):
         problems.append(f"after W8R, all should skip W8, end U7 with 45 (not a pass), run U8 to U10 and wait for F1: {rc} {sorted(ends)} {(out + err)[-300:]}")
     if "FAIL play" not in text(rolldir / "compare.txt"):
         problems.append("U7's comparison after W8R should still name the failed play")
-    rc, out, err = through(r, ("5001000", "5003000", "5006000"))
+    rc, out, err = through(r, ("5001000",))
     body = text(r.config / "rollout-r.txt")
     pr = text(rolldir / "release-pr-body.txt")
     if rc != 0 or "budget breached" not in body or RECOVERY.strip() not in body or "U7 did not pass" not in body \
@@ -3749,21 +3775,17 @@ def ends_of(r, step):
 def roll_snapshot_failed_and_recovered_is_a_breach(rig):
     problems = []
     r = RollRig(rig.tmp / "breach")
-    through(r, ("5000000", "5001000"))
+    through(r)
     snapshot_lines(r, [FAILED_LINE, WORKS_LINE])
-    (r.fake / "clock").write_text("5003000\n")
+    (r.fake / "clock").write_text("5001000\n")
     rc, out, err = r.go()
-    breach = [l for l in r.record("r") if l["step"] == "F2" and l["event"] == "breach"]
+    breach = [l for l in r.record("r") if l["step"] == "F3" and l["event"] == "breach"]
     rolldir = r.config / "pilot-rollout-r"
-    verdict = rolldir / "snapshots-40-verdict.txt"
-    if 46 not in ends_of(r, "F2") or 0 in ends_of(r, "F2") or len(breach) != 1 or breach[0].get("last_failed_at") != FAILED_AT \
+    verdict = rolldir / "snapshots-70-verdict.txt"
+    if 46 not in ends_of(r, "F3") or 0 in ends_of(r, "F3") or len(breach) != 1 or breach[0].get("last_failed_at") != FAILED_AT \
             or breach[0].get("works_again_at") != WORKS_AT or not verdict.exists() or "BREACH" not in text(verdict):
-        problems.append(f"a failed snapshot followed by works again and a newer snapshot from the new process should end F2 with 46 and journal the breach: "
-                        f"{ends_of(r, 'F2')} {breach} {(out + err)[-300:]}")
-    if rc != 75 or [e for e in ends_of(r, "F3") if e != 75] or "PASS all" in out:
-        problems.append(f"all should go on after F2's breach and wait for F3 (75): {rc} {(out + err)[-300:]}")
-    (r.fake / "clock").write_text("5006000\n")
-    rc, out, err = r.go()
+        problems.append(f"a failed snapshot followed by works again and a newer snapshot from the new process should end F3 with 46 and journal the breach: "
+                        f"{ends_of(r, 'F3')} {breach} {(out + err)[-300:]}")
     body = text(r.config / "rollout-r.txt") if (r.config / "rollout-r.txt").exists() else ""
     pr = text(rolldir / "release-pr-body.txt") if (rolldir / "release-pr-body.txt").exists() else ""
     if rc != 46 or "PASS all" in out or "CLOSED all" not in out + err or 46 not in ends_of(r, "F3") or 0 not in ends_of(r, "U12"):
@@ -3787,51 +3809,50 @@ def roll_snapshot_failed_and_recovered_is_a_breach(rig):
             ("a log line that ends the log section early", [FAILED_LINE, WORKS_LINE, "EXCH_LOG_LINES 1 snapshot\n",
              FAILED_LINE.replace("20:00:04", "20:40:04")], None, None)):
         f = RollRig(rig.tmp / ("bad-" + re.sub(r"\W+", "-", label)))
-        through(f, ("5000000", "5001000"))
+        through(f)
         snapshot_lines(f, lines, newest, epoch)
-        (f.fake / "clock").write_text("5003000\n")
+        (f.fake / "clock").write_text("5001000\n")
         rc, out, err = f.go()
-        if rc != 1 or ends_of(f, "F2")[-1:] != [1] or [l for l in f.record("r") if l["event"] == "breach"] or f.began("r", "F3"):
-            problems.append(f"{label}: F2 should refuse with 1, journal no breach and run nothing after: {rc} {ends_of(f, 'F2')} {(out + err)[-300:]}")
+        if rc != 1 or ends_of(f, "F3")[-1:] != [1] or [l for l in f.record("r") if l["event"] == "breach"] or f.began("r", "U12"):
+            problems.append(f"{label}: F3 should refuse with 1, journal no breach and run nothing after: {rc} {ends_of(f, 'F3')} {(out + err)[-300:]}")
         (f.fake / "clock").write_text("5006000\n")
         rc, out, err = f.go(step="U12")
         if rc == 0 or (f.config / "rollout-r.txt").exists() or [l for l in f.log().splitlines() if l.startswith("gh pr")]:
-            problems.append(f"{label}: U12 run by hand after F2 refused should refuse, write no record and open no PR: {rc} {(out + err)[-200:]}")
+            problems.append(f"{label}: U12 run by hand after F3 refused should refuse, write no record and open no PR: {rc} {(out + err)[-200:]}")
     g = RollRig(rig.tmp / "breach-and-restart")
-    through(g, ("5000000", "5001000"))
+    through(g)
     snapshot_lines(g, [FAILED_LINE, WORKS_LINE])
     g.host("after", "snapshots", lambda t: swap(t, "restarts=0", "restarts=1"))
-    (g.fake / "clock").write_text("5003000\n")
+    (g.fake / "clock").write_text("5001000\n")
     rc, out, err = g.go()
-    if rc != 1 or ends_of(g, "F2")[-1:] != [1] or [l for l in g.record("r") if l["event"] == "breach"]:
-        problems.append(f"a failed and recovered snapshot with a restart should refuse F2 with 1, no breach: {rc} {(out + err)[-200:]}")
+    if rc != 1 or ends_of(g, "F3")[-1:] != [1] or [l for l in g.record("r") if l["event"] == "breach"]:
+        problems.append(f"a failed and recovered snapshot with a restart should refuse F3 with 1, no breach: {rc} {(out + err)[-200:]}")
     snapshot_lines(g, [FAILED_LINE, WORKS_LINE, f"{WORKS_AT} fbx-exchange: snapshot note EXCH started=x restarts=0\n"])
-    rc, out, err = g.go(step="F2")
+    rc, out, err = g.go(step="F3")
     if rc != 1 or [l for l in g.record("r") if l["event"] == "breach"]:
         problems.append(f"a restarts=0 inside a log line must not hide the EXCH line's restart: {rc} {(out + err)[-200:]}")
     k = RollRig(rig.tmp / "pass-then-refused")
-    through(k, ("5000000", "5001000", "5003000"))
+    through(k)
+    (k.fake / "clock").write_text("5001000\n")
+    rc, out, err = k.go(step="F3")
     snapshot_lines(k, [FAILED_LINE])
-    rc, out, err = k.go(step="F2")
-    snapshot_lines(k, [])
-    (k.fake / "clock").write_text("5006000\n")
     rc2, out2, err2 = k.go(step="F3")
-    if rc != 1 or rc2 != 0:
-        problems.append(f"the planted F2 refusal after a pass and a clean F3 did not happen: {rc} {rc2} {(out2 + err2)[-200:]}")
+    if rc != 0 or rc2 != 1:
+        problems.append(f"the planted F3 refusal after a pass did not happen: {rc} {rc2} {(out2 + err2)[-200:]}")
     rc, out, err = k.go(step="U12")
     if rc == 0 or (k.config / "rollout-r.txt").exists():
-        problems.append(f"U12 must refuse while F2's last end is a refusal, even after an earlier pass: {rc} {(out + err)[-200:]}")
+        problems.append(f"U12 must refuse while F3's last end is a refusal, even after an earlier pass: {rc} {(out + err)[-200:]}")
     h = RollRig(rig.tmp / "rerun-keeps")
-    through(h, ("5000000", "5001000"))
+    through(h)
     snapshot_lines(h, [FAILED_LINE])
-    (h.fake / "clock").write_text("5003000\n")
+    (h.fake / "clock").write_text("5001000\n")
     h.go()
-    first = text(h.config / "pilot-rollout-r" / "snapshots-40.txt")
+    first = text(h.config / "pilot-rollout-r" / "snapshots-70.txt")
     snapshot_lines(h, [FAILED_LINE, WORKS_LINE])
     rc, out, err = h.go()
-    kept = [p for p in (h.config / "pilot-rollout-r").glob("snapshots-40-*.txt") if p.name != "snapshots-40-verdict.txt" and text(p) == first]
-    if 46 not in ends_of(h, "F2") or len(kept) != 1:
-        problems.append(f"a rerun of F2 after a refusal should keep the first evidence and end 46 on the recovered evidence: {ends_of(h, 'F2')} {[p.name for p in kept]} {(out + err)[-200:]}")
+    kept = [p for p in (h.config / "pilot-rollout-r").glob("snapshots-70-*.txt") if p.name != "snapshots-70-verdict.txt" and text(p) == first]
+    if 46 not in ends_of(h, "F3") or len(kept) != 1:
+        problems.append(f"a rerun of F3 after a refusal should keep the first evidence and end 46 on the recovered evidence: {ends_of(h, 'F3')} {[p.name for p in kept]} {(out + err)[-200:]}")
     check("R.32", "a_records_snapshot_that_failed_recovered_and_was_followed_by_a_newer_snapshot_is_a_breach_exit_46_all_closes_through_u12_and_never_passes", problems)
 
 
@@ -6994,7 +7015,7 @@ def main():
               rollout_needs_ci_evidence, w8_without_an_input_holds_the_lock_until_it_passes)
     parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_registry_failures_stop_u1, roll_box_checks_before_w1_and_w8,
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
-                roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, roll_late_reading, host_facts_use_the_last_arming,
+                roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_up, roll_follow_up_without_a_new_snapshot, roll_late_reading, host_facts_use_the_last_arming,
                 roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments, roll_idle_asks_the_box_and_writes_nothing,
                 roll_u1_takes_a_commit_on_main_in_automatic_mode, roll_runs_compares_the_host_with_a_release_and_writes_nothing, roll_page_state_reads_the_host_page_and_writes_nothing, roll_outage_measured, roll_probe,
