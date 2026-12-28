@@ -2204,7 +2204,7 @@ def roll_pins_commit_and_input(rig):
     r = RollRig(rig.tmp / "pin")
     rc, out, err = r.go()
     if rc != 75:
-        problems.append(f"the first run should stop at F1 as not due: {rc} {(out + err)[-200:]}")
+        problems.append(f"the first run should stop at F3 as not due: {rc} {(out + err)[-200:]}")
     pins = [l for l in r.record("r") if l["event"] == "pinned"]
     import hashlib
     sha = hashlib.sha256(r.input.read_bytes()).hexdigest()
@@ -3495,7 +3495,7 @@ def roll_w8_recovered_by_hand_is_closed(rig):
     ends = {(l["step"], l["exit"]) for l in r.record("r") if l["event"] == "end"}
     if rc != 75 or ("U7", 45) not in ends or ("U7", 0) in ends or not {("U8", 0), ("U9", 0), ("U10", 0)} <= ends \
             or [l for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]:
-        problems.append(f"after W8R, all should skip W8, end U7 with 45 (not a pass), run U8 to U10 and wait for F1: {rc} {sorted(ends)} {(out + err)[-300:]}")
+        problems.append(f"after W8R, all should skip W8, end U7 with 45 (not a pass), run U8 to U10 and wait for F3: {rc} {sorted(ends)} {(out + err)[-300:]}")
     if "FAIL play" not in text(rolldir / "compare.txt"):
         problems.append("U7's comparison after W8R should still name the failed play")
     rc, out, err = through(r, ("5001000",))
@@ -6506,7 +6506,7 @@ def a_stop_before_the_play_releases_the_rollouts_own_lock(rig):
     (r.fake / "io-after-backup").unlink()
     rc, out, err = r.go(rollout="r2")
     if rc != 75 or held_by(r) != "rollout-r2" or not r.began("r2", "W8") or [(s, x) for s, e, x in r.steps("r2") if s == "C1" and e == "end"] != [("C1", 0)]:
-        problems.append(f"the next rollout should take the lock under its own id, pass C1 and go on to F1: {rc} {held_by(r)} {(out + err)[-300:]}")
+        problems.append(f"the next rollout should take the lock under its own id, pass C1 and go on to F3: {rc} {held_by(r)} {(out + err)[-300:]}")
     u = lock_rig(rig, "decline-u1")
     (u.root / "later.txt").write_text("later\n")
     u.git("add", "-A")
