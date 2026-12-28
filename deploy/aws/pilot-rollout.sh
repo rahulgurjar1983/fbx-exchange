@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | idle | late [now] | runs <commit> | page-state | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F3 <commit> <input file> [--wait]"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | idle | late [now] | unread | runs <commit> | page-state | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -55,7 +55,7 @@ mkdir -p "$config"
 record="$config/pilot-rollout-$id.jsonl"
 rolldir="$config/pilot-rollout-$id"
 case "$step" in
-  probe | idle | late | runs | page-state) ;;
+  probe | idle | late | unread | runs | page-state) ;;
   *)
     touch "$record"
     chmod 600 "$record"
@@ -957,6 +957,10 @@ u1() {
   readers_first "$facts"
   rules_first "$facts" "$from"
   page_kept "$facts"
+  if [ "$(python3 -I "$here/rollout/input.py" "$input" sign_up_kept)" = True ]; then
+    case "$(fact_of "$facts" open_registration)" in true) line=open ;; false | unset) line=invited ;; *) line=unknown ;; esac
+    [ "$line" = "$(sign_up_of "$input")" ] || refuse "sign-up on the host is $line and this automatic input says $(sign_up_of "$input"): opening or closing sign-up is a hand rollout; the owner decides"
+  fi
   if [ "$(sign_up_of "$input")" = open ]; then
     line="$(fact_of "$facts" listen_settings)"
     [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
@@ -974,7 +978,7 @@ u2() {
   local name
   roll_args "$@"
   mkdir -p "$rolldir/before"
-  for name in record settings pgstate sessions snapshots; do
+  for name in pgstate record settings sessions snapshots; do
     host_script "$name" > "$rolldir/before/$name.txt"
   done
   host_script facts "$id" > "$rolldir/before/facts.txt"
@@ -1109,19 +1113,35 @@ u8() {
 u9() {
   roll_args "$@"
   hold
-  local mode=()
+  local mode=() skipped left="$config/pilot-smoke-not-exercised"
   if [ "$(sign_up_of "$input")" = open ]; then mode=(open); fi
   python3 -I "$root/check/pilot_rollout_smoke.py" "https://$domain" ${mode[@]+"${mode[@]}"} | tee "$rolldir/smoke.txt"
+  skipped="$(sed -nE 's/^\[[^]]*\] NOT EXERCISED (.*)$/\1/p' "$rolldir/smoke.txt" | paste -sd';' -)"
+  if [ -n "$skipped" ]; then
+    echo "$(date +%s) $id $skipped" >> "$left"
+    pass "the smoke left out $skipped; every other part passed and the temporary identity is gone"
+    return
+  fi
+  rm -f "$left"
   pass "the temporary identity registered, verified, signed in at aal2 and was removed; no faucet, no order"
 }
-u10() {
-  local out unlisted smoke others
-  roll_args "$@"
+unread_rows() {
+  local out unlisted
   out="$(host_script feedback-count)"
   unlisted="$(sed -nE 's/^FEEDBACK_UNLISTED ([0-9]+) SMOKE ([0-9]+)$/\1/p' <<<"$out")"
   smoke="$(sed -nE 's/^FEEDBACK_UNLISTED ([0-9]+) SMOKE ([0-9]+)$/\2/p' <<<"$out")"
   [[ "$unlisted" =~ ^[0-9]+$ && "$smoke" =~ ^[0-9]+$ && "$unlisted" -ge "$smoke" ]] || refuse "the host gave no feedback count"
   others=$((unlisted - smoke))
+}
+unread() {
+  local smoke others
+  unread_rows
+  echo "UNREAD $others"
+}
+u10() {
+  local smoke others
+  roll_args "$@"
+  unread_rows
   echo "$others unread feedback rows are not the smoke's, $smoke are; none marked read" > "$rolldir/feedback.txt"
   pass "$(cat "$rolldir/feedback.txt"): the overseer reads them with pilot-feedback.sh (docs/pilot-runbook.md)"
 }
@@ -1259,7 +1279,7 @@ u12() {
     grep -h 'PLAY RECAP' -A1 "$rolldir/w8.log" || true
     echo "-- comparison (U7)"; cat "$rolldir/compare.txt"
     echo "-- routes"; cat "$rolldir/routes.txt"
-    echo "-- smoke"; grep -E '^\[.*\] (PASS|FAIL|RESULT)' "$rolldir/smoke.txt" | sed -E 's/^\[[^]]*\] //' || true
+    echo "-- smoke"; grep -E '^\[.*\] (PASS|FAIL|RESULT|NOT EXERCISED)' "$rolldir/smoke.txt" | sed -E 's/^\[[^]]*\] //' || true
     echo "-- feedback, counted at U10; the overseer reads it with pilot-feedback.sh, which marks it read (docs/pilot-runbook.md)"; cat "$rolldir/feedback.txt"
     echo "-- follow-up (F3), the exchange and its newest snapshot"; python3 -I "$here/rollout/snapshots.py" "$rolldir/snapshots-$f3_minutes.txt" header | grep -E '^(T|NEWEST_SNAPSHOT|EXCH) '
     if has F3 breach; then
@@ -1537,6 +1557,7 @@ case "$step" in
   probe) probe_host ;;
   idle) [ "$#" = 0 ] || refuse "idle takes no commit or input"; idle ;;
   late) [ "$#" = 0 ] || [ "$*" = now ] || refuse "late takes no commit or input, only now"; late "$@" ;;
+  unread) [ "$#" = 0 ] || refuse "unread takes no commit or input"; unread ;;
   runs) [ "$#" = 1 ] && [[ "$1" =~ ^[0-9a-f]{40}$ ]] || refuse "runs takes one full 40-hex commit"; runs_now "$1" ;;
   page-state) [ "$#" = 0 ] || refuse "page-state takes no commit or input"; page_state ;;
   all) extra_args wait "$@"; pin_roll "$@"; all "$@" ;;

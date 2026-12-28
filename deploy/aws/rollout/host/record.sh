@@ -53,7 +53,8 @@ for line in open(f"{d}/orders"):
     elif k in ("order_cancelled", "order_expired"): open_.pop(b["order"], None)
     elif k == "cancel_all":
         for o in b["cancelled"]: open_.pop(o, None)
-    elif k in ("order_modified", "order_replaced"): print("UNHANDLED", k); sys.exit(3)
+    elif k == "order_modified" and b["order"] in open_: open_[b["order"]][1] = b["lots"]
+    elif k == "order_replaced" and open_.pop(b["order"], None): open_[r["seq"]] = [a, b["lots"]]
 print("KRATOS_IDENTITIES total", len(ids), "non_smoke", sum(v == "other" for v in ids.values()), "smoke", sum(v == "smoke" for v in ids.values()))
 print("KEYSTORE_ACCOUNTS total", len(acc), "of_non_smoke_identities", len(tester_acc), "of_smoke_identities", len(smoke_acc), "identity_gone", len(orphan_acc))
 for a in sorted(hashlib.sha256(a.encode()).hexdigest()[:16] for a, i, s in acc):

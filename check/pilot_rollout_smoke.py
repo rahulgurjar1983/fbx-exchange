@@ -19,6 +19,21 @@ def need(ok, what):
         raise RuntimeError(what)
 
 
+PAUSES = {"sign-up": ("signup_paused", "email_paused"), "verification": ("email_paused",), "signed-out feedback": ("feedback_paused",)}
+
+
+class NotExercised(Exception):
+    pass
+
+
+def paused(mode, part, status, answer):
+    code = answer.get("code") if status == 429 and isinstance(answer, dict) else None
+    if code not in PAUSES[part] or (mode != "open" and part != "signed-out feedback"):
+        return False
+    say(f"NOT EXERCISED {part}: 429 {code}")
+    return True
+
+
 def mode_of(argv):
     if not 1 <= len(argv) <= 2 or not argv[0].startswith("https://") or (len(argv) == 2 and argv[1] not in ("invited", "open")):
         sys.exit("usage: pilot_rollout_smoke.py <https origin> [invited|open]")
@@ -42,13 +57,20 @@ def main():
     try:
         for command in invite_commands(mode, run):
             pilot.ssh(command)
+        status, answer = k.Client(origin).call("POST", "/v1/feedback", {"message": f"rollout smoke {run}", "may_reply": False, "view": "sign-in"})
+        if not paused(mode, "signed-out feedback", status, answer):
+            need(status == 200 and answer == {"received": True}, f"feedback sent signed out is received ({status})")
         c = k.Client(pilot.auth)
-        status, _ = k.submit(c, "registration", k.start(c, "registration"), {"method": "password", "traits": {"email": address}, "password": password})
+        status, answer = k.submit(c, "registration", k.start(c, "registration"), {"method": "password", "traits": {"email": address}, "password": password})
+        if paused(mode, "sign-up", status, answer):
+            raise NotExercised
         need(status == 200, f"the {'uninvited' if mode == 'open' else 'invited'} smoke address registers ({status})")
         key, _, code = pilot.code(address, since)
         need(code is not None, "the verification mail arrives")
         flow = k.start(c, "verification")
         status, answer = k.submit(c, "verification", flow, {"method": "code", "email": address})
+        if paused(mode, "verification", status, answer):
+            raise NotExercised
         _, _, code = pilot.code(address, since, seen={key})
         status, answer = k.submit(c, "verification", answer, {"method": "code", "code": code}) if code else (0, {})
         need(status == 200 and answer.get("state") == "passed_challenge", f"the address verifies with the SES code ({status})")
@@ -63,10 +85,10 @@ def main():
         need(status == 200 and who.get("authenticator_assurance_level") == "aal2", f"password and TOTP reach aal2 ({status})")
         status, session = ps.session_write(signed, origin, "GET", "/v1/session")
         need(status == 200 and bool(session.get("account")), f"the session opens an account ({status})")
-        status, answer = k.Client(origin).call("POST", "/v1/feedback", {"message": f"rollout smoke {run}", "may_reply": False, "view": "sign-in"})
-        need(status == 200 and answer == {"received": True}, f"feedback sent signed out is received ({status})")
         status, answer = ps.session_write(signed, origin, "POST", "/v1/feedback", {"message": f"rollout smoke {run} signed in", "may_reply": False, "view": "account"})
         need(status == 200 and answer == {"received": True}, f"feedback sent signed in is received ({status})")
+        rc = 0
+    except NotExercised:
         rc = 0
     except (RuntimeError, OSError, KeyError, TypeError) as e:
         say("FAIL", repr(e)[:300])

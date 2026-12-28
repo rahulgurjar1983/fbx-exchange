@@ -1092,7 +1092,7 @@ goes on with no person and prints a `NOTE <name>: <why>` line for each, in the r
 deployment record's payload under `reviewed_stops` (one `{name, why}` per stop, untruncated); the
 deployment description keeps `stack rollout <id>` or `page rollout <id>` and the count of reviewed
 stops. Every other stop is BLOCKING (record-format and any
-`record-format:*`, launch-terms, wipe, sign-up, unclassifiable-*, removed-setting:*,
+`record-format:*`, launch-terms, wipe, sign-up (opened by a file, or neither `open` nor `invited`), unclassifiable-*, removed-setting:*,
 unplaced-setting:*, edited-migration:*, non-additive-migration:*, unclassed-task:*,
 protected-line:*, pilot-settings:*, first-backup, and any future name). A BLOCKING stop answers
 `PLAN <names>` with its why lines and stops; the runner opens one issue per head and kind labelled
@@ -1300,9 +1300,9 @@ exits 75 until the snapshot is in; run it again then. Stop conditions of U7 are 
 not 0, 22 time to serve over `START_BOUND`, not measured, measured for another process than the
 one running, or the watcher unfinished, 23 chain gap, bad hash or
 bad prev, head not the row count, generation or archive walk changed, 24 an identity or key store
-account of the before-record gone, 25 an active Kratos session of the before-record gone before it
-expires, 26 open orders changed, 27 an uninvited
-registration not refused (403), or with `sign_up` open not answered 400 by Kratos, 28 listening sockets other than exactly `127.0.0.1:8080` (exchange)
+account of the before-record gone, 25 the session table lost, or every session of three or more
+people ended early, 26 open orders changed in a way no journal row explains (plan 1zv 7.1), 27 an uninvited
+registration not refused (403), or with `sign_up` open not answered 400 by Kratos or by a full day's 429, 28 listening sockets other than exactly `127.0.0.1:8080` (exchange)
 and `*:8000`, `*:8443` (Caddy), a `*_LISTEN` setting or open registration not as `sign_up` says, 29 `host.env` or a
 running container not on W1's digests or the lease not plus 1, 30 migrations not exactly the input's,
 31 a setting name, a `SET` count, a file hash or a systemd drop-in changed that the input does not
@@ -1561,7 +1561,8 @@ balance is lost, have them cancel open orders, then run `abandon`. A way back in
 account is issue #187.
 
 Open registration (class B, 2026-12-04) is a key of the reviewed rollout input, never a hand step.
-Set `"sign_up": "open"` in the input file to open sign-up and `"sign_up": "invited"`, or leave the key
+An automatic release keeps sign-up as the host has it and halts at U1 when `pilot-settings.json` says
+other (plan 1zv 7.2). Set `"sign_up": "open"` in the input file of a hand rollout to open sign-up and `"sign_up": "invited"`, or leave the key
 out, to close it; the next `all` run passes `invites_enforced=false` to the play (which writes
 `FBX_OPEN_REGISTRATION=true` to `/opt/fbx/host.env`) or the default, and U7 proves the result: the
 host's setting, and a probe that sends one registration of a `.invalid` address with a
@@ -1590,8 +1591,10 @@ limits are in memory and reset when the stack restarts.
 
 Feedback is in the identity database, not the journal. Read what is new, once:
 `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-feedback.sh`; everything again with `... pilot-feedback.sh all`.
-A signed-in tester who ticked "may reply" shows their account email there; the verification email
-cannot be answered, so that is the only way to reply.
+A signed-in tester who ticked "may reply" shows their account email there. A signed-out visitor who
+wants an answer writes an address in the message. How many wait, and since when, is in
+`~/.local/state/fbx-deploy/feedback-unread.log` on the deploy runner after every run; the owner gets a
+mail when something waits over a day (plan 1zv 7.1).
 
 ## Operator keys and signed records (plan 1zq)
 
