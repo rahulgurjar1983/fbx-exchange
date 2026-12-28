@@ -2,6 +2,7 @@ import contextlib
 import copy
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -1065,6 +1066,238 @@ def records_a_real_play():
     need(rc == 0, f"the recorded sample matches the p14 input: {said}")
 
 
+def rollback_staged(compressed=True):
+    old, new = f"{'1' * 32}:4100", f"{'1' * 32}:11300"
+    key = lambda at: [at.split(":")[1] + (".z" if compressed else "")]
+    line = lambda at: f"start: from the snapshot at {at}, 0 passed over; compressed snapshots {'on' if compressed else 'off'}"
+    stage = lambda at: {"line": line(at), "served_s": 3.5, "serving": True, "restarts": "0", "said": "", "changed": []}
+    chain = lambda count: f"count={count} max={count} gaps=0 bad_hash=0 bad_prev=0 gens=1 epochs=1..6"
+    return {"bound_s": 60.0, "from_compressed": compressed, "to_compressed": compressed, "old": old, "keys_old": key(old), "new": new, "keys_new": key(new),
+            "late": {"order_accepted": 4, "order_cancelled": 1, "fill": 2}, "chain_before": chain(11360), "chain_after": chain(11420),
+            "order": (200, "accepted"), "stages": {"upgraded": stage(old), "next_hour": stage(old), "back": stage(new)}}
+
+
+def rollback_plant(name, expect, change):
+    f = rollback_staged()
+    change(f)
+    got = sorted(i for i, why in ur.judge_rollback(f).items() if why)
+    need(got == sorted(expect), f"rollback plant {name}: red {got}, want {sorted(expect)}")
+
+
+def rollback_judge():
+    if not hasattr(ur, "judge_rollback"):
+        need(False, "a rollback is judged (U33-U36): upgrade_rehearsal has no judge_rollback, so no release is ever rolled back in the pilot's own settings")
+        return
+    need(sorted(ur.judge_rollback(rollback_staged())) == sorted(ur.ROLLBACK_CHECK_IDS) == ["U33", "U34", "U35", "U36"], "the rollback judge answers for U33 to U36")
+    for compressed in (True, False):
+        judged = ur.judge_rollback(rollback_staged(compressed))
+        need(not any(judged.values()), f"the rollback control turns no check red with compressed snapshots {compressed}: {judged}")
+    passed = lambda f, at, newer: f"start: from the snapshot at {at}, 1 passed over: {newer} (unreadable: unknown field); compressed snapshots on"
+    rollback_plant("the new release passed the old one's snapshot over", ["U33"], lambda f: f["stages"]["upgraded"].update(
+        line=f"start: from the launch, 1 passed over: {f['old']} (unreadable: unknown field); compressed snapshots on"))
+    rollback_plant("the new release's start at the next hour passed it over", ["U33"], lambda f: f["stages"]["next_hour"].update(line=passed(f, "x:1", f["old"])))
+    rollback_plant("the old release's snapshot in the other form", ["U33"], lambda f: f.update(keys_old=["4100"]))
+    rollback_plant("the new release changed a balance at its next start", ["U33"], lambda f: f["stages"]["next_hour"].update(changed=["carol's balance a -> b"]))
+    rollback_plant("the new snapshot in the other form", ["U34"], lambda f: f.update(keys_new=["11300"]))
+    rollback_plant("the new snapshot in both forms", ["U34"], lambda f: f.update(keys_new=["11300", "11300.z"]))
+    rollback_plant("the old release passed the new one's snapshot over", ["U35"], lambda f: f["stages"]["back"].update(line=passed(f, f["old"], f["new"])))
+    rollback_plant("the old release opened other balances", ["U35"], lambda f: f["stages"]["back"].update(changed=["carol's balance a -> b"]))
+    rollback_plant("an order made after the snapshot lost", ["U35"], lambda f: f["stages"]["back"].update(changed=["alice's open orders [1, 2] -> [1]"]))
+    rollback_plant("the old release served late", ["U35"], lambda f: f["stages"]["back"].update(served_s=61.0))
+    rollback_plant("the old release served after a crash", ["U35"], lambda f: f["stages"]["back"].update(restarts="1"))
+    rollback_plant("no cancel after the snapshot to replay", ["U35"], lambda f: f["late"].pop("order_cancelled"))
+    rollback_plant("the old release never served", ["U35", "U36"], lambda f: (f["stages"]["back"].update(line=None, served_s=None, serving=False, changed=[]), f.update(order=None)))
+    rollback_plant("a chain gap", ["U36"], lambda f: f.update(chain_after=f["chain_after"].replace("gaps=0", "gaps=1")))
+    rollback_plant("journal rows lost", ["U36"], lambda f: f.update(chain_after=f["chain_before"].replace("11360", "11300")))
+    rollback_plant("a new order refused", ["U36"], lambda f: f.update(order=(503, None)))
+
+
+BASE = 1_797_000_000 - 1_797_000_000 % 3600
+
+
+def fake_clock(at=BASE + 100.0, hosted="github-hosted"):
+    commands, machine = [], {"offset": at - 5000.0, "up": 5000.0, "chrony": "active"}
+
+    class Fake(ur.HostedClock):
+        def run(self, *args):
+            commands.append(" ".join(args))
+            if "stop" in args or "start" in args:
+                machine["chrony"] = "inactive" if "stop" in args else "active"
+            elif "date" in args:
+                machine["offset"] = float(args[-1].removeprefix("@")) - machine["up"]
+            state = machine["chrony"] if "chrony.service" in args else "inactive"
+            return subprocess.CompletedProcess(args, 0, state + "\n", "")
+
+        def uptime(self):
+            return machine["up"]
+
+        def wall(self):
+            return machine["offset"] + machine["up"]
+
+    had = os.environ.get("RUNNER_ENVIRONMENT")
+    os.environ.pop("RUNNER_ENVIRONMENT", None)
+    if hosted:
+        os.environ["RUNNER_ENVIRONMENT"] = hosted
+    try:
+        return Fake(), commands, machine
+    finally:
+        os.environ.pop("RUNNER_ENVIRONMENT", None)
+        if had is not None:
+            os.environ["RUNNER_ENVIRONMENT"] = had
+
+
+def dies(what):
+    try:
+        what()
+    except SystemExit as e:
+        return str(e)
+    return None
+
+
+def clock_rules():
+    if not hasattr(ur, "HostedClock"):
+        need(False, "the rehearsal steps the clock of a GitHub-hosted runner under rules: upgrade_rehearsal has no HostedClock")
+        return
+    the_clock_is_never_set_outside_a_hosted_runner()
+    the_clock_is_restored_when_a_stage_dies()
+    the_total_step_is_bounded()
+    the_clock_is_never_set_while_the_exchange_runs()
+    an_old_release_that_never_serves_is_a_red_check_not_a_crash()
+
+
+def the_clock_is_never_set_outside_a_hosted_runner():
+    for hosted in (None, "self-hosted"):
+        said = dies(lambda: fake_clock(hosted=hosted))
+        need(said is not None and "GitHub-hosted" in said, f"a clock on a runner of kind {hosted} is refused: {said!r}")
+    reached = []
+    real = ur.tools, sys.argv
+    ur.tools, sys.argv = lambda: reached.append("tools") or ur.die("went on"), ["upgrade_rehearsal.py", "--rollback"]
+    had = os.environ.pop("RUNNER_ENVIRONMENT", None)
+    os.environ["RUNNER_ENVIRONMENT"] = "self-hosted"
+    try:
+        said = dies(ur.main)
+    finally:
+        ur.tools, sys.argv = real
+        os.environ.pop("RUNNER_ENVIRONMENT")
+        if had is not None:
+            os.environ["RUNNER_ENVIRONMENT"] = had
+    need(not reached and "GitHub-hosted" in (said or ""), f"--rollback on a self-hosted runner stops before anything is built: {said!r} {reached}")
+
+
+def the_clock_is_restored_when_a_stage_dies():
+    clock, commands, machine = fake_clock()
+    true = machine["offset"]
+
+    def stage():
+        with clock:
+            need(machine["chrony"] == "inactive", "the time daemon is stopped before the first step")
+            clock.step(BASE + 3540, [])
+            need(clock.wall() == BASE + 3540, f"the step lands where it was asked to: {clock.wall() - BASE}")
+            ur.die("a stage died")
+
+    need(dies(stage) == "FAIL: a stage died", "a stage's own failure is what the run ends with")
+    need(abs(machine["offset"] - true) < 0.001 and machine["chrony"] == "active", f"the clock is set back from the uptime and its daemon started again: {commands}")
+    clock, commands, machine = fake_clock()
+
+    def moved():
+        with clock:
+            machine["offset"] += 30
+
+    need("moved" in (dies(moved) or ""), "a clock that something else moved fails the run")
+
+
+def the_total_step_is_bounded():
+    clock, commands, machine = fake_clock()
+    with clock:
+        clock.step(BASE + 3540, [])
+        sets = lambda: len([c for c in commands if " date " in c])
+        need(sets() == 1, f"one step sets the clock once: {commands}")
+        for what, to in (("backward", BASE + 3000), ("nowhere", BASE + 3540), ("past 2 h 10 min in total", BASE + 100 + 7801)):
+            need(dies(lambda: clock.step(to, [])) is not None and sets() == 1, f"a step {what} is refused and sets nothing")
+    furthest = max(ur.step_boundary(s, 3600) + 180 - s + 3600 for s in range(3600))
+    need(furthest <= ur.STEP_TOTAL_MAX_S == 7800, f"two steps from any second of an hour stay inside the total: {furthest}")
+    need(all(ur.STEP_LEAD_S < ur.step_boundary(s, 3600) - s <= 3600 + ur.STEP_LEAD_S + 5 for s in range(3600)), "every step to the lead before an hour goes forward")
+
+
+def rolled(clock, containers, events):
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.project, r.exchange, r.env, r.stack = "fbx-rehearsal-x", "fbx-rehearsal-x-exchange-1", {"FBX_SEAL_INTERVAL_MS": "500"}, SimpleNamespace(env=None)
+    r.hosted, r.settings = clock, {"from": True, "to": True}
+    r.users, r.ticks = {"bob": {"client": None}}, 100
+    r.clock = clock.wall
+    now = Clock()
+    r.monotonic, r.sleep, r.say = now.monotonic, now.sleep, lambda *a: None
+    r.users_state = lambda: {"carol": (200, {"orders": []}, 200, {"usdt_available": "5"})}
+    r.compose = lambda *args, timeout=600: events.append(args) or subprocess.CompletedProcess(args, 0, "", "")
+    r.running = lambda *services: sorted(set(services) & set(containers))
+    r.tag = lambda name, ref: events.append(("tag", ref))
+    r.markets, r.serving, r.started_at, r.start_said = lambda: (200, {}), lambda: 200, clock.wall, lambda: "start: x"
+    r.wait_caught_up = lambda deadline, required=True: True
+    r.newest_snapshot = lambda: events.append(("newest",)) or (f"{'1' * 32}:40", 40)
+    r.wait_snapshot = lambda after, *_: events.append(("wait", after)) or (f"{'1' * 32}:90", 90)
+    r.psql = lambda db, sql: "count=9 max=9 gaps=0 bad_hash=0 bad_prev=0"
+    return r
+
+
+def the_clock_is_never_set_while_the_exchange_runs():
+    real = ur.docker
+    ur.docker = lambda *args, timeout=600, input=None: subprocess.CompletedProcess(args, 0, "0\n", "")
+    try:
+        for containers in (["exchange"], ["front"]):
+            clock, commands, _ = fake_clock()
+            with clock:
+                said = dies(lambda: rolled(clock, containers, []).next_hour("x"))
+                need(said is not None and containers[0] in said and not any(" date " in c for c in commands), f"no step with the {containers[0]} still running: {said!r}")
+        clock, commands, _ = fake_clock()
+        events = commands
+        with clock, contextlib.redirect_stdout(io.StringIO()):
+            at, seq, stage = rolled(clock, [], events).next_hour("x")
+        order = [next((k for k, e in enumerate(events) if found(e)), None) for found in (
+            lambda e: e[0] == "stop" and set(e[1:]) == {"exchange", "front"}, lambda e: e == ("newest",), lambda e: " date " in e, lambda e: e[0] == "up", lambda e: e[0] == "wait")]
+        need(None not in order and order == sorted(order), f"the exchange and the front stop, the newest snapshot is read, the clock steps, the exchange starts, its snapshot is awaited: {order} {events}")
+        need(("wait", 40) in events and seq == 90 and stage["changed"] == [], "the awaited snapshot is later than the newest one before the step, so a real hour in between is not taken for it")
+    finally:
+        ur.docker = real
+
+
+def an_old_release_that_never_serves_is_a_red_check_not_a_crash():
+    clock, _, _ = fake_clock()
+    events = []
+    r = rolled(clock, [], events)
+    r.compose = lambda *args, timeout=600: subprocess.CompletedProcess(args, int(args[-1] == "front"), "", "cannot join network of a non running container")
+    r.markets, r.serving, r.start_said = lambda: (None, None), lambda: None, lambda: None
+    refusal = "fbx-exchange: the writer: replay at 1:12639: wrong fields"
+    real = ur.docker
+    ur.docker = lambda *args, timeout=600, input=None: subprocess.CompletedProcess(args, 0, "4\n" if args[0] == "inspect" else "", refusal)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            stage, order = r.roll_back({"fbx-exchange": "old"}, 60.0)
+    finally:
+        ur.docker = real
+    f = rollback_staged()
+    f["stages"]["back"], f["order"] = stage, order
+    judged = ur.judge_rollback(f)
+    need(any(refusal in why for why in judged["U35"]) and judged["U36"], f"an old release that refuses the new one's record turns U35 red, naming its last lines: {judged}")
+    need(("tag", "old") in events and r.env.get("FBX_COMPRESSED_SNAPSHOTS") == "true", f"the rollback runs the old release's images in its own settings: {events} {r.env}")
+
+
+def each_release_runs_in_its_own_pilot_settings():
+    if not hasattr(ur, "pilot_compressed"):
+        need(False, "each release runs in the settings its own deploy/aws/pilot-settings.json names: upgrade_rehearsal never reads that file")
+        return
+    good = {"sign_up": "invited", "account_open_max": 20, "compressed_snapshots": True}
+    need(ur.pilot_compressed(ROOT) is json.loads((ROOT / "deploy" / "aws" / "pilot-settings.json").read_text())["compressed_snapshots"], "this commit's own setting is read")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "deploy" / "aws" / "pilot-settings.json"
+        path.parent.mkdir(parents=True)
+        for what, settings, want in (("off", {**good, "compressed_snapshots": False}, False), ("a word", {**good, "compressed_snapshots": "true"}, None),
+                                     ("a setting the rehearsal does not know", {**good, "pruned_snapshots": True}, None)):
+            path.write_text(json.dumps(settings))
+            got = []
+            said = dies(lambda: got.append(ur.pilot_compressed(Path(tmp))))
+            need(got == [want] if want is not None else said is not None, f"pilot settings with {what}: {got} {said!r}")
+
+
 def main():
     before, after, facts = control()
     need(red(before, after, facts) == [], "the control, a clean upgrade, turns no check red")
@@ -1138,6 +1371,9 @@ def main():
     a_counted_start_excludes_the_rehearsals_own_reads()
     a_counted_start_fails_closed_on_a_reset_or_autovacuum()
     snapshots_run()
+    rollback_judge()
+    clock_rules()
+    each_release_runs_in_its_own_pilot_settings()
     records_a_real_play()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
