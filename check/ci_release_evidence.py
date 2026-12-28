@@ -45,10 +45,10 @@ IMPORT = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import\b|import\s+([\w.]+(?:\s*,\
 QUOTED = re.compile(r"""["']([^"'\n]+)["']""")
 RUST_READS = re.compile(r"""\b\w*(?:include|embed)\w*!\s*[(\[{]\s*b?r?#*"([^"]*)"|#\[path\s*=\s*"([^"]*)"\]""")
 RUST_COMPUTED = re.compile(r"""\binclude(?:_str|_bytes)?!\s*+[(\[{]\s*+(?!b?r?#*")""")
-ENGINE_FILES = ("Cargo.toml", "Cargo.lock", "Dockerfile", ".dockerignore", "rust-toolchain.toml")
-ENGINE_SETTINGS = re.compile(r"deploy/aws/(?:push-images\.sh|pilot-play\.sh|pilot-settings\.json|compose\.[^/]+\.yaml|ansible/pilot-(?:phase|inputs)\.yml)")
+NOT_ENGINE = (*NOT_READ, *TOOLING, "deploy/front")
+ENGINE_TOOLING = re.compile(r"(?:.*/)?\.gitattributes|deploy/aws/(?:push-images\.sh|pilot-play\.sh|launch-terms\.sh|pilot-settings\.json|compose\.[^/]+\.yaml|ansible/pilot-(?:phase|inputs)\.yml)")
 IMAGE_PACKAGE = re.compile(r"\s(?:-p|--package|--workspace|--all)\b")
-IMAGE_BLIND = re.compile(r"^(?:COPY|ADD)\b.*(?:\s\./?[ \t]+\S|[*?\[])", re.M)
+IMAGE_LINE = re.compile(r"(?:# [^=]*|(?:FROM|ARG|WORKDIR|USER|ENV|ENTRYPOINT) .*|RUN (?!--)(?!.*<<).*|COPY(?!.*\.\.)(?: --(?:from|chmod)=\S+)*(?: /?\w[\w./-]*)+ [\w./-]+)?(?<!\\)")
 NO_RUN = None
 
 
@@ -289,12 +289,14 @@ class Tree:
         if outside is None:
             raise GitError(f"{sha}: {why}")
         image = self.text(sha, "Dockerfile")
-        if len(IMAGE_PACKAGE.findall(image)) != 1 or IMAGE_BLIND.search(image):
+        if len(IMAGE_PACKAGE.findall(image)) != 1 or not all(IMAGE_LINE.fullmatch(line.rstrip()) for line in image.splitlines()):
             raise GitError(f"{sha}: the Dockerfile builds or copies more than this script can place")
         copied = self.references("Dockerfile", entries["Dockerfile"][1])[0] - {"crates"}
-        apart = (*TOOLING, "deploy/front")
-        chosen = {p for p in entries if p in ENGINE_FILES or under(p, copied) or ENGINE_SETTINGS.fullmatch(p)
-                  or (under(p, ["crates"]) and p not in outside and not separate_target(p)) or (under(p, ["deploy"]) and not under(p, apart))}
+        chosen = {p for p in entries if not under(p, NOT_ENGINE) and p not in outside and not separate_target(p)}
+        for path in [p for p in chosen if posixpath.basename(p).startswith("compose.")]:
+            files, dirs, _, _ = self.references(path, entries[path][1])
+            copied |= {c for c in (*files, *dirs) if under(c, TOOLING)}
+        chosen |= {p for p in entries if under(p, copied) or ENGINE_TOOLING.fullmatch(p)}
         queue = chosen
         while queue := {p for p in queue if under(p, ["crates"]) and p.endswith((".rs", ".toml"))}:
             self.read([entries[p][1] for p in queue])
@@ -347,6 +349,18 @@ def listed(paths):
     return ", ".join(paths[:20]) + (f" and {len(paths) - 20} more" if len(paths) > 20 else "")
 
 
+def never_started(run, read):
+    if run.get("conclusion") != "cancelled" or run.get("run_attempt") != 1:
+        return False
+    try:
+        answer = read(f"{REPO}/actions/runs/{run['id']}/jobs?per_page=100")
+        jobs = answer["jobs"]
+        return isinstance(jobs, list) and answer["total_count"] == len(jobs) and all(
+            j["conclusion"] == "cancelled" and not j["runner_id"] and not j["runner_name"] and j["steps"] == [] for j in jobs)
+    except (ApiError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def snapshot_cover(target, host=None, tree=None, now=None, read=None):
     tree, read = tree or Tree(), read or api
     now = now or datetime.now(timezone.utc)
@@ -360,9 +374,9 @@ def snapshot_cover(target, host=None, tree=None, now=None, read=None):
             return False, [f"{SNAPSHOTS} run {r.get('id')} on {r.get('head_sha')} has no end time ({r.get('updated_at')!r}), so its age cannot be judged"]
         if at > now:
             return False, [f"{SNAPSHOTS} run {r.get('id')} on {r.get('head_sha')} ended {r['updated_at']}, in the future of {now.strftime(STAMP)}, so its age cannot be judged"]
-    fresh = [r for r in runs if (now - stamp(r["updated_at"])).total_seconds() <= FRESH_S]
+    fresh = [r for r in runs if (now - stamp(r["updated_at"])).total_seconds() <= FRESH_S and not never_started(r, read)]
     if not fresh:
-        return NO_RUN, [f"none of the {len(runs)} completed {SNAPSHOTS} runs ended within {hours} h of {now.strftime(STAMP)} (the newest ended "
+        return NO_RUN, [f"none of the {len(runs)} completed {SNAPSHOTS} runs started a job and ended within {hours} h of {now.strftime(STAMP)} (the newest ended "
                         f"{runs[0]['updated_at']}): the pilot's journal has grown since"]
     for r in fresh:
         if not SHA.fullmatch(str(r.get("head_sha"))):
@@ -435,6 +449,8 @@ def same_engine(tree, host, target):
 def red_on_engine(tree, target, now, read):
     for run in snapshot_runs(now, read):
         if run.get("head_sha") == target or tree.engine(str(run.get("head_sha"))) == tree.engine(target):
+            if never_started(run, read):
+                continue
             ended = run.get("conclusion")
             if ended == "success":
                 ended = snapshot_job(run, read).get("conclusion")

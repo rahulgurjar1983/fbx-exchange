@@ -91,10 +91,11 @@ S to T is a journal or snapshot format path. Otherwise dispatch FULL, or `gh wor
 first.
 
 No snapshot run is needed when none is usable and the release the host runs holds T's engine: the same blobs
-for the exchange image's sources (the `Cargo.lock` closure of `fbx-api`, which starts the writer, runs the
-migrations and walks the archive), the migrations, the data services and the pilot's settings files. The two
-releases then hold one reader and one writer, so a rollout is a restart. A red newest run on that engine, or
-a file, lock or commit that cannot be read or placed, still needs a run.
+for every path except a named list (docs, the page, tooling, tests and the crates the exchange image leaves
+out), so a path nobody placed is part of the engine. `fbx-api` is in it: it starts the writer, runs migrations
+and walks the archive. The two releases then hold one reader and one writer, so a rollout is a restart. A red
+newest run on that engine, or a file, lock or commit that cannot be read, still needs a run. A run cancelled
+before its job started is no evidence either way.
 
 Journal and snapshot format paths, listed once as `FORMAT_PATHS` in `check/ci_release_evidence.py`, each a
 file or a directory prefix: `crates/fbx-journal` (record kinds, chain, segments), `crates/fbx-server/src`
