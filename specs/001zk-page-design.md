@@ -823,8 +823,8 @@ API line always shows. No word claims fairness, safety, profit or real money.
 5 s. After 10 s with no new answer the price is called out of date. With no reference or no
 answer no price shows. Reads stop when the screen goes. Nothing is announced to a screen reader.
 
-**Layout.** Two columns from 48 rem, form on the right; on a phone the form comes after the price
-and before the facts. **Checks.** FD1-FD8 in `check/page_e2e/layout_browser.py`, and `sign_up_words`
+**Layout.** Replaces section 6's one centred card for Sign in. Two columns from 48 rem, form on the
+right; on a phone the form comes after the price and before the facts. **Checks.** FD1-FD8 in `check/page_e2e/layout_browser.py`, and `sign_up_words`
 in `check/page_e2e/mainnet_browser.py` on a mainnet stack.
 
 ## Verify
