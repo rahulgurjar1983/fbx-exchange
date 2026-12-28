@@ -1092,7 +1092,7 @@ goes on with no person and prints a `NOTE <name>: <why>` line for each, in the r
 deployment record's payload under `reviewed_stops` (one `{name, why}` per stop, untruncated); the
 deployment description keeps `stack rollout <id>` or `page rollout <id>` and the count of reviewed
 stops. Every other stop is BLOCKING (record-format and any
-`record-format:*`, launch-terms, wipe, sign-up, unclassifiable-*, removed-setting:*,
+`record-format:*`, launch-terms, wipe, sign-up (opened by a file, or neither `open` nor `invited`), unclassifiable-*, removed-setting:*,
 unplaced-setting:*, edited-migration:*, non-additive-migration:*, unclassed-task:*,
 protected-line:*, pilot-settings:*, first-backup, and any future name). A BLOCKING stop answers
 `PLAN <names>` with its why lines and stops; the runner opens one issue per head and kind labelled
@@ -1561,7 +1561,8 @@ balance is lost, have them cancel open orders, then run `abandon`. A way back in
 account is issue #187.
 
 Open registration (class B, 2026-12-04) is a key of the reviewed rollout input, never a hand step.
-Set `"sign_up": "open"` in the input file to open sign-up and `"sign_up": "invited"`, or leave the key
+An automatic release keeps sign-up as the host has it and halts at U1 when `pilot-settings.json` says
+other (plan 1zv 7.2). Set `"sign_up": "open"` in the input file of a hand rollout to open sign-up and `"sign_up": "invited"`, or leave the key
 out, to close it; the next `all` run passes `invites_enforced=false` to the play (which writes
 `FBX_OPEN_REGISTRATION=true` to `/opt/fbx/host.env`) or the default, and U7 proves the result: the
 host's setting, and a probe that sends one registration of a `.invalid` address with a

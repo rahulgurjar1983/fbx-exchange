@@ -957,6 +957,10 @@ u1() {
   readers_first "$facts"
   rules_first "$facts" "$from"
   page_kept "$facts"
+  if [ "$(python3 -I "$here/rollout/input.py" "$input" sign_up_kept)" = True ]; then
+    case "$(fact_of "$facts" open_registration)" in true) line=open ;; false | unset) line=invited ;; *) line=unknown ;; esac
+    [ "$line" = "$(sign_up_of "$input")" ] || refuse "sign-up on the host is $line and this automatic input says $(sign_up_of "$input"): opening or closing sign-up is a hand rollout; the owner decides"
+  fi
   if [ "$(sign_up_of "$input")" = open ]; then
     line="$(fact_of "$facts" listen_settings)"
     [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"

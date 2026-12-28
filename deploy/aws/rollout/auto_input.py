@@ -143,8 +143,8 @@ def standing(frm, to, stops):
     if after is None:
         fail(f"{SETTINGS} is not in {to}; the pilot's standing settings come from the commit rolled out")
     before = standing_at(frm)
-    if after["sign_up"] != "invited":
-        stops.append(("sign-up", f"{SETTINGS} sets sign_up {after['sign_up']}; an automatic deploy never opens sign-up"))
+    if after["sign_up"] not in ("invited", "open"):
+        stops.append(("sign-up", f"{SETTINGS} sets sign_up {after['sign_up']}; it is invited or open"))
     for key in STANDING:
         if key != "sign_up" and before is not None and before[key] != after[key]:
             name = f"record-format:{key}" if key in SNAPSHOT_SETTINGS else f"pilot-settings:{key}"
@@ -551,7 +551,7 @@ def classify(frm, to, page_live=False):
     settings = settings_change(frm, to, before, after, settings_before, settings_after, deployed_before, deployed_after, stops)
     files = files_change(frm, to, deployed_before, deployed_after, stops)
     spec = {"from": frm, "expected_changed_tasks": expected, "expected_migrations": migrations, "expected_new_settings": settings,
-            "expected_changed_files": files, **settings_after}
+            "expected_changed_files": files, **settings_after, "sign_up_kept": True}
     r = git("diff", "--name-status", "--no-renames", frm, to)
     if r.returncode != 0:
         fail(f"git diff {frm} {to} failed: {r.stderr.strip()}")

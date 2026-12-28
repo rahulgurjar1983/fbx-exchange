@@ -231,6 +231,17 @@ play already exist, so the rollout only passes it. Nothing new is hand-rolled bu
   no text and no address. "Since" is when this box first saw a count above zero, or saw it fall
   (somebody read them): the host gives no age. A message that starts `rollout smoke` is not counted.
 
+### 7.2 An automatic release keeps sign-up as the host has it (issue #619)
+
+`deploy/aws/pilot-settings.json` says `open`. `auto_input.py` sees two commits and no host, so it
+passes the setting on and marks the input `sign_up_kept`. U1 then compares it with the live host's
+`FACT open_registration` before anything changes, and refuses when they differ or the fact is
+missing: a deploy-halt, nothing ran. So the first automatic release after a hand opening goes
+through, though the live commit's own file still says `invited`. A hand input leaves the mark out,
+and may open or close. To close: a hand rollout with `invited` first, then the setting.
+`record.sh` follows an order its owner changed: a modify sets the size, a replace ends the order and
+opens one with the row's own number. Before, one such row stopped every later rollout at U2.
+
 ## 8. Issue #380: the stack's networks, and closing a W8 recovered by hand
 
 Class B (deploy tooling), written after rollout p12-20261211 lost the pilot for 2 min 20 s.
