@@ -4032,6 +4032,22 @@ def host_chain_refuses_a_wide_window(rig):
     check("H.5", "chain_sh_refuses_a_missing_start_or_a_span_over_its_window", problems)
 
 
+def host_record_follows_a_changed_order(rig):
+    problems = []
+    h = HostRig(rig.tmp / "changed")
+    row = lambda seq, kind, **body: json.dumps({"seq": seq, "kind": kind, "account": "aa", "body": body})
+    h.state["tx"] = {"SELECT line FROM journal": "\n".join((
+        row(10, "order_accepted", tif="gtc", lots=50), row(11, "order_accepted", tif="gtc", lots=40), row(12, "order_accepted", tif="gtc", lots=30),
+        row(13, "order_modified", order=10, lots=20), row(14, "order_replaced", order=11, lots=70, price=1), row(15, "fill", order=14, lots=5),
+        row(16, "order_replaced", order=12, lots=9, price=1), row(17, "order_cancelled", order=16))),
+        "encode(account": "aa|id-1|open", "FROM identities i": "id-1|other"}
+    h.save()
+    rc, out, err = h.run("record")
+    if rc != 0 or "OPEN_GTC_ORDERS total 2 tester 2 tester_order_ids [10, 14] tester_open_lots 85 " not in out:
+        problems.append(f"record.sh should follow a changed order: its size after a modify, its new number after a replace: {rc} {[l for l in out.splitlines() if 'ORDERS' in l or 'UNHANDLED' in l]} {err[-200:]}")
+    check("H.14", "record_sh_follows_an_order_a_user_changed", problems)
+
+
 def host_record_on_a_fresh_host(rig):
     problems = []
     h = HostRig(rig.tmp / "fresh")
@@ -6182,6 +6198,20 @@ def roll_open_sign_up_is_refused_before_anything_changes(rig):
     rc, out, err = p.go(step="W8")
     if rc != 42 or "pilot-play.sh" in p.log() or (p.config / "pilot-rollout-r.jsonl").read_text() != journal or "input sha256" not in out + err:
         problems.append(f"W8 given another input than the one U1 pinned must exit 42 before the play, journal unchanged: {rc} {(out + err)[-250:]}")
+    for sign_up, live, passes in (("open", "true", True), ("invited", "false", True), ("invited", "unset", True), ("open", "false", False), ("invited", "true", False), ("open", None, False)):
+        k = open_rig(rig.tmp, f"kept-{sign_up}-{live}", sign_up=sign_up)
+        k.input.write_text(json.dumps({**json.loads(k.input.read_text()), "sign_up_kept": True}))
+        k.host("before", "facts", lambda t: swap(t, "FACT open_registration false\n", f"FACT open_registration {live}\n" if live else ""))
+        rc, out, err = k.go()
+        if passes and not ends_of(k, "W8") == [0]:
+            problems.append(f"an automatic release that keeps sign-up {sign_up} on a host that says {live} should go through: {rc} {(out + err)[-250:]}")
+        if not passes and (rc == 0 or k.began("r", "U2") or "NOT DECLINED U1: " not in err or "opening or closing sign-up is a hand rollout" not in out + err):
+            problems.append(f"an automatic release with sign-up {sign_up} should halt at U1 on a host that says {live}, before anything changes: {rc} {(out + err)[-250:]}")
+    q = RollRig(rig.tmp / "kept-bad")
+    q.input.write_text(json.dumps({**json.loads(q.input.read_text()), "sign_up_kept": "yes"}))
+    rc, out, err = q.go()
+    if rc == 0 or "sign_up_kept" not in out + err or q.record("r"):
+        problems.append(f"a sign_up_kept that is not true should be refused before any step: {rc} {(out + err)[-200:]}")
     check("R.26", "a_bad_sign_up_value_or_open_with_custody_is_refused_before_any_step_changes_anything", problems)
 
 
@@ -7198,7 +7228,7 @@ def main():
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments, roll_idle_asks_the_box_and_writes_nothing,
                 roll_u1_takes_a_commit_on_main_in_automatic_mode, roll_runs_compares_the_host_with_a_release_and_writes_nothing, roll_page_state_reads_the_host_page_and_writes_nothing, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
-                host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
+                host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host, host_record_follows_a_changed_order,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p18_input,
                 pilot_release_pointer, deploy_records_checkout_has_history, input_tasks_follow_the_diff, roll_u1_refuses_tasks_the_diff_contradicts,
