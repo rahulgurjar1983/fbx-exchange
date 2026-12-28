@@ -31,7 +31,7 @@ while IFS= read -r line; do
 import json, sys
 row = json.loads(sys.argv[1])
 who = "signed in, account " + row["account"] if row["account"] else ("signed in, no account yet" if row["identity"] else "not signed in")
-reply = "may reply" + (": " + sys.argv[2] if sys.argv[2] else " (address not found)") if row["may_reply"] else "no reply wanted"
+reply = "may reply" + (": " + sys.argv[2] if sys.argv[2] else " (address not found)") if row["may_reply"] else "no reply wanted" if row["identity"] else "no account address: an answer goes to an address in the message, if it gives one"
 print("#%d  %s  %s  view %s  %s" % (row["id"], row["received_at"], who, row["view"], reply))
 print("  browser: " + row["agent"])
 for text in row["message"].split("\n"):

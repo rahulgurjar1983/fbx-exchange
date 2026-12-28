@@ -77,8 +77,11 @@ PY
 esac
 """
 STUB = r"""#!/usr/bin/env bash
-printf '%s %s phase=%s domain=%s\n' "$(basename "$0")" "$*" "${FBX_PILOT_PHASE:-}" "${FBX_PILOT_DOMAIN:-}" >> "$FAKE/log"
+asked="$(basename "$0")"
+if [ "$asked ${1:-}" = "pilot-tf.sh output" ] && [ -n "${FBX_PILOT_OUTPUTS:-}" ]; then [ -s "$FBX_PILOT_OUTPUTS" ] || exit 1; asked=outputs-file; fi
+printf '%s %s phase=%s domain=%s\n' "$asked" "$*" "${FBX_PILOT_PHASE:-}" "${FBX_PILOT_DOMAIN:-}" >> "$FAKE/log"
 case "$(basename "$0") $*" in
+  "pilot-tf.sh output -json") [ ! -e "$FAKE/fail-outputs" ] || exit 1; echo '{"exchange_public_ip":{"value":"192.0.2.10"}}' ;;
   "pilot-tf.sh output -raw exchange_public_ip") echo 192.0.2.10 ;;
   "pilot-tf.sh output -raw registry") echo 688090942172.dkr.ecr.us-east-1.amazonaws.com ;;
   "pilot-tf.sh output -raw test_bucket") echo fbx-pilot-test-records-688090942172-us-east-1-an ;;
@@ -95,7 +98,6 @@ case "$(basename "$0") $*" in
   "pilot-tf.sh plan -detailed-exitcode") exit "$(cat "$FAKE/plan-exit" 2>/dev/null || echo 0)" ;;
   "host-key.sh "*) [ ! -e "$FAKE/fail-host-key" ] || exit 1 ;;
   "push-images.sh "*) n=$(( $(cat "$FAKE/push-n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/push-n"
-    if [ "$n" = 1 ] && [ -e "$FAKE/push-then-busy" ]; then cp "$FAKE/push-then-busy" "$FAKE/hhmm"; fi
     if [ "$n" = 1 ] && [ -e "$FAKE/push-then-io" ]; then cp "$FAKE/push-then-io" "$FBX_PILOT_PROC/pressure/io"; if [ -e "$FAKE/io-low" ]; then echo $(( $(cat "$FAKE/clock") + 25 )) > "$FAKE/io-low-at"; fi; fi
     if [ -e "$FAKE/push-fail-$n" ]; then cat "$FAKE/push-fail-$n" >&2; exit 1; fi ;;
   "pilot-play.sh "*) if [ -e "$FAKE/play-waits-live" ]; then for _ in $(seq 200); do [ -s "$FAKE/live-answers" ] || break; sleep 0.05; done; fi
@@ -171,10 +173,13 @@ esac
 """,
     "date": r"""#!/usr/bin/env bash
 if [ "$*" = +%H%M ]; then cat "$FAKE/hhmm" 2>/dev/null || echo 0900; exit 0; fi
+exec 9> "$FAKE/clock.lock"
+flock 9
 if [ "$*" = +%s ] && [ -e "$FAKE/curl-clock-ms" ]; then echo $(( $(cat "$FAKE/curl-clock-ms") / 1000 )); exit 0; fi
 if [ "$*" = +%s ] && [ -e "$FAKE/clock" ]; then n="$(cat "$FAKE/clock")"; echo $(( n + 1 )) > "$FAKE/clock"
   if [ -e "$FAKE/io-low-at" ] && [ "$n" -ge "$(cat "$FAKE/io-low-at")" ]; then cp "$FAKE/io-low" "$FBX_PILOT_PROC/pressure/io"; rm "$FAKE/io-low-at"; fi
   echo "$n"; exit 0; fi
+exec 9>&-
 PATH="${PATH#*:}" exec date "$@"
 """,
     "sleep": r"""#!/usr/bin/env bash
@@ -253,7 +258,6 @@ if [[ "$*" == *"bash -s"* ]]; then
   f="$FAKE/host/$phase/$name.txt"; [ ! -f "$FAKE/host/$phase/$name.$n.txt" ] || f="$FAKE/host/$phase/$name.$n.txt"
   [ -f "$f" ] || { echo "fake host: no $f" >&2; exit 3; }
   if [ "$name $phase" = "snapshots after" ] && [ "$(cat "$FAKE/clock" 2>/dev/null || echo 5000400)" -lt 5000400 ]; then awk '/^NEWEST_SNAPSHOT/ { $NF -= 1 } 1' "$f"; else cat "$f"; fi
-  [ ! -e "$FAKE/io-after-$name" ] || cp "$FAKE/io-after-$name" "$FBX_PILOT_PROC/pressure/io"
   exit "$(cat "$FAKE/host/rc-$name" 2>/dev/null || echo 0)"
 fi
 case "$*" in
@@ -982,7 +986,7 @@ REGISTRY = "688090942172.dkr.ecr.us-east-1.amazonaws.com"
 REPO_VARS = {"fbx-exchange": "FBX_EXCHANGE_IMAGE", "fbx-minio": "FBX_MINIO_IMAGE", "fbx-chrony": "FBX_CHRONY_IMAGE", "fbx-front": "FBX_FRONT_IMAGE", "fbx-postgres": "FBX_POSTGRES_IMAGE"}
 TEST_GEN = "7e57" * 8
 PILOT_GEN = "9170" * 8
-STEPS =["U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8", "U7", "U8", "U9", "U10", "F3", "U12"]
+STEPS =["U1", "U2", "U3", "W1", "U4", "U6", "C2", "W8", "U7", "U8", "U9", "U10", "F3", "U12"]
 PLAY = """PLAY [The pilot site] ***
 TASK [The stack's settings] ***
 changed: [pilot]
@@ -996,6 +1000,7 @@ PLAY RECAP ***
 pilot : ok=51 changed=3 unreachable=0 failed=0 skipped=8 rescued=0 ignored=0
 """
 CHANGED = ["The stack's settings", "The backup and sealing timers run with the stack", "Restart the stack"]
+IO_HIGH = "some avg10=30.00 avg60=25.00 avg300=9.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
 GOOD_ROUTES = {"routes": [{"path": "/", "status": 200, "content_type": "text/html", "cache_control": "no-cache"},
                           {"path": "/v1/markets", "status": 200, "content_type": "application/json"},
                           {"path": "/admin", "status": 404}]}
@@ -1024,8 +1029,8 @@ NOW_AFTER = 1796766296
 FAR = 4102444800
 
 
-def sessions_text(ids=IDS, sessions=((SESSION, FAR),), now=NOW_AFTER):
-    return (f"T x\nNOW {now}\nKRATOS_SESSIONS active {len(sessions)} total 3 identities_with_active {len(sessions)}\n"
+def sessions_text(ids=IDS, sessions=((SESSION, FAR),), now=NOW_AFTER, total=3):
+    return (f"T x\nNOW {now}\nKRATOS_SESSIONS active {len(sessions)} total {total} identities_with_active {len(sessions)}\n"
             + "".join(f"KRATOS_ACTIVE_SESSION {h} expires {e}\n" for h, e in sessions)
             + f"KRATOS_IDENTITIES {len(ids)}\n" + "".join(f"KRATOS_IDENTITY {i}\n" for i in ids)
             + "KRATOS running started=x restarts=0\nKRATOS_YML sha256 5d3c82b8 revoke_hook_lines 1\nDONE\n")
@@ -1037,6 +1042,10 @@ FILES = {"Caddyfile.pilot": "8653e4e9a0c3d2f1", "compose.yaml": "111111111111111
          "compose.backup.yaml": "b7b7b7b7b7b7b7b7", "compose.pilot-backup.yaml": "c8c8c8c8c8c8c8c8", "fbx-pilot.service": "d9d9d9d9d9d9d9d9"}
 STARTED_BEFORE = "2026-12-07T22:42:27.293829813Z"
 STARTED_AFTER = "2026-12-08T21:38:14.016015085Z"
+
+
+WATCHED = f"FACT watch_done 1\nFACT serve_seconds 3.6\nFACT serve_started {STARTED_AFTER}\n"
+UNWATCHED = "FACT watch_done 0\n"
 
 
 def canned(phase, commit):
@@ -1111,12 +1120,13 @@ class RollRig(Rig):
         (self.repo / "rollout" / "routes.py").write_text("import os, sys\nsys.exit(int(open(os.path.join(os.environ['FAKE'], 'routes-rc')).read()) if os.path.exists(os.path.join(os.environ['FAKE'], 'routes-rc')) else 0)\n")
         (self.repo / "rollout" / "tasks.py").write_text("import sys\nsys.exit(0 if len(sys.argv) == 3 else 'usage: tasks.py <input file> <commit>')\n")
         (root / "check").mkdir(exist_ok=True)
-        (root / "check" / "pilot_rollout_smoke.py").write_text("import os, sys\nopen(os.path.join(os.environ['FAKE'], 'smoke-args'), 'w').write(' '.join(sys.argv[1:]))\nsys.exit(int(open(os.path.join(os.environ['FAKE'], 'smoke-rc')).read()) if os.path.exists(os.path.join(os.environ['FAKE'], 'smoke-rc')) else 0)\n")
+        (root / "check" / "pilot_rollout_smoke.py").write_text("import os, sys\nopen(os.path.join(os.environ['FAKE'], 'smoke-args'), 'w').write(' '.join(sys.argv[1:]))\np = os.path.join(os.environ['FAKE'], 'smoke-out')\nprint(open(p).read() if os.path.exists(p) else '')\nsys.exit(int(open(os.path.join(os.environ['FAKE'], 'smoke-rc')).read()) if os.path.exists(os.path.join(os.environ['FAKE'], 'smoke-rc')) else 0)\n")
         for kind, default in (("closed", 403), ("open", 400)):
             (root / "check" / f"pilot_signup_{kind}.py").write_text(
                 "import os\nf = os.environ['FAKE']\nopen(os.path.join(f, 'signup-calls'), 'a').write('" + kind + "\\n')\n"
                 "p = os.path.join(f, 'signup-status')\ns = open(p).read().strip() if os.path.exists(p) else '" + str(default) + "'\n"
                 "print('uninvited registration answered', s)\n"
+                "if s == '429':\n    print('PAUSED sign-up open: the day has no place left (429 signup_paused)')\n"
                 "if s == '" + str(default) + "' and not os.path.exists(os.path.join(f, 'signup-unproved')):\n    print('PROVED sign-up " + kind + "')\n")
         (self.repo / "pilot-release").write_text(FROM_SHA + "\n")
         (root / ".gitignore").write_text("__pycache__/\n")
@@ -1199,7 +1209,7 @@ def swap(body, old, new):
 
 
 def advance(r, last):
-    for step in ("U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8"):
+    for step in ("U1", "U2", "U3", "W1", "U4", "U6", "C2", "W8"):
         rc, out, err = r.go(step=step)
         if rc != 0:
             return f"{step} exited {rc}: {(out + err)[-200:]}"
@@ -1309,19 +1319,6 @@ def roll_preconditions(rig):
     def no_input(r):
         r.input.unlink()
 
-    def lunch(r):
-        (r.fake / "hhmm").write_text("1100\n")
-
-    def timeshift(r):
-        (r.proc / "77").mkdir()
-        (r.proc / "77" / "comm").write_text("timeshift\n")
-
-    def busy_io(r):
-        (r.proc / "pressure" / "io").write_text("some avg10=30.00 avg60=25.00 avg300=9.00 total=1\n")
-
-    def foreign(r):
-        (r.fake / "docker-ps").write_text("some-other-stack-web-1\n")
-
     def new_repo(r):
         r.host("before", "facts", lambda t: "\n".join(ln for ln in t.splitlines() if not ln.startswith("FACT image FBX_POSTGRES_IMAGE=")) + "\n")
 
@@ -1341,10 +1338,6 @@ def roll_preconditions(rig):
     stops("release-differs", release_differs, "pilot-release")
     stops("bad-input", bad_input, "input")
     stops("no-input", no_input, "input")
-    stops("lunch", lunch, "10:30 and 13:30")
-    stops("timeshift", timeshift, "timeshift")
-    stops("busy-io", busy_io, "io pressure")
-    stops("foreign", foreign, "container")
     stops("new-repo", new_repo, "is new to it, but ECR holds")
     stops("postgres-differs", postgres_differs, "live is not the release")
     r = RollRig(rig.tmp / "new-repo-kept")
@@ -1394,36 +1387,38 @@ def roll_registry_failures_stop_u1(rig):
     check("R.37", "a_registry_error_never_reads_as_a_new_repository_and_an_unknown_image_variable_stops_u1", problems)
 
 
-def roll_box_checks_before_w1_and_w8(rig):
-    problems = []
-    plants = (("timeshift", lambda r: ((r.proc / "77").mkdir(), (r.proc / "77" / "comm").write_text("timeshift\n")), "timeshift"),
-              ("io", lambda r: (r.proc / "pressure" / "io").write_text("some avg10=30.00 avg60=25.00 avg300=9.00 total=1\n"), "io pressure"),
-              ("lunch", lambda r: (r.fake / "hhmm").write_text("1230\n"), "10:30 and 13:30"))
-    for step, before_w in (("C1", "U3"), ("C2", "U6")):
-        for what, setup, want in plants:
-            r = RollRig(rig.tmp / f"{step}-{what}")
-            bad = advance(r, before_w)
-            if bad:
-                problems.append(f"{step} {what}: {bad}")
-                continue
-            setup(r)
-            rc, out, err = r.go(step=step)
-            if rc == 0 or want not in out + err:
-                problems.append(f"{step} with {what}: exit {rc}, {(out + err)[-200:]}")
-            if shutil.rmtree(r.proc / "77", ignore_errors=True) or True:
-                (r.fake / "hhmm").write_text("0900\n")
-                (r.proc / "pressure" / "io").write_text("some avg10=0.00 avg60=1.00\n")
-            rc, out, err = r.go(step=step)
-            if rc != 0:
-                problems.append(f"{step} did not pass once the box was idle: {rc} {err[-200:]}")
-    r = RollRig(rig.tmp / "all-stops-at-c1")
-    for s in ("U1", "U2", "U3"):
-        r.go(step=s)
+def busy_box(r):
     (r.fake / "hhmm").write_text("1100\n")
+    (r.proc / "77").mkdir()
+    (r.proc / "77" / "comm").write_text("timeshift\n")
+    (r.proc / "pressure" / "io").write_text(IO_HIGH)
+    (r.fake / "docker-ps").write_text("some-other-stack-web-1\n")
+
+
+def roll_a_busy_box_stops_no_rollout(rig):
+    problems = []
+    r = RollRig(rig.tmp / "busy-box")
+    busy_box(r)
     rc, out, err = r.go()
-    if rc == 0 or r.began("r", "W1") or "push-images.sh" in r.log():
-        problems.append(f"all must stop at C1 before W1 when the box is busy: {rc}")
-    check("R.4", "the_box_is_checked_again_just_before_w1_and_before_w8", problems)
+    if rc != 75 or not r.began("r", "U10") or "DECLINED" in out + err:
+        problems.append(f"load, a container, the hour and a Timeshift process on this box have nothing to do with the exchange, so the rollout should go on to F3: {rc} {(out + err)[-300:]}")
+    check("R.4", "a_busy_box_stops_no_rollout", problems)
+
+
+def roll_asks_terraform_once(rig):
+    problems = []
+    rc, out, err = rig.go()
+    asks = [l for l in rig.log().splitlines() if l.startswith("pilot-tf.sh output ")]
+    ssh = [l for l in rig.log().splitlines() if l.startswith("ssh ")]
+    if rc != 75 or len(asks) != 1 or not asks[0].startswith("pilot-tf.sh output -json ") or len(ssh) < 20 or any(" admin@192.0.2.10 " not in l for l in ssh):
+        problems.append(f"each ask runs terraform init and costs about 22 s on the owner's box, so one rollout should ask once for all outputs and every step read them from the file: {rc} {asks[:3]} {len(ssh)} ssh calls")
+    r = RollRig(rig.tmp / "no-outputs")
+    (r.fake / "real-lock").touch()
+    (r.fake / "fail-outputs").touch()
+    rc, out, err = r.go()
+    if rc != 1 or r.began("r", "U1") or "FAIL U1: Terraform did not give its outputs" not in err.splitlines():
+        problems.append(f"with no outputs U1 should stop before it begins and say so: {rc} {(out + err)[-300:]}")
+    check("R.52", "one_rollout_asks_terraform_once_for_all_its_outputs", problems)
 
 
 def roll_before_record(rig):
@@ -1504,11 +1499,11 @@ def roll_backup(rig):
 
 def roll_w1_retry(rig):
     problems = []
-    for step in ("U1", "U2", "U3", "C1"):
+    for step in ("U1", "U2", "U3"):
         rig.go(step=step)
     for n, sig in enumerate(("failed to solve: context deadline exceeded", "failed to resolve source metadata for docker.io/library/golang:1.24.13-trixie: lease does not exist")):
         r = RollRig(rig.tmp / f"retry-{n}")
-        for step in ("U1", "U2", "U3", "C1"):
+        for step in ("U1", "U2", "U3"):
             r.go(step=step)
         (r.fake / "push-fail-1").write_text(sig + "\n")
         rc, out, err = r.go()
@@ -1520,7 +1515,7 @@ def roll_w1_retry(rig):
         if not r.began("r", "U4"):
             problems.append(f"after the retry passed the rollout should go on to U4: {rc} {(out + err)[-200:]}")
     r = RollRig(rig.tmp / "twice")
-    for step in ("U1", "U2", "U3", "C1"):
+    for step in ("U1", "U2", "U3"):
         r.go(step=step)
     for n in (1, 2, 3):
         (r.fake / f"push-fail-{n}").write_text("failed to solve: context deadline exceeded\n")
@@ -1528,19 +1523,9 @@ def roll_w1_retry(rig):
     pushes = [l for l in r.log().splitlines() if l.startswith("push-images.sh")]
     if rc == 0 or len(pushes) != 2 or r.began("r", "U4"):
         problems.append(f"a second failure with a known signature must stop, with exactly one retry: {rc} {len(pushes)} pushes")
-    b = RollRig(rig.tmp / "busy-between")
-    for step in ("U1", "U2", "U3", "C1"):
-        b.go(step=step)
-    (b.fake / "push-fail-1").write_text("failed to solve: context deadline exceeded\n")
-    (b.fake / "push-then-busy").write_text("1100\n")
-    rc, out, err = b.go()
-    pushes = [l for l in b.log().splitlines() if l.startswith("push-images.sh")]
-    if rc == 0 or len(pushes) != 1 or b.began("r", "U4") or "10:30 and 13:30" not in out + err:
-        problems.append(f"a box that became busy between the two W1 attempts must stop before the retry: exit {rc}, "
-                        f"{len(pushes)} pushes, U4 began {b.began('r', 'U4')}, {(out + err)[-200:]}")
     for n, other in enumerate(("no space left on device", "pull access denied", "unauthorized: authentication required")):
         r = RollRig(rig.tmp / f"other-{n}")
-        for step in ("U1", "U2", "U3", "C1"):
+        for step in ("U1", "U2", "U3"):
             r.go(step=step)
         (r.fake / "push-fail-1").write_text(other + "\n")
         rc, out, err = r.go()
@@ -1553,7 +1538,7 @@ def roll_w1_retry(rig):
 
 def roll_prepull_gap_warm(rig):
     problems = []
-    for step in ("U1", "U2", "U3", "C1", "W1"):
+    for step in ("U1", "U2", "U3", "W1"):
         rc, out, err = rig.go(step=step)
     rc, out, err = rig.go(step="U4")
     if rc != 0 or "prepull" not in rig.ssh_names() or rig.log().count("present") and False:
@@ -1569,41 +1554,29 @@ def roll_prepull_gap_warm(rig):
     rig.host("before", "prepull", lambda t: t.replace("present=0", "present=1"))
 
     r = RollRig(rig.tmp / "gap")
-    for step in ("U1", "U2", "U3", "C1", "W1", "U4"):
-        r.go(step=step)
-    seen = int(text(r.fake / "calls-snapshots").strip() or 0)
-    (r.fake / "host" / "before" / f"snapshots.{seen + 1}.txt").write_text("HEAD 3040000\nNEWEST_SNAPSHOT seq 3010000 time x epoch 12\nEXCH started=x restarts=0\nDONE\n")
-    (r.fake / "host" / "before" / f"snapshots.{seen + 2}.txt").write_text("HEAD 3041000\nNEWEST_SNAPSHOT seq 3040500 time x epoch 12\nEXCH started=x restarts=0\nDONE\n")
-    rc, out, err = r.go(step="U5")
-    if rc != 0 or r.ssh_names().count("snapshots") != 2:
-        problems.append(f"a gap of 30000 rows then 500 should wait once and pass: {rc} {r.ssh_names().count('snapshots')} {err[-200:]}")
-    r2 = RollRig(rig.tmp / "gap-never")
-    for step in ("U1", "U2", "U3", "C1", "W1", "U4"):
-        r2.go(step=step)
-    r2.host("before", "snapshots", lambda t: "HEAD 3040000\nNEWEST_SNAPSHOT seq 3010000 time x epoch 12\nEXCH started=x restarts=0\nDONE\n")
-    rc, out, err = r2.go(step="U5")
-    if rc == 0 or "snapshot" not in out + err or r2.began("r", "U6"):
-        problems.append(f"a gap that never closes must stop before the warm: {rc} {(out + err)[-200:]}")
+    bad = advance(r, "U4")
+    if bad:
+        problems.append(bad)
+    r.host("before", "snapshots", lambda t: t.replace("NEWEST_SNAPSHOT seq 3016045", "NEWEST_SNAPSHOT seq 3000045"))
     rc, out, err = r.go(step="U6")
     log = r.log()
     if rc != 0 or "tee /var/tmp/fbx-r/warm.sh" not in log or "tee /var/tmp/fbx-r/watch.sh" not in log or "nohup setsid" not in log:
         problems.append(f"U6 should install warm.sh and watch.sh on the host and start the watcher: {rc} {err[-200:]}")
-    r.go(step="U5")
-    (r.fake / "fail-watch-start").touch()
-    rc, out, err = r.go(step="U6")
-    (r.fake / "fail-watch-start").unlink()
+    rc, out, err = r.go(step="C2")
+    if rc != 0 or r.ssh_names() != ["snapshots"] or "replays 30000 rows" not in out:
+        problems.append(f"a newest snapshot 30000 rows behind the head should be named and wait for nothing: {rc} {r.ssh_names()} {(out + err)[-200:]}")
     r3 = RollRig(rig.tmp / "warm-fail")
-    for step in ("U1", "U2", "U3", "C1", "W1", "U4", "U5"):
+    for step in ("U1", "U2", "U3", "W1", "U4"):
         r3.go(step=step)
     (r3.fake / "fail-watch-start").touch()
     rc, out, err = r3.go(step="U6")
     if rc == 0:
         problems.append("a watcher that did not start was taken")
-    check("R.8", "prepull_checks_each_digest_the_snapshot_gap_gates_and_the_watcher_starts", problems)
+    check("R.8", "prepull_checks_each_digest_the_snapshot_gap_is_named_and_the_watcher_starts", problems)
 
 
 def run_to_w8(r):
-    for step in ("U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2"):
+    for step in ("U1", "U2", "U3", "W1", "U4", "U6", "C2"):
         rc, out, err = r.go(step=step)
         if rc != 0:
             return f"{step} exited {rc}: {(out + err)[-200:]}"
@@ -1624,7 +1597,8 @@ def roll_w8_and_compare(rig):
         ("restarts", 21, "after", "facts", "FACT exchange_restarts 0", "FACT exchange_restarts 1"),
         ("slow-start", 22, "after", "facts", "FACT serve_seconds 3.6", "FACT serve_seconds 60.0"),
         ("no-start-figure", 22, "after", "facts", "FACT serve_seconds 3.6\n", ""),
-        ("watch-not-done", 22, "after", "facts", "FACT watch_done 1", "FACT watch_done 0"),
+        ("watch-not-done", 22, "after", "facts", WATCHED, UNWATCHED),
+        ("served-while-the-watcher-still-runs", 0, "after", "facts", "FACT watch_done 1", "FACT watch_done 0"),
         ("chain-gap", 23, "after", "chain", "gaps=0", "gaps=2"),
         ("bad-hash", 23, "after", "chain", "bad_hash=0", "bad_hash=1"),
         ("bad-prev", 23, "after", "chain", "bad_prev=0", "bad_prev=1"),
@@ -1642,11 +1616,12 @@ def roll_w8_and_compare(rig):
          "KEYSTORE_ACCOUNTS total 18 of_non_smoke_identities 18 of_smoke_identities 0 identity_gone 0\n"),
         ("sessions-count-not-the-list", 25, "after", "sessions", "KRATOS_SESSIONS active 1", "KRATOS_SESSIONS active 0"),
         ("session-new-passes", 0, "after", "sessions", sessions_text(), sessions_text(sessions=((SESSION, FAR), ("f6" * 8, FAR)))),
-        ("session-lost", 25, "after", "sessions", sessions_text(), sessions_text(sessions=())),
+        ("session-table-lost", 25, "after", "sessions", sessions_text(), sessions_text(sessions=(), total=0)),
         ("session-expired-passes", 0, "after", "sessions", sessions_text(), sessions_text(sessions=(), now=FAR + 60)),
-        ("open-order-lost", 26, "after", "record", "OPEN_GTC_ORDERS total 1 tester 1 tester_order_ids [36341] tester_open_lots 20000", "OPEN_GTC_ORDERS total 0 tester 0 tester_order_ids [] tester_open_lots 0"),
-        ("open-order-lots", 26, "after", "record", "tester_open_lots 20000", "tester_open_lots 10000"),
+        ("open-order-count-not-the-list", 26, "after", "record", "tester 1 tester_order_ids [36341]", "tester 1 tester_order_ids []"),
+        ("open-order-lots-grew", 26, "after", "record", "tester_open_lots 20000", "tester_open_lots 30000"),
         ("signup-open", 27, "fake", "signup-status", None, "200"),
+        ("signup-paused-on-an-invited-pilot", 27, "fake", "signup-status", None, "429"),
         ("listener-port", 28, "after", "facts", "FACT listeners *:8000,*:8443,127.0.0.1:8080", "FACT listeners *:8000,*:8443,*:9443,127.0.0.1:8080"),
         ("listener-on-all-addresses", 28, "after", "facts", "FACT listeners *:8000,*:8443,127.0.0.1:8080", "FACT listeners *:8000,*:8080,*:8443"),
         ("listener-setting", 28, "after", "facts", "FACT listen_settings none", "FACT listen_settings FBX_OPERATOR_LISTEN"),
@@ -2033,6 +2008,7 @@ def roll_late_reading(rig):
     section = "SNAPSHOT_LOG_LINES:\n"
     for name, at, body, want, first in (
             ("early", began + 4100, good, 75, "LATE not due: "), ("healthy", began + 4200, good, 0, "LATE ok: "),
+            ("no-snapshot-of-the-new-process", began + 4200, old_snapshot(r), 3, "LATE failed: "),
             ("restarted", began + 4200, swap(good, "restarts=0", "restarts=1"), 3, "LATE restarted: "),
             ("made-again", began + 4200, swap(good, STARTED_AFTER, "2026-12-08T22:30:00.000000001Z"), 3, "LATE restarted: "),
             ("failing", began + 4200, swap(good, section, section + FAILED_LINE), 3, "LATE failed: "),
@@ -2047,14 +2023,15 @@ def roll_late_reading(rig):
         rc, out, err = late()
         if rc != want or (not out.startswith(first) or len(out.splitlines()) != 1 if first else "LATE" in out) or r.ssh_names() != ([] if name == "early" else ["snapshots"]):
             problems.append(f"{name}: late should exit {want} with one line '{first}' from one reading of the host: {rc} {r.ssh_names()} {out[-200:]} {err[-200:]}")
-    r.host("after", "snapshots", lambda t: good)
+    r.host("after", "snapshots", lambda t: old_snapshot(r))
     breaches = [l for l in r.record("r") if l["event"] == "breach"]
     if [(l["step"], l["failures"], l["last_failed_at"]) for l in breaches] != [("late", 1, FAILED_AT)] or "BREACH" not in text(r.config / "pilot-rollout-r" / "snapshots-late-verdict.txt"):
         problems.append(f"late should journal a breach of the rollout once and keep the judge's words: {breaches}")
     (r.fake / "clock").write_text(f"{began + 700}\n")
     rc, out, err = late("r", "now")
     if rc != 0 or not out.startswith("LATE ok: ") or r.ssh_names() != ["snapshots"]:
-        problems.append(f"late now should read the host whatever the age: {rc} {r.ssh_names()} {out[-200:]} {err[-200:]}")
+        problems.append(f"late now should read the host whatever the age, and miss no hourly snapshot that is not due yet: {rc} {r.ssh_names()} {out[-200:]} {err[-200:]}")
+    r.host("after", "snapshots", lambda t: good)
     (r.fake / "clock").write_text(f"{began + 4200}\n")
     for name, want, first in (("ssh-fail-snapshots", 1, None), ("docker-down", 1, None), ("exchange-gone", 3, "LATE gone: ")):
         (r.fake / name).touch()
@@ -2077,7 +2054,7 @@ def roll_w1_retry_waits_for_the_box_to_calm(rig):
     def planted(name, calms):
         r = RollRig(rig.tmp / name)
         r.env.update({"FBX_PILOT_IO_WAIT": "300", "FBX_PILOT_IO_EVERY": "10"})
-        for step in ("U1", "U2", "U3", "C1"):
+        for step in ("U1", "U2", "U3"):
             r.go(step=step)
         (r.fake / "push-fail-1").write_text(sig)
         (r.fake / "push-then-io").write_text(high)
@@ -2098,17 +2075,17 @@ def roll_w1_retry_waits_for_the_box_to_calm(rig):
     r.env["TMPDIR"] = str(r.tmp / "tmpdir")
     rc, out, err = r.go()
     w1 = [l["event"] for l in r.record("r") if l["step"] == "W1" and l["event"] in ("retry", "retry_refused")]
-    if w1 != ["retry_refused"]:
-        problems.append(f"a retry that the box check refused after the wait must be journaled as retry_refused and never as a retry: {w1}")
+    if w1 != ["retry"]:
+        problems.append(f"after the bounded wait the retry should run though the box is still busy: {w1}")
     if list((r.tmp / "tmpdir").iterdir()):
-        problems.append(f"a refused retry left a temporary file behind: {[p.name for p in (r.tmp / 'tmpdir').iterdir()]}")
+        problems.append(f"a retry left a temporary file behind: {[p.name for p in (r.tmp / 'tmpdir').iterdir()]}")
     pushes = [l for l in r.log().splitlines() if l.startswith("push-images.sh")]
     waited = sum(int(n) for n in text(r.fake / "sleeps").split()) if (r.fake / "sleeps").exists() else 0
-    if rc != 1 or len(pushes) != 1 or r.began("r", "U4") or "io pressure avg60 is 44.63 on this box, not under 20" not in out + err:
-        problems.append(f"io pressure high throughout: W1 should refuse with the box check's message and exit 1, with no retry: "
+    if rc != 75 or len(pushes) != 2 or not r.began("r", "U4"):
+        problems.append(f"io pressure high throughout: W1 should wait, then retry once and the rollout go on: "
                         f"exit {rc}, {len(pushes)} pushes, {(out + err)[-200:]}")
     if not 250 <= waited <= 300:
-        problems.append(f"the wait before the refusal should last up to the 300 s bound and not past it, not {waited} s")
+        problems.append(f"the wait before the retry should last up to the 300 s bound and not past it, not {waited} s")
     for var in ("FBX_PILOT_IO_EVERY", "FBX_PILOT_FOLLOW_EVERY"):
         for bad in ("0", "-5", "x", "1.5", ""):
             q = RollRig(rig.tmp / f"every-{var.lower()}-{bad or 'empty'}")
@@ -2116,7 +2093,7 @@ def roll_w1_retry_waits_for_the_box_to_calm(rig):
             rc, out, err = q.go(extra=("--wait",))
             if rc != 1 or f"{var} must be a positive whole number of seconds" not in out + err or q.record("r"):
                 problems.append(f"{var}={bad!r} must be refused before any step runs: exit {rc}, {len(q.record('r'))} journal lines, {(out + err)[-200:]}")
-    check("R.23", "the_w1_retry_waits_a_bounded_time_for_io_pressure_to_fall_then_refuses", problems)
+    check("R.23", "the_w1_retry_waits_a_bounded_time_for_io_pressure_to_fall_then_goes_on", problems)
 
 
 def roll_all_waits_for_the_follow_up(rig):
@@ -2149,12 +2126,12 @@ def roll_all_waits_for_the_follow_up(rig):
     if rc != 1 or "F3" in [st for st, e, x in s.steps() if e == "end" and x == 0] or not re.search(r"the clock stands \d+ s before U7 began", out + err):
         problems.append(f"a clock standing before U7's start must refuse, not wait: exit {rc}, {(out + err)[-200:]}")
     t = RollRig(rig.tmp / "args")
-    for step, extra in (("all", ("--now",)), ("all", ("--wait", "x")), ("F3", ("--now",)), ("F3", ("--wait", "x")), ("U3", ("--wait",)), ("C1", ("--wait",))):
+    for step, extra in (("all", ("--now",)), ("all", ("--wait", "x")), ("F3", ("--now",)), ("F3", ("--wait", "x")), ("U3", ("--wait",)), ("C2", ("--wait",))):
         rc, out, err = t.go(step=step, extra=extra)
         if rc != 1 or "only --wait may follow the input file" not in out + err or t.record("r"):
             problems.append(f"{step} {' '.join(extra)} must be refused before the pin line and any step: exit {rc}, "
                             f"{len(t.record('r'))} journal lines, {(out + err)[-200:]}")
-    for step in ("F1", "F2"):
+    for step in ("F1", "F2", "C1", "U5", "idle"):
         rc, out, err = t.go(step=step)
         if rc != 1 or "usage: " not in out + err or t.record("r"):
             problems.append(f"{step} is no step any more: exit {rc}, {len(t.record('r'))} journal lines, {(out + err)[-200:]}")
@@ -2309,8 +2286,8 @@ def roll_waits_are_bounded(rig):
     bare = [l for l in r.log().splitlines() if l.startswith("ssh ") and not all(o in l for o in ("-o ConnectTimeout=", "-o ServerAliveInterval=", "-o ServerAliveCountMax="))]
     if bare or not [l for l in r.log().splitlines() if l.startswith("ssh ")]:
         problems.append(f"every ssh to the host should carry ConnectTimeout, ServerAliveInterval and ServerAliveCountMax: {bare[:2]}")
-    for name, step, setup in (("c2-lunch", "all", lambda x: (x.fake / "hhmm").write_text("1100\n")),
-                              ("c2-alone", "C2", lambda x: (x.fake / "hhmm").write_text("1100\n")),
+    for name, step, setup in (("c2-stale", "all", lambda x: (x.fake / "clock").write_text("5100000\n")),
+                              ("c2-alone", "C2", lambda x: (x.fake / "clock").write_text("5100000\n")),
                               ("w8-fails", "W8", lambda x: (x.fake / "fail-play").touch())):
         x = RollRig(rig.tmp / name)
         bad = advance(x, "U6")
@@ -2379,11 +2356,10 @@ def roll_release_recorded_by_github_deployments(rig):
         for name, content in canned(phase, r.commit).items():
             (r.fake / "host" / phase / f"{name}.txt").write_text(content)
     r.env["FBX_PILOT_RELEASE"] = FROM_SHA
-    rc, out, err = 0, "", ""
-    for clock in ("5000000", "5001000"):
-        (r.fake / "clock").write_text(clock + "\n")
-        rc, out, err = r.go()
+    rc, out, err = r.go(extra=("--wait",))
     ends = [l for l in r.record("r") if l["step"] == "U12" and l["event"] == "end"]
+    if "SKIP F3: " not in out or r.began("r", "F3") or r.ssh_names()[-1:] != ["lock"] or "not read yet" not in text(r.config / "rollout-r.txt"):
+        problems.append(f"with FBX_PILOT_RELEASE set, the release should close in one run without F3's hour and its record should say the follow-up is still to come: {r.ssh_names()[-4:]} {out[-300:]}")
     if rc != 0 or not ends or ends[-1]["exit"] != 0 or "PASS all" not in out:
         problems.append(f"with FBX_PILOT_RELEASE naming the input's from, all should pass U1 although deploy/aws/pilot-release names another commit, and end through U12: {rc} {ends[-1:]} {(out + err)[-300:]}")
     if [l for l in r.log().splitlines() if l.startswith("gh pr")]:
@@ -2393,6 +2369,16 @@ def roll_release_recorded_by_github_deployments(rig):
         problems.append("with FBX_PILOT_RELEASE set, U12 pushed a pilot-release branch")
     if not (r.config / "rollout-r.txt").exists() or "GitHub deployment" not in out + err:
         problems.append(f"with FBX_PILOT_RELEASE set, U12 should still write its record and say the caller records the release: {(out + err)[-300:]}")
+    events = [(s, e) for s, e, x in r.steps()]
+    if events.count(("U2", "end")) != 1 or not events.index(("U2", "end")) < events.index(("U6", "begin")) or "PASS U2: " not in out:
+        problems.append(f"in an automatic release the slow before-record should be there before the watcher is armed: {events}")
+    f = RollRig(rig.tmp / "deployed-release-no-record")
+    f.env["FBX_PILOT_RELEASE"] = FROM_SHA
+    (f.fake / "real-lock").touch()
+    (f.fake / "ssh-fail-record").touch()
+    rc, out, err = f.go()
+    if rc == 0 or not f.began("r", "W1") or f.began("r", "U6") or f.began("r", "W8") or held_by(f) is not None or not err.splitlines()[-1].startswith("DECLINED U2: "):
+        problems.append(f"an automatic release whose before-record failed should run it beside the backup and the images, and decline at U2 before anything changes: {rc} {held_by(f)} {(out + err)[-300:]}")
     for name, value, want in (("other", "2" * 40, "not the input's from"), ("short", "abc123", "not a full 40-hex commit")):
         x = RollRig(rig.tmp / f"deployed-release-{name}")
         x.env["FBX_PILOT_RELEASE"] = value
@@ -2402,9 +2388,8 @@ def roll_release_recorded_by_github_deployments(rig):
     lost = RollRig(rig.tmp / "deployed-release-lost")
     lost.env["FBX_PILOT_RELEASE"] = FROM_SHA
     lost.host("after", "sessions", lambda t: sessions_text(ids=IDS + [NEW_ID]))
-    through(lost)
-    (lost.fake / "clock").write_text("5006000\n")
-    lost.go(step="F3")
+    for step in STEPS[:-2]:
+        lost.go(step=step)
     lost.host("after", "sessions", lambda t: sessions_text(ids=IDS))
     rc, out, err = lost.go()
     if rc != 24 or (lost.config / "rollout-r.txt").exists() or "1 identities" not in out + err:
@@ -2415,55 +2400,6 @@ def roll_release_recorded_by_github_deployments(rig):
 def script_number(name):
     found = re.search(rf"^{name}=([0-9]+)$", SCRIPT.read_text(), re.M)
     return int(found.group(1)) if found else None
-
-
-def roll_idle_asks_the_box_and_writes_nothing(rig):
-    problems = []
-    parts = [script_number(n) for n in ("gap_wait_s", "watch_wait_s", "ready_wait_s")]
-    outage = re.search(r"^pub const RECORDS_OUTAGE: Duration = ms\(([0-9_]+)\);$", (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text(), re.M)
-    if None in parts or outage is None:
-        check("R.52", "the_idle_horizon_ends_with_the_play", [f"the script holds no gap_wait_s, watch_wait_s or ready_wait_s, or the budget no RECORDS_OUTAGE: {parts}"])
-        return
-    gap, watch, ready = parts
-    horizon_m = -(-(gap + watch + ready + -(-int(outage.group(1).replace("_", "")) // 1000)) // 60)
-    last = 10 * 60 + 30 - horizon_m
-    clear, late = f"{last // 60:02d}{last % 60:02d}", f"{(last + 1) // 60:02d}{(last + 1) % 60:02d}"
-
-    def idle(name, setup):
-        r = RollRig(rig.tmp / f"idle-{name}")
-        setup(r)
-        env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
-        p = subprocess.run(["bash", str(r.repo / "pilot-rollout.sh"), "r", "idle"], env=env, capture_output=True, text=True, timeout=60, check=False, cwd=r.root)
-        wrote = (r.config / "pilot-rollout-r.jsonl").exists() or r.ssh_names() or "push-images.sh" in r.log()
-        return p.returncode, p.stdout + p.stderr, wrote
-
-    def at(hhmm):
-        return lambda r: (r.fake / "hhmm").write_text(hhmm + "\n")
-
-    def busy(r):
-        (r.proc / "pressure" / "io").write_text("some avg10=30.00 avg60=25.00 avg300=9.00 total=1\n")
-
-    def timeshift(r):
-        at(clear)(r)
-        (r.proc / "77").mkdir()
-        (r.proc / "77" / "comm").write_text("timeshift\n")
-
-    cases = (("clear", at(clear), 0, "IDLE"), ("after-the-window", at("1400"), 0, "IDLE"),
-             ("in-the-window", at("1100"), 3, "10:30 and 13:30"), ("timeshift", timeshift, 3, "timeshift"),
-             ("busy-io", lambda r: (at(clear)(r), busy(r)), 3, "io pressure"),
-             ("container", lambda r: (at(clear)(r), (r.fake / "docker-ps").write_text("some-other-stack-web-1\n")), 3, "container"),
-             ("horizon", at(late), 3, "longest path"), ("before-the-horizon-at-nine", at("0900"), 0, "IDLE"))
-    for name, setup, want_rc, want in cases:
-        rc, out, wrote = idle(name, setup)
-        first = out.strip().splitlines()[:1]
-        tag = "IDLE " if want_rc == 0 else "WAIT "
-        if rc != want_rc or not first or not first[0].startswith(tag) or want not in out or wrote:
-            problems.append(f"{name}: idle should exit {want_rc} with one '{tag.strip()}' line naming '{want}', writing no record and touching no host: {rc} {wrote} {out[-250:]}")
-    r = RollRig(rig.tmp / "idle-args")
-    rc, out, err = r.go(step="idle")
-    if rc == 0 or (r.config / "pilot-rollout-r.jsonl").exists():
-        problems.append(f"idle takes no commit or input: {rc} {(out + err)[-200:]}")
-    check("R.52", "the_idle_horizon_ends_with_the_play", problems)
 
 
 def roll_page_state_reads_the_host_page_and_writes_nothing(rig):
@@ -3393,11 +3329,11 @@ def roll_u7_rerun_keeps_the_first_after_record(rig):
     a = RollRig(rig.tmp / "transient")
     bad = run_to_w8(a)
     a.go(step="W8")
-    a.host("after", "facts", lambda t: swap(t, "FACT watch_done 1", "FACT watch_done 0"))
+    a.host("after", "facts", lambda t: swap(t, WATCHED, UNWATCHED))
     rc, out, err = a.go(step="U7")
     if rc != 22:
         problems.append(f"a watcher that had not finished should stop U7 with 22: {bad} {rc} {(out + err)[-200:]}")
-    a.host("after", "facts", lambda t: swap(t, "FACT watch_done 0", "FACT watch_done 1"))
+    a.host("after", "facts", lambda t: swap(t, UNWATCHED, WATCHED))
     a.host("after", "sessions", lambda t: sessions_text(ids=IDS[1:]))
     rc, out, err = a.go()
     takes = [n for n in a.ssh_names() if n in ("record", "sessions", "settings", "pgstate", "snapshots", "chain")]
@@ -3435,9 +3371,9 @@ def roll_u7_rerun_keeps_the_first_after_record(rig):
         d = RollRig(rig.tmp / f"rerun-{name}")
         run_to_w8(d)
         d.go(step="W8")
-        d.host("after", "facts", lambda t: swap(t, "FACT watch_done 1", "FACT watch_done 0"))
+        d.host("after", "facts", lambda t: swap(t, WATCHED, UNWATCHED))
         rc, out, err = d.go(step="U7")
-        d.host("after", "facts", lambda t: swap(t, "FACT watch_done 0", "FACT watch_done 1"))
+        d.host("after", "facts", lambda t: swap(t, UNWATCHED, WATCHED))
         plant(d)
         rc, out, err = d.go()
         if rc != code:
@@ -3445,9 +3381,9 @@ def roll_u7_rerun_keeps_the_first_after_record(rig):
     e = RollRig(rig.tmp / "no-compare")
     run_to_w8(e)
     e.go(step="W8")
-    e.host("after", "facts", lambda t: swap(t, "FACT watch_done 1", "FACT watch_done 0"))
+    e.host("after", "facts", lambda t: swap(t, WATCHED, UNWATCHED))
     e.go(step="U7")
-    e.host("after", "facts", lambda t: swap(t, "FACT watch_done 0", "FACT watch_done 1"))
+    e.host("after", "facts", lambda t: swap(t, UNWATCHED, WATCHED))
     (e.config / "pilot-rollout-r" / "compare.txt").unlink(missing_ok=True)
     rc, out, err = e.go(step="U7")
     if rc != 0:
@@ -4028,6 +3964,22 @@ def host_chain_refuses_a_wide_window(rig):
     if "chain_rows_max=100000" not in (AWS / "rollout" / "host" / "chain.sh").read_text():
         problems.append("chain.sh does not name its window chain_rows_max=100000")
     check("H.5", "chain_sh_refuses_a_missing_start_or_a_span_over_its_window", problems)
+
+
+def host_record_follows_a_changed_order(rig):
+    problems = []
+    h = HostRig(rig.tmp / "changed")
+    row = lambda seq, kind, **body: json.dumps({"seq": seq, "kind": kind, "account": "aa", "body": body})
+    h.state["tx"] = {"SELECT line FROM journal": "\n".join((
+        row(10, "order_accepted", tif="gtc", lots=50), row(11, "order_accepted", tif="gtc", lots=40), row(12, "order_accepted", tif="gtc", lots=30),
+        row(13, "order_modified", order=10, lots=20), row(14, "order_replaced", order=11, lots=70, price=1), row(15, "fill", order=14, lots=5),
+        row(16, "order_replaced", order=12, lots=9, price=1), row(17, "order_cancelled", order=16))),
+        "encode(account": "aa|id-1|open", "FROM identities i": "id-1|other"}
+    h.save()
+    rc, out, err = h.run("record")
+    if rc != 0 or "OPEN_GTC_ORDERS total 2 tester 2 tester_order_ids [10, 14] tester_open_lots 85 " not in out:
+        problems.append(f"record.sh should follow a changed order: its size after a modify, its new number after a replace: {rc} {[l for l in out.splitlines() if 'ORDERS' in l or 'UNHANDLED' in l]} {err[-200:]}")
+    check("H.14", "record_sh_follows_an_order_a_user_changed", problems)
 
 
 def host_record_on_a_fresh_host(rig):
@@ -5459,6 +5411,131 @@ def roll_open_sign_up_is_a_rollout_input(rig):
     check("R.25", "open_sign_up_is_a_reviewed_input_the_play_the_probe_and_the_comparison_follow", problems)
 
 
+def orders_line(ids, lots, accounts=1):
+    return f"OPEN_GTC_ORDERS total {len(ids)} tester {len(ids)} tester_order_ids {ids} tester_open_lots {lots} ioc_accepted 4\nTESTER_ACCOUNTS_WITH_OPEN_ORDERS {accounts}\n"
+
+
+def roll_testers_own_acts_are_reported(rig):
+    problems = []
+    r = RollRig(rig.tmp / "acts")
+    bad = run_to_w8(r)
+    r.go(step="W8")
+    rc, out, err = r.go(step="U7")
+    problems += [f"the rig should pass U7 before any act: {bad} {rc} {(out + err)[-200:]}"] if bad or rc != 0 else []
+    rolldir = r.config / "pilot-rollout-r"
+    first, more = "d4" * 8, [f"{n:016x}" for n in (1, 2, 3)]
+    signed = lambda names, **kw: sessions_text(sessions=tuple((n, FAR) for n in names), **kw)
+    three = signed(more, total=9)
+    early = sessions_text(sessions=((more[0], NOW_AFTER - 60), (more[1], FAR), (more[2], FAR)), total=9)
+    old = orders_line([36341], 20000)
+    acts = (
+        ("the only signed-in tester logs out", 0, "sessions", signed([first]), signed([]), "1 ended before they expire"),
+        ("five wrong codes delete one tester's rows", 0, "sessions", signed([first], total=9), signed([], total=6), "1 ended before they expire"),
+        ("two of three log out", 0, "sessions", three, signed(more[:1], total=9), "2 ended before they expire"),
+        ("two testers log out and a third session expires", 0, "sessions", early, signed([], total=9), "2 ended before they expire"),
+        ("nobody was signed in and one tester's few rows go", 0, "sessions", signed([], total=9), signed([], total=7), "0 ended before they expire"),
+        ("the session table is lost and someone signs in again", 25, "sessions", signed([first], total=9), signed(more[:1], total=1), "the session table lost its rows"),
+        ("the session table is lost with nobody signed in", 25, "sessions", signed([], total=9), signed([], total=0), "the session table lost its rows"),
+        ("three signed-in testers are all signed out", 25, "sessions", three, signed([], total=9), "every session of 3 or more testers"),
+        ("the session count is not said", 25, "sessions", three, three.replace(" total 9", ""), "KRATOS_SESSIONS"),
+        ("a tester cancels the order", 0, "record", old, orders_line([], 0, 0), "0 new, 1 gone"),
+        ("a part of the order fills", 0, "record", old, orders_line([36341], 10000), "0 new, 0 gone"),
+        ("a tester places an order after the before-record", 0, "record", old, orders_line([36341, 3030046], 30000, 2), "1 new, 0 gone"),
+        ("an order older than the before-record appears", 26, "record", old, orders_line([36341, 3030045], 30000, 2), "no journal row after the before-record"),
+        ("an order past the journal's head appears", 26, "record", old, orders_line([36341, 3041557], 30000, 2), "no journal row after the before-record"),
+        ("one more account holds orders and no order is new", 26, "record", old, orders_line([36341], 20000, 2), "no journal row after the before-record"),
+    )
+    for what, code, name, before, after, says in acts:
+        b, a = rolldir / "before" / f"{name}.txt", rolldir / "after" / f"{name}.txt"
+        kept = b.read_text(), a.read_text()
+        for f, body, said in ((b, kept[0], before), (a, kept[1], after)):
+            f.write_text(said if name == "sessions" else swap(body, old, said))
+        rc, out, err = r.go(step="U7")
+        if rc != code or says not in out:
+            problems.append(f"{what}: U7 should end {code} and say {says!r}: {rc} {[l for l in out.splitlines() if re.search('session|order', l)]} {err[-200:]}")
+        b.write_text(kept[0])
+        a.write_text(kept[1])
+    still = rolldir / "after" / "record.txt"
+    still.write_text(swap(swap(still.read_text(), "J_HEAD 3041556 count 3041556", "J_HEAD 3030045 count 3030045"), old, orders_line([], 0, 0)))
+    rc, out, err = r.go(step="U7")
+    if rc != 26 or "no journal row after the before-record" not in out:
+        problems.append(f"an order gone from a journal with no new row should stop U7 with 26: {rc} {(out + err)[-250:]}")
+    r.go(rollout="again", step="U2")
+    if r.ssh_names().index("pgstate") > r.ssh_names().index("record"):
+        problems.append("U2 should read the journal's head before the orders, or an order placed between the two reads looks unexplained")
+    check("R.58", "u7_reports_what_testers_did_themselves_and_stops_on_a_lost_table_a_mass_sign_out_or_an_order_no_row_explains", problems)
+
+
+SMOKE_AT_FAKES = """import json, sys, types
+here, mode, plan = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+sys.path.insert(0, here)
+import kratos_flows as k, pilot_smoke as ps, pilot_rollout_smoke as smoke
+ps.Pilot = lambda *a: types.SimpleNamespace(auth="auth", ssh=lambda *b, **kw: types.SimpleNamespace(returncode=0, stdout="0 0 0 0"),
+                                            code=lambda address, since, seen=(): ("key", b"", None if seen and "code" in plan else "123456"))
+ps.sign_in = lambda *a: (None, 200, {"authenticator_assurance_level": "aal2"})
+ps.session_write = lambda c, o, method, path, body=None: (200, {"received": True} if body else {"account": "a"})
+k.Client = lambda *a: types.SimpleNamespace(call=lambda *b: tuple(plan.get("feedback", [200, {"received": True}])))
+k.start = lambda *a: {"ui": {"nodes": [{"attributes": {"id": "totp_secret_key", "text": {"text": "GEZDGNBVGY3TQOJQ"}}}]}}
+k.submit = lambda c, kind, flow, body: tuple(plan.get("code" if "email" in body else kind, [200, {"state": "passed_challenge"}]))
+k.step_after = lambda after: 1
+sys.argv = ["pilot_rollout_smoke.py", "https://x", mode]
+smoke.main()
+"""
+
+
+def the_smoke_names_the_part_a_full_day_kept_it_from(rig):
+    problems = []
+    full = lambda code: [429, {"code": code, "message": "try again tomorrow"}]
+    for what, mode, plan, rc, skipped in (
+            ("a day with places", "open", {}, 0, None),
+            ("no sign-up place left", "open", {"registration": full("signup_paused")}, 0, "sign-up"),
+            ("no emailed code left for the sign-up", "open", {"registration": full("email_paused")}, 0, "sign-up"),
+            ("no emailed code left for the smoke's request", "open", {"code": full("email_paused")}, 0, "verification"),
+            ("no signed-out feedback left", "invited", {"feedback": full("feedback_paused")}, 0, "signed-out feedback"),
+            ("no code left on an invited pilot", "invited", {"registration": full("email_paused")}, 1, None),
+            ("no code left for a request on an invited pilot", "invited", {"code": full("email_paused")}, 1, None),
+            ("no sign-up place on an invited pilot", "invited", {"registration": full("signup_paused")}, 1, None),
+            ("too many sign-ups from this network", "open", {"registration": full("signup_rate")}, 1, None),
+            ("too much feedback from this network", "open", {"feedback": full("feedback_rate")}, 1, None),
+            ("a pause without 429", "open", {"registration": [503, {"code": "signup_paused"}]}, 1, None)):
+        x = subprocess.run([sys.executable, "-I", "-c", SMOKE_AT_FAKES, str(ROOT / "check"), mode, json.dumps(plan)], capture_output=True, text=True,
+                           timeout=60, check=False, env={**os.environ, "FBX_PILOT_CONFIG": str(rig.config)})
+        named = re.findall(r"^\[[^]]*\] NOT EXERCISED ([^:]+): 429 [a-z]+_paused$", x.stdout, re.M)
+        if x.returncode != rc or named != ([skipped] if skipped else []):
+            problems.append(f"{what}, {mode}: the smoke should exit {rc} and name {skipped} as not exercised: {x.returncode} {named} {(x.stdout + x.stderr)[-300:]}")
+    check("R.59", "the_smoke_passes_a_full_day_only_by_naming_the_part_it_did_not_exercise", problems)
+
+
+def roll_a_smoke_with_a_part_left_out_is_counted_until_one_runs_whole(rig):
+    problems = []
+    r = open_rig(rig.tmp, "paused")
+    run_to_w8(r)
+    r.go(step="W8")
+    (r.fake / "signup-status").write_text("429\n")
+    rc, out, err = r.go(step="U7")
+    if rc != 0 or "NOTE sign-up: open, but Kratos's own answer was not exercised" not in out:
+        problems.append(f"U7 should pass a probe the full day paused and say what it did not see: {rc} {(out + err)[-300:]}")
+    left = r.config / "pilot-smoke-not-exercised"
+    (r.fake / "smoke-out").write_text("[01:02:03Z] NOT EXERCISED sign-up: 429 signup_paused\n")
+    rc, out, err = r.go()
+    if rc != 75 or "the smoke left out sign-up: 429 signup_paused" not in out or "registered, verified" in out or not re.fullmatch(r"\d+ r sign-up: 429 signup_paused\n", text(left)):
+        problems.append(f"U9 should pass, say what the smoke left out and count it for the feedback watch: {rc} {text(left)!r} {(out + err)[-300:]}")
+    rc, out, err = through(r, ("5001000",))
+    if rc != 0 or "NOT EXERCISED sign-up" not in text(r.config / "rollout-r.txt"):
+        problems.append(f"the record file should name the part the smoke left out: {rc} {(out + err)[-200:]}")
+    (r.fake / "smoke-out").unlink()
+    rc, out, err = r.go(step="U9")
+    if rc != 0 or left.exists():
+        problems.append(f"a whole smoke should end the count: {rc} {left.exists()}")
+    env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
+    for said, want in (("FEEDBACK_UNLISTED 5 SMOKE 2\nDONE\n", (0, "UNREAD 3\n")), ("DONE\n", (1, ""))):
+        r.host("after", "feedback-count", lambda t: said)
+        x = subprocess.run(["bash", str(r.repo / "pilot-rollout.sh"), "unread-1", "unread"], env=env, capture_output=True, text=True, timeout=120, check=False, cwd=r.root)
+        if (x.returncode, x.stdout) != want or (r.config / "pilot-rollout-unread-1.jsonl").exists():
+            problems.append(f"unread should print the count alone, write no record and fail without one: {x.returncode} {x.stdout!r} {x.stderr[-200:]}")
+    check("R.60", "a_smoke_or_probe_a_full_day_paused_passes_names_the_part_and_stays_counted_until_a_whole_one", problems)
+
+
 def limit_rig(tmp, name, **keys):
     r = RollRig(tmp / name)
     spec = json.loads(r.input.read_text())
@@ -5872,7 +5949,7 @@ def roll_a_pilot_rules_host_needs_the_marker_everywhere_and_both_full_replays(ri
             problems.append(f"{label}: a pilot-rules host whose {var} is neither release's image should stop U1 naming it: {rc} {(out + err)[-300:]}")
     r = states_rig(rig.tmp, "marker-everywhere")
     replays_say(r, ok=(rollback_of(r), r.commit))
-    calls, bad = replays_by_step(r, ("U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8"))
+    calls, bad = replays_by_step(r, ("U1", "U2", "U3", "W1", "U4", "U6", "C2", "W8"))
     want = {"U1": [replay_args(rollback_of(r))], "W8": [replay_args(rollback_of(r)), replay_args(r.commit)]}
     if bad or calls != want or f"pilot-play.sh {r.commit}" not in r.log():
         problems.append(f"with the marker everywhere and both full replays ok a pilot-rules host goes on: U1 replays with the rollback target's image, "
@@ -5918,7 +5995,7 @@ def replays_by_step(r, steps):
 
 def roll_a_pilot_rules_host_goes_on_only_when_both_full_replays_say_ok(rig):
     problems = []
-    upto_c2 = ("U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2")
+    upto_c2 = ("U1", "U2", "U3", "W1", "U4", "U6", "C2")
     r = states_rig(rig.tmp, "replay-rollback-refuses")
     replays_say(r, refused=(rollback_of(r),), ok=(r.commit,))
     rc, out, err = r.go()
@@ -6055,6 +6132,20 @@ def roll_open_sign_up_is_refused_before_anything_changes(rig):
     rc, out, err = p.go(step="W8")
     if rc != 42 or "pilot-play.sh" in p.log() or (p.config / "pilot-rollout-r.jsonl").read_text() != journal or "input sha256" not in out + err:
         problems.append(f"W8 given another input than the one U1 pinned must exit 42 before the play, journal unchanged: {rc} {(out + err)[-250:]}")
+    for sign_up, live, passes in (("open", "true", True), ("invited", "false", True), ("invited", "unset", True), ("open", "false", False), ("invited", "true", False), ("open", None, False)):
+        k = open_rig(rig.tmp, f"kept-{sign_up}-{live}", sign_up=sign_up)
+        k.input.write_text(json.dumps({**json.loads(k.input.read_text()), "sign_up_kept": True}))
+        k.host("before", "facts", lambda t: swap(t, "FACT open_registration false\n", f"FACT open_registration {live}\n" if live else ""))
+        rc, out, err = k.go()
+        if passes and not ends_of(k, "W8") == [0]:
+            problems.append(f"an automatic release that keeps sign-up {sign_up} on a host that says {live} should go through: {rc} {(out + err)[-250:]}")
+        if not passes and (rc == 0 or k.began("r", "U2") or "NOT DECLINED U1: " not in err or "opening or closing sign-up is a hand rollout" not in out + err):
+            problems.append(f"an automatic release with sign-up {sign_up} should halt at U1 on a host that says {live}, before anything changes: {rc} {(out + err)[-250:]}")
+    q = RollRig(rig.tmp / "kept-bad")
+    q.input.write_text(json.dumps({**json.loads(q.input.read_text()), "sign_up_kept": "yes"}))
+    rc, out, err = q.go()
+    if rc == 0 or "sign_up_kept" not in out + err or q.record("r"):
+        problems.append(f"a sign_up_kept that is not true should be refused before any step: {rc} {(out + err)[-200:]}")
     check("R.26", "a_bad_sign_up_value_or_open_with_custody_is_refused_before_any_step_changes_anything", problems)
 
 
@@ -6175,8 +6266,13 @@ def signup_open_probe_script(rig):
         ("a 400 flow object with only an info message on the password node", 400,
          kratos_flow(password_messages=[{"id": 1070001, "text": "Password", "type": "info"}]), 1),
         ("429 signup_rate", 429, {"code": "signup_rate", "message": "too many sign-ups from your network; try again in an hour"}, 1),
+        ("a pause without 429", 503, {"code": "signup_paused", "message": "x"}, 1),
     ))
-    check("R.27", "the_open_probe_passes_only_on_kratos_refusing_the_password_of_its_own_flow_never_on_a_proxy_refusal", probe_problems("open", results))
+    problems = probe_problems("open", results)
+    for label, _, _, x, _, _ in run_signup_probe("open", [(code, 429, {"code": code, "message": "x"}, 0) for code in ("signup_paused", "email_paused")]):
+        if x.returncode != 0 or f"PAUSED sign-up open: the day has no place left (429 {label})" not in x.stdout or "PROVED" in x.stdout:
+            problems.append(f"a full day's 429 {label} should end the open probe with PAUSED, never PROVED: {x.returncode} {(x.stdout + x.stderr)[-250:]}")
+    check("R.27", "the_open_probe_passes_only_on_kratos_refusing_the_password_of_its_own_flow_never_on_a_proxy_refusal_but_says_so_when_the_day_is_full", problems)
 
 
 def signup_closed_probe_script(rig):
@@ -6185,6 +6281,7 @@ def signup_closed_probe_script(rig):
         ("a Kratos CSRF 403 with no code", 403, KRATOS_CSRF_REFUSAL, 1),
         ("a 403 with another code", 403, {"code": "aal", "message": "x"}, 1),
         ("an open host's Kratos 400 flow object", 400, kratos_flow(), 1),
+        ("an open host's full day", 429, {"code": "signup_paused", "message": "x"}, 1),
         ("a 200 that registered someone", 200, {"identity": {"id": "x"}, "session": None}, 1),
     ))
     check("R.29", "the_closed_probe_passes_only_on_the_proxys_invite_refusal_and_sends_a_password_kratos_refuses", probe_problems("closed", results))
@@ -6510,9 +6607,11 @@ def roll_u1_refusal_takes_no_lock(rig):
     check("G.16", "a_u1_refusal_takes_no_host_lock", problems)
 
 
-IO_LOW = "some avg10=0.00 avg60=1.00 avg300=0.50 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
-IO_DECLINE = "some avg10=0.00 avg60=24.21 avg300=0.50 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
-DECLINED_C1 = "DECLINED C1: io pressure avg60 is 24.21 on this box, not under 20"
+DECLINED_W1 = "DECLINED W1: the step exited 1 and printed no FAIL line"
+
+
+def refuse_the_push(r):
+    (r.fake / "push-fail-1").write_text("ERROR: failed to push: unauthorized\n")
 
 
 def lock_rig(rig, name):
@@ -6528,21 +6627,19 @@ def held_by(r):
 
 def a_stop_before_the_play_releases_the_rollouts_own_lock(rig):
     problems = []
-    r = lock_rig(rig, "decline-c1")
-    (r.fake / "io-after-backup").write_text(IO_DECLINE)
+    r = lock_rig(rig, "decline-w1-lock")
+    refuse_the_push(r)
     rc, out, err = r.go()
     lines = err.splitlines()
-    fail = next((i for i, l in enumerate(lines) if l.startswith("FAIL C1: io pressure avg60 is 24.21")), None)
-    stop = next((i for i, l in enumerate(lines) if l.startswith("STOP C1: exit 1;")), None)
-    if rc != 1 or held_by(r) is not None or "hostscript lock drop rollout-r" not in r.log() or r.began("r", "W1"):
-        problems.append(f"a stop at C1 should exit 1 as before, run nothing after it and drop the rollout's own host lock: {rc} {held_by(r)} {(out + err)[-300:]}")
-    if fail is None or stop is None or not fail < stop < len(lines) - 1 or lines[-1] != DECLINED_C1 or [l for l in (out + err).splitlines() if l.startswith("DECLINED")] != [DECLINED_C1]:
-        problems.append(f"after the FAIL and STOP lines the rollout should print one line '{DECLINED_C1}' last: {lines[-4:]}")
-    (r.proc / "pressure" / "io").write_text(IO_LOW)
-    (r.fake / "io-after-backup").unlink()
+    stop = next((i for i, l in enumerate(lines) if l.startswith("STOP W1: exit 1;")), None)
+    if rc != 1 or held_by(r) is not None or "hostscript lock drop rollout-r" not in r.log() or r.began("r", "U4"):
+        problems.append(f"a stop at W1 should exit 1 as before, run nothing after it and drop the rollout's own host lock: {rc} {held_by(r)} {(out + err)[-300:]}")
+    if stop is None or not stop < len(lines) - 1 or lines[-1] != DECLINED_W1 or [l for l in (out + err).splitlines() if l.startswith("DECLINED")] != [DECLINED_W1]:
+        problems.append(f"after the STOP line the rollout should print one line '{DECLINED_W1}' last: {lines[-4:]}")
+    (r.fake / "push-fail-1").unlink()
     rc, out, err = r.go(rollout="r2")
-    if rc != 75 or held_by(r) != "rollout-r2" or not r.began("r2", "W8") or [(s, x) for s, e, x in r.steps("r2") if s == "C1" and e == "end"] != [("C1", 0)]:
-        problems.append(f"the next rollout should take the lock under its own id, pass C1 and go on to F3: {rc} {held_by(r)} {(out + err)[-300:]}")
+    if rc != 75 or held_by(r) != "rollout-r2" or not r.began("r2", "W8") or [(s, x) for s, e, x in r.steps("r2") if s == "W1" and e == "end"] != [("W1", 0)]:
+        problems.append(f"the next rollout should take the lock under its own id, pass W1 and go on to F3: {rc} {held_by(r)} {(out + err)[-300:]}")
     u = lock_rig(rig, "decline-u1")
     (u.root / "later.txt").write_text("later\n")
     u.git("add", "-A")
@@ -6573,35 +6670,34 @@ def a_stop_before_the_play_never_releases_another_rollouts_lock(rig):
         problems.append(f"a U1 stop on another rollout's lock should keep that lock, print no DECLINED line, say the lock was not dropped and exit 1: {rc} {said} {(out + err)[-400:]}")
     for name, change in (("other", lambda x: (x.fake / "release.lock").write_text("page-release-20261226-9 2026-12-26T20:22:40Z\n")),
                          ("unanswered", lambda x: (x.fake / "ssh-fail-lock").touch())):
-        c = lock_rig(rig, f"decline-{name}-c1")
+        c = lock_rig(rig, f"decline-{name}-w1")
         failed = advance(c, "U3")
         if failed:
             problems.append(f"{name}: U1 to U3 should pass first: {failed}")
             continue
         change(c)
         kept = (c.fake / "release.lock").read_text()
-        (c.proc / "pressure" / "io").write_text(IO_DECLINE)
+        refuse_the_push(c)
         rc, out, err = c.go()
-        said = [l for l in (out + err).splitlines() if l.startswith("NOT DECLINED C1: ")]
-        if rc != 1 or (c.fake / "release.lock").read_text() != kept or [l for l in (out + err).splitlines() if l.startswith("DECLINED")] or len(said) != 1 or c.began("r", "W1"):
-            problems.append(f"{name}: a C1 stop whose lock drop is refused or unanswered should keep the lock, print no DECLINED line, say so and exit 1: {rc} {said} {(out + err)[-400:]}")
+        said = [l for l in (out + err).splitlines() if l.startswith("NOT DECLINED W1: ")]
+        if rc != 1 or (c.fake / "release.lock").read_text() != kept or [l for l in (out + err).splitlines() if l.startswith("DECLINED")] or len(said) != 1 or c.began("r", "U4"):
+            problems.append(f"{name}: a W1 stop whose lock drop is refused or unanswered should keep the lock, print no DECLINED line, say so and exit 1: {rc} {said} {(out + err)[-400:]}")
     check("G.19", "a_stop_before_the_play_never_releases_another_rollouts_lock", problems)
 
 
 def a_stop_at_or_after_the_play_keeps_the_lock(rig):
     problems = []
-    refusal = "rollout r declined at C1 and dropped its host lock; the host may have changed since its U1; start a new rollout id"
+    refusal = "rollout r declined at W1 and dropped its host lock; the host may have changed since its U1; start a new rollout id"
     for name, change in (("same-host", None),
                          ("changed-host", lambda x: x.host("before", "facts", lambda t: t.replace(digest("fbx-exchange", FROM_SHA), digest("fbx-exchange", "2" * 40))))):
         r = lock_rig(rig, f"decline-then-resume-{name}")
-        (r.fake / "io-after-backup").write_text(IO_DECLINE)
+        refuse_the_push(r)
         rc, out, err = r.go()
-        stop = [l for l in err.splitlines() if l.startswith("STOP C1: exit 1;")]
-        if rc != 1 or held_by(r) is not None or DECLINED_C1 not in err.splitlines() or len(stop) != 1 or "run the same command again" in stop[0] \
+        stop = [l for l in err.splitlines() if l.startswith("STOP W1: exit 1;")]
+        if rc != 1 or held_by(r) is not None or DECLINED_W1 not in err.splitlines() or len(stop) != 1 or "run the same command again" in stop[0] \
                 or "start a new rollout id" not in stop[0]:
-            problems.append(f"{name}: the first run should decline at C1, drop the lock and say in its STOP line to start a new rollout id, not to run the same command again: {rc} {held_by(r)} {stop} {err[-300:]}")
-        (r.proc / "pressure" / "io").write_text(IO_LOW)
-        (r.fake / "io-after-backup").unlink()
+            problems.append(f"{name}: the first run should decline at W1, drop the lock and say in its STOP line to start a new rollout id, not to run the same command again: {rc} {held_by(r)} {stop} {err[-300:]}")
+        (r.fake / "push-fail-1").unlink()
         if change:
             change(r)
             rc, out, err = r.go(rollout="fresh")
@@ -6623,8 +6719,8 @@ def a_stop_at_or_after_the_play_keeps_the_lock(rig):
     rc, out, err = p.go()
     if rc != 1 or held_by(p) != "rollout-r" or "STOP W8: exit 1; the journal" not in err or [l for l in (out + err).splitlines() if "DECLINED" in l]:
         problems.append(f"a failed W8 should stop and keep the rollout's lock: {rc} {held_by(p)} {(out + err)[-400:]}")
-    for step, plant in (("C2", lambda: (p.proc / "pressure" / "io").write_text(IO_DECLINE)),
-                        ("U5", lambda: ((p.proc / "pressure" / "io").write_text(IO_LOW), (p.fake / "host" / "rc-snapshots").write_text("1\n")))):
+    for step, plant in (("U6", lambda: (p.fake / "fail-watch-start").touch()),
+                        ("C2", lambda: ((p.fake / "fail-watch-start").unlink(), (p.fake / "host" / "rc-snapshots").write_text("1\n")))):
         plant()
         rc, out, err = p.go()
         if rc == 0 or held_by(p) != "rollout-r" or f"STOP {step}: exit" not in err or [l for l in (out + err).splitlines() if "DECLINED" in l] \
@@ -6678,7 +6774,7 @@ def a_kill_during_the_decline_leaves_an_id_that_cannot_resume(rig):
     import time
     problems = []
     r = lock_rig(rig, "decline-killed")
-    (r.fake / "io-after-backup").write_text(IO_DECLINE)
+    refuse_the_push(r)
     (r.fake / "stall-lock.3").touch()
     env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
     proc = subprocess.Popen(["bash", str(r.repo / "pilot-rollout.sh"), "r", "all", r.commit, str(r.input)], env=env, cwd=r.root,
@@ -6689,15 +6785,14 @@ def a_kill_during_the_decline_leaves_an_id_that_cannot_resume(rig):
     hung = (r.fake / "hanging").exists()
     os.killpg(proc.pid, signal.SIGKILL)
     proc.wait()
-    if not hung or held_by(r) != "rollout-r" or [s for s, e, x in r.steps("r") if e == "declining"] != ["C1"]:
+    if not hung or held_by(r) != "rollout-r" or [s for s, e, x in r.steps("r") if e == "declining"] != ["W1"]:
         problems.append(f"a rollout killed while its decline drops the lock should have journaled the decline first: hung {hung} {held_by(r)} {r.steps('r')[-4:]}")
-    (r.proc / "pressure" / "io").write_text(IO_LOW)
-    (r.fake / "io-after-backup").unlink()
+    (r.fake / "push-fail-1").unlink()
     (r.fake / "stall-lock.3").unlink()
     began = [s for s, e, x in r.steps("r") if e == "begin"]
     for step in ("all", "U4", "W8", "U9"):
         rc, out, err = r.go(step=step)
-        said = [l for l in err.splitlines() if l.startswith(f"FAIL {step}: rollout r began a decline at C1")]
+        said = [l for l in err.splitlines() if l.startswith(f"FAIL {step}: rollout r began a decline at W1")]
         if rc == 0 or len(said) != 1 or "start a new rollout id" not in said[0] or [s for s, e, x in r.steps("r") if e == "begin"] != began or r.ssh_names() or r.began("r", "W8"):
             problems.append(f"resuming a rollout killed during its decline with {step} should refuse, take no lock and play nothing: {rc} {r.ssh_names()} {(out + err)[-400:]}")
     check("G.22", "a_kill_during_the_decline_leaves_an_id_that_cannot_resume", problems)
@@ -6873,7 +6968,7 @@ def host_page_switch_replaces_the_front_alone(rig):
 def roll_holds_its_own_lock_at_every_step_that_changes_the_host(rig):
     problems = []
     held = []
-    for step in ("U1", "U2", "U3", "C1", "W1", "U4", "U5", "U6", "C2", "W8", "U7", "U8", "U9", "U10"):
+    for step in ("U1", "U2", "U3", "W1", "U4", "U6", "C2", "W8", "U7", "U8", "U9", "U10"):
         rc, out, err = rig.go(step=step)
         if rc != 0:
             problems.append(f"{step} exited {rc}: {(out + err)[-200:]}")
@@ -7049,7 +7144,7 @@ esac
 def main():
     os.environ.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0",
                        "GIT_CONFIG_KEY_1": "maintenance.auto", "GIT_CONFIG_VALUE_1": "false"})
-    for tool in ("bash", "awk", "sed", "paste", "python3", "sha256sum", "timeout", "ionice", "nice"):
+    for tool in ("bash", "awk", "flock", "sed", "paste", "python3", "sha256sum", "timeout", "ionice", "nice"):
         if shutil.which(tool) is None:
             sys.exit(f"FAIL: {tool} is required")
     serial = (steps_record_begin_and_end, w8_records_the_host_first, rollback_follows_the_record, locked_versions_stop_r4,
@@ -7058,14 +7153,14 @@ def main():
               w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound,
               w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record, w8_without_an_input_reads_the_journal_rules_when_the_host_holds_a_database,
               rollout_needs_ci_evidence, w8_without_an_input_holds_the_lock_until_it_passes)
-    parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_registry_failures_stop_u1, roll_box_checks_before_w1_and_w8,
+    parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_registry_failures_stop_u1, roll_a_busy_box_stops_no_rollout, roll_asks_terraform_once,
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_up, roll_follow_up_without_a_new_snapshot, roll_late_reading, host_facts_use_the_last_arming,
                 roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
-                roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments, roll_idle_asks_the_box_and_writes_nothing,
+                roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments,
                 roll_u1_takes_a_commit_on_main_in_automatic_mode, roll_runs_compares_the_host_with_a_release_and_writes_nothing, roll_page_state_reads_the_host_page_and_writes_nothing, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
-                host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
+                host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host, host_record_follows_a_changed_order,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p18_input,
                 pilot_release_pointer, deploy_records_checkout_has_history, input_tasks_follow_the_diff, roll_u1_refuses_tasks_the_diff_contradicts,
@@ -7074,6 +7169,8 @@ def main():
                 roll_p14_probe_a_four_image_release_before_the_fifth, roll_p14_path_from_a_four_image_host,
                 host_facts_reports_the_postgres_image_whatever_its_registry,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
+                roll_testers_own_acts_are_reported, the_smoke_names_the_part_a_full_day_kept_it_from,
+                roll_a_smoke_with_a_part_left_out_is_counted_until_one_runs_whole,
                 roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
                 roll_compressed_snapshots_need_readers_in_the_running_release,
                 roll_pruned_snapshots_are_a_rollout_input, roll_pruned_snapshots_need_the_switch_readers_everywhere,

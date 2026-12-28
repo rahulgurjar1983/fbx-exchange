@@ -187,7 +187,7 @@ play already exist, so the rollout only passes it. Nothing new is hand-rolled bu
   request), and keeps the day counts because it succeeds. So each U7 and U9 pair takes 2 of the
   5 hourly registrations of the operator's network: the third pair within an hour fails U9 with
   429 `signup_rate`. Wait an hour, or restart the stack (the hourly counts are in memory).
-- Identities, key-store accounts and sessions keep today's rule: every one of the before-record must
+- Identities and key-store accounts keep today's rule: every one of the before-record must
   still be there; ones that appeared since are counted and never fail. A stranger's sign-up between
   the records is therefore not a loss; a missing before-record identity still is, open or not.
 - U9's smoke, when open, does not add the temporary address to the invite list: it registers an
@@ -203,11 +203,67 @@ play already exist, so the rollout only passes it. Nothing new is hand-rolled bu
 - `pilot-rollout.sh <id> probe` also prints `PROBE sign-up open` or `closed` from the host's facts.
 - The runbook says to set `sign_up` in the reviewed input file and lists what to watch in the first
   days: the sign-up, emailed-code, faucet and feedback day ceilings and SES sending statistics.
-- Left out, issue #371: the orders comparison (`compare.py`, `OPEN_GTC_ORDERS`, exit 26) and the
-  sessions comparison (exit 25) still fail when a stranger trades or logs out between the
-  before-record and the after-record. The fix there allows an order or session change only when
-  journal rows after the before-record or a Kratos logout explain it; it is needed before the second
-  rollout with sign-up open.
+
+### 7.1 What testers do themselves during a rollout (issues #371 and #619)
+
+- **Orders (exit 26).** `record.sh` builds the open orders from journal rows alone, and an order's
+  number is the row that accepted it. So U7 notes a change when rows after the before-record can
+  explain it: each new order's row is past the before-record's head and not past the head after, and
+  with no new order the open lots and the accounts only fall. Anything else fails. U2 reads the head
+  (`pgstate.sh`) before the orders, so an order placed between the two reads is not taken for an old
+  one. The chain family (exit 23) vouches for the rows: the last 1,000 before the head and all after.
+- **Sessions (exit 25).** A logout or a password change keeps the session's row and ends it; five
+  wrong codes delete all rows of one person. A lost table or a sign-out of everybody ends every
+  session. So one session of the before-record that is still active clears both. With none left, U7
+  fails when under half of the table's rows remain, new sessions not counted, or when three or more
+  people had sessions with time left: one or two who log out within the hour are ordinary.
+- **What U7 no longer sees in the sessions:** a sign-out by us of one or two people, or of many when
+  one stays; and lost rows when one session stays or half the rows do. Each costs a new sign-in, no
+  money. One person who owns over half the rows and locks himself out can still stop a rollout.
+- **A full day.** 429 `signup_paused` or `email_paused` on the open probe or the open smoke, and 429
+  `feedback_paused` on any smoke, pass and name the part that was `NOT EXERCISED`; an invited pilot
+  fails on the first two. Each such smoke is a line in `pilot-smoke-not-exercised` on the deploy
+  runner until a whole smoke removes the file.
+- **The feedback watch.** The last step of every `deploy-pilot` run (`pilot-feedback-watch.sh`) writes
+  the count of unread rows that are not the smoke's to the runner's `feedback-unread.log`, or that it
+  could not read it; the public log has no number. What has waited over 24 hours, a row or a smoke
+  that is not whole, goes to the owner by the SNS topic `fbx-pilot-alerts`, at most once a day, with
+  no text and no address. "Since" is when this box first saw a count above zero, or saw it fall
+  (somebody read them): the host gives no age. A message that starts `rollout smoke` is not counted.
+
+### 7.2 An automatic release keeps sign-up as the host has it (issue #619)
+
+`deploy/aws/pilot-settings.json` says `open`. `auto_input.py` sees two commits and no host, so it
+passes the setting on and marks the input `sign_up_kept`. U1 then compares it with the live host's
+`FACT open_registration` before anything changes, and refuses when they differ or the fact is
+missing: a deploy-halt, nothing ran. So the first automatic release after a hand opening goes
+through, though the live commit's own file still says `invited`. A hand input leaves the mark out,
+and may open or close. To close: a hand rollout with `invited` first, then the setting.
+`record.sh` follows an order its owner changed: a modify sets the size, a replace ends the order and
+opens one with the row's own number. Before, one such row stopped every later rollout at U2.
+
+## 7a. Fast releases (owner, 2026-12-29)
+
+The owner ordered: no daily backup window, releases first. Measured on rollout `auto-20261228-184156-5639f73e`:
+33 minutes from its start to live, 49 more to close.
+
+- **One ask to Terraform.** Every host call ran `terraform init` and `terraform output` first, about 22 s, to learn one address.
+  U1 to C2 made 23 such calls, W1 five, the play eight, the smoke two. A rollout now asks once and keeps the outputs in
+  `~/.config/fbx/pilot-outputs.json`; `pilot-tf.sh output` reads that file when `FBX_PILOT_OUTPUTS` names it.
+- **No look at the box.** The Timeshift window, the Timeshift process, io pressure, containers and the horizon are
+  gone with C1 and `idle`. They held eleven runs in the window and declined two rollouts for load, one 9 minutes in, and never found a fault of the exchange.
+- **No wait that only watches.** U5 is gone: C2 names the rows the start replays. U7 goes on when the watcher has timed the new
+  exchange, not 300 s later. An automatic release skips F3.
+- **The before-record runs beside.** `record.sh` reads every order row, 75 s on the pilot. In an automatic release U2 runs beside
+  U3, W1 and U4, and must have passed before U6.
+- **After the release.** `late` reads the host 70 minutes or more after the restart: no restart, the new process's own
+  snapshot, no failed one. A finding opens or updates one `deploy-plan` issue. Nothing waits for it.
+- **Main may move.** A commit once chosen is deployed. While main's head still runs its checks, the newest older
+  commit whose evidence is green goes first.
+- **Images ahead.** The push that starts CI starts a run that pushes the images to the registry; W1 then finds them and builds nothing.
+
+What stays: U1's proof of the running release, the backup, the journal and format rules, the host lock, one release at a time,
+custody listeners off with open sign-up, W8's check that the exchange serves, U7's comparison and the smoke.
 
 ## 8. Issue #380: the stack's networks, and closing a W8 recovered by hand
 
@@ -308,7 +364,7 @@ Plan:
    run and which later step proved what, and exits 47: closed, not a pass. `all` on that rollout
    refuses afterwards. It changes nothing on the host and opens no pull request.
 
-Why 46 and 47: the codes in use are 21 to 33, 41 to 45 and 75 (`docs/pilot-runbook.md`).
+Why 46 and 47: the codes in use are 21 to 34, 42 to 45 and 75 (`docs/pilot-runbook.md`).
 
 Closing p13-20261211 (stopped at F2, exit 1): from a checkout of the commit that carries this
 section, at least ten minutes past an hour so the hourly try is over, run the same `all` command

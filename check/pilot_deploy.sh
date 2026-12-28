@@ -252,6 +252,14 @@ done
   || { cat "$fake/out"; echo "FAIL I.1 a_missing_variable_fails_at_once: pilot-tf.sh plan -detailed-exitcode with exchange_ami unset and stdin open exited $rc, not at once with Terraform's 'No value for required variable' (124 or 137: it waited at the prompt, issue #203)" >&2; exit 1; }
 echo "PASS I.1 a_missing_variable_fails_at_once: pilot-tf.sh plan -detailed-exitcode (W2's gate), through the real Terraform with exchange_ami unset and stdin an open pipe, exits $rc inside 60 s with 'No value for required variable'; plan, apply and destroy carry -input=false"
 python3 -I "$root/check/runbook_tfvars.py"
+printf '{"registry":{"value":"r.example"},"verifier_host":{"value":false}}\n' > "$fake/outputs.json"
+: > "$fake/log"
+from_file() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT=688090942172 FBX_PILOT_CONFIG="$fake/config" FBX_PILOT_OUTPUTS="$fake/outputs.json" bash "$copy/pilot-tf.sh" "$@"; }
+[ "$(from_file output -raw registry)" = r.example ] && [ "$(from_file output -raw verifier_host)" = false ] && [ "$(from_file output -json registry)" = '"r.example"' ] \
+  || { echo "FAIL: pilot-tf.sh did not read the outputs from FBX_PILOT_OUTPUTS" >&2; exit 1; }
+if from_file output -raw missing > "$fake/out" 2>&1; then echo "FAIL: pilot-tf.sh gave an output its file does not hold" >&2; exit 1; fi
+if [ -s "$fake/log" ]; then cat "$fake/log"; echo "FAIL: pilot-tf.sh reached Terraform or AWS though FBX_PILOT_OUTPUTS holds the outputs" >&2; exit 1; fi
+echo "PASS: pilot-tf.sh output reads FBX_PILOT_OUTPUTS, when a rollout gives it, without Terraform or AWS, and refuses a name the file does not hold"
 echo "PASS: pilot-tf.sh keeps the state in the pilot account's bucket, plans into its saved plan with the owner's tfvars, applies and shows only that plan, refuses any other plan file, and keeps Terraform's data owner-only in the config directory"
 
 : > "$fake/log"

@@ -5,6 +5,8 @@ on:
     workflows: [ci, upgrade-snapshots]
     types: [completed]
     branches: [main]
+  push:
+    branches: [main]
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
@@ -41,8 +43,11 @@ jobs:
         with:
           ref: refs/heads/main
           fetch-depth: 0
-      - name: deploy main's head to the pilot, or stop with one line saying why
+      - name: deploy the newest green commit of main to the pilot, or stop with one line saying why
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: deploy/aws/auto-deploy.sh
+      - name: keep the count of unread feedback in the runner's private record, never in this log
+        if: ${{ !cancelled() }}
+        run: deploy/aws/pilot-feedback-watch.sh

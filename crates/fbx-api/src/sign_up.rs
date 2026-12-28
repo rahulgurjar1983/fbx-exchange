@@ -3,14 +3,16 @@
 //! With `FBX_OPEN_REGISTRATION=true` the `/auth/` proxy lets any address register, and holds
 //! four limits on what that costs: registrations per network in an hour; emailed verification
 //! codes per address and per network in an hour (an email costs money and sender reputation);
-//! and two ceilings for the whole exchange in one UTC day, one for new registrations and one for
-//! emailed codes. The per-network and per-address limits are `governor` buckets in memory, as
-//! the sign-in limits are (spec 1i); the daily ceilings live in the identity database, so a
-//! restart does not reset them.
+//! and ceilings for the whole exchange in one UTC day: one for new registrations, one for the
+//! codes strangers ask for, and one for the codes of signed-in testers' address changes. The
+//! per-network and per-address limits are `governor` buckets in memory, as the sign-in limits
+//! are (spec 1i); the daily ceilings live in the identity database, so a restart does not reset
+//! them. A password sign-in counts as a code until Kratos has answered without sending one.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -24,8 +26,10 @@ use crate::sign_in::{Keyed, admitted, quota};
 pub enum Count {
     /// New registrations.
     Registrations,
-    /// Emailed verification codes.
+    /// Emailed verification codes of registrations and signed-out requests.
     Emails,
+    /// Emailed verification codes of signed-in testers' address changes.
+    TesterEmails,
     /// Faucet claims.
     Faucet,
     /// Feedback messages.
@@ -39,6 +43,7 @@ impl Count {
         match self {
             Self::Registrations => "registrations",
             Self::Emails => "emails",
+            Self::TesterEmails => "tester_emails",
             Self::Faucet => "faucet",
             Self::Feedback => "feedback",
         }
@@ -93,8 +98,10 @@ pub struct OpenLimits {
     pub emails_per_wide: u32,
     /// New registrations the whole exchange takes in a UTC day.
     pub registrations_per_day: u32,
-    /// Emailed codes the whole exchange asks for in a UTC day.
+    /// Emailed codes of registrations and signed-out requests in a UTC day.
     pub emails_per_day: u32,
+    /// Emailed codes of signed-in testers' address changes in a UTC day.
+    pub tester_emails_per_day: u32,
 }
 
 impl Default for OpenLimits {
@@ -108,6 +115,7 @@ impl Default for OpenLimits {
             emails_per_wide: fbx_budget::OPEN_EMAILS_PER_WIDE,
             registrations_per_day: fbx_budget::OPEN_REGISTRATIONS_PER_DAY,
             emails_per_day: fbx_budget::OPEN_EMAILS_PER_DAY,
+            tester_emails_per_day: fbx_budget::OPEN_TESTER_EMAILS_PER_DAY,
         }
     }
 }
@@ -145,6 +153,7 @@ pub(crate) enum Refusal {
     EmailNetwork,
     RegistrationsPaused,
     EmailsPaused,
+    SignIn,
     Unavailable,
 }
 
@@ -177,6 +186,11 @@ impl Refusal {
                 "email_paused",
                 "emailed codes are paused for today; try again tomorrow",
             )),
+            Self::SignIn => Some((
+                rate,
+                "sign_in_code_rate",
+                "wrong email or password, or your email is not verified yet and we cannot send another code now; use the last code we sent, or try again later",
+            )),
             Self::Unavailable => None,
         }
     }
@@ -187,8 +201,9 @@ pub(crate) struct State {
     ceilings: Arc<dyn Ceilings>,
     secret: [u8; 32],
     registrations: Pair,
-    emails: Pair,
-    addresses: Keyed<[u8; 32]>,
+    emails: Places<IpAddr>,
+    wide_emails: Places<IpAddr>,
+    addresses: Places<[u8; 32]>,
 }
 
 impl std::fmt::Debug for State {
@@ -224,14 +239,84 @@ impl Pair {
     }
 }
 
+/// A `governor` bucket's rule with one thing `governor` lacks: a place can be given back.
+struct Places<K> {
+    full_at: Mutex<HashMap<K, Duration>>,
+    every: Duration,
+    window: Duration,
+    clock: MonoClock,
+}
+
+impl<K: std::hash::Hash + Eq + Clone> Places<K> {
+    fn new(limit: u32, window: Duration, clock: &MonoClock) -> Self {
+        let limit = limit.max(1);
+        let every = window.checked_div(limit).unwrap_or(window);
+        Self {
+            full_at: Mutex::new(HashMap::new()),
+            every,
+            window: every.saturating_mul(limit),
+            clock: clock.clone(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<K, Duration>> {
+        self.full_at.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self, key: &K) -> bool {
+        let now = (self.clock.0)();
+        let mut held = self.lock();
+        if held.len() >= fbx_budget::ADDRESS_BUCKETS_MAX {
+            held.retain(|_, full_at| *full_at > now);
+            if held.len() >= fbx_budget::ADDRESS_BUCKETS_MAX {
+                return false;
+            }
+        }
+        let next = held
+            .get(key)
+            .map_or(now, |full_at| now.max(*full_at))
+            .saturating_add(self.every);
+        if next.saturating_sub(now) > self.window {
+            return false;
+        }
+        held.insert(key.clone(), next);
+        true
+    }
+
+    fn give_back(&self, key: &K) {
+        let now = (self.clock.0)();
+        let mut held = self.lock();
+        if let Some(full_at) = held.get_mut(key) {
+            *full_at = full_at.saturating_sub(self.every);
+            if *full_at <= now {
+                held.remove(key);
+            }
+        }
+    }
+}
+
+/// The places a password sign-in holds until Kratos has said whether it emailed a code.
+#[derive(Debug)]
+pub(crate) struct SignInCode {
+    client: IpAddr,
+    address: [u8; 32],
+    held: Held,
+}
+
 /// The daily places a submission holds until Kratos answers.
 #[derive(Debug)]
 pub(crate) struct Held {
     ceilings: Arc<dyn Ceilings>,
     counts: Vec<Count>,
+    asked: Option<String>,
 }
 
 impl Held {
+    /// The address a signed-out request named; it is mailed a code only if it has an account.
+    pub(crate) fn asked(&self) -> Option<&str> {
+        self.asked.as_deref()
+    }
+
     pub(crate) async fn settle(self, used: bool) {
         if used {
             return;
@@ -259,11 +344,9 @@ impl State {
                 l.window,
                 clock,
             ),
-            emails: Pair::new(l.emails_per_unit, l.emails_per_wide, l.window, clock),
-            addresses: governor::RateLimiter::hashmap_with_clock(
-                quota(l.emails_per_address, l.emails_per_address, l.window),
-                clock.clone(),
-            ),
+            emails: Places::new(l.emails_per_unit, l.window, clock),
+            wide_emails: Places::new(l.emails_per_wide, l.window, clock),
+            addresses: Places::new(l.emails_per_address, l.window, clock),
             limits: l,
             ceilings: open.ceilings,
             secret,
@@ -272,20 +355,61 @@ impl State {
 
     fn address(&self, email: &str) -> [u8; 32] {
         use hmac::Mac;
-        crate::signing::csrf_mac(&self.secret, email.trim().to_lowercase().as_bytes())
+        crate::signing::csrf_mac(&self.secret, plain(email).as_bytes())
             .finalize()
             .into_bytes()
             .into()
     }
 
     fn emailing(&self, client: IpAddr, email: &str) -> Result<(), Refusal> {
-        if !admitted(&self.addresses, &self.address(email)) {
+        let address = self.address(email);
+        if !self.addresses.take(&address) {
             return Err(Refusal::Address);
         }
-        if !self.emails.take(client) {
+        if !self.emails.take(&address_unit(client)) {
+            self.addresses.give_back(&address);
+            return Err(Refusal::EmailNetwork);
+        }
+        if wide_unit(client).is_some_and(|wide| !self.wide_emails.take(&wide)) {
+            self.emails.give_back(&address_unit(client));
+            self.addresses.give_back(&address);
             return Err(Refusal::EmailNetwork);
         }
         Ok(())
+    }
+
+    fn not_emailed(&self, client: IpAddr, address: &[u8; 32]) {
+        self.addresses.give_back(address);
+        self.emails.give_back(&address_unit(client));
+        if let Some(wide) = wide_unit(client) {
+            self.wide_emails.give_back(&wide);
+        }
+    }
+
+    /// Takes the code a password sign-in may make Kratos email, whatever the address's account
+    /// is; none when a limit is reached, so the caller must send Kratos nothing it could answer
+    /// with a code.
+    pub(crate) async fn sign_in(&self, client: IpAddr, email: &str) -> Option<SignInCode> {
+        self.emailing(client, email).ok()?;
+        let address = self.address(email);
+        let mut held = self.held();
+        let day = self.limits.emails_per_day;
+        if self.day(&mut held, Count::Emails, day).await.is_err() {
+            self.not_emailed(client, &address);
+            return None;
+        }
+        Some(SignInCode {
+            client,
+            address,
+            held,
+        })
+    }
+
+    /// Gives back the places of a sign-in for which Kratos emailed no code; the caller settles
+    /// the day's place, which this returns.
+    pub(crate) fn sign_in_sent_nothing(&self, code: SignInCode) -> Held {
+        self.not_emailed(code.client, &code.address);
+        code.held
     }
 
     async fn day(&self, held: &mut Held, count: Count, ceiling: u32) -> Result<(), Refusal> {
@@ -312,6 +436,7 @@ impl State {
         Held {
             ceilings: Arc::clone(&self.ceilings),
             counts: Vec::new(),
+            asked: None,
         }
     }
 
@@ -351,14 +476,30 @@ impl State {
         }
     }
 
-    /// Takes a request for a code to be emailed to `email`.
+    /// Takes a signed-out request for a code to be emailed to `email`.
     pub(crate) async fn email(&self, client: IpAddr, email: &str) -> Result<Held, Refusal> {
+        let day = self.limits.emails_per_day;
+        let mut held = self.code(client, email, Count::Emails, day).await?;
+        held.asked = Some(plain(email));
+        Ok(held)
+    }
+
+    /// Takes a signed-in tester's change of address to `email`, which an emailed code confirms.
+    pub(crate) async fn tester_email(&self, client: IpAddr, email: &str) -> Result<Held, Refusal> {
+        let day = self.limits.tester_emails_per_day;
+        self.code(client, email, Count::TesterEmails, day).await
+    }
+
+    async fn code(
+        &self,
+        client: IpAddr,
+        email: &str,
+        count: Count,
+        ceiling: u32,
+    ) -> Result<Held, Refusal> {
         self.emailing(client, email)?;
         let mut held = self.held();
-        match self
-            .day(&mut held, Count::Emails, self.limits.emails_per_day)
-            .await
-        {
+        match self.day(&mut held, count, ceiling).await {
             Ok(()) => Ok(held),
             Err(refusal) => {
                 held.settle(false).await;
@@ -366,6 +507,15 @@ impl State {
             }
         }
     }
+}
+
+/// An address as Kratos compares it: trimmed, each character in its one-character lower case.
+pub(crate) fn plain(email: &str) -> String {
+    email
+        .trim()
+        .chars()
+        .filter_map(|c| c.to_lowercase().next())
+        .collect()
 }
 
 fn bucket<K: std::hash::Hash + Eq + Clone>(

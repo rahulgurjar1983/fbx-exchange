@@ -12,7 +12,7 @@ TREE = ["deploy", "Dockerfile", "check/fbx_request.py", "check/migrations_additi
         "crates/fbx-io/src", "crates/fbx-server/src", "crates/fbx-budget/src"]
 GIT_IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid"}
 ALWAYS = ["The stack's settings", "Restart the stack"]
-STANDING = {"sign_up": "invited", "account_open_max": 20, "compressed_snapshots": True}
+STANDING = {"sign_up": "open", "sign_up_kept": True, "account_open_max": 20, "compressed_snapshots": True}
 UNIT_TASK = "The stack's unit"
 PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
 WIPE_TASK = "The script that wipes the host's state"
@@ -354,7 +354,12 @@ def main():
                          ["host-commands:the-smoke-and-reset-scripts"]))
         check("a_record_format_change_stops", plan(repo, base, tmp, "format", record_format, ["record-format"], exact=True))
         check("a_launch_terms_change_stops", plan(repo, base, tmp, "terms", launch_terms, ["launch-terms"], exact=True))
-        check("sign_up_other_than_invited_stops", plan(repo, base, tmp, "signup", lambda r: settings(r, sign_up="open"), ["sign-up"]))
+        invited = prepare(repo, base, "was-invited", lambda r: settings(r, sign_up="invited"))
+        check("the_first_release_after_a_hand_opening_passes_the_setting_on_and_leaves_the_change_to_u1",
+              auto(repo, invited, tmp, "opened", lambda r: settings(r, sign_up="open"), "stack", {}))
+        check("a_setting_that_closes_sign_up_is_passed_on_the_same_way",
+              auto(repo, base, tmp, "closed", lambda r: settings(r, sign_up="invited"), "stack", {"sign_up": "invited"}))
+        check("a_sign_up_neither_open_nor_invited_stops", plan(repo, base, tmp, "signup", lambda r: settings(r, sign_up="everyone"), ["sign-up"], exact=True))
         check("a_changed_standing_limit_stops",
               plan(repo, base, tmp, "limit", lambda r: settings(r, account_open_max=30), ["pilot-settings:account_open_max"], exact=True))
         check("an_unknown_stop_name_blocks", module_reviewed_problems(ROOT)
