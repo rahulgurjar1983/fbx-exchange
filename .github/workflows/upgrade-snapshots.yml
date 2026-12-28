@@ -43,5 +43,29 @@ jobs:
           echo "upgrade from $said"
           echo "::notice title=upgrade-from::$from"
           echo "FBX_UPGRADE_FROM=$from" >> "$GITHUB_ENV"
+      - name: restore the exchange's built dependencies and the MinIO image
+        timeout-minutes: 5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /home/runner/.cache/fbx-ci-images
+          key: fbx-ci-images-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', 'Dockerfile', 'deploy/compose.yaml', 'deploy/minio/**', 'deploy/snapshot/**', 'check/ci_images.sh') }}
+      - name: the pilot's release's images, kept by the run that checked it
+        timeout-minutes: 5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /home/runner/.cache/fbx-release-images/${{ env.FBX_UPGRADE_FROM }}
+          key: fbx-release-images-${{ env.FBX_UPGRADE_FROM }}
+      - name: this commit's images are kept for the upgrade after this one
+        timeout-minutes: 5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /home/runner/.cache/fbx-release-images/${{ github.sha }}
+          key: fbx-release-images-${{ github.sha }}
+      - name: the release's kept images, and this commit's built from kept dependencies
+        timeout-minutes: 15
+        run: |
+          kept=/home/runner/.cache/fbx-release-images
+          check/ci_images.sh release "$kept/$FBX_UPGRADE_FROM/images.tar.zst" "$FBX_UPGRADE_FROM"
+          check/ci_images.sh build "$kept/$GITHUB_SHA/images.tar.zst"
       - name: the pilot's release and this commit open each other's data, forward and after a rollback, with the hours stepped (plan 1zv section 2a)
         run: python3 -I check/upgrade_rehearsal.py --rollback --from "$FBX_UPGRADE_FROM"

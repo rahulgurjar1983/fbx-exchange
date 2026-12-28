@@ -122,7 +122,15 @@ wait "$holder" || true
 [ "$(pg "SELECT count(*) FROM pg_roles WHERE rolname = 'fbx_keys'")" = 0 ] \
   || { echo "FAIL: a database setup that failed after creating fbx_keys left it behind" >&2; exit 1; }
 
-must "the stack did not start" timeout 1500 "${compose[@]}" up -d --build --quiet-pull
+case "${FBX_PREBUILT:-}" in
+  loaded)
+    built=--no-build
+    for n in exchange front minio chrony; do docker tag "fbx-$n:ci-built" "fbx-$n:$project"; done
+    ;;
+  "") built=--build ;;
+  *) echo "FAIL: FBX_PREBUILT is '$FBX_PREBUILT', not loaded or unset" >&2; exit 1 ;;
+esac
+must "the stack did not start" timeout 1500 "${compose[@]}" up -d "$built" --quiet-pull
 databases_id="$(timeout 30 "${compose[@]}" ps -a -q databases)"
 ran="$(timeout 30 docker inspect --format '{{json .Config.Cmd}}' "$databases_id" | python3 -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)[0])')"
 [ "$ran" = "$databases_script" ] \

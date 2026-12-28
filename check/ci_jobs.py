@@ -83,6 +83,8 @@ ALLOWED_USES = frozenset({
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
     "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35",
     "gary-quinn/actions-usage@7dcaa0fec3cfc5cac39959067ebc71fe778e9e37",
+    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
 })
 USAGE_WITH = {
     "mode": "issue",

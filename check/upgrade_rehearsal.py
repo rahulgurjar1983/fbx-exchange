@@ -350,6 +350,17 @@ def snapshot_value(tree):
     return m.group(1)
 
 
+def built_before(tag, name, sha):
+    for kind in ("ci-built", "ci-release"):
+        r = docker("image", "inspect", "-f", '{{index .Config.Labels "org.opencontainers.image.revision"}}', f"fbx-{name}:{kind}")
+        if r.returncode == 0 and r.stdout.strip() == sha:
+            if docker("tag", f"fbx-{name}:{kind}", tag).returncode != 0:
+                die(f"docker tag fbx-{name}:{kind} {tag} failed")
+            say(f"took {tag} from fbx-{name}:{kind}, built from {sha}")
+            return True
+    return False
+
+
 def build(tree, context, tag, dockerfile=None):
     cmd = ["build", "--quiet", "-t", tag, "--build-arg", f"DEBIAN_SNAPSHOT={snapshot_value(tree)}",
            "--build-context", f"snapshot={tree / 'deploy' / 'snapshot'}"]
@@ -1275,11 +1286,12 @@ def main():
         from_tree.mkdir()
         export_tree(from_sha, from_tree)
         images = {}
-        for label, tree in (("from", from_tree), ("to", ROOT)):
-            build(tree, tree, f"fbx-rehearsal-build:{label}-exchange-{project}", tree / "Dockerfile")
-            build(tree, tree / "deploy" / "front", f"fbx-rehearsal-build:{label}-front-{project}")
-        build(ROOT, ROOT / "deploy" / "minio", f"fbx-rehearsal-build:minio-{project}")
-        build(ROOT, ROOT / "deploy" / "chrony", f"fbx-rehearsal-build:chrony-{project}")
+        wanted = [(sha, tree, name, tree if name == "exchange" else tree / "deploy" / name, f"fbx-rehearsal-build:{label}-{name}-{project}")
+                  for label, tree, sha in (("from", from_tree, from_sha), ("to", ROOT, to)) for name in ("exchange", "front")]
+        wanted += [(to, ROOT, name, ROOT / "deploy" / name, f"fbx-rehearsal-build:{name}-{project}") for name in ("minio", "chrony")]
+        for sha, tree, name, context, tag in wanted:
+            if not built_before(tag, name, sha):
+                build(tree, context, tag, tree / "Dockerfile" if name == "exchange" else None)
         pre = f"fbx-rehearsal-build:"
         from_images = {"fbx-exchange": f"{pre}from-exchange-{project}", "fbx-front": f"{pre}from-front-{project}",
                        "fbx-minio": f"{pre}minio-{project}", "fbx-chrony": f"{pre}chrony-{project}"}

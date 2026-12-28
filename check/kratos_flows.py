@@ -17,6 +17,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import prebuilt
 sys.path.insert(0, str(Path(__file__).resolve().parent / "page_e2e"))
 import clients
 
@@ -602,7 +604,7 @@ def main():
         check_pins(config)
         check_secrets(secrets_dir)
         try:
-            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "kratos-probe", "mailpit",
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", *prebuilt.flags(project), "front", "kratos-probe", "mailpit",
                         check=False, timeout=2400)
             if r.returncode != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False).stdout

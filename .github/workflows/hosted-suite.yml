@@ -69,6 +69,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: ${{ matrix.crate }}
+          save-if: false
       - name: this checkout's test PostgreSQL on a tmpfs and MinIO, from check/test_env.sh
         run: |
           env_out="$(check/test_env.sh)"
@@ -112,6 +113,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: lint
+          save-if: false
       - name: rustfmt
         run: cargo +1.96.0 fmt --all --check
       - name: clippy

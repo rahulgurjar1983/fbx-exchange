@@ -11,6 +11,8 @@ FULL = "full"
 MAIN = "main"
 SCHEDULED = "scheduled"
 DEEP = "deep"
+IMAGES = "images"
+IMAGE_USERS = {"docker-smoke", "deploy-identity", "page-walk", "page-main", "page-funds", "deploy-play"}
 NOT_SELECTED = (FULL, DEEP, SCHEDULED)
 NOT_LITERAL = re.compile(r"[*?\[\]\\]")
 
@@ -63,6 +65,9 @@ def structure_problems(data):
         held = sorted(set(jobs) & sets[SCHEDULED])
         if held and name != SCHEDULED:
             found.append(f"class {name!r} runs {held}, which only the scheduled run may start: they are in class {SCHEDULED!r}")
+    starved = sorted(n for n, jobs in classes.items() if n != DEEP and IMAGES in every(classes) and set(jobs) & IMAGE_USERS and IMAGES not in jobs)
+    if starved:
+        found.append(f"classes {starved} run a job that starts the stack but not {IMAGES!r}, which builds its images")
     if not classes[MAIN]:
         found.append("class main runs no job, so a push to main would check nothing")
     for entry, name in paths.items():

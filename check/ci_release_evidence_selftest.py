@@ -15,7 +15,7 @@ FIXTURES = HERE / "fixtures" / "ci_release_evidence"
 REPO = "repos/{owner}/{repo}"
 RUNS = f"{REPO}/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100"
 SNAPSHOT_RUNS = f"{REPO}/actions/workflows/upgrade-snapshots.yml/runs?branch=main&status=completed&per_page=100"
-FULL_JOBS = ["changes", "docs", "quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "ci-gate"]
+FULL_JOBS = ["changes", "docs", "images", "quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "ci-gate"]
 DEEP_JOBS = ["page-main", "page-funds", "deploy-play", "upgrade-rehearsal"]
 TARGET = "f83d0a087d035ce066c5c2ca1f6760834e7acd47"
 EARLIER = "e74ad09fc7f3b059769745fcf8a0b9f57710bf35"
@@ -59,7 +59,7 @@ def load(name):
 
 
 def with_walk(answer):
-    return dict(answer, jobs=[*answer["jobs"], dict(answer["jobs"][0], id=1, name="page-walk", conclusion="success")])
+    return dict(answer, jobs=[*answer["jobs"], *(dict(answer["jobs"][0], id=1, name=n, conclusion="success") for n in ("page-walk", "images"))])
 
 
 RECORDED_RUNS, RECORDED_JOBS, RECORDED_COMPARE, HOSTED_JOBS = load("runs"), load("jobs"), load("compare"), with_walk(load("jobs-hosted"))

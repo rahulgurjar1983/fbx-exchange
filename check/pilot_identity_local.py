@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fbx_request
+import prebuilt
 sys.path.insert(0, str(Path(__file__).resolve().parent / "page_e2e"))
 import clients
 import kratos_flows as k
@@ -48,7 +49,7 @@ class Stack:
                               text=True, timeout=timeout, check=False)
 
     def up(self):
-        r = self.compose("up", "-d", "--wait", "--quiet-pull", "--build", "front", "mailpit", timeout=2400)
+        r = self.compose("up", "-d", "--wait", "--quiet-pull", *prebuilt.flags(self.project, page=True), "front", "mailpit", timeout=2400)
         if r.returncode != 0:
             logs = self.compose("logs", "--no-color", "--tail", "60").stdout
             k.fail(f"the stack did not come up: {r.stderr[-2000:]}\n{logs[-3000:]}")

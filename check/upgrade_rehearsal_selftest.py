@@ -864,7 +864,7 @@ def main_wires_the_rollback():
 
     sys.path[:0] = [str(HERE), str(HERE / "page_e2e")]
     import pilot_identity_local as pil
-    fakes = [(ur, "HostedClock", lambda: clock), (ur, "Rehearsal", Rehearsal), (ur, "export_tree", export), (ur, "build", lambda *a: ran.append("build")), (ur, "tools", lambda: None),
+    fakes = [(ur, "HostedClock", lambda: clock), (ur, "Rehearsal", Rehearsal), (ur, "export_tree", export), (ur, "built_before", lambda *a: False), (ur, "build", lambda *a: ran.append("build")), (ur, "tools", lambda: None),
              (ur, "git", lambda *a: (0, "", "")), (ur, "release_pair", lambda *a: (FROM, TO)), (ur, "docker", lambda *a: None), (sys, "argv", ["x", "--rollback"]),
              (ur, "subprocess", SimpleNamespace(run=lambda *a, **k: None)), (pil.page_e2e, "feed_certificates", lambda path: None)]
     for kind, opens, want in (("github-hosted", [], "None"), ("github-hosted", ["U35"], "['U35'] red"), ("github-hosted", None, "['U33', 'U34', 'U35', 'U36', 'U37', 'U38'] red"),

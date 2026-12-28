@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "check"))
+import prebuilt
 sys.path.insert(0, str(ROOT / "check" / "page_e2e"))
 import clients
 FILES = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml"),
@@ -193,7 +195,7 @@ def funds_page(only=None, repeat=1):
         project, env, _, _ = funds_fixture(Path(tmp), "fbx-funds-page")
         rc = 1
         try:
-            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "page-origin", "mailpit",
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", *prebuilt.flags(project, page=True), "front", "page-origin", "mailpit",
                         check=False, timeout=2400, files=FUNDS_FILES)
             if r.returncode != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=FUNDS_FILES).stdout
@@ -291,7 +293,7 @@ def mainnet_page():
                "FBX_MAINNET_BUCKET": MAINNET_BUCKET, "FBX_MAINNET_SHOTS": str(shots)}
         rc = 1
         try:
-            r = compose(project, env, "up", "-d", "--quiet-pull", "--build", "install", check=False, timeout=2400, files=MAINNET_FILES)
+            r = compose(project, env, "up", "-d", "--quiet-pull", *prebuilt.flags(project, page=True), "install", check=False, timeout=2400, files=MAINNET_FILES)
             if r.returncode != 0:
                 fail(f"the mainnet stack's install did not start: {r.stderr[-2000:]}")
             r = compose(project, env, "ps", "-a", "-q", "install", check=False, timeout=60, files=MAINNET_FILES)
@@ -313,7 +315,7 @@ def mainnet_page():
                 fail(f"the mainnet journal did not load: {r.stderr[-2000:]}")
             print(f"PASS: a mainnet journal of {len(lines)} records, launched {MAINNET_HOURS_BACK} h ago, is in the page stack's journal",
                   flush=True)
-            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "page-origin", "mailpit",
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", *prebuilt.flags(project, page=True), "front", "page-origin", "mailpit",
                         check=False, timeout=2400, files=MAINNET_FILES)
             if r.returncode != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=MAINNET_FILES).stdout
@@ -437,7 +439,7 @@ def invited_page():
                "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
         rc = 1
         try:
-            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "page-origin", "mailpit",
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", *prebuilt.flags(project, page=True), "front", "page-origin", "mailpit",
                         check=False, timeout=2400, files=INVITE_FILES)
             if r.returncode != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=INVITE_FILES).stdout
@@ -484,7 +486,7 @@ def open_page():
                "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
         rc = 1
         try:
-            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "page-origin", "mailpit",
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", *prebuilt.flags(project, page=True), "front", "page-origin", "mailpit",
                         check=False, timeout=2400, files=OPEN_FILES)
             if r.returncode != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=OPEN_FILES).stdout
@@ -738,7 +740,7 @@ def main_stack(page_test):
                "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
         rc = 1
         try:
-            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "page-origin",
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", *prebuilt.flags(project, page=True), "front", "page-origin",
                         "mailpit", check=False, timeout=2400)
             if r.returncode != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False).stdout

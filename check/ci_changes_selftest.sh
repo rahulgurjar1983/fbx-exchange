@@ -15,11 +15,11 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fails=0
 cases=0
-all="check deploy-cert deploy-host deploy-identity deploy-node deploy-pipeline deploy-play deploy-production deploy-records deploy-rollout docker-smoke fuzz-smoke journal-tools lint-deep page-funds page-main page-walk quick recovery selftests selftests-tools upgrade-rehearsal"
-full_pr="quick check selftests docker-smoke page-walk fuzz-smoke"
-suites="deploy-records deploy-production deploy-rollout deploy-host deploy-play recovery deploy-identity deploy-node deploy-cert"
-page="page-walk page-main page-funds"
-core_pr="check docker-smoke page-walk fuzz-smoke"
+all="check images deploy-cert deploy-host deploy-identity deploy-node deploy-pipeline deploy-play deploy-production deploy-records deploy-rollout docker-smoke fuzz-smoke journal-tools lint-deep page-funds page-main page-walk quick recovery selftests selftests-tools upgrade-rehearsal"
+full_pr="images quick check selftests docker-smoke page-walk fuzz-smoke"
+suites="images deploy-records deploy-production deploy-rollout deploy-host deploy-play recovery deploy-identity deploy-node deploy-cert"
+page="images page-walk page-main page-funds"
+core_pr="images check docker-smoke page-walk fuzz-smoke"
 
 g() { git -C "$repo" -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
 
@@ -201,7 +201,7 @@ fresh; put deploy/aws/terraform/pilot/main.tf; head="$(commit terraform)"
 pr "the Terraform modules: the suites that plan them" "deploy-records deploy-production deploy-cert"
 
 fresh; put deploy/aws/ansible/pilot.yml; head="$(commit ansible)"
-pr "the pilot's play: the play itself and the suites that read its tasks" "deploy-records deploy-host deploy-rollout deploy-play deploy-cert deploy-pipeline page-walk"
+pr "the pilot's play: the play itself and the suites that read its tasks" "images deploy-records deploy-host deploy-rollout deploy-play deploy-cert deploy-pipeline page-walk"
 
 fresh; put deploy/aws/pilot-rollout.sh; head="$(commit rollout)"
 pr "the rollout command: its own suite, shellcheck and the pipeline" "deploy-host deploy-rollout deploy-pipeline"
@@ -216,10 +216,10 @@ fresh; put check/pilot_cert.sh; head="$(commit cert-suite)"
 pr "the cert suite's own script: that suite alone" "deploy-cert"
 
 fresh; put check/pilot_deploy.sh; head="$(commit records-suite)"
-pr "the records suite's own script: its parts alone" "deploy-records deploy-production deploy-rollout deploy-host deploy-play"
+pr "the records suite's own script: its parts alone" "images deploy-records deploy-production deploy-rollout deploy-host deploy-play"
 
 fresh; put check/pilot_play.py; head="$(commit play-suite)"
-pr "the play suite's own script: that suite alone" "deploy-play"
+pr "the play suite's own script: that suite and the exchange image it starts" "images deploy-play"
 
 fresh; put deploy/recovery/recover.sh; head="$(commit recovery)"
 pr "the recovery scripts, which the play installs: their suite and the host suite" "recovery deploy-host"
@@ -306,6 +306,9 @@ pr "a deep class that drops a job a class runs, so no nightly run is said to sta
 
 fresh; put specs/001a-plan.md changed; sed -i '/^deep = /s/"journal-tools"/"journal-tools", "check"/' "$repo/check/ci_classes.toml"; head="$(commit docs)"
 pr "a job both FULL and deep" fail
+
+fresh; put specs/001a-plan.md changed; sed -i '/^core = /s/"images", //' "$repo/check/ci_classes.toml"; head="$(commit docs)"
+pr "a class that starts the stack and builds no images" fail
 
 fresh; put specs/001a-plan.md changed; rm "$repo/check/ci_classes.toml"; head="$(commit docs)"
 pr "no class table" fail

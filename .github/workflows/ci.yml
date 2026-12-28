@@ -294,7 +294,8 @@ jobs:
             'check/production_binary_selftest.sh' \
             'check/sleep_lint_selftest.sh' \
             'check/docker_smoke_selftest.sh' \
-            'python3 check/test_inventory_selftest.py'
+            'python3 check/test_inventory_selftest.py' \
+            'python3 -I check/prebuilt_selftest.py'
           check/storage_setup_selftest.sh
           check/databases_setup_selftest.sh
           python3 check/pg_ready.py
@@ -381,14 +382,48 @@ jobs:
             'check/ci_deploy_class_selftest.sh' \
             'python3 -I check/stack_release_selftest.py'
 
-  docker-smoke:
+  images:
     needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'images') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *mirror
+      - name: restore the exchange's built dependencies and the MinIO image
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /home/runner/.cache/fbx-ci-images
+          key: fbx-ci-images-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', 'Dockerfile', 'deploy/compose.yaml', 'deploy/minio/**', 'deploy/snapshot/**', 'check/ci_images.sh') }}
+      - name: the exchange, front, MinIO and chrony images, built once for every suite that starts the stack
+        run: check/ci_images.sh build "$RUNNER_TEMP/images.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: images
+          path: ${{ runner.temp }}/images.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  docker-smoke:
+    needs: [changes, images]
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'docker-smoke') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - *checkout
       - *mirror
+      - &images
+        name: the images this run built once
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+      - &load-images
+        name: the images are loaded, each built from this commit
+        run: |
+          check/ci_images.sh load "$RUNNER_TEMP/images/images.tar.zst"
+          echo "FBX_PREBUILT=loaded" >> "$GITHUB_ENV"
       - name: the image runs as deployed (Compose, real chrony, live Coinbase)
         run: check/docker_smoke.sh
       - name: Kratos in the local stack (spec 1 part 2, identity items 2 and 7, and the private ports of item 3)
@@ -397,24 +432,28 @@ jobs:
         run: python3 -I check/caddy_errors.py
 
   deploy-identity:
-    needs: changes
+    needs: [changes, images]
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-identity') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - *checkout
       - *mirror
+      - *images
+      - *load-images
       - name: the pilot's identity resets and smoke cleanup on a disposable local stack, two runs at once (spec 1x slice 7, plan 1zh)
         run: check/pilot_identity_local_pair.sh
 
   page-walk:
-    needs: changes
+    needs: [changes, images]
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-walk') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - *checkout
       - *mirror
+      - *images
+      - *load-images
       - *tools-cache
       - *tools
       - name: the page's contrast, logo, asset fingerprints and the key page's own checks
@@ -438,24 +477,28 @@ jobs:
         run: python3 -I check/try_page.py
 
   page-main:
-    needs: changes
+    needs: [changes, images]
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - *checkout
       - *mirror
+      - *images
+      - *load-images
       - name: the web page in a real browser, its sign-in, trading, password, outage, cache and invite journeys (spec 1h, phase 1)
         run: python3 -I check/page_e2e.py main-check
 
   page-funds:
-    needs: changes
+    needs: [changes, images]
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-funds') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - *checkout
       - *mirror
+      - *images
+      - *load-images
       - name: the funds page in a real browser, the funds stack's custody driver and the page on a mainnet-mode stack (plans 1x, 1zb, 1zd, 1zp)
         run: python3 -I check/page_e2e.py funds-check
 
@@ -512,13 +555,15 @@ jobs:
         run: check/pilot_deploy.sh host
 
   deploy-play:
-    needs: changes
+    needs: [changes, images]
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-play') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - *checkout-with-history
       - *mirror
+      - *images
+      - *load-images
       - *tools-cache
       - *tools
       - name: the pilot's Ansible play on Debian 13 test hosts (spec 1n slice 6c)
@@ -631,7 +676,7 @@ jobs:
         run: python3 -I check/upgrade_rehearsal.py --plants --from "$FBX_UPGRADE_FROM"
 
   ci-gate:
-    needs: [changes, docs, quick, check, lint-deep, selftests, journal-tools, selftests-tools, recovery, deploy-pipeline, docker-smoke, deploy-identity, page-walk, page-main, page-funds, deploy-records, deploy-production, deploy-rollout, deploy-host, deploy-play, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal]
+    needs: [changes, docs, quick, check, lint-deep, selftests, journal-tools, selftests-tools, recovery, deploy-pipeline, images, docker-smoke, deploy-identity, page-walk, page-main, page-funds, deploy-records, deploy-production, deploy-rollout, deploy-host, deploy-play, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

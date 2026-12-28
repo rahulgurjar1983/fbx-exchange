@@ -15,6 +15,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pilot_compose
+import prebuilt
 
 ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / "deploy"
@@ -529,6 +530,9 @@ stat -c 'mode %a owner %U:%G' "$dir/invites"
 
 
 def build_exchange(run):
+    if prebuilt.loaded():
+        prebuilt.tag("exchange", f"fbx-exchange:{run}")
+        return f"fbx-exchange:{run}"
     env = {**os.environ, "FBX_TAG": run, "FBX_ENVIRONMENT": "local", "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid())}
     r = subprocess.run(["docker", "compose", "-p", run, "-f", str(DEPLOY / "compose.yaml"), "build", "-q", "install"],
                        env=env, capture_output=True, text=True, timeout=3600, check=False)
