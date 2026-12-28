@@ -16,7 +16,9 @@ decline_wait_s=1800
 decline_wait_max_s=21600
 check_start_s=3600
 stall_s=21600
-step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F1 F2 F3 U12 page-release "
+late_unread_max=3
+late_unread_s=1200
+step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle late runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F3 U12 page-release "
 before_play=" U1 U2 U3 C1 W1 U4 U5 U6 C2 "
 
 say() { echo "auto-deploy: $*"; }
@@ -128,6 +130,81 @@ Nothing is wrong with the pilot. Hold merges until one head deploys."
   done
 }
 waiting() { echo "WAIT $1"; stalled; exit 0; }
+late_note() {
+  python3 -I -c 'import json, sys; print(json.dumps(dict(zip(("rollout", "step", "event", "time", "reason", "said"), sys.argv[1:])), separators=(",", ":")))' \
+    "$followed" late "$1" "$(ago 0)" "$2" "$3" >> "$record"
+}
+late_misses() {
+  local row
+  row="$({ grep -F '"step":"late"' "$record" 2>/dev/null || true; } | awk -F'"' '/"event":"unread"/ { if (!n++) first = $16; next } { n = 0 } END { print n + 0, first }')"
+  read -r misses first_miss <<<"$row"
+}
+late_read() {
+  late_misses
+  [ "$misses" = 0 ] || late_note read "" ""
+}
+late_unread() {
+  local last
+  last="$(grep . "$2" | tail -n 1)" || last=""
+  case "$last" in
+    "FAIL late: the host's "*) unread=host-no-answer ;;
+    "FAIL late: this box holds no record "*) unread=no-record ;;
+    "FAIL late: "*) unread="record-or-evidence-incomplete" ;;
+    *) unread="exit-$1" ;;
+  esac
+  late_note unread "$unread" "$last"
+  late_misses
+  if [ "$misses" -ge "$late_unread_max" ] && [[ ! "$first_miss" > "$(ago "$late_unread_s")" ]]; then return 0; fi
+  echo "WAIT late reading unread: $unread (miss $misses; the halt comes at $late_unread_max or more over $((late_unread_s / 60)) minutes)"
+  exit 0
+}
+late_reading() {
+  local said rc reason unread=none misses=0 first_miss="" err="$logs/late.err" record="$config/pilot-rollout-$followed.jsonl"
+  [ -n "$followed" ] && [ "$followed" != none ] && [ -z "$(issue_of "$followed")" ] || return 0
+  : >> "$logs/late-checks"
+  ! grep -qxF -- "$followed" "$logs/late-checks" || return 0
+  set +e
+  said="$(cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$followed" late "$@" 2>"$err")"
+  rc=$?
+  set -e
+  { tail -n +1 "$err"; printf '%s %s exit %s: %s\n' "$(ago 0)" "$followed" "$rc" "$said"; } >> "$logs/late.log"
+  case "$#:$rc:$said" in
+    "0:75:LATE not due: "*) return 0 ;;
+    ?":75:LATE waiting: "*)
+      late_read
+      echo "WAIT late reading: a records snapshot failed under 20 minutes ago"
+      exit 0
+      ;;
+    ?":0:LATE ok: "*)
+      late_read
+      [ "$#" != 0 ] || echo "$followed" >> "$logs/late-checks"
+      say "the late reading of rollout $followed found no restart and no failed snapshot"
+      return 0
+      ;;
+    ?":46:LATE breach: "*)
+      late_read
+      decline_notice "deploy-plan: a records snapshot failed and worked again after a rollout" "reason: late-breach (issue #384; recorded as a breach in the rollout's record, not a pass)
+rollout: $followed
+run: $run_url
+log on the deploy runner: $shown_logs/late.log (evidence ~/.config/fbx/pilot-rollout-$followed/snapshots-late-verdict.txt)
+
+Nothing waits on this issue. The next rollout with a breach updates it; close it when the cause is fixed."
+      [ "$#" != 0 ] || echo "$followed" >> "$logs/late-checks"
+      return 0
+      ;;
+    ?":3:LATE restarted: "* | ?":3:LATE gone: "* | ?":3:LATE failed: "*) reason="${said#LATE }"; reason="late-${reason%%:*}" ;;
+    *) late_unread "$rc" "$err"; reason=late-unread ;;
+  esac
+  halt "deploy-halt (late reading): $reason after the rollout closed [rollout $followed]" "rollout: $followed
+reason: $reason (read 70 minutes or more after the restart, or just before a newer rollout: late-restarted is an exchange process other than the one F3 saw, late-gone no running exchange, late-failed a records snapshot that failed with no newer one after 20 minutes, late-unread $late_unread_max runs or more in a row without a readable answer over 20 minutes)
+last error: $unread
+run: $run_url
+log on the deploy runner: $shown_logs/late.log (evidence ~/.config/fbx/pilot-rollout-$followed/snapshots-late.txt)
+
+Nothing was rolled back. A person checks the host (\`deploy/aws/pilot-rollout.sh <new id> probe\`). Every automatic deploy waits until a person closes this issue."
+  echo "$followed" >> "$logs/late-checks"
+  stop "the late reading of rollout $followed says $reason"
+}
 ci_wait_or_fail() {
   local ci going green
   ci="$(api "$repo/actions/workflows/ci.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
@@ -160,6 +237,7 @@ last_stack=""
 stack_at=""
 any_at=""
 live_kind=""
+followed=""
 resolved=no
 streak=yes
 streak_rows=()
@@ -168,9 +246,9 @@ while :; do
 import json, sys
 for d in json.load(sys.stdin):
     p = d.get("payload") if isinstance(d.get("payload"), dict) else {}
-    print(d["id"], d["sha"], p.get("rollout") or "unnamed")' 2>/dev/null)" || stop "the pilot deployments answer is not a list of deployments"
+    print(d["id"], d["sha"], ((d.get("description") or "").split() + ["-"])[0], p.get("rollout") or "unnamed")' 2>/dev/null)" || stop "the pilot deployments answer is not a list of deployments"
   [ -n "$listed" ] || break
-  while read -r dep sha rollout <&3; do
+  while read -r dep sha described rollout <&3; do
     states="$(api "$repo/deployments/$dep/statuses?per_page=100" | python3 -I -c '
 import calendar, json, re, sys, time
 s = json.load(sys.stdin)
@@ -223,6 +301,11 @@ What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh
         *) streak=no ;;
       esac
     fi
+    if [ -z "$followed" ] && [ "$described" != page ] && ! grep -qxE 'inactive|success page' <<<"$states"; then
+      followed=none
+      if grep -qx 'success stack' <<<"$states"; then followed="$rollout"; fi
+      if [ "$followed" = unnamed ] || [[ ! "$followed" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]]; then followed="deployment-$dep"; fi
+    fi
     at="$(sed -n 's/^success-at //p' <<<"$states" | head -n 1)"
     if [ -z "$last_any" ] && grep -q '^success' <<<"$states"; then
       last_any="$sha"
@@ -240,6 +323,11 @@ if [ -n "$others" ]; then
   say "the open deploy-halt issue #${others// / #} stops every automatic deploy until a person closes it"
   exit 0
 fi
+
+mkdir -p "$logs"
+chmod 700 "$logs"
+export AWS_PROFILE="${AWS_PROFILE:-fbx-pilot}"
+late_reading
 
 git -C "$root" fetch -q origin main 2>/dev/null || stop "git fetch origin main failed"
 to="$(git -C "$root" rev-parse refs/remotes/origin/main)"
@@ -288,10 +376,6 @@ fi
 id="auto-$(date -u +%Y%m%d-%H%M%S)-${to:0:8}"
 [[ "$id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || stop "the rollout id $id breaks the rollout script's id rule"
 [ ! -e "$config/pilot-rollout-$id.jsonl" ] || stop "a rollout record for $id already exists"
-mkdir -p "$logs"
-chmod 700 "$logs"
-export AWS_PROFILE="${AWS_PROFILE:-fbx-pilot}"
-
 if [ "$bootstrap" = yes ]; then
   set +e
   (cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$id" runs "$from") > "$logs/$id.runs.log" 2>&1
@@ -559,6 +643,7 @@ if url.startswith("http"):
 print(json.dumps(s))' "$1" "$2" "$run_url" > "$work/status.json"
   api -X POST "$repo/deployments/$dep/statuses" --input "$work/status.json" >/dev/null
 }
+if [ "$kind" = stack ]; then late_reading now; fi
 record
 trap 'say "interrupted; the failure is recorded when the step ends"' INT TERM
 
@@ -582,6 +667,7 @@ if [ "$kind" = page ]; then
     say "page-release.sh exited 3: $to goes through the stack path's evidence before any stack rollout"
     stack_evidence
     kind=stack
+    late_reading now
     rc=0
     record
   fi

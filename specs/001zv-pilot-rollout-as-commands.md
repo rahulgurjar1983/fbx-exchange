@@ -99,7 +99,7 @@ request that turns pruning on, which must add it to the workflow.
 `pilot-rollout.sh <id> all <commit> <input>` runs journaled, resumable steps in the order above
 and stops at the first failure with the journal showing where; a re-run skips finished steps.
 Per-rollout variation (expected changed tasks, routes, migrations) is the reviewed input file.
-Steps U1 to U12, C1, C2, F1 to F3 and their exit codes are in `docs/pilot-runbook.md`; W1 retries once, and
+Steps U1 to U12, C1, C2, F3 and their exit codes are in `docs/pilot-runbook.md`; W1 retries once, and
 only for BuildKit's `context deadline exceeded` and `lease does not exist`. The last step opens a draft
 `pilot-release` PR by `gh` and never merges.
 Every stop condition and every step is proved in `check/pilot_rollout_selftest.py` against the
@@ -334,3 +334,23 @@ Build or buy (searched 2026-12-11): deployment tools with post-deploy verificati
 analysis runs, Spinnaker canary analysis, Flagger) have pass, fail and inconclusive results; none
 journals an operator's step-by-step rollout or reads this exchange's log lines. The judge is ours;
 the pattern (a third outcome that is neither pass nor silent retry) is theirs.
+
+## 10. One follow-up instead of three (issue #612, slice 5)
+
+Class B. F1 (+15 minutes) and F2 (+40) are gone; sections 1, 6 and 9 describe them as they were.
+Each read the same facts as F3: the whole log since the exchange started and its restart count.
+
+1. F3 asks once at its start, then from 2 minutes after the first hour since U7 began, and passes at
+   the first reading that shows a snapshot from the new process, no failed one and no restart. A
+   restart stops it at once. With `--wait` a failed snapshot has until the bound to be followed by a
+   newer one, a breach (46). The bound stays 70 minutes after U7 began.
+2. The `idle` horizon ends with the play: the closed window starts at 9:03 in Sydney, not 7:53.
+3. `pilot-rollout.sh <id> late` reads the host once more, 70 minutes or more after U7 began, for
+   the last stack rollout. `auto-deploy.sh` asks for it and opens one `deploy-halt` for a restart, an
+   exchange that does not run, a failed snapshot with no newer one after 20 minutes, or three runs
+   in a row over 20 minutes with no readable answer; before that it prints `WAIT` and deploys
+   nothing. It also reads the older release just before a newer stack rollout begins. A snapshot that worked again
+   is a breach in the record and in one issue that stops nothing. It also compares the exchange's
+   start time with F3's, so a container made again with a restart count of 0 is seen.
+4. The price: a restart is found later. F1 and F2 saw one by +15 or +40; now F3 sees it at up to
+   +62, and one after F3 passed waits for the late reading.
