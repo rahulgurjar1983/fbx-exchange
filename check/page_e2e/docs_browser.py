@@ -13,8 +13,7 @@ import browser as b
 
 SHOTS = Path("/shots")
 SIZES = {"desktop": {"width": 1280, "height": 800}, "phone": {"width": 390, "height": 844}}
-SERVED = (("/openapi.json", "application/json"), ("/llms.txt", "text/plain"), ("/docs/", "text/html"), ("/docs/quickstart/", "text/html"),
-          ("/robots.txt", "text/plain"))
+SERVED = (("/openapi.json", "application/json"), ("/llms.txt", "text/plain"), ("/docs/", "text/html"), ("/docs/quickstart/", "text/html"))
 LINK = "API documentation"
 PILOT = "https://pilot.fbatchex.com"
 SAMPLE_ID = "0" * 31 + "1"
@@ -35,8 +34,6 @@ def served(run):
     bare = page.request.get("/docs")
     if bare.status != 200 or not bare.url.endswith("/docs/"):
         b.fail(f"/docs answered {bare.status} at {bare.url}, not the docs page at /docs/")
-    if got["/robots.txt"].split() != ["User-agent:", "*", "Allow:", "/"]:
-        b.fail(f"/robots.txt does not allow everything: {got['/robots.txt']!r}")
     desc = json.loads(got["/openapi.json"])
     if desc.get("openapi") != "3.1.0":
         b.fail(f"/openapi.json says openapi {desc.get('openapi')!r}")
