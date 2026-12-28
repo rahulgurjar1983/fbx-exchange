@@ -307,7 +307,7 @@ AWS_PROFILE=fbx-pilot deploy/aws/release-tf.sh apply
 gh variable set FBX_PILOT_IMAGES --body hosted
 ```
 
-The plan adds 17 resources and changes none (one less when the account already holds the provider). From then on
+The images role and the bucket were 10 resources; the release role and its tunnel add 7 and change none. From then on
 `pilot-images.yml` builds the images of each merge. To go back, delete the variable: `gh variable delete
 FBX_PILOT_IMAGES`; the deploy runner builds them again.
 

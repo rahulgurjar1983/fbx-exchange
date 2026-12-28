@@ -17,7 +17,10 @@ terraform -chdir="$module" init -input=false -lockfile=readonly -reconfigure -ba
 case "$1" in
   plan)
     make=true
-    state="$(terraform -chdir="$module" state list)"
+    if ! state="$(terraform -chdir="$module" state list 2>&1)"; then
+      grep -qF "No state file was found" <<<"$state" || { echo "$state" >&2; exit 1; }
+      state=""
+    fi
     if ! grep -q '^aws_iam_openid_connect_provider\.github' <<<"$state"; then
       held="$(aws iam list-open-id-connect-providers --query 'OpenIDConnectProviderList[].Arn' --output text)"
       if grep -qF "oidc-provider/$issuer" <<<"$held"; then make=false; fi
