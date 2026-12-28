@@ -915,7 +915,7 @@ since, is green in every job (plan 1zh part 3), and a snapshot run covers it. Wi
 set to the full commit the host runs, the same engine there also passes with no run. The script reads GitHub with `gh`, which takes the
 token from `gh auth login` or from `GH_TOKEN` (`set -a; . ~/.config/fbx/env-host-gh.env; set +a`),
 and resolves the repository from this checkout's `origin`. When GitHub cannot be reached, W1 and W8
-refuse. FULL runs every night at 23:17 UTC on `main`; for a newer commit, start one and wait for it:
+refuse. FULL runs on every push to `main`; when that run was lost, start one by hand and wait for it:
 
 ```
 gh workflow run ci.yml --repo rahulgurjar1983/fbx-exchange --ref main
@@ -924,17 +924,18 @@ gh run watch --repo rahulgurjar1983/fbx-exchange <run id> --exit-status
 check/ci_release_evidence.sh "$(git rev-parse HEAD)"
 ```
 
-`--ref main` runs `main`'s head, so the commit to deploy is `main`'s head when the run starts. A FULL
-run is about 150 runner-minutes; on 3 slots expect about 55 to 75 minutes when nothing else queues
-(run 47079854501: 2 h 10 min on 2 slots beside other runs). To roll out without evidence anyway,
+`--ref main` runs `main`'s head, so the commit to deploy is `main`'s head when the run starts. The
+nightly run, which also runs the suites of class `deep` and opens an issue when one is red, is not
+release evidence. To roll out without evidence anyway,
 set `FBX_ROLLOUT_WITHOUT_EVIDENCE="<why>"` for W1 and W8; the step records `"evidence":"override"`,
 the reason and the script's answer in its `begin` line.
 
-**The upgrade rehearsal is part of that evidence (plan 1zv).** The FULL class holds the job
-`upgrade-rehearsal`: it builds the release the pilot runs, named by the one commit in
+**The upgrade is part of that evidence (plan 1zv).** `upgrade-snapshots` upgrades the release the
+pilot runs to the commit and rolls it back, on every push to `main`. The nightly job
+`upgrade-rehearsal` tests that check itself: it builds the release the pilot runs, named by the one commit in
 `deploy/aws/pilot-release`, and the commit under test, starts the first on volumes, stops it with
 the volumes kept, starts the second on them, and compares 15 named checks, then plants six breaks
-and needs each red. A pull request never runs it. Automatic deploys record the live release as GitHub
+and needs each red. Only a pull request that changes it runs it before the merge. Automatic deploys record the live release as GitHub
 deployments, not in this file, so it can name an older release than the pilot runs; to rehearse from
 the live one, change it in a pull request of its own (docs class, no other job runs). To run it by
 hand on an idle box: `python3 -I check/upgrade_rehearsal.py --plants` (not between 10:30 and 13:30 AEDT).
@@ -1152,8 +1153,8 @@ exit 3, "use the full rollout". That includes `openapi.json` (the route check an
 read it), `docs/` and `llms.txt` (`openapi_check.py` checks them against the server),
 `terms/` (it states what the server does) and `deploy/aws/pilot-release`.
 
-It refuses (exit 1) unless the pull request that made the commit, or a FULL run on it, passed
-`page-main` and `page-funds` on the same page job inputs as the commit: `crates`, the Rust build
+It refuses (exit 1) unless the pull request that made the commit passed `page-main` and
+`page-funds`, or a FULL run on it passed `page-walk`, on the same page job inputs as the commit: `crates`, the Rust build
 files, `deploy/` (not `aws`, `pilot`, `pilot-cert`, `staging` or `recovery`) and the page checks. If
 main moved under the pull request, start a FULL run on the commit and run the command again.
 
@@ -1291,8 +1292,8 @@ W8 polls `GET /v1/live` from this box through the play and writes the outage (fi
 not 200 to the last 200) to `w8-outage.txt` and the record file; no bound is enforced, because no
 budget names one. U7 also reads the logs after the restart: the exchange says `listening FBX_LISTEN
 127.0.0.1:8080`, the install container says `migrations applied`, and neither holds SQLSTATE 25P04.
-A destructive migration is not checked here: the nightly `upgrade-rehearsal` job
-(`check/upgrade_rehearsal.py`), which the CI evidence needs, refuses one on the same commit.
+A destructive migration is not checked here: `check/migrations_additive.py` in the `quick` job and the
+rollback in `upgrade-snapshots`, which the CI evidence needs, refuse one on the same commit.
 
 It stops at the first failure and says where; the journal `pilot-rollout-<id>.jsonl` holds each
 step's begin and end. Run the same command again to resume: finished steps are skipped. F3

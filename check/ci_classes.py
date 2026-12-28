@@ -10,6 +10,8 @@ TABLE = HERE / "ci_classes.toml"
 FULL = "full"
 MAIN = "main"
 SCHEDULED = "scheduled"
+DEEP = "deep"
+NOT_SELECTED = (FULL, DEEP, SCHEDULED)
 NOT_LITERAL = re.compile(r"[*?\[\]\\]")
 
 
@@ -50,13 +52,17 @@ def structure_problems(data):
             found.append(f"has no class {need!r}")
     if found:
         return found
-    every = {j for jobs in classes.values() for j in jobs}
-    if set(classes[FULL]) != every:
-        found.append(f"class full runs {sorted(classes[FULL])}, not every job a class names {sorted(every)}")
+    sets = {n: set(classes.get(n, [])) for n in NOT_SELECTED}
+    unplaced = sorted(every(classes) - set().union(*sets.values()))
+    if unplaced:
+        found.append(f"jobs {unplaced} are in none of the classes {list(NOT_SELECTED)}, so neither a push to main nor the nightly run is said to start them")
+    twice = sorted(j for j in every(classes) if sum(j in s for s in sets.values()) > 1)
+    if twice:
+        found.append(f"jobs {twice} are in more than one of the classes {list(NOT_SELECTED)}")
     for name, jobs in classes.items():
-        held = sorted(set(jobs) & set(classes.get(SCHEDULED, [])))
-        if held and name not in (FULL, SCHEDULED):
-            found.append(f"class {name!r} runs {held}, which only a scheduled or manual run may start: they are in class {SCHEDULED!r}")
+        held = sorted(set(jobs) & sets[SCHEDULED])
+        if held and name != SCHEDULED:
+            found.append(f"class {name!r} runs {held}, which only the scheduled run may start: they are in class {SCHEDULED!r}")
     if not classes[MAIN]:
         found.append("class main runs no job, so a push to main would check nothing")
     for entry, name in paths.items():
@@ -65,6 +71,10 @@ def structure_problems(data):
         if name not in classes:
             found.append(f"path {entry!r} names the class {name!r}, which is not in [classes]")
     return found
+
+
+def every(classes):
+    return {j for jobs in classes.values() for j in jobs}
 
 
 def classify(path, paths):
@@ -83,12 +93,13 @@ def decide(event, files, classes, paths):
             chosen = {classify(f, paths)[0] for f in files}
             why = f"{len(files)} changed file(s)"
     elif event == "push":
-        chosen, why = {FULL}, "a push to main runs everything, so each merge carries the evidence its deploy needs"
+        chosen, why = {FULL}, "a push to main runs the release checks, so each merge carries the evidence its deploy needs"
+    elif event == "schedule":
+        chosen, why = set(classes), "the nightly run runs every job"
     else:
-        chosen, why = {FULL}, f"a {event or 'missing'} event runs everything"
-    held_back = set(classes.get(SCHEDULED, [])) if event == "pull_request" else set()
-    selected = {j for c in chosen for j in classes[c] if not (c == FULL and j in held_back)}
-    skip = sorted(set(classes[FULL]) - selected)
+        chosen, why = {FULL}, f"a {event or 'missing'} event runs the release checks"
+    selected = {j for c in chosen for j in classes[c]}
+    skip = sorted(every(classes) - selected)
     return sorted(chosen), sorted(selected), skip, why
 
 

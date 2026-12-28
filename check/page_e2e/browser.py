@@ -3907,6 +3907,17 @@ def main():
             origins(run)
             browser.close()
             return
+        if os.environ.get("FBX_PAGE_ONLY") == "walk":
+            ctx, page, *_ = main_flow(run)
+            for price in ("95000.00", "94000.00"):
+                place(page, "buy", price, "0.0001")
+                expect(open_rows(page, price)).to_have_count(1)
+            csrf(run, page)
+            origins(run)
+            no_csp_violation(run)
+            ctx.close()
+            browser.close()
+            return
         if os.environ.get("FBX_PAGE_ONLY") == "keys":
             ctx, page, *_ = main_flow(run)
             keys_section(run, page)

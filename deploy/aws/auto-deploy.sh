@@ -210,7 +210,7 @@ ci_wait_or_fail() {
   ci="$(api "$repo/actions/workflows/ci.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
 import json, sys
 for r in json.load(sys.stdin)["workflow_runs"]:
-    if r.get("head_branch") == "main" and r.get("event") in ("push", "schedule", "workflow_dispatch"):
+    if r.get("head_branch") == "main" and r.get("event") in ("push", "workflow_dispatch"):
         print(r["status"], r.get("conclusion") or "none", r["id"])' 2>/dev/null)" || stop "the ci runs answer has no workflow_runs list"
   going="$(grep -vE '^completed ' <<<"$ci" | grep . | head -n 1 | sed 's/.* //')" || true
   if [ -n "$going" ]; then waiting "CI run $going on $to is still running; its end starts this workflow again"; fi
