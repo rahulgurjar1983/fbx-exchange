@@ -911,7 +911,8 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
 
 **CI evidence, before W1.** W1 and W8 run `check/ci_release_evidence.sh <commit>` first and refuse
 the commit unless the latest FULL CI run on it, or on an ancestor with only docs and page changes
-since, is green in every job (plan 1zh part 3). The script reads GitHub with `gh`, which takes the
+since, is green in every job (plan 1zh part 3), and a snapshot run covers it. With `FBX_PILOT_RELEASE`
+set to the full commit the host runs, the same engine there also passes with no run. The script reads GitHub with `gh`, which takes the
 token from `gh auth login` or from `GH_TOKEN` (`set -a; . ~/.config/fbx/env-host-gh.env; set +a`),
 and resolves the repository from this checkout's `origin`. When GitHub cannot be reached, W1 and W8
 refuse. FULL runs every night at 23:17 UTC on `main`; for a newer commit, start one and wait for it:
@@ -967,7 +968,9 @@ newest commit, so not every commit between them is deployed. The script:
 - after a failure a person resolved (a closed halt for the newest deployment), reads the page state
   from the host with the read-only `pilot-rollout.sh <id> page-state` (the host's `page.env`) instead
   of the deployment history, and passes `--page-live` only when it names a page release;
-- for a stack change, deploys only when `needs-snapshots` answers `no`. On `yes`: a snapshot run on
+- for a stack change, deploys only when `needs-snapshots` answers `no`: a fresh green snapshot run
+  covers the change, or no run does and the pilot's release holds the same engine (the same exchange
+  image sources, migrations, data services and settings files). On `yes`: a snapshot run on
   the head that is queued or running prints `WAIT`. If the newest finished run failed or was
   cancelled, the run ends 1. A successful run that this deploy started, still within the 36-hour
   freshness limit, but that still does not cover the release also ends the run 1. Otherwise one new
