@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import posixpath
 import re
 import subprocess
@@ -43,6 +44,12 @@ JOINED = re.compile(r"""(["'])[^"'\n]+\1\)?(?:\s*/\s*(["'])[^"'\n]+\2)+""")
 IMPORT = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))", re.M)
 QUOTED = re.compile(r"""["']([^"'\n]+)["']""")
 RUST_READS = re.compile(r"""\b\w*(?:include|embed)\w*!\s*[(\[{]\s*b?r?#*"([^"]*)"|#\[path\s*=\s*"([^"]*)"\]""")
+RUST_COMPUTED = re.compile(r"""\binclude(?:_str|_bytes)?!\s*+[(\[{]\s*+(?!b?r?#*")""")
+NOT_ENGINE = (*NOT_READ, *TOOLING, "deploy/front")
+ENGINE_TOOLING = re.compile(r"(?:.*/)?\.gitattributes|deploy/aws/(?:push-images\.sh|pilot-play\.sh|launch-terms\.sh|pilot-settings\.json|compose\.[^/]+\.yaml|ansible/pilot-(?:phase|inputs)\.yml)")
+IMAGE_PACKAGE = re.compile(r"\s(?:-p|--package|--workspace|--all)\b")
+IMAGE_LINE = re.compile(r"(?:# [^=]*|(?:FROM|ARG|WORKDIR|USER|ENV|ENTRYPOINT) .*|RUN (?!--)(?!.*<<).*|COPY(?!.*\.\.)(?: --(?:from|chmod)=\S+)*(?: /?\w[\w./-]*)+ [\w./-]+)?(?<!\\)")
+NO_RUN = None
 
 
 class ApiError(Exception):
@@ -155,7 +162,7 @@ def home(path):
 
 class Tree:
     def __init__(self, root=ROOT):
-        self.root, self.listed, self.blobs, self.sets, self.said = root, {}, {}, {}, {}
+        self.root, self.listed, self.blobs, self.sets, self.said, self.engines = root, {}, {}, {}, {}, {}
 
     def git(self, *args, data=None):
         try:
@@ -229,9 +236,9 @@ class Tree:
                 if len(parts) == 3 and parts[0] == "crates" and parts[2] == "Cargo.toml":
                     dirs[tomllib.loads(self.text(sha, path) or "")["package"]["name"]] = "/".join(parts[:2])
         except (tomllib.TOMLDecodeError, KeyError, TypeError, AttributeError):
-            return set(), "Cargo.lock or a crate's Cargo.toml cannot be read, so every crate is an input"
+            return None, "Cargo.lock or a crate's Cargo.toml cannot be read, so every crate is an input"
         if not roots or any(r not in local for r in roots) or set(dirs) != set(local):
-            return set(), f"the Dockerfile builds {roots}, which Cargo.lock's workspace packages {sorted(local)} do not place, so every crate is an input"
+            return None, f"the Dockerfile builds {roots}, which Cargo.lock's workspace packages {sorted(local)} do not place, so every crate is an input"
         closure, queue = set(), list(roots)
         while queue:
             name = queue.pop()
@@ -246,7 +253,7 @@ class Tree:
         if sha in self.sets:
             return self.sets[sha]
         entries = self.entries(sha)
-        outside, _ = self.crates_outside(sha)
+        outside = self.crates_outside(sha)[0] or set()
         placed = {}
         for path in entries:
             if path in (SNAPSHOT_WORKFLOW, DEFINITION):
@@ -273,6 +280,36 @@ class Tree:
             chosen |= found
         self.sets[sha] = {p: entries[p] for p in chosen if p != POINTER}
         return self.sets[sha]
+
+    def engine(self, sha):
+        if sha in self.engines:
+            return self.engines[sha]
+        entries = self.entries(sha)
+        outside, why = self.crates_outside(sha)
+        if outside is None:
+            raise GitError(f"{sha}: {why}")
+        image = self.text(sha, "Dockerfile")
+        if len(IMAGE_PACKAGE.findall(image)) != 1 or not all(IMAGE_LINE.fullmatch(line.rstrip()) for line in image.splitlines()):
+            raise GitError(f"{sha}: the Dockerfile builds or copies more than this script can place")
+        copied = self.references("Dockerfile", entries["Dockerfile"][1])[0] - {"crates"}
+        chosen = {p for p in entries if not under(p, NOT_ENGINE) and p not in outside and not separate_target(p)}
+        for path in [p for p in chosen if posixpath.basename(p).startswith("compose.")]:
+            files, dirs, _, _ = self.references(path, entries[path][1])
+            copied |= {c for c in (*files, *dirs) if under(c, TOOLING)}
+        chosen |= {p for p in entries if under(p, copied) or ENGINE_TOOLING.fullmatch(p)}
+        queue = chosen
+        while queue := {p for p in queue if under(p, ["crates"]) and p.endswith((".rs", ".toml"))}:
+            self.read([entries[p][1] for p in queue])
+            computed = sorted(p for p in queue if p.endswith(".rs") and RUST_COMPUTED.search(self.text(sha, p) or "include!("))
+            if computed:
+                raise GitError(f"{sha}: {listed(computed)} cannot be read or includes a file by a computed name")
+            queue = {f for p in queue for f in self.references(p, entries[p][1])[0] if f in entries} - chosen
+            chosen |= queue
+        odd = sorted(p for p in chosen if entries[p][0] not in ("100644", "100755"))
+        if odd:
+            raise GitError(f"{sha}: {listed(odd)} is a link, not a file")
+        self.engines[sha] = {p: entries[p] for p in chosen}
+        return self.engines[sha]
 
     def digest(self, sha):
         listed = "".join(f"{m} {o} {p}\n" for p, (m, o) in sorted(self.inputs(sha).items()))
@@ -312,23 +349,35 @@ def listed(paths):
     return ", ".join(paths[:20]) + (f" and {len(paths) - 20} more" if len(paths) > 20 else "")
 
 
+def never_started(run, read):
+    if run.get("conclusion") != "cancelled" or run.get("run_attempt") != 1:
+        return False
+    try:
+        answer = read(f"{REPO}/actions/runs/{run['id']}/jobs?per_page=100")
+        jobs = answer["jobs"]
+        return isinstance(jobs, list) and answer["total_count"] == len(jobs) and all(
+            j["conclusion"] == "cancelled" and not j["runner_id"] and not j["runner_name"] and j["steps"] == [] for j in jobs)
+    except (ApiError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def snapshot_cover(target, host=None, tree=None, now=None, read=None):
     tree, read = tree or Tree(), read or api
     now = now or datetime.now(timezone.utc)
     hours = FRESH_S // 3600
     runs = snapshot_runs(now, read)
     if not runs:
-        return False, [f"no completed {SNAPSHOTS} run (workflow_dispatch or push) on main among the completed runs a rerun could still change"]
+        return NO_RUN, [f"no completed {SNAPSHOTS} run (workflow_dispatch or push) on main among the completed runs a rerun could still change"]
     for r in runs:
         at = stamp(r.get("updated_at"))
         if at is None:
             return False, [f"{SNAPSHOTS} run {r.get('id')} on {r.get('head_sha')} has no end time ({r.get('updated_at')!r}), so its age cannot be judged"]
         if at > now:
             return False, [f"{SNAPSHOTS} run {r.get('id')} on {r.get('head_sha')} ended {r['updated_at']}, in the future of {now.strftime(STAMP)}, so its age cannot be judged"]
-    fresh = [r for r in runs if (now - stamp(r["updated_at"])).total_seconds() <= FRESH_S]
+    fresh = [r for r in runs if (now - stamp(r["updated_at"])).total_seconds() <= FRESH_S and not never_started(r, read)]
     if not fresh:
-        return False, [f"none of the {len(runs)} completed {SNAPSHOTS} runs ended within {hours} h of {now.strftime(STAMP)} (the newest ended "
-                       f"{runs[0]['updated_at']}): the pilot's journal has grown since"]
+        return NO_RUN, [f"none of the {len(runs)} completed {SNAPSHOTS} runs started a job and ended within {hours} h of {now.strftime(STAMP)} (the newest ended "
+                        f"{runs[0]['updated_at']}): the pilot's journal has grown since"]
     for r in fresh:
         if not SHA.fullmatch(str(r.get("head_sha"))):
             raise ApiError(f"{SNAPSHOTS} run {r.get('id')} has no 40-hex head_sha")
@@ -344,9 +393,9 @@ def snapshot_cover(target, host=None, tree=None, now=None, read=None):
             break
     if run is None:
         newest = fresh[0]["head_sha"]
-        return False, [f"the snapshot inputs digest of {target} is {want}; none of the {len(fresh)} {SNAPSHOTS} runs that ended within {hours} h is on a commit "
-                       f"with that digest; the newest, run {fresh[0]['id']} on {newest} (digest {tree.digest(newest)}), differs in "
-                       f"{listed(tree.differ(newest, target))}"]
+        return NO_RUN, [f"the snapshot inputs digest of {target} is {want}; none of the {len(fresh)} {SNAPSHOTS} runs that ended within {hours} h is on a commit "
+                        f"with that digest; the newest, run {fresh[0]['id']} on {newest} (digest {tree.digest(newest)}), differs in "
+                        f"{listed(tree.differ(newest, target))}"]
     sha = run["head_sha"]
     age = (now - stamp(run["updated_at"])).total_seconds() / 3600
     same = "it is the candidate itself" if sha == target else f"its snapshot inputs digest {tree.digest(sha)} equals the digest of {target}, {want}"
@@ -368,8 +417,8 @@ def snapshot_cover(target, host=None, tree=None, now=None, read=None):
     else:
         a, b = tree.digest(host), tree.digest(start)
         if a != b:
-            return False, why + [f"it upgraded from {start} (its {UPGRADE_FROM} notice), but the host runs {host}, whose snapshot inputs digest is {a}, "
-                                 f"not {b}: {listed(tree.differ(host, start))} differ"]
+            return NO_RUN, why + [f"it upgraded from {start} (its {UPGRADE_FROM} notice), but the host runs {host}, whose snapshot inputs digest is {a}, "
+                                  f"not {b}: {listed(tree.differ(host, start))} differ"]
         why.append(f"it upgraded from {start}, and the host's {host} has the same snapshot inputs digest, {a}")
     return True, why + [f"its {SNAPSHOTS} job succeeded"]
 
@@ -389,12 +438,46 @@ def upgraded_from(job, read):
     return {str(n.get("message", "")).strip() for n in notes if n.get("title") == UPGRADE_FROM}
 
 
-def snapshot_verdict(target):
-    return snapshot_cover(target)
+def same_engine(tree, host, target):
+    a, b = tree.engine(host), tree.engine(target)
+    other = sorted(p for p in set(a) | set(b) if a.get(p) != b.get(p))
+    if other:
+        return False, f"the host's {host} holds another engine: {listed(other)} differ"
+    return True, f"{target} holds the same engine as the host's {host}: the same {len(a)} files make the exchange image, its migrations, its data services and its settings"
+
+
+def red_on_engine(tree, target, now, read):
+    for run in snapshot_runs(now, read):
+        if run.get("head_sha") == target or tree.engine(str(run.get("head_sha"))) == tree.engine(target):
+            if never_started(run, read):
+                continue
+            ended = run.get("conclusion")
+            if ended == "success":
+                ended = snapshot_job(run, read).get("conclusion")
+            return None if ended == "success" else f"the newest {SNAPSHOTS} run on this engine, run {run['id']} on {run['head_sha']}, ended {ended!r}, not success"
+    return None
+
+
+def engine_cover(target, host, covered, tree, now, read):
+    ok, why = covered
+    if ok is not NO_RUN or host is None:
+        return bool(ok), why
+    try:
+        same, said = same_engine(tree, host, target)
+        red = red_on_engine(tree, target, now or datetime.now(timezone.utc), read or api) if same else None
+    except (GitError, ValueError) as e:
+        return False, why + [f"the engines of the host's {host} and {target} cannot be compared: {e}"]
+    return same and red is None, why + [said] + ([red] if red else [])
+
+
+def snapshot_verdict(target, host=None):
+    tree = Tree()
+    return engine_cover(target, host, snapshot_cover(target, None, tree), tree, None, None)
 
 
 def needs_snapshots(host, target, tree=None, now=None, read=None):
-    ok, why = snapshot_cover(target, host, tree, now, read)
+    tree = tree or Tree()
+    ok, why = engine_cover(target, host, snapshot_cover(target, host, tree, now, read), tree, now, read)
     return ("no" if ok else "yes"), [f"to deploy {target} on a host running {host}"] + why
 
 
@@ -430,11 +513,11 @@ def full_verdict(target):
     return True, why + [f"since {evidence}, {len(names)} changed path(s), all in the docs or page class"]
 
 
-def verdict(target):
+def verdict(target, host=None):
     ok, why = full_verdict(target)
     if not ok:
         return ok, why
-    ok, more = snapshot_verdict(target)
+    ok, more = snapshot_verdict(target, host)
     return ok, why + more
 
 
@@ -528,8 +611,9 @@ def main():
     if len(args) != 1 or not SHA.fullmatch(args[0]):
         print("usage: ci_release_evidence.sh <40-hex commit sha> | ci_release_evidence.sh page <commit> <exchange's commit> <page's commit> | ci_release_evidence.sh needs-snapshots <host's commit> <candidate's commit>", file=sys.stderr)
         sys.exit(2)
+    host = os.environ.get("FBX_PILOT_RELEASE", "")
     try:
-        ok, why = verdict(args[0])
+        ok, why = verdict(args[0], host if SHA.fullmatch(host) else None)
     except (ApiError, GitError, ci_classes.TableError, KeyError, TypeError, AttributeError) as e:
         print(f"FAIL: the evidence could not be read: {e}", file=sys.stderr)
         sys.exit(2)

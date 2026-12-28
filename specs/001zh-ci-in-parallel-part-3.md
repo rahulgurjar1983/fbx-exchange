@@ -90,6 +90,13 @@ commit S is T or an ancestor of T succeeded with its `upgrade-snapshots` job gre
 S to T is a journal or snapshot format path. Otherwise dispatch FULL, or `gh workflow run upgrade-snapshots.yml --ref main`, on T
 first.
 
+No snapshot run is needed when none is usable and the release the host runs holds T's engine: the same blobs
+for every path except a named list (docs, the page, tooling, tests and the crates the exchange image leaves
+out), so a path nobody placed is part of the engine. `fbx-api` is in it: it starts the writer, runs migrations
+and walks the archive. The two releases then hold one reader and one writer, so a rollout is a restart. A red
+newest run on that engine, or a file, lock or commit that cannot be read, still needs a run. A run cancelled
+before its job started is no evidence either way.
+
 Journal and snapshot format paths, listed once as `FORMAT_PATHS` in `check/ci_release_evidence.py`, each a
 file or a directory prefix: `crates/fbx-journal` (record kinds, chain, segments), `crates/fbx-server/src`
 (the writer, snapshot encodings 3 and 4, restore, replay, and the book and ledgers a snapshot holds),

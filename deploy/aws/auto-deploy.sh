@@ -406,7 +406,7 @@ for r in json.load(sys.stdin)["workflow_runs"]:
     *) stop "check/ci_release_evidence.py needs-snapshots answered neither yes nor no" ;;
   esac
   set +e
-  (cd "$root" && bash check/ci_release_evidence.sh "$to") > /dev/null 2>&1
+  (cd "$root" && FBX_PILOT_RELEASE="$from" bash check/ci_release_evidence.sh "$to") > /dev/null 2>&1
   rc=$?
   set -e
   case "$rc" in
