@@ -135,7 +135,7 @@ late_unread() {
   case "$last" in
     "FAIL late: the host's "*) unread=host-no-answer ;;
     "FAIL late: this box holds no record "*) unread=no-record ;;
-    "FAIL late: "*) unread=record-or-evidence-incomplete ;;
+    "FAIL late: "*) unread="record-or-evidence-incomplete" ;;
     *) unread="exit-$1" ;;
   esac
   python3 -I -c 'import json, sys; print(json.dumps(dict(zip(("rollout", "step", "event", "time", "reason", "said"), sys.argv[1:])), separators=(",", ":")))' \
