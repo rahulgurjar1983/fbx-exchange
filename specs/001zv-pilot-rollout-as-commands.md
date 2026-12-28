@@ -262,6 +262,11 @@ The owner ordered: no daily backup window, releases first. Measured on rollout `
   commit whose evidence is green goes first.
 - **Images ahead.** The push that starts CI starts a run that pushes the images to the registry; W1 then finds them and builds nothing.
 
+- **Images from GitHub.** A home build of a changed engine took 12 to 40 minutes, and the upload is slow. `pilot-images.yml`
+  builds the five images of each merge on a hosted runner and pushes them; a release pulls them. No key is stored: GitHub's
+  identity token gives an hour in the role `fbx-pilot-images`. Bought, not built: GitHub OIDC with an IAM role, and BuildKit's
+  S3 cache. Behind the variable `FBX_PILOT_IMAGES` until the role is applied.
+
 What stays: U1's proof of the running release, the backup, the journal and format rules, the host lock, one release at a time,
 custody listeners off with open sign-up, W8's check that the exchange serves, U7's comparison and the smoke.
 

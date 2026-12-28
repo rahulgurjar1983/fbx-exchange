@@ -98,9 +98,18 @@ run: $1
 
 Every deploy of this head waits for it. Look for queued hosted runners or a GitHub outage; if GitHub lost the run, start one by hand: gh workflow run upgrade-snapshots.yml --ref main."
 }
+images_run() {
+  api "$repo/actions/workflows/pilot-images.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
+import json, sys
+for r in json.load(sys.stdin)["workflow_runs"]:
+    if r.get("head_branch") == "main" and r.get("event") == "push" and r.get("conclusion") != "skipped":
+        print(r["status"], r.get("conclusion") or "none", r["id"])
+        break' 2>/dev/null || stop "the pilot-images runs answer has no workflow_runs list"
+}
 images_ahead() {
   local log="$logs/images-ahead-$to.log"
   if [ "$kind" != stack ] || [ -e "$log" ]; then return 0; fi
+  case "$(images_run)" in "" | "completed failure "* | "completed cancelled "* | "completed timed_out "*) ;; *) return 0 ;; esac
   if (cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/push-images.sh "$to" pilot) > "$log" 2>&1; then
     say "the images of $to are in the registry before its checks end"
   else
@@ -569,6 +578,13 @@ for r in json.load(sys.stdin)["workflow_runs"]:
   esac
 }
 [ "$kind" != stack ] || stack_evidence
+if [ "$kind" = stack ]; then
+  building="$(images_run)"
+  case "$building" in
+    "" | "completed "*) ;;
+    *) waiting "the images of $to are still being built by run ${building##* }; its end starts this workflow again" ;;
+  esac
+fi
 
 git -C "$root" checkout -q --detach "$to" 2>/dev/null || stop "could not check out $to"
 [ -z "$(git -C "$root" status --porcelain)" ] || stop "the checkout has changes; the rollout runs a clean checkout"
