@@ -49,5 +49,5 @@ jobs:
           echo "upgrade from $said"
           echo "::notice title=upgrade-from::$from"
           echo "FBX_UPGRADE_FROM=$from" >> "$GITHUB_ENV"
-      - name: the pilot's release and this commit open each other's data, forward and after a rollback, with the hours stepped (plan 1zv section 2a, U33-U36)
+      - name: the pilot's release and this commit open each other's data, forward and after a rollback, with the hours stepped (plan 1zv section 2a)
         run: python3 -I check/upgrade_rehearsal.py --rollback --from "$FBX_UPGRADE_FROM"

@@ -483,9 +483,9 @@ If snapshots stop before release 1 ships:
   inside half of `WEDGED`, each with its peak memory at most half the pilot host's 2 GiB.
 - **The start says what it did:** `start: from the snapshot at <generation>:<seq>, <n> passed
   over[: <position> (<why>); ...]; compressed snapshots on|off`, or `from the launch`.
-- **Rehearsal** (deleted 2026-12-28 with `--switch`, U23-U27; plan 1zv section 2a's U33-U36 take their place on
-  each merge): `check/upgrade_rehearsal.py --snapshots` (U17-U22; section 6 named U16, which
-  the rehearsal already uses for the log check), daily on `main` in
+- **Rehearsal** (deleted 2026-12-28 with `--switch`, U23-U27; plan 1zv section 2a's rollback check takes their place
+  on each merge): `check/upgrade_rehearsal.py --snapshots` (U17-U22; section 6 named U16, which
+  the rehearsal already uses for the log check), until then on `main` in
   `.github/workflows/upgrade-snapshots.yml`. A run takes the wait to 6 minutes before an hour, about
   two hours (the from release's snapshot, S1b's `.z` snapshot an hour later, the rollback's tail
   of an hour less 2 minutes, the rolled-back S1a's old-key snapshot) and the builds. U22 proves the
@@ -767,7 +767,7 @@ and by the oracle (`check/journal_lines.py:2767`). Every reader in S2's table ha
 `format2.rs:982`, `:1035`; `fbx-verifier/tests/pass.rs:1044`; `recover_at.rs:266`;
 `check/snapshot_encoding_5_selftest.py` (CI `ci.yml:304`); `the_drill_decodes_encoding_5`,
 `s2a_writes_encoding_5_after_the_switch`, the sweep, commitment, fallback and differential tests
-(`crates/fbx-server/tests/writer.rs:20020-20814`); U23-U27 daily (`upgrade-snapshots.yml:42-44`).
+(`crates/fbx-server/tests/writer.rs:20020-20814`); U23-U27 ran in `upgrade-snapshots.yml` until 2026-12-28.
 Slice R is built and deployed: `Engine::refusal` (`fbx-core/src/engine.rs:696`), its tests
 (`engine.rs` test `:968`, `writer.rs:19045`, `:19150`), and `account_order_max`/`order_window` in
 rollout p16 (`deploy/aws/rollout/inputs/p16-20261213.json`). The pilot runs 87a96401 (p22), after

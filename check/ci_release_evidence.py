@@ -366,6 +366,10 @@ def never_started(run, read):
         return False
 
 
+def own_run(runs, target, read):
+    return next((r for r in runs if r.get("head_sha") == target and not never_started(r, read)), None)
+
+
 def snapshot_cover(target, host=None, tree=None, now=None, read=None):
     tree, read = tree or Tree(), read or api
     now = now or datetime.now(timezone.utc)
@@ -373,6 +377,10 @@ def snapshot_cover(target, host=None, tree=None, now=None, read=None):
     runs = snapshot_runs(now, read)
     if not runs:
         return NO_RUN, [f"no completed {SNAPSHOTS} run (workflow_dispatch or push) on main among the completed runs a rerun could still change"]
+    own = own_run(runs, target, read)
+    if own is not None and own.get("conclusion") != "success":
+        return False, [f"{target}'s own newest {SNAPSHOTS} run, run {own['id']}, ended {own.get('conclusion')!r}, not success; no run on another commit and no older green one counts"]
+    runs = runs if own is None else [own]
     for r in runs:
         at = stamp(r.get("updated_at"))
         if at is None:
@@ -452,7 +460,9 @@ def same_engine(tree, host, target):
 
 
 def red_on_engine(tree, target, now, read):
-    for run in snapshot_runs(now, read):
+    runs = snapshot_runs(now, read)
+    own = own_run(runs, target, read)
+    for run in runs if own is None else [own]:
         if run.get("head_sha") == target or tree.engine(str(run.get("head_sha"))) == tree.engine(target):
             if never_started(run, read):
                 continue

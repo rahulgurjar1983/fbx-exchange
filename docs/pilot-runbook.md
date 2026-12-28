@@ -980,7 +980,13 @@ newest commit, so not every commit between them is deployed. The script:
   `deploy-plan` issue naming both runs and starts no third: a pull request removes the cause, or, for a
   fault of the runner, a person starts one more with `gh workflow run upgrade-snapshots.yml --ref main`,
   and a green one lets the head deploy. A green run started since the pilot moved that still does not
-  cover the release ends the run 1. Then the stack needs the CI evidence gate;
+  cover the release ends the run 1. A red run and a green one after it on the head leave a
+  `NOTE upgrade-check` in the deployment's payload. A check not started an hour after it was asked for
+  opens one `deploy-plan` issue, and the runs keep waiting. The head's own run alone judges it, so a
+  later merge's check never stops a rollout under way. Then the stack needs the CI evidence gate;
+- when it waits, or main moved under it, and nothing was deployed for 6 hours, the first merge since
+  is 6 hours old and an earlier commit than the head has all its evidence green, opens one
+  `deploy-plan` issue that says so; it still deploys only the head;
 - pending CI prints `WAIT`; failed CI ends the run 1 with no halt, so a later green commit may deploy;
 - asks `pilot-rollout.sh <id> idle`, which runs only the box checks. A busy box prints
   `WAIT idle <code>` (`timeshift-window`, `timeshift`, `io-pressure`, `containers`, `horizon` or

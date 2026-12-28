@@ -14,6 +14,8 @@ repo="repos/{owner}/{repo}"
 name_rule='^[A-Za-z0-9_.:/=+@()-]+$'
 decline_wait_s=1800
 decline_wait_max_s=21600
+check_start_s=3600
+stall_s=21600
 step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F1 F2 F3 U12 page-release "
 before_play=" U1 U2 U3 C1 W1 U4 U5 U6 C2 "
 
@@ -90,6 +92,42 @@ decline_of() {
   esac
   echo "$step $code"
 }
+ago() { date -u -d "-$1 seconds" +%Y-%m-%dT%H:%M:%SZ; }
+late_check() {
+  [[ "$2" < "$(ago "$check_start_s")" ]] || return 0
+  deploy_plan "${to:0:12}" "deploy-plan: ${to:0:12} upgrade check has not started" "reason: check-not-started (asked for at $2, not started $check_start_s s later)
+commit: $to
+run: $1
+
+Every deploy of this head waits for it. Look for queued hosted runners or a GitHub outage; if GitHub lost the run, start one by hand: gh workflow run upgrade-snapshots.yml --ref main."
+}
+stalled() {
+  local first title number greens sha
+  [ -n "$any_at" ] && [[ "$any_at" < "$(ago "$stall_s")" ]] || return 0
+  first="$(git -C "$root" rev-list --first-parent "$last_any..$to" | tail -n 1)"
+  [ "$(git -C "$root" show -s --format=%ct "$first")" -lt $(($(date -u +%s) - stall_s)) ] || return 0
+  title="deploy-plan: nothing deployed since ${last_any:0:12} for 6 hours"
+  number="$(plan_issue "$title")" || stop "could not list the deploy-plan issues"
+  [ -z "$number" ] || return 0
+  greens="$(api "$repo/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100" | python3 -I -c '
+import json, sys
+for r in json.load(sys.stdin)["workflow_runs"]:
+    if r.get("conclusion") == "success":
+        print(r["head_sha"])' 2>/dev/null)" || stop "the ci runs answer has no workflow_runs list"
+  for sha in $(git -C "$root" rev-list --first-parent "$last_any..$to^"); do
+    grep -qx "$sha" <<<"$greens" || continue
+    [[ "$(cd "$root" && python3 -I check/ci_release_evidence.py needs-snapshots "$from" "$sha" 2>/dev/null)" =~ ^no(\ |$) ]] || continue
+    (cd "$root" && FBX_PILOT_RELEASE="$from" bash check/ci_release_evidence.sh "$sha") >/dev/null 2>&1 || continue
+    deploy_plan "${sha:0:12}" "$title" "reason: merges-outrun-deploys (each merge moves main's head before the one before it is deployed)
+live since $any_at: $last_any
+could have deployed: $sha, all its evidence is green
+main's head now: $to
+
+Nothing is wrong with the pilot. Hold merges until one head deploys."
+    return 0
+  done
+}
+waiting() { echo "WAIT $1"; stalled; exit 0; }
 ci_wait_or_fail() {
   local ci going green
   ci="$(api "$repo/actions/workflows/ci.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
@@ -98,8 +136,8 @@ for r in json.load(sys.stdin)["workflow_runs"]:
     if r.get("head_branch") == "main" and r.get("event") in ("push", "schedule", "workflow_dispatch"):
         print(r["status"], r.get("conclusion") or "none", r["id"])' 2>/dev/null)" || stop "the ci runs answer has no workflow_runs list"
   going="$(grep -vE '^completed ' <<<"$ci" | grep . | head -n 1 | sed 's/.* //')" || true
-  if [ -n "$going" ]; then echo "WAIT CI run $going on $to is still running; its end starts this workflow again"; exit 0; fi
-  if [ -z "$ci" ]; then echo "WAIT no CI run on main has started for $to yet"; exit 0; fi
+  if [ -n "$going" ]; then waiting "CI run $going on $to is still running; its end starts this workflow again"; fi
+  if [ -z "$ci" ]; then waiting "no CI run on main has started for $to yet"; fi
   green="$(grep -E '^completed success ' <<<"$ci" | head -n 1 | sed 's/.* //')" || true
   [ -n "$green" ] || stop "CI run $(head -n 1 <<<"$ci" | sed 's/.* //') on $to ended $(head -n 1 <<<"$ci" | cut -d' ' -f2); nothing is deployed, and a later green commit may deploy"
   stop "CI run $green on $to succeeded, but the $1 says no; its answer is in the run of check/ci_release_evidence.sh on this runner"
@@ -120,6 +158,7 @@ any=no
 last_any=""
 last_stack=""
 stack_at=""
+any_at=""
 live_kind=""
 resolved=no
 streak=yes
@@ -144,10 +183,8 @@ if s and s[0]["state"] == "inactive" and re.match(r"declined [a-z0-9-]+ at [A-Z0
         pass
 for x in s:
     if x["state"] == "success":
-        kind = ((x.get("description") or "").split(" ") + [""])[0]
-        print("success " + kind)
-        if kind == "stack":
-            print("stack-at " + (x.get("created_at") or ""))' 2>/dev/null)" || stop "the statuses of deployment $dep are not a list"
+        print("success " + ((x.get("description") or "").split(" ") + [""])[0])
+        print("success-at " + (x.get("created_at") or ""))' 2>/dev/null)" || stop "the statuses of deployment $dep are not a list"
     grep -qx declined <<<"$states" || any=yes
     if [ "$newest" = yes ] && ! grep -qx declined <<<"$states"; then
       newest=no
@@ -186,11 +223,13 @@ What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh
         *) streak=no ;;
       esac
     fi
+    at="$(sed -n 's/^success-at //p' <<<"$states" | head -n 1)"
     if [ -z "$last_any" ] && grep -q '^success' <<<"$states"; then
       last_any="$sha"
+      any_at="$at"
       if grep -qx 'success stack' <<<"$states"; then live_kind=stack; else live_kind=page; fi
     fi
-    if [ -z "$last_stack" ] && grep -qx 'success stack' <<<"$states"; then last_stack="$sha"; stack_at="$(sed -n 's/^stack-at //p' <<<"$states" | head -n 1)"; fi
+    if [ -z "$last_stack" ] && grep -qx 'success stack' <<<"$states"; then last_stack="$sha"; stack_at="$at"; fi
     if [ -n "$last_stack" ] && [ -n "$last_any" ]; then break 2; fi
   done 3<<<"$listed"
   page=$((page + 1))
@@ -378,9 +417,8 @@ if [ "$kind" = page ]; then
 fi
 
 second_red() {
-  local red url
-  url="${run_url%/actions/runs/*}/actions/runs"
-  red="$(awk -v u="$url" '$1 == "completed" && $2 != "success" { print "- " $2 ": " u "/" $4 }' <<<"$runs")"
+  local red
+  red="$(awk -v u="$runs_url" '$1 == "completed" && $2 != "success" { print "- " $2 ": " u "/" $4 }' <<<"$runs")"
   [ "$(wc -l <<<"$red")" -ge 2 ] || return 1
   echo "PLAN upgrade-check"
   deploy_plan "${to:0:12}" "deploy-plan: ${to:0:12} failed the upgrade check twice" "reason: upgrade-check (upgrade-snapshots did not end green on this head, nor did its one automatic second run; there is no third)
@@ -390,20 +428,39 @@ $red
 
 The way on is a pull request that removes the cause. If the runs show a fault of the runner or the network, start one more by hand on this head: gh workflow run upgrade-snapshots.yml --ref main. A green one lets the head deploy."
 }
+runs_url="${run_url%/actions/runs/*}/actions/runs"
+requests="$logs/upgrade-check-requests"
 stack_evidence() {
+  local unstarted asked listed line
   runs="$(api "$repo/actions/workflows/upgrade-snapshots.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
 import json, sys
 for r in json.load(sys.stdin)["workflow_runs"]:
     if r.get("head_branch") == "main" and r.get("event") in ("push", "workflow_dispatch"):
         print(r["status"], r.get("conclusion") or "none", r["event"], r["id"], r.get("updated_at") or "none", r.get("created_at") or "none")' 2>/dev/null)" || stop "the upgrade-snapshots runs answer has no workflow_runs list"
-  if grep -qvE '^(completed |$)' <<<"$runs"; then echo "WAIT upgrade-snapshots running"; exit 0; fi
+  unstarted="$(awk 'NF && $1 != "completed" && $1 != "in_progress" { r = $4 " " $6 } END { print r }' <<<"$runs")"
+  [ -z "$unstarted" ] || late_check "$runs_url/${unstarted% *}" "${unstarted#* }"
+  if grep -qvE '^(completed |$)' <<<"$runs"; then waiting "upgrade-snapshots running"; fi
+  : >> "$requests"
+  asked="$(awk -v t="$to" '$1 == t { print $2 }' "$requests")"
+  listed="$(awk '$3 == "workflow_dispatch"' <<<"$runs")"
+  if [ "$(grep -c . <<<"$asked")" -gt "$(grep -c . <<<"$listed")" ]; then
+    late_check "none that GitHub lists, though it took the request" "$(tail -n 1 <<<"$asked")"
+    waiting "upgrade-snapshots requested, not listed by GitHub yet"
+  fi
   set +e
   needs="$(cd "$root" && python3 -I check/ci_release_evidence.py needs-snapshots "$from" "$to" 2>/dev/null)"
   rc=$?
   set -e
   [ "$rc" = 0 ] || stop "check/ci_release_evidence.py needs-snapshots exited $rc"
   case "$needs" in
-    no | "no "*) say "snapshot evidence: no new run needed" ;;
+    no | "no "*)
+      say "snapshot evidence: no new run needed"
+      if [[ "$runs" == "completed success "* ]] && grep -qvE '^completed success ' <<<"$runs"; then
+        line="NOTE upgrade-check: the check on this commit ended red before it ended green: $(awk -v u="$runs_url" '{ s = $2 " " u "/" $4 (s ? ", then " s : "") } END { print s }' <<<"$runs")"
+        echo "$line"
+        notes="${notes:+$notes$'\n'}$line"
+      fi
+      ;;
     yes | "yes "*)
       if [ -n "$runs" ]; then
         read -r _ conclusion event run_id ended created <<<"$(head -n 1 <<<"$runs")"
@@ -419,8 +476,8 @@ for r in json.load(sys.stdin)["workflow_runs"]:
         fi
       fi
       gh workflow run upgrade-snapshots.yml --ref main >/dev/null 2>&1 || stop "could not start upgrade-snapshots on main"
-      echo "WAIT upgrade-snapshots started"
-      exit 0
+      echo "$to $(ago 0)" >> "$requests"
+      waiting "upgrade-snapshots started"
       ;;
     *) stop "check/ci_release_evidence.py needs-snapshots answered neither yes nor no" ;;
   esac
@@ -460,7 +517,7 @@ esac
 
 git -C "$root" fetch -q origin main 2>/dev/null || stop "git fetch origin main failed"
 now="$(git -C "$root" rev-parse refs/remotes/origin/main)"
-if [ "$now" != "$to" ]; then say "main moved from $to to $now while this run prepared; nothing was deployed, and the next run deploys the newer head"; exit 0; fi
+if [ "$now" != "$to" ]; then say "main moved from $to to $now while this run prepared; nothing was deployed, and the next run deploys the newer head"; stalled; exit 0; fi
 git -C "$root" checkout -q --detach "$to" 2>/dev/null || stop "could not check out $to"
 [ -z "$(git -C "$root" status --porcelain)" ] || stop "the checkout has changes; the rollout runs a clean checkout"
 

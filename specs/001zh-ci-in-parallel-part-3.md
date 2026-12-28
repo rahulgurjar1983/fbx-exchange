@@ -85,7 +85,7 @@ Push to `main`: `changes`, `docs`, `quick`. FULL runs nightly at 23:17 UTC and o
 Rule: commit T may be rolled out when T is on `main`, and the latest completed FULL run of `ci.yml`
 on `main` whose commit E is T or an ancestor of T succeeded with every FULL job green, and every path
 changed from E to T is class `docs` or `page` (the owner's class C), and the latest completed
-`upgrade-snapshots` run (`.github/workflows/upgrade-snapshots.yml`, scheduled or manual) on `main` whose
+`upgrade-snapshots` run (`.github/workflows/upgrade-snapshots.yml`, a push to `main` or manual) on `main` whose
 commit S is T or an ancestor of T succeeded with its `upgrade-snapshots` job green, and no path changed from
 S to T is a journal or snapshot format path. Otherwise dispatch FULL, or `gh workflow run upgrade-snapshots.yml --ref main`, on T
 first.
@@ -101,7 +101,9 @@ Since 2026-12-28 `upgrade-snapshots` is the rollback check (plan 1zv section 2a)
 `main` on a hosted runner, beside CI. It stays out of `ci.yml` because it judges a pair of releases: when the
 pilot moves, only this check runs again. A commit's snapshot digest holds the workflow file, so no run of the
 old 6-hour workflow covers a commit with the new one, or the reverse; and a green run ends the block of a red
-one on the same engine only when both the candidate and that run's commit hold the same workflow. The head's
+one on the same engine only when both the candidate and that run's commit hold the same workflow. A commit's
+own newest started run judges it; a run on another commit with the same digest counts only when it has none, so
+a later merge's check cannot stop a rollout under way and a twin's green does not clear a red. The head's
 own run is waited for even when older evidence covers it, since a red end after the rollout began would stop it
 at W8 with a halt. A red run gets one second run, then a `deploy-plan` issue; a second red never passes.
 
@@ -113,7 +115,7 @@ replay chunks) and `Cargo.lock` (the hashing and compression crates the encoding
 "from" commit (the commit the pilot runs), so it cannot tell whether this rollout changes a format; the rule
 asks it of every rollout instead, which is the smallest sound one: the snapshot rehearsal starts the release
 the pilot runs (`deploy/aws/pilot-release`) and then S, so a green run on S with no format path changed
-since covers T. Its cost is one rehearsal (up to 280 min) after a format change, before the daily run at 09:41 UTC. `check/ci_release_evidence.sh <sha>` answers `yes:`/`no:` with reasons (exit 0/1, 2 when the
+since covers T. Its cost is one rehearsal, at most 40 min, beside the merge's CI. `check/ci_release_evidence.sh <sha>` answers `yes:`/`no:` with reasons (exit 0/1, 2 when the
 API cannot answer), from `gh api`; its selftest runs it on recorded answers
 (`check/fixtures/ci_release_evidence/`, recorded 2026-12-03, varied in the selftest; the
 `upgrade-snapshots` runs are those answers with that workflow's path and job). Wiring it into
