@@ -22,6 +22,10 @@ TERMS_WORDS = [
     "second-factor key",
     "your orders and trades",
     "your IP address, in server logs",
+    "the IP addresses each of your API keys was used from",
+    "not a financial service",
+    "I did not sign up",
+    "If you are not signed in, write your email address in the message",
     "Send feedback",
 ]
 SIGN_UP_REFUSED = "too many sign-ups from your network; try again in an hour"
@@ -63,6 +67,8 @@ def terms_line_and_page(run):
     missing = [w for w in TERMS_WORDS if w not in text]
     if missing:
         b.fail(f"the terms page does not say: {missing}")
+    if "We cannot reply" in text:
+        b.fail("the terms page tells a visitor who is not signed in to tick a box that is not there")
     if page.locator("script").count():
         b.fail("the terms page carries a script")
     shoot(page, "terms")
