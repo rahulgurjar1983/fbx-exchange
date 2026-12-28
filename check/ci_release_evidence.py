@@ -589,12 +589,16 @@ def page_verdict(target, running):
         why.append(f"since {sha}, which the pilot's {name} runs, {len(names)} changed path(s), all files a page release may change")
     want = job_inputs(target)
     for run in page_runs(target):
-        said = f"ci.yml run {run['id']} ({run.get('event')}) on {run.get('head_sha')}"
+        event = run.get("event")
+        said = f"ci.yml run {run['id']} ({event}) on {run.get('head_sha')}"
+        if event != "pull_request" and event not in FULL_EVENTS:
+            why.append(f"{said} is neither a pull request nor a release run")
+            continue
         if run.get("conclusion") != "success":
             why.append(f"{said} ended {run.get('conclusion')!r}, not success")
             continue
         ended = job_ends(run)
-        wanted = PAGE_JOBS if run.get("event") == "pull_request" else WALK_JOBS
+        wanted = PAGE_JOBS if event == "pull_request" else WALK_JOBS
         not_green = [f"{j} {ended.get(j)}" for j in wanted if ended.get(j) != "success"]
         if not_green:
             why.append(f"{said} did not pass the page jobs: {', '.join(not_green)}")

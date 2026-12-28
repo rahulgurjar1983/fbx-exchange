@@ -328,7 +328,6 @@ jobs:
         run: |
           check/host_key_selftest.sh
           python3 -I check/daily_audit_selftest.py
-          python3 -I check/nightly_report_selftest.py
           python3 -I check/fuzz_journal_selftest.py
           check/ci_minio_stop_selftest.sh
           check/test_env_minio_log_selftest.sh
@@ -379,7 +378,8 @@ jobs:
             'python3 -I check/ci_release_evidence_selftest.py' \
             'check/ci_changes_selftest.sh' \
             'check/ci_deploy_class_selftest.sh' \
-            'python3 -I check/stack_release_selftest.py'
+            'python3 -I check/stack_release_selftest.py' \
+            'python3 -I check/nightly_report_selftest.py'
 
   docker-smoke:
     needs: changes

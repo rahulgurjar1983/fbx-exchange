@@ -114,7 +114,7 @@ stalled() {
   greens="$(api "$repo/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100" | python3 -I -c '
 import json, sys
 for r in json.load(sys.stdin)["workflow_runs"]:
-    if r.get("conclusion") == "success":
+    if r.get("head_branch") == "main" and r.get("event") in ("push", "workflow_dispatch") and r.get("conclusion") == "success":
         print(r["head_sha"])' 2>/dev/null)" || stop "the ci runs answer has no workflow_runs list"
   for sha in $(git -C "$root" rev-list --first-parent "$last_any..$to^"); do
     grep -qx "$sha" <<<"$greens" || continue

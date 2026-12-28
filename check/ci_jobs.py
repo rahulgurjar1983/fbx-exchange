@@ -501,12 +501,19 @@ def part_problems(jobs, name, root):
     script = root / PARTS_SCRIPT
     if not script.exists():
         return []
-    runs = [str(s.get("run", "")).strip() for j in jobs.values() if isinstance(j, dict) for s in j.get("steps") or [] if isinstance(s, dict) and "if" not in s]
+    runs = [(job_id, str(step.get("run", "")).strip()) for job_id, job in jobs.items() if isinstance(job, dict)
+            for step in job.get("steps") or [] if isinstance(step, dict) and "if" not in step]
     found = []
+    part_jobs = {}
     for part in PART.findall(script.read_text()):
-        times = runs.count(f"{PARTS_SCRIPT} {part}")
-        if times != 1:
-            found.append(f"{name}: {times} steps run exactly `{PARTS_SCRIPT} {part}`, not one, so a part of the script is lost or runs twice")
+        owners = [job_id for job_id, run in runs if run == f"{PARTS_SCRIPT} {part}"]
+        if len(owners) != 1:
+            found.append(f"{name}: {len(owners)} steps run exactly `{PARTS_SCRIPT} {part}`, not one, so a part of the script is lost or runs twice")
+            continue
+        job_id = owners[0]
+        if job_id in part_jobs:
+            found.append(f"{name} job {job_id}: runs the {part_jobs[job_id]} and {part} parts of {PARTS_SCRIPT}; each part needs its own job")
+        part_jobs[job_id] = part
     return found
 
 

@@ -911,7 +911,7 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
 
 **CI evidence, before W1.** W1 and W8 run `check/ci_release_evidence.sh <commit>` first and refuse
 the commit unless the latest FULL CI run on it, or on an ancestor with only docs and page changes
-since, is green in every job (plan 1zh part 3), and a snapshot run covers it. With `FBX_PILOT_RELEASE`
+since, is green in every required release job (plan 1zh part 3), and a snapshot run covers it. With `FBX_PILOT_RELEASE`
 set to the full commit the host runs, the same engine there also passes with no run. The script reads GitHub with `gh`, which takes the
 token from `gh auth login` or from `GH_TOKEN` (`set -a; . ~/.config/fbx/env-host-gh.env; set +a`),
 and resolves the repository from this checkout's `origin`. When GitHub cannot be reached, W1 and W8
@@ -924,21 +924,19 @@ gh run watch --repo rahulgurjar1983/fbx-exchange <run id> --exit-status
 check/ci_release_evidence.sh "$(git rev-parse HEAD)"
 ```
 
-`--ref main` runs `main`'s head, so the commit to deploy is `main`'s head when the run starts. The
-nightly run, which also runs the suites of class `deep` and opens an issue when one is red, is not
-release evidence. To roll out without evidence anyway,
-set `FBX_ROLLOUT_WITHOUT_EVIDENCE="<why>"` for W1 and W8; the step records `"evidence":"override"`,
+`--ref main` runs `main`'s head, so the commit to deploy is `main`'s head when the run starts. Push
+and manual runs supply release evidence and can wake the deploy job when they pass. The nightly
+run includes the suites of class `deep` and its reporter opens an issue when a job is red. To roll
+out without evidence, set `FBX_ROLLOUT_WITHOUT_EVIDENCE="<why>"` for W1 and W8; the step records `"evidence":"override"`,
 the reason and the script's answer in its `begin` line.
 
 **The upgrade is part of that evidence (plan 1zv).** `upgrade-snapshots` upgrades the release the
 pilot runs to the commit and rolls it back, on every push to `main`. The nightly job
-`upgrade-rehearsal` tests that check itself: it builds the release the pilot runs, named by the one commit in
-`deploy/aws/pilot-release`, and the commit under test, starts the first on volumes, stops it with
-the volumes kept, starts the second on them, and compares 15 named checks, then plants six breaks
-and needs each red. Only a pull request that changes it runs it before the merge. Automatic deploys record the live release as GitHub
-deployments, not in this file, so it can name an older release than the pilot runs; to rehearse from
-the live one, change it in a pull request of its own (docs class, no other job runs). To run it by
-hand on an idle box: `python3 -I check/upgrade_rehearsal.py --plants` (not between 10:30 and 13:30 AEDT).
+`upgrade-rehearsal` tests that check itself. It builds the live stack release and the commit under
+test, starts the first on volumes, stops it with the volumes kept, starts the second on them and
+compares 15 named checks, then plants six breaks and requires each to fail. It reads the live
+release from successful pilot stack deployments and uses `deploy/aws/pilot-release` before the first
+deployment. Run `python3 -I check/upgrade_rehearsal.py --plants` to rehearse on an idle box.
 
 ### Automatic deploys: every merge to main deploys itself
 
