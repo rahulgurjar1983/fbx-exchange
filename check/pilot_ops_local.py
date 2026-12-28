@@ -331,7 +331,8 @@ def run(stack, tmp, keys):
     told = "\n".join(op.said)
     shown = [line for line in told.splitlines() if re.search(r"[A-Za-z0-9._+-]+@[A-Za-z0-9-]+\.[A-Za-z]", line)]
     if shown or any(user["address"].split("@")[0] in told for user in (mallory, bob)):
-        k.fail(f"an operator command printed an address: {shown[:3]}")
+        masked = [re.sub(r"[A-Za-z0-9._+-]+@[A-Za-z0-9-]+\.[A-Za-z]+", "<address>", line) for line in shown[:3]]
+        k.fail(f"an operator command printed an address: {masked or 'a known account address'}")
     print("PASS: no command printed an email address", flush=True)
 
 
