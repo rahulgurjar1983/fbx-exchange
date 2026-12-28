@@ -245,8 +245,8 @@ pub const OPEN_WINDOW: Duration = ms(3_600_000);
 pub const OPEN_REGISTRATIONS_PER_UNIT: u32 = 5;
 /// Registration submissions per IPv6 /48 in `OPEN_WINDOW`, with registration open.
 pub const OPEN_REGISTRATIONS_PER_WIDE: u32 = 20;
-/// Emailed verification codes per email address in `OPEN_WINDOW`: a registration and each
-/// request for a new code count one.
+/// Emailed verification codes per email address in `OPEN_WINDOW`: a registration, each request
+/// for a new code and each code a sign-in sends count one.
 pub const OPEN_EMAILS_PER_ADDRESS: u32 = 5;
 /// Emailed verification codes per address unit in `OPEN_WINDOW`.
 pub const OPEN_EMAILS_PER_UNIT: u32 = 15;
@@ -254,8 +254,12 @@ pub const OPEN_EMAILS_PER_UNIT: u32 = 15;
 pub const OPEN_EMAILS_PER_WIDE: u32 = 60;
 /// New registrations the whole exchange takes in one UTC day, with registration open.
 pub const OPEN_REGISTRATIONS_PER_DAY: u32 = 200;
-/// Verification emails the whole exchange asks for in one UTC day, with registration open.
+/// Verification emails strangers ask for in one UTC day, with registration open: a registration,
+/// each signed-out request for a new code and each code a sign-in sends count one.
 pub const OPEN_EMAILS_PER_DAY: u32 = 1_000;
+/// Verification emails signed-in testers ask for in one UTC day by changing their address, with
+/// registration open.
+pub const OPEN_TESTER_EMAILS_PER_DAY: u32 = 100;
 /// Faucet claims the whole exchange pays in one UTC day, whatever the accounts.
 pub const FAUCET_CLAIMS_PER_DAY: u32 = 500;
 /// The window of the faucet's per-network limit.

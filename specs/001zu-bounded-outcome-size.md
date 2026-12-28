@@ -248,7 +248,18 @@ At 20 orders an account, 10,000 / 20 = 500 accounts fill the book. Open sign-up 
 `FAUCET_CLAIMS_PER_DAY` = 500 claims a day across the exchange, so filling the book with new
 accounts takes at least three days of the whole sign-up allowance, against one day at 200 orders
 an account. Check: `grep -n "OPEN_REGISTRATIONS_PER_DAY\|FAUCET_CLAIMS_PER_DAY" crates/fbx-budget/src/lib.rs`
-and `python3 -c 'n=10000//20; print(n, -(-n//200))'` (prints `500 3`).
+and `python3 -c 'n=10000//20; print(n, -(-n//200))'` (prints `500 3`). The
+owner chose as many users as possible (2026-12-29), so the 200 stay.
+
+**The day's emailed codes (issue #619).** Every emailed code counts against the limits before Kratos
+is asked: per address (5 an hour), per network (15 an hour, 60 for an IPv6 /48) and per day. What
+strangers ask for shares `OPEN_EMAILS_PER_DAY` = 1,000. A signed-in tester's change of address counts
+apart (`OPEN_TESTER_EMAILS_PER_DAY`, 100), only once it is allowed, so strangers cannot stop it.
+With an invite list nothing here is counted. A place comes back when Kratos answers that it sent
+nothing; a lost answer keeps it. A request for an address with no account sends no mail: its place
+in the day comes back after the answer, which does not change. Over a limit no answer tells whether
+an address has an account, and a verified address still signs in with its password. A registration or
+verification submission carries only its flow's own fields, in lower case, else 400 `body`.
 
 This slows a deliberate fill; it does not stop one. A per-account share of the book, or room kept
 for the operator's own orders, is out of scope here and is needed before real money.
