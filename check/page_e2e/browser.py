@@ -3216,7 +3216,7 @@ def history_filter_and_search(page, opened):
     want = history_matches(pairs, market, "Fills", str(order))
     history_narrowed(page, len(entries), want)
     opener = entry_button(page, f"Fill of order {order}:")
-    expect(opener).to_have_count(len(want))
+    expect(opener).to_have_count(sum(t.startswith(f"Fill of order {order}:") for t in want))
     opener.first.focus()
     page.keyboard.press("Enter")
     dialog = receipt(page, order)
