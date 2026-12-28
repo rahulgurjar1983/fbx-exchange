@@ -492,6 +492,18 @@ def engine_cases(p):
         ("no", host, later, covered_by(old_red, green_on(78, page, ended=FRESHER)), same[1:])]
     yield "a_stale_green_run_does_not_stop_the_same_engine", [("no", host, page, covered_by(green_on(79, host, ended=STALE)), ["36 h", *same[1:]])]
     other = p.touched(host, "crates/fbx-server/src/lib.rs")
+    twin, own = p.touched(other, "README.md"), green_on(81, other)
+    moved = green_on(81, page, upgrade_from=other)
+    yield "a_twins_red_does_not_stop_a_rollout_with_its_own_green", [
+        *(("no", host, other, covered_by(own, green_on(82, twin, ended=FRESHER, conclusion=c, job=c)), ["run 81", f"upgraded from {host}"]) for c in ("failure", "cancelled")),
+        ("no", host, page, covered_by(moved, green_on(82, p.touched(page, "README.md"), ended=FRESHER, conclusion="failure")), same[1:])]
+    yield "a_later_merge_this_clone_does_not_have_does_not_stop_a_rollout_with_its_own_green", [
+        ("no", host, other, covered_by(own, green_on(82, ELSEWHERE, ended=ended)), ["run 81"]) for ended in (FRESHER, FUTURE)]
+    yield "two_reds_are_not_cleared_by_a_twins_green", [
+        ("yes", host, sha, covered_by(*(green_on(n, sha, ended=ended, conclusion="failure", job="failure", event=event) for n, event in ((83, "push"), (84, "workflow_dispatch"))),
+                                      green_on(85, p.touched(sha, "README.md"), ended=FRESHER)), [sha, "failure"]) for sha in (other, page) for ended in (FRESH, STALE)]
+    yield "an_older_twin_ending_red_does_not_undo_the_heads_green", [
+        ("no", host, twin, covered_by(green_on(86, other, ended=FRESHER, conclusion="failure", job="failure"), green_on(87, twin)), ["run 87"])]
     yield "a_green_run_from_another_release_does_not_stop_the_same_engine", [("no", host, page, covered_by(green_on(80, page, upgrade_from=other)), [other, *same[1:]])]
 
 

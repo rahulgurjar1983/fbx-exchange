@@ -489,6 +489,9 @@ def the_release_check_is_the_rollback_alone():
     offered = subprocess.run([sys.executable, "-I", str(HERE / "upgrade_rehearsal.py"), "--help"], capture_output=True, text=True, check=False).stdout
     need("--rollback" in offered and "--prune" in offered and "--snapshots" not in offered and "--switch" not in offered,
          f"the rehearsal offers --rollback and --prune, and no longer --snapshots (U17-U22) or --switch (U23-U27): {offered[:400]}")
+    readme = (ROOT / "README.md").read_text()
+    copied = [i for i in ur.ROLLBACK_CHECK_IDS if re.search(rf"\b{i}\b", wf + readme)]
+    need(not copied, f"the rollback check's ids are listed in ROLLBACK_NAMES alone, so a new one leaves no stale range in the workflow or the README: {copied}")
     need("upgrade_rehearsal_selftest.py" not in wf, "the workflow leaves this selftest to ci.yml's upgrade-rehearsal job, so ci.yml is not a snapshot input")
     need('python3 -I check/upgrade_rehearsal.py --plants --from "$FBX_UPGRADE_FROM"' in job, "ci.yml's upgrade-rehearsal job upgrades from the release the pilot's last stack deployment names")
     notice = 'echo "::notice title=upgrade-from::$from"'
