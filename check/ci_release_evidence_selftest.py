@@ -332,7 +332,8 @@ def covered_by(*made):
 
 
 def needs_cases(p):
-    host = base = HOST["sha"] = p.base
+    base = p.base
+    host = HOST["sha"] = p.touched(base, "crates/fbx-io/src/lib.rs")
     on_base = covered_by(green_on(70, base))
     for what, paths in (("a docs-only change", ["README.md", "docs/pilot-runbook.md"]),
                         ("a CI change outside the snapshot run", [".github/workflows/ci.yml", "check/page_contrast.py"]),
@@ -399,6 +400,61 @@ def needs_cases(p):
     yield "an annotation with another title does not name the release", "yes", host, page, covered_by(
         (lambda m: (m[0], m[1], {85: [note(host, title="something-else")]}))(green_on(85, base))), ["upgrade-from"]
     yield "a fresh run on a commit this clone does not have", "error", host, page, covered_by(green_on(80, ELSEWHERE)), []
+
+
+ENGINE_MEMBERS = (
+    *(f"crates/fbx-{c}/{f}" for c in ("api", "budget", "core", "io", "journal", "server") for f in ("src/lib.rs", "Cargo.toml")),
+    "crates/fbx-api/src/main.rs", "crates/fbx-api/src/http.rs", "crates/fbx-api/src/service.rs", "crates/fbx-api/src/launch_terms.rs", "crates/fbx-api/build.rs",
+    "crates/fbx-io/build.rs", "crates/fbx-io/migrations/V1__journal.sql", "crates/fbx-api/migrations/V1__api_keys.sql", "Cargo.toml", "Cargo.lock", "Dockerfile",
+    ".dockerignore", "rust-toolchain.toml", "check/production_binary.sh", "check/switch_fixture.json", "deploy/fbx-chronyc", "deploy/compose.yaml",
+    "deploy/snapshot/apt-snapshot", "deploy/postgres/Dockerfile", "deploy/aws/pilot-settings.json", "deploy/aws/compose.pilot.yaml",
+    "deploy/aws/ansible/pilot-phase.yml", "deploy/aws/ansible/pilot-inputs.yml")
+NOT_ENGINE = ("README.md", "deploy/front/site/app.css", "deploy/front/Dockerfile", "check/upgrade_rehearsal.py", "deploy/aws/pilot-rollout.sh", WORKFLOW,
+              "crates/fbx-verifier/src/lib.rs", "crates/fbx-server/tests/writer.rs")
+
+
+def engine_cases(p):
+    host = HOST["sha"] = p.base
+    none, same = snapshot_answers([], {}), ["no completed upgrade-snapshots run", f"the same engine as the host's {host}"]
+    page = p.touched(host, *NOT_ENGINE)
+    allowed = ("no", host, page, none, same)
+    yield "a_page_and_tooling_change_needs_no_run_when_the_host_holds_the_same_engine", [allowed]
+    for path in ENGINE_MEMBERS:
+        yield f"a_change_to_{path}_is_another_engine", [
+            ("yes", host, p.plant(host, {path: p.text(host, path) + "# planted\n"}), none, ["no completed upgrade-snapshots run", f"another engine: {path} differ"])]
+    for crate in ("fbx-io", "fbx-api"):
+        path = f"crates/{crate}/migrations/V999__planted.sql"
+        yield f"a_new_migration_of_{crate}_is_another_engine", [("yes", host, p.plant(host, {path: "SELECT 1;\n"}), none, [f"another engine: {path} differ"])]
+    source, build = "crates/fbx-server/src/lib.rs", p.text(host, "Dockerfile")
+    for name, broken, said in (
+            ("an_unreadable_lock", {"Cargo.lock": "not a lock [\n"}, "Cargo.lock or a crate's Cargo.toml cannot be read"),
+            ("a_crate_the_lock_does_not_place", {"crates/fbx-new/Cargo.toml": "[package]\nname = \"fbx-new\"\n"}, "do not place"),
+            ("a_file_included_by_a_computed_name", {source: p.text(host, source) + "const X: &str = include_str!(concat!(\"a\", \"b\"));\n"}, source),
+            ("an_image_that_copies_the_whole_tree", {"Dockerfile": build + "COPY . /all\n"}, "Dockerfile"),
+            ("an_image_that_builds_two_packages", {"Dockerfile": build.replace(" -p fbx-api ", " -p fbx-api -p fbx-verifier ")}, "Dockerfile")):
+        both = p.plant(host, broken)
+        yield f"{name}_is_not_the_same_engine", [("yes", both, p.touched(both, "README.md"), none, ["cannot be compared", said])]
+    yield "a_host_release_this_clone_does_not_have_is_not_the_same_engine", [("yes", ELSEWHERE, page, none, ["cannot be compared"])]
+    later = p.touched(page, "deploy/front/site/app.js")
+    for name, target, red in (("a_red_covering_run", page, green_on(77, page, conclusion="failure", job="failure")),
+                              ("a_covering_run_with_a_red_job", page, green_on(77, page, job="failure")),
+                              ("a_red_run_on_the_candidate_that_ended_40_h_ago", page, green_on(77, page, ended=STALE, conclusion="failure", job="failure")),
+                              ("a_red_run_before_a_page_change", later, green_on(77, page, conclusion="failure", job="failure")),
+                              ("a_covering_run_that_names_no_release", page, green_on(77, page, upgrade_from=[])),
+                              ("a_covering_run_from_the_future", page, green_on(77, page, ended=FUTURE))):
+        yield f"{name}_blocks_even_on_the_same_engine", [allowed, ("yes", host, target, covered_by(red), ["run 77"])]
+    red = green_on(77, page, conclusion="failure", job="failure")
+    yield "a_newer_green_run_on_the_same_engine_ends_the_block_of_a_red_one", [("no", host, later, covered_by(red, green_on(78, host, ended=FRESHER)), same[1:])]
+    yield "a_stale_green_run_does_not_stop_the_same_engine", [("no", host, page, covered_by(green_on(79, host, ended=STALE)), ["36 h", *same[1:]])]
+    other = p.touched(host, "crates/fbx-server/src/lib.rs")
+    yield "a_green_run_from_another_release_does_not_stop_the_same_engine", [("no", host, page, covered_by(green_on(80, page, upgrade_from=other)), [other, *same[1:]])]
+
+
+def engine_gate(p):
+    target = p.touched(p.base, "deploy/front/site/app.css")
+    answer = answers(recorded_with(full_run(1, target)), {1: jobs(1, target)}, {(target, target): compare("identical")}, target=target, snapshots=([], {}, {}))
+    for host, want in ((p.base, "yes"), (None, "no"), (p.base[:12], "no"), (p.touched(p.base, "crates/fbx-core/src/lib.rs"), "no"), (ELSEWHERE, "no")):
+        yield want, target, answer, {} if host is None else {"FBX_PILOT_RELEASE": host}
 
 
 def gate_cases(p):
@@ -468,6 +524,19 @@ def main():
             if not ok:
                 fails += 1
                 print(f"FAIL needs-snapshots, {what}: {got}, want {want} naming {named}: {text[-700:]}")
+        for name, steps in engine_cases(p):
+            total += 1
+            wrong = [f"{got}, want {want} naming {named}: {text[-500:]}" for want, source, target, answer, named in steps
+                     for got, text in [decide(tree, source, target, answer)] if got != want or not all(n in text for n in named)]
+            if wrong:
+                fails += 1
+                print(f"FAIL {name}: {'; '.join(wrong)}")
+        for want, target, answer, env in engine_gate(p):
+            total += 1
+            r = run(tmp, answer, [target], script=p.script, extra=env)
+            if {"yes": 0, "no": 1}[want] != r.returncode or not r.stdout.startswith(f"{want}: "):
+                fails += 1
+                print(f"FAIL the_gate_uses_the_same_engine_only_with_a_named_host, {env}: exit {r.returncode}, want {want}: {r.stdout.strip()[-400:]} {r.stderr.strip()[-400:]}")
         for what, want, target, answer, env in gate_cases(p):
             total += 1
             r = run(tmp, answer, [target], script=p.script, extra=env)
@@ -487,7 +556,7 @@ def main():
     if fails:
         sys.exit(f"{fails} of {total} cases failed")
     print(f"PASS: ci_release_evidence.sh says yes only for a target on main whose latest FULL run on it or an ancestor is green in every FULL job, "
-          f"with only docs and page paths changed since, and whose newest upgrade-snapshots run on a commit with the same snapshot inputs digest is green and ended within 36 h; needs-snapshots says no only then, and only when the host runs the release that run upgraded from or one with the same inputs; yes otherwise, and fails on a broken API answer, a missing commit or bad arguments ({total} cases, recorded API answers, planted commits on this checkout's HEAD)")
+          f"with only docs and page paths changed since, and whose newest upgrade-snapshots run on a commit with the same snapshot inputs digest is green and ended within 36 h; needs-snapshots says no only then, and only when the host runs the release that run upgraded from or one with the same inputs, or when no run is usable, none on the candidate's engine is red and the host's release holds the same engine, which the gate asks only with FBX_PILOT_RELEASE; yes otherwise, and fails on a broken API answer, a missing commit or bad arguments ({total} cases, recorded API answers, planted commits on this checkout's HEAD)")
 
 
 if __name__ == "__main__":

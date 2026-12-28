@@ -297,6 +297,7 @@ if __name__ == "__main__":
         print(p.read_text().strip() if p.exists() else "no no journal or snapshot format path changed")
         sys.exit(0)
     if len(args) == 1 and sha.fullmatch(args[0]):
+        (fake / "gate-release").write_text(os.environ.get("FBX_PILOT_RELEASE", "none"))
         p = fake / "evidence"
         yes = (p.read_text().strip() if p.exists() else "yes") == "yes"
         print(("yes: " if yes else "no: ") + "the stand-in's answer")
@@ -1203,6 +1204,15 @@ def evidence_pending_or_failed(tmp):
     return problems
 
 
+def the_gate_is_given_the_pilots_release(tmp):
+    r = Rig(tmp / "gate-release")
+    rc, out = r.go()
+    given = r.tmp / "fake" / "gate-release"
+    if rc != 0 or not given.is_file() or given.read_text() != r.release:
+        return [f"the evidence gate should be asked with FBX_PILOT_RELEASE, the release the pilot runs, {r.release}: {rc} {given.read_text() if given.is_file() else 'not asked'} {out[-300:]}"]
+    return []
+
+
 def stack_success(tmp):
     problems = []
     r = Rig(tmp / "stack")
@@ -1766,7 +1776,7 @@ CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ances
          a_declined_rollout_opens_no_halt_and_the_next_run_retries, three_declines_in_a_row_open_one_notice_and_still_retry,
          a_failure_after_the_play_still_opens_a_blocking_halt, a_decline_does_not_become_the_pilots_release, a_decline_keeps_a_person_resolved_failure_resolved,
          a_head_that_keeps_declining_backs_off, a_real_rollout_declined_at_c1_is_retried_by_the_next_run,
-         stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
+         the_gate_is_given_the_pilots_release, stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
          page_state_after_a_resolved_failure, desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
          workflow_reads_only_main, the_workflow_has_no_accept_input,
          integration_with_the_real_interfaces, integration_reviewed_stop_deploys_with_notes)
