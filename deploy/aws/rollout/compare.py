@@ -235,8 +235,8 @@ def judge(directory, spec, budget):
         j.fail("restarts", f"RestartCount {fact(fac_a, 'exchange_restarts')}, want 0")
     bound = budget_seconds(budget)
     serve = fact(fac_a, "serve_seconds")
-    if fact(fac_a, "watch_done") != "1":
-        j.fail("serve", "the watcher had not finished, so the time to serve is unknown")
+    if serve is None and fact(fac_a, "watch_done") != "1":
+        j.fail("serve", "the watcher saw no first /v1/markets 200 from the new exchange and had not finished, so the time to serve is unknown")
     elif serve is None:
         j.fail("serve", "time to serve not measured: the watcher logged no first /v1/markets 200 from an exchange started after the unit left active")
     elif fact(fac_a, "serve_started") != fact(fac_a, "exchange_started"):
