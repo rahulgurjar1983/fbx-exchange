@@ -577,6 +577,7 @@ class Sim:
         r.project, r.exchange, r.ticks, r.stack = "p", "p-exchange-1", 10_000_000, SimpleNamespace(env=None, base="b")
         r.env, r.hosted, r.settings = {"FBX_SEAL_INTERVAL_MS": "500", "FBX_COMPRESSED_SNAPSHOTS": "true"}, self.clock, {"from": True, "to": False}
         r.gone, r.repeats, r.rest, r.up, r.log_bad, r.margins = [], [], None, True, [], {}
+        r.ran, r.rejections = "from", []
         r.clock, r.monotonic, r.sleep, r.say = self.clock.wall, self.clock.uptime, self.sleep, lambda *a: None
         r.compose, r.psql, r.v1, r.raw = self.compose, self.psql, self.v1, self.raw
         r.users = {name: {"client": name, "account": name, "address": name, "password": "p", "secret": "s", "step": 1} for name in ur.LABELS}
@@ -632,7 +633,7 @@ class Sim:
         elif name == "forgets":
             self.gone = dict.fromkeys(self.gone, "unknown_order")
         self.restarts, self.fault = {"crashed": "1", "refuses": "4"}.get(name, "0"), name
-        self.log += ["ERROR boom"] if name == "logs" else []
+        self.log += {"logs": ["ERROR boom"], "snaps": ["fbx-exchange: records snapshot failed: storage: timed out", "fbx-exchange: records snapshot works again"]}.get(name, [])
 
     def docker(self, verb, *argv, timeout=600, input=None):
         a, out = parsed([x.replace("-m", "--m", 1) if x.startswith("-m") else x for x in argv], options="--filter --format -f --tail --mindepth --maxdepth"), ""
@@ -672,6 +673,15 @@ class Sim:
         self.write(kind, who, order=order)
 
     def v1(self, who, method, path, body=None):
+        status, answer = self.answer(who, method, path, body)
+        if self.r.env["FBX_COMPRESSED_SNAPSHOTS"] == "false" and self.fault in ("adds", "drops"):
+            answer = copy.deepcopy(answer)
+            for row in answer.get("entries", answer.get("orders", [answer] if path == "/v1/balance" else [])):
+                for part in (row, row.get("body", row)):
+                    part.update(added={"nested": [1]}) if self.fault == "adds" else part.pop("lots" if "entries" in answer else "usdt", None)
+        return status, answer
+
+    def answer(self, who, method, path, body):
         order = int(path.rsplit("/", 1)[1]) if re.search(r"/\d+$", path) else None
         if path == "/v1/session":
             return (500, {}) if self.fault == "locks" and who == "guest" else (200, {"account": who})
@@ -683,6 +693,8 @@ class Sim:
             for lapsed in [o for o, v in self.live.items() if v[3] == "ioc"]:
                 self.end(lapsed, "already_expired", "order_expired")
             return 200, {"orders": [{"id": o, "lots": v[2]} for o, v in self.live.items() if v[0] == who]}
+        if path == "/v1/faucet":
+            return (200, {}) if self.write("faucet_credit", who) else None
         if method == "POST":
             key = (who, body["client_id"])
             if key not in self.answers:
@@ -719,8 +731,8 @@ class Sim:
                 mock.patch.object(ur, "judge_rollback", lambda f: setattr(self, "facts", f) or judge(f)):
             r.orders(1)
             first = r.begin("the old release, before its hour", hour=True, reject=True)
-            need(first["changed"] == [] and first["crossed"].get("order_rejected") == 1 and r.place("dave", 1, "buy", 1)[:2] == (409, "funds"),
-                 f"the first start replays the journaled rejection and still gives its reason: {first}")
+            need(first["changed"] == [] and first["crossed"].get("order_rejected") == 3 and [why for _, why in r.rejections] == ["funds", "collar", "self_trade"]
+                 and all(r.place(*again)[:2] == (409, why) for again, why in r.rejections), f"the first start replays the journaled rejections and still gives each reason: {first}")
             r.old_snapshot = first["wrote"]
             r.orders(2)
             r.upgraded = r.begin("the upgrade", {"fbx-exchange": "new"}, "to")
@@ -735,7 +747,7 @@ def a_whole_rollback_is_rehearsed():
     acts = "".join({"stop": "S", "up": "U"}.get(e[0], "T" if " date " in e else "") for e in whole.events)
     need(acts == "STUU" + "SUU" * 3 + "STUU" + "SUU" + "T", f"each step comes after a stop and before the next start, and the last one sets the clock back: {acts}")
     for fault, want in (("misfiles", ["U33", "U34"]), ("refuses@3", ["U37", "U38"]), ("refuses@4", ["U33", "U34", "U35", "U36", "U38"]), ("refuses@6", ["U35", "U36", "U38"]),
-                        ("crashed@4", ["U33", "U39"]), ("logs@5", ["U39"]), ("forgets@3", ["U33", "U35", "U37"]), ("pays@6", ["U35"]), ("edits@3", ["U37"]), ("locks@3", ["U38"])):
+                        ("crashed@4", ["U33", "U39"]), ("logs@5", ["U39"]), ("snaps@5", ["U39"]), ("adds", []), ("drops", ["U33", "U35", "U37"]), ("forgets@3", ["U33", "U35", "U37"]), ("pays@6", ["U35"]), ("edits@3", ["U37"]), ("locks@3", ["U38"])):
         sim = Sim(fault)
         got = sim.rehearse()
         need(got == want and ("refuses" in fault) == ("RestartCount 4; its last lines: fbx-exchange: the writer" in sim.out.getvalue()), f"an exchange that {fault} its start: red {got}, want {want}")
@@ -743,6 +755,8 @@ def a_whole_rollback_is_rehearsed():
             ("a start from the launch", ["U33"], lambda f: f["stages"]["forward"].update(line="start: from the launch, 0 passed over; compressed snapshots off")),
             ("a late start of the new release", ["U33"], lambda f: f["stages"]["next_hour"].update(served_s=61.0)),
             ("a replay that crossed no modify", ["U37"], lambda f: f["stages"]["own"]["crossed"].pop("order_modified")),
+            ("a replay that crossed no new user", ["U37"], lambda f: f["stages"]["own"]["crossed"].pop("account_opened", None)),
+            ("a replay that crossed no faucet claim", ["U33"], lambda f: f["stages"]["forward"]["crossed"].pop("faucet_credit", None)),
             ("a replay that crossed no downtime", ["U37"], lambda f: f["stages"]["own"]["crossed"].pop("seal_skipped")),
             ("a chain gap", ["U36"], lambda f: f.update(chain_after=f["chain_after"].replace("gaps=0", "gaps=1"))),
             ("journal rows lost", ["U36"], lambda f: f.update(chain_after="count=1 max=1 gaps=0 bad_hash=0 bad_prev=0")),
@@ -753,12 +767,28 @@ def a_whole_rollback_is_rehearsed():
         need(got == want, f"{what}: red {got}, want {want}")
 
 
+def only_the_older_releases_fields_are_compared():
+    entry = lambda **more: {"kind": "fill", "body": {"lots": 1, "legs": [{"price": 5}]}, **more}
+    seen = lambda *entries, balance=5: {"alice": {"history": list(entries), "balance": {"usdt": balance}}}
+    nested = lambda leg: entry(body={"lots": 1, "legs": [leg]})
+    older = seen(entry())
+    for what, newer, fits in (("a field added to an entry", seen(entry(note="x")), True), ("a field added deep inside one", seen(nested({"price": 5, "fee": 1})), True),
+                              ("the same answer", seen(entry()), True), ("a field removed", seen({"kind": "fill"}), False), ("a field removed deep inside", seen(nested({})), False),
+                              ("a field changed", seen(entry(kind="other")), False), ("a field changed deep inside", seen(nested({"price": 6})), False),
+                              ("an entry more", seen(entry(), entry()), False), ("an entry lost", seen(), False), ("a changed balance", seen(entry(), balance=6), False)):
+        for held, found, side in ((older, newer, "held"), (newer, older, "found")):
+            got = ur.state_changes(held, found, side)
+            need((not got) == fits, f"{what} by the newer release, the older one {side}: {got}")
+    need(ur.state_changes(older, seen(entry(note="x"))), "a field that appears between two starts of one release is a change")
+
+
 def every_kind_the_pilot_can_write_is_named():
     migrations = sorted((ROOT / "crates" / "fbx-io" / "migrations").glob("V*.sql"), key=lambda p: int(re.match(r"V(\d+)", p.name).group(1)))
     text = [p.read_text() for p in migrations]
     known = {kind for t in text for block in re.findall(r"INTO public\.record_kind \(kind\) VALUES([^;]*)", t) for kind in re.findall(r"\('(\w+)'\)", block)}
     second = set(re.findall(r"'(\w+)'", [m for t in text for m in re.findall(r"f = '2' OR k NOT IN \(([^)]*)\)", t)][-1]))
-    need(known - second == ur.PILOT_KINDS, f"PILOT_KINDS is the database's kinds less those of record format 2 alone: {sorted((known - second) ^ ur.PILOT_KINDS)}")
+    known -= second | {"request_queued"}
+    need(known == ur.PILOT_KINDS, f"PILOT_KINDS is the database's kinds less those of record format 2 alone and request_queued, which the server's one step from seal to outcome never writes: {sorted(known ^ ur.PILOT_KINDS)}")
 
 
 def no_command_of_the_clock_reaches_this_machine():
@@ -875,6 +905,7 @@ def main():
     plant("a lost session", ["U8", "U9"], lose_session)
     plant("a lost open order", ["U10"], lose_order)
     plant("a changed balance", ["U11"], change_balance)
+    plant("a field added to each open order and balance", [], lambda b, a, f: [u["balance"].update(added="1") or [o.update(added=1) for o in u["orders"]["orders"]] for u in a["users"].values()])
     plant("sign-up left open", ["U14"], open_signup)
     plant("a public operator listener", ["U15"], public_listener)
     plant("a removed migration version", ["U5"], lambda b, a, f: a.update(refinery_journal="1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,21"))
@@ -923,6 +954,7 @@ def main():
     for name, cases, what in (("STARTS", (a_whole_rollback_is_rehearsed, the_clock_is_never_set_while_the_exchange_runs, main_wires_the_rollback),
                                "the old release never starts from its own snapshot over the new one's records"),
                               ("PILOT_KINDS", (every_kind_the_pilot_can_write_is_named,), "a kind no replay crossed is passed over in silence"),
+                               ("fits", (only_the_older_releases_fields_are_compared,), "a harmless added field blocks every deploy"),
                               ("HostedClock", (the_clock_is_restored_when_a_stage_dies, the_total_step_is_bounded), "the hours are waited for, not stepped under rules"),
                               ("pilot_compressed", (each_release_runs_in_its_own_pilot_settings,), "each release's own deploy/aws/pilot-settings.json is never read")):
         for case in cases if hasattr(ur, name) else (lambda: need(False, f"upgrade_rehearsal has no {name}: {what}"),):
