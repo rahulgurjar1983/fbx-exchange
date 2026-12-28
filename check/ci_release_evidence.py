@@ -46,7 +46,7 @@ QUOTED = re.compile(r"""["']([^"'\n]+)["']""")
 RUST_READS = re.compile(r"""\b\w*(?:include|embed)\w*!\s*[(\[{]\s*b?r?#*"([^"]*)"|#\[path\s*=\s*"([^"]*)"\]""")
 RUST_COMPUTED = re.compile(r"""\binclude(?:_str|_bytes)?!\s*+[(\[{]\s*+(?!b?r?#*")""")
 ENGINE_FILES = ("Cargo.toml", "Cargo.lock", "Dockerfile", ".dockerignore", "rust-toolchain.toml")
-ENGINE_SETTINGS = re.compile(r"deploy/aws/(?:pilot-settings\.json|compose\.[^/]+\.yaml|ansible/pilot-(?:phase|inputs)\.yml)")
+ENGINE_SETTINGS = re.compile(r"deploy/aws/(?:push-images\.sh|pilot-play\.sh|pilot-settings\.json|compose\.[^/]+\.yaml|ansible/pilot-(?:phase|inputs)\.yml)")
 IMAGE_PACKAGE = re.compile(r"\s(?:-p|--package|--workspace|--all)\b")
 IMAGE_BLIND = re.compile(r"^(?:COPY|ADD)\b.*(?:\s\./?[ \t]+\S|[*?\[])", re.M)
 NO_RUN = None
