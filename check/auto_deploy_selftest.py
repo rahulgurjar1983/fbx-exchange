@@ -2091,9 +2091,11 @@ def workflow_reads_only_main(tmp):
     if j.get("permissions") != {"actions": "write", "checks": "read", "contents": "read", "deployments": "write", "issues": "write"}:
         problems.append(f"the job should hold only actions write, checks read, contents read, deployments write and issues write: {j.get('permissions')}")
     steps = j.get("steps") or []
-    if len(steps) != 2 or not PIN.fullmatch(str(steps[0].get("uses"))) or steps[0].get("with", {}).get("ref") != "refs/heads/main" or steps[0].get("with", {}).get("fetch-depth") != 0 \
+    if len(steps) != 3 or not PIN.fullmatch(str(steps[0].get("uses"))) or steps[0].get("with", {}).get("ref") != "refs/heads/main" or steps[0].get("with", {}).get("fetch-depth") != 0 \
             or steps[1].get("run") != "deploy/aws/auto-deploy.sh" or "FBX_DEPLOY_ACCEPT" in steps[1].get("env", {}):
         problems.append(f"the job should check out main with its whole history by a pinned action and run deploy/aws/auto-deploy.sh with no accept input: {steps}")
+    if len(steps) != 3 or steps[2].get("run") != "deploy/aws/pilot-feedback-watch.sh" or steps[2].get("if") != "${{ !cancelled() }}" or "env" in steps[2]:
+        problems.append(f"the feedback watch should be the last step, so it can stop no deploy, run after a failed one too and hold no GitHub token: {steps[2:]}")
     for step in steps:
         if "${{" in str(step.get("run", "")):
             problems.append(f"a run line takes an expression, which a dispatch input could inject into: {step}")
