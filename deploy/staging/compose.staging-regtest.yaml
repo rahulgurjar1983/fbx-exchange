@@ -5,6 +5,7 @@ services:
     command: !override
       - -regtest
       - -blockfilterindex=1
+      - -walletbroadcast=0
       - -listen=0
       - -server=1
       - -rpcbind=127.0.0.1

@@ -177,6 +177,7 @@ def serve(ask, n, sink, env):
         elif request["do"] == "send":
             amount = str(Decimal(int(request["sats"])) / 100_000_000)
             txid = s.cli(f"-rpcwallet={FUNDER}", "-named", "sendtoaddress", f"address={request['to']}", f"amount={amount}", "fee_rate=2")
+            s.hand_over(s.cli, FUNDER, txid)
             answer(ask, n, {"txid": txid})
         elif request["do"] == "mine":
             s.cli("generatetoaddress", str(int(request["blocks"])), sink)

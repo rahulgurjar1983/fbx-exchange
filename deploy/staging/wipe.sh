@@ -57,6 +57,7 @@ while IFS= read -r w; do
     txid="$(cli -rpcwallet="$w" -named sendall "recipients=[\"$sweep\"]" fee_rate=2 | python3 -I -c 'import json, sys; v = json.load(sys.stdin); print(v["txid"] if v.get("complete") else "")')" \
       || fail "sendall from $w to $sweep failed"
     [[ "$txid" =~ ^[0-9a-f]{64}$ ]] || fail "sendall from $w to $sweep gave no txid"
+    hand_over "$w" "$txid" || fail "the node does not take the sweep $txid from $w; nothing was removed"
     echo "swept $trusted sats from $w to $sweep: $txid"
     read -r trusted other < <(balance "$w") || fail "the node could not read the wallet $w's balance"
   fi

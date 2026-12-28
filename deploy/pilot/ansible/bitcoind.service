@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 User=bitcoin
 Group=bitcoin
+ExecStartPre=/usr/bin/grep -qx walletbroadcast=0 /srv/bitcoin/bitcoin.conf
 ExecStart=/usr/local/bin/bitcoind -datadir=/srv/bitcoin -conf=/srv/bitcoin/bitcoin.conf
 Restart=on-failure
 RestartSec=30

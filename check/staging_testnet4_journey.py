@@ -142,6 +142,7 @@ def serve(ask, n, state, document, run, path):
             txid = cli(f"-rpcwallet={FUNDER}", "-named", "sendtoaddress", f"address={request['to']}", f"amount={amount}", f"fee_rate={FUNDER_FEE_RATE}")
             intent["deposit"]["txid"] = txid
             write_durable(state / INTENT, intent)
+            sp.s.hand_over(cli, FUNDER, txid)
             answer = {"txid": txid}
         elif request["do"] == "intent":
             intent = read_intent(state, document)
@@ -213,6 +214,8 @@ def journey(state, ask, evidence, final):
     if adopted:
         intent.update(adopted)
         write_durable(state / INTENT, intent)
+    if (intent.get("deposit") or {}).get("txid"):
+        sp.s.hand_over(cli, FUNDER, intent["deposit"]["txid"])
     for kind in ("deposit", "withdrawal"):
         if intent.get(kind):
             document[kind] = {**intent[kind], **(document.get(kind) or {})}
