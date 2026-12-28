@@ -12,7 +12,7 @@ TREE = ["deploy", "Dockerfile", "check/fbx_request.py", "check/migrations_additi
         "crates/fbx-io/src", "crates/fbx-server/src", "crates/fbx-budget/src"]
 GIT_IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid"}
 ALWAYS = ["The stack's settings", "Restart the stack"]
-STANDING = {"sign_up": "open", "sign_up_kept": True, "account_open_max": 20, "compressed_snapshots": True}
+STANDING = {"sign_up": "open", "account_open_max": 20, "compressed_snapshots": True}
 UNIT_TASK = "The stack's unit"
 PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
 WIPE_TASK = "The script that wipes the host's state"
@@ -58,6 +58,7 @@ def build(dest):
         if (ROOT / rel).is_file():
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, dest / rel)
+    settings(dest, sign_up=STANDING["sign_up"])
     (dest / ".gitignore").write_text("__pycache__/\n")
     git(dest, "init", "-q", "-b", "main")
     return commit(dest, "the release running")
@@ -355,10 +356,11 @@ def main():
         check("a_record_format_change_stops", plan(repo, base, tmp, "format", record_format, ["record-format"], exact=True))
         check("a_launch_terms_change_stops", plan(repo, base, tmp, "terms", launch_terms, ["launch-terms"], exact=True))
         invited = prepare(repo, base, "was-invited", lambda r: settings(r, sign_up="invited"))
-        check("the_first_release_after_a_hand_opening_passes_the_setting_on_and_leaves_the_change_to_u1",
-              auto(repo, invited, tmp, "opened", lambda r: settings(r, sign_up="open"), "stack", {}))
-        check("a_setting_that_closes_sign_up_is_passed_on_the_same_way",
-              auto(repo, base, tmp, "closed", lambda r: settings(r, sign_up="invited"), "stack", {"sign_up": "invited"}))
+        check("opening_sign_up_in_the_settings_is_a_stack_release_with_one_note",
+              auto(repo, invited, tmp, "opened", lambda r: settings(r, sign_up="open"), "stack", {}, notes=("sign-up",)))
+        check("closing_sign_up_in_the_settings_is_a_stack_release_with_one_note_even_after_a_page_release",
+              auto(repo, base, tmp, "closed", lambda r: settings(r, sign_up="invited"), "stack",
+                   {"sign_up": "invited", "expected_changed_tasks": [*ALWAYS, PAGE_TASK]}, "--page-live", notes=("sign-up",)))
         check("a_sign_up_neither_open_nor_invited_stops", plan(repo, base, tmp, "signup", lambda r: settings(r, sign_up="everyone"), ["sign-up"], exact=True))
         check("a_changed_standing_limit_stops",
               plan(repo, base, tmp, "limit", lambda r: settings(r, account_open_max=30), ["pilot-settings:account_open_max"], exact=True))

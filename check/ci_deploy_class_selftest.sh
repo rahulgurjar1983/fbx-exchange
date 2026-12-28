@@ -43,6 +43,32 @@ if [ "$status" != 0 ] || ! grep -qx 'AUTO stack' "$summary" || ! grep -q '^NOTE 
   fails=$((fails + 1))
 fi
 
+g checkout -q -B sign-up "$base"
+python3 -I - "$repo/deploy/aws/pilot-settings.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+settings = json.loads(path.read_text())
+settings["sign_up"] = "invited" if settings["sign_up"] == "open" else "open"
+path.write_text(json.dumps(settings) + "\n")
+PY
+g add -A
+g commit -q -m sign-up
+signup="$(g rev-parse HEAD)"
+summary="$work/summary-sign-up"
+: > "$summary"
+set +e
+out="$(GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$base" "$signup" 2>&1)"
+status=$?
+set -e
+cases=$((cases + 1))
+if [ "$status" != 0 ] || [ "$(cat "$summary")" != "$out" ] || ! grep -qx 'AUTO stack' "$summary" || [ "$(grep -c '^NOTE sign-up: ' "$summary")" != 1 ]; then
+  echo "FAIL: a sign-up setting change should exit 0 with AUTO stack and one sign-up NOTE: exit $status out=$out summary=$(cat "$summary")" >&2
+  fails=$((fails + 1))
+fi
+
 g checkout -q -B blocking "$base"
 sed -i 's/pub const RECORD_FORMAT: u64 = 1;/pub const RECORD_FORMAT: u64 = 2;/' "$repo/crates/fbx-journal/src/record.rs"
 g add -A
@@ -64,4 +90,4 @@ if [ "$fails" != 0 ]; then
   echo "$fails of $cases cases failed" >&2
   exit 1
 fi
-echo "PASS: ci_deploy_class.sh exits 0 with AUTO and NOTE lines in the step summary for a reviewed stop, and exits non-zero with the PLAN and why lines for a blocking stop ($cases cases)"
+echo "PASS: ci_deploy_class.sh reports one NOTE for a sign-up setting change, reports AUTO and NOTE for reviewed stops, and fails with PLAN and why lines for blocking stops ($cases cases)"
