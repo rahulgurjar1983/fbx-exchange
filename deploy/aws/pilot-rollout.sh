@@ -1147,7 +1147,7 @@ record_breach() {
   note "$step" breach ",\"failures\":$failures,\"first_failed_at\":\"$first_at\",\"last_failed_at\":\"$last_at\",\"works_again_at\":\"$works_at\",\"newest_snapshot_at\":\"$newest_at\",\"newest_epoch\":$newest_epoch"
 }
 f3() {
-  local base now due end head epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left code verdict why evidence="$rolldir/snapshots-$f3_minutes.txt"
+  local base now due end next head epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" code verdict why evidence="$rolldir/snapshots-$f3_minutes.txt"
   roll_args "$@"
   base="$(field U7 begin t)"
   [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
@@ -1156,16 +1156,6 @@ f3() {
   end=$((base + f3_minutes * 60))
   if [ "${3:-}" = --wait ]; then
     [ "$now" -ge "$base" ] || refuse "the clock stands $((base - now)) s before U7 began, so the follow-up is further away than its bound"
-    while [ "$now" -lt "$due" ]; do
-      left=$((due - now))
-      echo "waiting $left s for the first hourly snapshot after the restart"
-      sleep "$((left < every ? left : every))"
-      now="$(date +%s)"
-    done
-  fi
-  if [ "$now" -lt "$due" ]; then
-    echo "not due: 2 minutes after the first hour since the restart is $((due - now)) s away; run the same command again then"
-    return 75
   fi
   if [ -f "$evidence" ]; then cp "$evidence" "${evidence%.txt}-$(date -u +%Y%m%dT%H%M%SZ).txt"; fi
   while :; do
@@ -1191,12 +1181,15 @@ f3() {
     if [ "$code" = 0 ] && [ "$epoch" -gt "$before_epoch" ]; then break; fi
     [ "$now" -lt "$end" ] || refuse "the newest snapshot is from epoch $epoch, not from the new process (after epoch $before_epoch), $f3_minutes minutes after the restart"
     if [ "${3:-}" != --wait ]; then
-      echo "not due: the new process has no snapshot in the journal yet, and has $((end - now)) s left; run the same command again then"
+      echo "not due: $why, and it has $((end - now)) s left; run the same command again after $(date -u -d "@$((now < due ? due : now + every))" +%H:%M:%SZ)"
       return 75
     fi
-    left=$((end - now))
-    echo "$why; asking again for up to $left s"
-    sleep "$((left < every ? left : every))"
+    next=$((now < due ? due : now + every < end ? now + every : end))
+    echo "$why; asking again in $((next - now)) s, for up to $((end - now)) s"
+    while [ "$now" -lt "$next" ]; do
+      sleep "$((next - now < every ? next - now : every))"
+      now="$(date +%s)"
+    done
   done
   pass "the new process's own snapshot is in the journal $((now - base)) s after the restart: no restart, no failed snapshot"
 }
@@ -1276,7 +1269,7 @@ u12() {
       echo "-- F3: a records snapshot failed and recovered: recorded as a breach (exit 46), not a pass"
       cat "$rolldir/snapshots-$f3_minutes-verdict.txt"
     fi
-    echo "-- unproven: a restart or a failed snapshot after F3 (auto-deploy.sh reads the host once more, $f3_minutes minutes or more after the restart, unless a newer rollout began); whether a tester noticed the outage; the catch-up path for more than 50 rows; real tester feedback"
+    echo "-- unproven: a restart or a failed snapshot after F3 (auto-deploy.sh reads the host once more, $f3_minutes minutes or more after the restart, or before a newer rollout begins); whether a tester noticed the outage; the catch-up path for more than 50 rows; real tester feedback"
   } > "$record_file"
   chmod 600 "$record_file"
   host_script lock drop "rollout-$id" >/dev/null
