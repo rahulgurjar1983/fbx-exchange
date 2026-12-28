@@ -408,7 +408,7 @@ ENGINE_MEMBERS = (
     "crates/fbx-io/build.rs", "crates/fbx-io/migrations/V1__journal.sql", "crates/fbx-api/migrations/V1__api_keys.sql", "Cargo.toml", "Cargo.lock", "Dockerfile",
     ".dockerignore", "rust-toolchain.toml", "check/production_binary.sh", "check/switch_fixture.json", "deploy/fbx-chronyc", "deploy/compose.yaml",
     "deploy/snapshot/apt-snapshot", "deploy/postgres/Dockerfile", "deploy/aws/pilot-settings.json", "deploy/aws/compose.pilot.yaml",
-    "deploy/aws/ansible/pilot-phase.yml", "deploy/aws/ansible/pilot-inputs.yml")
+    "deploy/aws/ansible/pilot-phase.yml", "deploy/aws/ansible/pilot-inputs.yml", "deploy/aws/push-images.sh", "deploy/aws/pilot-play.sh")
 NOT_ENGINE = ("README.md", "deploy/front/site/app.css", "deploy/front/Dockerfile", "check/upgrade_rehearsal.py", "deploy/aws/pilot-rollout.sh", WORKFLOW,
               "crates/fbx-verifier/src/lib.rs", "crates/fbx-server/tests/writer.rs")
 
