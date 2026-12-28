@@ -248,9 +248,8 @@ At 20 orders an account, 10,000 / 20 = 500 accounts fill the book. Open sign-up 
 `FAUCET_CLAIMS_PER_DAY` = 500 claims a day across the exchange, so filling the book with new
 accounts takes at least three days of the whole sign-up allowance, against one day at 200 orders
 an account. Check: `grep -n "OPEN_REGISTRATIONS_PER_DAY\|FAUCET_CLAIMS_PER_DAY" crates/fbx-budget/src/lib.rs`
-and `python3 -c 'n=10000//20; print(n, -(-n//200))'` (prints `500 3`). On the pilot the book holds
-190 (issue #375), so ten accounts with 20 orders each fill it. The owner chose as many users as
-possible (2026-12-29), so the 200 stay.
+and `python3 -c 'n=10000//20; print(n, -(-n//200))'` (prints `500 3`). The
+owner chose as many users as possible (2026-12-29), so the 200 stay.
 
 **The day's emailed codes (issue #619).** Every emailed code counts against the limits before Kratos
 is asked: per address (5 an hour), per network (15 an hour, 60 for an IPv6 /48) and per day. What

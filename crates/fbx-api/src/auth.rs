@@ -410,6 +410,11 @@ fn json_body(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, Halt> {
     }
 }
 
+fn read_form(form: Option<&[u8]>) -> Value {
+    form.and_then(|b| serde_json::from_slice(b).ok())
+        .unwrap_or(Value::Null)
+}
+
 fn settings_method(form: &Value) -> Result<&'static str, Halt> {
     let bad = |m: &str| halt(StatusCode::BAD_REQUEST, "body", m);
     let fields = form
@@ -658,15 +663,14 @@ impl Inner {
         cookie: Option<HeaderValue>,
         form: Vec<u8>,
     ) -> Result<Response, Halt> {
-        let (answer, over) = match (&self.open, Tables::login(ticket)) {
-            (Some(open), Login::Password(identifier)) => {
-                self.password_step(open, client, identifier, target, cookie.as_ref(), form)
-                    .await
-            }
-            _ => {
-                let sent = self.public(Method::POST, target, cookie.as_ref(), Some(form));
-                (sent.await, false)
-            }
+        let (answer, over) = if let (Some(open), Login::Password(identifier)) =
+            (&self.open, Tables::login(ticket))
+        {
+            self.password_step(open, client, identifier, target, cookie.as_ref(), form)
+                .await
+        } else {
+            let sent = self.public(Method::POST, target, cookie.as_ref(), Some(form));
+            (sent.await, false)
         };
         let failed = answer.as_ref().map_or(true, |a| {
             sign_in::is_failure(a.status.as_u16(), &a.body, Tables::login(ticket))
@@ -983,9 +987,7 @@ impl Inner {
         let Some(open) = &self.open else {
             return Ok(None);
         };
-        let parsed: Value = form
-            .and_then(|b| serde_json::from_slice(b).ok())
-            .unwrap_or(Value::Null);
+        let parsed = read_form(form);
         let taken = if path == "/self-service/registration" {
             open.registration(
                 client,
@@ -1042,10 +1044,7 @@ impl Inner {
         if method == Method::POST && kind == Route::Flow {
             let client = self.client(headers, peer)?;
             if path == "/self-service/login" {
-                let parsed: Value = form
-                    .as_deref()
-                    .and_then(|b| serde_json::from_slice(b).ok())
-                    .unwrap_or(Value::Null);
+                let parsed = read_form(form.as_deref());
                 let login = sign_in::login_form(&parsed)
                     .map_err(|m| halt(StatusCode::BAD_REQUEST, "body", m))?;
                 return self
@@ -1055,10 +1054,7 @@ impl Inner {
             if !self.tables.join(client) {
                 return Err(rate());
             }
-            let parsed: Value = form
-                .as_deref()
-                .and_then(|b| serde_json::from_slice(b).ok())
-                .unwrap_or(Value::Null);
+            let parsed = read_form(form.as_deref());
             sign_up_fields(path, &parsed)?;
             held = self.open_gate(client, path, form.as_deref()).await?;
             if self.invites.is_some() {
@@ -1079,10 +1075,7 @@ impl Inner {
                 self.session(cookie).await?;
             }
             Route::SettingsSubmit => {
-                let parsed: Value = form
-                    .as_deref()
-                    .and_then(|b| serde_json::from_slice(b).ok())
-                    .unwrap_or(Value::Null);
+                let parsed = read_form(form.as_deref());
                 let named = settings_method(&parsed)?;
                 let session = self.session(cookie).await?;
                 if named == "profile"
