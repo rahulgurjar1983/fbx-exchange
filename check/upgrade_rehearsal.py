@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import http.client
+import itertools
 import json
 import os
 import re
@@ -52,12 +53,26 @@ PRUNE_NAMES = {
 PRUNE_CHECK_IDS = list(PRUNE_NAMES)
 PRUNE_STAGES = ("s2a", "s2b", "s2b_again", "rollback")
 ROLLBACK_NAMES = {
-    "U33": "in the pilot's own settings the new release started from the old release's snapshot, 0 passed over, at the upgrade and again an hour later, keeping each user's open orders and balance",
+    "U33": "every start of the new release in the pilot's own settings (the upgrade, forward again after a rollback, an hour later) was from the old release's snapshot, 0 passed over",
     "U34": "the new release's next hourly snapshot is in the form its settings name, alone",
-    "U35": "the old release, rolled back on the migrated schema, started from the new release's snapshot, 0 passed over, and served within START_BOUND, never restarted, with each user's open orders and balance, the orders made after that snapshot included",
+    "U35": "the old release, rolled back on the migrated schema, started from the new release's snapshot, 0 passed over",
     "U36": "after the rollback the journal chain has no gap, bad hash or bad prev and loses no row, and the old release accepts a new order",
+    "U37": "the old release, rolled back before the new one wrote a snapshot, started from its own snapshot, 0 passed over, over every record the new one wrote",
+    "U38": "after each rollback the API keys made before it read, a user signs in anew and a new user signs up, verifies and gets an account",
+    "U39": "no start of either release logged an error, panic or fatal line or restarted while it served",
 }
 ROLLBACK_CHECK_IDS = list(ROLLBACK_NAMES)
+ORDER_KINDS = ("order_accepted", "order_cancelled", "order_modified", "order_replaced", "order_expired", "request_refused", "cancel_all", "fill")
+PILOT_KINDS = {*ORDER_KINDS, "launch", "book_listed", "clock_sample", "seal", "seal_skipped", "region_loss_recovery", "account_opened", "faucet_credit",
+               "order_rejected", "request_queued", "outcome", "balance", "rotation", "snapshot", "fee_released"}
+STARTS = {
+    "upgraded": ("U33", "old", "to", "the new release, upgraded", ORDER_KINDS),
+    "own": ("U37", "old", "from", "the old release, rolled back to its own snapshot", (*ORDER_KINDS, "seal_skipped")),
+    "forward": ("U33", "old", "to", "the new release, forward again", (*ORDER_KINDS, "seal_skipped")),
+    "next_hour": ("U33", "old", "to", "the new release, an hour later", (*ORDER_KINDS, "seal_skipped")),
+    "back": ("U35", "new", "from", "the old release, rolled back to the new one's snapshot", ORDER_KINDS),
+}
+SETTLE_S = 60
 STEP_LEAD_S = 60
 STEP_TOTAL_MAX_S = 7800
 STEP_SNAPSHOT_WAIT_S = 300
@@ -223,47 +238,57 @@ def judge_prune(f):
 
 
 def state_changes(held, found):
-    parts = ("open orders status", "open orders", "balance status", "balance")
-    return [f"{name}'s {part} {a} -> {b}" for name in held for part, a, b in zip(parts, held[name], found[name]) if a != b]
-
-
-def judge_rollback(f):
-    out = {i: [] for i in ROLLBACK_CHECK_IDS}
-    st, bound = f["stages"], f["bound_s"]
-    key = lambda at, compressed: [at.split(":")[1] + (".z" if compressed else "")]
-    for name in ("upgraded", "next_hour"):
-        if st[name]["line"] != start_line(f["old"], f["to_compressed"]):
-            out["U33"].append(f"{name}: the start said {st[name]['line']!r}")
-    if f["keys_old"] != key(f["old"], f["from_compressed"]):
-        out["U33"].append(f"the old release's snapshot {f['old']} is at {f['keys_old']}, not at {key(f['old'], f['from_compressed'])} alone")
-    out["U33"] += st["next_hour"]["changed"]
-    if f["keys_new"] != key(f["new"], f["to_compressed"]):
-        out["U34"].append(f"the new release's snapshot {f['new']} is at {f['keys_new']}, not at {key(f['new'], f['to_compressed'])} alone")
-    back = st["back"]
-    if not back["serving"]:
-        out["U35"].append(f"it did not serve within {bound:g} s; its last lines: {back['said']}")
-    elif not back["served_s"] < bound:
-        out["U35"].append(f"served {back['served_s']:.1f} s after its process started, bound {bound:g} s")
-    if back["line"] != start_line(f["new"], f["from_compressed"]):
-        out["U35"].append(f"the start said {back['line']!r}")
-    if back["restarts"] != "0":
-        out["U35"].append(f"RestartCount {back['restarts']}, want 0")
-    out["U35"] += back["changed"]
-    missing = [kind for kind in ("order_accepted", "order_cancelled", "fill") if not f["late"].get(kind)]
-    if missing:
-        out["U35"].append(f"no {missing} record after the new release's snapshot, so the old release replayed none")
-    before, after = parse_chain(f["chain_before"]), parse_chain(f["chain_after"])
-    if after["gaps"] != "0" or after["bad_hash"] != "0" or after["bad_prev"] != "0" or after["count"] != after["max"]:
-        out["U36"].append(f"chain {after}")
-    if int(after["count"]) < int(before["count"]):
-        out["U36"].append(f"journal rows {before['count']} -> {after['count']}")
-    if f["order"] != (200, "accepted"):
-        out["U36"].append(f"a new order answered {f['order'] or 'nothing: the old release did not serve'}")
+    out = []
+    for name, part in ((name, part) for name in held for part in held[name]):
+        a, b = held[name][part], found[name][part]
+        if a != b and isinstance(a, list) and isinstance(b, list):
+            a, b = next((x, y) for x, y in itertools.zip_longest(a, b) if x != y)
+        if a != b:
+            out.append(f"{name}'s {part} {a} -> {b}")
     return out
 
 
-def unopened(why):
-    return {"U33": [why], **{i: ["not asked: the new release did not open the old one's data and wrote no snapshot"] for i in ("U34", "U35", "U36")}}
+def judge_rollback(f):
+    out, bound = {i: [] for i in ROLLBACK_CHECK_IDS}, f["bound_s"]
+    key = lambda whose, ran: [f[whose].split(":")[1] + (".z" if f[ran] else "")]
+    for name, (check, whose, ran, label, kinds) in STARTS.items():
+        stage = f["stages"].get(name)
+        if stage is None:
+            out[check].append(f"{label}: not asked, an earlier start did not serve")
+            continue
+        if not stage["serving"]:
+            out[check].append(f"{label}: did not serve, RestartCount {stage['restarts']}; its last lines: {stage['said']}")
+            continue
+        if not stage["served_s"] < bound:
+            out[check].append(f"{label}: served {stage['served_s']:.1f} s after its process started, bound {bound:g} s")
+        if stage["line"] != start_line(f[whose], f[ran]):
+            out[check].append(f"{label}: the start said {stage['line']!r}")
+        if stage["restarts"] != "0":
+            out[check].append(f"{label}: RestartCount {stage['restarts']}, want 0")
+        out[check] += [f"{label}: {change}" for change in stage["changed"]]
+        missing = [kind for kind in kinds if not stage["crossed"].get(kind)]
+        if missing:
+            out[check].append(f"{label}: replayed no {missing} record")
+    if "keys_old" in f and f["keys_old"] != key("old", "from"):
+        out["U33"].append(f"the old release's snapshot {f['old']} is at {f['keys_old']}, not at {key('old', 'from')} alone")
+    if "new" not in f:
+        out["U34"].append("not asked, the new release wrote no snapshot")
+    elif f["keys_new"] != key("new", "to"):
+        out["U34"].append(f"the new release's snapshot {f['new']} is at {f['keys_new']}, not at {key('new', 'to')} alone")
+    if "order" not in f:
+        out["U36"].append("not asked, the old release did not serve on the new one's snapshot")
+    else:
+        before, after = parse_chain(f["chain_before"]), parse_chain(f["chain_after"])
+        if after["gaps"] != "0" or after["bad_hash"] != "0" or after["bad_prev"] != "0" or after["count"] != after["max"]:
+            out["U36"].append(f"chain {after}")
+        if int(after["count"]) < int(before["count"]):
+            out["U36"].append(f"journal rows {before['count']} -> {after['count']}")
+        if f["order"][:2] != (200, "accepted"):
+            out["U36"].append(f"a new order answered {f['order']}")
+    for name in ("own", "back"):
+        out["U38"] += f["access"].get(name, [f"{STARTS[name][3]}: not asked, it did not serve"])
+    out["U39"] += f["log_bad"]
+    return out
 
 
 def report_rollback(results):
@@ -493,6 +518,7 @@ class Rehearsal:
         self.funded = True
         self.old_snapshot = None
         self.hosted, self.settings = None, {}
+        self.gone, self.repeats, self.rest, self.up, self.log_bad, self.margins = [], [], None, True, [], {}
         self.clock, self.sleep, self.say = time.time, time.sleep, say
         self.monotonic = time.monotonic
         self.stack = pil.Stack(project, env, invites)
@@ -724,10 +750,13 @@ class Rehearsal:
             self.old_snapshot = self.wait_snapshot(0)
             say(f"the from release wrote its hourly snapshot of {self.old_snapshot[0]}")
         if self.hosted:
-            at, seq, stage = self.next_hour("the old release")
-            if stage["changed"]:
-                die(f"the old release's own restart changed {stage['changed']}")
-            self.old_snapshot = at, seq
+            self.orders(1)
+            stage = self.begin("the old release, before its hour", hour=True, reject=True)
+            if not stage["serving"] or stage["changed"] or self.place("dave", 1, "buy", self.ticks * 2)[:2] != (409, "funds"):
+                die(f"the old release did not carry its own state over its own restart: {stage}")
+            self.old_snapshot = stage["wrote"]
+            self.orders(2)
+            self.old_key_balance = bare(self.pil.signed_ready(self.stack.base, str(self.read_key), "GET", "/v1/balance")[1])
         seq1 = self.psql("journal", "SELECT line FROM journal WHERE seq = 1")
         if '"kind":"launch"' not in seq1:
             die(f"the from journal's seq 1 is not a launch record: {seq1[:100]}")
@@ -735,6 +764,9 @@ class Rehearsal:
         probes_old = self.probes()
         say("BEFORE chain", before["chain"], "journal versions", before["refinery_journal"], "identity", before["refinery_identity"])
         volumes_before = self.volumes()
+        if self.hosted:
+            self.held, crossed = self.users_seen(), self.replayed(STARTS["upgraded"][3], self.old_snapshot[1])
+            self.scan("the old release")
         r = self.compose("down", timeout=1800)
         if r.returncode != 0:
             die(f"compose down exited {r.returncode}: {r.stderr[-500:]}")
@@ -742,15 +774,23 @@ class Rehearsal:
             self.tag(name, ref)
         if self.hosted:
             self.pilot_settings("to")
+        t_up = time.monotonic()
         t_up_wall = time.time()
         up = subprocess.Popen(["docker", "compose", "-p", self.project, *self.pil.FILES, "up", "-d", "--no-build", "front", "mailpit"],
                               env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        first_wall = self.first_served(900)
+        first_wall = None
+        while time.monotonic() - t_up < 900:
+            if self.markets()[0] == 200:
+                first_wall = time.time()
+                break
+            if self.hosted and self.restarts() not in ("", "0"):
+                raise NeverServed(self.last_lines())
+            time.sleep(0.25)
         _, uerr = up.communicate(timeout=900)
-        if self.hosted and first_wall is None:
-            raise NeverServed(f"the new release never served; its last lines: {self.last_lines()}")
         if up.returncode != 0:
             die(f"compose up with the to images exited {up.returncode}: {uerr[-800:]}")
+        if first_wall is None and self.hosted:
+            raise NeverServed(self.last_lines())
         if first_wall is None:
             die("the to exchange never served /v1/markets within 900 s")
         started = docker("inspect", "-f", "{{.State.StartedAt}}", self.exchange).stdout.strip()
@@ -760,6 +800,9 @@ class Rehearsal:
         epoch = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() + float("0." + (m.group(2) or "0"))
         time.sleep(3)
         after = self.measure()
+        if self.hosted:
+            self.upgraded = {"line": self.start_said(), "served_s": first_wall - epoch, "serving": True, "restarts": self.restarts(),
+                             "changed": state_changes(self.held, self.users_seen()) + self.gone_again(), "crossed": crossed}
         b = self.users["bob"]
         st, ans = (None, {}) if not self.funded else self.v1(b["client"], "POST", "/v1/orders", {"client_id": 5000, "side": "sell", "price": int(self.ticks * 1.25), "lots": 1, "tif": "gtc"})
         if st == 200 and isinstance(ans, dict) and ans.get("order"):
@@ -790,12 +833,12 @@ class Rehearsal:
         return f"{body['covers_gen']}:{body['covers_seq']}", int(body["covers_seq"])
 
     def wait_snapshot(self, after_seq, within=3900, every=15):
-        deadline = time.monotonic() + within
-        while time.monotonic() < deadline:
+        deadline = self.monotonic() + within
+        while self.monotonic() < deadline:
             found = self.newest_snapshot()
             if found and found[1] > after_seq:
                 return found
-            time.sleep(every)
+            self.sleep(every)
         die(f"no hourly snapshot after seq {after_seq} within {within // 60} minutes")
 
     def snapshot_keys(self, seq):
@@ -879,16 +922,6 @@ class Rehearsal:
         log = docker("logs", "--tail", "4", self.exchange)
         return " | ".join((log.stdout + log.stderr).splitlines())
 
-    def first_served(self, within):
-        deadline = self.monotonic() + within
-        while self.monotonic() < deadline:
-            if self.markets()[0] == 200:
-                return self.clock()
-            if self.hosted and self.restarts() not in ("", "0"):
-                return None
-            self.sleep(0.25)
-        return None
-
     def served(self, label, within):
         deadline, served = self.monotonic() + within, None
         while served is None and self.monotonic() < deadline:
@@ -901,70 +934,179 @@ class Rehearsal:
         self.say(f"{label}: serving {serving}, served {served} s after its process started; {stage['line']}")
         return stage
 
-    def next_hour(self, label):
-        t0 = self.monotonic()
-        held = self.users_state()
+    def near(self, kind, what, took, bound):
+        self.margins[kind] = max(self.margins.get(kind, (0, "")), (took / bound, f"{kind}: {what} {took:.1f} s of {bound:g} s"))
+
+    def scan(self, label):
+        bad = self.environment()["log_bad"] + ([f"RestartCount {self.restarts()}"] if self.restarts() != "0" else [])
+        self.log_bad += [f"{label}: {line}" for line in bad]
+
+    def replayed(self, label, after):
+        counts = self.psql("journal", f"SELECT string_agg(kind || '=' || n, ' ') FROM (SELECT kind, count(*) n FROM journal WHERE seq > {int(after)} GROUP BY kind) t")
+        crossed = {kind: int(n) for kind, n in parse_chain(counts).items()}
+        self.say(f"{label} replays {crossed}; NOT CROSSED, though the pilot can write them: {sorted(PILOT_KINDS - set(crossed))}")
+        return crossed
+
+    def begin(self, label, images=None, release=None, hour=False, reject=False):
+        if self.up:
+            self.held = self.users_seen()
         r = self.compose("stop", "exchange", "front", timeout=900)
         if r.returncode != 0:
             die(f"{label}: stopping the exchange and the front exited {r.returncode}: {r.stderr[-500:]}")
-        earlier = self.newest_snapshot()
-        boundary = step_boundary(self.clock(), snapshot_every_s())
-        self.hosted.step(boundary - STEP_LEAD_S, self.running("exchange", "front"))
-        self.recreate(label)
-        stage = self.served(label, STEP_LEAD_S)
-        if not stage["serving"] or self.clock() >= boundary:
-            die(f"{label} did not serve in the {STEP_LEAD_S} s before the hour the clock was stepped to; its last lines: {stage['said']}")
-        at, seq = self.wait_snapshot(earlier[1] if earlier else 0, STEP_SNAPSHOT_WAIT_S, 1)
-        stage["changed"] = state_changes(held, self.users_state())
-        self.say(f"{label} wrote its hourly snapshot of {at}; stop, step, start and snapshot took {self.monotonic() - t0:.0f} s")
-        return at, seq, stage
-
-    def place(self, who, client_id, side, price):
-        status, answer = self.v1(self.users[who]["client"], "POST", "/v1/orders", {"client_id": client_id, "side": side, "price": price, "lots": 1, "tif": "gtc"})
-        return status, answer.get("reply"), answer.get("order")
-
-    def late_orders(self, after_seq):
-        placed = [self.place(*order) for order in (("alice", 6000, "buy", int(self.ticks * 0.93)), ("alice", 6001, "buy", int(self.ticks * 0.92)),
-                                                   ("alice", 6002, "buy", self.ticks), ("bob", 6002, "sell", self.ticks))]
-        kept, cancelled, bought, sold = (order for _, _, order in placed)
-        status, _ = self.v1(self.users["alice"]["client"], "DELETE", f"/v1/orders/{cancelled}")
-        if status != 200 or any(answer[:2] != (200, "accepted") for answer in placed):
-            die(f"the orders after the new release's snapshot answered {placed}, the cancel {status}")
-        deadline = self.monotonic() + 60
-        while True:
-            books = [self.v1(self.users[who]["client"], "GET", "/v1/orders/open")[1] for who in ("alice", "bob")]
-            still = {order["id"] for book in books for order in book.get("orders", [])}
-            if kept in still and not still & {cancelled, bought, sold}:
-                break
-            if self.monotonic() > deadline:
-                die(f"the pair {bought} and {sold} did not cross, or {cancelled} was not cancelled, within 60 s: open {sorted(still)}")
-            self.sleep(0.25)
-        counts = self.psql("journal", f"SELECT string_agg(kind || '=' || n, ' ') FROM (SELECT kind, count(*) n FROM journal WHERE seq > {int(after_seq)} GROUP BY kind) t")
-        self.say(f"after the new release's snapshot: order {kept} rests, {cancelled} cancelled, {bought} and {sold} crossed; records {counts}")
-        return {kind: int(n) for kind, n in parse_chain(counts).items()}
-
-    def roll_back(self, from_images, bound):
-        held = self.users_state()
-        for name, ref in from_images.items():
+        if self.up:
+            self.scan(f"before {label}")
+        earlier, within = self.newest_snapshot(), STEP_LEAD_S if hour else start_bound_s()
+        if reject:
+            self.journal_rejection()
+        crossed = self.replayed(label, earlier[1] if earlier else 0)
+        for name, ref in (images or {}).items():
             self.tag(name, ref)
-        self.pilot_settings("from")
-        self.recreate("the rollback", required=False)
-        stage = self.served("the old release, rolled back", bound)
-        if not stage["serving"]:
-            return stage, None
-        stage["changed"] = state_changes(held, self.users_state())
-        return stage, self.place("bob", 7000, "sell", int(self.ticks * 1.25))[:2]
+        if release:
+            self.pilot_settings(release)
+        if hour:
+            boundary = step_boundary(self.clock(), snapshot_every_s())
+            self.hosted.step(boundary - STEP_LEAD_S, self.running("exchange", "front"))
+            self.near("clock", "ahead", self.hosted.ahead, STEP_TOTAL_MAX_S)
+        self.recreate(label, required=False)
+        stage = {**self.served(label, within), "crossed": crossed}
+        self.up = stage["serving"] = stage["serving"] and not (hour and self.clock() >= boundary)
+        if not self.up:
+            return stage
+        self.near("start", label, stage["served_s"], within)
+        if hour:
+            stage["wrote"] = self.wait_snapshot(earlier[1] if earlier else 0, STEP_SNAPSHOT_WAIT_S, 1)
+            self.near("snapshot", label, self.clock() - boundary + STEP_LEAD_S, STEP_SNAPSHOT_WAIT_S)
+        stage["changed"] = state_changes(self.held, self.users_seen()) + self.gone_again()
+        return stage
 
-    def rollback_stages(self, from_images, bound):
+    def journal_rejection(self):
+        head = json.loads(self.psql("journal", "SELECT line FROM journal ORDER BY seq DESC LIMIT 1"))
+        body = {"book": "BTC-USDT", "client_id": 1, "lots": 1, "price": self.ticks, "reason": "funds", "reference": self.ticks, "side": "buy", "tif": "gtc"}
+        line = json.dumps({**head, "account": self.users["dave"]["account"], "body": body, "kind": "order_rejected", "seq": head["seq"] + 1,
+                           "prev": self.psql("journal", "SELECT encode(hash, 'hex') FROM journal ORDER BY seq DESC LIMIT 1")}, sort_keys=True, separators=(",", ":"))
+        epoch = self.psql("journal", "SELECT fbx_acquire('rollback-rehearsal', 120000)")
+        self.psql("journal", f"SELECT fbx_append({epoch}, ARRAY['{line}']::text[])")
+        self.psql("journal", f"SELECT fbx_release({epoch})")
+        self.repeats.append(("dave", 1, "buy", self.ticks * 2))
+        self.held.pop("dave")
+
+    def ask(self, who, method, path, body=None):
+        status, answer = self.v1(self.users[who]["client"], method, path, body)
+        return status, answer.get("reply") or answer.get("code"), answer.get("new") or answer.get("order")
+
+    def place(self, who, client_id, side, price, lots=1, tif="gtc"):
+        return self.ask(who, "POST", "/v1/orders", {"client_id": client_id, "side": side, "price": price, "lots": lots, "tif": tif})
+
+    def open_lots(self, who):
+        return {o["id"]: o["lots"] for o in self.v1(self.users[who]["client"], "GET", "/v1/orders/open")[1]["orders"]}
+
+    def until(self, what, done):
+        t0 = self.monotonic()
+        while not done():
+            if self.monotonic() - t0 > SETTLE_S:
+                die(f"{what} did not settle within {SETTLE_S} s")
+            self.sleep(0.25)
+        self.near("settle", what, self.monotonic() - t0, SETTLE_S)
+
+    def orders(self, n):
+        price = lambda part: int(self.ticks * part)
+
+        def must(want, got):
+            if got[:2] != want:
+                die(f"orders {n}: an answer was {got}, not {want}")
+            return got[2]
+
+        def put(who, k, side, part, lots=1, tif="gtc"):
+            return must((200, "accepted"), self.place(who, 1000 * n + k, side, price(part), lots, tif))
+
+        change = lambda order, part, lots, expected: self.ask("alice", "PATCH", f"/v1/orders/{order}", {"price": price(part), "lots": lots, "expected": expected})
+        if self.rest:
+            must((200, "cancelled"), self.ask("alice", "DELETE", f"/v1/orders/{self.rest}"))
+        put("alice", 1, "buy", 0.93)
+        cancelled = put("alice", 2, "buy", 0.92)
+        must((200, "cancelled"), self.ask("alice", "DELETE", f"/v1/orders/{cancelled}"))
+        must((200, "modified"), change(put("alice", 3, "buy", 0.91, lots=3), 0.91, 2, 3))
+        must((200, "replaced"), change(put("alice", 4, "buy", 0.9), 0.905, 1, 1))
+        put("carol", 5, "buy", 0.96)
+        must((200, None), self.ask("carol", "DELETE", "/v1/orders"))
+        put("carol", 6, "buy", 0.97)
+        lapsed = put("alice", 7, "buy", 0.89, tif="ioc")
+        self.rest, sold = put("alice", 8, "buy", 1, lots=3), put("bob", 8, "sell", 1)
+        self.until(f"orders {n}", lambda: self.open_lots("alice").get(self.rest) == 2 and lapsed not in self.open_lots("alice") and sold not in self.open_lots("bob"))
+        must((409, "changed_by_fill"), change(self.rest, 1, 1, 3))
+        for who, order, why in (("alice", cancelled, "already_cancelled"), ("alice", lapsed, "already_expired"), ("bob", sold, "already_filled")):
+            must((409, why), self.ask(who, "DELETE", f"/v1/orders/{order}"))
+            self.gone.append((who, order, why))
+        self.repeats += [("alice", 1000 * n + 7, "buy", price(0.8)), ("bob", 1000 * n + 8, "sell", price(1.3))]
+
+    def gone_again(self):
+        return [f"{who}'s gone order {order} answers {got}, not {want}" for who, order, want in self.gone
+                for got in [self.ask(who, "DELETE", f"/v1/orders/{order}")[:2]] if got != (409, want)]
+
+    def history(self, user):
+        rows = int(self.psql("journal", f"SELECT count(*) FROM journal WHERE line::jsonb->>'account' = '{user['account']}'"))
+        generation, page = json.loads(self.psql("journal", "SELECT line FROM journal WHERE seq = 1"))["gen"], []
+
+        def read():
+            page[:] = self.v1(user["client"], "GET", f"/v1/history?from_gen={generation}&from_seq=1")
+            return page[0] != 200 or len(page[1]["entries"]) >= rows
+        self.until("a history", read)
+        return page[1]["entries"] if page[0] == 200 else page
+
+    def users_seen(self):
+        seen = {}
+        for name, user in self.users.items():
+            (orders_status, orders), (balance_status, balance) = (self.v1(user["client"], "GET", path) for path in ("/v1/orders/open", "/v1/balance"))
+            seen[name] = {"open orders": bare(orders).get("orders", orders_status), "balance": bare(balance) if balance_status == 200 else balance_status,
+                          "history": self.history(user), "first answers": [self.place(*again) for again in self.repeats if again[0] == name]}
+        return seen
+
+    def make_key(self, name):
+        r = self.compose("exec", "-T", "exchange", "fbx-exchange", "key", "create", "--account", self.users["bob"]["account"], "--scope", "read")
+        if r.returncode != 0:
+            die(f"key create {name}: {r.stderr[-300:]}")
+        self.pil.page_e2e.private(self.keys / f"{name}.json", r.stdout.strip())
+
+    def access(self, label):
+        problems = [f"{label}: the {key.stem} key answers {status}" for key in sorted(self.keys.glob("*.json"))
+                    for status in [self.pil.signed_ready(self.stack.base, str(key), "GET", "/v1/balance")[0]] if status != 200]
+        bob = self.users["bob"]
+        client, signed, _ = self.pil.password_login(self.stack, bob["address"], bob["password"])
+        who, _, bob["step"] = self.pil.second_factor(client, bob["secret"], bob["step"])
+        status, session = self.v1(client, "GET", "/v1/session")
+        if (signed, who, status) != (422, 200, 200) or session.get("account") != bob["account"]:
+            problems.append(f"{label}: signing in anew answered {signed}, {who}, then the session {status} {session}")
+        guest, why = self.pil.enrolled_user(self.stack, "guest")
+        status, session = self.v1(guest["client"], "GET", "/v1/session") if guest else (None, why)
+        if status != 200 or not session.get("account"):
+            problems.append(f"{label}: a new sign-up answered {status} {session}")
+        return problems
+
+    def rollback_stages(self, from_images, to_images, bound):
         old, old_seq = self.old_snapshot
-        f = {"bound_s": bound, "from_compressed": self.settings["from"], "to_compressed": self.settings["to"], "old": old, "keys_old": self.snapshot_keys(old_seq),
-             "stages": {"upgraded": {"line": self.start_said()}}}
-        f["new"], new_seq, f["stages"]["next_hour"] = self.next_hour("the new release")
-        f["keys_new"] = self.snapshot_keys(new_seq)
-        f["late"] = self.late_orders(new_seq)
-        f["chain_before"] = self.psql("journal", CHAIN_SQL)
-        f["stages"]["back"], f["order"] = self.roll_back(from_images, bound)
-        f["chain_after"] = self.psql("journal", CHAIN_SQL)
+        f = {"bound_s": bound, **self.settings, "old": old, "keys_old": self.snapshot_keys(old_seq), "access": {}, "log_bad": self.log_bad,
+             "stages": {"upgraded": self.upgraded}}
+
+        def start(name, images, hour=False):
+            f["stages"][name] = self.begin(STARTS[name][3], images, STARTS[name][2], hour)
+            return self.up
+
+        self.orders(3)
+        self.make_key("newer")
+        if start("own", from_images):
+            f["access"]["own"] = self.access(STARTS["own"][3])
+            self.orders(4)
+        if start("forward", to_images) and start("next_hour", to_images, hour=True):
+            f["new"], new_seq = f["stages"]["next_hour"]["wrote"]
+            f["keys_new"] = self.snapshot_keys(new_seq)
+            self.orders(5)
+            f["chain_before"] = self.psql("journal", CHAIN_SQL)
+            if start("back", from_images):
+                f["access"]["back"] = self.access(STARTS["back"][3])
+                f["order"] = self.place("bob", 9000, "sell", int(self.ticks * 1.25))
+                f["chain_after"] = self.psql("journal", CHAIN_SQL)
+                self.scan(STARTS["back"][3])
+        self.say("nearest its bound: " + "; ".join(text for _, text in self.margins.values()))
         return report_rollback(judge_rollback(f))
 
     def prune_restage(self, images, label, pruned):
@@ -1156,11 +1298,12 @@ def main():
                 if red:
                     die(f"the prune stages turned {red} red")
             if args.rollback:
-                red = r.rollback_stages(from_images, bound)
+                red = r.rollback_stages(from_images, to_images, bound)
                 if red:
                     die(f"the rollback stages turned {red} red")
         except NeverServed as e:
-            die(f"the rollback stages turned {report_rollback(unopened(str(e)))} red")
+            stopped = {"bound_s": bound, "stages": {"upgraded": {"serving": False, "said": str(e), "restarts": r.restarts()}}, "access": {}, "log_bad": r.log_bad}
+            die(f"the rollback stages turned {report_rollback(judge_rollback(stopped))} red")
         finally:
             if args.record:
                 sys.path.insert(0, str(HERE))
