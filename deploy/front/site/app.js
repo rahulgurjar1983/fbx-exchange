@@ -2923,7 +2923,8 @@
       heading.tabIndex = -1;
       heading.focus();
     }
-    if (!statusLine.textContent.includes(`order ${order} `)) say(`order ${order} is no longer open`);
+    if (s.statusOrder === String(order)) return;
+    say(`order ${order} is no longer open`);
   }
 
   function scrollerOf(node) {
@@ -3640,7 +3641,7 @@
       if (r !== null) outage(r);
       return refresh();
     }
-    if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order", order);
+    if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order");
     else if (r.status === 200) say(`order ${order} cancelled`, order);
     else if (r.status === 409) say(`not cancelled: ${refusals.order(r.data && r.data.code)}`, order);
     else return afterWriteError(r);
