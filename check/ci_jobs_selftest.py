@@ -850,6 +850,8 @@ def main():
         for what, text, taken in (("each part of the deploy script in one step", REAL_WORKFLOW, True),
                                   ("a part no job runs", REAL_WORKFLOW.replace("check/pilot_deploy.sh play\n", "true\n"), False),
                                   ("a part two jobs run", REAL_WORKFLOW.replace("check/pilot_deploy.sh play\n", "check/pilot_deploy.sh host\n"), False),
+                                  ("two parts in one job", REAL_WORKFLOW.replace("        run: check/pilot_deploy.sh play\n", "        run: true\n").replace(
+                                      "        run: check/pilot_deploy.sh host\n", "        run: check/pilot_deploy.sh host\n      - run: check/pilot_deploy.sh play\n"), False),
                                   ("a part whose failure is swallowed", REAL_WORKFLOW.replace("check/pilot_deploy.sh play\n", "check/pilot_deploy.sh play || true\n"), False)):
             r = run_tree(text, None, "yml", tmp, REAL_TABLE, extra={"check/pilot_deploy.sh": parts.read_text()})
             if (r.returncode == 0) != taken:

@@ -578,6 +578,8 @@ def main():
         for what, event, green, want in (("a pull request run with both page jobs green", "pull_request", ("page-main", "page-funds"), "yes"),
                                          ("a pull request run with the walk alone", "pull_request", ("page-walk",), "no"),
                                          ("a push run with the walk green", "push", ("page-walk",), "yes"),
+                                         ("a manual run with the walk green", "workflow_dispatch", ("page-walk",), "yes"),
+                                         ("a nightly run with every page job green", "schedule", ("page-walk", "page-main", "page-funds"), "no"),
                                          ("a push run with the walk skipped", "push", (), "no")):
             total += 1
             kept = ev.ancestor, ev.page_runs, ev.job_inputs, ev.job_ends

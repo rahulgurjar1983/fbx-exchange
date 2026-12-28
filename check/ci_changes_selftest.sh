@@ -125,6 +125,9 @@ pr "(d) crates/fbx-io/migrations/V21.sql: FULL" "$full_pr"
 fresh; put .github/workflows/ci.yml changed; head="$(commit workflow)"
 pr "(e) .github/workflows/ci.yml: FULL and the self-tests of the rule; the nightly run proves the deep jobs" "$full_pr deploy-pipeline"
 
+fresh; put check/nightly_report.py changed; head="$(commit nightly-reporter)"
+pr "a change to the nightly reporter: its pipeline self-test" "deploy-pipeline"
+
 fresh; put deploy/front/site/app.css changed; put crates/fbx-api/src/http.rs changed; put specs/x.md; head="$(commit mixed)"
 pr "(f) a mixed page, API and docs change: the union" "$core_pr page-main page-funds"
 
