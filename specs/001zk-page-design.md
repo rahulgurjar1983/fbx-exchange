@@ -842,6 +842,8 @@ Sign-up opens to everyone, so the page says what a new person needs, where they 
 - **An order that waits (WT1):** while a good-till-cancelled order is open, the open orders say
   that it waits for the other side and that a buyer who takes it may pay up to their full limit.
 - **A faucet refusal (FR1):** a 429 with a `faucet_` code shows the exchange's own message.
+- **A sign-in over a limit (SL1):** a 429 on any step of signing in shows the exchange's own
+  message on that screen, not an outage.
 - **Without scripts:** `index.html` has a description, Open Graph tags, a `noscript` line and a
   footer with the docs, the API description, the agents' summary and the terms. The links name
   files (`/docs/index.html`), the only form the image build fingerprints.

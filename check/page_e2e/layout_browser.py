@@ -14,6 +14,8 @@ IOC_HINT = "Takes part in the next batch result only, even if that batch holds o
 OPERATOR_NOTE = ("No operator test liquidity is running now. The operator may add some in future, clearly labelled as the operator's. "
                  "Liquidity is never guaranteed.")
 WAITS = "Waits until someone takes the other side. A buyer who takes it may pay up to their full limit."
+LOGIN_START = re.compile(r".*/auth/self-service/login/browser(\?.*)?$")
+LOGIN_SUBMIT = re.compile(r".*/auth/self-service/login\?flow=.*")
 OUTSIDE_NONE = "Outside price: none now."
 OUTSIDE_OLD = "Outside price not current."
 PLACES = """
@@ -178,6 +180,33 @@ def signed_out_routes(run, page):
         b.fail(f"AR1 signed_out_any_hash_shows_sign_in_then_trade: after sign-in the page is at {page.url}, not Trade at /")
     b.passed("AR1 signed_out_any_hash_shows_sign_in_then_trade: signed out, /#account shows Sign in and the hash is cleared; after sign-in the page opens Trade")
     return account
+
+
+def sign_in_limits(run, email, password):
+    ctx, page = run.context(viewport=DESKTOP)
+    page.goto("/")
+    b.heading(page, "Sign in")
+    start, submit = b.Switch(page, LOGIN_START), b.Switch(page, LOGIN_SUBMIT)
+    alert = page.get_by_role("alert")
+
+    def told(switch, words, button):
+        switch.act = lambda route: route.fulfill(status=429, headers={"Cache-Control": "no-store"}, json={"code": "sign_in_code_rate", "message": words})
+        page.get_by_role("button", name=button, exact=True).click()
+        expect(alert).to_have_text(words)
+        expect(b.status_line(page)).to_have_text("")
+        switch.off()
+
+    page.get_by_label("Email").fill(email)
+    page.get_by_label("Password").fill(password)
+    told(start, "stand-in limit on starting to sign in", "Sign in")
+    told(submit, "stand-in limit on the password step", "Sign in")
+    page.get_by_role("button", name="Sign in", exact=True).click()
+    b.heading(page, "Authenticator code")
+    page.get_by_label("Code").fill("000000")
+    told(submit, "stand-in limit on the code step", "Continue")
+    b.heading(page, "Authenticator code")
+    run.close(ctx)
+    b.passed("SL1 a_sign_in_over_a_limit_shows_the_exchanges_own_message: a 429 on starting to sign in, on the password step and on the authenticator step shows the answer's message on the same screen, not an outage")
 
 
 def new_user_on_a_phone(page):
@@ -1372,7 +1401,8 @@ def front_door(run):
 def checks(run):
     front_door(run)
     ctx, page = run.context(viewport=DESKTOP)
-    signed_out_routes(run, page)
+    email, password, *_ = signed_out_routes(run, page)
+    sign_in_limits(run, email, password)
     new_user_on_a_phone(page)
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
     faucet_refusals(page)

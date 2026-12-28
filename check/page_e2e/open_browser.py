@@ -82,7 +82,12 @@ def terms_line_and_page(run):
 def plain_links(run):
     ctx, page = run.context(java_script_enabled=False)
     page.goto("/")
-    expect(page.get_by_text("This page needs JavaScript.")).to_be_visible()
+    said = re.findall(r"<noscript>(.*?)</noscript>", page.request.get("/").text(), re.S)
+    if len(said) != 1 or "This page needs JavaScript." not in said[0]:
+        b.fail(f"the served page has no one noscript block that says it needs JavaScript: {said}")
+    spare = {name: path for path, name in re.findall(r'<a class="touch" href="([^"?]+)[^"]*">([^<]+)</a>', said[0])}
+    if spare != FOOT:
+        b.fail(f"the noscript block links {spare}, not {FOOT}")
     foot = page.get_by_role("contentinfo")
     for name, path in FOOT.items():
         href = foot.get_by_role("link", name=name, exact=True).get_attribute("href")
