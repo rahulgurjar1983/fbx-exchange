@@ -364,9 +364,10 @@ the control that was pressed. Sentence case is drawn by CSS (`::first-letter`), 
 page, which the checks read, does not change.
 
 A single order's cancel owns its status line: `order <id> cancelled`, `cancel queued: …`,
-`not cancelled: …` and the unknown-outcome line all carry the order, and a redraw that drops the
-order never replaces that line with `order <id> is no longer open` (`orderGone` in app.js). A
-status set by anything else is replaced as before.
+`not cancelled: …`, the unknown-outcome line and a refusal such as `too many requests; wait a
+moment` all carry the order, and a redraw that drops the order never replaces that line with
+`order <id> is no longer open` (`orderGone` in app.js). A status set by anything else is replaced
+as before.
 
 ## 9. Order and key cards
 
@@ -794,6 +795,38 @@ none is (`codex-astra-ioc-answer.md` section 7). No setting, migration or deploy
 beside a clear). Browser: OL1-OL4 in `check/page_e2e/layout_browser.py` and
 `the_outside_price_shows_and_the_operator_note_does_not_in_mainnet_mode` in
 `check/page_e2e/mainnet_browser.py`; the docs check requires both fields in live answers.
+
+## 18. The signed-out page (2026-12-28)
+
+A first visitor saw a form on an empty page. The page now says what the exchange is and shows its
+market live. It changes `app.js` and `app.css` only and reads `GET /v1/markets` only, the one market
+route built today that answers with no session. This settles section 13's open decision 2 for
+these fields; the market panel (section 16) still waits for its routes.
+
+**Build or buy.** No new tool: a landing-page template or a price widget would bring outside
+scripts the CSP refuses (section 2) and a second style beside the tokens. The page's own
+`outsideNow`, `waitAfter`, `exact` and `LIVE_WORDS` already do the work.
+
+| Principle | Here | Source |
+| --- | --- | --- |
+| Say what the site does, first and in few words | one headline, one sentence | NN/g, Top 10 Guidelines for Homepage Usability |
+| Show the system's state, also when it is bad | Live, Prices not current, No reference price, Unavailable | NN/g heuristic 1, visibility of system status |
+| Late data moves nothing the visitor uses | the price lines keep their height; the form stays put | web.dev, Optimize Cumulative Layout Shift |
+| Focus follows the reading order, the main task first | Email is the first Tab stop | WCAG 2.2 SC 1.3.2, 2.4.3 |
+
+**Words.** "Everyone in a batch gets one price" is spec 1 rule 12; the pace ("twice a second" at
+500 ms) comes from `seal_interval_ms`, and without it the sentence ends "in batches". The facts
+"Test money" and "After sign-up" (only while `faucet` is true) are built only while `mode` is
+`certification`, as the TEST MONEY pill is; in any other mode they are not in the document. The
+API line always shows. No word claims fairness, safety, profit or real money.
+
+**Data.** A good answer is read again after 5 s; a failed one after `waitAfter`, never sooner than
+5 s. After 10 s with no new answer the price is called out of date. With no reference or no
+answer no price shows. Reads stop when the screen goes. Nothing is announced to a screen reader.
+
+**Layout.** Replaces section 6's one centred card for Sign in. Two columns from 48 rem, form on the
+right; on a phone the form comes after the price and before the facts. **Checks.** FD1-FD8 in `check/page_e2e/layout_browser.py`, and `sign_up_words`
+in `check/page_e2e/mainnet_browser.py` on a mainnet stack.
 
 ## Verify
 

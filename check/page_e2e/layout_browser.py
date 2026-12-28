@@ -1058,7 +1058,229 @@ def fits_while_unavailable(page):
     b.passed("OU1 trade_fits_1280x800_while_unavailable: with the unavailable band showing at 1280x800 and scroll 0, Buy BTC and the outcome line under it are inside the viewport and inside their column")
 
 
+FRONT_HEAD = "Everyone in a batch gets one price"
+FRONT_FACTS = {"test": "Test money It has no value, and trying it is free.", "faucet": "After sign-up Claim test funds, then place orders.",
+               "api": "API Read the market and trade from your own code. API documentation"}
+FRONT_NEVER = ["test money", "test funds", "faucet", "no value", "free"]
+FRONT_TIME = "2026-12-28T08:33:57.550866Z"
+FRONT_POLL_MS = 5000
+FRONT_LINE = "Reference price from 08:33:57 UTC."
+FRONT_PARTS = ("#front-pitch", "#front-price", "#front-note", "#p-outside", "#front-state span", "#front-facts strong", "#front-facts span", "#front-facts a")
+FRONT_TABS = ["email", "password", "Sign in", "Create an account", "API documentation", "Send feedback", "About this test"]
+FORM = ["#email", "#password", "#app button[type=submit]", "#app section > button"]
+FRONT_PLACES = """
+() => ["#email", "#password", "#app button[type=submit]", "#app section > button", "#front-price", "#front-note", "#p-outside"]
+  .map((s) => { const r = document.querySelector(s).getBoundingClientRect(); return [s, r.x, r.y, r.height]; })
+"""
+
+
+def front_answer(**changes):
+    status, body = b.asked("GET", "/v1/markets")
+    if status != 200:
+        b.fail(f"/v1/markets answered {status}: {body}")
+    body.update(mode="certification", faucet=True, seal_interval_ms=500, reference={"price": "47967.76", "time": FRONT_TIME},
+                outside={"price": "47990.5", "time": FRONT_TIME, "age_ms": 3000}, outside_reason=None)
+    body.update(changes)
+    return lambda route: route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json=body)
+
+
+def front_down(route):
+    route.fulfill(status=503, headers={"Retry-After": "1", "Cache-Control": "no-store"}, json={"code": "stopped", "message": "stand-in stopped"})
+
+
+def front_page(run, act, paused=False, **options):
+    ctx, page = run.context(**{"viewport": DESKTOP, **options})
+    if paused:
+        page.clock.install()
+        page.clock.pause_at(page.evaluate("Date.now()") / 1000 + 1)
+    page.reads = []
+
+    def answer(route):
+        page.reads.append(route)
+        page.act(route)
+
+    page.act = act
+    page.route("**/v1/markets", answer)
+    page.goto("/")
+    b.heading(page, "Sign in")
+    return ctx, page
+
+
+def front_says(page, state, price, note, outside):
+    for sel, text in (("#front-state", state), ("#front-price", price), ("#front-note", note), ("#p-outside", outside)):
+        expect(page.locator(sel)).to_have_text(text)
+
+
+def front_live_price(run):
+    ctx, page = run.context(viewport=DESKTOP)
+    start = len(run.requests)
+    page.goto("/")
+    b.heading(page, "Sign in")
+    b.heading(page, FRONT_HEAD)
+    ref, markets = reference_text(page)
+    front_says(page, "Live", f"{ref} USDT", re.compile(r"^Reference price from \d\d:\d\d:\d\d UTC\.$"), outside_shown(page))
+    ms = markets["seal_interval_ms"]
+    pace = {500: "twice a second", 1000: "once a second"}.get(ms, f"every {ms / 1000:g} seconds")
+    expect(page.locator("#front-pitch")).to_have_text(f"FbatchEx collects BTC/USDT orders and matches them together, {pace}.")
+    read = {r.url.removeprefix(b.BASE) for r in run.requests[start:] if "/v1/" in r.url}
+    if read != {"/v1/markets"}:
+        b.fail(f"a signed-out visitor's page read {sorted(read)}, not /v1/markets alone")
+    run.close(ctx)
+
+
+def front_refreshes(run):
+    ctx, page = front_page(run, front_answer(), paused=True)
+    front_says(page, "Live", "47967.76 USDT", FRONT_LINE, "Outside price 47990.50 USDT, 3 seconds ago.")
+    expect(page.locator("#front-pitch")).to_have_text("FbatchEx collects BTC/USDT orders and matches them together, twice a second.")
+    page.act = front_answer(reference={"price": "48100", "time": FRONT_TIME})
+    before = len(page.reads)
+    page.clock.run_for(FRONT_POLL_MS - 1)
+    expect(page.locator("#p-outside")).to_have_text("Outside price 47990.50 USDT, 7 seconds ago.")
+    if len(page.reads) != before:
+        b.fail(f"the page read /v1/markets {len(page.reads) - before} times inside {FRONT_POLL_MS} ms of a good answer")
+    page.clock.run_for(1)
+    front_says(page, "Live", "48100.00 USDT", FRONT_LINE, "Outside price 47990.50 USDT, 3 seconds ago.")
+    page.get_by_role("button", name="Create an account").click()
+    b.heading(page, "Sign up")
+    before = len(page.reads)
+    page.clock.run_for(4 * FRONT_POLL_MS)
+    page.evaluate("0")
+    if len(page.reads) != before:
+        b.fail(f"the Sign up screen read /v1/markets {len(page.reads) - before} times")
+    page.get_by_role("button", name="I already have an account").click()
+    page.clock.run_for(1)
+    front_says(page, "Live", "48100.00 USDT", FRONT_LINE, "Outside price 47990.50 USDT, 3 seconds ago.")
+    if len(page.reads) != before + 1:
+        b.fail(f"coming back to Sign in read /v1/markets {len(page.reads) - before} times, not once")
+    run.close(ctx)
+
+
+def front_old_or_missing(run):
+    ctx, page = front_page(run, front_answer(reference=None, accepted=None, outside=None, outside_reason="none"), paused=True)
+    front_says(page, "No reference price", "—", "No reference price now, so orders are refused.", OUTSIDE_NONE)
+    page.act = front_answer()
+    page.clock.run_for(FRONT_POLL_MS)
+    front_says(page, "Live", "47967.76 USDT", FRONT_LINE, "Outside price 47990.50 USDT, 3 seconds ago.")
+    held = []
+    page.act = held.append
+    page.clock.run_for(2 * FRONT_POLL_MS)
+    front_says(page, "Prices not current", "47967.76 USDT", re.compile(r"^Reference price, out of date since \d\d:\d\d:\d\d UTC\.$"), OUTSIDE_OLD)
+    page.act = front_answer()
+    for route in held:
+        page.act(route)
+    front_says(page, "Live", "47967.76 USDT", FRONT_LINE, "Outside price 47990.50 USDT, 8 seconds ago.")
+    run.close(ctx)
+
+
+def front_unavailable(run):
+    for size in (DESKTOP, PHONE):
+        ctx, page = front_page(run, front_down, paused=True, viewport=size)
+        front_says(page, "Reading prices", "—", "Reference price: not read yet.", OUTSIDE_OLD)
+        page.clock.run_for(1)
+        front_says(page, "Unavailable", "—", "Not answering now. This page keeps trying.", OUTSIDE_OLD)
+        expect(page.locator("#front-pitch")).to_have_text("FbatchEx collects BTC/USDT orders and matches them together in batches.")
+        expect(page.locator("header #money")).to_be_hidden()
+        expect(page.locator("#connection")).to_have_text("")
+        expect(page.get_by_role("button", name="Sign in", exact=True)).to_be_enabled()
+        before = page.evaluate(FRONT_PLACES)
+        page.act = front_answer()
+        page.clock.run_for(FRONT_POLL_MS)
+        front_says(page, "Live", "47967.76 USDT", FRONT_LINE, "Outside price 47990.50 USDT, 3 seconds ago.")
+        after = page.evaluate(FRONT_PLACES)
+        if before != after:
+            b.fail(f"at {size['width']}x{size['height']} the form or a price line moved when the price arrived: {before} then {after}")
+        run.close(ctx)
+
+
+def front_facts(run):
+    cases = [("certification", {}, ("test", "faucet", "api"), "TEST MONEY"), ("a closed faucet", {"faucet": False}, ("test", "api"), "TEST MONEY"),
+             ("mainnet", {"mode": "mainnet"}, ("api",), "REAL MONEY"), ("an empty mode", {"mode": ""}, ("api",), "")]
+    for name, changes, facts, pill in cases:
+        ctx, page = front_page(run, front_answer(**changes))
+        items = page.get_by_role("list", name="Good to know", exact=True).get_by_role("listitem")
+        expect(items).to_have_count(len(facts))
+        got = [" ".join(t.split()) for t in items.all_inner_texts()]
+        if got != [FRONT_FACTS[f] for f in facts]:
+            b.fail(f"with {name} the facts are {got}")
+        expect(page.locator("header #money")).to_have_text(pill)
+        found = [w for w in FRONT_NEVER if w in page.locator("body").inner_text().lower()]
+        if facts == ("api",) and found:
+            b.fail(f"with {name} the signed-out page says {found}")
+        run.close(ctx)
+
+
+def front_first_screen(run):
+    for size in (DESKTOP, PHONE):
+        ctx, page = front_page(run, front_answer(), viewport=size)
+        found = misplaced(page, [*FORM, "#front-pitch", "#front-price", "#p-outside"])
+        if found or page.evaluate("scrollY"):
+            b.fail(f"at {size['width']}x{size['height']} not in the first screen: {found}")
+        about, email = page.locator("#p-outside").bounding_box(), page.locator("#email").bounding_box()
+        beside = email["x"] >= about["x"] + about["width"]
+        if beside != (size is DESKTOP):
+            b.fail(f"at {size['width']}x{size['height']} the form is at {email} and the price at {about}")
+        for width in (size["width"], NARROW["width"]):
+            page.set_viewport_size({**size, "width": width})
+            if b.sideways(page) > 0:
+                b.fail(f"the signed-out page scrolls sideways by {b.sideways(page)} px at {width} px")
+        run.close(ctx)
+
+
+def front_order(run):
+    ctx, page = front_page(run, front_answer())
+    page.locator("body").click(position={"x": 1, "y": 1})
+    tabs = []
+    for _ in FRONT_TABS:
+        page.keyboard.press("Tab")
+        tabs.append(page.evaluate("document.activeElement.id || document.activeElement.textContent"))
+    heads = page.locator("main").get_by_role("heading").all_inner_texts()
+    spoken = page.locator("main [aria-live], main [role=status]").count()
+    if tabs != FRONT_TABS or heads != [FRONT_HEAD, "BTC/USDT", "Sign in"] or spoken:
+        b.fail(f"Tab reaches {tabs}; the headings read {heads}; {spoken} live regions")
+    run.close(ctx)
+
+
+def front_contrast(run):
+    c = b.Contrast()
+    for scheme in ("light", "dark"):
+        for state, act, words in (("live", front_answer(), "Live"), ("unavailable", front_down, "Unavailable")):
+            ctx, page = front_page(run, act, color_scheme=scheme)
+            expect(page.locator("#front-state")).to_have_text(words)
+            c.measure(page, scheme, state, FRONT_PARTS)
+            c.focus(page, scheme, state, len(FRONT_TABS))
+            run.close(ctx)
+    if c.problems:
+        b.fail(f"{c.problems[:12]}")
+
+
+FRONT = [
+    ("FD1 a_signed_out_visitor_sees_the_live_price_and_its_age_from_markets_alone", front_live_price),
+    ("FD2 the_signed_out_price_refreshes_every_5_seconds_and_stops_when_the_screen_goes", front_refreshes),
+    ("FD3 an_old_or_missing_price_is_said_to_be_so", front_old_or_missing),
+    ("FD4 an_unavailable_exchange_is_said_to_be_so_and_nothing_in_the_form_moves_when_the_price_arrives", front_unavailable),
+    ("FD5 test_money_facts_show_only_in_certification_mode", front_facts),
+    ("FD6 the_form_and_the_price_are_in_the_first_screen_with_no_sideways_scroll", front_first_screen),
+    ("FD7 tab_reaches_the_form_first_and_headings_read_in_order", front_order),
+    ("FD8 the_front_door_meets_wcag_aa_in_both_themes", front_contrast),
+]
+
+
+def front_door(run):
+    failed = []
+    for name, check in FRONT:
+        try:
+            check(run)
+        except (SystemExit, Exception) as e:
+            failed.append(name)
+            print(f"FAIL: {name}: {type(e).__name__}: {str(e)[:600]}", flush=True)
+            continue
+        b.passed(name)
+    if failed:
+        b.fail(f"{len(failed)} front door checks failed: {failed}")
+
+
 def checks(run):
+    front_door(run)
     ctx, page = run.context(viewport=DESKTOP)
     signed_out_routes(run, page)
     b.write(page, page.get_by_role("button", name="Claim faucet"))

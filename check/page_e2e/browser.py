@@ -464,6 +464,7 @@ def heading(page, name):
 
 
 DISCLOSURE = [
+    "Sign-up can be limited to invited addresses. If you were invited, use that exact address.",
     "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them.",
     "If you lose your password, this account cannot be recovered yet; use Send feedback on the sign-in page to tell us. Once signed in, you can change your password on this page.",
     "If you lose your authenticator after your account opens, you can only get a new account.",
@@ -475,6 +476,7 @@ DISCLOSURE = [
 def disclosure_before_the_form(page):
     note = page.get_by_role("note", name="Before you sign up")
     expect(note).to_be_visible()
+    expect(note.locator("p").first).to_have_text(DISCLOSURE[0])
     for line in DISCLOSURE:
         expect(note.get_by_text(line, exact=True)).to_be_visible()
     if note.bounding_box()["y"] >= page.get_by_label("Email").bounding_box()["y"]:
@@ -1467,7 +1469,7 @@ def password_change(run):
     step = second_factor(other, secret, step)
     other_sent, other_reads = {}, []
     other.on("request", lambda r: other_sent.__setitem__(id(r), time.monotonic()))
-    other.on("response", lambda r: other_reads.append((other_sent.get(id(r.request), 0.0), r.status)) if r.request.method == "GET" and "/v1/" in r.url else None)
+    other.on("response", lambda r: other_reads.append((other_sent.get(id(r.request), 0.0), r.status)) if r.request.method == "GET" and "/v1/" in r.url and not MARKETS.match(r.url) else None)
     show(page, "Account")
     page.get_by_label("Scope").select_option("trade")
     write(page, page.get_by_role("button", name="Create key"))
@@ -2210,6 +2212,29 @@ def cancel_queued_keeps_status(page):
     expect(status_line(page)).to_have_text("cancel queued: it applies after this batch's outcome, unless the outcome fills the order")
     page.unroute(target)
     passed("a_queued_cancel_keeps_its_line_after_the_list_drops_the_order: the status line still shows cancel queued: it applies after this batch's outcome, unless the outcome fills the order once the refreshed open orders drop the order")
+
+
+def cancel_refused_by_rate_keeps_status(page):
+    settled(page)
+    place(page, "buy", "72000.00", "0.0001")
+    row = open_rows(page, "72000.00")
+    expect(row).to_have_count(1)
+    order = re.search(r"order (\d+)", row.inner_text()).group(1)
+    target = BASE + "/v1/orders/" + order
+
+    def refused(route):
+        answer = route.fetch()
+        if answer.status != 200:
+            fail(f"the real cancel answered {answer.status}")
+        route.fulfill(status=429, headers={"Cache-Control": "no-store"}, json={"code": "rate", "message": "stand-in"})
+
+    page.route(target, refused)
+    write(page, row.get_by_role("button", name="Cancel"))
+    expect(open_rows(page, "72000.00")).to_have_count(0)
+    settled(page)
+    expect(status_line(page)).to_have_text("too many requests; wait a moment")
+    page.unroute(target)
+    passed("a_cancel_refused_429_keeps_its_line_after_the_list_drops_the_order: the status line still shows too many requests; wait a moment once the refreshed open orders drop the order")
 
 
 def failures(run, email, password, secret, step):
@@ -3193,7 +3218,7 @@ def history_filter_and_search(page, opened):
     want = history_matches(pairs, market, "Fills", str(order))
     history_narrowed(page, len(entries), want)
     opener = entry_button(page, f"Fill of order {order}:")
-    expect(opener).to_have_count(len(want))
+    expect(opener).to_have_count(sum(t.startswith(f"Fill of order {order}:") for t in want))
     opener.first.focus()
     page.keyboard.press("Enter")
     dialog = receipt(page, order)
@@ -3920,6 +3945,7 @@ def main():
         csrf(run, page)
         cancel_refusal_keeps_status(page)
         cancel_queued_keeps_status(page)
+        cancel_refused_by_rate_keeps_status(page)
         history_markup(run, page)
         amounts(page)
         refusal_words(page)

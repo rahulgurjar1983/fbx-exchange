@@ -145,6 +145,7 @@
   const FUNDS_STALE_MS = 30000;
   const ADDRESS_WAIT_MS = 120000;
   const COPIED_MS = 2000;
+  const FRONT_POLL_MS = 5000;
   const FUNDS_PAGE = 10;
   const SVG = "http://www.w3.org/2000/svg";
   const QR_CELL = 4;
@@ -572,6 +573,17 @@
     watchFresh();
   }
 
+  function keepMarket(mine, m, sentMono, sentAt) {
+    mine.marketGood = Boolean(m && m.status === 200 && m.data && exact(String(m.data.max_lots), 0) !== null && exact(String(m.data.taker_fee_micros), 0) !== null);
+    if (!mine.marketGood) return;
+    mine.market = m.data;
+    learnMode(m.data);
+    mine.marketAt = Date.now();
+    mine.marketMono = performance.now();
+    mine.marketSentMono = sentMono;
+    mine.marketSentAt = sentAt;
+  }
+
   async function readMarket() {
     const mine = s;
     let m = null;
@@ -583,17 +595,7 @@
       m = null;
     }
     if (s !== mine) return;
-    if (m && m.status === 200 && m.data && exact(String(m.data.max_lots), 0) !== null && exact(String(m.data.taker_fee_micros), 0) !== null) {
-      mine.market = m.data;
-      learnMode(m.data);
-      mine.marketGood = true;
-      mine.marketAt = Date.now();
-      mine.marketMono = performance.now();
-      mine.marketSentMono = sentMono;
-      mine.marketSentAt = sentAt;
-    } else {
-      mine.marketGood = false;
-    }
+    keepMarket(mine, m, sentMono, sentAt);
     renderPrices();
   }
 
@@ -870,10 +872,13 @@
   }
 
   async function readMode() {
+    const mine = s;
+    const sentMono = performance.now();
+    const sentAt = Date.now();
     try {
       const r = await fetch("/v1/markets", { credentials: "same-origin", cache: "no-store", redirect: "error",
         headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5000) });
-      if (r.ok) learnMode(await r.json());
+      if (r.ok) keepMarket(mine, { status: r.status, data: await r.json() }, sentMono, sentAt);
     } catch (e) {
       return;
     }
@@ -914,6 +919,7 @@
     forgetView();
     screen("Sign up",
       el("aside", { role: "note", "aria-label": "Before you sign up" },
+        el("p", { text: "Sign-up can be limited to invited addresses. If you were invited, use that exact address." }),
         el("p", { class: "line" }, TEST_MONEY_LINE, el("a", { class: "touch", href: TERMS_PATH, text: TERMS_LINK })),
         el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
         el("p", { text: "If you lose your password, this account cannot be recovered yet; use Send feedback on the sign-in page to tell us. Once signed in, you can change your password on this page." }),
@@ -1002,6 +1008,70 @@
     }
   }
 
+  function pace(ms) {
+    if (ms === 500) return "twice a second";
+    return ms === 1000 ? "once a second" : `every ${seconds(ms)}`;
+  }
+
+  function frontMarket() {
+    return el("section", { class: "front-market", "aria-label": "Market now" },
+      el("div", { class: "card-head" }, el("h3", { text: "BTC/USDT" }), el("p", { class: "live", id: "front-state" }, el("span", {}))),
+      el("p", { class: "ref-price", id: "front-price" }),
+      el("p", { id: "front-note" }),
+      el("p", { id: "p-outside" }));
+  }
+
+  function renderFacts() {
+    const list = document.getElementById("front-facts");
+    const faucetOpen = certification() && Boolean(s.market) && s.market.faucet === true;
+    const shows = `${certification()} ${faucetOpen}`;
+    if (list.dataset.shows === shows) return;
+    list.dataset.shows = shows;
+    const item = (title, ...words) => el("li", {}, el("strong", { text: title }), el("span", {}, ...words));
+    list.replaceChildren(
+      ...(certification() ? [item("Test money", "It has no value, and trying it is free.")] : []),
+      ...(faucetOpen ? [item("After sign-up", "Claim test funds, then place orders.")] : []),
+      item("API", "Read the market and trade from your own code. ", el("a", { class: "docs-link", href: "/docs/", text: "API documentation" })));
+  }
+
+  function renderFront(asked) {
+    const known = s.marketGood ? refTicks() : null;
+    const state = !asked || (s.marketGood && !recent(s.marketAt)) ? "stale" : !s.marketGood ? "outage" : known === null ? "noref" : "live";
+    const dot = document.getElementById("front-state");
+    dot.dataset.state = state;
+    dot.firstChild.textContent = asked ? LIVE_WORDS[state] : "Reading prices";
+    setText("front-price", known === null ? "—" : `${price(known)} USDT`);
+    setText("front-note", { live: known === null ? "" : `Reference price from ${String(s.market.reference.time).slice(11, 19)} UTC.`,
+      stale: asked ? `Reference price, out of date since ${utcAt(s.marketAt)} UTC.` : "Reference price: not read yet.",
+      noref: "No reference price now, so orders are refused.", outage: "Not answering now. This page keeps trying." }[state]);
+    setText("front-pitch", `FbatchEx collects BTC/USDT orders and matches them together${s.market ? `, ${pace(Number(s.market.seal_interval_ms))}` : " in batches"}.`);
+    renderFacts();
+    renderOutside();
+  }
+
+  function watchFront(front) {
+    const mine = s;
+    const holder = { backoff: 0 };
+    const shown = () => s === mine && front.isConnected;
+    const draw = (asked) => {
+      renderFront(asked);
+      if (mine.marketGood && recent(mine.marketAt)) setTimeout(() => shown() && renderFront(true), mine.marketAt + BALANCE_FRESH_MS - Date.now());
+    };
+    const read = async () => {
+      if (!shown()) return;
+      const sentMono = performance.now();
+      const sentAt = Date.now();
+      const r = await request("GET", "/v1/markets").catch(() => null);
+      if (!shown() || sentMono < mine.marketSentMono) return;
+      keepMarket(mine, r, sentMono, sentAt);
+      if (mine.marketGood) holder.backoff = 0;
+      draw(true);
+      setTimeout(read, mine.marketGood ? FRONT_POLL_MS : Math.max(FRONT_POLL_MS, waitAfter(r, holder)));
+    };
+    draw(mine.marketGood);
+    setTimeout(read, mine.marketGood && recent(mine.marketAt) ? FRONT_POLL_MS : 0);
+  }
+
   function showSignIn() {
     stop();
     forgetView();
@@ -1009,12 +1079,17 @@
       form(signIn, field("Email", "email", "email", { autocomplete: "username", required: "" }),
         field("Password", "password", "password", { autocomplete: "current-password", required: "" }),
         alertBox(), el("button", { type: "submit", text: "Sign in" })),
-      el("button", { type: "button", text: "Create an account", on: { click: () => { say(""); showSignUp(); } } }),
+      el("button", { type: "button", text: "Create an account", on: { click: () => { say(""); showSignUp(); } } }));
+    const front = el("div", { class: "front" },
+      el("div", { class: "front-about" }, el("h2", { text: "Everyone in a batch gets one price" }), el("p", { id: "front-pitch" }), frontMarket()),
+      app.firstChild,
+      el("ul", { id: "front-facts", "aria-label": "Good to know" }),
       el("p", { class: "foot" },
         el("button", { type: "button", class: "linkbutton", text: "Send feedback", on: { click: () => showFeedback("sign-in") } }),
         " ",
-        el("a", { class: "touch", href: TERMS_PATH, text: "About this test" })),
-      el("p", {}, el("a", { class: "docs-link", href: "/docs/", text: "API documentation" })));
+        el("a", { class: "touch", href: TERMS_PATH, text: "About this test" })));
+    app.replaceChildren(front);
+    watchFront(front);
   }
 
   function groups(n) {
@@ -3628,10 +3703,10 @@
     afterWriteError(r);
   }
 
-  function afterWriteError(r) {
+  function afterWriteError(r, order) {
     if (r.status === 401) return sessionEnded();
     if (r.status === 403 && r.data && r.data.code === "aal") return stepUp();
-    say(errorText(r));
+    say(errorText(r), order);
   }
 
   async function cancel(order) {
@@ -3644,7 +3719,7 @@
     if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order", order);
     else if (r.status === 200) say(`order ${order} cancelled`, order);
     else if (r.status === 409) say(`not cancelled: ${refusals.order(r.data && r.data.code)}`, order);
-    else return afterWriteError(r);
+    else return afterWriteError(r, order);
     await refresh();
   }
 
