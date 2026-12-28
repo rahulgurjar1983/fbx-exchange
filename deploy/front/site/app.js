@@ -1164,6 +1164,7 @@
     const password = value("password");
     try {
       const flow = await kratos("GET", "/self-service/login/browser");
+      if (flow.status === 429) return showAlert([refusedWords(flow)]);
       if (flow.status !== 200 || !uuid(flow.data && flow.data.id)) return unreachable();
       const r = await kratos("POST", `/self-service/login?flow=${flow.data.id}`,
         { method: "password", identifier: email, password, csrf_token: csrfOf(flow.data) });
@@ -1186,6 +1187,7 @@
         return sendCode();
       }
       if (r.status === 400) return showAlert(messages(r.data));
+      if (r.status === 429) return showAlert([refusedWords(r)]);
       unreachable();
     } catch (e) {
       unreachable();
@@ -1225,6 +1227,7 @@
     const code = value("code");
     try {
       const flow = await kratos("GET", `/self-service/login/flows?id=${id}`);
+      if (flow.status === 429) return showAlert([refusedWords(flow)]);
       if (flow.status !== 200) return stepUp();
       const r = await kratos("POST", `/self-service/login?flow=${id}`,
         { method: "totp", totp_code: code, csrf_token: csrfOf(flow.data) });
@@ -1233,6 +1236,7 @@
         return enterTrading();
       }
       if (r.status === 400) return showAlert(messages(r.data));
+      if (r.status === 429) return showAlert([refusedWords(r)]);
       unreachable();
     } catch (e) {
       unreachable();
