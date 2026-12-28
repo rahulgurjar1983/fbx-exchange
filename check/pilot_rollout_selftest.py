@@ -3396,8 +3396,9 @@ def roll_u7_rerun_keeps_the_first_after_record(rig):
     a.host("after", "sessions", lambda t: sessions_text(ids=IDS[1:]))
     rc, out, err = a.go()
     takes = [n for n in a.ssh_names() if n in ("record", "sessions", "settings", "pgstate", "snapshots", "chain")]
-    if rc != 75 or takes:
-        problems.append(f"a rerun of all after U7 stopped should take facts again and keep the first after-record (no {takes}), then pass U7: "
+    evidence = a.config / "pilot-rollout-r" / "snapshots-70.txt"
+    if rc != 75 or takes != ["snapshots"] or a.ssh_names().index("snapshots") < a.ssh_names().index("feedback-count") or not evidence.exists():
+        problems.append(f"a rerun of all after U7 stopped should take facts again and keep the first after-record, with F3's one reading of the snapshots, after U10, and no other ({takes}), then pass U7: "
                         f"{rc} {(out + err)[-300:]}")
     b = RollRig(rig.tmp / "loss")
     run_to_w8(b)
