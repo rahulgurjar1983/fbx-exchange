@@ -43,6 +43,11 @@ from decimal import Decimal
 m = json.load(sys.stdin)["mine"]
 print(int(Decimal(str(m["trusted"])) * 100000000), int((Decimal(str(m["untrusted_pending"])) + Decimal(str(m["immature"]))) * 100000000))'
 }
+unsent() {
+  cli -rpcwallet="$1" listtransactions '*' 1000000 | python3 -I -c 'import json, sys
+print("\n".join(dict.fromkeys(t["txid"] for t in json.load(sys.stdin)
+      if t["category"] == "send" and t["confirmations"] == 0 and not t["abandoned"] and not t["mempoolconflicts"])))'
+}
 wallets="$(cli listwalletdir | python3 -I -c 'import json, sys; print("\n".join(w["name"] for w in json.load(sys.stdin)["wallets"]))')" \
   || fail "the node could not list its wallets"
 loaded="$(cli listwallets)" || fail "the node could not list its loaded wallets"
@@ -51,6 +56,10 @@ while IFS= read -r w; do
   [ -n "$w" ] || continue
   python3 -I -c 'import json, sys; sys.exit(0 if sys.argv[1] in json.load(sys.stdin) else 1)' "$w" <<<"$loaded" \
     || cli loadwallet "$w" >/dev/null || fail "the node could not load the wallet $w"
+  sends="$(unsent "$w")" || fail "the node could not list the payments of the wallet $w"
+  for txid in $sends; do
+    hand_over "$w" "$txid" || held+=("$w (its payment $txid, which the node does not take)")
+  done
   read -r trusted other < <(balance "$w") || fail "the node could not read the wallet $w's balance"
   echo "wallet $w holds $trusted sats spendable and $other sats pending or immature"
   if [ "$trusted" -gt 0 ] && [ -n "$sweep" ]; then
