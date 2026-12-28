@@ -14,6 +14,7 @@ private="$config/pilot-auto"
 umask 077
 mkdir -p "$private"
 chmod 700 "$private"
+export AWS_PROFILE="${AWS_PROFILE:-fbx-pilot}"
 verdict_file="$private/verdict"
 run_url="${GITHUB_SERVER_URL:-}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}"
 digest() { sha256sum "$1" | cut -d' ' -f1; }
