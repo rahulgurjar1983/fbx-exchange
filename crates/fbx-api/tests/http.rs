@@ -15114,19 +15114,25 @@ async fn a_stale_pair_is_refused(s: &Server, db: &Client, holder: &str, token: i
 async fn reconciliation_consumes_its_cut_and_cannot_be_repeated() {
     let p = parts().await;
     let writer = custody_address_writer(&p).await;
-    let s = Box::pin(serve_writer(
-        p,
-        Arc::new(SystemClock::with_health(HEALTHY)),
-        config(),
-        writer,
-    ))
-    .await;
-    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
-    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let hour = micros_of(fbx_budget::SNAPSHOT_EVERY);
+    let boundary = (now_micros().get() / hour + 1) * hour;
+    let clock = Arc::new(ManualClock::new(
+        UtcMicros::new(boundary + micros_of(fbx_budget::TICK)),
+        HEALTHY,
+    ));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
     let (holder, token) = leased_holder(&s).await;
     let db = connect(&s.parts.journal_admin).await;
-    let owed = reconciliation_consumes_its_cut(&s, &db, holder, token).await;
-    a_stale_pair_is_refused(&s, &db, holder, token, owed).await;
+    let owed = ticking(
+        &clock,
+        reconciliation_consumes_its_cut(&s, &db, holder, token),
+    )
+    .await;
+    ticking(
+        &clock,
+        a_stale_pair_is_refused(&s, &db, holder, token, owed),
+    )
+    .await;
 }
 
 #[tokio::test]
