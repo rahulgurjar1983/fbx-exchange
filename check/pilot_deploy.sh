@@ -96,7 +96,8 @@ echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.ym
 
 bash "$root/check/push_images_selftest.sh"
 python3 -I "$root/check/github_aws_login_selftest.py"
-shellcheck "$aws/github-aws-login.sh" "$aws/pilot-images.sh" "$aws/release-tf.sh"
+python3 -I "$root/check/release_runner_selftest.py"
+shellcheck "$aws/release-runner.sh" "$aws/github-aws-login.sh" "$aws/pilot-images.sh" "$aws/release-tf.sh"
 python3 -I "$root/check/postgres_ca_selftest.py"
 python3 -I "$root/check/postgres_ca.py"
 python3 -I - "$root" <<'PY'
