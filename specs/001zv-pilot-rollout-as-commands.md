@@ -345,9 +345,11 @@ Each read the same facts as F3: the whole log since the exchange started and its
    stops it at the reading that shows it. The bound stays 70 minutes after U7 began.
 2. The `idle` horizon ends with the play: the closed window starts at 9:03 in Sydney, not 7:53.
 3. `pilot-rollout.sh <id> late` reads the host once more, 70 minutes or more after U7 began, for
-   the last stack rollout. `auto-deploy.sh` asks for it and opens one `deploy-halt` for a restart,
-   a failed snapshot, also one that worked again, or an answer it cannot read. It also compares the
-   exchange's start time with F3's, so a container made again with a restart count of 0 is seen.
+   the last stack rollout. `auto-deploy.sh` asks for it and opens one `deploy-halt` for a restart, an
+   exchange that does not run, a failed snapshot with no newer one, or the third run in a row with
+   no readable answer; the first two print `WAIT` and deploy nothing. A snapshot that worked again
+   is a breach in the record and in one issue that stops nothing. It also compares the exchange's
+   start time with F3's, so a container made again with a restart count of 0 is seen.
 4. The price: a restart is found later. F1 and F2 saw one by +15 or +40; now F3 sees it at up to
    +62, and one after F3 passed waits for the late reading. Once a newer rollout began, a restart of
    the older release after its F3 is not looked for.

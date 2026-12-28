@@ -996,12 +996,24 @@ newest commit, so not every commit between them is deployed. The script:
 - runs `pilot-rollout.sh <id> all <head> <input> --wait`, or `page-release.sh` for a page-only change;
 - records the deployment as in progress, then success, failure, or inactive for a decline (below).
 
-Once per rollout, each run first makes the late reading, before it looks for anything to deploy:
+Before it looks for anything to deploy, a run makes the late reading, once per rollout:
 `pilot-rollout.sh <id> late` for the last stack rollout, from 70 minutes after its restart (U7 began).
-It writes no journal line and changes nothing. It is `ok` only when the exchange is the process F3
-saw (same start time, 0 restarts) and no records snapshot failed. A restart, a snapshot that failed
-(also one that worked again) or an answer it cannot read opens one `deploy-halt (late reading)`
-issue. A release does not wait for a late reading that is not due: once a newer stack rollout has
+It changes nothing on the host. It is `ok` only when the exchange is the process F3 saw (same start
+time, 0 restarts) and no records snapshot failed. Otherwise:
+
+- the exchange restarted, was made again or does not run, or a snapshot failed with no newer one
+  after it: one `deploy-halt (late reading)` issue, at once;
+- a snapshot failed, worked again and a newer one is in the journal (issue #384): a `late breach` in
+  the rollout's record and one `deploy-plan` issue, opened or updated. Deploys go on;
+- no readable answer: the run prints `WAIT late reading unread: <reason> (<n> of 3)`, deploys nothing
+  and ends 0; the next run asks again. Each miss is a `late unread` line in the rollout's record,
+  with the error. The third in a row opens the halt, which names the last reason.
+
+A restart by hand in that time halts too. To clear it, check that the exchange serves
+(`pilot-rollout.sh <new id> probe`, `/v1/markets` answers 200), write in the issue who restarted it
+and why, and close the issue: the rollout is not read again and the next run deploys.
+
+A release does not wait for a late reading that is not due: once a newer stack rollout has
 begun, the older one is never read. A decline or a page release restarts no exchange and leaves the
 late reading due. `~/.local/state/fbx-deploy/late-checks` names the rollouts already read, and
 `late.log` beside it holds the answers. A rollout run by hand gets it only once it is recorded as a
