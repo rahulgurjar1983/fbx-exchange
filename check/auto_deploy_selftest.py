@@ -128,7 +128,10 @@ elif args[:2] == ["workflow", "run"]:
     if pos != ["upgrade-snapshots.yml"]:
         die(f"could not find any workflows named {{pos}}")
     st["dispatches"].append({{"workflow": pos[0], "ref": o.get("ref")}})
-    st["runs"].append({{"id": 7000 + len(st["runs"]), "workflow": pos[0], "head_sha": st["main"], "status": "queued", "conclusion": None, "event": "workflow_dispatch", "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}})
+    if os.path.exists(os.path.join(os.environ["FAKE"], "gh-unlisted")):
+        save()
+        sys.exit(0)
+    st["runs"].append({{"id": 7000 + len(st["runs"]), "workflow": pos[0], "head_sha": st["main"], "status": "queued", "conclusion": None, "event": "workflow_dispatch", **{{k: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) for k in ("created_at", "updated_at")}}}})
     save()
 elif args[:1] == ["api"]:
     pos, o = flags(args[1:], {{"-X": "method", "--method": "method", "--input": "input"}}, 1)
@@ -252,6 +255,17 @@ else:
 with open(fake / "calls.jsonl", "a") as f:
     f.write(json.dumps(seen) + "\\n")
 name = tool.split(".")[0]
+merge = fake / "merge-during-rollout.json"
+if name == "pilot-rollout" and merge.exists():
+    j = json.loads(merge.read_text())
+    subprocess.run(["git", "-C", j["seed"], "push", "-q", "origin", "HEAD:refs/heads/main"], check=True)
+    st = json.loads((fake / "gh.json").read_text())
+    st["runs"].append(j["run"])
+    st["jobs"][str(j["run"]["id"])] = j["jobs"]
+    (fake / "gh.json").write_text(json.dumps(st))
+    r = subprocess.run(["bash", str(root / "check" / "ci_release_evidence.sh"), args[2]], capture_output=True, text=True, cwd=root)
+    print(f"{'PASS' if r.returncode == 0 else 'FAIL'} W8: the evidence said {r.stdout}{r.stderr}", flush=True)
+    sys.exit(r.returncode)
 real = fake / "real-rollout.json"
 if name == "pilot-rollout" and real.exists():
     j = json.loads(real.read_text())
@@ -297,6 +311,7 @@ if __name__ == "__main__":
         print(p.read_text().strip() if p.exists() else "no no journal or snapshot format path changed")
         sys.exit(0)
     if len(args) == 1 and sha.fullmatch(args[0]):
+        (fake / "gate-release").write_text(os.environ.get("FBX_PILOT_RELEASE", "none"))
         p = fake / "evidence"
         yes = (p.read_text().strip() if p.exists() else "yes") == "yes"
         print(("yes: " if yes else "no: ") + "the stand-in's answer")
@@ -331,6 +346,10 @@ sys.exit(int((fake / "auto-rc").read_text()) if (fake / "auto-rc").exists() else
 """
 
 WRAPPER = '#!/usr/bin/env bash\nexec python3 -I "$(dirname "$0")/standin.py" {name} "$@"\n'
+
+
+def stamp(ago=0):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))
 
 
 class Rig:
@@ -421,13 +440,13 @@ class Rig:
     def save(self, st):
         (self.fake / "gh.json").write_text(json.dumps(st))
 
-    def deployed(self, sha, kind="stack", states=("in_progress", "success"), rollout="auto-earlier", many=1):
+    def deployed(self, sha, kind="stack", states=("in_progress", "success"), rollout="auto-earlier", many=1, ago=0):
         st = self.state()
         for _ in range(many):
             d = {"id": 500 + len(st["deployments"]), "sha": sha, "ref": sha, "environment": "pilot", "task": "deploy", "description": f"rollout {rollout}",
                  "payload": {"rollout": rollout}, "statuses": []}
             for s in states:
-                d["statuses"].append({"state": s, "description": (f"{kind} {rollout}" if s == "success" else f"running {rollout}"), "environment": "pilot"})
+                d["statuses"].append({"state": s, "description": (f"{kind} {rollout}" if s == "success" else f"running {rollout}"), "environment": "pilot", "created_at": stamp(ago)})
             st["deployments"].append(d)
         self.save(st)
 
@@ -436,11 +455,11 @@ class Rig:
         st["issues"].append({"number": len(st["issues"]) + 1, "title": title, "body": body, "labels": list(labels), "state": state, "comments": []})
         self.save(st)
 
-    def run(self, workflow, sha, status="completed", conclusion="success", event="push", jobs=None):
+    def run(self, workflow, sha, status="completed", conclusion="success", event="push", jobs=None, ago=0, branch="main"):
         st = self.state()
         rid = 8000 + len(st["runs"])
         st["runs"].append({"id": rid, "workflow": workflow, "head_sha": sha, "status": status, "conclusion": conclusion, "event": event,
-                           "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+                           "head_branch": branch, "created_at": stamp(ago), "updated_at": stamp()})
         stack = next((d["sha"] for d in reversed(st["deployments"]) if any(x["state"] == "success" and x["description"].startswith("stack ") for x in d["statuses"])), None)
         if jobs is not None:
             st["jobs"][str(rid)] = [{"id": rid * 100 + i, "name": n, "conclusion": "success"} for i, n in enumerate(jobs)]
@@ -1149,7 +1168,7 @@ def snapshots_needed(tmp):
         problems.append(f"once needs-snapshots says no the deploy should go on: {rc} {out[-300:]}")
     s = Rig(tmp / "snapshots-stale")
     s.touch("needs", "yes the run on main's head upgraded from another release")
-    s.run("upgrade-snapshots.yml", s.to, event="schedule")
+    s.run("upgrade-snapshots.yml", s.to, event="push")
     rc, out = s.go()
     if rc != 0 or s.state()["dispatches"] != [{"workflow": "upgrade-snapshots.yml", "ref": "main"}] or s.calls():
         problems.append(f"a successful run on main's head that this deploy did not start and that does not qualify should start one fresh run and never fall through to the gate: {rc} {s.state()['dispatches']} {out[-300:]}")
@@ -1173,15 +1192,128 @@ def snapshots_needed(tmp):
     rc, out = u.go()
     if rc != 1 or u.state()["dispatches"] or u.calls() or u.open_issues():
         problems.append(f"a successful snapshot dispatch on main's head with no end time should end the run 1 and never start another: {rc} {u.state()['dispatches']} {out[-300:]}")
-    for conclusion in ("failure", "cancelled", "timed_out"):
-        f = Rig(tmp / f"snapshots-{conclusion}")
-        f.touch("needs", "yes Cargo.lock changed")
-        f.run("upgrade-snapshots.yml", f.to, event="workflow_dispatch")
-        f.run("upgrade-snapshots.yml", f.to, conclusion=conclusion, event="workflow_dispatch")
-        rc, out = f.go()
-        if rc != 1 or f.state()["dispatches"] or f.calls() or f.open_issues() or f"upgrade-snapshots ended {conclusion}" not in out:
-            problems.append(f"a newest snapshot run on main's head that ended {conclusion} should end the run 1 with one line, no second dispatch and no halt: {rc} {f.state()['dispatches']} {out[-300:]}")
     return problems
+
+
+def ended(rig, conclusion):
+    st = rig.state()
+    st["runs"][-1].update({"status": "completed", "conclusion": conclusion, "updated_at": stamp()})
+    rig.save(st)
+
+
+def a_failed_upgrade_check_is_tried_once_more_then_named(tmp):
+    problems = []
+    for conclusion in ("failure", "cancelled", "timed_out"):
+        r = Rig(tmp / f"red-{conclusion}")
+        r.touch("needs", "yes the run on main's head is red")
+        r.run("upgrade-snapshots.yml", r.to, conclusion="skipped", event="workflow_dispatch", branch="side")
+        r.run("upgrade-snapshots.yml", r.to, conclusion=conclusion)
+        for step, want in (("the first red run", "WAIT upgrade-snapshots started"), ("the second one queued", "WAIT upgrade-snapshots running")):
+            rc, out = r.go()
+            if rc != 0 or want not in out.splitlines() or len(r.state()["dispatches"]) != 1 or r.open_issues() or r.calls():
+                problems.append(f"{conclusion}, {step}: want '{want}', one second run and no issue: {rc} {r.state()['dispatches']} {out[-300:]}")
+        ended(r, conclusion)
+        second = r.state()["runs"][-1]["id"]
+        for step in ("after the second red run", "a later run on the same head"):
+            rc, out = r.go()
+            issues = r.open_issues()
+            if rc != 0 or "PLAN upgrade-check" not in out.splitlines() or len(r.state()["dispatches"]) != 1 or r.calls() or r.posted() or len(issues) != 1 \
+                    or issues[0]["labels"] != ["deploy-plan"] or r.to[:12] not in issues[0]["title"] or f"/actions/runs/{second}" not in issues[0]["body"]:
+                problems.append(f"{conclusion}, {step}: want 'PLAN upgrade-check', no third run, no deploy and one deploy-plan issue naming run {second}: {rc} {issues} {out[-300:]}")
+        r.touch("needs", "no a green run started by hand covers it")
+        rc, out = r.go()
+        if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1:
+            problems.append(f"{conclusion}: once the evidence is there the head should deploy, its open issue blocks nothing: {rc} {out[-300:]}")
+    return problems
+
+
+def a_push_run_from_another_release_is_dispatched_again(tmp):
+    problems = []
+    for event, ago, code, dispatched in (("push", 3600, 0, 1), ("workflow_dispatch", 3600, 0, 1), ("workflow_dispatch", -60, 1, 0)):
+        r = Rig(tmp / f"moved-{event}-{ago}")
+        r.touch("needs", "yes the run on main's head upgraded from the release before")
+        r.deployed(r.release)
+        r.run("upgrade-snapshots.yml", r.to, event=event, ago=ago)
+        rc, out = r.go()
+        if rc != code or len(r.state()["dispatches"]) != dispatched or r.calls() or r.open_issues():
+            problems.append(f"a green {event} run on the head that does not cover the pilot's release, started {ago} s before the pilot moved to it, should end {code} with "
+                            f"{dispatched} new run(s) and no deploy: {rc} {r.state()['dispatches']} {out[-300:]}")
+    return problems
+
+
+def a_red_first_run_and_a_green_second_one_leave_a_note(tmp):
+    r = Rig(tmp / "red-then-green")
+    r.run("upgrade-snapshots.yml", r.to, conclusion="failure")
+    r.run("upgrade-snapshots.yml", r.to, event="workflow_dispatch")
+    rc, out = r.go()
+    stops = (r.state()["deployments"] or [{"payload": {}}])[-1]["payload"].get("reviewed_stops") or [{}]
+    if rc != 0 or stops[0].get("name") != "upgrade-check" or not all(f"/actions/runs/{n}" in stops[0]["why"] for n in (8000, 8001)) or "NOTE upgrade-check: " not in out:
+        return [f"a red check and its green second run should deploy with a NOTE upgrade-check naming both runs in the payload: {rc} {stops} {out[-300:]}"]
+    return []
+
+
+def a_dispatch_the_api_does_not_list_yet_is_not_sent_again(tmp):
+    problems = []
+    r = Rig(tmp / "unlisted")
+    r.touch("needs", "yes the run on main's head is red")
+    r.touch("gh-unlisted")
+    r.run("upgrade-snapshots.yml", r.to, conclusion="failure")
+    for step in ("the dispatch", "a run before GitHub lists it", "a run an hour later"):
+        rc, out = r.go()
+        late = step == "a run an hour later"
+        if rc != 0 or "WAIT upgrade-snapshots" not in out or len(r.state()["dispatches"]) != 1 or len(r.open_issues()) != late or r.calls():
+            problems.append(f"{step}: want WAIT, one dispatch in all and {int(late)} issue: {rc} {r.state()['dispatches']} {r.open_issues()} {out[-300:]}")
+        record = r.tmp / "logs" / "upgrade-check-requests"
+        if step != "the dispatch" and record.is_file():
+            record.write_text(f"{r.to} {stamp(3700)}\n")
+    return problems
+
+
+def a_check_that_has_not_started_in_an_hour_is_named_once(tmp):
+    problems = []
+    for status, ago, want in (("queued", 3700, 1), ("pending", 3700, 1), ("queued", 3000, 0), ("in_progress", 3700, 0)):
+        r = Rig(tmp / f"late-{status}-{ago}")
+        r.run("upgrade-snapshots.yml", r.to, status=status, conclusion=None, ago=ago)
+        for _ in range(2):
+            rc, out = r.go()
+        issues = r.open_issues()
+        if rc != 0 or "WAIT upgrade-snapshots running" not in out.splitlines() or r.calls() or r.state()["dispatches"] or len(issues) != want \
+                or (want and (issues[0]["labels"] != ["deploy-plan"] or "/actions/runs/8000" not in issues[0]["body"])):
+            problems.append(f"a {status} check requested {ago} s ago should be waited for, with {want} deploy-plan issue naming it: {rc} {issues} {out[-300:]}")
+    return problems
+
+
+def a_stream_of_merges_that_stops_every_deploy_is_named_once(tmp):
+    problems = []
+    for name, deployed, merged, green, want in (("stalled", 7, 7, True, 1), ("deployed-lately", 5, 7, True, 0), ("merged-lately", 7, 5, True, 0), ("nothing-green", 7, 7, False, 0)):
+        r = Rig(tmp / f"stream-{name}")
+        r.deployed(r.to, ago=deployed * 3600)
+        os.environ["GIT_COMMITTER_DATE"] = stamp(merged * 3600)
+        try:
+            first = r.advance("crates/first.rs")
+        finally:
+            del os.environ["GIT_COMMITTER_DATE"]
+        if green:
+            r.run("ci.yml", first)
+        for n in range(2):
+            r.advance(f"crates/later-{n}.rs")
+            r.run("upgrade-snapshots.yml", r.to, status="in_progress", conclusion=None)
+            rc, out = r.go()
+        issues = r.open_issues()
+        if rc != 0 or "WAIT upgrade-snapshots running" not in out.splitlines() or r.calls() or len(issues) != want or (want and (issues[0]["labels"] != ["deploy-plan"] or first not in issues[0]["body"])):
+            problems.append(f"{name}: last deploy {deployed} h ago, first merge since {merged} h ago, its evidence green {green}: want WAIT and {want} issue naming that commit: {rc} {issues} {out[-300:]}")
+    return problems
+
+
+def the_heads_own_check_is_waited_for_when_older_evidence_covers_it(tmp):
+    r = Rig(tmp / "own-run")
+    r.run("upgrade-snapshots.yml", r.to, status="in_progress", conclusion=None)
+    rc, out = r.go()
+    if rc != 0 or "WAIT upgrade-snapshots running" not in out.splitlines() or r.calls() or r.posted() or r.state()["dispatches"]:
+        return [f"a check still running on main's head could end red during the rollout, so nothing deploys before it ends: {rc} {out[-300:]}"]
+    ended(r, "success")
+    rc, out = r.go()
+    return [] if rc == 0 and len(r.calls("pilot-rollout.sh")) == 1 else [f"once the head's own check ended green the deploy should go on: {rc} {out[-300:]}"]
 
 
 def evidence_pending_or_failed(tmp):
@@ -1201,6 +1333,15 @@ def evidence_pending_or_failed(tmp):
         if [c for c in n.lines("evidence-calls.jsonl") if len(c) == 1] != [[n.to]]:
             problems.append(f"{name}: the evidence gate should be asked about main's head: {n.lines('evidence-calls.jsonl')}")
     return problems
+
+
+def the_gate_is_given_the_pilots_release(tmp):
+    r = Rig(tmp / "gate-release")
+    rc, out = r.go()
+    given = r.tmp / "fake" / "gate-release"
+    if rc != 0 or not given.is_file() or given.read_text() != r.release:
+        return [f"the evidence gate should be asked with FBX_PILOT_RELEASE, the release the pilot runs, {r.release}: {rc} {given.read_text() if given.is_file() else 'not asked'} {out[-300:]}"]
+    return []
 
 
 def stack_success(tmp):
@@ -1626,6 +1767,25 @@ def integration_with_the_real_interfaces(tmp):
     return problems
 
 
+def a_merge_during_a_rollout_does_not_stop_it_at_w8(tmp):
+    problems = []
+    for conclusion in ("failure", "cancelled", "success"):
+        r = Rig(tmp / f"merge-during-{conclusion}", real=True)
+        evidenced(r)
+        r.put("docs/merged-during-the-rollout.md", "A docs-only merge.\n")
+        r.g(r.seed, "add", "-A")
+        r.g(r.seed, "commit", "-q", "-m", "a twin of the commit being rolled out")
+        r.touch("merge-during-rollout.json", json.dumps({
+            "seed": str(r.seed), "jobs": [{"id": 990000, "name": "upgrade-snapshots", "conclusion": conclusion, "runner_id": 5, "runner_name": "hosted", "steps": []}],
+            "run": {"id": 9900, "workflow": "upgrade-snapshots.yml", "head_sha": r.g(r.seed, "rev-parse", "HEAD"), "status": "completed", "conclusion": conclusion, "event": "push",
+                    "run_attempt": 1, "created_at": stamp(), "updated_at": stamp()}}))
+        rc, out = r.go()
+        if rc != 0 or "W8 PASS" not in out.splitlines() or [d[1] for d in deployment_states(r)][-1:] != [["in_progress", "success"]] or r.open_issues():
+            kept = "".join(p.read_text()[-500:] for p in (r.tmp / "logs").glob("auto-*[0-9a-f].log"))
+            problems.append(f"a docs-only merge whose check ends {conclusion} during a rollout with its own green evidence should not stop W8 or open a halt: {rc} {[i['title'] for i in r.open_issues()]} {kept}")
+    return problems
+
+
 def integration_reviewed_stop_deploys_with_notes(tmp):
     missing = real_missing()
     if missing:
@@ -1756,6 +1916,10 @@ def the_workflow_has_no_accept_input(tmp):
 
 
 CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed,
+         a_failed_upgrade_check_is_tried_once_more_then_named, a_push_run_from_another_release_is_dispatched_again,
+         the_heads_own_check_is_waited_for_when_older_evidence_covers_it, a_red_first_run_and_a_green_second_one_leave_a_note,
+         a_dispatch_the_api_does_not_list_yet_is_not_sent_again, a_check_that_has_not_started_in_an_hour_is_named_once,
+         a_stream_of_merges_that_stops_every_deploy_is_named_once, a_merge_during_a_rollout_does_not_stop_it_at_w8,
          a_reviewed_stop_deploys_with_no_dispatch_and_no_issue, a_reviewed_stop_description_fits_the_deployment_api,
          every_reviewed_stop_note_survives_in_the_deployment_payload,
          a_blocking_stop_opens_one_plan_issue_per_head,
@@ -1766,7 +1930,7 @@ CASES = (halt_in_force, nothing_to_deploy, release_from_every_page, not_an_ances
          a_declined_rollout_opens_no_halt_and_the_next_run_retries, three_declines_in_a_row_open_one_notice_and_still_retry,
          a_failure_after_the_play_still_opens_a_blocking_halt, a_decline_does_not_become_the_pilots_release, a_decline_keeps_a_person_resolved_failure_resolved,
          a_head_that_keeps_declining_backs_off, a_real_rollout_declined_at_c1_is_retried_by_the_next_run,
-         stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
+         the_gate_is_given_the_pilots_release, stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
          page_state_after_a_resolved_failure, desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
          workflow_reads_only_main, the_workflow_has_no_accept_input,
          integration_with_the_real_interfaces, integration_reviewed_stop_deploys_with_notes)
@@ -1793,7 +1957,7 @@ def main():
         sys.exit(f"{fails} failed")
     print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue and ignores legacy plan halts; "
           f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; finds the stack release across pages and never falls back once deployments exist; "
-          f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, and ends 1 with no halt on failed evidence or a failed snapshot run, never starting one twice; "
+          f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, ends 1 with no halt on failed CI evidence, starts one second upgrade check after a red one and names a second red one in a deploy-plan issue, never deploying, notes a red then green one in the payload, names a check not started in an hour and a 6 hour stream of merges, and is not stopped at W8 by a later merge's check; "
           f"deploys a reviewed stop with NOTE lines in the run log and payload and no issue and a kind/id/count deployment description, opens one deploy-plan issue per head and kind for a blocking stop or classifier error, fails the run without launching when a plan issue cannot be opened, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"records a rollout that declined before the play and dropped its own lock as inactive with no halt and retries it, opening or updating one non-blocking deploy-plan notice after three declines in a row of a head, while a failure at or after the play still halts; "
           f"keeps the full log on the runner and only scrubbed step lines in the Actions log; a failure, a breach or a log that could not be written opens a halt with the rollout id, the step, a reason code, the run link and the log path and nothing more; "

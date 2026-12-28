@@ -12,6 +12,10 @@ EXCH = re.compile(r"^EXCH started=\S+ restarts=(\d+)$")
 COUNT = re.compile(r"^EXCH_LOG_LINES \d+$")
 
 
+def snapshot_failed(line):
+    return "snapshot failed" in line.lower()
+
+
 def parts(evidence):
     lines = evidence.splitlines()
     if "SNAPSHOT_LOG_LINES:" not in lines:
@@ -42,7 +46,7 @@ def judge(evidence, before_epoch):
     if restarts != ["0"]:
         return 1, [f"FAIL the evidence's EXCH line gives restarts {restarts or 'none'}, not one line with 0"]
     lines = [l for l in section if l.strip()]
-    if not any("snapshot failed" in l.lower() for l in lines):
+    if not any(map(snapshot_failed, lines)):
         return 0, ["PASS no records snapshot failed since the exchange started"]
     status = []
     for line in lines:
@@ -51,7 +55,7 @@ def judge(evidence, before_epoch):
             status.append(("failed", nanos(failed.group(1), failed.group(2)), line))
         elif works:
             status.append(("works", nanos(works.group(1), works.group(2)), line))
-        elif "snapshot failed" in line.lower():
+        elif snapshot_failed(line):
             return 1, [f"FAIL a failed snapshot line that is not the exchange's form: {line[:300]}"]
     if any(later[1] < earlier[1] for earlier, later in zip(status, status[1:])):
         return 1, ["FAIL the snapshot status lines are not in time order"]
