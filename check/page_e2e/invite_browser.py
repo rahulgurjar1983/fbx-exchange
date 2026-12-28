@@ -98,8 +98,16 @@ def invited_enrols_by_qr(run, invited):
     want = ("otpauth", "totp", f"/{ISSUER}:{invited}", [secret], [ISSUER])
     if got != want:
         b.fail(f"the QR code holds {got}, not the key URI {want[:3]} with the shown secret and issuer {ISSUER}")
-    if page.locator("a[href^='otpauth:'], img").count():
-        b.fail("the second factor screen carries an otpauth link or an img element")
+    link = page.get_by_role("link", name="Open in my authenticator app", exact=True)
+    expect(link).to_have_count(0)
+    wide = page.viewport_size
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(link).to_be_visible()
+    if urllib.parse.urlsplit(link.get_attribute("href")) != uri:
+        b.fail("the phone's authenticator link does not hold the key URI the QR code holds")
+    page.set_viewport_size(wide)
+    if page.locator("img").count():
+        b.fail("the second factor screen carries an img element")
     step = b.step_after(0)
     page.get_by_label("Code").fill(b.totp(query["secret"][0], step))
     page.get_by_role("button", name="Enrol").click()
