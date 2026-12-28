@@ -329,8 +329,9 @@ def run(stack, tmp, keys):
     pause(op, stack)
     health(op)
     told = "\n".join(op.said)
-    if "@" in told or mallory["address"].split("@")[0] in told:
-        k.fail("an operator command printed an address")
+    shown = [line for line in told.splitlines() if re.search(r"[A-Za-z0-9._+-]+@[A-Za-z0-9-]+\.[A-Za-z]", line)]
+    if shown or any(user["address"].split("@")[0] in told for user in (mallory, bob)):
+        k.fail(f"an operator command printed an address: {shown[:3]}")
     print("PASS: no command printed an email address", flush=True)
 
 
