@@ -1,82 +1,30 @@
-name: evidence
+name: evidence-upgrade
 on: pull_request
 permissions:
   contents: read
-
-env:
-  MINIO_RELEASE: RELEASE.2025-10-15T17-29-55Z
-  MINIO_COMMIT: 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
-  MINIO_SHA256: ac0e948b4a1a1bbeab417ae50468a0a20d4f211f516576df7fd1042a14ef5fcb
-  UV_VERSION: 0.13.5
-  UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
-  PYTHON_VERSION: 3.14.9
-  NODE_VERSION: 24.14.0
-  NODE_SHA256: dbf5b8665dec15e59e6359a517fefb47b23fdb9152d8def975b9bca3dfc6d355
-  GO_VERSION: 1.24.13
-  GO_SHA256: 1fc94b57134d51669c72173ad5d49fd62afb0f1db9bf3f798fd98ee423f8d730
-  TERRAFORM_VERSION: 1.9.8
-  TERRAFORM_SHA256: 186e0145f5e5f2eb97cbd785bc78f21bae4ef15119349f6ad4fa535b83b10df8
-  FBX_CI_TOOLS: /home/runner/.cache/fbx-ci
-  CARGO_HOME: /home/runner/.cargo
-
+  deployments: read
 jobs:
-  evidence:
-    name: ${{ matrix.name }}
+  upgrade:
+    name: green ${{ matrix.mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include: [{"name": "red http, the field only and no key", "sha": "0c7ed4f1bc397ee53da8920a5866439a395f8bae", "kind": "http", "run": "cargo +1.96.0 test -p fbx-api --features test-util --locked --test http -- markets_say_whether", "swaps": "[[\"crates/fbx-api/src/http.rs\", \"            (\\n                \\\"sign_up\\\".to_owned(),\\n                json!(if st.config.invites_enforced {\\n                    \\\"invited\\\"\\n                } else {\\n                    \\\"open\\\"\\n                }),\\n            ),\\n\", \"\"]]"}, {"name": "red http, compile", "sha": "5155c336a7ff380eadbc53d4ad6c408933f7ab6f", "kind": "http", "run": "cargo +1.96.0 test -p fbx-api --features test-util --locked --test http -- markets_say_whether", "swaps": "[]"}, {"name": "red binary", "sha": "5155c336a7ff380eadbc53d4ad6c408933f7ab6f", "kind": "binary", "run": "cargo +1.96.0 test -p fbx-api --features test-util --locked --test binary -- the_running_binary_says", "swaps": "[]"}, {"name": "red layout", "sha": "5155c336a7ff380eadbc53d4ad6c408933f7ab6f", "kind": "layout", "run": "python3 -I check/page_e2e.py layout-check", "swaps": "[]"}, {"name": "red invite", "sha": "5155c336a7ff380eadbc53d4ad6c408933f7ab6f", "kind": "invite", "run": "python3 -I check/page_e2e.py invite-check", "swaps": "[]"}, {"name": "red open", "sha": "5155c336a7ff380eadbc53d4ad6c408933f7ab6f", "kind": "open", "run": "python3 -I check/page_e2e.py open-check", "swaps": "[]"}, {"name": "red rollout", "sha": "5155c336a7ff380eadbc53d4ad6c408933f7ab6f", "kind": "roll", "run": "python3 -I check/pilot_rollout_selftest.py", "swaps": "[]"}, {"name": "mutant key fixed to invited, http", "sha": "0c7ed4f1bc397ee53da8920a5866439a395f8bae", "kind": "http", "run": "cargo +1.96.0 test -p fbx-api --features test-util --locked --test http -- markets_say_whether", "swaps": "[[\"crates/fbx-api/src/http.rs\", \"            (\\n                \\\"sign_up\\\".to_owned(),\\n                json!(if st.config.invites_enforced {\\n                    \\\"invited\\\"\\n                } else {\\n                    \\\"open\\\"\\n                }),\\n            ),\\n\", \"            (\\\"sign_up\\\".to_owned(), json!(\\\"invited\\\")),\\n\"]]"}, {"name": "mutant key fixed to invited, open page", "sha": "0c7ed4f1bc397ee53da8920a5866439a395f8bae", "kind": "open", "run": "python3 -I check/page_e2e.py open-check", "swaps": "[[\"crates/fbx-api/src/http.rs\", \"            (\\n                \\\"sign_up\\\".to_owned(),\\n                json!(if st.config.invites_enforced {\\n                    \\\"invited\\\"\\n                } else {\\n                    \\\"open\\\"\\n                }),\\n            ),\\n\", \"            (\\\"sign_up\\\".to_owned(), json!(\\\"invited\\\")),\\n\"]]"}, {"name": "mutant key from the invite path alone", "sha": "0c7ed4f1bc397ee53da8920a5866439a395f8bae", "kind": "binary", "run": "cargo +1.96.0 test -p fbx-api --features test-util --locked --test binary -- the_running_binary_says", "swaps": "[[\"crates/fbx-api/src/main.rs\", \"s.registration_invites.is_some() && !s.open_registration\", \"s.registration_invites.is_some()\"]]"}, {"name": "mutant shows without sign_up", "sha": "0c7ed4f1bc397ee53da8920a5866439a395f8bae", "kind": "layout", "run": "python3 -I check/page_e2e.py layout-check", "swaps": "[[\"deploy/front/site/app.js\", \"${faucetOpen} ${signUpFact}`\", \"${faucetOpen}`\"]]"}, {"name": "mutant U10 passes with no count", "sha": "0c7ed4f1bc397ee53da8920a5866439a395f8bae", "kind": "roll", "run": "python3 -I check/pilot_rollout_selftest.py", "swaps": "[[\"deploy/aws/pilot-rollout.sh\", \"|| refuse \\\"the host gave no feedback count\\\"\", \"|| { unlisted=0; smoke=0; }\"]]"}]
+        mode: [rollback, plants]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: ${{ matrix.sha }}
+          ref: 0c7ed4f1bc397ee53da8920a5866439a395f8bae
           fetch-depth: 0
           persist-credentials: false
       - run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           check/ci_docker_mirror.sh
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with:
-          toolchain: 1.96.0
-      - name: restore the pinned tool downloads, Python and the patched MinIO build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            /home/runner/.cache/fbx-ci/downloads
-            /home/runner/.cache/fbx-ci/python
-            /home/runner/.cache/fbx-ci/minio
-          key: fbx-ci-tools-${{ env.MINIO_SHA256 }}-${{ env.PYTHON_VERSION }}-${{ env.UV_VERSION }}-${{ hashFiles('check/ci_tools.sh', 'check/ci_minio_build.sh', 'check/minio-getconfig-race.patch', 'check/ci-requirements.txt', 'check/ci-deploy-requirements.txt') }}
-      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
-        run: check/ci_tools.sh
-        env:
-          FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
-      - name: plant
-        env:
-          SWAPS: ${{ matrix.swaps }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 -I - <<'PY'
-          import json, os
-          from pathlib import Path
-          for path, old, new in json.loads(os.environ["SWAPS"]):
-              p = Path(path)
-              t = p.read_text()
-              assert t.count(old) == 1, (path, t.count(old))
-              p.write_text(t.replace(old, new))
-          PY
-          git diff
-      - name: the check goes red
-        run: |
-          if [ "${{ matrix.kind }}" = http ] || [ "${{ matrix.kind }}" = binary ]; then
-            env_out="$(check/test_env.sh)"
-            eval "$env_out"
-            export FBX_TEST_DATABASE_URL FBX_TEST_S3_ENDPOINT FBX_TEST_S3_ACCESS_KEY FBX_TEST_S3_SECRET_KEY
-          fi
-          rc=0
-          ${{ matrix.run }} > "$RUNNER_TEMP/out" 2>&1 || rc=$?
-          tail -n 80 "$RUNNER_TEMP/out"
-          echo "=== the failure"
-          grep -nE "^FAIL|panicked at|left:|right:|^error|no field|test result:" "$RUNNER_TEMP/out" | cut -c1-900 | head -40 || true
-          [ "$rc" != 0 ] || { echo "GREEN, so this proves nothing"; exit 1; }
-          echo "RED as expected: exit $rc"
+          said="$(python3 -I deploy/aws/rollout/pilot_release.py)"
+          echo "upgrade from $said"
+          echo "FBX_UPGRADE_FROM=${said%% *}" >> "$GITHUB_ENV"
+      - run: python3 -I check/upgrade_rehearsal.py --${{ matrix.mode }} --from "$FBX_UPGRADE_FROM"
