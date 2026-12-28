@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | idle | runs <commit> | page-state | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | idle | late | runs <commit> | page-state | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -53,7 +53,7 @@ mkdir -p "$config"
 record="$config/pilot-rollout-$id.jsonl"
 rolldir="$config/pilot-rollout-$id"
 case "$step" in
-  probe | idle | runs | page-state) ;;
+  probe | idle | late | runs | page-state) ;;
   *)
     touch "$record"
     chmod 600 "$record"
@@ -1174,6 +1174,37 @@ follow() {
 f1() { follow 15 "$@"; }
 f2() { follow 40 "$@"; }
 f3() { follow "$f3_minutes" "$@"; }
+judge_snapshots() {
+  head="$(python3 -I "$here/rollout/snapshots.py" "$1" header)"
+  before_epoch="$(sed -nE 's/^LEASE ([0-9]+)\|.*/\1/p' "$rolldir/before/settings.txt")"
+  [[ "$before_epoch" =~ ^[0-9]+$ ]] || refuse "the before-record names no lease epoch"
+  code=0
+  verdict="$(python3 -I "$here/rollout/snapshots.py" "$1" "$before_epoch")" || code=$?
+}
+late() {
+  local base now head before_epoch code verdict seen evidence="$rolldir/snapshots-late.txt"
+  [ -s "$record" ] || refuse "this box holds no record of rollout $id"
+  base="$(field U7 begin t)"
+  [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
+  now="$(date +%s)"
+  if [ "$now" -lt $((base + f3_minutes * 60)) ]; then
+    echo "LATE not due: $f3_minutes minutes after the restart is $((base + f3_minutes * 60 - now)) s away"
+    return 75
+  fi
+  seen="$(python3 -I "$here/rollout/snapshots.py" "$rolldir/snapshots-$f3_minutes.txt" header | grep -xE 'EXCH started=[^ ]+ restarts=0')" || refuse "F3's evidence names no exchange process to compare with"
+  host_script snapshots > "$evidence"
+  judge_snapshots "$evidence"
+  [ "$(grep -cxE 'EXCH started=[^ ]+ restarts=[0-9]+' <<<"$head")" = 1 ] || refuse "the evidence has no single EXCH line before its log lines"
+  if ! grep -qxF -- "$seen" <<<"$head"; then
+    echo "LATE restarted: F3 saw $seen, the host now says $(grep '^EXCH ' <<<"$head")"
+    return 3
+  fi
+  case "$code" in
+    0) echo "LATE ok: no restart and no failed snapshot $((now - base)) s after the restart of the rollout" ;;
+    46) echo "LATE breach: a records snapshot failed and worked again after the rollout"; return 3 ;;
+    *) echo "LATE failed: $(tr '\n' ' ' <<<"$verdict" | cut -c1-400)"; return 3 ;;
+  esac
+}
 u12() {
   local record_file="$config/rollout-$id.txt" branch url wt now lost new f n
   roll_args "$@"
@@ -1490,6 +1521,7 @@ case "$step" in
   rollback) rollback ;;
   probe) probe_host ;;
   idle) [ "$#" = 0 ] || refuse "idle takes no commit or input"; idle ;;
+  late) [ "$#" = 0 ] || refuse "late takes no commit or input"; late ;;
   runs) [ "$#" = 1 ] && [[ "$1" =~ ^[0-9a-f]{40}$ ]] || refuse "runs takes one full 40-hex commit"; runs_now "$1" ;;
   page-state) [ "$#" = 0 ] || refuse "page-state takes no commit or input"; page_state ;;
   all) extra_args wait "$@"; pin_roll "$@"; all "$@" ;;
