@@ -15,7 +15,7 @@ config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
 logs="${FBX_DEPLOY_LOGS:-$HOME/.local/state/fbx-deploy}"
 inputs=(pilot-exchange-known_hosts pilot-invites pilot-recovery-recipients pilot-ses-smtp.yml try-host-ssh)
 kept_rollouts=3
-smoke_left=pilot-smoke-not-exercised
+kept_files=(pilot-page-releases.jsonl pilot-smoke-not-exercised)
 say() { echo "release-runner: $*"; }
 stop() { echo "release-runner: STOP: $*" >&2; exit 1; }
 copy() { aws s3 cp --only-show-errors "$@"; }
@@ -33,7 +33,7 @@ seed() {
   for name in "${inputs[@]}"; do copy "$config/$name" "$store/inputs/$name"; done
   [ ! -s "$config/pilot-launch-terms.json" ] || copy "$config/pilot-launch-terms.json" "$store/inputs/pilot-launch-terms.json"
   for name in late-checks upgrade-check-requests; do [ ! -f "$logs/$name" ] || copy "$logs/$name" "$store/state/logs/$name"; done
-  [ ! -f "$config/$smoke_left" ] || copy "$config/$smoke_left" "$store/state/config/$smoke_left"
+  for name in "${kept_files[@]}"; do [ ! -f "$config/$name" ] || copy "$config/$name" "$store/state/config/$name"; done
   for id in $(rollouts_here); do keep_rollout "$id"; done
   say "the inputs a hosted release needs are in the release bucket: ${inputs[*]} pilot-outputs.json"
 }
@@ -62,7 +62,7 @@ fetch() {
     copy "$store/state/config/$id.jsonl" "$config/$id.jsonl" 2>> "$private" || stop "the release bucket did not give the record of a rollout"
     copy --recursive "$store/state/config/$id/" "$config/$id/" 2>> "$private" || stop "the release bucket did not give the record of a rollout"
   done
-  copy --recursive "$store/state/config/" "$config/" --exclude "*" --include "$smoke_left" 2>> "$private" || stop "the release bucket did not give the last run's state"
+  copy --recursive "$store/state/config/" "$config/" --exclude "*" --include "${kept_files[0]}" --include "${kept_files[1]}" 2>> "$private" || stop "the release bucket did not give the last run's state"
   export FBX_PILOT_OUTPUTS="$config/pilot-outputs.json"
 }
 tunnel() {
@@ -78,12 +78,12 @@ tunnel() {
     -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i "$config/try-host-ssh" "admin@$ip" < /dev/null > /dev/null 2>> "$private" || stop "the exchange host did not answer through the tunnel"
 }
 finish() {
-  local rc=$? lost=no id
+  local rc=$? lost=no id name
   set +e
   if [ -n "$ip" ]; then ssh -O exit "admin@$ip" > /dev/null 2>&1; fi
   if [ "$fetched" = yes ]; then
     for id in $(rollouts_here); do keep_rollout "$id" 2>> "$private" || lost=yes; done
-    [ ! -f "$config/$smoke_left" ] || copy "$config/$smoke_left" "$store/state/config/$smoke_left" 2>> "$private" || lost=yes
+    for name in "${kept_files[@]}"; do [ ! -f "$config/$name" ] || copy "$config/$name" "$store/state/config/$name" 2>> "$private" || lost=yes; done
     copy --recursive "$logs/" "$store/state/logs/" 2>> "$private" || lost=yes
   fi
   rm -rf "$work" "$HOME/.aws/credentials" "$HOME/.ssh/config" "$config"
