@@ -59,8 +59,15 @@ labels="$work/labels.yaml"
   echo "services:"
   for service in "${built[@]}"; do
     printf '  %s:\n    build:\n      labels:\n        org.opencontainers.image.revision: "%s"\n' "$service" "$commit"
+    if [ -n "${FBX_BUILD_CACHE:-}" ]; then
+      printf '      cache_from: ["%s,name=%s"]\n      cache_to: ["%s,name=%s,mode=max,ignore-error=true"]\n' "$FBX_BUILD_CACHE" "$service" "$FBX_BUILD_CACHE" "$service"
+    fi
   done
 } > "$labels"
+if [ "$missing" = yes ] && [ -n "${FBX_BUILD_CACHE:-}" ]; then
+  printf '[registry."docker.io"]\n  mirrors = ["mirror.gcr.io"]\n' > "$work/buildkitd.toml"
+  docker buildx create --driver docker-container --config "$work/buildkitd.toml" --use >/dev/null
+fi
 [ "$missing" = no ] || FBX_TAG="$commit" FBX_ENVIRONMENT=certification FBX_UID=65532 FBX_GID=65532 \
   FBX_DATABASE_BACKUP_BUCKET=unused FBX_DATABASE_BACKUP_REGION=unused FBX_DATABASE_BACKUP_ENDPOINT=unused \
   docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" -f "$work/src/deploy/compose.backup.yaml" -f "$labels" build "${built[@]}"

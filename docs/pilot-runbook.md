@@ -294,6 +294,22 @@ issue. Each day the same plan runs, and never applies. A plan that is not empty 
 one `infra-drift` issue; an empty plan closes it. The log and the issues show only counts, resource
 types and names. The full plan JSON stays in `$HOME/.config/fbx/pilot-auto/` on the runner.
 
+### The GitHub release role
+
+`deploy/aws/terraform/release` makes what a GitHub-hosted job needs in the pilot account: GitHub's identity
+provider, the role `fbx-pilot-images` and the private bucket for the build cache. It has its own state, so the
+automatic applies above never touch it, and an IAM change is always a person's:
+
+```
+AWS_PROFILE=fbx-pilot deploy/aws/release-tf.sh plan
+AWS_PROFILE=fbx-pilot deploy/aws/release-tf.sh apply
+gh variable set FBX_PILOT_IMAGES --body hosted
+```
+
+The plan adds 10 resources and changes none (9 when the account already holds the provider). From then on
+`pilot-images.yml` builds the images of each merge. To go back, delete the variable: `gh variable delete
+FBX_PILOT_IMAGES`; the deploy runner builds them again.
+
 ### Activate the cost tag
 
 The budget counts only costs tagged `fbx-part=records`, and AWS shows a new tag key to Billing up to
@@ -986,7 +1002,9 @@ newest commit, so not every commit between them is deployed. The script:
   opens one `deploy-plan` issue, and the runs keep waiting. The head's own run alone judges it, so a
   later merge's check never stops a rollout under way. Then the stack needs the CI evidence gate;
 - pending CI prints `WAIT`; failed CI ends the run 1 with no halt, so a later green commit may deploy;
-- while a stack change waits, pushes its images to the registry once (`images-ahead-<commit>.log` beside
+- waits while `pilot-images.yml` still builds the commit's images on a GitHub-hosted runner, and takes them as
+  they are when it ended green;
+- without such a build, while a stack change waits, pushes its images to the registry once (`images-ahead-<commit>.log` beside
   the other logs), so W1 finds them and builds nothing;
 - runs `pilot-rollout.sh <id> all <commit> <input> --wait`, or `page-release.sh` for a page-only change;
 - records the deployment as in progress, then success, failure, or inactive for a decline (below).

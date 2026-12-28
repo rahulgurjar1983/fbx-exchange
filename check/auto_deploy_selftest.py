@@ -1547,6 +1547,23 @@ def the_images_go_ahead_while_the_checks_run(tmp):
     rc, out = f.go()
     if rc != 0 or "192.0.2.77" in out or f.open_issues():
         problems.append(f"images that cannot be pushed ahead are W1's work, no failure, and what the tool said stays on the runner: {rc} {out[-300:]}")
+    h = Rig(tmp / "images-hosted")
+    h.touch("evidence", "no")
+    h.run("ci.yml", h.to, status="in_progress", conclusion=None)
+    h.run("pilot-images.yml", h.to, status="in_progress", conclusion=None)
+    rc, out = h.go()
+    if rc != 0 or (h.fake / "pushes").exists():
+        problems.append(f"while a hosted runner builds the images this box should not build them too: {rc} {out[-300:]}")
+    (h.fake / "evidence").unlink()
+    rc, out = h.go()
+    if rc != 0 or f"WAIT the images of {h.to} are still being built by run 8001; its end starts this workflow again" not in out.splitlines() or h.calls():
+        problems.append(f"a release whose images are still being built should wait for them, not build them again: {rc} {out[-300:]}")
+    for conclusion in ("success", "failure", "skipped"):
+        e = Rig(tmp / f"images-{conclusion}")
+        e.run("pilot-images.yml", e.to, conclusion=conclusion)
+        rc, out = e.go()
+        if rc != 0 or len(e.calls("pilot-rollout.sh")) != 1:
+            problems.append(f"images whose build ended {conclusion} should hold no release; W1 pulls them or builds what is missing: {rc} {out[-300:]}")
     p = Rig(tmp / "images-ahead-page", page=True)
     p.touch("auto-said", "AUTO page")
     p.touch("page-evidence", "no")
@@ -2058,8 +2075,8 @@ def workflow_reads_only_main(tmp):
     if set(on) != {"push", "workflow_run", "schedule", "workflow_dispatch"} or on.get("push") != {"branches": ["main"]}:
         problems.append(f"deploy-pilot.yml should run only on a push to main, which sends the images ahead, workflow_run, schedule and workflow_dispatch: {on}")
     run = on.get("workflow_run") or {}
-    if run.get("workflows") != ["ci", "upgrade-snapshots"] or run.get("types") != ["completed"] or run.get("branches") != ["main"] or set(run) != {"workflows", "types", "branches"}:
-        problems.append(f"workflow_run should follow ci and upgrade-snapshots completing on main: {run}")
+    if run.get("workflows") != ["ci", "upgrade-snapshots", "pilot-images"] or run.get("types") != ["completed"] or run.get("branches") != ["main"] or set(run) != {"workflows", "types", "branches"}:
+        problems.append(f"workflow_run should follow ci, upgrade-snapshots and pilot-images completing on main: {run}")
     if on.get("schedule") != [{"cron": "*/15 * * * *"}]:
         problems.append(f"a 15-minute schedule should compare main with the pilot even when an event is lost: {on.get('schedule')}")
     wd = on.get("workflow_dispatch")
