@@ -3628,10 +3628,10 @@
     afterWriteError(r);
   }
 
-  function afterWriteError(r) {
+  function afterWriteError(r, order) {
     if (r.status === 401) return sessionEnded();
     if (r.status === 403 && r.data && r.data.code === "aal") return stepUp();
-    say(errorText(r));
+    say(errorText(r), order);
   }
 
   async function cancel(order) {
@@ -3644,7 +3644,7 @@
     if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order");
     else if (r.status === 200) say(`order ${order} cancelled`, order);
     else if (r.status === 409) say(`not cancelled: ${refusals.order(r.data && r.data.code)}`, order);
-    else return afterWriteError(r);
+    else return afterWriteError(r, order);
     await refresh();
   }
 
