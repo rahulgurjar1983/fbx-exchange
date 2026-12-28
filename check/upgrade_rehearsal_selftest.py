@@ -1132,7 +1132,7 @@ class Sim:
         r.keys = Path(tempfile.mkdtemp())
         user = lambda stack, label: (self.write("account_opened", label), ({"client": label}, None))[1]
         r.pil = SimpleNamespace(signed_ready=lambda *a: (200, {}), page_e2e=SimpleNamespace(private=lambda path, text: path.write_text(text)),
-                                password_login=lambda stack, address, password: (address, 200, {}), second_factor=lambda c, secret, step: (200, {}, step + 1), enrolled_user=user)
+                                password_login=lambda stack, address, password: (address, 422, {}), second_factor=lambda c, secret, step: (200, {}, step + 1), enrolled_user=user)
         self.write("launch")
 
     def sleep(self, seconds):
