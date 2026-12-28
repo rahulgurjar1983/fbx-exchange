@@ -68,6 +68,24 @@ minutes with cold image layers (measured in the PR body), in parallel with the o
 `ci_release_evidence.py` already requires every job of class `full`, so a candidate without a green
 rehearsal on it (or an ancestor with only docs and page paths changed) is refused by W1 and W8.
 
+## 2a. The rollback rehearsal (U33 to U36)
+
+`check/upgrade_rehearsal.py --rollback`: does each release open what the other wrote, both in the
+settings their own `deploy/aws/pilot-settings.json` names. The old release writes its hourly snapshot,
+the new one is upgraded onto it (U2 to U16), restarts, writes its own and takes a resting order, a
+cancel and a crossing pair; then the old images come back on the migrated schema.
+
+- **U33:** both starts of the new release are from the old one's snapshot, 0 passed over, in the form the
+  old settings name. A replay re-encodes each snapshot record, so a changed encoder never starts at all.
+- **U34:** the new release's snapshot is in the form its settings name, alone.
+- **U35:** the old release starts from it, 0 passed over, inside `START_BOUND`, never restarted, with
+  every user's orders and balance, those made after it included.
+- **U36:** the chain is whole and loses no row, and the old release takes a new order.
+
+The clock is set only on a GitHub-hosted runner with the exchange and the front stopped, forward, at most
+2 h 10 min in total, and is set back from the uptime however the run ends. Not covered: record format 2,
+the pilot's journal size, the rollout's play, its host and older compose files.
+
 ## 3. PR 2: one command
 
 `pilot-rollout.sh <id> all <commit> <input>` runs journaled, resumable steps in the order above

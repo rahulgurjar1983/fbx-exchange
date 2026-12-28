@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import hashlib
 import http.client
 import json
@@ -68,6 +69,18 @@ PRUNE_NAMES = {
 }
 PRUNE_CHECK_IDS = list(PRUNE_NAMES)
 PRUNE_STAGES = ("s2a", "s2b", "s2b_again", "rollback")
+ROLLBACK_NAMES = {
+    "U33": "in the pilot's own settings the new release started from the old release's snapshot, 0 passed over, at the upgrade and again an hour later, keeping each user's open orders and balance",
+    "U34": "the new release's next hourly snapshot is in the form its settings name, alone",
+    "U35": "the old release, rolled back on the migrated schema, started from the new release's snapshot, 0 passed over, and served within START_BOUND, never restarted, with each user's open orders and balance, the orders made after that snapshot included",
+    "U36": "after the rollback the journal chain has no gap, bad hash or bad prev and loses no row, and the old release accepts a new order",
+}
+ROLLBACK_CHECK_IDS = list(ROLLBACK_NAMES)
+STEP_LEAD_S = 60
+STEP_TOTAL_MAX_S = 7800
+STEP_SNAPSHOT_WAIT_S = 300
+TIME_DAEMONS = ("chrony.service", "chronyd.service", "systemd-timesyncd.service", "ntp.service", "ntpsec.service", "ptp4l.service", "phc2sys.service")
+SETTINGS_FILE = Path("deploy") / "aws" / "pilot-settings.json"
 SWITCH_FIXTURE = HERE / "switch_fixture.json"
 FALLBACK_FIXTURE = HERE / "switch_fallback_fixture.json"
 RETIMED_SAMPLE = HERE / "switch_retimed_sample.json"
@@ -84,6 +97,10 @@ QUIET_S = 60
 
 
 class Refusal(Exception):
+    pass
+
+
+class NeverServed(Exception):
     pass
 
 
@@ -274,6 +291,56 @@ def judge_prune(f):
         if not st[name]["state_same"]:
             out["U32"].append(f"{name} changed a user's open orders or balance")
     return out
+
+
+def state_changes(held, found):
+    parts = ("open orders status", "open orders", "balance status", "balance")
+    return [f"{name}'s {part} {a} -> {b}" for name in held for part, a, b in zip(parts, held[name], found[name]) if a != b]
+
+
+def judge_rollback(f):
+    out = {i: [] for i in ROLLBACK_CHECK_IDS}
+    st, bound = f["stages"], f["bound_s"]
+    key = lambda at, compressed: [at.split(":")[1] + (".z" if compressed else "")]
+    for name in ("upgraded", "next_hour"):
+        if st[name]["line"] != start_line(f["old"], f["to_compressed"]):
+            out["U33"].append(f"{name}: the start said {st[name]['line']!r}")
+    if f["keys_old"] != key(f["old"], f["from_compressed"]):
+        out["U33"].append(f"the old release's snapshot {f['old']} is at {f['keys_old']}, not at {key(f['old'], f['from_compressed'])} alone")
+    out["U33"] += st["next_hour"]["changed"]
+    if f["keys_new"] != key(f["new"], f["to_compressed"]):
+        out["U34"].append(f"the new release's snapshot {f['new']} is at {f['keys_new']}, not at {key(f['new'], f['to_compressed'])} alone")
+    back = st["back"]
+    if not back["serving"]:
+        out["U35"].append(f"it did not serve within {bound:g} s; its last lines: {back['said']}")
+    elif not back["served_s"] < bound:
+        out["U35"].append(f"served {back['served_s']:.1f} s after its process started, bound {bound:g} s")
+    if back["line"] != start_line(f["new"], f["from_compressed"]):
+        out["U35"].append(f"the start said {back['line']!r}")
+    if back["restarts"] != "0":
+        out["U35"].append(f"RestartCount {back['restarts']}, want 0")
+    out["U35"] += back["changed"]
+    missing = [kind for kind in ("order_accepted", "order_cancelled", "fill") if not f["late"].get(kind)]
+    if missing:
+        out["U35"].append(f"no {missing} record after the new release's snapshot, so the old release replayed none")
+    before, after = parse_chain(f["chain_before"]), parse_chain(f["chain_after"])
+    if after["gaps"] != "0" or after["bad_hash"] != "0" or after["bad_prev"] != "0" or after["count"] != after["max"]:
+        out["U36"].append(f"chain {after}")
+    if int(after["count"]) < int(before["count"]):
+        out["U36"].append(f"journal rows {before['count']} -> {after['count']}")
+    if f["order"] != (200, "accepted"):
+        out["U36"].append(f"a new order answered {f['order'] or 'nothing: the old release did not serve'}")
+    return out
+
+
+def unopened(why):
+    return {"U33": [why], **{i: ["not asked: the new release did not open the old one's data and wrote no snapshot"] for i in ("U34", "U35", "U36")}}
+
+
+def report_rollback(results):
+    for i in ROLLBACK_CHECK_IDS:
+        print(f"{'FAIL' if results[i] else 'PASS'} rollback {i} {ROLLBACK_NAMES[i]}{': ' + '; '.join(results[i])[:2000] if results[i] else ''}", flush=True)
+    return sorted(i for i in ROLLBACK_CHECK_IDS if results[i])
 
 
 def report_prune(results):
@@ -589,6 +656,75 @@ def rollback_wait(now, snapshot_at, every, lead):
     return max(0, snapshot_at + every - lead - now)
 
 
+def step_boundary(now, every):
+    return (int(now) + STEP_LEAD_S + 5) // every * every + every
+
+
+def pilot_compressed(tree):
+    found = json.loads((tree / SETTINGS_FILE).read_text())
+    if set(found) != {"sign_up", "account_open_max", "compressed_snapshots"} or type(found["compressed_snapshots"]) is not bool:
+        die(f"{SETTINGS_FILE} holds {found}; the rollback rehearsal knows exactly sign_up, account_open_max and compressed_snapshots, true or false")
+    return found["compressed_snapshots"]
+
+
+class HostedClock:
+    def __init__(self):
+        kind = os.environ.get("RUNNER_ENVIRONMENT")
+        if kind != "github-hosted":
+            die(f"--rollback sets the machine's clock, so it runs only on a GitHub-hosted runner; RUNNER_ENVIRONMENT is {kind!r}")
+        self.true, self.ahead, self.stopped = None, 0.0, []
+
+    def run(self, *args):
+        return subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
+
+    def uptime(self):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+    def wall(self):
+        return time.time()
+
+    def moved(self):
+        return self.wall() - self.uptime() - self.true - self.ahead
+
+    def idle(self, unit):
+        return self.run("systemctl", "is-active", unit).stdout.strip() in ("inactive", "failed", "unknown")
+
+    def __enter__(self):
+        for unit in TIME_DAEMONS:
+            if not self.idle(unit):
+                self.run("sudo", "-n", "systemctl", "stop", unit)
+                if not self.idle(unit):
+                    die(f"{unit} still runs, so it would fight a stepped clock")
+                self.stopped.append(unit)
+        self.true = self.wall() - self.uptime()
+        return self
+
+    def step(self, to, running):
+        if running:
+            die(f"the clock is never set while {running} runs: Postgres judges the lease by it")
+        if abs(self.moved()) > 1:
+            die(f"something else moved the clock by {self.moved():.1f} s")
+        ahead = to - self.uptime() - self.true
+        if not self.ahead < ahead <= STEP_TOTAL_MAX_S:
+            die(f"a step from {self.ahead:.0f} s to {ahead:.0f} s ahead is not forward and within {STEP_TOTAL_MAX_S} s in total")
+        self.set(ahead)
+
+    def set(self, ahead):
+        self.ahead = ahead
+        r = self.run("sudo", "-n", "date", "-u", "-s", f"@{self.true + ahead + self.uptime():.6f}")
+        if r.returncode != 0 or abs(self.moved()) > 1:
+            die(f"the clock was not set {ahead:.0f} s ahead: date exited {r.returncode} {r.stderr.strip()}")
+        say(f"the clock is {ahead:.0f} s ahead")
+
+    def __exit__(self, *_):
+        moved = self.moved()
+        self.set(0.0)
+        for unit in self.stopped:
+            self.run("sudo", "-n", "systemctl", "start", unit)
+        if abs(moved) > 1:
+            die(f"something else moved the clock by {moved:.1f} s")
+
+
 def launch_terms(tmp):
     keys = []
     for n in (1, 2):
@@ -658,6 +794,7 @@ class Rehearsal:
         self.snapshots = snapshots
         self.funded = True
         self.old_snapshot = None
+        self.hosted, self.settings = None, {}
         self.clock, self.sleep, self.say = time.time, time.sleep, say
         self.monotonic = time.monotonic
         self.stack = pil.Stack(project, env, invites)
@@ -726,13 +863,13 @@ class Rehearsal:
                 if steady is None:
                     steady = now
                 elif now - steady >= 2 * interval:
-                    return
+                    return True
             else:
                 steady = None
                 last = answer if answer is not None else body.decode("utf-8", "replace") or "no answer"
             if now >= deadline:
                 if not required:
-                    return
+                    return False
                 die(f"/v1/status did not stay serving for two {interval * 1000:g} ms seal intervals within the wait: {last}")
             self.sleep(interval / 4)
 
@@ -873,6 +1010,8 @@ class Rehearsal:
         if r.returncode != 0:
             die(f"the feed fixture image did not build: {r.stderr[-800:]}")
         boundary = self.align_to_the_hour() if self.snapshots else None
+        if self.hosted:
+            self.pilot_settings("from")
         r = self.compose("up", "-d", "--wait", "--no-build", "front", "mailpit", timeout=1800)
         if r.returncode != 0:
             die(f"the from stack did not come up: {r.stderr[-1500:]}\n{self.compose('logs', '--no-color', '--tail', '60').stdout[-3000:]}")
@@ -886,6 +1025,11 @@ class Rehearsal:
             self.say(f"the from stack is up and populated {boundary - time.time():.0f} s before its first hourly snapshot")
             self.old_snapshot = self.wait_snapshot(0)
             say(f"the from release wrote its hourly snapshot of {self.old_snapshot[0]}")
+        if self.hosted:
+            at, seq, stage = self.next_hour("the old release")
+            if stage["changed"]:
+                die(f"the old release's own restart changed {stage['changed']}")
+            self.old_snapshot = at, seq
         seq1 = self.psql("journal", "SELECT line FROM journal WHERE seq = 1")
         if '"kind":"launch"' not in seq1:
             die(f"the from journal's seq 1 is not a launch record: {seq1[:100]}")
@@ -898,17 +1042,15 @@ class Rehearsal:
             die(f"compose down exited {r.returncode}: {r.stderr[-500:]}")
         for name, ref in to_images.items():
             self.tag(name, ref)
-        t_up = time.monotonic()
+        if self.hosted:
+            self.pilot_settings("to")
         t_up_wall = time.time()
         up = subprocess.Popen(["docker", "compose", "-p", self.project, *self.pil.FILES, "up", "-d", "--no-build", "front", "mailpit"],
                               env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        first_wall = None
-        while time.monotonic() - t_up < 900:
-            if self.markets()[0] == 200:
-                first_wall = time.time()
-                break
-            time.sleep(0.25)
+        first_wall = self.first_served(900)
         _, uerr = up.communicate(timeout=900)
+        if self.hosted and first_wall is None:
+            raise NeverServed(f"the new release never served; its last lines: {self.last_lines()}")
         if up.returncode != 0:
             die(f"compose up with the to images exited {up.returncode}: {uerr[-800:]}")
         if first_wall is None:
@@ -949,14 +1091,14 @@ class Rehearsal:
         body = json.loads(line)["body"]
         return f"{body['covers_gen']}:{body['covers_seq']}", int(body["covers_seq"])
 
-    def wait_snapshot(self, after_seq):
-        deadline = time.monotonic() + 3900
+    def wait_snapshot(self, after_seq, within=3900, every=15):
+        deadline = time.monotonic() + within
         while time.monotonic() < deadline:
             found = self.newest_snapshot()
             if found and found[1] > after_seq:
                 return found
-            time.sleep(15)
-        die(f"no hourly snapshot after seq {after_seq} within 65 minutes")
+            time.sleep(every)
+        die(f"no hourly snapshot after seq {after_seq} within {within // 60} minutes")
 
     def snapshot_keys(self, seq):
         r = docker("exec", f"{self.project}-minio-1", "find", BUCKET_SNAPSHOTS, "-mindepth", "2", "-maxdepth", "2")
@@ -1029,10 +1171,10 @@ class Rehearsal:
         self.say(f"the rollback to S1a takes the largest tail the hourly schedule allows: it waits {wait} s, to {ROLLBACK_LEAD_S} s before the next hourly snapshot")
         self.sleep(wait)
 
-    def recreate(self, label):
+    def recreate(self, label, required=True):
         for service in ("exchange", "front"):
             r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", service, timeout=900)
-            if r.returncode != 0:
+            if r.returncode != 0 and required:
                 die(f"{label}: recreating the {service} exited {r.returncode}: {r.stderr[-500:]}")
 
     def restage(self, images, compressed, label, count_reads=False, users=True, pruned=False):
@@ -1102,6 +1244,111 @@ class Rehearsal:
         f["rolled"], f["keys_rolled"] = rolled_at, self.snapshot_keys(rolled_seq)
         f["stages"]["below"] = self.restage(from_images, False, "rolled back below S1a", count_reads=True)
         return report_snapshots(judge_snapshots(f))
+
+    def pilot_settings(self, release):
+        self.env["FBX_COMPRESSED_SNAPSHOTS"] = "true" if self.settings[release] else "false"
+        self.stack.env = self.env
+
+    def running(self, *services):
+        r = docker("ps", "--filter", f"label=com.docker.compose.project={self.project}", "--format", '{{.Label "com.docker.compose.service"}}')
+        if r.returncode != 0:
+            die(f"docker ps exited {r.returncode}: {r.stderr[-300:]}")
+        return sorted(set(services) & set(r.stdout.split()))
+
+    def restarts(self):
+        return docker("inspect", "-f", "{{.RestartCount}}", self.exchange).stdout.strip()
+
+    def last_lines(self):
+        log = docker("logs", "--tail", "4", self.exchange)
+        return " | ".join((log.stdout + log.stderr).splitlines())
+
+    def first_served(self, within):
+        deadline = self.monotonic() + within
+        while self.monotonic() < deadline:
+            if self.markets()[0] == 200:
+                return self.clock()
+            if self.hosted and self.restarts() not in ("", "0"):
+                return None
+            self.sleep(0.25)
+        return None
+
+    def served(self, label, within):
+        deadline, served = self.monotonic() + within, None
+        while served is None and self.monotonic() < deadline:
+            if self.markets()[0] == 200:
+                served = self.clock() - self.started_at()
+            else:
+                self.sleep(0.25)
+        serving = served is not None and self.wait_caught_up(deadline, required=False)
+        stage = {"line": self.start_said(), "served_s": served, "serving": serving, "said": self.last_lines(), "changed": [], "restarts": self.restarts()}
+        self.say(f"{label}: serving {serving}, served {served} s after its process started; {stage['line']}")
+        return stage
+
+    def next_hour(self, label):
+        t0 = self.monotonic()
+        held = self.users_state()
+        r = self.compose("stop", "exchange", "front", timeout=900)
+        if r.returncode != 0:
+            die(f"{label}: stopping the exchange and the front exited {r.returncode}: {r.stderr[-500:]}")
+        earlier = self.newest_snapshot()
+        boundary = step_boundary(self.clock(), snapshot_every_s())
+        self.hosted.step(boundary - STEP_LEAD_S, self.running("exchange", "front"))
+        self.recreate(label)
+        stage = self.served(label, STEP_LEAD_S)
+        if not stage["serving"] or self.clock() >= boundary:
+            die(f"{label} did not serve in the {STEP_LEAD_S} s before the hour the clock was stepped to; its last lines: {stage['said']}")
+        at, seq = self.wait_snapshot(earlier[1] if earlier else 0, STEP_SNAPSHOT_WAIT_S, 1)
+        stage["changed"] = state_changes(held, self.users_state())
+        self.say(f"{label} wrote its hourly snapshot of {at}; stop, step, start and snapshot took {self.monotonic() - t0:.0f} s")
+        return at, seq, stage
+
+    def place(self, who, client_id, side, price):
+        status, answer = self.v1(self.users[who]["client"], "POST", "/v1/orders", {"client_id": client_id, "side": side, "price": price, "lots": 1, "tif": "gtc"})
+        return status, answer.get("reply"), answer.get("order")
+
+    def late_orders(self, after_seq):
+        placed = [self.place(*order) for order in (("alice", 6000, "buy", int(self.ticks * 0.93)), ("alice", 6001, "buy", int(self.ticks * 0.92)),
+                                                   ("alice", 6002, "buy", self.ticks), ("bob", 6002, "sell", self.ticks))]
+        kept, cancelled, bought, sold = (order for _, _, order in placed)
+        status, _ = self.v1(self.users["alice"]["client"], "DELETE", f"/v1/orders/{cancelled}")
+        if status != 200 or any(answer[:2] != (200, "accepted") for answer in placed):
+            die(f"the orders after the new release's snapshot answered {placed}, the cancel {status}")
+        deadline = self.monotonic() + 60
+        while True:
+            books = [self.v1(self.users[who]["client"], "GET", "/v1/orders/open")[1] for who in ("alice", "bob")]
+            still = {order["id"] for book in books for order in book.get("orders", [])}
+            if kept in still and not still & {cancelled, bought, sold}:
+                break
+            if self.monotonic() > deadline:
+                die(f"the pair {bought} and {sold} did not cross, or {cancelled} was not cancelled, within 60 s: open {sorted(still)}")
+            self.sleep(0.25)
+        counts = self.psql("journal", f"SELECT string_agg(kind || '=' || n, ' ') FROM (SELECT kind, count(*) n FROM journal WHERE seq > {int(after_seq)} GROUP BY kind) t")
+        self.say(f"after the new release's snapshot: order {kept} rests, {cancelled} cancelled, {bought} and {sold} crossed; records {counts}")
+        return {kind: int(n) for kind, n in parse_chain(counts).items()}
+
+    def roll_back(self, from_images, bound):
+        held = self.users_state()
+        for name, ref in from_images.items():
+            self.tag(name, ref)
+        self.pilot_settings("from")
+        self.recreate("the rollback", required=False)
+        stage = self.served("the old release, rolled back", bound)
+        if not stage["serving"]:
+            return stage, None
+        stage["changed"] = state_changes(held, self.users_state())
+        return stage, self.place("bob", 7000, "sell", int(self.ticks * 1.25))[:2]
+
+    def rollback_stages(self, from_images, bound):
+        old, old_seq = self.old_snapshot
+        f = {"bound_s": bound, "from_compressed": self.settings["from"], "to_compressed": self.settings["to"], "old": old, "keys_old": self.snapshot_keys(old_seq),
+             "stages": {"upgraded": {"line": self.start_said()}}}
+        f["new"], new_seq, f["stages"]["next_hour"] = self.next_hour("the new release")
+        f["keys_new"] = self.snapshot_keys(new_seq)
+        f["late"] = self.late_orders(new_seq)
+        f["chain_before"] = self.psql("journal", CHAIN_SQL)
+        f["stages"]["back"], f["order"] = self.roll_back(from_images, bound)
+        f["chain_after"] = self.psql("journal", CHAIN_SQL)
+        return report_rollback(judge_rollback(f))
 
     def prune_restage(self, images, label, pruned):
         stage = self.restage(images, False, label, pruned=pruned)
@@ -1327,6 +1574,7 @@ def main():
     parser.add_argument("--snapshots", action="store_true")
     parser.add_argument("--switch", action="store_true")
     parser.add_argument("--prune", action="store_true")
+    parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--record", metavar="DIR")
     parser.add_argument("--play-log", metavar="FILE")
     parser.add_argument("--settings-before", metavar="FILE")
@@ -1338,6 +1586,9 @@ def main():
         die("--switch is a separate run: it truncates the journal the other stages compare")
     if args.prune and (args.plants or args.snapshots or args.switch):
         die("--prune is a separate run: it launches a record format 2 journal")
+    if args.rollback and (args.plants or args.snapshots or args.switch or args.prune):
+        die("--rollback is a separate run: it steps the clock")
+    clock = HostedClock() if args.rollback else None
     if args.record and not (args.play_log and args.settings_before and args.settings_after):
         die("--record needs --play-log, --settings-before and --settings-after")
     tools()
@@ -1360,7 +1611,8 @@ def main():
     run = f"{time.strftime('%Y%m%dt%H%M%Sz', time.gmtime())}-{secrets.token_hex(4)}"
     project = f"fbx-rehearsal-{run}"
     results = None
-    with tempfile.TemporaryDirectory() as tmp:
+    t0 = time.monotonic()
+    with clock or contextlib.nullcontext(), tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         os.chmod(tmp, 0o755)
         from_tree = tmp / "from"
@@ -1403,6 +1655,8 @@ def main():
             env["FBX_PRUNE_TERMS"] = str(launch_terms(tmp))
         r = Rehearsal(pil, k, project, env, invites, keys, args.plants, args.snapshots or args.prune)
         r.funded = not args.prune
+        if args.rollback:
+            r.hosted, r.settings = clock, {"from": pilot_compressed(from_tree), "to": pilot_compressed(ROOT)}
         try:
             before, after, facts, carried = r.upgrade(from_images, to_images, bound)
             results = report(judge(before, after, facts), "upgrade")
@@ -1422,6 +1676,12 @@ def main():
                 red = r.prune_stages(to_images, bound, before, after, carried)
                 if red:
                     die(f"the prune stages turned {red} red")
+            if args.rollback:
+                red = r.rollback_stages(from_images, bound)
+                if red:
+                    die(f"the rollback stages turned {red} red")
+        except NeverServed as e:
+            die(f"the rollback stages turned {report_rollback(unopened(str(e)))} red")
         finally:
             if args.record:
                 sys.path.insert(0, str(HERE))
@@ -1435,7 +1695,8 @@ def main():
     say(f"RESULT PASS: from {from_sha[:12]} to {to[:12]}, {len(CHECK_IDS)} checks green" + (f", {len(PLANTS)} planted breaks red as declared" if args.plants else "")
         + (f", {len(SNAPSHOT_CHECK_IDS)} snapshot checks green" if args.snapshots else "")
         + (f", {len(SWITCH_CHECK_IDS)} switch checks green" if args.switch else "")
-        + (f", {len(PRUNE_CHECK_IDS)} prune checks green" if args.prune else ""))
+        + (f", {len(PRUNE_CHECK_IDS)} prune checks green" if args.prune else "")
+        + (f", {len(ROLLBACK_CHECK_IDS)} rollback checks green in {(time.monotonic() - t0) / 60:.1f} min" if args.rollback else ""))
 
 
 if __name__ == "__main__":
