@@ -111,6 +111,8 @@
     "Restart chrony": {"class": "host", "why": "a handler: it runs when a task notifies it"},
     "Reload ssh": {"class": "host", "why": "a handler: it runs when a task notifies it"},
     "Restart systemd-resolved": {"class": "host", "why": "a handler: it runs when a task notifies it"},
+    "Restart the front": {"class": "host", "why": "a handler: it runs when a task notifies it, and The pilot's site file, which notifies it, is repo"},
+    "Restart Kratos": {"class": "host", "why": "a handler: it runs when a task notifies it, and Kratos's files, which notify it, are host or repo"},
     "Restart the stack": {"class": "host", "why": "a handler: it runs when a task notifies it, and The stack's settings, which notifies it, is host"}
   }
 }

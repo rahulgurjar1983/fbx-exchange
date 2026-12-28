@@ -38,32 +38,115 @@ cleanup() {
 trap cleanup EXIT
 umask 022
 git -C "$root" worktree add --detach "$work/src" "$commit" >/dev/null
-declare -A held
-missing=no
-for service in "${services[@]}"; do
-  if found="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" 2>&1 >/dev/null)"; then
-    held[$service]=yes
-  elif grep -qF ImageNotFoundException <<<"$found"; then
-    held[$service]=no
-    missing=yes
+service_paths() {
+  case "$1" in
+    exchange) printf '%s\n' Dockerfile Cargo.toml Cargo.lock rust-toolchain.toml crates check/production_binary.sh deploy/fbx-chronyc deploy/snapshot ;;
+    minio) printf '%s\n' deploy/minio deploy/snapshot ;;
+    chrony) printf '%s\n' deploy/chrony deploy/snapshot ;;
+    front) printf '%s\n' deploy/front deploy/snapshot ;;
+    postgres) printf '%s\n' deploy/postgres deploy/snapshot ;;
+  esac
+}
+compose_for() {
+  if [ "$1" = postgres ]; then printf '%s\n' deploy/compose.backup.yaml; else printf '%s\n' deploy/compose.yaml; fi
+}
+snapshot_at() {
+  local service="$1" rev="$2" file
+  file="$(compose_for "$service")"
+  case "$service" in
+    postgres) git -C "$root" show "$rev:$file" 2>/dev/null | sed -n 's/^ *DEBIAN_SNAPSHOT: *"\{0,1\}\([^" ]*\)"\{0,1\} *$/\1/p' | head -n 1 ;;
+    *) git -C "$root" show "$rev:$file" 2>/dev/null | sed -n 's/^x-debian-snapshot:.*"\([^"]*\)".*/\1/p' | head -n 1 ;;
+  esac
+}
+inputs_digest() {
+  local service="$1" rev="$2" path
+  {
+    service_paths "$service" | while IFS= read -r path; do
+      git -C "$root" ls-tree -r "$rev" -- "$path" 2>/dev/null || true
+    done
+    printf 'DEBIAN_SNAPSHOT=%s\n' "$(snapshot_at "$service" "$rev")"
+  } | sha256sum | cut -d ' ' -f1
+}
+input_revision() {
+  local service="$1" rev="$2" path marker best last
+  local paths=()
+  while IFS= read -r path; do paths+=("$path"); done < <(service_paths "$service")
+  best="$(git -C "$root" log -1 --format=%H "$rev" -- "${paths[@]}" 2>/dev/null || true)"
+  if [ "$service" = postgres ]; then marker='DEBIAN_SNAPSHOT'; else marker='x-debian-snapshot'; fi
+  last="$(git -C "$root" log -1 --format=%H "$rev" -G"$marker" -- "$(compose_for "$service")" 2>/dev/null || true)"
+  if [ -z "$best" ]; then best="$last"; fi
+  if [ -n "$last" ] && [ -n "$best" ] && [ "$last" != "$best" ]; then
+    if git -C "$root" merge-base --is-ancestor "$best" "$last" 2>/dev/null; then
+      best="$last"
+    fi
+  fi
+  [ -n "$best" ] || best="$rev"
+  printf '%s\n' "$best"
+}
+ecr_exists() {
+  local found
+  if found="$(aws ecr describe-images --region "$region" --repository-name "$1" --image-ids "imageTag=$2" 2>&1 >/dev/null)"; then
+    return 0
+  fi
+  if grep -qF ImageNotFoundException <<<"$found"; then return 1; fi
+  echo "describe-images for $registry/$1:$2 failed: $found" >&2
+  exit 1
+}
+ecr_digest() {
+  local digest
+  digest="$(aws ecr describe-images --region "$region" --repository-name "$1" --image-ids "imageTag=$2" --query 'imageDetails[0].imageDigest' --output text)"
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "describe-images gave '$digest' for $registry/$1:$2, not sha256 and 64 hex digits" >&2; exit 1; }
+  printf '%s\n' "$digest"
+}
+prior="$(git -C "$root" show "$commit:deploy/aws/pilot-release" 2>/dev/null | tr -d '\n' || true)"
+if ! [[ "$prior" =~ ^[0-9a-f]{40}$ ]] || [ "$prior" = "$commit" ] || ! git -C "$root" cat-file -e "$prior^{commit}" 2>/dev/null; then
+  if git -C "$root" rev-parse --verify -q "$commit^1" >/dev/null 2>&1; then
+    prior="$(git -C "$root" rev-parse --verify "$commit^1")"
   else
-    echo "describe-images for $registry/fbx-$service:$commit failed: $found" >&2
-    exit 1
+    prior=""
+  fi
+fi
+declare -A held reuse revision deploy
+for service in "${services[@]}"; do
+  if ecr_exists "fbx-$service" "$commit"; then held[$service]=yes; else held[$service]=no; fi
+  revision[$service]="$(input_revision "$service" "$commit")"
+done
+for service in "${services[@]}"; do
+  reuse[$service]=no
+  if [ "${held[$service]}" = no ] && [ -n "$prior" ] && ecr_exists "fbx-$service" "$prior"; then
+    prior_digest="$(ecr_digest "fbx-$service" "$prior")"
+    if [ "$(inputs_digest "$service" "$commit")" = "$(inputs_digest "$service" "$prior")" ]; then
+      reuse[$service]=yes
+      deploy[$service]="$registry/fbx-$service@$prior_digest"
+    fi
   fi
 done
 export DOCKER_CONFIG="$work/docker"
 mkdir -p "$DOCKER_CONFIG"
 aws ecr get-login-password --region "$region" | docker login --username AWS --password-stdin "$registry" >/dev/null
 labels="$work/labels.yaml"
+to_build=()
+for build_service in "${built[@]}"; do
+  service="$build_service"
+  [ "$build_service" = install ] && service=exchange
+  if [ "${held[$service]:-}" != yes ] && [ "${reuse[$service]:-no}" = no ]; then
+    to_build+=("$build_service")
+    deploy[$service]="fbx-$service:$commit"
+  fi
+done
 {
   echo "services:"
-  for service in "${built[@]}"; do
-    printf '  %s:\n    build:\n      labels:\n        org.opencontainers.image.revision: "%s"\n' "$service" "$commit"
+  for build_service in "${to_build[@]}"; do
+    service="$build_service"
+    [ "$build_service" = install ] && service=exchange
+    printf '  %s:\n    build:\n      labels:\n        org.opencontainers.image.revision: "%s"\n' "$build_service" "${revision[$service]}"
   done
 } > "$labels"
-[ "$missing" = no ] || FBX_TAG="$commit" FBX_ENVIRONMENT=certification FBX_UID=65532 FBX_GID=65532 \
+if [ "${#to_build[@]}" -gt 0 ]; then
+  FBX_TAG="$commit" FBX_ENVIRONMENT=certification FBX_UID=65532 FBX_GID=65532 \
   FBX_DATABASE_BACKUP_BUCKET=unused FBX_DATABASE_BACKUP_REGION=unused FBX_DATABASE_BACKUP_ENDPOINT=unused \
-  docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" -f "$work/src/deploy/compose.backup.yaml" -f "$labels" build "${built[@]}"
+  docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" -f "$work/src/deploy/compose.backup.yaml" -f "$labels" build "${to_build[@]}"
+fi
 site="$work/Caddyfile"
 case "$region" in
   us-east-1) sed 's/{{ pilot_domain }}/pilot.fbatchex.com/g' "$work/src/deploy/aws/Caddyfile.pilot.j2" > "$site" ;;
@@ -88,18 +171,19 @@ runs_as_deployed() {
   esac
   docker run "${flags[@]}" --entrypoint sh "$2" -c "$script"
 }
-declare -A deploy
 for service in "${services[@]}"; do
   target="$registry/fbx-$service:$commit"
   if [ "${held[$service]}" = yes ]; then
-    digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
-    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "describe-images gave '$digest' for $target, not sha256 and 64 hex digits" >&2; exit 1; }
+    digest="$(ecr_digest "fbx-$service" "$commit")"
     docker pull -q "$registry/fbx-$service@$digest" >/dev/null
     label="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$registry/fbx-$service@$digest")"
-    [ "$label" = "$commit" ] || { echo "$target is already in ECR (tags are immutable) but its image's revision label is '$label', not $commit; it is not this commit's build: refused" >&2; exit 1; }
+    same=no
+    if [ "$label" = "${revision[$service]}" ]; then same=yes; fi
+    if [ "$same" = no ] && [[ "$label" =~ ^[0-9a-f]{40}$ ]] && [ "$(input_revision "$service" "$label")" = "${revision[$service]}" ]; then same=yes; fi
+    [ "$same" = yes ] || { echo "$target is already in ECR (tags are immutable) but its image's revision label is '$label', not ${revision[$service]}; it is not this commit's build: refused" >&2; exit 1; }
     deploy[$service]="$registry/fbx-$service@$digest"
-  else
-    deploy[$service]="fbx-$service:$commit"
+  elif [ "${reuse[$service]:-no}" = yes ]; then
+    docker pull -q "${deploy[$service]}" >/dev/null
   fi
 done
 for service in "${services[@]}"; do
@@ -117,10 +201,17 @@ for service in "${services[@]}"; do
   if [ "${deploy[$service]}" = "fbx-$service:$commit" ]; then
     docker tag "fbx-$service:$commit" "$registry/fbx-$service:$commit"
     docker push -q "$registry/fbx-$service:$commit" >/dev/null
-    digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
-  else
+    digest="$(ecr_digest "fbx-$service" "$commit")"
+  elif [ "${reuse[$service]:-no}" = yes ]; then
     digest="${deploy[$service]#*@}"
-    echo "fbx-$service:$commit is already in ECR with the revision label $commit; tags are immutable"
+    docker tag "${deploy[$service]}" "$registry/fbx-$service:$commit"
+    docker push -q "$registry/fbx-$service:$commit" >/dev/null
+    pushed_digest="$(ecr_digest "fbx-$service" "$commit")"
+    [ "$pushed_digest" = "$digest" ] || { echo "fbx-$service:$commit was pushed from the unchanged $prior image as $digest but ECR answers $pushed_digest; refused" >&2; exit 1; }
+    echo "fbx-$service is unchanged since $prior; $commit keeps its digest $digest"
+  else
+    digest="$(ecr_digest "fbx-$service" "$commit")"
+    echo "fbx-$service:$commit is already in ECR with the revision label ${revision[$service]}; tags are immutable"
   fi
   echo "fbx-$service $registry/fbx-$service@$digest"
 done

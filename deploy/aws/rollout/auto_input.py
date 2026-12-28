@@ -24,7 +24,14 @@ USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live]
 SETTINGS = "deploy/aws/pilot-settings.json"
 STANDING = ("sign_up", "account_open_max", "compressed_snapshots")
 SNAPSHOT_SETTINGS = ("compressed_snapshots", "pruned_snapshots")
-ALWAYS = ("The stack's settings", "Restart the stack")
+SERVICE_INPUTS = {
+    "exchange": ("Dockerfile", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates", "check/production_binary.sh", "deploy/fbx-chronyc", "deploy/snapshot"),
+    "minio": ("deploy/minio", "deploy/snapshot"),
+    "chrony": ("deploy/chrony", "deploy/snapshot"),
+    "front": ("deploy/front", "deploy/snapshot"),
+    "postgres": ("deploy/postgres", "deploy/snapshot"),
+}
+PHASE_ENV_TASK = "The exchange's settings for this phase alone"
 PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
 HOST_ENV_TASK = "The stack's settings"
 UNIT = "/etc/systemd/system/fbx-pilot.service"
@@ -503,6 +510,20 @@ def format_lines(rev):
     return sorted(re.sub(r":\d+:", ":", ln.split(":", 1)[1], count=1) for ln in r.stdout.splitlines())
 
 
+def snapshot_value(rev, service):
+    text = show(rev, "deploy/compose.backup.yaml" if service == "postgres" else "deploy/compose.yaml") or ""
+    pattern = r"^ *DEBIAN_SNAPSHOT: *\"?([^\" ]*)\"?" if service == "postgres" else r"^x-debian-snapshot:.*\"([^\"]*)\""
+    m = re.search(pattern, text, re.M)
+    return m.group(1) if m else None
+
+
+def images_changed(frm, to):
+    for service, paths in SERVICE_INPUTS.items():
+        if changed(frm, to, *paths) or snapshot_value(frm, service) != snapshot_value(to, service):
+            return True
+    return False
+
+
 def classify(frm, to, page_live=False):
     stops = []
     settings_before, settings_after = standing(frm, to, stops)
@@ -523,7 +544,9 @@ def classify(frm, to, page_live=False):
     for problem in problems:
         name = re.search(r"has the task '(.*?)', which", problem)
         stops.append((f"unclassed-task:{slug(name.group(1)) if name else 'unknown'}", problem))
-    roots = set(must) | set(ALWAYS) | ({PAGE_TASK} if page_live else set())
+    host_settings_changed = images_changed(frm, to) or settings_before.get("sign_up") != settings_after.get("sign_up") \
+        or text_of(before, HOST_ENV_TASK) != text_of(after, HOST_ENV_TASK) or text_of(before, PHASE_ENV_TASK) != text_of(after, PHASE_ENV_TASK)
+    roots = set(must) | ({HOST_ENV_TASK} if host_settings_changed else set()) | ({PAGE_TASK} if page_live else set())
     handlers = {h for n in roots for t in after.get(n, []) for h in notified(t)}
     expected = [n for n in after if n in roots or n in handlers]
     for name in list(after) + [n for n in before if n not in after]:

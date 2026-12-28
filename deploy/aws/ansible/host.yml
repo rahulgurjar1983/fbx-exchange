@@ -146,8 +146,14 @@
       loop:
         - { src: "{{ deploy }}/compose.yaml", dest: compose.yaml }
         - { src: "{{ aws }}/compose.cert.yaml", dest: compose.cert.yaml }
-        - { src: "{{ aws }}/Caddyfile.cert", dest: Caddyfile.cert }
       notify: Restart the stack
+
+    - name: The key page's Caddyfile
+      ansible.builtin.copy:
+        src: "{{ aws }}/Caddyfile.cert"
+        dest: /opt/fbx/deploy/Caddyfile.cert
+        mode: "0644"
+      notify: Restart the front
 
     - name: The key page's directory
       ansible.builtin.file:
@@ -196,8 +202,12 @@
         name: ssh
         state: reloaded
 
+    - name: Restart the front
+      ansible.builtin.command:
+        argv: [docker, restart, fbx-front-1]
+
     - name: Restart the stack
       ansible.builtin.systemd_service:
         name: fbx-try
-        state: restarted
+        state: reloaded
         daemon_reload: true
