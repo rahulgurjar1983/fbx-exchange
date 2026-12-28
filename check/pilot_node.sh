@@ -103,7 +103,10 @@ ansible-playbook --syntax-check -i localhost, "$pilot/ansible/node.yml" >/dev/nu
 echo "PASS: ansible-playbook --syntax-check deploy/pilot/ansible/node.yml"
 
 python3 -I "$root/check/bitcoin_install_selftest.py"
-python3 -I "$root/check/bitcoin_conf_selftest.py"
+red=0
+python3 -I "$root/check/bitcoin_conf_selftest.py" || red=1
+python3 -I "$root/check/bitcoin_resend_selftest.py" || red=1
+[ "$red" = 0 ] || exit 1
 python3 -I "$root/check/pilot_node_plan_selftest.py"
 
 fake="$(mktemp -d)"

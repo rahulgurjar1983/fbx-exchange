@@ -22,6 +22,7 @@ EXPECTED = {
     "blockfilterindex": ["1"],
     "listen": ["0"],
     "disablewallet": ["0"],
+    "walletbroadcast": ["0"],
     "rpcbind": ["127.0.0.1"],
     "rpcallowip": ["127.0.0.1"],
 }

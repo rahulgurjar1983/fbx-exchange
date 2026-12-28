@@ -91,6 +91,12 @@ def cli(*args):
                   "-rpccookiefile=/run/bitcoin/rpc.cookie", *args).strip()
 
 
+def hand_over(cli, wallet, txid):
+    sent = json.loads(cli(f"-rpcwallet={wallet}", "gettransaction", txid))
+    if sent["confirmations"] == 0:
+        cli("sendrawtransaction", sent["hex"])
+
+
 def not_ours_address():
     info = json.loads(cli("getdescriptorinfo", f"wpkh({NOT_OURS})"))
     return json.loads(cli("deriveaddresses", info["descriptor"]))[0]

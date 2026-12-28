@@ -115,6 +115,7 @@ if [ -f "$pending_file" ]; then
       || fail "the funder $funder does not know the pending house funding $waiting; look at it before any new send"
     [ "$confirmations" -ge 0 ] \
       || fail "the pending house funding $waiting has $confirmations confirmations: another transaction replaced it; look at it before removing $pending_file"
+    hand_over "$funder" "$waiting" || fail "the node does not take the pending house funding $waiting; look at it before any new send"
   fi
 fi
 
@@ -137,6 +138,7 @@ if [ "$balance" -lt "$need" ]; then
   [[ "$txid" =~ ^[0-9a-f]{64}$ ]] || fail "the funder's send answered '$txid', not a txid"
   printf '%s\n' "$txid" > "$pending_file.part"
   mv "$pending_file.part" "$pending_file"
+  hand_over "$funder" "$txid" || fail "the node does not take the house funding $txid; run house.sh again to hand it over again"
   refuse "the house holds $balance sats, less than two withdrawal fees ($need sats): sent $fund_sats sats from $funder to the house $house in $txid; run house.sh again after 6 confirmations"
 fi
 [ -z "$waiting" ] || echo "the house funding $waiting has $confirmations confirmations and is not credited yet (from $funder)"

@@ -1636,6 +1636,37 @@ private halves. One kind of key serves both the journal's signed records and rec
 
 Add `--dry-run` to any command to see what it would do; it writes, signs and sends nothing.
 
+## A Bitcoin payment the node dropped (issue 618)
+
+The mainnet and staging nodes run with `walletbroadcast=0`: Core's wallet never sends a payment again
+by itself, neither on its timer (12 to 36 hours) nor when it loads a wallet. The cost: with the manual adapter
+alone, **nobody sends a dropped payment to a good wallet again** until the custody service runs on
+that journal. The node drops one after 14 days, when its mempool is full, or when it dies uncleanly.
+
+On the custody host, what the running node read at its last start:
+
+```bash
+sudo tac /srv/bitcoin/debug.log | sed '/Bitcoin Core version/q' | grep -a 'arg: walletbroadcast'
+```
+
+Expect one line, `Config file arg: walletbroadcast="0"`. On no line or any other, stop all sends.
+
+Daily and after each node restart, read `/internal/v1/withdrawals?rail=BTC%2Fbitcoin` with custody's
+certificate. Take the newest attempt of each withdrawal that is not `completed`, `failed` or
+`cancelled`, if one of its `broadcasts` is `broadcast`. **Of an `ambiguous` withdrawal take only a
+`cancel`**: custody sends nothing else for it, and an old `send` or `bump` would race that cancel. With
+`cli` for `sudo -u bitcoin bitcoin-cli -datadir=/srv/bitcoin`:
+
+1. `cli getmempoolentry <txid>`. Go on only at error -5, not in the mempool.
+2. `cli loadwallet <wallet>`: after a restart it may not be loaded. Error -35, already loaded, is fine.
+3. `cli -rpcwallet=<wallet> gettransaction <txid>`. Go on only if `confirmations` is 0. Below 0,
+   another transaction took its coins: stop and tell the owner.
+4. Read `/internal/v1/rail_state?rail=BTC%2Fbitcoin`. The address a `send` or `bump` pays must be
+   `active` under `wallets`. If not, send nothing: the hold and the coins stay as they are. A `cancel`
+   pays the house, which is not under `wallets`: its address must be `house.address`.
+5. `cli sendrawtransaction <hex>`, the `hex` of step 3 unchanged; it prints the same txid. If refused
+   for its fee, try again later. Never make a second payment in its place.
+
 ## Recovery (plan 1zp)
 
 Use this when the exchange host's disk, its database or its region is lost. It restores the

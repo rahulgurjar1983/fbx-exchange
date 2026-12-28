@@ -11,9 +11,9 @@ STAGING = DEPLOY / "staging"
 BASE = [DEPLOY / "compose.yaml", DEPLOY / "compose.identity.yaml", STAGING / "compose.staging.yaml"]
 VARIANTS = {
     "testnet4": {"files": BASE, "project": "fbx-staging", "rail": "BTC/bitcoin-testnet4", "rpc": "http://127.0.0.1:48332",
-                 "flags": ["-chain=testnet4", "-prune=30000", "-blockfilterindex=1"], "absent": ["-regtest"]},
+                 "flags": ["-chain=testnet4", "-prune=30000", "-blockfilterindex=1", "-walletbroadcast=0"], "absent": ["-regtest"]},
     "regtest": {"files": [*BASE, STAGING / "compose.staging-regtest.yaml"], "project": "fbx-staging-check", "rail": "BTC/bitcoin-regtest",
-                "rpc": "http://127.0.0.1:18443", "flags": ["-regtest", "-blockfilterindex=1"],
+                "rpc": "http://127.0.0.1:18443", "flags": ["-regtest", "-blockfilterindex=1", "-walletbroadcast=0"],
                 "absent": ["-chain=testnet4", "-testnet4"]},
 }
 ORIGIN_FILE = STAGING / "compose.staging-origin.yaml"

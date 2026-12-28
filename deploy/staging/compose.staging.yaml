@@ -43,6 +43,7 @@ services:
       - -chain=testnet4
       - -prune=30000
       - -blockfilterindex=1
+      - -walletbroadcast=0
       - -dbcache=300
       - -maxmempool=50
       - -listen=0

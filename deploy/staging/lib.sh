@@ -68,6 +68,12 @@ own_marker() {
   fi
 }
 
+hand_over() {
+  local hex
+  hex="$(cli -rpcwallet="$1" gettransaction "$2" | python3 -I -c 'import json, sys; v = json.load(sys.stdin); print(v["hex"] if v["confirmations"] == 0 else "")')" || return 1
+  [ -z "$hex" ] || cli sendrawtransaction "$hex" >/dev/null
+}
+
 journal_switched() {
   local launch got
   [ -f "$state/launch" ] || { echo "no launch is kept in $state"; return 1; }

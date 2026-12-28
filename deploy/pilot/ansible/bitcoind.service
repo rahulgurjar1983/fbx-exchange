@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 User=bitcoin
 Group=bitcoin
+ExecStartPre=/usr/bin/awk '{ sub(/#.*/, ""); gsub(/[[:space:]]/, "") } /^[[]/ { s++ } /walletbroadcast/ { n++; ok = !s && /^walletbroadcast=0/ && length() == 17 } END { exit !(n == 1 && ok) }' /srv/bitcoin/bitcoin.conf
 ExecStart=/usr/local/bin/bitcoind -datadir=/srv/bitcoin -conf=/srv/bitcoin/bitcoin.conf
 Restart=on-failure
 RestartSec=30
