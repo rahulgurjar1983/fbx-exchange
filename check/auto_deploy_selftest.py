@@ -230,15 +230,6 @@ if tool == "pilot-rollout.sh" and args[1:] == ["page-state"]:
     said = fake / "page-state-out"
     print(said.read_text() if said.exists() else "PAGE none", flush=True)
     sys.exit(int((fake / "page-state-rc").read_text()) if (fake / "page-state-rc").exists() else 0)
-if tool == "pilot-rollout.sh" and args[1:] == ["idle"]:
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]):
-        sys.exit("the rollout id is lower-case letters, digits and dashes, at most 40")
-    seen["tool"] = "pilot-rollout.sh idle"
-    with open(fake / "calls.jsonl", "a") as f:
-        f.write(json.dumps(seen) + "\\n")
-    said = fake / "idle-out"
-    print(said.read_text() if said.exists() else "IDLE the box is idle and the longest path ends before 10:30 in Sydney", flush=True)
-    sys.exit(int((fake / "idle-rc").read_text()) if (fake / "idle-rc").exists() else 0)
 if tool == "pilot-rollout.sh" and args[1:] in (["late"], ["late", "now"]):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]):
         sys.exit("the rollout id is lower-case letters, digits and dashes, at most 40")
@@ -406,6 +397,7 @@ class Rig:
             (aws / "pilot-release").write_text(self.release + "\n")
             (aws / "standin.py").write_text(STANDIN)
             (aws / "pilot-rollout.sh").write_text(WRAPPER.format(name="pilot-rollout.sh"))
+            (aws / "push-images.sh").write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$FAKE/pushes"\necho "pushing to 192.0.2.77"\n[ ! -e "$FAKE/push-fails" ]\n')
             if page:
                 (aws / "page-release.sh").write_text(WRAPPER.format(name="page-release.sh"))
             (aws / "rollout" / "auto_input.py").write_text(FAKE_AUTO_INPUT)
@@ -823,9 +815,9 @@ def a_failed_rollout_still_opens_a_halt_that_blocks(tmp):
     return problems
 
 
-DECLINE_REASON = "io pressure avg60 is 24.21 on this box, not under 20"
-DECLINE_OUT = (f"PASS U1: ok\nPASS U2: ok\nPASS U3: ok\nFAIL C1: {DECLINE_REASON}\n"
-               f"STOP C1: exit 1; the journal /x/pilot-rollout-r.jsonl shows where; run the same command again to resume\nDECLINED C1: {DECLINE_REASON}\n")
+DECLINE_REASON = "the host has 24.21 KB free, under 3145728 KB, which the backup needs"
+DECLINE_OUT = (f"PASS U1: ok\nPASS U2: ok\nFAIL U3: {DECLINE_REASON}\n"
+               f"STOP U3: exit 1; the journal /x/pilot-rollout-r.jsonl shows where; run the same command again to resume\nDECLINED U3: {DECLINE_REASON}\n")
 
 
 def declines(rig, out=DECLINE_OUT, code="1"):
@@ -867,10 +859,10 @@ def a_declined_rollout_opens_no_halt_and_the_next_run_retries(tmp):
     rid = calls[0]["argv"][0] if calls else "?"
     deps = deployment_states(r)
     if rc != 0 or len(calls) != 1 or r.state()["issues"] or len(deps) != 1 or deps[0][1] != ["in_progress", "inactive"]:
-        problems.append(f"a rollout that declined at C1 and released its lock should end 0, record the deployment inactive and open no issue: {rc} {deps} {r.state()['issues']} {out[-300:]}")
-    elif deps[0][2][-1] != f"declined {rid} at C1: io-pressure":
+        problems.append(f"a rollout that declined at U3 and released its lock should end 0, record the deployment inactive and open no issue: {rc} {deps} {r.state()['issues']} {out[-300:]}")
+    elif deps[0][2][-1] != f"declined {rid} at U3: refused":
         problems.append(f"the inactive status should name the rollout, the step and a reason code, and no rollout text: {deps[0][2]}")
-    if "C1 DECLINED" not in out.splitlines() or "24.21" in out:
+    if "U3 DECLINED" not in out.splitlines() or "24.21" in out:
         problems.append(f"the Actions log should say '<step> DECLINED' and carry no text of the rollout: {out[-400:]}")
     goes_on(r)
     time.sleep(1.1)
@@ -899,7 +891,7 @@ def three_declines_in_a_row_open_one_notice_and_still_retry(tmp):
     if rc != 0 or len(r.calls("pilot-rollout.sh")) != 3 or len(issues) != 1 or issues[0]["title"] != title or issues[0]["labels"] != ["deploy-plan"] \
             or issues[0]["state"] != "open":
         problems.append(f"the third decline in a row of one head should open one issue labelled deploy-plan titled '{title}': {rc} {issues} {out[-300:]}")
-    elif "declines in a row: 3\n" not in issues[0]["body"] or f"rollout {rid} at C1 (io-pressure)" not in issues[0]["body"] or "24.21" in issues[0]["body"]:
+    elif "declines in a row: 3\n" not in issues[0]["body"] or f"rollout {rid} at U3 (refused)" not in issues[0]["body"] or "24.21" in issues[0]["body"]:
         problems.append(f"the notice should count the declines and name the last rollout, step and reason code, and no rollout text: {issues[0]['body']}")
     age(r, 21660)
     rc, out = r.go()
@@ -963,11 +955,11 @@ def a_failure_after_the_play_still_opens_a_blocking_halt(tmp):
     for label, said, code in (
             ("at the play", "FAIL W8: x\nSTOP W8: exit 1; y\nDECLINED W8: x\n", "1"),
             ("after the play", "FAIL U9: x\nSTOP U9: exit 1; y\nDECLINED U9: x\n", "1"),
-            ("not the last line", f"FAIL C1: x\nSTOP C1: exit 1; y\nDECLINED C1: x\nFAIL W1: z\n", "1"),
-            ("another step", "FAIL C2: x\nSTOP C2: exit 1; y\nDECLINED C1: x\n", "1"),
-            ("another exit", "FAIL C1: x\nSTOP C1: exit 43; y\nDECLINED C1: x\n", "1"),
-            ("no stop line", "FAIL C1: x\nDECLINED C1: x\n", "1"),
-            ("not dropped", "FAIL C1: x\nSTOP C1: exit 1; y\nNOT DECLINED C1: the host lock was not dropped\n", "1"),
+            ("not the last line", f"FAIL U3: x\nSTOP U3: exit 1; y\nDECLINED U3: x\nFAIL W1: z\n", "1"),
+            ("another step", "FAIL C2: x\nSTOP C2: exit 1; y\nDECLINED U3: x\n", "1"),
+            ("another exit", "FAIL U3: x\nSTOP U3: exit 43; y\nDECLINED U3: x\n", "1"),
+            ("no stop line", "FAIL U3: x\nDECLINED U3: x\n", "1"),
+            ("not dropped", "FAIL U3: x\nSTOP U3: exit 1; y\nNOT DECLINED U3: the host lock was not dropped\n", "1"),
             ("interrupted", DECLINE_OUT, "130"),
             ("terminated", DECLINE_OUT, "143")):
         f = Rig(tmp / f"declined-not-{label.replace(' ', '-')}")
@@ -1041,13 +1033,13 @@ def a_head_that_keeps_declining_backs_off(tmp):
     return problems
 
 
-def a_real_rollout_declined_at_c1_is_retried_by_the_next_run(tmp):
+def a_real_rollout_declined_at_w1_is_retried_by_the_next_run(tmp):
     problems = []
     sys.path.insert(0, str(HERE))
     import pilot_rollout_selftest as rollout
     roll = rollout.RollRig(tmp / "joined-rollout")
     (roll.fake / "real-lock").touch()
-    (roll.fake / "io-after-backup").write_text(rollout.IO_DECLINE)
+    rollout.refuse_the_push(roll)
     env = {**os.environ, **roll.env, "PATH": f"{roll.bin}:{os.environ['PATH']}", "FAKE": str(roll.fake), "FBX_PILOT_CONFIG": str(roll.config), "AWS_PROFILE": "fbx-pilot"}
     r = Rig(tmp / "joined")
     r.touch("real-rollout.json", json.dumps({"script": str(roll.repo / "pilot-rollout.sh"), "root": str(roll.root), "commit": roll.commit, "input": str(roll.input), "env": env}))
@@ -1056,20 +1048,19 @@ def a_real_rollout_declined_at_c1_is_retried_by_the_next_run(tmp):
     rid = calls[0]["argv"][0] if calls else "?"
     deps = deployment_states(r)
     if rc != 0 or len(calls) != 1 or r.state()["issues"] or rollout.held_by(roll) is not None or len(deps) != 1 or deps[0][1] != ["in_progress", "inactive"] \
-            or deps[0][2][-1] != f"declined {rid} at C1: io-pressure" or "C1 DECLINED" not in out.splitlines():
-        problems.append(f"the real rollout stopping at C1 on io pressure should end the run 0 with the deployment inactive, the host lock gone and no issue: {rc} {deps} {rollout.held_by(roll)} {r.state()['issues']} {out[-400:]}")
-    (roll.proc / "pressure" / "io").write_text(rollout.IO_LOW)
-    (roll.fake / "io-after-backup").unlink()
+            or deps[0][2][-1] != f"declined {rid} at W1: refused" or "W1 DECLINED" not in out.splitlines():
+        problems.append(f"the real rollout stopping at W1 on a refused push should end the run 0 with the deployment inactive, the host lock gone and no issue: {rc} {deps} {rollout.held_by(roll)} {r.state()['issues']} {out[-400:]}")
+    (roll.fake / "push-fail-1").unlink()
     (roll.fake / "fail-play").touch()
     time.sleep(1.1)
     rc, out = r.go()
     calls = r.calls("pilot-rollout.sh")
     again = calls[-1]["argv"][0] if len(calls) == 2 else "?"
-    c1 = [x for s, e, x in roll.steps(again) if s == "C1" and e == "end"]
+    w1 = [x for s, e, x in roll.steps(again) if s == "W1" and e == "end"]
     issues = r.open_issues()
-    if len(calls) != 2 or again == rid or rollout.held_by(roll) != f"rollout-{again}" or c1 != [0] or not roll.began(again, "W8") \
+    if len(calls) != 2 or again == rid or rollout.held_by(roll) != f"rollout-{again}" or w1 != [0] or not roll.began(again, "W8") \
             or rc != 1 or len(issues) != 1 or not issues[0]["title"].startswith("deploy-halt (failed): stack rollout exited 1 at W8"):
-        problems.append(f"the next run should start a new rollout that takes the lock, passes C1 and goes on to the play, whose failure halts: {rc} {[c['argv'][:2] for c in calls]} {rollout.held_by(roll)} {c1} {issues} {out[-400:]}")
+        problems.append(f"the next run should start a new rollout that takes the lock, passes W1 and goes on to the play, whose failure halts: {rc} {[c['argv'][:2] for c in calls]} {rollout.held_by(roll)} {w1} {issues} {out[-400:]}")
     return problems
 
 
@@ -1147,34 +1138,28 @@ def late_asked(rig):
     return [c["argv"][0] for c in rig.calls("pilot-rollout.sh late")]
 
 
-def a_restart_after_the_rollout_closed_opens_a_halt_once(tmp):
+def a_finding_after_a_release_opens_one_issue_and_holds_nothing(tmp):
     problems = []
-    for name, said, code, word in (("restarted", "LATE restarted: 192.0.2.77 said so", "3", "restarted"), ("failed", "LATE failed: 192.0.2.77 said so", "3", "failed"),
-                                   ("gone", "LATE gone: 192.0.2.77 said so", "3", "gone")):
-        r = Rig(tmp / f"late-{name}")
+    for word in ("restarted", "failed", "gone"):
+        r = Rig(tmp / f"late-{word}")
         r.deployed(r.release, rollout="auto-x")
-        r.touch("late-out", said + "\n")
-        r.touch("late-rc", code)
+        r.touch("late-out", f"LATE {word}: 192.0.2.77 said so\n")
+        r.touch("late-rc", "3")
         r.touch("gh-fail-issue-create")
         rc, out = r.go()
         if rc != 1 or r.calls():
-            problems.append(f"{name}: a late finding whose halt cannot be opened should fail the run and deploy nothing: {rc} {out[-300:]}")
+            problems.append(f"{word}: a finding whose issue cannot be opened should fail the run, so the next one asks again: {rc} {out[-300:]}")
         (r.fake / "gh-fail-issue-create").unlink()
+        for want in ("auto-x", None):
+            rc, out = r.go()
+            issues = r.open_issues()
+            want = want or r.calls("pilot-rollout.sh")[0]["argv"][0]
+            if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or len(issues) != 1 or issues[0]["labels"] != ["deploy-plan"] or f"rollout: {want}\n" not in issues[0]["body"] \
+                    or f"reason: late-{word} " not in issues[0]["body"] or "192.0.2.77" in issues[0]["body"] + out:
+                problems.append(f"{word}: a finding on {want} should open or update one issue that is no halt, name the rollout and the reason and no tool text, and let the release go on: {rc} {issues} {out[-300:]}")
         rc, out = r.go()
-        issues = r.open_issues()
-        if rc != 1 or r.calls() or len(issues) != 1 or issues[0]["labels"] != ["deploy-halt"] or not issues[0]["title"].endswith("[rollout auto-x]") \
-                or f"reason: late-{word} " not in issues[0]["body"] or "192.0.2.77" in issues[0]["body"] + out:
-            problems.append(f"{name}: the next run should ask again, open one deploy-halt naming the rollout and the reason and no tool text, and deploy nothing: {rc} {issues} {out[-300:]}")
-        rc, out = r.go()
-        if rc != 0 or r.calls() or late_asked(r) != ["auto-x"] * 2:
-            problems.append(f"{name}: the open halt should stop the next run quietly: {rc} {late_asked(r)} {out[-300:]}")
-        st = r.state()
-        for i in st["issues"]:
-            i["state"] = "closed"
-        r.save(st)
-        rc, out = r.go()
-        if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or r.open_issues() or late_asked(r) != ["auto-x"] * 2:
-            problems.append(f"{name}: once a person closed the halt the deploys go on and the rollout is not asked about again: {rc} {late_asked(r)} {out[-300:]}")
+        if rc != 0 or len(late_asked(r)) != 3:
+            problems.append(f"{word}: a rollout whose finding is noted should not be read again: {rc} {late_asked(r)} {out[-300:]}")
     q = Rig(tmp / "late-ok")
     q.deployed(q.to, rollout="auto-x")
     q.touch("late-out", "LATE not due: 600 s to go\n")
@@ -1199,9 +1184,9 @@ def first_miss_ago(record, seconds):
 
 def the_older_release_is_read_just_before_a_newer_rollout_begins(tmp):
     problems = []
-    for name, said, code, issue, line in (("restarted", "LATE restarted: x", "3", "late-restarted", ""), ("waiting", "LATE waiting: x", "75", "", "WAIT late reading: a records snapshot failed"),
-                                          ("unread", "", "1", "", "WAIT late reading unread: exit-1 (miss 1; "), ("ok", "LATE ok: x", "0", "", "auto-deploy: PASS: stack rollout"),
-                                          ("breach", "LATE breach: x", "46", "reason: late-breach", "auto-deploy: PASS: stack rollout")):
+    for name, said, code, issue, line in (("restarted", "LATE restarted: x", "3", "reason: late-restarted ", ""), ("waiting", "LATE waiting: x", "75", "", "found a records snapshot that failed under 20 minutes ago"),
+                                          ("unread", "", "1", "", "gave no answer: exit-1 (miss 1; "), ("ok", "LATE ok: x", "0", "", "found no restart and no failed snapshot"),
+                                          ("breach", "LATE breach: x", "46", "reason: late-breach ", "")):
         for path in ("stack", "page-then-stack"):
             r = Rig(tmp / f"before-{name}-{path}", page=True)
             r.deployed(r.release, rollout="auto-old")
@@ -1213,11 +1198,10 @@ def the_older_release_is_read_just_before_a_newer_rollout_begins(tmp):
                 r.touch("auto-said", "AUTO page")
                 r.touch("page-release-rc", "3")
             rc, out = r.go()
-            goes_on = code in ("0", "46")
             issues = r.open_issues()
-            if (rc != 1 if code == "3" else rc != 0) or len(r.calls("pilot-rollout.sh")) != goes_on or len(r.calls("pilot-rollout.sh late now")) != 1 or line not in out \
-                    or len(issues) != bool(issue) or (issue and issue not in issues[0]["body"]):
-                problems.append(f"{name}, {path}: a newer rollout should first read the older release's host, whatever its age, and begin only on a good answer: {rc} {issues} {out[-300:]}")
+            if rc != 0 or len(r.calls("pilot-rollout.sh")) != 1 or len(r.calls("pilot-rollout.sh late now")) != 1 or line not in out or "auto-deploy: PASS: stack rollout" not in out \
+                    or len(issues) != bool(issue) or (issue and (issue not in issues[0]["body"] or issues[0]["labels"] != ["deploy-plan"])):
+                problems.append(f"{name}, {path}: a newer rollout should first read the older release's host, whatever its age, note what it finds and go on: {rc} {issues} {out[-300:]}")
     p = Rig(tmp / "before-page", page=True)
     p.deployed(p.release, rollout="auto-old")
     p.touch("late-rc", "75")
@@ -1240,32 +1224,32 @@ def the_older_release_is_read_just_before_a_newer_rollout_begins(tmp):
     return problems
 
 
-def an_unread_late_reading_waits_and_halts_on_the_third_in_a_row(tmp):
+def an_unread_late_reading_is_noted_on_the_third_in_a_row(tmp):
     problems = []
     for name, said, err, code, word in (("host", "", "FAIL late: the host's snapshots.sh exited non-zero 192.0.2.77", "1", "host-no-answer"),
                                         ("no-record", "", "FAIL late: this box holds no record of rollout auto-x", "1", "no-record"),
                                         ("early-exit", "LATE ok: x", "Unable to locate credentials 192.0.2.77", "254", "exit-254"),
                                         ("unnamed-code", "LATE other: x", "", "3", "exit-3")):
         r = Rig(tmp / f"unread-{name}")
-        r.deployed(r.release, rollout="auto-x")
+        r.deployed(r.to, rollout="auto-x")
         r.touch("late-out", said + "\n")
         r.touch("late-err", err + "\n")
         r.touch("late-rc", code)
         for n in (1, 2, 3):
             rc, out = r.go()
-            if rc != 0 or f"WAIT late reading unread: {word} (miss {n}; the halt comes at 3 or more over 20 minutes)" not in out.splitlines() or r.calls() or r.state()["issues"] or "192.0.2.77" in out:
-                problems.append(f"{name}: unread answer {n} should print WAIT with its reason, deploy nothing and open nothing: {rc} {r.state()['issues']} {out[-300:]}")
+            if rc != 0 or f"gave no answer: {word} (miss {n}; an issue comes at 3 or more over 20 minutes)" not in out or "nothing to deploy" not in out or r.state()["issues"] or "192.0.2.77" in out:
+                problems.append(f"{name}: unread answer {n} should be said with its reason, hold nothing and open nothing: {rc} {r.state()['issues']} {out[-300:]}")
             shutil.rmtree(r.tmp / "logs", ignore_errors=True)
         record = r.tmp / "config" / "pilot-rollout-auto-x.jsonl"
         first_miss_ago(record, 1260)
         rc, out = r.go()
         issues = r.open_issues()
         kept = [(l["step"], l["event"], l["reason"], l["said"]) for l in map(json.loads, record.read_text().splitlines())] if record.exists() else []
-        if rc != 1 or r.calls() or len(issues) != 1 or issues[0]["labels"] != ["deploy-halt"] or "reason: late-unread " not in issues[0]["body"] or f"last error: {word}\n" not in issues[0]["body"] \
+        if rc != 0 or len(issues) != 1 or issues[0]["labels"] != ["deploy-plan"] or "reason: late-unread " not in issues[0]["body"] or f"last error: {word}\n" not in issues[0]["body"] \
                 or "192.0.2.77" in issues[0]["body"] + out or kept != [("late", "unread", word, err)] * 4:
-            problems.append(f"{name}: an unread answer after three misses and 20 minutes should open one halt that names the last error, with each miss in the rollout's own record: {rc} {issues} {kept} {out[-300:]}")
+            problems.append(f"{name}: an unread answer after three misses and 20 minutes should open one issue that is no halt and names the last error, with each miss in the rollout's own record: {rc} {issues} {kept} {out[-300:]}")
     w = Rig(tmp / "unread-then-waiting")
-    w.deployed(w.release, rollout="auto-x")
+    w.deployed(w.to, rollout="auto-x")
     w.touch("late-rc", "1")
     for _ in range(3):
         w.go()
@@ -1273,21 +1257,18 @@ def an_unread_late_reading_waits_and_halts_on_the_third_in_a_row(tmp):
     w.touch("late-out", "LATE waiting: 192.0.2.77\n")
     w.touch("late-rc", "75")
     rc, out = w.go()
-    if rc != 0 or "WAIT late reading: a records snapshot failed under 20 minutes ago" not in out.splitlines() or w.calls() or w.state()["issues"] or "192.0.2.77" in out:
-        problems.append(f"a snapshot that has just failed should wait, deploy nothing and open nothing: {rc} {w.state()['issues']} {out[-300:]}")
+    if rc != 0 or "found a records snapshot that failed under 20 minutes ago" not in out or w.state()["issues"] or "192.0.2.77" in out:
+        problems.append(f"a snapshot that has just failed should be read again later and open nothing yet: {rc} {w.state()['issues']} {out[-300:]}")
     w.touch("late-rc", "1")
     rc, out = w.go()
     if rc != 0 or "(miss 1; " not in out or w.state()["issues"]:
         problems.append(f"a readable answer between misses should start the count again: {rc} {w.state()['issues']} {out[-300:]}")
-    q = Rig(tmp / "unread-then-read")
+    q = Rig(tmp / "unread-then-released")
     q.deployed(q.release, rollout="auto-x")
     q.touch("late-rc", "1")
-    for _ in range(2):
-        q.go()
-    (q.fake / "late-rc").unlink()
     rc, out = q.go()
     if rc != 0 or q.state()["issues"] or len(q.calls("pilot-rollout.sh")) != 1:
-        problems.append(f"an answer that reads ok after two misses should let the same run deploy and open nothing: {rc} {q.state()['issues']} {out[-300:]}")
+        problems.append(f"an unread answer should hold no release: {rc} {q.state()['issues']} {out[-300:]}")
     return problems
 
 
@@ -1514,25 +1495,65 @@ def a_check_that_has_not_started_in_an_hour_is_named_once(tmp):
     return problems
 
 
-def a_stream_of_merges_that_stops_every_deploy_is_named_once(tmp):
+def the_newest_green_commit_goes_first_when_mains_head_is_not_ready(tmp):
     problems = []
-    for name, deployed, merged, green, want in (("stalled", 7, 7, True, 1), ("deployed-lately", 5, 7, True, 0), ("merged-lately", 7, 5, True, 0), ("nothing-green", 7, 7, False, 0)):
-        r = Rig(tmp / f"stream-{name}")
-        r.deployed(r.to, ago=deployed * 3600)
-        os.environ["GIT_COMMITTER_DATE"] = stamp(merged * 3600)
-        try:
-            first = r.advance("crates/first.rs")
-        finally:
-            del os.environ["GIT_COMMITTER_DATE"]
-        if green:
-            r.run("ci.yml", first)
-        for n in range(2):
-            r.advance(f"crates/later-{n}.rs")
-            r.run("upgrade-snapshots.yml", r.to, status="in_progress", conclusion=None)
-            rc, out = r.go()
-        issues = r.open_issues()
-        if rc != 0 or "WAIT upgrade-snapshots running" not in out.splitlines() or r.calls() or len(issues) != want or (want and (issues[0]["labels"] != ["deploy-plan"] or first not in issues[0]["body"])):
-            problems.append(f"{name}: last deploy {deployed} h ago, first merge since {merged} h ago, its evidence green {green}: want WAIT and {want} issue naming that commit: {rc} {issues} {out[-300:]}")
+    r = Rig(tmp / "green-first")
+    r.deployed(r.to)
+    r.run("ci.yml", r.advance("crates/first.rs"))
+    green = r.advance("crates/second.rs")
+    r.run("ci.yml", green)
+    head = r.advance("crates/third.rs")
+    r.run("ci.yml", head, status="in_progress", conclusion=None)
+    rc, out = r.go()
+    calls = r.calls("pilot-rollout.sh")
+    if rc != 0 or [(c["argv"][2], c["head"]) for c in calls] != [(green, green)] or deployment_states(r)[-1][0] != green:
+        problems.append(f"while main's head still runs its checks, the newest commit that is green should be deployed from its own checkout: {rc} {[c['argv'][2][:8] for c in calls]} want {green[:8]} {out[-300:]}")
+    r.touch("evidence", "no")
+    rc, out = r.go()
+    if rc != 0 or f"WAIT CI run 8002 on {head}" not in out or len(r.calls("pilot-rollout.sh")) != 1:
+        problems.append(f"with nothing newer than the pilot's release green, the run should wait for main's head: {rc} {out[-300:]}")
+    (r.fake / "evidence").unlink()
+    r.run("ci.yml", head)
+    rc, out = r.go()
+    if rc != 0 or [c["argv"][2] for c in r.calls("pilot-rollout.sh")] != [green, head]:
+        problems.append(f"once main's head is green it should follow: {rc} {out[-300:]}")
+    s = Rig(tmp / "green-needs-snapshots")
+    s.deployed(s.to)
+    s.run("ci.yml", s.advance("crates/first.rs"))
+    s.run("ci.yml", s.advance("crates/second.rs"), status="in_progress", conclusion=None)
+    s.touch("needs", "yes a journal path changed")
+    rc, out = s.go()
+    if s.calls("pilot-rollout.sh"):
+        problems.append(f"an older commit that needs an upgrade check of its own should not go first: {rc} {out[-300:]}")
+    return problems
+
+
+def the_images_go_ahead_while_the_checks_run(tmp):
+    problems = []
+    r = Rig(tmp / "images-ahead", page=True)
+    r.touch("evidence", "no")
+    r.run("ci.yml", r.to, status="in_progress", conclusion=None)
+    for _ in range(2):
+        rc, out = r.go()
+        if rc != 0 or f"WAIT CI run 8000 on {r.to} is still running; its end starts this workflow again" not in out.splitlines() or r.calls():
+            problems.append(f"the run should still wait for CI: {rc} {out[-300:]}")
+    pushed = (r.fake / "pushes").read_text().splitlines() if (r.fake / "pushes").exists() else []
+    if pushed != [f"{r.to} pilot"]:
+        problems.append(f"while CI runs, the images of the commit should be pushed once, so W1 finds them: {pushed}")
+    f = Rig(tmp / "images-ahead-fail")
+    f.touch("evidence", "no")
+    f.touch("push-fails")
+    f.run("ci.yml", f.to, status="in_progress", conclusion=None)
+    rc, out = f.go()
+    if rc != 0 or "192.0.2.77" in out or f.open_issues():
+        problems.append(f"images that cannot be pushed ahead are W1's work, no failure, and what the tool said stays on the runner: {rc} {out[-300:]}")
+    p = Rig(tmp / "images-ahead-page", page=True)
+    p.touch("auto-said", "AUTO page")
+    p.touch("page-evidence", "no")
+    p.run("ci.yml", p.to, status="in_progress", conclusion=None)
+    rc, out = p.go()
+    if rc != 0 or (p.fake / "pushes").exists():
+        problems.append(f"a page-only change needs no stack image: {rc} {out[-300:]}")
     return problems
 
 
@@ -1600,9 +1621,6 @@ def stack_success(tmp):
         problems.append(f"the deployment's payload should name the rollout id: {d}")
     if r.open_issues() or not (r.tmp / "logs" / f"{c['argv'][0]}.log").exists():
         problems.append("a green rollout should open no issue and keep its log on the runner")
-    idles = r.calls("pilot-rollout.sh idle")
-    if not idles or idles[0]["argv"] != [r.calls("pilot-rollout.sh")[0]["argv"][0], "idle"] or idles[0]["profile"] != "fbx-pilot" or idles[0]["agent"]:
-        problems.append(f"the run should ask pilot-rollout.sh '<its rollout id> idle' first, as fbx-pilot and with no agent: {idles}")
     rc, out = r.go()
     if rc != 0 or "nothing to deploy" not in out or len(r.calls("pilot-rollout.sh")) != 1:
         problems.append(f"the next run should find main's head deployed: {rc} {out[-300:]}")
@@ -1647,9 +1665,9 @@ def step_lines_only_for_real_steps(tmp):
     if allowed - steps - {"page-release"}:
         problems.append(f"allowlisted step ids that neither pilot-rollout.sh nor page-release.sh has: {sorted(allowed - steps - {'page-release'})}")
     r = Rig(tmp / "allowlist")
-    r.touch("pilot-rollout-out", "PASS U1: ok\nFAIL secretvalue: x\nSTOP hunter2-token: exit 1\nSKIP C1: W1 has ended\nPASS all: rollout done\n")
+    r.touch("pilot-rollout-out", "PASS U1: ok\nFAIL secretvalue: x\nSTOP hunter2-token: exit 1\nSKIP U6: W8 has ended\nPASS all: rollout done\n")
     rc, out = r.go()
-    if rc != 0 or "secretvalue" in out or "hunter2" in out or not {"U1 PASS", "C1 SKIP", "all PASS"} <= set(out.splitlines()):
+    if rc != 0 or "secretvalue" in out or "hunter2" in out or not {"U1 PASS", "U6 SKIP", "all PASS"} <= set(out.splitlines()):
         problems.append(f"only lines of real step ids should reach the Actions log: {rc} {out[-400:]}")
     return problems
 
@@ -1870,38 +1888,6 @@ def page_state_after_a_resolved_failure(tmp):
     return problems
 
 
-def desktop_conditions_wait(tmp):
-    problems = []
-    for n, (reason, code) in enumerate((("it is 1100 in Sydney, between 10:30 and 13:30, when Timeshift runs on this box", "timeshift-window"),
-                                        ("a timeshift process is running on this box", "timeshift"),
-                                        ("io pressure avg60 is 25.00 on this box, not under 20", "io-pressure"),
-                                        ("containers are running on this box: some-other-stack-web-1", "containers"),
-                                        ("the rollout's longest path, 9425 s, from 0900 would reach 1030 in Sydney, when Timeshift runs on this box", "horizon"),
-                                        ("something the script has not met", "busy"))):
-        r = Rig(tmp / f"wait-{n}", page=True)
-        r.touch("idle-out", f"WAIT {reason}\n")
-        r.touch("idle-rc", "3")
-        rc, out = r.go()
-        if rc != 0 or f"WAIT idle {code}" not in out.splitlines() or reason in out or "some-other-stack" in out or r.calls("pilot-rollout.sh") or r.calls("page-release.sh") or r.state()["deployments"] or r.open_issues():
-            problems.append(f"a box that is not idle ({reason}) should print 'WAIT idle {code}', no free text, and exit 0 with no rollout, no deployment and no issue: {rc} {out[-300:]}")
-        if not r.lines("auto-input-calls.jsonl") or len(r.calls("pilot-rollout.sh idle")) != 1:
-            problems.append(f"the idle question comes after the input and before anything is recorded: {r.calls()}")
-    p = Rig(tmp / "wait-page", page=True)
-    p.touch("auto-said", "AUTO page")
-    p.touch("idle-out", "WAIT a timeshift process is running on this box\n")
-    p.touch("idle-rc", "3")
-    rc, out = p.go()
-    if rc != 0 or p.calls("page-release.sh") or p.state()["deployments"]:
-        problems.append(f"the page path should wait on a busy box too: {rc} {out[-200:]}")
-    b = Rig(tmp / "idle-broken")
-    b.touch("idle-out", "these AWS credentials are account 1, not the pilot's\n")
-    b.touch("idle-rc", "1")
-    rc, out = b.go()
-    if rc != 1 or b.calls("pilot-rollout.sh") or b.state()["deployments"]:
-        problems.append(f"an idle step that cannot answer should fail the run before anything is recorded: {rc} {out[-200:]}")
-    return problems
-
-
 def refusals_fail_hard(tmp):
     problems = []
     r = Rig(tmp / "args")
@@ -2069,8 +2055,8 @@ def workflow_reads_only_main(tmp):
     problems = []
     w = yaml.safe_load(WORKFLOW.read_text())
     on = w.get("on", w.get(True))
-    if set(on) != {"workflow_run", "schedule", "workflow_dispatch"}:
-        problems.append(f"deploy-pilot.yml should run only on workflow_run, schedule and workflow_dispatch: {sorted(on)}")
+    if set(on) != {"push", "workflow_run", "schedule", "workflow_dispatch"} or on.get("push") != {"branches": ["main"]}:
+        problems.append(f"deploy-pilot.yml should run only on a push to main, which sends the images ahead, workflow_run, schedule and workflow_dispatch: {on}")
     run = on.get("workflow_run") or {}
     if run.get("workflows") != ["ci", "upgrade-snapshots"] or run.get("types") != ["completed"] or run.get("branches") != ["main"] or set(run) != {"workflows", "types", "branches"}:
         problems.append(f"workflow_run should follow ci and upgrade-snapshots completing on main: {run}")
@@ -2113,6 +2099,8 @@ def workflow_reads_only_main(tmp):
         ("a green push run whose head is in another repository", workflow_run("push", repo="someone/fork"), False),
         ("a green run on another branch", workflow_run("push", branch="feature"), False),
         ("the 15-minute schedule", {"github.ref": "refs/heads/main", "github.event_name": "schedule"}, True),
+        ("a push to main", {"github.ref": "refs/heads/main", "github.event_name": "push"}, True),
+        ("a push to another branch", {"github.ref": "refs/heads/feature", "github.event_name": "push"}, False),
         ("a dispatch on main", {"github.ref": "refs/heads/main", "github.event_name": "workflow_dispatch"}, True),
         ("a dispatch on another branch", {"github.ref": "refs/heads/feature", "github.event_name": "workflow_dispatch"}, False),
         ("a schedule read from another ref", {"github.ref": "refs/heads/feature", "github.event_name": "schedule"}, False),
@@ -2148,12 +2136,12 @@ def the_workflow_has_no_accept_input(tmp):
     return problems
 
 
-CASES = (halt_in_force, nothing_to_deploy, a_restart_after_the_rollout_closed_opens_a_halt_once, the_older_release_is_read_just_before_a_newer_rollout_begins, an_unread_late_reading_waits_and_halts_on_the_third_in_a_row,
+CASES = (halt_in_force, nothing_to_deploy, a_finding_after_a_release_opens_one_issue_and_holds_nothing, the_older_release_is_read_just_before_a_newer_rollout_begins, an_unread_late_reading_is_noted_on_the_third_in_a_row,
          an_old_snapshot_failure_that_recovered_is_noted_and_deploys_go_on, no_late_check_once_a_newer_rollout_began, release_from_every_page, not_an_ancestor, snapshots_needed, evidence_pending_or_failed,
          a_failed_upgrade_check_is_tried_once_more_then_named, a_push_run_from_another_release_is_dispatched_again,
          the_heads_own_check_is_waited_for_when_older_evidence_covers_it, a_red_first_run_and_a_green_second_one_leave_a_note,
          a_dispatch_the_api_does_not_list_yet_is_not_sent_again, a_check_that_has_not_started_in_an_hour_is_named_once,
-         a_stream_of_merges_that_stops_every_deploy_is_named_once, a_merge_during_a_rollout_does_not_stop_it_at_w8,
+         the_newest_green_commit_goes_first_when_mains_head_is_not_ready, the_images_go_ahead_while_the_checks_run, a_merge_during_a_rollout_does_not_stop_it_at_w8,
          a_reviewed_stop_deploys_with_no_dispatch_and_no_issue, a_reviewed_stop_description_fits_the_deployment_api,
          every_reviewed_stop_note_survives_in_the_deployment_payload,
          a_blocking_stop_opens_one_plan_issue_per_head,
@@ -2163,9 +2151,9 @@ CASES = (halt_in_force, nothing_to_deploy, a_restart_after_the_rollout_closed_op
          a_classifier_error_opens_a_plan_issue_not_a_halt, a_failed_rollout_still_opens_a_halt_that_blocks,
          a_declined_rollout_opens_no_halt_and_the_next_run_retries, three_declines_in_a_row_open_one_notice_and_still_retry,
          a_failure_after_the_play_still_opens_a_blocking_halt, a_decline_does_not_become_the_pilots_release, a_decline_keeps_a_person_resolved_failure_resolved,
-         a_head_that_keeps_declining_backs_off, a_real_rollout_declined_at_c1_is_retried_by_the_next_run,
+         a_head_that_keeps_declining_backs_off, a_real_rollout_declined_at_w1_is_retried_by_the_next_run,
          the_gate_is_given_the_pilots_release, stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
-         page_state_after_a_resolved_failure, desktop_conditions_wait, refusals_fail_hard, bootstrap_needs_the_host,
+         page_state_after_a_resolved_failure, refusals_fail_hard, bootstrap_needs_the_host,
          workflow_reads_only_main, the_workflow_has_no_accept_input,
          integration_with_the_real_interfaces, integration_reviewed_stop_deploys_with_notes)
 
@@ -2190,8 +2178,8 @@ def main():
     if fails:
         sys.exit(f"{fails} failed")
     print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue and ignores legacy plan halts; "
-          f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; asks once for the late reading of the last stack rollout and halts on a restart, a failed snapshot or the third unread answer in a row, notes one that worked again without a halt, never holding a release for one that is not due; finds the stack release across pages and never falls back once deployments exist; "
-          f"refuses a release main never held; prints WAIT for pending evidence, a running or newly started snapshot run and a busy box, ends 1 with no halt on failed CI evidence, starts one second upgrade check after a red one and names a second red one in a deploy-plan issue, never deploying, notes a red then green one in the payload, names a check not started in an hour and a 6 hour stream of merges, and is not stopped at W8 by a later merge's check; "
+          f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; asks once for the late reading of the last stack rollout and notes a restart, a failed snapshot or the third unread answer in a row in one issue that is no halt, never holding a release for it; finds the stack release across pages and never falls back once deployments exist; "
+          f"refuses a release main never held; deploys the newest green commit when main's head is not ready, prints WAIT for pending evidence and a running or newly started snapshot run while it sends the images ahead, ends 1 with no halt on failed CI evidence, starts one second upgrade check after a red one and names a second red one in a deploy-plan issue, never deploying, notes a red then green one in the payload, names a check not started in an hour, and is not stopped at W8 by a later merge's check; "
           f"deploys a reviewed stop with NOTE lines in the run log and payload and no issue and a kind/id/count deployment description, opens one deploy-plan issue per head and kind for a blocking stop or classifier error, fails the run without launching when a plan issue cannot be opened, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"records a rollout that declined before the play and dropped its own lock as inactive with no halt and retries it, opening or updating one non-blocking deploy-plan notice after three declines in a row of a head, while a failure at or after the play still halts; "
           f"keeps the full log on the runner and only scrubbed step lines in the Actions log; a failure, a breach or a log that could not be written opens a halt with the rollout id, the step, a reason code, the run link and the log path and nothing more; "

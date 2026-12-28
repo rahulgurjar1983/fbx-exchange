@@ -74,6 +74,7 @@ done
 : > "$fake/log"
 run > "$fake/out" 2>&1 || fail "it refused tags already in ECR whose label is the commit"
 if grep -q '^docker push \|^docker tag ' "$fake/log"; then fail "it pushed or tagged a tag already in ECR"; fi
+if grep -q '^docker compose .* build ' "$fake/log"; then fail "it built five images that ECR already holds"; fi
 for service in exchange minio chrony front postgres; do
   grep -qxF "docker pull -q $registry/fbx-$service@$(digest_of "$service")" "$fake/log" || fail "it did not pull fbx-$service by describe-images's digest"
   grep -qE "^docker image inspect .*org\.opencontainers\.image\.revision.* $registry/fbx-$service@$(digest_of "$service")$" "$fake/log" || fail "it did not read fbx-$service's revision label"

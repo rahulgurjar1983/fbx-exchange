@@ -42,6 +42,9 @@ from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write("terraform " + " ".join(args) + "\n")
+profile = os.environ.get("AWS_PROFILE")
+with open(os.environ["FAKE_PROFILES"], "a") as plog:
+    plog.write("terraform " + ("unset" if profile is None else profile) + "\n")
 if not args or not args[0].startswith("-chdir="):
     print("Error: the stand-in expects -chdir= first, as the wrappers call it", file=sys.stderr)
     sys.exit(1)
@@ -111,6 +114,7 @@ sys.exit(1)
 
 FAKE_AWS = r'''#!/usr/bin/env bash
 printf 'aws %s\n' "$*" >> "$FAKE_LOG"
+printf 'aws %s\n' "${AWS_PROFILE-unset}" >> "$FAKE_PROFILES"
 case "$*" in
   "sts get-caller-identity --query Account --output text") echo 688090942172 ;;
   *) echo "fake aws: unexpected $*" >&2; exit 2 ;;
@@ -319,6 +323,8 @@ class Sandbox:
         (self.config / "try-host-ssh.pub").write_text("ssh-ed25519 AAAA\n")
         self.log = self.dir / "log"
         self.log.write_text("")
+        self.profiles_log = self.dir / "profiles"
+        self.profiles_log.write_text("")
         self.plans = self.dir / "plans.json"
         self.plans.write_text("[]")
         self.gh_state = self.dir / "gh.json"
@@ -348,9 +354,12 @@ class Sandbox:
 
     def run(self, *args, env=None):
         e = {"PATH": self.path, "HOME": str(self.dir), "FAKE_LOG": str(self.log), "FAKE_PLANS": str(self.plans), "FAKE_GH_STATE": str(self.gh_state),
-             "FBX_PILOT_CONFIG": str(self.config), "GH_TOKEN": "ghs_selftest", "GH_REPO": "owner/fbx-exchange", "LANG": "C.UTF-8"}
+             "FAKE_PROFILES": str(self.profiles_log), "FBX_PILOT_CONFIG": str(self.config), "GH_TOKEN": "ghs_selftest", "GH_REPO": "owner/fbx-exchange", "LANG": "C.UTF-8"}
         e.update(env or {})
         return subprocess.run(["bash", str(TF_AUTO), *args], capture_output=True, text=True, env=e, timeout=120)
+
+    def profiles(self):
+        return self.profiles_log.read_text().splitlines()
 
     def applies(self):
         return [line for line in self.log.read_text().splitlines() if re.match(r"^terraform -chdir=\S+ apply ", line)]
@@ -517,6 +526,53 @@ def main():
               "a_second_non_empty_daily_plan_updates_the_same_issue", f"exit {r2.returncode}: {open2} {r2.stdout}{r2.stderr}")
         check(r3.returncode == 0 and len(all3) == 1 and all3[0]["state"] == "closed", "an_empty_daily_plan_closes_the_infra_drift_issue", f"exit {r3.returncode}: {all3} {r3.stdout}{r3.stderr}")
         check(not s.applies(), "the_daily_plan_never_applies", f"applies {s.applies()}")
+
+        def profiles_with(ps, name):
+            return bool(ps) and any(p.startswith("aws ") for p in ps) and any(p.startswith("terraform ") for p in ps) \
+                and all(p.endswith(" " + name) for p in ps)
+
+        s = Sandbox(tmp, "profile-default")
+        summary = s.dir / "summary.txt"
+        seen = {}
+        s.queue(EMPTY)
+        r = s.run("plan", str(summary))
+        seen["plan"] = (r.returncode, s.profiles())
+        s.profiles_log.write_text("")
+        s.queue(SAFE)
+        s.run("plan", str(summary))
+        s.profiles_log.write_text("")
+        s.queue(EMPTY)
+        r = s.run("apply", str(summary))
+        seen["apply"] = (r.returncode, s.profiles())
+        s.profiles_log.write_text("")
+        s.queue(EMPTY)
+        r = s.run("drift", str(summary.with_name("drift-summary.txt")))
+        seen["drift"] = (r.returncode, s.profiles())
+        r_halt = s.run("halt", str(summary))
+        ok = r_halt.returncode == 0 and all(code == 0 and profiles_with(ps, "fbx-pilot") for code, ps in seen.values())
+        check(ok, "tf_auto_uses_the_pilot_profile_when_none_is_set",
+              f"halt exit {r_halt.returncode}; " + "; ".join(f"{mode} exit {code} profiles {ps}" for mode, (code, ps) in seen.items()) + f": {r_halt.stdout}{r_halt.stderr}")
+
+        s = Sandbox(tmp, "profile-other")
+        summary = s.dir / "summary.txt"
+        other = {"AWS_PROFILE": "other"}
+        seen = {}
+        s.queue(SAFE)
+        r = s.run("plan", str(summary), env=other)
+        seen["plan"] = (r.returncode, s.profiles())
+        s.profiles_log.write_text("")
+        s.queue(EMPTY)
+        r = s.run("apply", str(summary), env=other)
+        seen["apply"] = (r.returncode, s.profiles())
+        s.profiles_log.write_text("")
+        s.queue(EMPTY)
+        r = s.run("drift", str(summary.with_name("drift-summary.txt")), env=other)
+        seen["drift"] = (r.returncode, s.profiles())
+        r_halt = s.run("halt", str(summary), env=other)
+        declared = 'export AWS_PROFILE="${AWS_PROFILE:-fbx-pilot}"' in TF_AUTO.read_text()
+        ok = declared and r_halt.returncode == 0 and all(code == 0 and profiles_with(ps, "other") for code, ps in seen.values())
+        check(ok, "tf_auto_keeps_a_profile_that_is_set",
+              f"exports the default: {declared}; halt exit {r_halt.returncode}; " + "; ".join(f"{mode} exit {code} profiles {ps}" for mode, (code, ps) in seen.items()) + f": {r_halt.stdout}{r_halt.stderr}")
 
         s = Sandbox(tmp, "halt")
         s.queue(REPLACE)

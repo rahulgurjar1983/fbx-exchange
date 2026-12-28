@@ -10445,6 +10445,34 @@ async fn public_backup_position(s: &Server) -> (u16, Option<String>, Value) {
     (status, cache, serde_json::from_slice(&body).expect("json"))
 }
 
+#[tokio::test]
+async fn the_backup_position_answers_one_address_no_more_than_its_requests_a_second() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_with(
+        parts().await,
+        Arc::clone(&clock),
+        AppConfig {
+            peer_requests_per_second: 2,
+            ..config()
+        },
+    )
+    .await;
+    let ask = async |from: &str| {
+        let extra = [("x-forwarded-for", from.to_owned())];
+        let (status, _, body) = s
+            .http
+            .send_with_headers(s.addr, "GET", "/v1/backup-position", &extra, Vec::new())
+            .await;
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        (status, v["code"].as_str() == Some("rate"))
+    };
+    for _ in 0..2 {
+        assert!(!ask("198.51.100.7").await.1, "under the limit");
+    }
+    assert_eq!(ask("198.51.100.7").await, (429, true));
+    assert!(!ask("198.51.100.8").await.1, "another address is served");
+}
+
 fn verifier_router(s: &Server) -> axum::Router {
     fbx_api::internal::verifier_api(s.app.service_handle())
 }
