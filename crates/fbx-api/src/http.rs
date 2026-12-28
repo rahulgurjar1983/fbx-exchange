@@ -92,6 +92,7 @@ impl std::fmt::Debug for CsrfKeys {
 
 /// The API's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "one flag for each setting")]
 pub struct AppConfig {
     /// Requests a second allowed per account over all its keys and sessions.
     pub requests_per_second: u32,
